@@ -1,4 +1,4 @@
-#include "scarlettx/runtime/virtual_drive.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 #include <atomic>
 #include <cstdio>
@@ -9,7 +9,7 @@
 #  include <windows.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 namespace vfs {
 
 #if defined(_WIN32)
@@ -30,7 +30,7 @@ bool MarkerPath(char letter, char* out, size_t out_size) {
     if (len == 0 || len > MAX_PATH) {
         return false;
     }
-    return std::snprintf(out, out_size, "%sscarlettx_drive_%c.txt", temp, letter) > 0;
+    return std::snprintf(out, out_size, "%sblackwall_drive_%c.txt", temp, letter) > 0;
 }
 
 bool SamePath(const char* a, const char* b) {
@@ -57,7 +57,7 @@ class DriveLock {
 public:
     explicit DriveLock(char letter) {
         char name[40] = {};
-        std::snprintf(name, sizeof(name), "ScarlettX_PackageDrive_%c", letter);
+        std::snprintf(name, sizeof(name), "Blackwall_PackageDrive_%c", letter);
         handle_ = CreateMutexA(nullptr, FALSE, name);
         if (handle_) {
             const DWORD wait = WaitForSingleObject(handle_, 10000);
@@ -185,4 +185,4 @@ bool RecoverStaleDrive(char) { return false; }
 #endif
 
 }  // namespace vfs
-}  // namespace scarlettx
+}  // namespace blackwall

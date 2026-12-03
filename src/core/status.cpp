@@ -1,6 +1,6 @@
-#include "scarlettx/core/status.h"
+#include "blackwall/core/status.h"
 
-namespace scarlettx {
+namespace blackwall {
 
 const char* StatusCodeName(StatusCode code) noexcept {
     switch (code) {
@@ -19,4 +19,4 @@ const char* StatusCodeName(StatusCode code) noexcept {
     return "Unknown";
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

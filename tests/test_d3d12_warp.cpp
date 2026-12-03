@@ -2,11 +2,11 @@
 #include <filesystem>
 #include <iostream>
 
-#include "scarlettx/gpu/d3d12_backend.h"
-#include "scarlettx/gpu/shader_ir.h"
+#include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/shader_ir.h"
 
 int main() {
-    scarlettx::D3D12Backend backend;
+    blackwall::D3D12Backend backend;
     auto st = backend.Initialize(true, false);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(backend.IsInitialized());
@@ -17,7 +17,7 @@ int main() {
               << " Device5=" << (info.supports_device5 ? "yes" : "no")
               << " DXR_Tier=" << info.raytracing_tier << "\n";
 
-    scarlettx::FrameBufferRgba8 fb1;
+    blackwall::FrameBufferRgba8 fb1;
     st = backend.RenderTestTriangle(256, 256, fb1);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(fb1.pixels.size() == 256u * 256u * 4u);
@@ -33,14 +33,14 @@ int main() {
     SX_REQUIRE(fb1.pixels[0] < 30 && fb1.pixels[1] < 35 && fb1.pixels[2] < 50);
 
     // Second render must produce the exact same deterministic FNV-1a hash.
-    scarlettx::FrameBufferRgba8 fb2;
+    blackwall::FrameBufferRgba8 fb2;
     st = backend.RenderTestTriangle(256, 256, fb2);
     SX_REQUIRE(st.ok());
     const uint64_t h1 = fb1.ComputeFnv1aHash();
     const uint64_t h2 = fb2.ComputeFnv1aHash();
     SX_REQUIRE(h1 == h2);
 
-    const auto ppm_path = std::filesystem::path(SCARLETTX_BINARY_DIR) / "test_d3d12_warp_tri.ppm";
+    const auto ppm_path = std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_d3d12_warp_tri.ppm";
     SX_REQUIRE(fb1.WritePpm(ppm_path.string()).ok());
     SX_REQUIRE(std::filesystem::exists(ppm_path));
 
@@ -53,9 +53,9 @@ int main() {
     fake_dxil[40] = 'D'; fake_dxil[41] = 'X'; fake_dxil[42] = 'I'; fake_dxil[43] = 'L';
     fake_dxil[48] = 'R'; fake_dxil[49] = 'D'; fake_dxil[50] = 'A'; fake_dxil[51] = 'T';
 
-    scarlettx::ShaderModuleInfo sh_info;
-    SX_REQUIRE(scarlettx::InspectShaderContainer(fake_dxil, sh_info).ok());
-    SX_REQUIRE(sh_info.kind == scarlettx::ShaderContainerKind::Dxil);
+    blackwall::ShaderModuleInfo sh_info;
+    SX_REQUIRE(blackwall::InspectShaderContainer(fake_dxil, sh_info).ok());
+    SX_REQUIRE(sh_info.kind == blackwall::ShaderContainerKind::Dxil);
     SX_REQUIRE(sh_info.has_raytracing_exports);
 
     std::cout << "[test_d3d12_warp] PASSED (hash=0x" << std::hex << h1 << std::dec << ")\n";

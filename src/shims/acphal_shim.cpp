@@ -1,5 +1,5 @@
-#define SCARLETTX_BUILDING_ACPHAL 1
-#include "scarlettx/audio/acphal_abi.h"
+#define BLACKWALL_BUILDING_ACPHAL 1
+#include "blackwall/audio/acphal_abi.h"
 
 #include <algorithm>
 #include <atomic>
@@ -21,7 +21,7 @@ constexpr int32_t kE_OUTOFMEMORY = static_cast<int32_t>(0x8007000Eu);
 constexpr int32_t kE_POINTER = static_cast<int32_t>(0x80004003u);
 
 bool TraceEnabled() {
-    const char* v = std::getenv("SCARLETTX_TRACE");
+    const char* v = std::getenv("BLACKWALL_TRACE");
     return v && v[0] != '\0' && v[0] != '0';
 }
 
@@ -57,15 +57,15 @@ ApuState& State() {
 //   +0x20: StubSlot4() -> HRESULT
 //   +0x28: Release() -> uint32_t
 struct IAcpHalVtbl {
-    int32_t (SCARLETTX_ACP_CALL* Connect)(void* self, uint32_t cmdQueueLen, uint32_t msgQueueLen);
-    int32_t (SCARLETTX_ACP_CALL* Disconnect)(void* self);
-    int32_t (SCARLETTX_ACP_CALL* SubmitCommand)(
+    int32_t (BLACKWALL_ACP_CALL* Connect)(void* self, uint32_t cmdQueueLen, uint32_t msgQueueLen);
+    int32_t (BLACKWALL_ACP_CALL* Disconnect)(void* self);
+    int32_t (BLACKWALL_ACP_CALL* SubmitCommand)(
         void* self, uint32_t type, uint32_t id, uint32_t flags, const void* data, uint32_t extra);
-    uint8_t (SCARLETTX_ACP_CALL* PopMessage)(void* self, void* msg);
-    int32_t (SCARLETTX_ACP_CALL* StubSlot4)(void* self);
-    uint32_t (SCARLETTX_ACP_CALL* Release)(void* self);
-    int32_t (SCARLETTX_ACP_CALL* StubSlot6)(void* self);
-    int32_t (SCARLETTX_ACP_CALL* StubSlot7)(void* self);
+    uint8_t (BLACKWALL_ACP_CALL* PopMessage)(void* self, void* msg);
+    int32_t (BLACKWALL_ACP_CALL* StubSlot4)(void* self);
+    uint32_t (BLACKWALL_ACP_CALL* Release)(void* self);
+    int32_t (BLACKWALL_ACP_CALL* StubSlot6)(void* self);
+    int32_t (BLACKWALL_ACP_CALL* StubSlot7)(void* self);
 };
 
 struct AcpHalImpl {
@@ -74,34 +74,34 @@ struct AcpHalImpl {
     std::atomic<bool> disconnect_pending{false};
 };
 
-int32_t SCARLETTX_ACP_CALL AcpConnect(void* self, uint32_t cmdLen, uint32_t msgLen) {
+int32_t BLACKWALL_ACP_CALL AcpConnect(void* self, uint32_t cmdLen, uint32_t msgLen) {
     auto* obj = static_cast<AcpHalImpl*>(self);
     obj->disconnect_pending.store(false, std::memory_order_release);
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][AcpHal] IAcpHal::Connect(cmd=" << cmdLen << ", msg=" << msgLen << ")\n";
+        std::cerr << "[Blackwall][AcpHal] IAcpHal::Connect(cmd=" << cmdLen << ", msg=" << msgLen << ")\n";
     }
     return kS_OK;
 }
 
-int32_t SCARLETTX_ACP_CALL AcpDisconnect(void* self) {
+int32_t BLACKWALL_ACP_CALL AcpDisconnect(void* self) {
     auto* obj = static_cast<AcpHalImpl*>(self);
     obj->disconnect_pending.store(true, std::memory_order_release);
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][AcpHal] IAcpHal::Disconnect()\n";
+        std::cerr << "[Blackwall][AcpHal] IAcpHal::Disconnect()\n";
     }
     return kS_OK;
 }
 
-int32_t SCARLETTX_ACP_CALL AcpSubmitCommand(
+int32_t BLACKWALL_ACP_CALL AcpSubmitCommand(
     void* /*self*/, uint32_t type, uint32_t id, uint32_t /*flags*/, const void* /*data*/, uint32_t /*extra*/) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][AcpHal] IAcpHal::SubmitCommand(type=0x" << std::hex << type
+        std::cerr << "[Blackwall][AcpHal] IAcpHal::SubmitCommand(type=0x" << std::hex << type
                   << ", id=" << std::dec << id << ")\n";
     }
     return kS_OK;
 }
 
-uint8_t SCARLETTX_ACP_CALL AcpPopMessage(void* self, void* msg) {
+uint8_t BLACKWALL_ACP_CALL AcpPopMessage(void* self, void* msg) {
     auto* obj = static_cast<AcpHalImpl*>(self);
     if (obj->disconnect_pending.exchange(false, std::memory_order_acq_rel)) {
         if (msg) {
@@ -114,14 +114,14 @@ uint8_t SCARLETTX_ACP_CALL AcpPopMessage(void* self, void* msg) {
     return 0;
 }
 
-uint32_t SCARLETTX_ACP_CALL AcpRelease(void* self) {
+uint32_t BLACKWALL_ACP_CALL AcpRelease(void* self) {
     auto* obj = static_cast<AcpHalImpl*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) delete obj;
     return rem;
 }
 
-int32_t SCARLETTX_ACP_CALL AcpStubOk(void* /*self*/) {
+int32_t BLACKWALL_ACP_CALL AcpStubOk(void* /*self*/) {
     return kS_OK;
 }
 
@@ -140,7 +140,7 @@ const IAcpHalVtbl kAcpVtbl = {
 
 extern "C" {
 
-int32_t SCARLETTX_ACP_CALL AcpHalAllocateShapeContexts(ACP_SHAPE_CONTEXT_COUNTS* ctx) {
+int32_t BLACKWALL_ACP_CALL AcpHalAllocateShapeContexts(ACP_SHAPE_CONTEXT_COUNTS* ctx) {
     if (!ctx) return kE_INVALIDARG;
     auto alloc_ctx_buf = [](uint32_t count, size_t elem_bytes) -> void* {
         if (count == 0) return nullptr;
@@ -183,7 +183,7 @@ int32_t SCARLETTX_ACP_CALL AcpHalAllocateShapeContexts(ACP_SHAPE_CONTEXT_COUNTS*
     State().shape_contexts = *ctx;
 
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][AcpHal] AcpHalAllocateShapeContexts(src=" << ctx->numSrcContexts
+        std::cerr << "[Blackwall][AcpHal] AcpHalAllocateShapeContexts(src=" << ctx->numSrcContexts
                   << ", dma=" << ctx->numDmaContexts
                   << ", xma=" << ctx->numXmaContexts
                   << ", pcm=" << ctx->numPcmContexts
@@ -194,18 +194,18 @@ int32_t SCARLETTX_ACP_CALL AcpHalAllocateShapeContexts(ACP_SHAPE_CONTEXT_COUNTS*
     return kS_OK;
 }
 
-int32_t SCARLETTX_ACP_CALL AcpHalCreate(void** acpHal) {
+int32_t BLACKWALL_ACP_CALL AcpHalCreate(void** acpHal) {
     if (!acpHal) return kE_INVALIDARG;
     auto* obj = new AcpHalImpl();
     obj->lpVtbl = &kAcpVtbl;
     *acpHal = obj;
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][AcpHal] AcpHalCreate -> " << obj << "\n";
+        std::cerr << "[Blackwall][AcpHal] AcpHalCreate -> " << obj << "\n";
     }
     return kS_OK;
 }
 
-int32_t SCARLETTX_ACP_CALL AcpHalReleaseShapeContexts(void) {
+int32_t BLACKWALL_ACP_CALL AcpHalReleaseShapeContexts(void) {
     auto free_ctx_buf = [](void*& p) {
         if (!p) return;
 #if defined(_WIN32)
@@ -226,7 +226,7 @@ int32_t SCARLETTX_ACP_CALL AcpHalReleaseShapeContexts(void) {
     return kS_OK;
 }
 
-int32_t SCARLETTX_ACP_CALL ApuCreateHeap(uint32_t cachedSizeInBytes, uint32_t nonCachedSizeInBytes) {
+int32_t BLACKWALL_ACP_CALL ApuCreateHeap(uint32_t cachedSizeInBytes, uint32_t nonCachedSizeInBytes) {
     std::lock_guard<std::mutex> lk(State().mu);
     const uint64_t total = static_cast<uint64_t>(cachedSizeInBytes) + nonCachedSizeInBytes;
     if (total > 0) {
@@ -235,7 +235,7 @@ int32_t SCARLETTX_ACP_CALL ApuCreateHeap(uint32_t cachedSizeInBytes, uint32_t no
     return kS_OK;
 }
 
-int32_t SCARLETTX_ACP_CALL ApuAlloc(
+int32_t BLACKWALL_ACP_CALL ApuAlloc(
     void** virtualAddress,
     uint32_t* physicalAddress,
     uint32_t sizeInBytes,
@@ -269,13 +269,13 @@ int32_t SCARLETTX_ACP_CALL ApuAlloc(
     *virtualAddress = mem;
     if (physicalAddress) *physicalAddress = aligned_pa;
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][AcpHal] ApuAlloc(size=" << sizeInBytes << ", align=" << align
+        std::cerr << "[Blackwall][AcpHal] ApuAlloc(size=" << sizeInBytes << ", align=" << align
                   << ") -> va=" << mem << ", pa=0x" << std::hex << aligned_pa << std::dec << "\n";
     }
     return kS_OK;
 }
 
-int32_t SCARLETTX_ACP_CALL ApuFree(void* virtualAddress) {
+int32_t BLACKWALL_ACP_CALL ApuFree(void* virtualAddress) {
     if (!virtualAddress) return kS_OK;
     std::lock_guard<std::mutex> lk(State().mu);
     auto it = State().by_va.find(reinterpret_cast<uintptr_t>(virtualAddress));
@@ -294,7 +294,7 @@ int32_t SCARLETTX_ACP_CALL ApuFree(void* virtualAddress) {
     return kS_OK;
 }
 
-int32_t SCARLETTX_ACP_CALL ApuHeapGetState(APU_HEAP_STATE* apuHeapState, uint32_t /*flags*/) {
+int32_t BLACKWALL_ACP_CALL ApuHeapGetState(APU_HEAP_STATE* apuHeapState, uint32_t /*flags*/) {
     if (!apuHeapState) return kE_INVALIDARG;
     std::lock_guard<std::mutex> lk(State().mu);
     std::memset(apuHeapState, 0, sizeof(*apuHeapState));
@@ -306,7 +306,7 @@ int32_t SCARLETTX_ACP_CALL ApuHeapGetState(APU_HEAP_STATE* apuHeapState, uint32_
     return kS_OK;
 }
 
-int32_t SCARLETTX_ACP_CALL ApuIsVirtualAddressValid(const void* virtualAddress, uint32_t sizeInBytes) {
+int32_t BLACKWALL_ACP_CALL ApuIsVirtualAddressValid(const void* virtualAddress, uint32_t sizeInBytes) {
     if (!virtualAddress) return 0;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(virtualAddress);
     std::lock_guard<std::mutex> lk(State().mu);
@@ -320,7 +320,7 @@ int32_t SCARLETTX_ACP_CALL ApuIsVirtualAddressValid(const void* virtualAddress, 
     return 0;
 }
 
-void* SCARLETTX_ACP_CALL ApuMapApuAddress(uint32_t apuPhysicalAddress) {
+void* BLACKWALL_ACP_CALL ApuMapApuAddress(uint32_t apuPhysicalAddress) {
     std::lock_guard<std::mutex> lk(State().mu);
     for (const auto& kv : State().by_va) {
         const auto& rec = kv.second;
@@ -331,7 +331,7 @@ void* SCARLETTX_ACP_CALL ApuMapApuAddress(uint32_t apuPhysicalAddress) {
     return nullptr;
 }
 
-uint32_t SCARLETTX_ACP_CALL ApuMapVirtualAddress(const void* virtualAddress) {
+uint32_t BLACKWALL_ACP_CALL ApuMapVirtualAddress(const void* virtualAddress) {
     if (!virtualAddress) return 0;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(virtualAddress);
     std::lock_guard<std::mutex> lk(State().mu);

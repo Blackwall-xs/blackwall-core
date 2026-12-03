@@ -1,4 +1,4 @@
-#include "scarlettx/input/gameinput_abi.h"
+#include "blackwall/input/gameinput_abi.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -28,7 +28,7 @@ namespace {
 
 bool GameInputTraceEnabled() {
     static const bool enabled = []() {
-        const char* v = std::getenv("SCARLETTX_TRACE");
+        const char* v = std::getenv("BLACKWALL_TRACE");
         return v && v[0] != '\0' && v[0] != '0';
     }();
     return enabled;
@@ -45,12 +45,12 @@ constexpr uint64_t kVirtualGamepadId = 1;
 constexpr uint64_t kVirtualKeyboardId = 2;
 
 #if defined(_WIN32)
-#define SCARLETTX_GI_CALL __stdcall
+#define BLACKWALL_GI_CALL __stdcall
 #else
-#define SCARLETTX_GI_CALL
+#define BLACKWALL_GI_CALL
 #endif
 
-using GiComFn = intptr_t (SCARLETTX_GI_CALL*)(void*, uintptr_t, uintptr_t, uintptr_t);
+using GiComFn = intptr_t (BLACKWALL_GI_CALL*)(void*, uintptr_t, uintptr_t, uintptr_t);
 
 struct ReadingEntry {
     uint64_t handle = 0;
@@ -113,7 +113,7 @@ std::shared_ptr<GameInputObject> GetInstance(uint64_t handle) {
     return it == State().instances.end() ? nullptr : it->second;
 }
 
-intptr_t SCARLETTX_GI_CALL GiQueryInterface(void* self, uintptr_t /*riid*/, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL GiQueryInterface(void* self, uintptr_t /*riid*/, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<GameInputObject*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return kE_POINTER;
@@ -126,12 +126,12 @@ intptr_t SCARLETTX_GI_CALL GiQueryInterface(void* self, uintptr_t /*riid*/, uint
     return kS_OK;
 }
 
-intptr_t SCARLETTX_GI_CALL GiAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL GiAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<GameInputObject*>(self);
     return obj ? static_cast<intptr_t>(obj->ref_count.fetch_add(1, std::memory_order_relaxed) + 1) : 0;
 }
 
-intptr_t SCARLETTX_GI_CALL GiRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL GiRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<GameInputObject*>(self);
     if (!obj) return 0;
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
@@ -142,7 +142,7 @@ intptr_t SCARLETTX_GI_CALL GiRelease(void* self, uintptr_t, uintptr_t, uintptr_t
     return static_cast<intptr_t>(rem);
 }
 
-intptr_t SCARLETTX_GI_CALL GiGetCurrentTimestamp(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL GiGetCurrentTimestamp(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<GameInputObject*>(self);
     return obj ? static_cast<intptr_t>(obj->NowUs()) : 0;
 }
@@ -220,7 +220,7 @@ static_assert(sizeof(GAMEINPUT_GAMEPAD_STATE) == 0x1c, "the console copies 28 by
 
 GiDeviceProxy& VirtualGamepad();
 
-intptr_t SCARLETTX_GI_CALL DevQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL DevQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return kE_POINTER;
     *out = nullptr;
@@ -233,14 +233,14 @@ intptr_t SCARLETTX_GI_CALL DevQueryInterface(void* self, uintptr_t riid, uintptr
     return kS_OK;
 }
 
-intptr_t SCARLETTX_GI_CALL DevAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL DevAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<GiDeviceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
 // The virtual gamepad lives as long as the process: the count is kept for
 // the guest's benefit and never drops below the reference this DLL holds.
-intptr_t SCARLETTX_GI_CALL DevRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL DevRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto& count = static_cast<GiDeviceProxy*>(self)->ref_count;
     uint32_t current = count.load(std::memory_order_relaxed);
     while (current > 1 && !count.compare_exchange_weak(current, current - 1, std::memory_order_acq_rel)) {
@@ -248,17 +248,17 @@ intptr_t SCARLETTX_GI_CALL DevRelease(void* self, uintptr_t, uintptr_t, uintptr_
     return static_cast<intptr_t>(current > 1 ? current - 1 : 1);
 }
 
-intptr_t SCARLETTX_GI_CALL DevGetDeviceInfo(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL DevGetDeviceInfo(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return reinterpret_cast<intptr_t>(static_cast<GiDeviceProxy*>(self)->info);
 }
 
-intptr_t SCARLETTX_GI_CALL DevGetDeviceStatus(void*, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL DevGetDeviceStatus(void*, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(kPadStatus);
 }
 
 // The console DLL writes the same constant answer: zero charge figures and
 // a status of -1.
-intptr_t SCARLETTX_GI_CALL DevGetBatteryState(void*, uintptr_t out_state, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL DevGetBatteryState(void*, uintptr_t out_state, uintptr_t, uintptr_t) {
     if (out_state) {
         auto* fields = reinterpret_cast<uint32_t*>(out_state);
         fields[0] = fields[1] = fields[2] = fields[3] = 0;
@@ -273,7 +273,7 @@ std::atomic<uint32_t> g_host_pad_slot{0};
 
 // Slot 10 by the public GameInput.h order, which also has 18 device methods.
 // XInput only drives the two main motors; the trigger motors are dropped.
-intptr_t SCARLETTX_GI_CALL DevSetRumbleState(void*, uintptr_t params, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL DevSetRumbleState(void*, uintptr_t params, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     struct Vibration {
         uint16_t low, high;
@@ -303,9 +303,9 @@ intptr_t SCARLETTX_GI_CALL DevSetRumbleState(void*, uintptr_t params, uintptr_t,
 }
 
 template <int Slot>
-intptr_t SCARLETTX_GI_CALL DevTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GI_CALL DevTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (GameInputTraceEnabled()) {
-        std::cerr << "[ScarlettX][GameInput] device::vtable[" << Slot << "](a1=0x" << std::hex << a1 << ", a2=0x"
+        std::cerr << "[Blackwall][GameInput] device::vtable[" << Slot << "](a1=0x" << std::hex << a1 << ", a2=0x"
                   << a2 << ", a3=0x" << a3 << std::dec << ") -> E_NOTIMPL\n";
     }
     return kE_NOTIMPL;
@@ -329,8 +329,8 @@ const auto kGiDeviceVtbl = BuildDeviceVtable();
 
 GiDeviceProxy& VirtualGamepad() {
     static GiDeviceProxy* const device = [] {
-        static const char kName[] = "ScarlettX Virtual Gamepad";
-        static const char kId[32] = "ScarlettX.VirtualGamepad.0";
+        static const char kName[] = "Blackwall Virtual Gamepad";
+        static const char kId[32] = "Blackwall.VirtualGamepad.0";
         auto* d = new GiDeviceProxy();
         d->lpVtbl = kGiDeviceVtbl.data();
         d->name.size_in_bytes = static_cast<uint32_t>(sizeof(kName) - 1);
@@ -350,7 +350,7 @@ GiDeviceProxy& VirtualGamepad() {
     return *device;
 }
 
-intptr_t SCARLETTX_GI_CALL ReadQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL ReadQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return kE_POINTER;
     *out = nullptr;
@@ -363,32 +363,32 @@ intptr_t SCARLETTX_GI_CALL ReadQueryInterface(void* self, uintptr_t riid, uintpt
     return kS_OK;
 }
 
-intptr_t SCARLETTX_GI_CALL ReadAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL ReadAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<GiReadingProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-intptr_t SCARLETTX_GI_CALL ReadRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL ReadRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* reading = static_cast<GiReadingProxy*>(self);
     const uint32_t remaining = reading->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (remaining == 0) delete reading;
     return static_cast<intptr_t>(remaining);
 }
 
-intptr_t SCARLETTX_GI_CALL ReadGetInputKind(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL ReadGetInputKind(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(static_cast<GiReadingProxy*>(self)->input_kind);
 }
 
-intptr_t SCARLETTX_GI_CALL ReadGetSequenceNumber(void* self, uintptr_t input_kind, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL ReadGetSequenceNumber(void* self, uintptr_t input_kind, uintptr_t, uintptr_t) {
     auto* reading = static_cast<GiReadingProxy*>(self);
     return (static_cast<uint32_t>(input_kind) & reading->input_kind) ? static_cast<intptr_t>(reading->sequence) : 0;
 }
 
-intptr_t SCARLETTX_GI_CALL ReadGetTimestamp(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL ReadGetTimestamp(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(static_cast<GiReadingProxy*>(self)->timestamp);
 }
 
-intptr_t SCARLETTX_GI_CALL ReadGetDevice(void*, uintptr_t out_device, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL ReadGetDevice(void*, uintptr_t out_device, uintptr_t, uintptr_t) {
     if (out_device) {
         GiDeviceProxy& pad = VirtualGamepad();
         pad.ref_count.fetch_add(1, std::memory_order_relaxed);
@@ -397,7 +397,7 @@ intptr_t SCARLETTX_GI_CALL ReadGetDevice(void*, uintptr_t out_device, uintptr_t,
     return 0;
 }
 
-intptr_t SCARLETTX_GI_CALL ReadGetGamepadState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL ReadGetGamepadState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
     if (!out_state) return 0;
     std::memcpy(reinterpret_cast<void*>(out_state), &static_cast<GiReadingProxy*>(self)->gamepad,
                 sizeof(GAMEINPUT_GAMEPAD_STATE));
@@ -407,9 +407,9 @@ intptr_t SCARLETTX_GI_CALL ReadGetGamepadState(void* self, uintptr_t out_state, 
 // Every other reading method returns a count or a bool: zero means "this
 // reading has none of that".
 template <int Slot>
-intptr_t SCARLETTX_GI_CALL ReadEmptySlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GI_CALL ReadEmptySlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (GameInputTraceEnabled()) {
-        std::cerr << "[ScarlettX][GameInput] reading::vtable[" << Slot << "](a1=0x" << std::hex << a1 << ", a2=0x"
+        std::cerr << "[Blackwall][GameInput] reading::vtable[" << Slot << "](a1=0x" << std::hex << a1 << ", a2=0x"
                   << a2 << ", a3=0x" << a3 << std::dec << ") -> 0\n";
     }
     return 0;
@@ -531,7 +531,7 @@ void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out) {
 
 // IGameInput::GetCurrentReading (vtable[4]): a snapshot of the virtual
 // gamepad. The sequence number advances only when the state changes.
-intptr_t SCARLETTX_GI_CALL GiGetCurrentReading(
+intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
     void* self, uintptr_t input_kind, uintptr_t device, uintptr_t ppReading) {
     auto* obj = static_cast<GameInputObject*>(self);
     auto** out = reinterpret_cast<void**>(ppReading);
@@ -541,7 +541,7 @@ intptr_t SCARLETTX_GI_CALL GiGetCurrentReading(
                         (device == 0 || device == reinterpret_cast<uintptr_t>(&VirtualGamepad()));
     if (!wanted) {
         if (GameInputTraceEnabled()) {
-            std::cerr << "[ScarlettX][GameInput] IGameInput::GetCurrentReading(kind=0x" << std::hex << input_kind
+            std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading(kind=0x" << std::hex << input_kind
                       << ", device=0x" << device << std::dec << ") -> GAMEINPUT_E_READING_NOT_FOUND\n";
         }
         return kGAMEINPUT_E_READING_NOT_FOUND;
@@ -571,7 +571,7 @@ intptr_t SCARLETTX_GI_CALL GiGetCurrentReading(
         reading->timestamp = obj->NowUs();
     }
     if (changed && GameInputTraceEnabled()) {
-        std::cerr << "[ScarlettX][GameInput] IGameInput::GetCurrentReading: gamepad buttons=0x" << std::hex
+        std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading: gamepad buttons=0x" << std::hex
                   << reading->gamepad.Buttons << std::dec << " seq=" << reading->sequence << "\n";
     }
     *out = reading;
@@ -584,7 +584,7 @@ intptr_t SCARLETTX_GI_CALL GiGetCurrentReading(
 //       GameInputDeviceStatus statusFilter, GameInputEnumerationKind enumKind,
 //       void* context, GameInputDeviceCallback callbackFunc,
 //       GameInputCallbackToken* callbackToken);
-intptr_t SCARLETTX_GI_CALL GiRegisterDeviceCallback(
+intptr_t BLACKWALL_GI_CALL GiRegisterDeviceCallback(
     void* self, uintptr_t device, uintptr_t input_filter, uintptr_t status_filter,
     uintptr_t enum_kind, uintptr_t context, uintptr_t callback_fn, uintptr_t out_token_ptr) {
     auto* obj = static_cast<GameInputObject*>(self);
@@ -593,7 +593,7 @@ intptr_t SCARLETTX_GI_CALL GiRegisterDeviceCallback(
         *reinterpret_cast<uint64_t*>(out_token_ptr) = tok;
     }
     if (GameInputTraceEnabled()) {
-        std::cerr << "[ScarlettX][GameInput] IGameInput::RegisterDeviceCallback(kind=0x"
+        std::cerr << "[Blackwall][GameInput] IGameInput::RegisterDeviceCallback(kind=0x"
                   << std::hex << input_filter << ", status=0x" << status_filter
                   << ", enum=" << std::dec << static_cast<uint32_t>(enum_kind) << ", context=0x" << std::hex
                   << context << ", callback=0x" << callback_fn << std::dec << ") -> S_OK (tok=" << tok << ")\n";
@@ -601,7 +601,7 @@ intptr_t SCARLETTX_GI_CALL GiRegisterDeviceCallback(
     // The virtual gamepad is always connected, so an enumerating
     // registration reports it once, before returning (the title asks for
     // blocking enumeration). It never disconnects: nothing is kept for later.
-    using DeviceCallback = void (SCARLETTX_GI_CALL*)(uint64_t token, void* context, void* device, uint64_t timestamp,
+    using DeviceCallback = void (BLACKWALL_GI_CALL*)(uint64_t token, void* context, void* device, uint64_t timestamp,
                                                      uint32_t current_status, uint32_t previous_status);
     GiDeviceProxy& pad = VirtualGamepad();
     const bool matches = (device == 0 || device == reinterpret_cast<uintptr_t>(&pad)) &&
@@ -614,32 +614,32 @@ intptr_t SCARLETTX_GI_CALL GiRegisterDeviceCallback(
     return kS_OK;
 }
 
-intptr_t SCARLETTX_GI_CALL GiStopCallback(void* /*self*/, uintptr_t tok, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL GiStopCallback(void* /*self*/, uintptr_t tok, uintptr_t, uintptr_t) {
     if (GameInputTraceEnabled()) {
-        std::cerr << "[ScarlettX][GameInput] IGameInput::StopCallback(tok=" << tok << ")\n";
+        std::cerr << "[Blackwall][GameInput] IGameInput::StopCallback(tok=" << tok << ")\n";
     }
     return 0;
 }
 
-intptr_t SCARLETTX_GI_CALL GiUnregisterCallback(void* /*self*/, uintptr_t tok, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL GiUnregisterCallback(void* /*self*/, uintptr_t tok, uintptr_t, uintptr_t) {
     if (GameInputTraceEnabled()) {
-        std::cerr << "[ScarlettX][GameInput] IGameInput::UnregisterCallback(tok=" << tok << ") -> true\n";
+        std::cerr << "[Blackwall][GameInput] IGameInput::UnregisterCallback(tok=" << tok << ") -> true\n";
     }
     return 1;
 }
 
-intptr_t SCARLETTX_GI_CALL GiSetFocusPolicy(void* /*self*/, uintptr_t policy, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL GiSetFocusPolicy(void* /*self*/, uintptr_t policy, uintptr_t, uintptr_t) {
     if (GameInputTraceEnabled()) {
-        std::cerr << "[ScarlettX][GameInput] IGameInput::SetFocusPolicy(0x"
+        std::cerr << "[Blackwall][GameInput] IGameInput::SetFocusPolicy(0x"
                   << std::hex << policy << std::dec << ")\n";
     }
     return 0;
 }
 
 template <int Slot>
-intptr_t SCARLETTX_GI_CALL GiTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GI_CALL GiTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (GameInputTraceEnabled()) {
-        std::cerr << "[ScarlettX][GameInput] IGameInput::vtable[" << Slot
+        std::cerr << "[Blackwall][GameInput] IGameInput::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -685,7 +685,7 @@ int32_t GameInputCreate(uint64_t* out_game_input) {
     pad.SupportedInput = GAMEINPUT_KIND_GAMEPAD | GAMEINPUT_KIND_CONTROLLER_BUTTON |
                          GAMEINPUT_KIND_CONTROLLER_AXIS;
     pad.SupportedRumbleMotors = 0x0Fu;  // Low, High, LeftTrigger, RightTrigger
-    std::strncpy(pad.DisplayName, "ScarlettX Virtual Xbox Series Controller", sizeof(pad.DisplayName) - 1);
+    std::strncpy(pad.DisplayName, "Blackwall Virtual Xbox Series Controller", sizeof(pad.DisplayName) - 1);
     obj->devices.push_back(pad);
 
     GAMEINPUT_DEVICE_INFO kb{};
@@ -694,7 +694,7 @@ int32_t GameInputCreate(uint64_t* out_game_input) {
     kb.ProductId = 0x0001u;
     kb.SupportedInput = GAMEINPUT_KIND_KEYBOARD;
     kb.SupportedRumbleMotors = 0;
-    std::strncpy(kb.DisplayName, "ScarlettX Virtual Keyboard", sizeof(kb.DisplayName) - 1);
+    std::strncpy(kb.DisplayName, "Blackwall Virtual Keyboard", sizeof(kb.DisplayName) - 1);
     obj->devices.push_back(kb);
 
     // Seed initial neutral readings so GetCurrentReading succeeds immediately.
@@ -715,7 +715,7 @@ int32_t GameInputCreate(uint64_t* out_game_input) {
     }
     *out_game_input = h;
     if (GameInputTraceEnabled()) {
-        std::cerr << "[ScarlettX][GameInput] GameInputCreate() -> S_OK (IGameInput*=0x"
+        std::cerr << "[Blackwall][GameInput] GameInputCreate() -> S_OK (IGameInput*=0x"
                   << std::hex << h << std::dec << ")\n";
     }
     return kS_OK;

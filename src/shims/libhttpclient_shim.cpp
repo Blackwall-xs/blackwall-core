@@ -1,5 +1,5 @@
-#define SCARLETTX_BUILDING_LIBHTTPCLIENT 1
-#include "scarlettx/net/httpclient_abi.h"
+#define BLACKWALL_BUILDING_LIBHTTPCLIENT 1
+#include "blackwall/net/httpclient_abi.h"
 
 #include <algorithm>
 #include <cstring>
@@ -63,7 +63,7 @@ uint32_t HCIsInitialized(void) {
 
 SX_HRESULT HCGetLibVersion(const char** version) {
     if (!version) return SX_E_INVALIDARG;
-    *version = "ScarlettX-libHttpClient-GDK-1.0";
+    *version = "Blackwall-libHttpClient-GDK-1.0";
     return SX_S_OK;
 }
 
@@ -143,21 +143,21 @@ SX_HRESULT HCHttpCallPerformAsync(HCCallHandle call, XAsyncBlock* async_block) {
                 call->resp_string.assign(
                     reinterpret_cast<const char*>(rule.body.data()), rule.body.size());
                 call->resp_headers["Content-Type"] = rule.content_type;
-                call->resp_headers["X-ScarlettX-Offline"] = "1";
+                call->resp_headers["X-Blackwall-Offline"] = "1";
                 matched = true;
                 break;
             }
         }
         if (!matched) {
             // Deterministic offline fallback so titles probing telemetry/auth don't hang
-            const std::string fallback = "{\"status\":\"offline\",\"emulator\":\"ScarlettX\"}";
+            const std::string fallback = "{\"status\":\"offline\",\"emulator\":\"Blackwall\"}";
             call->status_code = 503;
             call->network_error = SX_S_OK;
             call->platform_error = 0;
             call->resp_string = fallback;
             call->resp_body.assign(fallback.begin(), fallback.end());
             call->resp_headers["Content-Type"] = "application/json";
-            call->resp_headers["X-ScarlettX-Offline"] = "1";
+            call->resp_headers["X-Blackwall-Offline"] = "1";
         }
     }
 

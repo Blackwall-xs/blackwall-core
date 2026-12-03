@@ -8,10 +8,10 @@ This document tracks exact repository state, build/test commands, completed mile
 
 * **Plan repo (`Blackwall-6/Blackwall-private`)**: `c:\Users\JoaoAcabou\Desktop\Blackwall-private`
   * Active branch: `docs/stage0-ci` (PR `#3` open for `7lokii` review: `.github/workflows/ci.yml`, `tools/check-gates.ps1` `G1`–`G3`).
-  * Open PRs from `7lokii`: PR `#2` (`docs/add-documentation`, `CHANGES_REQUESTED` by `xydrogen-z`), PR `#5` (`adr/cplusplus-core-language`, `ADR 0001` adopting C++ / ScarlettX base, **approved** by `xydrogen-z`, awaiting `7lokii` merge).
-  * Open issues: `#1` (foundation doc review), `#4` (`Proposal: Use C++ (ScarlettX base)`, linked to PR `#5`).
+  * Open PRs from `7lokii`: PR `#2` (`docs/add-documentation`, `CHANGES_REQUESTED` by `xydrogen-z`), PR `#5` (`adr/cplusplus-core-language`, `ADR 0001` adopting C++ / Blackwall base, **approved** by `xydrogen-z`, awaiting `7lokii` merge).
+  * Open issues: `#1` (foundation doc review), `#4` (`Proposal: Use C++ (Blackwall base)`, linked to PR `#5`).
 * **Core repo (local, pending `7lokii` creating `Blackwall-6` remote)**: `c:\Users\JoaoAcabou\Desktop\Blackwall`
-  * `main` is untouched at `0be0dcd` (`Initial C++ core base from ScarlettX (GPL-3.0-or-later)`).
+  * `main` is untouched at `0be0dcd` (`Initial C++ core base from Blackwall (GPL-3.0-or-later)`).
   * Active development branch: `feat/xgameruntime-gaps` (commits stack cleanly on `0be0dcd`; push `main` and `feat/xgameruntime-gaps` once the `Blackwall-6` core remote is created).
   * Git identity (local): `xydrogen-z <364339527+xydrogen-z@users.noreply.github.com>`.
 * **Rust Reference Translator (GPL-3.0)**: `C:\Users\JoaoAcabou\Desktop\mandy-main`
@@ -36,7 +36,7 @@ python "c:\Users\JoaoAcabou\Desktop\Blackwall\tools\generate_status.py" --build-
 
 ## 3. Completed Work (`feat/xgameruntime-gaps`)
 
-* `0be0dcd` (`main`): Initial C++20/CMake base from ScarlettX + GPL-3.0-or-later `LICENSE` (`26/26` CTest passing).
+* `0be0dcd` (`main`): Initial C++20/CMake base from Blackwall + GPL-3.0-or-later `LICENSE` (`26/26` CTest passing).
 * `c660c5a`: Implemented remaining `XUser` C exports + `QueryApiImpl{01ACD177}` slots (`FindUserByLocalId`, `FindUserById`, `Compare`, `GetGamerPicture*`, `GetTokenAndSignature*` UTF-8/UTF-16, `ResolvePrivilegeWithUi*`, `ResolveIssueWithUi*` UTF-8/UTF-16, `RegisterForChangeEvent`/`Unregister`, `GetSignOutDeferral`/`Close`).
 * `fc070a2`: Exercised all new `XUser` vtable slots (`10`, `12`, `16`–`18`, `21`–`32`, `35`–`36`) in `tests/test_query_api_impl.cpp`.
 * `7992a13`: Implemented `XGameSaveGetRemainingQuotaAsync`/`Result` and `XGameSaveDeleteContainerAsync`/`Result` (C exports + `QueryApiImpl{704C3F58}` slots `8`–`9`, `11`–`12`).

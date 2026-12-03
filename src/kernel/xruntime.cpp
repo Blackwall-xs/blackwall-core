@@ -1,6 +1,6 @@
-#include "scarlettx/kernel/xruntime.h"
+#include "blackwall/kernel/xruntime.h"
 
-namespace scarlettx {
+namespace blackwall {
 
 void XTaskQueueHle::SubmitWork(std::function<void()> fn) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -72,7 +72,7 @@ Status XGameRuntimeHle::Initialize(DeviceType device_type) {
     device_type_ = device_type;
     initialized_ = true;
     default_user_.xuid = 0x00090000005CA001ull;
-    default_user_.gamertag = "ScarlettXUser";
+    default_user_.gamertag = "BlackwallUser";
     default_user_.signed_in = true;
     return Status::Ok();
 }
@@ -95,7 +95,7 @@ DeviceType XGameRuntimeHle::GetDeviceType() const noexcept {
 }
 
 std::string XGameRuntimeHle::GetConsoleOsVersion() const {
-    return "10.0.26100.2499 (ScarlettX-HLE)";
+    return "10.0.26100.2499 (Blackwall-HLE)";
 }
 
 Status XGameRuntimeHle::SignInDefaultUser(XUserProfile& out_user) {
@@ -135,4 +135,4 @@ void XGameRuntimeHle::CloseTaskQueue(XHandle handle) {
     queues_.erase(handle);
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

@@ -11,7 +11,7 @@
 #  include <tlhelp32.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 namespace guest {
 
 #if defined(_WIN32)
@@ -341,7 +341,7 @@ Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, Tl
     if (temp_len == 0 || temp_len > MAX_PATH) {
         return Status::Error(StatusCode::DeviceError, "GetTempPathW failed for the guest TLS carrier");
     }
-    const std::wstring path = std::wstring(temp_dir) + L"scarlettx_tls_" +
+    const std::wstring path = std::wstring(temp_dir) + L"blackwall_tls_" +
                               std::to_wstring(GetCurrentProcessId()) + L"_" +
                               std::to_wstring(g_carrier_counter.fetch_add(1)) + L".dll";
 
@@ -852,4 +852,4 @@ void PatchHostModuleForGuests(void*) {}
 #endif
 
 }  // namespace guest
-}  // namespace scarlettx
+}  // namespace blackwall

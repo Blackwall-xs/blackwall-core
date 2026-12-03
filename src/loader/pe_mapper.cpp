@@ -1,4 +1,4 @@
-#include "scarlettx/loader/pe_mapper.h"
+#include "blackwall/loader/pe_mapper.h"
 
 #include "guest_modules.h"
 
@@ -15,7 +15,7 @@
 #include <windows.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -138,10 +138,10 @@ HMODULE TryLoadGuestShimA(const char* name) {
         HMODULE mod = LoadLibraryA(candidate.string().c_str());
         const DWORD error = mod ? 0 : GetLastError();
         if (mod) {
-            std::fprintf(stderr, "[ScarlettX][loader] Redirected dynamic load '%s' -> '%s' (handle=%p)\n",
+            std::fprintf(stderr, "[Blackwall][loader] Redirected dynamic load '%s' -> '%s' (handle=%p)\n",
                          name, candidate.string().c_str(), static_cast<void*>(mod));
         } else {
-            std::fprintf(stderr, "[ScarlettX][loader] Redirected dynamic load '%s' -> '%s' FAILED (error %lu)\n",
+            std::fprintf(stderr, "[Blackwall][loader] Redirected dynamic load '%s' -> '%s' FAILED (error %lu)\n",
                          name, candidate.string().c_str(), error);
             SetLastError(error);
         }
@@ -563,7 +563,7 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
 
                     // (a.5) Isolate guest CRT atexit registrations and intercept dynamic
                     // LoadLibrary* calls so LOAD_LIBRARY_SEARCH_SYSTEM32 for xgameruntime.dll
-                    // resolves to ScarlettX's shim directory.
+                    // resolves to Blackwall's shim directory.
                     if (!resolved && !by_ordinal) {
                         const std::string target_lower = ToLowerAscii(target_dll);
                         if ((target_lower == "ucrtbase.dll" || target_lower == "msvcrt.dll") &&
@@ -805,4 +805,4 @@ Status MappedPeImage::CallEntryPoint(int& out_exit_code) const {
     return Status::Ok();
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

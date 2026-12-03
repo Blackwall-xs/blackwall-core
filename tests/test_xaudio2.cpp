@@ -4,7 +4,7 @@
 #include <iostream>
 #include <vector>
 
-#include "scarlettx/audio/xaudio2_abi.h"
+#include "blackwall/audio/xaudio2_abi.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -40,7 +40,7 @@ int main() {
 
     // 1. Float32 mono sine wave panned hard-left via output matrix
     XAUDIO2_WAVE_FORMAT fmt_f32{};
-    fmt_f32.FormatTag = SCARLETTX_WAVE_FORMAT_IEEE_FLOAT;
+    fmt_f32.FormatTag = BLACKWALL_WAVE_FORMAT_IEEE_FLOAT;
     fmt_f32.Channels = 1;
     fmt_f32.SampleRate = 48000;
     fmt_f32.BitsPerSample = 32;
@@ -102,7 +102,7 @@ int main() {
     SX_CHECK_EQ(decoded_ch, 1u);
 
     XAUDIO2_WAVE_FORMAT fmt_xma{};
-    fmt_xma.FormatTag = SCARLETTX_WAVE_FORMAT_XMA2;
+    fmt_xma.FormatTag = BLACKWALL_WAVE_FORMAT_XMA2;
     fmt_xma.Channels = 1;
     fmt_xma.SampleRate = 48000;
     fmt_xma.BitsPerSample = 16;
@@ -135,7 +135,7 @@ int main() {
     SX_CHECK(right_energy > 1.0f);
 
     // 4. Write deterministic WAV file
-    const auto wav_path = (std::filesystem::path(SCARLETTX_BINARY_DIR) / "test_xaudio2_mix.wav").string();
+    const auto wav_path = (std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_xaudio2_mix.wav").string();
     SX_CHECK_EQ(XAudio2WriteWavFile(wav_path.c_str(), 48000, 2, mixed.data(), kFrames), 0);
     SX_CHECK(std::filesystem::exists(wav_path));
     SX_CHECK_EQ(std::filesystem::file_size(wav_path), 44u + kFrames * 2u * sizeof(int16_t));

@@ -1,7 +1,7 @@
-#include "scarlettx/middleware/bink2_abi.h"
-#include "scarlettx/middleware/ffx_abi.h"
-#include "scarlettx/net/httpclient_abi.h"
-#include "scarlettx/net/xcurl_abi.h"
+#include "blackwall/middleware/bink2_abi.h"
+#include "blackwall/middleware/ffx_abi.h"
+#include "blackwall/net/httpclient_abi.h"
+#include "blackwall/net/xcurl_abi.h"
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -148,7 +148,7 @@ int main() {
         SX_CHECK(HCGetLibVersion(&hc_ver) == SX_S_OK && hc_ver != nullptr);
 
         HCHttpCallClearMocks();
-        const std::string mock_json = "{\"entitled\":true,\"title\":\"ScarlettX\"}";
+        const std::string mock_json = "{\"entitled\":true,\"title\":\"Blackwall\"}";
         SX_CHECK(HCHttpCallRegisterMock(
                      "GET", "https://title.mgt.xboxlive.com/", 200,
                      reinterpret_cast<const uint8_t*>(mock_json.data()),
@@ -189,14 +189,14 @@ int main() {
         xcurl_clear_mocks();
         const std::string payload = "{\"telemetry\":\"accepted\"}";
         SX_CHECK(xcurl_register_mock_response(
-                     "https://services.scarlettx.local/", 200,
+                     "https://services.blackwall.local/", 200,
                      "application/json", payload.data(), payload.size()) == CURLE_OK);
 
         CURL* curl = curl_easy_init();
         SX_CHECK(curl != nullptr);
-        curl_slist* hdrs = curl_slist_append(nullptr, "X-Client: ScarlettX");
+        curl_slist* hdrs = curl_slist_append(nullptr, "X-Client: Blackwall");
         std::string body_out;
-        SX_CHECK(curl_easy_setopt(curl, CURLOPT_URL, "https://services.scarlettx.local/ping") == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(curl, CURLOPT_URL, "https://services.blackwall.local/ping") == CURLE_OK);
         SX_CHECK(curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs) == CURLE_OK);
         SX_CHECK(curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &CurlWriteToString) == CURLE_OK);
         SX_CHECK(curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body_out) == CURLE_OK);

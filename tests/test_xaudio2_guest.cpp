@@ -7,7 +7,7 @@
 #include <iostream>
 #include <vector>
 
-#include "scarlettx/audio/xaudio2_abi.h"
+#include "blackwall/audio/xaudio2_abi.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -95,7 +95,7 @@ bool WaitFor(Pred pred, int timeout_ms = 5000) {
 }
 
 int RunEngine(bool force_silent) {
-    _putenv_s("SCARLETTX_XAUDIO2_SILENT", force_silent ? "1" : "0");
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", force_silent ? "1" : "0");
 
     SX_CHECK(XAudio2Create(nullptr, 0, 0) < 0);
     void* engine = nullptr;
@@ -215,7 +215,7 @@ int RunEngine(bool force_silent) {
 
 // Queue behaviour of the silent output: loop regions, Discontinuity, flush.
 int RunSilentQueue() {
-    _putenv_s("SCARLETTX_XAUDIO2_SILENT", "1");
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "1");
     void* engine = nullptr;
     SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
     void* mastering = nullptr;

@@ -2,18 +2,18 @@
 #include <iostream>
 #include <string>
 
-#include "scarlettx/gpu/d3d12_backend.h"
-#include "scarlettx/gpu/rt_bvh.h"
-#include "scarlettx/runtime/emulator.h"
+#include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/rt_bvh.h"
+#include "blackwall/runtime/emulator.h"
 
 namespace {
 
 void PrintUsage() {
-    std::cout << "ScarlettX - Xbox Series X|S (Scarlett) HLE Emulator\n"
+    std::cout << "Blackwall - Xbox Series X|S (Scarlett) HLE Emulator\n"
               << "Usage:\n"
-              << "  scarlettx inspect <package_dir>\n"
-              << "  scarlettx boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
-              << "  scarlettx diag\n";
+              << "  blackwall inspect <package_dir>\n"
+              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall diag\n";
 }
 
 }  // namespace
@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
 
     const std::string cmd = argv[1];
     if (cmd == "diag") {
-        scarlettx::D3D12Backend backend;
+        blackwall::D3D12Backend backend;
         auto st = backend.Initialize(true, false);
         if (!st.ok()) {
             std::cerr << "[diag] D3D12 init failed: " << st.message << "\n";
@@ -41,8 +41,8 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "inspect" && argc >= 3) {
-        scarlettx::Emulator emu;
-        scarlettx::PackageInspectionReport rep;
+        blackwall::Emulator emu;
+        blackwall::PackageInspectionReport rep;
         auto st = emu.InspectPackage(argv[2], rep);
         if (!st.ok()) {
             std::cerr << "[inspect] Error: " << st.message << "\n";
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "boot" && argc >= 3) {
-        scarlettx::EmulatorConfig cfg;
+        blackwall::EmulatorConfig cfg;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--headless") {
@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        scarlettx::Emulator emu(cfg);
+        blackwall::Emulator emu(cfg);
         auto st = emu.BootPackage(argv[2]);
         if (!st.ok()) {
             std::cerr << "[boot] Error: " << st.message << "\n";

@@ -1,5 +1,5 @@
-#define SCARLETTX_BUILDING_BINK2 1
-#include "scarlettx/middleware/bink2_abi.h"
+#define BLACKWALL_BUILDING_BINK2 1
+#include "blackwall/middleware/bink2_abi.h"
 
 #include <algorithm>
 #include <cstring>

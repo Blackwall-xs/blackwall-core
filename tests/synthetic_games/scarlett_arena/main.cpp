@@ -12,11 +12,11 @@
 #endif
 
 #include "arena_assets.h"
-#include "scarlettx/audio/xaudio2_abi.h"
-#include "scarlettx/gdk/xgameruntime_abi.h"
-#include "scarlettx/gpu/d3d12_xs_abi.h"
-#include "scarlettx/input/gameinput_abi.h"
-#include "scarlettx/io/dstorage_abi.h"
+#include "blackwall/audio/xaudio2_abi.h"
+#include "blackwall/gdk/xgameruntime_abi.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/input/gameinput_abi.h"
+#include "blackwall/io/dstorage_abi.h"
 
 namespace {
 
@@ -113,10 +113,10 @@ extern "C" ARENA_EXPORT int ScarlettGuestMain() {
     // -----------------------------------------------------------------------
     // 2. DirectStorage + XVD Asset Streaming (dstorage_xs.dll)
     // -----------------------------------------------------------------------
-    const char* xvd_env = std::getenv("SCARLETTX_ARENA_XVD");
+    const char* xvd_env = std::getenv("BLACKWALL_ARENA_XVD");
     const std::string xvd_path = (xvd_env && *xvd_env) ? xvd_env : "arena_assets.xvd";
 
-    const char* uncomp_env = std::getenv("SCARLETTX_ARENA_BUNDLE_SIZE");
+    const char* uncomp_env = std::getenv("BLACKWALL_ARENA_BUNDLE_SIZE");
     const uint32_t expected_uncompressed =
         (uncomp_env && *uncomp_env) ? static_cast<uint32_t>(std::strtoul(uncomp_env, nullptr, 10)) : 0u;
 
@@ -258,14 +258,14 @@ extern "C" ARENA_EXPORT int ScarlettGuestMain() {
     }
 
     XAUDIO2_WAVE_FORMAT ambient_fmt{};
-    ambient_fmt.FormatTag = SCARLETTX_WAVE_FORMAT_IEEE_FLOAT;
+    ambient_fmt.FormatTag = BLACKWALL_WAVE_FORMAT_IEEE_FLOAT;
     ambient_fmt.Channels = 1;
     ambient_fmt.SampleRate = 48000;
     ambient_fmt.BitsPerSample = 32;
     ambient_fmt.BlockAlign = 4;
 
     XAUDIO2_WAVE_FORMAT xma_fmt{};
-    xma_fmt.FormatTag = SCARLETTX_WAVE_FORMAT_XMA2;
+    xma_fmt.FormatTag = BLACKWALL_WAVE_FORMAT_XMA2;
     xma_fmt.Channels = 1;
     xma_fmt.SampleRate = 48000;
     xma_fmt.BitsPerSample = 16;
@@ -312,9 +312,9 @@ extern "C" ARENA_EXPORT int ScarlettGuestMain() {
     // -----------------------------------------------------------------------
     // 6. Multi-frame integrated game loop
     // -----------------------------------------------------------------------
-    const char* rt_dump_first = std::getenv("SCARLETTX_RT_DUMP");
-    const char* rt_dump_last = std::getenv("SCARLETTX_ARENA_LAST_FRAME");
-    const char* wav_dump = std::getenv("SCARLETTX_ARENA_WAV");
+    const char* rt_dump_first = std::getenv("BLACKWALL_RT_DUMP");
+    const char* rt_dump_last = std::getenv("BLACKWALL_ARENA_LAST_FRAME");
+    const char* wav_dump = std::getenv("BLACKWALL_ARENA_WAV");
 
     float player_x = -0.8f;
     float player_z = 0.1f;

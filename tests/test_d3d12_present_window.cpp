@@ -1,7 +1,7 @@
 // Real-title proxy path: the output window of ID3D12CommandQueue::PresentX.
 // The window must not be able to stop the thread that presents: while the
 // window sits in a modal loop (here its system menu), PresentX still returns.
-#include "scarlettx/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
 #include "sx_check.h"
 
 #include <windows.h>
@@ -18,7 +18,7 @@ namespace {
 template <typename... Args>
 intptr_t Call(void* object, int slot, Args... args) {
     void** vtable = *reinterpret_cast<void***>(object);
-    using Fn = intptr_t (SCARLETTX_GDK_CALLBACK*)(void*, Args...);
+    using Fn = intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, Args...);
     return reinterpret_cast<Fn>(vtable[slot])(object, args...);
 }
 
@@ -29,7 +29,7 @@ constexpr int kQueuePresentX = 30;
 
 HWND FindPresentWindow() {
     HWND hwnd = nullptr;
-    while ((hwnd = FindWindowExA(nullptr, hwnd, "ScarlettXPresentWindowClass", nullptr)) != nullptr) {
+    while ((hwnd = FindWindowExA(nullptr, hwnd, "BlackwallPresentWindowClass", nullptr)) != nullptr) {
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
         if (pid == GetCurrentProcessId()) return hwnd;
@@ -67,7 +67,7 @@ DWORD WINAPI Watchdog(void*) {
 
 int main() {
     // Select the guest-facing proxies (also set by CTest for this test).
-    _putenv_s("SCARLETTX_REAL_TITLE", "1");
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
 
     void* device = nullptr;
     D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};

@@ -1,5 +1,5 @@
-#define SCARLETTX_BUILDING_FFX_UPSCALER 1
-#include "scarlettx/middleware/ffx_abi.h"
+#define BLACKWALL_BUILDING_FFX_UPSCALER 1
+#include "blackwall/middleware/ffx_abi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -119,7 +119,7 @@ ffxReturnCode_t ffxUpscalerQuery(ffxContext* context, ffxApiHeader* desc) {
         case FFX_API_DESC_TYPE_GET_PROVIDER_VERSION: {
             auto* q = reinterpret_cast<ffxQueryDescGetProviderVersion*>(desc);
             q->versionId = 0x00030102ull;  // FSR 3.1.2 HLE
-            q->versionName = "ScarlettX FidelityFX Upscaler 3.1.2-HLE";
+            q->versionName = "Blackwall FidelityFX Upscaler 3.1.2-HLE";
             return FFX_API_RETURN_OK;
         }
         case FFX_API_DESC_TYPE_UPSCALE_GET_UPSCALERATIO: {

@@ -1,10 +1,10 @@
 # Blackwall
 
-**Blackwall** is an experimental, open-source high-level emulator (HLE) and title runner for **Xbox Series X|S (Scarlett / Gen9 Game Core)** x86-64 software (adapted from the ScarlettX C++20/CMake HLE base under GPL-3.0-or-later), designed to execute legally obtained GDK titles end-to-end by emulating the Scarlett OS, Game Core runtime, unified memory model, `d3d12_xs`, and ray-tracing (`XboxBvhBuilder` / DXR) stack.
+**Blackwall** is an experimental, open-source high-level emulator (HLE) and title runner for **Xbox Series X|S (Scarlett / Gen9 Game Core)** x86-64 software (adapted from the Blackwall C++20/CMake HLE base under GPL-3.0-or-later), designed to execute legally obtained GDK titles end-to-end by emulating the Scarlett OS, Game Core runtime, unified memory model, `d3d12_xs`, and ray-tracing (`XboxBvhBuilder` / DXR) stack.
 
 > **Legal notice:** Blackwall does not include, decrypt, or distribute any proprietary Microsoft/Xbox binaries, keys, firmware, or commercial game assets. All automated tests run against synthetic x86-64 PE titles built from source in this repository.
 
-<!-- SCARLETTX_STATUS_START -->
+<!-- BLACKWALL_STATUS_START -->
 ## Status
 
 ![Blackwall Status](docs/status.svg)
@@ -43,7 +43,7 @@
 > **Not started (0%):** Xbox unified memory (`MEM_GRAPHICS`) & full KernelX, precompiled RDNA2 `XS2` ISA lifting, encrypted retail XVC/XVD decryption, production GDeflate/XMA2/Bink decoding, hardware DXR & Vulkan backend, and live XSAPI/WinRT services. Passing synthetic tests do not imply commercial retail title execution.
 
 _Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; the test numbers are read from that tree's last `ctest` run._
-<!-- SCARLETTX_STATUS_END -->
+<!-- BLACKWALL_STATUS_END -->
 
 ## Architecture Overview
 
@@ -53,7 +53,7 @@ Because Xbox Series X|S executables are native **x86-64 PE32+** binaries targeti
 | :--- | :--- | :--- |
 | **Package & PE64 Loader** | `MicrosoftGame.Config` parser (`XboxGen9`/`Scarlett`), in-process PE64 mapper (`DIR64`/`HIGHLOW` relocations, page protections), named/ordinal IAT & API-set resolution (`api-ms-win-core-synch-l1-2-*`, `rtlsupport`, `psm-appnotify`), dynamic `LoadLibrary` shim redirection, x64 auto-stub thunk generator | Phase 1 updated + tests |
 | **GDK Runtime (`xgameruntime.dll`)** | C ABI for `XGameRuntime*`, `XTaskQueue*`, `XAsync*`, full `XUser*` (find by ID/local ID, gamer picture, UTF-8/UTF-16 offline tokens & signatures, UI/privilege/issue resolution, change events, sign-out deferrals), persistent disk-backed `XGameSave*` (sync & async quota/delete/R/W), `XSystem*`, `XMem*` hooks & virtual memory, `XThread*`, `XStorage`, `InitializeApiImpl`/`InitializeApiImplEx`, `UninitializeApiImpl`, `XErrorReport`, plus guest COM vtables for `QueryApiImpl` GUIDs `{073B7DCB-1FCF-4030-94BE-E3C9EB623428}` and `{37E56907-2F10-41E8-B72F-36EDB185331A}` | Phase 3 updated + tests |
-| **Graphics (`d3d12_xs` / `xg_xs`)** | `d3d12_xs.dll` (`D3D12XboxCreateDevice`, `D3D12XboxSetProcessDebugFlags`, `D3D12SerializeRootSignature`, `D3D12XboxCreateSyntheticDevice`, ScarlettX-owned Xbox COM proxy wrappers for device, queues `0x2`/`0x10`, fences, descriptor heaps, allocators, root signatures, graphics PSOs, resources, command lists, and frame events) + `xg_xs.dll` (`XGCreateTexture2DComputer`, `XGComputeOptimalSwizzleMode`) | Phase 3 in progress + tests |
+| **Graphics (`d3d12_xs` / `xg_xs`)** | `d3d12_xs.dll` (`D3D12XboxCreateDevice`, `D3D12XboxSetProcessDebugFlags`, `D3D12SerializeRootSignature`, `D3D12XboxCreateSyntheticDevice`, Blackwall-owned Xbox COM proxy wrappers for device, queues `0x2`/`0x10`, fences, descriptor heaps, allocators, root signatures, graphics PSOs, resources, command lists, and frame events) + `xg_xs.dll` (`XGCreateTexture2DComputer`, `XGComputeOptimalSwizzleMode`) | Phase 3 in progress + tests |
 | **Ray Tracing (DXR / BVH)** | `d3d12_xs` DXR acceleration-structure prebuild/build/destroy + `XboxBvhBuilder.dll` (native `ID3D12Device5` Hardware DXR BLAS/TLAS builder when supported + deterministic software BVH fallback for WARP/CI) | Hardware DXR AS + tests |
 | **DirectStorage & XVD (`dstorage_xs.dll`)** | Renamed to Xbox `dstorage_xs.dll`; async worker-thread I/O queues, file/memory/XVD reads, fence callbacks, status arrays, cancellation by tag, real `GDeflate` (`0x04 0xFB` `TileStream` 32-lane DEFLATE) & `'SXCR'` codecs, unencrypted XVD container parser + `PackageVfs::MountXvd` | Tier 2 GDeflate + tests |
 | **Audio (`xaudio2_9.dll` / `AcpHal.dll`)** | `XAudio2_9.dll` with verified ordinal `#1` (`XAudio2Create`; real titles get guest-facing `IXAudio2`/voice objects over the host XAudio2 2.9, or silent output without an audio device; effect chains are not passed through) + `AcpHal.dll` (`ApuAlloc`/`ApuFree`/`ApuMapVirtualAddress`/`ApuIsVirtualAddressValid`/`AcpHalCreate`/`AcpHalAllocateShapeContexts`/`AcpHalReleaseShapeContexts`) + headless PCM mixer & production 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoder | Tier 2 XMA2 + tests |
@@ -67,8 +67,8 @@ Because Xbox Series X|S executables are native **x86-64 PE32+** binaries targeti
 
 Testing against an unencrypted commercial Xbox Series X|S (`Scarlett`) Unity IL2CPP title (**Concept Destruction**, kept strictly outside the repository) established:
 
-- **Phase 1 — Static inspection & image mapping:** PE64 image maps with 405 imported symbols and no auto-stubs left; ScarlettX's `d3d12_xs.dll`, `xg_xs.dll`, and `AcpHal.dll` resolve all static Xbox imports.
-- **Phase 2 — `QueryApiImpl` COM interface (`{073B7DCB-1FCF-4030-94BE-E3C9EB623428}`):** Reverse-engineered the target's Windows x64 register ABI (`RCX=api_id`, `RDX=riid`, `R8=out_impl`) and vtable offsets (`+0x00`/`+0x08`/`+0x10`, `+0x30`, `+0x60`, `+0x80`, `+0x88`, `+0xE8`). Implemented a ScarlettX-owned 32-slot guest COM object in `xgameruntime.dll` with dedicated ABI tests (`test_query_api_impl`).
+- **Phase 1 — Static inspection & image mapping:** PE64 image maps with 405 imported symbols and no auto-stubs left; Blackwall's `d3d12_xs.dll`, `xg_xs.dll`, and `AcpHal.dll` resolve all static Xbox imports.
+- **Phase 2 — `QueryApiImpl` COM interface (`{073B7DCB-1FCF-4030-94BE-E3C9EB623428}`):** Reverse-engineered the target's Windows x64 register ABI (`RCX=api_id`, `RDX=riid`, `R8=out_impl`) and vtable offsets (`+0x00`/`+0x08`/`+0x10`, `+0x30`, `+0x60`, `+0x80`, `+0x88`, `+0xE8`). Implemented a Blackwall-owned 32-slot guest COM object in `xgameruntime.dll` with dedicated ABI tests (`test_query_api_impl`).
 - **Phase 3 — Runtime tables, `AcpHal` and `d3d12_xs` proxies:** every `QueryApiImpl` table the title requests now resolves through guest COM objects (task queues, XNetworking, XGame, XSystem, XUser, XGameSave). Table slots were identified from the console `xgameruntime.dll`; slots without a verified name stay unnamed and traced. `XUserGetTokenAndSignatureAsync` now returns a deterministic offline `XBL3.0` token and signature.
 - **Phase 4 — Frames:** with guest implicit TLS in the loader the title runs until stopped. It writes cooked texel data (console `4KB_S` layout) to the address returned by `ID3D12Resource::GetGPUVirtualAddress`; `d3d12_xs` backs that address with guest memory and converts it into the host texture, `xg_xs` reports the console texture layout, and scene textures are created through `CreateHeap`/`CreatePlacedResource`. Frame dumps show, in order: the publisher logo, the developer logo, the intro cutscene, a 3D scene, the main menu and the "Select car" menu.
 - **Phase 5 — Input, gameplay, audio:**
@@ -108,13 +108,13 @@ ctest --test-dir build --output-on-failure
 
 ```bash
 # Inspect a Game Core package manifest and PE imports
-./build/scarlettx inspect build/packages/hello_scarlett
+./build/blackwall inspect build/packages/hello_scarlett
 
 # Boot the synthetic hello_scarlett title headlessly
-./build/scarlettx boot build/packages/hello_scarlett --headless --frames 3
+./build/blackwall boot build/packages/hello_scarlett --headless --frames 3
 
 # Boot the synthetic ray-tracing showcase and dump a rendered RT frame
-./build/scarlettx boot build/packages/rt_showcase --headless --frames 2 --rt-dump rt_frame.ppm
+./build/blackwall boot build/packages/rt_showcase --headless --frames 2 --rt-dump rt_frame.ppm
 
 # Run the full-stack end-to-end synthetic game demo (PE64 + XVD/DirectStorage + GameInput + D3D12/BVH RT + XAudio2/XMA2 + XGameSave)
 ./build/test_scarlett_arena_e2e
@@ -123,11 +123,11 @@ ctest --test-dir build --output-on-failure
 ## Running a Real Title
 
 ```bash
-# From the directory that holds scarlettx.exe and the shim DLLs
-scarlettx boot "<extracted package>\Mount" --in-process --gpu --stats
+# From the directory that holds blackwall.exe and the shim DLLs
+blackwall boot "<extracted package>\Mount" --in-process --gpu --stats
 ```
 
 - `--in-process` maps the title into the emulator process (the path used for real titles). `--gpu` renders on the hardware adapter, which is the default; `--warp` selects the software rasterizer. `--stats` prints fps and D3D12 call counts once per second, `--fcap N` holds N frames per second instead of the title's own rate (for example `--fcap 144`; `--fcap 0` removes the cap), and `--trace` logs the shim calls.
 - Input: the keyboard while the window has focus (arrows = D-pad, WASD = left stick, IJKL = right stick, Enter/Space = A, Escape/Backspace = B, X = X, Y = Y, Q/E = shoulders, 1/3 = triggers, Tab = View, P = Menu), and the first XInput controller when one is connected (checked with an Xbox controller; rumble is forwarded to it).
 - The window does not close from its title bar; stop the emulator with Ctrl+C in its console.
-- Save data goes to `%TEMP%\scarlettx_saves`; set `SCARLETTX_SAVE_ROOT` to use another directory.
+- Save data goes to `%TEMP%\blackwall_saves`; set `BLACKWALL_SAVE_ROOT` to use another directory.

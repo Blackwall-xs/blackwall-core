@@ -1,4 +1,4 @@
-#include "scarlettx/audio/xaudio2_abi.h"
+#include "blackwall/audio/xaudio2_abi.h"
 #include "xma2_decoder.h"
 
 #include <algorithm>
@@ -17,7 +17,7 @@
 #endif
 
 // xaudio2_guest.cpp
-extern "C" int32_t ScarlettXGuestXAudio2Create(void** out, uint32_t flags, uint32_t processor);
+extern "C" int32_t BlackwallGuestXAudio2Create(void** out, uint32_t flags, uint32_t processor);
 
 namespace {
 
@@ -216,7 +216,7 @@ int32_t XAudio2CreateMasteringVoice(
     auto v = std::make_shared<VoiceObject>();
     v->engine_handle = engine;
     v->kind = VoiceKind::kMastering;
-    v->format.FormatTag = SCARLETTX_WAVE_FORMAT_IEEE_FLOAT;
+    v->format.FormatTag = BLACKWALL_WAVE_FORMAT_IEEE_FLOAT;
     v->format.Channels = static_cast<uint16_t>(ch);
     v->format.SampleRate = sr;
     v->format.BitsPerSample = 32;
@@ -244,7 +244,7 @@ int32_t XAudio2CreateSubmixVoice(
     auto v = std::make_shared<VoiceObject>();
     v->engine_handle = engine;
     v->kind = VoiceKind::kSubmix;
-    v->format.FormatTag = SCARLETTX_WAVE_FORMAT_IEEE_FLOAT;
+    v->format.FormatTag = BLACKWALL_WAVE_FORMAT_IEEE_FLOAT;
     v->format.Channels = static_cast<uint16_t>(input_channels);
     v->format.SampleRate = input_sample_rate;
     v->format.BitsPerSample = 32;
@@ -266,9 +266,9 @@ int32_t XAudio2CreateSourceVoice(
     if (!format || !out_voice || format->Channels == 0 || format->SampleRate == 0) {
         return kE_INVALIDARG;
     }
-    if (format->FormatTag != SCARLETTX_WAVE_FORMAT_PCM &&
-        format->FormatTag != SCARLETTX_WAVE_FORMAT_IEEE_FLOAT &&
-        format->FormatTag != SCARLETTX_WAVE_FORMAT_XMA2) {
+    if (format->FormatTag != BLACKWALL_WAVE_FORMAT_PCM &&
+        format->FormatTag != BLACKWALL_WAVE_FORMAT_IEEE_FLOAT &&
+        format->FormatTag != BLACKWALL_WAVE_FORMAT_XMA2) {
         return kE_NOTIMPL;
     }
 
@@ -334,12 +334,12 @@ int32_t XAudio2VoiceSubmitSourceBuffer(uint64_t voice, const XAUDIO2_BUFFER* buf
     qbuf.context = buffer->Context;
     qbuf.channels = v.format.Channels;
 
-    if (v.format.FormatTag == SCARLETTX_WAVE_FORMAT_IEEE_FLOAT) {
+    if (v.format.FormatTag == BLACKWALL_WAVE_FORMAT_IEEE_FLOAT) {
         const uint32_t sample_count = buffer->AudioBytes / sizeof(float);
         qbuf.frame_count = sample_count / v.format.Channels;
         qbuf.samples.resize(qbuf.frame_count * v.format.Channels);
         std::memcpy(qbuf.samples.data(), buffer->AudioData, qbuf.samples.size() * sizeof(float));
-    } else if (v.format.FormatTag == SCARLETTX_WAVE_FORMAT_PCM && v.format.BitsPerSample == 16) {
+    } else if (v.format.FormatTag == BLACKWALL_WAVE_FORMAT_PCM && v.format.BitsPerSample == 16) {
         const uint32_t sample_count = buffer->AudioBytes / sizeof(int16_t);
         qbuf.frame_count = sample_count / v.format.Channels;
         qbuf.samples.resize(qbuf.frame_count * v.format.Channels);
@@ -347,7 +347,7 @@ int32_t XAudio2VoiceSubmitSourceBuffer(uint64_t voice, const XAUDIO2_BUFFER* buf
         for (size_t i = 0; i < qbuf.samples.size(); ++i) {
             qbuf.samples[i] = static_cast<float>(pcm16[i]) / 32768.0f;
         }
-    } else if (v.format.FormatTag == SCARLETTX_WAVE_FORMAT_XMA2) {
+    } else if (v.format.FormatTag == BLACKWALL_WAVE_FORMAT_XMA2) {
         uint16_t decoded_ch = 0;
         int32_t hr = DecodeXma2Internal(
             buffer->AudioData,
@@ -584,7 +584,7 @@ int32_t Xma2DecodePacket(
 
 int32_t XAudio2Create(void** ppXAudio2, uint32_t flags, uint32_t xaudio2_processor) {
     // Always guest-facing objects, never the host COM pointer.
-    return ScarlettXGuestXAudio2Create(ppXAudio2, flags, xaudio2_processor);
+    return BlackwallGuestXAudio2Create(ppXAudio2, flags, xaudio2_processor);
 }
 
 }  // extern "C"

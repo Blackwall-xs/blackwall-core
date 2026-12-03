@@ -1,10 +1,10 @@
-#include "scarlettx/loader/xvd_container.h"
+#include "blackwall/loader/xvd_container.h"
 
 #include <algorithm>
 #include <cstring>
 #include <fstream>
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -182,4 +182,4 @@ std::vector<uint8_t> XvdContainer::BuildSyntheticXvd(
     return img;
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

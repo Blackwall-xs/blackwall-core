@@ -5,23 +5,23 @@
 #include <iostream>
 #include <vector>
 
-#include "scarlettx/kernel/xmemory.h"
-#include "scarlettx/kernel/xruntime.h"
-#include "scarlettx/kernel/xstorage.h"
-#include "scarlettx/loader/package_vfs.h"
+#include "blackwall/kernel/xmemory.h"
+#include "blackwall/kernel/xruntime.h"
+#include "blackwall/kernel/xstorage.h"
+#include "blackwall/loader/package_vfs.h"
 
 int main() {
     // 1. Unified Memory Manager (64KB & 2MB pages)
-    scarlettx::UnifiedMemoryManager mem;
-    scarlettx::UnifiedMemoryBlock b1{};
-    auto st = mem.Allocate(10000, scarlettx::MemoryPageSize::Page64KB, true, true, b1);
+    blackwall::UnifiedMemoryManager mem;
+    blackwall::UnifiedMemoryBlock b1{};
+    auto st = mem.Allocate(10000, blackwall::MemoryPageSize::Page64KB, true, true, b1);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(b1.size == 65536);
     SX_REQUIRE((b1.gpu_va % 65536) == 0);
     SX_REQUIRE(b1.host_ptr != nullptr);
     std::memset(b1.host_ptr, 0xAB, 256);
 
-    scarlettx::UnifiedMemoryBlock found{};
+    blackwall::UnifiedMemoryBlock found{};
     SX_REQUIRE(mem.LookupByGpuVa(b1.gpu_va + 128, found));
     SX_REQUIRE(found.gpu_va == b1.gpu_va);
     SX_REQUIRE(mem.ActiveAllocationCount() == 1);
@@ -34,12 +34,12 @@ int main() {
     // 1b. Physical-virtual aliasing (64 KB & 4 MB pages, two VAs sharing one physical backing)
     {
         uint64_t phys_id = 0;
-        SX_REQUIRE(mem.AllocatePhysical(4ull * 1024ull * 1024ull, scarlettx::MemoryPageSize::Page4MB, true, phys_id).ok());
+        SX_REQUIRE(mem.AllocatePhysical(4ull * 1024ull * 1024ull, blackwall::MemoryPageSize::Page4MB, true, phys_id).ok());
         SX_REQUIRE(phys_id != 0 && mem.ActivePhysicalCount() == 1);
         SX_REQUIRE(mem.TotalPhysicalBytes() == 4ull * 1024ull * 1024ull);
 
-        scarlettx::UnifiedMemoryBlock alias_a{};
-        scarlettx::UnifiedMemoryBlock alias_b{};
+        blackwall::UnifiedMemoryBlock alias_a{};
+        blackwall::UnifiedMemoryBlock alias_b{};
         SX_REQUIRE(mem.MapVirtual(phys_id, 0, 65536, true, alias_a).ok());
         SX_REQUIRE(mem.MapVirtual(phys_id, 0, 65536, false, alias_b).ok());
         SX_REQUIRE(alias_a.host_ptr != alias_b.host_ptr);
@@ -56,7 +56,7 @@ int main() {
         SX_REQUIRE(!mem.FreePhysical(phys_id).ok());
 
         // Bounds & alignment checks.
-        scarlettx::UnifiedMemoryBlock bad{};
+        blackwall::UnifiedMemoryBlock bad{};
         SX_REQUIRE(!mem.MapVirtual(phys_id, 123, 65536, false, bad).ok());
         SX_REQUIRE(!mem.MapVirtual(phys_id, 4ull * 1024ull * 1024ull, 65536, false, bad).ok());
 
@@ -68,11 +68,11 @@ int main() {
     }
 
     // 2. XGameRuntime + XTaskQueue
-    auto& rt = scarlettx::XGameRuntimeHle::Instance();
-    SX_REQUIRE(rt.Initialize(scarlettx::DeviceType::XboxScarlettAnaconda).ok());
-    SX_REQUIRE(rt.GetDeviceType() == scarlettx::DeviceType::XboxScarlettAnaconda);
+    auto& rt = blackwall::XGameRuntimeHle::Instance();
+    SX_REQUIRE(rt.Initialize(blackwall::DeviceType::XboxScarlettAnaconda).ok());
+    SX_REQUIRE(rt.GetDeviceType() == blackwall::DeviceType::XboxScarlettAnaconda);
 
-    scarlettx::XUserProfile user;
+    blackwall::XUserProfile user;
     SX_REQUIRE(rt.GetDefaultUser(user));
     SX_REQUIRE(user.signed_in && user.xuid != 0);
 
@@ -89,19 +89,19 @@ int main() {
     rt.Shutdown();
 
     // 3. PackageVfs + XStorageQueueHle
-    const auto tmp_dir = std::filesystem::path(SCARLETTX_BINARY_DIR) / "tmp_vfs_test";
+    const auto tmp_dir = std::filesystem::path(BLACKWALL_BINARY_DIR) / "tmp_vfs_test";
     std::filesystem::create_directories(tmp_dir);
     const auto data_file = tmp_dir / "asset.bin";
     {
         std::ofstream ofs(data_file, std::ios::binary);
-        ofs << "SCARLETTX_DIRECTSTORAGE_PAYLOAD";
+        ofs << "BLACKWALL_DIRECTSTORAGE_PAYLOAD";
     }
 
-    scarlettx::PackageVfs vfs;
+    blackwall::PackageVfs vfs;
     SX_REQUIRE(vfs.MountDirectory("G:", tmp_dir.string()).ok());
     SX_REQUIRE(vfs.Exists("G:\\asset.bin"));
 
-    scarlettx::XStorageQueueHle storage(vfs);
+    blackwall::XStorageQueueHle storage(vfs);
     std::vector<uint8_t> dst(13, 0);
     storage.EnqueueRead({"G:\\asset.bin", 10, 13, dst.data()});
     auto results = storage.SubmitAndWait();
@@ -119,7 +119,7 @@ int main() {
     std::ofstream(nested_packs / "asset.bin", std::ios::binary) << "nested";
 
     for (bool nested_first : {false, true}) {
-        scarlettx::PackageVfs overlapping;
+        blackwall::PackageVfs overlapping;
         if (nested_first) {
             SX_REQUIRE(overlapping.MountDirectory("G:\\packs", nested_packs.string()).ok());
         }
@@ -131,7 +131,7 @@ int main() {
         SX_REQUIRE(overlapping.ReadFileBytes("g:/packs/asset.bin", bytes).ok());
         SX_REQUIRE(std::string(bytes.begin(), bytes.end()) == "nested");
         SX_REQUIRE(overlapping.ReadFileBytes("G:/asset.bin", bytes).ok());
-        SX_REQUIRE(std::string(bytes.begin(), bytes.end()) == "SCARLETTX_DIRECTSTORAGE_PAYLOAD");
+        SX_REQUIRE(std::string(bytes.begin(), bytes.end()) == "BLACKWALL_DIRECTSTORAGE_PAYLOAD");
     }
 
     std::cout << "[test_kernel_hle] PASSED\n";

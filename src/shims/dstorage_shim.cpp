@@ -1,4 +1,4 @@
-#include "scarlettx/io/dstorage_abi.h"
+#include "blackwall/io/dstorage_abi.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#include "scarlettx/loader/xvd_container.h"
+#include "blackwall/loader/xvd_container.h"
 
 namespace {
 
@@ -464,7 +464,7 @@ struct FileObject {
     bool is_xvd = false;
     std::string path;
     uint64_t size = 0;
-    scarlettx::XvdContainer xvd;
+    blackwall::XvdContainer xvd;
 };
 
 struct StatusArrayObject {

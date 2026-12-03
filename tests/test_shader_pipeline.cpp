@@ -1,5 +1,5 @@
-#include "scarlettx/gpu/d3d12_xs_abi.h"
-#include "scarlettx/gpu/shader_ir.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/shader_ir.h"
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -55,7 +55,7 @@ std::vector<uint8_t> BuildSyntheticDxbc(
 }  // namespace
 
 int main() {
-    using namespace scarlettx;
+    using namespace blackwall;
 
     // 1. Synthetic DXIL raytracing library with Xbox private chunks + embedded root signature
     {
@@ -201,7 +201,7 @@ int main() {
     SX_CHECK(gfx_pso1 != 0 && gfx_pso2 != 0 && gfx_pso1 != gfx_pso2);
 
     // Render using the custom Graphics PSO and verify deterministic pixel hash
-    const std::string ppm_path = std::string(SCARLETTX_BINARY_DIR) + "/shader_pso_frame.ppm";
+    const std::string ppm_path = std::string(BLACKWALL_BINARY_DIR) + "/shader_pso_frame.ppm";
     uint64_t hash1 = 0, hash2 = 0;
     SX_CHECK(D3D12XboxRenderWithPipelineState(dev, gfx_pso1, 128, 128, 3, ppm_path.c_str(), &hash1) == 0);
     SX_CHECK(D3D12XboxRenderWithPipelineState(dev, gfx_pso2, 128, 128, 3, nullptr, &hash2) == 0);

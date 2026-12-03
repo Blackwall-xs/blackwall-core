@@ -1,4 +1,4 @@
-#include "scarlettx/gdk/xgameruntime_abi.h"
+#include "blackwall/gdk/xgameruntime_abi.h"
 
 #include <algorithm>
 #include <atomic>
@@ -26,7 +26,7 @@
 #  include <windows.h>
 #endif
 
-#include "scarlettx/kernel/xruntime.h"
+#include "blackwall/kernel/xruntime.h"
 #include "xgr_api_tables.h"
 #include "xgr_task_queue.h"
 
@@ -36,7 +36,7 @@ namespace {
 
 bool TraceEnabled() {
     static const bool enabled = []() {
-        const char* v = std::getenv("SCARLETTX_TRACE");
+        const char* v = std::getenv("BLACKWALL_TRACE");
         return v && v[0] != '\0' && v[0] != '0';
     }();
     return enabled;
@@ -117,10 +117,10 @@ struct XUser {
     std::atomic<int32_t> ref_count{1};
     uint64_t xuid = 0x00090000005CA001ull;
     uint64_t local_id = 1;
-    std::string gamertag_classic = "ScarlettXUser";
-    std::string gamertag_modern = "ScarlettX";
+    std::string gamertag_classic = "BlackwallUser";
+    std::string gamertag_modern = "Blackwall";
     std::string gamertag_suffix = "1001";
-    std::string gamertag_unique = "ScarlettX#1001";
+    std::string gamertag_unique = "Blackwall#1001";
     XUserState state = XUserState_SignedIn;
     XUserAgeGroup age_group = XUserAgeGroup_Adult;
     bool is_guest = false;
@@ -178,10 +178,10 @@ bool IsValidSaveName(const char* name) {
 }
 
 fs::path ResolveSaveRoot(const std::string& config_id) {
-    const char* env_root = std::getenv("SCARLETTX_SAVE_ROOT");
+    const char* env_root = std::getenv("BLACKWALL_SAVE_ROOT");
     fs::path base = (env_root && *env_root)
                         ? fs::path(env_root)
-                        : (fs::temp_directory_path() / "scarlettx_saves");
+                        : (fs::temp_directory_path() / "blackwall_saves");
     return base / SanitizeSaveName(config_id);
 }
 
@@ -221,7 +221,7 @@ std::string HostLocaleName() {
 // The languages MicrosoftGame.config declares, in file order.
 std::vector<std::string> PackageLanguages() {
     std::vector<std::string> languages;
-    const char* root = std::getenv("SCARLETTX_PACKAGE_ROOT");
+    const char* root = std::getenv("BLACKWALL_PACKAGE_ROOT");
     if (!root || !*root) {
         return languages;
     }
@@ -298,7 +298,7 @@ thread_local bool g_thread_time_sensitive = false;
 
 }  // namespace
 
-std::string scarlettx::xgr::StoredSaveName(const std::string& name) { return SanitizeSaveName(name); }
+std::string blackwall::xgr::StoredSaveName(const std::string& name) { return SanitizeSaveName(name); }
 
 extern "C" {
 
@@ -306,8 +306,8 @@ extern "C" {
 // XGameRuntimeInit.h
 // ===========================================================================
 XGameResult XGameRuntimeInitialize() {
-    auto st = scarlettx::XGameRuntimeHle::Instance().Initialize(
-        scarlettx::DeviceType::XboxScarlettAnaconda);
+    auto st = blackwall::XGameRuntimeHle::Instance().Initialize(
+        blackwall::DeviceType::XboxScarlettAnaconda);
     if (!st.ok()) {
         return XGR_E_FAIL;
     }
@@ -321,7 +321,7 @@ XGameResult XGameRuntimeInitializeWithOptions(const XGameRuntimeOptions* /*optio
 
 void XGameRuntimeUninitialize() {
     xgr::ShutdownTaskSystem();
-    scarlettx::XGameRuntimeHle::Instance().Shutdown();
+    blackwall::XGameRuntimeHle::Instance().Shutdown();
 }
 
 XGameResult XGameRuntimeIsFeatureAvailable(XGameRuntimeFeature feature, bool* isAvailable) {
@@ -348,7 +348,7 @@ XGameResult XGameRuntimeIsFeatureAvailable(XGameRuntimeFeature feature, bool* is
 // XSystem.h
 // ===========================================================================
 uint32_t XSystemGetDeviceType() {
-    return static_cast<uint32_t>(scarlettx::XGameRuntimeHle::Instance().GetDeviceType());
+    return static_cast<uint32_t>(blackwall::XGameRuntimeHle::Instance().GetDeviceType());
 }
 
 XSystemAnalyticsInfo XSystemGetAnalyticsInfo() {
@@ -378,7 +378,7 @@ XGameResult XSystemGetAppSpecificDeviceId(
     char* appSpecificDeviceId,
     size_t* appSpecificDeviceIdUsed) {
     return CopyStringToBuffer(
-        "SCARLETTX-DEV-00000001-ANACONDA",
+        "BLACKWALL-DEV-00000001-ANACONDA",
         appSpecificDeviceIdSize,
         appSpecificDeviceId,
         appSpecificDeviceIdUsed);
@@ -389,7 +389,7 @@ XGameResult XSystemGetConsoleId(
     char* consoleId,
     size_t* consoleIdUsed) {
     return CopyStringToBuffer(
-        "SCARLETTX.CONSOLE.0001.0000",
+        "BLACKWALL.CONSOLE.0001.0000",
         consoleIdSize,
         consoleId,
         consoleIdUsed);
@@ -431,8 +431,8 @@ constexpr uint8_t kSyntheticGamerPicPng[] = {
 XUser* CreateDefaultUserHandle() {
     auto* user = new (std::nothrow) XUser();
     if (!user) return nullptr;
-    scarlettx::XUserProfile profile;
-    if (scarlettx::XGameRuntimeHle::Instance().GetDefaultUser(profile)) {
+    blackwall::XUserProfile profile;
+    if (blackwall::XGameRuntimeHle::Instance().GetDefaultUser(profile)) {
         user->xuid = profile.xuid;
         user->gamertag_classic = profile.gamertag;
     }
@@ -652,8 +652,8 @@ XGameResult XUserGetDefaultXuid(uint64_t* out_xuid) {
     if (!out_xuid) {
         return XGR_E_INVALIDARG;
     }
-    scarlettx::XUserProfile user;
-    if (!scarlettx::XGameRuntimeHle::Instance().GetDefaultUser(user)) {
+    blackwall::XUserProfile user;
+    if (!blackwall::XGameRuntimeHle::Instance().GetDefaultUser(user)) {
         return XGR_E_GAMERUNTIME_NOT_INITIALIZED;
     }
     *out_xuid = user.xuid;
@@ -755,9 +755,9 @@ XGameResult XUserGetTokenAndSignatureAsync(
     const uint64_t xuid = user->xuid;
     return BeginAsyncOperation(async, [xuid](XAsyncState* st) {
         char token_buf[96]{};
-        std::snprintf(token_buf, sizeof(token_buf), "XBL3.0 x=%016llx;ScarlettXOfflineToken",
+        std::snprintf(token_buf, sizeof(token_buf), "XBL3.0 x=%016llx;BlackwallOfflineToken",
                       static_cast<unsigned long long>(xuid));
-        constexpr char kSig[] = "ScarlettXOfflineSignature";
+        constexpr char kSig[] = "BlackwallOfflineSignature";
         const size_t tok_sz = std::strlen(token_buf) + 1;
         const size_t sig_sz = sizeof(kSig);
         const size_t total = sizeof(XUserGetTokenAndSignatureData) + tok_sz + sig_sz;
@@ -812,9 +812,9 @@ XGameResult XUserGetTokenAndSignatureUtf16Async(
     const uint64_t xuid = user->xuid;
     return BeginAsyncOperation(async, [xuid](XAsyncState* st) {
         wchar_t token_buf[96]{};
-        std::swprintf(token_buf, 96, L"XBL3.0 x=%016llx;ScarlettXOfflineToken",
+        std::swprintf(token_buf, 96, L"XBL3.0 x=%016llx;BlackwallOfflineToken",
                       static_cast<unsigned long long>(xuid));
-        constexpr wchar_t kSig[] = L"ScarlettXOfflineSignature";
+        constexpr wchar_t kSig[] = L"BlackwallOfflineSignature";
         const size_t tok_sz = (std::wcslen(token_buf) + 1) * sizeof(wchar_t);
         const size_t sig_sz = sizeof(kSig);
         const size_t total = sizeof(XUserGetTokenAndSignatureUtf16Data) + tok_sz + sig_sz;
@@ -1558,7 +1558,7 @@ XGameResult XPackageGetUserLocale(size_t localeSize, char* locale) {
         return XGR_E_POINTER;
     }
     std::string name;
-    if (const char* forced = std::getenv("SCARLETTX_LOCALE"); forced && *forced) {
+    if (const char* forced = std::getenv("BLACKWALL_LOCALE"); forced && *forced) {
         name = forced;
     } else {
         name = MatchPackageLanguage(HostLocaleName(), PackageLanguages());
@@ -1708,7 +1708,7 @@ XGameResult XGameGetXboxTitleId(uint32_t* titleId) {
     if (!titleId) {
         return XGR_E_POINTER;
     }
-    if (const char* env_tid = std::getenv("SCARLETTX_TITLE_ID"); env_tid && *env_tid) {
+    if (const char* env_tid = std::getenv("BLACKWALL_TITLE_ID"); env_tid && *env_tid) {
         char* end = nullptr;
         const unsigned long parsed = std::strtoul(env_tid, &end, 16);
         if (end && end != env_tid) {
@@ -1721,27 +1721,27 @@ XGameResult XGameGetXboxTitleId(uint32_t* titleId) {
 }
 
 void XErrorReport(XGameResult hr, const char* msg) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] XErrorReport(hr=0x%08X, msg=%s)\n",
+    std::fprintf(stderr, "[Blackwall][xgameruntime] XErrorReport(hr=0x%08X, msg=%s)\n",
                  static_cast<unsigned>(hr), msg ? msg : "<null>");
     std::fflush(stderr);
 }
 
 XGameResult InitializeApiImpl(uint32_t build, uint32_t revision) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] InitializeApiImpl(build=%u, rev=%u)\n",
+    std::fprintf(stderr, "[Blackwall][xgameruntime] InitializeApiImpl(build=%u, rev=%u)\n",
                  build, revision);
     std::fflush(stderr);
     return XGameRuntimeInitialize();
 }
 
 XGameResult InitializeApiImplEx(uint32_t build, uint32_t revision, uint64_t flags) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] InitializeApiImplEx(build=%u, rev=%u, flags=0x%llX)\n",
+    std::fprintf(stderr, "[Blackwall][xgameruntime] InitializeApiImplEx(build=%u, rev=%u, flags=0x%llX)\n",
                  build, revision, static_cast<unsigned long long>(flags));
     std::fflush(stderr);
     return XGameRuntimeInitialize();
 }
 
 void UninitializeApiImpl() {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] UninitializeApiImpl()\n");
+    std::fprintf(stderr, "[Blackwall][xgameruntime] UninitializeApiImpl()\n");
     std::fflush(stderr);
     XGameRuntimeUninitialize();
 }
@@ -1816,7 +1816,7 @@ struct XgrApiImpl073B7DCB {
     std::atomic<uint32_t> ref_count{1};
 };
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_QueryInterface(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl073B7DCB_QueryInterface(
     void* self_ptr,
     const void* riid,
     void** ppv) {
@@ -1836,7 +1836,7 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_QueryInterface(
     return static_cast<XGameResult>(0x80004002u);  // E_NOINTERFACE
 }
 
-uint32_t SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_AddRef(void* self_ptr) {
+uint32_t BLACKWALL_GDK_CALLBACK ApiImpl073B7DCB_AddRef(void* self_ptr) {
     if (!self_ptr) {
         return 0;
     }
@@ -1844,7 +1844,7 @@ uint32_t SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_AddRef(void* self_ptr) {
     return self->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-uint32_t SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_Release(void* self_ptr) {
+uint32_t BLACKWALL_GDK_CALLBACK ApiImpl073B7DCB_Release(void* self_ptr) {
     if (!self_ptr) {
         return 0;
     }
@@ -1861,7 +1861,7 @@ uint32_t SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_Release(void* self_ptr) {
 template <typename R, typename... A>
 struct ApiImplForward {
     template <R (*Fn)(A...)>
-    static R SCARLETTX_GDK_CALLBACK Call(void* /*self*/, A... args) {
+    static R BLACKWALL_GDK_CALLBACK Call(void* /*self*/, A... args) {
         return Fn(args...);
     }
 };
@@ -1903,9 +1903,9 @@ void Slot24_UnregisterMonitor(XTaskQueueHandle queue, uint64_t token) {
 }
 
 template <uint32_t SlotIndex>
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_UnimplementedSlot(void* /*self_ptr*/) {
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl073B7DCB_UnimplementedSlot(void* /*self_ptr*/) {
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{073B7DCB}::+0x%X (slot %u) -> E_NOTIMPL\n",
+                 "[Blackwall][xgameruntime] ApiImpl{073B7DCB}::+0x%X (slot %u) -> E_NOTIMPL\n",
                  SlotIndex * 8u,
                  SlotIndex);
     std::fflush(stderr);
@@ -1992,7 +1992,7 @@ struct XgrApiImpl37E56907 {
 
 std::atomic<uint64_t> g_api37e5_next_token{1};
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_QueryInterface(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_QueryInterface(
     void* self_ptr,
     const void* riid,
     void** ppv) {
@@ -2013,7 +2013,7 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_QueryInterface(
     return static_cast<XGameResult>(0x80004002u);  // E_NOINTERFACE
 }
 
-uint32_t SCARLETTX_GDK_CALLBACK ApiImpl37E56907_AddRef(void* self_ptr) {
+uint32_t BLACKWALL_GDK_CALLBACK ApiImpl37E56907_AddRef(void* self_ptr) {
     if (!self_ptr) {
         return 0;
     }
@@ -2021,7 +2021,7 @@ uint32_t SCARLETTX_GDK_CALLBACK ApiImpl37E56907_AddRef(void* self_ptr) {
     return self->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-uint32_t SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Release(void* self_ptr) {
+uint32_t BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Release(void* self_ptr) {
     if (!self_ptr) {
         return 0;
     }
@@ -2033,19 +2033,19 @@ uint32_t SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Release(void* self_ptr) {
     return remaining;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot03(void* /*self_ptr*/) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x18() -> S_OK\n");
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot03(void* /*self_ptr*/) {
+    std::fprintf(stderr, "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x18() -> S_OK\n");
     std::fflush(stderr);
     return XGR_S_OK;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot04(void* /*self_ptr*/) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x20() -> S_OK\n");
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot04(void* /*self_ptr*/) {
+    std::fprintf(stderr, "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x20() -> S_OK\n");
     std::fflush(stderr);
     return XGR_S_OK;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot05(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot05(
     void* /*self_ptr*/,
     uintptr_t arg1,
     uint16_t* out_val) {
@@ -2054,13 +2054,13 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot05(
     }
     *out_val = 0;
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x28(a1=0x%llx) -> S_OK (val=0)\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x28(a1=0x%llx) -> S_OK (val=0)\n",
                  static_cast<unsigned long long>(arg1));
     std::fflush(stderr);
     return XGR_S_OK;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot06(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot06(
     void* /*self_ptr*/,
     uintptr_t arg1,
     uintptr_t arg2,
@@ -2072,7 +2072,7 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot06(
     const uint64_t tok = g_api37e5_next_token.fetch_add(1, std::memory_order_relaxed);
     *out_token = tok;
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x30(a1=0x%llx, a2=0x%llx, a3=0x%llx) -> S_OK (tok=%llu)\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x30(a1=0x%llx, a2=0x%llx, a3=0x%llx) -> S_OK (tok=%llu)\n",
                  static_cast<unsigned long long>(arg1),
                  static_cast<unsigned long long>(arg2),
                  static_cast<unsigned long long>(arg3),
@@ -2081,19 +2081,19 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot06(
     return XGR_S_OK;
 }
 
-bool SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot07(
+bool BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot07(
     void* /*self_ptr*/,
     uint64_t token,
     uint8_t flag) {
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x38(tok=%llu, flag=%u) -> true\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x38(tok=%llu, flag=%u) -> true\n",
                  static_cast<unsigned long long>(token),
                  static_cast<unsigned>(flag));
     std::fflush(stderr);
     return true;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot15(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot15(
     void* /*self_ptr*/,
     void* out_state) {
     if (!out_state) {
@@ -2105,13 +2105,13 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot15(
     std::memset(out_state, 0, 16);
     static_cast<uint8_t*>(out_state)[0x0c] = 1;
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x78(out=%p) -> S_OK (byte+0x0c=1)\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x78(out=%p) -> S_OK (byte+0x0c=1)\n",
                  out_state);
     std::fflush(stderr);
     return XGR_S_OK;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot16(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot16(
     void* /*self_ptr*/,
     uintptr_t arg1,
     uintptr_t arg2,
@@ -2123,7 +2123,7 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot16(
     const uint64_t tok = g_api37e5_next_token.fetch_add(1, std::memory_order_relaxed);
     *out_token = tok;
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x80(a1=0x%llx, a2=0x%llx, a3=0x%llx) -> S_OK (tok=%llu)\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x80(a1=0x%llx, a2=0x%llx, a3=0x%llx) -> S_OK (tok=%llu)\n",
                  static_cast<unsigned long long>(arg1),
                  static_cast<unsigned long long>(arg2),
                  static_cast<unsigned long long>(arg3),
@@ -2132,12 +2132,12 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot16(
     return XGR_S_OK;
 }
 
-bool SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot17(
+bool BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot17(
     void* /*self_ptr*/,
     uint64_t token,
     uint8_t flag) {
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x88(tok=%llu, flag=%u) -> true\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x88(tok=%llu, flag=%u) -> true\n",
                  static_cast<unsigned long long>(token),
                  static_cast<unsigned>(flag));
     std::fflush(stderr);
@@ -2145,9 +2145,9 @@ bool SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot17(
 }
 
 template <uint32_t SlotIndex>
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_UnimplementedSlot(void* /*self_ptr*/) {
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_UnimplementedSlot(void* /*self_ptr*/) {
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x%X (slot %u) -> E_NOTIMPL\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x%X (slot %u) -> E_NOTIMPL\n",
                  SlotIndex * 8u,
                  SlotIndex);
     std::fflush(stderr);
@@ -2205,7 +2205,7 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
         *out_impl = impl;
         if (TraceEnabled()) {
             std::fprintf(stderr,
-                         "[ScarlettX][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
+                         "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
                          api_str, iid_str, static_cast<void*>(impl));
             std::fflush(stderr);
         }
@@ -2223,18 +2223,18 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
         *out_impl = impl;
         if (TraceEnabled()) {
             std::fprintf(stderr,
-                         "[ScarlettX][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
+                         "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
                          api_str, iid_str, static_cast<void*>(impl));
             std::fflush(stderr);
         }
         return XGR_S_OK;
     }
 
-    if (void* table = scarlettx::xgr::CreateApiTable(api_id, riid)) {
+    if (void* table = blackwall::xgr::CreateApiTable(api_id, riid)) {
         *out_impl = table;
         if (TraceEnabled()) {
             std::fprintf(stderr,
-                         "[ScarlettX][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
+                         "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
                          api_str, iid_str, table);
             std::fflush(stderr);
         }
@@ -2252,7 +2252,7 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
     }
     if (first || TraceEnabled()) {
         std::fprintf(stderr,
-                     "[ScarlettX][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> E_NOINTERFACE\n",
+                     "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> E_NOINTERFACE\n",
                      api_str, iid_str);
         std::fflush(stderr);
     }

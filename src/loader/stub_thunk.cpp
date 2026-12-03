@@ -1,4 +1,4 @@
-#include "scarlettx/loader/stub_thunk.h"
+#include "blackwall/loader/stub_thunk.h"
 
 #include <cstring>
 #include <iostream>
@@ -7,7 +7,7 @@
 #include <windows.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -198,7 +198,7 @@ uint64_t StubThunkTable::Dispatch(uint32_t stub_id, const uint64_t* args4) {
     }
 
     if (hits == 1 || verbose_logging_) {
-        std::cout << "[ScarlettX][STUB] " << dll << "!";
+        std::cout << "[Blackwall][STUB] " << dll << "!";
         if (by_ord) {
             std::cout << "#" << ord;
         } else {
@@ -228,4 +228,4 @@ uint64_t StubThunkTable::TotalHitCount() const {
     return total;
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

@@ -10,9 +10,9 @@
 #include <string>
 #include <vector>
 
-#include "scarlettx/io/dstorage_abi.h"
-#include "scarlettx/loader/package_vfs.h"
-#include "scarlettx/loader/xvd_container.h"
+#include "blackwall/io/dstorage_abi.h"
+#include "blackwall/loader/package_vfs.h"
+#include "blackwall/loader/xvd_container.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -146,7 +146,7 @@ int TestQueueSubmission(uint64_t factory) {
 
 int main() {
     const std::filesystem::path tmp_dir =
-        std::filesystem::path(SCARLETTX_BINARY_DIR) / "test_dstorage_tmp";
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_dstorage_tmp";
     std::filesystem::create_directories(tmp_dir);
 
     // 1. Synthetic XVD parsing & encrypted rejection
@@ -156,8 +156,8 @@ int main() {
             payload[i] = static_cast<uint8_t>((i * 7 + 13) & 0xFFu);
         }
 
-        auto unenc_bytes = scarlettx::XvdContainer::BuildSyntheticXvd(payload, 1, false);
-        scarlettx::XvdContainer xvd;
+        auto unenc_bytes = blackwall::XvdContainer::BuildSyntheticXvd(payload, 1, false);
+        blackwall::XvdContainer xvd;
         SX_CHECK(xvd.OpenBytes(unenc_bytes).ok());
         SX_CHECK(xvd.IsOpen());
         SX_CHECK_EQ(xvd.Header().magic, std::string("msft-xvd"));
@@ -170,8 +170,8 @@ int main() {
         SX_CHECK(std::memcmp(slice.data(), payload.data() + 128, 256) == 0);
 
         // Encrypted XVD must parse header cleanly but reject user-data reads
-        auto enc_bytes = scarlettx::XvdContainer::BuildSyntheticXvd(payload, 1, true);
-        scarlettx::XvdContainer enc_xvd;
+        auto enc_bytes = blackwall::XvdContainer::BuildSyntheticXvd(payload, 1, true);
+        blackwall::XvdContainer enc_xvd;
         SX_CHECK(enc_xvd.OpenBytes(enc_bytes).ok());
         SX_CHECK(enc_xvd.Header().is_encrypted);
         std::vector<uint8_t> denied;
@@ -193,7 +193,7 @@ int main() {
     qdesc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
     qdesc.Capacity = 64;
     qdesc.Priority = DSTORAGE_PRIORITY_NORMAL;
-    qdesc.Name = "ScarlettX_TestQueue";
+    qdesc.Name = "Blackwall_TestQueue";
     uint64_t queue = 0;
     SX_CHECK_EQ(DStorageCreateQueue(factory, &qdesc, &queue), 0);
 
@@ -221,7 +221,7 @@ int main() {
 
     const auto xvd_path = (tmp_dir / "assets.xvd").string();
     {
-        auto xvd_img = scarlettx::XvdContainer::BuildSyntheticXvd(
+        auto xvd_img = blackwall::XvdContainer::BuildSyntheticXvd(
             std::vector<uint8_t>(compressed.begin(), compressed.begin() + comp_size),
             1,
             false);
@@ -232,7 +232,7 @@ int main() {
 
     // Verify PackageVfs::MountXvd mounts the unencrypted XVD and serves its user data
     {
-        scarlettx::PackageVfs vfs;
+        blackwall::PackageVfs vfs;
         SX_CHECK(vfs.MountXvd("G:\\mounted_assets", xvd_path).ok());
         SX_CHECK(vfs.Exists("G:/mounted_assets"));
         std::vector<uint8_t> mounted_bytes;

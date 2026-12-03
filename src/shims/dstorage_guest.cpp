@@ -48,7 +48,7 @@ constexpr uint64_t kOptUnsupported =
 
 bool TraceEnabled() {
     static const bool on = [] {
-        const char* v = std::getenv("SCARLETTX_TRACE");
+        const char* v = std::getenv("BLACKWALL_TRACE");
         return v && v[0] != '\0' && v[0] != '0';
     }();
     return on;
@@ -56,7 +56,7 @@ bool TraceEnabled() {
 
 #define DS_LOG(...)                                                \
     do {                                                           \
-        std::fprintf(stderr, "[ScarlettX][dstorage] " __VA_ARGS__); \
+        std::fprintf(stderr, "[Blackwall][dstorage] " __VA_ARGS__); \
         std::fputc('\n', stderr);                                  \
         std::fflush(stderr);                                       \
     } while (0)

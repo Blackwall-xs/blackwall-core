@@ -1,9 +1,9 @@
-#include "scarlettx/kernel/xstorage.h"
+#include "blackwall/kernel/xstorage.h"
 
 #include <algorithm>
 #include <cstring>
 
-namespace scarlettx {
+namespace blackwall {
 
 XStorageQueueHle::XStorageQueueHle(const PackageVfs& vfs) : vfs_(vfs) {}
 
@@ -46,4 +46,4 @@ std::vector<XStorageReadResult> XStorageQueueHle::SubmitAndWait() {
     return results;
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

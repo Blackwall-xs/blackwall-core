@@ -1,4 +1,4 @@
-#include "scarlettx/gpu/shader_ir.h"
+#include "blackwall/gpu/shader_ir.h"
 
 #include <cstring>
 #include <utility>
@@ -8,7 +8,7 @@
 #include <d3dcompiler.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -222,7 +222,7 @@ Status CompileHlslToDxbc(
     HRESULT hr = D3DCompile(
         hlsl_source.data(),
         hlsl_source.size(),
-        "scarlettx_inline.hlsl",
+        "blackwall_inline.hlsl",
         nullptr,
         nullptr,
         entry_point.c_str(),
@@ -295,4 +295,4 @@ size_t ShaderCache::entry_count() const {
     return entries_.size();
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

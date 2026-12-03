@@ -1,5 +1,5 @@
-#define SCARLETTX_BUILDING_XCURL 1
-#include "scarlettx/net/xcurl_abi.h"
+#define BLACKWALL_BUILDING_XCURL 1
+#include "blackwall/net/xcurl_abi.h"
 
 #include <algorithm>
 #include <chrono>
@@ -201,7 +201,7 @@ CURLcode curl_easy_perform(CURL* curl) {
         if (!matched) {
             h.response_code = 503;
             h.content_type = "application/json";
-            const std::string fallback = "{\"status\":\"offline\",\"emulator\":\"ScarlettX-XCurl\"}";
+            const std::string fallback = "{\"status\":\"offline\",\"emulator\":\"Blackwall-XCurl\"}";
             body.assign(fallback.begin(), fallback.end());
         }
         h.downloaded_bytes = static_cast<int64_t>(body.size());
@@ -294,7 +294,7 @@ void curl_slist_free_all(curl_slist* list) {
 }
 
 const char* curl_version(void) {
-    return "ScarlettX-XCurl/8.0.0-HLE";
+    return "Blackwall-XCurl/8.0.0-HLE";
 }
 
 CURLM* curl_multi_init(void) {

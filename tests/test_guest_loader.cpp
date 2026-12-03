@@ -11,10 +11,10 @@
 #include <windows.h>
 
 #include "../src/loader/guest_modules.h"
-#include "scarlettx/runtime/virtual_drive.h"
+#include "blackwall/runtime/virtual_drive.h"
 #include "sx_check.h"
 
-using namespace scarlettx;
+using namespace blackwall;
 
 namespace {
 
@@ -248,7 +248,7 @@ void TestPackageDrive(const char* self_path) {
     const char device[3] = {letter, ':', 0};
     SX_REQUIRE(DefineDosDeviceA(0, device, trimmed.c_str()));
     const std::string marker = target + (target.back() == 92 || target.back() == '/' ? "" : "/") +
-                               "scarlettx_drive_" + std::string(1, letter) + ".txt";
+                               "blackwall_drive_" + std::string(1, letter) + ".txt";
     std::FILE* file = std::fopen(marker.c_str(), "wb");
     SX_REQUIRE(file != nullptr);
     std::fprintf(file, "%lu%c%s", static_cast<unsigned long>(dead_pid), 10, trimmed.c_str());

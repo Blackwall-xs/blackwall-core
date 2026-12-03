@@ -1,4 +1,4 @@
-#include "scarlettx/gdk/xgameruntime_abi.h"
+#include "blackwall/gdk/xgameruntime_abi.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -86,20 +86,20 @@ Fn LoadVtableSlot(void* obj, size_t byte_offset) {
     return reinterpret_cast<Fn>(fn_ptr);
 }
 
-using FnQueryInterface = XGameResult(SCARLETTX_GDK_CALLBACK*)(void*, const void*, void**);
-using FnAddRef = uint32_t(SCARLETTX_GDK_CALLBACK*)(void*);
-using FnRelease = uint32_t(SCARLETTX_GDK_CALLBACK*)(void*);
-using FnSlot06 = XGameResult(SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, XAsyncWork*);
-using FnSlot12 = XGameResult(SCARLETTX_GDK_CALLBACK*)(void*, uint32_t, uint32_t, XTaskQueueHandle*);
-using FnSlot16 = uint8_t(SCARLETTX_GDK_CALLBACK*)(void*, XTaskQueueHandle, uint32_t, uint32_t);
-using FnSlot17 = void(SCARLETTX_GDK_CALLBACK*)(void*, XTaskQueueHandle);
-using FnSlot29 = void(SCARLETTX_GDK_CALLBACK*)(void*);
-using FnUnimpl = XGameResult(SCARLETTX_GDK_CALLBACK*)(void*);
+using FnQueryInterface = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const void*, void**);
+using FnAddRef = uint32_t(BLACKWALL_GDK_CALLBACK*)(void*);
+using FnRelease = uint32_t(BLACKWALL_GDK_CALLBACK*)(void*);
+using FnSlot06 = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, XAsyncWork*);
+using FnSlot12 = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uint32_t, uint32_t, XTaskQueueHandle*);
+using FnSlot16 = uint8_t(BLACKWALL_GDK_CALLBACK*)(void*, XTaskQueueHandle, uint32_t, uint32_t);
+using FnSlot17 = void(BLACKWALL_GDK_CALLBACK*)(void*, XTaskQueueHandle);
+using FnSlot29 = void(BLACKWALL_GDK_CALLBACK*)(void*);
+using FnUnimpl = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*);
 
 std::atomic<int> g_work_calls{0};
 std::atomic<int> g_completion_calls{0};
 
-XGameResult SCARLETTX_GDK_CALLBACK SampleAsyncWork(XAsyncBlock* async) {
+XGameResult BLACKWALL_GDK_CALLBACK SampleAsyncWork(XAsyncBlock* async) {
     g_work_calls.fetch_add(1, std::memory_order_relaxed);
     auto* ctx_val = static_cast<int*>(async->context);
     if (ctx_val) {
@@ -108,7 +108,7 @@ XGameResult SCARLETTX_GDK_CALLBACK SampleAsyncWork(XAsyncBlock* async) {
     return XGR_S_OK;
 }
 
-void SCARLETTX_GDK_CALLBACK SampleAsyncCompletion(XAsyncBlock* /*async*/) {
+void BLACKWALL_GDK_CALLBACK SampleAsyncCompletion(XAsyncBlock* /*async*/) {
     g_completion_calls.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -117,12 +117,12 @@ void SCARLETTX_GDK_CALLBACK SampleAsyncCompletion(XAsyncBlock* /*async*/) {
 int main() {
     // Keep save data written by this test in its own directory.
     std::error_code save_ec;
-    const std::filesystem::path save_root = std::filesystem::temp_directory_path() / "scarlettx_test_query_api_impl";
+    const std::filesystem::path save_root = std::filesystem::temp_directory_path() / "blackwall_test_query_api_impl";
     std::filesystem::remove_all(save_root, save_ec);
 #if defined(_WIN32)
-    _putenv_s("SCARLETTX_SAVE_ROOT", save_root.string().c_str());
+    _putenv_s("BLACKWALL_SAVE_ROOT", save_root.string().c_str());
 #else
-    setenv("SCARLETTX_SAVE_ROOT", save_root.string().c_str(), 1);
+    setenv("BLACKWALL_SAVE_ROOT", save_root.string().c_str(), 1);
 #endif
 
     CHECK(InitializeApiImplEx(19041, 10002, 0) == XGR_S_OK);
@@ -143,7 +143,7 @@ int main() {
     CHECK(QueryApiImpl(&kGuid073B7DCB, &kGuidUnsupported, &out) == kENoInterface);
     CHECK(out == nullptr);
 
-    // 2b. Second observed runtime GUID {37E56907-...} returns a ScarlettX-owned instance.
+    // 2b. Second observed runtime GUID {37E56907-...} returns a Blackwall-owned instance.
     void* impl_37e5 = nullptr;
     CHECK(QueryApiImpl(&kGuid37E56907, &kGuid37E56907, &impl_37e5) == XGR_S_OK);
     CHECK(impl_37e5 != nullptr);
@@ -158,7 +158,7 @@ int main() {
     void* impl_unk = nullptr;
     CHECK(QueryApiImpl(&kGuid073B7DCB, &kGuidIUnknown, &impl_unk) == XGR_S_OK);
     CHECK(impl_unk != nullptr);
-    CHECK(impl_unk != impl);  // ScarlettX-owned distinct guest instances.
+    CHECK(impl_unk != impl);  // Blackwall-owned distinct guest instances.
 
     auto qi = LoadVtableSlot<FnQueryInterface>(impl, 0x00);
     auto add_ref = LoadVtableSlot<FnAddRef>(impl, 0x08);
@@ -233,7 +233,7 @@ int main() {
 
     // {973A344E}: IUnknown plus one method at +0x18, the title id.
     {
-        using FnTitleId = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uint32_t*);
+        using FnTitleId = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uint32_t*);
         void* game = nullptr;
         CHECK(QueryApiImpl(&kGuid973A344E, &kGuid973A344E, &game) == XGR_S_OK);
         CHECK(game != nullptr);
@@ -256,7 +256,7 @@ int main() {
 
     // {E349BD1A}: console id at +0x18 (always 39 bytes), sandbox id at +0x20.
     {
-        using FnGetString = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, size_t, char*, size_t*);
+        using FnGetString = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, size_t, char*, size_t*);
         const XGameResult kInsufficientBuffer = static_cast<XGameResult>(0x8007007Au);
         void* system = nullptr;
         CHECK(QueryApiImpl(&kGuidE349BD1A, &kGuidE349BD1A, &system) == XGR_S_OK);
@@ -285,20 +285,20 @@ int main() {
     // {01ACD177}: XUser in public-header order. Literal slot offsets and
     // literal enum values, as a title would use them.
     {
-        using FnRegister = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, void*, void*, uint64_t*);
-        using FnUnregister = bool (SCARLETTX_GDK_CALLBACK*)(void*, uint64_t, bool);
-        using FnAddAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uint32_t, XAsyncBlock*);
-        using FnAddResult = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, void**);
-        using FnGetU64 = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, uint64_t*);
-        using FnGetBool = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, bool*);
-        using FnGetU32 = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uint32_t*);
-        using FnGamertag = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, size_t, char*, size_t*);
+        using FnRegister = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, void*, void*, uint64_t*);
+        using FnUnregister = bool (BLACKWALL_GDK_CALLBACK*)(void*, uint64_t, bool);
+        using FnAddAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uint32_t, XAsyncBlock*);
+        using FnAddResult = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, void**);
+        using FnGetU64 = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, uint64_t*);
+        using FnGetBool = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, bool*);
+        using FnGetU32 = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uint32_t*);
+        using FnGamertag = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, size_t, char*, size_t*);
         using FnGamertagComponent =
-            XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, uint32_t, size_t, char*, size_t*);
-        using FnCompare = int32_t (SCARLETTX_GDK_CALLBACK*)(void*, void*, void*);
-        using FnDuplicate = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, void**);
-        using FnClose = void (SCARLETTX_GDK_CALLBACK*)(void*, void*);
-        using FnOther = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
+            XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, uint32_t, size_t, char*, size_t*);
+        using FnCompare = int32_t (BLACKWALL_GDK_CALLBACK*)(void*, void*, void*);
+        using FnDuplicate = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, void**);
+        using FnClose = void (BLACKWALL_GDK_CALLBACK*)(void*, void*);
+        using FnOther = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
 
         void* xuser = nullptr;
         CHECK(QueryApiImpl(&kGuid01ACD177, &kGuid01ACD177, &xuser) == XGR_S_OK);
@@ -364,7 +364,7 @@ int main() {
         LoadVtableSlot<FnClose>(xuser, 0x20)(xuser, same);
 
         // XUserFindUserById (slot 12, offset 0x60) is implemented.
-        using FnFindById = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uint64_t, void**);
+        using FnFindById = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uint64_t, void**);
         void* found_user = nullptr;
         CHECK(LoadVtableSlot<FnFindById>(xuser, 0x60)(xuser, xuid, &found_user) == XGR_S_OK && found_user != nullptr);
         CHECK(LoadVtableSlot<FnCompare>(xuser, 0x28)(xuser, user, found_user) == 0);
@@ -372,7 +372,7 @@ int main() {
         CHECK(LoadVtableSlot<FnFindById>(xuser, 0x60)(xuser, 0, nullptr) == XGR_E_INVALIDARG);
 
         // XUserFindUserByLocalId (slot 10, offset 0x50)
-        using FnFindByLocalId = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XUserLocalId, void**);
+        using FnFindByLocalId = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XUserLocalId, void**);
         void* found_local = nullptr;
         CHECK(LoadVtableSlot<FnFindByLocalId>(xuser, 0x50)(xuser, XUserLocalId{local_id}, &found_local) == XGR_S_OK &&
               found_local != nullptr);
@@ -380,9 +380,9 @@ int main() {
         LoadVtableSlot<FnClose>(xuser, 0x20)(xuser, found_local);
 
         // XUserGetGamerPicture* (slots 16-18, offsets 0x80-0x90)
-        using FnPicAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XUserGamerPictureSize, XAsyncBlock*);
-        using FnSize = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t*);
-        using FnPicRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*, size_t*);
+        using FnPicAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, XUserGamerPictureSize, XAsyncBlock*);
+        using FnSize = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t*);
+        using FnPicRes = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*, size_t*);
         XAsyncBlock pic_blk{};
         CHECK(LoadVtableSlot<FnPicAsync>(xuser, 0x80)(xuser, user, XUserGamerPictureSize_Medium, &pic_blk) == XGR_S_OK);
         size_t pic_sz = 0;
@@ -396,19 +396,19 @@ int main() {
         CHECK(pic_used == pic_sz && pic_buf[0] == 0x89 && pic_buf[1] == 'P');
 
         // XUserResolvePrivilegeWithUi* (slots 21-22, offsets 0xA8-0xB0)
-        using FnPrivAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XUserPrivilegeOptions, XUserPrivilege,
+        using FnPrivAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, XUserPrivilegeOptions, XUserPrivilege,
                                                                   XAsyncBlock*);
-        using FnSimpleRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*);
+        using FnSimpleRes = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*);
         XAsyncBlock priv_blk{};
         CHECK(LoadVtableSlot<FnPrivAsync>(xuser, 0xA8)(xuser, user, XUserPrivilegeOptions_None,
                                                        XUserPrivilege_Multiplayer, &priv_blk) == XGR_S_OK);
         CHECK(LoadVtableSlot<FnSimpleRes>(xuser, 0xB0)(xuser, &priv_blk) == XGR_S_OK);
 
         // XUserGetTokenAndSignature* UTF-8 (slots 23-25, offsets 0xB8-0xC8)
-        using FnTokAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XUserGetTokenAndSignatureOptions,
+        using FnTokAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, XUserGetTokenAndSignatureOptions,
                                                                  const char*, const char*, size_t, const void*, size_t,
                                                                  const void*, XAsyncBlock*);
-        using FnTokRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*,
+        using FnTokRes = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*,
                                                                XUserGetTokenAndSignatureData**, size_t*);
         XAsyncBlock tok_blk{};
         CHECK(LoadVtableSlot<FnTokAsync>(xuser, 0xB8)(xuser, user, XUserGetTokenAndSignatureOptions_None, "GET",
@@ -425,10 +425,10 @@ int main() {
         CHECK(tok_data != nullptr && tok_data->token != nullptr && std::strncmp(tok_data->token, "XBL3.0 ", 7) == 0);
 
         // XUserGetTokenAndSignatureUtf16* (slots 26-28, offsets 0xD0-0xE0)
-        using FnTok16Async = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XUserGetTokenAndSignatureOptions,
+        using FnTok16Async = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, XUserGetTokenAndSignatureOptions,
                                                                    const wchar_t*, const wchar_t*, size_t, const void*,
                                                                    size_t, const void*, XAsyncBlock*);
-        using FnTok16Res = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*,
+        using FnTok16Res = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*,
                                                                  XUserGetTokenAndSignatureUtf16Data**, size_t*);
         XAsyncBlock tok16_blk{};
         CHECK(LoadVtableSlot<FnTok16Async>(xuser, 0xD0)(xuser, user, XUserGetTokenAndSignatureOptions_None, L"POST",
@@ -446,8 +446,8 @@ int main() {
               std::wcsncmp(tok16_data->token, L"XBL3.0 ", 7) == 0);
 
         // XUserResolveIssueWithUi* UTF-8 & UTF-16 (slots 29-32, offsets 0xE8-0x100)
-        using FnIssueAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, XAsyncBlock*);
-        using FnIssue16Async = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const wchar_t*, XAsyncBlock*);
+        using FnIssueAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, XAsyncBlock*);
+        using FnIssue16Async = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const wchar_t*, XAsyncBlock*);
         XAsyncBlock iss_blk{};
         CHECK(LoadVtableSlot<FnIssueAsync>(xuser, 0xE8)(xuser, user, "https://example.invalid/", &iss_blk) == XGR_S_OK);
         CHECK(LoadVtableSlot<FnSimpleRes>(xuser, 0xF0)(xuser, &iss_blk) == XGR_S_OK);
@@ -458,8 +458,8 @@ int main() {
         CHECK(LoadVtableSlot<FnSimpleRes>(xuser, 0x100)(xuser, &iss16_blk) == XGR_S_OK);
 
         // XUserGetSignOutDeferral / Close (slots 35-36, offsets 0x118-0x120)
-        using FnDeferral = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XUserSignOutDeferralHandle*);
-        using FnCloseDeferral = void (SCARLETTX_GDK_CALLBACK*)(void*, XUserSignOutDeferralHandle);
+        using FnDeferral = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XUserSignOutDeferralHandle*);
+        using FnCloseDeferral = void (BLACKWALL_GDK_CALLBACK*)(void*, XUserSignOutDeferralHandle);
         XUserSignOutDeferralHandle deferral = nullptr;
         CHECK(LoadVtableSlot<FnDeferral>(xuser, 0x118)(xuser, &deferral) == XGR_S_OK && deferral != nullptr);
         LoadVtableSlot<FnCloseDeferral>(xuser, 0x120)(xuser, deferral);
@@ -473,21 +473,21 @@ int main() {
     // {704C3F58}: XGameSave in public-header order, driven through literal
     // slot offsets: write a blob, find it again, read it back, delete it.
     {
-        using FnInit = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, bool, void**);
-        using FnCreate = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, void**);
-        using FnWrite = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, const uint8_t*, size_t);
-        using FnOne = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*);
-        using FnClose = void (SCARLETTX_GDK_CALLBACK*)(void*, void*);
-        using FnContainersByName = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, void*,
+        using FnInit = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, bool, void**);
+        using FnCreate = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, void**);
+        using FnWrite = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, const uint8_t*, size_t);
+        using FnOne = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*);
+        using FnClose = void (BLACKWALL_GDK_CALLBACK*)(void*, void*);
+        using FnContainersByName = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, void*,
                                                                          XGameSaveContainerInfoCallback*);
-        using FnBlobsByName = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, void*,
+        using FnBlobsByName = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, void*,
                                                                     XGameSaveBlobInfoCallback*);
-        using FnRead = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char**, uint32_t*, size_t,
+        using FnRead = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char**, uint32_t*, size_t,
                                                              XGameSaveBlob*);
-        using FnDelete = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*);
-        using FnOther = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
-        using FnAddAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uint32_t, XAsyncBlock*);
-        using FnAddResult = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, void**);
+        using FnDelete = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*);
+        using FnOther = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
+        using FnAddAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uint32_t, XAsyncBlock*);
+        using FnAddResult = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, void**);
 
         void* xuser = nullptr;
         CHECK(QueryApiImpl(&kGuid01ACD177, &kGuid01ACD177, &xuser) == XGR_S_OK);
@@ -585,8 +585,8 @@ int main() {
         }
 
         // XGameSaveGetRemainingQuotaAsync / Result (slots 8-9, offsets 0x40-0x48)
-        using FnQuotaAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XAsyncBlock*);
-        using FnQuotaRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, int64_t*);
+        using FnQuotaAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, XAsyncBlock*);
+        using FnQuotaRes = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, int64_t*);
         XAsyncBlock quota_blk{};
         CHECK(LoadVtableSlot<FnQuotaAsync>(save, 0x40)(save, provider, &quota_blk) == XGR_S_OK);
         int64_t async_quota = 0;
@@ -594,8 +594,8 @@ int main() {
               async_quota > 0);
 
         // XGameSaveDeleteContainerAsync / Result (slots 11-12, offsets 0x58-0x60)
-        using FnDeleteAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, XAsyncBlock*);
-        using FnDeleteRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*);
+        using FnDeleteAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, XAsyncBlock*);
+        using FnDeleteRes = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*);
         void* tmp_container = nullptr;
         CHECK(LoadVtableSlot<FnCreate>(save, 0x80)(save, provider, "tmp_async_del", &tmp_container) == XGR_S_OK);
         LoadVtableSlot<FnClose>(save, 0x88)(save, tmp_container);
@@ -619,12 +619,12 @@ int main() {
     // interface id a later GDK asks for. The title gets a folder and uses
     // ordinary file I/O in it.
     {
-        using FnAddAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uint32_t, XAsyncBlock*);
-        using FnAddResult = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, void**);
-        using FnFolderAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, XAsyncBlock*);
-        using FnFolderResult = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, char*);
-        using FnQuota = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, int64_t*);
-        using FnClose = void (SCARLETTX_GDK_CALLBACK*)(void*, void*);
+        using FnAddAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uint32_t, XAsyncBlock*);
+        using FnAddResult = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, void**);
+        using FnFolderAsync = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, XAsyncBlock*);
+        using FnFolderResult = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, char*);
+        using FnQuota = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, int64_t*);
+        using FnClose = void (BLACKWALL_GDK_CALLBACK*)(void*, void*);
         const XGameResult kGsBufferTooSmall = static_cast<XGameResult>(0x80830007u);
         const XGameResult kPending = static_cast<XGameResult>(0x8000000Au);
 
@@ -706,7 +706,7 @@ int main() {
 
     // {E349BD1A} also answers the id a later GDK asks for.
     {
-        using FnGetString = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, size_t, char*, size_t*);
+        using FnGetString = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, size_t, char*, size_t*);
         void* system = nullptr;
         CHECK(QueryApiImpl(&kGuidE349BD1A, &kGuid67CE4BFC, &system) == XGR_S_OK);
         CHECK(system != nullptr);
@@ -719,7 +719,7 @@ int main() {
 
     // {8836FE87}: one method at +0x18, taking the public feature number.
     {
-        using FnFeature = bool (SCARLETTX_GDK_CALLBACK*)(void*, uint32_t);
+        using FnFeature = bool (BLACKWALL_GDK_CALLBACK*)(void*, uint32_t);
         void* feature = nullptr;
         CHECK(QueryApiImpl(&kGuid8836FE87, &kGuid8836FE87, &feature) == XGR_S_OK);
         CHECK(feature != nullptr);
@@ -731,7 +731,7 @@ int main() {
 
     // {BBFBDCC7}: XGameEventWrite at +0x18 accepts an event for a user.
     {
-        using FnWrite = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, const char*, const char*,
+        using FnWrite = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, const char*, const char*, const char*,
                                                               const char*, const char*);
         void* events = nullptr;
         CHECK(QueryApiImpl(&kGuidBBFBDCC7, &kGuidBBFBDCC7, &events) == XGR_S_OK);
@@ -746,10 +746,10 @@ int main() {
     // {AF406016}: XPackage through its later interface id: the user locale at
     // +0x58, package enumeration at +0x118, install notifications at +0x120.
     {
-        using FnLocale = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, size_t, char*);
-        using FnEnumerate = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uint32_t, uint32_t, void*, void*);
-        using FnRegister = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, void*, void*, uint64_t*);
-        using FnOther = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
+        using FnLocale = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, size_t, char*);
+        using FnEnumerate = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uint32_t, uint32_t, void*, void*);
+        using FnRegister = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, void*, void*, uint64_t*);
+        using FnOther = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
         const XGameResult kTooSmall = static_cast<XGameResult>(0x8007007Au);
         auto set_env = [](const char* name, const std::string& value) {
 #if defined(_WIN32)
@@ -770,8 +770,8 @@ int main() {
         char locale[85] = {};
 
         // Without a package the host's own locale name comes back.
-        set_env("SCARLETTX_LOCALE", "");
-        set_env("SCARLETTX_PACKAGE_ROOT", "");
+        set_env("BLACKWALL_LOCALE", "");
+        set_env("BLACKWALL_PACKAGE_ROOT", "");
         CHECK(locale_of(package, sizeof(locale), locale) == XGR_S_OK);
         const std::string host_locale = locale;
         const std::string host_language = host_locale.substr(0, host_locale.find('-'));
@@ -789,7 +789,7 @@ int main() {
         const std::string other_region = host_language + "-ZZ";
         std::string shouted = host_locale;
         for (char& c : shouted) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        set_env("SCARLETTX_PACKAGE_ROOT", package_root.string());
+        set_env("BLACKWALL_PACKAGE_ROOT", package_root.string());
         declare("<Resource Language=\"qq-QQ\" />\n<Resource Language=\"" + other_region + "\" />\n");
         CHECK(locale_of(package, sizeof(locale), locale) == XGR_S_OK && locale == other_region);
         declare("<Resource Language=\"qq-QQ\" />\n<Resource Language=\"xx-XX\" />\n");
@@ -798,11 +798,11 @@ int main() {
                 "\" />\n<Resource\n  Language='" + shouted + "' />\n");
         CHECK(locale_of(package, sizeof(locale), locale) == XGR_S_OK && locale == shouted);
 
-        // SCARLETTX_LOCALE is reported as it is.
-        set_env("SCARLETTX_LOCALE", "pt-BR");
+        // BLACKWALL_LOCALE is reported as it is.
+        set_env("BLACKWALL_LOCALE", "pt-BR");
         CHECK(locale_of(package, sizeof(locale), locale) == XGR_S_OK && std::strcmp(locale, "pt-BR") == 0);
-        set_env("SCARLETTX_LOCALE", "");
-        set_env("SCARLETTX_PACKAGE_ROOT", "");
+        set_env("BLACKWALL_LOCALE", "");
+        set_env("BLACKWALL_PACKAGE_ROOT", "");
 
         // No add-on content is installed, and nothing gets installed later.
         int calls = 0;
@@ -815,7 +815,7 @@ int main() {
         CHECK(token != 0);
         CHECK(LoadVtableSlot<FnRegister>(package, 0x120)(package, nullptr, nullptr, nullptr, &token) ==
               XGR_E_INVALIDARG);
-        using FnPkgUnregister = bool (SCARLETTX_GDK_CALLBACK*)(void*, uint64_t, bool);
+        using FnPkgUnregister = bool (BLACKWALL_GDK_CALLBACK*)(void*, uint64_t, bool);
         CHECK(LoadVtableSlot<FnPkgUnregister>(package, 0x128)(package, token, true));
         CHECK(!LoadVtableSlot<FnPkgUnregister>(package, 0x128)(package, 0, true));
 

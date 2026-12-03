@@ -1,5 +1,5 @@
-#define SCARLETTX_BUILDING_XBOX_BVH 1
-#include "scarlettx/gpu/d3d12_xs_abi.h"
+#define BLACKWALL_BUILDING_XBOX_BVH 1
+#include "blackwall/gpu/d3d12_xs_abi.h"
 
 #include <algorithm>
 #include <cstring>
@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "scarlettx/gpu/rt_bvh.h"
+#include "blackwall/gpu/rt_bvh.h"
 
 namespace {
 
@@ -17,13 +17,13 @@ uint64_t AlignUp(uint64_t v, uint64_t align) {
 }
 
 struct BlasEntry {
-    std::vector<scarlettx::RtTriangle> triangles;
+    std::vector<blackwall::RtTriangle> triangles;
     uint32_t build_flags = 0;
-    scarlettx::BvhAccelerationStructure bvh;
+    blackwall::BvhAccelerationStructure bvh;
 };
 
 struct TlasEntry {
-    scarlettx::BvhAccelerationStructure bvh;
+    blackwall::BvhAccelerationStructure bvh;
 };
 
 std::mutex g_bvh_mutex;
@@ -31,12 +31,12 @@ uint64_t g_next_bvh_handle = 0xB7000001ull;
 std::unordered_map<uint64_t, BlasEntry> g_blas_map;
 std::unordered_map<uint64_t, std::unique_ptr<TlasEntry>> g_tlas_map;
 
-std::vector<scarlettx::RtTriangle> ConvertTriangles(const SCARLETT_BVH_TRIANGLE* tris, uint32_t count) {
-    std::vector<scarlettx::RtTriangle> out;
+std::vector<blackwall::RtTriangle> ConvertTriangles(const SCARLETT_BVH_TRIANGLE* tris, uint32_t count) {
+    std::vector<blackwall::RtTriangle> out;
     out.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         const auto& src = tris[i];
-        scarlettx::RtTriangle tri{};
+        blackwall::RtTriangle tri{};
         tri.v0 = {src.v0[0], src.v0[1], src.v0[2]};
         tri.v1 = {src.v1[0], src.v1[1], src.v1[2]};
         tri.v2 = {src.v2[0], src.v2[1], src.v2[2]};
@@ -89,7 +89,7 @@ int32_t XboxBvhUpdateBlas(uint64_t blas_handle, const SCARLETT_BVH_BUILD_DESC* d
         return -1;
     }
     auto new_tris = ConvertTriangles(desc->Triangles, desc->TriangleCount);
-    scarlettx::BvhAccelerationStructure rebuilt;
+    blackwall::BvhAccelerationStructure rebuilt;
     auto st = rebuilt.Build(new_tris);
     if (!st.ok()) {
         return static_cast<int32_t>(st.code);
@@ -112,7 +112,7 @@ int32_t XboxBvhBuildTlas(const uint64_t* blas_handles,
         return -1;
     }
 
-    std::vector<scarlettx::RtTriangle> combined;
+    std::vector<blackwall::RtTriangle> combined;
     {
         std::lock_guard<std::mutex> lock(g_bvh_mutex);
         for (uint32_t i = 0; i < blas_count; ++i) {
@@ -144,7 +144,7 @@ int32_t XboxBvhGetStats(uint64_t handle, SCARLETT_BVH_STATS* out_stats) {
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_bvh_mutex);
-    const scarlettx::BvhAccelerationStructure* bvh = nullptr;
+    const blackwall::BvhAccelerationStructure* bvh = nullptr;
     if (auto it = g_tlas_map.find(handle); it != g_tlas_map.end()) {
         bvh = &it->second->bvh;
     } else if (auto bit = g_blas_map.find(handle); bit != g_blas_map.end()) {
@@ -178,13 +178,13 @@ int32_t XboxBvhTraceSingleRay(uint64_t tlas_handle,
         return -2;
     }
 
-    scarlettx::RtRay r{};
+    blackwall::RtRay r{};
     r.origin = {ray->Origin[0], ray->Origin[1], ray->Origin[2]};
     r.direction = {ray->Direction[0], ray->Direction[1], ray->Direction[2]};
     r.t_min = ray->TMin;
     r.t_max = ray->TMax;
 
-    scarlettx::RtHit hit{};
+    blackwall::RtHit hit{};
     if (it->second->bvh.TraceRay(r, hit, nullptr)) {
         out_hit->Hit = 1;
         out_hit->TriangleIndex = hit.triangle_index;
@@ -210,7 +210,7 @@ int32_t XboxBvhDispatchRays(uint64_t tlas_handle,
         return -2;
     }
 
-    scarlettx::RtDispatchParams params{};
+    blackwall::RtDispatchParams params{};
     params.width = desc->Width;
     params.height = desc->Height;
     params.camera_pos = {desc->CameraPos[0], desc->CameraPos[1], desc->CameraPos[2]};
@@ -218,7 +218,7 @@ int32_t XboxBvhDispatchRays(uint64_t tlas_handle,
     params.light_pos = {desc->LightPos[0], desc->LightPos[1], desc->LightPos[2]};
     params.max_bounces = desc->MaxBounces;
 
-    scarlettx::FrameBufferRgba8 fb;
+    blackwall::FrameBufferRgba8 fb;
     auto st = it->second->bvh.RenderScene(params, fb, nullptr);
     if (!st.ok()) {
         return static_cast<int32_t>(st.code);

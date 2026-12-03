@@ -1,4 +1,4 @@
-#include "scarlettx/kernel/xmemory.h"
+#include "blackwall/kernel/xmemory.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -11,7 +11,7 @@
 #include <windows.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -278,4 +278,4 @@ size_t UnifiedMemoryManager::ActivePhysicalCount() const {
     return physical_.size();
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

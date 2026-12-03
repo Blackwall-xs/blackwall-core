@@ -1,11 +1,11 @@
-#include "scarlettx/loader/pe_loader.h"
+#include "blackwall/loader/pe_loader.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <fstream>
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -276,4 +276,4 @@ Status InspectPeFile(const std::string& pe_path,
     return Status::Ok();
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

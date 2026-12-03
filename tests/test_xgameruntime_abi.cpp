@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-#include "scarlettx/gdk/xgameruntime_abi.h"
+#include "blackwall/gdk/xgameruntime_abi.h"
 
 #define CHECK(cond)                                                            \
   do {                                                                         \
@@ -32,7 +32,7 @@ std::atomic<int> g_term_cb_hits{0};
 std::atomic<int> g_custom_allocs{0};
 std::atomic<int> g_custom_frees{0};
 
-void SCARLETTX_GDK_CALLBACK ManualWorkCb(void *ctx, bool canceled) {
+void BLACKWALL_GDK_CALLBACK ManualWorkCb(void *ctx, bool canceled) {
   if (!canceled && ctx) {
     auto *val = static_cast<int *>(ctx);
     *val += 10;
@@ -40,22 +40,22 @@ void SCARLETTX_GDK_CALLBACK ManualWorkCb(void *ctx, bool canceled) {
   }
 }
 
-void SCARLETTX_GDK_CALLBACK DelayedWorkCb(void * /*ctx*/, bool canceled) {
+void BLACKWALL_GDK_CALLBACK DelayedWorkCb(void * /*ctx*/, bool canceled) {
   if (!canceled) {
     g_delayed_hits.fetch_add(1);
   }
 }
 
-void SCARLETTX_GDK_CALLBACK MonitorCb(void * /*ctx*/, XTaskQueueHandle /*q*/,
+void BLACKWALL_GDK_CALLBACK MonitorCb(void * /*ctx*/, XTaskQueueHandle /*q*/,
                                       XTaskQueuePort /*port*/) {
   g_monitor_hits.fetch_add(1);
 }
 
-void SCARLETTX_GDK_CALLBACK TerminatedCb(void * /*ctx*/) {
+void BLACKWALL_GDK_CALLBACK TerminatedCb(void * /*ctx*/) {
   g_term_cb_hits.fetch_add(1);
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK AsyncWorkFn(XAsyncBlock *block) {
+XGameResult BLACKWALL_GDK_CALLBACK AsyncWorkFn(XAsyncBlock *block) {
   g_async_work_hits.fetch_add(1);
   if (block && block->context) {
     *static_cast<int *>(block->context) = 42;
@@ -63,11 +63,11 @@ XGameResult SCARLETTX_GDK_CALLBACK AsyncWorkFn(XAsyncBlock *block) {
   return XGR_S_OK;
 }
 
-void SCARLETTX_GDK_CALLBACK AsyncCompletionFn(XAsyncBlock * /*block*/) {
+void BLACKWALL_GDK_CALLBACK AsyncCompletionFn(XAsyncBlock * /*block*/) {
   g_async_comp_hits.fetch_add(1);
 }
 
-bool SCARLETTX_GDK_CALLBACK EnumContainersCb(const XGameSaveContainerInfo *info,
+bool BLACKWALL_GDK_CALLBACK EnumContainersCb(const XGameSaveContainerInfo *info,
                                              void *ctx) {
   auto *names = static_cast<std::vector<std::string> *>(ctx);
   if (info && info->name) {
@@ -76,7 +76,7 @@ bool SCARLETTX_GDK_CALLBACK EnumContainersCb(const XGameSaveContainerInfo *info,
   return true;
 }
 
-bool SCARLETTX_GDK_CALLBACK EnumBlobsCb(const XGameSaveBlobInfo *info,
+bool BLACKWALL_GDK_CALLBACK EnumBlobsCb(const XGameSaveBlobInfo *info,
                                         void *ctx) {
   auto *names = static_cast<std::vector<std::string> *>(ctx);
   if (info && info->name) {
@@ -90,7 +90,7 @@ struct ReentrantEnum {
   int quota_calls = 0;
 };
 
-bool SCARLETTX_GDK_CALLBACK
+bool BLACKWALL_GDK_CALLBACK
 ReentrantContainersCb(const XGameSaveContainerInfo * /*info*/, void *ctx) {
   auto *reentrant = static_cast<ReentrantEnum *>(ctx);
   int64_t quota = 0;
@@ -100,7 +100,7 @@ ReentrantContainersCb(const XGameSaveContainerInfo * /*info*/, void *ctx) {
   return true;
 }
 
-bool SCARLETTX_GDK_CALLBACK ReentrantBlobsCb(const XGameSaveBlobInfo * /*info*/,
+bool BLACKWALL_GDK_CALLBACK ReentrantBlobsCb(const XGameSaveBlobInfo * /*info*/,
                                              void *ctx) {
   auto *reentrant = static_cast<ReentrantEnum *>(ctx);
   int64_t quota = 0;
@@ -110,12 +110,12 @@ bool SCARLETTX_GDK_CALLBACK ReentrantBlobsCb(const XGameSaveBlobInfo * /*info*/,
   return true;
 }
 
-void *SCARLETTX_GDK_CALLBACK CustomAlloc(size_t sz, uint64_t attr) {
+void *BLACKWALL_GDK_CALLBACK CustomAlloc(size_t sz, uint64_t attr) {
   g_custom_allocs.fetch_add(1);
   return XMemAllocDefault(sz, attr);
 }
 
-void SCARLETTX_GDK_CALLBACK CustomFree(void *ptr, uint64_t attr) {
+void BLACKWALL_GDK_CALLBACK CustomFree(void *ptr, uint64_t attr) {
   g_custom_frees.fetch_add(1);
   XMemFreeDefault(ptr, attr);
 }
@@ -125,15 +125,15 @@ void SCARLETTX_GDK_CALLBACK CustomFree(void *ptr, uint64_t attr) {
 int main() {
   // Isolate GameSave directory for this test run.
   namespace fs = std::filesystem;
-  fs::path sandbox = fs::temp_directory_path() / "scarlettx_test_gamesave_abi";
+  fs::path sandbox = fs::temp_directory_path() / "blackwall_test_gamesave_abi";
   // Nested so that a name escaping the save root still lands in the sandbox.
   fs::path save_root = sandbox / "a" / "b" / "saves";
   std::error_code ec;
   fs::remove_all(sandbox, ec);
 #if defined(_WIN32)
-  _putenv_s("SCARLETTX_SAVE_ROOT", save_root.string().c_str());
+  _putenv_s("BLACKWALL_SAVE_ROOT", save_root.string().c_str());
 #else
-  setenv("SCARLETTX_SAVE_ROOT", save_root.string().c_str(), 1);
+  setenv("BLACKWALL_SAVE_ROOT", save_root.string().c_str(), 1);
 #endif
 
   // 1. Runtime init + feature probes + title ID
@@ -333,7 +333,7 @@ int main() {
   XGameSaveUpdateHandle update = nullptr;
   CHECK(XGameSaveCreateUpdate(container, "Slot 0", &update) == XGR_S_OK &&
         update != nullptr);
-  const std::string payload = "ScarlettX_SaveData_v1_HP=100_LV=99";
+  const std::string payload = "Blackwall_SaveData_v1_HP=100_LV=99";
   CHECK(XGameSaveSubmitBlobWrite(
             update, "profile.dat",
             reinterpret_cast<const uint8_t *>(payload.data()),

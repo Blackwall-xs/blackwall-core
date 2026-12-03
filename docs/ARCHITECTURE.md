@@ -1,12 +1,12 @@
 # Blackwall Architecture
 
-Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9 Game Core) high-level emulation (HLE) runner, adapted from the ScarlettX base under GPL-3.0-or-later.
+Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9 Game Core) high-level emulation (HLE) runner, adapted from the Blackwall base under GPL-3.0-or-later.
 
 ## 1. Repository Layout
 
 | Directory | Purpose |
 |---|---|
-| `include/scarlettx/` | Public C ABI headers (`gdk/`, `gpu/`, `audio/`, `input/`, `io/`, `middleware/`, `net/`) and internal C++ headers (`core/`, `kernel/`, `loader/`, `runtime/`) |
+| `include/blackwall/` | Public C ABI headers (`gdk/`, `gpu/`, `audio/`, `input/`, `io/`, `middleware/`, `net/`) and internal C++ headers (`core/`, `kernel/`, `loader/`, `runtime/`) |
 | `src/core/` | Config, status codes (`Status`), and shared types |
 | `src/loader/` | `MicrosoftGame.Config` parser, `PackageVfs`, unencrypted `.xvd` parser, PE32+ parser (`pe_loader`), in-process PE mapper (`pe_mapper`), `guest_modules`, and x64 auto-stub thunks (`stub_thunk`) |
 | `src/kernel/` | `xmemory` (aligned virtual allocations), `xruntime`, `xstorage` |
@@ -23,11 +23,11 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 
 ## 3. GDK Runtime & `QueryApiImpl` (`xgameruntime`)
 
-`xgameruntime.dll` implements both direct C ABI exports (`include/scarlettx/gdk/xgameruntime_abi.h`) and guest-facing COM vtable objects returned by `QueryApiImpl` (`src/shims/xgr_api_tables.cpp`):
+`xgameruntime.dll` implements both direct C ABI exports (`include/blackwall/gdk/xgameruntime_abi.h`) and guest-facing COM vtable objects returned by `QueryApiImpl` (`src/shims/xgr_api_tables.cpp`):
 
 * **Async & Task Queues (`xgr_task_queue.cpp`)**: `XTaskQueue` supports `Manual`, `ThreadPool`, and `SerializedThreadPool` dispatch modes across `Work` and `Completion` ports, delayed callbacks, and termination callbacks. HLE async operations (`BeginHleAsync` / `CompleteHleAsync` / `HleAsyncState`) attach payloads (`result_payload`) or handles (`result_handle`) to `XAsyncBlock` until consumed by `*Result()`.
 * **User & Identity (`{01ACD177}`, `{CEF4FAC0}`)**: Full 37-slot `XUser` table and C exports — handle refcounting (`XUserAdd*`, `DuplicateHandle`, `CloseHandle`, `Compare`), `FindUserById`/`LocalId`, gamertag components, synthetic 1×1 PNG gamer picture (`XUserGetGamerPicture*`), deterministic offline `XBL3.0` tokens/signatures (`XUserGetTokenAndSignature*` UTF-8 & UTF-16), privilege/issue UI resolution, change-event tokens, and sign-out deferrals.
-* **Persistent Save Storage (`{704C3F58}`)**: 33-slot `XGameSave` + `XGameSaveFiles` table backed by host directories (`%TEMP%\scarlettx_saves` or `SCARLETTX_SAVE_ROOT`), supporting sync/async provider init, container create/delete/enumerate, blob read/write/delete, and quota tracking.
+* **Persistent Save Storage (`{704C3F58}`)**: 33-slot `XGameSave` + `XGameSaveFiles` table backed by host directories (`%TEMP%\blackwall_saves` or `BLACKWALL_SAVE_ROOT`), supporting sync/async provider init, container create/delete/enumerate, blob read/write/delete, and quota tracking.
 * **Memory & Threading**: `XMemAlloc`/`XMemFree` hooks, `XMemVirtualAlloc`/`Free` (supporting 4 KB, 64 KB `0x20400000`, 2 MB `0x20000000`, and `MEM_GRAPHICS` `0x10000000`), `UnifiedMemoryManager` physical-virtual aliasing (`AllocatePhysical`, `FreePhysical`, `MapVirtual`, `UnmapVirtual` via Win32 `CreateFileMappingW`/`MapViewOfFile` for 64 KB / 4 MB pages), and `XThread` time-sensitive state.
 
 ## 4. Graphics, Shaders & Audio

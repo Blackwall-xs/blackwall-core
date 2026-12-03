@@ -2,25 +2,25 @@
 #include <filesystem>
 #include <iostream>
 
-#include "scarlettx/gpu/rt_bvh.h"
+#include "blackwall/gpu/rt_bvh.h"
 
 int main() {
-    auto scene = scarlettx::BuildDefaultRtTestScene();
+    auto scene = blackwall::BuildDefaultRtTestScene();
     SX_REQUIRE(scene.size() == 12);
 
-    scarlettx::BvhAccelerationStructure bvh;
+    blackwall::BvhAccelerationStructure bvh;
     auto st = bvh.Build(scene);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(bvh.TriangleCount() == 12);
     SX_REQUIRE(bvh.NodeCount() > 1);
 
-    scarlettx::RtDispatchParams params{};
+    blackwall::RtDispatchParams params{};
     params.width = 160;
     params.height = 120;
     params.max_bounces = 2;
 
-    scarlettx::FrameBufferRgba8 frame1;
-    scarlettx::RtStats stats1{};
+    blackwall::FrameBufferRgba8 frame1;
+    blackwall::RtStats stats1{};
     st = bvh.RenderScene(params, frame1, &stats1);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(stats1.primary_rays == 160u * 120u);
@@ -30,14 +30,14 @@ int main() {
     SX_REQUIRE(stats1.triangle_tests > 0);
 
     // Determinism check: second RT dispatch must produce identical pixel hash.
-    scarlettx::FrameBufferRgba8 frame2;
+    blackwall::FrameBufferRgba8 frame2;
     st = bvh.RenderScene(params, frame2, nullptr);
     SX_REQUIRE(st.ok());
     const uint64_t h1 = frame1.ComputeFnv1aHash();
     const uint64_t h2 = frame2.ComputeFnv1aHash();
     SX_REQUIRE(h1 == h2);
 
-    const auto ppm_path = std::filesystem::path(SCARLETTX_BINARY_DIR) / "test_rt_pipeline_frame.ppm";
+    const auto ppm_path = std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_rt_pipeline_frame.ppm";
     SX_REQUIRE(frame1.WritePpm(ppm_path.string()).ok());
     SX_REQUIRE(std::filesystem::exists(ppm_path));
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate ScarlettX's Status dashboard (variant E: purple GitHub contribution graph).
+"""Generate Blackwall's Status dashboard (variant E: purple GitHub contribution graph).
 
 Inspects the actual C++ headers, shim exports, and CTest targets in the repo so
 the reported API counts and subsystem progress reflect real implemented code.
 Outputs:
   - docs/status.svg   (fixed 900px GitHub-dark purple contribution graph SVG)
   - docs/status.html  (responsive standalone HTML matching the same design DNA)
-  - README.md         (auto-updated status section between SCARLETTX_STATUS markers)
+  - README.md         (auto-updated status section between BLACKWALL_STATUS markers)
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Design DNA: ScarlettX Status, variant E (purple)
+# Design DNA: Blackwall Status, variant E (purple)
 BG = "#0d1117"
 BORDER = "#30363d"
 BORDER_STRONG = "#3d444d"
@@ -137,61 +137,61 @@ SCREENSHOTS = [
 
 
 def collect_metrics() -> tuple[list[Subsystem], int, int]:
-    xgr_hdr = ROOT / "include/scarlettx/gdk/xgameruntime_abi.h"
-    d3d_hdr = ROOT / "include/scarlettx/gpu/d3d12_xs_abi.h"
-    xg_hdr = ROOT / "include/scarlettx/gpu/xg_xs_abi.h"
-    acp_hdr = ROOT / "include/scarlettx/audio/acphal_abi.h"
-    ds_hdr = ROOT / "include/scarlettx/io/dstorage_abi.h"
-    xa_hdr = ROOT / "include/scarlettx/audio/xaudio2_abi.h"
-    gi_hdr = ROOT / "include/scarlettx/input/gameinput_abi.h"
-    bink_hdr = ROOT / "include/scarlettx/middleware/bink2_abi.h"
-    ffx_hdr = ROOT / "include/scarlettx/middleware/ffx_abi.h"
-    hc_hdr = ROOT / "include/scarlettx/net/httpclient_abi.h"
-    curl_hdr = ROOT / "include/scarlettx/net/xcurl_abi.h"
+    xgr_hdr = ROOT / "include/blackwall/gdk/xgameruntime_abi.h"
+    d3d_hdr = ROOT / "include/blackwall/gpu/d3d12_xs_abi.h"
+    xg_hdr = ROOT / "include/blackwall/gpu/xg_xs_abi.h"
+    acp_hdr = ROOT / "include/blackwall/audio/acphal_abi.h"
+    ds_hdr = ROOT / "include/blackwall/io/dstorage_abi.h"
+    xa_hdr = ROOT / "include/blackwall/audio/xaudio2_abi.h"
+    gi_hdr = ROOT / "include/blackwall/input/gameinput_abi.h"
+    bink_hdr = ROOT / "include/blackwall/middleware/bink2_abi.h"
+    ffx_hdr = ROOT / "include/blackwall/middleware/ffx_abi.h"
+    hc_hdr = ROOT / "include/blackwall/net/httpclient_abi.h"
+    curl_hdr = ROOT / "include/blackwall/net/xcurl_abi.h"
     cmake_txt = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8", errors="ignore")
 
     test_count = (
-        len(re.findall(r"\bscarlettx_add_test\(", cmake_txt))
+        len(re.findall(r"\bblackwall_add_test\(", cmake_txt))
         + len(re.findall(r"\badd_test\(", cmake_txt))
         - 1
     )
 
     xruntime_cnt = (
-        count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "XGameRuntime")
-        + count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "XGameGet")
-        + count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "XError")
-        + count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "InitializeApiImpl")
-        + count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "UninitializeApiImpl")
-        + count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "QueryApiImpl")
+        count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XGameRuntime")
+        + count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XGameGet")
+        + count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XError")
+        + count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "InitializeApiImpl")
+        + count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "UninitializeApiImpl")
+        + count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "QueryApiImpl")
     )
-    xtask_cnt = count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "XTaskQueue")
-    xasync_cnt = count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "XAsync")
-    xsystem_cnt = count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "XSystem")
-    xuser_cnt = count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "XUser")
-    xgamesave_cnt = count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "XGameSave")
-    xmem_cnt = count_exported_symbols(xgr_hdr, "SCARLETTX_XGR_API", "XMem") + count_exported_symbols(
-        xgr_hdr, "SCARLETTX_XGR_API", "XThread"
+    xtask_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XTaskQueue")
+    xasync_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XAsync")
+    xsystem_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XSystem")
+    xuser_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XUser")
+    xgamesave_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XGameSave")
+    xmem_cnt = count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XMem") + count_exported_symbols(
+        xgr_hdr, "BLACKWALL_XGR_API", "XThread"
     )
 
     d3d_cnt = (
-        count_exported_symbols(d3d_hdr, "SCARLETTX_D3D12_API", "D3D12")
-        + count_exported_symbols(xg_hdr, "SCARLETTX_XG_API", "XG")
+        count_exported_symbols(d3d_hdr, "BLACKWALL_D3D12_API", "D3D12")
+        + count_exported_symbols(xg_hdr, "BLACKWALL_XG_API", "XG")
     )
-    bvh_cnt = count_exported_symbols(d3d_hdr, "SCARLETTX_BVH_API", "XboxBvh")
-    ds_cnt = count_exported_symbols(ds_hdr, "SCARLETTX_DSTORAGE_API", "DStorage")
+    bvh_cnt = count_exported_symbols(d3d_hdr, "BLACKWALL_BVH_API", "XboxBvh")
+    ds_cnt = count_exported_symbols(ds_hdr, "BLACKWALL_DSTORAGE_API", "DStorage")
     xa_cnt = (
-        count_exported_symbols(xa_hdr, "SCARLETTX_XAUDIO2_API", "XAudio2")
-        + count_exported_symbols(xa_hdr, "SCARLETTX_XAUDIO2_API", "Xma2")
-        + count_exported_symbols(acp_hdr, "SCARLETTX_ACP_API", "Apu")
-        + count_exported_symbols(acp_hdr, "SCARLETTX_ACP_API", "AcpHal")
+        count_exported_symbols(xa_hdr, "BLACKWALL_XAUDIO2_API", "XAudio2")
+        + count_exported_symbols(xa_hdr, "BLACKWALL_XAUDIO2_API", "Xma2")
+        + count_exported_symbols(acp_hdr, "BLACKWALL_ACP_API", "Apu")
+        + count_exported_symbols(acp_hdr, "BLACKWALL_ACP_API", "AcpHal")
     )
-    gi_cnt = count_exported_symbols(gi_hdr, "SCARLETTX_GAMEINPUT_API", "GameInput")
-    bink_cnt = count_exported_symbols(bink_hdr, "SCARLETTX_BINK2_API", "Bink")
-    ffx_cnt = count_exported_symbols(ffx_hdr, "SCARLETTX_FFX_LOADER_API", "ffx") + count_exported_symbols(
-        ffx_hdr, "SCARLETTX_FFX_UPSCALER_API", "ffx"
+    gi_cnt = count_exported_symbols(gi_hdr, "BLACKWALL_GAMEINPUT_API", "GameInput")
+    bink_cnt = count_exported_symbols(bink_hdr, "BLACKWALL_BINK2_API", "Bink")
+    ffx_cnt = count_exported_symbols(ffx_hdr, "BLACKWALL_FFX_LOADER_API", "ffx") + count_exported_symbols(
+        ffx_hdr, "BLACKWALL_FFX_UPSCALER_API", "ffx"
     )
-    hc_cnt = count_exported_symbols(hc_hdr, "SCARLETTX_HC_API", "HC")
-    curl_cnt = count_exported_symbols(curl_hdr, "SCARLETTX_XCURL_API", "curl_")
+    hc_cnt = count_exported_symbols(hc_hdr, "BLACKWALL_HC_API", "HC")
+    curl_cnt = count_exported_symbols(curl_hdr, "BLACKWALL_XCURL_API", "curl_")
 
     total_exports = (
         xruntime_cnt
@@ -896,7 +896,7 @@ def render_markdown_status(
 
     sorted_subs = sorted(subsystems, key=lambda s: (-s.ratio, -s.implemented, s.name.lower()))
     rows = [
-        "<!-- SCARLETTX_STATUS_START -->",
+        "<!-- BLACKWALL_STATUS_START -->",
         "## Status",
         "",
         "![Blackwall Status](docs/status.svg)",
@@ -939,7 +939,7 @@ def render_markdown_status(
         "_Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; "
         "the test numbers are read from that tree's last `ctest` run._"
     )
-    rows.append("<!-- SCARLETTX_STATUS_END -->")
+    rows.append("<!-- BLACKWALL_STATUS_END -->")
     return "\n".join(rows)
 
 
@@ -1010,7 +1010,7 @@ def main() -> None:
     readme = readme_path.read_text(encoding="utf-8")
 
     marker_pat = re.compile(
-        r"<!-- SCARLETTX_STATUS_START -->.*?<!-- SCARLETTX_STATUS_END -->",
+        r"<!-- BLACKWALL_STATUS_START -->.*?<!-- BLACKWALL_STATUS_END -->",
         re.DOTALL,
     )
     if marker_pat.search(readme):
