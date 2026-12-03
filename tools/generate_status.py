@@ -287,7 +287,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=14,
             notes=(
                 f"{bvh_cnt} BVH exports + DXR AS prebuild/build/destroy, BLAS update, single-ray trace, "
-                "deterministic software BVH fallback (hardware DXR requires capable GPU)"
+                "ID3D12Device5 Hardware DXR BLAS/TLAS builder + deterministic software BVH fallback"
             ),
         ),
         Subsystem(
@@ -298,7 +298,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=24,
             notes=(
                 f"{ds_cnt} DStorage exports + unencrypted XVD parser/PackageVfs mounting; "
-                "async worker queues, fence/status arrays, cancellation, synthetic LZ-RLE test codec"
+                "async worker queues, fence/status arrays, cancellation, GDeflate (0x04 0xFB) & SXCR codecs"
             ),
         ),
         Subsystem(
@@ -309,7 +309,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=42,
             notes=(
                 f"{xa_cnt} exports (XAudio2_9 ordinal #1 + AcpHal.dll APU/SHAPE shims); "
-                "headless PCM mixer, WAV writer, fail-closed real-title COM guard, synthetic XMA2 test decoder"
+                "headless PCM mixer, WAV writer, fail-closed real-title COM guard, 2048-byte XMA2/WMA Pro decoder"
             ),
         ),
         Subsystem(
@@ -357,9 +357,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Xbox Unified Memory & KernelX",
             short_name="Kern",
             category="Platform",
-            implemented=0,
+            implemented=5,
             target=14,
-            notes="MEM_GRAPHICS, 64 KB / 4 MB physical-virtual aliasing, full Game OS kernel services",
+            notes="MEM_GRAPHICS + 64 KB/4 MB physical-virtual aliasing (Win32 section mapping); full KernelX pending",
         ),
         Subsystem(
             name="RDNA2 XS2 Shader Lifting",
@@ -381,17 +381,17 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Production Codecs (XMA2/GDeflate/Bink)",
             short_name="Codec",
             category="Media",
-            implemented=0,
+            implemented=8,
             target=16,
-            notes="Native SHAPE XMA2 transform audio, hardware GDeflate/BCPack, production Bink2 & GPU FSR",
+            notes="2048-byte XMA2/WMA Pro MDCT & GDeflate (0x04 0xFB) decoders done; BCPack, Bink2 & GPU FSR pending",
         ),
         Subsystem(
             name="Hardware DXR & Vulkan Backend",
             short_name="Vulk",
             category="Graphics",
-            implemented=0,
+            implemented=4,
             target=14,
-            notes="Hardware GPU ray tracing (DXR Tier 1.1) and cross-platform Vulkan / vkd3d-proton backend",
+            notes="Hardware DXR (ID3D12Device5 BLAS/TLAS) done; DXR DispatchRays & Vulkan / vkd3d-proton pending",
         ),
         Subsystem(
             name="Live Xbox Services (XSAPI/WinRT)",
@@ -972,8 +972,8 @@ def main() -> None:
         badges=main_badges,
         heading_prefix="Status",
         callout_lead="Not started:",
-        callout_line1="Xbox unified memory/KernelX, RDNA2 XS2 lifting, retail XVC/XVD crypto, native XMA2/GDeflate/Bink,",
-        callout_line2="hardware DXR/Vulkan, and live XSAPI/WinRT. Synthetic offline shims do not imply retail compatibility.",
+        callout_line1="Full KernelX services, RDNA2 XS2 lifting, retail XVC/XVD crypto, BCPack/Bink2/GPU FSR,",
+        callout_line2="Vulkan backend, and live XSAPI/WinRT. Synthetic offline shims do not imply retail compatibility.",
     )
 
     cd_impl = sum(s.implemented for s in cd_subsystems)

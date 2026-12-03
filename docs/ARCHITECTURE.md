@@ -28,14 +28,15 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 * **Async & Task Queues (`xgr_task_queue.cpp`)**: `XTaskQueue` supports `Manual`, `ThreadPool`, and `SerializedThreadPool` dispatch modes across `Work` and `Completion` ports, delayed callbacks, and termination callbacks. HLE async operations (`BeginHleAsync` / `CompleteHleAsync` / `HleAsyncState`) attach payloads (`result_payload`) or handles (`result_handle`) to `XAsyncBlock` until consumed by `*Result()`.
 * **User & Identity (`{01ACD177}`, `{CEF4FAC0}`)**: Full 37-slot `XUser` table and C exports — handle refcounting (`XUserAdd*`, `DuplicateHandle`, `CloseHandle`, `Compare`), `FindUserById`/`LocalId`, gamertag components, synthetic 1×1 PNG gamer picture (`XUserGetGamerPicture*`), deterministic offline `XBL3.0` tokens/signatures (`XUserGetTokenAndSignature*` UTF-8 & UTF-16), privilege/issue UI resolution, change-event tokens, and sign-out deferrals.
 * **Persistent Save Storage (`{704C3F58}`)**: 33-slot `XGameSave` + `XGameSaveFiles` table backed by host directories (`%TEMP%\scarlettx_saves` or `SCARLETTX_SAVE_ROOT`), supporting sync/async provider init, container create/delete/enumerate, blob read/write/delete, and quota tracking.
-* **Memory & Threading**: `XMemAlloc`/`XMemFree` hooks, `XMemVirtualAlloc`/`Free` (supporting 4 KB, 64 KB `0x20400000`, and 2 MB `0x20000000` alignments), and `XThread` time-sensitive state.
+* **Memory & Threading**: `XMemAlloc`/`XMemFree` hooks, `XMemVirtualAlloc`/`Free` (supporting 4 KB, 64 KB `0x20400000`, 2 MB `0x20000000`, and `MEM_GRAPHICS` `0x10000000`), `UnifiedMemoryManager` physical-virtual aliasing (`AllocatePhysical`, `FreePhysical`, `MapVirtual`, `UnmapVirtual` via Win32 `CreateFileMappingW`/`MapViewOfFile` for 64 KB / 4 MB pages), and `XThread` time-sensitive state.
 
 ## 4. Graphics, Shaders & Audio
 
-* **D3D12.X (`d3d12_xs_shim.cpp`, `d3d12_backend.cpp`)**: Wraps `ID3D12Device`, command queues (`0x2`/`0x10`), fences, descriptor heaps, root signatures, PSOs, resources, command lists, and `PresentX` frame pacing over PC D3D12 (hardware adapter `--gpu` or `--warp`).
+* **D3D12.X (`d3d12_xs_shim.cpp`, `d3d12_backend.cpp`)**: Wraps `ID3D12Device`, command queues (`0x2`/`0x10`), fences, descriptor heaps, root signatures, PSOs, resources, command lists (including `FlushPipelineX` UAV barrier at slot `67`/`69`), and `PresentX` frame pacing over PC D3D12 (hardware adapter `--gpu` or `--warp`), plus native `ID3D12Device5` Hardware DXR BLAS/TLAS acceleration-structure building with software BVH fallback (`rt_bvh.cpp`).
 * **Texture Layout (`xg_xs_shim.cpp`, `xg_layout.cpp`)**: Translates console swizzled layouts (including `4KB_S`) into host-compatible textures.
 * **Shaders (`shader_ir.cpp`)**: Parses DXIL/DXBC containers, strips Xbox-private chunks (`XBOX`/`XS2M`), and rejects precompiled RDNA2 `XS2` microcode cleanly until `XS2` → DXIL lifting is implemented.
-* **Audio (`xaudio2_shim.cpp`, `xaudio2_guest.cpp`, `acphal_shim.cpp`)**: Provides guest-facing `IXAudio2` and voice objects over host XAudio2 2.9 (or `xaudio2_null_output` headless PCM mixer) plus `AcpHal` APU/SHAPE shims.
+* **DirectStorage (`dstorage_shim.cpp`, `dstorage_guest.cpp`)**: Async worker queues, unencrypted `.xvd` reads, and `GDeflate` (`0x04 0xFB` `TileStream` 32-lane interleaved RFC 1951 DEFLATE) + `'SXCR'` decompression.
+* **Audio (`xaudio2_shim.cpp`, `xma2_decoder.cpp`, `xaudio2_guest.cpp`, `acphal_shim.cpp`)**: Provides guest-facing `IXAudio2` and voice objects over host XAudio2 2.9 (or `xaudio2_null_output` headless PCM mixer), production 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoding, and `AcpHal` APU/SHAPE shims.
 
 ## 5. Verification & Status Dashboard
 
