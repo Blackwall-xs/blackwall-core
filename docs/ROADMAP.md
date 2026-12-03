@@ -20,7 +20,7 @@ Tracking implementation tiers for the C++20/CMake Xbox Series X|S (Gen9) title r
 
 | Milestone | Scope | Status |
 |---|---|---|
-| **RDNA2 `XS2` → DXIL Shader Lifter** | `XS2` container parsing, GFX10/RDNA2 ISA decoding (`SOP*`, `VOP*`, `SMEM`, `MIMG`, `EXP`), IR structurizer, DXIL bitcode emitter (`src/gpu/shader_ir.cpp`) | **In Progress** |
+| **RDNA2 `XS2` → DXIL Shader Lifter** | Stages 1–5 done: `XDAT`/`XBCH`/`FSSM`/`FSPX` extraction (`rdna2_native`), GFX10/RDNA2 ISA & operand decoder (`rdna2_isa`), SSA IR (`rdna2_ir`), LLVM 3.7 bitcode & `PSV0`/`ISG1`/`OSG1` container (`dxil_bitcode`), `EXEC` tracking & `SMEM`/`MUBUF`/`MIMG` lowering (`rdna2_lifter`). Remaining: `dx.resources` metadata & `DXC` validator pass | **In Progress (63%)** |
 | **Hardware DXR `DispatchRays` & Shader Tables** | SBT binding, RTPSO state objects, and inline ray-query lowering | Pending |
 | **Full `KernelX` & Per-Title `d3d12_xs` Slots** | Additional undocumented `QueryApiImpl` / `d3d12_xs` slots discovered via `--trace` | Pending |
 | **Production `Bink2` & GPU `FSR`** | Native video/upscaler paths replacing deterministic offline shims | Pending |

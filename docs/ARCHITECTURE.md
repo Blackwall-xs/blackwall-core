@@ -11,7 +11,7 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 | `src/loader/` | `MicrosoftGame.Config` parser, `PackageVfs`, unencrypted `.xvd` parser, PE32+ parser (`pe_loader`), in-process PE mapper (`pe_mapper`), `guest_modules`, and x64 auto-stub thunks (`stub_thunk`) |
 | `src/kernel/` | `xmemory` (aligned virtual allocations), `xruntime`, `xstorage` |
 | `src/runtime/` | `emulator` orchestration and `virtual_drive` mapping |
-| `src/gpu/` | `d3d12_backend`, `xg_layout` (console swizzle/tiling), `shader_ir` (DXIL/DXBC parser & Xbox-chunk stripper), `rt_bvh` (acceleration structures + software BVH) |
+| `src/gpu/` | `d3d12_backend`, `xg_layout` (console swizzle/tiling), `shader_ir` (DXIL/DXBC/`XDAT`/`FSPX` parser & stripper), `rdna2_isa` / `rdna2_native` / `rdna2_ir` / `dxil_bitcode` / `rdna2_lifter` (RDNA2 `XS2` → DXIL lifter), `rt_bvh` (acceleration structures + software BVH) |
 | `src/shims/` | Guest-facing DLL shims (`xgameruntime`, `d3d12_xs`, `xg_xs`, `XboxBvhBuilder`, `dstorage`, `xcrdapi`, `AcpHal`, `xaudio2_9`, `GameInput`, `Bink2Scarlett`, `amd_fidelityfx_*_xbox`, `libHttpClient.GDK`, `XCurl`) |
 | `tests/` | 26 CTest unit/integration targets and synthetic Gen9 test titles (`hello_scarlett`, `rt_showcase`, `scarlett_arena`, `iat_probe`) |
 
@@ -34,7 +34,7 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 
 * **D3D12.X (`d3d12_xs_shim.cpp`, `d3d12_backend.cpp`)**: Wraps `ID3D12Device`, command queues (`0x2`/`0x10`), fences, descriptor heaps, root signatures, PSOs, resources, command lists (including `FlushPipelineX` UAV barrier at slot `67`/`69`), and `PresentX` frame pacing over PC D3D12 (hardware adapter `--gpu` or `--warp`), plus native `ID3D12Device5` Hardware DXR BLAS/TLAS acceleration-structure building with software BVH fallback (`rt_bvh.cpp`).
 * **Texture Layout (`xg_xs_shim.cpp`, `xg_layout.cpp`)**: Translates console swizzled layouts (including `4KB_S`) into host-compatible textures.
-* **Shaders (`shader_ir.cpp`)**: Parses DXIL/DXBC containers, strips Xbox-private chunks (`XBOX`/`XS2M`), and rejects precompiled RDNA2 `XS2` microcode cleanly until `XS2` → DXIL lifting is implemented.
+* **Shaders (`shader_ir.cpp`, `rdna2_*.cpp`, `dxil_bitcode.cpp`)**: Parses DXIL/DXBC/`XDAT`/`FSPX`/`XS2` containers, strips Xbox-private chunks (`XBOX`/`XS2M`), extracts `XBCH`/`FSSM` native programs, decodes GFX10/RDNA2 ISA & operands into SSA IR, and lifts `XS2`/`FSPX` shaders to LLVM 3.7 DXIL bitcode wrapped in `SFI0`/`ISG1`/`OSG1`/`PSV0`/`DXIL` DXBC containers.
 * **DirectStorage (`dstorage_shim.cpp`, `dstorage_guest.cpp`)**: Async worker queues, unencrypted `.xvd` reads, and `GDeflate` (`0x04 0xFB` `TileStream` 32-lane interleaved RFC 1951 DEFLATE) + `'SXCR'` decompression.
 * **Audio (`xaudio2_shim.cpp`, `xma2_decoder.cpp`, `xaudio2_guest.cpp`, `acphal_shim.cpp`)**: Provides guest-facing `IXAudio2` and voice objects over host XAudio2 2.9 (or `xaudio2_null_output` headless PCM mixer), production 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoding, and `AcpHal` APU/SHAPE shims.
 

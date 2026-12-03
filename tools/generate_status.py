@@ -365,9 +365,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="RDNA2 XS2 Shader Lifting",
             short_name="XS2",
             category="Graphics",
-            implemented=0,
+            implemented=10,
             target=16,
-            notes="Precompiled RDNA2/Scarlett GPU microcode lifting to PC DXIL or SPIR-V",
+            notes="GFX10/RDNA2 ISA + operands, XDAT/XBCH/FSSM/FSPX, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, EXEC & SMEM/MUBUF/MIMG lowering done; dx.resources & DXC validation pending",
         ),
         Subsystem(
             name="Retail XVC/XVD Crypto",
@@ -486,8 +486,8 @@ def render_svg(
     badges: list[tuple[str, str, str, bool]],
     heading_prefix: str = "Status",
     callout_lead: str = "Not started:",
-    callout_line1: str = "Xbox unified memory/KernelX, RDNA2 XS2 lifting, retail XVC/XVD crypto, native XMA2/GDeflate/Bink,",
-    callout_line2: str = "hardware DXR/Vulkan, and live XSAPI/WinRT. Synthetic offline shims do not imply retail compatibility.",
+    callout_line1: str = "Retail XVC/XVD crypto and live XSAPI/WinRT services; full KernelX, BCPack/Bink2/GPU FSR, Vulkan,",
+    callout_line2: str = "and full DXC validation are in progress. Synthetic offline shims do not imply retail compatibility.",
 ) -> str:
     W = 900
     PAD_X = 36
@@ -842,7 +842,7 @@ def render_html(subsystems: list[Subsystem], total_exports: int, tests_text: str
   <div class="list" id="list"></div>
   <div class="callout">
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1z" fill="none" stroke="{WARN}" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6v3.5M8 11.6v.4" stroke="{WARN}" stroke-width="1.5" stroke-linecap="round"/></svg>
-    <span><strong>Not started:</strong> Xbox unified memory/KernelX, RDNA2 XS2 lifting, retail XVC/XVD crypto, native XMA2/GDeflate/Bink, hardware DXR/Vulkan, and live XSAPI/WinRT.</span>
+    <span><strong>Not started (0%):</strong> Retail XVC/XVD crypto and live XSAPI/WinRT services. <strong>In progress:</strong> Full KernelX, RDNA2 DXC validation, BCPack/Bink2/GPU FSR, and Vulkan backend.</span>
   </div>
 </main>
 <script>
@@ -930,9 +930,9 @@ def render_markdown_status(
         )
     rows.append("")
     rows.append(
-        "> **Not started (0%):** Xbox unified memory (`MEM_GRAPHICS`) & full KernelX, precompiled RDNA2 `XS2` ISA lifting, "
-        "encrypted retail XVC/XVD decryption, production GDeflate/XMA2/Bink decoding, hardware DXR & Vulkan backend, "
-        "and live XSAPI/WinRT services. Passing synthetic tests do not imply commercial retail title execution."
+        "> **Not started (0%):** Encrypted retail XVC/XVD decryption and live XSAPI/WinRT services. "
+        "**In progress:** Full KernelX services, RDNA2 `dx.resources` & DXC validation, BCPack/Bink2/GPU FSR, and Vulkan backend. "
+        "Passing synthetic tests do not imply commercial retail title execution."
     )
     rows.append("")
     rows.append(
@@ -972,8 +972,8 @@ def main() -> None:
         badges=main_badges,
         heading_prefix="Status",
         callout_lead="Not started:",
-        callout_line1="Full KernelX services, RDNA2 XS2 lifting, retail XVC/XVD crypto, BCPack/Bink2/GPU FSR,",
-        callout_line2="Vulkan backend, and live XSAPI/WinRT. Synthetic offline shims do not imply retail compatibility.",
+        callout_line1="Retail XVC/XVD crypto and live XSAPI/WinRT services; full KernelX, RDNA2 DXC validation,",
+        callout_line2="BCPack/Bink2/GPU FSR, and Vulkan are in progress. Synthetic offline shims do not imply retail compatibility.",
     )
 
     cd_impl = sum(s.implemented for s in cd_subsystems)
