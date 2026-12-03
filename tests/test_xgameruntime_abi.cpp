@@ -482,6 +482,98 @@ int main() {
         XUserSignOutDeferralHandle deferral = nullptr;
         CHECK(XUserGetSignOutDeferral(&deferral) == XGR_S_OK && deferral != nullptr);
         XUserCloseSignOutDeferralHandle(deferral);
+
+        // Refcount & DuplicateHandle: closing one handle keeps the other valid
+        XUserHandle dup_user = nullptr;
+        CHECK(XUserDuplicateHandle(user, &dup_user) == XGR_S_OK && dup_user == user);
+        uint64_t dup_xuid = 0;
+        CHECK(XUserGetId(dup_user, &dup_xuid) == XGR_S_OK && dup_xuid == xuid);
+        XUserCloseHandle(dup_user);
+        CHECK(XSystemIsHandleValid(user));
+
+        // Gamertag component & insufficient-buffer / null-guard checks
+        size_t gt_used = 0;
+        CHECK(XUserGetGamertag(user, XUserGamertagComponent_UniqueModern, 0, nullptr, &gt_used) ==
+                  XGR_E_NOT_SUFFICIENT_BUFFER &&
+              gt_used > 1);
+        char tiny_gt[2]{};
+        CHECK(XUserGetGamertag(user, XUserGamertagComponent_UniqueModern, sizeof(tiny_gt), tiny_gt, &gt_used) ==
+              XGR_E_NOT_SUFFICIENT_BUFFER);
+        CHECK(XUserCheckPrivilege(nullptr, XUserPrivilegeOptions_None, XUserPrivilege_Multiplayer, nullptr, nullptr) ==
+              XGR_E_INVALIDARG);
+
+        // TokenAndSignature insufficient-buffer check
+        XAsyncBlock tok_small{};
+        tok_small.queue = tp_q;
+        CHECK(XUserGetTokenAndSignatureAsync(
+                  user, XUserGetTokenAndSignatureOptions_ForceRefresh, "POST", "https://example.invalid/",
+                  0, nullptr, 0, nullptr, &tok_small) == XGR_S_OK);
+        uint8_t small_tok_buf[8]{};
+        XUserGetTokenAndSignatureData* small_ptr = nullptr;
+        CHECK(XUserGetTokenAndSignatureResult(&tok_small, sizeof(small_tok_buf), small_tok_buf, &small_ptr, nullptr) ==
+              XGR_E_NOT_SUFFICIENT_BUFFER);
+        CHECK(small_ptr == nullptr);
+        // Drain the still-valid async result cleanly
+        size_t full_sz = 0;
+        CHECK(XUserGetTokenAndSignatureResultSize(&tok_small, &full_sz) == XGR_S_OK);
+        std::vector<uint8_t> drain_buf(full_sz);
+        CHECK(XUserGetTokenAndSignatureResult(&tok_small, drain_buf.size(), drain_buf.data(), &small_ptr, nullptr) ==
+              XGR_S_OK);
+
+        // Change-event registration invalid args & double-unregister
+        XTaskQueueRegistrationToken ch_tok{};
+        CHECK(XUserRegisterForChangeEvent(nullptr, nullptr, nullptr, &ch_tok) == XGR_E_INVALIDARG);
+        auto dummy_cb = [](void*, XUserLocalId, uint32_t) {};
+        CHECK(XUserRegisterForChangeEvent(tp_q, nullptr, +dummy_cb, &ch_tok) == XGR_S_OK);
+        CHECK(XUserUnregisterForChangeEvent(ch_tok, true) == true);
+        CHECK(XUserUnregisterForChangeEvent(XTaskQueueRegistrationToken{}, true) == false);
+
+        // Manual-queue XGameSave async quota & delete verification
+        XTaskQueueHandle m_q = nullptr;
+        CHECK(XTaskQueueCreate(XTaskQueueDispatchMode_Manual, XTaskQueueDispatchMode_Manual, &m_q) == XGR_S_OK);
+        XGameSaveProviderHandle gs_prov = nullptr;
+        CHECK(XGameSaveInitializeProvider(user, "test_cfg_deep", false, &gs_prov) == XGR_S_OK);
+
+        XAsyncBlock q_before{};
+        q_before.queue = m_q;
+        CHECK(XGameSaveGetRemainingQuotaAsync(gs_prov, &q_before) == XGR_S_OK);
+        CHECK(XTaskQueueDispatch(m_q, XTaskQueuePort_Work, 100) == true);
+        int64_t quota1 = 0;
+        CHECK(XGameSaveGetRemainingQuotaResult(&q_before, &quota1) == XGR_S_OK && quota1 > 0);
+
+        XGameSaveContainerHandle c_deep = nullptr;
+        CHECK(XGameSaveCreateContainer(gs_prov, "deep_slot", &c_deep) == XGR_S_OK);
+        XGameSaveUpdateHandle upd_deep = nullptr;
+        CHECK(XGameSaveCreateUpdate(c_deep, "Deep Slot", &upd_deep) == XGR_S_OK);
+        std::vector<uint8_t> big_blob(4096, 0x5A);
+        CHECK(XGameSaveSubmitBlobWrite(upd_deep, "payload", big_blob.data(), big_blob.size()) == XGR_S_OK);
+        CHECK(XGameSaveSubmitUpdate(upd_deep) == XGR_S_OK);
+        XGameSaveCloseUpdate(upd_deep);
+        XGameSaveCloseContainer(c_deep);
+
+        XAsyncBlock q_after{};
+        q_after.queue = m_q;
+        CHECK(XGameSaveGetRemainingQuotaAsync(gs_prov, &q_after) == XGR_S_OK);
+        CHECK(XTaskQueueDispatch(m_q, XTaskQueuePort_Work, 100) == true);
+        int64_t quota2 = 0;
+        CHECK(XGameSaveGetRemainingQuotaResult(&q_after, &quota2) == XGR_S_OK);
+        CHECK(quota1 - quota2 >= static_cast<int64_t>(big_blob.size()));
+
+        XAsyncBlock del_deep{};
+        del_deep.queue = m_q;
+        CHECK(XGameSaveDeleteContainerAsync(gs_prov, "deep_slot", &del_deep) == XGR_S_OK);
+        CHECK(XTaskQueueDispatch(m_q, XTaskQueuePort_Work, 100) == true);
+        CHECK(XGameSaveDeleteContainerResult(&del_deep) == XGR_S_OK);
+
+        std::vector<std::string> remaining_containers;
+        CHECK(XGameSaveEnumerateContainerInfo(gs_prov, &remaining_containers, EnumContainersCb) == XGR_S_OK);
+        for (const auto& cname : remaining_containers) {
+            CHECK(cname != "deep_slot");
+        }
+
+        XGameSaveCloseProvider(gs_prov);
+        XTaskQueueTerminate(m_q, true, nullptr, nullptr);
+        XTaskQueueCloseHandle(m_q);
     }
 
     // Cleanup
