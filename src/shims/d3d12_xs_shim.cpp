@@ -117,8 +117,19 @@ uint64_t AlignUp(uint64_t v, uint64_t align) {
 struct AccelerationStructureEntry {
     uint32_t type = D3D12XBOX_AS_TYPE_BOTTOM_LEVEL;
     uint32_t flags = 0;
+    bool is_hw_dxr = false;
     std::vector<scarlettx::RtTriangle> triangles;
     scarlettx::BvhAccelerationStructure bvh;
+#if defined(_WIN32)
+    ID3D12Resource* dxr_as_buffer = nullptr;
+    ID3D12Resource* dxr_scratch_buffer = nullptr;
+    ID3D12Resource* dxr_input_buffer = nullptr;
+    ~AccelerationStructureEntry() {
+        if (dxr_as_buffer) dxr_as_buffer->Release();
+        if (dxr_scratch_buffer) dxr_scratch_buffer->Release();
+        if (dxr_input_buffer) dxr_input_buffer->Release();
+    }
+#endif
 };
 
 struct RootSignatureEntry {
@@ -4763,6 +4774,160 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
     } else {
         return -1;
     }
+
+#if defined(_WIN32)
+    // If the host adapter supports Hardware DXR (Tier 1.0/1.1), also build a native
+    // D3D12 BLAS/TLAS via ID3D12Device5 + ID3D12GraphicsCommandList4.
+    if (dev.backend && dev.backend->AdapterInfo().raytracing_tier >= 10 &&
+        dev.backend->NativeDevice5()) {
+        auto* dev5 = static_cast<ID3D12Device5*>(dev.backend->NativeDevice5());
+        D3D12_COMMAND_QUEUE_DESC qdesc{};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ID3D12CommandQueue* queue = nullptr;
+        if (FAILED(dev5->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue)))) {
+            queue = nullptr;
+        }
+        if (queue) {
+
+        auto make_buf = [&](UINT64 bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS rflags,
+                            D3D12_RESOURCE_STATES init_state, ID3D12Resource** out_res) -> bool {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = heap;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = bytes > 0 ? bytes : 256;
+            rd.Height = 1;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            rd.Flags = rflags;
+            return SUCCEEDED(dev5->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, init_state, nullptr,
+                                                           IID_PPV_ARGS(out_res)));
+        };
+
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS dxr_inputs{};
+        dxr_inputs.Flags = static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS>(desc->Inputs.Flags);
+        dxr_inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        D3D12_RAYTRACING_GEOMETRY_DESC geom{};
+        bool inputs_ready = false;
+
+        if (desc->Inputs.Type == D3D12XBOX_AS_TYPE_BOTTOM_LEVEL) {
+            const UINT64 vb_bytes = static_cast<UINT64>(entry->triangles.size()) * 3u * sizeof(float) * 3u;
+            if (make_buf(vb_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                         D3D12_RESOURCE_STATE_GENERIC_READ, &entry->dxr_input_buffer)) {
+                void* mapped = nullptr;
+                if (SUCCEEDED(entry->dxr_input_buffer->Map(0, nullptr, &mapped)) && mapped) {
+                    auto* dst = static_cast<float*>(mapped);
+                    for (const auto& t : entry->triangles) {
+                        *dst++ = t.v0.x; *dst++ = t.v0.y; *dst++ = t.v0.z;
+                        *dst++ = t.v1.x; *dst++ = t.v1.y; *dst++ = t.v1.z;
+                        *dst++ = t.v2.x; *dst++ = t.v2.y; *dst++ = t.v2.z;
+                    }
+                    entry->dxr_input_buffer->Unmap(0, nullptr);
+                    geom.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+                    geom.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+                    geom.Triangles.VertexBuffer.StartAddress = entry->dxr_input_buffer->GetGPUVirtualAddress();
+                    geom.Triangles.VertexBuffer.StrideInBytes = 3u * sizeof(float);
+                    geom.Triangles.VertexCount = static_cast<UINT>(entry->triangles.size() * 3u);
+                    geom.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                    dxr_inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+                    dxr_inputs.NumDescs = 1;
+                    dxr_inputs.pGeometryDescs = &geom;
+                    inputs_ready = true;
+                }
+            }
+        } else {
+            bool all_hw = true;
+            for (uint32_t i = 0; i < desc->Inputs.NumDescs; ++i) {
+                auto bit = dev.accel_structs.find(desc->BlasHandles[i]);
+                if (bit == dev.accel_structs.end() || !bit->second->dxr_as_buffer) {
+                    all_hw = false;
+                    break;
+                }
+            }
+            if (all_hw) {
+                const UINT64 inst_bytes = static_cast<UINT64>(desc->Inputs.NumDescs) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+                if (make_buf(inst_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_GENERIC_READ, &entry->dxr_input_buffer)) {
+                    void* mapped = nullptr;
+                    if (SUCCEEDED(entry->dxr_input_buffer->Map(0, nullptr, &mapped)) && mapped) {
+                        auto* insts = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
+                        std::memset(insts, 0, static_cast<size_t>(inst_bytes));
+                        for (uint32_t i = 0; i < desc->Inputs.NumDescs; ++i) {
+                            insts[i].Transform[0][0] = 1.0f;
+                            insts[i].Transform[1][1] = 1.0f;
+                            insts[i].Transform[2][2] = 1.0f;
+                            insts[i].InstanceID = i;
+                            insts[i].InstanceMask = 0xFF;
+                            insts[i].AccelerationStructure =
+                                dev.accel_structs[desc->BlasHandles[i]]->dxr_as_buffer->GetGPUVirtualAddress();
+                        }
+                        entry->dxr_input_buffer->Unmap(0, nullptr);
+                        dxr_inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                        dxr_inputs.NumDescs = desc->Inputs.NumDescs;
+                        dxr_inputs.InstanceDescs = entry->dxr_input_buffer->GetGPUVirtualAddress();
+                        inputs_ready = true;
+                    }
+                }
+            }
+        }
+
+        if (inputs_ready) {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
+            dev5->GetRaytracingAccelerationStructurePrebuildInfo(&dxr_inputs, &prebuild);
+            if (prebuild.ResultDataMaxSizeInBytes > 0 &&
+                make_buf(prebuild.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, &entry->dxr_as_buffer) &&
+                make_buf(prebuild.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &entry->dxr_scratch_buffer)) {
+                ID3D12CommandAllocator* ca = nullptr;
+                ID3D12GraphicsCommandList4* cl4 = nullptr;
+                ID3D12Fence* fence = nullptr;
+                if (SUCCEEDED(dev5->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca))) &&
+                    SUCCEEDED(dev5->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr,
+                                                      IID_PPV_ARGS(&cl4))) &&
+                    SUCCEEDED(dev5->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+                    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build_desc{};
+                    build_desc.DestAccelerationStructureData = entry->dxr_as_buffer->GetGPUVirtualAddress();
+                    build_desc.Inputs = dxr_inputs;
+                    build_desc.ScratchAccelerationStructureData = entry->dxr_scratch_buffer->GetGPUVirtualAddress();
+                    cl4->BuildRaytracingAccelerationStructure(&build_desc, 0, nullptr);
+                    D3D12_RESOURCE_BARRIER uav_b{};
+                    uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    uav_b.UAV.pResource = entry->dxr_as_buffer;
+                    cl4->ResourceBarrier(1, &uav_b);
+                    if (SUCCEEDED(cl4->Close())) {
+                        ID3D12CommandList* lists[] = {cl4};
+                        queue->ExecuteCommandLists(1, lists);
+                        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                        if (ev) {
+                            queue->Signal(fence, 1);
+                            if (fence->GetCompletedValue() < 1) {
+                                fence->SetEventOnCompletion(1, ev);
+                                WaitForSingleObject(ev, 5000);
+                            }
+                            CloseHandle(ev);
+                            entry->is_hw_dxr = true;
+                        }
+                    }
+                }
+                if (fence) fence->Release();
+                if (cl4) cl4->Release();
+                if (ca) ca->Release();
+            }
+        }
+        if (!entry->is_hw_dxr) {
+            if (entry->dxr_as_buffer) { entry->dxr_as_buffer->Release(); entry->dxr_as_buffer = nullptr; }
+            if (entry->dxr_scratch_buffer) { entry->dxr_scratch_buffer->Release(); entry->dxr_scratch_buffer = nullptr; }
+            if (entry->dxr_input_buffer) { entry->dxr_input_buffer->Release(); entry->dxr_input_buffer = nullptr; }
+        }
+        }
+        if (queue) queue->Release();
+    }
+#endif
 
     const uint64_t handle = dev.next_as_handle++;
     dev.accel_structs[handle] = std::move(entry);
