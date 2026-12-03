@@ -324,6 +324,72 @@ int main() {
     SX_CHECK_EQ(err.FirstFailureHResult, invalid_arg);
     SX_CHECK_EQ(std::string(err.FailedRequestName), std::string("ReadPastEof"));
 
+    // Real GDeflate (0x04 0xFB TileStream) decompression via DStorageDecompressBuffer & queue.
+    {
+        std::vector<uint8_t> gdef(12 + 34 * 4, 0);
+        gdef[0] = 0x04;
+        gdef[1] = 0xFB;
+        gdef[2] = 0x01;
+        gdef[3] = 0x00;
+        gdef[4] = 24;  // last_tile_size = 6 << 2
+        const uint32_t tile_bytes = 34 * 4;
+        gdef[8] = static_cast<uint8_t>(tile_bytes & 0xFF);
+        gdef[9] = static_cast<uint8_t>((tile_bytes >> 8) & 0xFF);
+        // Lane 0 word 0: BFINAL=1, BTYPE=0 (0x01), LEN=6 (0x06,0x00), NLEN low=0xF9
+        gdef[12 + 0] = 0x01;
+        gdef[12 + 1] = 0x06;
+        gdef[12 + 2] = 0x00;
+        gdef[12 + 3] = 0xF9;
+        // Lane 0 refill word 32: NLEN high=0xFF, "GDE"
+        gdef[12 + 32 * 4 + 0] = 0xFF;
+        gdef[12 + 32 * 4 + 1] = 'G';
+        gdef[12 + 32 * 4 + 2] = 'D';
+        gdef[12 + 32 * 4 + 3] = 'E';
+        // Lane 0 refill word 33: "FL8"
+        gdef[12 + 33 * 4 + 0] = 'F';
+        gdef[12 + 33 * 4 + 1] = 'L';
+        gdef[12 + 33 * 4 + 2] = '8';
+
+        uint32_t out_sz = 0;
+        uint8_t tiny[2]{};
+        SX_CHECK_EQ(DStorageDecompressBuffer(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, gdef.data(),
+                                             static_cast<uint32_t>(gdef.size()), tiny, sizeof(tiny), &out_sz),
+                    static_cast<int32_t>(0x8007007Au));
+        SX_CHECK_EQ(out_sz, 6u);
+
+        char decoded[6]{};
+        SX_CHECK_EQ(DStorageDecompressBuffer(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, gdef.data(),
+                                             static_cast<uint32_t>(gdef.size()), decoded, sizeof(decoded), &out_sz),
+                    0);
+        SX_CHECK(out_sz == 6 && std::memcmp(decoded, "GDEFL8", 6) == 0);
+        SX_CHECK(DStorageDecompressBuffer(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, gdef.data(), 10, decoded,
+                                          sizeof(decoded), &out_sz) < 0);
+
+        char q_decoded[6]{};
+        uint64_t mem_q = 0;
+        DSTORAGE_QUEUE_DESC mem_desc{};
+        mem_desc.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+        mem_desc.Capacity = 16;
+        SX_CHECK_EQ(DStorageCreateQueue(factory, &mem_desc, &mem_q), 0);
+
+        DSTORAGE_REQUEST gdef_req{};
+        gdef_req.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+        gdef_req.DestinationType = DSTORAGE_REQUEST_DESTINATION_MEMORY;
+        gdef_req.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+        gdef_req.SourceMemory = gdef.data();
+        gdef_req.SourceSize = static_cast<uint32_t>(gdef.size());
+        gdef_req.DestinationMemory = q_decoded;
+        gdef_req.DestinationSize = sizeof(q_decoded);
+        gdef_req.UncompressedSize = sizeof(q_decoded);
+        SX_CHECK_EQ(DStorageEnqueueRequest(mem_q, &gdef_req), 0);
+        SX_CHECK_EQ(DStorageEnqueueStatus(mem_q, status_arr, 3), 0);
+        SX_CHECK_EQ(DStorageSubmit(mem_q), 0);
+        SX_CHECK_EQ(DStorageWaitForIdle(mem_q, 5000), 0);
+        SX_CHECK_EQ(DStorageGetStatusHResult(status_arr, 3), 0);
+        SX_CHECK(std::memcmp(q_decoded, "GDEFL8", 6) == 0);
+        SX_CHECK_EQ(DStorageDestroyQueue(mem_q), 0);
+    }
+
     SX_CHECK_EQ(DStorageCloseFile(xvd_file), 0);
     SX_CHECK_EQ(DStorageDestroyStatusArray(status_arr), 0);
     SX_CHECK_EQ(DStorageDestroyQueue(queue), 0);

@@ -44,14 +44,15 @@ python "c:\Users\JoaoAcabou\Desktop\Blackwall\tools\generate_status.py" --build-
 * `fe8ca0f`: Rebranded `README.md` & `tools/generate_status.py` to Blackwall and regenerated `docs/status.{svg,html}` (`295` exports, `26/26` tests passing).
 * `06cf0a2`: Implemented `d3d12_xs` `CmdList::FlushPipelineX` (slot `67` on v1, `69` on `0x20004`, issuing global `D3D12_RESOURCE_BARRIER_TYPE_UAV`) and `XPackageUnregisterPackageInstalled` (slots `22`/`30`/`37` in `{AF406016}`).
 * `327ee05`: Added `docs/ARCHITECTURE.md` and linked it from `README.md`.
-* **(Current)** `kernel/xmemory`: Added `MemoryPageSize::Page4MB` and Win32 `CreateFileMappingW`/`MapViewOfFile` physical-virtual page aliasing (`AllocatePhysical`, `FreePhysical`, `MapVirtual`, `UnmapVirtual`) in `UnifiedMemoryManager`, plus `MEM_GRAPHICS` (`0x10000000`) flag support in `XMemVirtualAlloc` (`26/26` CTest passing).
+* `6d9bb59`: Added `MemoryPageSize::Page4MB`, Win32 `CreateFileMappingW`/`MapViewOfFile` physical-virtual aliasing (`AllocatePhysical`, `FreePhysical`, `MapVirtual`, `UnmapVirtual`), and `MEM_GRAPHICS` (`0x10000000`) flag stripping in `XMemVirtualAlloc` (`26/26` CTest passing).
+* **(Current)** `dstorage`: Implemented real `GDeflate` (`0x04 0xFB` `TileStream`, 32-lane interleaved RFC 1951 stored/fixed/dynamic Huffman) decompression in `dstorage_shim.cpp` while keeping `'SXCR'` backward compatibility, verified via `DStorageDecompressBuffer` and `DStorageQueue` in `test_dstorage_xvd` (`26/26` CTest passing).
 
 ## 4. Tier 2 & Tier 3 Queue
 
 | Status | Subsystem | Target in Blackwall | Reference in `mandy-main` |
 |---|---|---|---|
 | **Done** | `MEM_GRAPHICS` & 64 KB / 4 MB aliasing | `src/kernel/xmemory.cpp`, `src/shims/xgameruntime_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/kernel.rs` |
-| **Next** | `GDeflate` decompression | `src/shims/dstorage_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/dstorage.rs` |
-| Pending | Production `XMA2` decoder | `src/shims/xaudio2_shim.cpp`, `src/shims/acphal_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/media.rs` |
+| **Done** | `GDeflate` decompression | `src/shims/dstorage_shim.cpp` | Microsoft DirectStorage `GDeflate` `TileStream` spec |
+| **Next** | Production `XMA2` decoder | `src/shims/xaudio2_shim.cpp`, `src/shims/acphal_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/media.rs` |
 | Pending | Hardware DXR Tier 1.1 | `src/gpu/rt_bvh.cpp`, `src/shims/d3d12_xs_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/xboxbvh.rs`, `leonida-gpu` |
 | Pending (Tier 3) | RDNA2 `XS2` → DXIL shader lifter | `src/gpu/shader_ir.cpp` | `d3d12/crates/leonida-shader/` |
