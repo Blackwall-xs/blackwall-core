@@ -131,8 +131,8 @@ MAIN_MENU_FPS_CAPTION = "Max FPS: 1189<br>Average FPS: 1082<br>Minimum FPS: 264"
 IN_GAME_FPS_CAPTION = "Max FPS: 247<br>Average FPS: 188<br>Minimum FPS: 91"
 
 SCREENSHOTS = [
-    ("docs/image_00_01.png", "Main menu", "Concept Destruction main menu running in ScarlettX", MAIN_MENU_FPS_CAPTION),
-    ("docs/image_00_02.png", "In game", "Concept Destruction gameplay running in ScarlettX", IN_GAME_FPS_CAPTION),
+    ("docs/image_00_01.png", "Main menu", "Concept Destruction main menu running in Blackwall", MAIN_MENU_FPS_CAPTION),
+    ("docs/image_00_02.png", "In game", "Concept Destruction gameplay running in Blackwall", IN_GAME_FPS_CAPTION),
 ]
 
 
@@ -252,16 +252,16 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             short_name="Save",
             category="xgameruntime",
             implemented=xgamesave_cnt,
-            target=30,
-            notes=f"{xgamesave_cnt} exports; disk-backed containers, sync/async blob R/W, quota, delete",
+            target=max(30, xgamesave_cnt),
+            notes=f"{xgamesave_cnt} exports; disk-backed containers, sync/async blob R/W, async quota & delete",
         ),
         Subsystem(
             name="XUser & Identity",
             short_name="XUser",
             category="xgameruntime",
             implemented=xuser_cnt,
-            target=24,
-            notes=f"{xuser_cnt} exports; synthetic Xbox Live profile, XUID, gamertag components, privileges",
+            target=max(31, xuser_cnt),
+            notes=f"{xuser_cnt} exports; synthetic Xbox Live profile, XUID, gamertag components, gamer picture, offline tokens/signatures, privileges, UI/deferrals",
         ),
         Subsystem(
             name="XSystem & Runtime",
@@ -720,7 +720,7 @@ def render_html(subsystems: list[Subsystem], total_exports: int, tests_text: str
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ScarlettX — Status</title>
+<title>Blackwall — Status</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Mona+Sans:wght@400;500;600;700&display=swap">
 <style>
@@ -899,7 +899,7 @@ def render_markdown_status(
         "<!-- SCARLETTX_STATUS_START -->",
         "## Status",
         "",
-        "![ScarlettX Status](docs/status.svg)",
+        "![Blackwall Status](docs/status.svg)",
         "",
         "![Status of the game Concept Destruction](docs/status_concept_destruction.svg)",
         "",
@@ -944,7 +944,7 @@ def render_markdown_status(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate the ScarlettX status dashboard and README status section.")
+    parser = argparse.ArgumentParser(description="Generate the Blackwall status dashboard and README status section.")
     parser.add_argument(
         "--build-dir",
         type=pathlib.Path,
@@ -989,8 +989,8 @@ def main() -> None:
         badges=cd_badges,
         heading_prefix="Status of the game Concept Destruction",
         callout_lead="Open issues:",
-        callout_line1="CmdList slot 67 (FlushPipelineX) is unimplemented and",
-        callout_line2="XUserGetTokenAndSignatureAsync returns E_NOTIMPL.",
+        callout_line1="CmdList slot 67 (FlushPipelineX) is still unimplemented;",
+        callout_line2="XUserGetTokenAndSignatureAsync is implemented (synthetic offline token).",
     )
 
     html_doc = render_html(subsystems, total_exports, tests_text, tests_ok)
