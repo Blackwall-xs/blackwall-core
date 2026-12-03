@@ -1,6 +1,8 @@
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/rdna2_isa.h"
+#include "blackwall/gpu/rdna2_native.h"
+#include "blackwall/gpu/rdna2_ir.h"
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -443,6 +445,148 @@ int main() {
         SX_CHECK(xdat_info.has_xdat);
         SX_CHECK(xdat_info.has_xbox_private_chunks);
         SX_CHECK(xdat_info.xdat_entry_count == 1);
+    }
+
+    // 8. Tier 3 Stage 3A: InflateZlib + XBCH + FSSM native program extraction
+    {
+        using namespace blackwall::rdna2;
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_u64 = [&](std::vector<uint8_t>& b, uint64_t v) {
+            push_u32(b, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+            push_u32(b, static_cast<uint32_t>(v >> 32));
+        };
+
+        // Build minimal FSSM payload with a Compute stage (slot 0x60 -> record at 0x68)
+        std::vector<uint8_t> fssm;
+        fssm.insert(fssm.end(), {'F', 'S', 'S', 'M'});
+        push_u32(fssm, 0x101u);  // version
+        const uint64_t payload_start = 0x10u;
+        const uint64_t rec_off = 0x68u;
+        const uint64_t code_off = rec_off + 0x54u + 0x34u;
+        const uint64_t payload_size = code_off + 4u;
+        push_u64(fssm, payload_size);
+        fssm.resize(static_cast<size_t>(payload_start + payload_size), 0);
+
+        auto write_u64_at = [&](size_t pos, uint64_t v) {
+            for (int i = 0; i < 8; ++i) fssm[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+        auto write_u32_at = [&](size_t pos, uint32_t v) {
+            for (int i = 0; i < 4; ++i) fssm[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+
+        // Mark unused slots as 0xDEADBEEFDEADBEEF, CS slot (0x60) -> rec_off
+        const uint64_t kAbsent = 0xDEADBEEFDEADBEEFULL;
+        for (size_t s : {size_t{0x08}, size_t{0x10}, size_t{0x18}, size_t{0x20},
+                        size_t{0x28}, size_t{0x30}, size_t{0x48}}) {
+            write_u64_at(payload_start + s, kAbsent);
+        }
+        write_u64_at(payload_start + 0x60, rec_off);
+
+        // Record at payload_start + rec_off: code_off, code_size=4, flags=wave32(1<<5), regs=16 vgprs
+        write_u64_at(payload_start + rec_off + 0x00, code_off);
+        write_u64_at(payload_start + rec_off + 0x08, 4u);
+        write_u32_at(payload_start + rec_off + 0x14, 1u << 5);  // wave32
+        write_u32_at(payload_start + rec_off + 0x50, 16u);      // 16 vgprs
+        // CS threads: (8, 8, 1)
+        write_u32_at(payload_start + rec_off + 0x54 + 0x28, 8u);
+        write_u32_at(payload_start + rec_off + 0x54 + 0x2C, 8u);
+        write_u32_at(payload_start + rec_off + 0x54 + 0x30, 1u);
+        // Code: s_endpgm
+        write_u32_at(payload_start + code_off, (0x17Fu << 23) | (1u << 16));
+
+        // Wrap FSSM in a valid zlib stored-block stream (RFC 1950 + RFC 1951 BTYPE=00)
+        std::vector<uint8_t> zlib_stream;
+        zlib_stream.push_back(0x78u);  // CMF (deflate, 32K window)
+        zlib_stream.push_back(0x01u);  // FLG (no dict, FCHECK valid: 0x7801 % 31 == 0)
+        zlib_stream.push_back(0x01u);  // BFINAL=1, BTYPE=00 (stored)
+        const uint16_t len = static_cast<uint16_t>(fssm.size());
+        const uint16_t nlen = static_cast<uint16_t>(len ^ 0xFFFFu);
+        zlib_stream.push_back(static_cast<uint8_t>(len & 0xFFu));
+        zlib_stream.push_back(static_cast<uint8_t>(len >> 8));
+        zlib_stream.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+        zlib_stream.push_back(static_cast<uint8_t>(nlen >> 8));
+        zlib_stream.insert(zlib_stream.end(), fssm.begin(), fssm.end());
+        push_u32(zlib_stream, 0u);  // Adler-32 trailer
+
+        // Wrap zlib stream in XBCH v3 inside a DXIL part with XDAT kind=0x0D
+        std::vector<uint8_t> xbch;
+        xbch.insert(xbch.end(), {'X', 'B', 'C', 'H'});
+        push_u32(xbch, 3u);
+        push_u64(xbch, zlib_stream.size());
+        push_u64(xbch, fssm.size());
+        xbch.insert(xbch.end(), zlib_stream.begin(), zlib_stream.end());
+
+        std::vector<uint8_t> part(0x30u, 0u);
+        part[0x18] = 'X'; part[0x19] = 'D'; part[0x1A] = 'A'; part[0x1B] = 'T';
+        auto part_u32 = [&](size_t pos, uint32_t v) {
+            for (int i = 0; i < 4; ++i) part[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+        part_u32(0x1C, 1u);
+        part_u32(0x20, 0x24u);
+        part_u32(0x24, 0x0Du);
+        part_u32(0x28, 0x30u);
+        part_u32(0x2C, static_cast<uint32_t>(xbch.size()));
+        part.insert(part.end(), xbch.begin(), xbch.end());
+
+        std::vector<NativeProgram> progs;
+        SX_CHECK(ExtractNativePrograms(part.data(), part.size(), progs).ok());
+        SX_CHECK(progs.size() == 1);
+        SX_CHECK(progs[0].stage == HwStage::Cs);
+        SX_CHECK(!progs[0].wave64);
+        SX_CHECK(progs[0].vgprs == 16);
+        SX_CHECK(progs[0].threads[0] == 8 && progs[0].threads[1] == 8 && progs[0].threads[2] == 1);
+        SX_CHECK(progs[0].code.size() == 4);
+    }
+
+    // 9. Tier 3 Stage 3B: SSA IR construction (diamond CFG + Phi insertion)
+    {
+        using namespace blackwall::rdna2;
+        auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+        };
+        // Diamond CFG:
+        //   B0 (0x00): s_cmp_eq_u32 s0, s1 (SOPC op=0: (0x17E<<23)|(0<<16)|(1<<8)|0)
+        //              s_cbranch_scc1 +2  (SOPP op=5 -> target 0x14)
+        //   B1 (0x08): v_mov_b32 v0, 128  (const 0: (0x3F<<25)|(0<<17)|(1<<9)|128)
+        //              s_branch +1        (SOPP op=2 -> target 0x18)
+        //   B2 (0x14): v_mov_b32 v0, 129  (const 1: (0x3F<<25)|(0<<17)|(1<<9)|129)
+        //   B3 (0x18): exp mrt0, v0, off, off, off done vm
+        //              s_endpgm
+        std::vector<uint8_t> code;
+        push_u32(code, (0x17Eu << 23) | (0u << 16) | (1u << 8) | 0u);     // 0x00: s_cmp_eq_u32 s0, s1
+        push_u32(code, (0x17Fu << 23) | (5u << 16) | 2u);                 // 0x04: s_cbranch_scc1 +2 -> 0x10? Wait: next=0x08, +2*4=0x10
+        push_u32(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 128u);    // 0x08: v_mov_b32 v0, 0
+        push_u32(code, (0x17Fu << 23) | (2u << 16) | 1u);                 // 0x0C: s_branch +1 -> next=0x10, +4=0x14
+        push_u32(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 129u);    // 0x10: v_mov_b32 v0, 1
+        push_u32(code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);   // 0x14: exp mrt0, v0 (word 0)
+        push_u32(code, 0u);                                               // 0x18: exp (word 1)
+        push_u32(code, (0x17Fu << 23) | (1u << 16));                      // 0x1C: s_endpgm
+
+        IrProgram ir;
+        SX_CHECK(BuildSsaIr(code.data(), code.size(), false, 4, ir).ok());
+        SX_CHECK(ir.blocks.size() == 4);
+        SX_CHECK(ir.blocks[0].exit.kind == Exit::Kind::Branch);
+        // Merge block (block 3, offset 0x14) must have 2 preds and a Phi for v0
+        SX_CHECK(ir.blocks[3].preds.size() == 2);
+        bool has_v0_phi = false;
+        Value phi_v0 = kNoValue;
+        for (const auto& phi : ir.blocks[3].phis) {
+            if (phi.reg == Reg::V(0)) {
+                has_v0_phi = true;
+                phi_v0 = phi.value;
+                SX_CHECK(phi.args.size() == 2 && phi.args[0] != phi.args[1]);
+            }
+        }
+        SX_CHECK(has_v0_phi);
+        // The exp instruction in block 3 must read the Phi value of v0
+        SX_CHECK(!ir.blocks[3].insts.empty());
+        bool exp_reads_phi = false;
+        for (const auto& [r, val] : ir.blocks[3].insts[0].reads) {
+            if (r == Reg::V(0) && val == phi_v0) exp_reads_phi = true;
+        }
+        SX_CHECK(exp_reads_phi);
     }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";

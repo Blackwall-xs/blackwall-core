@@ -49,7 +49,8 @@ python "c:\Users\JoaoAcabou\Desktop\Blackwall\tools\generate_status.py" --build-
 * `56b2610`: Added native Hardware DXR Tier 1.0/1.1 `ID3D12Device5` + `ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure` BLAS/TLAS builder with software BVH fallback (`26/26` CTest passing).
 * `aa84654` / `c213551`: Updated documentation & status dashboards, and rebranded all identifiers, `include/blackwall/`, macros (`BLACKWALL_*`), targets (`blackwall_core`, `blackwall.exe`), and logs from `ScarlettX` to `Blackwall` (`26/26` CTest passing).
 * `afb3f1b`: Docs & Tier 3 Stage 1: Added `docs/README.md` + `docs/ROADMAP.md`, and ported the GFX10/RDNA2 control-flow-following ISA decoder & opcode tables (`rdna2_opcodes.h`, `rdna2_isa.h`, `rdna2_isa.cpp`) from `mandy-main/d3d12/crates/leonida-shader/src/gfx10/`, verified in `test_shader_pipeline` (`26/26` CTest passing).
-* **(Current)** Tier 3 Stage 2: Implemented GFX10/RDNA2 operand & field decoding (`DecodeFields` for `SOP*`, `SMEM`, `VALU`/`SDWA`/`DPP`, `VINTRP`, `DS`, `MUBUF`/`MTBUF`, `MIMG`, `FLAT`/`GLOBAL`/`SCRATCH`, `EXP`) in `rdna2_isa.{h,cpp}` and `XDAT`/`FSPX` container metadata inspection in `shader_ir.{h,cpp}`, verified in `test_shader_pipeline` (`26/26` CTest passing).
+* `c435575`: Tier 3 Stage 2: Implemented GFX10/RDNA2 operand & field decoding (`DecodeFields` for `SOP*`, `SMEM`, `VALU`/`SDWA`/`DPP`, `VINTRP`, `DS`, `MUBUF`/`MTBUF`, `MIMG`, `FLAT`/`GLOBAL`/`SCRATCH`, `EXP`) in `rdna2_isa.{h,cpp}` and `XDAT`/`FSPX` container metadata inspection in `shader_ir.{h,cpp}`, verified in `test_shader_pipeline` (`26/26` CTest passing).
+* **(Current)** Tier 3 Stage 3A/3B: Implemented single-stream RFC 1950 `InflateZlib` + `XDAT`/`XBCH`/`FSSM`/`FSPX` native program extraction (`rdna2_native.{h,cpp}`) and GFX10-to-SSA IR construction (`BuildSsaIr` in `rdna2_ir.{h,cpp}` with CFG splitting, register effects, liveness, Phi insertion, and trivial-Phi elimination), verified in `test_shader_pipeline` (`26/26` CTest passing).
 
 ## 4. Tier 2 & Tier 3 Queue
 
@@ -59,4 +60,4 @@ python "c:\Users\JoaoAcabou\Desktop\Blackwall\tools\generate_status.py" --build-
 | **Done** | `GDeflate` decompression | `src/shims/dstorage_shim.cpp` | Microsoft DirectStorage `GDeflate` `TileStream` spec |
 | **Done** | Production `XMA2` decoder | `src/shims/xma2_decoder.cpp`, `src/shims/xaudio2_shim.cpp` | `d3d12/crates/leonida-formats/src/xma.rs` |
 | **Done** | Hardware DXR Tier 1.1 | `src/shims/d3d12_xs_shim.cpp`, `src/gpu/rt_bvh.cpp` | `d3d12/crates/leonida-hle/src/modules/xboxbvh.rs`, `leonida-gpu` |
-| **In Progress (Tier 3.2)** | RDNA2 `XS2` → DXIL shader lifter (ISA + operand/field decoding + `XDAT`/`FSPX` inspection done; SSA IR & DXIL emission next) | `src/gpu/rdna2_isa.cpp`, `src/gpu/shader_ir.cpp` | `d3d12/crates/leonida-shader/` |
+| **In Progress (Tier 3.3)** | RDNA2 `XS2` → DXIL shader lifter (ISA, operands, `XDAT`/`XBCH`/`FSSM`, and SSA IR done; CFG structuring & LLVM 3.7 DXIL emission next) | `src/gpu/rdna2_ir.cpp`, `src/gpu/shader_ir.cpp` | `d3d12/crates/leonida-shader/` |
