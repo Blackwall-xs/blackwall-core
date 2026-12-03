@@ -45,7 +45,8 @@ python "c:\Users\JoaoAcabou\Desktop\Blackwall\tools\generate_status.py" --build-
 * `06cf0a2`: Implemented `d3d12_xs` `CmdList::FlushPipelineX` (slot `67` on v1, `69` on `0x20004`, issuing global `D3D12_RESOURCE_BARRIER_TYPE_UAV`) and `XPackageUnregisterPackageInstalled` (slots `22`/`30`/`37` in `{AF406016}`).
 * `327ee05`: Added `docs/ARCHITECTURE.md` and linked it from `README.md`.
 * `6d9bb59`: Added `MemoryPageSize::Page4MB`, Win32 `CreateFileMappingW`/`MapViewOfFile` physical-virtual aliasing (`AllocatePhysical`, `FreePhysical`, `MapVirtual`, `UnmapVirtual`), and `MEM_GRAPHICS` (`0x10000000`) flag stripping in `XMemVirtualAlloc` (`26/26` CTest passing).
-* **(Current)** `dstorage`: Implemented real `GDeflate` (`0x04 0xFB` `TileStream`, 32-lane interleaved RFC 1951 stored/fixed/dynamic Huffman) decompression in `dstorage_shim.cpp` while keeping `'SXCR'` backward compatibility, verified via `DStorageDecompressBuffer` and `DStorageQueue` in `test_dstorage_xvd` (`26/26` CTest passing).
+* `fdcc96c`: Implemented real `GDeflate` (`0x04 0xFB` `TileStream`, 32-lane interleaved RFC 1951 DEFLATE) decompression in `dstorage_shim.cpp`, verified via `DStorageDecompressBuffer` and `DStorageQueue` in `test_dstorage_xvd` (`26/26` CTest passing).
+* **(Current)** `xaudio2`: Ported production 2048-byte `XMA2` packet / WMA Pro 512-sample MDCT frame decoder (`xma2_tables.h`, `xma2_decoder.h`, `xma2_decoder.cpp`) from `mandy-main/d3d12/crates/leonida-formats/src/xma.rs` into `xaudio2_shim.cpp` while keeping `'XMA2'` synthetic DPCM test packet support, verified in `test_xaudio2` (`26/26` CTest passing).
 
 ## 4. Tier 2 & Tier 3 Queue
 
@@ -53,6 +54,6 @@ python "c:\Users\JoaoAcabou\Desktop\Blackwall\tools\generate_status.py" --build-
 |---|---|---|---|
 | **Done** | `MEM_GRAPHICS` & 64 KB / 4 MB aliasing | `src/kernel/xmemory.cpp`, `src/shims/xgameruntime_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/kernel.rs` |
 | **Done** | `GDeflate` decompression | `src/shims/dstorage_shim.cpp` | Microsoft DirectStorage `GDeflate` `TileStream` spec |
-| **Next** | Production `XMA2` decoder | `src/shims/xaudio2_shim.cpp`, `src/shims/acphal_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/media.rs` |
-| Pending | Hardware DXR Tier 1.1 | `src/gpu/rt_bvh.cpp`, `src/shims/d3d12_xs_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/xboxbvh.rs`, `leonida-gpu` |
+| **Done** | Production `XMA2` decoder | `src/shims/xma2_decoder.cpp`, `src/shims/xaudio2_shim.cpp` | `d3d12/crates/leonida-formats/src/xma.rs` |
+| **Next** | Hardware DXR Tier 1.1 | `src/gpu/rt_bvh.cpp`, `src/shims/d3d12_xs_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/xboxbvh.rs`, `leonida-gpu` |
 | Pending (Tier 3) | RDNA2 `XS2` → DXIL shader lifter | `src/gpu/shader_ir.cpp` | `d3d12/crates/leonida-shader/` |

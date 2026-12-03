@@ -1,4 +1,5 @@
 #include "scarlettx/audio/xaudio2_abi.h"
+#include "xma2_decoder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -81,38 +82,54 @@ int32_t DecodeXma2Internal(
     uint32_t packet_bytes,
     std::vector<float>& out_pcm,
     uint32_t& out_frames,
-    uint16_t& out_channels) {
-    if (!packet_data || packet_bytes < sizeof(XMA2_PACKET_HEADER)) {
+    uint16_t& out_channels,
+    uint16_t hint_channels = 2,
+    uint32_t hint_rate = 48000) {
+    if (!packet_data || packet_bytes < 4) {
         return kE_INVALIDARG;
     }
-    XMA2_PACKET_HEADER hdr{};
-    std::memcpy(&hdr, packet_data, sizeof(hdr));
-    if (hdr.Magic != 0x32414D58u || hdr.Channels == 0 || hdr.Channels > 8 || hdr.SampleCount == 0) {
-        return kE_INVALIDARG;
-    }
+    if (packet_bytes >= sizeof(XMA2_PACKET_HEADER)) {
+        XMA2_PACKET_HEADER hdr{};
+        std::memcpy(&hdr, packet_data, sizeof(hdr));
+        if (hdr.Magic == 0x32414D58u) {
+            if (hdr.Channels == 0 || hdr.Channels > 8 || hdr.SampleCount == 0) {
+                return kE_INVALIDARG;
+            }
+            const uint32_t total_samples = hdr.SampleCount * hdr.Channels;
+            const uint32_t payload_bytes = packet_bytes - static_cast<uint32_t>(sizeof(hdr));
+            if (payload_bytes < total_samples) {
+                return kE_INVALIDARG;
+            }
 
-    const uint32_t total_samples = hdr.SampleCount * hdr.Channels;
-    const uint32_t payload_bytes = packet_bytes - static_cast<uint32_t>(sizeof(hdr));
-    if (payload_bytes < total_samples) {
-        return kE_INVALIDARG;
-    }
+            // DPCM-style deterministic XMA2 test packet decoder (8-bit signed delta * StepSize).
+            out_pcm.resize(total_samples);
+            const int8_t* deltas = reinterpret_cast<const int8_t*>(packet_data + sizeof(hdr));
+            std::vector<int32_t> acc(hdr.Channels, hdr.InitialSample);
+            const int32_t step = hdr.StepSize > 0 ? hdr.StepSize : 64;
 
-    // DPCM-style deterministic XMA2 test packet decoder (8-bit signed delta * StepSize).
-    out_pcm.resize(total_samples);
-    const int8_t* deltas = reinterpret_cast<const int8_t*>(packet_data + sizeof(hdr));
-    std::vector<int32_t> acc(hdr.Channels, hdr.InitialSample);
-    const int32_t step = hdr.StepSize > 0 ? hdr.StepSize : 64;
+            for (uint32_t f = 0; f < hdr.SampleCount; ++f) {
+                for (uint16_t ch = 0; ch < hdr.Channels; ++ch) {
+                    const uint32_t idx = f * hdr.Channels + ch;
+                    acc[ch] = std::clamp(acc[ch] + static_cast<int32_t>(deltas[idx]) * step, -32768, 32767);
+                    out_pcm[idx] = static_cast<float>(acc[ch]) / 32768.0f;
+                }
+            }
 
-    for (uint32_t f = 0; f < hdr.SampleCount; ++f) {
-        for (uint16_t ch = 0; ch < hdr.Channels; ++ch) {
-            const uint32_t idx = f * hdr.Channels + ch;
-            acc[ch] = std::clamp(acc[ch] + static_cast<int32_t>(deltas[idx]) * step, -32768, 32767);
-            out_pcm[idx] = static_cast<float>(acc[ch]) / 32768.0f;
+            out_frames = hdr.SampleCount;
+            out_channels = hdr.Channels;
+            return kS_OK;
         }
     }
 
-    out_frames = hdr.SampleCount;
-    out_channels = hdr.Channels;
+    // Production 2048-byte XMA2 packet stream (WMA Pro 512-sample MDCT frames).
+    if (packet_bytes < blackwall::xma2::kPacketBytes) {
+        return kE_INVALIDARG;
+    }
+    const uint16_t ch = (hint_channels >= 1 && hint_channels <= 2) ? hint_channels : 2;
+    if (!blackwall::xma2::DecodeXma2Packets(packet_data, packet_bytes, ch, hint_rate, out_pcm, out_frames)) {
+        return kE_FAIL;
+    }
+    out_channels = ch;
     return kS_OK;
 }
 
@@ -337,7 +354,9 @@ int32_t XAudio2VoiceSubmitSourceBuffer(uint64_t voice, const XAUDIO2_BUFFER* buf
             buffer->AudioBytes,
             qbuf.samples,
             qbuf.frame_count,
-            decoded_ch);
+            decoded_ch,
+            v.format.Channels,
+            v.format.SampleRate);
         if (hr < 0) return hr;
         qbuf.channels = decoded_ch;
     } else {
