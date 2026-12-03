@@ -815,6 +815,9 @@ int main() {
         CHECK(token != 0);
         CHECK(LoadVtableSlot<FnRegister>(package, 0x120)(package, nullptr, nullptr, nullptr, &token) ==
               XGR_E_INVALIDARG);
+        using FnPkgUnregister = bool (SCARLETTX_GDK_CALLBACK*)(void*, uint64_t, bool);
+        CHECK(LoadVtableSlot<FnPkgUnregister>(package, 0x128)(package, token, true));
+        CHECK(!LoadVtableSlot<FnPkgUnregister>(package, 0x128)(package, 0, true));
 
         // A slot nothing identifies is in the table and fails.
         CHECK(LoadVtableSlot<FnOther>(package, 0x18)(package, 0, 0, 0) == kENotImpl);

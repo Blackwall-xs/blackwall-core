@@ -988,9 +988,9 @@ def main() -> None:
         cd_subsystems,
         badges=cd_badges,
         heading_prefix="Status of the game Concept Destruction",
-        callout_lead="Open issues:",
-        callout_line1="CmdList slot 67 (FlushPipelineX) is still unimplemented;",
-        callout_line2="XUserGetTokenAndSignatureAsync is implemented (synthetic offline token).",
+        callout_lead="Resolved:",
+        callout_line1="CmdList slot 67 (FlushPipelineX) and XUserGetTokenAndSignatureAsync",
+        callout_line2="are now implemented; remaining gaps are in 0% unstarted subsystems.",
     )
 
     html_doc = render_html(subsystems, total_exports, tests_text, tests_ok)

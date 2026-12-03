@@ -2002,6 +2002,23 @@ void SCARLETTX_GDK_CALLBACK CmdListClearRenderTargetViewTyped(
 #endif
 }
 intptr_t SCARLETTX_GDK_CALLBACK CmdListNoop(void*, uintptr_t, uintptr_t, uintptr_t) { return 0; }
+intptr_t SCARLETTX_GDK_CALLBACK CmdListFlushPipelineX(void* self, uintptr_t flags, uintptr_t address, uintptr_t value) {
+    if (TraceEnabled()) {
+        std::cerr << "[ScarlettX][d3d12_xs] CmdList::FlushPipelineX(self=" << self << ", flags=0x" << std::hex
+                  << flags << ", addr=0x" << address << ", val=0x" << value << std::dec << ")\n";
+    }
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (obj && obj->pc_list) {
+        D3D12_RESOURCE_BARRIER uav_barrier{};
+        uav_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav_barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        uav_barrier.UAV.pResource = nullptr;
+        obj->pc_list->ResourceBarrier(1, &uav_barrier);
+    }
+#endif
+    return 0;
+}
 template <int Slot>
 intptr_t SCARLETTX_GDK_CALLBACK CmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
@@ -2082,6 +2099,7 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     vtbl[60] = &CmdListNoop;  // SetMarker
     vtbl[61] = &CmdListNoop;  // BeginEvent
     vtbl[62] = &CmdListNoop;  // EndEvent
+    vtbl[67] = &CmdListFlushPipelineX;
     return vtbl;
 }
 const auto kXboxCmdListProxyVtbl = BuildCmdListVtable();

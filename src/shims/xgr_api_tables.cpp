@@ -774,6 +774,11 @@ XGameResult SCARLETTX_GDK_CALLBACK PackageRegisterPackageInstalled(void* /*self*
     return XGR_S_OK;
 }
 
+bool SCARLETTX_GDK_CALLBACK PackageUnregisterPackageInstalled(void* /*self*/, XTaskQueueRegistrationToken token,
+                                                            bool /*wait*/) {
+    return token.token != 0 && token.token <= g_package_installed_tokens.load(std::memory_order_relaxed);
+}
+
 template <size_t... I>
 std::array<Slot, kPackageSlots> MakePackageVtbl(std::index_sequence<I...>) {
     std::array<Slot, kPackageSlots> vtbl = {reinterpret_cast<Slot>(&PackageUnimplemented<static_cast<int>(I)>)...};
@@ -783,6 +788,7 @@ std::array<Slot, kPackageSlots> MakePackageVtbl(std::index_sequence<I...>) {
     vtbl[11] = reinterpret_cast<Slot>(&PackageGetUserLocale);
     for (int slot : {20, 28, 35}) vtbl[slot] = reinterpret_cast<Slot>(&PackageEnumeratePackages);
     for (int slot : {21, 29, 36}) vtbl[slot] = reinterpret_cast<Slot>(&PackageRegisterPackageInstalled);
+    for (int slot : {22, 30, 37}) vtbl[slot] = reinterpret_cast<Slot>(&PackageUnregisterPackageInstalled);
     return vtbl;
 }
 const std::array<Slot, kPackageSlots> kPackageVtbl = MakePackageVtbl(std::make_index_sequence<kPackageSlots>{});

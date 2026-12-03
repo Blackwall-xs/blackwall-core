@@ -140,6 +140,9 @@ void Check(const Layout& layout) {
     in_buffer.pResource = static_cast<ID3D12Resource*>(readback);
     Call(list, kListCopyTextureRegion, &in_buffer, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}, &in_texture,
          static_cast<void*>(nullptr));
+    // FlushPipelineX sits at slot 67 in v1 and shifts to 69 in 0x20004.
+    const int flush_pipeline_slot = (layout.version >= 0x20004u) ? 69 : 67;
+    SX_REQUIRE(Call(list, flush_pipeline_slot, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}) == 0);
     SX_REQUIRE(Call(list, kListClose) == 0);
 
     void* lists[] = {list};
