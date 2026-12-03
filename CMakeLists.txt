@@ -22,6 +22,7 @@ add_library(blackwall_core STATIC
     src/kernel/xstorage.cpp
     src/gpu/d3d12_backend.cpp
     src/gpu/rt_bvh.cpp
+    src/gpu/rdna2_isa.cpp
     src/gpu/shader_ir.cpp
     src/gpu/xg_layout.cpp
     src/runtime/emulator.cpp

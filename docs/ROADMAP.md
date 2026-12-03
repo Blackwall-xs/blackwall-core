@@ -1,0 +1,27 @@
+# Blackwall Roadmap
+
+Tracking implementation tiers for the C++20/CMake Xbox Series X|S (Gen9) title runner.
+
+## Tier 1 — GDK & Shim Coverage (Done)
+
+* **`XUser` (`35/35`, `100%`)**: `FindUserById`, `FindUserByLocalId`, `Compare`, `GetGamerPicture*`, `GetTokenAndSignature*` (UTF-8 & UTF-16 offline `XBL3.0` tokens), `ResolvePrivilegeWithUi*`, `ResolveIssueWithUi*` (UTF-8 & UTF-16), `RegisterForChangeEvent`/`Unregister`, `GetSignOutDeferral`/`Close`.
+* **`XGameSave` (`27/30`, `90%`)**: `GetRemainingQuotaAsync`/`Result`, `DeleteContainerAsync`/`Result`, disk-backed containers and blobs.
+* **`XPackage`**: `XPackageUnregisterPackageInstalled`.
+* **`d3d12_xs`**: `CmdList::FlushPipelineX` (slot `67` on v1, slot `69` on `0x20004`, global UAV barrier).
+
+## Tier 2 — Memory, Codecs & Hardware DXR (Done)
+
+* **`MEM_GRAPHICS` & Physical-Virtual Aliasing**: `Page4MB`, `AllocatePhysical`/`FreePhysical`, `MapVirtual`/`UnmapVirtual` via Win32 `CreateFileMappingW`/`MapViewOfFile`, plus `MEM_GRAPHICS` (`0x10000000`) flag handling in `XMemVirtualAlloc`.
+* **`GDeflate` Decompression**: `0x04 0xFB` `TileStream` 32-lane interleaved RFC 1951 DEFLATE (stored, fixed Huffman, dynamic Huffman) in `dstorage_shim.cpp`.
+* **Production `XMA2` / WMA Pro Decoder**: 2048-byte XMA2 packet walker, cross-packet frame assembly, VLC/Huffman decoding, and 128/256/512-sample IMDCT + overlap-add in `xma2_decoder.cpp`.
+* **Hardware DXR Tier 1.0/1.1 Builder**: Native `ID3D12Device5` + `ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure` BLAS/TLAS builder with deterministic software BVH fallback for WARP/CI.
+
+## Tier 3 — Shader Lifting, Full Kernel & Extended Backends (In Progress)
+
+| Milestone | Scope | Status |
+|---|---|---|
+| **RDNA2 `XS2` → DXIL Shader Lifter** | `XS2` container parsing, GFX10/RDNA2 ISA decoding (`SOP*`, `VOP*`, `SMEM`, `MIMG`, `EXP`), IR structurizer, DXIL bitcode emitter (`src/gpu/shader_ir.cpp`) | **In Progress** |
+| **Hardware DXR `DispatchRays` & Shader Tables** | SBT binding, RTPSO state objects, and inline ray-query lowering | Pending |
+| **Full `KernelX` & Per-Title `d3d12_xs` Slots** | Additional undocumented `QueryApiImpl` / `d3d12_xs` slots discovered via `--trace` | Pending |
+| **Production `Bink2` & GPU `FSR`** | Native video/upscaler paths replacing deterministic offline shims | Pending |
+| **Vulkan / `vkd3d-proton` Backend** | Cross-platform GPU backend | Pending |

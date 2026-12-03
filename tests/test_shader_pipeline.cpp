@@ -1,5 +1,6 @@
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/rdna2_isa.h"
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -263,6 +264,45 @@ int main() {
     SX_CHECK(D3D12XboxDestroyRootSignature(dev, gfx_rs) == 0);
     SX_CHECK(D3D12XboxDestroyRootSignature(dev, cs_rs) == 0);
     SX_CHECK(D3D12XboxDestroyDevice(dev) == 0);
+
+    // 5. Tier 3 Stage 1: RDNA2 / GFX10 control-flow-following ISA decoder
+    {
+        auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+        };
+        // Program:
+        //   0x00: s_mov_b32 s0, 0xFF (literal) -> 2 words (8 bytes): SOP1 op=3, sdst=0, ssrc0=0xFF
+        //   0x08: s_cbranch_scc1 +1 (skip 1 dword -> target 0x10) -> SOPP op=5
+        //   0x0C: v_mov_b32 v0, v1 -> VOP1 op=1
+        //   0x10: exp (2 words) -> EXP (0x3E << 26)
+        //   0x18: s_endpgm -> SOPP op=1
+        //   0x1C: trailing constant data (0xDEADBEEF) — unreachable, must not be decoded.
+        std::vector<uint8_t> code;
+        push_u32(code, (0x17Du << 23) | (0u << 16) | (3u << 8) | 0xFFu);  // s_mov_b32 s0, lit
+        push_u32(code, 0x12345678u);                                      // literal
+        push_u32(code, (0x17Fu << 23) | (5u << 16) | 1u);                 // s_cbranch_scc1 +1 -> 0x10
+        push_u32(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 0x101u);  // v_mov_b32 v0, v1
+        push_u32(code, (0x3Eu << 26));                                    // exp word 0
+        push_u32(code, 0u);                                               // exp word 1
+        push_u32(code, (0x17Fu << 23) | (1u << 16));                      // s_endpgm
+        push_u32(code, 0xDEADBEEFu);                                      // trailing data
+
+        std::vector<blackwall::rdna2::Instruction> insts;
+        SX_CHECK(blackwall::rdna2::DecodeProgram(code.data(), code.size(), insts).ok());
+        SX_CHECK(insts.size() == 5);
+        SX_CHECK(insts[0].encoding == blackwall::rdna2::Encoding::Sop1 && insts[0].words.size() == 2 &&
+                 insts[0].words[1] == 0x12345678u);
+        SX_CHECK(insts[1].encoding == blackwall::rdna2::Encoding::Sopp);
+        SX_CHECK(insts[2].encoding == blackwall::rdna2::Encoding::Vop1);
+        SX_CHECK(insts[3].encoding == blackwall::rdna2::Encoding::Exp && insts[3].words.size() == 2);
+        SX_CHECK(insts[4].encoding == blackwall::rdna2::Encoding::Sopp &&
+                 std::string(insts[4].name ? insts[4].name : "") == "s_endpgm");
+
+        // Out-of-bounds branch target must fail cleanly.
+        std::vector<uint8_t> bad_branch;
+        push_u32(bad_branch, (0x17Fu << 23) | (2u << 16) | 100u);  // s_branch +100
+        SX_CHECK(!blackwall::rdna2::DecodeProgram(bad_branch.data(), bad_branch.size(), insts).ok());
+    }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;

@@ -88,7 +88,7 @@ Testing against an unencrypted commercial Xbox Series X|S (`Scarlett`) Unity IL2
 - **Unimplemented / Tier 3 subsystems:** Full `KernelX` services (`MEM_GRAPHICS` & 64 KB / 4 MB physical-virtual aliasing are implemented in `UnifiedMemoryManager`), precompiled RDNA2 `XS2` ISA lifting, encrypted retail `.xvc`/`.xvd` decryption, production BCPack/Bink2/GPU FSR codecs (`GDeflate` `0x04 0xFB` and 2048-byte `XMA2` are implemented), Vulkan backend, and live XSAPI/WinRT services.
 - **Codecs, Middleware & Networking:** `Bink2Scarlett`, `amd_fidelityfx_*_xbox`, `libHttpClient.GDK`, and `XCurl` use deterministic offline/synthetic HLE shims for automated tests (`dstorage` supports both real `GDeflate` and `'SXCR'`; `xaudio2_9` supports both 2048-byte `XMA2` and synthetic `'XMA2'` DPCM). Passing synthetic tests do not imply commercial retail title execution.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for technical architecture notes. Planning, ADRs, RE studies, and task tracking live in `Blackwall-6/Blackwall-private`.
+See [docs/README.md](docs/README.md) for the documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and task tracking live in `Blackwall-6/Blackwall-private`.
 
 ## Building & Running Tests
 
