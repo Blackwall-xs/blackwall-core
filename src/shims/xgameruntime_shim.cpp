@@ -1635,17 +1635,18 @@ void* XMemVirtualAlloc(
     uint64_t /*dwXMemFlags*/,
     uint32_t flProtect) {
 #if defined(_WIN32)
-    // On the console MEM_LARGE_PAGES selects 2 MB pages, and 64 KB pages when
-    // combined with 0x00400000. The host needs a privilege for large pages,
-    // so both get normal pages with that size rounding and alignment.
+    // On the console MEM_LARGE_PAGES selects 2 MB pages, 0x20400000 selects
+    // 64 KB pages, and MEM_GRAPHICS (0x10000000) marks GPU-visible memory.
+    // Strip console-only bits before forwarding to Win32 VirtualAlloc.
     constexpr DWORD kPageSizeBits = 0x20400000u;
+    constexpr DWORD kMemGraphicsBit = 0x10000000u;
     size_t page = 0x1000;
     if ((flAllocationType & kPageSizeBits) == kPageSizeBits) {
         page = 0x10000;
     } else if (flAllocationType & 0x20000000u) {
         page = 0x200000;
     }
-    DWORD flAlloc = static_cast<DWORD>(flAllocationType) & ~kPageSizeBits;
+    DWORD flAlloc = static_cast<DWORD>(flAllocationType) & ~(kPageSizeBits | kMemGraphicsBit);
     if (flAlloc == 0) flAlloc = MEM_RESERVE | MEM_COMMIT;
     if (!lpAddress && (flAlloc & MEM_COMMIT)) flAlloc |= MEM_RESERVE;
     const DWORD protect = flProtect ? static_cast<DWORD>(flProtect) : PAGE_READWRITE;

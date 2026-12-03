@@ -31,6 +31,42 @@ int main() {
     SX_REQUIRE(mem.ActiveAllocationCount() == 0);
     SX_REQUIRE(mem.TotalAllocatedBytes() == 0);
 
+    // 1b. Physical-virtual aliasing (64 KB & 4 MB pages, two VAs sharing one physical backing)
+    {
+        uint64_t phys_id = 0;
+        SX_REQUIRE(mem.AllocatePhysical(4ull * 1024ull * 1024ull, scarlettx::MemoryPageSize::Page4MB, true, phys_id).ok());
+        SX_REQUIRE(phys_id != 0 && mem.ActivePhysicalCount() == 1);
+        SX_REQUIRE(mem.TotalPhysicalBytes() == 4ull * 1024ull * 1024ull);
+
+        scarlettx::UnifiedMemoryBlock alias_a{};
+        scarlettx::UnifiedMemoryBlock alias_b{};
+        SX_REQUIRE(mem.MapVirtual(phys_id, 0, 65536, true, alias_a).ok());
+        SX_REQUIRE(mem.MapVirtual(phys_id, 0, 65536, false, alias_b).ok());
+        SX_REQUIRE(alias_a.host_ptr != alias_b.host_ptr);
+        SX_REQUIRE(alias_a.gpu_va != alias_b.gpu_va);
+
+        // Write through alias_a, read back through alias_b (same physical RAM).
+        auto* pa = static_cast<volatile uint32_t*>(alias_a.host_ptr);
+        auto* pb = static_cast<volatile uint32_t*>(alias_b.host_ptr);
+        pa[17] = 0xCAFEBABEu;
+        SX_REQUIRE(pb[17] == 0xCAFEBABEu);
+
+        // Cannot Free() an aliased mapping or FreePhysical() while views remain mapped.
+        SX_REQUIRE(!mem.Free(alias_a.gpu_va).ok());
+        SX_REQUIRE(!mem.FreePhysical(phys_id).ok());
+
+        // Bounds & alignment checks.
+        scarlettx::UnifiedMemoryBlock bad{};
+        SX_REQUIRE(!mem.MapVirtual(phys_id, 123, 65536, false, bad).ok());
+        SX_REQUIRE(!mem.MapVirtual(phys_id, 4ull * 1024ull * 1024ull, 65536, false, bad).ok());
+
+        SX_REQUIRE(mem.UnmapVirtual(alias_a.gpu_va).ok());
+        SX_REQUIRE(mem.UnmapVirtual(alias_b.gpu_va).ok());
+        SX_REQUIRE(mem.FreePhysical(phys_id).ok());
+        SX_REQUIRE(mem.ActivePhysicalCount() == 0);
+        SX_REQUIRE(mem.TotalPhysicalBytes() == 0);
+    }
+
     // 2. XGameRuntime + XTaskQueue
     auto& rt = scarlettx::XGameRuntimeHle::Instance();
     SX_REQUIRE(rt.Initialize(scarlettx::DeviceType::XboxScarlettAnaconda).ok());

@@ -1,0 +1,57 @@
+# Blackwall — Living Progress & Agent Handoff
+
+Updated: 2026-12-03
+
+This document tracks exact repository state, build/test commands, completed milestones, and the next queued tasks so any new context window or agent can resume immediately without re-discovering the workspace.
+
+## 1. Repositories & Governance
+
+* **Plan repo (`Blackwall-6/Blackwall-private`)**: `c:\Users\JoaoAcabou\Desktop\Blackwall-private`
+  * Active branch: `docs/stage0-ci` (PR `#3` open for `7lokii` review: `.github/workflows/ci.yml`, `tools/check-gates.ps1` `G1`–`G3`).
+  * Open PRs from `7lokii`: PR `#2` (`docs/add-documentation`, `CHANGES_REQUESTED` by `xydrogen-z`), PR `#5` (`adr/cplusplus-core-language`, `ADR 0001` adopting C++ / ScarlettX base, **approved** by `xydrogen-z`, awaiting `7lokii` merge).
+  * Open issues: `#1` (foundation doc review), `#4` (`Proposal: Use C++ (ScarlettX base)`, linked to PR `#5`).
+* **Core repo (local, pending `7lokii` creating `Blackwall-6` remote)**: `c:\Users\JoaoAcabou\Desktop\Blackwall`
+  * `main` is untouched at `0be0dcd` (`Initial C++ core base from ScarlettX (GPL-3.0-or-later)`).
+  * Active development branch: `feat/xgameruntime-gaps` (commits stack cleanly on `0be0dcd`; push `main` and `feat/xgameruntime-gaps` once the `Blackwall-6` core remote is created).
+  * Git identity (local): `xydrogen-z <364339527+xydrogen-z@users.noreply.github.com>`.
+* **Rust Reference Translator (GPL-3.0)**: `C:\Users\JoaoAcabou\Desktop\mandy-main`
+  * Key crates: `d3d12/crates/leonida-shader/` (RDNA2/GFX10 → DXIL), `d3d12/crates/leonida-hle/src/modules/` (`kernel.rs`, `d3d12x.rs`, `xg.rs`, `dstorage.rs`, `media.rs`, `xboxbvh.rs`).
+
+## 2. Build & Test Commands
+
+Must run with Visual Studio 18 x64 environment (`vcvars64.bat`) and single-config **Ninja** (multi-config VS generator puts sample packages under `Release/` and breaks package-path tests):
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
+cmake -S "c:\Users\JoaoAcabou\Desktop\Blackwall" -B "c:\Users\JoaoAcabou\Desktop\Blackwall\build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build "c:\Users\JoaoAcabou\Desktop\Blackwall\build" --parallel
+ctest --test-dir "c:\Users\JoaoAcabou\Desktop\Blackwall\build" --output-on-failure
+```
+
+Regenerate status dashboards after adding exports/tests:
+
+```bat
+python "c:\Users\JoaoAcabou\Desktop\Blackwall\tools\generate_status.py" --build-dir "c:\Users\JoaoAcabou\Desktop\Blackwall\build"
+```
+
+## 3. Completed Work (`feat/xgameruntime-gaps`)
+
+* `0be0dcd` (`main`): Initial C++20/CMake base from ScarlettX + GPL-3.0-or-later `LICENSE` (`26/26` CTest passing).
+* `c660c5a`: Implemented remaining `XUser` C exports + `QueryApiImpl{01ACD177}` slots (`FindUserByLocalId`, `FindUserById`, `Compare`, `GetGamerPicture*`, `GetTokenAndSignature*` UTF-8/UTF-16, `ResolvePrivilegeWithUi*`, `ResolveIssueWithUi*` UTF-8/UTF-16, `RegisterForChangeEvent`/`Unregister`, `GetSignOutDeferral`/`Close`).
+* `fc070a2`: Exercised all new `XUser` vtable slots (`10`, `12`, `16`–`18`, `21`–`32`, `35`–`36`) in `tests/test_query_api_impl.cpp`.
+* `7992a13`: Implemented `XGameSaveGetRemainingQuotaAsync`/`Result` and `XGameSaveDeleteContainerAsync`/`Result` (C exports + `QueryApiImpl{704C3F58}` slots `8`–`9`, `11`–`12`).
+* `794d987`: Added rigid concurrency (4 threads × 25 iterations), `XAsyncCancel`, exact-header insufficient-buffer, and hostile/null-input tests in `tests/test_xgameruntime_abi.cpp`.
+* `fe8ca0f`: Rebranded `README.md` & `tools/generate_status.py` to Blackwall and regenerated `docs/status.{svg,html}` (`295` exports, `26/26` tests passing).
+* `06cf0a2`: Implemented `d3d12_xs` `CmdList::FlushPipelineX` (slot `67` on v1, `69` on `0x20004`, issuing global `D3D12_RESOURCE_BARRIER_TYPE_UAV`) and `XPackageUnregisterPackageInstalled` (slots `22`/`30`/`37` in `{AF406016}`).
+* `327ee05`: Added `docs/ARCHITECTURE.md` and linked it from `README.md`.
+* **(Current)** `kernel/xmemory`: Added `MemoryPageSize::Page4MB` and Win32 `CreateFileMappingW`/`MapViewOfFile` physical-virtual page aliasing (`AllocatePhysical`, `FreePhysical`, `MapVirtual`, `UnmapVirtual`) in `UnifiedMemoryManager`, plus `MEM_GRAPHICS` (`0x10000000`) flag support in `XMemVirtualAlloc` (`26/26` CTest passing).
+
+## 4. Tier 2 & Tier 3 Queue
+
+| Status | Subsystem | Target in Blackwall | Reference in `mandy-main` |
+|---|---|---|---|
+| **Done** | `MEM_GRAPHICS` & 64 KB / 4 MB aliasing | `src/kernel/xmemory.cpp`, `src/shims/xgameruntime_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/kernel.rs` |
+| **Next** | `GDeflate` decompression | `src/shims/dstorage_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/dstorage.rs` |
+| Pending | Production `XMA2` decoder | `src/shims/xaudio2_shim.cpp`, `src/shims/acphal_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/media.rs` |
+| Pending | Hardware DXR Tier 1.1 | `src/gpu/rt_bvh.cpp`, `src/shims/d3d12_xs_shim.cpp` | `d3d12/crates/leonida-hle/src/modules/xboxbvh.rs`, `leonida-gpu` |
+| Pending (Tier 3) | RDNA2 `XS2` → DXIL shader lifter | `src/gpu/shader_ir.cpp` | `d3d12/crates/leonida-shader/` |

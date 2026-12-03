@@ -14,6 +14,16 @@ enum class MemoryPageSize : uint64_t {
     Page4KB = 4096,
     Page64KB = 65536,
     Page2MB = 2ull * 1024ull * 1024ull,
+    Page4MB = 4ull * 1024ull * 1024ull,
+};
+
+struct PhysicalMemoryRegion {
+    uint64_t phys_id = 0;
+    size_t size = 0;
+    MemoryPageSize page_size = MemoryPageSize::Page64KB;
+    bool gpu_visible = true;
+    size_t active_mappings = 0;
+    void* os_handle = nullptr;
 };
 
 struct UnifiedMemoryBlock {
@@ -23,9 +33,12 @@ struct UnifiedMemoryBlock {
     MemoryPageSize page_size = MemoryPageSize::Page64KB;
     bool gpu_visible = true;
     bool write_combined = false;
+    uint64_t phys_id = 0;
+    size_t phys_offset = 0;
 };
 
-// Emulates Scarlett's unified CPU/GPU virtual address space (64KB/2MB title memory pools).
+// Emulates Scarlett's unified CPU/GPU virtual address space (64KB/2MB/4MB title memory pools
+// and physical-virtual page aliasing).
 class UnifiedMemoryManager {
 public:
     UnifiedMemoryManager();
@@ -41,15 +54,34 @@ public:
                     UnifiedMemoryBlock& out_block);
 
     Status Free(GpuVirtualAddress gpu_va);
+
+    // Physical-virtual aliasing (Xbox MEM_GRAPHICS / 64 KB & 4 MB physical pages).
+    Status AllocatePhysical(size_t size,
+                            MemoryPageSize page_size,
+                            bool gpu_visible,
+                            uint64_t& out_phys_id);
+    Status FreePhysical(uint64_t phys_id);
+    Status MapVirtual(uint64_t phys_id,
+                      size_t phys_offset,
+                      size_t size,
+                      bool write_combined,
+                      UnifiedMemoryBlock& out_block);
+    Status UnmapVirtual(GpuVirtualAddress gpu_va);
+
     bool LookupByGpuVa(GpuVirtualAddress gpu_va, UnifiedMemoryBlock& out_block) const;
     size_t TotalAllocatedBytes() const;
     size_t ActiveAllocationCount() const;
+    size_t TotalPhysicalBytes() const;
+    size_t ActivePhysicalCount() const;
 
 private:
     mutable std::mutex mutex_;
     GpuVirtualAddress next_gpu_va_ = 0x0000010000000000ull;
+    uint64_t next_phys_id_ = 1;
     size_t total_allocated_bytes_ = 0;
+    size_t total_physical_bytes_ = 0;
     std::unordered_map<GpuVirtualAddress, UnifiedMemoryBlock> blocks_;
+    std::unordered_map<uint64_t, PhysicalMemoryRegion> physical_;
 };
 
 }  // namespace scarlettx
