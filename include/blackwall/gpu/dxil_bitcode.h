@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -259,6 +260,41 @@ std::vector<uint8_t> WrapDxilProgram(
     uint8_t sm_minor,
     uint32_t dxil_version,
     const std::vector<uint8_t>& bitcode);
+
+struct SigElement {
+    std::string name;
+    uint32_t index = 0;
+    uint8_t kind = 0;    // 0 arbitrary, 1 vertex id, 3 position, 16 target
+    uint8_t comp = 9;    // 1 i1, 4 i32, 5 u32, 9 f32
+    uint8_t interp = 0;  // 0 none, 1 constant, 2 linear
+    std::optional<uint32_t> row;
+    uint8_t col = 0;
+    uint8_t cols = 4;
+    uint8_t usage = 0xF;
+};
+
+struct PsvBinding {
+    uint32_t kind = 0;       // 1 sampler, 2 CBV, 4 raw SRV, 7 raw UAV
+    uint32_t space = 0;
+    uint32_t reg = 0;
+    uint32_t dxil_kind = 0;  // 13 cbuffer, 14 sampler, 11 raw_buffer, etc.
+};
+
+struct PsvInfo {
+    uint8_t stage = 5;  // 0 PS, 1 VS, 2 GS, 3 HS, 4 DS, 5 CS, 13 MS
+    bool flag = false;  // VS: writes SV_Position; PS: writes depth
+    std::vector<SigElement> inputs;
+    std::vector<SigElement> outputs;
+    std::vector<PsvBinding> bindings;
+    std::array<uint32_t, 3> threads = {0, 0, 0};
+    std::optional<uint32_t> wave_size;
+};
+
+// Builds an ISG1/OSG1 signature chunk payload.
+std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements, bool is_input);
+
+// Builds a PSV0 runtime info v2 chunk payload.
+std::vector<uint8_t> BuildPsv0Part(const PsvInfo& info);
 
 // Packages FourCC chunks into a valid DXBC container with the D3D12 MD5 digest.
 std::vector<uint8_t> BuildDxbcContainer(

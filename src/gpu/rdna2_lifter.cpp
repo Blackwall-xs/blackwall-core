@@ -60,9 +60,17 @@ uint32_t InlineConstBits(uint8_t code) {
     }
 }
 
-std::vector<uint8_t> EmptySignaturePart() {
-    // 8-byte ISG1/OSG1 header: element_count=0, version/offset=8
-    return {0, 0, 0, 0, 8, 0, 0, 0};
+uint8_t PsvStageForHwStage(HwStage stage) {
+    switch (stage) {
+        case HwStage::Ps: return 0;
+        case HwStage::Vs:
+        case HwStage::Ls: return 1;
+        case HwStage::Gs: return 2;
+        case HwStage::Hs: return 3;
+        case HwStage::Cs: return 5;
+        case HwStage::Ms: return 13;
+    }
+    return 5;
 }
 
 }  // namespace
@@ -97,6 +105,41 @@ Status LiftRdna2ToDxil(
         store_out_f32_ty,
         dxil::Attr::NoUnwind,
         false);
+
+    const dxil::Ty handle_ty = mod.NamedStruct("dx.types.Handle", {mod.Ptr(i8_t)});
+    const dxil::Ty res_ret_i32_ty = mod.NamedStruct("dx.types.ResRet.i32", {i32_t, i32_t, i32_t, i32_t, i32_t});
+    const dxil::Ty res_ret_f32_ty = mod.NamedStruct("dx.types.ResRet.f32", {f32_t, f32_t, f32_t, f32_t, i32_t});
+    const dxil::Ty create_handle_ty = mod.FuncTy(handle_ty, {i32_t, i8_t, i32_t, i32_t, i1_t});
+    (void)mod.Ptr(create_handle_ty);
+    const dxil::V create_handle_fn = mod.Function(
+        "dx.op.createHandle", create_handle_ty, dxil::Attr::ReadOnly, false);
+
+    const dxil::Ty raw_buf_load_ty = mod.FuncTy(res_ret_i32_ty, {i32_t, handle_ty, i32_t, i32_t, i8_t, i32_t});
+    (void)mod.Ptr(raw_buf_load_ty);
+    const dxil::V raw_buf_load_fn = mod.Function(
+        "dx.op.rawBufferLoad.i32", raw_buf_load_ty, dxil::Attr::ReadOnly, false);
+
+    const dxil::Ty raw_buf_store_ty = mod.FuncTy(
+        void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t, i32_t});
+    (void)mod.Ptr(raw_buf_store_ty);
+    const dxil::V raw_buf_store_fn = mod.Function(
+        "dx.op.rawBufferStore.i32", raw_buf_store_ty, dxil::Attr::NoUnwind, false);
+
+    const dxil::Ty tex_load_ty = mod.FuncTy(
+        res_ret_f32_ty, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t});
+    (void)mod.Ptr(tex_load_ty);
+    const dxil::V tex_load_fn = mod.Function(
+        "dx.op.textureLoad.f32", tex_load_ty, dxil::Attr::ReadOnly, false);
+
+    std::vector<dxil::SigElement> outputs;
+    std::vector<dxil::PsvBinding> bindings;
+    auto record_binding = [&](uint32_t psv_kind, uint32_t dxil_kind, uint32_t reg) {
+        for (const auto& b : bindings) {
+            if (b.kind == psv_kind && b.reg == reg) return;
+        }
+        bindings.push_back({psv_kind, 0u, reg, dxil_kind});
+    };
+    dxil::V exec_pred = mod.Bool(true);
 
     std::vector<size_t> dxil_blocks;
     dxil_blocks.reserve(ir.blocks.size());
@@ -241,10 +284,68 @@ Status LiftRdna2ToDxil(
                 } else if (name == "s_cmp_gt_i32") {
                     assign_scc_write(inst, mod.EmitCmp(
                         db, dxil::pred::kSgt, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                } else if (name.find("saveexec") != std::string_view::npos && !sop->src.empty()) {
+                    const dxil::V mask = read_op(db, inst, sop->src[0]);
+                    const dxil::V nonzero = mod.EmitCmp(db, dxil::pred::kNe, mask, mod.I32(0));
+                    exec_pred = mod.EmitBin(db, dxil::Bin::And, exec_pred, nonzero);
+                    assign_first_write(inst, mask);
+                    assign_scc_write(inst, exec_pred);
                 } else {
                     for (const auto& [r, sv] : inst.writes) {
                         val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
                     }
+                }
+            } else if (const auto* smem = std::get_if<SmemFields>(&inst.fields)) {
+                if (smem->data.has_value() && name.find("_load_") != std::string_view::npos) {
+                    const uint32_t slot = static_cast<uint32_t>(smem->base.code >> 2);
+                    record_binding(2u, 13u, slot);  // CBV
+                    const dxil::V h = mod.EmitCall(
+                        db, create_handle_fn, {mod.I32(57), mod.I8(2), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                    const dxil::V off = mod.I32(static_cast<uint32_t>(smem->offset));
+                    const dxil::V res = mod.EmitCall(
+                        db, raw_buf_load_fn, {mod.I32(139), h, off, mod.I32(0), mod.I8(0xF), mod.I32(4)});
+                    for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
+                        val_map[inst.writes[d].second] = mod.EmitExtract(db, res, d);
+                    }
+                } else {
+                    for (const auto& [r, sv] : inst.writes) {
+                        val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
+                    }
+                }
+            } else if (const auto* buf = std::get_if<BufferFields>(&inst.fields)) {
+                const uint32_t slot = static_cast<uint32_t>(buf->rsrc.code >> 2);
+                const dxil::V idx = buf->idxen ? read_op(db, inst, buf->addr) : mod.I32(0);
+                const dxil::V off = mod.I32(buf->offset);
+                if (name.find("_store_") != std::string_view::npos && buf->data.has_value()) {
+                    record_binding(7u, 11u, slot);  // UAV
+                    const dxil::V h = mod.EmitCall(
+                        db, create_handle_fn, {mod.I32(57), mod.I8(1), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                    const dxil::V d0 = read_op(db, inst, *buf->data);
+                    mod.EmitCall(
+                        db, raw_buf_store_fn,
+                        {mod.I32(140), h, idx, off, d0, mod.Undef(i32_t), mod.Undef(i32_t), mod.Undef(i32_t), mod.I8(1), mod.I32(4)});
+                } else if (buf->data.has_value()) {
+                    record_binding(4u, 11u, slot);  // SRV
+                    const dxil::V h = mod.EmitCall(
+                        db, create_handle_fn, {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                    const dxil::V res = mod.EmitCall(
+                        db, raw_buf_load_fn, {mod.I32(139), h, idx, off, mod.I8(0xF), mod.I32(4)});
+                    for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
+                        val_map[inst.writes[d].second] = mod.EmitExtract(db, res, d);
+                    }
+                }
+            } else if (const auto* img = std::get_if<ImageFields>(&inst.fields)) {
+                const uint32_t slot = static_cast<uint32_t>(img->rsrc.code >> 2);
+                record_binding(4u, 2u, slot);  // Texture2D SRV
+                const dxil::V h = mod.EmitCall(
+                    db, create_handle_fn, {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                const dxil::V c0 = img->addr.empty() ? mod.I32(0) : read_op(db, inst, img->addr[0]);
+                const dxil::V res = mod.EmitCall(
+                    db, tex_load_fn,
+                    {mod.I32(66), h, mod.I32(0), c0, mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0)});
+                for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
+                    const dxil::V f = mod.EmitExtract(db, res, d);
+                    val_map[inst.writes[d].second] = mod.EmitCast(db, dxil::Cast::Bitcast, f, i32_t);
                 }
             } else if (const auto* valu = std::get_if<ValuFields>(&inst.fields)) {
                 if (name == "v_mov_b32" && !valu->src.empty()) {
@@ -291,14 +392,31 @@ Status LiftRdna2ToDxil(
                     }
                 }
             } else if (const auto* exp = std::get_if<ExpFields>(&inst.fields)) {
+                uint8_t usage = 0;
                 for (uint8_t col = 0; col < 4u; ++col) {
                     if (exp->src[col].has_value()) {
+                        usage |= static_cast<uint8_t>(1u << col);
                         const dxil::V fval = read_f32(db, inst, *exp->src[col]);
                         mod.EmitCall(
                             db,
                             store_out_f32_fn,
                             {mod.I32(5), mod.I32(exp->target), mod.I32(0), mod.I8(col), fval});
                     }
+                }
+                if (usage != 0) {
+                    const bool is_mrt = exp->target < 8u;
+                    const bool is_pos = (exp->target >= 12u && exp->target <= 15u);
+                    dxil::SigElement se{};
+                    se.name = is_mrt ? "SV_Target" : (is_pos ? "SV_Position" : "TEXCOORD");
+                    se.index = is_mrt ? exp->target : (is_pos ? 0u : static_cast<uint32_t>(exp->target));
+                    se.kind = is_mrt ? 16u : (is_pos ? 3u : 0u);
+                    se.comp = 9u;
+                    se.interp = 0u;
+                    se.row = exp->target;
+                    se.col = 0u;
+                    se.cols = 4u;
+                    se.usage = usage;
+                    outputs.push_back(std::move(se));
                 }
             } else {
                 for (const auto& [r, sv] : inst.writes) {
@@ -316,11 +434,16 @@ Status LiftRdna2ToDxil(
                 const auto& last = block.insts.back();
                 const std::string_view nm =
                     last.machine.name ? std::string_view(last.machine.name) : std::string_view{};
-                if (nm == "s_cbranch_scc0") invert = true;
-                for (const auto& [r, sv] : last.reads) {
-                    if (r.kind == Reg::Kind::Scc) {
-                        cond = get_val(sv, i1_t);
-                        break;
+                if (nm == "s_cbranch_execz" || nm == "s_cbranch_execnz") {
+                    cond = exec_pred;
+                    invert = (nm == "s_cbranch_execz");
+                } else {
+                    if (nm == "s_cbranch_scc0") invert = true;
+                    for (const auto& [r, sv] : last.reads) {
+                        if (r.kind == Reg::Kind::Scc) {
+                            cond = get_val(sv, i1_t);
+                            break;
+                        }
                     }
                 }
                 if (invert) {
@@ -377,12 +500,22 @@ Status LiftRdna2ToDxil(
     const std::vector<uint8_t> dxil_chunk =
         dxil::WrapDxilProgram(DxbcProgramTypeForStage(program.stage), 6, 0, 0x100u, bitcode);
     const std::vector<uint8_t> sfi0(8u, 0u);
-    const std::vector<uint8_t> empty_sig = EmptySignaturePart();
+    const std::vector<uint8_t> isg1 = dxil::BuildSignaturePart({}, true);
+    const std::vector<uint8_t> osg1 = dxil::BuildSignaturePart(outputs, false);
+
+    dxil::PsvInfo psv_info{};
+    psv_info.stage = PsvStageForHwStage(program.stage);
+    psv_info.outputs = outputs;
+    psv_info.bindings = bindings;
+    psv_info.threads = program.threads;
+    psv_info.wave_size = program.wave64 ? 64u : 32u;
+    const std::vector<uint8_t> psv0 = dxil::BuildPsv0Part(psv_info);
 
     out_dxbc = dxil::BuildDxbcContainer({
         {"SFI0", sfi0},
-        {"ISG1", empty_sig},
-        {"OSG1", empty_sig},
+        {"ISG1", isg1},
+        {"OSG1", osg1},
+        {"PSV0", psv0},
         {"DXIL", dxil_chunk},
     });
     return Status::Ok();

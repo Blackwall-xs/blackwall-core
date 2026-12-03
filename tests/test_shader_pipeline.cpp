@@ -635,15 +635,18 @@ int main() {
         auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
             for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
         };
-        // Valid RDNA2 pixel/compute snippet:
+        // Valid RDNA2 snippet with SMEM CBV load, VALU FMA, MRT0 export, and s_endpgm:
+        //   s_load_dwordx4 s[8:11], s[4:5], 0x40
         //   v_mov_b32 v0, 242 (1.0f)
-        //   v_fma_f32 v1, v0, v0, v0
+        //   v_fma_f32 v1, v0, s8, v0
         //   exp mrt0, v1, off, off, off done vm
         //   s_endpgm
         std::vector<uint8_t> rcode;
+        push_u32(rcode, (0x3Du << 26) | (2u << 18) | (1u << 16) | (8u << 6) | 2u);  // s_load_dwordx4 s[8:11], s[4:5], 0x40
+        push_u32(rcode, (125u << 25) | 0x40u);
         push_u32(rcode, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);   // v_mov_b32 v0, 1.0f
         push_u32(rcode, (0x35u << 26) | (0x14Bu << 16) | 1u);             // v_fma_f32 v1, ...
-        push_u32(rcode, (256u << 18) | (256u << 9) | 256u);               // v0, v0, v0
+        push_u32(rcode, (256u << 18) | (8u << 9) | 256u);                 // v0, s8, v0
         push_u32(rcode, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);  // exp mrt0, v1
         push_u32(rcode, 1u);                                              // src0 = v1
         push_u32(rcode, (0x17Fu << 23) | (1u << 16));                     // s_endpgm
@@ -660,7 +663,8 @@ int main() {
         SX_CHECK(blackwall::InspectShaderContainer(lifted.pc_bytecode, pc_info).ok());
         SX_CHECK(pc_info.kind == blackwall::ShaderContainerKind::Dxil);
         SX_CHECK(pc_info.shader_model_major == 6 && pc_info.shader_model_minor == 0);
-        SX_CHECK(pc_info.chunk_count == 4);
+        SX_CHECK(pc_info.chunk_count == 5);
+        SX_CHECK(pc_info.output_param_count == 1);
     }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";

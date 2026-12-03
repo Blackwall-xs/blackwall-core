@@ -974,4 +974,251 @@ std::vector<uint8_t> BuildDxbcContainer(
     return out;
 }
 
+namespace {
+
+uint32_t SigSystemValue(uint8_t kind) {
+    switch (kind) {
+        case 1: return 6;    // vertex id
+        case 2: return 8;    // instance id
+        case 3: return 1;    // position
+        case 4: return 4;    // render target array index
+        case 5: return 5;    // viewport array index
+        case 6: return 2;    // clip distance
+        case 7: return 3;    // cull distance
+        case 10: return 7;   // primitive id
+        case 12: return 10;
+        case 13: return 9;   // front face
+        case 14: return 66;
+        case 15: return 70;
+        case 16: return 64;  // target
+        case 17: return 65;  // depth
+        case 18: return 68;
+        case 19: return 67;
+        case 20: return 69;
+        case 28: return 23;  // barycentrics
+        case 30: return 25;  // cull primitive
+        default: return 0;
+    }
+}
+
+uint32_t SigComponentType(uint8_t comp) {
+    switch (comp) {
+        case 1:
+        case 5: return 1;  // bool / u32
+        case 4: return 2;  // i32
+        case 9: return 3;  // f32
+        default: return 0;
+    }
+}
+
+}  // namespace
+
+std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements, bool is_input) {
+    std::vector<uint8_t> out;
+    auto push_u32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+    push_u32(static_cast<uint32_t>(elements.size()));
+    push_u32(8u);
+
+    std::vector<uint32_t> offsets;
+    offsets.reserve(elements.size());
+    uint32_t next = 8u + 32u * static_cast<uint32_t>(elements.size());
+    std::vector<const std::string*> names;
+    for (size_t i = 0; i < elements.size(); ++i) {
+        std::optional<size_t> shared;
+        if (elements[i].kind != 0) {
+            for (size_t j = 0; j < i; ++j) {
+                if (elements[j].kind == elements[i].kind) {
+                    shared = j;
+                    break;
+                }
+            }
+        }
+        if (shared.has_value()) {
+            offsets.push_back(offsets[*shared]);
+        } else {
+            offsets.push_back(next);
+            next += static_cast<uint32_t>(elements[i].name.size()) + 1u;
+            names.push_back(&elements[i].name);
+        }
+    }
+
+    std::vector<size_t> order(elements.size());
+    for (size_t i = 0; i < elements.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const uint32_t ra = elements[a].row.value_or(UINT32_MAX);
+        const uint32_t rb = elements[b].row.value_or(UINT32_MAX);
+        if (ra != rb) return ra < rb;
+        return offsets[a] < offsets[b];
+    });
+
+    for (size_t idx : order) {
+        const auto& e = elements[idx];
+        const uint8_t used = static_cast<uint8_t>(e.usage << e.col);
+        const uint8_t rw = is_input ? used : static_cast<uint8_t>((~used) & 0x0Fu);
+        const uint8_t mask = static_cast<uint8_t>(((1u << e.cols) - 1u) << e.col);
+        push_u32(0u);
+        push_u32(offsets[idx]);
+        push_u32(e.index);
+        push_u32(SigSystemValue(e.kind));
+        push_u32(SigComponentType(e.comp));
+        push_u32(e.row.value_or(UINT32_MAX));
+        out.push_back(mask);
+        out.push_back(rw);
+        out.push_back(0u);
+        out.push_back(0u);
+        push_u32(0u);
+    }
+    for (const std::string* nm : names) {
+        out.insert(out.end(), nm->begin(), nm->end());
+        out.push_back(0u);
+    }
+    return out;
+}
+
+std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
+    auto count_vectors = [](const std::vector<SigElement>& els) -> uint32_t {
+        uint32_t m = 0;
+        for (const auto& e : els) {
+            if (e.row.has_value()) m = std::max(m, *e.row + 1u);
+        }
+        return m;
+    };
+    const uint32_t in_vectors = count_vectors(p.inputs);
+    const uint32_t out_vectors = count_vectors(p.outputs);
+
+    std::vector<uint8_t> out;
+    auto push_u32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+
+    push_u32(48u);
+    std::array<uint8_t, 48> info{};
+    info[0] = p.flag ? 1u : 0u;
+    if (p.stage == 0u) {
+        for (const auto& e : p.inputs) {
+            if (e.interp == 6u || e.interp == 7u || e.kind == 12u) {
+                info[1] = 1u;
+                break;
+            }
+        }
+    }
+    const uint32_t wmin = p.wave_size.value_or(0u);
+    const uint32_t wmax = p.wave_size.value_or(UINT32_MAX);
+    std::memcpy(&info[16], &wmin, 4);
+    std::memcpy(&info[20], &wmax, 4);
+    info[24] = p.stage;
+    info[28] = static_cast<uint8_t>(p.inputs.size());
+    info[29] = static_cast<uint8_t>(p.outputs.size());
+    info[31] = static_cast<uint8_t>(in_vectors);
+    info[32] = static_cast<uint8_t>(out_vectors);
+    for (size_t k = 0; k < 3; ++k) {
+        std::memcpy(&info[36 + 4 * k], &p.threads[k], 4);
+    }
+    out.insert(out.end(), info.begin(), info.end());
+
+    push_u32(static_cast<uint32_t>(p.bindings.size()));
+    if (!p.bindings.empty()) {
+        push_u32(24u);
+        for (const auto& b : p.bindings) {
+            push_u32(b.kind);
+            push_u32(b.space);
+            push_u32(b.reg);
+            push_u32(b.reg);
+            push_u32(b.dxil_kind);
+            push_u32(0u);
+        }
+    }
+
+    std::vector<uint8_t> strings = {0u};
+    std::vector<uint32_t> indices;
+    struct ElemRec {
+        uint32_t name_off;
+        uint32_t index_idx;
+        uint8_t start;
+        uint8_t cols;
+        const SigElement* elem;
+    };
+    std::vector<ElemRec> elems;
+    auto add_elem = [&](const SigElement& e) {
+        uint32_t name_off = 0;
+        if (e.kind == 0) {
+            name_off = static_cast<uint32_t>(strings.size());
+            strings.insert(strings.end(), e.name.begin(), e.name.end());
+            strings.push_back(0u);
+        }
+        uint32_t idx_pos = UINT32_MAX;
+        for (size_t i = 0; i < indices.size(); ++i) {
+            if (indices[i] == e.index) {
+                idx_pos = static_cast<uint32_t>(i);
+                break;
+            }
+        }
+        if (idx_pos == UINT32_MAX) {
+            idx_pos = static_cast<uint32_t>(indices.size());
+            indices.push_back(e.index);
+        }
+        const uint8_t start = e.row.has_value() ? static_cast<uint8_t>(*e.row) : 0u;
+        const uint8_t alloc = e.row.has_value() ? static_cast<uint8_t>(0x40u | (e.col << 4)) : 0u;
+        elems.push_back({name_off, idx_pos, start, static_cast<uint8_t>(e.cols | alloc), &e});
+    };
+    for (const auto& e : p.inputs) add_elem(e);
+    for (const auto& e : p.outputs) add_elem(e);
+
+    while ((strings.size() % 4u) != 0u) strings.push_back(0u);
+    push_u32(static_cast<uint32_t>(strings.size()));
+    out.insert(out.end(), strings.begin(), strings.end());
+    push_u32(static_cast<uint32_t>(indices.size()));
+    for (uint32_t ix : indices) push_u32(ix);
+    if (!elems.empty()) {
+        push_u32(16u);
+        for (const auto& er : elems) {
+            push_u32(er.name_off);
+            push_u32(er.index_idx);
+            out.push_back(1u);
+            out.push_back(er.start);
+            out.push_back(er.cols);
+            out.push_back(er.elem->kind);
+            out.push_back(static_cast<uint8_t>(SigComponentType(er.elem->comp)));
+            out.push_back(er.elem->interp);
+            out.push_back(0u);
+            out.push_back(0u);
+        }
+    }
+
+    if (in_vectors > 0 && out_vectors > 0) {
+        auto scalars = [](const std::vector<SigElement>& els) -> uint32_t {
+            uint32_t m = 0;
+            for (const auto& e : els) {
+                if (e.row.has_value()) {
+                    m = std::max(m, *e.row * 4u + static_cast<uint32_t>(e.col + e.cols));
+                }
+            }
+            return m;
+        };
+        const uint32_t ni = scalars(p.inputs);
+        const uint32_t no = scalars(p.outputs);
+        const uint32_t per = (out_vectors * 4u + 31u) / 32u;
+        for (uint32_t i = 0; i < in_vectors * 4u; ++i) {
+            for (uint32_t k = 0; k < per; ++k) {
+                uint32_t bits = 0;
+                if (i < ni && no > 32u * k) {
+                    bits = std::min<uint32_t>(no - 32u * k, 32u);
+                }
+                const uint32_t mask = (bits == 32u) ? UINT32_MAX : ((1u << bits) - 1u);
+                push_u32(mask);
+            }
+        }
+    }
+
+    return out;
+}
+
 }  // namespace blackwall::dxil
