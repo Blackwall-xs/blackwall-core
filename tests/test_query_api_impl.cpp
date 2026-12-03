@@ -371,6 +371,99 @@ int main() {
         LoadVtableSlot<FnClose>(xuser, 0x20)(xuser, found_user);
         CHECK(LoadVtableSlot<FnFindById>(xuser, 0x60)(xuser, 0, nullptr) == XGR_E_INVALIDARG);
 
+        // XUserFindUserByLocalId (slot 10, offset 0x50)
+        using FnFindByLocalId = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XUserLocalId, void**);
+        void* found_local = nullptr;
+        CHECK(LoadVtableSlot<FnFindByLocalId>(xuser, 0x50)(xuser, XUserLocalId{local_id}, &found_local) == XGR_S_OK &&
+              found_local != nullptr);
+        CHECK(LoadVtableSlot<FnCompare>(xuser, 0x28)(xuser, user, found_local) == 0);
+        LoadVtableSlot<FnClose>(xuser, 0x20)(xuser, found_local);
+
+        // XUserGetGamerPicture* (slots 16-18, offsets 0x80-0x90)
+        using FnPicAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XUserGamerPictureSize, XAsyncBlock*);
+        using FnSize = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t*);
+        using FnPicRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*, size_t*);
+        XAsyncBlock pic_blk{};
+        CHECK(LoadVtableSlot<FnPicAsync>(xuser, 0x80)(xuser, user, XUserGamerPictureSize_Medium, &pic_blk) == XGR_S_OK);
+        size_t pic_sz = 0;
+        CHECK(LoadVtableSlot<FnSize>(xuser, 0x88)(xuser, &pic_blk, &pic_sz) == XGR_S_OK && pic_sz >= 8);
+        uint8_t tiny_buf[4]{};
+        CHECK(LoadVtableSlot<FnPicRes>(xuser, 0x90)(xuser, &pic_blk, sizeof(tiny_buf), tiny_buf, nullptr) ==
+              XGR_E_NOT_SUFFICIENT_BUFFER);
+        std::vector<uint8_t> pic_buf(pic_sz);
+        size_t pic_used = 0;
+        CHECK(LoadVtableSlot<FnPicRes>(xuser, 0x90)(xuser, &pic_blk, pic_buf.size(), pic_buf.data(), &pic_used) == XGR_S_OK);
+        CHECK(pic_used == pic_sz && pic_buf[0] == 0x89 && pic_buf[1] == 'P');
+
+        // XUserResolvePrivilegeWithUi* (slots 21-22, offsets 0xA8-0xB0)
+        using FnPrivAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XUserPrivilegeOptions, XUserPrivilege,
+                                                                  XAsyncBlock*);
+        using FnSimpleRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*);
+        XAsyncBlock priv_blk{};
+        CHECK(LoadVtableSlot<FnPrivAsync>(xuser, 0xA8)(xuser, user, XUserPrivilegeOptions_None,
+                                                       XUserPrivilege_Multiplayer, &priv_blk) == XGR_S_OK);
+        CHECK(LoadVtableSlot<FnSimpleRes>(xuser, 0xB0)(xuser, &priv_blk) == XGR_S_OK);
+
+        // XUserGetTokenAndSignature* UTF-8 (slots 23-25, offsets 0xB8-0xC8)
+        using FnTokAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XUserGetTokenAndSignatureOptions,
+                                                                 const char*, const char*, size_t, const void*, size_t,
+                                                                 const void*, XAsyncBlock*);
+        using FnTokRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*,
+                                                               XUserGetTokenAndSignatureData**, size_t*);
+        XAsyncBlock tok_blk{};
+        CHECK(LoadVtableSlot<FnTokAsync>(xuser, 0xB8)(xuser, user, XUserGetTokenAndSignatureOptions_None, "GET",
+                                                      "https://example.invalid/", 0, nullptr, 0, nullptr,
+                                                      &tok_blk) == XGR_S_OK);
+        size_t tok_sz = 0;
+        CHECK(LoadVtableSlot<FnSize>(xuser, 0xC0)(xuser, &tok_blk, &tok_sz) == XGR_S_OK &&
+              tok_sz > sizeof(XUserGetTokenAndSignatureData));
+        std::vector<uint8_t> tok_buf(tok_sz);
+        XUserGetTokenAndSignatureData* tok_data = nullptr;
+        size_t tok_used = 0;
+        CHECK(LoadVtableSlot<FnTokRes>(xuser, 0xC8)(xuser, &tok_blk, tok_buf.size(), tok_buf.data(), &tok_data,
+                                                    &tok_used) == XGR_S_OK);
+        CHECK(tok_data != nullptr && tok_data->token != nullptr && std::strncmp(tok_data->token, "XBL3.0 ", 7) == 0);
+
+        // XUserGetTokenAndSignatureUtf16* (slots 26-28, offsets 0xD0-0xE0)
+        using FnTok16Async = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XUserGetTokenAndSignatureOptions,
+                                                                   const wchar_t*, const wchar_t*, size_t, const void*,
+                                                                   size_t, const void*, XAsyncBlock*);
+        using FnTok16Res = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*,
+                                                                 XUserGetTokenAndSignatureUtf16Data**, size_t*);
+        XAsyncBlock tok16_blk{};
+        CHECK(LoadVtableSlot<FnTok16Async>(xuser, 0xD0)(xuser, user, XUserGetTokenAndSignatureOptions_None, L"POST",
+                                                        L"https://example.invalid/", 0, nullptr, 0, nullptr,
+                                                        &tok16_blk) == XGR_S_OK);
+        size_t tok16_sz = 0;
+        CHECK(LoadVtableSlot<FnSize>(xuser, 0xD8)(xuser, &tok16_blk, &tok16_sz) == XGR_S_OK &&
+              tok16_sz > sizeof(XUserGetTokenAndSignatureUtf16Data));
+        std::vector<uint8_t> tok16_buf(tok16_sz);
+        XUserGetTokenAndSignatureUtf16Data* tok16_data = nullptr;
+        size_t tok16_used = 0;
+        CHECK(LoadVtableSlot<FnTok16Res>(xuser, 0xE0)(xuser, &tok16_blk, tok16_buf.size(), tok16_buf.data(),
+                                                      &tok16_data, &tok16_used) == XGR_S_OK);
+        CHECK(tok16_data != nullptr && tok16_data->token != nullptr &&
+              std::wcsncmp(tok16_data->token, L"XBL3.0 ", 7) == 0);
+
+        // XUserResolveIssueWithUi* UTF-8 & UTF-16 (slots 29-32, offsets 0xE8-0x100)
+        using FnIssueAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, XAsyncBlock*);
+        using FnIssue16Async = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const wchar_t*, XAsyncBlock*);
+        XAsyncBlock iss_blk{};
+        CHECK(LoadVtableSlot<FnIssueAsync>(xuser, 0xE8)(xuser, user, "https://example.invalid/", &iss_blk) == XGR_S_OK);
+        CHECK(LoadVtableSlot<FnSimpleRes>(xuser, 0xF0)(xuser, &iss_blk) == XGR_S_OK);
+
+        XAsyncBlock iss16_blk{};
+        CHECK(LoadVtableSlot<FnIssue16Async>(xuser, 0xF8)(xuser, user, L"https://example.invalid/", &iss16_blk) ==
+              XGR_S_OK);
+        CHECK(LoadVtableSlot<FnSimpleRes>(xuser, 0x100)(xuser, &iss16_blk) == XGR_S_OK);
+
+        // XUserGetSignOutDeferral / Close (slots 35-36, offsets 0x118-0x120)
+        using FnDeferral = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XUserSignOutDeferralHandle*);
+        using FnCloseDeferral = void (SCARLETTX_GDK_CALLBACK*)(void*, XUserSignOutDeferralHandle);
+        XUserSignOutDeferralHandle deferral = nullptr;
+        CHECK(LoadVtableSlot<FnDeferral>(xuser, 0x118)(xuser, &deferral) == XGR_S_OK && deferral != nullptr);
+        LoadVtableSlot<FnCloseDeferral>(xuser, 0x120)(xuser, deferral);
+
         CHECK(LoadVtableSlot<FnUnregister>(xuser, 0x110)(xuser, token, true));
         CHECK(!LoadVtableSlot<FnUnregister>(xuser, 0x110)(xuser, 0, true));
         LoadVtableSlot<FnClose>(xuser, 0x20)(xuser, user);
