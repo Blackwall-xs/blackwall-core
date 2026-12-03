@@ -26,6 +26,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_native.cpp
     src/gpu/rdna2_ir.cpp
     src/gpu/dxil_bitcode.cpp
+    src/gpu/rdna2_lifter.cpp
     src/gpu/shader_ir.cpp
     src/gpu/xg_layout.cpp
     src/runtime/emulator.cpp

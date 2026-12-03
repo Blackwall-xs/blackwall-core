@@ -1,4 +1,6 @@
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/rdna2_lifter.h"
+#include "blackwall/gpu/rdna2_native.h"
 
 #include <cstring>
 #include <utility>
@@ -223,9 +225,35 @@ Status TranslateXboxShaderToPc(
     }
 
     if (out_result.source_info.kind == ShaderContainerKind::ScarlettRdna2) {
-        return Status::Error(
-            StatusCode::UnsupportedFormat,
-            "Precompiled Scarlett RDNA2 (XS2) shader lifting to DXIL is not yet implemented");
+        std::vector<rdna2::NativeProgram> progs;
+        if (xbox_bytecode.size() >= 16 && std::memcmp(xbox_bytecode.data(), "FSPX", 4) == 0) {
+            st = rdna2::ExtractNativePrograms(xbox_bytecode.data(), xbox_bytecode.size(), progs);
+            if (!st.ok()) return st;
+        } else if (xbox_bytecode.size() >= 20 && std::memcmp(xbox_bytecode.data() + 4, "FSPX", 4) == 0) {
+            st = rdna2::ExtractNativePrograms(xbox_bytecode.data() + 4, xbox_bytecode.size() - 4, progs);
+            if (!st.ok()) return st;
+        } else if (out_result.source_info.native_code_size > 0 &&
+                   static_cast<size_t>(out_result.source_info.native_code_offset) +
+                       out_result.source_info.native_code_size <= xbox_bytecode.size()) {
+            rdna2::NativeProgram prog{};
+            prog.stage = rdna2::HwStage::Cs;
+            prog.wave64 = true;
+            prog.vgprs = 64;
+            prog.sgprs = 64;
+            prog.code.assign(
+                xbox_bytecode.begin() + out_result.source_info.native_code_offset,
+                xbox_bytecode.begin() + out_result.source_info.native_code_offset +
+                    out_result.source_info.native_code_size);
+            progs.push_back(std::move(prog));
+        }
+        if (progs.empty()) {
+            return Status::Error(StatusCode::ShaderError, "No RDNA2 program found in Scarlett container");
+        }
+        st = rdna2::LiftRdna2ToDxil(progs[0], out_result.pc_bytecode);
+        if (!st.ok()) return st;
+        out_result.translated_hash =
+            HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
+        return Status::Ok();
     }
 
     if (!out_result.source_info.has_xbox_private_chunks) {

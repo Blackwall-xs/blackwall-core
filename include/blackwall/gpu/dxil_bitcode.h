@@ -260,4 +260,8 @@ std::vector<uint8_t> WrapDxilProgram(
     uint32_t dxil_version,
     const std::vector<uint8_t>& bitcode);
 
+// Packages FourCC chunks into a valid DXBC container with the D3D12 MD5 digest.
+std::vector<uint8_t> BuildDxbcContainer(
+    const std::vector<std::pair<std::string, std::vector<uint8_t>>>& parts);
+
 }  // namespace blackwall::dxil

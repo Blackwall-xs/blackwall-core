@@ -109,7 +109,7 @@ int main() {
         ShaderTranslationResult tr{};
         Status st = TranslateXboxShaderToPc(rdna2, tr);
         SX_CHECK(!st.ok());
-        SX_CHECK(st.code == StatusCode::UnsupportedFormat);
+        SX_CHECK(st.code == StatusCode::ShaderError);
     }
 
     // 3. ShaderCache hit/miss tracking
@@ -628,6 +628,39 @@ int main() {
         SX_CHECK(info.stage == blackwall::ShaderStage::Compute);
         SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor == 0);
         SX_CHECK(!info.has_xdat);
+    }
+
+    // 11. Tier 3 Stage 4B: End-to-end RDNA2 (XS2/FSPX) -> DXIL lifting via TranslateXboxShaderToPc
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        // Valid RDNA2 pixel/compute snippet:
+        //   v_mov_b32 v0, 242 (1.0f)
+        //   v_fma_f32 v1, v0, v0, v0
+        //   exp mrt0, v1, off, off, off done vm
+        //   s_endpgm
+        std::vector<uint8_t> rcode;
+        push_u32(rcode, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);   // v_mov_b32 v0, 1.0f
+        push_u32(rcode, (0x35u << 26) | (0x14Bu << 16) | 1u);             // v_fma_f32 v1, ...
+        push_u32(rcode, (256u << 18) | (256u << 9) | 256u);               // v0, v0, v0
+        push_u32(rcode, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);  // exp mrt0, v1
+        push_u32(rcode, 1u);                                              // src0 = v1
+        push_u32(rcode, (0x17Fu << 23) | (1u << 16));                     // s_endpgm
+
+        std::vector<uint8_t> xs2 = {'X', 'S', '2', '\0'};
+        xs2.insert(xs2.end(), rcode.begin(), rcode.end());
+
+        blackwall::ShaderTranslationResult lifted{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(xs2, lifted).ok());
+        SX_CHECK(lifted.source_info.kind == blackwall::ShaderContainerKind::ScarlettRdna2);
+        SX_CHECK(lifted.pc_bytecode.size() >= 32);
+
+        blackwall::ShaderModuleInfo pc_info{};
+        SX_CHECK(blackwall::InspectShaderContainer(lifted.pc_bytecode, pc_info).ok());
+        SX_CHECK(pc_info.kind == blackwall::ShaderContainerKind::Dxil);
+        SX_CHECK(pc_info.shader_model_major == 6 && pc_info.shader_model_minor == 0);
+        SX_CHECK(pc_info.chunk_count == 4);
     }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
