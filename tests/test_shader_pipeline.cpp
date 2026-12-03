@@ -3,6 +3,7 @@
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/rdna2_ir.h"
+#include "blackwall/gpu/dxil_bitcode.h"
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -587,6 +588,46 @@ int main() {
             if (r == Reg::V(0) && val == phi_v0) exp_reads_phi = true;
         }
         SX_CHECK(exp_reads_phi);
+    }
+
+    // 10. Tier 3 Stage 4A: LLVM 3.7 DXIL bitcode emission & DXBC wrapping
+    {
+        using namespace blackwall::dxil;
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        (void)main_fn;
+
+        const size_t entry = mod.NewBlock();
+        const V c1 = mod.I32(10);
+        const V c2 = mod.I32(32);
+        const V sum = mod.EmitBin(entry, Bin::Add, c1, c2);
+        const V cmp = mod.EmitCmp(entry, pred::kEq, sum, mod.I32(42));
+        const size_t then_b = mod.NewBlock();
+        const size_t else_b = mod.NewBlock();
+        mod.Terminate(entry, Term::CondBr(cmp, then_b, else_b));
+        mod.Terminate(then_b, Term::Ret());
+        mod.Terminate(else_b, Term::Ret());
+
+        const std::vector<uint8_t> bc = mod.Write();
+        SX_CHECK(bc.size() >= 16 && (bc.size() % 4) == 0);
+        SX_CHECK(bc[0] == 'B' && bc[1] == 'C' && bc[2] == 0xC0 && bc[3] == 0xDE);
+
+        const std::vector<uint8_t> dxil_chunk = WrapDxilProgram(5, 6, 0, 0x100u, bc);
+        SX_CHECK(dxil_chunk.size() >= 24 + bc.size());
+        SX_CHECK(dxil_chunk[24] == 'B' && dxil_chunk[25] == 'C' &&
+                 dxil_chunk[26] == 0xC0 && dxil_chunk[27] == 0xDE);
+
+        const auto dxbc = BuildSyntheticDxbc({{"DXIL", dxil_chunk}});
+        blackwall::ShaderModuleInfo info;
+        SX_CHECK(blackwall::InspectShaderContainer(dxbc, info).ok());
+        SX_CHECK(info.kind == blackwall::ShaderContainerKind::Dxil);
+        SX_CHECK(info.stage == blackwall::ShaderStage::Compute);
+        SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor == 0);
+        SX_CHECK(!info.has_xdat);
     }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
