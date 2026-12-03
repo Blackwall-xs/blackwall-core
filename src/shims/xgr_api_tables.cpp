@@ -475,10 +475,32 @@ XGameResult SCARLETTX_GDK_CALLBACK SaveGetRemainingQuota(void*, XGameSaveProvide
     return XGameSaveGetRemainingQuota(provider, quota);
 }
 
+XGameResult SCARLETTX_GDK_CALLBACK SaveGetRemainingQuotaAsync(void*, XGameSaveProviderHandle provider,
+                                                                XAsyncBlock* async) {
+    const XGameResult hr = XGameSaveGetRemainingQuotaAsync(provider, async);
+    TraceGameSave("XGameSaveGetRemainingQuotaAsync", hr);
+    return hr;
+}
+
+XGameResult SCARLETTX_GDK_CALLBACK SaveGetRemainingQuotaResult(void*, XAsyncBlock* async, int64_t* quota) {
+    return XGameSaveGetRemainingQuotaResult(async, quota);
+}
+
 XGameResult SCARLETTX_GDK_CALLBACK SaveDeleteContainer(void*, XGameSaveProviderHandle provider, const char* name) {
     const XGameResult hr = XGameSaveDeleteContainer(provider, name);
     TraceGameSave("XGameSaveDeleteContainer", hr);
     return hr;
+}
+
+XGameResult SCARLETTX_GDK_CALLBACK SaveDeleteContainerAsync(void*, XGameSaveProviderHandle provider, const char* name,
+                                                              XAsyncBlock* async) {
+    const XGameResult hr = XGameSaveDeleteContainerAsync(provider, name, async);
+    TraceGameSave("XGameSaveDeleteContainerAsync", hr);
+    return hr;
+}
+
+XGameResult SCARLETTX_GDK_CALLBACK SaveDeleteContainerResult(void*, XAsyncBlock* async) {
+    return XGameSaveDeleteContainerResult(async);
 }
 
 XGameResult SCARLETTX_GDK_CALLBACK SaveEnumerateContainerInfo(void*, XGameSaveProviderHandle provider, void* context,
@@ -636,7 +658,11 @@ std::array<Slot, kGameSaveSlots> MakeGameSaveVtbl(std::index_sequence<I...>) {
     vtbl[5] = reinterpret_cast<Slot>(&SaveInitializeProviderResult);
     vtbl[6] = reinterpret_cast<Slot>(&SaveCloseProvider);
     vtbl[7] = reinterpret_cast<Slot>(&SaveGetRemainingQuota);
+    vtbl[8] = reinterpret_cast<Slot>(&SaveGetRemainingQuotaAsync);
+    vtbl[9] = reinterpret_cast<Slot>(&SaveGetRemainingQuotaResult);
     vtbl[10] = reinterpret_cast<Slot>(&SaveDeleteContainer);
+    vtbl[11] = reinterpret_cast<Slot>(&SaveDeleteContainerAsync);
+    vtbl[12] = reinterpret_cast<Slot>(&SaveDeleteContainerResult);
     vtbl[13] = reinterpret_cast<Slot>(&SaveGetContainerInfo);
     vtbl[14] = reinterpret_cast<Slot>(&SaveEnumerateContainerInfo);
     vtbl[15] = reinterpret_cast<Slot>(&SaveEnumerateContainerInfoByName);

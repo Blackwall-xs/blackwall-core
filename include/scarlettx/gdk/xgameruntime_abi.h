@@ -537,6 +537,12 @@ SCARLETTX_XGR_API void XGameSaveCloseProvider(XGameSaveProviderHandle provider);
 SCARLETTX_XGR_API XGameResult XGameSaveGetRemainingQuota(
     XGameSaveProviderHandle provider,
     int64_t* remainingQuota);
+SCARLETTX_XGR_API XGameResult XGameSaveGetRemainingQuotaAsync(
+    XGameSaveProviderHandle provider,
+    XAsyncBlock* async);
+SCARLETTX_XGR_API XGameResult XGameSaveGetRemainingQuotaResult(
+    XAsyncBlock* async,
+    int64_t* remainingQuota);
 SCARLETTX_XGR_API XGameResult XGameSaveCreateContainer(
     XGameSaveProviderHandle provider,
     const char* name,
@@ -545,6 +551,11 @@ SCARLETTX_XGR_API void XGameSaveCloseContainer(XGameSaveContainerHandle context)
 SCARLETTX_XGR_API XGameResult XGameSaveDeleteContainer(
     XGameSaveProviderHandle provider,
     const char* name);
+SCARLETTX_XGR_API XGameResult XGameSaveDeleteContainerAsync(
+    XGameSaveProviderHandle provider,
+    const char* name,
+    XAsyncBlock* async);
+SCARLETTX_XGR_API XGameResult XGameSaveDeleteContainerResult(XAsyncBlock* async);
 SCARLETTX_XGR_API XGameResult XGameSaveEnumerateContainerInfo(
     XGameSaveProviderHandle provider,
     void* context,

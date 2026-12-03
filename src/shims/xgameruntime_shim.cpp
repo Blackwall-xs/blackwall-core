@@ -1004,6 +1004,41 @@ XGameResult XGameSaveGetRemainingQuota(
     return XGR_S_OK;
 }
 
+XGameResult XGameSaveGetRemainingQuotaAsync(
+    XGameSaveProviderHandle provider,
+    XAsyncBlock* async) {
+    if (!provider || !async) {
+        return XGR_E_INVALIDARG;
+    }
+    provider->ref_count.fetch_add(1, std::memory_order_relaxed);
+    const XGameResult hr = BeginAsyncOperation(async, [provider](XAsyncState* st) {
+        int64_t quota = 0;
+        const XGameResult qhr = XGameSaveGetRemainingQuota(provider, &quota);
+        XGameSaveCloseProvider(provider);
+        if (qhr != XGR_S_OK) {
+            CompleteAsyncState(st, qhr, 0);
+            return;
+        }
+        st->result_payload.resize(sizeof(quota));
+        std::memcpy(st->result_payload.data(), &quota, sizeof(quota));
+        CompleteAsyncState(st, XGR_S_OK, sizeof(quota));
+    });
+    if (hr != XGR_S_OK) {
+        XGameSaveCloseProvider(provider);
+    }
+    return hr;
+}
+
+XGameResult XGameSaveGetRemainingQuotaResult(
+    XAsyncBlock* async,
+    int64_t* remainingQuota) {
+    if (!async || !remainingQuota) {
+        return XGR_E_INVALIDARG;
+    }
+    size_t used = 0;
+    return CopyAsyncPayloadBytes(async, sizeof(*remainingQuota), remainingQuota, &used);
+}
+
 XGameResult XGameSaveCreateContainer(
     XGameSaveProviderHandle provider,
     const char* name,
@@ -1048,6 +1083,30 @@ XGameResult XGameSaveDeleteContainer(
     std::error_code ec;
     fs::remove_all(provider->root_dir / SanitizeSaveName(name), ec);
     return ec ? XGR_E_FAIL : XGR_S_OK;
+}
+
+XGameResult XGameSaveDeleteContainerAsync(
+    XGameSaveProviderHandle provider,
+    const char* name,
+    XAsyncBlock* async) {
+    if (!provider || !IsValidSaveName(name) || !async) {
+        return XGR_E_INVALIDARG;
+    }
+    std::string container_name(name);
+    provider->ref_count.fetch_add(1, std::memory_order_relaxed);
+    const XGameResult hr = BeginAsyncOperation(async, [provider, container_name = std::move(container_name)](XAsyncState* st) {
+        const XGameResult dhr = XGameSaveDeleteContainer(provider, container_name.c_str());
+        XGameSaveCloseProvider(provider);
+        CompleteAsyncState(st, dhr, 0);
+    });
+    if (hr != XGR_S_OK) {
+        XGameSaveCloseProvider(provider);
+    }
+    return hr;
+}
+
+XGameResult XGameSaveDeleteContainerResult(XAsyncBlock* async) {
+    return CompleteSimpleAsyncResult(async);
 }
 
 XGameResult XGameSaveEnumerateContainerInfo(

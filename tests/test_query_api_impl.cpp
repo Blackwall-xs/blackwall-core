@@ -584,8 +584,25 @@ int main() {
             CHECK(none == nullptr);
         }
 
-        // XGameSaveDeleteContainerAsync is in the table but not implemented.
-        CHECK(LoadVtableSlot<FnOther>(save, 0x58)(save, 0, 0, 0) == static_cast<XGameResult>(0x80004001u));
+        // XGameSaveGetRemainingQuotaAsync / Result (slots 8-9, offsets 0x40-0x48)
+        using FnQuotaAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, XAsyncBlock*);
+        using FnQuotaRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*, int64_t*);
+        XAsyncBlock quota_blk{};
+        CHECK(LoadVtableSlot<FnQuotaAsync>(save, 0x40)(save, provider, &quota_blk) == XGR_S_OK);
+        int64_t async_quota = 0;
+        CHECK(LoadVtableSlot<FnQuotaRes>(save, 0x48)(save, &quota_blk, &async_quota) == XGR_S_OK &&
+              async_quota > 0);
+
+        // XGameSaveDeleteContainerAsync / Result (slots 11-12, offsets 0x58-0x60)
+        using FnDeleteAsync = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, void*, const char*, XAsyncBlock*);
+        using FnDeleteRes = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, XAsyncBlock*);
+        void* tmp_container = nullptr;
+        CHECK(LoadVtableSlot<FnCreate>(save, 0x80)(save, provider, "tmp_async_del", &tmp_container) == XGR_S_OK);
+        LoadVtableSlot<FnClose>(save, 0x88)(save, tmp_container);
+        XAsyncBlock del_blk{};
+        CHECK(LoadVtableSlot<FnDeleteAsync>(save, 0x58)(save, provider, "tmp_async_del", &del_blk) == XGR_S_OK);
+        CHECK(LoadVtableSlot<FnDeleteRes>(save, 0x60)(save, &del_blk) == XGR_S_OK);
+        CHECK(LoadVtableSlot<FnDeleteAsync>(save, 0x58)(save, nullptr, nullptr, nullptr) == XGR_E_INVALIDARG);
 
         LoadVtableSlot<FnClose>(save, 0x88)(save, container);
         CHECK(LoadVtableSlot<FnDelete>(save, 0x50)(save, provider, "slot_a") == XGR_S_OK);
