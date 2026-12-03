@@ -63,6 +63,60 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
 
     if (bytecode.size() >= 4 && std::memcmp(bytecode.data(), "XS2\0", 4) == 0) {
         out_info.kind = ShaderContainerKind::ScarlettRdna2;
+        if (bytecode.size() >= 20 && std::memcmp(bytecode.data() + 4, "FSPX", 4) == 0) {
+            const uint32_t entry_count = ReadU32(bytecode.data() + 12);
+            if (entry_count > 64u) {
+                return Status::Error(StatusCode::ShaderError, "Implausible FSPX entry count");
+            }
+            for (uint32_t i = 0; i < entry_count; ++i) {
+                const size_t at = 20ull + static_cast<size_t>(i) * 16ull;
+                if (at + 16ull > bytecode.size()) {
+                    return Status::Error(StatusCode::ShaderError, "FSPX entry table truncated");
+                }
+                const uint32_t kind = ReadU32(bytecode.data() + at);
+                const uint32_t off = ReadU32(bytecode.data() + at + 4);
+                const uint32_t sz = ReadU32(bytecode.data() + at + 8);
+                if (4ull + off + sz > bytecode.size()) {
+                    return Status::Error(StatusCode::ShaderError, "FSPX entry out of bounds");
+                }
+                if (kind == 0u) {
+                    out_info.stage = ShaderStage::Compute;
+                } else if (kind == 6u) {
+                    out_info.native_code_offset = 4u + off;
+                    out_info.native_code_size = sz;
+                }
+            }
+        } else if (bytecode.size() > 4) {
+            out_info.native_code_offset = 4u;
+            out_info.native_code_size = static_cast<uint32_t>(bytecode.size() - 4u);
+        }
+        return Status::Ok();
+    }
+
+    if (bytecode.size() >= 16 && std::memcmp(bytecode.data(), "FSPX", 4) == 0) {
+        out_info.kind = ShaderContainerKind::ScarlettRdna2;
+        const uint32_t entry_count = ReadU32(bytecode.data() + 8);
+        if (entry_count > 64u) {
+            return Status::Error(StatusCode::ShaderError, "Implausible FSPX entry count");
+        }
+        for (uint32_t i = 0; i < entry_count; ++i) {
+            const size_t at = 16ull + static_cast<size_t>(i) * 16ull;
+            if (at + 16ull > bytecode.size()) {
+                return Status::Error(StatusCode::ShaderError, "FSPX entry table truncated");
+            }
+            const uint32_t kind = ReadU32(bytecode.data() + at);
+            const uint32_t off = ReadU32(bytecode.data() + at + 4);
+            const uint32_t sz = ReadU32(bytecode.data() + at + 8);
+            if (static_cast<uint64_t>(off) + sz > bytecode.size()) {
+                return Status::Error(StatusCode::ShaderError, "FSPX entry out of bounds");
+            }
+            if (kind == 0u) {
+                out_info.stage = ShaderStage::Compute;
+            } else if (kind == 6u) {
+                out_info.native_code_offset = off;
+                out_info.native_code_size = sz;
+            }
+        }
         return Status::Ok();
     }
 
@@ -97,6 +151,28 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
                     out_info.stage = DecodeDxbcProgramType(prog_type);
                     out_info.shader_model_major = (ver_token >> 4) & 0xFu;
                     out_info.shader_model_minor = ver_token & 0xFu;
+                }
+                // Check for Xbox XDAT table at +0x18 inside the DXIL part.
+                if (chunk_size >= 36u && data_off + 36ull <= bytecode.size() &&
+                    std::memcmp(bytecode.data() + data_off + 24, "XDAT", 4) == 0) {
+                    out_info.has_xdat = true;
+                    out_info.has_xbox_private_chunks = true;
+                    const uint32_t xdat_count = ReadU32(bytecode.data() + data_off + 28);
+                    if (xdat_count > 64u) {
+                        return Status::Error(StatusCode::ShaderError, "Implausible XDAT entry count");
+                    }
+                    out_info.xdat_entry_count = xdat_count;
+                    for (uint32_t xi = 0; xi < xdat_count; ++xi) {
+                        const size_t xat = data_off + 36ull + static_cast<size_t>(xi) * 12ull;
+                        if (xat + 12ull > data_off + chunk_size || xat + 12ull > bytecode.size()) {
+                            return Status::Error(StatusCode::ShaderError, "XDAT entry table truncated");
+                        }
+                        const uint32_t xoff = ReadU32(bytecode.data() + xat + 4);
+                        const uint32_t xsz = ReadU32(bytecode.data() + xat + 8);
+                        if (static_cast<uint64_t>(xoff) + xsz > chunk_size) {
+                            return Status::Error(StatusCode::ShaderError, "XDAT entry out of bounds");
+                        }
+                    }
                 }
             } else if ((fourcc == "SHEX" || fourcc == "SHDR") &&
                        data_off + 4 <= bytecode.size() && chunk_size >= 4) {

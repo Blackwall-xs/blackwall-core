@@ -304,6 +304,147 @@ int main() {
         SX_CHECK(!blackwall::rdna2::DecodeProgram(bad_branch.data(), bad_branch.size(), insts).ok());
     }
 
+    // 6. Tier 3 Stage 2: RDNA2 / GFX10 operand & field decoding
+    {
+        using namespace blackwall::rdna2;
+        auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+        };
+
+        std::vector<uint8_t> code;
+        // 0x00: s_mov_b32 s3, 0xCAFEBABE (SOP1 op=3, sdst=3, ssrc0=255)
+        push_u32(code, (0x17Du << 23) | (3u << 16) | (3u << 8) | 0xFFu);
+        push_u32(code, 0xCAFEBABEu);
+        // 0x08: s_load_dwordx4 s[8:11], s[4:5], 0x40 (SMEM: 0x3D << 26, op=2, glc=1(16), sdata=8(6), sbase=2(4>>1))
+        push_u32(code, (0x3Du << 26) | (2u << 18) | (1u << 16) | (8u << 6) | 2u);
+        push_u32(code, (125u << 25) | 0x40u);  // soffset=null(125), offset=0x40
+        // 0x10: v_add_nc_u32 v2, v0, v1 (VOP2 op=0x25: (0x25<<25)|(2<<17)|(1<<9)|0x100)
+        push_u32(code, (0x25u << 25) | (2u << 17) | (1u << 9) | 0x100u);
+        // 0x14: v_fma_f32 v5, s0, v1, v2 (VOP3: 0x35 << 26, op=0x14B << 16, vdst=5, clamp=1(15))
+        push_u32(code, (0x35u << 26) | (0x14Bu << 16) | (1u << 15) | 5u);
+        push_u32(code, (258u << 18) | (257u << 9) | 0u);  // src0=s0(0), src1=v1(257), src2=v2(258)
+        // 0x1C: exp mrt0, v10, v11, off, off done vm (EXP: 0x3E<<26, target=0, en=0b0011, done=1(11), vm=1(12))
+        push_u32(code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x3u);
+        push_u32(code, (11u << 8) | 10u);
+        // 0x24: s_endpgm
+        push_u32(code, (0x17Fu << 23) | (1u << 16));
+
+        std::vector<Instruction> insts;
+        SX_CHECK(DecodeProgram(code.data(), code.size(), insts).ok());
+        SX_CHECK(insts.size() == 6);
+
+        // Check SOP1 literal
+        {
+            auto f = DecodeFields(insts[0], 32);
+            SX_CHECK(std::holds_alternative<SopFields>(f));
+            const auto& sop = std::get<SopFields>(f);
+            SX_CHECK(sop.dst.has_value() && sop.dst->kind == Operand::Kind::Scalar && sop.dst->code == 3);
+            SX_CHECK(sop.src.size() == 1 && sop.src[0].kind == Operand::Kind::Literal &&
+                     sop.src[0].literal == 0xCAFEBABEu);
+        }
+        // Check SMEM s_load_dwordx4
+        {
+            auto f = DecodeFields(insts[1], 32);
+            SX_CHECK(std::holds_alternative<SmemFields>(f));
+            const auto& smem = std::get<SmemFields>(f);
+            SX_CHECK(smem.data.has_value() && smem.data->kind == Operand::Kind::Scalar &&
+                     smem.data->code == 8 && smem.data->dwords == 4);
+            SX_CHECK(smem.base.kind == Operand::Kind::Scalar && smem.base.code == 4 && smem.base.dwords == 2);
+            SX_CHECK(smem.offset == 0x40);
+            SX_CHECK(smem.soffset.kind == Operand::Kind::Scalar && smem.soffset.code == kOperandNull);
+            SX_CHECK(smem.cache.glc);
+        }
+        // Check VOP2 v_add_nc_u32
+        {
+            auto f = DecodeFields(insts[2], 32);
+            SX_CHECK(std::holds_alternative<ValuFields>(f));
+            const auto& valu = std::get<ValuFields>(f);
+            SX_CHECK(valu.dst.has_value() && valu.dst->kind == Operand::Kind::Vector && valu.dst->code == 2);
+            SX_CHECK(valu.src.size() == 2);
+            SX_CHECK(valu.src[0].kind == Operand::Kind::Vector && valu.src[0].code == 0);
+            SX_CHECK(valu.src[1].kind == Operand::Kind::Vector && valu.src[1].code == 1);
+        }
+        // Check VOP3 v_fma_f32
+        {
+            auto f = DecodeFields(insts[3], 32);
+            SX_CHECK(std::holds_alternative<ValuFields>(f));
+            const auto& valu = std::get<ValuFields>(f);
+            SX_CHECK(valu.clamp);
+            SX_CHECK(valu.dst.has_value() && valu.dst->kind == Operand::Kind::Vector && valu.dst->code == 5);
+            SX_CHECK(valu.src.size() == 3);
+            SX_CHECK(valu.src[0].kind == Operand::Kind::Scalar && valu.src[0].code == 0);
+            SX_CHECK(valu.src[1].kind == Operand::Kind::Vector && valu.src[1].code == 1);
+            SX_CHECK(valu.src[2].kind == Operand::Kind::Vector && valu.src[2].code == 2);
+        }
+        // Check EXP
+        {
+            auto f = DecodeFields(insts[4], 32);
+            SX_CHECK(std::holds_alternative<ExpFields>(f));
+            const auto& exp = std::get<ExpFields>(f);
+            SX_CHECK(exp.target == 0 && exp.done && exp.vm && !exp.compr);
+            SX_CHECK(exp.src[0].has_value() && exp.src[0]->code == 10);
+            SX_CHECK(exp.src[1].has_value() && exp.src[1]->code == 11);
+            SX_CHECK(!exp.src[2].has_value() && !exp.src[3].has_value());
+        }
+        // Check SOPP s_endpgm
+        {
+            auto f = DecodeFields(insts[5], 32);
+            SX_CHECK(std::holds_alternative<SoppFields>(f));
+            SX_CHECK(std::get<SoppFields>(f).imm == 0);
+        }
+    }
+
+    // 7. Tier 3 Stage 2: XDAT & FSPX container inspection
+    {
+        auto append_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        // Build a synthetic FSPX blob (kind=0 reg header + kind=6 native code)
+        std::vector<uint8_t> fspx;
+        fspx.insert(fspx.end(), {'F', 'S', 'P', 'X'});
+        append_u32(fspx, 1);    // version
+        append_u32(fspx, 2);    // entry_count
+        append_u32(fspx, 0);    // size
+        // Entry 0: kind=0, offset=48, size=28, 0
+        append_u32(fspx, 0); append_u32(fspx, 48); append_u32(fspx, 28); append_u32(fspx, 0);
+        // Entry 1: kind=6 (GFX10 code), offset=76, size=4, 0
+        append_u32(fspx, 6); append_u32(fspx, 76); append_u32(fspx, 4); append_u32(fspx, 0);
+        fspx.resize(76, 0);
+        append_u32(fspx, (0x17Fu << 23) | (1u << 16));  // s_endpgm
+
+        blackwall::ShaderModuleInfo fspx_info;
+        SX_CHECK(blackwall::InspectShaderContainer(fspx, fspx_info).ok());
+        SX_CHECK(fspx_info.kind == blackwall::ShaderContainerKind::ScarlettRdna2);
+        SX_CHECK(fspx_info.stage == blackwall::ShaderStage::Compute);
+        SX_CHECK(fspx_info.native_code_offset == 76);
+        SX_CHECK(fspx_info.native_code_size == 4);
+
+        // Build a synthetic DXIL chunk with an XDAT table (1 entry)
+        std::vector<uint8_t> dxil_part;
+        append_u32(dxil_part, (5u << 16) | 0x65u);  // cs_6_5
+        append_u32(dxil_part, 16);                  // size in dwords
+        dxil_part.insert(dxil_part.end(), {'D', 'X', 'I', 'L'});
+        append_u32(dxil_part, 0x105u);              // dxil version
+        append_u32(dxil_part, 32);                  // bitcode offset
+        append_u32(dxil_part, 4);                   // bitcode size
+        dxil_part.insert(dxil_part.end(), {'X', 'D', 'A', 'T'});
+        append_u32(dxil_part, 1);                   // 1 XDAT entry
+        append_u32(dxil_part, 0x24u);               // reserved
+        append_u32(dxil_part, 0x0Cu);               // kind = unpacked native
+        append_u32(dxil_part, 48);                  // offset
+        append_u32(dxil_part, 16);                  // size
+        dxil_part.resize(64, 0);
+
+        auto xdat_dxbc = BuildSyntheticDxbc({{"DXIL", dxil_part}});
+        blackwall::ShaderModuleInfo xdat_info;
+        SX_CHECK(blackwall::InspectShaderContainer(xdat_dxbc, xdat_info).ok());
+        SX_CHECK(xdat_info.kind == blackwall::ShaderContainerKind::Dxil);
+        SX_CHECK(xdat_info.stage == blackwall::ShaderStage::Compute);
+        SX_CHECK(xdat_info.has_xdat);
+        SX_CHECK(xdat_info.has_xbox_private_chunks);
+        SX_CHECK(xdat_info.xdat_entry_count == 1);
+    }
+
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;
 }

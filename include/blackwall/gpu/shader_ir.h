@@ -41,6 +41,10 @@ struct ShaderModuleInfo {
     bool has_raytracing_exports = false;
     bool has_embedded_root_signature = false;
     bool has_xbox_private_chunks = false;
+    bool has_xdat = false;
+    uint32_t xdat_entry_count = 0;
+    uint32_t native_code_offset = 0;
+    uint32_t native_code_size = 0;
     std::vector<std::string> chunk_fourccs;
 };
 

@@ -8,11 +8,10 @@ This document tracks exact repository state, build/test commands, completed mile
 
 * **Plan repo (`Blackwall-6/Blackwall-private`)**: `c:\Users\JoaoAcabou\Desktop\Blackwall-private`
   * Active branch: `docs/stage0-ci` (PR `#3` open for `7lokii` review: `.github/workflows/ci.yml`, `tools/check-gates.ps1` `G1`–`G3`).
-  * Open PRs from `7lokii`: PR `#2` (`docs/add-documentation`, `CHANGES_REQUESTED` by `xydrogen-z`), PR `#5` (`adr/cplusplus-core-language`, `ADR 0001` adopting C++ / Blackwall base, **approved** by `xydrogen-z`, awaiting `7lokii` merge).
-  * Open issues: `#1` (foundation doc review), `#4` (`Proposal: Use C++ (Blackwall base)`, linked to PR `#5`).
-* **Core repo (local, pending `7lokii` creating `Blackwall-6` remote)**: `c:\Users\JoaoAcabou\Desktop\Blackwall`
-  * `main` is untouched at `0be0dcd` (`Initial C++ core base from Blackwall (GPL-3.0-or-later)`).
-  * Active development branch: `feat/xgameruntime-gaps` (commits stack cleanly on `0be0dcd`; push `main` and `feat/xgameruntime-gaps` once the `Blackwall-6` core remote is created).
+  * `ADR 0001` (`C++` core language, PR `#5`) merged by `7lokii`; Issue `#4` closed. PR `#2` remains open.
+* **Core repo (`Blackwall-6/Blackwall`)**: `c:\Users\JoaoAcabou\Desktop\Blackwall`
+  * `main` is at `0be0dcd` (`Initial C++ core base from Blackwall (GPL-3.0-or-later)`).
+  * Active development branch: `feat/xgameruntime-gaps` (PR `#1` open against `main` for `7lokii` review).
   * Git identity (local): `xydrogen-z <364339527+xydrogen-z@users.noreply.github.com>`.
 * **Rust Reference Translator (GPL-3.0)**: `C:\Users\JoaoAcabou\Desktop\mandy-main`
   * Key crates: `d3d12/crates/leonida-shader/` (RDNA2/GFX10 → DXIL), `d3d12/crates/leonida-hle/src/modules/` (`kernel.rs`, `d3d12x.rs`, `xg.rs`, `dstorage.rs`, `media.rs`, `xboxbvh.rs`).
@@ -49,7 +48,8 @@ python "c:\Users\JoaoAcabou\Desktop\Blackwall\tools\generate_status.py" --build-
 * `250539f`: Ported production 2048-byte `XMA2` packet / WMA Pro 512-sample MDCT frame decoder (`xma2_tables.h`, `xma2_decoder.h`, `xma2_decoder.cpp`) from `mandy-main` into `xaudio2_shim.cpp` (`26/26` CTest passing).
 * `56b2610`: Added native Hardware DXR Tier 1.0/1.1 `ID3D12Device5` + `ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure` BLAS/TLAS builder with software BVH fallback (`26/26` CTest passing).
 * `aa84654` / `c213551`: Updated documentation & status dashboards, and rebranded all identifiers, `include/blackwall/`, macros (`BLACKWALL_*`), targets (`blackwall_core`, `blackwall.exe`), and logs from `ScarlettX` to `Blackwall` (`26/26` CTest passing).
-* **(Current)** Docs & Tier 3 Stage 1: Added `docs/README.md` + `docs/ROADMAP.md`, and ported the GFX10/RDNA2 control-flow-following ISA decoder & opcode tables (`rdna2_opcodes.h`, `rdna2_isa.h`, `rdna2_isa.cpp`) from `mandy-main/d3d12/crates/leonida-shader/src/gfx10/`, verified in `test_shader_pipeline` (`26/26` CTest passing).
+* `afb3f1b`: Docs & Tier 3 Stage 1: Added `docs/README.md` + `docs/ROADMAP.md`, and ported the GFX10/RDNA2 control-flow-following ISA decoder & opcode tables (`rdna2_opcodes.h`, `rdna2_isa.h`, `rdna2_isa.cpp`) from `mandy-main/d3d12/crates/leonida-shader/src/gfx10/`, verified in `test_shader_pipeline` (`26/26` CTest passing).
+* **(Current)** Tier 3 Stage 2: Implemented GFX10/RDNA2 operand & field decoding (`DecodeFields` for `SOP*`, `SMEM`, `VALU`/`SDWA`/`DPP`, `VINTRP`, `DS`, `MUBUF`/`MTBUF`, `MIMG`, `FLAT`/`GLOBAL`/`SCRATCH`, `EXP`) in `rdna2_isa.{h,cpp}` and `XDAT`/`FSPX` container metadata inspection in `shader_ir.{h,cpp}`, verified in `test_shader_pipeline` (`26/26` CTest passing).
 
 ## 4. Tier 2 & Tier 3 Queue
 
@@ -59,4 +59,4 @@ python "c:\Users\JoaoAcabou\Desktop\Blackwall\tools\generate_status.py" --build-
 | **Done** | `GDeflate` decompression | `src/shims/dstorage_shim.cpp` | Microsoft DirectStorage `GDeflate` `TileStream` spec |
 | **Done** | Production `XMA2` decoder | `src/shims/xma2_decoder.cpp`, `src/shims/xaudio2_shim.cpp` | `d3d12/crates/leonida-formats/src/xma.rs` |
 | **Done** | Hardware DXR Tier 1.1 | `src/shims/d3d12_xs_shim.cpp`, `src/gpu/rt_bvh.cpp` | `d3d12/crates/leonida-hle/src/modules/xboxbvh.rs`, `leonida-gpu` |
-| **In Progress (Tier 3.1)** | RDNA2 `XS2` → DXIL shader lifter (ISA decoder done; operand/IR/DXIL next) | `src/gpu/rdna2_isa.cpp`, `src/gpu/shader_ir.cpp` | `d3d12/crates/leonida-shader/` |
+| **In Progress (Tier 3.2)** | RDNA2 `XS2` → DXIL shader lifter (ISA + operand/field decoding + `XDAT`/`FSPX` inspection done; SSA IR & DXIL emission next) | `src/gpu/rdna2_isa.cpp`, `src/gpu/shader_ir.cpp` | `d3d12/crates/leonida-shader/` |
