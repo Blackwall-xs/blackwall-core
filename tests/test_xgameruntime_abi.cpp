@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "scarlettx/gdk/xgameruntime_abi.h"
@@ -574,6 +575,119 @@ int main() {
         XGameSaveCloseProvider(gs_prov);
         XTaskQueueTerminate(m_q, true, nullptr, nullptr);
         XTaskQueueCloseHandle(m_q);
+    }
+
+    // 10. Rigid stress, cancellation, and hostile-input tests
+    {
+        // Null / hostile argument guards
+        CHECK(XUserCompare(nullptr, nullptr) == 0);
+        CHECK(XUserCompare(user, nullptr) > 0);
+        CHECK(XUserCompare(nullptr, user) < 0);
+        XUserCloseSignOutDeferralHandle(nullptr);
+
+        XAsyncBlock bad_blk{};
+        bad_blk.queue = tp_q;
+        CHECK(XUserGetTokenAndSignatureAsync(nullptr, XUserGetTokenAndSignatureOptions_None, "GET", "https://x/",
+                                             0, nullptr, 0, nullptr, &bad_blk) == XGR_E_INVALIDARG);
+        CHECK(XUserGetTokenAndSignatureAsync(user, XUserGetTokenAndSignatureOptions_None, nullptr, "https://x/",
+                                             0, nullptr, 0, nullptr, &bad_blk) == XGR_E_INVALIDARG);
+        CHECK(XUserGetTokenAndSignatureAsync(user, XUserGetTokenAndSignatureOptions_None, "GET", nullptr,
+                                             0, nullptr, 0, nullptr, &bad_blk) == XGR_E_INVALIDARG);
+        CHECK(XUserGetTokenAndSignatureAsync(user, XUserGetTokenAndSignatureOptions_None, "GET", "https://x/",
+                                             0, nullptr, 0, nullptr, nullptr) == XGR_E_INVALIDARG);
+
+        // Exact header-only buffer (too small for token/signature strings)
+        XAsyncBlock hdr_only{};
+        hdr_only.queue = tp_q;
+        CHECK(XUserGetTokenAndSignatureAsync(user, XUserGetTokenAndSignatureOptions_None, "GET", "https://x/",
+                                             0, nullptr, 0, nullptr, &hdr_only) == XGR_S_OK);
+        uint8_t exact_hdr[sizeof(XUserGetTokenAndSignatureData)]{};
+        XUserGetTokenAndSignatureData* ptr = nullptr;
+        CHECK(XUserGetTokenAndSignatureResult(&hdr_only, sizeof(exact_hdr), exact_hdr, &ptr, nullptr) ==
+              XGR_E_NOT_SUFFICIENT_BUFFER);
+        CHECK(XUserGetTokenAndSignatureResult(&hdr_only, sizeof(exact_hdr), exact_hdr, nullptr, nullptr) ==
+              XGR_E_INVALIDARG);
+        size_t hdr_sz = 0;
+        CHECK(XUserGetTokenAndSignatureResultSize(&hdr_only, &hdr_sz) == XGR_S_OK);
+        std::vector<uint8_t> ok_buf(hdr_sz);
+        CHECK(XUserGetTokenAndSignatureResult(&hdr_only, ok_buf.size(), ok_buf.data(), &ptr, nullptr) == XGR_S_OK);
+
+        // Cancellation before manual queue dispatch
+        XTaskQueueHandle cancel_q = nullptr;
+        CHECK(XTaskQueueCreate(XTaskQueueDispatchMode_Manual, XTaskQueueDispatchMode_Manual, &cancel_q) == XGR_S_OK);
+        XAsyncBlock cancel_tok{};
+        cancel_tok.queue = cancel_q;
+        CHECK(XUserGetTokenAndSignatureAsync(user, XUserGetTokenAndSignatureOptions_None, "GET", "https://x/",
+                                             0, nullptr, 0, nullptr, &cancel_tok) == XGR_S_OK);
+        XAsyncCancel(&cancel_tok);
+        XTaskQueueDispatch(cancel_q, XTaskQueuePort_Work, 50);
+        const XGameResult cancel_hr = XAsyncGetStatus(&cancel_tok, false);
+        CHECK(cancel_hr == static_cast<XGameResult>(0x80004004u) || cancel_hr == XGR_S_OK);
+        if (cancel_hr == XGR_S_OK) {
+            size_t csz = 0;
+            CHECK(XUserGetTokenAndSignatureResultSize(&cancel_tok, &csz) == XGR_S_OK);
+            std::vector<uint8_t> cbuf(csz);
+            XUserGetTokenAndSignatureData* cptr = nullptr;
+            CHECK(XUserGetTokenAndSignatureResult(&cancel_tok, cbuf.size(), cbuf.data(), &cptr, nullptr) == XGR_S_OK);
+        }
+        XTaskQueueTerminate(cancel_q, true, nullptr, nullptr);
+        XTaskQueueCloseHandle(cancel_q);
+
+        // XGameSave hostile inputs
+        XGameSaveProviderHandle gs2 = nullptr;
+        CHECK(XGameSaveInitializeProvider(user, "test_cfg_rigid", false, &gs2) == XGR_S_OK);
+        XAsyncBlock gs_bad{};
+        gs_bad.queue = tp_q;
+        CHECK(XGameSaveGetRemainingQuotaAsync(nullptr, &gs_bad) == XGR_E_INVALIDARG);
+        CHECK(XGameSaveGetRemainingQuotaAsync(gs2, nullptr) == XGR_E_INVALIDARG);
+        CHECK(XGameSaveDeleteContainerAsync(gs2, "", &gs_bad) == XGR_E_INVALIDARG);
+        CHECK(XGameSaveDeleteContainerAsync(gs2, nullptr, &gs_bad) == XGR_E_INVALIDARG);
+        // Deleting a non-existent valid container succeeds idempotently
+        CHECK(XGameSaveDeleteContainerAsync(gs2, "never_created_slot", &gs_bad) == XGR_S_OK);
+        CHECK(XGameSaveDeleteContainerResult(&gs_bad) == XGR_S_OK);
+        XGameSaveCloseProvider(gs2);
+
+        // Multi-threaded concurrency stress (4 threads x 25 iterations)
+        std::atomic<int> thread_failures{0};
+        uint64_t expected_xuid = 0;
+        CHECK(XUserGetId(user, &expected_xuid) == XGR_S_OK);
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, expected_xuid]() {
+                for (int iter = 0; iter < 25; ++iter) {
+                    XUserHandle found = nullptr;
+                    if (XUserFindUserById(expected_xuid, &found) != XGR_S_OK || !found) {
+                        thread_failures.fetch_add(1);
+                        continue;
+                    }
+                    XAsyncBlock b{};
+                    b.queue = tp_q;
+                    if (XUserGetTokenAndSignatureAsync(found, XUserGetTokenAndSignatureOptions_None, "GET",
+                                                       "https://x/", 0, nullptr, 0, nullptr, &b) != XGR_S_OK) {
+                        thread_failures.fetch_add(1);
+                        XUserCloseHandle(found);
+                        continue;
+                    }
+                    size_t sz = 0;
+                    if (XUserGetTokenAndSignatureResultSize(&b, &sz) != XGR_S_OK || sz == 0) {
+                        thread_failures.fetch_add(1);
+                        XUserCloseHandle(found);
+                        continue;
+                    }
+                    std::vector<uint8_t> buf(sz);
+                    XUserGetTokenAndSignatureData* d = nullptr;
+                    if (XUserGetTokenAndSignatureResult(&b, buf.size(), buf.data(), &d, nullptr) != XGR_S_OK || !d ||
+                        !d->token || std::strncmp(d->token, "XBL3.0 ", 7) != 0) {
+                        thread_failures.fetch_add(1);
+                    }
+                    XUserCloseHandle(found);
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+        CHECK(thread_failures.load() == 0);
     }
 
     // Cleanup
