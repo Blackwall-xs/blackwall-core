@@ -126,6 +126,10 @@ struct XUser {
     bool is_guest = false;
 };
 
+struct XUserSignOutDeferral {
+    std::atomic<int32_t> ref_count{1};
+};
+
 // ---------------------------------------------------------------------------
 // XGameSave implementation (real persistent local-disk containers & blobs)
 // ---------------------------------------------------------------------------
@@ -409,22 +413,89 @@ bool XSystemIsHandleValid(void* handle) {
 // ===========================================================================
 // XUser.h
 // ===========================================================================
+namespace {
+std::mutex g_users_mutex;
+std::vector<XUser*> g_active_users;
+std::atomic<uint64_t> g_user_change_tokens{0};
+
+// Minimal valid 1x1 RGBA PNG for offline gamer picture queries.
+constexpr uint8_t kSyntheticGamerPicPng[] = {
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+    0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+};
+
+XUser* CreateDefaultUserHandle() {
+    auto* user = new (std::nothrow) XUser();
+    if (!user) return nullptr;
+    scarlettx::XUserProfile profile;
+    if (scarlettx::XGameRuntimeHle::Instance().GetDefaultUser(profile)) {
+        user->xuid = profile.xuid;
+        user->gamertag_classic = profile.gamertag;
+    }
+    RegisterValidHandle(user);
+    std::lock_guard<std::mutex> lock(g_users_mutex);
+    g_active_users.push_back(user);
+    return user;
+}
+
+XGameResult CompleteSimpleAsyncResult(XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    const XGameResult hr = XAsyncGetStatus(async, true);
+    if (hr == XGR_S_OK) {
+        xgr::ReleaseHleAsyncResult(async);
+    }
+    return hr;
+}
+
+XGameResult GetAsyncPayloadSize(XAsyncBlock* async, size_t* buffer_size) {
+    if (!async || !buffer_size) return XGR_E_INVALIDARG;
+    const XGameResult hr = XAsyncGetStatus(async, true);
+    if (hr != XGR_S_OK) {
+        *buffer_size = 0;
+        return hr;
+    }
+    auto state = GetAsyncState(async);
+    if (!state) {
+        *buffer_size = 0;
+        return XGR_E_FAIL;
+    }
+    *buffer_size = state->result_size;
+    return XGR_S_OK;
+}
+
+XGameResult CopyAsyncPayloadBytes(XAsyncBlock* async, size_t buffer_size, void* buffer,
+                                  size_t* buffer_used, std::vector<uint8_t>* out_copy = nullptr) {
+    if (!async || !buffer) return XGR_E_INVALIDARG;
+    const XGameResult hr = XAsyncGetStatus(async, true);
+    if (hr != XGR_S_OK) return hr;
+    auto state = GetAsyncState(async);
+    if (!state) return XGR_E_FAIL;
+    const size_t required = state->result_payload.size();
+    if (buffer_size < required) return XGR_E_NOT_SUFFICIENT_BUFFER;
+    if (required > 0) {
+        std::memcpy(buffer, state->result_payload.data(), required);
+    }
+    if (buffer_used) *buffer_used = required;
+    if (out_copy) *out_copy = state->result_payload;
+    xgr::ReleaseHleAsyncResult(async);
+    return XGR_S_OK;
+}
+}  // namespace
+
 XGameResult XUserAddAsync(XUserAddOptions /*options*/, XAsyncBlock* async) {
     if (!async) {
         return XGR_E_INVALIDARG;
     }
     return BeginAsyncOperation(async, [](XAsyncState* st) {
-        auto* user = new (std::nothrow) XUser();
+        XUser* user = CreateDefaultUserHandle();
         if (!user) {
             CompleteAsyncState(st, XGR_E_OUTOFMEMORY, 0);
             return;
         }
-        scarlettx::XUserProfile profile;
-        if (scarlettx::XGameRuntimeHle::Instance().GetDefaultUser(profile)) {
-            user->xuid = profile.xuid;
-            user->gamertag_classic = profile.gamertag;
-        }
-        RegisterValidHandle(user);
         st->result_handle = user;
         CompleteAsyncState(st, XGR_S_OK, sizeof(XUserHandle));
     });
@@ -463,9 +534,25 @@ void XUserCloseHandle(XUserHandle user) {
         return;
     }
     if (user->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        {
+            std::lock_guard<std::mutex> lock(g_users_mutex);
+            g_active_users.erase(
+                std::remove(g_active_users.begin(), g_active_users.end(), user),
+                g_active_users.end());
+        }
         UnregisterValidHandle(user);
         delete user;
     }
+}
+
+int32_t XUserCompare(XUserHandle user1, XUserHandle user2) {
+    if (user1 == user2) return 0;
+    uint64_t id1 = 0;
+    uint64_t id2 = 0;
+    const bool has1 = user1 && XUserGetId(user1, &id1) == XGR_S_OK;
+    const bool has2 = user2 && XUserGetId(user2, &id2) == XGR_S_OK;
+    if (has1 != has2) return has1 ? 1 : -1;
+    return id1 == id2 ? 0 : (id1 < id2 ? -1 : 1);
 }
 
 XGameResult XUserGetId(XUserHandle user, uint64_t* userId) {
@@ -571,6 +658,259 @@ XGameResult XUserGetDefaultXuid(uint64_t* out_xuid) {
     }
     *out_xuid = user.xuid;
     return XGR_S_OK;
+}
+
+XGameResult XUserFindUserByLocalId(XUserLocalId userLocalId, XUserHandle* handle) {
+    if (!handle) return XGR_E_INVALIDARG;
+    *handle = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_users_mutex);
+        for (XUser* u : g_active_users) {
+            if (u && u->local_id == userLocalId.value) {
+                u->ref_count.fetch_add(1, std::memory_order_relaxed);
+                *handle = u;
+                return XGR_S_OK;
+            }
+        }
+    }
+    if (userLocalId.value == 1) {
+        *handle = CreateDefaultUserHandle();
+        return *handle ? XGR_S_OK : XGR_E_OUTOFMEMORY;
+    }
+    return XGR_E_FAIL;
+}
+
+XGameResult XUserFindUserById(uint64_t userId, XUserHandle* handle) {
+    if (!handle) return XGR_E_INVALIDARG;
+    *handle = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_users_mutex);
+        for (XUser* u : g_active_users) {
+            if (u && u->xuid == userId) {
+                u->ref_count.fetch_add(1, std::memory_order_relaxed);
+                *handle = u;
+                return XGR_S_OK;
+            }
+        }
+    }
+    uint64_t default_xuid = 0;
+    if (XUserGetDefaultXuid(&default_xuid) == XGR_S_OK && userId == default_xuid) {
+        *handle = CreateDefaultUserHandle();
+        return *handle ? XGR_S_OK : XGR_E_OUTOFMEMORY;
+    }
+    return XGR_E_FAIL;
+}
+
+XGameResult XUserGetGamerPictureAsync(
+    XUserHandle user,
+    XUserGamerPictureSize /*pictureSize*/,
+    XAsyncBlock* async) {
+    if (!user || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [](XAsyncState* st) {
+        st->result_payload.assign(
+            kSyntheticGamerPicPng,
+            kSyntheticGamerPicPng + sizeof(kSyntheticGamerPicPng));
+        CompleteAsyncState(st, XGR_S_OK, st->result_payload.size());
+    });
+}
+
+XGameResult XUserGetGamerPictureResultSize(XAsyncBlock* async, size_t* bufferSize) {
+    return GetAsyncPayloadSize(async, bufferSize);
+}
+
+XGameResult XUserGetGamerPictureResult(
+    XAsyncBlock* async,
+    size_t bufferSize,
+    void* buffer,
+    size_t* bufferUsed) {
+    return CopyAsyncPayloadBytes(async, bufferSize, buffer, bufferUsed);
+}
+
+XGameResult XUserResolvePrivilegeWithUiAsync(
+    XUserHandle user,
+    XUserPrivilegeOptions /*options*/,
+    XUserPrivilege /*privilege*/,
+    XAsyncBlock* async) {
+    if (!user || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [](XAsyncState* st) {
+        CompleteAsyncState(st, XGR_S_OK, 0);
+    });
+}
+
+XGameResult XUserResolvePrivilegeWithUiResult(XAsyncBlock* async) {
+    return CompleteSimpleAsyncResult(async);
+}
+
+XGameResult XUserGetTokenAndSignatureAsync(
+    XUserHandle user,
+    XUserGetTokenAndSignatureOptions /*options*/,
+    const char* method,
+    const char* url,
+    size_t /*headerCount*/,
+    const XUserGetTokenAndSignatureHttpHeader* /*headers*/,
+    size_t /*bodySize*/,
+    const void* /*bodyBuffer*/,
+    XAsyncBlock* async) {
+    if (!user || !method || !url || !async) return XGR_E_INVALIDARG;
+    const uint64_t xuid = user->xuid;
+    return BeginAsyncOperation(async, [xuid](XAsyncState* st) {
+        char token_buf[96]{};
+        std::snprintf(token_buf, sizeof(token_buf), "XBL3.0 x=%016llx;ScarlettXOfflineToken",
+                      static_cast<unsigned long long>(xuid));
+        constexpr char kSig[] = "ScarlettXOfflineSignature";
+        const size_t tok_sz = std::strlen(token_buf) + 1;
+        const size_t sig_sz = sizeof(kSig);
+        const size_t total = sizeof(XUserGetTokenAndSignatureData) + tok_sz + sig_sz;
+
+        st->result_payload.resize(total);
+        auto* hdr = reinterpret_cast<XUserGetTokenAndSignatureData*>(st->result_payload.data());
+        hdr->tokenSize = tok_sz;
+        hdr->signatureSize = sig_sz;
+        hdr->token = nullptr;
+        hdr->signature = nullptr;
+        std::memcpy(st->result_payload.data() + sizeof(*hdr), token_buf, tok_sz);
+        std::memcpy(st->result_payload.data() + sizeof(*hdr) + tok_sz, kSig, sig_sz);
+        CompleteAsyncState(st, XGR_S_OK, total);
+    });
+}
+
+XGameResult XUserGetTokenAndSignatureResultSize(XAsyncBlock* async, size_t* bufferSize) {
+    return GetAsyncPayloadSize(async, bufferSize);
+}
+
+XGameResult XUserGetTokenAndSignatureResult(
+    XAsyncBlock* async,
+    size_t bufferSize,
+    void* buffer,
+    XUserGetTokenAndSignatureData** ptrToBuffer,
+    size_t* bufferUsed) {
+    if (!ptrToBuffer) return XGR_E_INVALIDARG;
+    const XGameResult hr = CopyAsyncPayloadBytes(async, bufferSize, buffer, bufferUsed);
+    if (hr != XGR_S_OK) {
+        *ptrToBuffer = nullptr;
+        return hr;
+    }
+    auto* hdr = static_cast<XUserGetTokenAndSignatureData*>(buffer);
+    auto* base = static_cast<const char*>(buffer);
+    hdr->token = base + sizeof(*hdr);
+    hdr->signature = hdr->token + hdr->tokenSize;
+    *ptrToBuffer = hdr;
+    return XGR_S_OK;
+}
+
+XGameResult XUserGetTokenAndSignatureUtf16Async(
+    XUserHandle user,
+    XUserGetTokenAndSignatureOptions /*options*/,
+    const wchar_t* method,
+    const wchar_t* url,
+    size_t /*headerCount*/,
+    const XUserGetTokenAndSignatureUtf16HttpHeader* /*headers*/,
+    size_t /*bodySize*/,
+    const void* /*bodyBuffer*/,
+    XAsyncBlock* async) {
+    if (!user || !method || !url || !async) return XGR_E_INVALIDARG;
+    const uint64_t xuid = user->xuid;
+    return BeginAsyncOperation(async, [xuid](XAsyncState* st) {
+        wchar_t token_buf[96]{};
+        std::swprintf(token_buf, 96, L"XBL3.0 x=%016llx;ScarlettXOfflineToken",
+                      static_cast<unsigned long long>(xuid));
+        constexpr wchar_t kSig[] = L"ScarlettXOfflineSignature";
+        const size_t tok_sz = (std::wcslen(token_buf) + 1) * sizeof(wchar_t);
+        const size_t sig_sz = sizeof(kSig);
+        const size_t total = sizeof(XUserGetTokenAndSignatureUtf16Data) + tok_sz + sig_sz;
+
+        st->result_payload.resize(total);
+        auto* hdr = reinterpret_cast<XUserGetTokenAndSignatureUtf16Data*>(st->result_payload.data());
+        hdr->tokenSize = tok_sz;
+        hdr->signatureSize = sig_sz;
+        hdr->token = nullptr;
+        hdr->signature = nullptr;
+        std::memcpy(st->result_payload.data() + sizeof(*hdr), token_buf, tok_sz);
+        std::memcpy(st->result_payload.data() + sizeof(*hdr) + tok_sz, kSig, sig_sz);
+        CompleteAsyncState(st, XGR_S_OK, total);
+    });
+}
+
+XGameResult XUserGetTokenAndSignatureUtf16ResultSize(XAsyncBlock* async, size_t* bufferSize) {
+    return GetAsyncPayloadSize(async, bufferSize);
+}
+
+XGameResult XUserGetTokenAndSignatureUtf16Result(
+    XAsyncBlock* async,
+    size_t bufferSize,
+    void* buffer,
+    XUserGetTokenAndSignatureUtf16Data** ptrToBuffer,
+    size_t* bufferUsed) {
+    if (!ptrToBuffer) return XGR_E_INVALIDARG;
+    const XGameResult hr = CopyAsyncPayloadBytes(async, bufferSize, buffer, bufferUsed);
+    if (hr != XGR_S_OK) {
+        *ptrToBuffer = nullptr;
+        return hr;
+    }
+    auto* hdr = static_cast<XUserGetTokenAndSignatureUtf16Data*>(buffer);
+    auto* base = static_cast<const uint8_t*>(buffer);
+    hdr->token = reinterpret_cast<const wchar_t*>(base + sizeof(*hdr));
+    hdr->signature = reinterpret_cast<const wchar_t*>(base + sizeof(*hdr) + hdr->tokenSize);
+    *ptrToBuffer = hdr;
+    return XGR_S_OK;
+}
+
+XGameResult XUserResolveIssueWithUiAsync(XUserHandle user, const char* url, XAsyncBlock* async) {
+    if (!user || !url || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [](XAsyncState* st) {
+        CompleteAsyncState(st, XGR_S_OK, 0);
+    });
+}
+
+XGameResult XUserResolveIssueWithUiResult(XAsyncBlock* async) {
+    return CompleteSimpleAsyncResult(async);
+}
+
+XGameResult XUserResolveIssueWithUiUtf16Async(XUserHandle user, const wchar_t* url, XAsyncBlock* async) {
+    if (!user || !url || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [](XAsyncState* st) {
+        CompleteAsyncState(st, XGR_S_OK, 0);
+    });
+}
+
+XGameResult XUserResolveIssueWithUiUtf16Result(XAsyncBlock* async) {
+    return CompleteSimpleAsyncResult(async);
+}
+
+XGameResult XUserRegisterForChangeEvent(
+    XTaskQueueHandle /*queue*/,
+    void* /*context*/,
+    XUserChangeEventCallback* callback,
+    XTaskQueueRegistrationToken* token) {
+    if (!callback || !token) return XGR_E_INVALIDARG;
+    std::memset(token, 0, sizeof(*token));
+    const uint64_t id = g_user_change_tokens.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::memcpy(token, &id, sizeof(id) < sizeof(*token) ? sizeof(id) : sizeof(*token));
+    return XGR_S_OK;
+}
+
+bool XUserUnregisterForChangeEvent(XTaskQueueRegistrationToken token, bool /*wait*/) {
+    uint64_t id = 0;
+    std::memcpy(&id, &token, sizeof(id) < sizeof(token) ? sizeof(id) : sizeof(token));
+    return id != 0 && id <= g_user_change_tokens.load(std::memory_order_relaxed);
+}
+
+XGameResult XUserGetSignOutDeferral(XUserSignOutDeferralHandle* deferral) {
+    if (!deferral) return XGR_E_INVALIDARG;
+    auto* handle = new (std::nothrow) XUserSignOutDeferral();
+    if (!handle) {
+        *deferral = nullptr;
+        return XGR_E_OUTOFMEMORY;
+    }
+    *deferral = handle;
+    return XGR_S_OK;
+}
+
+void XUserCloseSignOutDeferralHandle(XUserSignOutDeferralHandle deferral) {
+    if (!deferral) return;
+    if (deferral->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete deferral;
+    }
 }
 
 // ===========================================================================

@@ -363,8 +363,13 @@ int main() {
         CHECK(LoadVtableSlot<FnCompare>(xuser, 0x28)(xuser, user, nullptr) != 0);
         LoadVtableSlot<FnClose>(xuser, 0x20)(xuser, same);
 
-        // XUserFindUserById is in the table but not implemented.
-        CHECK(LoadVtableSlot<FnOther>(xuser, 0x60)(xuser, 0, 0, 0) == static_cast<XGameResult>(0x80004001u));
+        // XUserFindUserById (slot 12, offset 0x60) is implemented.
+        using FnFindById = XGameResult (SCARLETTX_GDK_CALLBACK*)(void*, uint64_t, void**);
+        void* found_user = nullptr;
+        CHECK(LoadVtableSlot<FnFindById>(xuser, 0x60)(xuser, xuid, &found_user) == XGR_S_OK && found_user != nullptr);
+        CHECK(LoadVtableSlot<FnCompare>(xuser, 0x28)(xuser, user, found_user) == 0);
+        LoadVtableSlot<FnClose>(xuser, 0x20)(xuser, found_user);
+        CHECK(LoadVtableSlot<FnFindById>(xuser, 0x60)(xuser, 0, nullptr) == XGR_E_INVALIDARG);
 
         CHECK(LoadVtableSlot<FnUnregister>(xuser, 0x110)(xuser, token, true));
         CHECK(!LoadVtableSlot<FnUnregister>(xuser, 0x110)(xuser, 0, true));

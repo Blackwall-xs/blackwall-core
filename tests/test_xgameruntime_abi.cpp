@@ -403,6 +403,87 @@ int main() {
     CHECK(XThreadSetTimeSensitive(false) == XGR_S_OK);
     XThreadAssertNotTimeSensitive();
 
+    // 9. Extended XUser coverage (Find, GamerPicture, TokenAndSignature, UI/Deferral)
+    {
+        XUserLocalId lid{};
+        CHECK(XUserGetLocalId(user, &lid) == XGR_S_OK);
+        uint64_t xuid = 0;
+        CHECK(XUserGetId(user, &xuid) == XGR_S_OK);
+
+        XUserHandle by_local = nullptr;
+        CHECK(XUserFindUserByLocalId(lid, &by_local) == XGR_S_OK && by_local != nullptr);
+        CHECK(XUserCompare(user, by_local) == 0);
+        XUserCloseHandle(by_local);
+
+        XUserHandle by_id = nullptr;
+        CHECK(XUserFindUserById(xuid, &by_id) == XGR_S_OK && by_id != nullptr);
+        CHECK(XUserCompare(user, by_id) == 0);
+        XUserCloseHandle(by_id);
+
+        XUserHandle missing_user = nullptr;
+        CHECK(XUserFindUserById(0xDEADull, &missing_user) != XGR_S_OK && missing_user == nullptr);
+
+        // GamerPicture
+        XAsyncBlock pic_blk{};
+        pic_blk.queue = tp_q;
+        CHECK(XUserGetGamerPictureAsync(user, XUserGamerPictureSize_Small, &pic_blk) == XGR_S_OK);
+        size_t pic_sz = 0;
+        CHECK(XUserGetGamerPictureResultSize(&pic_blk, &pic_sz) == XGR_S_OK && pic_sz >= 8);
+        std::vector<uint8_t> pic_buf(pic_sz);
+        size_t pic_used = 0;
+        CHECK(XUserGetGamerPictureResult(&pic_blk, pic_buf.size(), pic_buf.data(), &pic_used) == XGR_S_OK);
+        CHECK(pic_used == pic_sz && pic_buf[0] == 0x89 && pic_buf[1] == 'P');
+
+        // TokenAndSignature (UTF-8)
+        XAsyncBlock tok_blk{};
+        tok_blk.queue = tp_q;
+        CHECK(XUserGetTokenAndSignatureAsync(
+                  user, XUserGetTokenAndSignatureOptions_None, "GET", "https://example.invalid/",
+                  0, nullptr, 0, nullptr, &tok_blk) == XGR_S_OK);
+        size_t tok_sz = 0;
+        CHECK(XUserGetTokenAndSignatureResultSize(&tok_blk, &tok_sz) == XGR_S_OK &&
+              tok_sz > sizeof(XUserGetTokenAndSignatureData));
+        std::vector<uint8_t> tok_buf(tok_sz);
+        XUserGetTokenAndSignatureData* tok_data = nullptr;
+        size_t tok_used = 0;
+        CHECK(XUserGetTokenAndSignatureResult(&tok_blk, tok_buf.size(), tok_buf.data(), &tok_data, &tok_used) == XGR_S_OK);
+        CHECK(tok_data != nullptr && tok_data->token != nullptr && tok_data->signature != nullptr);
+        CHECK(std::strncmp(tok_data->token, "XBL3.0 ", 7) == 0);
+        CHECK(tok_used == tok_sz);
+
+        // TokenAndSignature (UTF-16)
+        XAsyncBlock tok16_blk{};
+        tok16_blk.queue = tp_q;
+        CHECK(XUserGetTokenAndSignatureUtf16Async(
+                  user, XUserGetTokenAndSignatureOptions_None, L"POST", L"https://example.invalid/",
+                  0, nullptr, 0, nullptr, &tok16_blk) == XGR_S_OK);
+        size_t tok16_sz = 0;
+        CHECK(XUserGetTokenAndSignatureUtf16ResultSize(&tok16_blk, &tok16_sz) == XGR_S_OK &&
+              tok16_sz > sizeof(XUserGetTokenAndSignatureUtf16Data));
+        std::vector<uint8_t> tok16_buf(tok16_sz);
+        XUserGetTokenAndSignatureUtf16Data* tok16_data = nullptr;
+        size_t tok16_used = 0;
+        CHECK(XUserGetTokenAndSignatureUtf16Result(
+                  &tok16_blk, tok16_buf.size(), tok16_buf.data(), &tok16_data, &tok16_used) == XGR_S_OK);
+        CHECK(tok16_data != nullptr && tok16_data->token != nullptr && tok16_data->signature != nullptr);
+        CHECK(std::wcsncmp(tok16_data->token, L"XBL3.0 ", 7) == 0);
+
+        // UI & SignOutDeferral
+        XAsyncBlock ui_blk{};
+        ui_blk.queue = tp_q;
+        CHECK(XUserResolvePrivilegeWithUiAsync(user, XUserPrivilegeOptions_None, XUserPrivilege_Multiplayer, &ui_blk) == XGR_S_OK);
+        CHECK(XUserResolvePrivilegeWithUiResult(&ui_blk) == XGR_S_OK);
+
+        XAsyncBlock iss_blk{};
+        iss_blk.queue = tp_q;
+        CHECK(XUserResolveIssueWithUiAsync(user, "https://example.invalid/", &iss_blk) == XGR_S_OK);
+        CHECK(XUserResolveIssueWithUiResult(&iss_blk) == XGR_S_OK);
+
+        XUserSignOutDeferralHandle deferral = nullptr;
+        CHECK(XUserGetSignOutDeferral(&deferral) == XGR_S_OK && deferral != nullptr);
+        XUserCloseSignOutDeferralHandle(deferral);
+    }
+
     // Cleanup
     XUserCloseHandle(user);
     XTaskQueueTerminate(tp_q, true, nullptr, nullptr);
