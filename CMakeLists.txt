@@ -33,6 +33,8 @@ add_library(blackwall_core STATIC
     src/gpu/dxil_validator.cpp
     src/gpu/shader_ir.cpp
     src/gpu/xg_layout.cpp
+    src/io/bcpack.cpp
+    src/io/bcpack_rans.cpp
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp

@@ -155,4 +155,15 @@ BLACKWALL_DSTORAGE_API int32_t DStorageDecompressBuffer(
     uint32_t dst_capacity,
     uint32_t* out_decompressed_size);
 
+// Unpacks a BCPack stream: the console's lossless packing of BC1-BC7 block
+// streams.  `bc_format` is the BC number (1, 3, 4, 5, 6 or 7) the blocks
+// are of; the block count follows from the destination size.
+BLACKWALL_DSTORAGE_API int32_t DStorageDecompressBcPack(
+    uint8_t bc_format,
+    const void* src,
+    uint32_t src_size,
+    void* dst,
+    uint32_t dst_capacity,
+    uint32_t* out_decompressed_size);
+
 }  // extern "C"
