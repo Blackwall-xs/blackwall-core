@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/vulkan_translate.h"
 
 namespace blackwall {
 
@@ -25,6 +27,12 @@ struct VulkanAdapterInfo {
 
 // Cross-platform Vulkan GPU backend (dynamically loads vulkan-1.dll / libvulkan.so.1
 // and probes vkd3d-proton availability without requiring a compile-time Vulkan SDK).
+//
+// The backend speaks Vulkan, not D3D12: the console's objects (its buffers,
+// its textures, its descriptors, its pipeline state and its resource
+// states) are given here in their console form and are translated into
+// Vulkan objects; the translation itself lives in
+// `blackwall/gpu/vulkan_translate.h`.
 class VulkanBackend {
 public:
     VulkanBackend();
@@ -48,10 +56,374 @@ public:
     // and verifies the copied bytes match on real Vulkan hardware.
     Status VerifyBufferRoundTrip(uint32_t byte_size = 4096u);
 
+    // --- The resources ---------------------------------------------------------
+
+    // The description of a console buffer.
+    struct BufferDesc {
+        uint64_t size = 0;
+        // The VkBufferUsageFlagBits of the buffer.
+        uint32_t usage = 0;
+        // Whether the host writes it directly (the console's upload heaps).
+        bool host_visible = false;
+        // Whether it lives on the device (the console's default heaps).
+        bool device_local = true;
+    };
+
+    // The description of a console texture.
+    struct ImageDesc {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t depth = 1;
+        // The VkFormat of the texture.
+        uint32_t format = gpu::vk::kFormatUndefined;
+        // The VkImageUsageFlagBits of the texture.
+        uint32_t usage = 0;
+        // The number of samples (1 for a console's plain resource).
+        uint32_t samples = 1;
+        // Whether the texture is a cube map.
+        bool cube = false;
+        // Whether the texture is a depth stencil one (the console's depth
+        // buffers).
+        bool depth_stencil = false;
+    };
+
+    // A Vulkan buffer with its memory.
+    class Buffer {
+    public:
+        Buffer() = default;
+        Buffer(const Buffer&) = delete;
+        Buffer& operator=(const Buffer&) = delete;
+        Buffer(Buffer&& other) noexcept;
+        Buffer& operator=(Buffer&& other) noexcept;
+        ~Buffer();
+
+        uint64_t Size() const noexcept { return size_; }
+        // The VkBuffer (null when the buffer was not created).
+        void* NativeHandle() const noexcept { return handle_; }
+        // Maps the memory of a host visible buffer.
+        void* Map();
+        void Unmap();
+        // Copies into a host visible buffer.
+        bool Write(const void* data, uint64_t size);
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        void* memory_ = nullptr;
+        uint64_t size_ = 0;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    // A Vulkan texture with its memory and its view.
+    class Image {
+    public:
+        Image() = default;
+        Image(const Image&) = delete;
+        Image& operator=(const Image&) = delete;
+        Image(Image&& other) noexcept;
+        Image& operator=(Image&& other) noexcept;
+        ~Image();
+
+        uint32_t Width() const noexcept { return width_; }
+        uint32_t Height() const noexcept { return height_; }
+        uint32_t Format() const noexcept { return format_; }
+        // The VkImage (null when the texture was not created).
+        void* NativeHandle() const noexcept { return handle_; }
+        // The VkImageView of the texture.
+        void* NativeView() const noexcept { return view_; }
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        void* memory_ = nullptr;
+        void* view_ = nullptr;
+        uint32_t width_ = 0;
+        uint32_t height_ = 0;
+        uint32_t format_ = 0;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    // A Vulkan sampler (the console's sampler descriptors).
+    class Sampler {
+    public:
+        Sampler() = default;
+        Sampler(const Sampler&) = delete;
+        Sampler& operator=(const Sampler&) = delete;
+        Sampler(Sampler&& other) noexcept;
+        Sampler& operator=(Sampler&& other) noexcept;
+        ~Sampler();
+
+        void* NativeHandle() const noexcept { return handle_; }
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    Status CreateBuffer(const BufferDesc& desc, Buffer& out);
+    Status CreateImage(const ImageDesc& desc, Image& out);
+    Status CreateSampler(uint32_t filter, uint32_t address_mode, Sampler& out);
+
+    // --- The descriptors -------------------------------------------------------
+
+    // One binding of a descriptor set layout (the console's root signature).
+    struct DescriptorBinding {
+        uint32_t binding = 0;
+        uint32_t count = 1;
+        // The VkDescriptorType of the binding.
+        uint32_t descriptor_type = gpu::vk::kDescriptorTypeUniformBuffer;
+        // The VkShaderStageFlagBits of the stages that read it.
+        uint32_t stages = gpu::vk::kShaderStageAllGraphics;
+    };
+
+    class DescriptorSetLayout {
+    public:
+        DescriptorSetLayout() = default;
+        DescriptorSetLayout(const DescriptorSetLayout&) = delete;
+        DescriptorSetLayout& operator=(const DescriptorSetLayout&) = delete;
+        DescriptorSetLayout(DescriptorSetLayout&& other) noexcept;
+        DescriptorSetLayout& operator=(DescriptorSetLayout&& other) noexcept;
+        ~DescriptorSetLayout();
+
+        void* NativeHandle() const noexcept { return handle_; }
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    class DescriptorPool {
+    public:
+        DescriptorPool() = default;
+        DescriptorPool(const DescriptorPool&) = delete;
+        DescriptorPool& operator=(const DescriptorPool&) = delete;
+        DescriptorPool(DescriptorPool&& other) noexcept;
+        DescriptorPool& operator=(DescriptorPool&& other) noexcept;
+        ~DescriptorPool();
+
+        void* NativeHandle() const noexcept { return handle_; }
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    class DescriptorSet {
+    public:
+        DescriptorSet() = default;
+        DescriptorSet(const DescriptorSet&) = delete;
+        DescriptorSet& operator=(const DescriptorSet&) = delete;
+        DescriptorSet(DescriptorSet&& other) noexcept;
+        DescriptorSet& operator=(DescriptorSet&& other) noexcept;
+        ~DescriptorSet();
+
+        void* NativeHandle() const noexcept { return handle_; }
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    Status CreateDescriptorSetLayout(const std::vector<DescriptorBinding>& bindings,
+                                     DescriptorSetLayout& out);
+    Status CreateDescriptorPool(uint32_t max_sets,
+                                const std::vector<DescriptorBinding>& bindings,
+                                DescriptorPool& out);
+    Status AllocateDescriptorSet(const DescriptorPool& pool, const DescriptorSetLayout& layout,
+                                 DescriptorSet& out);
+    // The descriptor writes of the console's descriptors.
+    Status WriteDescriptorBuffer(const DescriptorSet& set, uint32_t binding, uint32_t index,
+                                 const Buffer& buffer, uint64_t offset, uint64_t range);
+    Status WriteDescriptorImage(const DescriptorSet& set, uint32_t binding, uint32_t index,
+                                const Image& image, uint32_t layout);
+    Status WriteDescriptorSampler(const DescriptorSet& set, uint32_t binding, uint32_t index,
+                                  const Sampler& sampler);
+    Status WriteDescriptorCombined(const DescriptorSet& set, uint32_t binding, uint32_t index,
+                                   const Image& image, const Sampler& sampler, uint32_t layout);
+
+    // --- The pipelines ---------------------------------------------------------
+
+    // One attribute of the vertex input (the console's input layout).
+    struct VertexAttribute {
+        uint32_t location = 0;
+        uint32_t binding = 0;
+        uint32_t format = gpu::vk::kFormatUndefined;
+        uint32_t offset = 0;
+    };
+
+    // The description of a console graphics pipeline state.
+    struct GraphicsPipelineDesc {
+        // The SPIR-V of the vertex and of the fragment shader.
+        std::vector<uint32_t> vertex_spirv;
+        std::vector<uint32_t> fragment_spirv;
+        std::vector<uint32_t> compute_spirv;
+        std::vector<VertexAttribute> vertex_attributes;
+        uint32_t vertex_binding_count = 1;
+        // The VkPrimitiveTopology of the pipeline.
+        uint32_t topology = gpu::vk::kPrimitiveTopologyTriangleList;
+        // The depth stencil state.
+        bool depth_test = true;
+        bool depth_write = true;
+        uint32_t depth_compare_op = gpu::vk::kCompareOpLessOrEqual;
+        // The blend state of the colour attachment.
+        bool blend_enable = false;
+        uint32_t blend_src_color = gpu::vk::kBlendFactorOne;
+        uint32_t blend_dst_color = gpu::vk::kBlendFactorZero;
+        uint32_t blend_color_op = gpu::vk::kBlendOpAdd;
+        uint32_t blend_src_alpha = gpu::vk::kBlendFactorOne;
+        uint32_t blend_dst_alpha = gpu::vk::kBlendFactorZero;
+        uint32_t blend_alpha_op = gpu::vk::kBlendOpAdd;
+        // The rasterization state.
+        uint32_t cull_mode = 0;
+        uint32_t front_face = 0;
+        bool line_width_dynamic = false;
+        // The number of viewports (the console's viewport array).
+        uint32_t viewport_count = 1;
+        // Whether the viewport and the scissor are set while recording.
+        bool dynamic_viewport = true;
+    };
+
+    // A Vulkan pipeline (graphics or compute).
+    class Pipeline {
+    public:
+        Pipeline() = default;
+        Pipeline(const Pipeline&) = delete;
+        Pipeline& operator=(const Pipeline&) = delete;
+        Pipeline(Pipeline&& other) noexcept;
+        Pipeline& operator=(Pipeline&& other) noexcept;
+        ~Pipeline();
+
+        void* NativeHandle() const noexcept { return handle_; }
+        void* NativeLayout() const noexcept { return layout_; }
+        bool IsCompute() const noexcept { return compute_; }
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        void* layout_ = nullptr;
+        void* shader_module_ = nullptr;
+        bool compute_ = false;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    Status CreateGraphicsPipeline(const GraphicsPipelineDesc& desc,
+                                  const DescriptorSetLayout& layout, Pipeline& out);
+    Status CreateComputePipeline(const GraphicsPipelineDesc& desc,
+                                 const DescriptorSetLayout& layout, Pipeline& out);
+
+    // --- The command lists -----------------------------------------------------
+
+    // A recorded command buffer.
+    class CommandList {
+    public:
+        CommandList() = default;
+        CommandList(const CommandList&) = delete;
+        CommandList& operator=(const CommandList&) = delete;
+        CommandList(CommandList&& other) noexcept;
+        CommandList& operator=(CommandList&& other) noexcept;
+        ~CommandList();
+
+        void* NativeHandle() const noexcept { return handle_; }
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        void* pool_ = nullptr;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    Status BeginCommandList(CommandList& list);
+    Status EndCommandList(CommandList& list);
+    // Submits the command list and waits for it.
+    Status SubmitAndWait(CommandList& list);
+
+    // The recorded commands: the console's command list calls.
+    void CmdTransitionBuffer(CommandList& list, const Buffer& buffer, gpu::vk::ResourceState before,
+                             gpu::vk::ResourceState after);
+    void CmdTransitionImage(CommandList& list, const Image& image, gpu::vk::ResourceState before,
+                            gpu::vk::ResourceState after, bool depth);
+    void CmdBindPipeline(CommandList& list, const Pipeline& pipeline);
+    void CmdBindDescriptorSets(CommandList& list, const Pipeline& pipeline,
+                               const DescriptorSetLayout& layout, const DescriptorSet& set,
+                               uint32_t first_binding);
+    void CmdSetViewport(CommandList& list, float x, float y, float width, float height,
+                        float min_depth, float max_depth);
+    void CmdSetScissor(CommandList& list, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+    void CmdBindVertexBuffers(CommandList& list, uint32_t binding, const Buffer& buffer,
+                              uint64_t offset);
+    void CmdBindIndexBuffer(CommandList& list, const Buffer& buffer, uint64_t offset, bool is_32bit);
+    void CmdDraw(CommandList& list, uint32_t vertex_count, uint32_t instance_count,
+                 uint32_t first_vertex, uint32_t first_instance);
+    void CmdDrawIndexed(CommandList& list, uint32_t index_count, uint32_t instance_count,
+                        uint32_t first_index, int32_t vertex_offset, uint32_t first_instance);
+    void CmdDispatch(CommandList& list, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z);
+    void CmdCopyBuffer(CommandList& list, const Buffer& source, const Buffer& destination,
+                       uint64_t source_offset, uint64_t destination_offset, uint64_t size);
+
+    // --- The swap chain --------------------------------------------------------
+
+    // The description of a console swap chain.
+    struct SwapchainDesc {
+        // The window (an HWND on Windows).
+        void* window = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        // The number of buffers of the console's swap chain.
+        uint32_t buffer_count = 2;
+        // The VkFormat of the swap chain's images.
+        uint32_t format = gpu::vk::kFormatR8G8B8A8Unorm;
+        // The D3D12 swap effect.
+        uint32_t swap_effect = 4;
+        bool srgb = false;
+    };
+
+    // A Vulkan swap chain with its images.
+    class Swapchain {
+    public:
+        Swapchain() = default;
+        Swapchain(const Swapchain&) = delete;
+        Swapchain& operator=(const Swapchain&) = delete;
+        Swapchain(Swapchain&& other) noexcept;
+        Swapchain& operator=(Swapchain&& other) noexcept;
+        ~Swapchain();
+
+        void* NativeHandle() const noexcept { return handle_; }
+        uint32_t ImageCount() const noexcept { return static_cast<uint32_t>(images_.size()); }
+        // The view of the image at the index.
+        void* ImageView(uint32_t index) const;
+
+    private:
+        friend class VulkanBackend;
+        void* handle_ = nullptr;
+        void* surface_ = nullptr;
+        std::vector<void*> images_;
+        std::vector<void*> views_;
+        uint32_t width_ = 0;
+        uint32_t height_ = 0;
+        uint32_t format_ = 0;
+        void* semaphore_ = nullptr;
+        VulkanBackend* owner_ = nullptr;
+    };
+
+    Status CreateSwapchain(const SwapchainDesc& desc, Swapchain& out);
+    // Takes the next image of the swap chain (the console's present).
+    Status AcquireNextImage(Swapchain& chain, uint32_t* out_index);
+    // Presents the image at the index.
+    Status Present(Swapchain& chain, uint32_t image_index);
+
+    // Whether the swap chain presentation is available (the surface
+    // extensions of the host).
+    bool SupportsPresentation() const noexcept { return presentation_supported_; }
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     VulkanAdapterInfo adapter_info_{};
+    bool presentation_supported_ = false;
 };
 
 }  // namespace blackwall

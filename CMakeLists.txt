@@ -24,6 +24,7 @@ add_library(blackwall_core STATIC
     src/gpu/d3d12_backend.cpp
     src/gpu/coherence.cpp
     src/gpu/vulkan_backend.cpp
+    src/gpu/vulkan_translate.cpp
     src/gpu/rt_bvh.cpp
     src/gpu/rdna2_isa.cpp
     src/gpu/rdna2_native.cpp

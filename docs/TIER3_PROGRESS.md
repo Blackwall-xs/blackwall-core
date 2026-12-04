@@ -22,7 +22,7 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 | **5. `BCPack` Full rANS Entropy Decoder** | Basic transpose | **Full rANS + BC1–BC7 ported** (pending build/test) | Full rANS + BC1–BC7 tables | `src/io/bcpack.cpp`, `src/shims/dstorage_shim.cpp` | `third_party/bcpack-rs/`, `leonida-formats/src/bcpack.rs` |
 | **6. Win32 / CRT / Net / Registry HLE** | 0 / 71 missing | **71 ported** (pending build/test) | VFS file, Winsock/WinHTTP, Reg/RPC | `src/runtime/hle_api.cpp`, `src/loader/pe_mapper.cpp` | `leonida-hle/src/modules/{files,net,rpcrt4,xsystem}.rs` |
 | **7. Zen 2 Self-Patching Hot-Loops** | VEH emulation only | **Done (`cmpxchg16b` + RWX stub)** | `cmpxchg16b` `clzero`/`monitorx` patch | `src/loader/console_insn.cpp` | `leonida-loader/src/console_insn.rs` |
-| **8. Cross-Platform `VulkanBackend`** | Probe + buffer round-trip | Probe + buffer round-trip | Full D3D12.X → Vulkan raster/compute | `src/gpu/vulkan_backend.cpp` | N/A (Blackwall cross-platform) |
+| **8. Cross-Platform `VulkanBackend`** | Probe + buffer round-trip | **Full raster/compute/descriptor/barrier/swapchain ported** (pending build/test) | Full D3D12.X → Vulkan raster/compute | `src/gpu/vulkan_backend.cpp`, `src/gpu/vulkan_translate.cpp` | N/A (Blackwall cross-platform) |
 
 ---
 
@@ -64,7 +64,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 - [x] `InterlockedCompareExchange128` (`cmpxchg16b`) inline patching for `CLWB` → `NOP`, `MONITORX`/`MWAITX` → `NOP`/`PAUSE`, and 12-byte `CLZERO` loops → near RWX stub (`test_tier12_parity` verified)
 
 ### Track 8 — Cross-Platform `VulkanBackend` (`src/gpu/vulkan_backend.cpp`)
-- [ ] Full D3D12.X → Vulkan / `vkd3d-proton` raster, compute, descriptor-heap, barrier, and swapchain presentation pipeline
+- [~] Full D3D12.X → Vulkan raster, compute, descriptor-heap, barrier, and swapchain presentation pipeline: ported, pending build/test. `include/blackwall/gpu/vulkan_translate.h` and `src/gpu/vulkan_translate.cpp` turn the console's state into Vulkan's: the resource states (the vertex and index buffer, the unordered access, the depth write and read, the shader resource, the copy, the resolve and the present states) become the pipeline stages, the access flags and the image layouts of a barrier; the console's descriptor kinds become the Vulkan descriptor types; the console's topologies, comparison functions, blend operations and blend factors become their Vulkan counterparts; the console's vertex formats become VkFormats with their sizes and component counts; the console's swap effects become the presentation modes and the image counts of the swap chain.
+- [~] The Vulkan objects that carry it: ported, pending build/test. `src/gpu/vulkan_backend.cpp` grew the resources (a buffer and a texture with their memory and their view, and a sampler), the descriptors (a set layout, a pool and a set, with the writes of the console's descriptors), the pipelines (a graphics pipeline with the vertex input, the rasterization, the depth stencil, the blend and the dynamic states, and a compute pipeline), the command lists (the barriers, the pipeline and the descriptor bindings, the viewport and the scissor, the vertex and the index buffers, the draws, the dispatches and the copies, submitted with a fence) and the swap chain (the Win32 surface, the images with their views, the acquire and the present). The Vulkan ABI is carried in the file itself, as the project carries no compile-time Vulkan SDK dependency.
 
 ---
 
