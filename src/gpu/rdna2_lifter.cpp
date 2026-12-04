@@ -238,6 +238,11 @@ Status LiftRdna2ToDxil(
         void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t, i32_t});
     const dxil::Ty tex_load_ty = mod.FuncTy(
         res_ret_f32_ty, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t});
+    // A constant buffer row: dx.op.cbufferLoadLegacy.i32(op, cbuffer, row).
+    const dxil::Ty cbuf_ret_i32_ty = mod.NamedStruct("dx.types.CBufRet.i32", {i32_t, i32_t, i32_t, i32_t});
+    const dxil::Ty cbuf_load_ty = mod.FuncTy(cbuf_ret_i32_ty, {i32_t, handle_ty, i32_t});
+    // dx.op.loadInput.f32(op, inputID, rowIndex, colIndex).
+    const dxil::Ty load_input_ty = mod.FuncTy(f32_t, {i32_t, i32_t, i32_t, i8_t, i32_t});
     const dxil::Ty rq_alloc_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
     const dxil::Ty rq_trace_ty = mod.FuncTy(
         void_t,
@@ -326,6 +331,8 @@ Status LiftRdna2ToDxil(
     // Track which external functions are actually used so we only declare
     // those referenced by the shader (the DXIL validator rejects unused externals).
     bool use_store_out_f32 = false;
+    bool use_cbuf_load = false;
+    bool use_load_input = false;
     bool use_create_handle = false;
     bool use_raw_buf_load = false;
     bool use_raw_buf_store = false;
@@ -364,6 +371,8 @@ Status LiftRdna2ToDxil(
     bool use_get_dims = false;
     bool use_calc_lod = false;
     dxil::V store_out_f32_fn{};
+    dxil::V cbuf_load_fn{};
+    dxil::V load_input_fn{};
     dxil::V create_handle_fn{};
     dxil::V raw_buf_load_fn{};
     dxil::V raw_buf_store_fn{};
@@ -412,6 +421,22 @@ Status LiftRdna2ToDxil(
                 "dx.op.storeOutput.f32", store_out_f32_ty, dxil::Attr::NoUnwind, false);
         }
         return store_out_f32_fn;
+    };
+    auto ensure_cbuf_load = [&]() -> dxil::V {
+        if (!use_cbuf_load) {
+            use_cbuf_load = true;
+            cbuf_load_fn = mod.Function(
+                "dx.op.cbufferLoadLegacy.i32", cbuf_load_ty, dxil::Attr::ReadOnly, false);
+        }
+        return cbuf_load_fn;
+    };
+    auto ensure_load_input = [&]() -> dxil::V {
+        if (!use_load_input) {
+            use_load_input = true;
+            load_input_fn = mod.Function(
+                "dx.op.loadInput.f32", load_input_ty, dxil::Attr::ReadOnly, false);
+        }
+        return load_input_fn;
     };
     auto ensure_create_handle = [&]() -> dxil::V {
         if (!use_create_handle) {
@@ -696,6 +721,10 @@ Status LiftRdna2ToDxil(
     };
 
     std::vector<dxil::SigElement> outputs;
+    // A pixel shader's inputs: one element per attribute a `v_interp_*` reads
+    // (its `v_interp_mov_f32` values constant, the interp ones linear), in the
+    // order they are first met.  The element's index is the attribute.
+    std::vector<dxil::SigElement> inputs;
     std::vector<dxil::PsvBinding> bindings;
     // Tier 3, Track 1 Batch 1F: a mesh program's counts, its primitive slots
     // and its vertex outputs.  Each export target is one output element, named
@@ -818,13 +847,15 @@ Status LiftRdna2ToDxil(
         }
     };
 
-    // A resource handle of kind `kind` (0 SRV, 1 UAV, 2 CBV, 3 sampler) for
-    // the binding `slot`, and the binding recorded for the root signature.
+    // The handle of the resource at register `slot` of class `kind` (0 SRV,
+    // 1 UAV, 2 CBV, 3 sampler): the range's place in its class list and the
+    // register itself, which `dx.op.createHandle` takes as the index into a
+    // range that starts at that register.
     auto make_handle = [&](size_t b, uint8_t kind, uint32_t slot) -> dxil::V {
         const uint32_t id = binding_id(kind, slot);
         return mod.EmitCall(
             b, ensure_create_handle(),
-            {mod.I32(57), mod.I8(kind), mod.I32(id), mod.I32(0), mod.Bool(false)});
+            {mod.I32(57), mod.I8(kind), mod.I32(id), mod.I32(slot), mod.Bool(false)});
     };
 
     // The bits of the float `v`.
@@ -1132,6 +1163,49 @@ Status LiftRdna2ToDxil(
             out.push_back(mod.EmitExtract(b, r, 0));
         }
         return out;
+    };
+
+    // The input signature element of attribute `attr`, added on first use.
+    // Its place in the list is what `dx.op.loadInput`'s id names, and a pixel
+    // shader's inputs take one 16-byte row each.
+    auto input_element = [&](uint32_t attr, uint8_t interp) -> uint32_t {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            if (inputs[i].index == attr) return static_cast<uint32_t>(i);
+        }
+        dxil::SigElement se{};
+        se.name = "TEXCOORD";
+        se.index = attr;
+        se.kind = 0u;  // arbitrary
+        se.comp = 9u;  // f32
+        se.interp = interp;
+        se.row = static_cast<uint32_t>(inputs.size());
+        se.col = 0u;
+        se.cols = 4u;
+        se.usage = 0xFu;
+        inputs.push_back(std::move(se));
+        return static_cast<uint32_t>(inputs.size() - 1u);
+    };
+
+    // The dword at byte `byte` of the constant buffer `h`.
+    auto cbuffer_dword_at = [&](size_t b, const dxil::V& h, uint32_t byte) -> dxil::V {
+        const dxil::V r = mod.EmitCall(
+            b, ensure_cbuf_load(), {mod.I32(59), h, mod.I32(byte >> 4)});
+        return mod.EmitExtract(b, r, (byte >> 2) & 3u);
+    };
+
+    // The dword at the byte address `at` of the constant buffer `h`: the row
+    // is the address over sixteen, the dword the two bits after it.
+    auto cbuffer_dword_v = [&](size_t b, const dxil::V& h, const dxil::V& at) -> dxil::V {
+        const dxil::V row = mod.EmitBin(b, dxil::Bin::LShr, at, mod.I32(4));
+        const dxil::V r = mod.EmitCall(b, ensure_cbuf_load(), {mod.I32(59), h, row});
+        const dxil::V comp = mod.EmitBin(
+            b, dxil::Bin::And, mod.EmitBin(b, dxil::Bin::LShr, at, mod.I32(2)), mod.I32(3));
+        dxil::V x = mod.EmitExtract(b, r, 0);
+        for (uint32_t j = 1; j < 4; ++j) {
+            const dxil::V same = mod.EmitCmp(b, dxil::pred::kEq, comp, mod.I32(j));
+            x = mod.EmitSelect(b, same, mod.EmitExtract(b, r, j), x);
+        }
+        return x;
     };
 
     // The value of a buffer store in the format `info` says: the bits of
@@ -2030,16 +2104,58 @@ Status LiftRdna2ToDxil(
                     }
                 }
             } else if (const auto* smem = std::get_if<SmemFields>(&inst.fields)) {
-                if (smem->data.has_value() && name.find("_load_") != std::string_view::npos) {
+                // A descriptor load (`s_load_dword*`/`s_buffer_load_dword*`):
+                // the dwords of the constant buffer the base SGPR pair names,
+                // at the immediate offset plus the scalar offset.  The
+                // console's spill/reload forms are its scratch space, which
+                // the lowering does not model yet.
+                const bool is_load = name.find("_load_") != std::string_view::npos;
+                const bool is_scratch = name.rfind("s_scratch_", 0) == 0;
+                const bool has_soffset =
+                    smem->soffset.kind == Operand::Kind::Scalar && smem->soffset.code != 0x7Fu &&
+                    smem->soffset.code != kOperandNull;
+                if (is_load && !is_scratch && smem->data.has_value() && !inst.writes.empty()) {
                     const uint32_t slot = static_cast<uint32_t>(smem->base.code >> 2);
                     record_binding(2u, 13u, slot);  // CBV
                     const dxil::V h = make_handle(cur, 2u, slot);
-                    const dxil::V off = mod.I32(static_cast<uint32_t>(smem->offset));
-                    const dxil::V res = mod.EmitCall(
-                        cur, ensure_raw_buf_load(), {mod.I32(139), h, off, mod.I32(0), mod.I8(0xF), mod.I32(4)});
-                    for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
-                        val_map[inst.writes[d].second] = mod.EmitExtract(cur, res, d);
+                    const uint32_t count = static_cast<uint32_t>(inst.writes.size());
+                    if (!has_soffset) {
+                        const uint32_t base = static_cast<uint32_t>(smem->offset);
+                        for (uint32_t k = 0; k < count; ++k) {
+                            val_map[inst.writes[k].second] =
+                                cbuffer_dword_at(cur, h, base + 4u * k);
+                        }
+                    } else {
+                        const dxil::V so = read_op(cur, inst, smem->soffset);
+                        const dxil::V at = mod.EmitBin(
+                            cur, dxil::Bin::Add, mod.I32(static_cast<uint32_t>(smem->offset)), so);
+                        for (uint32_t k = 0; k < count; ++k) {
+                            dxil::V a = at;
+                            if (k != 0u) a = mod.EmitBin(cur, dxil::Bin::Add, at, mod.I32(4u * k));
+                            val_map[inst.writes[k].second] = cbuffer_dword_v(cur, h, a);
+                        }
                     }
+                } else {
+                    for (const auto& [r, sv] : inst.writes) {
+                        val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
+                    }
+                }
+            } else if (const auto* vintrp = std::get_if<VintrpFields>(&inst.fields)) {
+                // Pixel-shader interpolation: the rasterizer interpolates the
+                // input the attribute names and `dx.op.loadInput` reads it at
+                // the pixel, so each half reads the attribute itself.  A
+                // `v_interp_mov_f32` takes the provoking vertex's value, which
+                // is a constant-interpolated input; the barycentric operands
+                // the console passes in are the console's own bookkeeping.
+                if (program.stage == HwStage::Ps && vintrp->attr.kind == Operand::Kind::Attr) {
+                    const uint32_t attr = vintrp->attr.code;
+                    const uint32_t id = input_element(
+                        attr, name == "v_interp_mov_f32" ? 1u : 2u);
+                    const dxil::V val = mod.EmitCall(
+                        cur, ensure_load_input(),
+                        {mod.I32(4), mod.I32(id), mod.I32(0), mod.I8(vintrp->attr.chan),
+                         mod.Undef(i32_t)});
+                    assign_first_write(inst, val);
                 } else {
                     for (const auto& [r, sv] : inst.writes) {
                         val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
@@ -3374,7 +3490,7 @@ Status LiftRdna2ToDxil(
     };
 
     const bool is_graphics = (program.stage != HwStage::Cs);
-    const auto ins_md = build_sig_md({});  // no inputs currently
+    const auto ins_md = build_sig_md(inputs);
     const auto outs_md = build_sig_md(outputs);
     std::optional<dxil::Md> sigs_md = std::nullopt;
     if (is_graphics) {
@@ -3439,7 +3555,7 @@ Status LiftRdna2ToDxil(
             }
             return m;
         };
-        const uint32_t ni = count_scalars({});
+        const uint32_t ni = count_scalars(inputs);
         const uint32_t no = count_scalars(outputs);
         std::vector<uint32_t> view_vals = {ni, no};
         // A mesh program has no inputs: the third count is its primitive
@@ -3485,7 +3601,7 @@ Status LiftRdna2ToDxil(
     if (shader_flags & (1ull << 25)) sfi0_features |= 0x100000ull;   // D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1
     std::vector<uint8_t> sfi0(8u, 0u);
     std::memcpy(sfi0.data(), &sfi0_features, sizeof(sfi0_features));
-    const std::vector<uint8_t> isg1 = dxil::BuildSignaturePart({}, true);
+    const std::vector<uint8_t> isg1 = dxil::BuildSignaturePart(inputs, true);
     const std::vector<uint8_t> osg1 = dxil::BuildSignaturePart(outputs, false);
 
     // Sort PSV0 bindings by class order: CBV(2), Sampler(1), SRV(4), UAV(7).
@@ -3507,6 +3623,7 @@ Status LiftRdna2ToDxil(
 
     dxil::PsvInfo psv_info{};
     psv_info.stage = PsvStageForHwStage(program.stage);
+    psv_info.inputs = inputs;
     psv_info.outputs = outputs;
     psv_info.bindings = sorted_bindings;
     psv_info.entry_name = "main";

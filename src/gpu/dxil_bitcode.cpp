@@ -1261,13 +1261,12 @@ std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements,
     uint32_t next = 8u + 32u * static_cast<uint32_t>(elements.size());
     std::vector<const std::string*> names;
     for (size_t i = 0; i < elements.size(); ++i) {
+        // Elements with the same semantic name share one name string.
         std::optional<size_t> shared;
-        if (elements[i].kind != 0) {
-            for (size_t j = 0; j < i; ++j) {
-                if (elements[j].kind == elements[i].kind) {
-                    shared = j;
-                    break;
-                }
+        for (size_t j = 0; j < i; ++j) {
+            if (elements[j].name == elements[i].name) {
+                shared = j;
+                break;
             }
         }
         if (shared.has_value()) {
@@ -1291,6 +1290,8 @@ std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements,
     for (size_t idx : order) {
         const auto& e = elements[idx];
         const uint8_t used = static_cast<uint8_t>(e.usage << e.col);
+        // The read/write mask as the container spells it: the components an
+        // input is read in and the ones an output does not write.
         const uint8_t rw = is_input ? used : static_cast<uint8_t>((~used) & 0x0Fu);
         const uint8_t mask = static_cast<uint8_t>(((1u << e.cols) - 1u) << e.col);
         push_u32(0u);
@@ -1312,6 +1313,31 @@ std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements,
     while ((out.size() % 4u) != 0u) out.push_back(0u);
     return out;
 }
+
+namespace {
+
+// The kind of resource a PSV0 binding names, which is a class of its own for a
+// constant buffer and a sampler and the shape of the view for a shader
+// resource: a typed one (a texture, a typed buffer or a t buffer), a raw
+// byte-address one or a structured one.  Measured against dxil.dll's own
+// derivation; an acceleration structure keeps the raw class it was bound as.
+uint32_t PsvResType(uint32_t psv_kind, uint32_t dxil_kind) {
+    switch (psv_kind) {
+        case 4u:  // SRV
+            if (dxil_kind == 11u) return 4u;  // raw
+            if (dxil_kind == 12u) return 5u;  // structured
+            if (dxil_kind == 16u) return 4u;  // acceleration structure
+            return 3u;                        // typed
+        case 7u:  // UAV
+            if (dxil_kind == 11u) return 7u;  // raw
+            if (dxil_kind == 12u) return 8u;  // structured
+            return 6u;                        // typed
+        default:
+            return psv_kind;  // 1 sampler, 2 CBV
+    }
+}
+
+}  // namespace
 
 std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     auto count_vectors = [](const std::vector<SigElement>& els) -> uint32_t {
@@ -1376,7 +1402,7 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     if (!p.bindings.empty()) {
         push_u32(24u);
         for (const auto& b : p.bindings) {
-            push_u32(b.kind);
+            push_u32(PsvResType(b.kind, b.dxil_kind));
             push_u32(b.space);
             push_u32(b.reg);
             push_u32(b.reg);

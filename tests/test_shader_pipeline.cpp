@@ -58,6 +58,24 @@ std::vector<uint8_t> BuildSyntheticDxbc(
     return out;
 }
 
+// The body of the DXBC chunk `tag`, or empty when the container has none.
+std::vector<uint8_t> FindDxbcChunk(const std::vector<uint8_t>& dxbc, const char* tag) {
+    if (dxbc.size() < 32u) return {};
+    uint32_t count = 0;
+    std::memcpy(&count, dxbc.data() + 28, sizeof(count));
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t off = 0;
+        std::memcpy(&off, dxbc.data() + 32 + 4 * i, sizeof(off));
+        if (off + 8u > dxbc.size()) return {};
+        if (std::memcmp(dxbc.data() + off, tag, 4) != 0) continue;
+        uint32_t size = 0;
+        std::memcpy(&size, dxbc.data() + off + 4, sizeof(size));
+        if (off + 8u + size > dxbc.size()) return {};
+        return std::vector<uint8_t>(dxbc.begin() + off + 8, dxbc.begin() + off + 8 + size);
+    }
+    return {};
+}
+
 }  // namespace
 
 int main() {
@@ -1070,26 +1088,121 @@ int main() {
         // dxil.dll takes the call only as `dx.op.sample.f32(texture, sampler,
         // four coordinates, three texel offsets, clamp)`: the texture first and
         // the sampler second, with the arity of the SM6 intrinsic.  Anything
-        // else is refused as "does not match an allowed overload signature",
-        // which is what this checks.  The sampler still reaches dxil.dll
-        // through `dx.op.createHandle`'s class 3, which this dxil.dll wants
-        // from `dx.op.createHandleFromBinding` instead (the sampler table is
-        // not reworked yet), so those two reports are the only ones allowed.
+        // else is refused as "does not match an allowed overload signature".
+        // The sampler's handle names its register and its PSV0 entry the view's
+        // typed class, so the call validates whole.
         blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxbc);
         if (vr.available) {
-            SX_CHECK(vr.error.find("does not match an allowed overload signature") ==
-                     std::string::npos);
             if (!vr.passed) {
-                const bool sampler_table_only =
-                    vr.error.find("sampler declared in default mode") != std::string::npos ||
-                    vr.error.find("Resource handle should returned by createHandle") !=
-                        std::string::npos;
-                if (!sampler_table_only) {
-                    std::cerr << "[FAIL] Batch 1E sample signature DXIL validation error: "
-                              << vr.error << "\n";
+                std::cerr << "[FAIL] Batch 1E sample signature DXIL validation error: " << vr.error
+                          << "\n";
+            }
+            SX_CHECK(vr.passed);
+        }
+    }
+
+    // 22. Tier 3 Batch 1G: SMEM descriptor loads (`s_load_dword*`,
+    //     `s_buffer_load_dword*`, the scalar offset) and pixel-shader
+    //     interpolation (`v_interp_*` as `dx.op.loadInput.f32`)
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_smem = [&](std::vector<uint8_t>& b, uint32_t op, uint32_t sdata,
+                             uint32_t sbase, uint32_t soffset, uint32_t offset) {
+            // SMEM: opcode << 18, sdst << 6, sbase >> 1; then the offset and
+            // the scalar offset register.
+            push_u32(b, (0x3Du << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+            push_u32(b, offset | (soffset << 25));
+        };
+        const uint32_t kNullSoffset = 0x7Fu;
+        const uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
+
+        // (a) A pixel shader: one constant-buffer dword, one interpolated
+        // attribute read by both halves of the pair, one provoking-vertex
+        // value, and an MRT write of all three.
+        {
+            blackwall::rdna2::NativeProgram prog{};
+            prog.stage = blackwall::rdna2::HwStage::Ps;
+            prog.threads = {1u, 1u, 1u};
+            prog.wave64 = false;
+            prog.vgprs = 8;
+            prog.sgprs = 32;
+            // s_load_dword s8, s[2:3], 0x4
+            push_smem(prog.code, 0x000u, 8u, 2u, kNullSoffset, 4u);
+            // v_mov_b32 v1, s8 (VOP1 op=1)
+            push_u32(prog.code, (0x3Fu << 25) | (1u << 17) | (1u << 9) | 8u);
+            // v_interp_p1_f32 v0, v2, attr 0
+            push_u32(prog.code, (0x32u << 26) | (0u << 18) | (0u << 16) | 2u);
+            // v_interp_p2_f32 v0, v2, attr 0
+            push_u32(prog.code, (0x32u << 26) | (0u << 18) | (1u << 16) | 2u);
+            // v_interp_mov_f32 v3, 0, attr 1
+            push_u32(prog.code, (0x32u << 26) | (3u << 18) | (2u << 16) | (1u << 10));
+            // exp mrt0, v0, v1, v3, off done vm
+            push_u32(prog.code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0xFu);
+            push_u32(prog.code, (3u << 16) | (1u << 8));
+            push_u32(prog.code, kEndpgm);
+
+            std::vector<uint8_t> dxbc;
+            SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+            SX_CHECK(dxbc.size() > 64u);
+            // The two attributes the interpolations name are two input
+            // signature elements.
+            const std::vector<uint8_t> isg1 = FindDxbcChunk(dxbc, "ISG1");
+            SX_CHECK(isg1.size() >= 8u);
+            uint32_t input_count = 0;
+            std::memcpy(&input_count, isg1.data(), sizeof(input_count));
+            SX_CHECK(input_count == 2u);
+            blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(dxbc);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[FAIL] Batch 1G SMEM/interp DXIL validation error: " << vr.error
+                              << "\n";
                 }
-                SX_CHECK(sampler_table_only);
-                std::cout << "[SKIP] sampler table (dxil.dll wants createHandleFromBinding)\n";
+                SX_CHECK(vr.passed);
+            }
+        }
+
+        // (b) A pixel shader whose descriptor loads are wide and computed: an
+        // eight-dword `s_buffer_load_dwordx8` at a constant offset and a single
+        // dword at a scalar offset, all nine written to three MRTs so that none
+        // of the loads is dead.
+        {
+            blackwall::rdna2::NativeProgram prog{};
+            prog.stage = blackwall::rdna2::HwStage::Ps;
+            prog.threads = {1u, 1u, 1u};
+            prog.wave64 = false;
+            prog.vgprs = 16;
+            prog.sgprs = 32;
+            // s_buffer_load_dwordx8 s[0:7], s[8:11], 0x20
+            push_smem(prog.code, 0x00Bu, 0u, 8u, kNullSoffset, 0x20u);
+            // s_load_dword s20, s[12:13], s14
+            push_smem(prog.code, 0x000u, 20u, 12u, 14u, 0u);
+            for (uint32_t i = 0; i < 9u; ++i) {
+                // v_mov_b32 v<i>, s<i> (the ninth from s20)
+                const uint32_t src = (i < 8u) ? i : 20u;
+                push_u32(prog.code, (0x3Fu << 25) | (i << 17) | (1u << 9) | src);
+            }
+            // exp mrt0/mrt1/mrt2, four components each
+            push_u32(prog.code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0xFu);
+            push_u32(prog.code, (0u << 24) | (1u << 16) | (2u << 8) | 3u);
+            push_u32(prog.code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | (1u << 4) | 0xFu);
+            push_u32(prog.code, (0u << 24) | (7u << 16) | (6u << 8) | 4u);
+            push_u32(prog.code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | (2u << 4) | 0x1u);
+            push_u32(prog.code, (0u << 24) | (0u << 16) | (0u << 8) | 8u);
+            push_u32(prog.code, kEndpgm);
+
+            std::vector<uint8_t> dxbc;
+            SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+            blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(dxbc);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[FAIL] Batch 1G SMEM dword-x8 DXIL validation error: " << vr.error
+                              << "\n";
+                }
+                SX_CHECK(vr.passed);
             }
         }
     }
