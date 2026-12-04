@@ -389,6 +389,31 @@ typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
     uint32_t MaxTraceRecursionDepth;
 } D3D12XBOX_RAYTRACING_PSO_DESC;
 
+typedef struct D3D12XBOX_SHADER_RECORD_RANGE {
+    uint64_t StartAddress;
+    uint64_t SizeInBytes;
+    uint64_t StrideInBytes;
+} D3D12XBOX_SHADER_RECORD_RANGE;
+
+typedef struct D3D12XBOX_DISPATCH_RAYS_DESC {
+    uint64_t RaytracingPsoHandle;
+    uint64_t TlasHandle;
+    D3D12XBOX_SHADER_RECORD_RANGE RayGenerationShaderRecord;
+    D3D12XBOX_SHADER_RECORD_RANGE MissShaderTable;
+    D3D12XBOX_SHADER_RECORD_RANGE HitGroupTable;
+    D3D12XBOX_SHADER_RECORD_RANGE CallableShaderTable;
+    uint32_t Width;
+    uint32_t Height;
+    uint32_t Depth;
+    uint32_t MaxBounces;
+} D3D12XBOX_DISPATCH_RAYS_DESC;
+
+typedef struct D3D12XBOX_DISPATCH_RAYS_RESULT {
+    uint32_t UsedHardwareDxr;
+    uint32_t Reserved;
+    uint64_t FrameHash;
+} D3D12XBOX_DISPATCH_RAYS_RESULT;
+
 BLACKWALL_D3D12_API int32_t D3D12XboxInspectShader(
     const D3D12XBOX_SHADER_BYTECODE* shader,
     D3D12XBOX_SHADER_INSPECTION* out_info);
@@ -424,6 +449,16 @@ BLACKWALL_D3D12_API int32_t D3D12XboxCreateRaytracingPipelineState(
     uint64_t device_handle,
     const D3D12XBOX_RAYTRACING_PSO_DESC* desc,
     uint64_t* out_pso_handle);
+BLACKWALL_D3D12_API int32_t D3D12XboxGetShaderIdentifier(
+    uint64_t device_handle,
+    uint64_t rtpso_handle,
+    const char* export_name,
+    void* out_identifier_32bytes);
+BLACKWALL_D3D12_API int32_t D3D12XboxDispatchRays(
+    uint64_t device_handle,
+    const D3D12XBOX_DISPATCH_RAYS_DESC* desc,
+    const char* optional_ppm_path,
+    D3D12XBOX_DISPATCH_RAYS_RESULT* out_result);
 BLACKWALL_D3D12_API int32_t D3D12XboxDestroyPipelineState(
     uint64_t device_handle,
     uint64_t pso_handle);

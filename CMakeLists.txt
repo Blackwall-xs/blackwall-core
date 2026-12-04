@@ -327,6 +327,7 @@ set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "BLACKWALL_R
 blackwall_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
 target_link_libraries(test_d3d12_xs_abi PRIVATE d3d12_xs XboxBvhBuilder)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
+target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 blackwall_add_test(test_xaudio2 tests/test_xaudio2.cpp)

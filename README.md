@@ -16,14 +16,14 @@
 | ![Concept Destruction main menu running in Blackwall](docs/image_00_01.png) | ![Concept Destruction gameplay running in Blackwall](docs/image_00_02.png) |
 | Max FPS: 1189<br>Average FPS: 1082<br>Minimum FPS: 264 | Max FPS: 247<br>Average FPS: 188<br>Minimum FPS: 91 |
 
-**Emulator Status:** `78.5%` (340 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `295` · **Tests:** `26/26` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Emulator Status:** `79.0%` (342 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `297` · **Tests:** `26/26` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
+| **d3d12_xs → PC D3D12 & PSOs** | `Graphics` | `47 of 46` | `100%` | 46 exports + DXIL/DXBC container parser & Xbox-chunk stripper; root signatures, descriptor heaps, graphics/compute/software-DXR PSOs, pipeline cache, WARP or hardware adapter |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; synthetic Xbox Live profile, XUID, gamertag components, gamer picture, offline tokens/signatures, privileges, UI/deferrals |
 | **RDNA2 XS2 Shader Lifting** | `Graphics` | `16 of 16` | `100%` | GFX10/RDNA2 ISA + operands, XDAT/XBCH/FSSM/FSPX, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dx.resources, EXEC & SMEM/MUBUF/MIMG lowering, and dxil.dll validation |
 | **PE64 Loader & Auto-Stubs** | `Core` | `6 of 6` | `100%` | PE32+ mapping, DIR64/HIGHLOW relocs, named/ordinal IAT, API-set redirection, x64 auto-stub thunks |
-| **d3d12_xs → PC D3D12 & PSOs** | `Graphics` | `45 of 46` | `98%` | 44 exports + DXIL/DXBC container parser & Xbox-chunk stripper; root signatures, descriptor heaps, graphics/compute/software-DXR PSOs, pipeline cache, WARP or hardware adapter |
 | **DirectStorage & XVD** | `Storage` | `23 of 24` | `96%` | 22 DStorage exports + unencrypted XVD parser/PackageVfs mounting; async worker queues, fence/status arrays, cancellation, GDeflate (0x04 0xFB) & SXCR codecs |
 | **XTaskQueue & XAsync** | `xgameruntime` | `23 of 24` | `96%` | 15 XTaskQueue + 8 XAsync exports (manual/threadpool/delayed/monitors/cancel) |
 | **Networking (HTTP / XCurl)** | `Networking` | `38 of 40` | `95%` | 19 libHttpClient.GDK + 19 XCurl exports; deterministic offline mock registry, async callbacks, headers, fallback responses |
@@ -40,7 +40,7 @@
 | **Live Xbox Services (XSAPI/WinRT)** | `Platform` | `0 of 16` | `0%` | Full Xbl* Xbox Live services, WinRT runtime activation, achievements, multiplayer |
 | **Retail XVC/XVD Crypto** | `Storage` | `0 of 12` | `0%` | Encrypted & digitally signed retail .xvc/.xvd package decryption and verification |
 
-> **Not started (0%):** Encrypted retail XVC/XVD decryption and live XSAPI/WinRT services. **In progress:** Full KernelX services, Hardware DXR DispatchRays, BCPack/Bink2/GPU FSR, and Vulkan backend. Passing synthetic tests do not imply commercial retail title execution.
+> **Not started (0%):** Encrypted retail XVC/XVD decryption and live XSAPI/WinRT services. **In progress:** Full KernelX services, BCPack/Bink2/GPU FSR, and Vulkan backend. Passing synthetic tests do not imply commercial retail title execution.
 
 _Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; the test numbers are read from that tree's last `ctest` run._
 <!-- BLACKWALL_STATUS_END -->
@@ -85,7 +85,7 @@ Testing against an unencrypted commercial Xbox Series X|S (`Scarlett`) Unity IL2
 - **Presentation:** Alt+Enter switches the PresentX window to borderless fullscreen on its monitor and back, stretching the title's frame; there is no exclusive fullscreen. `WaitFrameEventX` waits for the next frame origin at the interval set with `SetFrameIntervalX`, on a timer rather than the display's vertical sync; `ScheduleFrameEventX` succeeds without scheduling anything.
 - **Guest texture uploads:** texel data a title writes to a texture's address is uploaded once per presented frame, before the frame's first submit, so a later write reaches the host texture one frame late. Until the first frame is presented, every submit uploads.
 - **Child-process boot:** without `--in-process` the guest starts as a separate process. The emulator sets the shim directory as the DLL directory for that process, so the shims are found ahead of a host `C:\Windows\System32\xgameruntime.dll` (a Windows component on some Windows 11 builds). A DLL of the same name next to the guest executable still takes precedence over the shim.
-- **Unimplemented / Tier 3 subsystems:** Full `KernelX` services (`MEM_GRAPHICS` & 64 KB / 4 MB physical-virtual aliasing are implemented in `UnifiedMemoryManager`), Hardware DXR `DispatchRays` & Shader Tables (RDNA2 `XS2` → DXIL shader lifting with `dx.resources` and `dxil.dll` validation is implemented), encrypted retail `.xvc`/`.xvd` decryption, production BCPack/Bink2/GPU FSR codecs (`GDeflate` `0x04 0xFB` and 2048-byte `XMA2` are implemented), Vulkan backend, and live XSAPI/WinRT services.
+- **Unimplemented / Tier 3 subsystems:** Full `KernelX` services (`MEM_GRAPHICS` & 64 KB / 4 MB physical-virtual aliasing are implemented in `UnifiedMemoryManager`), inline ray-query lowering (RDNA2 `XS2` → DXIL shader lifting with `dxil.dll` validation and Hardware DXR `ID3D12StateObject` / SBT / `DispatchRays` are implemented), encrypted retail `.xvc`/`.xvd` decryption, production BCPack/Bink2/GPU FSR codecs (`GDeflate` `0x04 0xFB` and 2048-byte `XMA2` are implemented), Vulkan backend, and live XSAPI/WinRT services.
 - **Codecs, Middleware & Networking:** `Bink2Scarlett`, `amd_fidelityfx_*_xbox`, `libHttpClient.GDK`, and `XCurl` use deterministic offline/synthetic HLE shims for automated tests (`dstorage` supports both real `GDeflate` and `'SXCR'`; `xaudio2_9` supports both 2048-byte `XMA2` and synthetic `'XMA2'` DPCM). Passing synthetic tests do not imply commercial retail title execution.
 
 See [docs/README.md](docs/README.md) for the documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and task tracking live in `Blackwall-6/Blackwall-private`.

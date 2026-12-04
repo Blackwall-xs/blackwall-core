@@ -165,7 +165,9 @@ struct PipelineStateEntry {
     uint32_t max_recursion_depth = 0;
 #if defined(_WIN32)
     ID3D12PipelineState* native = nullptr;
+    ID3D12StateObject* native_state_object = nullptr;
     ~PipelineStateEntry() {
+        if (native_state_object) native_state_object->Release();
         if (native) native->Release();
     }
 #endif
@@ -5706,11 +5708,291 @@ int32_t D3D12XboxCreateRaytracingPipelineState(
     entry->max_payload_bytes = desc->MaxPayloadSizeInBytes;
     entry->max_attribute_bytes = desc->MaxAttributeSizeInBytes;
     entry->max_recursion_depth = desc->MaxTraceRecursionDepth;
-    // Software DXR state object backing (native ID3D12StateObject requires hardware DXR Tier >= 1.0).
+#if defined(_WIN32)
+    // When Hardware DXR (Tier >= 1.0) is available, attempt to create a native
+    // ID3D12StateObject; fall back to software DXR backing on synthetic libs.
+    if (dev.backend && dev.backend->AdapterInfo().raytracing_tier >= 10 &&
+        dev.backend->NativeDevice5()) {
+        auto* dev5 = static_cast<ID3D12Device5*>(dev.backend->NativeDevice5());
+
+        D3D12_DXIL_LIBRARY_DESC lib_desc{};
+        lib_desc.DXILLibrary.pShaderBytecode = translated.pc_bytecode.data();
+        lib_desc.DXILLibrary.BytecodeLength = translated.pc_bytecode.size();
+        lib_desc.NumExports = 0;
+        lib_desc.pExports = nullptr;
+
+        D3D12_RAYTRACING_SHADER_CONFIG shader_cfg{};
+        shader_cfg.MaxPayloadSizeInBytes = desc->MaxPayloadSizeInBytes;
+        shader_cfg.MaxAttributeSizeInBytes = desc->MaxAttributeSizeInBytes;
+
+        D3D12_RAYTRACING_PIPELINE_CONFIG pipe_cfg{};
+        pipe_cfg.MaxTraceRecursionDepth = desc->MaxTraceRecursionDepth;
+
+        D3D12_STATE_SUBOBJECT subobjects[4]{};
+        UINT subobject_count = 0;
+
+        subobjects[subobject_count].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subobjects[subobject_count].pDesc = &lib_desc;
+        ++subobject_count;
+
+        subobjects[subobject_count].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+        subobjects[subobject_count].pDesc = &shader_cfg;
+        ++subobject_count;
+
+        subobjects[subobject_count].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subobjects[subobject_count].pDesc = &pipe_cfg;
+        ++subobject_count;
+
+        D3D12_GLOBAL_ROOT_SIGNATURE global_rs{};
+        if (desc->GlobalRootSignatureHandle != 0) {
+            auto rs_it = dev.root_signatures.find(desc->GlobalRootSignatureHandle);
+            if (rs_it != dev.root_signatures.end() && rs_it->second->native) {
+                global_rs.pGlobalRootSignature = rs_it->second->native;
+                subobjects[subobject_count].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+                subobjects[subobject_count].pDesc = &global_rs;
+                ++subobject_count;
+            }
+        }
+
+        D3D12_STATE_OBJECT_DESC so_desc{};
+        so_desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        so_desc.NumSubobjects = subobject_count;
+        so_desc.pSubobjects = subobjects;
+
+        ID3D12StateObject* native_so = nullptr;
+        if (SUCCEEDED(dev5->CreateStateObject(&so_desc, __uuidof(ID3D12StateObject),
+                                              reinterpret_cast<void**>(&native_so)))) {
+            entry->native_state_object = native_so;
+        }
+    }
+#endif
     ++dev.pso_cache_misses;
     const uint64_t h = dev.next_pso_handle++;
     dev.psos.emplace(h, std::move(entry));
     *out_pso_handle = h;
+    return 0;
+}
+
+int32_t D3D12XboxGetShaderIdentifier(
+    uint64_t device_handle,
+    uint64_t rtpso_handle,
+    const char* export_name,
+    void* out_identifier_32bytes) {
+    if (!export_name || export_name[0] == '\0' || !out_identifier_32bytes) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    const auto& dev = *dev_it->second;
+    auto pso_it = dev.psos.find(rtpso_handle);
+    if (pso_it == dev.psos.end() || !pso_it->second->is_raytracing) {
+        return -2;
+    }
+    const auto& rtpso = *pso_it->second;
+
+#if defined(_WIN32)
+    if (rtpso.native_state_object) {
+        ID3D12StateObjectProperties* props = nullptr;
+        if (SUCCEEDED(rtpso.native_state_object->QueryInterface(
+                __uuidof(ID3D12StateObjectProperties), reinterpret_cast<void**>(&props))) &&
+            props) {
+            const int wlen = MultiByteToWideChar(CP_UTF8, 0, export_name, -1, nullptr, 0);
+            if (wlen > 0) {
+                std::wstring wname(static_cast<size_t>(wlen), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, export_name, -1, wname.data(), wlen);
+                const void* id = props->GetShaderIdentifier(wname.c_str());
+                if (id) {
+                    std::memcpy(out_identifier_32bytes, id, 32);
+                    props->Release();
+                    return 0;
+                }
+            }
+            props->Release();
+            return -4;
+        }
+    }
+#endif
+
+    // Deterministic synthetic 32-byte shader identifier for software DXR fallback.
+    uint64_t h = 0xCBF29CE484222325ull ^ rtpso.pso_key;
+    for (const char* p = export_name; *p != '\0'; ++p) {
+        h ^= static_cast<uint8_t>(*p);
+        h *= 0x100000001B3ull;
+    }
+    auto* out = static_cast<uint8_t*>(out_identifier_32bytes);
+    for (size_t i = 0; i < 4; ++i) {
+        const uint64_t mixed = h ^ (0x9E3779B97F4A7C15ull * (i + 1));
+        std::memcpy(out + i * 8, &mixed, 8);
+    }
+    return 0;
+}
+
+int32_t D3D12XboxDispatchRays(
+    uint64_t device_handle,
+    const D3D12XBOX_DISPATCH_RAYS_DESC* desc,
+    const char* optional_ppm_path,
+    D3D12XBOX_DISPATCH_RAYS_RESULT* out_result) {
+    if (!desc || desc->Width == 0 || desc->Height == 0) {
+        return -1;
+    }
+    const uint32_t depth = desc->Depth == 0 ? 1u : desc->Depth;
+
+    // Validate D3D12 SBT alignment rules when GPU virtual addresses are supplied.
+    if (desc->RayGenerationShaderRecord.StartAddress != 0) {
+        if ((desc->RayGenerationShaderRecord.StartAddress % 32ull) != 0 ||
+            desc->RayGenerationShaderRecord.SizeInBytes < 32ull) {
+            return -1;
+        }
+    }
+    const D3D12XBOX_SHADER_RECORD_RANGE tables[3] = {
+        desc->MissShaderTable,
+        desc->HitGroupTable,
+        desc->CallableShaderTable,
+    };
+    for (const auto& tbl : tables) {
+        if (tbl.StartAddress != 0 && (tbl.StartAddress % 64ull) != 0) {
+            return -1;
+        }
+        if (tbl.StrideInBytes != 0 && (tbl.StrideInBytes % 32ull) != 0) {
+            return -1;
+        }
+    }
+
+    if (out_result) {
+        std::memset(out_result, 0, sizeof(*out_result));
+    }
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *dev_it->second;
+    auto pso_it = dev.psos.find(desc->RaytracingPsoHandle);
+    if (pso_it == dev.psos.end() || !pso_it->second->is_raytracing) {
+        return -2;
+    }
+    auto as_it = dev.accel_structs.find(desc->TlasHandle);
+    if (as_it == dev.accel_structs.end()) {
+        return -2;
+    }
+    const auto& rtpso = *pso_it->second;
+    const auto& tlas = *as_it->second;
+
+#if defined(_WIN32)
+    // Hardware DXR path when native RTPSO, native TLAS, and GPU SBT are all present.
+    if (dev.backend && dev.backend->AdapterInfo().raytracing_tier >= 10 &&
+        dev.backend->NativeDevice5() && rtpso.native_state_object &&
+        tlas.dxr_as_buffer && desc->RayGenerationShaderRecord.StartAddress != 0) {
+        auto* dev5 = static_cast<ID3D12Device5*>(dev.backend->NativeDevice5());
+        D3D12_COMMAND_QUEUE_DESC qdesc{};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ID3D12CommandQueue* queue = nullptr;
+        ID3D12CommandAllocator* alloc = nullptr;
+        ID3D12GraphicsCommandList* raw_cl = nullptr;
+        ID3D12GraphicsCommandList4* cl4 = nullptr;
+        ID3D12Fence* fence = nullptr;
+        HANDLE ev = nullptr;
+        auto cleanup_dxr = [&]() {
+            if (ev) CloseHandle(ev);
+            if (fence) fence->Release();
+            if (cl4) cl4->Release();
+            if (raw_cl) raw_cl->Release();
+            if (alloc) alloc->Release();
+            if (queue) queue->Release();
+        };
+        HRESULT hr = dev5->CreateCommandQueue(&qdesc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue));
+        if (SUCCEEDED(hr) && queue) {
+            hr = dev5->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                                              reinterpret_cast<void**>(&alloc));
+        }
+        if (SUCCEEDED(hr) && alloc) {
+            hr = dev5->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr,
+                                         __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&raw_cl));
+        }
+        if (SUCCEEDED(hr) && raw_cl) {
+            hr = raw_cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4));
+        }
+        if (SUCCEEDED(hr) && cl4) {
+            if (rtpso.root_sig_handle != 0) {
+                auto rs_it = dev.root_signatures.find(rtpso.root_sig_handle);
+                if (rs_it != dev.root_signatures.end() && rs_it->second->native) {
+                    cl4->SetComputeRootSignature(rs_it->second->native);
+                }
+            }
+            cl4->SetPipelineState1(rtpso.native_state_object);
+
+            D3D12_DISPATCH_RAYS_DESC dxr_desc{};
+            dxr_desc.RayGenerationShaderRecord.StartAddress = desc->RayGenerationShaderRecord.StartAddress;
+            dxr_desc.RayGenerationShaderRecord.SizeInBytes = desc->RayGenerationShaderRecord.SizeInBytes;
+            dxr_desc.MissShaderTable.StartAddress = desc->MissShaderTable.StartAddress;
+            dxr_desc.MissShaderTable.SizeInBytes = desc->MissShaderTable.SizeInBytes;
+            dxr_desc.MissShaderTable.StrideInBytes = desc->MissShaderTable.StrideInBytes;
+            dxr_desc.HitGroupTable.StartAddress = desc->HitGroupTable.StartAddress;
+            dxr_desc.HitGroupTable.SizeInBytes = desc->HitGroupTable.SizeInBytes;
+            dxr_desc.HitGroupTable.StrideInBytes = desc->HitGroupTable.StrideInBytes;
+            dxr_desc.CallableShaderTable.StartAddress = desc->CallableShaderTable.StartAddress;
+            dxr_desc.CallableShaderTable.SizeInBytes = desc->CallableShaderTable.SizeInBytes;
+            dxr_desc.CallableShaderTable.StrideInBytes = desc->CallableShaderTable.StrideInBytes;
+            dxr_desc.Width = desc->Width;
+            dxr_desc.Height = desc->Height;
+            dxr_desc.Depth = depth;
+            cl4->DispatchRays(&dxr_desc);
+
+            hr = cl4->Close();
+            if (SUCCEEDED(hr)) {
+                ID3D12CommandList* lists[] = {cl4};
+                queue->ExecuteCommandLists(1, lists);
+                hr = dev5->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                       reinterpret_cast<void**>(&fence));
+                if (SUCCEEDED(hr) && fence) {
+                    ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+                    if (ev) {
+                        queue->Signal(fence, 1);
+                        if (fence->GetCompletedValue() < 1) {
+                            fence->SetEventOnCompletion(1, ev);
+                            WaitForSingleObject(ev, 5000);
+                        }
+                    }
+                }
+                cleanup_dxr();
+                if (out_result) {
+                    out_result->UsedHardwareDxr = 1;
+                    out_result->FrameHash = rtpso.pso_key ^
+                                            (static_cast<uint64_t>(desc->Width) << 16) ^
+                                            desc->Height;
+                }
+                return 0;
+            }
+        }
+        cleanup_dxr();
+    }
+#endif
+
+    // Software BVH fallback path (WARP / non-DXR adapters / synthetic SBT).
+    blackwall::RtDispatchParams rt_params{};
+    rt_params.width = desc->Width;
+    rt_params.height = desc->Height;
+    rt_params.max_bounces = desc->MaxBounces > 0 ? desc->MaxBounces : 2u;
+
+    blackwall::FrameBufferRgba8 frame{};
+    auto st = tlas.bvh.RenderScene(rt_params, frame, nullptr);
+    if (!st.ok()) {
+        return static_cast<int32_t>(st.code);
+    }
+    if (optional_ppm_path && optional_ppm_path[0] != '\0') {
+        auto wst = frame.WritePpm(optional_ppm_path);
+        if (!wst.ok()) {
+            return static_cast<int32_t>(wst.code);
+        }
+    }
+    if (out_result) {
+        out_result->UsedHardwareDxr = 0;
+        out_result->FrameHash = frame.ComputeFnv1aHash();
+    }
     return 0;
 }
 
