@@ -15,7 +15,7 @@
   - **GDK Runtime:** `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications, **14** `QueryApiImpl` COM tables, persistent `XGameSave`, offline `XUser`/`Xbl*` XSAPI/`XWinRT*`.
   - **Console Memory & CPU:** `XMemAllocatePhysicalPages`/`Free`/`Map`/`Scatter` (`CreateFileMappingW` + `MEM_RESERVE_PLACEHOLDER`/`MapViewOfFile3`), `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `UnifiedMemoryManager` (64 KB/4 MB aliasing), and Zen 2 CPU VEH + `cmpxchg16b` self-patching (`src/loader/console_insn.cpp`).
 - **Tier 3 (In Progress):**
-  - **RDNA2 `XS2` → DXIL Lifter:** **112 of ~469** opcodes lowered (`src/gpu/rdna2_lifter.cpp`), Compute Shaders emit SM 6.6 / `dx.version` 1.6, validated with `dxil.dll` in `test_shader_pipeline`.
+  - **RDNA2 `XS2` → DXIL Lifter:** **153 of ~469** opcodes lowered (`src/gpu/rdna2_lifter.cpp`: Scalar/Vector ALU, Wave/Cross-Lane `WAVE_OPS`, and `addrspace(3)` LDS `ds_*`), Compute Shaders emit SM 6.6 / `dx.version` 1.6, validated with `dxil.dll` in `test_shader_pipeline`.
   - **Zen 2 Self-Patching:** Done (`CLWB`, `MONITORX`/`MWAITX`, 12-byte `CLZERO` loop RWX stub).
   - **Vulkan Bridge:** Dynamic `vulkan-1`/`libvulkan` loader + `VkDevice`/buffer round-trip + `d3d12_xs` synthetic dispatch bridge (`src/gpu/vulkan_backend.cpp`).
 
@@ -42,7 +42,7 @@ python tools/generate_status.py --build-dir build
 1. **Read the living Tier 3 tracker first:** [docs/TIER3_PROGRESS.md](docs/TIER3_PROGRESS.md) (lists all 8 Tier 3 tracks, exact checkboxes, opcode gaps, and `mandy-main` reference files).
 2. **Create a new branch from `main`** (e.g., `git checkout -b feat/tier3-rdna2-lds-wave` or `feat/tier3-bcpack-rans`) before making edits.
 3. **Recommended Next Tier 3 Priorities:**
-   - **Track 1 (Batch 1C/1D):** Wave/cross-lane intrinsics (`v_readlane`, `v_writelane`, `v_readfirstlane`, `v_mbcnt_*`, `ds_permute`, `ds_bpermute`) and LDS (`ds_read*`, `ds_write*`, `ds_add/min/max/cmpst`) in `src/gpu/rdna2_lifter.cpp` (ref: `mandy-main/d3d12/crates/leonida-shader/src/emit/lower.rs`, `wave.rs`).
+   - **Track 1 (Batch 1E/1F):** Buffer/image/global (`buffer_load_format`/`store_format`/`atomic`, `image_sample_*`, `image_gather4*`, `global_*`) and paired FP16 ops in `src/gpu/rdna2_lifter.cpp` (ref: `mandy-main/d3d12/crates/leonida-shader/src/emit/lower.rs`).
    - **Track 5:** Port full multi-stream `BCPack` rANS entropy decoder from `mandy-main/third_party/bcpack-rs/src/{rans.rs,tables.rs}` and `leonida-formats/src/bcpack.rs` into `src/shims/dstorage_shim.cpp`.
    - **Track 2 & Track 4:** Add `MEM_WRITE_WATCH` dirty-page tracking + shadow-buffer sync in `src/shims/d3d12_xs_shim.cpp` (ref: `leonida-gpu/src/{watch.rs,shadow.rs}`), and wire `XboxBvhBuilder` `BuildRaytracingAccelerationStructure*` / `Rehydrate*` to `ID3D12Device5` (ref: `leonida-gpu/src/hwrt.rs`).
 4. **Verify & Update Checkpoints:**
