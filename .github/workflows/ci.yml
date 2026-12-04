@@ -7,6 +7,65 @@ on:
     branches: [main]
 
 jobs:
+  pr-hygiene:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify PR template sections
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          body = os.environ.get("PR_BODY", "")
+          required = [
+              "## PR class",
+              "## What this change proves",
+              "## What it does not prove",
+              "## Local gates",
+          ]
+          missing = [h for h in required if h not in body]
+          if missing:
+              print("PR description is missing required template sections:", ", ".join(missing))
+              sys.exit(1)
+          print("PR template sections verified.")
+          PY
+
+      - name: Check added lines for personal paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+          diff = subprocess.check_output(
+              ["git", "diff", "-U0", f"{base}...{head}", "--", ".", ":(exclude).github/workflows/ci.yml", ":(exclude)CONTRIBUTING.md"],
+              text=True,
+              errors="ignore",
+          )
+          pat = re.compile(r"(?i)([A-Z]:\\Users\\|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)")
+          bad = []
+          cur_file = ""
+          for line in diff.splitlines():
+              if line.startswith("+++ b/"):
+                  cur_file = line[6:]
+              elif line.startswith("+") and not line.startswith("+++"):
+                  if pat.search(line):
+                      bad.append((cur_file, line[1:140]))
+          if bad:
+              print("Personal absolute paths found in added lines:")
+              for f, l in bad[:20]:
+                  print(f"  {f}: {l}")
+              sys.exit(1)
+          print("No personal absolute paths added.")
+          PY
+
   build-and-test:
     runs-on: windows-latest
     steps:

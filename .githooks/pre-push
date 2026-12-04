@@ -1,0 +1,13 @@
+#!/bin/sh
+# Local safety guard: block direct pushes to main (Blackwall-6 PR-only rule).
+# Enable once per clone with: git config core.hooksPath .githooks
+
+while read local_ref local_sha remote_ref remote_sha; do
+    if [ "$remote_ref" = "refs/heads/main" ]; then
+        echo "[Blackwall pre-push] Direct pushes to 'main' are blocked." >&2
+        echo "[Blackwall pre-push] Push a feature branch (n/, v/, fix/, docs/) and open a PR instead." >&2
+        exit 1
+    fi
+done
+
+exit 0
