@@ -69,6 +69,7 @@ enum class Cast : uint8_t {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     FpExt = 8,
     Bitcast = 11,
 };

@@ -261,6 +261,7 @@ Status LiftRdna2ToDxil(
     const dxil::Ty rq_proceed_ty = mod.FuncTy(i1_t, {i32_t, i32_t});
     const dxil::Ty rq_status_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
     const dxil::Ty rq_rayt_ty = mod.FuncTy(f32_t, {i32_t, i32_t});
+    const dxil::Ty f64_t = mod.Double();
     const dxil::Ty unary_f32_ty = mod.FuncTy(f32_t, {i32_t, f32_t});
     const dxil::Ty binary_f32_ty = mod.FuncTy(f32_t, {i32_t, f32_t, f32_t});
     const dxil::Ty unary_bits_i32_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
@@ -369,6 +370,7 @@ Status LiftRdna2ToDxil(
     bool use_wave_read_at = false;
     bool use_lds = false;
     bool use_int64 = false;
+    bool use_doubles = false;
     bool use_atomic_binop = false;
     bool use_atomic_cmpxchg = false;
     bool use_buffer_load = false;
@@ -2102,6 +2104,99 @@ Status LiftRdna2ToDxil(
         return false;
     };
 
+    // The 64-bit float forms.  A `_f64` value is a register pair, so it is read
+    // as an i64 of its bits and carried through an f64.
+    auto read64_bits = [&](const IrInst& inst, const Operand& op) -> dxil::V {
+        // A 64-bit value is carried as an i64 between its two halves, so the
+        // module uses 64-bit integer operations as well as doubles.
+        use_int64 = true;
+        dxil::V lo{};
+        dxil::V hi{};
+        if (op.kind == Operand::Kind::Vector) {
+            lo = read_vgpr_at(cur, inst, op, 0u);
+            hi = read_vgpr_at(cur, inst, op, 1u);
+        } else {
+            Operand second = op;
+            second.code = static_cast<uint16_t>(op.code + 1u);
+            lo = read_op(cur, inst, op);
+            hi = read_op(cur, inst, second);
+        }
+        return join_u64(lo, hi);
+    };
+    auto write64_bits = [&](const IrInst& inst, dxil::V bits) {
+        dxil::V lo{};
+        dxil::V hi{};
+        split_u64(bits, lo, hi);
+        const std::vector<dxil::V> vals = {lo, hi};
+        write_results(inst, vals);
+    };
+    auto f64_op = [&](const IrInst& inst, const ValuFields& v, std::string_view name) -> bool {
+        auto as_f64 = [&](dxil::V bits) -> dxil::V {
+            return mod.EmitCast(cur, dxil::Cast::Bitcast, bits, f64_t);
+        };
+        auto as_bits = [&](dxil::V f) -> dxil::V {
+            return mod.EmitCast(cur, dxil::Cast::Bitcast, f, i64_t);
+        };
+        if (name == "v_add_f64" || name == "v_mul_f64" || name == "v_fma_f64" ||
+            name == "v_min_f64" || name == "v_max_f64") {
+            if (v.src.size() < 2u) return false;
+            if (name == "v_fma_f64" && v.src.size() < 3u) return false;
+            use_doubles = true;
+            const dxil::V a = as_f64(read64_bits(inst, v.src[0]));
+            const dxil::V b = as_f64(read64_bits(inst, v.src[1]));
+            dxil::V r{};
+            if (name == "v_add_f64") {
+                r = mod.EmitBin(cur, dxil::Bin::Add, a, b);
+            } else if (name == "v_mul_f64") {
+                r = mod.EmitBin(cur, dxil::Bin::Mul, a, b);
+            } else if (name == "v_fma_f64") {
+                // DXIL has no fused f64 multiply-add; the pair of operations is
+                // what the f32 path does for the same reason.
+                const dxil::V c = as_f64(read64_bits(inst, v.src[2]));
+                r = mod.EmitBin(cur, dxil::Bin::Add, mod.EmitBin(cur, dxil::Bin::Mul, a, b), c);
+            } else {
+                const bool want_max = name == "v_max_f64";
+                const dxil::V cmp =
+                    mod.EmitCmp(cur, want_max ? dxil::pred::kOgt : dxil::pred::kOlt, a, b);
+                const dxil::V pick = mod.EmitSelect(cur, cmp, a, b);
+                // A NaN in the second operand makes the first one the result.
+                const dxil::V b_nan = mod.EmitCmp(cur, dxil::pred::kUne, b, b);
+                r = mod.EmitSelect(cur, b_nan, a, pick);
+            }
+            write64_bits(inst, as_bits(r));
+            return true;
+        }
+        if (name == "v_cvt_f64_f32" || name == "v_cvt_f64_i32" || name == "v_cvt_f64_u32") {
+            if (v.src.empty()) return false;
+            use_doubles = true;
+            dxil::Cast cast = dxil::Cast::FpExt;
+            if (name == "v_cvt_f64_i32") cast = dxil::Cast::SiToFp;
+            else if (name == "v_cvt_f64_u32") cast = dxil::Cast::UiToFp;
+            write64_bits(inst, as_bits(mod.EmitCast(cur, cast, read_op(cur, inst, v.src[0]), f64_t)));
+            return true;
+        }
+        // DXIL's unary maths (round, truncate, square and reciprocal root) is
+        // declared for half and float only, so the `_f64` versions of those
+        // instructions have no intrinsic to lower onto and stay unimplemented.
+        if (name == "v_cvt_f32_f64" || name == "v_cvt_i32_f64" || name == "v_cvt_u32_f64") {
+            if (v.src.empty()) return false;
+            use_doubles = true;
+            const dxil::V x = as_f64(read64_bits(inst, v.src[0]));
+            if (name == "v_cvt_f32_f64") {
+                const dxil::V f = mod.EmitCast(cur, dxil::Cast::FpTrunc, x, f32_t);
+                // A dword write of an f32 value is a bit pattern, so the register
+                // keeps the bits (the lifter's values are per-register).
+                assign_first_write(inst, mod.EmitCast(cur, dxil::Cast::Bitcast, f, i32_t));
+            } else {
+                assign_first_write(inst, mod.EmitCast(
+                    cur, name == "v_cvt_i32_f64" ? dxil::Cast::FpToSi : dxil::Cast::FpToUi,
+                    x, i32_t));
+            }
+            return true;
+        }
+        return false;
+    };
+
     // The dot products and the packed conversions (VOP3P and VOP3 forms).
     auto dot_convert_op = [&](const IrInst& inst, const ValuFields& v,
                               std::string_view name) -> bool {
@@ -3439,22 +3534,42 @@ Status LiftRdna2ToDxil(
                     assign_first_write(inst, mod.EmitSelect(cur, cond, read_op(cur, inst, valu->src[1]), read_op(cur, inst, valu->src[0])));
                 } else if ((name.rfind("v_cmp_", 0) == 0 || name.rfind("v_cmpx_", 0) == 0) &&
                            valu->src.size() >= 2) {
+                    const bool is_f64 = name.find("_f64") != std::string_view::npos;
                     const bool is_f32 = name.find("_f32") != std::string_view::npos;
+                    const bool is_float = is_f32 || is_f64;
                     const bool is_i32 = name.find("_i32") != std::string_view::npos;
                     uint8_t p = dxil::pred::kEq;
-                    if (name.find("_eq_") != std::string_view::npos) p = is_f32 ? dxil::pred::kOeq : dxil::pred::kEq;
+                    if (name.find("_eq_") != std::string_view::npos) p = is_float ? dxil::pred::kOeq : dxil::pred::kEq;
                     else if (name.find("_neq_") != std::string_view::npos || name.find("_ne_") != std::string_view::npos || name.find("_lg_") != std::string_view::npos)
-                        p = is_f32 ? dxil::pred::kUne : dxil::pred::kNe;
-                    else if (name.find("_lt_") != std::string_view::npos) p = is_f32 ? dxil::pred::kOlt : (is_i32 ? dxil::pred::kSlt : dxil::pred::kUltI);
-                    else if (name.find("_le_") != std::string_view::npos) p = is_f32 ? dxil::pred::kOle : (is_i32 ? dxil::pred::kSle : dxil::pred::kUleI);
-                    else if (name.find("_gt_") != std::string_view::npos) p = is_f32 ? dxil::pred::kOgt : (is_i32 ? dxil::pred::kSgt : dxil::pred::kUgtI);
-                    else if (name.find("_ge_") != std::string_view::npos) p = is_f32 ? dxil::pred::kOge : (is_i32 ? dxil::pred::kSge : dxil::pred::kUgeI);
-                    const dxil::V lhs = is_f32 ? read_f32(cur, inst, valu->src[0]) : read_op(cur, inst, valu->src[0]);
-                    const dxil::V rhs = is_f32 ? read_f32(cur, inst, valu->src[1]) : read_op(cur, inst, valu->src[1]);
+                        p = is_float ? dxil::pred::kUne : dxil::pred::kNe;
+                    else if (name.find("_lt_") != std::string_view::npos) p = is_float ? dxil::pred::kOlt : (is_i32 ? dxil::pred::kSlt : dxil::pred::kUltI);
+                    else if (name.find("_le_") != std::string_view::npos) p = is_float ? dxil::pred::kOle : (is_i32 ? dxil::pred::kSle : dxil::pred::kUleI);
+                    else if (name.find("_gt_") != std::string_view::npos) p = is_float ? dxil::pred::kOgt : (is_i32 ? dxil::pred::kSgt : dxil::pred::kUgtI);
+                    else if (name.find("_ge_") != std::string_view::npos) p = is_float ? dxil::pred::kOge : (is_i32 ? dxil::pred::kSge : dxil::pred::kUgeI);
+                    dxil::V lhs{};
+                    dxil::V rhs{};
+                    if (is_f64) {
+                        lhs = mod.EmitCast(cur, dxil::Cast::Bitcast, read64_bits(inst, valu->src[0]), f64_t);
+                        rhs = mod.EmitCast(cur, dxil::Cast::Bitcast, read64_bits(inst, valu->src[1]), f64_t);
+                        use_doubles = true;
+                        use_int64 = true;
+                    } else {
+                        lhs = is_f32 ? read_f32(cur, inst, valu->src[0]) : read_op(cur, inst, valu->src[0]);
+                        rhs = is_f32 ? read_f32(cur, inst, valu->src[1]) : read_op(cur, inst, valu->src[1]);
+                    }
                     const dxil::V cond = mod.EmitCmp(cur, p, lhs, rhs);
                     const dxil::V mask =
                         mod.EmitSelect(cur, cond, mod.I32(UINT32_MAX), mod.I32(0));
-                    if (name.rfind("v_cmpx_", 0) == 0) {
+                    if (is_f64) {
+                        // A 64-bit compare writes a register pair, so both of its
+                        // dwords take the mask.
+                        if (name.rfind("v_cmpx_", 0) == 0) {
+                            exec_pred = mod.EmitBin(cur, dxil::Bin::And, exec_pred, cond);
+                        }
+                        for (const auto& [r, sv] : inst.writes) {
+                            val_map[sv] = mask;
+                        }
+                    } else if (name.rfind("v_cmpx_", 0) == 0) {
                         // `v_cmpx_*` writes the execution mask: the lanes the
                         // compare passes keep running, and the branch on
                         // `exec` that follows sees that.  `EXEC`'s dwords take
@@ -3494,6 +3609,8 @@ Status LiftRdna2ToDxil(
                     assign_first_write(inst, mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(op_id), read_op(cur, inst, valu->src[0])}));
                 } else if (three_input_op(inst, *valu, name)) {
                     // One of the integer three-input forms.
+                } else if (f64_op(inst, *valu, name)) {
+                    // The 64-bit float forms.
                 } else if (mul_hi_op(inst, *valu, name)) {
                     // The high half of a product, or a bit-field mask.
                 } else if (dot_convert_op(inst, *valu, name)) {
@@ -3947,6 +4064,9 @@ Status LiftRdna2ToDxil(
     if (use_int64) {
         shader_flags |= (1ull << 20);  // INT64_OPS
     }
+    if (use_doubles) {
+        shader_flags |= (1ull << 2) | (1ull << 6);  // DOUBLES
+    }
     if (use_ray_query) {
         shader_flags |= (1ull << 25);  // RAYTRACING_TIER_1_1
     }
@@ -4047,6 +4167,10 @@ Status LiftRdna2ToDxil(
         dxil::WrapDxilProgram(DxbcProgramTypeForStage(program.stage), 6, sm_minor, 0x100u, bitcode);
     uint64_t sfi0_features = 0;
     if (shader_flags & (1ull << 19)) sfi0_features |= 0x4000ull;     // D3D_SHADER_FEATURE_WAVE_OPS
+    if (shader_flags & (1ull << 2)) {
+        // dxc declares both of these for a module that computes on doubles.
+        sfi0_features |= 0x1ull | 0x20ull;  // DOUBLES | 11_1_DOUBLE_EXTENSIONS
+    }
     if (shader_flags & (1ull << 20)) sfi0_features |= 0x8000ull;     // D3D_SHADER_FEATURE_INT64_OPS
     if (shader_flags & (1ull << 25)) sfi0_features |= 0x100000ull;   // D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1
     std::vector<uint8_t> sfi0(8u, 0u);
