@@ -389,9 +389,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Hardware DXR & Vulkan Backend",
             short_name="Vulk",
             category="Graphics",
-            implemented=4,
+            implemented=11,
             target=14,
-            notes="Hardware DXR (ID3D12Device5 BLAS/TLAS) done; DXR DispatchRays & Vulkan / vkd3d-proton pending",
+            notes="Hardware DXR (BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query) & dynamic VulkanBackend done; full vkd3d-proton translation pending",
         ),
         Subsystem(
             name="Live Xbox Services (XSAPI/WinRT)",

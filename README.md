@@ -16,7 +16,7 @@
 | ![Concept Destruction main menu running in Blackwall](docs/image_00_01.png) | ![Concept Destruction gameplay running in Blackwall](docs/image_00_02.png) |
 | Max FPS: 1189<br>Average FPS: 1082<br>Minimum FPS: 264 | Max FPS: 247<br>Average FPS: 188<br>Minimum FPS: 91 |
 
-**Emulator Status:** `82.4%` (357 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `303` · **Tests:** `26/26` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Emulator Status:** `84.1%` (364 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `303` · **Tests:** `26/26` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -33,10 +33,10 @@
 | **XGameSave (persistent)** | `xgameruntime` | `27 of 30` | `90%` | 27 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
 | **DXR / XboxBvhBuilder** | `Graphics` | `12 of 14` | `86%` | 8 BVH exports + DXR AS prebuild/build/destroy, BLAS update, single-ray trace, ID3D12Device5 Hardware DXR BLAS/TLAS builder + deterministic software BVH fallback |
 | **Audio (XAudio2 / AcpHal)** | `Media` | `33 of 42` | `79%` | 33 exports (XAudio2_9 ordinal #1 + AcpHal.dll APU/SHAPE shims); headless PCM mixer, WAV writer, fail-closed real-title COM guard, 2048-byte XMA2/WMA Pro decoder |
+| **Hardware DXR & Vulkan Backend** | `Graphics` | `11 of 14` | `79%` | Hardware DXR (BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query) & dynamic VulkanBackend done; full vkd3d-proton translation pending |
 | **Production Codecs (XMA2/GDeflate/Bink)** | `Media` | `12 of 16` | `75%` | 2048-byte XMA2/WMA Pro MDCT, GDeflate (0x04 0xFB), Bink2 Y420->RGBA & FSR EASU+RCAS done; BCPack & GPU compute FSR pending |
 | **Xbox Unified Memory & KernelX** | `Platform` | `10 of 14` | `71%` | MEM_GRAPHICS + 64 KB/4 MB physical-virtual aliasing (XMemAllocatePhysical/MapVirtual/UnmapVirtual/Stats); remaining KernelX services pending |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `22 of 34` | `65%` | 12 Bink2Scarlett + 10 amd_fidelityfx_loader/upscaler_xbox exports; KB2 frame table + BT.601 YCbCr 4:2:0->RGBA8 & FSR EASU Lanczos2 + RCAS sharpening |
-| **Hardware DXR & Vulkan Backend** | `Graphics` | `4 of 14` | `29%` | Hardware DXR (ID3D12Device5 BLAS/TLAS) done; DXR DispatchRays & Vulkan / vkd3d-proton pending |
 | **Live Xbox Services (XSAPI/WinRT)** | `Platform` | `0 of 16` | `0%` | Full Xbl* Xbox Live services, WinRT runtime activation, achievements, multiplayer |
 | **Retail XVC/XVD Crypto** | `Storage` | `0 of 12` | `0%` | Encrypted & digitally signed retail .xvc/.xvd package decryption and verification |
 
@@ -85,7 +85,7 @@ Testing against an unencrypted commercial Xbox Series X|S (`Scarlett`) Unity IL2
 - **Presentation:** Alt+Enter switches the PresentX window to borderless fullscreen on its monitor and back, stretching the title's frame; there is no exclusive fullscreen. `WaitFrameEventX` waits for the next frame origin at the interval set with `SetFrameIntervalX`, on a timer rather than the display's vertical sync; `ScheduleFrameEventX` succeeds without scheduling anything.
 - **Guest texture uploads:** texel data a title writes to a texture's address is uploaded once per presented frame, before the frame's first submit, so a later write reaches the host texture one frame late. Until the first frame is presented, every submit uploads.
 - **Child-process boot:** without `--in-process` the guest starts as a separate process. The emulator sets the shim directory as the DLL directory for that process, so the shims are found ahead of a host `C:\Windows\System32\xgameruntime.dll` (a Windows component on some Windows 11 builds). A DLL of the same name next to the guest executable still takes precedence over the shim.
-- **Unimplemented / Tier 3 subsystems:** Full `KernelX` services (`MEM_GRAPHICS` & 64 KB / 4 MB physical-virtual aliasing are implemented in `UnifiedMemoryManager`; RDNA2 `XS2` → DXIL shader lifting with `dxil.dll` validation and Hardware DXR `ID3D12StateObject` / SBT / `DispatchRays` / inline ray-query are implemented), encrypted retail `.xvc`/`.xvd` decryption, production BCPack/Bink2/GPU FSR codecs (`GDeflate` `0x04 0xFB` and 2048-byte `XMA2` are implemented), Vulkan backend, and live XSAPI/WinRT services.
+- **Unimplemented / Tier 3 subsystems:** Full `KernelX` services (`MEM_GRAPHICS` & 64 KB / 4 MB physical-virtual aliasing with `XMemAllocatePhysical`/`MapVirtual` are implemented; RDNA2 `XS2` → DXIL shader lifting with `dxil.dll` validation and Hardware DXR `ID3D12StateObject` / SBT / `DispatchRays` / inline ray-query are implemented), encrypted retail `.xvc`/`.xvd` decryption, production BCPack/Bink2 bitstream/GPU compute FSR (`GDeflate` `0x04 0xFB`, 2048-byte `XMA2`, `KB2` `Y420`→`RGBA8`, and FSR EASU+RCAS are implemented), full D3D12→`vkd3d-proton` translation (`VulkanBackend` initialization & command/fence submission are implemented), and live XSAPI/WinRT services.
 - **Codecs, Middleware & Networking:** `Bink2Scarlett`, `amd_fidelityfx_*_xbox`, `libHttpClient.GDK`, and `XCurl` use deterministic offline/synthetic HLE shims for automated tests (`dstorage` supports both real `GDeflate` and `'SXCR'`; `xaudio2_9` supports both 2048-byte `XMA2` and synthetic `'XMA2'` DPCM). Passing synthetic tests do not imply commercial retail title execution.
 
 See [docs/README.md](docs/README.md) for the documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and task tracking live in `Blackwall-6/Blackwall-private`.
