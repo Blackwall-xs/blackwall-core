@@ -246,6 +246,10 @@ Status LiftRdna2ToDxil(
     const dxil::Ty res_bind_ty = mod.NamedStruct("dx.types.ResBind", {i32_t, i32_t, i32_t, i8_t});
     const dxil::Ty create_handle_from_binding_ty =
         mod.FuncTy(handle_ty, {i32_t, res_bind_ty, i32_t, i1_t});
+    // What a handle is, which a 6.6 module states with dx.op.annotateHandle:
+    // dx.types.ResourceProperties {kind and flags, shape}.
+    const dxil::Ty res_props_ty = mod.NamedStruct("dx.types.ResourceProperties", {i32_t, i32_t});
+    const dxil::Ty annotate_handle_ty = mod.FuncTy(handle_ty, {i32_t, handle_ty, res_props_ty});
     // dx.op.loadInput.f32(op, inputID, rowIndex, colIndex).
     const dxil::Ty load_input_ty = mod.FuncTy(f32_t, {i32_t, i32_t, i32_t, i8_t, i32_t});
     const dxil::Ty rq_alloc_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
@@ -340,6 +344,7 @@ Status LiftRdna2ToDxil(
     bool use_load_input = false;
     bool use_create_handle = false;
     bool use_create_handle_from_binding = false;
+    bool use_annotate_handle = false;
     bool use_raw_buf_load = false;
     bool use_raw_buf_store = false;
     bool use_tex_load = false;
@@ -381,6 +386,7 @@ Status LiftRdna2ToDxil(
     dxil::V load_input_fn{};
     dxil::V create_handle_fn{};
     dxil::V create_handle_from_binding_fn{};
+    dxil::V annotate_handle_fn{};
     dxil::V raw_buf_load_fn{};
     dxil::V raw_buf_store_fn{};
     dxil::V tex_load_fn{};
@@ -461,6 +467,14 @@ Status LiftRdna2ToDxil(
                 dxil::Attr::ReadOnly, false);
         }
         return create_handle_from_binding_fn;
+    };
+    auto ensure_annotate_handle = [&]() -> dxil::V {
+        if (!use_annotate_handle) {
+            use_annotate_handle = true;
+            annotate_handle_fn = mod.Function(
+                "dx.op.annotateHandle", annotate_handle_ty, dxil::Attr::ReadOnly, false);
+        }
+        return annotate_handle_fn;
     };
     auto ensure_raw_buf_load = [&]() -> dxil::V {
         if (!use_raw_buf_load) {
@@ -883,9 +897,35 @@ Status LiftRdna2ToDxil(
         // resource a range of its own, one register wide, in space 0.
         const dxil::V range = mod.Aggregate(
             res_bind_ty, {mod.I32(slot), mod.I32(1u), mod.I32(0u), mod.I8(kind)});
-        return mod.EmitCall(
+        const dxil::V h = mod.EmitCall(
             b, ensure_create_handle_from_binding(),
             {mod.I32(217), range, mod.I32(slot), mod.Bool(false)});
+        // A 6.6 module states what the handle is: its resource kind, whether
+        // it is a UAV, and the shape an access may ask of it (a constant
+        // buffer's size, a structured buffer's stride, a typed view's element
+        // type and component count).  An access that needs the properties —
+        // a buffer read or write, a ray traversal — only takes an annotated
+        // handle.
+        uint32_t dxil_kind = 0;
+        for (const auto& bn : bindings) {
+            const uint32_t cls = (bn.kind == 4u) ? 0u
+                                : (bn.kind == 7u) ? 1u
+                                : (bn.kind == 2u) ? 2u
+                                                  : 3u;
+            if (cls == kind && bn.reg == slot) {
+                dxil_kind = bn.dxil_kind;
+                break;
+            }
+        }
+        const uint32_t props0 = dxil_kind | (kind == 1u ? 0x1000u : 0u);
+        uint32_t props1 = 0u;
+        if (dxil_kind == 13u) {
+            props1 = 65536u;  // the constant buffer size the metadata declares
+        } else if (dxil_kind >= 1u && dxil_kind <= 10u) {
+            props1 = 0x409u;  // four f32 components (component type 9)
+        }
+        const dxil::V props = mod.Aggregate(res_props_ty, {mod.I32(props0), mod.I32(props1)});
+        return mod.EmitCall(b, ensure_annotate_handle(), {mod.I32(216), h, props});
     };
 
     // The bits of the float `v`.
@@ -2298,6 +2338,9 @@ Status LiftRdna2ToDxil(
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;
                         else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                         else if (name.find("dwordx4") != std::string_view::npos) count = 4;
+                        // The mask names the components written: the dwords the
+                        // store has, and no more (the rest are `undef`).
+                        mask = static_cast<uint8_t>((1u << count) - 1u);
                         for (uint32_t k = 0; k < count; ++k) {
                             vals.push_back(read_vgpr_at(cur, inst, *buf->data, k));
                         }
@@ -3541,6 +3584,14 @@ Status LiftRdna2ToDxil(
     }
     if (use_ray_query) {
         shader_flags |= (1ull << 25);  // RAYTRACING_TIER_1_1
+    }
+    // A module that names a UAV says so here (bit 4, "UAVs"): dxil.dll checks
+    // the flags against the resources the module declares.
+    for (const auto& b : bindings) {
+        if (b.kind == 7u) {
+            shader_flags |= (1ull << 4);
+            break;
+        }
     }
     std::vector<std::optional<dxil::Md>> prop_entries;
     if (shader_flags != 0) {
