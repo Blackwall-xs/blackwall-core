@@ -250,6 +250,8 @@ Status LiftRdna2ToDxil(
     // dx.op.annotateHandle: dx.types.ResourceProperties {kind and flags, shape}.
     const dxil::Ty res_props_ty = mod.NamedStruct("dx.types.ResourceProperties", {i32_t, i32_t});
     const dxil::Ty annotate_handle_ty = mod.FuncTy(handle_ty, {i32_t, handle_ty, res_props_ty});
+    // DXIL's packed signed-byte dot: dx.op.dot4AddPacked.i32(acc, a, b).
+    const dxil::Ty dot4_i8_ty = mod.FuncTy(i32_t, {i32_t, i32_t, i32_t, i32_t});
     // dx.op.loadInput.f32(op, inputID, rowIndex, colIndex).
     const dxil::Ty load_input_ty = mod.FuncTy(f32_t, {i32_t, i32_t, i32_t, i8_t, i32_t});
     const dxil::Ty rq_alloc_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
@@ -345,6 +347,7 @@ Status LiftRdna2ToDxil(
     bool use_create_handle = false;
     bool use_create_handle_from_binding = false;
     bool use_annotate_handle = false;
+    bool use_dot4_i8 = false;
     bool use_raw_buf_load = false;
     bool use_raw_buf_store = false;
     bool use_tex_load = false;
@@ -387,6 +390,7 @@ Status LiftRdna2ToDxil(
     dxil::V create_handle_fn{};
     dxil::V create_handle_from_binding_fn{};
     dxil::V annotate_handle_fn{};
+    dxil::V dot4_i8_fn{};
     dxil::V raw_buf_load_fn{};
     dxil::V raw_buf_store_fn{};
     dxil::V tex_load_fn{};
@@ -467,6 +471,14 @@ Status LiftRdna2ToDxil(
                 dxil::Attr::ReadOnly, false);
         }
         return create_handle_from_binding_fn;
+    };
+    auto ensure_dot4_i8 = [&]() -> dxil::V {
+        if (!use_dot4_i8) {
+            use_dot4_i8 = true;
+            dot4_i8_fn = mod.Function(
+                "dx.op.dot4AddPacked.i32", dot4_i8_ty, dxil::Attr::ReadNone, false);
+        }
+        return dot4_i8_fn;
     };
     auto ensure_annotate_handle = [&]() -> dxil::V {
         if (!use_annotate_handle) {
@@ -1872,6 +1884,330 @@ Status LiftRdna2ToDxil(
         return true;
     };
 
+    // --- Batch 1G: the integer three-input forms, the sum-of-absolute-
+    //     differences family, the byte permute, the dot products and the
+    //     packed conversions -------------------------------------------
+
+    // The dword `x` with its low `bits` bits sign-extended.
+    auto sext_bits = [&](dxil::V x, uint32_t bits) -> dxil::V {
+        const uint32_t sh = 32u - bits;
+        return mod.EmitBin(cur, dxil::Bin::AShr,
+                           mod.EmitBin(cur, dxil::Bin::Shl, x, mod.I32(sh)), mod.I32(sh));
+    };
+    // Part `n` of `x` in `bits`-wide lanes, masked to that width.
+    auto part_of = [&](dxil::V x, uint32_t n, uint32_t bits) -> dxil::V {
+        const uint32_t mask = (bits >= 32u) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+        dxil::V t = x;
+        if (n != 0u) t = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(bits * n));
+        return (bits >= 32u) ? t : mod.EmitBin(cur, dxil::Bin::And, t, mod.I32(mask));
+    };
+    // |a - b| of two unsigned values.
+    auto abs_diff = [&](dxil::V a, dxil::V b) -> dxil::V {
+        const dxil::V gt = mod.EmitCmp(cur, dxil::pred::kUgtI, a, b);
+        return mod.EmitSelect(cur, gt, mod.EmitBin(cur, dxil::Bin::Sub, a, b),
+                              mod.EmitBin(cur, dxil::Bin::Sub, b, a));
+    };
+    // A value clamped into [lo, hi] and masked to the low half of a dword.
+    auto clamp16 = [&](dxil::V x, int32_t lo, int32_t hi) -> dxil::V {
+        const dxil::V a = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kSlt, x, mod.I32(lo)),
+                                         mod.I32(lo), x);
+        const dxil::V b = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kSgt, a, mod.I32(hi)),
+                                         mod.I32(hi), a);
+        return mod.EmitBin(cur, dxil::Bin::And, b, mod.I32(0xFFFFu));
+    };
+    // The two halves of a packed 32-bit result, joined.
+    auto pack16 = [&](dxil::V lo, dxil::V hi) -> dxil::V {
+        return mod.EmitBin(cur, dxil::Bin::Or,
+                           mod.EmitBin(cur, dxil::Bin::And, lo, mod.I32(0xFFFFu)),
+                           mod.EmitBin(cur, dxil::Bin::Shl,
+                                       mod.EmitBin(cur, dxil::Bin::And, hi, mod.I32(0xFFFFu)),
+                                       mod.I32(16u)));
+    };
+    // The dot product of `parts` lanes of `bits` bits, sign- or zero-extended,
+    // as an i32 that wraps.
+    auto dot_parts = [&](dxil::V a, dxil::V b, uint32_t parts, uint32_t bits,
+                         bool sign) -> dxil::V {
+        dxil::V sum = mod.I32(0);
+        for (uint32_t i = 0; i < parts; ++i) {
+            dxil::V x = part_of(a, i, bits);
+            dxil::V y = part_of(b, i, bits);
+            if (sign) {
+                x = sext_bits(x, bits);
+                y = sext_bits(y, bits);
+            }
+            sum = mod.EmitBin(cur, dxil::Bin::Add, sum, mod.EmitBin(cur, dxil::Bin::Mul, x, y));
+        }
+        return sum;
+    };
+
+    // The integer three-input forms, the SAD family, the byte permute and the
+    // integer three-way min/max/median (VOP3, three sources).
+    auto three_input_op = [&](const IrInst& inst, const ValuFields& v,
+                              std::string_view name) -> bool {
+        if (v.src.size() < 3u) return false;
+        const dxil::V a = read_op(cur, inst, v.src[0]);
+        const dxil::V b = read_op(cur, inst, v.src[1]);
+        const dxil::V c = read_op(cur, inst, v.src[2]);
+        dxil::V r{};
+        if (name == "v_lshl_add_u32" || name == "v_lshl_or_b32") {
+            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, b, mod.I32(31u));
+            const dxil::V t = mod.EmitBin(cur, dxil::Bin::Shl, a, sh);
+            r = mod.EmitBin(cur,
+                            (name == "v_lshl_add_u32") ? dxil::Bin::Add : dxil::Bin::Or, t, c);
+        } else if (name == "v_add_lshl_u32") {
+            const dxil::V sum = mod.EmitBin(cur, dxil::Bin::Add, a, b);
+            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, c, mod.I32(31u));
+            r = mod.EmitBin(cur, dxil::Bin::Shl, sum, sh);
+        } else if (name == "v_and_or_b32") {
+            r = mod.EmitBin(cur, dxil::Bin::Or, mod.EmitBin(cur, dxil::Bin::And, a, b), c);
+        } else if (name == "v_or3_b32") {
+            r = mod.EmitBin(cur, dxil::Bin::Or, mod.EmitBin(cur, dxil::Bin::Or, a, b), c);
+        } else if (name == "v_xor3_b32") {
+            r = mod.EmitBin(cur, dxil::Bin::Xor, mod.EmitBin(cur, dxil::Bin::Xor, a, b), c);
+        } else if (name == "v_xad_u32") {
+            r = mod.EmitBin(cur, dxil::Bin::Add, mod.EmitBin(cur, dxil::Bin::Xor, a, b), c);
+        } else if (name == "v_add3_u32") {
+            r = mod.EmitBin(cur, dxil::Bin::Add, mod.EmitBin(cur, dxil::Bin::Add, a, b), c);
+        } else if (name == "v_sad_u8" || name == "v_sad_hi_u8") {
+            // src2 plus the sum of the unsigned byte differences; the `hi` form
+            // shifts that sum into the high half first.
+            dxil::V sum = mod.I32(0);
+            for (uint32_t i = 0; i < 4u; ++i) {
+                sum = mod.EmitBin(cur, dxil::Bin::Add, sum,
+                                  abs_diff(part_of(a, i, 8u), part_of(b, i, 8u)));
+            }
+            if (name == "v_sad_hi_u8") {
+                sum = mod.EmitBin(cur, dxil::Bin::Shl, sum, mod.I32(16u));
+            }
+            r = mod.EmitBin(cur, dxil::Bin::Add, sum, c);
+        } else if (name == "v_sad_u16") {
+            dxil::V sum = mod.I32(0);
+            for (uint32_t i = 0; i < 2u; ++i) {
+                sum = mod.EmitBin(cur, dxil::Bin::Add, sum,
+                                  abs_diff(part_of(a, i, 16u), part_of(b, i, 16u)));
+            }
+            r = mod.EmitBin(cur, dxil::Bin::Add, sum, c);
+        } else if (name == "v_sad_u32") {
+            r = mod.EmitBin(cur, dxil::Bin::Add, abs_diff(a, b), c);
+        } else if (name == "v_perm_b32") {
+            // Byte i of the result is byte S of {src0, src1}, where src1 holds
+            // the low dword; 8-11 are the sign of bytes 1 and 3 of src1 and then
+            // of src0, 12 is 0x00 and anything higher is 0xFF.
+            dxil::V result = mod.I32(0);
+            for (uint32_t i = 0; i < 4u; ++i) {
+                const dxil::V shifted = mod.EmitBin(cur, dxil::Bin::LShr, c, mod.I32(8u * i));
+                const dxil::V sel = mod.EmitBin(cur, dxil::Bin::And, shifted, mod.I32(0xFFu));
+                // Bytes 0-3 come from src1 and 4-7 from src0.
+                const dxil::V from_high =
+                    mod.EmitCmp(cur, dxil::pred::kNe,
+                                mod.EmitBin(cur, dxil::Bin::And, sel, mod.I32(4u)), mod.I32(0u));
+                const dxil::V word = mod.EmitSelect(cur, from_high, a, b);
+                const dxil::V index = mod.EmitBin(cur, dxil::Bin::And, sel, mod.I32(3u));
+                const dxil::V at = mod.EmitBin(cur, dxil::Bin::Shl, index, mod.I32(3u));
+                dxil::V byte = mod.EmitBin(
+                    cur, dxil::Bin::And,
+                    mod.EmitBin(cur, dxil::Bin::LShr, word, at), mod.I32(0xFFu));
+                // 8-11 mirror the sign of bytes 1 and 3 of src1, then of src0.
+                for (uint32_t n = 0; n < 4u; ++n) {
+                    const uint32_t bit = (n < 2u) ? 15u : 31u;
+                    const dxil::V src = (n < 2u) ? b : a;
+                    const dxil::V sign = mod.EmitBin(
+                        cur, dxil::Bin::And,
+                        mod.EmitBin(cur, dxil::Bin::AShr, src, mod.I32(31u - bit)),
+                        mod.I32(0xFFu));
+                    const dxil::V is = mod.EmitCmp(cur, dxil::pred::kEq, sel, mod.I32(8u + n));
+                    byte = mod.EmitSelect(cur, is, sign, byte);
+                }
+                const dxil::V is_zero = mod.EmitCmp(cur, dxil::pred::kEq, sel, mod.I32(12u));
+                byte = mod.EmitSelect(cur, is_zero, mod.I32(0u), byte);
+                const dxil::V above = mod.EmitCmp(cur, dxil::pred::kUgtI, sel, mod.I32(12u));
+                byte = mod.EmitSelect(cur, above, mod.I32(0xFFu), byte);
+                result = mod.EmitBin(cur, dxil::Bin::Or, result,
+                                     mod.EmitBin(cur, dxil::Bin::Shl, byte, mod.I32(8u * i)));
+            }
+            r = result;
+        } else if (name == "v_min3_i32" || name == "v_max3_i32" || name == "v_med3_i32" ||
+                   name == "v_min3_u32" || name == "v_max3_u32" || name == "v_med3_u32") {
+            const bool sign = name.substr(name.size() - 3u) == "i32";
+            const bool is_min = name.rfind("v_min3", 0) == 0;
+            const bool is_max = name.rfind("v_max3", 0) == 0;
+            const uint8_t lt = sign ? dxil::pred::kSlt : dxil::pred::kUltI;
+            const uint8_t gt = sign ? dxil::pred::kSgt : dxil::pred::kUgtI;
+            auto pick = [&](uint8_t p, dxil::V x, dxil::V y) -> dxil::V {
+                return mod.EmitSelect(cur, mod.EmitCmp(cur, p, x, y), x, y);
+            };
+            if (is_min || is_max) {
+                const uint8_t p = is_min ? lt : gt;
+                r = pick(p, pick(p, a, b), c);
+            } else {
+                // The median: strictly between the other two.
+                const dxil::V lo = pick(lt, a, b);
+                const dxil::V hi = pick(gt, a, b);
+                r = pick(lt, pick(gt, c, lo), hi);
+            }
+        } else {
+            return false;
+        }
+        assign_first_write(inst, r);
+        return true;
+    };
+
+    // The high half of a product (`v_mul_hi_*`) and the bit-field mask
+    // (`v_bfm_b32`), which VOP3 encodes with two sources.
+    auto mul_hi_op = [&](const IrInst& inst, const ValuFields& v,
+                         std::string_view name) -> bool {
+        if (name == "v_mul_hi_u32" || name == "v_mul_hi_i32" || name == "v_mul_hi_u32_u24" ||
+            name == "v_mul_hi_i32_i24") {
+            if (v.src.size() < 2u) return false;
+            const bool sign = name == "v_mul_hi_i32" || name == "v_mul_hi_i32_i24";
+            const bool narrow = name == "v_mul_hi_u32_u24" || name == "v_mul_hi_i32_i24";
+            dxil::V a = read_op(cur, inst, v.src[0]);
+            dxil::V b = read_op(cur, inst, v.src[1]);
+            if (narrow) {
+                // Only the low 24 bits of each operand take part.
+                if (sign) {
+                    a = sext_bits(a, 24u);
+                    b = sext_bits(b, 24u);
+                } else {
+                    a = mod.EmitBin(cur, dxil::Bin::And, a, mod.I32(0xFFFFFFu));
+                    b = mod.EmitBin(cur, dxil::Bin::And, b, mod.I32(0xFFFFFFu));
+                }
+            }
+            // The product is wider than a dword, so the module uses 64-bit
+            // integer operations (which its shader flags have to say).
+            use_int64 = true;
+            const dxil::V wide_a = mod.EmitCast(
+                cur, sign ? dxil::Cast::SExt : dxil::Cast::ZExt, a, i64_t);
+            const dxil::V wide_b = mod.EmitCast(
+                cur, sign ? dxil::Cast::SExt : dxil::Cast::ZExt, b, i64_t);
+            const dxil::V product = mod.EmitBin(cur, dxil::Bin::Mul, wide_a, wide_b);
+            dxil::V lo{};
+            dxil::V hi{};
+            split_u64(product, lo, hi);
+            assign_first_write(inst, hi);
+            return true;
+        }
+        if (name == "v_bfm_b32" && v.src.size() >= 2u) {
+            // A mask of the low `src0` bits (up to 32) shifted up by `src1`.
+            const dxil::V width =
+                mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, v.src[0]), mod.I32(31u));
+            const dxil::V one = mod.I32(1u);
+            const dxil::V mask = mod.EmitBin(
+                cur, dxil::Bin::Sub, mod.EmitBin(cur, dxil::Bin::Shl, one, width), one);
+            const dxil::V at =
+                mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, v.src[1]), mod.I32(31u));
+            assign_first_write(inst, mod.EmitBin(cur, dxil::Bin::Shl, mask, at));
+            return true;
+        }
+        return false;
+    };
+
+    // The dot products and the packed conversions (VOP3P and VOP3 forms).
+    auto dot_convert_op = [&](const IrInst& inst, const ValuFields& v,
+                              std::string_view name) -> bool {
+        if (name.rfind("v_dot", 0) == 0) {
+            if (v.src.size() < 2u) return false;
+            const dxil::V a = read_op(cur, inst, v.src[0]);
+            const dxil::V b = read_op(cur, inst, v.src[1]);
+            // The `c` forms accumulate into the destination register.
+            const bool accumulate = name == "v_dot2c_f32_f16" || name == "v_dot4c_i32_i8";
+            const dxil::V old =
+                (accumulate && !inst.writes.empty()) ? get_val(inst.writes[0].second, i32_t)
+                                                     : mod.I32(0);
+            dxil::V r{};
+            if (name == "v_dot2_f32_f16" || name == "v_dot2c_f32_f16") {
+                // Each source's two halves multiplied as floats and added.
+                const dxil::V p0 = mod.EmitBin(cur, dxil::Bin::Mul, from_f16(part_of(a, 0, 16u)),
+                                               from_f16(part_of(b, 0, 16u)));
+                const dxil::V p1 = mod.EmitBin(cur, dxil::Bin::Mul, from_f16(part_of(a, 1, 16u)),
+                                               from_f16(part_of(b, 1, 16u)));
+                dxil::V sum = mod.EmitBin(cur, dxil::Bin::Add, p0, p1);
+                if (accumulate) sum = mod.EmitBin(cur, dxil::Bin::Add, sum, as_f32(old));
+                r = as_i32(sum);
+            } else if (name == "v_dot2_i32_i16" || name == "v_dot2_u32_u16") {
+                r = dot_parts(a, b, 2u, 16u, name == "v_dot2_i32_i16");
+            } else if (name == "v_dot4_i32_i8" || name == "v_dot4c_i32_i8") {
+                // DXIL's packed signed-byte dot with its accumulator.
+                r = mod.EmitCall(cur, ensure_dot4_i8(), {mod.I32(163u), old, a, b});
+            } else if (name == "v_dot4_u32_u8") {
+                r = dot_parts(a, b, 4u, 8u, false);
+            } else if (name == "v_dot8_u32_u4") {
+                r = dot_parts(a, b, 8u, 4u, false);
+            } else {
+                return false;
+            }
+            assign_first_write(inst, r);
+            return true;
+        }
+        // The packed conversions: two values into the two halves of a dword.
+        if (name == "v_cvt_pkrtz_f16_f32" && v.src.size() >= 2u) {
+            // The two floats as f16 (the host's conversion rounds to nearest
+            // even, which is the console's default mode).
+            assign_first_write(inst, pack16(to_f16(read_f32(cur, inst, v.src[0])),
+                                            to_f16(read_f32(cur, inst, v.src[1]))));
+            return true;
+        }
+        if ((name == "v_cvt_pknorm_i16_f32" || name == "v_cvt_pknorm_u16_f32") &&
+            v.src.size() >= 2u) {
+            // Both floats scaled into the normalised range: -1 maps to the low
+            // end of the range and +1 to the high one.
+            const bool sign = name == "v_cvt_pknorm_i16_f32";
+            auto conv = [&](dxil::V f) -> dxil::V {
+                const dxil::V neg = mod.EmitCmp(cur, dxil::pred::kOlt, f, float_const(0.0f));
+                const dxil::V scale = mod.EmitSelect(cur, neg, float_const(32768.0f),
+                                                     float_const(sign ? 32767.0f : 65535.0f));
+                const dxil::V scaled =
+                    unary_f32(mod.EmitBin(cur, dxil::Bin::Mul, f, scale), 26u);
+                if (sign) {
+                    return clamp16(mod.EmitCast(cur, dxil::Cast::FpToSi, scaled, i32_t),
+                                   -32768, 32767);
+                }
+                const dxil::V lo = mod.EmitSelect(
+                    cur, mod.EmitCmp(cur, dxil::pred::kOlt, scaled, float_const(0.0f)),
+                    float_const(0.0f), scaled);
+                return clamp16(mod.EmitCast(cur, dxil::Cast::FpToUi, lo, i32_t), 0, 65535);
+            };
+            assign_first_write(inst, pack16(conv(read_f32(cur, inst, v.src[0])),
+                                            conv(read_f32(cur, inst, v.src[1]))));
+            return true;
+        }
+        if ((name == "v_cvt_pk_u16_u32" || name == "v_cvt_pk_i16_i32" ||
+             name == "v_cvt_pk_u8_f32") &&
+            v.src.size() >= 2u) {
+            const bool sign = name == "v_cvt_pk_i16_i32";
+            auto clamp_i = [&](dxil::V x) -> dxil::V {
+                if (sign) return clamp16(x, -32768, 32767);
+                const dxil::V lo = mod.EmitSelect(
+                    cur, mod.EmitCmp(cur, dxil::pred::kSlt, x, mod.I32(0)), mod.I32(0), x);
+                return clamp16(lo, 0, 65535);
+            };
+            assign_first_write(inst, pack16(clamp_i(read_op(cur, inst, v.src[0])),
+                                            clamp_i(read_op(cur, inst, v.src[1]))));
+            return true;
+        }
+        if (name == "v_cvt_pk_u8_f32" && v.src.size() >= 3u) {
+            // src0 rounded to nearest even and saturated to a byte, placed in
+            // the byte src1 selects of src2.
+            const dxil::V f = unary_f32(read_f32(cur, inst, v.src[0]), 26u);
+            const dxil::V above = mod.EmitCmp(cur, dxil::pred::kOlt, f, float_const(0.0f));
+            const dxil::V clamped = mod.EmitSelect(cur, above, float_const(0.0f),
+                                                   max_min(f, float_const(255.0f), false));
+            const dxil::V x = mod.EmitCast(cur, dxil::Cast::FpToUi, clamped, i32_t);
+            const dxil::V which = mod.EmitBin(
+                cur, dxil::Bin::And, read_op(cur, inst, v.src[1]), mod.I32(3u));
+            const dxil::V at = mod.EmitBin(cur, dxil::Bin::Shl, which, mod.I32(3u));
+            const dxil::V hole = mod.EmitBin(
+                cur, dxil::Bin::Xor, mod.EmitBin(cur, dxil::Bin::Shl, mod.I32(0xFFu), at),
+                mod.I32(UINT32_MAX));
+            const dxil::V kept =
+                mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, v.src[2]), hole);
+            assign_first_write(inst, mod.EmitBin(
+                cur, dxil::Bin::Or, kept, mod.EmitBin(cur, dxil::Bin::Shl, x, at)));
+            return true;
+        }
+        return false;
+    };
+
     // A mesh program's flat thread id inside its group: the group's first
     // lane (which the host reports per wave) rounded down, plus the lane.
     auto mesh_thread = [&]() -> dxil::V {
@@ -3156,6 +3492,12 @@ Status LiftRdna2ToDxil(
                 } else if ((name == "v_ffbl_b32" || name == "v_ffbh_u32" || name == "v_ffbh_i32" || name == "v_bcnt_u32_b32") && !valu->src.empty()) {
                     const uint32_t op_id = (name == "v_ffbl_b32") ? 32u : (name == "v_ffbh_u32" ? 33u : (name == "v_ffbh_i32" ? 34u : 31u));
                     assign_first_write(inst, mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(op_id), read_op(cur, inst, valu->src[0])}));
+                } else if (three_input_op(inst, *valu, name)) {
+                    // One of the integer three-input forms.
+                } else if (mul_hi_op(inst, *valu, name)) {
+                    // The high half of a product, or a bit-field mask.
+                } else if (dot_convert_op(inst, *valu, name)) {
+                    // A dot product or a packed conversion.
                 } else if (valu16_op(inst, *valu, name)) {
                     // A 16-bit result, written into its half of the register.
                 } else if (packed16_op(inst, *valu, name)) {
