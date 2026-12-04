@@ -1,27 +1,29 @@
 # Blackwall Roadmap
 
-Tracking implementation tiers for the C++20/CMake Xbox Series X|S (Gen9) title runner.
+Implementation tiers and honest remaining gaps for the C++20/CMake Xbox Series X|S (Gen9) title runner.
 
-## Tier 1 — GDK & Shim Coverage (Done)
+## Tier 1 — Core GDK, Runtime Shims & Playable Bring-Up (Done)
 
-* **`XUser` (`35/35`, `100%`)**: `FindUserById`, `FindUserByLocalId`, `Compare`, `GetGamerPicture*`, `GetTokenAndSignature*` (UTF-8 & UTF-16 offline `XBL3.0` tokens), `ResolvePrivilegeWithUi*`, `ResolveIssueWithUi*` (UTF-8 & UTF-16), `RegisterForChangeEvent`/`Unregister`, `GetSignOutDeferral`/`Close`.
-* **`XGameSave` (`27/30`, `90%`)**: `GetRemainingQuotaAsync`/`Result`, `DeleteContainerAsync`/`Result`, disk-backed containers and blobs.
-* **`XPackage`**: `XPackageUnregisterPackageInstalled`.
-* **`d3d12_xs`**: `CmdList::FlushPipelineX` (slot `67` on v1, slot `69` on `0x20004`, global UAV barrier).
+* **Real-Title Playability**: **Concept Destruction** (Unity IL2CPP) and **Unicorn Overlord** boot in-process on a hardware GPU and play in-game with XAudio2 sound, keyboard/XInput controls, rumble, and persistent saves.
+* **`xgameruntime.dll` Coverage**:
+  * Full `XUser` (`35` exports + 37-slot `{01ACD177}`), `XGameSave` (`27` exports + 33-slot `{704C3F58}`), `XTaskQueue` & `XAsync` (`23` exports), `XPackage` (`UnregisterPackageInstalled`), `InitializeApiImplEx2`, and app lifecycle notifications (`RegisterAppStateChangeNotification`, `RegisterAppConstrainedChangeNotification`).
+  * All **14** `QueryApiImpl` runtime areas including `XStore` (`{0DD112AC}`), `XGameUI` (`{DFCD4649}`), `XPersistentLocalStorage` (`{F4FAF4D4}`), `XDisplay` (HDR/Shell/Capture), and `XSpeechSynthesizer` (`{3E241977}`).
+* **Audio Co-Processor & Texture Shims**: `xapu.dll` (5 exports), `chad.dll` (5 exports), `AcpHal.dll`, and `xg_xs.dll` (`XGComputeOptimalSwizzleMode`, `XGSuggestSwizzleMode`, `XGCreateTexture2DComputer`, `XGCreateTextureComputer`).
+* **`d3d12_xs`**: `CmdList::FlushPipelineX` (slot `67` on v1, slot `69` on `0x20004`, global UAV barrier) and core real-title COM proxies.
 
-## Tier 2 — Memory, Codecs & Hardware DXR (Done)
+## Tier 2 — Console Memory, Mangled BVH ABI, Zen 2 CPU & Production Codecs (Done)
 
-* **`MEM_GRAPHICS` & Physical-Virtual Aliasing**: `Page4MB`, `AllocatePhysical`/`FreePhysical`, `MapVirtual`/`UnmapVirtual` via Win32 `CreateFileMappingW`/`MapViewOfFile`, plus `MEM_GRAPHICS` (`0x10000000`) flag handling in `XMemVirtualAlloc`.
-* **`GDeflate` Decompression**: `0x04 0xFB` `TileStream` 32-lane interleaved RFC 1951 DEFLATE (stored, fixed Huffman, dynamic Huffman) in `dstorage_shim.cpp`.
-* **Production `XMA2` / WMA Pro Decoder**: 2048-byte XMA2 packet walker, cross-packet frame assembly, VLC/Huffman decoding, and 128/256/512-sample IMDCT + overlap-add in `xma2_decoder.cpp`.
-* **Hardware DXR Tier 1.0/1.1 Builder**: Native `ID3D12Device5` + `ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure` BLAS/TLAS builder with deterministic software BVH fallback for WARP/CI.
+* **Console `xmem.dll` & Physical Pages**: Standalone `xmem.dll` shim + `xgameruntime` implementation of `XMemAllocatePhysicalPages`, `XMemFreePhysicalPages`, `XMemMapPhysicalPages` (backed by Win32 `CreateFileMappingW` + `MEM_RESERVE_PLACEHOLDER` / `MapViewOfFile3`), `XMemMapPhysicalPagesScatter`, `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `XMemIsToolsMemAvailable`, plus `MEM_GRAPHICS` & 64 KB / 4 MB physical-virtual aliasing.
+* **Mangled `XboxBvhBuilder.dll` C++ ABI**: All **12** retail MSVC-mangled `XboxBvhBuilder` exports (`xbox_bvh_builder.def`), plus Hardware DXR Tier 1.0/1.1 (`ID3D12Device5`, `ID3D12StateObject` RTPSO, `D3D12XboxGetShaderIdentifier`, `D3D12XboxDispatchRays`, `D3D12XboxTraceRayInline`) and software BVH fallback.
+* **Zen 2 Console CPU VEH Emulator**: `console_insn.{h,cpp}` decoding and emulating `CLWB`, `CLZERO` (including 12-byte `CLZERO` loops), `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, and SSE4a `EXTRQ`/`INSERTQ` via Windows `AddVectoredExceptionHandler`.
+* **Production Codecs & CI**: Real `GDeflate` (`0x04 0xFB` 32-lane DEFLATE), 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoder, `Bink2` `Y420`/`Y42A`/`YRLE` → `RGBA8`, CPU+GPU D3D12 compute FSR EASU+RCAS, caller-keyed AES-128-CBC/SHA-256 XVD crypto, and GitHub Actions CI (`windows-latest` + `ubuntu-latest`).
 
-## Tier 3 — Shader Lifting, Full Kernel & Extended Backends (In Progress)
+## Tier 3 — AAA Shader Lifter, Full Vulkan Renderer & Extended Title Compatibility (In Progress)
 
-| Milestone | Scope | Status |
-|---|---|---|
-| **RDNA2 `XS2` → DXIL Shader Lifter** | Stages 1–5B done: `XDAT`/`XBCH`/`FSSM`/`FSPX` extraction (`rdna2_native`), GFX10/RDNA2 ISA & operand decoder (`rdna2_isa`), SSA IR (`rdna2_ir`), LLVM 3.7 bitcode & `PSV0`/`ISG1`/`OSG1` container (`dxil_bitcode`), `EXEC` tracking & `SMEM`/`MUBUF`/`MIMG` lowering (`rdna2_lifter`), `dx.resources` / `dx.viewIdState` metadata, and `dxil.dll` validator pass (`dxil_validator`) | **Done (Stage 5B)** |
-| **Hardware DXR `DispatchRays` & Shader Tables** | `ID3D12StateObject` RTPSO creation, `D3D12XboxGetShaderIdentifier` (`ID3D12StateObjectProperties`), SBT alignment validation, `D3D12XboxDispatchRays` (`ID3D12GraphicsCommandList4::DispatchRays` + `SetPipelineState1` with software BVH fallback), `D3D12XboxTraceRayInline`, and RDNA2 `image_bvh_intersect_ray` → DXIL SM 6.5 `dx.op.rayQuery_*` lowering | **Done** |
-| **Full `KernelX` & Per-Title `d3d12_xs` Slots** | `XMemAllocatePhysical` / `FreePhysical` / `MapVirtual` / `UnmapVirtual` / `Stats` / `XMemGetTitleMemoryInfo`, `XThreadGetCurrentThreadId`, and `d3d12_xs` `MakeResident` / `Evict` / `CreateReservedResource` / `SetStablePowerState` / `GetAdapterLuid` / `CreatePipelineLibrary` / `SetResidencyPriority` | **Done** |
-| **Production `Bink2` & GPU `FSR`** | `Bink2` frame offset table + BT.601 `Y420`/`Y42A`/`YRLE` → `RGBA8` decoder (`bink2_scarlett_shim.cpp`), `BCPack` BCn codec (`dstorage_shim.cpp`), and FSR EASU Lanczos2 + RCAS sharpening with D3D12 compute-shader GPU path (`FFX_UPSCALE_ENABLE_GPU_COMPUTE`) | **Done** |
-| **Vulkan / `vkd3d-proton` Backend** | Dynamic `VulkanBackend` (`vulkan-1.dll`/`libvulkan.so.1`, `vkd3d-proton` probing, `VK_KHR_ray_tracing_pipeline`/`ray_query`/`dynamic_rendering` detection, `VkDevice`, command/fence submission, and `VkBuffer`/`VkDeviceMemory`/`vkCmdCopyBuffer` round-trip) verified in `test_vulkan_backend` | **Done** |
+| Area | Completed Foundation | Remaining Work for Broad AAA Titles |
+| :--- | :--- | :--- |
+| **RDNA2 `XS2` → DXIL Shader Lifter** | Stages 1–5B (`XDAT`/`XBCH`/`FSSM`/`FSPX` extraction, GFX10 ISA/operand decoder, SSA IR, LLVM 3.7 bitcode, `PSV0`/`ISG1`/`OSG1`, `dx.resources`, `dxil.dll` validation, `image_bvh_intersect_ray` → SM 6.5 ray-query, **34 lowered opcodes**) | Lower the remaining ~436 GFX10/RDNA2 opcodes (full `VOP1`/`VOP2`/`VOP3`/`SOP*`, LDS `DS_*`, atomics, `MIMG` gather/sample/LOD variants, mesh/amplification/tessellation stages) |
+| **Vulkan / Cross-Platform Backend** | Dynamic `VulkanBackend` (`vulkan-1`/`libvulkan`, `vkd3d-proton` probe, `VkDevice`, queue/fence/buffer copy, `d3d12_xs` synthetic bridge) | Full D3D12.X → Vulkan / `vkd3d-proton` raster, compute, descriptor-heap, barrier, and swapchain presentation pipeline on Linux & Windows |
+| **`d3d12_xs` & GPU Memory** | Real-title device/queue/list/resource/PSO proxies, residency/tiling slots, `PresentX` pacing | Broad AAA Xbox-only device/command-list vtable slots, `MEM_WRITE_WATCH` dirty-page tracking, GPU-backed `XboxBvhBuilder` batched/rehydrate commands, hardware VSync |
+| **Media & Storage Codecs** | `GDeflate`, 2048-byte `XMA2`, basic `BCPack`, `KB2` Y420/Y42A/YRLE, FSR EASU+RCAS | Full `BCPack` rANS entropy decompression, full `Bink 2.2` DCT/wavelet bitstream decoding, `XAudio2` effect-chain forwarding, `FSR 2/3` temporal history |
+| **Networking & Live Services** | Offline `libHttpClient.GDK`, `XCurl`, `Xbl*` XSAPI, `XWinRT*`, `XStore` | Optional host HTTP/TLS sockets for `libHttpClient`/`XCurl`; live Xbox Live authentication & retail XVD key acquisition remain out of scope |
