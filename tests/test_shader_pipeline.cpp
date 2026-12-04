@@ -16,7 +16,6 @@
     } while (0)
 
 #include <cstdint>
-#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -759,13 +758,17 @@ int main() {
         blackwall::ShaderModuleInfo info{};
         SX_CHECK(blackwall::InspectShaderContainer(dxbc, info).ok());
         SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor >= 5);
-        // The acceleration structure's view declares the u32 element type
-        // dxil.dll requires of it, so the ray-traversal intrinsics are the
-        // only thing this module still needs (their names and opcodes are the
-        // next task); the resource declaration itself is accepted.
+        // The traversal is `dx.op.allocateRayQuery` (178),
+        // `dx.op.rayQuery_TraceRayInline` (179) over an annotated acceleration
+        // structure, `dx.op.rayQuery_Proceed.i1` (180) and the scalar state
+        // getters (184 committed status, 200 committed ray T); dxil.dll checks
+        // every one of those names and opcodes.
         blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxbc);
         if (vr.available) {
-            SX_CHECK(vr.error.find("Invalid resource return type") == std::string::npos);
+            if (!vr.passed) {
+                std::cerr << "[FAIL] RayQuery DXIL validation error: " << vr.error << std::endl;
+            }
+            SX_CHECK(vr.passed);
         }
     }
 

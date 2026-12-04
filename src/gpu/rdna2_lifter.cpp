@@ -246,8 +246,8 @@ Status LiftRdna2ToDxil(
     const dxil::Ty res_bind_ty = mod.NamedStruct("dx.types.ResBind", {i32_t, i32_t, i32_t, i8_t});
     const dxil::Ty create_handle_from_binding_ty =
         mod.FuncTy(handle_ty, {i32_t, res_bind_ty, i32_t, i1_t});
-    // What a handle is, which a 6.6 module states with dx.op.annotateHandle:
-    // dx.types.ResourceProperties {kind and flags, shape}.
+    // What a handle is, which a shader model 6.6 module states with
+    // dx.op.annotateHandle: dx.types.ResourceProperties {kind and flags, shape}.
     const dxil::Ty res_props_ty = mod.NamedStruct("dx.types.ResourceProperties", {i32_t, i32_t});
     const dxil::Ty annotate_handle_ty = mod.FuncTy(handle_ty, {i32_t, handle_ty, res_props_ty});
     // dx.op.loadInput.f32(op, inputID, rowIndex, colIndex).
@@ -503,11 +503,16 @@ Status LiftRdna2ToDxil(
     auto ensure_ray_query = [&]() {
         if (!use_ray_query) {
             use_ray_query = true;
-            rq_alloc_fn = mod.Function("dx.op.rayQuery_Allocate", rq_alloc_ty, dxil::Attr::NoUnwind, false);
-            rq_trace_fn = mod.Function("dx.op.rayQuery_TraceRayInline", rq_trace_ty, dxil::Attr::NoUnwind, false);
-            rq_proceed_fn = mod.Function("dx.op.rayQuery_Proceed", rq_proceed_ty, dxil::Attr::NoUnwind, false);
-            rq_status_fn = mod.Function("dx.op.rayQuery_CommittedStatus", rq_status_ty, dxil::Attr::ReadOnly, false);
-            rq_rayt_fn = mod.Function("dx.op.rayQuery_CommittedRayT", rq_rayt_ty, dxil::Attr::ReadOnly, false);
+            rq_alloc_fn = mod.Function(
+                "dx.op.allocateRayQuery", rq_alloc_ty, dxil::Attr::NoUnwind, false);
+            rq_trace_fn = mod.Function(
+                "dx.op.rayQuery_TraceRayInline", rq_trace_ty, dxil::Attr::NoUnwind, false);
+            rq_proceed_fn = mod.Function(
+                "dx.op.rayQuery_Proceed.i1", rq_proceed_ty, dxil::Attr::NoUnwind, false);
+            rq_status_fn = mod.Function(
+                "dx.op.rayQuery_StateScalar.i32", rq_status_ty, dxil::Attr::ReadOnly, false);
+            rq_rayt_fn = mod.Function(
+                "dx.op.rayQuery_StateScalar.f32", rq_rayt_ty, dxil::Attr::ReadOnly, false);
         }
     };
     auto ensure_unary_f32 = [&]() -> dxil::V {
@@ -2409,6 +2414,9 @@ Status LiftRdna2ToDxil(
                     // Lower RDNA2 BVH intersection to DXIL SM 6.5 inline RayQuery intrinsics.
                     ensure_ray_query();
                     record_binding(4u, 16u, slot);  // RTAccelerationStructure SRV (ResourceKind=16)
+                    // The handle is already annotated with the view's
+                    // properties (kind 16, no element shape), which the
+                    // traversal requires.
                     const dxil::V tlas_h = make_handle(cur, 0u, slot);
                     const dxil::V rq = mod.EmitCall(cur, rq_alloc_fn, {mod.I32(178), mod.I32(0)});
                     auto f32_const = [&](float f) -> dxil::V {
@@ -2433,8 +2441,8 @@ Status LiftRdna2ToDxil(
                                  {mod.I32(179), rq, tlas_h, mod.I32(0), mod.I32(0xFFu),
                                   ox, oy, oz, f32_const(0.001f), dx, dy, dz, tmax});
                     (void)mod.EmitCall(cur, rq_proceed_fn, {mod.I32(180), rq});
-                    const dxil::V status = mod.EmitCall(cur, rq_status_fn, {mod.I32(185), rq});
-                    const dxil::V hit_t = mod.EmitCall(cur, rq_rayt_fn, {mod.I32(189), rq});
+                    const dxil::V status = mod.EmitCall(cur, rq_status_fn, {mod.I32(184), rq});
+                    const dxil::V hit_t = mod.EmitCall(cur, rq_rayt_fn, {mod.I32(200), rq});
                     const dxil::V hit_t_bits = mod.EmitCast(cur, dxil::Cast::Bitcast, hit_t, i32_t);
                     for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
                         if (d == 0) {
