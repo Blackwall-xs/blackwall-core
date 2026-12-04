@@ -79,7 +79,7 @@ Status WriteWatch::TakeDirtyRanges(std::vector<DirtyRange>& out) {
     }
     const size_t pages = (size_ + kPageSize - 1) / kPageSize;
     std::vector<void*> addresses(pages, nullptr);
-    ULONG count = static_cast<ULONG>(pages);
+    ULONG_PTR count = static_cast<ULONG_PTR>(pages);
     DWORD granularity = 0;
     // Reading the watch resets it: the writes after this call are the ones
     // the next one reports.
@@ -270,7 +270,7 @@ float FiniteLod(float value, float fallback) {
         return fallback;
     }
     const float limit = 3.402823466e+38f;
-    return std::min(std::max(value, -limit), limit);
+    return (std::min)((std::max)(value, -limit), limit);
 }
 
 }  // namespace
@@ -318,8 +318,8 @@ Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, Host
     out.address_w = address_mode(address[2]);
     // A NaN bias is no bias; the host's bounds are narrow.
     const float bias_limit = 15.99609375f;
-    out.mip_lod_bias = (bias != bias) ? 0.0f : std::min(std::max(bias, -bias_limit), bias_limit);
-    out.max_anisotropy = aniso ? std::min(std::max(anisotropy, 1u), 16u) : 1u;
+    out.mip_lod_bias = (bias != bias) ? 0.0f : (std::min)((std::max)(bias, -bias_limit), bias_limit);
+    out.max_anisotropy = aniso ? (std::min)((std::max)(anisotropy, 1u), 16u) : 1u;
     out.comparison_func = (reduction == 1u) ? compare : 8u;  // never
     out.border_color[0] = f(17);
     out.border_color[1] = f(18);
@@ -327,7 +327,7 @@ Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, Host
     out.border_color[3] = f(20);
     // Without a mip filter the console clamps sampling to `min_lod`.
     out.min_lod = min_lod;
-    out.max_lod = (mip == 0u) ? min_lod : std::max(FiniteLod(f(10), min_lod), min_lod);
+    out.max_lod = (mip == 0u) ? min_lod : (std::max)(FiniteLod(f(10), min_lod), min_lod);
     return Status::Ok();
 }
 

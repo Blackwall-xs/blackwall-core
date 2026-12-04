@@ -1272,7 +1272,9 @@ Status LiftRdna2ToDxil(
                         const uint8_t format = buf->format.value_or(0);
                         const auto info = LookupBufferFormat(format);
                         if (!info) {
-                            return;
+                            return Status::Error(
+                                StatusCode::ShaderError,
+                                "the buffer format of " + std::string(name) + " is unknown");
                         }
                         uint32_t want = 1;
                         if (name.ends_with("_xy")) want = 2;

@@ -74,7 +74,7 @@ Status WatchedDirtyRanges(void* base, size_t size,
     constexpr size_t kPageSize = 4096;
     const size_t pages = (size + kPageSize - 1) / kPageSize;
     std::vector<void*> addresses(pages, nullptr);
-    ULONG count = static_cast<ULONG>(pages);
+    ULONG_PTR count = static_cast<ULONG_PTR>(pages);
     DWORD granularity = 0;
     // Reading the watch resets it.
     if (GetWriteWatch(0x01 /* WRITE_WATCH_FLAG_RESET */, base, size, addresses.data(), &count,
@@ -84,7 +84,7 @@ Status WatchedDirtyRanges(void* base, size_t size,
     uint64_t first = 0;
     uint64_t last = 0;
     bool open = false;
-    for (ULONG i = 0; i < count; ++i) {
+    for (ULONG_PTR i = 0; i < count; ++i) {
         const auto* address = static_cast<const uint8_t*>(addresses[i]);
         const uint64_t offset = static_cast<uint64_t>(address - static_cast<const uint8_t*>(base));
         if (open && offset == last) {

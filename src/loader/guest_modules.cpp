@@ -330,7 +330,7 @@ Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, Tl
             if (host_size > kMaxTlsBytes) {
                 return Status::Error(StatusCode::DeviceError, "Host TLS block is too large to shadow");
             }
-            block_size = std::max(block_size, AlignUp32(static_cast<uint32_t>(host_size), 16));
+            block_size = (std::max)(block_size, AlignUp32(static_cast<uint32_t>(host_size), 16));
         }
         saved_offset = block_size;
         zero_fill = block_size + 16 - raw_size;

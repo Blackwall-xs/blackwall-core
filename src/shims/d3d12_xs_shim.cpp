@@ -5687,7 +5687,8 @@ int32_t D3D12XboxDispatchCompute(
 
     cmd->SetComputeRootSignature(rs_it->second->native);
     if (rs_it->second->constants_param_idx >= 0 && root_constants && root_constant_count > 0) {
-        const uint32_t n = std::min(root_constant_count, rs_it->second->desc.NumRootConstants32Bit);
+        const uint32_t n =
+            (std::min)(root_constant_count, rs_it->second->desc.NumRootConstants32Bit);
         cmd->SetComputeRoot32BitConstants(
             static_cast<UINT>(rs_it->second->constants_param_idx), n, root_constants, 0);
     }

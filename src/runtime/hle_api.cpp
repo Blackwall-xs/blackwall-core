@@ -16,8 +16,10 @@
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
+#  include <winsock2.h>
 #  include <windows.h>
 #  include <bcrypt.h>
+#  include <winhttp.h>
 #endif
 
 namespace blackwall::hle {
@@ -249,15 +251,7 @@ std::optional<std::wstring> NarrowHostPath(const char* path) {
     if (host.empty()) {
         return std::nullopt;
     }
-    const int narrow_len = WideCharToMultiByte(CP_ACP, 0, host.c_str(), static_cast<int>(host.size()),
-                                               nullptr, 0, nullptr, nullptr);
-    if (narrow_len <= 0) {
-        return std::nullopt;
-    }
-    std::string narrow(static_cast<size_t>(narrow_len), '\0');
-    WideCharToMultiByte(CP_ACP, 0, host.c_str(), static_cast<int>(host.size()), narrow.data(),
-                         narrow_len, nullptr, nullptr);
-    return narrow;
+    return host;
 #else
     return std::nullopt;
 #endif
@@ -312,7 +306,7 @@ using GetDiskFreeSpaceExWFn = BOOL(WINAPI*)(LPCWSTR, ULARGE_INTEGER*, ULARGE_INT
                                            ULARGE_INTEGER*);
 using GetDiskFreeSpaceWFn = BOOL(WINAPI*)(LPCWSTR, DWORD*, DWORD*, DWORD*, DWORD*);
 using FindFirstFileWFn = HANDLE(WINAPI*)(LPCWSTR, LPWIN32_FIND_DATAW);
-using FindFirstFileExWFn = HANDLE(WINAPI*)(LPCWSTR, FIND_INFO_LEVELS, LPVOID, FIND_SEARCH_EX,
+using FindFirstFileExWFn = HANDLE(WINAPI*)(LPCWSTR, FINDEX_INFO_LEVELS, LPVOID, FINDEX_SEARCH_OPS,
                                            LPVOID, DWORD);
 using MoveFileExWFn = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, DWORD);
 using SetCurrentDirectoryAFn = BOOL(WINAPI*)(LPCSTR);
@@ -506,8 +500,8 @@ extern "C" HANDLE WINAPI HleFindFirstFileW(LPCWSTR path, LPWIN32_FIND_DATAW data
     return fn ? fn(host.c_str(), data) : INVALID_HANDLE_VALUE;
 }
 
-extern "C" HANDLE WINAPI HleFindFirstFileExW(LPCWSTR path, FIND_INFO_LEVELS level, LPVOID data,
-                                              FIND_SEARCH_EX search, LPVOID filter, DWORD flags) {
+extern "C" HANDLE WINAPI HleFindFirstFileExW(LPCWSTR path, FINDEX_INFO_LEVELS level, LPVOID data,
+                                              FINDEX_SEARCH_OPS search, LPVOID filter, DWORD flags) {
     const HostPath host = HostPathOf(path);
     FindFirstFileExWFn fn = HostFindFirstFileExW();
     return fn ? fn(host.c_str(), level, data, search, filter, flags) : INVALID_HANDLE_VALUE;
@@ -889,6 +883,35 @@ SocketAddr ParseSocketAddr(const uint8_t* addr, int len) {
 }
 
 // `localhost` or a loopback literal (bracketed IPv6 too).
+// Parses an IPv4 literal (four decimal octets).
+bool ParseIpv4(const std::string& text, unsigned* a, unsigned* b, unsigned* c, unsigned* d) {
+    unsigned* parts[4] = {a, b, c, d};
+    size_t at = 0;
+    for (size_t part = 0; part < 4; ++part) {
+        if (at >= text.size() || text[at] < '0' || text[at] > '9') {
+            return false;
+        }
+        unsigned value = 0;
+        size_t digits = 0;
+        while (at < text.size() && text[at] >= '0' && text[at] <= '9') {
+            value = value * 10 + static_cast<unsigned>(text[at] - '0');
+            ++at;
+            ++digits;
+            if (digits > 3 || value > 255) {
+                return false;
+            }
+        }
+        *parts[part] = value;
+        if (part < 3) {
+            if (at >= text.size() || text[at] != '.') {
+                return false;
+            }
+            ++at;
+        }
+    }
+    return at == text.size();
+}
+
 bool IsLoopbackName(const std::string& name) {
     std::string bare = name;
     if (!bare.empty() && bare.front() == '[') {
@@ -918,8 +941,7 @@ bool IsLoopbackName(const std::string& name) {
     }
     // An IPv4 loopback literal.
     unsigned a = 0, b = 0, c = 0, d = 0;
-    char extra = 0;
-    if (std::sscanf(bare.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) == 4 && a == 127) {
+    if (ParseIpv4(bare, &a, &b, &c, &d) && a == 127) {
         return true;
     }
     // An IPv6 loopback literal.
@@ -931,7 +953,7 @@ bool IsLoopbackName(const std::string& name) {
 
 bool IsIpLiteral(const std::string& name) {
     unsigned a = 0, b = 0, c = 0, d = 0;
-    if (std::sscanf(name.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
+    if (ParseIpv4(name, &a, &b, &c, &d)) {
         return true;
     }
     return name.find(':') != std::string::npos;
@@ -1998,4 +2020,3 @@ std::wstring TranslatePath(const wchar_t* path) {
 }
 
 }  // namespace blackwall::hle
-}  // namespace blackwall

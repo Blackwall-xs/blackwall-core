@@ -538,7 +538,7 @@ ID3D12Resource* MakeBuffer(ID3D12Device5* device, uint64_t bytes, D3D12_HEAP_TYP
 // count (the console's `clamp_ib`): an index past the end would make the
 // hardware read past the vertex buffer.
 bool ClampIndices(ID3D12Device5* device,
-                  const D3D12_RAYTRACING_GEOMETRY_TRIANGLES& tris,
+                  const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& tris,
                   uint32_t vertex_count,
                   GeometryUpload* out) {
     const DXGI_FORMAT format = tris.IndexFormat;
@@ -548,7 +548,7 @@ bool ClampIndices(ID3D12Device5* device,
         return true;  // a geometry without indices has nothing to clamp
     }
     const uint64_t bytes = static_cast<uint64_t>(tris.IndexCount) * index_bytes;
-    const uint64_t source = tris.IndexBuffer.StartAddress;
+    const uint64_t source = tris.IndexBuffer;
     if (!Readable(source, bytes)) {
         return false;
     }
@@ -589,7 +589,7 @@ bool ClampIndices(ID3D12Device5* device,
 // positions scrubbed out (the console's `copy_vb`): the hardware rejects a
 // structure whose positions are not finite.
 bool CopyVertices(ID3D12Device5* device,
-                  const D3D12_RAYTRACING_GEOMETRY_TRIANGLES& tris,
+                  const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& tris,
                   uint32_t vertex_count,
                   GeometryUpload* out) {
     const DXGI_FORMAT format = tris.VertexFormat;
@@ -723,7 +723,7 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
             if (geometry.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
                 continue;  // the host's procedural primitives are the title's own
             }
-            D3D12_RAYTRACING_GEOMETRY_TRIANGLES tris = geometry.Triangles;
+            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC tris = geometry.Triangles;
             tris.VertexFormat = HostVertexFormat(static_cast<uint32_t>(tris.VertexFormat));
             tris.IndexFormat = HostIndexFormat(static_cast<uint32_t>(tris.IndexFormat));
             const uint32_t vertex_count =
@@ -735,7 +735,7 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
                 const uint32_t index_bytes =
                     (tris.IndexFormat == DXGI_FORMAT_R32_UINT) ? 4u : 2u;
                 const uint64_t bytes = static_cast<uint64_t>(tris.IndexCount) * index_bytes;
-                if (!Readable(tris.IndexBuffer.StartAddress, bytes)) {
+                if (!Readable(tris.IndexBuffer, bytes)) {
                     return false;
                 }
                 uint32_t largest = 0;
@@ -743,19 +743,19 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
                     uint32_t value = 0;
                     if (index_bytes == 4u) {
                         value = reinterpret_cast<const uint32_t*>(
-                            reinterpret_cast<const void*>(tris.IndexBuffer.StartAddress))[k];
+                            reinterpret_cast<const void*>(tris.IndexBuffer))[k];
                     } else {
                         value = reinterpret_cast<const uint16_t*>(
-                            reinterpret_cast<const void*>(tris.IndexBuffer.StartAddress))[k];
+                            reinterpret_cast<const void*>(tris.IndexBuffer))[k];
                     }
                     if (value > largest) {
                         largest = value;
                     }
                 }
+                // The host's geometry description carries no base vertex
+                // location, so the clamped buffer holds the indices as they
+                // are.
                 count_vertices = largest + 1u;
-                if (tris.BaseVertexLocation != 0) {
-                    count_vertices += static_cast<uint32_t>(tris.BaseVertexLocation);
-                }
             }
             if (!CopyVertices(device, tris, count_vertices, &upload)) {
                 return false;
@@ -767,7 +767,7 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
                 tris.VertexBuffer.StartAddress = upload.vertex->GetGPUVirtualAddress();
             }
             if (upload.index) {
-                tris.IndexBuffer.StartAddress = upload.index->GetGPUVirtualAddress();
+                tris.IndexBuffer = upload.index->GetGPUVirtualAddress();
             }
             geometry.Triangles = tris;
         }
