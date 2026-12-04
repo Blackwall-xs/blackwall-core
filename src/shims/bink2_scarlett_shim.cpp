@@ -2,6 +2,7 @@
 #include "blackwall/middleware/bink2_abi.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -17,6 +18,8 @@ struct BinkStreamState {
     std::string path;
     uint32_t played_frames = 0;
     std::vector<uint8_t> frame_rgba;  // Width * Height * 4
+    std::vector<uint32_t> frame_offsets;  // Bit 0 = keyframe, bits [31:1] << 1 = byte offset
+    bool has_file_frames = false;
 };
 
 std::mutex g_mutex;
@@ -29,6 +32,67 @@ uint32_t ReadLe32(const uint8_t* p) {
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+}
+
+void DecodeYCbCr420ToRgba(
+    const uint8_t* y_plane,
+    const uint8_t* cb_plane,
+    const uint8_t* cr_plane,
+    uint32_t w,
+    uint32_t h,
+    std::vector<uint8_t>& out_rgba) {
+    out_rgba.resize(static_cast<size_t>(w) * h * 4ull);
+    const uint32_t cw = (w + 1u) / 2u;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const float Y = static_cast<float>(y_plane[static_cast<size_t>(y) * w + x]);
+            const size_t c_idx = static_cast<size_t>(y / 2u) * cw + (x / 2u);
+            const float Cb = static_cast<float>(cb_plane[c_idx]) - 128.0f;
+            const float Cr = static_cast<float>(cr_plane[c_idx]) - 128.0f;
+            const int r = static_cast<int>(std::lround(Y + 1.402f * Cr));
+            const int g = static_cast<int>(std::lround(Y - 0.344136f * Cb - 0.714136f * Cr));
+            const int b = static_cast<int>(std::lround(Y + 1.772f * Cb));
+            const size_t dst = (static_cast<size_t>(y) * w + x) * 4ull;
+            out_rgba[dst + 0] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+            out_rgba[dst + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+            out_rgba[dst + 2] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+            out_rgba[dst + 3] = 255u;
+        }
+    }
+}
+
+bool TryDecodeFileFrame(BinkStreamState& s) {
+    if (!s.has_file_frames || s.pub.FrameNum == 0 || s.pub.FrameNum > s.frame_offsets.size()) {
+        return false;
+    }
+    const size_t idx = static_cast<size_t>(s.pub.FrameNum - 1u);
+    const uint32_t raw_off = s.frame_offsets[idx] & ~1u;
+    if (raw_off < 44u) return false;
+    std::ifstream file(s.path, std::ios::binary);
+    if (!file.is_open()) return false;
+    file.seekg(static_cast<std::streamoff>(raw_off));
+    uint8_t tag[4] = {};
+    file.read(reinterpret_cast<char*>(tag), 4);
+    if (file.gcount() != 4) return false;
+
+    const uint32_t w = s.pub.Width;
+    const uint32_t h = s.pub.Height;
+    if (std::memcmp(tag, "Y420", 4) == 0) {
+        const size_t y_bytes = static_cast<size_t>(w) * h;
+        const size_t c_bytes = static_cast<size_t>((w + 1u) / 2u) * ((h + 1u) / 2u);
+        std::vector<uint8_t> buf(y_bytes + 2u * c_bytes);
+        file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        if (static_cast<size_t>(file.gcount()) != buf.size()) return false;
+        DecodeYCbCr420ToRgba(buf.data(), buf.data() + y_bytes, buf.data() + y_bytes + c_bytes, w, h, s.frame_rgba);
+        return true;
+    }
+    if (std::memcmp(tag, "RGBA", 4) == 0) {
+        const size_t rgba_bytes = static_cast<size_t>(w) * h * 4ull;
+        s.frame_rgba.resize(rgba_bytes);
+        file.read(reinterpret_cast<char*>(s.frame_rgba.data()), static_cast<std::streamsize>(rgba_bytes));
+        return static_cast<size_t>(file.gcount()) == rgba_bytes;
+    }
+    return false;
 }
 
 void SynthesizeFrame(BinkStreamState& s) {
@@ -97,6 +161,17 @@ BINK* BinkOpen(const char* name, uint32_t flags) {
                     state->pub.FrameRate = fps;
                     state->pub.FrameRateDiv = fps_div;
                 }
+                // Parse Bink frame offset table (Frames + 1 entries, bit 0 = keyframe).
+                if (state->pub.Frames > 0 && state->pub.Frames <= 65536u) {
+                    std::vector<uint32_t> table(state->pub.Frames + 1u);
+                    file.seekg(44);
+                    file.read(reinterpret_cast<char*>(table.data()),
+                              static_cast<std::streamsize>(table.size() * sizeof(uint32_t)));
+                    if (static_cast<size_t>(file.gcount()) == table.size() * sizeof(uint32_t)) {
+                        state->frame_offsets = std::move(table);
+                        state->has_file_frames = true;
+                    }
+                }
             }
         }
     }
@@ -122,7 +197,9 @@ int32_t BinkDoFrame(BINK* bnk) {
     if (it == g_streams.end()) return -1;
     auto& s = *it->second;
     if (!s.pub.Paused) {
-        SynthesizeFrame(s);
+        if (!TryDecodeFileFrame(s)) {
+            SynthesizeFrame(s);
+        }
         s.pub.LastFrameNum = s.pub.FrameNum;
         ++s.played_frames;
     }
