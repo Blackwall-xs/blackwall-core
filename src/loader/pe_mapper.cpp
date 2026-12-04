@@ -1,4 +1,5 @@
 #include "blackwall/loader/pe_mapper.h"
+#include "blackwall/loader/console_insn.h"
 
 #include "guest_modules.h"
 
@@ -103,12 +104,18 @@ std::string& GuestShimDirectory() {
 bool IsHleShimFilename(const std::string& lower_name) {
     static const char* const kShims[] = {
         "xgameruntime.dll",
+        "xmem.dll",
         "d3d12_xs.dll",
         "xg_xs.dll",
         "acphal.dll",
+        "xapu.dll",
+        "chad.dll",
+        "xboxbvhbuilder.dll",
         "gameinput.dll",
         "xaudio2_9.dll",
+        "dstorage.dll",
         "dstorage_xs.dll",
+        "xcrdapi.dll",
         "bink2scarlett.dll",
         "amd_fidelityfx_loader_xbox.dll",
         "amd_fidelityfx_upscaler_xbox.dll",
@@ -689,6 +696,10 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         VirtualProtect(mapped_base_ + sec.VirtualAddress, prot_size, prot, &old_prot);
     }
     FlushInstructionCache(GetCurrentProcess(), mapped_base_, size_of_image_);
+
+    // Install Zen 2 console CPU instruction emulator (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ)
+    // before executing guest TLS callbacks or entry point.
+    console_insn::InstallVectoredHandler();
 
     // 6. Execute TLS callbacks if present.
     if (options.run_tls_callbacks &&

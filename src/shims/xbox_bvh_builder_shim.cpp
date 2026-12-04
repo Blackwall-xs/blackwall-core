@@ -240,4 +240,122 @@ int32_t XboxBvhDestroy(uint64_t handle) {
     return -2;
 }
 
+// ===========================================================================
+// Retail MSVC x64 mangled XboxBvhBuilder C++ ABI (12 exports via .def)
+// Object layout in XboxBvhBuilder.dll is 24 bytes (3 pointers).
+// ===========================================================================
+struct XboxBvhObject {
+    void* device;
+    uint64_t flags;
+    uint64_t reserved;
+};
+
+struct XboxBuildInputsAbi {
+    uint32_t type;    // 0 = TLAS, 1 = BLAS
+    uint32_t flags;
+    uint32_t num_descs;
+    uint32_t descs_layout;
+    uint64_t ptr_or_va;
+};
+
+struct XboxPrebuildInfoAbi {
+    uint64_t result_data_max_size_in_bytes;
+    uint64_t scratch_data_size_in_bytes;
+    uint64_t update_scratch_data_size_in_bytes;
+};
+
+void* BwXboxBvhCtor(XboxBvhObject* self, void* device, bool rehydrate_only) {
+    if (self) {
+        self->device = device;
+        self->flags = rehydrate_only ? 1ull : 0ull;
+        self->reserved = 0;
+    }
+    return self;
+}
+
+void BwXboxBvhDtor(XboxBvhObject* self) {
+    if (self) {
+        std::memset(self, 0, sizeof(*self));
+    }
+}
+
+void BwXboxBvhSet64BitMortonCodes(XboxBvhObject* self, bool enable) {
+    if (self) {
+        if (enable) {
+            self->flags |= 2ull;
+        } else {
+            self->flags &= ~2ull;
+        }
+    }
+}
+
+void BwXboxBvhGetPrebuildInfoMangled(
+    XboxBvhObject* /*self*/,
+    const XboxBuildInputsAbi* inputs,
+    const void* /*stream_desc*/,
+    XboxPrebuildInfoAbi* out_info) {
+    if (!out_info) return;
+    const uint64_t n = (inputs && inputs->num_descs > 0) ? inputs->num_descs : 1u;
+    const uint32_t flags = inputs ? inputs->flags : 0u;
+    out_info->result_data_max_size_in_bytes = AlignUp(n * 512ull + 4096ull, 256ull);
+    out_info->scratch_data_size_in_bytes = AlignUp(n * 256ull + 4096ull, 256ull);
+    out_info->update_scratch_data_size_in_bytes =
+        (flags & D3D12XBOX_AS_BUILD_FLAG_ALLOW_UPDATE) ? AlignUp(n * 128ull + 2048ull, 256ull) : 0ull;
+}
+
+void BwXboxBvhBuildSingle(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    const void* /*desc*/,
+    uint32_t /*num_postbuild*/,
+    const void* /*postbuild*/) {}
+
+void BwXboxBvhBuildBatched2X(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    uint32_t /*num_descs*/,
+    const void* /*descs*/) {}
+
+void BwXboxBvhCopyAs(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    uint64_t /*dest_va*/,
+    uint64_t /*src_va*/,
+    uint32_t /*mode*/) {}
+
+int32_t BwXboxBvhRehydrateBatched2X(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    uint32_t /*num_descs*/,
+    const void* /*descs*/,
+    const uint64_t* /*src_vas*/) {
+    return 0;  // S_OK
+}
+
+int32_t BwXboxBvhRehydrateBatchedX(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    uint32_t /*num_descs*/,
+    const void* /*descs*/) {
+    return 0;  // S_OK
+}
+
+int32_t BwXboxBvhRehydrateX(
+    XboxBvhObject* /*self*/,
+    void* /*device*/,
+    const void* /*desc*/) {
+    return 0;  // S_OK
+}
+
+int32_t BwXboxBvhValidateRehydrate(
+    XboxBvhObject* /*self*/,
+    const void* /*desc*/) {
+    return 0;  // S_OK
+}
+
+void BwXboxBvhCpuValidateResultX(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    const void* /*desc*/) {}
+
 }  // extern "C"

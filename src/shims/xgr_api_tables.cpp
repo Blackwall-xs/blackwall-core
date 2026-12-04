@@ -4,6 +4,7 @@
 // followed by the listed methods, and every method takes the table as its
 // first argument.
 #include "xgr_api_tables.h"
+#include "xgr_task_queue.h"
 
 #include "blackwall/gdk/xgameruntime_abi.h"
 
@@ -53,6 +54,27 @@ constexpr Guid kApiGameEvent = {0xBBFBDCC7u, 0xBFE7u, 0x409Bu, {0xA5, 0xCA, 0xED
 // XPackage, and the latest of the interface ids its console object answers.
 constexpr Guid kApiPackage = {0xAF406016u, 0xE850u, 0x4AA8u, {0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E}};
 constexpr Guid kIidPackageLater = {0xF92D8712u, 0x2B27u, 0x4D8Au, {0xBF, 0x01, 0x11, 0xA6, 0xF8, 0xE3, 0xEB, 0x42}};
+
+// Tier 1 QueryApiImpl areas ported from mandy-main (XStore, XGameUI, XPersistentLocalStorage, XDisplay, XSpeech)
+constexpr Guid kApiStore = {0x0DD112ACu, 0x7C24u, 0x448Cu, {0xB9, 0x2B, 0x39, 0x60, 0xFB, 0x5B, 0xD3, 0x0C}};
+constexpr Guid kIidStore2026 = {0xB09D803Cu, 0x2414u, 0x4A05u, {0x82, 0xC6, 0x66, 0xDF, 0xDC, 0x9E, 0x9A, 0x44}};
+constexpr Guid kIidStoreDurables = {0x2D42FEA5u, 0xE71Du, 0x4B76u, {0x97, 0xCD, 0xC5, 0x0A, 0xFB, 0xB3, 0xAE, 0x5D}};
+
+constexpr Guid kApiGameUi = {0xDFCD4649u, 0x4FF8u, 0x4043u, {0xBA, 0x07, 0x35, 0xD6, 0x07, 0xDF, 0x98, 0xB0}};
+constexpr Guid kIidGameUi2026 = {0xEAF669DFu, 0x5542u, 0x4590u, {0x99, 0xA3, 0x8D, 0xC0, 0x61, 0xF8, 0x37, 0xCC}};
+
+constexpr Guid kApiStorage = {0xF4FAF4D4u, 0x2D04u, 0x4FCEu, {0xB3, 0xE0, 0x47, 0x4A, 0x71, 0x3A, 0x3E, 0x84}};
+constexpr Guid kIidStorage = {0xD29411DFu, 0x0794u, 0x4553u, {0x8B, 0x27, 0x95, 0xFC, 0x02, 0xD0, 0xF7, 0x5D}};
+constexpr Guid kIidStorage2026 = {0x41A4E10Cu, 0x5A7Eu, 0x41D9u, {0x8C, 0x37, 0x37, 0xBD, 0xE6, 0x2A, 0x07, 0xD6}};
+
+constexpr Guid kApiHdr = {0x03F0FE74u, 0xFDD9u, 0x4E5Cu, {0xB6, 0x30, 0xF9, 0x33, 0x9C, 0x47, 0xAC, 0xC5}};
+constexpr Guid kIidHdr = {0x35F07670u, 0x706Eu, 0x4BFBu, {0x94, 0x76, 0x09, 0x07, 0x98, 0xC5, 0xEB, 0xF3}};
+constexpr Guid kApiShell = {0x1B339674u, 0x328Du, 0x4283u, {0xA2, 0x00, 0x31, 0x71, 0xF1, 0x8D, 0x36, 0x39}};
+constexpr Guid kApiCapture = {0xA4F1AEE2u, 0x4BF1u, 0x4485u, {0xB0, 0x08, 0xA7, 0xC2, 0x6D, 0x52, 0xAC, 0x27}};
+constexpr Guid kIidCapture2026 = {0x22E672D7u, 0xB4E3u, 0x406Cu, {0xBD, 0x50, 0x8F, 0x0D, 0x25, 0x23, 0x6F, 0x9E}};
+
+constexpr Guid kApiSpeech = {0x3E241977u, 0x6237u, 0x41E9u, {0x85, 0x59, 0x10, 0x2C, 0x2D, 0x99, 0x83, 0xF1}};
+constexpr Guid kIidSpeech = {0xD722B373u, 0x8C4Du, 0x4692u, {0x9E, 0x51, 0xD6, 0xAD, 0x9B, 0x37, 0xAA, 0x7D}};
 
 constexpr XGameResult kNoInterface = static_cast<XGameResult>(0x80004002u);
 constexpr XGameResult kNotImplemented = static_cast<XGameResult>(0x80004001u);
@@ -793,6 +815,359 @@ std::array<Slot, kPackageSlots> MakePackageVtbl(std::index_sequence<I...>) {
 }
 const std::array<Slot, kPackageSlots> kPackageVtbl = MakePackageVtbl(std::make_index_sequence<kPackageSlots>{});
 
+// ===========================================================================
+// XStore ({0DD112AC}) — offline licensed title, 0 DLC/consumables
+// ===========================================================================
+struct XStoreGameLicense {
+    char skuStoreId[18];
+    bool isActive;
+    bool isTrialOwnedByThisUser;
+    bool isDiscLicense;
+    bool isTrial;
+    uint32_t trialTimeRemainingInSeconds;
+    char trialUniqueId[64];
+    int64_t expirationDate;
+};
+
+static std::atomic<uint64_t> g_next_store_handle{0x57000001ull};
+static std::atomic<uint64_t> g_next_reg_token{0x99000001ull};
+
+XGameResult CopyHleAsyncResult(XAsyncBlock* async, size_t buffer_size, void* buffer, size_t* used) {
+    if (!async || !buffer) return XGR_E_INVALIDARG;
+    const XGameResult status = XAsyncGetStatus(async, true);
+    if (status != XGR_S_OK) return status;
+    auto st = ::xgr::GetHleAsyncState(async);
+    if (!st) return XGR_E_FAIL;
+    std::lock_guard<std::mutex> lock(st->mutex);
+    const size_t n = st->result_payload.size();
+    if (used) *used = n;
+    if (buffer_size < n) return kInsufficientBuffer;
+    if (n > 0) std::memcpy(buffer, st->result_payload.data(), n);
+    ::xgr::ReleaseHleAsyncResult(async);
+    return XGR_S_OK;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK StoreCreateContext(void*, void* /*user*/, void** out_ctx) {
+    if (!out_ctx) return XGR_E_INVALIDARG;
+    *out_ctx = reinterpret_cast<void*>(static_cast<uintptr_t>(g_next_store_handle.fetch_add(1)));
+    return XGR_S_OK;
+}
+void BLACKWALL_GDK_CALLBACK StoreCloseHandle(void*, void*) {}
+XGameResult BLACKWALL_GDK_CALLBACK StoreCompleteEmptyAsync(void*, void* /*ctx*/, XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    return ::xgr::BeginHleAsync(async, [](::xgr::HleAsyncState* st) { ::xgr::CompleteHleAsync(st, XGR_S_OK, 0); });
+}
+XGameResult BLACKWALL_GDK_CALLBACK StoreQueryProductsAsync(
+    void*, void* /*ctx*/, uint32_t, const char*, uint32_t, uint32_t, XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    return ::xgr::BeginHleAsync(async, [](::xgr::HleAsyncState* st) {
+        void* h = reinterpret_cast<void*>(static_cast<uintptr_t>(g_next_store_handle.fetch_add(1)));
+        st->result_payload.resize(sizeof(void*));
+        std::memcpy(st->result_payload.data(), &h, sizeof(void*));
+        ::xgr::CompleteHleAsync(st, XGR_S_OK, sizeof(void*));
+    });
+}
+XGameResult BLACKWALL_GDK_CALLBACK StoreQueryResult(void*, XAsyncBlock* async, void** out_handle) {
+    if (!async || !out_handle) return XGR_E_INVALIDARG;
+    *out_handle = nullptr;
+    size_t used = 0;
+    return CopyHleAsyncResult(async, sizeof(void*), out_handle, &used);
+}
+XGameResult BLACKWALL_GDK_CALLBACK StoreEnumerateProducts(void*, void*, void*, void*) { return XGR_S_OK; }
+bool BLACKWALL_GDK_CALLBACK StoreHasMorePages(void*, void*) { return false; }
+bool BLACKWALL_GDK_CALLBACK StoreIsLicenseValid(void*, void*) { return true; }
+XGameResult BLACKWALL_GDK_CALLBACK StoreGameLicenseAsync(void*, void* /*ctx*/, XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    return ::xgr::BeginHleAsync(async, [](::xgr::HleAsyncState* st) {
+        st->result_payload.resize(sizeof(XStoreGameLicense));
+        auto* lic = reinterpret_cast<XStoreGameLicense*>(st->result_payload.data());
+        std::memset(lic, 0, sizeof(*lic));
+        std::snprintf(lic->skuStoreId, sizeof(lic->skuStoreId), "0001");
+        lic->isActive = true;
+        lic->expirationDate = 0x7FFFFFFF00000000ll;
+        ::xgr::CompleteHleAsync(st, XGR_S_OK, sizeof(XStoreGameLicense));
+    });
+}
+XGameResult BLACKWALL_GDK_CALLBACK StoreGameLicenseResult(void*, XAsyncBlock* async, XStoreGameLicense* out_lic) {
+    if (!async || !out_lic) return XGR_E_INVALIDARG;
+    size_t used = 0;
+    return CopyHleAsyncResult(async, sizeof(*out_lic), out_lic, &used);
+}
+XGameResult BLACKWALL_GDK_CALLBACK StoreLicenseAsync(void*, void*, const char*, XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    return ::xgr::BeginHleAsync(async, [](::xgr::HleAsyncState* st) {
+        void* h = reinterpret_cast<void*>(static_cast<uintptr_t>(g_next_store_handle.fetch_add(1)));
+        st->result_payload.resize(sizeof(void*));
+        std::memcpy(st->result_payload.data(), &h, sizeof(void*));
+        ::xgr::CompleteHleAsync(st, XGR_S_OK, sizeof(void*));
+    });
+}
+XGameResult BLACKWALL_GDK_CALLBACK StoreCountResult(void*, XAsyncBlock* async, uint32_t* out_count) {
+    if (!async || !out_count) return XGR_E_INVALIDARG;
+    *out_count = 0;
+    return XAsyncGetStatus(async, true);
+}
+XGameResult BLACKWALL_GDK_CALLBACK StoreStatusResult(void*, XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    return XAsyncGetStatus(async, true);
+}
+XGameResult BLACKWALL_GDK_CALLBACK StoreRegisterEvent(
+    void*, void*, XTaskQueueHandle, void*, void*, uint64_t* out_token) {
+    if (!out_token) return XGR_E_INVALIDARG;
+    *out_token = g_next_reg_token.fetch_add(1);
+    return XGR_S_OK;
+}
+bool BLACKWALL_GDK_CALLBACK StoreUnregisterEvent(void*, void*, uint64_t, bool) { return true; }
+XGameResult BLACKWALL_GDK_CALLBACK StoreGetPackageId(void*, const char*, size_t sz, char* out_id) {
+    constexpr char kId[] = "Blackwall.Title_1.0.0.0_x64__8wekyb3d8bbwe";
+    if (!out_id || sz < sizeof(kId)) return kInsufficientBuffer;
+    std::memcpy(out_id, kId, sizeof(kId));
+    return XGR_S_OK;
+}
+
+std::array<Slot, 77> BuildStoreVtbl() {
+    std::array<Slot, 77> t{};
+    t[0] = reinterpret_cast<Slot>(&TableQueryInterface);
+    t[1] = reinterpret_cast<Slot>(&TableAddRef);
+    t[2] = reinterpret_cast<Slot>(&TableRelease);
+    for (size_t i = 3; i < t.size(); ++i) t[i] = reinterpret_cast<Slot>(&StoreStatusResult);
+    t[3] = reinterpret_cast<Slot>(&StoreCreateContext);
+    t[4] = reinterpret_cast<Slot>(&StoreCloseHandle);
+    t[5] = reinterpret_cast<Slot>(&StoreQueryProductsAsync);
+    t[6] = reinterpret_cast<Slot>(&StoreQueryResult);
+    t[9] = reinterpret_cast<Slot>(&StoreQueryProductsAsync);
+    t[10] = reinterpret_cast<Slot>(&StoreQueryResult);
+    t[15] = reinterpret_cast<Slot>(&StoreEnumerateProducts);
+    t[16] = reinterpret_cast<Slot>(&StoreHasMorePages);
+    t[17] = reinterpret_cast<Slot>(&StoreCompleteEmptyAsync);
+    t[18] = reinterpret_cast<Slot>(&StoreQueryResult);
+    t[19] = reinterpret_cast<Slot>(&StoreCloseHandle);
+    t[20] = reinterpret_cast<Slot>(&StoreLicenseAsync);
+    t[21] = reinterpret_cast<Slot>(&StoreQueryResult);
+    t[22] = reinterpret_cast<Slot>(&StoreIsLicenseValid);
+    t[23] = reinterpret_cast<Slot>(&StoreCloseHandle);
+    t[28] = reinterpret_cast<Slot>(&StoreGameLicenseAsync);
+    t[29] = reinterpret_cast<Slot>(&StoreGameLicenseResult);
+    t[33] = reinterpret_cast<Slot>(&StoreCompleteEmptyAsync);
+    t[34] = reinterpret_cast<Slot>(&StoreCountResult);
+    t[35] = reinterpret_cast<Slot>(&StoreCompleteEmptyAsync);
+    t[36] = reinterpret_cast<Slot>(&StoreCountResult);
+    t[49] = reinterpret_cast<Slot>(&StoreCompleteEmptyAsync);
+    t[50] = reinterpret_cast<Slot>(&StoreStatusResult);
+    t[53] = reinterpret_cast<Slot>(&StoreCompleteEmptyAsync);
+    t[54] = reinterpret_cast<Slot>(&StoreStatusResult);
+    t[55] = reinterpret_cast<Slot>(&StoreCompleteEmptyAsync);
+    t[56] = reinterpret_cast<Slot>(&StoreCountResult);
+    t[65] = reinterpret_cast<Slot>(&StoreGetPackageId);
+    t[66] = reinterpret_cast<Slot>(&StoreRegisterEvent);
+    t[67] = reinterpret_cast<Slot>(&StoreUnregisterEvent);
+    t[68] = reinterpret_cast<Slot>(&StoreRegisterEvent);
+    t[69] = reinterpret_cast<Slot>(&StoreUnregisterEvent);
+    t[71] = reinterpret_cast<Slot>(&StoreLicenseAsync);
+    t[72] = reinterpret_cast<Slot>(&StoreQueryResult);
+    t[75] = reinterpret_cast<Slot>(&StoreCompleteEmptyAsync);
+    t[76] = reinterpret_cast<Slot>(&StoreStatusResult);
+    return t;
+}
+const std::array<Slot, 77> kStoreVtbl = BuildStoreVtbl();
+
+// ===========================================================================
+// XGameUI ({DFCD4649}) — offline system dialogs
+// ===========================================================================
+XGameResult BLACKWALL_GDK_CALLBACK GameUiProfileCardAsync(void*, XAsyncBlock* async, XUserHandle, uint64_t) {
+    if (!async) return XGR_E_INVALIDARG;
+    return ::xgr::BeginHleAsync(async, [](::xgr::HleAsyncState* st) { ::xgr::CompleteHleAsync(st, XGR_S_OK, 0); });
+}
+XGameResult BLACKWALL_GDK_CALLBACK GameUiSimpleResult(void*, XAsyncBlock* async) {
+    return async ? XAsyncGetStatus(async, true) : XGR_E_INVALIDARG;
+}
+XGameResult BLACKWALL_GDK_CALLBACK GameUiTextEntryAsync(
+    void*, XAsyncBlock* async, const char*, const char*, const char* defaultText, uint32_t, uint32_t) {
+    if (!async) return XGR_E_INVALIDARG;
+    std::string text = defaultText ? defaultText : "";
+    return ::xgr::BeginHleAsync(async, [text](::xgr::HleAsyncState* st) {
+        st->result_payload.assign(text.begin(), text.end());
+        st->result_payload.push_back('\0');
+        ::xgr::CompleteHleAsync(st, XGR_S_OK, st->result_payload.size());
+    });
+}
+XGameResult BLACKWALL_GDK_CALLBACK GameUiTextEntrySize(void*, XAsyncBlock* async, uint32_t* out_size) {
+    if (!async || !out_size) return XGR_E_INVALIDARG;
+    size_t sz = 0;
+    const XGameResult hr = XAsyncGetResultSize(async, &sz);
+    *out_size = static_cast<uint32_t>(sz);
+    return hr;
+}
+XGameResult BLACKWALL_GDK_CALLBACK GameUiTextEntryResult(
+    void*, XAsyncBlock* async, uint32_t buf_size, char* out_buf, uint32_t* out_used) {
+    if (!async || !out_buf) return XGR_E_INVALIDARG;
+    size_t used = 0;
+    const XGameResult hr = CopyHleAsyncResult(async, buf_size, out_buf, &used);
+    if (out_used) *out_used = static_cast<uint32_t>(used);
+    return hr;
+}
+
+std::array<Slot, 20> BuildGameUiVtbl() {
+    std::array<Slot, 20> t{};
+    t[0] = reinterpret_cast<Slot>(&TableQueryInterface);
+    t[1] = reinterpret_cast<Slot>(&TableAddRef);
+    t[2] = reinterpret_cast<Slot>(&TableRelease);
+    for (size_t i = 3; i < t.size(); ++i) t[i] = reinterpret_cast<Slot>(&GameUiSimpleResult);
+    t[7] = reinterpret_cast<Slot>(&GameUiProfileCardAsync);
+    t[8] = reinterpret_cast<Slot>(&GameUiSimpleResult);
+    t[17] = reinterpret_cast<Slot>(&GameUiTextEntryAsync);
+    t[18] = reinterpret_cast<Slot>(&GameUiTextEntrySize);
+    t[19] = reinterpret_cast<Slot>(&GameUiTextEntryResult);
+    return t;
+}
+const std::array<Slot, 20> kGameUiVtbl = BuildGameUiVtbl();
+
+// ===========================================================================
+// XPersistentLocalStorage ({F4FAF4D4}) — local persistent scratch dir
+// ===========================================================================
+struct XPersistentLocalStorageSpaceInfo {
+    uint64_t availableFreeBytes;
+    uint64_t totalFreeBytes;
+    uint64_t usedBytes;
+    uint64_t totalBytes;
+};
+
+static std::string GetPlsPath() {
+    const char* env = std::getenv("BLACKWALL_SAVE_ROOT");
+    if (env && env[0] != '\0') return std::string(env) + "\\pls";
+    const char* tmp = std::getenv("TEMP");
+    return std::string(tmp ? tmp : ".") + "\\blackwall_pls";
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PlsPathSize(void*, size_t* out_size) {
+    if (!out_size) return XGR_E_INVALIDARG;
+    *out_size = GetPlsPath().size() + 1u;
+    return XGR_S_OK;
+}
+XGameResult BLACKWALL_GDK_CALLBACK PlsPath(void*, size_t buf_size, char* out_buf, size_t* out_used) {
+    const std::string p = GetPlsPath();
+    if (!out_buf || buf_size < p.size() + 1u) return kInsufficientBuffer;
+    std::memcpy(out_buf, p.c_str(), p.size() + 1u);
+    if (out_used) *out_used = p.size() + 1u;
+    return XGR_S_OK;
+}
+XGameResult BLACKWALL_GDK_CALLBACK PlsSpaceInfo(void*, XPersistentLocalStorageSpaceInfo* out_info) {
+    if (!out_info) return XGR_E_INVALIDARG;
+    constexpr uint64_t kCap = 2ull * 1024ull * 1024ull * 1024ull;
+    out_info->availableFreeBytes = kCap;
+    out_info->totalFreeBytes = kCap;
+    out_info->usedBytes = 0;
+    out_info->totalBytes = kCap;
+    return XGR_S_OK;
+}
+XGameResult BLACKWALL_GDK_CALLBACK PlsPromptSpaceAsync(void*, uint64_t, XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    return ::xgr::BeginHleAsync(async, [](::xgr::HleAsyncState* st) { ::xgr::CompleteHleAsync(st, XGR_S_OK, 0); });
+}
+XGameResult BLACKWALL_GDK_CALLBACK PlsPromptSpaceResult(void*, XAsyncBlock* async) {
+    return async ? XAsyncGetStatus(async, true) : XGR_E_INVALIDARG;
+}
+
+const Slot kStorageVtbl[8] = {
+    reinterpret_cast<Slot>(&TableQueryInterface),
+    reinterpret_cast<Slot>(&TableAddRef),
+    reinterpret_cast<Slot>(&TableRelease),
+    reinterpret_cast<Slot>(&PlsPathSize),
+    reinterpret_cast<Slot>(&PlsPath),
+    reinterpret_cast<Slot>(&PlsSpaceInfo),
+    reinterpret_cast<Slot>(&PlsPromptSpaceAsync),
+    reinterpret_cast<Slot>(&PlsPromptSpaceResult),
+};
+
+// ===========================================================================
+// XDisplay (HDR {03F0FE74}, Shell {1B339674}, Capture {A4F1AEE2})
+// ===========================================================================
+int32_t BLACKWALL_GDK_CALLBACK DisplayTryEnableHdr(void*, uint32_t* out_result, void* out_meta) {
+    if (out_result) *out_result = 0u;  // SDR
+    (void)out_meta;
+    return XGR_S_OK;
+}
+XGameResult BLACKWALL_GDK_CALLBACK DisplayLaunchUri(void*, XUserHandle, const char*) { return XGR_S_OK; }
+XGameResult BLACKWALL_GDK_CALLBACK DisplayAcquireDeferral(void*, void** out_def) {
+    if (!out_def) return XGR_E_INVALIDARG;
+    *out_def = reinterpret_cast<void*>(static_cast<uintptr_t>(g_next_store_handle.fetch_add(1)));
+    return XGR_S_OK;
+}
+void BLACKWALL_GDK_CALLBACK DisplayCloseDeferral(void*, void*) {}
+XGameResult BLACKWALL_GDK_CALLBACK DisplayTakeScreenshot(void*, const char*) { return XGR_S_OK; }
+
+const Slot kHdrVtbl[5] = {
+    reinterpret_cast<Slot>(&TableQueryInterface),
+    reinterpret_cast<Slot>(&TableAddRef),
+    reinterpret_cast<Slot>(&TableRelease),
+    reinterpret_cast<Slot>(&DisplayTryEnableHdr),
+    reinterpret_cast<Slot>(&DisplayTryEnableHdr),
+};
+const Slot kShellVtbl[6] = {
+    reinterpret_cast<Slot>(&TableQueryInterface),
+    reinterpret_cast<Slot>(&TableAddRef),
+    reinterpret_cast<Slot>(&TableRelease),
+    reinterpret_cast<Slot>(&DisplayLaunchUri),
+    reinterpret_cast<Slot>(&DisplayAcquireDeferral),
+    reinterpret_cast<Slot>(&DisplayCloseDeferral),
+};
+const Slot kCaptureVtbl[6] = {
+    reinterpret_cast<Slot>(&TableQueryInterface),
+    reinterpret_cast<Slot>(&TableAddRef),
+    reinterpret_cast<Slot>(&TableRelease),
+    reinterpret_cast<Slot>(&DisplayTakeScreenshot),
+    reinterpret_cast<Slot>(&DisplayTakeScreenshot),
+    reinterpret_cast<Slot>(&DisplayTakeScreenshot),
+};
+
+// ===========================================================================
+// XSpeechSynthesizer ({3E241977}) — offline silent PCM stream
+// ===========================================================================
+XGameResult BLACKWALL_GDK_CALLBACK SpeechEnumerateVoices(void*, void*, void*) { return XGR_S_OK; }
+XGameResult BLACKWALL_GDK_CALLBACK SpeechCreate(void*, void** out_handle) {
+    if (!out_handle) return XGR_E_INVALIDARG;
+    *out_handle = reinterpret_cast<void*>(static_cast<uintptr_t>(g_next_store_handle.fetch_add(1)));
+    return XGR_S_OK;
+}
+XGameResult BLACKWALL_GDK_CALLBACK SpeechClose(void*, void*) { return XGR_S_OK; }
+XGameResult BLACKWALL_GDK_CALLBACK SpeechSetVoice(void*, void*, const char*) { return XGR_S_OK; }
+XGameResult BLACKWALL_GDK_CALLBACK SpeechCreateStream(void*, void*, const char*, void** out_stream) {
+    if (!out_stream) return XGR_E_INVALIDARG;
+    *out_stream = reinterpret_cast<void*>(static_cast<uintptr_t>(g_next_store_handle.fetch_add(1)));
+    return XGR_S_OK;
+}
+XGameResult BLACKWALL_GDK_CALLBACK SpeechStreamSize(void*, void*, size_t* out_size) {
+    if (!out_size) return XGR_E_INVALIDARG;
+    *out_size = 44u;  // Minimal silent WAV header
+    return XGR_S_OK;
+}
+XGameResult BLACKWALL_GDK_CALLBACK SpeechStreamData(void*, void*, size_t buf_size, void* out_buf, size_t* out_used) {
+    if (!out_buf || buf_size < 44u) return kInsufficientBuffer;
+    std::memset(out_buf, 0, 44u);
+    if (out_used) *out_used = 44u;
+    return XGR_S_OK;
+}
+
+std::array<Slot, 22> BuildSpeechVtbl() {
+    std::array<Slot, 22> t{};
+    t[0] = reinterpret_cast<Slot>(&TableQueryInterface);
+    t[1] = reinterpret_cast<Slot>(&TableAddRef);
+    t[2] = reinterpret_cast<Slot>(&TableRelease);
+    for (size_t i = 3; i < t.size(); ++i) t[i] = reinterpret_cast<Slot>(&SpeechClose);
+    t[8] = reinterpret_cast<Slot>(&SpeechEnumerateVoices);
+    t[9] = reinterpret_cast<Slot>(&SpeechCreate);
+    t[10] = reinterpret_cast<Slot>(&SpeechClose);
+    t[11] = reinterpret_cast<Slot>(&SpeechSetVoice);
+    t[12] = reinterpret_cast<Slot>(&SpeechSetVoice);
+    t[13] = reinterpret_cast<Slot>(&SpeechCreateStream);
+    t[14] = reinterpret_cast<Slot>(&SpeechClose);
+    t[15] = reinterpret_cast<Slot>(&SpeechStreamSize);
+    t[16] = reinterpret_cast<Slot>(&SpeechStreamData);
+    t[21] = reinterpret_cast<Slot>(&SpeechCreateStream);
+    return t;
+}
+const std::array<Slot, 22> kSpeechVtbl = BuildSpeechVtbl();
+
 // Discovery table for API ids nothing implements, enabled with
 // BLACKWALL_XGR_DISCOVER=1: every method logs its slot and first arguments
 // and fails, so a trace shows which slots a title uses.
@@ -846,6 +1221,17 @@ const Slot* FindVtbl(const void* api_id, const void* riid, Guid* iid) {
     if (Equal(api_id, kApiFeature)) return main ? kFeatureVtbl : nullptr;
     if (Equal(api_id, kApiGameEvent)) return main ? kGameEventVtbl : nullptr;
     if (Equal(api_id, kApiPackage)) return main || Equal(riid, kIidPackageLater) ? kPackageVtbl.data() : nullptr;
+    if (Equal(api_id, kApiStore)) {
+        return (main || Equal(riid, kIidStore2026) || Equal(riid, kIidStoreDurables)) ? kStoreVtbl.data() : nullptr;
+    }
+    if (Equal(api_id, kApiGameUi)) return (main || Equal(riid, kIidGameUi2026)) ? kGameUiVtbl.data() : nullptr;
+    if (Equal(api_id, kApiStorage)) {
+        return (main || Equal(riid, kIidStorage) || Equal(riid, kIidStorage2026)) ? kStorageVtbl : nullptr;
+    }
+    if (Equal(api_id, kApiHdr)) return (main || Equal(riid, kIidHdr)) ? kHdrVtbl : nullptr;
+    if (Equal(api_id, kApiShell)) return main ? kShellVtbl : nullptr;
+    if (Equal(api_id, kApiCapture)) return (main || Equal(riid, kIidCapture2026)) ? kCaptureVtbl : nullptr;
+    if (Equal(api_id, kApiSpeech)) return (main || Equal(riid, kIidSpeech)) ? kSpeechVtbl.data() : nullptr;
     // An API nothing implements: titles ask for it by a later interface id
     // as often as by its own.
     return DiscoveryEnabled() ? kDiscoveryVtbl.data() : nullptr;

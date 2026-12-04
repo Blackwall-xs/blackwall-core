@@ -17,6 +17,7 @@ add_library(blackwall_core STATIC
     src/loader/stub_thunk.cpp
     src/loader/package_vfs.cpp
     src/loader/xvd_container.cpp
+    src/loader/console_insn.cpp
     src/kernel/xmemory.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
@@ -85,6 +86,16 @@ set_target_properties(AcpHal PROPERTIES PREFIX "" OUTPUT_NAME "AcpHal")
 target_link_libraries(AcpHal PRIVATE blackwall_core)
 target_compile_definitions(AcpHal PRIVATE BLACKWALL_BUILDING_ACPHAL=1)
 
+add_library(xapu SHARED src/shims/xapu_shim.cpp)
+set_target_properties(xapu PROPERTIES PREFIX "" OUTPUT_NAME "xapu")
+target_link_libraries(xapu PRIVATE blackwall_core)
+target_compile_definitions(xapu PRIVATE BLACKWALL_BUILDING_XAPU=1)
+
+add_library(chad SHARED src/shims/chad_shim.cpp)
+set_target_properties(chad PROPERTIES PREFIX "" OUTPUT_NAME "chad")
+target_link_libraries(chad PRIVATE blackwall_core)
+target_compile_definitions(chad PRIVATE BLACKWALL_BUILDING_CHAD=1)
+
 add_library(xgameruntime SHARED
     src/shims/xgameruntime_shim.cpp
     src/shims/xgr_api_tables.cpp
@@ -93,10 +104,14 @@ set_target_properties(xgameruntime PROPERTIES PREFIX "" OUTPUT_NAME "xgameruntim
 target_link_libraries(xgameruntime PRIVATE blackwall_core)
 target_compile_definitions(xgameruntime PRIVATE BLACKWALL_BUILDING_XGAMERUNTIME=1)
 
-add_library(XboxBvhBuilder SHARED src/shims/xbox_bvh_builder_shim.cpp)
+add_library(XboxBvhBuilder SHARED src/shims/xbox_bvh_builder_shim.cpp src/shims/xbox_bvh_builder.def)
 set_target_properties(XboxBvhBuilder PROPERTIES PREFIX "" OUTPUT_NAME "XboxBvhBuilder")
 target_link_libraries(XboxBvhBuilder PRIVATE blackwall_core)
 target_compile_definitions(XboxBvhBuilder PRIVATE BLACKWALL_BUILDING_XBOX_BVH=1)
+
+add_library(xmem SHARED src/shims/xmem_shim.cpp src/shims/xmem.def)
+set_target_properties(xmem PROPERTIES PREFIX "" OUTPUT_NAME "xmem")
+target_link_libraries(xmem PRIVATE blackwall_core xgameruntime)
 
 add_library(dstorage SHARED src/shims/dstorage_shim.cpp)
 set_target_properties(dstorage PROPERTIES PREFIX "" OUTPUT_NAME "dstorage")
@@ -155,6 +170,9 @@ add_dependencies(blackwall
     d3d12_xs
     xg_xs
     AcpHal
+    xapu
+    chad
+    xmem
     xgameruntime
     XboxBvhBuilder
     dstorage
@@ -357,6 +375,10 @@ target_link_libraries(test_middleware_net PRIVATE
 
 blackwall_add_test(test_scarlett_arena_e2e tests/test_scarlett_arena_e2e.cpp)
 target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
+
+blackwall_add_test(test_tier12_parity tests/test_tier12_parity.cpp)
+target_link_libraries(test_tier12_parity PRIVATE xgameruntime xg_xs xapu chad)
+add_dependencies(test_tier12_parity xmem XboxBvhBuilder)
 add_dependencies(test_scarlett_arena_e2e
     scarlett_arena
     xgameruntime

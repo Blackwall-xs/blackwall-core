@@ -692,6 +692,66 @@ typedef struct XMEM_TITLE_MEMORY_INFO {
 
 BLACKWALL_XGR_API XGameResult XMemGetTitleMemoryInfo(
     XMEM_TITLE_MEMORY_INFO* pOutInfo);
+
+// Console xmem.dll exact ABI (64 KiB physical page table, query, working set, transfer)
+typedef struct XMEM_MEMORY_BASIC_INFORMATION {
+    void* BaseAddress;
+    void* AllocationBase;
+    uint32_t AllocationProtect;
+    uint16_t PartitionId;
+    uint16_t Reserved0;
+    size_t RegionSize;
+    uint32_t State;
+    uint32_t Protect;
+    uint32_t Type;
+    uint32_t Reserved1;
+    uint64_t XMemFlags;
+    uint32_t TagCode;
+    uint8_t Tag[4];
+} XMEM_MEMORY_BASIC_INFORMATION;
+
+typedef struct XMEM_WORKING_SET_STATISTICS {
+    size_t TitleLimit;
+    size_t TitleUsed;
+    size_t ToolsLimit;
+    size_t ToolsUsed;
+    uint32_t StackUsed;
+    uint32_t PhysicalPages;
+    size_t GpuOptimalLimit;
+    size_t GpuOptimalUsed;
+    size_t ToolsGpuOptimalLimit;
+    size_t ToolsGpuOptimalUsed;
+    uint32_t KernelPoolUsed;
+    uint32_t KernelPoolLimit;
+} XMEM_WORKING_SET_STATISTICS;
+
+BLACKWALL_XGR_API int32_t XMemAllocatePhysicalPages(
+    uint64_t dwXMemFlags,
+    size_t* pNumberOfPages,
+    size_t* pPageArray);
+BLACKWALL_XGR_API int32_t XMemFreePhysicalPages(
+    size_t numberOfPages,
+    const size_t* pPageArray);
+BLACKWALL_XGR_API void* XMemMapPhysicalPages(
+    void* lpAddress,
+    size_t numberOfPages,
+    const size_t* pPageArray);
+BLACKWALL_XGR_API int32_t XMemMapPhysicalPagesScatter(
+    void* const* lpAddresses,
+    size_t numberOfPages,
+    const size_t* pPageArray);
+BLACKWALL_XGR_API int32_t XMemVirtualQuery(
+    void* hProcess,
+    const void* lpAddress,
+    XMEM_MEMORY_BASIC_INFORMATION* lpBuffer);
+BLACKWALL_XGR_API int32_t XMemGetWorkingSetStatistics(
+    uint32_t dwWhich,
+    XMEM_WORKING_SET_STATISTICS* lpStats);
+BLACKWALL_XGR_API int32_t XMemTransferMemory(
+    uint32_t dwKind,
+    size_t dwSize);
+BLACKWALL_XGR_API int32_t XMemIsToolsMemAvailable(void);
+
 BLACKWALL_XGR_API uint32_t XThreadGetCurrentThreadId(void);
 
 // ---------------------------------------------------------------------------
@@ -708,6 +768,24 @@ BLACKWALL_XGR_API XGameResult XGameGetXboxTitleId(uint32_t* titleId);
 BLACKWALL_XGR_API void XErrorReport(XGameResult hr, const char* msg);
 BLACKWALL_XGR_API XGameResult InitializeApiImpl(uint32_t build, uint32_t revision);
 BLACKWALL_XGR_API XGameResult InitializeApiImplEx(uint32_t build, uint32_t revision, uint64_t flags);
+BLACKWALL_XGR_API XGameResult InitializeApiImplEx2(
+    uint32_t build,
+    uint32_t revision,
+    uint64_t flags,
+    const void* options);
+
+// App lifecycle notifications (api-ms-win-core-psm-appnotify)
+typedef void(BLACKWALL_GDK_CALLBACK AppStateChangeRoutine)(uint8_t quiesced, void* context);
+BLACKWALL_XGR_API uint32_t RegisterAppStateChangeNotification(
+    AppStateChangeRoutine* routine,
+    void* context,
+    uintptr_t* registration);
+BLACKWALL_XGR_API void UnregisterAppStateChangeNotification(uintptr_t registration);
+BLACKWALL_XGR_API uint32_t RegisterAppConstrainedChangeNotification(
+    AppStateChangeRoutine* routine,
+    void* context,
+    uintptr_t* registration);
+BLACKWALL_XGR_API void UnregisterAppConstrainedChangeNotification(uintptr_t registration);
 
 // ---------------------------------------------------------------------------
 // XSAPI (Xbl*) & WinRT (XWinRT*) Offline HLE Services

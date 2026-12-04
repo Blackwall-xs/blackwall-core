@@ -134,8 +134,30 @@ BLACKWALL_XG_API uint32_t BLACKWALL_XG_CALL XGComputeOptimalSwizzleMode(
     uint32_t bindFlags,
     uint32_t reserved);  // 8th argument, 0 at every call seen
 
+typedef struct XG_RESOURCE_DESC {
+    uint32_t Dimension;       // D3D12_RESOURCE_DIMENSION
+    uint64_t Alignment;
+    uint64_t Width;
+    uint32_t Height;
+    uint16_t DepthOrArraySize;
+    uint16_t MipLevels;
+    uint32_t Format;
+    XG_SAMPLE_DESC SampleDesc;
+    uint32_t Layout;
+    uint32_t Flags;
+} XG_RESOURCE_DESC;
+
 BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGCreateTexture2DComputer(
     const XG_TEXTURE2D_DESC* desc,
+    void** computer);
+
+BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGSuggestSwizzleMode(
+    const XG_RESOURCE_DESC* desc,
+    uint32_t flags,
+    uint32_t* out_swizzle_mode);
+
+BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGCreateTextureComputer(
+    const XG_RESOURCE_DESC* desc,
     void** computer);
 
 #ifdef __cplusplus

@@ -1641,6 +1641,22 @@ void* XMemVirtualAlloc(
     // Strip console-only bits before forwarding to Win32 VirtualAlloc.
     constexpr DWORD kPageSizeBits = 0x20400000u;
     constexpr DWORD kMemGraphicsBit = 0x10000000u;
+    constexpr DWORD kMemReservePlaceholder = 0x00040000u;
+    const bool is_64k_reserve =
+        ((flAllocationType & kPageSizeBits) == kPageSizeBits) && ((flAllocationType & MEM_COMMIT) == 0);
+    if (is_64k_reserve) {
+        using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, PVOID, ULONG);
+        static const auto va2 = []() -> VirtualAlloc2Fn {
+            HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+            return kb ? reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kb, "VirtualAlloc2")) : nullptr;
+        }();
+        const size_t size64k = (dwSize + 0xFFFFu) & ~static_cast<size_t>(0xFFFFu);
+        if (va2) {
+            void* p = va2(GetCurrentProcess(), lpAddress, size64k,
+                          MEM_RESERVE | kMemReservePlaceholder, PAGE_NOACCESS, nullptr, 0);
+            if (p) return p;
+        }
+    }
     size_t page = 0x1000;
     if ((flAllocationType & kPageSizeBits) == kPageSizeBits) {
         page = 0x10000;
@@ -1807,6 +1823,330 @@ XGameResult XMemGetTitleMemoryInfo(XMEM_TITLE_MEMORY_INFO* pOutInfo) {
     return XGR_S_OK;
 }
 
+namespace {
+
+constexpr size_t kXMemPageSize = 64u * 1024u;        // 64 KiB physical page
+constexpr size_t kXMemFramesPerPage = kXMemPageSize / 4096u;  // 16 (4 KiB frames)
+constexpr size_t kXMem2MiB = 2u * 1024u * 1024u;
+constexpr uint64_t kXMemGpuOptimalBytes = 10ull * 1024ull * 1024ull * 1024ull;  // 10 GiB
+constexpr uint64_t kXMemStandardBytes = 3584ull * 1024ull * 1024ull;            // 3.5 GiB
+
+struct XMemSection {
+#if defined(_WIN32)
+    HANDLE handle = nullptr;
+#endif
+    size_t num_pages = 0;
+    std::vector<uint8_t> fallback_storage;
+    ~XMemSection() {
+#if defined(_WIN32)
+        if (handle) {
+            CloseHandle(handle);
+            handle = nullptr;
+        }
+#endif
+    }
+};
+
+struct XMemPageSlice {
+    std::shared_ptr<XMemSection> section;
+    size_t index = 0;
+};
+
+struct XMemPageTable {
+    std::mutex mutex;
+    size_t next_frame = kXMemFramesPerPage;  // multiples of 16, starting at 16
+    std::unordered_map<size_t, XMemPageSlice> pages;
+    std::unordered_map<uintptr_t, std::pair<size_t, bool>> mapped_views;  // va -> (page_count, is_placeholder_view)
+};
+
+XMemPageTable& GetXMemPageTable() {
+    static XMemPageTable table;
+    return table;
+}
+
+std::atomic<size_t> g_xmem_transferred_bytes{0};
+
+#if defined(_WIN32)
+using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, PVOID, ULONG);
+using UnmapViewOfFile2Fn = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
+
+struct XMemWin32Ext {
+    MapViewOfFile3Fn map_view3 = nullptr;
+    UnmapViewOfFile2Fn unmap_view2 = nullptr;
+    XMemWin32Ext() {
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        if (kb) {
+            map_view3 = reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(kb, "MapViewOfFile3"));
+            unmap_view2 = reinterpret_cast<UnmapViewOfFile2Fn>(GetProcAddress(kb, "UnmapViewOfFile2"));
+        }
+    }
+};
+
+const XMemWin32Ext& GetXMemWin32Ext() {
+    static XMemWin32Ext ext;
+    return ext;
+}
+#endif
+
+}  // namespace
+
+int32_t XMemAllocatePhysicalPages(
+    uint64_t /*dwXMemFlags*/,
+    size_t* pNumberOfPages,
+    size_t* pPageArray) {
+    if (!pNumberOfPages || !pPageArray) {
+        return 0;
+    }
+    const size_t n = *pNumberOfPages;
+    if (n == 0) {
+        return 1;
+    }
+    auto section = std::make_shared<XMemSection>();
+    section->num_pages = n;
+    const uint64_t total_bytes = static_cast<uint64_t>(n) * kXMemPageSize;
+#if defined(_WIN32)
+    section->handle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE,
+        nullptr,
+        PAGE_READWRITE | SEC_COMMIT,
+        static_cast<DWORD>(total_bytes >> 32),
+        static_cast<DWORD>(total_bytes & 0xFFFFFFFFu),
+        nullptr);
+    if (!section->handle) {
+        return 0;
+    }
+#else
+    section->fallback_storage.resize(static_cast<size_t>(total_bytes), 0);
+#endif
+
+    auto& tbl = GetXMemPageTable();
+    size_t first_frame = 0;
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        first_frame = tbl.next_frame;
+        tbl.next_frame += n * kXMemFramesPerPage;
+        for (size_t i = 0; i < n; ++i) {
+            tbl.pages[first_frame + i * kXMemFramesPerPage] = XMemPageSlice{section, i};
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        pPageArray[i] = first_frame + i * kXMemFramesPerPage;
+    }
+    return 1;
+}
+
+int32_t XMemFreePhysicalPages(size_t numberOfPages, const size_t* pPageArray) {
+    if (!pPageArray) {
+        return 0;
+    }
+    std::vector<XMemPageSlice> removed;
+    removed.reserve(numberOfPages);
+    auto& tbl = GetXMemPageTable();
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        for (size_t i = 0; i < numberOfPages; ++i) {
+            auto it = tbl.pages.find(pPageArray[i]);
+            if (it != tbl.pages.end()) {
+                removed.push_back(std::move(it->second));
+                tbl.pages.erase(it);
+            }
+        }
+    }
+    return 1;
+}
+
+void* XMemMapPhysicalPages(
+    void* lpAddress,
+    size_t numberOfPages,
+    const size_t* pPageArray) {
+    if (!lpAddress) {
+        return nullptr;
+    }
+    auto& tbl = GetXMemPageTable();
+    const uintptr_t base = reinterpret_cast<uintptr_t>(lpAddress);
+
+    if (!pPageArray) {
+        // Unmap requested range
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        auto it = tbl.mapped_views.find(base);
+        if (it != tbl.mapped_views.end()) {
+#if defined(_WIN32)
+            if (it->second.second && GetXMemWin32Ext().unmap_view2) {
+                constexpr ULONG kMemPreservePlaceholder = 0x00000002u;
+                GetXMemWin32Ext().unmap_view2(GetCurrentProcess(), lpAddress, kMemPreservePlaceholder);
+            }
+#endif
+            tbl.mapped_views.erase(it);
+        }
+        return lpAddress;
+    }
+
+    if (numberOfPages == 0) {
+        return lpAddress;
+    }
+
+    std::vector<XMemPageSlice> slices;
+    slices.reserve(numberOfPages);
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        for (size_t i = 0; i < numberOfPages; ++i) {
+            auto it = tbl.pages.find(pPageArray[i]);
+            if (it == tbl.pages.end()) {
+                return nullptr;
+            }
+            slices.push_back(it->second);
+        }
+    }
+
+    bool mapped_placeholder = false;
+#if defined(_WIN32)
+    // If the target address is a Windows placeholder, replace it with MapViewOfFile3.
+    const auto& ext = GetXMemWin32Ext();
+    if (ext.map_view3) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(lpAddress, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_RESERVE) {
+            constexpr ULONG kMemReplacePlaceholder = 0x00004000u;
+            constexpr DWORD kMemPreservePlaceholder = 0x00000002u;
+            size_t i = 0;
+            bool all_ok = true;
+            while (i < numberOfPages) {
+                const auto& first = slices[i];
+                size_t run = 1;
+                while (i + run < numberOfPages &&
+                       slices[i + run].section == first.section &&
+                       slices[i + run].index == first.index + run) {
+                    ++run;
+                }
+                void* target = reinterpret_cast<void*>(base + i * kXMemPageSize);
+                const SIZE_T run_bytes = run * kXMemPageSize;
+                VirtualFree(target, run_bytes, MEM_RELEASE | kMemPreservePlaceholder);
+                void* view = ext.map_view3(
+                    first.section->handle,
+                    GetCurrentProcess(),
+                    target,
+                    static_cast<ULONG64>(first.index * kXMemPageSize),
+                    run_bytes,
+                    kMemReplacePlaceholder,
+                    PAGE_READWRITE,
+                    nullptr,
+                    0);
+                if (view != target) {
+                    all_ok = false;
+                    break;
+                }
+                i += run;
+            }
+            mapped_placeholder = all_ok;
+        }
+    }
+#endif
+
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        tbl.mapped_views[base] = {numberOfPages, mapped_placeholder};
+    }
+    return lpAddress;
+}
+
+int32_t XMemMapPhysicalPagesScatter(
+    void* const* lpAddresses,
+    size_t numberOfPages,
+    const size_t* pPageArray) {
+    if (!lpAddresses || !pPageArray) {
+        return 0;
+    }
+    for (size_t i = 0; i < numberOfPages; ++i) {
+        if (!lpAddresses[i]) {
+            return 0;
+        }
+        if (pPageArray[i] == 0) {
+            XMemMapPhysicalPages(lpAddresses[i], 1, nullptr);
+        } else {
+            if (!XMemMapPhysicalPages(lpAddresses[i], 1, &pPageArray[i])) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+int32_t XMemVirtualQuery(
+    void* hProcess,
+    const void* lpAddress,
+    XMEM_MEMORY_BASIC_INFORMATION* lpBuffer) {
+    if (!lpBuffer) {
+        return 0;
+    }
+    std::memset(lpBuffer, 0, sizeof(*lpBuffer));
+#if defined(_WIN32)
+    HANDLE proc = hProcess ? static_cast<HANDLE>(hProcess) : GetCurrentProcess();
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQueryEx(proc, lpAddress, &mbi, sizeof(mbi)) == 0) {
+        return 0;
+    }
+    static_assert(sizeof(MEMORY_BASIC_INFORMATION) == 48, "x64 MEMORY_BASIC_INFORMATION is 48 bytes");
+    std::memcpy(lpBuffer, &mbi, sizeof(mbi));
+    constexpr uint64_t kXMemFlagsGraphics = 3ull;
+    lpBuffer->XMemFlags = (mbi.State == MEM_COMMIT) ? kXMemFlagsGraphics : 0ull;
+    lpBuffer->TagCode = 0;
+    return 1;
+#else
+    (void)hProcess;
+    lpBuffer->BaseAddress = const_cast<void*>(lpAddress);
+    lpBuffer->AllocationBase = const_cast<void*>(lpAddress);
+    lpBuffer->RegionSize = kXMemPageSize;
+    lpBuffer->State = 0x1000u;  // MEM_COMMIT
+    lpBuffer->Protect = 0x04u;  // PAGE_READWRITE
+    lpBuffer->XMemFlags = 3ull;
+    return 1;
+#endif
+}
+
+int32_t XMemGetWorkingSetStatistics(
+    uint32_t /*dwWhich*/,
+    XMEM_WORKING_SET_STATISTICS* lpStats) {
+    if (!lpStats) {
+        return 0;
+    }
+    std::memset(lpStats, 0, sizeof(*lpStats));
+    const size_t transferred = g_xmem_transferred_bytes.load(std::memory_order_relaxed);
+    const size_t total_limit = static_cast<size_t>(kXMemGpuOptimalBytes + kXMemStandardBytes);
+    lpStats->TitleLimit = (total_limit > transferred) ? (total_limit - transferred) : 0u;
+    lpStats->GpuOptimalLimit = static_cast<size_t>(kXMemGpuOptimalBytes);
+    auto& tbl = GetXMemPageTable();
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        lpStats->PhysicalPages = static_cast<uint32_t>(tbl.pages.size());
+        lpStats->TitleUsed = tbl.pages.size() * kXMemPageSize +
+                             static_cast<size_t>(GetUnifiedMem().TotalPhysicalBytes());
+    }
+    return 1;
+}
+
+int32_t XMemTransferMemory(uint32_t dwKind, size_t dwSize) {
+    constexpr uint32_t kTitleToSystem = 0u;
+    if (dwSize == 0) {
+        return 1;
+    }
+    if (dwKind != kTitleToSystem) {
+        return 0;
+    }
+    const size_t aligned = ((dwSize + kXMem2MiB - 1u) / kXMem2MiB) * kXMem2MiB;
+    size_t cur = g_xmem_transferred_bytes.load(std::memory_order_relaxed);
+    while (true) {
+        if (cur + aligned > static_cast<size_t>(kXMemStandardBytes)) {
+            return 0;
+        }
+        if (g_xmem_transferred_bytes.compare_exchange_weak(cur, cur + aligned, std::memory_order_relaxed)) {
+            return 1;
+        }
+    }
+}
+
+int32_t XMemIsToolsMemAvailable(void) {
+    return 0;  // Retail console has no tools memory
+}
+
 uint32_t XThreadGetCurrentThreadId(void) {
 #if defined(_WIN32)
     return static_cast<uint32_t>(GetCurrentThreadId());
@@ -1866,6 +2206,37 @@ XGameResult InitializeApiImplEx(uint32_t build, uint32_t revision, uint64_t flag
     std::fflush(stderr);
     return XGameRuntimeInitialize();
 }
+
+XGameResult InitializeApiImplEx2(uint32_t build, uint32_t revision, uint64_t flags, const void* /*options*/) {
+    std::fprintf(stderr, "[Blackwall][xgameruntime] InitializeApiImplEx2(build=%u, rev=%u, flags=0x%llX)\n",
+                 build, revision, static_cast<unsigned long long>(flags));
+    std::fflush(stderr);
+    return XGameRuntimeInitialize();
+}
+
+static std::atomic<uint64_t> g_app_lifecycle_tokens{0xA9900001ull};
+
+uint32_t RegisterAppStateChangeNotification(
+    AppStateChangeRoutine* routine, void* /*context*/, uintptr_t* registration) {
+    if (!routine || !registration) {
+        return 87u;  // ERROR_INVALID_PARAMETER
+    }
+    *registration = static_cast<uintptr_t>(g_app_lifecycle_tokens.fetch_add(1));
+    return 0u;  // ERROR_SUCCESS
+}
+
+void UnregisterAppStateChangeNotification(uintptr_t /*registration*/) {}
+
+uint32_t RegisterAppConstrainedChangeNotification(
+    AppStateChangeRoutine* routine, void* /*context*/, uintptr_t* registration) {
+    if (!routine || !registration) {
+        return 87u;  // ERROR_INVALID_PARAMETER
+    }
+    *registration = static_cast<uintptr_t>(g_app_lifecycle_tokens.fetch_add(1));
+    return 0u;  // ERROR_SUCCESS
+}
+
+void UnregisterAppConstrainedChangeNotification(uintptr_t /*registration*/) {}
 
 void UninitializeApiImpl() {
     std::fprintf(stderr, "[Blackwall][xgameruntime] UninitializeApiImpl()\n");

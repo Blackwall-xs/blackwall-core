@@ -207,4 +207,42 @@ int32_t BLACKWALL_XG_CALL XGCreateTexture2DComputer(
     return 0;  // S_OK
 }
 
+int32_t BLACKWALL_XG_CALL XGSuggestSwizzleMode(
+    const XG_RESOURCE_DESC* desc,
+    uint32_t flags,
+    uint32_t* out_swizzle_mode) {
+    if (!desc || !out_swizzle_mode) {
+        return static_cast<int32_t>(0x80070057u);
+    }
+    (void)flags;
+    // D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL = 0x2, ALLOW_RENDER_TARGET = 0x1
+    if (desc->Flags & 0x2u) {
+        *out_swizzle_mode = XG_SWIZZLE_MODE_64KB_Z_X;
+    } else if (desc->Flags & 0x1u) {
+        *out_swizzle_mode = XG_SWIZZLE_MODE_64KB_R_X;
+    } else {
+        *out_swizzle_mode = XG_SWIZZLE_MODE_4KB_S;
+    }
+    return 0;
+}
+
+int32_t BLACKWALL_XG_CALL XGCreateTextureComputer(
+    const XG_RESOURCE_DESC* desc,
+    void** computer) {
+    if (!desc || !computer) {
+        return static_cast<int32_t>(0x80070057u);
+    }
+    XG_TEXTURE2D_DESC d2{};
+    d2.Width = static_cast<uint32_t>(desc->Width);
+    d2.Height = desc->Height ? desc->Height : 1u;
+    d2.MipLevels = desc->MipLevels ? desc->MipLevels : 1u;
+    d2.ArraySize = desc->DepthOrArraySize ? desc->DepthOrArraySize : 1u;
+    d2.Format = desc->Format;
+    d2.SampleDesc = desc->SampleDesc.Count ? desc->SampleDesc : XG_SAMPLE_DESC{1u, 0u};
+    uint32_t swz = XG_SWIZZLE_MODE_4KB_S;
+    XGSuggestSwizzleMode(desc, 0, &swz);
+    d2.SwizzleMode = swz;
+    return XGCreateTexture2DComputer(&d2, computer);
+}
+
 }  // extern "C"
