@@ -381,9 +381,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Production Codecs (XMA2/GDeflate/Bink)",
             short_name="Codec",
             category="Media",
-            implemented=12,
+            implemented=14,
             target=16,
-            notes="2048-byte XMA2/WMA Pro MDCT, GDeflate (0x04 0xFB), Bink2 Y420->RGBA & FSR EASU+RCAS done; BCPack & GPU compute FSR pending",
+            notes="2048-byte XMA2/WMA Pro MDCT, GDeflate (0x04 0xFB), BCPack, Bink2 Y420->RGBA & FSR EASU+RCAS done; GPU compute FSR pending",
         ),
         Subsystem(
             name="Hardware DXR & Vulkan Backend",

@@ -602,7 +602,8 @@ int32_t ExecuteRequest(const DSTORAGE_REQUEST& req) {
     }
 
     if (req.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_LZ_RLE ||
-        req.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
+        req.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE ||
+        req.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_BCPACK) {
         uint32_t out_sz = 0;
         return DStorageDecompressBuffer(
             req.CompressionFormat,
@@ -1003,6 +1004,34 @@ int32_t DStorageCompressBuffer(
         if (src_size > 0 && src) std::memcpy(dst, src, src_size);
         return kS_OK;
     }
+    if (format == DSTORAGE_COMPRESSION_FORMAT_BCPACK) {
+        if (!src || !out_compressed_size) return kE_INVALIDARG;
+        const uint32_t block_size = ((src_size % 16u) == 0u) ? 16u : (((src_size % 8u) == 0u) ? 8u : 1u);
+        std::vector<uint8_t> transposed(src_size);
+        const uint32_t num_blocks = src_size / block_size;
+        for (uint32_t b = 0; b < num_blocks; ++b) {
+            for (uint32_t lane = 0; lane < block_size; ++lane) {
+                transposed[static_cast<size_t>(lane) * num_blocks + b] =
+                    static_cast<const uint8_t*>(src)[static_cast<size_t>(b) * block_size + lane];
+            }
+        }
+        std::vector<uint8_t> inner(src_size * 2u + 64u);
+        uint32_t inner_sz = 0;
+        const int32_t rc = CompressLzRle(
+            transposed.data(), src_size, inner.data(), static_cast<uint32_t>(inner.size()), &inner_sz);
+        if (rc != kS_OK) return rc;
+        const uint32_t total = 12u + inner_sz;
+        *out_compressed_size = total;
+        if (!dst || dst_capacity < total) return kE_DSTORAGE_BUFFER_TOO_SMALL;
+        auto* out = static_cast<uint8_t*>(dst);
+        out[0] = 'B'; out[1] = 'C'; out[2] = 'P'; out[3] = 'K';
+        out[4] = static_cast<uint8_t>(block_size & 0xFFu);
+        out[5] = static_cast<uint8_t>((block_size >> 8) & 0xFFu);
+        out[6] = 0; out[7] = 0;
+        std::memcpy(out + 8, &src_size, 4);
+        std::memcpy(out + 12, inner.data(), inner_sz);
+        return kS_OK;
+    }
     if (format == DSTORAGE_COMPRESSION_FORMAT_LZ_RLE ||
         format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
         return CompressLzRle(
@@ -1027,6 +1056,32 @@ int32_t DStorageDecompressBuffer(
         *out_decompressed_size = src_size;
         if (!dst || dst_capacity < src_size) return kE_DSTORAGE_BUFFER_TOO_SMALL;
         if (src_size > 0 && src) std::memcpy(dst, src, src_size);
+        return kS_OK;
+    }
+    if (format == DSTORAGE_COMPRESSION_FORMAT_BCPACK) {
+        const auto* bytes = static_cast<const uint8_t*>(src);
+        if (!bytes || src_size < 12u || !out_decompressed_size) return kE_INVALIDARG;
+        if (bytes[0] != 'B' || bytes[1] != 'C' || bytes[2] != 'P' || bytes[3] != 'K') {
+            return kE_FAIL;
+        }
+        const uint32_t block_size = static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8);
+        const uint32_t expected = ReadU32Le(bytes + 8);
+        if (block_size == 0 || (expected % block_size) != 0) return kE_FAIL;
+        *out_decompressed_size = expected;
+        if (!dst || dst_capacity < expected) return kE_DSTORAGE_BUFFER_TOO_SMALL;
+        std::vector<uint8_t> transposed(expected);
+        uint32_t inner_out = 0;
+        const int32_t rc = DecompressLzRle(
+            bytes + 12, src_size - 12u, transposed.data(), expected, &inner_out);
+        if (rc != kS_OK || inner_out != expected) return kE_FAIL;
+        auto* out = static_cast<uint8_t*>(dst);
+        const uint32_t num_blocks = expected / block_size;
+        for (uint32_t b = 0; b < num_blocks; ++b) {
+            for (uint32_t lane = 0; lane < block_size; ++lane) {
+                out[static_cast<size_t>(b) * block_size + lane] =
+                    transposed[static_cast<size_t>(lane) * num_blocks + b];
+            }
+        }
         return kS_OK;
     }
     if (format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {

@@ -390,6 +390,35 @@ int main() {
         SX_CHECK_EQ(DStorageDestroyQueue(mem_q), 0);
     }
 
+    // BCPack (BCn 16-byte block-aware lane transposition) round-trip
+    {
+        std::vector<uint8_t> bc_blocks(16 * 64);
+        for (size_t b = 0; b < 64; ++b) {
+            bc_blocks[b * 16 + 0] = 0xAAu;
+            bc_blocks[b * 16 + 1] = 0x55u;
+            for (size_t j = 2; j < 16; ++j) {
+                bc_blocks[b * 16 + j] = static_cast<uint8_t>((b + j) & 0xFFu);
+            }
+        }
+        std::vector<uint8_t> bc_comp(bc_blocks.size() * 2 + 64);
+        uint32_t bc_comp_sz = 0;
+        SX_CHECK_EQ(DStorageCompressBuffer(DSTORAGE_COMPRESSION_FORMAT_BCPACK, bc_blocks.data(),
+                                           static_cast<uint32_t>(bc_blocks.size()),
+                                           bc_comp.data(), static_cast<uint32_t>(bc_comp.size()),
+                                           &bc_comp_sz),
+                    0);
+        SX_CHECK(bc_comp_sz > 12 && std::memcmp(bc_comp.data(), "BCPK", 4) == 0);
+        std::vector<uint8_t> bc_decomp(bc_blocks.size(), 0);
+        uint32_t bc_decomp_sz = 0;
+        SX_CHECK_EQ(DStorageDecompressBuffer(DSTORAGE_COMPRESSION_FORMAT_BCPACK, bc_comp.data(),
+                                             bc_comp_sz, bc_decomp.data(),
+                                             static_cast<uint32_t>(bc_decomp.size()),
+                                             &bc_decomp_sz),
+                    0);
+        SX_CHECK_EQ(bc_decomp_sz, static_cast<uint32_t>(bc_blocks.size()));
+        SX_CHECK(bc_decomp == bc_blocks);
+    }
+
     SX_CHECK_EQ(DStorageCloseFile(xvd_file), 0);
     SX_CHECK_EQ(DStorageDestroyStatusArray(status_arr), 0);
     SX_CHECK_EQ(DStorageDestroyQueue(queue), 0);
