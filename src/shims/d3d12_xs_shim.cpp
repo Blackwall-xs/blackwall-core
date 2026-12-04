@@ -4019,6 +4019,35 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyEvict(
     return 0;  // S_OK
 }
 
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetAdapterLuid(
+    void* arg0, uintptr_t arg1, uintptr_t /*a2*/, uintptr_t /*a3*/) {
+#if defined(_WIN32)
+    XboxD3D12DeviceProxy* obj = nullptr;
+    uintptr_t sret_ptr = 0;
+    if (arg0 && *reinterpret_cast<const void* const*>(arg0) == kXboxDeviceProxyVtbl.data()) {
+        obj = static_cast<XboxD3D12DeviceProxy*>(arg0);
+        sret_ptr = arg1;
+    } else if (arg1 && *reinterpret_cast<const void* const*>(arg1) == kXboxDeviceProxyVtbl.data()) {
+        obj = reinterpret_cast<XboxD3D12DeviceProxy*>(arg1);
+        sret_ptr = reinterpret_cast<uintptr_t>(arg0);
+    }
+    if (obj && obj->pc_device && sret_ptr) {
+        *reinterpret_cast<LUID*>(sret_ptr) = obj->pc_device->GetAdapterLuid();
+    }
+    return static_cast<intptr_t>(sret_ptr);
+#else
+    return static_cast<intptr_t>(arg1);
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
+    void* /*self*/, uintptr_t /*pLibraryBlob*/, uintptr_t /*BlobLength*/, uintptr_t ppLibrary) {
+    if (ppLibrary) {
+        *reinterpret_cast<void**>(ppLibrary) = nullptr;
+    }
+    return static_cast<intptr_t>(static_cast<int32_t>(0x887A0004u));  // DXGI_ERROR_UNSUPPORTED
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
     void* /*self*/, uintptr_t eventType, uintptr_t timeoutMs, uintptr_t pEvent,
     uintptr_t flags, uintptr_t pToken) {
@@ -4068,6 +4097,8 @@ std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     vtbl[38] = reinterpret_cast<ComVtableFn>(&ProxyGetCopyableFootprints);             // +0x130
     vtbl[39] = &ProxyCreateQueryHeap;                                                  // +0x138
     vtbl[41] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandSignature);            // +0x148
+    vtbl[43] = &ProxyGetAdapterLuid;                                                   // +0x158
+    vtbl[44] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineLibrary);             // +0x160
     vtbl[48] = &ProxyCreateCommandQueueX;                                              // +0x180
     vtbl[68] = &ProxySlot68XboxInfo;                                                   // +0x220
     vtbl[69] = &ProxySlot69XboxSetting;                                                // +0x228

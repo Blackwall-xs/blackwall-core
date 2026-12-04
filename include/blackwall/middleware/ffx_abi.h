@@ -55,6 +55,10 @@ enum {
     FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE = 4 // 3.0x
 };
 
+enum {
+    FFX_UPSCALE_ENABLE_GPU_COMPUTE = 1u << 8
+};
+
 typedef struct ffxApiHeader {
     uint64_t type;
     struct ffxApiHeader* pNext;

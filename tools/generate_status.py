@@ -357,9 +357,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Xbox Unified Memory & KernelX",
             short_name="Kern",
             category="Platform",
-            implemented=10,
+            implemented=11,
             target=14,
-            notes="MEM_GRAPHICS + 64 KB/4 MB physical-virtual aliasing (XMemAllocatePhysical/MapVirtual/UnmapVirtual/Stats); remaining KernelX services pending",
+            notes="MEM_GRAPHICS + 64 KB/4 MB aliasing (XMemAllocatePhysical/MapVirtual/Stats) + d3d12_xs MakeResident/Evict/GetAdapterLuid/CreatePipelineLibrary; per-title --trace slots pending",
         ),
         Subsystem(
             name="RDNA2 XS2 Shader Lifting",
@@ -381,9 +381,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Production Codecs (XMA2/GDeflate/Bink)",
             short_name="Codec",
             category="Media",
-            implemented=14,
+            implemented=15,
             target=16,
-            notes="2048-byte XMA2/WMA Pro MDCT, GDeflate (0x04 0xFB), BCPack, Bink2 Y420->RGBA & FSR EASU+RCAS done; GPU compute FSR pending",
+            notes="2048-byte XMA2/WMA Pro MDCT, GDeflate (0x04 0xFB), BCPack, Bink2 Y420->RGBA & CPU+GPU D3D12 compute FSR EASU+RCAS done",
         ),
         Subsystem(
             name="Hardware DXR & Vulkan Backend",

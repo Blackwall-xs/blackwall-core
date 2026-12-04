@@ -195,6 +195,24 @@ int main() {
         SX_CHECK(hash_unsharp != hash);
 
         SX_CHECK(ffxDestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+
+        // GPU compute-shader FSR dispatch (D3D12Backend WARP/HW)
+        ffxContext gpu_ctx = nullptr;
+        ffxCreateContextDescUpscale gpu_cdesc{};
+        gpu_cdesc.header.type = FFX_API_DESC_TYPE_UPSCALE_CREATE;
+        gpu_cdesc.flags = FFX_UPSCALE_ENABLE_GPU_COMPUTE;
+        gpu_cdesc.maxRenderWidth = 32;
+        gpu_cdesc.maxRenderHeight = 32;
+        gpu_cdesc.maxUpscaleWidth = 64;
+        gpu_cdesc.maxUpscaleHeight = 64;
+        SX_CHECK(ffxCreateContext(&gpu_ctx, &gpu_cdesc.header, nullptr) == FFX_API_RETURN_OK);
+        std::vector<uint8_t> gpu_dst(64 * 64 * 4, 0);
+        uint64_t gpu_hash = 0;
+        dd.outputRgba8 = gpu_dst.data();
+        dd.outFrameHash = &gpu_hash;
+        SX_CHECK(ffxDispatch(&gpu_ctx, &dd.header) == FFX_API_RETURN_OK);
+        SX_CHECK(gpu_hash != 0 && gpu_dst[2] == 200 && gpu_dst[3] == 255);
+        SX_CHECK(ffxDestroyContext(&gpu_ctx, nullptr) == FFX_API_RETURN_OK);
     }
 
     // 3. libHttpClient.GDK.dll

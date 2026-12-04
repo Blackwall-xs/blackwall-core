@@ -1,17 +1,32 @@
 #define BLACKWALL_BUILDING_FFX_UPSCALER 1
 #include "blackwall/middleware/ffx_abi.h"
+#include "blackwall/gpu/d3d12_backend.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <windows.h>
+#endif
+
 namespace {
 
 struct FfxUpscalerContextState {
+    uint32_t flags = 0;
     uint32_t max_render_w = 0;
     uint32_t max_render_h = 0;
     uint32_t max_upscale_w = 0;
@@ -56,6 +71,262 @@ uint64_t Fnv1aBytes(const uint8_t* data, size_t size) {
     return h;
 }
 
+#if defined(_WIN32)
+const char* kFsrComputeHlsl = R"(
+cbuffer Params : register(b0) {
+    uint rw;
+    uint rh;
+    uint uw;
+    uint uh;
+    float jx;
+    float jy;
+    float sharpness;
+    uint enableSharpen;
+};
+ByteAddressBuffer SrcBuf : register(t0);
+RWByteAddressBuffer DstBuf : register(u0);
+
+float4 LoadPixel(int x, int y) {
+    uint cx = (uint)clamp(x, 0, (int)rw - 1);
+    uint cy = (uint)clamp(y, 0, (int)rh - 1);
+    uint p = SrcBuf.Load((cy * rw + cx) * 4u);
+    return float4(p & 0xFFu, (p >> 8) & 0xFFu, (p >> 16) & 0xFFu, (p >> 24) & 0xFFu);
+}
+
+float Lanczos2(float x) {
+    float ax = abs(x);
+    if (ax < 1e-4) return 1.0;
+    if (ax >= 2.0) return 0.0;
+    float px = 3.14159265 * ax;
+    return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= uw || dtid.y >= uh) return;
+    float gx = ((float)dtid.x + 0.5) * (float)rw / (float)uw - 0.5 + jx;
+    float gy = ((float)dtid.y + 0.5) * (float)rh / (float)uh - 0.5 + jy;
+    int ix = (int)floor(gx);
+    int iy = (int)floor(gy);
+    float fx = gx - (float)ix;
+    float fy = gy - (float)iy;
+
+    float4 acc = float4(0, 0, 0, 0);
+    float4 mn = float4(255, 255, 255, 255);
+    float4 mx = float4(0, 0, 0, 0);
+    float wsum = 0.0;
+    [unroll]
+    for (int dy = -1; dy <= 2; ++dy) {
+        float wy = Lanczos2((float)dy - fy);
+        [unroll]
+        for (int dx = -1; dx <= 2; ++dx) {
+            float w = wy * Lanczos2((float)dx - fx);
+            wsum += w;
+            float4 v = LoadPixel(ix + dx, iy + dy);
+            acc += v * w;
+            if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) {
+                mn = min(mn, v);
+                mx = max(mx, v);
+            }
+        }
+    }
+    float4 res = clamp(acc / max(wsum, 1e-6), mn, mx);
+    if (enableSharpen != 0u && sharpness > 0.0) {
+        float4 n = LoadPixel(ix, iy - 1);
+        float4 s = LoadPixel(ix, iy + 1);
+        float4 wv = LoadPixel(ix - 1, iy);
+        float4 ev = LoadPixel(ix + 1, iy);
+        float4 cmin = min(res, min(min(n, s), min(wv, ev)));
+        float4 cmax = max(res, max(max(n, s), max(wv, ev)));
+        float4 lobe = clamp(min(cmin, 255.0 - cmax) / max(cmax - cmin, 1.0), 0.0, 1.0) * (-0.25 * sharpness);
+        res.rgb = (res.rgb + lobe.rgb * (n.rgb + s.rgb + wv.rgb + ev.rgb)) / (1.0 + 4.0 * lobe.rgb);
+    }
+    uint4 u8 = (uint4)clamp(round(res), 0.0, 255.0);
+    uint packed = (u8.x & 0xFFu) | ((u8.y & 0xFFu) << 8) | ((u8.z & 0xFFu) << 16) | ((u8.w & 0xFFu) << 24);
+    DstBuf.Store((dtid.y * uw + dtid.x) * 4u, packed);
+}
+)";
+
+bool TryGpuComputeFsr(const ffxDispatchDescUpscale* d, bool enable_sharpening, float sharpness) {
+    static std::mutex gpu_mu;
+    static std::unique_ptr<blackwall::D3D12Backend> backend;
+    static ID3D12RootSignature* root_sig = nullptr;
+    static ID3D12PipelineState* pso = nullptr;
+    static bool init_attempted = false;
+
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    if (!init_attempted) {
+        init_attempted = true;
+        backend = std::make_unique<blackwall::D3D12Backend>();
+        if (!backend->Initialize(true, false).ok()) {
+            backend.reset();
+            return false;
+        }
+        auto* dev = static_cast<ID3D12Device*>(backend->NativeDevice());
+        if (!dev) return false;
+
+        ID3DBlob* cs_blob = nullptr;
+        ID3DBlob* err_blob = nullptr;
+        if (FAILED(D3DCompile(kFsrComputeHlsl, std::strlen(kFsrComputeHlsl), "fsr_cs.hlsl",
+                              nullptr, nullptr, "CSMain", "cs_5_0", 0, 0, &cs_blob, &err_blob))) {
+            if (err_blob) err_blob->Release();
+            if (cs_blob) cs_blob->Release();
+            return false;
+        }
+        if (err_blob) err_blob->Release();
+
+        D3D12_ROOT_PARAMETER params[3]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.Num32BitValues = 8;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[1].Descriptor.ShaderRegister = 0;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[2].Descriptor.ShaderRegister = 0;
+
+        D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+        rs_desc.NumParameters = 3;
+        rs_desc.pParameters = params;
+        ID3DBlob* sig_blob = nullptr;
+        ID3DBlob* sig_err = nullptr;
+        if (FAILED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &sig_err))) {
+            if (sig_err) sig_err->Release();
+            cs_blob->Release();
+            return false;
+        }
+        if (sig_err) sig_err->Release();
+        const HRESULT hr_rs = dev->CreateRootSignature(
+            0, sig_blob->GetBufferPointer(), sig_blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+            reinterpret_cast<void**>(&root_sig));
+        sig_blob->Release();
+        if (FAILED(hr_rs) || !root_sig) {
+            cs_blob->Release();
+            return false;
+        }
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
+        pso_desc.pRootSignature = root_sig;
+        pso_desc.CS.pShaderBytecode = cs_blob->GetBufferPointer();
+        pso_desc.CS.BytecodeLength = cs_blob->GetBufferSize();
+        const HRESULT hr_pso = dev->CreateComputePipelineState(&pso_desc, __uuidof(ID3D12PipelineState),
+                                                               reinterpret_cast<void**>(&pso));
+        cs_blob->Release();
+        if (FAILED(hr_pso) || !pso) {
+            root_sig->Release();
+            root_sig = nullptr;
+            return false;
+        }
+    }
+    if (!backend || !root_sig || !pso) return false;
+
+    auto* dev = static_cast<ID3D12Device*>(backend->NativeDevice());
+    const uint64_t src_bytes = static_cast<uint64_t>(d->renderWidth) * d->renderHeight * 4ull;
+    const uint64_t dst_bytes = static_cast<uint64_t>(d->upscaleWidth) * d->upscaleHeight * 4ull;
+
+    auto make_buf = [&](D3D12_HEAP_TYPE ht, uint64_t sz, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) -> ID3D12Resource* {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = ht;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = sz;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = fl;
+        ID3D12Resource* r = nullptr;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr,
+                                                __uuidof(ID3D12Resource), reinterpret_cast<void**>(&r)))) {
+            return nullptr;
+        }
+        return r;
+    };
+
+    ID3D12Resource* src_buf = make_buf(D3D12_HEAP_TYPE_UPLOAD, src_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource* uav_buf = make_buf(D3D12_HEAP_TYPE_DEFAULT, dst_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource* rb_buf = make_buf(D3D12_HEAP_TYPE_READBACK, dst_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* cl = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE ev = nullptr;
+    auto cleanup = [&]() {
+        if (ev) CloseHandle(ev);
+        if (fence) fence->Release();
+        if (cl) cl->Release();
+        if (alloc) alloc->Release();
+        if (queue) queue->Release();
+        if (rb_buf) rb_buf->Release();
+        if (uav_buf) uav_buf->Release();
+        if (src_buf) src_buf->Release();
+    };
+    if (!src_buf || !uav_buf || !rb_buf) { cleanup(); return false; }
+
+    void* mapped = nullptr;
+    D3D12_RANGE empty{0, 0};
+    if (FAILED(src_buf->Map(0, &empty, &mapped)) || !mapped) { cleanup(); return false; }
+    std::memcpy(mapped, d->colorRgba8, static_cast<size_t>(src_bytes));
+    src_buf->Unmap(0, nullptr);
+
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue))) ||
+        FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&alloc))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, pso, __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&cl)))) {
+        cleanup();
+        return false;
+    }
+
+    uint32_t rc_vals[8]{};
+    rc_vals[0] = d->renderWidth;
+    rc_vals[1] = d->renderHeight;
+    rc_vals[2] = d->upscaleWidth;
+    rc_vals[3] = d->upscaleHeight;
+    std::memcpy(&rc_vals[4], &d->jitterOffsetX, 4);
+    std::memcpy(&rc_vals[5], &d->jitterOffsetY, 4);
+    std::memcpy(&rc_vals[6], &sharpness, 4);
+    rc_vals[7] = enable_sharpening ? 1u : 0u;
+
+    cl->SetComputeRootSignature(root_sig);
+    cl->SetComputeRoot32BitConstants(0, 8, rc_vals, 0);
+    cl->SetComputeRootShaderResourceView(1, src_buf->GetGPUVirtualAddress());
+    cl->SetComputeRootUnorderedAccessView(2, uav_buf->GetGPUVirtualAddress());
+    cl->Dispatch((d->upscaleWidth + 7u) / 8u, (d->upscaleHeight + 7u) / 8u, 1u);
+
+    D3D12_RESOURCE_BARRIER bar{};
+    bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bar.Transition.pResource = uav_buf;
+    bar.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    bar.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    bar.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    cl->ResourceBarrier(1, &bar);
+    cl->CopyResource(rb_buf, uav_buf);
+    if (FAILED(cl->Close())) { cleanup(); return false; }
+
+    ID3D12CommandList* lists[] = {cl};
+    queue->ExecuteCommandLists(1, lists);
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence)))) {
+        cleanup();
+        return false;
+    }
+    ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    if (!ev) { cleanup(); return false; }
+    queue->Signal(fence, 1);
+    if (fence->GetCompletedValue() < 1) {
+        fence->SetEventOnCompletion(1, ev);
+        WaitForSingleObject(ev, 5000);
+    }
+
+    D3D12_RANGE rb_rng{0, static_cast<SIZE_T>(dst_bytes)};
+    if (FAILED(rb_buf->Map(0, &rb_rng, &mapped)) || !mapped) { cleanup(); return false; }
+    std::memcpy(d->outputRgba8, mapped, static_cast<size_t>(dst_bytes));
+    rb_buf->Unmap(0, &empty);
+    cleanup();
+    return true;
+}
+#endif
+
 }  // namespace
 
 extern "C" {
@@ -70,6 +341,7 @@ ffxReturnCode_t ffxUpscalerCreateContext(ffxContext* context, ffxApiHeader* desc
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
     auto state = std::make_unique<FfxUpscalerContextState>();
+    state->flags = cd->flags;
     state->max_render_w = cd->maxRenderWidth;
     state->max_render_h = cd->maxRenderHeight;
     state->max_upscale_w = cd->maxUpscaleWidth;
@@ -177,6 +449,7 @@ ffxReturnCode_t ffxUpscalerDispatch(ffxContext* context, const ffxApiHeader* des
 
     bool enable_sharpening = false;
     float sharpness = 0.0f;
+    uint32_t ctx_flags = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = g_contexts.find(*context);
@@ -186,7 +459,20 @@ ffxReturnCode_t ffxUpscalerDispatch(ffxContext* context, const ffxApiHeader* des
         ++it->second->dispatch_count;
         enable_sharpening = it->second->enable_sharpening;
         sharpness = it->second->sharpness;
+        ctx_flags = it->second->flags;
     }
+
+#if defined(_WIN32)
+    if ((ctx_flags & FFX_UPSCALE_ENABLE_GPU_COMPUTE) != 0 &&
+        TryGpuComputeFsr(d, enable_sharpening, sharpness)) {
+        if (d->outFrameHash) {
+            *d->outFrameHash = Fnv1aBytes(
+                d->outputRgba8,
+                static_cast<size_t>(d->upscaleWidth) * d->upscaleHeight * 4ull);
+        }
+        return FFX_API_RETURN_OK;
+    }
+#endif
 
     const uint32_t rw = d->renderWidth;
     const uint32_t rh = d->renderHeight;
