@@ -818,6 +818,10 @@ int main() {
     CHECK(XMemGetPhysicalMemoryStats(&xstats) == XGR_S_OK);
     CHECK(xstats.ActivePhysicalCount >= 1);
     CHECK(xstats.ActiveVirtualMappingCount >= 2);
+    XMEM_TITLE_MEMORY_INFO tinfo{};
+    CHECK(XMemGetTitleMemoryInfo(&tinfo) == XGR_S_OK);
+    CHECK(tinfo.TotalTitleMemoryBytes > tinfo.AllocatedPhysicalBytes);
+    CHECK(XThreadGetCurrentThreadId() != 0);
     CHECK(XMemUnmapVirtual(alias_a) == XGR_S_OK);
     CHECK(XMemUnmapVirtual(alias_b) == XGR_S_OK);
     CHECK(XMemFreePhysical(phys_id) == XGR_S_OK);

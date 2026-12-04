@@ -16,26 +16,26 @@
 | ![Concept Destruction main menu running in Blackwall](docs/image_00_01.png) | ![Concept Destruction gameplay running in Blackwall](docs/image_00_02.png) |
 | Max FPS: 1189<br>Average FPS: 1082<br>Minimum FPS: 264 | Max FPS: 247<br>Average FPS: 188<br>Minimum FPS: 91 |
 
-**Emulator Status:** `85.0%` (368 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `303` · **Tests:** `27/27` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Emulator Status:** `87.1%` (377 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `305` · **Tests:** `27/27` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
 | **d3d12_xs → PC D3D12 & PSOs** | `Graphics` | `48 of 46` | `100%` | 47 exports + DXIL/DXBC container parser & Xbox-chunk stripper; root signatures, descriptor heaps, graphics/compute/software-DXR PSOs, pipeline cache, WARP or hardware adapter |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; synthetic Xbox Live profile, XUID, gamertag components, gamer picture, offline tokens/signatures, privileges, UI/deferrals |
+| **XMem & Threading** | `xgameruntime` | `18 of 16` | `100%` | 18 exports; default/custom alloc hooks, VirtualAlloc/Free, time-sensitive thread state |
+| **Production Codecs (XMA2/GDeflate/Bink)** | `Media` | `16 of 16` | `100%` | 2048-byte XMA2/WMA Pro MDCT, GDeflate (0x04 0xFB), BCPack, Bink2 Y420/Y42A/YRLE->RGBA & CPU+GPU D3D12 compute FSR EASU+RCAS |
 | **RDNA2 XS2 Shader Lifting** | `Graphics` | `16 of 16` | `100%` | GFX10/RDNA2 ISA + operands, XDAT/XBCH/FSSM/FSPX, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dx.resources, EXEC & SMEM/MUBUF/MIMG lowering, and dxil.dll validation |
-| **XMem & Threading** | `xgameruntime` | `16 of 16` | `100%` | 16 exports; default/custom alloc hooks, VirtualAlloc/Free, time-sensitive thread state |
+| **Hardware DXR & Vulkan Backend** | `Graphics` | `14 of 14` | `100%` | Hardware DXR (BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query) & dynamic VulkanBackend (extension probing, queue submit, buffer copy) |
+| **Xbox Unified Memory & KernelX** | `Platform` | `14 of 14` | `100%` | MEM_GRAPHICS + 64 KB/4 MB aliasing (XMemAllocatePhysical/MapVirtual/TitleMemoryInfo), XThreadGetCurrentThreadId & d3d12_xs device slots |
 | **PE64 Loader & Auto-Stubs** | `Core` | `6 of 6` | `100%` | PE32+ mapping, DIR64/HIGHLOW relocs, named/ordinal IAT, API-set redirection, x64 auto-stub thunks |
 | **DirectStorage & XVD** | `Storage` | `23 of 24` | `96%` | 22 DStorage exports + unencrypted XVD parser/PackageVfs mounting; async worker queues, fence/status arrays, cancellation, GDeflate (0x04 0xFB) & SXCR codecs |
 | **XTaskQueue & XAsync** | `xgameruntime` | `23 of 24` | `96%` | 15 XTaskQueue + 8 XAsync exports (manual/threadpool/delayed/monitors/cancel) |
 | **Networking (HTTP / XCurl)** | `Networking` | `38 of 40` | `95%` | 19 libHttpClient.GDK + 19 XCurl exports; deterministic offline mock registry, async callbacks, headers, fallback responses |
 | **XSystem & Runtime** | `xgameruntime` | `17 of 18` | `94%` | 17 exports; Scarlett Anaconda device info, runtime/analytics, handle validation |
 | **Input (GameInput)** | `Input` | `15 of 16` | `94%` | 15 exports; virtual Xbox Series controller & keyboard, reading history (Current/Next/Previous), state injection, rumble forwarded to the host controller's two main motors |
-| **Production Codecs (XMA2/GDeflate/Bink)** | `Media` | `15 of 16` | `94%` | 2048-byte XMA2/WMA Pro MDCT, GDeflate (0x04 0xFB), BCPack, Bink2 Y420->RGBA & CPU+GPU D3D12 compute FSR EASU+RCAS done |
 | **XGameSave (persistent)** | `xgameruntime` | `27 of 30` | `90%` | 27 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
 | **DXR / XboxBvhBuilder** | `Graphics` | `12 of 14` | `86%` | 8 BVH exports + DXR AS prebuild/build/destroy, BLAS update, single-ray trace, ID3D12Device5 Hardware DXR BLAS/TLAS builder + deterministic software BVH fallback |
 | **Audio (XAudio2 / AcpHal)** | `Media` | `33 of 42` | `79%` | 33 exports (XAudio2_9 ordinal #1 + AcpHal.dll APU/SHAPE shims); headless PCM mixer, WAV writer, fail-closed real-title COM guard, 2048-byte XMA2/WMA Pro decoder |
-| **Hardware DXR & Vulkan Backend** | `Graphics` | `11 of 14` | `79%` | Hardware DXR (BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query) & dynamic VulkanBackend done; full vkd3d-proton translation pending |
-| **Xbox Unified Memory & KernelX** | `Platform` | `11 of 14` | `79%` | MEM_GRAPHICS + 64 KB/4 MB aliasing (XMemAllocatePhysical/MapVirtual/Stats) + d3d12_xs MakeResident/Evict/GetAdapterLuid/CreatePipelineLibrary; per-title --trace slots pending |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `22 of 34` | `65%` | 12 Bink2Scarlett + 10 amd_fidelityfx_loader/upscaler_xbox exports; KB2 frame table + BT.601 YCbCr 4:2:0->RGBA8 & FSR EASU Lanczos2 + RCAS sharpening |
 | **Live Xbox Services (XSAPI/WinRT)** | `Platform` | `0 of 16` | `0%` | Full Xbl* Xbox Live services, WinRT runtime activation, achievements, multiplayer |
 | **Retail XVC/XVD Crypto** | `Storage` | `0 of 12` | `0%` | Encrypted & digitally signed retail .xvc/.xvd package decryption and verification |

@@ -77,13 +77,53 @@ bool TryDecodeFileFrame(BinkStreamState& s) {
 
     const uint32_t w = s.pub.Width;
     const uint32_t h = s.pub.Height;
+    const size_t y_bytes = static_cast<size_t>(w) * h;
+    const size_t c_bytes = static_cast<size_t>((w + 1u) / 2u) * ((h + 1u) / 2u);
     if (std::memcmp(tag, "Y420", 4) == 0) {
-        const size_t y_bytes = static_cast<size_t>(w) * h;
-        const size_t c_bytes = static_cast<size_t>((w + 1u) / 2u) * ((h + 1u) / 2u);
         std::vector<uint8_t> buf(y_bytes + 2u * c_bytes);
         file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
         if (static_cast<size_t>(file.gcount()) != buf.size()) return false;
         DecodeYCbCr420ToRgba(buf.data(), buf.data() + y_bytes, buf.data() + y_bytes + c_bytes, w, h, s.frame_rgba);
+        return true;
+    }
+    if (std::memcmp(tag, "Y42A", 4) == 0) {
+        std::vector<uint8_t> buf(2u * y_bytes + 2u * c_bytes);
+        file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        if (static_cast<size_t>(file.gcount()) != buf.size()) return false;
+        DecodeYCbCr420ToRgba(buf.data(), buf.data() + y_bytes, buf.data() + y_bytes + c_bytes, w, h, s.frame_rgba);
+        const uint8_t* alpha = buf.data() + y_bytes + 2u * c_bytes;
+        for (size_t i = 0; i < y_bytes; ++i) {
+            s.frame_rgba[i * 4 + 3] = alpha[i];
+        }
+        return true;
+    }
+    if (std::memcmp(tag, "YRLE", 4) == 0) {
+        uint8_t sz_buf[4] = {};
+        file.read(reinterpret_cast<char*>(sz_buf), 4);
+        if (file.gcount() != 4) return false;
+        const uint32_t payload_sz = ReadLe32(sz_buf);
+        if (payload_sz == 0 || payload_sz > 16u * 1024u * 1024u) return false;
+        std::vector<uint8_t> comp(payload_sz);
+        file.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(payload_sz));
+        if (static_cast<size_t>(file.gcount()) != payload_sz) return false;
+        const size_t need = y_bytes + 2u * c_bytes;
+        std::vector<uint8_t> raw;
+        raw.reserve(need);
+        for (size_t p = 0; p < comp.size() && raw.size() < need;) {
+            const uint8_t ctrl = comp[p++];
+            if (ctrl & 0x80u) {
+                const size_t run = static_cast<size_t>(ctrl & 0x7Fu) + 1u;
+                if (p >= comp.size()) return false;
+                const uint8_t val = comp[p++];
+                for (size_t k = 0; k < run && raw.size() < need; ++k) raw.push_back(val);
+            } else {
+                const size_t lit = static_cast<size_t>(ctrl) + 1u;
+                if (p + lit > comp.size()) return false;
+                for (size_t k = 0; k < lit && raw.size() < need; ++k) raw.push_back(comp[p++]);
+            }
+        }
+        if (raw.size() != need) return false;
+        DecodeYCbCr420ToRgba(raw.data(), raw.data() + y_bytes, raw.data() + y_bytes + c_bytes, w, h, s.frame_rgba);
         return true;
     }
     if (std::memcmp(tag, "RGBA", 4) == 0) {

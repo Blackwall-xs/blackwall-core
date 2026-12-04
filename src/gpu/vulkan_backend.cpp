@@ -32,9 +32,15 @@ constexpr uint32_t VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2;
 constexpr uint32_t VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3;
 constexpr uint32_t VK_STRUCTURE_TYPE_SUBMIT_INFO = 4;
 constexpr uint32_t VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8;
+constexpr uint32_t VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12;
+constexpr uint32_t VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5;
 constexpr uint32_t VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39;
 constexpr uint32_t VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40;
 constexpr uint32_t VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42;
+constexpr uint32_t VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001u;
+constexpr uint32_t VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002u;
+constexpr uint32_t VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002u;
+constexpr uint32_t VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004u;
 constexpr uint32_t VK_QUEUE_GRAPHICS_BIT = 0x00000001u;
 constexpr uint32_t VK_QUEUE_COMPUTE_BIT = 0x00000002u;
 constexpr uint32_t VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x00000002u;
@@ -51,6 +57,8 @@ struct VkQueue_T;
 struct VkCommandPool_T;
 struct VkCommandBuffer_T;
 struct VkFence_T;
+struct VkBuffer_T;
+struct VkDeviceMemory_T;
 
 using VkInstance = VkInstance_T*;
 using VkPhysicalDevice = VkPhysicalDevice_T*;
@@ -59,6 +67,9 @@ using VkQueue = VkQueue_T*;
 using VkCommandPool = VkCommandPool_T*;
 using VkCommandBuffer = VkCommandBuffer_T*;
 using VkFence = VkFence_T*;
+using VkBuffer = VkBuffer_T*;
+using VkDeviceMemory = VkDeviceMemory_T*;
+using VkDeviceSize = uint64_t;
 
 struct VkApplicationInfo {
     uint32_t sType;
@@ -166,6 +177,53 @@ struct VkFenceCreateInfo {
     VkFlags flags;
 };
 
+struct VkBufferCreateInfo {
+    uint32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkDeviceSize size;
+    VkFlags usage;
+    uint32_t sharingMode;
+    uint32_t queueFamilyIndexCount;
+    const uint32_t* pQueueFamilyIndices;
+};
+
+struct VkMemoryRequirements {
+    VkDeviceSize size;
+    VkDeviceSize alignment;
+    uint32_t memoryTypeBits;
+};
+
+struct VkMemoryType {
+    VkFlags propertyFlags;
+    uint32_t heapIndex;
+};
+
+struct VkMemoryHeap {
+    VkDeviceSize size;
+    VkFlags flags;
+};
+
+struct VkPhysicalDeviceMemoryProperties {
+    uint32_t memoryTypeCount;
+    VkMemoryType memoryTypes[32];
+    uint32_t memoryHeapCount;
+    VkMemoryHeap memoryHeaps[16];
+};
+
+struct VkMemoryAllocateInfo {
+    uint32_t sType;
+    const void* pNext;
+    VkDeviceSize allocationSize;
+    uint32_t memoryTypeIndex;
+};
+
+struct VkBufferCopy {
+    VkDeviceSize srcOffset;
+    VkDeviceSize dstOffset;
+    VkDeviceSize size;
+};
+
 #if defined(_WIN32)
 #define VKAPI_PTR __stdcall
 #else
@@ -193,6 +251,16 @@ using PFN_vkCreateFence = VkResult(VKAPI_PTR*)(VkDevice, const VkFenceCreateInfo
 using PFN_vkDestroyFence = void(VKAPI_PTR*)(VkDevice, VkFence, const void*);
 using PFN_vkWaitForFences = VkResult(VKAPI_PTR*)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t);
 using PFN_vkQueueSubmit = VkResult(VKAPI_PTR*)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
+using PFN_vkGetPhysicalDeviceMemoryProperties = void(VKAPI_PTR*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
+using PFN_vkCreateBuffer = VkResult(VKAPI_PTR*)(VkDevice, const VkBufferCreateInfo*, const void*, VkBuffer*);
+using PFN_vkDestroyBuffer = void(VKAPI_PTR*)(VkDevice, VkBuffer, const void*);
+using PFN_vkGetBufferMemoryRequirements = void(VKAPI_PTR*)(VkDevice, VkBuffer, VkMemoryRequirements*);
+using PFN_vkAllocateMemory = VkResult(VKAPI_PTR*)(VkDevice, const VkMemoryAllocateInfo*, const void*, VkDeviceMemory*);
+using PFN_vkFreeMemory = void(VKAPI_PTR*)(VkDevice, VkDeviceMemory, const void*);
+using PFN_vkBindBufferMemory = VkResult(VKAPI_PTR*)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
+using PFN_vkMapMemory = VkResult(VKAPI_PTR*)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void**);
+using PFN_vkUnmapMemory = void(VKAPI_PTR*)(VkDevice, VkDeviceMemory);
+using PFN_vkCmdCopyBuffer = void(VKAPI_PTR*)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*);
 
 }  // namespace
 
@@ -223,6 +291,16 @@ struct VulkanBackend::Impl {
     PFN_vkDestroyFence destroy_fence = nullptr;
     PFN_vkWaitForFences wait_for_fences = nullptr;
     PFN_vkQueueSubmit queue_submit = nullptr;
+    PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = nullptr;
+    PFN_vkCreateBuffer create_buffer = nullptr;
+    PFN_vkDestroyBuffer destroy_buffer = nullptr;
+    PFN_vkGetBufferMemoryRequirements get_buf_mem_reqs = nullptr;
+    PFN_vkAllocateMemory alloc_mem = nullptr;
+    PFN_vkFreeMemory free_mem = nullptr;
+    PFN_vkBindBufferMemory bind_buf_mem = nullptr;
+    PFN_vkMapMemory map_mem = nullptr;
+    PFN_vkUnmapMemory unmap_mem = nullptr;
+    PFN_vkCmdCopyBuffer cmd_copy_buffer = nullptr;
 };
 
 VulkanBackend::VulkanBackend() : impl_(std::make_unique<Impl>()) {}
@@ -312,6 +390,18 @@ Status VulkanBackend::Initialize() {
     impl_->destroy_fence = reinterpret_cast<PFN_vkDestroyFence>(load("vkDestroyFence"));
     impl_->wait_for_fences = reinterpret_cast<PFN_vkWaitForFences>(load("vkWaitForFences"));
     impl_->queue_submit = reinterpret_cast<PFN_vkQueueSubmit>(load("vkQueueSubmit"));
+    impl_->get_mem_props = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        load("vkGetPhysicalDeviceMemoryProperties"));
+    impl_->create_buffer = reinterpret_cast<PFN_vkCreateBuffer>(load("vkCreateBuffer"));
+    impl_->destroy_buffer = reinterpret_cast<PFN_vkDestroyBuffer>(load("vkDestroyBuffer"));
+    impl_->get_buf_mem_reqs = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(
+        load("vkGetBufferMemoryRequirements"));
+    impl_->alloc_mem = reinterpret_cast<PFN_vkAllocateMemory>(load("vkAllocateMemory"));
+    impl_->free_mem = reinterpret_cast<PFN_vkFreeMemory>(load("vkFreeMemory"));
+    impl_->bind_buf_mem = reinterpret_cast<PFN_vkBindBufferMemory>(load("vkBindBufferMemory"));
+    impl_->map_mem = reinterpret_cast<PFN_vkMapMemory>(load("vkMapMemory"));
+    impl_->unmap_mem = reinterpret_cast<PFN_vkUnmapMemory>(load("vkUnmapMemory"));
+    impl_->cmd_copy_buffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(load("vkCmdCopyBuffer"));
 
     if (!enum_phys || !get_props || !get_qfam || !create_dev || !get_queue) {
         Shutdown();
@@ -512,6 +602,141 @@ Status VulkanBackend::VerifyCommandSubmission() {
 
     return vr == VK_SUCCESS ? Status::Ok()
                             : Status::Error(StatusCode::DeviceError, "Vulkan command submission failed");
+}
+
+Status VulkanBackend::VerifyBufferRoundTrip(uint32_t byte_size) {
+    if (!IsInitialized() || byte_size == 0) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    if (!impl_->get_mem_props || !impl_->create_buffer || !impl_->destroy_buffer ||
+        !impl_->get_buf_mem_reqs || !impl_->alloc_mem || !impl_->free_mem ||
+        !impl_->bind_buf_mem || !impl_->map_mem || !impl_->unmap_mem || !impl_->cmd_copy_buffer) {
+        return Status::Error(StatusCode::DeviceError, "Missing Vulkan buffer/memory functions");
+    }
+
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    impl_->get_mem_props(impl_->physical_device, &mem_props);
+    auto find_mem_type = [&](uint32_t type_bits, VkFlags req) -> int32_t {
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount && i < 32u; ++i) {
+            if ((type_bits & (1u << i)) &&
+                (mem_props.memoryTypes[i].propertyFlags & req) == req) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    };
+
+    VkBuffer src_buf = nullptr, dst_buf = nullptr;
+    VkDeviceMemory src_mem = nullptr, dst_mem = nullptr;
+    VkCommandPool pool = nullptr;
+    VkCommandBuffer cmd = nullptr;
+    VkFence fence = nullptr;
+    auto cleanup = [&]() {
+        if (fence) impl_->destroy_fence(impl_->device, fence, nullptr);
+        if (cmd && pool) impl_->free_cmd_bufs(impl_->device, pool, 1, &cmd);
+        if (pool) impl_->destroy_cmd_pool(impl_->device, pool, nullptr);
+        if (dst_buf) impl_->destroy_buffer(impl_->device, dst_buf, nullptr);
+        if (src_buf) impl_->destroy_buffer(impl_->device, src_buf, nullptr);
+        if (dst_mem) impl_->free_mem(impl_->device, dst_mem, nullptr);
+        if (src_mem) impl_->free_mem(impl_->device, src_mem, nullptr);
+    };
+
+    auto make_buf = [&](VkFlags usage, VkBuffer& out_b, VkDeviceMemory& out_m) -> bool {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = byte_size;
+        bci.usage = usage;
+        if (impl_->create_buffer(impl_->device, &bci, nullptr, &out_b) != VK_SUCCESS || !out_b) return false;
+        VkMemoryRequirements reqs{};
+        impl_->get_buf_mem_reqs(impl_->device, out_b, &reqs);
+        const int32_t mtype = find_mem_type(
+            reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mtype < 0) return false;
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = reqs.size;
+        mai.memoryTypeIndex = static_cast<uint32_t>(mtype);
+        if (impl_->alloc_mem(impl_->device, &mai, nullptr, &out_m) != VK_SUCCESS || !out_m) return false;
+        return impl_->bind_buf_mem(impl_->device, out_b, out_m, 0) == VK_SUCCESS;
+    };
+
+    if (!make_buf(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, src_buf, src_mem) ||
+        !make_buf(VK_BUFFER_USAGE_TRANSFER_DST_BIT, dst_buf, dst_mem)) {
+        cleanup();
+        return Status::Error(StatusCode::DeviceError, "Vulkan buffer allocation failed");
+    }
+
+    void* mapped = nullptr;
+    if (impl_->map_mem(impl_->device, src_mem, 0, byte_size, 0, &mapped) != VK_SUCCESS || !mapped) {
+        cleanup();
+        return Status::Error(StatusCode::DeviceError, "vkMapMemory(src) failed");
+    }
+    auto* src_bytes = static_cast<uint8_t*>(mapped);
+    for (uint32_t i = 0; i < byte_size; ++i) {
+        src_bytes[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    }
+    impl_->unmap_mem(impl_->device, src_mem);
+
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = impl_->queue_family;
+    if (impl_->create_cmd_pool(impl_->device, &pci, nullptr, &pool) != VK_SUCCESS || !pool) {
+        cleanup();
+        return Status::Error(StatusCode::DeviceError, "vkCreateCommandPool failed");
+    }
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    if (impl_->alloc_cmd_bufs(impl_->device, &ai, &cmd) != VK_SUCCESS || !cmd) {
+        cleanup();
+        return Status::Error(StatusCode::DeviceError, "vkAllocateCommandBuffers failed");
+    }
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VkResult vr = impl_->begin_cmd_buf(cmd, &bi);
+    if (vr == VK_SUCCESS) {
+        VkBufferCopy region{0, 0, byte_size};
+        impl_->cmd_copy_buffer(cmd, src_buf, dst_buf, 1, &region);
+        vr = impl_->end_cmd_buf(cmd);
+    }
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vr == VK_SUCCESS) vr = impl_->create_fence(impl_->device, &fci, nullptr, &fence);
+    if (vr == VK_SUCCESS && fence) {
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        vr = impl_->queue_submit(impl_->queue, 1, &si, fence);
+        if (vr == VK_SUCCESS) vr = impl_->wait_for_fences(impl_->device, 1, &fence, 1u, 5000000000ull);
+    }
+    if (vr != VK_SUCCESS) {
+        cleanup();
+        return Status::Error(StatusCode::DeviceError, "Vulkan buffer copy submit failed");
+    }
+
+    void* dst_mapped = nullptr;
+    if (impl_->map_mem(impl_->device, dst_mem, 0, byte_size, 0, &dst_mapped) != VK_SUCCESS || !dst_mapped) {
+        cleanup();
+        return Status::Error(StatusCode::DeviceError, "vkMapMemory(dst) failed");
+    }
+    bool match = true;
+    const auto* dst_bytes = static_cast<const uint8_t*>(dst_mapped);
+    for (uint32_t i = 0; i < byte_size; ++i) {
+        if (dst_bytes[i] != static_cast<uint8_t>((i * 37u + 13u) & 0xFFu)) {
+            match = false;
+            break;
+        }
+    }
+    impl_->unmap_mem(impl_->device, dst_mem);
+    cleanup();
+    return match ? Status::Ok()
+                 : Status::Error(StatusCode::DeviceError, "Vulkan buffer copy verification mismatch");
 }
 
 }  // namespace blackwall

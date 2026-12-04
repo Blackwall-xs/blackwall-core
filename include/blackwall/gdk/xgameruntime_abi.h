@@ -683,6 +683,17 @@ BLACKWALL_XGR_API XGameResult XMemUnmapVirtual(
 BLACKWALL_XGR_API XGameResult XMemGetPhysicalMemoryStats(
     XMEM_PHYSICAL_MEMORY_STATS* pOutStats);
 
+typedef struct XMEM_TITLE_MEMORY_INFO {
+    uint64_t TotalTitleMemoryBytes;
+    uint64_t AvailableMemoryBytes;
+    uint64_t AllocatedPhysicalBytes;
+    uint64_t AllocatedVirtualBytes;
+} XMEM_TITLE_MEMORY_INFO;
+
+BLACKWALL_XGR_API XGameResult XMemGetTitleMemoryInfo(
+    XMEM_TITLE_MEMORY_INFO* pOutInfo);
+BLACKWALL_XGR_API uint32_t XThreadGetCurrentThreadId(void);
+
 // ---------------------------------------------------------------------------
 // XThread.h & XGame.h
 // ---------------------------------------------------------------------------

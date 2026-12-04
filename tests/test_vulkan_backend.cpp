@@ -16,6 +16,7 @@ int main() {
     SX_REQUIRE(!info.description.empty());
     SX_REQUIRE(info.api_version_major >= 1);
     SX_REQUIRE(vk.VerifyCommandSubmission().ok());
+    SX_REQUIRE(vk.VerifyBufferRoundTrip(4096u).ok());
     vk.Shutdown();
     SX_REQUIRE(!vk.IsInitialized());
 

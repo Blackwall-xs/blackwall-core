@@ -4048,6 +4048,44 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
     return static_cast<intptr_t>(static_cast<int32_t>(0x887A0004u));  // DXGI_ERROR_UNSUPPORTED
 }
 
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
+    void* self, uintptr_t pDesc, uintptr_t initialState, uintptr_t pClearVal,
+    uintptr_t /*riid*/, uintptr_t ppResource) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppResource);
+    if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    *out = nullptr;
+    D3D12_RESOURCE_DESC desc = *reinterpret_cast<const D3D12_RESOURCE_DESC*>(pDesc);
+    desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<uint32_t>(desc.Flags) & 0x3Fu);
+    ID3D12Resource* pc_res = nullptr;
+    const HRESULT hr = obj->pc_device->CreateReservedResource(
+        &desc, static_cast<D3D12_RESOURCE_STATES>(initialState),
+        reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
+        IID_PPV_ARGS(&pc_res));
+    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    auto* proxy = new XboxD3D12SimpleObjectProxy();
+    proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
+    proxy->pc_obj = pc_res;
+    proxy->kind = "Resource";
+    *out = proxy;
+    return 0;
+#else
+    (void)self; (void)pDesc; (void)initialState; (void)pClearVal; (void)ppResource;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxySetStablePowerState(
+    void* /*self*/, uintptr_t /*enable*/, uintptr_t /*a2*/, uintptr_t /*a3*/) {
+    return 0;  // S_OK
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxySetResidencyPriority(
+    void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*pPriorities*/) {
+    return 0;  // S_OK
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
     void* /*self*/, uintptr_t eventType, uintptr_t timeoutMs, uintptr_t pEvent,
     uintptr_t flags, uintptr_t pToken) {
@@ -4090,15 +4128,18 @@ std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     vtbl[27] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource);           // +0xd8
     vtbl[28] = &ProxyCreateHeap;                                                       // +0xe0
     vtbl[29] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource);              // +0xe8
+    vtbl[30] = reinterpret_cast<ComVtableFn>(&ProxyCreateReservedResource);            // +0xf0
     vtbl[34] = &ProxyMakeResident;                                                     // +0x110
     vtbl[35] = &ProxyEvict;                                                            // +0x118
     vtbl[36] = reinterpret_cast<ComVtableFn>(&ProxyCreateFence);                       // +0x120
     vtbl[37] = &ProxyGetDeviceRemovedReason;                                           // +0x128
     vtbl[38] = reinterpret_cast<ComVtableFn>(&ProxyGetCopyableFootprints);             // +0x130
     vtbl[39] = &ProxyCreateQueryHeap;                                                  // +0x138
+    vtbl[40] = &ProxySetStablePowerState;                                              // +0x140
     vtbl[41] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandSignature);            // +0x148
     vtbl[43] = &ProxyGetAdapterLuid;                                                   // +0x158
     vtbl[44] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineLibrary);             // +0x160
+    vtbl[45] = &ProxySetResidencyPriority;                                             // +0x168
     vtbl[48] = &ProxyCreateCommandQueueX;                                              // +0x180
     vtbl[68] = &ProxySlot68XboxInfo;                                                   // +0x220
     vtbl[69] = &ProxySlot69XboxSetting;                                                // +0x228

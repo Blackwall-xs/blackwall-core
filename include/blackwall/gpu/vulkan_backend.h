@@ -43,6 +43,11 @@ public:
     // it to the graphics/compute queue with a VkFence, and waits for completion.
     Status VerifyCommandSubmission();
 
+    // Creates two host-visible/device-local VkBuffers, allocates VkDeviceMemory,
+    // writes a test pattern, records vkCmdCopyBuffer, submits + waits on VkFence,
+    // and verifies the copied bytes match on real Vulkan hardware.
+    Status VerifyBufferRoundTrip(uint32_t byte_size = 4096u);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

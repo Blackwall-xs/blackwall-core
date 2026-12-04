@@ -1792,6 +1792,29 @@ XGameResult XMemGetPhysicalMemoryStats(XMEM_PHYSICAL_MEMORY_STATS* pOutStats) {
     return XGR_S_OK;
 }
 
+XGameResult XMemGetTitleMemoryInfo(XMEM_TITLE_MEMORY_INFO* pOutInfo) {
+    if (!pOutInfo) {
+        return XGR_E_POINTER;
+    }
+    constexpr uint64_t kScarlettTitlePoolBytes = 13824ull * 1024ull * 1024ull;  // 13.5 GiB
+    const auto& mgr = GetUnifiedMem();
+    const uint64_t phys = mgr.TotalPhysicalBytes();
+    const uint64_t virt = mgr.TotalAllocatedBytes();
+    pOutInfo->TotalTitleMemoryBytes = kScarlettTitlePoolBytes;
+    pOutInfo->AllocatedPhysicalBytes = phys;
+    pOutInfo->AllocatedVirtualBytes = virt;
+    pOutInfo->AvailableMemoryBytes = (kScarlettTitlePoolBytes > phys) ? (kScarlettTitlePoolBytes - phys) : 0ull;
+    return XGR_S_OK;
+}
+
+uint32_t XThreadGetCurrentThreadId(void) {
+#if defined(_WIN32)
+    return static_cast<uint32_t>(GetCurrentThreadId());
+#else
+    return static_cast<uint32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+#endif
+}
+
 // ===========================================================================
 // XThread.h & XGame.h
 // ===========================================================================

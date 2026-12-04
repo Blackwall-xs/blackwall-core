@@ -97,6 +97,36 @@ int main() {
         BinkClose(bnk_y420);
         std::error_code ec;
         std::filesystem::remove(bk2_path, ec);
+
+        // File-backed KB2 container with Y42A (YCbCr 4:2:0 + Alpha)
+        const auto bk2a_path = std::filesystem::temp_directory_path() / "blackwall_test_y42a.bk2";
+        {
+            std::vector<uint8_t> bk2(44 + 8, 0);
+            bk2[0] = 'K'; bk2[1] = 'B'; bk2[2] = '2'; bk2[3] = 'j';
+            auto put_u32 = [&](size_t off, uint32_t v) {
+                bk2[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+                bk2[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                bk2[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                bk2[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            };
+            put_u32(8, 1); put_u32(20, 4); put_u32(24, 4); put_u32(28, 30); put_u32(32, 1);
+            put_u32(44, 52u | 1u);
+            put_u32(48, 52u + 4u + 16u + 4u + 4u + 16u);
+            bk2.insert(bk2.end(), {'Y', '4', '2', 'A'});
+            bk2.insert(bk2.end(), 16, 128u);
+            bk2.insert(bk2.end(), 4, 128u);
+            bk2.insert(bk2.end(), 4, 128u);
+            bk2.insert(bk2.end(), 16, 0x7Fu);
+            std::ofstream out(bk2a_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bk2.data()), static_cast<std::streamsize>(bk2.size()));
+        }
+        BINK* bnk_y42a = BinkOpen(bk2a_path.string().c_str(), 0);
+        SX_CHECK(bnk_y42a != nullptr && BinkDoFrame(bnk_y42a) == 0);
+        std::vector<uint8_t> y42a_rgba(4 * 4 * 4, 0);
+        SX_CHECK(BinkCopyToBuffer(bnk_y42a, y42a_rgba.data(), 16, 4, 0, 0, BINKSURFACE32RGBA) == 0);
+        SX_CHECK(y42a_rgba[3] == 0x7Fu);
+        BinkClose(bnk_y42a);
+        std::filesystem::remove(bk2a_path, ec);
     }
 
     // 2. amd_fidelityfx_loader_xbox.dll -> amd_fidelityfx_upscaler_xbox.dll
