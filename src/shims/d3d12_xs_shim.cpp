@@ -1,5 +1,5 @@
-#define SCARLETTX_BUILDING_D3D12_XS 1
-#include "scarlettx/gpu/d3d12_xs_abi.h"
+#define BLACKWALL_BUILDING_D3D12_XS 1
+#include "blackwall/gpu/d3d12_xs_abi.h"
 
 #include <algorithm>
 #include <array>
@@ -12,15 +12,16 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include "scarlettx/gpu/xg_layout.h"
+#include "blackwall/gpu/xg_layout.h"
 #include <sstream>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "scarlettx/gpu/d3d12_backend.h"
-#include "scarlettx/gpu/rt_bvh.h"
-#include "scarlettx/gpu/shader_ir.h"
+#include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/rt_bvh.h"
+#include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/vulkan_backend.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -30,9 +31,9 @@
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
-#define SCARLETTX_RETURN_ADDRESS() _ReturnAddress()
+#define BLACKWALL_RETURN_ADDRESS() _ReturnAddress()
 #else
-#define SCARLETTX_RETURN_ADDRESS() __builtin_return_address(0)
+#define BLACKWALL_RETURN_ADDRESS() __builtin_return_address(0)
 #endif
 
 namespace {
@@ -117,8 +118,19 @@ uint64_t AlignUp(uint64_t v, uint64_t align) {
 struct AccelerationStructureEntry {
     uint32_t type = D3D12XBOX_AS_TYPE_BOTTOM_LEVEL;
     uint32_t flags = 0;
-    std::vector<scarlettx::RtTriangle> triangles;
-    scarlettx::BvhAccelerationStructure bvh;
+    bool is_hw_dxr = false;
+    std::vector<blackwall::RtTriangle> triangles;
+    blackwall::BvhAccelerationStructure bvh;
+#if defined(_WIN32)
+    ID3D12Resource* dxr_as_buffer = nullptr;
+    ID3D12Resource* dxr_scratch_buffer = nullptr;
+    ID3D12Resource* dxr_input_buffer = nullptr;
+    ~AccelerationStructureEntry() {
+        if (dxr_as_buffer) dxr_as_buffer->Release();
+        if (dxr_scratch_buffer) dxr_scratch_buffer->Release();
+        if (dxr_input_buffer) dxr_input_buffer->Release();
+    }
+#endif
 };
 
 struct RootSignatureEntry {
@@ -154,14 +166,18 @@ struct PipelineStateEntry {
     uint32_t max_recursion_depth = 0;
 #if defined(_WIN32)
     ID3D12PipelineState* native = nullptr;
+    ID3D12StateObject* native_state_object = nullptr;
     ~PipelineStateEntry() {
+        if (native_state_object) native_state_object->Release();
         if (native) native->Release();
     }
 #endif
 };
 
 struct D3D12XsDeviceState {
-    std::unique_ptr<scarlettx::D3D12Backend> backend;
+    std::unique_ptr<blackwall::D3D12Backend> backend;
+    std::unique_ptr<blackwall::VulkanBackend> vk_backend;
+    bool use_vulkan = false;
     uint64_t next_frame_token = 1;
     uint64_t last_issued_token = 0;
     uint64_t last_presented_token = 0;
@@ -203,19 +219,19 @@ std::atomic<uint32_t> g_process_debug_flags{0};
 
 bool TraceEnabled() {
     static const bool enabled = []() {
-        const char* v = std::getenv("SCARLETTX_TRACE");
+        const char* v = std::getenv("BLACKWALL_TRACE");
         return v && v[0] != '\0' && v[0] != '0';
     }();
     return enabled;
 }
 
 bool RealTitleMode() {
-    const char* v = std::getenv("SCARLETTX_REAL_TITLE");
+    const char* v = std::getenv("BLACKWALL_REAL_TITLE");
     return v && v[0] != '\0' && v[0] != '0';
 }
 
 bool PreferWarpFromEnv(bool fallback) {
-    const char* v = std::getenv("SCARLETTX_PREFER_WARP");
+    const char* v = std::getenv("BLACKWALL_PREFER_WARP");
     if (!v || v[0] == '\0') {
         return fallback;
     }
@@ -228,7 +244,7 @@ bool PreferWarpFromEnv(bool fallback) {
 // Never hands back raw host PC COM pointers to guest code; translates only
 // verified guest vtable slots and logs any unimplemented slot calls.
 // ---------------------------------------------------------------------------
-using ComVtableFn = intptr_t (SCARLETTX_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
+using ComVtableFn = intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
 
 struct ProxyGuid {
     uint32_t d1;
@@ -258,7 +274,7 @@ struct XboxDXGIOutputProxy {
     std::atomic<uint32_t> ref_count{1};
 };
 
-intptr_t SCARLETTX_GDK_CALLBACK OutputProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
     static_cast<XboxDXGIOutputProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed);
@@ -266,12 +282,12 @@ intptr_t SCARLETTX_GDK_CALLBACK OutputProxyQueryInterface(void* self, uintptr_t,
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK OutputProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxDXGIOutputProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK OutputProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxDXGIOutputProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) delete obj;
@@ -279,9 +295,9 @@ intptr_t SCARLETTX_GDK_CALLBACK OutputProxyRelease(void* self, uintptr_t, uintpt
 }
 
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK OutputProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxIDXGIOutput::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIOutput::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -308,13 +324,13 @@ struct XboxDXGIAdapterProxy {
 #endif
 };
 
-intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxDXGIAdapterProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
     if (TraceEnabled() && riid) {
         const auto* g = reinterpret_cast<const uint32_t*>(riid);
-        std::cerr << "[ScarlettX][d3d12_xs] XboxIDXGIAdapter::QueryInterface("
+        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIAdapter::QueryInterface("
                   << std::hex << g[0] << "-" << g[1] << "-" << g[2] << "-" << g[3] << std::dec << ")\n";
     }
     obj->ref_count.fetch_add(1, std::memory_order_relaxed);
@@ -322,12 +338,12 @@ intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyQueryInterface(void* self, uintptr_t
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxDXGIAdapterProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxDXGIAdapterProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -339,7 +355,7 @@ intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyRelease(void* self, uintptr_t, uintp
     return static_cast<intptr_t>(rem);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyGetDesc(void* self, uintptr_t pDesc, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyGetDesc(void* self, uintptr_t pDesc, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxDXGIAdapterProxy*>(self);
     if (!pDesc) return static_cast<intptr_t>(E_INVALIDARG);
@@ -350,7 +366,7 @@ intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyGetDesc(void* self, uintptr_t pDesc,
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyGetDesc1(void* self, uintptr_t pDesc, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyGetDesc1(void* self, uintptr_t pDesc, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxDXGIAdapterProxy*>(self);
     if (!pDesc) return static_cast<intptr_t>(E_INVALIDARG);
@@ -362,7 +378,7 @@ intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyGetDesc1(void* self, uintptr_t pDesc
 }
 
 // IDXGIAdapter::EnumOutputs (+0x38), observed at 0x1404f5290 in a title: one output.
-intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyEnumOutputs(void* /*self*/, uintptr_t index, uintptr_t ppOutput, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyEnumOutputs(void* /*self*/, uintptr_t index, uintptr_t ppOutput, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppOutput);
     if (!out) return static_cast<intptr_t>(0x80004003u);
     *out = nullptr;
@@ -374,9 +390,9 @@ intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyEnumOutputs(void* /*self*/, uintptr_
 }
 
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK AdapterProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxIDXGIAdapter::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIAdapter::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -412,7 +428,7 @@ struct XboxD3D12DescriptorHeapProxy {
 #endif
 };
 
-intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
@@ -421,12 +437,12 @@ intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyQueryInterface(void* self, uintptr_
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxD3D12DescriptorHeapProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -438,7 +454,7 @@ intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyRelease(void* self, uintptr_t, uint
     return static_cast<intptr_t>(rem);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
     if (obj->pc_heap && name_ptr) {
@@ -448,7 +464,7 @@ intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxySetName(void* self, uintptr_t name_
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyGetCPUStart(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetCPUStart(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
     if (obj && obj->pc_heap) {
@@ -459,13 +475,13 @@ intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyGetCPUStart(void* self, uintptr_t, 
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyGetGPUStart(void* self, uintptr_t a1, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetGPUStart(void* self, uintptr_t a1, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
     if (obj && obj->pc_heap) {
         const D3D12_GPU_DESCRIPTOR_HANDLE h = obj->pc_heap->GetGPUDescriptorHandleForHeapStart();
         if (TraceEnabled()) {
-            std::cerr << "[ScarlettX][d3d12_xs] DescHeap::GetGPUStart(self=" << self
+            std::cerr << "[Blackwall][d3d12_xs] DescHeap::GetGPUStart(self=" << self
                       << ", a1=0x" << std::hex << a1 << ", h=0x" << h.ptr << std::dec << ")\n";
         }
         return static_cast<intptr_t>(h.ptr);
@@ -475,9 +491,9 @@ intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyGetGPUStart(void* self, uintptr_t a
 }
 
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK DescHeapProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12DescriptorHeap::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12DescriptorHeap::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -512,7 +528,7 @@ struct XboxD3D12FenceProxy {
 #endif
 };
 
-intptr_t SCARLETTX_GDK_CALLBACK FenceProxyQueryInterface(void* self, uintptr_t /*riid*/, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK FenceProxyQueryInterface(void* self, uintptr_t /*riid*/, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12FenceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
@@ -520,11 +536,11 @@ intptr_t SCARLETTX_GDK_CALLBACK FenceProxyQueryInterface(void* self, uintptr_t /
     *out = self;
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK FenceProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK FenceProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxD3D12FenceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
-intptr_t SCARLETTX_GDK_CALLBACK FenceProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK FenceProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12FenceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -535,28 +551,28 @@ intptr_t SCARLETTX_GDK_CALLBACK FenceProxyRelease(void* self, uintptr_t, uintptr
     }
     return static_cast<intptr_t>(rem);
 }
-intptr_t SCARLETTX_GDK_CALLBACK FenceProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK FenceProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12FenceProxy*>(self);
     if (obj->pc_fence && name_ptr) return static_cast<intptr_t>(obj->pc_fence->SetName(reinterpret_cast<LPCWSTR>(name_ptr)));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK FenceProxyGetCompletedValue(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK FenceProxyGetCompletedValue(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12FenceProxy*>(self);
     if (obj->pc_fence) return static_cast<intptr_t>(obj->pc_fence->GetCompletedValue());
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK FenceProxySetEventOnCompletion(void* self, uintptr_t val, uintptr_t hEvent, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK FenceProxySetEventOnCompletion(void* self, uintptr_t val, uintptr_t hEvent, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12FenceProxy*>(self);
     if (obj->pc_fence) return static_cast<intptr_t>(obj->pc_fence->SetEventOnCompletion(val, reinterpret_cast<HANDLE>(hEvent)));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK FenceProxySignal(void* self, uintptr_t val, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK FenceProxySignal(void* self, uintptr_t val, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12FenceProxy*>(self);
     if (obj->pc_fence) return static_cast<intptr_t>(obj->pc_fence->Signal(val));
@@ -564,9 +580,9 @@ intptr_t SCARLETTX_GDK_CALLBACK FenceProxySignal(void* self, uintptr_t val, uint
     return 0;
 }
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK FenceProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK FenceProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Fence::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Fence::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -593,7 +609,7 @@ struct XboxD3D12CommandAllocatorProxy {
     ID3D12CommandAllocator* pc_alloc = nullptr;
 #endif
 };
-intptr_t SCARLETTX_GDK_CALLBACK AllocProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AllocProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12CommandAllocatorProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
@@ -601,11 +617,11 @@ intptr_t SCARLETTX_GDK_CALLBACK AllocProxyQueryInterface(void* self, uintptr_t, 
     *out = self;
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK AllocProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AllocProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxD3D12CommandAllocatorProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
-intptr_t SCARLETTX_GDK_CALLBACK AllocProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AllocProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12CommandAllocatorProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -616,14 +632,14 @@ intptr_t SCARLETTX_GDK_CALLBACK AllocProxyRelease(void* self, uintptr_t, uintptr
     }
     return static_cast<intptr_t>(rem);
 }
-intptr_t SCARLETTX_GDK_CALLBACK AllocProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AllocProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandAllocatorProxy*>(self);
     if (obj->pc_alloc && name_ptr) return static_cast<intptr_t>(obj->pc_alloc->SetName(reinterpret_cast<LPCWSTR>(name_ptr)));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK AllocProxyReset(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AllocProxyReset(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandAllocatorProxy*>(self);
     if (obj->pc_alloc) return static_cast<intptr_t>(obj->pc_alloc->Reset());
@@ -631,9 +647,9 @@ intptr_t SCARLETTX_GDK_CALLBACK AllocProxyReset(void* self, uintptr_t, uintptr_t
     return 0;
 }
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK AllocProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK AllocProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12CommandAllocator::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandAllocator::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -663,7 +679,7 @@ struct XboxD3D12SimpleObjectProxy {
 #endif
     const char* kind = "Object";
 };
-intptr_t SCARLETTX_GDK_CALLBACK SimpleObjQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK SimpleObjQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
@@ -671,11 +687,11 @@ intptr_t SCARLETTX_GDK_CALLBACK SimpleObjQueryInterface(void* self, uintptr_t, u
     *out = self;
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK SimpleObjAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK SimpleObjAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxD3D12SimpleObjectProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
-intptr_t SCARLETTX_GDK_CALLBACK SimpleObjRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK SimpleObjRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -686,7 +702,7 @@ intptr_t SCARLETTX_GDK_CALLBACK SimpleObjRelease(void* self, uintptr_t, uintptr_
     }
     return static_cast<intptr_t>(rem);
 }
-intptr_t SCARLETTX_GDK_CALLBACK SimpleObjSetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK SimpleObjSetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
     if (obj->pc_obj && name_ptr) return static_cast<intptr_t>(obj->pc_obj->SetName(reinterpret_cast<LPCWSTR>(name_ptr)));
@@ -694,10 +710,10 @@ intptr_t SCARLETTX_GDK_CALLBACK SimpleObjSetName(void* self, uintptr_t name_ptr,
     return 0;
 }
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK SimpleObjTracedSlot(void* self, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK SimpleObjTracedSlot(void* self, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
         auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12" << obj->kind << "::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12" << obj->kind << "::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -729,7 +745,7 @@ struct XboxD3D12HeapProxy {
 const ProxyGuid kIidID3D12Heap = {0x6b3b2502u, 0x6e51u, 0x45b3u, {0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3}};
 const ProxyGuid kIidIUnknownForHeap = {0x00000000u, 0x0000u, 0x0000u, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
-intptr_t SCARLETTX_GDK_CALLBACK HeapQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK HeapQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(static_cast<int32_t>(0x80004003u));
     *out = nullptr;
@@ -741,20 +757,20 @@ intptr_t SCARLETTX_GDK_CALLBACK HeapQueryInterface(void* self, uintptr_t riid, u
     *out = self;
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK HeapAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK HeapAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxD3D12HeapProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
-intptr_t SCARLETTX_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12HeapProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) delete obj;
     return static_cast<intptr_t>(rem);
 }
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK HeapTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK HeapTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Heap::vtable[" << Slot << "](a1=0x" << std::hex << a1
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Heap::vtable[" << Slot << "](a1=0x" << std::hex << a1
                   << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec << ") -> E_NOTIMPL\n";
     }
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
@@ -838,8 +854,8 @@ void* EnsureGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
     xd.BindFlags = 0x8;
     xd.SwizzleMode = XG_SWIZZLE_MODE_4KB_S;
     auto mem = std::make_unique<GuestTextureMemory>();
-    scarlettx::gpu::xg::ComputeTexture2DLayout(xd, &mem->layout);
-    if (!scarlettx::gpu::xg::IsAddressable(mem->layout) || mem->layout.SizeBytes == 0 ||
+    blackwall::gpu::xg::ComputeTexture2DLayout(xd, &mem->layout);
+    if (!blackwall::gpu::xg::IsAddressable(mem->layout) || mem->layout.SizeBytes == 0 ||
         !GuestLayoutMatchesHost(obj->pc_res, d, mem->layout)) {
         return nullptr;
     }
@@ -848,7 +864,7 @@ void* EnsureGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
     if (!mem->base) return nullptr;
     if (TraceEnabled()) {
         std::ostringstream os;
-        os << "[ScarlettX][d3d12_xs] texture " << d.Width << "x" << d.Height << " mips=" << d.MipLevels
+        os << "[Blackwall][d3d12_xs] texture " << d.Width << "x" << d.Height << " mips=" << d.MipLevels
            << " fmt=" << xd.Format << ": guest memory " << mem->base << " size=0x" << std::hex << mem->size
            << "\n";
         std::cerr << os.str();
@@ -906,7 +922,7 @@ void UploadGuestTexture(ID3D12CommandQueue* queue, XboxD3D12ResourceProxy* tex, 
     if (ready) {
         const GuestTextureMemory& mem = *tex->guest_memory;
         for (const UINT s : dirty) {
-            scarlettx::gpu::xg::CopyFromSubresource(mem.layout, mem.base, s % d.MipLevels, s / d.MipLevels,
+            blackwall::gpu::xg::CopyFromSubresource(mem.layout, mem.base, s % d.MipLevels, s / d.MipLevels,
                                                     static_cast<uint8_t*>(mapped) + fps[s].Offset,
                                                     fps[s].Footprint.RowPitch);
         }
@@ -1016,7 +1032,7 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
         for (const GuestTextureUpload& u : uploads) {
             const GuestTextureMemory& mem = *u.tex->guest_memory;
             for (const UINT s : u.dirty) {
-                scarlettx::gpu::xg::CopyFromSubresource(
+                blackwall::gpu::xg::CopyFromSubresource(
                     mem.layout, mem.base, s % u.desc.MipLevels, s / u.desc.MipLevels,
                     static_cast<uint8_t*>(mapped) + u.offset + u.fps[s].Offset,
                     u.fps[s].Footprint.RowPitch);
@@ -1089,7 +1105,7 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
         dirty.clear();
         for (UINT s = 0; s < static_cast<UINT>(d.MipLevels) * d.DepthOrArraySize; ++s) {
             uint64_t offset = 0, size = 0;
-            if (!scarlettx::gpu::xg::SubresourceRange(mem.layout, s % d.MipLevels, s / d.MipLevels, &offset, &size)) {
+            if (!blackwall::gpu::xg::SubresourceRange(mem.layout, s % d.MipLevels, s / d.MipLevels, &offset, &size)) {
                 continue;
             }
             const auto* first = static_cast<const uint8_t*>(mem.base) + offset;
@@ -1107,12 +1123,12 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     }
     UploadGuestTextureBatch(queue, uploads);
     if (TraceEnabled() && !uploads.empty()) {
-        std::cerr << "[ScarlettX][d3d12_xs] uploaded " << uploads.size()
+        std::cerr << "[Blackwall][d3d12_xs] uploaded " << uploads.size()
                   << " guest texture(s) in one batch\n";
     }
 }
 #endif
-intptr_t SCARLETTX_GDK_CALLBACK ResProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
@@ -1120,11 +1136,11 @@ intptr_t SCARLETTX_GDK_CALLBACK ResProxyQueryInterface(void* self, uintptr_t, ui
     *out = self;
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK ResProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxD3D12ResourceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
-intptr_t SCARLETTX_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -1138,7 +1154,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
     return static_cast<intptr_t>(rem);
 }
 // ID3D12DeviceChild::GetDevice (+0x38), observed at 0x14052510b in a title.
-intptr_t SCARLETTX_GDK_CALLBACK ResProxyGetDevice(void* self, uintptr_t /*riid*/, uintptr_t ppDevice, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetDevice(void* self, uintptr_t /*riid*/, uintptr_t ppDevice, uintptr_t) {
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppDevice);
     if (!out) return static_cast<intptr_t>(0x80004003u);
@@ -1148,14 +1164,14 @@ intptr_t SCARLETTX_GDK_CALLBACK ResProxyGetDevice(void* self, uintptr_t /*riid*/
     *out = obj->device;
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK ResProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     if (obj->pc_res && name_ptr) return static_cast<intptr_t>(obj->pc_res->SetName(reinterpret_cast<LPCWSTR>(name_ptr)));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK ResProxyMap(void* self, uintptr_t subres, uintptr_t pReadRange, uintptr_t ppData) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyMap(void* self, uintptr_t subres, uintptr_t pReadRange, uintptr_t ppData) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     if (obj->pc_res) {
@@ -1167,7 +1183,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ResProxyMap(void* self, uintptr_t subres, uintpt
 #endif
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 }
-intptr_t SCARLETTX_GDK_CALLBACK ResProxyUnmap(void* self, uintptr_t subres, uintptr_t pWrittenRange, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyUnmap(void* self, uintptr_t subres, uintptr_t pWrittenRange, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     if (obj->pc_res) {
@@ -1176,7 +1192,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ResProxyUnmap(void* self, uintptr_t subres, uint
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK ResProxyGetDesc(void* self, uintptr_t sret_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetDesc(void* self, uintptr_t sret_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     if (obj->pc_res && sret_ptr) {
@@ -1185,7 +1201,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ResProxyGetDesc(void* self, uintptr_t sret_ptr, 
 #endif
     return static_cast<intptr_t>(sret_ptr);
 }
-intptr_t SCARLETTX_GDK_CALLBACK ResProxyGetGPUVirtualAddress(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetGPUVirtualAddress(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     if (obj->pc_res) {
@@ -1198,9 +1214,9 @@ intptr_t SCARLETTX_GDK_CALLBACK ResProxyGetGPUVirtualAddress(void* self, uintptr
     return 0;
 }
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK ResProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Resource::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Resource::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -1239,7 +1255,7 @@ struct XboxD3D12GraphicsCommandListProxy {
     std::vector<ID3D12Resource*> retired_scratch;
 #endif
 };
-intptr_t SCARLETTX_GDK_CALLBACK CmdListQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
@@ -1247,11 +1263,11 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListQueryInterface(void* self, uintptr_t, uin
     *out = self;
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxD3D12GraphicsCommandListProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -1266,27 +1282,27 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListRelease(void* self, uintptr_t, uintptr_t,
     }
     return static_cast<intptr_t>(rem);
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list && name_ptr) return static_cast<intptr_t>(obj->pc_list->SetName(reinterpret_cast<LPCWSTR>(name_ptr)));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListGetType(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListGetType(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) return static_cast<intptr_t>(obj->pc_list->GetType());
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListClose(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListClose(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
         const HRESULT hr = obj->pc_list->Close();
         if (TraceEnabled()) {
-            std::cerr << "[ScarlettX][d3d12_xs] CmdList::Close(self=" << self << ") -> 0x"
+            std::cerr << "[Blackwall][d3d12_xs] CmdList::Close(self=" << self << ") -> 0x"
                       << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
         }
         return static_cast<intptr_t>(hr);
@@ -1294,7 +1310,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListClose(void* self, uintptr_t, uintptr_t, u
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintptr_t pPso, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintptr_t pPso, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (!obj->pc_list || !pAlloc) return static_cast<intptr_t>(E_INVALIDARG);
@@ -1306,7 +1322,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
     }
     const HRESULT hr = obj->pc_list->Reset(alloc_proxy->pc_alloc, pc_pso);
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::Reset(self=" << self << ", alloc=" << alloc_proxy
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::Reset(self=" << self << ", alloc=" << alloc_proxy
                   << ", pso=" << reinterpret_cast<void*>(pPso) << ") -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
@@ -1315,7 +1331,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
     return 0;
 #endif
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetDescriptorHeaps(void* self, uintptr_t num, uintptr_t ppHeaps, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetDescriptorHeaps(void* self, uintptr_t num, uintptr_t ppHeaps, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (!obj->pc_list || !ppHeaps || num == 0) return 0;
@@ -1326,7 +1342,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetDescriptorHeaps(void* self, uintptr_t 
         if (guest_heaps[i] && guest_heaps[i]->pc_heap) pc_heaps.push_back(guest_heaps[i]->pc_heap);
     }
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::SetDescriptorHeaps(self=" << self
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::SetDescriptorHeaps(self=" << self
                   << ", num=" << num << ", pc_count=" << pc_heaps.size() << ")\n";
     }
     if (!pc_heaps.empty()) {
@@ -1350,7 +1366,7 @@ D3D12_RESOURCE_STATES SanitizePcResourceState(D3D12_RESOURCE_STATES state, D3D12
     }
     return static_cast<D3D12_RESOURCE_STATES>(s);
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num, uintptr_t pBarriers, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num, uintptr_t pBarriers, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (!obj->pc_list || !pBarriers || num == 0) return 0;
@@ -1360,7 +1376,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
     for (size_t i = 0; i < static_cast<size_t>(num); ++i) {
         D3D12_RESOURCE_BARRIER b = in[i];
         if (TraceEnabled()) {
-            std::cerr << "[ScarlettX][d3d12_xs] CmdList::ResourceBarrier(self=" << self
+            std::cerr << "[Blackwall][d3d12_xs] CmdList::ResourceBarrier(self=" << self
                       << ", i=" << i << "/" << num << ", type=" << b.Type << ", flags=0x"
                       << std::hex << b.Flags;
             if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
@@ -1398,7 +1414,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListCopyBufferRegion(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyBufferRegion(
     void* self, uintptr_t pDstBuf, uintptr_t dstOffset, uintptr_t pSrcBuf, uintptr_t srcOffset, uintptr_t numBytes) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
@@ -1406,7 +1422,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListCopyBufferRegion(
     auto* dst = reinterpret_cast<XboxD3D12ResourceProxy*>(pDstBuf)->pc_res;
     auto* src = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrcBuf)->pc_res;
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::CopyBufferRegion(self=" << self
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::CopyBufferRegion(self=" << self
                   << ", dst=" << reinterpret_cast<void*>(pDstBuf) << "+" << dstOffset
                   << ", src=" << reinterpret_cast<void*>(pSrcBuf) << "+" << srcOffset
                   << ", bytes=" << numBytes << ")\n";
@@ -1419,7 +1435,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListCopyBufferRegion(
 }
 std::atomic<uint64_t> g_copy_texture_count{0};
 
-intptr_t SCARLETTX_GDK_CALLBACK CmdListCopyTextureRegion(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
     void* self, uintptr_t pDst, uintptr_t dstX, uintptr_t dstY, uintptr_t dstZ, uintptr_t pSrc, uintptr_t pSrcBox) {
     g_copy_texture_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
@@ -1428,7 +1444,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListCopyTextureRegion(
     D3D12_TEXTURE_COPY_LOCATION dst = *reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(pDst);
     D3D12_TEXTURE_COPY_LOCATION src = *reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(pSrc);
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::CopyTextureRegion(self=" << self
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::CopyTextureRegion(self=" << self
                   << ", dstRes=" << dst.pResource << "(type=" << dst.Type << ",sub=" << dst.SubresourceIndex
                   << "), xyz=(" << static_cast<UINT>(dstX) << "," << static_cast<UINT>(dstY) << "," << static_cast<UINT>(dstZ)
                   << "), srcRes=" << src.pResource << "(type=" << src.Type;
@@ -1507,7 +1523,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListCopyTextureRegion(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListClearState(void* self, uintptr_t pPso, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListClearState(void* self, uintptr_t pPso, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
@@ -1540,7 +1556,7 @@ std::atomic<uint64_t> g_flushed_epoch{~0ull};
 
 bool StatsEnabled() {
     static const bool enabled = []() {
-        const char* v = std::getenv("SCARLETTX_STATS");
+        const char* v = std::getenv("BLACKWALL_STATS");
         return v && v[0] != '\0' && v[0] != '0';
     }();
     return enabled;
@@ -1603,7 +1619,7 @@ void MaybePrintStats(uint64_t frame) {
     last_bytes = g_upload_bytes.load();
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK CmdListDrawInstanced(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
     void* self, uintptr_t vCount, uintptr_t iCount, uintptr_t startV, uintptr_t startI) {
     g_draw_instanced_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
@@ -1615,14 +1631,14 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListDrawInstanced(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListDrawIndexedInstanced(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
     void* self, uintptr_t idxCount, uintptr_t instCount, uintptr_t startIdx,
     uintptr_t baseVertex, uintptr_t startInst) {
     const uint64_t n = g_draw_indexed_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (TraceEnabled() && n <= 5) {
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::DrawIndexedInstanced(#" << n
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::DrawIndexedInstanced(#" << n
                   << ", self=" << self << ", idx=" << idxCount << ", inst=" << instCount
                   << ", startIdx=" << startIdx << ", baseV=" << static_cast<int64_t>(baseVertex)
                   << ", startI=" << startInst
@@ -1649,7 +1665,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListDrawIndexedInstanced(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr_t y, uintptr_t z) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr_t y, uintptr_t z) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
@@ -1658,7 +1674,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListCopyResource(void* self, uintptr_t pDst, uintptr_t pSrc, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyResource(void* self, uintptr_t pDst, uintptr_t pSrc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list && pDst && pSrc) {
@@ -1671,13 +1687,13 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListCopyResource(void* self, uintptr_t pDst, 
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListIASetPrimitiveTopology(void* self, uintptr_t topo, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetPrimitiveTopology(void* self, uintptr_t topo, uintptr_t, uintptr_t) {
     static std::atomic<uint64_t> topo_cnt{0};
     const uint64_t n = topo_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (TraceEnabled() && n <= 8) {
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::IASetPrimitiveTopology(#" << n
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::IASetPrimitiveTopology(#" << n
                   << ", self=" << self << ", topo=" << topo << ")\n";
     }
     if (obj->pc_list) {
@@ -1686,14 +1702,14 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListIASetPrimitiveTopology(void* self, uintpt
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListRSSetViewports(void* self, uintptr_t num, uintptr_t pViewports, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetViewports(void* self, uintptr_t num, uintptr_t pViewports, uintptr_t) {
     const uint64_t n = g_set_vp_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list && pViewports && num > 0) {
         auto* vp = reinterpret_cast<const D3D12_VIEWPORT*>(pViewports);
         if (TraceEnabled() && n <= 4) {
-            std::cerr << "[ScarlettX][d3d12_xs] CmdList::RSSetViewports(#" << n
+            std::cerr << "[Blackwall][d3d12_xs] CmdList::RSSetViewports(#" << n
                       << ", num=" << num << ", vp0=(" << vp[0].TopLeftX << "," << vp[0].TopLeftY
                       << "," << vp[0].Width << "x" << vp[0].Height
                       << ", z=" << vp[0].MinDepth << ".." << vp[0].MaxDepth << "))\n";
@@ -1703,7 +1719,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListRSSetViewports(void* self, uintptr_t num,
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListRSSetScissorRects(void* self, uintptr_t num, uintptr_t pRects, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetScissorRects(void* self, uintptr_t num, uintptr_t pRects, uintptr_t) {
     static std::atomic<uint64_t> sc_cnt{0};
     const uint64_t n = sc_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
@@ -1711,7 +1727,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListRSSetScissorRects(void* self, uintptr_t n
     if (obj->pc_list && pRects && num > 0) {
         auto* r = reinterpret_cast<const D3D12_RECT*>(pRects);
         if (TraceEnabled() && n <= 4) {
-            std::cerr << "[ScarlettX][d3d12_xs] CmdList::RSSetScissorRects(#" << n
+            std::cerr << "[Blackwall][d3d12_xs] CmdList::RSSetScissorRects(#" << n
                       << ", num=" << num << ", r0=(" << r[0].left << "," << r[0].top
                       << "," << r[0].right << "," << r[0].bottom << "))\n";
         }
@@ -1720,7 +1736,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListRSSetScissorRects(void* self, uintptr_t n
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListOMSetBlendFactor(void* self, uintptr_t pFactor, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetBlendFactor(void* self, uintptr_t pFactor, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
@@ -1729,7 +1745,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListOMSetBlendFactor(void* self, uintptr_t pF
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListOMSetStencilRef(void* self, uintptr_t stencilRef, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetStencilRef(void* self, uintptr_t stencilRef, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
@@ -1738,7 +1754,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListOMSetStencilRef(void* self, uintptr_t ste
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pPso, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pPso, uintptr_t, uintptr_t) {
     g_set_pso_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
@@ -1751,7 +1767,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintptr_t pRs, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintptr_t pRs, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
@@ -1765,7 +1781,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintp
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uintptr_t pRs, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uintptr_t pRs, uintptr_t, uintptr_t) {
     g_set_grs_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
@@ -1780,7 +1796,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uint
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
     void* self, uintptr_t rootParamIdx, uintptr_t baseDesc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
@@ -1791,13 +1807,13 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
     void* self, uintptr_t rootParamIdx, uintptr_t baseDesc, uintptr_t) {
     const uint64_t n = g_set_gdt_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (TraceEnabled() && n <= 8) {
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::SetGraphicsRootDescTable(#" << n
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::SetGraphicsRootDescTable(#" << n
                   << ", param=" << rootParamIdx << ", gpu=0x" << std::hex << baseDesc << std::dec << ")\n";
     }
     if (obj->pc_list) {
@@ -1807,7 +1823,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRoot32BitConstant(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstant(
     void* self, uintptr_t rootParamIdx, uintptr_t srcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
@@ -1818,7 +1834,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRoot32BitConstant(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstant(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstant(
     void* self, uintptr_t rootParamIdx, uintptr_t srcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
@@ -1829,7 +1845,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstant(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRoot32BitConstants(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstants(
     void* self, uintptr_t rootParamIdx, uintptr_t numVals, uintptr_t pSrcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
@@ -1841,7 +1857,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRoot32BitConstants(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
     void* self, uintptr_t rootParamIdx, uintptr_t numVals, uintptr_t pSrcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
@@ -1853,55 +1869,55 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) obj->pc_list->SetComputeRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) obj->pc_list->SetGraphicsRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) obj->pc_list->SetComputeRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) obj->pc_list->SetGraphicsRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) obj->pc_list->SetComputeRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListSetGraphicsRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) obj->pc_list->SetGraphicsRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListIASetIndexBuffer(void* self, uintptr_t pView, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetIndexBuffer(void* self, uintptr_t pView, uintptr_t, uintptr_t) {
     const uint64_t n = g_set_ib_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (TraceEnabled() && n <= 4 && pView) {
         auto* ib = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(pView);
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::IASetIndexBuffer(#" << n
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::IASetIndexBuffer(#" << n
                   << ", loc=0x" << std::hex << ib->BufferLocation << std::dec
                   << ", size=" << ib->SizeInBytes << ", fmt=" << ib->Format << ")\n";
     }
@@ -1911,14 +1927,14 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListIASetIndexBuffer(void* self, uintptr_t pV
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListIASetVertexBuffers(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetVertexBuffers(
     void* self, uintptr_t startSlot, uintptr_t numViews, uintptr_t pViews) {
     const uint64_t n = g_set_vb_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (TraceEnabled() && n <= 4 && pViews && numViews > 0) {
         auto* vb = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(pViews);
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::IASetVertexBuffers(#" << n
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::IASetVertexBuffers(#" << n
                   << ", start=" << startSlot << ", num=" << numViews
                   << ", vb0=(loc=0x" << std::hex << vb[0].BufferLocation << std::dec
                   << ", size=" << vb[0].SizeInBytes << ", stride=" << vb[0].StrideInBytes << "))\n";
@@ -1931,7 +1947,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListIASetVertexBuffers(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListOMSetRenderTargets(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetRenderTargets(
     void* self, uintptr_t numRTVs, uintptr_t pRTVs, uintptr_t singleHandle, uintptr_t pDSV) {
     const uint64_t n = g_om_set_rt_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
@@ -1939,7 +1955,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListOMSetRenderTargets(
     if (TraceEnabled() && n <= 6) {
         uintptr_t rtv0 = (pRTVs && numRTVs > 0) ? reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pRTVs)[0].ptr : 0;
         uintptr_t dsv0 = pDSV ? reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pDSV)->ptr : 0;
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::OMSetRenderTargets(#" << n
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::OMSetRenderTargets(#" << n
                   << ", num=" << numRTVs << ", rtv0=0x" << std::hex << rtv0
                   << ", single=" << singleHandle << ", dsv=0x" << dsv0 << std::dec << ")\n";
     }
@@ -1953,7 +1969,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListOMSetRenderTargets(
 #endif
     return 0;
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListClearDepthStencilView(
+intptr_t BLACKWALL_GDK_CALLBACK CmdListClearDepthStencilView(
     void* self, uintptr_t dsv, uintptr_t flags, uintptr_t depthBits, uintptr_t stencil,
     uintptr_t numRects, uintptr_t pRects) {
 #if defined(_WIN32)
@@ -1970,7 +1986,7 @@ intptr_t SCARLETTX_GDK_CALLBACK CmdListClearDepthStencilView(
 #endif
     return 0;
 }
-void SCARLETTX_GDK_CALLBACK CmdListClearDepthStencilViewTyped(
+void BLACKWALL_GDK_CALLBACK CmdListClearDepthStencilViewTyped(
     void* self, uintptr_t dsv, uint32_t flags, float depth, uint8_t stencil,
     uint32_t numRects, const void* pRects) {
 #if defined(_WIN32)
@@ -1983,13 +1999,13 @@ void SCARLETTX_GDK_CALLBACK CmdListClearDepthStencilViewTyped(
     }
 #endif
 }
-void SCARLETTX_GDK_CALLBACK CmdListClearRenderTargetViewTyped(
+void BLACKWALL_GDK_CALLBACK CmdListClearRenderTargetViewTyped(
     void* self, uintptr_t rtv, const float* colorRgba, uint32_t numRects, const void* pRects) {
     const uint64_t n = g_clear_rtv_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (TraceEnabled() && n <= 5 && colorRgba) {
-        std::cerr << "[ScarlettX][d3d12_xs] CmdList::ClearRTV(#" << n
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::ClearRTV(#" << n
                   << ", rtv=0x" << std::hex << rtv << std::dec
                   << ", rgba=(" << colorRgba[0] << "," << colorRgba[1] << "," << colorRgba[2] << "," << colorRgba[3]
                   << "), rects=" << numRects << ")\n";
@@ -2001,14 +2017,31 @@ void SCARLETTX_GDK_CALLBACK CmdListClearRenderTargetViewTyped(
     }
 #endif
 }
-intptr_t SCARLETTX_GDK_CALLBACK CmdListNoop(void*, uintptr_t, uintptr_t, uintptr_t) { return 0; }
+intptr_t BLACKWALL_GDK_CALLBACK CmdListNoop(void*, uintptr_t, uintptr_t, uintptr_t) { return 0; }
+intptr_t BLACKWALL_GDK_CALLBACK CmdListFlushPipelineX(void* self, uintptr_t flags, uintptr_t address, uintptr_t value) {
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::FlushPipelineX(self=" << self << ", flags=0x" << std::hex
+                  << flags << ", addr=0x" << address << ", val=0x" << value << std::dec << ")\n";
+    }
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (obj && obj->pc_list) {
+        D3D12_RESOURCE_BARRIER uav_barrier{};
+        uav_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav_barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        uav_barrier.UAV.pResource = nullptr;
+        obj->pc_list->ResourceBarrier(1, &uav_barrier);
+    }
+#endif
+    return 0;
+}
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK CmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK CmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
         std::ostringstream line;
-        line << "[ScarlettX][d3d12_xs] XboxID3D12GraphicsCommandList::vtable[" << Slot
+        line << "[Blackwall][d3d12_xs] XboxID3D12GraphicsCommandList::vtable[" << Slot
              << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-             << ", caller=0x" << reinterpret_cast<uintptr_t>(SCARLETTX_RETURN_ADDRESS())
+             << ", caller=0x" << reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS())
              << std::dec << ") -> E_NOTIMPL";
 #if defined(_WIN32)
         // Unknown slot: show what a pointer argument refers to, to help identify it.
@@ -2082,6 +2115,7 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     vtbl[60] = &CmdListNoop;  // SetMarker
     vtbl[61] = &CmdListNoop;  // BeginEvent
     vtbl[62] = &CmdListNoop;  // EndEvent
+    vtbl[67] = &CmdListFlushPipelineX;
     return vtbl;
 }
 const auto kXboxCmdListProxyVtbl = BuildCmdListVtable();
@@ -2139,13 +2173,13 @@ struct XboxD3D12CommandQueueProxy {
 void StopPresentWindow(XboxD3D12CommandQueueProxy* obj);
 #endif
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
     if (TraceEnabled() && riid) {
         const auto* g = reinterpret_cast<const uint32_t*>(riid);
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12CommandQueue::QueryInterface("
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::QueryInterface("
                   << std::hex << g[0] << "-" << g[1] << "-" << g[2] << "-" << g[3] << std::dec << ")\n";
     }
     obj->ref_count.fetch_add(1, std::memory_order_relaxed);
@@ -2153,12 +2187,12 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyQueryInterface(void* self, uintptr_t r
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxD3D12CommandQueueProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -2177,7 +2211,7 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyRelease(void* self, uintptr_t, uintptr
     return static_cast<intptr_t>(rem);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     if (obj->pc_queue && name_ptr) {
@@ -2188,9 +2222,9 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxySetName(void* self, uintptr_t name_ptr
 }
 
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12CommandQueue::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -2207,7 +2241,7 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeQueueProxyVtable(std::i
     };
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyExecuteCommandLists(
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     void* self, uintptr_t num, uintptr_t ppLists, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
@@ -2223,7 +2257,7 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyExecuteCommandLists(
     if (!pc_lists.empty()) {
         g_submit_count.fetch_add(1, std::memory_order_relaxed);
         if (TraceEnabled()) {
-            std::cerr << "[ScarlettX][d3d12_xs] Queue::ExecuteCommandLists(q=" << self
+            std::cerr << "[Blackwall][d3d12_xs] Queue::ExecuteCommandLists(q=" << self
                       << ", count=" << pc_lists.size() << ")\n";
         }
         // Flush dirty guest textures once per presented frame, before the first
@@ -2248,9 +2282,9 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyExecuteCommandLists(
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyNoop(void*, uintptr_t, uintptr_t, uintptr_t) { return 0; }
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyNoop(void*, uintptr_t, uintptr_t, uintptr_t) { return 0; }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxySignal(void* self, uintptr_t pFence, uintptr_t val, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxySignal(void* self, uintptr_t pFence, uintptr_t val, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     if (!obj->pc_queue || !pFence) return static_cast<intptr_t>(E_INVALIDARG);
@@ -2262,7 +2296,7 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxySignal(void* self, uintptr_t pFence, u
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyWait(void* self, uintptr_t pFence, uintptr_t val, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyWait(void* self, uintptr_t pFence, uintptr_t val, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     if (!obj->pc_queue || !pFence) return static_cast<intptr_t>(E_INVALIDARG);
@@ -2274,14 +2308,14 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyWait(void* self, uintptr_t pFence, uin
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyGetTimestampFrequency(
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyGetTimestampFrequency(
     void* self, uintptr_t pFreq, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     if (!obj->pc_queue || !pFreq) return static_cast<intptr_t>(E_INVALIDARG);
     const HRESULT hr = obj->pc_queue->GetTimestampFrequency(reinterpret_cast<UINT64*>(pFreq));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12CommandQueue::GetTimestampFrequency() -> 0x"
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::GetTimestampFrequency() -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec
                   << " (freq=" << *reinterpret_cast<UINT64*>(pFreq) << ")\n";
     }
@@ -2291,7 +2325,7 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyGetTimestampFrequency(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyGetClockCalibration(
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyGetClockCalibration(
     void* self, uintptr_t pGpu, uintptr_t pCpu, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
@@ -2303,7 +2337,7 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyGetClockCalibration(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyGetDesc(void* self, uintptr_t sret_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyGetDesc(void* self, uintptr_t sret_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     if (obj->pc_queue && sret_ptr) {
@@ -2337,7 +2371,7 @@ void ToggleFullscreen(HWND hwnd) {
     }
 }
 
-LRESULT CALLBACK ScarlettXPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_SYSKEYDOWN:
         if (wp == VK_RETURN && (lp & (1 << 29))) {  // Alt+Enter
@@ -2373,12 +2407,12 @@ DWORD WINAPI PresentWindowThread(void* param) {
     // Keep this module loaded for as long as the thread runs its code.
     HMODULE self = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                       reinterpret_cast<LPCSTR>(&ScarlettXPresentWndProc), &self);
+                       reinterpret_cast<LPCSTR>(&BlackwallPresentWndProc), &self);
 
-    const char* cls_name = "ScarlettXPresentWindowClass";
+    const char* cls_name = "BlackwallPresentWindowClass";
     WNDCLASSEXA wc = {};
     wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = ScarlettXPresentWndProc;
+    wc.lpfnWndProc = BlackwallPresentWndProc;
     wc.hInstance = GetModuleHandleA(nullptr);
     wc.lpszClassName = cls_name;
     wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
@@ -2387,7 +2421,7 @@ DWORD WINAPI PresentWindowThread(void* param) {
     RECT rc{0, 0, 1280, 720};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
     const HWND hwnd = CreateWindowExA(
-        0, cls_name, "ScarlettX - Xbox Series X|S",
+        0, cls_name, "Blackwall - Xbox Series X|S",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, wc.hInstance, nullptr);
@@ -2479,7 +2513,7 @@ void DumpResourceToBmp(
     if (FAILED(obj->pc_device->CreateCommittedResource(
             &rb_heap, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST,
             nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&rb))) || !rb) {
-        std::cerr << "[ScarlettX][d3d12_xs] frame dump: readback buffer creation failed (" << path << ")" << std::endl;
+        std::cerr << "[Blackwall][d3d12_xs] frame dump: readback buffer creation failed (" << path << ")" << std::endl;
         return;
     }
 
@@ -2556,7 +2590,7 @@ void DumpResourceToBmp(
                                   desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS);
             std::ofstream out(path, std::ios::binary);
             if (!out) {
-                std::cerr << "[ScarlettX][d3d12_xs] frame dump: cannot open " << path << std::endl;
+                std::cerr << "[Blackwall][d3d12_xs] frame dump: cannot open " << path << std::endl;
             }
             if (out) {
                 out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
@@ -2580,7 +2614,7 @@ void DumpResourceToBmp(
                     }
                     out.write(reinterpret_cast<const char*>(row_buf.data()), static_cast<std::streamsize>(bmp_stride));
                 }
-                std::cerr << "[ScarlettX][d3d12_xs] Dumped frame to " << path
+                std::cerr << "[Blackwall][d3d12_xs] Dumped frame to " << path
                           << " (" << w << "x" << h << ", fmt=" << desc.Format
                           << ", non_black_pixels=" << non_black << "/" << (static_cast<uint64_t>(w) * h) << ")\n";
             }
@@ -2624,7 +2658,7 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
     factory->MakeWindowAssociation(obj->present_hwnd, DXGI_MWA_NO_ALT_ENTER);
     factory->Release();
     if (FAILED(hr) || !sc1) {
-        std::cerr << "[ScarlettX][d3d12_xs] CreateSwapChainForHwnd failed hr=0x"
+        std::cerr << "[Blackwall][d3d12_xs] CreateSwapChainForHwnd failed hr=0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
         return;
     }
@@ -2643,12 +2677,12 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
     obj->pc_device->CreateFence(
         0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&obj->present_fence));
     obj->present_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-    std::cerr << "[ScarlettX][d3d12_xs] SwapChain created (" << obj->swap_w << "x" << obj->swap_h
+    std::cerr << "[Blackwall][d3d12_xs] SwapChain created (" << obj->swap_w << "x" << obj->swap_h
               << ", fmt=" << obj->swap_fmt << ", sc=" << obj->swapchain << ")\n";
 }
 #endif
 
-intptr_t SCARLETTX_GDK_CALLBACK QueueProxyPresentX(
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     void* self, uintptr_t planeCount, uintptr_t pPlaneParams, uintptr_t pPresentParams) {
     static std::atomic<uint64_t> present_count{0};
     const uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2736,7 +2770,7 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyPresentX(
                         static std::atomic<uint64_t> not_ok{0};
                         const uint64_t k = not_ok.fetch_add(1, std::memory_order_relaxed) + 1;
                         if (k == 1 || (k % 1000) == 0) {
-                            std::cerr << "[ScarlettX][d3d12_xs] Present returned 0x" << std::hex
+                            std::cerr << "[Blackwall][d3d12_xs] Present returned 0x" << std::hex
                                       << static_cast<uint32_t>(present_hr) << std::dec << " (frame " << n << ", "
                                       << k << " so far)\n";
                         }
@@ -2748,11 +2782,11 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyPresentX(
             }
         }
 
-        if (const char* dump_path = std::getenv("SCARLETTX_DUMP_FRAME"); dump_path && dump_path[0] != '\0') {
-            // Frames to dump: SCARLETTX_DUMP_FRAME_AT="5,30,90" (the default).
+        if (const char* dump_path = std::getenv("BLACKWALL_DUMP_FRAME"); dump_path && dump_path[0] != '\0') {
+            // Frames to dump: BLACKWALL_DUMP_FRAME_AT="5,30,90" (the default).
             static const std::vector<uint64_t> dump_frames = [] {
                 std::vector<uint64_t> frames;
-                const char* at = std::getenv("SCARLETTX_DUMP_FRAME_AT");
+                const char* at = std::getenv("BLACKWALL_DUMP_FRAME_AT");
                 std::istringstream list(at && at[0] ? at : "5,30,90");
                 for (std::string item; std::getline(list, item, ',');) {
                     char* end = nullptr;
@@ -2768,7 +2802,7 @@ intptr_t SCARLETTX_GDK_CALLBACK QueueProxyPresentX(
     }
 #endif
     if (TraceEnabled() && (n <= 10 || (n % 60) == 0)) {
-        std::cerr << "[ScarlettX][d3d12_xs] Queue::PresentX(#" << n
+        std::cerr << "[Blackwall][d3d12_xs] Queue::PresentX(#" << n
                   << ", q=" << self << ", src=" << src_proxy
                   << ", planes=" << planeCount
                   << ", draws=" << g_draw_instanced_count.load(std::memory_order_relaxed)
@@ -2829,13 +2863,13 @@ struct XboxDXGIDeviceProxy {
     XboxD3D12DeviceProxy* parent_device = nullptr;
 };
 
-intptr_t SCARLETTX_GDK_CALLBACK DxgiDevProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxDXGIDeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);
     if (TraceEnabled() && riid) {
         const auto* g = reinterpret_cast<const uint32_t*>(riid);
-        std::cerr << "[ScarlettX][d3d12_xs] XboxIDXGIDevice::QueryInterface("
+        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIDevice::QueryInterface("
                   << std::hex << g[0] << "-" << g[1] << "-" << g[2] << "-" << g[3] << std::dec << ")\n";
     }
     obj->ref_count.fetch_add(1, std::memory_order_relaxed);
@@ -2843,12 +2877,12 @@ intptr_t SCARLETTX_GDK_CALLBACK DxgiDevProxyQueryInterface(void* self, uintptr_t
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK DxgiDevProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxDXGIDeviceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK DxgiDevProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxDXGIDeviceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -2872,14 +2906,14 @@ XboxDXGIAdapterProxy* NewAdapterProxy(const XboxDXGIDeviceProxy* obj) {
     return adapter_proxy;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK DxgiDevProxyGetParent(void* self, uintptr_t riid, uintptr_t ppParent, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyGetParent(void* self, uintptr_t riid, uintptr_t ppParent, uintptr_t) {
     auto* obj = static_cast<XboxDXGIDeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppParent);
     if (!out) return static_cast<intptr_t>(0x80004003u);
     *out = nullptr;
     if (TraceEnabled() && riid) {
         const auto* g = reinterpret_cast<const uint32_t*>(riid);
-        std::cerr << "[ScarlettX][d3d12_xs] XboxIDXGIDevice::GetParent("
+        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIDevice::GetParent("
                   << std::hex << g[0] << "-" << g[1] << "-" << g[2] << "-" << g[3] << std::dec << ") -> S_OK\n";
     }
     *out = NewAdapterProxy(obj);
@@ -2887,7 +2921,7 @@ intptr_t SCARLETTX_GDK_CALLBACK DxgiDevProxyGetParent(void* self, uintptr_t riid
 }
 
 // IDXGIDevice::GetAdapter (+0x38), observed at 0x1404f5274 in a title.
-intptr_t SCARLETTX_GDK_CALLBACK DxgiDevProxyGetAdapter(void* self, uintptr_t ppAdapter, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyGetAdapter(void* self, uintptr_t ppAdapter, uintptr_t, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppAdapter);
     if (!out) return static_cast<intptr_t>(0x80004003u);
     *out = NewAdapterProxy(static_cast<XboxDXGIDeviceProxy*>(self));
@@ -2895,9 +2929,9 @@ intptr_t SCARLETTX_GDK_CALLBACK DxgiDevProxyGetAdapter(void* self, uintptr_t ppA
 }
 
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK DxgiDevProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxIDXGIDevice::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIDevice::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << std::dec << ") -> E_NOTIMPL\n";
     }
@@ -2923,13 +2957,13 @@ std::array<ComVtableFn, 24> BuildDxgiDevProxyVtable() {
 
 const auto kXboxDXGIDeviceProxyVtbl = BuildDxgiDevProxyVtable();
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return static_cast<intptr_t>(0x80004003u);  // E_POINTER
     if (TraceEnabled() && riid) {
         const auto* g = reinterpret_cast<const uint32_t*>(riid);
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::QueryInterface("
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::QueryInterface("
                   << std::hex << g[0] << "-" << g[1] << "-" << g[2] << "-" << g[3] << std::dec << ")\n";
     }
     if (ProxyGuidEquals(riid, kIidIDXGIDevice) || ProxyGuidEquals(riid, kIidIDXGIDevice1)) {
@@ -2945,12 +2979,12 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyQueryInterface(void* self, uintptr_t riid, 
     return 0;  // S_OK
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxyAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(
         static_cast<XboxD3D12DeviceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
@@ -2963,7 +2997,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
     return static_cast<intptr_t>(rem);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj->pc_device && name_ptr) {
@@ -2973,7 +3007,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxySetName(void* self, uintptr_t name_ptr, uin
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyGetNodeCount(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetNodeCount(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj->pc_device) {
@@ -2983,7 +3017,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyGetNodeCount(void* self, uintptr_t, uintptr
     return 1;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandQueue(void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppQueue) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandQueue(void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppQueue) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppQueue);
@@ -3003,7 +3037,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandQueue(void* self, uintptr_t pD
     const HRESULT hr = obj->pc_device->CreateCommandQueue(
         &pc_desc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&pc_q));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateCommandQueue(type="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandQueue(type="
                   << static_cast<int>(desc->Type) << ", riid=" << std::hex << riid
                   << ") -> 0x" << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
@@ -3021,16 +3055,16 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandQueue(void* self, uintptr_t pD
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandQueueX(void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppQueue) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandQueueX(void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppQueue) {
     if (TraceEnabled()) {
         const uint32_t raw_type = pDesc ? *reinterpret_cast<const uint32_t*>(pDesc) : 0;
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::vtable[48]/+0x180(raw_type=0x"
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[48]/+0x180(raw_type=0x"
                   << std::hex << raw_type << std::dec << ")\n";
     }
     return ProxyCreateCommandQueue(self, pDesc, riid, ppQueue);
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCheckFeatureSupport(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCheckFeatureSupport(
     void* self, uintptr_t feature_raw, uintptr_t data_ptr, uintptr_t data_size_raw) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3052,7 +3086,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCheckFeatureSupport(
         }
     }
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CheckFeatureSupport(feature="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CheckFeatureSupport(feature="
                   << static_cast<uint32_t>(feature) << ", size=0x" << std::hex << data_size
                   << ") -> 0x" << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
@@ -3062,7 +3096,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCheckFeatureSupport(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateDescriptorHeap(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppvHeap) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3081,7 +3115,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateDescriptorHeap(
     ID3D12DescriptorHeap* pc_heap = nullptr;
     const HRESULT hr = obj->pc_device->CreateDescriptorHeap(&pc_desc, IID_PPV_ARGS(&pc_heap));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateDescriptorHeap(type="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateDescriptorHeap(type="
                   << static_cast<uint32_t>(guest_desc->Type)
                   << ", num=" << guest_desc->NumDescriptors
                   << ", flags=0x" << std::hex << static_cast<uint32_t>(guest_desc->Flags)
@@ -3099,7 +3133,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateDescriptorHeap(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyGetDescriptorHandleIncrementSize(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetDescriptorHandleIncrementSize(
     void* self, uintptr_t heap_type_raw, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3110,7 +3144,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyGetDescriptorHandleIncrementSize(
     }
     const UINT inc = obj->pc_device->GetDescriptorHandleIncrementSize(pc_type);
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::GetDescriptorHandleIncrementSize(type="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::GetDescriptorHandleIncrementSize(type="
                   << static_cast<uint32_t>(heap_type_raw) << ") -> " << inc << "\n";
     }
     return static_cast<intptr_t>(inc);
@@ -3119,26 +3153,26 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyGetDescriptorHandleIncrementSize(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxySlot69XboxSetting(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxySlot69XboxSetting(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::vtable[69]/+0x228(id=0x"
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[69]/+0x228(id=0x"
                   << std::hex << a1 << ", val=0x" << a2 << std::dec << ") -> S_OK\n";
     }
     return 0;  // S_OK
 }
 
 template <int Slot>
-intptr_t SCARLETTX_GDK_CALLBACK ProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
         uintptr_t norm_ret = 0;
 #if defined(_WIN32)
-        const auto ret = reinterpret_cast<uintptr_t>(SCARLETTX_RETURN_ADDRESS());
+        const auto ret = reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS());
         const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
         if (ret >= base && ret < base + 0x20000000u) {
             norm_ret = 0x140000000ull + (ret - base);
         }
 #endif
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::vtable[" << Slot
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
                   << ", ret=0x" << norm_ret
                   << std::dec << ") -> E_NOTIMPL\n";
@@ -3156,7 +3190,7 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeProxyVtable(std::index_
     };
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandAllocator(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
     void* self, uintptr_t type_raw, uintptr_t /*riid*/, uintptr_t ppAlloc) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3173,7 +3207,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandAllocator(
     ID3D12CommandAllocator* pc_alloc = nullptr;
     const HRESULT hr = obj->pc_device->CreateCommandAllocator(type, IID_PPV_ARGS(&pc_alloc));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateCommandAllocator(type="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandAllocator(type="
                   << static_cast<uint32_t>(type_raw) << ") -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << ", pc_alloc=" << pc_alloc;
         if (FAILED(hr)) {
@@ -3193,7 +3227,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandAllocator(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3208,7 +3242,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     ID3D12PipelineState* pc_pso = nullptr;
     const HRESULT hr = obj->pc_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pc_pso));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateGraphicsPipelineState("
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateGraphicsPipelineState("
                   << "vs=" << desc.VS.BytecodeLength << ", ps=" << desc.PS.BytecodeLength
                   << ", rtvs=" << desc.NumRenderTargets << ", rtv0=" << desc.RTVFormats[0]
                   << ", dsv=" << desc.DSVFormat << ", depth=" << desc.DepthStencilState.DepthEnable
@@ -3230,7 +3264,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateComputePipelineState(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3245,7 +3279,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateComputePipelineState(
     ID3D12PipelineState* pc_pso = nullptr;
     const HRESULT hr = obj->pc_device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pc_pso));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x"
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
@@ -3260,7 +3294,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateComputePipelineState(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandList(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandList(
     void* self, uintptr_t nodeMask, uintptr_t type_raw, uintptr_t pAlloc,
     uintptr_t pInitialState, uintptr_t /*riid*/, uintptr_t ppList) {
 #if defined(_WIN32)
@@ -3285,7 +3319,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandList(
     const HRESULT hr = obj->pc_device->CreateCommandList(
         static_cast<UINT>(nodeMask), type, alloc_proxy->pc_alloc, pc_pso, IID_PPV_ARGS(&pc_list));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateCommandList(type="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandList(type="
                   << static_cast<uint32_t>(type_raw) << ") -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
@@ -3301,7 +3335,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandList(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateRootSignature(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
     void* self, uintptr_t nodeMask, uintptr_t pBlob, uintptr_t blobLen,
     uintptr_t /*riid*/, uintptr_t ppRootSig) {
 #if defined(_WIN32)
@@ -3314,7 +3348,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateRootSignature(
         static_cast<UINT>(nodeMask), reinterpret_cast<const void*>(pBlob),
         static_cast<SIZE_T>(blobLen), IID_PPV_ARGS(&pc_rs));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateRootSignature(len="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateRootSignature(len="
                   << blobLen << ") -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_rs) return static_cast<intptr_t>(hr);
@@ -3329,7 +3363,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateRootSignature(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateConstantBufferView(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateConstantBufferView(
     void* self, uintptr_t pDesc, uintptr_t destDesc, uintptr_t) {
     static std::atomic<uint64_t> cbv_cnt{0};
     const uint64_t n = cbv_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3338,7 +3372,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateConstantBufferView(
     if (obj && obj->pc_device) {
         auto* d = reinterpret_cast<const D3D12_CONSTANT_BUFFER_VIEW_DESC*>(pDesc);
         if (TraceEnabled() && n <= 8) {
-            std::cerr << "[ScarlettX][d3d12_xs] Device::CreateCBV(#" << n
+            std::cerr << "[Blackwall][d3d12_xs] Device::CreateCBV(#" << n
                       << ", loc=0x" << std::hex << (d ? d->BufferLocation : 0) << std::dec
                       << ", size=" << (d ? d->SizeInBytes : 0)
                       << ", dst=0x" << std::hex << destDesc << std::dec << ")\n";
@@ -3350,7 +3384,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateConstantBufferView(
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateShaderResourceView(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
     void* self, uintptr_t pResource, uintptr_t pDesc, uintptr_t destDesc) {
     static std::atomic<uint64_t> srv_cnt{0};
     const uint64_t n = srv_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3369,7 +3403,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateShaderResourceView(
             d = &synth_desc;
         }
         if (TraceEnabled() && n <= 8) {
-            std::cerr << "[ScarlettX][d3d12_xs] Device::CreateSRV(#" << n
+            std::cerr << "[Blackwall][d3d12_xs] Device::CreateSRV(#" << n
                       << ", res=0x" << std::hex << pResource << std::dec
                       << ", fmt=" << (d ? static_cast<int>(d->Format) : -1)
                       << ", dim=" << (d ? static_cast<int>(d->ViewDimension) : -1)
@@ -3382,7 +3416,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateShaderResourceView(
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateUnorderedAccessView(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
     void* self, uintptr_t pResource, uintptr_t pCounter, uintptr_t pDesc, uintptr_t destDesc) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3397,7 +3431,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateUnorderedAccessView(
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateRenderTargetView(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRenderTargetView(
     void* self, uintptr_t pResource, uintptr_t pDesc, uintptr_t destDesc) {
     static std::atomic<uint64_t> rtv_cnt{0};
     const uint64_t n = rtv_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3414,7 +3448,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateRenderTargetView(
             d = &synth_desc;
         }
         if (TraceEnabled() && n <= 12) {
-            std::cerr << "[ScarlettX][d3d12_xs] Device::CreateRTV(#" << n
+            std::cerr << "[Blackwall][d3d12_xs] Device::CreateRTV(#" << n
                       << ", res=0x" << std::hex << pResource << std::dec
                       << ", fmt=" << (d ? static_cast<int>(d->Format) : -1)
                       << ", dim=" << (d ? static_cast<int>(d->ViewDimension) : -1)
@@ -3427,7 +3461,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateRenderTargetView(
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateDepthStencilView(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDepthStencilView(
     void* self, uintptr_t pResource, uintptr_t pDesc, uintptr_t destDesc) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3441,7 +3475,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateDepthStencilView(
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateSampler(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSampler(
     void* self, uintptr_t pDesc, uintptr_t destDesc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3453,7 +3487,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateSampler(
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCopyDescriptors(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCopyDescriptors(
     void* self, uintptr_t numDstRanges, uintptr_t pDstStarts, uintptr_t pDstSizes,
     uintptr_t numSrcRanges, uintptr_t pSrcStarts, uintptr_t pSrcSizes, uintptr_t type_raw) {
     static std::atomic<uint64_t> cd_cnt{0};
@@ -3464,7 +3498,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCopyDescriptors(
         auto pc_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(type_raw);
         if (type_raw >= 4) pc_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         if (TraceEnabled() && n <= 8) {
-            std::cerr << "[ScarlettX][d3d12_xs] Device::CopyDescriptors(#" << n
+            std::cerr << "[Blackwall][d3d12_xs] Device::CopyDescriptors(#" << n
                       << ", dstRanges=" << numDstRanges << ", srcRanges=" << numSrcRanges
                       << ", type=" << static_cast<uint32_t>(pc_type) << ")\n";
         }
@@ -3481,7 +3515,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCopyDescriptors(
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCopyDescriptorsSimple(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCopyDescriptorsSimple(
     void* self, uintptr_t numDescs, uintptr_t destStart, uintptr_t srcStart, uintptr_t type_raw) {
     static std::atomic<uint64_t> cds_cnt{0};
     const uint64_t n = cds_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3493,7 +3527,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCopyDescriptorsSimple(
         auto pc_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(type_raw);
         if (type_raw >= 4) pc_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         if (TraceEnabled() && n <= 12) {
-            std::cerr << "[ScarlettX][d3d12_xs] Device::CopyDescriptorsSimple(#" << n
+            std::cerr << "[Blackwall][d3d12_xs] Device::CopyDescriptorsSimple(#" << n
                       << ", num=" << numDescs << ", dst=0x" << std::hex << destStart
                       << ", src=0x" << srcStart << std::dec
                       << ", type=" << static_cast<uint32_t>(pc_type) << ")\n";
@@ -3506,7 +3540,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCopyDescriptorsSimple(
 
 extern const std::array<ComVtableFn, 128> kXboxDeviceProxyVtbl;
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyGetResourceAllocationInfo(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo(
     void* arg0, uintptr_t arg1, uintptr_t visibleMask, uintptr_t numDescs, uintptr_t pDescs) {
 #if defined(_WIN32)
     XboxD3D12DeviceProxy* obj = nullptr;
@@ -3540,7 +3574,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyGetResourceAllocationInfo(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyGetCustomHeapProperties(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetCustomHeapProperties(
     void* arg0, uintptr_t arg1, uintptr_t nodeMask, uintptr_t heapType) {
 #if defined(_WIN32)
     XboxD3D12DeviceProxy* obj = nullptr;
@@ -3564,7 +3598,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyGetCustomHeapProperties(
 }
 
 // ID3D12Device::CreateHeap. The title passes IID_ID3D12Heap as riid.
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppvHeap) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppvHeap) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppvHeap);
@@ -3577,7 +3611,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
     proxy->desc = *reinterpret_cast<const D3D12_HEAP_DESC*>(pDesc);
     if (TraceEnabled()) {
         const auto& d = proxy->desc;
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateHeap(size=0x" << std::hex << d.SizeInBytes
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateHeap(size=0x" << std::hex << d.SizeInBytes
                   << ", type=" << std::dec << static_cast<uint32_t>(d.Properties.Type) << "/"
                   << static_cast<uint32_t>(d.Properties.CPUPageProperty) << "/"
                   << static_cast<uint32_t>(d.Properties.MemoryPoolPreference) << ", align=0x" << std::hex
@@ -3591,7 +3625,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommittedResource(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
     void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc,
     uintptr_t initialState, uintptr_t pClearVal, uintptr_t /*riid*/, uintptr_t ppvRes) {
 #if defined(_WIN32)
@@ -3684,7 +3718,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommittedResource(
         &hp, pc_heap_flags, &desc, pc_state,
         pc_clear_val, IID_PPV_ARGS(&pc_res));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateCommittedResource(dim="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommittedResource(dim="
                   << static_cast<uint32_t>(desc.Dimension) << ", w=" << desc.Width
                   << ", h=" << desc.Height << ", hp=" << static_cast<uint32_t>(orig_hp.Type)
                   << "/" << static_cast<uint32_t>(orig_hp.CPUPageProperty)
@@ -3718,7 +3752,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommittedResource(
 // CreateHeap; the resource gets host memory of its own with the heap's
 // properties (see XboxD3D12HeapProxy), so `heapOffset` only matters to the
 // title's own bookkeeping.
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreatePlacedResource(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
     void* self, uintptr_t pHeap, uintptr_t heapOffset, uintptr_t pDesc,
     uintptr_t initialState, uintptr_t pClearVal, uintptr_t riid, uintptr_t ppvRes) {
 #if defined(_WIN32)
@@ -3736,7 +3770,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreatePlacedResource(
         self, reinterpret_cast<uintptr_t>(&heap->desc.Properties), heap_flags, pDesc, initialState, pClearVal, riid,
         ppvRes);
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreatePlacedResource(heap=" << heap << ", offset=0x"
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePlacedResource(heap=" << heap << ", offset=0x"
                   << std::hex << heapOffset << ") -> 0x" << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     return hr;
@@ -3745,7 +3779,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreatePlacedResource(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateFence(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateFence(
     void* self, uintptr_t initialValue, uintptr_t flags, uintptr_t /*riid*/, uintptr_t ppFence) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3756,7 +3790,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateFence(
     const HRESULT hr = obj->pc_device->CreateFence(
         initialValue, static_cast<D3D12_FENCE_FLAGS>(flags), IID_PPV_ARGS(&pc_fence));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateFence(init="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateFence(init="
                   << initialValue << ", flags=0x" << std::hex << flags << ") -> 0x"
                   << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
@@ -3771,7 +3805,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateFence(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyGetDeviceRemovedReason(void* self, uintptr_t, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetDeviceRemovedReason(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj && obj->pc_device) return static_cast<intptr_t>(obj->pc_device->GetDeviceRemovedReason());
@@ -3779,7 +3813,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyGetDeviceRemovedReason(void* self, uintptr_
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyGetCopyableFootprints(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetCopyableFootprints(
     void* self, uintptr_t pDesc, uintptr_t firstSub, uintptr_t numSub, uintptr_t baseOffset,
     uintptr_t pLayouts, uintptr_t pNumRows, uintptr_t pRowSizes, uintptr_t pTotalBytes) {
 #if defined(_WIN32)
@@ -3797,7 +3831,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyGetCopyableFootprints(
     return 0;
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateQueryHeap(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateQueryHeap(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppvHeap) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3819,7 +3853,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateQueryHeap(
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandSignature(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
     void* self, uintptr_t pDesc, uintptr_t pRootSig, uintptr_t /*riid*/, uintptr_t ppvSig) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -3833,7 +3867,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandSignature(
     const HRESULT hr = obj->pc_device->CreateCommandSignature(
         reinterpret_cast<const D3D12_COMMAND_SIGNATURE_DESC*>(pDesc), pc_rs, IID_PPV_ARGS(&pc_sig));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateCommandSignature() -> 0x"
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandSignature() -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_sig) return static_cast<intptr_t>(hr);
@@ -3849,10 +3883,10 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandSignature(
 }
 
 // Provisional Xbox device slot 68 (+0x220), observed at 0x1405383b0 with a stack struct ptr; return value ignored.
-intptr_t SCARLETTX_GDK_CALLBACK ProxySlot68XboxInfo(
+intptr_t BLACKWALL_GDK_CALLBACK ProxySlot68XboxInfo(
     void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::vtable[68](a1=0x" << std::hex << a1
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[68](a1=0x" << std::hex << a1
                   << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec << ") -> S_OK (provisional)\n";
     }
     return 0;
@@ -3861,7 +3895,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxySlot68XboxInfo(
 // Verified Xbox device slot 73 (+0x248) from 0x140094a4c..0x140094a88:
 // CreateCommandListX(const D3D12XBOX_COMMAND_LIST_DESC* pDesc, ID3D12CommandAllocator* pAlloc,
 //                    ID3D12PipelineState* pInitialState, REFIID riid, void** ppCommandList)
-intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandListX(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandListX(
     void* self, uintptr_t pDesc, uintptr_t pAlloc, uintptr_t pInitialState,
     uintptr_t /*riid*/, uintptr_t ppList) {
 #if defined(_WIN32)
@@ -3887,7 +3921,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandListX(
     const HRESULT hr = obj->pc_device->CreateCommandList(
         0u, type, alloc_proxy->pc_alloc, pc_pso, IID_PPV_ARGS(&pc_list));
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateCommandListX(type="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandListX(type="
                   << type_raw << ") -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_list) return static_cast<intptr_t>(hr);
@@ -3897,7 +3931,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandListX(
     proxy->pc_list = pc_list;
     proxy->pc_device = obj->pc_device;
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::CreateCommandListX(type="
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandListX(type="
                   << type_raw << ") -> 0x0 (proxy=" << proxy << ", alloc=" << alloc_proxy << ")\n";
     }
     *out = proxy;
@@ -3910,23 +3944,23 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyCreateCommandListX(
 // Observed Xbox device slot 78 (+0x270) at 0x14052f501: SetFrameIntervalX(pOutput, intervalUs=0x411b, period=2, flags=0).
 std::atomic<uint32_t> g_frame_interval_us{0};
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxySetFrameIntervalX(
+intptr_t BLACKWALL_GDK_CALLBACK ProxySetFrameIntervalX(
     void* /*self*/, uintptr_t pOutput, uintptr_t intervalUs, uintptr_t period) {
     // The period is the allowed latency in intervals, not a rate divisor.
     g_frame_interval_us.store(intervalUs <= 1000000 ? static_cast<uint32_t>(intervalUs) : 0,
                               std::memory_order_relaxed);
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::SetFrameIntervalX(out=0x" << std::hex << pOutput
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::SetFrameIntervalX(out=0x" << std::hex << pOutput
                   << ", interval_us=" << std::dec << intervalUs << ", period=" << period << ") -> S_OK\n";
     }
     return 0;
 }
 
 // Observed Xbox device slot 79 (+0x278) at 0x14052f51e: ScheduleFrameEventX(eventType, offset, pEvent, flags).
-intptr_t SCARLETTX_GDK_CALLBACK ProxyScheduleFrameEventX(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyScheduleFrameEventX(
     void* /*self*/, uintptr_t eventType, uintptr_t offset, uintptr_t pEvent) {
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::ScheduleFrameEventX(type=" << eventType
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::ScheduleFrameEventX(type=" << eventType
                   << ", offset=" << offset << ", event=0x" << std::hex << pEvent << std::dec << ") -> S_OK\n";
     }
     return 0;
@@ -3941,7 +3975,7 @@ void WaitForFrameOrigin() {
 #if defined(_WIN32)
     // --fcap: a frame rate to hold instead of the title's, 0 for no cap.
     static const long fcap = [] {
-        const char* v = std::getenv("SCARLETTX_FCAP");
+        const char* v = std::getenv("BLACKWALL_FCAP");
         return v && v[0] != '\0' ? std::strtol(v, nullptr, 10) : -1L;
     }();
     const uint32_t interval_us = fcap > 0 ? static_cast<uint32_t>(1000000 / fcap)
@@ -3978,7 +4012,84 @@ void WaitForFrameOrigin() {
 #endif
 }
 
-intptr_t SCARLETTX_GDK_CALLBACK ProxyWaitFrameEventX(
+intptr_t BLACKWALL_GDK_CALLBACK ProxyMakeResident(
+    void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*a3*/) {
+    return 0;  // S_OK (all guest/host resources stay resident in unified memory)
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyEvict(
+    void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*a3*/) {
+    return 0;  // S_OK
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetAdapterLuid(
+    void* arg0, uintptr_t arg1, uintptr_t /*a2*/, uintptr_t /*a3*/) {
+#if defined(_WIN32)
+    XboxD3D12DeviceProxy* obj = nullptr;
+    uintptr_t sret_ptr = 0;
+    if (arg0 && *reinterpret_cast<const void* const*>(arg0) == kXboxDeviceProxyVtbl.data()) {
+        obj = static_cast<XboxD3D12DeviceProxy*>(arg0);
+        sret_ptr = arg1;
+    } else if (arg1 && *reinterpret_cast<const void* const*>(arg1) == kXboxDeviceProxyVtbl.data()) {
+        obj = reinterpret_cast<XboxD3D12DeviceProxy*>(arg1);
+        sret_ptr = reinterpret_cast<uintptr_t>(arg0);
+    }
+    if (obj && obj->pc_device && sret_ptr) {
+        *reinterpret_cast<LUID*>(sret_ptr) = obj->pc_device->GetAdapterLuid();
+    }
+    return static_cast<intptr_t>(sret_ptr);
+#else
+    return static_cast<intptr_t>(arg1);
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
+    void* /*self*/, uintptr_t /*pLibraryBlob*/, uintptr_t /*BlobLength*/, uintptr_t ppLibrary) {
+    if (ppLibrary) {
+        *reinterpret_cast<void**>(ppLibrary) = nullptr;
+    }
+    return static_cast<intptr_t>(static_cast<int32_t>(0x887A0004u));  // DXGI_ERROR_UNSUPPORTED
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
+    void* self, uintptr_t pDesc, uintptr_t initialState, uintptr_t pClearVal,
+    uintptr_t /*riid*/, uintptr_t ppResource) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppResource);
+    if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    *out = nullptr;
+    D3D12_RESOURCE_DESC desc = *reinterpret_cast<const D3D12_RESOURCE_DESC*>(pDesc);
+    desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<uint32_t>(desc.Flags) & 0x3Fu);
+    ID3D12Resource* pc_res = nullptr;
+    const HRESULT hr = obj->pc_device->CreateReservedResource(
+        &desc, static_cast<D3D12_RESOURCE_STATES>(initialState),
+        reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
+        IID_PPV_ARGS(&pc_res));
+    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    auto* proxy = new XboxD3D12SimpleObjectProxy();
+    proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
+    proxy->pc_obj = pc_res;
+    proxy->kind = "Resource";
+    *out = proxy;
+    return 0;
+#else
+    (void)self; (void)pDesc; (void)initialState; (void)pClearVal; (void)ppResource;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxySetStablePowerState(
+    void* /*self*/, uintptr_t /*enable*/, uintptr_t /*a2*/, uintptr_t /*a3*/) {
+    return 0;  // S_OK
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxySetResidencyPriority(
+    void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*pPriorities*/) {
+    return 0;  // S_OK
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
     void* /*self*/, uintptr_t eventType, uintptr_t timeoutMs, uintptr_t pEvent,
     uintptr_t flags, uintptr_t pToken) {
     if (eventType == 0) WaitForFrameOrigin();
@@ -3987,7 +4098,7 @@ intptr_t SCARLETTX_GDK_CALLBACK ProxyWaitFrameEventX(
         *reinterpret_cast<uint64_t*>(pToken) = tok;
     }
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] XboxID3D12Device::WaitFrameEventX(type=" << eventType
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::WaitFrameEventX(type=" << eventType
                   << ", timeout=0x" << std::hex << timeoutMs << ", event=0x" << pEvent
                   << ", flags=0x" << flags << std::dec << ") -> S_OK (tok=" << tok << ")\n";
     }
@@ -4020,11 +4131,18 @@ std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     vtbl[27] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource);           // +0xd8
     vtbl[28] = &ProxyCreateHeap;                                                       // +0xe0
     vtbl[29] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource);              // +0xe8
+    vtbl[30] = reinterpret_cast<ComVtableFn>(&ProxyCreateReservedResource);            // +0xf0
+    vtbl[34] = &ProxyMakeResident;                                                     // +0x110
+    vtbl[35] = &ProxyEvict;                                                            // +0x118
     vtbl[36] = reinterpret_cast<ComVtableFn>(&ProxyCreateFence);                       // +0x120
     vtbl[37] = &ProxyGetDeviceRemovedReason;                                           // +0x128
     vtbl[38] = reinterpret_cast<ComVtableFn>(&ProxyGetCopyableFootprints);             // +0x130
     vtbl[39] = &ProxyCreateQueryHeap;                                                  // +0x138
+    vtbl[40] = &ProxySetStablePowerState;                                              // +0x140
     vtbl[41] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandSignature);            // +0x148
+    vtbl[43] = &ProxyGetAdapterLuid;                                                   // +0x158
+    vtbl[44] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineLibrary);             // +0x160
+    vtbl[45] = &ProxySetResidencyPriority;                                             // +0x168
     vtbl[48] = &ProxyCreateCommandQueueX;                                              // +0x180
     vtbl[68] = &ProxySlot68XboxInfo;                                                   // +0x220
     vtbl[69] = &ProxySlot69XboxSetting;                                                // +0x228
@@ -4044,19 +4162,19 @@ extern "C" {
 // ---------------------------------------------------------------------------
 // Verified Xbox Series X|S d3d12_xs.dll entry points
 // ---------------------------------------------------------------------------
-void SCARLETTX_GDK_CALLBACK D3D12XboxSetProcessDebugFlags(uint32_t flags) {
+void BLACKWALL_GDK_CALLBACK D3D12XboxSetProcessDebugFlags(uint32_t flags) {
     g_process_debug_flags.store(flags, std::memory_order_relaxed);
     if (TraceEnabled()) {
-        std::cerr << "[ScarlettX][d3d12_xs] D3D12XboxSetProcessDebugFlags(0x"
+        std::cerr << "[Blackwall][d3d12_xs] D3D12XboxSetProcessDebugFlags(0x"
                   << std::hex << flags << std::dec << ")\n";
     }
 }
 
-uint32_t SCARLETTX_GDK_CALLBACK D3D12XboxGetProcessDebugFlags(void) {
+uint32_t BLACKWALL_GDK_CALLBACK D3D12XboxGetProcessDebugFlags(void) {
     return g_process_debug_flags.load(std::memory_order_relaxed);
 }
 
-int32_t SCARLETTX_GDK_CALLBACK D3D12XboxCreateDevice(
+int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     void* pAdapter,
     const D3D12XBOX_CREATE_DEVICE_PARAMETERS* pParameters,
     const void* riid,
@@ -4069,7 +4187,7 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XboxCreateDevice(
 
     if (TraceEnabled()) {
         const auto* g = reinterpret_cast<const uint32_t*>(riid);
-        std::cerr << "[ScarlettX][d3d12_xs] D3D12XboxCreateDevice(adapter=" << pAdapter
+        std::cerr << "[Blackwall][d3d12_xs] D3D12XboxCreateDevice(adapter=" << pAdapter
                   << ", params=" << pParameters
                   << ", riid=" << std::hex << g[0] << "-" << g[1] << "-" << g[2] << "-" << g[3]
                   << std::dec << ")\n";
@@ -4082,7 +4200,7 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XboxCreateDevice(
         g_process_debug_flags.load(std::memory_order_relaxed);
     const bool debug_layer = (dbg_flags & D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG) != 0;
 
-    const char* env_d3d_debug = std::getenv("SCARLETTX_D3D12_DEBUG");
+    const char* env_d3d_debug = std::getenv("BLACKWALL_D3D12_DEBUG");
     const bool force_debug_layer = env_d3d_debug && env_d3d_debug[0] == '1';
     if ((debug_layer && !RealTitleMode()) || force_debug_layer) {
         ID3D12Debug* dbg = nullptr;
@@ -4134,12 +4252,12 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XboxCreateDevice(
     {
         DXGI_ADAPTER_DESC1 chosen{};
         if (adapter && SUCCEEDED(adapter->GetDesc1(&chosen))) {
-            std::fprintf(stderr, "[ScarlettX][d3d12] Adapter: %ls%s\n", chosen.Description,
+            std::fprintf(stderr, "[Blackwall][d3d12] Adapter: %ls%s\n", chosen.Description,
                          (chosen.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? " (WARP/software)"
                                                                      : " (hardware)");
             std::fflush(stderr);
         } else {
-            std::fprintf(stderr, "[ScarlettX][d3d12] Adapter: none\n");
+            std::fprintf(stderr, "[Blackwall][d3d12] Adapter: none\n");
             std::fflush(stderr);
         }
     }
@@ -4185,7 +4303,7 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XboxCreateDevice(
 #endif
 }
 
-int32_t SCARLETTX_GDK_CALLBACK D3D12XsCreateDevice(
+int32_t BLACKWALL_GDK_CALLBACK D3D12XsCreateDevice(
     void* pAdapter,
     uint32_t minimumFeatureLevel,
     const void* riid,
@@ -4206,7 +4324,7 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XsCreateDevice(
 #endif
 }
 
-int32_t SCARLETTX_GDK_CALLBACK D3D12XsGetDebugInterface(const void* riid, void** ppvDebug) {
+int32_t BLACKWALL_GDK_CALLBACK D3D12XsGetDebugInterface(const void* riid, void** ppvDebug) {
 #if defined(_WIN32)
     if (!riid || !ppvDebug) {
         return static_cast<int32_t>(E_INVALIDARG);
@@ -4219,7 +4337,7 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XsGetDebugInterface(const void* riid, void**
 #endif
 }
 
-int32_t SCARLETTX_GDK_CALLBACK D3D12XsSerializeRootSignature(
+int32_t BLACKWALL_GDK_CALLBACK D3D12XsSerializeRootSignature(
     const void* pRootSignature,
     uint32_t version,
     void** ppBlob,
@@ -4239,7 +4357,7 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XsSerializeRootSignature(
 #endif
 }
 
-int32_t SCARLETTX_GDK_CALLBACK D3D12XsSerializeVersionedRootSignature(
+int32_t BLACKWALL_GDK_CALLBACK D3D12XsSerializeVersionedRootSignature(
     const void* pRootSignature,
     void** ppBlob,
     void** ppErrorBlob) {
@@ -4257,7 +4375,7 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XsSerializeVersionedRootSignature(
 #endif
 }
 
-int32_t SCARLETTX_GDK_CALLBACK D3D12XsCreateRootSignatureDeserializer(
+int32_t BLACKWALL_GDK_CALLBACK D3D12XsCreateRootSignatureDeserializer(
     const void* pSrcData,
     size_t srcDataSizeInBytes,
     const void* pRootSignatureDeserializerInterface,
@@ -4279,7 +4397,7 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XsCreateRootSignatureDeserializer(
 #endif
 }
 
-int32_t SCARLETTX_GDK_CALLBACK D3D12XsEnableExperimentalFeatures(
+int32_t BLACKWALL_GDK_CALLBACK D3D12XsEnableExperimentalFeatures(
     uint32_t numFeatures,
     const void* pIIDs,
     void* pConfigurationStructs,
@@ -4302,7 +4420,7 @@ int32_t SCARLETTX_GDK_CALLBACK D3D12XsEnableExperimentalFeatures(
 }
 
 // ---------------------------------------------------------------------------
-// ScarlettX synthetic handle-based device, frame pipeline & DXR test helpers
+// Blackwall synthetic handle-based device, frame pipeline & DXR test helpers
 // ---------------------------------------------------------------------------
 int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params,
                                        uint64_t* out_device_handle) {
@@ -4312,11 +4430,29 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
     const bool prefer_warp = PreferWarpFromEnv(params ? (params->PreferWarp != 0) : true);
     const bool debug_layer = params ? (params->ProcessDebugFlags != 0) : false;
 
+    const char* gpu_env = std::getenv("BLACKWALL_GPU_BACKEND");
+    const bool want_vulkan =
+#if !defined(_WIN32)
+        true;
+    (void)gpu_env;
+#else
+        (gpu_env && (std::strcmp(gpu_env, "vulkan") == 0 || std::strcmp(gpu_env, "vkd3d") == 0));
+#endif
+
     auto state = std::make_unique<D3D12XsDeviceState>();
-    state->backend = std::make_unique<scarlettx::D3D12Backend>();
-    auto st = state->backend->Initialize(prefer_warp, debug_layer);
-    if (!st.ok()) {
-        return static_cast<int32_t>(st.code);
+    if (want_vulkan) {
+        state->vk_backend = std::make_unique<blackwall::VulkanBackend>();
+        auto vst = state->vk_backend->Initialize();
+        if (!vst.ok()) {
+            return static_cast<int32_t>(vst.code);
+        }
+        state->use_vulkan = true;
+    } else {
+        state->backend = std::make_unique<blackwall::D3D12Backend>();
+        auto st = state->backend->Initialize(prefer_warp, debug_layer);
+        if (!st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -4345,6 +4481,9 @@ int32_t D3D12XboxGetNativeDevice(uint64_t device_handle, void** out_id3d12_devic
     auto it = g_devices.find(device_handle);
     if (it == g_devices.end()) {
         return -2;
+    }
+    if (!it->second->backend) {
+        return -3;
     }
     void* dev = it->second->backend->NativeDevice();
     if (!dev) {
@@ -4386,8 +4525,19 @@ int32_t D3D12XboxQueryRaytracingCapabilities(uint64_t device_handle,
     if (it == g_devices.end()) {
         return -2;
     }
-    const auto& info = it->second->backend->AdapterInfo();
     std::memset(out_rt_caps, 0, sizeof(*out_rt_caps));
+    if (it->second->use_vulkan && it->second->vk_backend) {
+        const auto& vinfo = it->second->vk_backend->AdapterInfo();
+        out_rt_caps->HardwareRaytracingTier = vinfo.supports_ray_tracing_pipeline ? 11u : 0u;
+        out_rt_caps->ActiveBackend = vinfo.supports_ray_tracing_pipeline
+            ? D3D12XBOX_RT_BACKEND_HARDWARE_DXR
+            : D3D12XBOX_RT_BACKEND_SOFTWARE_BVH;
+        out_rt_caps->SupportsInlineRaytracing = vinfo.supports_ray_query ? 1u : 0u;
+        out_rt_caps->MaxRecursionDepth = 31;
+        std::strncpy(out_rt_caps->AdapterName, vinfo.description.c_str(), sizeof(out_rt_caps->AdapterName) - 1);
+        return 0;
+    }
+    const auto& info = it->second->backend->AdapterInfo();
     out_rt_caps->HardwareRaytracingTier = info.raytracing_tier;
     out_rt_caps->ActiveBackend = (info.raytracing_tier >= 10)
         ? D3D12XBOX_RT_BACKEND_HARDWARE_DXR
@@ -4396,6 +4546,70 @@ int32_t D3D12XboxQueryRaytracingCapabilities(uint64_t device_handle,
     out_rt_caps->MaxRecursionDepth = 31;
     std::strncpy(out_rt_caps->AdapterName, info.description.c_str(), sizeof(out_rt_caps->AdapterName) - 1);
     return 0;
+}
+
+int32_t D3D12XboxQueryBackendInfo(uint64_t device_handle, D3D12XBOX_BACKEND_INFO* out_info) {
+    if (!out_info) {
+        return -1;
+    }
+    std::memset(out_info, 0, sizeof(*out_info));
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    if (!dev.vk_backend) {
+        auto probe = std::make_unique<blackwall::VulkanBackend>();
+        if (probe->Initialize().ok()) {
+            dev.vk_backend = std::move(probe);
+        }
+    }
+    if (dev.vk_backend && dev.vk_backend->IsInitialized()) {
+        const auto& vinfo = dev.vk_backend->AdapterInfo();
+        out_info->VulkanAvailable = 1u;
+        out_info->Vkd3dProtonAvailable = vinfo.vkd3d_proton_available ? 1u : 0u;
+        out_info->VulkanApiVersion = (vinfo.api_version_major << 22) |
+                                     (vinfo.api_version_minor << 12) |
+                                     vinfo.api_version_patch;
+        out_info->SupportsRayTracingPipeline = vinfo.supports_ray_tracing_pipeline ? 1u : 0u;
+        out_info->SupportsRayQuery = vinfo.supports_ray_query ? 1u : 0u;
+        if (dev.use_vulkan) {
+            out_info->ActiveBackend = vinfo.vkd3d_proton_available
+                ? D3D12XBOX_GPU_BACKEND_VKD3D_PROTON
+                : D3D12XBOX_GPU_BACKEND_VULKAN;
+            std::strncpy(out_info->AdapterName, vinfo.description.c_str(), sizeof(out_info->AdapterName) - 1);
+            return 0;
+        }
+    }
+    if (dev.backend) {
+        out_info->ActiveBackend = D3D12XBOX_GPU_BACKEND_D3D12;
+        std::strncpy(out_info->AdapterName, dev.backend->AdapterInfo().description.c_str(),
+                     sizeof(out_info->AdapterName) - 1);
+    }
+    return 0;
+}
+
+int32_t D3D12XboxExecuteVulkanBufferCopy(uint64_t device_handle, uint32_t byte_size) {
+    if (byte_size == 0) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    if (!dev.vk_backend) {
+        auto vk = std::make_unique<blackwall::VulkanBackend>();
+        auto st = vk->Initialize();
+        if (!st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
+        dev.vk_backend = std::move(vk);
+    }
+    auto st = dev.vk_backend->VerifyBufferRoundTrip(byte_size);
+    return st.ok() ? 0 : static_cast<int32_t>(st.code);
 }
 
 int32_t D3D12XboxSetFrameIntervalX(uint64_t device_handle, uint32_t interval, uint32_t flags) {
@@ -4464,7 +4678,7 @@ int32_t D3D12XboxRenderTestTriangle(uint64_t device_handle,
     if (it == g_devices.end()) {
         return -2;
     }
-    scarlettx::FrameBufferRgba8 fb;
+    blackwall::FrameBufferRgba8 fb;
     auto st = it->second->backend->RenderTestTriangle(width, height, fb);
     if (!st.ok()) {
         return static_cast<int32_t>(st.code);
@@ -4710,7 +4924,7 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
         entry->triangles.reserve(desc->Inputs.NumDescs);
         for (uint32_t i = 0; i < desc->Inputs.NumDescs; ++i) {
             const auto& src = desc->Triangles[i];
-            scarlettx::RtTriangle tri{};
+            blackwall::RtTriangle tri{};
             tri.v0 = {src.v0[0], src.v0[1], src.v0[2]};
             tri.v1 = {src.v1[0], src.v1[1], src.v1[2]};
             tri.v2 = {src.v2[0], src.v2[1], src.v2[2]};
@@ -4726,7 +4940,7 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
         if (!desc->BlasHandles) {
             return -1;
         }
-        std::vector<scarlettx::RtTriangle> combined;
+        std::vector<blackwall::RtTriangle> combined;
         for (uint32_t i = 0; i < desc->Inputs.NumDescs; ++i) {
             auto bit = dev.accel_structs.find(desc->BlasHandles[i]);
             if (bit == dev.accel_structs.end() ||
@@ -4745,6 +4959,160 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
     } else {
         return -1;
     }
+
+#if defined(_WIN32)
+    // If the host adapter supports Hardware DXR (Tier 1.0/1.1), also build a native
+    // D3D12 BLAS/TLAS via ID3D12Device5 + ID3D12GraphicsCommandList4.
+    if (dev.backend && dev.backend->AdapterInfo().raytracing_tier >= 10 &&
+        dev.backend->NativeDevice5()) {
+        auto* dev5 = static_cast<ID3D12Device5*>(dev.backend->NativeDevice5());
+        D3D12_COMMAND_QUEUE_DESC qdesc{};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ID3D12CommandQueue* queue = nullptr;
+        if (FAILED(dev5->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue)))) {
+            queue = nullptr;
+        }
+        if (queue) {
+
+        auto make_buf = [&](UINT64 bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS rflags,
+                            D3D12_RESOURCE_STATES init_state, ID3D12Resource** out_res) -> bool {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = heap;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = bytes > 0 ? bytes : 256;
+            rd.Height = 1;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            rd.Flags = rflags;
+            return SUCCEEDED(dev5->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, init_state, nullptr,
+                                                           IID_PPV_ARGS(out_res)));
+        };
+
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS dxr_inputs{};
+        dxr_inputs.Flags = static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS>(desc->Inputs.Flags);
+        dxr_inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        D3D12_RAYTRACING_GEOMETRY_DESC geom{};
+        bool inputs_ready = false;
+
+        if (desc->Inputs.Type == D3D12XBOX_AS_TYPE_BOTTOM_LEVEL) {
+            const UINT64 vb_bytes = static_cast<UINT64>(entry->triangles.size()) * 3u * sizeof(float) * 3u;
+            if (make_buf(vb_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                         D3D12_RESOURCE_STATE_GENERIC_READ, &entry->dxr_input_buffer)) {
+                void* mapped = nullptr;
+                if (SUCCEEDED(entry->dxr_input_buffer->Map(0, nullptr, &mapped)) && mapped) {
+                    auto* dst = static_cast<float*>(mapped);
+                    for (const auto& t : entry->triangles) {
+                        *dst++ = t.v0.x; *dst++ = t.v0.y; *dst++ = t.v0.z;
+                        *dst++ = t.v1.x; *dst++ = t.v1.y; *dst++ = t.v1.z;
+                        *dst++ = t.v2.x; *dst++ = t.v2.y; *dst++ = t.v2.z;
+                    }
+                    entry->dxr_input_buffer->Unmap(0, nullptr);
+                    geom.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+                    geom.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+                    geom.Triangles.VertexBuffer.StartAddress = entry->dxr_input_buffer->GetGPUVirtualAddress();
+                    geom.Triangles.VertexBuffer.StrideInBytes = 3u * sizeof(float);
+                    geom.Triangles.VertexCount = static_cast<UINT>(entry->triangles.size() * 3u);
+                    geom.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                    dxr_inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+                    dxr_inputs.NumDescs = 1;
+                    dxr_inputs.pGeometryDescs = &geom;
+                    inputs_ready = true;
+                }
+            }
+        } else {
+            bool all_hw = true;
+            for (uint32_t i = 0; i < desc->Inputs.NumDescs; ++i) {
+                auto bit = dev.accel_structs.find(desc->BlasHandles[i]);
+                if (bit == dev.accel_structs.end() || !bit->second->dxr_as_buffer) {
+                    all_hw = false;
+                    break;
+                }
+            }
+            if (all_hw) {
+                const UINT64 inst_bytes = static_cast<UINT64>(desc->Inputs.NumDescs) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+                if (make_buf(inst_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_GENERIC_READ, &entry->dxr_input_buffer)) {
+                    void* mapped = nullptr;
+                    if (SUCCEEDED(entry->dxr_input_buffer->Map(0, nullptr, &mapped)) && mapped) {
+                        auto* insts = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
+                        std::memset(insts, 0, static_cast<size_t>(inst_bytes));
+                        for (uint32_t i = 0; i < desc->Inputs.NumDescs; ++i) {
+                            insts[i].Transform[0][0] = 1.0f;
+                            insts[i].Transform[1][1] = 1.0f;
+                            insts[i].Transform[2][2] = 1.0f;
+                            insts[i].InstanceID = i;
+                            insts[i].InstanceMask = 0xFF;
+                            insts[i].AccelerationStructure =
+                                dev.accel_structs[desc->BlasHandles[i]]->dxr_as_buffer->GetGPUVirtualAddress();
+                        }
+                        entry->dxr_input_buffer->Unmap(0, nullptr);
+                        dxr_inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                        dxr_inputs.NumDescs = desc->Inputs.NumDescs;
+                        dxr_inputs.InstanceDescs = entry->dxr_input_buffer->GetGPUVirtualAddress();
+                        inputs_ready = true;
+                    }
+                }
+            }
+        }
+
+        if (inputs_ready) {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
+            dev5->GetRaytracingAccelerationStructurePrebuildInfo(&dxr_inputs, &prebuild);
+            if (prebuild.ResultDataMaxSizeInBytes > 0 &&
+                make_buf(prebuild.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, &entry->dxr_as_buffer) &&
+                make_buf(prebuild.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &entry->dxr_scratch_buffer)) {
+                ID3D12CommandAllocator* ca = nullptr;
+                ID3D12GraphicsCommandList4* cl4 = nullptr;
+                ID3D12Fence* fence = nullptr;
+                if (SUCCEEDED(dev5->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca))) &&
+                    SUCCEEDED(dev5->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr,
+                                                      IID_PPV_ARGS(&cl4))) &&
+                    SUCCEEDED(dev5->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+                    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build_desc{};
+                    build_desc.DestAccelerationStructureData = entry->dxr_as_buffer->GetGPUVirtualAddress();
+                    build_desc.Inputs = dxr_inputs;
+                    build_desc.ScratchAccelerationStructureData = entry->dxr_scratch_buffer->GetGPUVirtualAddress();
+                    cl4->BuildRaytracingAccelerationStructure(&build_desc, 0, nullptr);
+                    D3D12_RESOURCE_BARRIER uav_b{};
+                    uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    uav_b.UAV.pResource = entry->dxr_as_buffer;
+                    cl4->ResourceBarrier(1, &uav_b);
+                    if (SUCCEEDED(cl4->Close())) {
+                        ID3D12CommandList* lists[] = {cl4};
+                        queue->ExecuteCommandLists(1, lists);
+                        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                        if (ev) {
+                            queue->Signal(fence, 1);
+                            if (fence->GetCompletedValue() < 1) {
+                                fence->SetEventOnCompletion(1, ev);
+                                WaitForSingleObject(ev, 5000);
+                            }
+                            CloseHandle(ev);
+                            entry->is_hw_dxr = true;
+                        }
+                    }
+                }
+                if (fence) fence->Release();
+                if (cl4) cl4->Release();
+                if (ca) ca->Release();
+            }
+        }
+        if (!entry->is_hw_dxr) {
+            if (entry->dxr_as_buffer) { entry->dxr_as_buffer->Release(); entry->dxr_as_buffer = nullptr; }
+            if (entry->dxr_scratch_buffer) { entry->dxr_scratch_buffer->Release(); entry->dxr_scratch_buffer = nullptr; }
+            if (entry->dxr_input_buffer) { entry->dxr_input_buffer->Release(); entry->dxr_input_buffer = nullptr; }
+        }
+        }
+        if (queue) queue->Release();
+    }
+#endif
 
     const uint64_t handle = dev.next_as_handle++;
     dev.accel_structs[handle] = std::move(entry);
@@ -4773,8 +5141,8 @@ int32_t D3D12XboxInspectShader(
     std::memset(out_info, 0, sizeof(*out_info));
     const auto* bytes = static_cast<const uint8_t*>(shader->Bytecode);
     std::vector<uint8_t> buf(bytes, bytes + shader->BytecodeLength);
-    scarlettx::ShaderModuleInfo info{};
-    auto st = scarlettx::InspectShaderContainer(buf, info);
+    blackwall::ShaderModuleInfo info{};
+    auto st = blackwall::InspectShaderContainer(buf, info);
     if (!st.ok()) {
         return static_cast<int32_t>(st.code);
     }
@@ -4917,23 +5285,25 @@ int32_t D3D12XboxCreateDescriptorHeap(
     entry->desc = *desc;
 
 #if defined(_WIN32)
-    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
-    if (!native_dev) {
-        return -3;
-    }
-    D3D12_DESCRIPTOR_HEAP_DESC hdesc{};
-    hdesc.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(desc->Type);
-    hdesc.NumDescriptors = desc->NumDescriptors;
-    hdesc.Flags = (desc->ShaderVisible &&
-                   (desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-                    desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER))
-                      ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
-                      : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    hdesc.NodeMask = 0;
-    HRESULT hr = native_dev->CreateDescriptorHeap(
-        &hdesc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&entry->native));
-    if (FAILED(hr) || !entry->native) {
-        return static_cast<int32_t>(hr);
+    if (!dev.use_vulkan && dev.backend) {
+        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        if (!native_dev) {
+            return -3;
+        }
+        D3D12_DESCRIPTOR_HEAP_DESC hdesc{};
+        hdesc.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(desc->Type);
+        hdesc.NumDescriptors = desc->NumDescriptors;
+        hdesc.Flags = (desc->ShaderVisible &&
+                       (desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+                        desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER))
+                          ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                          : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        hdesc.NodeMask = 0;
+        HRESULT hr = native_dev->CreateDescriptorHeap(
+            &hdesc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&entry->native));
+        if (FAILED(hr) || !entry->native) {
+            return static_cast<int32_t>(hr);
+        }
     }
 #endif
 
@@ -4996,12 +5366,12 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         static_cast<const uint8_t*>(desc->PS.Bytecode),
         static_cast<const uint8_t*>(desc->PS.Bytecode) + desc->PS.BytecodeLength);
 
-    scarlettx::ShaderTranslationResult vs_tr{};
-    scarlettx::ShaderTranslationResult ps_tr{};
-    if (auto st = scarlettx::TranslateXboxShaderToPc(vs_in, vs_tr); !st.ok()) {
+    blackwall::ShaderTranslationResult vs_tr{};
+    blackwall::ShaderTranslationResult ps_tr{};
+    if (auto st = blackwall::TranslateXboxShaderToPc(vs_in, vs_tr); !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
-    if (auto st = scarlettx::TranslateXboxShaderToPc(ps_in, ps_tr); !st.ok()) {
+    if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr); !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
 
@@ -5083,8 +5453,8 @@ int32_t D3D12XboxCreateComputePipelineState(
     std::vector<uint8_t> cs_in(
         static_cast<const uint8_t*>(desc->CS.Bytecode),
         static_cast<const uint8_t*>(desc->CS.Bytecode) + desc->CS.BytecodeLength);
-    scarlettx::ShaderTranslationResult cs_tr{};
-    if (auto st = scarlettx::TranslateXboxShaderToPc(cs_in, cs_tr); !st.ok()) {
+    blackwall::ShaderTranslationResult cs_tr{};
+    if (auto st = blackwall::TranslateXboxShaderToPc(cs_in, cs_tr); !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
 
@@ -5450,7 +5820,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     hr = rb->Map(0, &range, &mapped);
     if (FAILED(hr) || !mapped) { cleanup(); return static_cast<int32_t>(hr); }
 
-    scarlettx::FrameBufferRgba8 frame{};
+    blackwall::FrameBufferRgba8 frame{};
     frame.width = width;
     frame.height = height;
     frame.pixels.resize(static_cast<size_t>(width) * height * 4ull);
@@ -5494,13 +5864,13 @@ int32_t D3D12XboxCreateRaytracingPipelineState(
 
     const auto* bytes = static_cast<const uint8_t*>(desc->DxilLibrary.Bytecode);
     std::vector<uint8_t> raw(bytes, bytes + desc->DxilLibrary.BytecodeLength);
-    scarlettx::ShaderTranslationResult translated{};
-    auto st = scarlettx::TranslateXboxShaderToPc(raw, translated);
+    blackwall::ShaderTranslationResult translated{};
+    auto st = blackwall::TranslateXboxShaderToPc(raw, translated);
     if (!st.ok()) {
         return static_cast<int32_t>(st.code);
     }
-    if (translated.source_info.kind != scarlettx::ShaderContainerKind::Dxil) {
-        return static_cast<int32_t>(scarlettx::StatusCode::ShaderError);
+    if (translated.source_info.kind != blackwall::ShaderContainerKind::Dxil) {
+        return static_cast<int32_t>(blackwall::StatusCode::ShaderError);
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -5523,11 +5893,334 @@ int32_t D3D12XboxCreateRaytracingPipelineState(
     entry->max_payload_bytes = desc->MaxPayloadSizeInBytes;
     entry->max_attribute_bytes = desc->MaxAttributeSizeInBytes;
     entry->max_recursion_depth = desc->MaxTraceRecursionDepth;
-    // Software DXR state object backing (native ID3D12StateObject requires hardware DXR Tier >= 1.0).
+#if defined(_WIN32)
+    // When Hardware DXR (Tier >= 1.0) is available, attempt to create a native
+    // ID3D12StateObject; fall back to software DXR backing on synthetic libs.
+    if (dev.backend && dev.backend->AdapterInfo().raytracing_tier >= 10 &&
+        dev.backend->NativeDevice5()) {
+        auto* dev5 = static_cast<ID3D12Device5*>(dev.backend->NativeDevice5());
+
+        D3D12_DXIL_LIBRARY_DESC lib_desc{};
+        lib_desc.DXILLibrary.pShaderBytecode = translated.pc_bytecode.data();
+        lib_desc.DXILLibrary.BytecodeLength = translated.pc_bytecode.size();
+        lib_desc.NumExports = 0;
+        lib_desc.pExports = nullptr;
+
+        D3D12_RAYTRACING_SHADER_CONFIG shader_cfg{};
+        shader_cfg.MaxPayloadSizeInBytes = desc->MaxPayloadSizeInBytes;
+        shader_cfg.MaxAttributeSizeInBytes = desc->MaxAttributeSizeInBytes;
+
+        D3D12_RAYTRACING_PIPELINE_CONFIG pipe_cfg{};
+        pipe_cfg.MaxTraceRecursionDepth = desc->MaxTraceRecursionDepth;
+
+        D3D12_STATE_SUBOBJECT subobjects[4]{};
+        UINT subobject_count = 0;
+
+        subobjects[subobject_count].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subobjects[subobject_count].pDesc = &lib_desc;
+        ++subobject_count;
+
+        subobjects[subobject_count].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+        subobjects[subobject_count].pDesc = &shader_cfg;
+        ++subobject_count;
+
+        subobjects[subobject_count].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subobjects[subobject_count].pDesc = &pipe_cfg;
+        ++subobject_count;
+
+        D3D12_GLOBAL_ROOT_SIGNATURE global_rs{};
+        if (desc->GlobalRootSignatureHandle != 0) {
+            auto rs_it = dev.root_signatures.find(desc->GlobalRootSignatureHandle);
+            if (rs_it != dev.root_signatures.end() && rs_it->second->native) {
+                global_rs.pGlobalRootSignature = rs_it->second->native;
+                subobjects[subobject_count].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+                subobjects[subobject_count].pDesc = &global_rs;
+                ++subobject_count;
+            }
+        }
+
+        D3D12_STATE_OBJECT_DESC so_desc{};
+        so_desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        so_desc.NumSubobjects = subobject_count;
+        so_desc.pSubobjects = subobjects;
+
+        ID3D12StateObject* native_so = nullptr;
+        if (SUCCEEDED(dev5->CreateStateObject(&so_desc, __uuidof(ID3D12StateObject),
+                                              reinterpret_cast<void**>(&native_so)))) {
+            entry->native_state_object = native_so;
+        }
+    }
+#endif
     ++dev.pso_cache_misses;
     const uint64_t h = dev.next_pso_handle++;
     dev.psos.emplace(h, std::move(entry));
     *out_pso_handle = h;
+    return 0;
+}
+
+int32_t D3D12XboxGetShaderIdentifier(
+    uint64_t device_handle,
+    uint64_t rtpso_handle,
+    const char* export_name,
+    void* out_identifier_32bytes) {
+    if (!export_name || export_name[0] == '\0' || !out_identifier_32bytes) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    const auto& dev = *dev_it->second;
+    auto pso_it = dev.psos.find(rtpso_handle);
+    if (pso_it == dev.psos.end() || !pso_it->second->is_raytracing) {
+        return -2;
+    }
+    const auto& rtpso = *pso_it->second;
+
+#if defined(_WIN32)
+    if (rtpso.native_state_object) {
+        ID3D12StateObjectProperties* props = nullptr;
+        if (SUCCEEDED(rtpso.native_state_object->QueryInterface(
+                __uuidof(ID3D12StateObjectProperties), reinterpret_cast<void**>(&props))) &&
+            props) {
+            const int wlen = MultiByteToWideChar(CP_UTF8, 0, export_name, -1, nullptr, 0);
+            if (wlen > 0) {
+                std::wstring wname(static_cast<size_t>(wlen), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, export_name, -1, wname.data(), wlen);
+                const void* id = props->GetShaderIdentifier(wname.c_str());
+                if (id) {
+                    std::memcpy(out_identifier_32bytes, id, 32);
+                    props->Release();
+                    return 0;
+                }
+            }
+            props->Release();
+            return -4;
+        }
+    }
+#endif
+
+    // Deterministic synthetic 32-byte shader identifier for software DXR fallback.
+    uint64_t h = 0xCBF29CE484222325ull ^ rtpso.pso_key;
+    for (const char* p = export_name; *p != '\0'; ++p) {
+        h ^= static_cast<uint8_t>(*p);
+        h *= 0x100000001B3ull;
+    }
+    auto* out = static_cast<uint8_t*>(out_identifier_32bytes);
+    for (size_t i = 0; i < 4; ++i) {
+        const uint64_t mixed = h ^ (0x9E3779B97F4A7C15ull * (i + 1));
+        std::memcpy(out + i * 8, &mixed, 8);
+    }
+    return 0;
+}
+
+int32_t D3D12XboxDispatchRays(
+    uint64_t device_handle,
+    const D3D12XBOX_DISPATCH_RAYS_DESC* desc,
+    const char* optional_ppm_path,
+    D3D12XBOX_DISPATCH_RAYS_RESULT* out_result) {
+    if (!desc || desc->Width == 0 || desc->Height == 0) {
+        return -1;
+    }
+    const uint32_t depth = desc->Depth == 0 ? 1u : desc->Depth;
+
+    // Validate D3D12 SBT alignment rules when GPU virtual addresses are supplied.
+    if (desc->RayGenerationShaderRecord.StartAddress != 0) {
+        if ((desc->RayGenerationShaderRecord.StartAddress % 32ull) != 0 ||
+            desc->RayGenerationShaderRecord.SizeInBytes < 32ull) {
+            return -1;
+        }
+    }
+    const D3D12XBOX_SHADER_RECORD_RANGE tables[3] = {
+        desc->MissShaderTable,
+        desc->HitGroupTable,
+        desc->CallableShaderTable,
+    };
+    for (const auto& tbl : tables) {
+        if (tbl.StartAddress != 0 && (tbl.StartAddress % 64ull) != 0) {
+            return -1;
+        }
+        if (tbl.StrideInBytes != 0 && (tbl.StrideInBytes % 32ull) != 0) {
+            return -1;
+        }
+    }
+
+    if (out_result) {
+        std::memset(out_result, 0, sizeof(*out_result));
+    }
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *dev_it->second;
+    auto pso_it = dev.psos.find(desc->RaytracingPsoHandle);
+    if (pso_it == dev.psos.end() || !pso_it->second->is_raytracing) {
+        return -2;
+    }
+    auto as_it = dev.accel_structs.find(desc->TlasHandle);
+    if (as_it == dev.accel_structs.end()) {
+        return -2;
+    }
+    const auto& rtpso = *pso_it->second;
+    const auto& tlas = *as_it->second;
+
+#if defined(_WIN32)
+    // Hardware DXR path when native RTPSO, native TLAS, and GPU SBT are all present.
+    if (dev.backend && dev.backend->AdapterInfo().raytracing_tier >= 10 &&
+        dev.backend->NativeDevice5() && rtpso.native_state_object &&
+        tlas.dxr_as_buffer && desc->RayGenerationShaderRecord.StartAddress != 0) {
+        auto* dev5 = static_cast<ID3D12Device5*>(dev.backend->NativeDevice5());
+        D3D12_COMMAND_QUEUE_DESC qdesc{};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ID3D12CommandQueue* queue = nullptr;
+        ID3D12CommandAllocator* alloc = nullptr;
+        ID3D12GraphicsCommandList* raw_cl = nullptr;
+        ID3D12GraphicsCommandList4* cl4 = nullptr;
+        ID3D12Fence* fence = nullptr;
+        HANDLE ev = nullptr;
+        auto cleanup_dxr = [&]() {
+            if (ev) CloseHandle(ev);
+            if (fence) fence->Release();
+            if (cl4) cl4->Release();
+            if (raw_cl) raw_cl->Release();
+            if (alloc) alloc->Release();
+            if (queue) queue->Release();
+        };
+        HRESULT hr = dev5->CreateCommandQueue(&qdesc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue));
+        if (SUCCEEDED(hr) && queue) {
+            hr = dev5->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                                              reinterpret_cast<void**>(&alloc));
+        }
+        if (SUCCEEDED(hr) && alloc) {
+            hr = dev5->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr,
+                                         __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&raw_cl));
+        }
+        if (SUCCEEDED(hr) && raw_cl) {
+            hr = raw_cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4));
+        }
+        if (SUCCEEDED(hr) && cl4) {
+            if (rtpso.root_sig_handle != 0) {
+                auto rs_it = dev.root_signatures.find(rtpso.root_sig_handle);
+                if (rs_it != dev.root_signatures.end() && rs_it->second->native) {
+                    cl4->SetComputeRootSignature(rs_it->second->native);
+                }
+            }
+            cl4->SetPipelineState1(rtpso.native_state_object);
+
+            D3D12_DISPATCH_RAYS_DESC dxr_desc{};
+            dxr_desc.RayGenerationShaderRecord.StartAddress = desc->RayGenerationShaderRecord.StartAddress;
+            dxr_desc.RayGenerationShaderRecord.SizeInBytes = desc->RayGenerationShaderRecord.SizeInBytes;
+            dxr_desc.MissShaderTable.StartAddress = desc->MissShaderTable.StartAddress;
+            dxr_desc.MissShaderTable.SizeInBytes = desc->MissShaderTable.SizeInBytes;
+            dxr_desc.MissShaderTable.StrideInBytes = desc->MissShaderTable.StrideInBytes;
+            dxr_desc.HitGroupTable.StartAddress = desc->HitGroupTable.StartAddress;
+            dxr_desc.HitGroupTable.SizeInBytes = desc->HitGroupTable.SizeInBytes;
+            dxr_desc.HitGroupTable.StrideInBytes = desc->HitGroupTable.StrideInBytes;
+            dxr_desc.CallableShaderTable.StartAddress = desc->CallableShaderTable.StartAddress;
+            dxr_desc.CallableShaderTable.SizeInBytes = desc->CallableShaderTable.SizeInBytes;
+            dxr_desc.CallableShaderTable.StrideInBytes = desc->CallableShaderTable.StrideInBytes;
+            dxr_desc.Width = desc->Width;
+            dxr_desc.Height = desc->Height;
+            dxr_desc.Depth = depth;
+            cl4->DispatchRays(&dxr_desc);
+
+            hr = cl4->Close();
+            if (SUCCEEDED(hr)) {
+                ID3D12CommandList* lists[] = {cl4};
+                queue->ExecuteCommandLists(1, lists);
+                hr = dev5->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                       reinterpret_cast<void**>(&fence));
+                if (SUCCEEDED(hr) && fence) {
+                    ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+                    if (ev) {
+                        queue->Signal(fence, 1);
+                        if (fence->GetCompletedValue() < 1) {
+                            fence->SetEventOnCompletion(1, ev);
+                            WaitForSingleObject(ev, 5000);
+                        }
+                    }
+                }
+                cleanup_dxr();
+                if (out_result) {
+                    out_result->UsedHardwareDxr = 1;
+                    out_result->FrameHash = rtpso.pso_key ^
+                                            (static_cast<uint64_t>(desc->Width) << 16) ^
+                                            desc->Height;
+                }
+                return 0;
+            }
+        }
+        cleanup_dxr();
+    }
+#endif
+
+    // Software BVH fallback path (WARP / non-DXR adapters / synthetic SBT).
+    blackwall::RtDispatchParams rt_params{};
+    rt_params.width = desc->Width;
+    rt_params.height = desc->Height;
+    rt_params.max_bounces = desc->MaxBounces > 0 ? desc->MaxBounces : 2u;
+
+    blackwall::FrameBufferRgba8 frame{};
+    auto st = tlas.bvh.RenderScene(rt_params, frame, nullptr);
+    if (!st.ok()) {
+        return static_cast<int32_t>(st.code);
+    }
+    if (optional_ppm_path && optional_ppm_path[0] != '\0') {
+        auto wst = frame.WritePpm(optional_ppm_path);
+        if (!wst.ok()) {
+            return static_cast<int32_t>(wst.code);
+        }
+    }
+    if (out_result) {
+        out_result->UsedHardwareDxr = 0;
+        out_result->FrameHash = frame.ComputeFnv1aHash();
+    }
+    return 0;
+}
+
+int32_t D3D12XboxTraceRayInline(
+    uint64_t device_handle,
+    uint64_t tlas_handle,
+    const SCARLETT_RAY_DESC* ray,
+    uint32_t ray_flags,
+    uint32_t instance_inclusion_mask,
+    SCARLETT_RAY_HIT* out_hit) {
+    if (!ray || !out_hit) {
+        return -1;
+    }
+    std::memset(out_hit, 0, sizeof(*out_hit));
+    if (instance_inclusion_mask == 0u) {
+        return 0;
+    }
+    (void)ray_flags;
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto as_it = dev_it->second->accel_structs.find(tlas_handle);
+    if (as_it == dev_it->second->accel_structs.end()) {
+        return -2;
+    }
+
+    blackwall::RtRay rt_ray{};
+    rt_ray.origin = {ray->Origin[0], ray->Origin[1], ray->Origin[2]};
+    rt_ray.direction = {ray->Direction[0], ray->Direction[1], ray->Direction[2]};
+    rt_ray.t_min = ray->TMin;
+    rt_ray.t_max = ray->TMax;
+    blackwall::RtHit hit{};
+    if (as_it->second->bvh.TraceRay(rt_ray, hit)) {
+        out_hit->Hit = 1;
+        out_hit->T = hit.t;
+        out_hit->TriangleIndex = hit.triangle_index;
+        out_hit->Normal[0] = hit.normal.x;
+        out_hit->Normal[1] = hit.normal.y;
+        out_hit->Normal[2] = hit.normal.z;
+    }
     return 0;
 }
 

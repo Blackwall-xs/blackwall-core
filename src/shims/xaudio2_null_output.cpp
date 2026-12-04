@@ -400,7 +400,7 @@ void* const kNullEngineVtbl[13] = {
 
 }  // namespace
 
-extern "C" void* ScarlettXCreateNullXAudio2() {
+extern "C" void* BlackwallCreateNullXAudio2() {
     auto* e = new NullEngine;
     e->vtbl = kNullEngineVtbl;
     e->stop = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -415,6 +415,6 @@ extern "C" void* ScarlettXCreateNullXAudio2() {
 
 #else  // !_WIN32
 
-extern "C" void* ScarlettXCreateNullXAudio2() { return nullptr; }
+extern "C" void* BlackwallCreateNullXAudio2() { return nullptr; }
 
 #endif

@@ -1,5 +1,5 @@
-#define SCARLETTX_BUILDING_FFX_LOADER 1
-#include "scarlettx/middleware/ffx_abi.h"
+#define BLACKWALL_BUILDING_FFX_LOADER 1
+#include "blackwall/middleware/ffx_abi.h"
 
 extern "C" {
 

@@ -10,9 +10,9 @@
 #include <string>
 #include <vector>
 
-#include "scarlettx/io/dstorage_abi.h"
-#include "scarlettx/loader/package_vfs.h"
-#include "scarlettx/loader/xvd_container.h"
+#include "blackwall/io/dstorage_abi.h"
+#include "blackwall/loader/package_vfs.h"
+#include "blackwall/loader/xvd_container.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -146,7 +146,7 @@ int TestQueueSubmission(uint64_t factory) {
 
 int main() {
     const std::filesystem::path tmp_dir =
-        std::filesystem::path(SCARLETTX_BINARY_DIR) / "test_dstorage_tmp";
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_dstorage_tmp";
     std::filesystem::create_directories(tmp_dir);
 
     // 1. Synthetic XVD parsing & encrypted rejection
@@ -156,8 +156,8 @@ int main() {
             payload[i] = static_cast<uint8_t>((i * 7 + 13) & 0xFFu);
         }
 
-        auto unenc_bytes = scarlettx::XvdContainer::BuildSyntheticXvd(payload, 1, false);
-        scarlettx::XvdContainer xvd;
+        auto unenc_bytes = blackwall::XvdContainer::BuildSyntheticXvd(payload, 1, false);
+        blackwall::XvdContainer xvd;
         SX_CHECK(xvd.OpenBytes(unenc_bytes).ok());
         SX_CHECK(xvd.IsOpen());
         SX_CHECK_EQ(xvd.Header().magic, std::string("msft-xvd"));
@@ -170,8 +170,8 @@ int main() {
         SX_CHECK(std::memcmp(slice.data(), payload.data() + 128, 256) == 0);
 
         // Encrypted XVD must parse header cleanly but reject user-data reads
-        auto enc_bytes = scarlettx::XvdContainer::BuildSyntheticXvd(payload, 1, true);
-        scarlettx::XvdContainer enc_xvd;
+        auto enc_bytes = blackwall::XvdContainer::BuildSyntheticXvd(payload, 1, true);
+        blackwall::XvdContainer enc_xvd;
         SX_CHECK(enc_xvd.OpenBytes(enc_bytes).ok());
         SX_CHECK(enc_xvd.Header().is_encrypted);
         std::vector<uint8_t> denied;
@@ -193,7 +193,7 @@ int main() {
     qdesc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
     qdesc.Capacity = 64;
     qdesc.Priority = DSTORAGE_PRIORITY_NORMAL;
-    qdesc.Name = "ScarlettX_TestQueue";
+    qdesc.Name = "Blackwall_TestQueue";
     uint64_t queue = 0;
     SX_CHECK_EQ(DStorageCreateQueue(factory, &qdesc, &queue), 0);
 
@@ -221,7 +221,7 @@ int main() {
 
     const auto xvd_path = (tmp_dir / "assets.xvd").string();
     {
-        auto xvd_img = scarlettx::XvdContainer::BuildSyntheticXvd(
+        auto xvd_img = blackwall::XvdContainer::BuildSyntheticXvd(
             std::vector<uint8_t>(compressed.begin(), compressed.begin() + comp_size),
             1,
             false);
@@ -232,7 +232,7 @@ int main() {
 
     // Verify PackageVfs::MountXvd mounts the unencrypted XVD and serves its user data
     {
-        scarlettx::PackageVfs vfs;
+        blackwall::PackageVfs vfs;
         SX_CHECK(vfs.MountXvd("G:\\mounted_assets", xvd_path).ok());
         SX_CHECK(vfs.Exists("G:/mounted_assets"));
         std::vector<uint8_t> mounted_bytes;
@@ -323,6 +323,124 @@ int main() {
     SX_CHECK_EQ(err.FailureCount, 1u);
     SX_CHECK_EQ(err.FirstFailureHResult, invalid_arg);
     SX_CHECK_EQ(std::string(err.FailedRequestName), std::string("ReadPastEof"));
+
+    // Real GDeflate (0x04 0xFB TileStream) decompression via DStorageDecompressBuffer & queue.
+    {
+        std::vector<uint8_t> gdef(12 + 34 * 4, 0);
+        gdef[0] = 0x04;
+        gdef[1] = 0xFB;
+        gdef[2] = 0x01;
+        gdef[3] = 0x00;
+        gdef[4] = 24;  // last_tile_size = 6 << 2
+        const uint32_t tile_bytes = 34 * 4;
+        gdef[8] = static_cast<uint8_t>(tile_bytes & 0xFF);
+        gdef[9] = static_cast<uint8_t>((tile_bytes >> 8) & 0xFF);
+        // Lane 0 word 0: BFINAL=1, BTYPE=0 (0x01), LEN=6 (0x06,0x00), NLEN low=0xF9
+        gdef[12 + 0] = 0x01;
+        gdef[12 + 1] = 0x06;
+        gdef[12 + 2] = 0x00;
+        gdef[12 + 3] = 0xF9;
+        // Lane 0 refill word 32: NLEN high=0xFF, "GDE"
+        gdef[12 + 32 * 4 + 0] = 0xFF;
+        gdef[12 + 32 * 4 + 1] = 'G';
+        gdef[12 + 32 * 4 + 2] = 'D';
+        gdef[12 + 32 * 4 + 3] = 'E';
+        // Lane 0 refill word 33: "FL8"
+        gdef[12 + 33 * 4 + 0] = 'F';
+        gdef[12 + 33 * 4 + 1] = 'L';
+        gdef[12 + 33 * 4 + 2] = '8';
+
+        uint32_t out_sz = 0;
+        uint8_t tiny[2]{};
+        SX_CHECK_EQ(DStorageDecompressBuffer(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, gdef.data(),
+                                             static_cast<uint32_t>(gdef.size()), tiny, sizeof(tiny), &out_sz),
+                    static_cast<int32_t>(0x8007007Au));
+        SX_CHECK_EQ(out_sz, 6u);
+
+        char decoded[6]{};
+        SX_CHECK_EQ(DStorageDecompressBuffer(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, gdef.data(),
+                                             static_cast<uint32_t>(gdef.size()), decoded, sizeof(decoded), &out_sz),
+                    0);
+        SX_CHECK(out_sz == 6 && std::memcmp(decoded, "GDEFL8", 6) == 0);
+        SX_CHECK(DStorageDecompressBuffer(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, gdef.data(), 10, decoded,
+                                          sizeof(decoded), &out_sz) < 0);
+
+        char q_decoded[6]{};
+        uint64_t mem_q = 0;
+        DSTORAGE_QUEUE_DESC mem_desc{};
+        mem_desc.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+        mem_desc.Capacity = 16;
+        SX_CHECK_EQ(DStorageCreateQueue(factory, &mem_desc, &mem_q), 0);
+
+        DSTORAGE_REQUEST gdef_req{};
+        gdef_req.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+        gdef_req.DestinationType = DSTORAGE_REQUEST_DESTINATION_MEMORY;
+        gdef_req.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+        gdef_req.SourceMemory = gdef.data();
+        gdef_req.SourceSize = static_cast<uint32_t>(gdef.size());
+        gdef_req.DestinationMemory = q_decoded;
+        gdef_req.DestinationSize = sizeof(q_decoded);
+        gdef_req.UncompressedSize = sizeof(q_decoded);
+        SX_CHECK_EQ(DStorageEnqueueRequest(mem_q, &gdef_req), 0);
+        SX_CHECK_EQ(DStorageEnqueueStatus(mem_q, status_arr, 3), 0);
+        SX_CHECK_EQ(DStorageSubmit(mem_q), 0);
+        SX_CHECK_EQ(DStorageWaitForIdle(mem_q, 5000), 0);
+        SX_CHECK_EQ(DStorageGetStatusHResult(status_arr, 3), 0);
+        SX_CHECK(std::memcmp(q_decoded, "GDEFL8", 6) == 0);
+        SX_CHECK_EQ(DStorageDestroyQueue(mem_q), 0);
+    }
+
+    // BCPack (BCn 16-byte block-aware lane transposition) round-trip
+    {
+        std::vector<uint8_t> bc_blocks(16 * 64);
+        for (size_t b = 0; b < 64; ++b) {
+            bc_blocks[b * 16 + 0] = 0xAAu;
+            bc_blocks[b * 16 + 1] = 0x55u;
+            for (size_t j = 2; j < 16; ++j) {
+                bc_blocks[b * 16 + j] = static_cast<uint8_t>((b + j) & 0xFFu);
+            }
+        }
+        std::vector<uint8_t> bc_comp(bc_blocks.size() * 2 + 64);
+        uint32_t bc_comp_sz = 0;
+        SX_CHECK_EQ(DStorageCompressBuffer(DSTORAGE_COMPRESSION_FORMAT_BCPACK, bc_blocks.data(),
+                                           static_cast<uint32_t>(bc_blocks.size()),
+                                           bc_comp.data(), static_cast<uint32_t>(bc_comp.size()),
+                                           &bc_comp_sz),
+                    0);
+        SX_CHECK(bc_comp_sz > 12 && std::memcmp(bc_comp.data(), "BCPK", 4) == 0);
+        std::vector<uint8_t> bc_decomp(bc_blocks.size(), 0);
+        uint32_t bc_decomp_sz = 0;
+        SX_CHECK_EQ(DStorageDecompressBuffer(DSTORAGE_COMPRESSION_FORMAT_BCPACK, bc_comp.data(),
+                                             bc_comp_sz, bc_decomp.data(),
+                                             static_cast<uint32_t>(bc_decomp.size()),
+                                             &bc_decomp_sz),
+                    0);
+        SX_CHECK_EQ(bc_decomp_sz, static_cast<uint32_t>(bc_blocks.size()));
+        SX_CHECK(bc_decomp == bc_blocks);
+    }
+
+    // Encrypted XVD/XVC AES-128-CBC decryption + SHA-256 integrity
+    {
+        const std::array<uint8_t, 16> cik = {
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+            0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F};
+        std::vector<uint8_t> plain(5000);
+        for (size_t i = 0; i < plain.size(); ++i) {
+            plain[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
+        }
+        std::vector<uint8_t> enc_img;
+        SX_CHECK(blackwall::XvdContainer::BuildEncryptedSyntheticXvd(plain, cik, enc_img).ok());
+        blackwall::XvdContainer enc_xvd;
+        SX_CHECK(enc_xvd.OpenBytes(enc_img).ok());
+        SX_CHECK(enc_xvd.Header().is_encrypted);
+        std::vector<uint8_t> out_plain;
+        SX_CHECK(!enc_xvd.ReadUserData(0, plain.size(), out_plain).ok());  // fails without key
+        enc_xvd.SetContentKey(cik);
+        SX_CHECK(enc_xvd.ReadUserData(0, plain.size(), out_plain).ok());
+        SX_CHECK(out_plain == plain);
+        std::array<uint8_t, 32> sha{};
+        SX_CHECK(enc_xvd.ComputeUserDataSha256(sha).ok());
+    }
 
     SX_CHECK_EQ(DStorageCloseFile(xvd_file), 0);
     SX_CHECK_EQ(DStorageDestroyStatusArray(status_arr), 0);

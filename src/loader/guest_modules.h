@@ -7,9 +7,9 @@
 #include <cstdint>
 #include <string>
 
-#include "scarlettx/core/status.h"
+#include "blackwall/core/status.h"
 
-namespace scarlettx {
+namespace blackwall {
 namespace guest {
 
 struct TlsBinding {
@@ -45,4 +45,4 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
 void PatchHostModuleForGuests(void* host_module);
 
 }  // namespace guest
-}  // namespace scarlettx
+}  // namespace blackwall

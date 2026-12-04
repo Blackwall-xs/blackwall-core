@@ -2,7 +2,7 @@
 // the way a guest does: through the raw vtable, with the integer values of the
 // public GDK headers written out literally (never the repo's own enum names).
 
-#include "scarlettx/gdk/xgameruntime_abi.h"
+#include "blackwall/gdk/xgameruntime_abi.h"
 
 #include <atomic>
 #include <chrono>
@@ -73,13 +73,13 @@ void* g_api = nullptr;
 
 template <typename R, typename... A>
 R Call(size_t slot, A... args) {
-    using Fn = R(SCARLETTX_GDK_CALLBACK*)(void*, A...);
+    using Fn = R(BLACKWALL_GDK_CALLBACK*)(void*, A...);
     void** vtbl = *reinterpret_cast<void***>(g_api);
     return reinterpret_cast<Fn>(vtbl[slot])(g_api, args...);
 }
 
 using Queue = void*;
-using TaskCallback = void(SCARLETTX_GDK_CALLBACK*)(void*, bool);
+using TaskCallback = void(BLACKWALL_GDK_CALLBACK*)(void*, bool);
 
 int32_t CreateQueue(uint32_t work, uint32_t completion, Queue* out) {
     return Call<int32_t, uint32_t, uint32_t, Queue*>(kQueueCreate, work, completion, out);
@@ -95,8 +95,8 @@ int32_t SubmitDelayed(Queue q, uint32_t port, uint32_t ms, void* ctx, TaskCallba
 bool Dispatch(Queue q, uint32_t port, uint32_t timeout_ms) {
     return Call<bool, Queue, uint32_t, uint32_t>(kQueueDispatch, q, port, timeout_ms);
 }
-int32_t Terminate(Queue q, bool wait, void* ctx, void(SCARLETTX_GDK_CALLBACK* cb)(void*)) {
-    return Call<int32_t, Queue, bool, void*, void(SCARLETTX_GDK_CALLBACK*)(void*)>(
+int32_t Terminate(Queue q, bool wait, void* ctx, void(BLACKWALL_GDK_CALLBACK* cb)(void*)) {
+    return Call<int32_t, Queue, bool, void*, void(BLACKWALL_GDK_CALLBACK*)(void*)>(
         kQueueTerminate, q, wait, ctx, cb);
 }
 
@@ -117,7 +117,7 @@ struct Counters {
     std::atomic<int> terminated{0};
 };
 
-void SCARLETTX_GDK_CALLBACK CountCb(void* ctx, bool canceled) {
+void BLACKWALL_GDK_CALLBACK CountCb(void* ctx, bool canceled) {
     auto* c = static_cast<Counters*>(ctx);
     if (canceled) {
         c->canceled.fetch_add(1);
@@ -125,7 +125,7 @@ void SCARLETTX_GDK_CALLBACK CountCb(void* ctx, bool canceled) {
     c->ran.fetch_add(1);
 }
 
-void SCARLETTX_GDK_CALLBACK TerminatedCb(void* ctx) {
+void BLACKWALL_GDK_CALLBACK TerminatedCb(void* ctx) {
     static_cast<Counters*>(ctx)->terminated.fetch_add(1);
 }
 
@@ -143,7 +143,7 @@ struct SerialItem {
     int index;
 };
 
-void SCARLETTX_GDK_CALLBACK SerialCb(void* ctx, bool /*canceled*/) {
+void BLACKWALL_GDK_CALLBACK SerialCb(void* ctx, bool /*canceled*/) {
     auto* item = static_cast<SerialItem*>(ctx);
     SerialState* s = item->state;
     const int now = s->in_flight.fetch_add(1) + 1;
@@ -162,7 +162,7 @@ struct ThreadProbe {
     std::atomic<int> ran{0};
     std::thread::id thread;
 };
-void SCARLETTX_GDK_CALLBACK ThreadProbeCb(void* ctx, bool /*canceled*/) {
+void BLACKWALL_GDK_CALLBACK ThreadProbeCb(void* ctx, bool /*canceled*/) {
     auto* p = static_cast<ThreadProbe*>(ctx);
     p->thread = std::this_thread::get_id();
     p->ran.fetch_add(1);
@@ -223,7 +223,7 @@ bool TestDispatchModes() {
 
 // --- Process queue -----------------------------------------------------------
 
-int32_t SCARLETTX_GDK_CALLBACK NoopWork(XAsyncBlock* /*async*/) { return kOk; }
+int32_t BLACKWALL_GDK_CALLBACK NoopWork(XAsyncBlock* /*async*/) { return kOk; }
 
 bool TestProcessQueue() {
     // The getter returns bool, not HRESULT: 1 with a handle the caller must close.
@@ -237,7 +237,7 @@ bool TestProcessQueue() {
 
     // An async call without a queue has nothing to run on.
     XAsyncBlock block{};
-    CHECK(Call<int32_t, XAsyncBlock*, int32_t(SCARLETTX_GDK_CALLBACK*)(XAsyncBlock*)>(
+    CHECK(Call<int32_t, XAsyncBlock*, int32_t(BLACKWALL_GDK_CALLBACK*)(XAsyncBlock*)>(
               kAsyncRun, &block, NoopWork) == kENoTaskQueue);
 
     Queue mine = nullptr;
@@ -248,7 +248,7 @@ bool TestProcessQueue() {
     CloseQueue(mine);  // the process slot keeps its own reference
 
     XAsyncBlock block2{};
-    CHECK(Call<int32_t, XAsyncBlock*, int32_t(SCARLETTX_GDK_CALLBACK*)(XAsyncBlock*)>(
+    CHECK(Call<int32_t, XAsyncBlock*, int32_t(BLACKWALL_GDK_CALLBACK*)(XAsyncBlock*)>(
               kAsyncRun, &block2, NoopWork) == kOk);
     CHECK(Call<int32_t, XAsyncBlock*, bool>(kAsyncGetStatus, &block2, true) == kOk);
     return true;
@@ -257,7 +257,7 @@ bool TestProcessQueue() {
 // --- Delayed callbacks, monitors, composite queues, waiters ------------------
 
 std::atomic<int> g_monitor_calls{0};
-void SCARLETTX_GDK_CALLBACK MonitorCb(void* /*ctx*/, void* /*queue*/, uint32_t /*port*/) {
+void BLACKWALL_GDK_CALLBACK MonitorCb(void* /*ctx*/, void* /*queue*/, uint32_t /*port*/) {
     g_monitor_calls.fetch_add(1);
 }
 
@@ -266,7 +266,7 @@ bool TestDelayedCompositeWaiter() {
     CHECK(CreateQueue(kManual, kManual, &q) == kOk);
 
     uint64_t monitor_token = 0;
-    CHECK(Call<int32_t, Queue, void*, void(SCARLETTX_GDK_CALLBACK*)(void*, void*, uint32_t),
+    CHECK(Call<int32_t, Queue, void*, void(BLACKWALL_GDK_CALLBACK*)(void*, void*, uint32_t),
                uint64_t*>(kQueueRegisterMonitor, q, nullptr, MonitorCb, &monitor_token) == kOk);
 
     Counters delayed;
@@ -314,7 +314,7 @@ bool TestDelayedCompositeWaiter() {
     CHECK(Call<int32_t, Queue, uint32_t, void*, void*, TaskCallback, uint64_t*>(
               kQueueRegisterWaiter, q, kWorkPort, event, &waited, CountCb, &waiter_token) == kOk);
     CHECK(!Dispatch(q, kWorkPort, 30));
-    CHECK(Call<int32_t, Queue, void*, void(SCARLETTX_GDK_CALLBACK*)(void*, void*, uint32_t),
+    CHECK(Call<int32_t, Queue, void*, void(BLACKWALL_GDK_CALLBACK*)(void*, void*, uint32_t),
                uint64_t*>(kQueueRegisterMonitor, q, nullptr, MonitorCb, &monitor_token) == kOk);
     const int monitor_calls = g_monitor_calls.load();
     SetEvent(event);
@@ -334,7 +334,7 @@ bool TestDelayedCompositeWaiter() {
 
 // --- Termination -------------------------------------------------------------
 
-void SCARLETTX_GDK_CALLBACK SlowCb(void* ctx, bool canceled) {
+void BLACKWALL_GDK_CALLBACK SlowCb(void* ctx, bool canceled) {
     std::this_thread::yield();
     CountCb(ctx, canceled);
 }
@@ -346,7 +346,7 @@ struct SelfTerminate {
     std::atomic<int> done{0};
     std::atomic<int> go{1};
 };
-void SCARLETTX_GDK_CALLBACK SelfTerminateCb(void* ctx, bool /*canceled*/) {
+void BLACKWALL_GDK_CALLBACK SelfTerminateCb(void* ctx, bool /*canceled*/) {
     auto* s = static_cast<SelfTerminate*>(ctx);
     while (s->go.load() == 0) {
         std::this_thread::yield();
@@ -356,7 +356,7 @@ void SCARLETTX_GDK_CALLBACK SelfTerminateCb(void* ctx, bool /*canceled*/) {
 }
 
 // Signals that it started, then spins until released.
-void SCARLETTX_GDK_CALLBACK GateCb(void* ctx, bool /*canceled*/) {
+void BLACKWALL_GDK_CALLBACK GateCb(void* ctx, bool /*canceled*/) {
     auto* s = static_cast<SelfTerminate*>(ctx);
     s->done.store(1);
     while (s->go.load() == 0) {
@@ -463,7 +463,7 @@ struct CloseCtx {
     std::atomic<int> done{0};
     volatile uint64_t scratch[16] = {};
 };
-void SCARLETTX_GDK_CALLBACK CloseSelfCb(void* ctx, bool /*canceled*/) {
+void BLACKWALL_GDK_CALLBACK CloseSelfCb(void* ctx, bool /*canceled*/) {
     auto* c = static_cast<CloseCtx*>(ctx);
     CloseQueue(c->queue);  // last handle: the queue must stay usable until we return
     for (auto& v : c->scratch) {
@@ -503,7 +503,7 @@ struct ProviderData {  // XAsyncProviderData
     void* buffer;
     void* context;
 };
-using ProviderFn = int32_t(SCARLETTX_GDK_CALLBACK*)(uint32_t, const ProviderData*);
+using ProviderFn = int32_t(BLACKWALL_GDK_CALLBACK*)(uint32_t, const ProviderData*);
 
 int32_t AsyncBegin(XAsyncBlock* block, void* ctx, const void* identity, ProviderFn provider) {
     return Call<int32_t, XAsyncBlock*, void*, const void*, const char*, ProviderFn>(
@@ -549,7 +549,7 @@ struct Op {
 const char kIdentity[] = "test identity";
 const char kOtherIdentity[] = "other identity";
 
-int32_t SCARLETTX_GDK_CALLBACK TestProvider(uint32_t op, const ProviderData* data) {
+int32_t BLACKWALL_GDK_CALLBACK TestProvider(uint32_t op, const ProviderData* data) {
     auto* o = static_cast<Op*>(data->context);
     {
         std::lock_guard<std::mutex> lock(o->mutex);
@@ -585,7 +585,7 @@ int32_t SCARLETTX_GDK_CALLBACK TestProvider(uint32_t op, const ProviderData* dat
     }
 }
 
-void SCARLETTX_GDK_CALLBACK OpCompletion(XAsyncBlock* block) {
+void BLACKWALL_GDK_CALLBACK OpCompletion(XAsyncBlock* block) {
     auto* o = static_cast<Op*>(block->context);
     if (o->fetch_in_callback) {
         uint8_t tiny = 0;
@@ -603,20 +603,20 @@ struct Tally {
     std::atomic<int> cleanups{0};
     std::atomic<int> work{0};
 };
-int32_t SCARLETTX_GDK_CALLBACK QuickProvider(uint32_t op, const ProviderData* data) {
+int32_t BLACKWALL_GDK_CALLBACK QuickProvider(uint32_t op, const ProviderData* data) {
     if (op == kOpCleanup) {
         static_cast<Tally*>(data->context)->cleanups.fetch_add(1);
     }
     return kOk;  // DoWork returning S_OK completes the call without a payload
 }
-void SCARLETTX_GDK_CALLBACK FreeBlockCompletion(XAsyncBlock* block) {
+void BLACKWALL_GDK_CALLBACK FreeBlockCompletion(XAsyncBlock* block) {
     auto* t = static_cast<Tally*>(block->context);
     std::memset(static_cast<void*>(block), 0xDD, sizeof(*block));
     delete block;  // guests do this; the runtime must not touch the block afterwards
     t->completions.fetch_add(1);
 }
 
-int32_t SCARLETTX_GDK_CALLBACK RunWork(XAsyncBlock* block) {
+int32_t BLACKWALL_GDK_CALLBACK RunWork(XAsyncBlock* block) {
     static_cast<Tally*>(block->context)->work.fetch_add(1);
     return kOk;
 }
@@ -696,7 +696,7 @@ bool TestProviderLifecycle() {
     // XAsyncCancel before the work of an XAsyncRun started: the work never runs.
     Tally canceled_run;
     XAsyncBlock run_block = MakeBlock(q, &canceled_run, nullptr);
-    CHECK(Call<int32_t, XAsyncBlock*, int32_t(SCARLETTX_GDK_CALLBACK*)(XAsyncBlock*)>(
+    CHECK(Call<int32_t, XAsyncBlock*, int32_t(BLACKWALL_GDK_CALLBACK*)(XAsyncBlock*)>(
               kAsyncRun, &run_block, RunWork) == kOk);
     Call<void, XAsyncBlock*>(kAsyncCancel, &run_block);
     CHECK(AsyncStatus(&run_block, false) == kEAbort);
@@ -747,7 +747,7 @@ bool TestRunStress() {
     Tally tally;
     for (int i = 0; i < 2000; ++i) {
         auto* block = new XAsyncBlock(MakeBlock(q, &tally, FreeBlockCompletion));
-        CHECK(Call<int32_t, XAsyncBlock*, int32_t(SCARLETTX_GDK_CALLBACK*)(XAsyncBlock*)>(
+        CHECK(Call<int32_t, XAsyncBlock*, int32_t(BLACKWALL_GDK_CALLBACK*)(XAsyncBlock*)>(
                   kAsyncRun, block, RunWork) == kOk);
     }
     CHECK(WaitFor([&] { return tally.completions.load() == 2000; }));
@@ -758,7 +758,7 @@ bool TestRunStress() {
     for (int i = 0; i < 3000; ++i) {
         Tally one;
         XAsyncBlock block = MakeBlock(q, &one, nullptr);
-        CHECK(Call<int32_t, XAsyncBlock*, int32_t(SCARLETTX_GDK_CALLBACK*)(XAsyncBlock*)>(
+        CHECK(Call<int32_t, XAsyncBlock*, int32_t(BLACKWALL_GDK_CALLBACK*)(XAsyncBlock*)>(
                   kAsyncRun, &block, RunWork) == kOk);
         if (i % 3) {
             std::this_thread::yield();

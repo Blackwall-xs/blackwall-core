@@ -1,0 +1,70 @@
+# Blackwall — Tier 3 Implementation Progress Tracker
+
+Last Updated: 2026-12-04  
+Branch: `feat/xgameruntime-gaps`  
+Reference Translator: `C:\Users\JoaoAcabou\Desktop\mandy-main`
+
+This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
+1. Read this file first to see what is done, in-progress, and remaining.
+2. Pick the next unchecked (`[ ]`) item, implement it with unit tests, and verify with `ctest --test-dir build --output-on-failure`.
+3. Update the checkboxes, counts, and handoff notes here before committing.
+
+---
+
+## Quick Status Summary
+
+| Tier 3 Track | Baseline (Start) | Current | Target | Primary Blackwall Files | `mandy-main` Reference |
+| :--- | :---: | :---: | :---: | :--- | :--- |
+| **1. RDNA2 `XS2` → DXIL Opcodes** | 34 opcodes | **112 opcodes** | ~469 opcodes | `src/gpu/rdna2_lifter.cpp`, `rdna2_ir.cpp`, `dxil_bitcode.cpp` | `leonida-shader/src/emit/lower.rs` |
+| **2. GPU Memory Coherence (`watch` + `shadow`)** | 0% | 0% | Write-watch + shadow sync | `src/shims/d3d12_xs_shim.cpp`, `src/kernel/xmemory.cpp` | `leonida-gpu/src/watch.rs`, `shadow.rs` |
+| **3. Indirect Arg Clamping & Console Descriptors** | 0% | 0% | Compute clamp + 32/64B descriptors | `src/shims/d3d12_xs_shim.cpp` | `leonida-gpu/src/indirect.rs`, `descriptor.rs` |
+| **4. `XboxBvhBuilder` Hardware DXR Execution** | Mangled ABI stubs | Mangled ABI stubs | `ID3D12Device5` build/copy/rehydrate | `src/shims/xbox_bvh_builder_shim.cpp` | `leonida-gpu/src/hwrt.rs`, `xboxbvh.rs` |
+| **5. `BCPack` Full rANS Entropy Decoder** | Basic transpose | Basic transpose *(inspecting)* | Full rANS + BC1–BC7 tables | `src/shims/dstorage_shim.cpp` | `third_party/bcpack-rs/`, `leonida-formats/src/bcpack.rs` |
+| **6. Win32 / CRT / Net / Registry HLE** | 0 / 71 missing | 0 / 71 missing | VFS file, Winsock/WinHTTP, Reg/RPC | `src/shims/`, `src/loader/pe_mapper.cpp` | `leonida-hle/src/modules/{files,net,rpcrt4,xsystem}.rs` |
+| **7. Zen 2 Self-Patching Hot-Loops** | VEH emulation only | **Done (`cmpxchg16b` + RWX stub)** | `cmpxchg16b` `clzero`/`monitorx` patch | `src/loader/console_insn.cpp` | `leonida-loader/src/console_insn.rs` |
+| **8. Cross-Platform `VulkanBackend`** | Probe + buffer round-trip | Probe + buffer round-trip | Full D3D12.X → Vulkan raster/compute | `src/gpu/vulkan_backend.cpp` | N/A (Blackwall cross-platform) |
+
+---
+
+## Detailed Checklists
+
+### Track 1 — RDNA2 `XS2` → DXIL Shader Lifter (`src/gpu/rdna2_lifter.cpp`)
+- [x] Stages 1–5B infrastructure (`XDAT`/`FSPX` extract, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, `PSV0`/`ISG1`/`OSG1`, `dxil.dll` validation, `image_bvh_intersect_ray` → `RayQuery`)
+- [x] **Batch 1A — Core Scalar ALU (`s_*`)**: `s_add_i32`/`u32`, `s_sub_i32`/`u32`, `s_mul_i32`, `s_and_b32`, `s_or_b32`, `s_xor_b32`, `s_andn2_b32`, `s_orn2_b32`, `s_nand_b32`, `s_nor_b32`, `s_xnor_b32`, `s_lshl_b32`, `s_lshr_b32`, `s_ashr_i32`, `s_lshl1..4_add_u32`, `s_bfe_u32`/`i32`, `s_bfm_b32`, `s_cselect_b32`, `s_cmp_*` (`eq`/`lg`/`lt`/`le`/`gt`/`ge`), `s_bitcmp0`/`1_b32`, `s_abs_i32`, `s_min_*`/`s_max_*`, `s_bcnt1_i32_b32`, `s_ff1_i32_b32`, `s_barrier` *(64-bit scalar ops `*_b64`/`i64` & `s_addc`/`subb` remain)*
+- [x] **Batch 1B — Core Vector ALU (`v_*`)**: `v_add_f32`/`nc_u32`/`co_u32`/`co_ci_u32`, `v_sub_*`/`v_subrev_*`, `v_mul_f32`/`i32_i24`/`u32_u24`/`lo_u32`, `v_fma_f32`, `v_mad_f32`/`madak`/`madmk`/`u32_u24`/`i32_i24`, `v_min_*`/`v_max_*`, `v_and_b32`, `v_or_b32`, `v_xor_b32`, `v_lshlrev_b32`, `v_lshrrev_b32`, `v_ashrrev_i32`, `v_bfe_u32`/`i32`, `v_bfi_b32`, `v_alignbit_b32`, `v_cndmask_b32`, `v_cmp_*` (32-bit float/int predicates), `v_cvt_*` (`f32_i32`, `f32_u32`, `i32_f32`, `u32_f32`, `f32_f16`, `f16_f32`, `f32_ubyte0..3`), `v_rcp_f32`, `v_rsq_f32`, `v_sqrt_f32`, `v_exp_f32`, `v_log_f32`, `v_sin_f32`, `v_cos_f32`, `v_floor_f32`, `v_ceil_f32`, `v_trunc_f32`, `v_rndne_f32`, `v_fract_f32` *(transcendental domain scaling, NaN/sat modifiers, and `v_alignbyte_b32` remain)*
+- [ ] **Batch 1C — Wave & Cross-Lane (`v_readlane`, `v_writelane`, `v_readfirstlane`, `v_mbcnt_*`, `ds_permute`, `ds_bpermute`)**
+- [ ] **Batch 1D — LDS (`ds_*`)**: `ds_read_b32`/`b64`/`b128`, `ds_read2_b32`/`b64`, `ds_write_b32`/`b64`/`b128`, `ds_write2_b32`/`b64`, `ds_add_*`, `ds_min_*`, `ds_max_*`, `ds_and_*`, `ds_or_*`, `ds_cmpst_*`
+- [ ] **Batch 1E — Buffer, Image & Global (`buffer_*`, `tbuffer_*`, `image_*`, `global_*`)**: `buffer_load_format_*`, `buffer_store_format_*`, `buffer_atomic_*`, `tbuffer_load_format_*`, `image_sample_*` (`_l`, `_lz`, `_d`, `_c`, `_b`, `_o`), `image_gather4*`, `image_get_lod`, `image_get_resinfo`, `image_atomic_*`, `global_load_*`, `global_store_*`, `global_atomic_*`
+- [ ] **Batch 1F — Paired FP16 (`v_*_f16`/`u16`/`i16`), Mesh Shaders (`mesh_counts`), & DXIL Opt Pass**
+
+### Track 2 — GPU Memory Coherence & Shadow Buffers (`src/shims/d3d12_xs_shim.cpp`)
+- [ ] `MEM_WRITE_WATCH` dirty-page tracking (`GetWriteWatch` / `ResetWriteWatch`) for `XMemVirtualAlloc` regions
+- [ ] Shadow host `ID3D12Resource` buffer manager keyed by guest GPU VA
+- [ ] Selective dirty-range upload before `ExecuteCommandLists` and GPU-write readback after signal
+
+### Track 3 — Indirect Clamping & Console Descriptors (`src/shims/d3d12_xs_shim.cpp`)
+- [ ] Compute-shader `ExecuteIndirect` argument clamping pass into scratch buffer
+- [ ] Raw 32-byte/64-byte console SRV/UAV/CBV/Sampler descriptor decoder
+
+### Track 4 — `XboxBvhBuilder` Hardware DXR Execution (`src/shims/xbox_bvh_builder_shim.cpp`)
+- [ ] Wire `BuildRaytracingAccelerationStructure`, `BuildRaytracingAccelerationStructureBatched2X`, `CopyRaytracingAccelerationStructure`, and `Rehydrate*` to `ID3D12Device5` / `ID3D12GraphicsCommandList4`
+- [ ] GPU index clamping (`clamp_ib`) & NaN vertex sanitization (`copy_vb`) + TLAS instance VA remapping
+
+### Track 5 — `BCPack` Full rANS Entropy Decoder (`src/shims/dstorage_shim.cpp`)
+- [ ] Port multi-stream rANS entropy decoder & BC1–BC7 block reconstruction tables
+
+### Track 6 — Host Win32 / CRT / Net / Registry HLE
+- [ ] Virtual filesystem Win32/CRT hooks (`files.rs` — 24 exports)
+- [ ] Offline Winsock / WinHTTP hooks (`net.rs` — 29 exports)
+- [ ] Registry (`advapi32`), RPC UUID (`rpcrt4`), and kernel/windowing (`kernel.rs`, `lifecycle.rs`)
+
+### Track 7 — Zen 2 Self-Patching Hot-Loops (`src/loader/console_insn.cpp`)
+- [x] `InterlockedCompareExchange128` (`cmpxchg16b`) inline patching for `CLWB` → `NOP`, `MONITORX`/`MWAITX` → `NOP`/`PAUSE`, and 12-byte `CLZERO` loops → near RWX stub (`test_tier12_parity` verified)
+
+### Track 8 — Cross-Platform `VulkanBackend` (`src/gpu/vulkan_backend.cpp`)
+- [ ] Full D3D12.X → Vulkan / `vkd3d-proton` raster, compute, descriptor-heap, barrier, and swapchain presentation pipeline
+
+---
+
+## Session Log
+- **2026-12-04 (Session 1):** Created `docs/TIER3_PROGRESS.md`. Completed **Track 1 Batch 1A + 1B** in `src/gpu/rdna2_lifter.cpp` (lowered opcodes **34 → 112**, fixed Compute Shader SM 6.6 / `dx.version` 1.6 metadata + lazy `dx.op.storeOutput.f32`, validated via `dxil.dll` in `test_shader_pipeline`) and **Track 7** (`_InterlockedCompareExchange128` self-patching for `CLWB`, `MONITORX`/`MWAITX`, and 12-byte `CLZERO` loops in `src/loader/console_insn.cpp`, live RWX-loop verified in `test_tier12_parity`). **Next AI:** Start with **Track 1 Batch 1C/1D** (wave intrinsics + LDS `ds_*` in `rdna2_lifter.cpp`) or **Track 5** (`bcpack-rs` rANS decoder in `dstorage_shim.cpp`).

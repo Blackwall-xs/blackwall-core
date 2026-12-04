@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ScarlettX VERSION 0.1.0 LANGUAGES C CXX)
+project(Blackwall VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 enable_testing()
 
 # Core emulator static library
-add_library(scarlettx_core STATIC
+add_library(blackwall_core STATIC
     src/core/status.cpp
     src/loader/game_config.cpp
     src/loader/pe_loader.cpp
@@ -17,29 +17,37 @@ add_library(scarlettx_core STATIC
     src/loader/stub_thunk.cpp
     src/loader/package_vfs.cpp
     src/loader/xvd_container.cpp
+    src/loader/console_insn.cpp
     src/kernel/xmemory.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/d3d12_backend.cpp
+    src/gpu/vulkan_backend.cpp
     src/gpu/rt_bvh.cpp
+    src/gpu/rdna2_isa.cpp
+    src/gpu/rdna2_native.cpp
+    src/gpu/rdna2_ir.cpp
+    src/gpu/dxil_bitcode.cpp
+    src/gpu/rdna2_lifter.cpp
+    src/gpu/dxil_validator.cpp
     src/gpu/shader_ir.cpp
     src/gpu/xg_layout.cpp
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp
 )
 
-target_include_directories(scarlettx_core PUBLIC
+target_include_directories(blackwall_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
 if(WIN32)
-    target_compile_definitions(scarlettx_core PUBLIC
+    target_compile_definitions(blackwall_core PUBLIC
         WIN32_LEAN_AND_MEAN
         NOMINMAX
-        SCARLETTX_PLATFORM_WINDOWS=1
+        BLACKWALL_PLATFORM_WINDOWS=1
     )
     if(MSVC)
-        target_link_libraries(scarlettx_core PUBLIC
+        target_link_libraries(blackwall_core PUBLIC
             d3d12
             dxgi
             d3dcompiler
@@ -47,7 +55,7 @@ if(WIN32)
             uuid
         )
     else()
-        target_link_libraries(scarlettx_core PUBLIC
+        target_link_libraries(blackwall_core PUBLIC
             d3d12
             dxgi
             d3dcompiler_47
@@ -65,89 +73,106 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(d3d12_xs SHARED src/shims/d3d12_xs_shim.cpp src/shims/d3d12_xs_exports.cpp)
 set_target_properties(d3d12_xs PROPERTIES PREFIX "" OUTPUT_NAME "d3d12_xs")
-target_link_libraries(d3d12_xs PRIVATE scarlettx_core)
-target_compile_definitions(d3d12_xs PRIVATE SCARLETTX_BUILDING_D3D12_XS=1)
+target_link_libraries(d3d12_xs PRIVATE blackwall_core)
+target_compile_definitions(d3d12_xs PRIVATE BLACKWALL_BUILDING_D3D12_XS=1)
 
 add_library(xg_xs SHARED src/shims/xg_xs_shim.cpp)
 set_target_properties(xg_xs PROPERTIES PREFIX "" OUTPUT_NAME "xg_xs")
-target_link_libraries(xg_xs PRIVATE scarlettx_core)
-target_compile_definitions(xg_xs PRIVATE SCARLETTX_BUILDING_XG_XS=1)
+target_link_libraries(xg_xs PRIVATE blackwall_core)
+target_compile_definitions(xg_xs PRIVATE BLACKWALL_BUILDING_XG_XS=1)
 
 add_library(AcpHal SHARED src/shims/acphal_shim.cpp)
 set_target_properties(AcpHal PROPERTIES PREFIX "" OUTPUT_NAME "AcpHal")
-target_link_libraries(AcpHal PRIVATE scarlettx_core)
-target_compile_definitions(AcpHal PRIVATE SCARLETTX_BUILDING_ACPHAL=1)
+target_link_libraries(AcpHal PRIVATE blackwall_core)
+target_compile_definitions(AcpHal PRIVATE BLACKWALL_BUILDING_ACPHAL=1)
+
+add_library(xapu SHARED src/shims/xapu_shim.cpp)
+set_target_properties(xapu PROPERTIES PREFIX "" OUTPUT_NAME "xapu")
+target_link_libraries(xapu PRIVATE blackwall_core)
+target_compile_definitions(xapu PRIVATE BLACKWALL_BUILDING_XAPU=1)
+
+add_library(chad SHARED src/shims/chad_shim.cpp)
+set_target_properties(chad PROPERTIES PREFIX "" OUTPUT_NAME "chad")
+target_link_libraries(chad PRIVATE blackwall_core)
+target_compile_definitions(chad PRIVATE BLACKWALL_BUILDING_CHAD=1)
 
 add_library(xgameruntime SHARED
     src/shims/xgameruntime_shim.cpp
     src/shims/xgr_api_tables.cpp
     src/shims/xgr_task_queue.cpp)
 set_target_properties(xgameruntime PROPERTIES PREFIX "" OUTPUT_NAME "xgameruntime")
-target_link_libraries(xgameruntime PRIVATE scarlettx_core)
-target_compile_definitions(xgameruntime PRIVATE SCARLETTX_BUILDING_XGAMERUNTIME=1)
+target_link_libraries(xgameruntime PRIVATE blackwall_core)
+target_compile_definitions(xgameruntime PRIVATE BLACKWALL_BUILDING_XGAMERUNTIME=1)
 
-add_library(XboxBvhBuilder SHARED src/shims/xbox_bvh_builder_shim.cpp)
+add_library(XboxBvhBuilder SHARED src/shims/xbox_bvh_builder_shim.cpp src/shims/xbox_bvh_builder.def)
 set_target_properties(XboxBvhBuilder PROPERTIES PREFIX "" OUTPUT_NAME "XboxBvhBuilder")
-target_link_libraries(XboxBvhBuilder PRIVATE scarlettx_core)
-target_compile_definitions(XboxBvhBuilder PRIVATE SCARLETTX_BUILDING_XBOX_BVH=1)
+target_link_libraries(XboxBvhBuilder PRIVATE blackwall_core)
+target_compile_definitions(XboxBvhBuilder PRIVATE BLACKWALL_BUILDING_XBOX_BVH=1)
+
+add_library(xmem SHARED src/shims/xmem_shim.cpp src/shims/xmem.def)
+set_target_properties(xmem PROPERTIES PREFIX "" OUTPUT_NAME "xmem")
+target_link_libraries(xmem PRIVATE blackwall_core xgameruntime)
 
 add_library(dstorage SHARED src/shims/dstorage_shim.cpp)
 set_target_properties(dstorage PROPERTIES PREFIX "" OUTPUT_NAME "dstorage")
-target_link_libraries(dstorage PRIVATE scarlettx_core)
-target_compile_definitions(dstorage PRIVATE SCARLETTX_BUILDING_DSTORAGE=1)
+target_link_libraries(dstorage PRIVATE blackwall_core)
+target_compile_definitions(dstorage PRIVATE BLACKWALL_BUILDING_DSTORAGE=1)
 
 add_library(dstorage_xs SHARED src/shims/dstorage_shim.cpp)
 set_target_properties(dstorage_xs PROPERTIES PREFIX "" OUTPUT_NAME "dstorage_xs")
-target_link_libraries(dstorage_xs PRIVATE scarlettx_core)
-target_compile_definitions(dstorage_xs PRIVATE SCARLETTX_BUILDING_DSTORAGE=1)
+target_link_libraries(dstorage_xs PRIVATE blackwall_core)
+target_compile_definitions(dstorage_xs PRIVATE BLACKWALL_BUILDING_DSTORAGE=1)
 
 add_library(xcrdapi SHARED src/shims/dstorage_guest.cpp)
 set_target_properties(xcrdapi PROPERTIES PREFIX "" OUTPUT_NAME "xcrdapi")
 
-add_library(xaudio2_9 SHARED src/shims/xaudio2_shim.cpp src/shims/xaudio2_guest.cpp src/shims/xaudio2_null_output.cpp src/shims/xaudio2_9.def)
+add_library(xaudio2_9 SHARED src/shims/xaudio2_shim.cpp src/shims/xma2_decoder.cpp src/shims/xaudio2_guest.cpp src/shims/xaudio2_null_output.cpp src/shims/xaudio2_9.def)
 set_target_properties(xaudio2_9 PROPERTIES PREFIX "" OUTPUT_NAME "xaudio2_9")
-target_link_libraries(xaudio2_9 PRIVATE scarlettx_core)
-target_compile_definitions(xaudio2_9 PRIVATE SCARLETTX_BUILDING_XAUDIO2=1)
+target_link_libraries(xaudio2_9 PRIVATE blackwall_core)
+target_compile_definitions(xaudio2_9 PRIVATE BLACKWALL_BUILDING_XAUDIO2=1)
 
 add_library(GameInput SHARED src/shims/gameinput_shim.cpp)
 set_target_properties(GameInput PROPERTIES PREFIX "" OUTPUT_NAME "GameInput")
-target_link_libraries(GameInput PRIVATE scarlettx_core)
-target_compile_definitions(GameInput PRIVATE SCARLETTX_BUILDING_GAMEINPUT=1)
+target_link_libraries(GameInput PRIVATE blackwall_core)
+target_compile_definitions(GameInput PRIVATE BLACKWALL_BUILDING_GAMEINPUT=1)
 
 add_library(Bink2Scarlett SHARED src/shims/bink2_scarlett_shim.cpp)
 set_target_properties(Bink2Scarlett PROPERTIES PREFIX "" OUTPUT_NAME "Bink2Scarlett")
-target_link_libraries(Bink2Scarlett PRIVATE scarlettx_core)
-target_compile_definitions(Bink2Scarlett PRIVATE SCARLETTX_BUILDING_BINK2=1)
+target_link_libraries(Bink2Scarlett PRIVATE blackwall_core)
+target_compile_definitions(Bink2Scarlett PRIVATE BLACKWALL_BUILDING_BINK2=1)
 
 add_library(amd_fidelityfx_upscaler_xbox SHARED src/shims/ffx_upscaler_shim.cpp)
 set_target_properties(amd_fidelityfx_upscaler_xbox PROPERTIES PREFIX "" OUTPUT_NAME "amd_fidelityfx_upscaler_xbox")
-target_link_libraries(amd_fidelityfx_upscaler_xbox PRIVATE scarlettx_core)
-target_compile_definitions(amd_fidelityfx_upscaler_xbox PRIVATE SCARLETTX_BUILDING_FFX_UPSCALER=1)
+target_link_libraries(amd_fidelityfx_upscaler_xbox PRIVATE blackwall_core)
+target_compile_definitions(amd_fidelityfx_upscaler_xbox PRIVATE BLACKWALL_BUILDING_FFX_UPSCALER=1)
 
 add_library(amd_fidelityfx_loader_xbox SHARED src/shims/ffx_loader_shim.cpp)
 set_target_properties(amd_fidelityfx_loader_xbox PROPERTIES PREFIX "" OUTPUT_NAME "amd_fidelityfx_loader_xbox")
-target_link_libraries(amd_fidelityfx_loader_xbox PRIVATE scarlettx_core amd_fidelityfx_upscaler_xbox)
-target_compile_definitions(amd_fidelityfx_loader_xbox PRIVATE SCARLETTX_BUILDING_FFX_LOADER=1)
+target_link_libraries(amd_fidelityfx_loader_xbox PRIVATE blackwall_core amd_fidelityfx_upscaler_xbox)
+target_compile_definitions(amd_fidelityfx_loader_xbox PRIVATE BLACKWALL_BUILDING_FFX_LOADER=1)
 
 add_library(libHttpClient_GDK SHARED src/shims/libhttpclient_shim.cpp)
 set_target_properties(libHttpClient_GDK PROPERTIES PREFIX "" OUTPUT_NAME "libHttpClient.GDK")
-target_link_libraries(libHttpClient_GDK PRIVATE scarlettx_core xgameruntime)
-target_compile_definitions(libHttpClient_GDK PRIVATE SCARLETTX_BUILDING_LIBHTTPCLIENT=1)
+target_link_libraries(libHttpClient_GDK PRIVATE blackwall_core xgameruntime)
+target_compile_definitions(libHttpClient_GDK PRIVATE BLACKWALL_BUILDING_LIBHTTPCLIENT=1)
 
 add_library(XCurl SHARED src/shims/xcurl_shim.cpp)
 set_target_properties(XCurl PROPERTIES PREFIX "" OUTPUT_NAME "XCurl")
-target_link_libraries(XCurl PRIVATE scarlettx_core)
-target_compile_definitions(XCurl PRIVATE SCARLETTX_BUILDING_XCURL=1)
+target_link_libraries(XCurl PRIVATE blackwall_core)
+target_compile_definitions(XCurl PRIVATE BLACKWALL_BUILDING_XCURL=1)
 
 # ---------------------------------------------------------------------------
-# ScarlettX CLI Emulator Runner
+# Blackwall CLI Emulator Runner
 # ---------------------------------------------------------------------------
-add_executable(scarlettx src/main.cpp)
-target_link_libraries(scarlettx PRIVATE scarlettx_core)
-add_dependencies(scarlettx
+add_executable(blackwall src/main.cpp)
+target_link_libraries(blackwall PRIVATE blackwall_core)
+add_dependencies(blackwall
     d3d12_xs
     xg_xs
     AcpHal
+    xapu
+    chad
+    xmem
     xgameruntime
     XboxBvhBuilder
     dstorage
@@ -191,7 +216,7 @@ add_custom_command(TARGET rt_showcase POST_BUILD
 
 # Synthetic Scarlett Game 3: iat_probe (in-process PE64 + ordinal + auto-stub test target)
 if(WIN32)
-    function(scarlettx_add_dummy_import_lib target_name c_src def_file)
+    function(blackwall_add_dummy_import_lib target_name c_src def_file)
         add_library(${target_name} SHARED ${c_src} ${def_file})
         set_target_properties(${target_name} PROPERTIES
             PREFIX ""
@@ -205,15 +230,15 @@ if(WIN32)
         )
     endfunction()
 
-    scarlettx_add_dummy_import_lib(xordinal_hle
+    blackwall_add_dummy_import_lib(xordinal_hle
         tests/synthetic_games/iat_probe/xordinal_hle_stub.c
         tests/synthetic_games/iat_probe/xordinal_hle.def
     )
-    scarlettx_add_dummy_import_lib(xgameoverlay_missing
+    blackwall_add_dummy_import_lib(xgameoverlay_missing
         tests/synthetic_games/iat_probe/xgameoverlay_missing_stub.c
         tests/synthetic_games/iat_probe/xgameoverlay_missing.def
     )
-    scarlettx_add_dummy_import_lib(xtelemetry_missing
+    blackwall_add_dummy_import_lib(xtelemetry_missing
         tests/synthetic_games/iat_probe/xtelemetry_missing_stub.c
         tests/synthetic_games/iat_probe/xtelemetry_missing.def
     )
@@ -272,70 +297,73 @@ add_custom_command(TARGET scarlett_arena POST_BUILD
 # ---------------------------------------------------------------------------
 # Autonomous Test Suite
 # ---------------------------------------------------------------------------
-function(scarlettx_add_test name src)
+function(blackwall_add_test name src)
     add_executable(${name} ${src})
-    target_link_libraries(${name} PRIVATE scarlettx_core)
+    target_link_libraries(${name} PRIVATE blackwall_core)
     target_include_directories(${name} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
     )
     target_compile_definitions(${name} PRIVATE
-        SCARLETTX_BINARY_DIR="${CMAKE_BINARY_DIR}"
-        SCARLETTX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        BLACKWALL_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        BLACKWALL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
-scarlettx_add_test(test_game_config tests/test_game_config.cpp)
-scarlettx_add_test(test_pe_loader tests/test_pe_loader.cpp)
+blackwall_add_test(test_game_config tests/test_game_config.cpp)
+blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
 add_dependencies(test_pe_loader hello_scarlett rt_showcase)
 
 if(WIN32)
-    scarlettx_add_test(test_inproc_loader tests/test_inproc_loader.cpp)
+    blackwall_add_test(test_inproc_loader tests/test_inproc_loader.cpp)
     add_dependencies(test_inproc_loader iat_probe xgameruntime)
-    scarlettx_add_test(test_guest_loader tests/test_guest_loader.cpp)
+    blackwall_add_test(test_guest_loader tests/test_guest_loader.cpp)
 endif()
 
-scarlettx_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
-scarlettx_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
+blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
+blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
-scarlettx_add_test(test_query_api_impl tests/test_query_api_impl.cpp)
+blackwall_add_test(test_query_api_impl tests/test_query_api_impl.cpp)
 target_link_libraries(test_query_api_impl PRIVATE xgameruntime)
-scarlettx_add_test(test_xtaskqueue_xasync tests/test_xtaskqueue_xasync.cpp)
+blackwall_add_test(test_xtaskqueue_xasync tests/test_xtaskqueue_xasync.cpp)
 target_link_libraries(test_xtaskqueue_xasync PRIVATE xgameruntime)
-scarlettx_add_test(test_d3d12_warp tests/test_d3d12_warp.cpp)
-scarlettx_add_test(test_xg_layout tests/test_xg_layout.cpp)
+blackwall_add_test(test_d3d12_warp tests/test_d3d12_warp.cpp)
+blackwall_add_test(test_xg_layout tests/test_xg_layout.cpp)
 target_link_libraries(test_xg_layout PRIVATE xg_xs)
-scarlettx_add_test(test_d3d12_guest_texture tests/test_d3d12_guest_texture.cpp)
+blackwall_add_test(test_d3d12_guest_texture tests/test_d3d12_guest_texture.cpp)
 target_link_libraries(test_d3d12_guest_texture PRIVATE d3d12_xs)
-set_tests_properties(test_d3d12_guest_texture PROPERTIES ENVIRONMENT "SCARLETTX_REAL_TITLE=1")
-scarlettx_add_test(test_d3d12_list_layout tests/test_d3d12_list_layout.cpp)
+set_tests_properties(test_d3d12_guest_texture PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
+blackwall_add_test(test_d3d12_list_layout tests/test_d3d12_list_layout.cpp)
 target_link_libraries(test_d3d12_list_layout PRIVATE d3d12_xs)
-set_tests_properties(test_d3d12_list_layout PROPERTIES ENVIRONMENT "SCARLETTX_REAL_TITLE=1")
-scarlettx_add_test(test_d3d12_present_window tests/test_d3d12_present_window.cpp)
+set_tests_properties(test_d3d12_list_layout PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
+blackwall_add_test(test_d3d12_present_window tests/test_d3d12_present_window.cpp)
 target_link_libraries(test_d3d12_present_window PRIVATE d3d12_xs)
-set_tests_properties(test_d3d12_present_window PROPERTIES ENVIRONMENT "SCARLETTX_REAL_TITLE=1")
-scarlettx_add_test(test_d3d12_frame_pacing tests/test_d3d12_frame_pacing.cpp)
+set_tests_properties(test_d3d12_present_window PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
+blackwall_add_test(test_d3d12_frame_pacing tests/test_d3d12_frame_pacing.cpp)
 target_link_libraries(test_d3d12_frame_pacing PRIVATE d3d12_xs)
-set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "SCARLETTX_REAL_TITLE=1")
-scarlettx_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
+set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
+blackwall_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
 target_link_libraries(test_d3d12_xs_abi PRIVATE d3d12_xs XboxBvhBuilder)
-scarlettx_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
-scarlettx_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
+blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
+target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
+blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
+target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
+blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
-scarlettx_add_test(test_xaudio2 tests/test_xaudio2.cpp)
+blackwall_add_test(test_xaudio2 tests/test_xaudio2.cpp)
 target_link_libraries(test_xaudio2 PRIVATE xaudio2_9)
-scarlettx_add_test(test_xaudio2_guest tests/test_xaudio2_guest.cpp)
+blackwall_add_test(test_xaudio2_guest tests/test_xaudio2_guest.cpp)
 target_link_libraries(test_xaudio2_guest PRIVATE xaudio2_9)
-scarlettx_add_test(test_dstorage_guest tests/test_dstorage_guest.cpp)
+blackwall_add_test(test_dstorage_guest tests/test_dstorage_guest.cpp)
 target_link_libraries(test_dstorage_guest PRIVATE xcrdapi)
-scarlettx_add_test(test_gameinput tests/test_gameinput.cpp)
+blackwall_add_test(test_gameinput tests/test_gameinput.cpp)
 target_link_libraries(test_gameinput PRIVATE GameInput)
 
-scarlettx_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
+blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
 
-scarlettx_add_test(test_middleware_net tests/test_middleware_net.cpp)
+blackwall_add_test(test_middleware_net tests/test_middleware_net.cpp)
 target_link_libraries(test_middleware_net PRIVATE
     Bink2Scarlett
     amd_fidelityfx_loader_xbox
@@ -345,8 +373,12 @@ target_link_libraries(test_middleware_net PRIVATE
     xgameruntime
 )
 
-scarlettx_add_test(test_scarlett_arena_e2e tests/test_scarlett_arena_e2e.cpp)
+blackwall_add_test(test_scarlett_arena_e2e tests/test_scarlett_arena_e2e.cpp)
 target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
+
+blackwall_add_test(test_tier12_parity tests/test_tier12_parity.cpp)
+target_link_libraries(test_tier12_parity PRIVATE xgameruntime xg_xs xapu chad)
+add_dependencies(test_tier12_parity xmem XboxBvhBuilder)
 add_dependencies(test_scarlett_arena_e2e
     scarlett_arena
     xgameruntime
@@ -359,9 +391,9 @@ add_dependencies(test_scarlett_arena_e2e
 
 add_test(
     NAME test_boot_hello_scarlett
-    COMMAND $<TARGET_FILE:scarlettx> boot "${CMAKE_BINARY_DIR}/packages/hello_scarlett" --headless --warp --frames 2
+    COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/hello_scarlett" --headless --warp --frames 2
 )
 add_test(
     NAME test_boot_rt_showcase
-    COMMAND $<TARGET_FILE:scarlettx> boot "${CMAKE_BINARY_DIR}/packages/rt_showcase" --headless --warp --frames 2 --rt-dump "${CMAKE_BINARY_DIR}/rt_showcase_frame.ppm"
+    COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/rt_showcase" --headless --warp --frames 2 --rt-dump "${CMAKE_BINARY_DIR}/rt_showcase_frame.ppm"
 )

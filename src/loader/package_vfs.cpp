@@ -1,11 +1,11 @@
-#include "scarlettx/loader/package_vfs.h"
+#include "blackwall/loader/package_vfs.h"
 
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
 
-namespace scarlettx {
+namespace blackwall {
 
 std::string PackageVfs::NormalizeVirtualPath(const std::string& path) {
     std::string out = path;
@@ -112,4 +112,4 @@ bool PackageVfs::Exists(const std::string& virtual_path) const {
     return std::filesystem::exists(host_path);
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

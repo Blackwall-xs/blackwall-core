@@ -1,11 +1,11 @@
-// ScarlettX — Xbox texture memory layout (swizzled texel addressing).
-#include "scarlettx/gpu/xg_layout.h"
+// Blackwall — Xbox texture memory layout (swizzled texel addressing).
+#include "blackwall/gpu/xg_layout.h"
 
 #include <algorithm>
 #include <cstring>
 #include <vector>
 
-namespace scarlettx::gpu::xg {
+namespace blackwall::gpu::xg {
 namespace {
 
 constexpr uint32_t kMode4KbS = XG_SWIZZLE_MODE_4KB_S;
@@ -339,4 +339,4 @@ void ComputeTexture2DLayout(const XG_TEXTURE2D_DESC& desc, XG_RESOURCE_LAYOUT* o
     out.SizeBytes = plane.SizeBytes;
 }
 
-}  // namespace scarlettx::gpu::xg
+}  // namespace blackwall::gpu::xg

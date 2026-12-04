@@ -9,9 +9,9 @@
 #include <thread>
 #include <vector>
 
-#include "scarlettx/loader/pe_loader.h"
-#include "scarlettx/loader/pe_mapper.h"
-#include "scarlettx/runtime/emulator.h"
+#include "blackwall/loader/pe_loader.h"
+#include "blackwall/loader/pe_mapper.h"
+#include "blackwall/runtime/emulator.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -34,20 +34,20 @@ uint64_t FakeOrdinalHleHandler(uint64_t a, uint64_t b) {
 
 int main() {
     const std::filesystem::path probe_dir =
-        std::filesystem::path(SCARLETTX_BINARY_DIR) / "packages" / "iat_probe";
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "packages" / "iat_probe";
     const std::filesystem::path probe_dll = probe_dir / "iat_probe.dll";
     SX_REQUIRE(std::filesystem::exists(probe_dll));
 
     // 1. Verify API-set resolution helper.
-    SX_REQUIRE(scarlettx::ResolveApiSetDll("api-ms-win-crt-runtime-l1-1-0.dll") == "ucrtbase.dll");
-    SX_REQUIRE(scarlettx::ResolveApiSetDll("api-ms-win-core-processthreads-l1-1-0.dll") ==
+    SX_REQUIRE(blackwall::ResolveApiSetDll("api-ms-win-crt-runtime-l1-1-0.dll") == "ucrtbase.dll");
+    SX_REQUIRE(blackwall::ResolveApiSetDll("api-ms-win-core-processthreads-l1-1-0.dll") ==
            "kernel32.dll");
-    SX_REQUIRE(scarlettx::ResolveApiSetDll("api-ms-win-core-com-l1-1-0.dll") == "combase.dll");
+    SX_REQUIRE(blackwall::ResolveApiSetDll("api-ms-win-core-com-l1-1-0.dll") == "combase.dll");
 
     // 2. Verify static PE inspection sees both named and ordinal imports.
-    scarlettx::DllRedirectionTable redirects;
-    scarlettx::PeImageInfo info;
-    SX_REQUIRE(scarlettx::InspectPeFile(probe_dll.string(), redirects, info).ok());
+    blackwall::DllRedirectionTable redirects;
+    blackwall::PeImageInfo info;
+    SX_REQUIRE(blackwall::InspectPeFile(probe_dll.string(), redirects, info).ok());
     SX_REQUIRE(info.is_pe64);
 
     bool saw_ord7 = false;
@@ -78,16 +78,16 @@ int main() {
     SX_REQUIRE(saw_xgr);
 
     // 3. Map in-process with forced relocation, HLE ordinal override, and auto-stub thunks.
-    scarlettx::HleSymbolRegistry hle_reg;
+    blackwall::HleSymbolRegistry hle_reg;
     hle_reg.RegisterOrdinal("xordinal_hle.dll", 7, reinterpret_cast<void*>(&FakeOrdinalHleHandler));
 
-    scarlettx::PeMapOptions opts;
+    blackwall::PeMapOptions opts;
     opts.force_relocate = true;
     opts.auto_stub_missing = true;
     opts.default_stub_return = 0x55AA1234ull;
-    opts.shim_directory = SCARLETTX_BINARY_DIR;
+    opts.shim_directory = BLACKWALL_BINARY_DIR;
 
-    scarlettx::MappedPeImage mapped;
+    blackwall::MappedPeImage mapped;
     auto st = mapped.MapFile(probe_dll.string(), redirects, hle_reg, opts);
     if (!st.ok()) {
         std::cerr << "[test_inproc_loader] MapFile failed: " << st.message << "\n";
@@ -106,16 +106,16 @@ int main() {
     for (const auto& r : mapped.Resolutions()) {
         const std::string dll = ToLower(r.dll_name);
         if (dll == "xordinal_hle.dll" && r.by_ordinal && r.ordinal == 7) {
-            SX_REQUIRE(r.kind == scarlettx::ImportResolutionKind::HleRegistry);
+            SX_REQUIRE(r.kind == blackwall::ImportResolutionKind::HleRegistry);
             resolved_hle_ord = true;
         } else if (dll == "xgameruntime.dll" && r.symbol_name == "XGameRuntimeInitialize") {
-            SX_REQUIRE(r.kind == scarlettx::ImportResolutionKind::HostDll);
+            SX_REQUIRE(r.kind == blackwall::ImportResolutionKind::HostDll);
             resolved_host_xgr = true;
         } else if (dll == "xgameoverlay_missing.dll" && r.symbol_name == "XOverlayShowNotice") {
-            SX_REQUIRE(r.kind == scarlettx::ImportResolutionKind::StubThunk);
+            SX_REQUIRE(r.kind == blackwall::ImportResolutionKind::StubThunk);
             resolved_stub_named = true;
         } else if (dll == "xtelemetry_missing.dll" && r.by_ordinal && r.ordinal == 42) {
-            SX_REQUIRE(r.kind == scarlettx::ImportResolutionKind::StubThunk);
+            SX_REQUIRE(r.kind == blackwall::ImportResolutionKind::StubThunk);
             resolved_stub_ord = true;
         }
     }
@@ -157,11 +157,11 @@ int main() {
                 pe.data() + reinterpret_cast<const IMAGE_DOS_HEADER*>(pe.data())->e_lfanew);
         };
         const std::filesystem::path bad_dll =
-            std::filesystem::path(SCARLETTX_BINARY_DIR) / "iat_probe_malformed.dll";
+            std::filesystem::path(BLACKWALL_BINARY_DIR) / "iat_probe_malformed.dll";
         const auto map_bytes = [&](const std::vector<char>& pe) {
             std::ofstream(bad_dll, std::ios::binary)
                 .write(pe.data(), static_cast<std::streamsize>(pe.size()));
-            scarlettx::MappedPeImage bad;
+            blackwall::MappedPeImage bad;
             return bad.MapFile(bad_dll.string(), redirects, hle_reg, opts);
         };
 
@@ -261,11 +261,11 @@ int main() {
     SX_REQUIRE(checked_ord_args);
 
     // 7. Verify Emulator::BootPackage with in_process=true runs ScarlettGuestMain cleanly.
-    scarlettx::EmulatorConfig cfg;
+    blackwall::EmulatorConfig cfg;
     cfg.in_process = true;
     cfg.force_relocate = true;
-    cfg.shim_directory = SCARLETTX_BINARY_DIR;
-    scarlettx::Emulator emu(cfg);
+    cfg.shim_directory = BLACKWALL_BINARY_DIR;
+    blackwall::Emulator emu(cfg);
     auto boot_st = emu.BootPackage(probe_dir.string());
     if (!boot_st.ok()) {
         std::cerr << "[test_inproc_loader] BootPackage(--in-process) failed: "
@@ -276,7 +276,7 @@ int main() {
     // 8. An image with stripped relocations must not load away from its preferred base.
     {
         const std::filesystem::path fixed_dll =
-            std::filesystem::path(SCARLETTX_BINARY_DIR) / "test_inproc_loader_fixed.dll";
+            std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_inproc_loader_fixed.dll";
         std::filesystem::copy_file(probe_dll, fixed_dll,
                                    std::filesystem::copy_options::overwrite_existing);
         {
@@ -292,7 +292,7 @@ int main() {
             f.write(reinterpret_cast<const char*>(&nt), sizeof(nt));
             SX_REQUIRE(f.good());
         }
-        scarlettx::MappedPeImage fixed;
+        blackwall::MappedPeImage fixed;
         SX_REQUIRE(!fixed.MapFile(fixed_dll.string(), redirects, hle_reg, opts).ok());
         SX_REQUIRE(!fixed.IsMapped());
         std::filesystem::remove(fixed_dll);

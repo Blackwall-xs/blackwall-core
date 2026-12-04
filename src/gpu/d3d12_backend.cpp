@@ -1,4 +1,4 @@
-#include "scarlettx/gpu/d3d12_backend.h"
+#include "blackwall/gpu/d3d12_backend.h"
 
 #include <cstring>
 #include <fstream>
@@ -12,7 +12,7 @@
 #include <dxgi1_6.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 
 uint64_t FrameBufferRgba8::ComputeFnv1aHash() const noexcept {
     uint64_t hash = 14695981039346656037ull;
@@ -246,7 +246,7 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
         adapter_info_.is_warp = (adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
         adapter_info_.vendor_id = adesc.VendorId;
         adapter_info_.device_id = adesc.DeviceId;
-        std::cerr << "[ScarlettX][d3d12] Adapter: "
+        std::cerr << "[Blackwall][d3d12] Adapter: "
                   << (adapter_info_.description.empty() ? "unknown" : adapter_info_.description)
                   << (adapter_info_.is_warp ? " (WARP/software)" : " (hardware)") << "\n";
     }
@@ -329,7 +329,7 @@ Status D3D12Backend::RenderTestTriangle(uint32_t width, uint32_t height, FrameBu
         SafeRelease(vs_blob);
     };
 
-    HRESULT hr = D3DCompile(kTriangleHlsl, std::strlen(kTriangleHlsl), "scarlettx_tri.hlsl",
+    HRESULT hr = D3DCompile(kTriangleHlsl, std::strlen(kTriangleHlsl), "blackwall_tri.hlsl",
                             nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vs_blob, &err_blob);
     if (FAILED(hr)) {
         std::string msg = err_blob ? std::string(static_cast<const char*>(err_blob->GetBufferPointer()),
@@ -340,7 +340,7 @@ Status D3D12Backend::RenderTestTriangle(uint32_t width, uint32_t height, FrameBu
     }
 
     SafeRelease(err_blob);
-    hr = D3DCompile(kTriangleHlsl, std::strlen(kTriangleHlsl), "scarlettx_tri.hlsl",
+    hr = D3DCompile(kTriangleHlsl, std::strlen(kTriangleHlsl), "blackwall_tri.hlsl",
                     nullptr, nullptr, "PSMain", "ps_5_0", 0, 0, &ps_blob, &err_blob);
     if (FAILED(hr)) {
         std::string msg = err_blob ? std::string(static_cast<const char*>(err_blob->GetBufferPointer()),
@@ -555,4 +555,4 @@ Status D3D12Backend::RenderTestTriangle(uint32_t, uint32_t, FrameBufferRgba8&) {
 
 #endif
 
-}  // namespace scarlettx
+}  // namespace blackwall

@@ -1,8 +1,8 @@
 // Xbox texture memory layout: struct ABI, swizzled addressing and the xg_xs
 // texture computer. Expected numbers are the console library's answers for
 // the same inputs.
-#include "scarlettx/gpu/xg_layout.h"
-#include "scarlettx/gpu/xg_xs_abi.h"
+#include "blackwall/gpu/xg_layout.h"
+#include "blackwall/gpu/xg_xs_abi.h"
 #include "sx_check.h"
 
 #include <cstdint>
@@ -11,7 +11,7 @@
 #include <memory>
 #include <vector>
 
-namespace xg = scarlettx::gpu::xg;
+namespace xg = blackwall::gpu::xg;
 
 namespace {
 
@@ -209,11 +209,11 @@ void TestComputer() {
     SX_REQUIRE(XGCreateTexture2DComputer(reinterpret_cast<const XG_TEXTURE2D_DESC*>(raw), &computer) == 0);
     SX_REQUIRE(computer != nullptr);
 
-    using RefFn = uint32_t (SCARLETTX_XG_CALL*)(void*);
-    using LayoutFn = int32_t (SCARLETTX_XG_CALL*)(void*, void*);
-    using SizeFn = uint64_t (SCARLETTX_XG_CALL*)(void*);
-    using MipFn = uint64_t (SCARLETTX_XG_CALL*)(void*, uint32_t, uint32_t);
-    using TexelFn = uint64_t (SCARLETTX_XG_CALL*)(void*, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t);
+    using RefFn = uint32_t (BLACKWALL_XG_CALL*)(void*);
+    using LayoutFn = int32_t (BLACKWALL_XG_CALL*)(void*, void*);
+    using SizeFn = uint64_t (BLACKWALL_XG_CALL*)(void*);
+    using MipFn = uint64_t (BLACKWALL_XG_CALL*)(void*, uint32_t, uint32_t);
+    using TexelFn = uint64_t (BLACKWALL_XG_CALL*)(void*, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t);
 
     // Slot 2 is the layout query; the object must survive it.
     std::vector<uint8_t> out(0x2000, 0xCD);

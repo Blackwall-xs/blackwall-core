@@ -1,7 +1,7 @@
 #include "sx_check.h"
 #include <iostream>
 
-#include "scarlettx/loader/game_config.h"
+#include "blackwall/loader/game_config.h"
 
 int main() {
     const std::string scarlett_xml = R"(
@@ -16,8 +16,8 @@ int main() {
 </Game>
 )";
 
-    scarlettx::GameConfig cfg;
-    auto st = scarlettx::ParseGameConfigXml(scarlett_xml, cfg);
+    blackwall::GameConfig cfg;
+    auto st = blackwall::ParseGameConfigXml(scarlett_xml, cfg);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(cfg.IsNativeScarlett());
     SX_REQUIRE(cfg.title_id == "74B7FFFC");
@@ -37,8 +37,8 @@ int main() {
 </Game>
 )";
 
-    scarlettx::GameConfig formatted_cfg;
-    st = scarlettx::ParseGameConfigXml(formatted_xml, formatted_cfg);
+    blackwall::GameConfig formatted_cfg;
+    st = blackwall::ParseGameConfigXml(formatted_xml, formatted_cfg);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(formatted_cfg.config_version == "1");
     SX_REQUIRE(formatted_cfg.identity_name == "TestStudio.FormattedGame");
@@ -55,14 +55,14 @@ int main() {
   </ExecutableList>
 </Game>
 )";
-    scarlettx::GameConfig old_cfg;
-    st = scarlettx::ParseGameConfigXml(gen9_aware_xml, old_cfg);
+    blackwall::GameConfig old_cfg;
+    st = blackwall::ParseGameConfigXml(gen9_aware_xml, old_cfg);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(!old_cfg.IsNativeScarlett());
-    SX_REQUIRE(old_cfg.console_target == scarlettx::ConsoleTarget::XboxOneGen9Aware);
+    SX_REQUIRE(old_cfg.console_target == blackwall::ConsoleTarget::XboxOneGen9Aware);
 
-    scarlettx::GameConfig bad_cfg;
-    st = scarlettx::ParseGameConfigXml("<NotAGame/>", bad_cfg);
+    blackwall::GameConfig bad_cfg;
+    st = blackwall::ParseGameConfigXml("<NotAGame/>", bad_cfg);
     SX_REQUIRE(!st.ok());
 
     std::cout << "[test_game_config] PASSED\n";

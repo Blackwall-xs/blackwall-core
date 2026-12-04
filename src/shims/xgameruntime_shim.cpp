@@ -1,4 +1,5 @@
-#include "scarlettx/gdk/xgameruntime_abi.h"
+#include "blackwall/gdk/xgameruntime_abi.h"
+#include "blackwall/kernel/xmemory.h"
 
 #include <algorithm>
 #include <atomic>
@@ -26,7 +27,7 @@
 #  include <windows.h>
 #endif
 
-#include "scarlettx/kernel/xruntime.h"
+#include "blackwall/kernel/xruntime.h"
 #include "xgr_api_tables.h"
 #include "xgr_task_queue.h"
 
@@ -36,7 +37,7 @@ namespace {
 
 bool TraceEnabled() {
     static const bool enabled = []() {
-        const char* v = std::getenv("SCARLETTX_TRACE");
+        const char* v = std::getenv("BLACKWALL_TRACE");
         return v && v[0] != '\0' && v[0] != '0';
     }();
     return enabled;
@@ -117,13 +118,17 @@ struct XUser {
     std::atomic<int32_t> ref_count{1};
     uint64_t xuid = 0x00090000005CA001ull;
     uint64_t local_id = 1;
-    std::string gamertag_classic = "ScarlettXUser";
-    std::string gamertag_modern = "ScarlettX";
+    std::string gamertag_classic = "BlackwallUser";
+    std::string gamertag_modern = "Blackwall";
     std::string gamertag_suffix = "1001";
-    std::string gamertag_unique = "ScarlettX#1001";
+    std::string gamertag_unique = "Blackwall#1001";
     XUserState state = XUserState_SignedIn;
     XUserAgeGroup age_group = XUserAgeGroup_Adult;
     bool is_guest = false;
+};
+
+struct XUserSignOutDeferral {
+    std::atomic<int32_t> ref_count{1};
 };
 
 // ---------------------------------------------------------------------------
@@ -174,10 +179,10 @@ bool IsValidSaveName(const char* name) {
 }
 
 fs::path ResolveSaveRoot(const std::string& config_id) {
-    const char* env_root = std::getenv("SCARLETTX_SAVE_ROOT");
+    const char* env_root = std::getenv("BLACKWALL_SAVE_ROOT");
     fs::path base = (env_root && *env_root)
                         ? fs::path(env_root)
-                        : (fs::temp_directory_path() / "scarlettx_saves");
+                        : (fs::temp_directory_path() / "blackwall_saves");
     return base / SanitizeSaveName(config_id);
 }
 
@@ -217,7 +222,7 @@ std::string HostLocaleName() {
 // The languages MicrosoftGame.config declares, in file order.
 std::vector<std::string> PackageLanguages() {
     std::vector<std::string> languages;
-    const char* root = std::getenv("SCARLETTX_PACKAGE_ROOT");
+    const char* root = std::getenv("BLACKWALL_PACKAGE_ROOT");
     if (!root || !*root) {
         return languages;
     }
@@ -294,7 +299,7 @@ thread_local bool g_thread_time_sensitive = false;
 
 }  // namespace
 
-std::string scarlettx::xgr::StoredSaveName(const std::string& name) { return SanitizeSaveName(name); }
+std::string blackwall::xgr::StoredSaveName(const std::string& name) { return SanitizeSaveName(name); }
 
 extern "C" {
 
@@ -302,8 +307,8 @@ extern "C" {
 // XGameRuntimeInit.h
 // ===========================================================================
 XGameResult XGameRuntimeInitialize() {
-    auto st = scarlettx::XGameRuntimeHle::Instance().Initialize(
-        scarlettx::DeviceType::XboxScarlettAnaconda);
+    auto st = blackwall::XGameRuntimeHle::Instance().Initialize(
+        blackwall::DeviceType::XboxScarlettAnaconda);
     if (!st.ok()) {
         return XGR_E_FAIL;
     }
@@ -317,7 +322,7 @@ XGameResult XGameRuntimeInitializeWithOptions(const XGameRuntimeOptions* /*optio
 
 void XGameRuntimeUninitialize() {
     xgr::ShutdownTaskSystem();
-    scarlettx::XGameRuntimeHle::Instance().Shutdown();
+    blackwall::XGameRuntimeHle::Instance().Shutdown();
 }
 
 XGameResult XGameRuntimeIsFeatureAvailable(XGameRuntimeFeature feature, bool* isAvailable) {
@@ -344,7 +349,7 @@ XGameResult XGameRuntimeIsFeatureAvailable(XGameRuntimeFeature feature, bool* is
 // XSystem.h
 // ===========================================================================
 uint32_t XSystemGetDeviceType() {
-    return static_cast<uint32_t>(scarlettx::XGameRuntimeHle::Instance().GetDeviceType());
+    return static_cast<uint32_t>(blackwall::XGameRuntimeHle::Instance().GetDeviceType());
 }
 
 XSystemAnalyticsInfo XSystemGetAnalyticsInfo() {
@@ -374,7 +379,7 @@ XGameResult XSystemGetAppSpecificDeviceId(
     char* appSpecificDeviceId,
     size_t* appSpecificDeviceIdUsed) {
     return CopyStringToBuffer(
-        "SCARLETTX-DEV-00000001-ANACONDA",
+        "BLACKWALL-DEV-00000001-ANACONDA",
         appSpecificDeviceIdSize,
         appSpecificDeviceId,
         appSpecificDeviceIdUsed);
@@ -385,7 +390,7 @@ XGameResult XSystemGetConsoleId(
     char* consoleId,
     size_t* consoleIdUsed) {
     return CopyStringToBuffer(
-        "SCARLETTX.CONSOLE.0001.0000",
+        "BLACKWALL.CONSOLE.0001.0000",
         consoleIdSize,
         consoleId,
         consoleIdUsed);
@@ -409,22 +414,89 @@ bool XSystemIsHandleValid(void* handle) {
 // ===========================================================================
 // XUser.h
 // ===========================================================================
+namespace {
+std::mutex g_users_mutex;
+std::vector<XUser*> g_active_users;
+std::atomic<uint64_t> g_user_change_tokens{0};
+
+// Minimal valid 1x1 RGBA PNG for offline gamer picture queries.
+constexpr uint8_t kSyntheticGamerPicPng[] = {
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+    0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+};
+
+XUser* CreateDefaultUserHandle() {
+    auto* user = new (std::nothrow) XUser();
+    if (!user) return nullptr;
+    blackwall::XUserProfile profile;
+    if (blackwall::XGameRuntimeHle::Instance().GetDefaultUser(profile)) {
+        user->xuid = profile.xuid;
+        user->gamertag_classic = profile.gamertag;
+    }
+    RegisterValidHandle(user);
+    std::lock_guard<std::mutex> lock(g_users_mutex);
+    g_active_users.push_back(user);
+    return user;
+}
+
+XGameResult CompleteSimpleAsyncResult(XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    const XGameResult hr = XAsyncGetStatus(async, true);
+    if (hr == XGR_S_OK) {
+        xgr::ReleaseHleAsyncResult(async);
+    }
+    return hr;
+}
+
+XGameResult GetAsyncPayloadSize(XAsyncBlock* async, size_t* buffer_size) {
+    if (!async || !buffer_size) return XGR_E_INVALIDARG;
+    const XGameResult hr = XAsyncGetStatus(async, true);
+    if (hr != XGR_S_OK) {
+        *buffer_size = 0;
+        return hr;
+    }
+    auto state = GetAsyncState(async);
+    if (!state) {
+        *buffer_size = 0;
+        return XGR_E_FAIL;
+    }
+    *buffer_size = state->result_size;
+    return XGR_S_OK;
+}
+
+XGameResult CopyAsyncPayloadBytes(XAsyncBlock* async, size_t buffer_size, void* buffer,
+                                  size_t* buffer_used, std::vector<uint8_t>* out_copy = nullptr) {
+    if (!async || !buffer) return XGR_E_INVALIDARG;
+    const XGameResult hr = XAsyncGetStatus(async, true);
+    if (hr != XGR_S_OK) return hr;
+    auto state = GetAsyncState(async);
+    if (!state) return XGR_E_FAIL;
+    const size_t required = state->result_payload.size();
+    if (buffer_size < required) return XGR_E_NOT_SUFFICIENT_BUFFER;
+    if (required > 0) {
+        std::memcpy(buffer, state->result_payload.data(), required);
+    }
+    if (buffer_used) *buffer_used = required;
+    if (out_copy) *out_copy = state->result_payload;
+    xgr::ReleaseHleAsyncResult(async);
+    return XGR_S_OK;
+}
+}  // namespace
+
 XGameResult XUserAddAsync(XUserAddOptions /*options*/, XAsyncBlock* async) {
     if (!async) {
         return XGR_E_INVALIDARG;
     }
     return BeginAsyncOperation(async, [](XAsyncState* st) {
-        auto* user = new (std::nothrow) XUser();
+        XUser* user = CreateDefaultUserHandle();
         if (!user) {
             CompleteAsyncState(st, XGR_E_OUTOFMEMORY, 0);
             return;
         }
-        scarlettx::XUserProfile profile;
-        if (scarlettx::XGameRuntimeHle::Instance().GetDefaultUser(profile)) {
-            user->xuid = profile.xuid;
-            user->gamertag_classic = profile.gamertag;
-        }
-        RegisterValidHandle(user);
         st->result_handle = user;
         CompleteAsyncState(st, XGR_S_OK, sizeof(XUserHandle));
     });
@@ -463,9 +535,25 @@ void XUserCloseHandle(XUserHandle user) {
         return;
     }
     if (user->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        {
+            std::lock_guard<std::mutex> lock(g_users_mutex);
+            g_active_users.erase(
+                std::remove(g_active_users.begin(), g_active_users.end(), user),
+                g_active_users.end());
+        }
         UnregisterValidHandle(user);
         delete user;
     }
+}
+
+int32_t XUserCompare(XUserHandle user1, XUserHandle user2) {
+    if (user1 == user2) return 0;
+    uint64_t id1 = 0;
+    uint64_t id2 = 0;
+    const bool has1 = user1 && XUserGetId(user1, &id1) == XGR_S_OK;
+    const bool has2 = user2 && XUserGetId(user2, &id2) == XGR_S_OK;
+    if (has1 != has2) return has1 ? 1 : -1;
+    return id1 == id2 ? 0 : (id1 < id2 ? -1 : 1);
 }
 
 XGameResult XUserGetId(XUserHandle user, uint64_t* userId) {
@@ -565,12 +653,265 @@ XGameResult XUserGetDefaultXuid(uint64_t* out_xuid) {
     if (!out_xuid) {
         return XGR_E_INVALIDARG;
     }
-    scarlettx::XUserProfile user;
-    if (!scarlettx::XGameRuntimeHle::Instance().GetDefaultUser(user)) {
+    blackwall::XUserProfile user;
+    if (!blackwall::XGameRuntimeHle::Instance().GetDefaultUser(user)) {
         return XGR_E_GAMERUNTIME_NOT_INITIALIZED;
     }
     *out_xuid = user.xuid;
     return XGR_S_OK;
+}
+
+XGameResult XUserFindUserByLocalId(XUserLocalId userLocalId, XUserHandle* handle) {
+    if (!handle) return XGR_E_INVALIDARG;
+    *handle = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_users_mutex);
+        for (XUser* u : g_active_users) {
+            if (u && u->local_id == userLocalId.value) {
+                u->ref_count.fetch_add(1, std::memory_order_relaxed);
+                *handle = u;
+                return XGR_S_OK;
+            }
+        }
+    }
+    if (userLocalId.value == 1) {
+        *handle = CreateDefaultUserHandle();
+        return *handle ? XGR_S_OK : XGR_E_OUTOFMEMORY;
+    }
+    return XGR_E_FAIL;
+}
+
+XGameResult XUserFindUserById(uint64_t userId, XUserHandle* handle) {
+    if (!handle) return XGR_E_INVALIDARG;
+    *handle = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_users_mutex);
+        for (XUser* u : g_active_users) {
+            if (u && u->xuid == userId) {
+                u->ref_count.fetch_add(1, std::memory_order_relaxed);
+                *handle = u;
+                return XGR_S_OK;
+            }
+        }
+    }
+    uint64_t default_xuid = 0;
+    if (XUserGetDefaultXuid(&default_xuid) == XGR_S_OK && userId == default_xuid) {
+        *handle = CreateDefaultUserHandle();
+        return *handle ? XGR_S_OK : XGR_E_OUTOFMEMORY;
+    }
+    return XGR_E_FAIL;
+}
+
+XGameResult XUserGetGamerPictureAsync(
+    XUserHandle user,
+    XUserGamerPictureSize /*pictureSize*/,
+    XAsyncBlock* async) {
+    if (!user || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [](XAsyncState* st) {
+        st->result_payload.assign(
+            kSyntheticGamerPicPng,
+            kSyntheticGamerPicPng + sizeof(kSyntheticGamerPicPng));
+        CompleteAsyncState(st, XGR_S_OK, st->result_payload.size());
+    });
+}
+
+XGameResult XUserGetGamerPictureResultSize(XAsyncBlock* async, size_t* bufferSize) {
+    return GetAsyncPayloadSize(async, bufferSize);
+}
+
+XGameResult XUserGetGamerPictureResult(
+    XAsyncBlock* async,
+    size_t bufferSize,
+    void* buffer,
+    size_t* bufferUsed) {
+    return CopyAsyncPayloadBytes(async, bufferSize, buffer, bufferUsed);
+}
+
+XGameResult XUserResolvePrivilegeWithUiAsync(
+    XUserHandle user,
+    XUserPrivilegeOptions /*options*/,
+    XUserPrivilege /*privilege*/,
+    XAsyncBlock* async) {
+    if (!user || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [](XAsyncState* st) {
+        CompleteAsyncState(st, XGR_S_OK, 0);
+    });
+}
+
+XGameResult XUserResolvePrivilegeWithUiResult(XAsyncBlock* async) {
+    return CompleteSimpleAsyncResult(async);
+}
+
+XGameResult XUserGetTokenAndSignatureAsync(
+    XUserHandle user,
+    XUserGetTokenAndSignatureOptions /*options*/,
+    const char* method,
+    const char* url,
+    size_t /*headerCount*/,
+    const XUserGetTokenAndSignatureHttpHeader* /*headers*/,
+    size_t /*bodySize*/,
+    const void* /*bodyBuffer*/,
+    XAsyncBlock* async) {
+    if (!user || !method || !url || !async) return XGR_E_INVALIDARG;
+    const uint64_t xuid = user->xuid;
+    return BeginAsyncOperation(async, [xuid](XAsyncState* st) {
+        char token_buf[96]{};
+        std::snprintf(token_buf, sizeof(token_buf), "XBL3.0 x=%016llx;BlackwallOfflineToken",
+                      static_cast<unsigned long long>(xuid));
+        constexpr char kSig[] = "BlackwallOfflineSignature";
+        const size_t tok_sz = std::strlen(token_buf) + 1;
+        const size_t sig_sz = sizeof(kSig);
+        const size_t total = sizeof(XUserGetTokenAndSignatureData) + tok_sz + sig_sz;
+
+        st->result_payload.resize(total);
+        auto* hdr = reinterpret_cast<XUserGetTokenAndSignatureData*>(st->result_payload.data());
+        hdr->tokenSize = tok_sz;
+        hdr->signatureSize = sig_sz;
+        hdr->token = nullptr;
+        hdr->signature = nullptr;
+        std::memcpy(st->result_payload.data() + sizeof(*hdr), token_buf, tok_sz);
+        std::memcpy(st->result_payload.data() + sizeof(*hdr) + tok_sz, kSig, sig_sz);
+        CompleteAsyncState(st, XGR_S_OK, total);
+    });
+}
+
+XGameResult XUserGetTokenAndSignatureResultSize(XAsyncBlock* async, size_t* bufferSize) {
+    return GetAsyncPayloadSize(async, bufferSize);
+}
+
+XGameResult XUserGetTokenAndSignatureResult(
+    XAsyncBlock* async,
+    size_t bufferSize,
+    void* buffer,
+    XUserGetTokenAndSignatureData** ptrToBuffer,
+    size_t* bufferUsed) {
+    if (!ptrToBuffer) return XGR_E_INVALIDARG;
+    const XGameResult hr = CopyAsyncPayloadBytes(async, bufferSize, buffer, bufferUsed);
+    if (hr != XGR_S_OK) {
+        *ptrToBuffer = nullptr;
+        return hr;
+    }
+    auto* hdr = static_cast<XUserGetTokenAndSignatureData*>(buffer);
+    auto* base = static_cast<const char*>(buffer);
+    hdr->token = base + sizeof(*hdr);
+    hdr->signature = hdr->token + hdr->tokenSize;
+    *ptrToBuffer = hdr;
+    return XGR_S_OK;
+}
+
+XGameResult XUserGetTokenAndSignatureUtf16Async(
+    XUserHandle user,
+    XUserGetTokenAndSignatureOptions /*options*/,
+    const wchar_t* method,
+    const wchar_t* url,
+    size_t /*headerCount*/,
+    const XUserGetTokenAndSignatureUtf16HttpHeader* /*headers*/,
+    size_t /*bodySize*/,
+    const void* /*bodyBuffer*/,
+    XAsyncBlock* async) {
+    if (!user || !method || !url || !async) return XGR_E_INVALIDARG;
+    const uint64_t xuid = user->xuid;
+    return BeginAsyncOperation(async, [xuid](XAsyncState* st) {
+        wchar_t token_buf[96]{};
+        std::swprintf(token_buf, 96, L"XBL3.0 x=%016llx;BlackwallOfflineToken",
+                      static_cast<unsigned long long>(xuid));
+        constexpr wchar_t kSig[] = L"BlackwallOfflineSignature";
+        const size_t tok_sz = (std::wcslen(token_buf) + 1) * sizeof(wchar_t);
+        const size_t sig_sz = sizeof(kSig);
+        const size_t total = sizeof(XUserGetTokenAndSignatureUtf16Data) + tok_sz + sig_sz;
+
+        st->result_payload.resize(total);
+        auto* hdr = reinterpret_cast<XUserGetTokenAndSignatureUtf16Data*>(st->result_payload.data());
+        hdr->tokenSize = tok_sz;
+        hdr->signatureSize = sig_sz;
+        hdr->token = nullptr;
+        hdr->signature = nullptr;
+        std::memcpy(st->result_payload.data() + sizeof(*hdr), token_buf, tok_sz);
+        std::memcpy(st->result_payload.data() + sizeof(*hdr) + tok_sz, kSig, sig_sz);
+        CompleteAsyncState(st, XGR_S_OK, total);
+    });
+}
+
+XGameResult XUserGetTokenAndSignatureUtf16ResultSize(XAsyncBlock* async, size_t* bufferSize) {
+    return GetAsyncPayloadSize(async, bufferSize);
+}
+
+XGameResult XUserGetTokenAndSignatureUtf16Result(
+    XAsyncBlock* async,
+    size_t bufferSize,
+    void* buffer,
+    XUserGetTokenAndSignatureUtf16Data** ptrToBuffer,
+    size_t* bufferUsed) {
+    if (!ptrToBuffer) return XGR_E_INVALIDARG;
+    const XGameResult hr = CopyAsyncPayloadBytes(async, bufferSize, buffer, bufferUsed);
+    if (hr != XGR_S_OK) {
+        *ptrToBuffer = nullptr;
+        return hr;
+    }
+    auto* hdr = static_cast<XUserGetTokenAndSignatureUtf16Data*>(buffer);
+    auto* base = static_cast<const uint8_t*>(buffer);
+    hdr->token = reinterpret_cast<const wchar_t*>(base + sizeof(*hdr));
+    hdr->signature = reinterpret_cast<const wchar_t*>(base + sizeof(*hdr) + hdr->tokenSize);
+    *ptrToBuffer = hdr;
+    return XGR_S_OK;
+}
+
+XGameResult XUserResolveIssueWithUiAsync(XUserHandle user, const char* url, XAsyncBlock* async) {
+    if (!user || !url || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [](XAsyncState* st) {
+        CompleteAsyncState(st, XGR_S_OK, 0);
+    });
+}
+
+XGameResult XUserResolveIssueWithUiResult(XAsyncBlock* async) {
+    return CompleteSimpleAsyncResult(async);
+}
+
+XGameResult XUserResolveIssueWithUiUtf16Async(XUserHandle user, const wchar_t* url, XAsyncBlock* async) {
+    if (!user || !url || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [](XAsyncState* st) {
+        CompleteAsyncState(st, XGR_S_OK, 0);
+    });
+}
+
+XGameResult XUserResolveIssueWithUiUtf16Result(XAsyncBlock* async) {
+    return CompleteSimpleAsyncResult(async);
+}
+
+XGameResult XUserRegisterForChangeEvent(
+    XTaskQueueHandle /*queue*/,
+    void* /*context*/,
+    XUserChangeEventCallback* callback,
+    XTaskQueueRegistrationToken* token) {
+    if (!callback || !token) return XGR_E_INVALIDARG;
+    std::memset(token, 0, sizeof(*token));
+    const uint64_t id = g_user_change_tokens.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::memcpy(token, &id, sizeof(id) < sizeof(*token) ? sizeof(id) : sizeof(*token));
+    return XGR_S_OK;
+}
+
+bool XUserUnregisterForChangeEvent(XTaskQueueRegistrationToken token, bool /*wait*/) {
+    uint64_t id = 0;
+    std::memcpy(&id, &token, sizeof(id) < sizeof(token) ? sizeof(id) : sizeof(token));
+    return id != 0 && id <= g_user_change_tokens.load(std::memory_order_relaxed);
+}
+
+XGameResult XUserGetSignOutDeferral(XUserSignOutDeferralHandle* deferral) {
+    if (!deferral) return XGR_E_INVALIDARG;
+    auto* handle = new (std::nothrow) XUserSignOutDeferral();
+    if (!handle) {
+        *deferral = nullptr;
+        return XGR_E_OUTOFMEMORY;
+    }
+    *deferral = handle;
+    return XGR_S_OK;
+}
+
+void XUserCloseSignOutDeferralHandle(XUserSignOutDeferralHandle deferral) {
+    if (!deferral) return;
+    if (deferral->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete deferral;
+    }
 }
 
 // ===========================================================================
@@ -664,6 +1005,41 @@ XGameResult XGameSaveGetRemainingQuota(
     return XGR_S_OK;
 }
 
+XGameResult XGameSaveGetRemainingQuotaAsync(
+    XGameSaveProviderHandle provider,
+    XAsyncBlock* async) {
+    if (!provider || !async) {
+        return XGR_E_INVALIDARG;
+    }
+    provider->ref_count.fetch_add(1, std::memory_order_relaxed);
+    const XGameResult hr = BeginAsyncOperation(async, [provider](XAsyncState* st) {
+        int64_t quota = 0;
+        const XGameResult qhr = XGameSaveGetRemainingQuota(provider, &quota);
+        XGameSaveCloseProvider(provider);
+        if (qhr != XGR_S_OK) {
+            CompleteAsyncState(st, qhr, 0);
+            return;
+        }
+        st->result_payload.resize(sizeof(quota));
+        std::memcpy(st->result_payload.data(), &quota, sizeof(quota));
+        CompleteAsyncState(st, XGR_S_OK, sizeof(quota));
+    });
+    if (hr != XGR_S_OK) {
+        XGameSaveCloseProvider(provider);
+    }
+    return hr;
+}
+
+XGameResult XGameSaveGetRemainingQuotaResult(
+    XAsyncBlock* async,
+    int64_t* remainingQuota) {
+    if (!async || !remainingQuota) {
+        return XGR_E_INVALIDARG;
+    }
+    size_t used = 0;
+    return CopyAsyncPayloadBytes(async, sizeof(*remainingQuota), remainingQuota, &used);
+}
+
 XGameResult XGameSaveCreateContainer(
     XGameSaveProviderHandle provider,
     const char* name,
@@ -708,6 +1084,30 @@ XGameResult XGameSaveDeleteContainer(
     std::error_code ec;
     fs::remove_all(provider->root_dir / SanitizeSaveName(name), ec);
     return ec ? XGR_E_FAIL : XGR_S_OK;
+}
+
+XGameResult XGameSaveDeleteContainerAsync(
+    XGameSaveProviderHandle provider,
+    const char* name,
+    XAsyncBlock* async) {
+    if (!provider || !IsValidSaveName(name) || !async) {
+        return XGR_E_INVALIDARG;
+    }
+    std::string container_name(name);
+    provider->ref_count.fetch_add(1, std::memory_order_relaxed);
+    const XGameResult hr = BeginAsyncOperation(async, [provider, container_name = std::move(container_name)](XAsyncState* st) {
+        const XGameResult dhr = XGameSaveDeleteContainer(provider, container_name.c_str());
+        XGameSaveCloseProvider(provider);
+        CompleteAsyncState(st, dhr, 0);
+    });
+    if (hr != XGR_S_OK) {
+        XGameSaveCloseProvider(provider);
+    }
+    return hr;
+}
+
+XGameResult XGameSaveDeleteContainerResult(XAsyncBlock* async) {
+    return CompleteSimpleAsyncResult(async);
 }
 
 XGameResult XGameSaveEnumerateContainerInfo(
@@ -1159,7 +1559,7 @@ XGameResult XPackageGetUserLocale(size_t localeSize, char* locale) {
         return XGR_E_POINTER;
     }
     std::string name;
-    if (const char* forced = std::getenv("SCARLETTX_LOCALE"); forced && *forced) {
+    if (const char* forced = std::getenv("BLACKWALL_LOCALE"); forced && *forced) {
         name = forced;
     } else {
         name = MatchPackageLanguage(HostLocaleName(), PackageLanguages());
@@ -1236,17 +1636,34 @@ void* XMemVirtualAlloc(
     uint64_t /*dwXMemFlags*/,
     uint32_t flProtect) {
 #if defined(_WIN32)
-    // On the console MEM_LARGE_PAGES selects 2 MB pages, and 64 KB pages when
-    // combined with 0x00400000. The host needs a privilege for large pages,
-    // so both get normal pages with that size rounding and alignment.
+    // On the console MEM_LARGE_PAGES selects 2 MB pages, 0x20400000 selects
+    // 64 KB pages, and MEM_GRAPHICS (0x10000000) marks GPU-visible memory.
+    // Strip console-only bits before forwarding to Win32 VirtualAlloc.
     constexpr DWORD kPageSizeBits = 0x20400000u;
+    constexpr DWORD kMemGraphicsBit = 0x10000000u;
+    constexpr DWORD kMemReservePlaceholder = 0x00040000u;
+    const bool is_64k_reserve =
+        ((flAllocationType & kPageSizeBits) == kPageSizeBits) && ((flAllocationType & MEM_COMMIT) == 0);
+    if (is_64k_reserve) {
+        using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, PVOID, ULONG);
+        static const auto va2 = []() -> VirtualAlloc2Fn {
+            HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+            return kb ? reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kb, "VirtualAlloc2")) : nullptr;
+        }();
+        const size_t size64k = (dwSize + 0xFFFFu) & ~static_cast<size_t>(0xFFFFu);
+        if (va2) {
+            void* p = va2(GetCurrentProcess(), lpAddress, size64k,
+                          MEM_RESERVE | kMemReservePlaceholder, PAGE_NOACCESS, nullptr, 0);
+            if (p) return p;
+        }
+    }
     size_t page = 0x1000;
     if ((flAllocationType & kPageSizeBits) == kPageSizeBits) {
         page = 0x10000;
     } else if (flAllocationType & 0x20000000u) {
         page = 0x200000;
     }
-    DWORD flAlloc = static_cast<DWORD>(flAllocationType) & ~kPageSizeBits;
+    DWORD flAlloc = static_cast<DWORD>(flAllocationType) & ~(kPageSizeBits | kMemGraphicsBit);
     if (flAlloc == 0) flAlloc = MEM_RESERVE | MEM_COMMIT;
     if (!lpAddress && (flAlloc & MEM_COMMIT)) flAlloc |= MEM_RESERVE;
     const DWORD protect = flProtect ? static_cast<DWORD>(flProtect) : PAGE_READWRITE;
@@ -1288,6 +1705,456 @@ bool XMemVirtualFree(void* address, size_t size, uint32_t freeType) {
 #endif
 }
 
+namespace {
+
+blackwall::UnifiedMemoryManager& GetUnifiedMem() {
+    static blackwall::UnifiedMemoryManager mgr;
+    return mgr;
+}
+
+std::mutex g_xmem_map_mutex;
+std::unordered_map<void*, uint64_t> g_xmem_ptr_to_gpu_va;
+
+blackwall::MemoryPageSize ParseXMemPageSize(uint64_t page_bytes) {
+    switch (page_bytes) {
+        case 4096ull: return blackwall::MemoryPageSize::Page4KB;
+        case 65536ull: return blackwall::MemoryPageSize::Page64KB;
+        case 2ull * 1024ull * 1024ull: return blackwall::MemoryPageSize::Page2MB;
+        case 4ull * 1024ull * 1024ull: return blackwall::MemoryPageSize::Page4MB;
+        default: return blackwall::MemoryPageSize::Page64KB;
+    }
+}
+
+}  // namespace
+
+XGameResult XMemAllocatePhysical(
+    size_t dwSize,
+    uint64_t ullPageSize,
+    uint32_t bGpuVisible,
+    uint64_t* pOutPhysId) {
+    if (!pOutPhysId || dwSize == 0) {
+        return XGR_E_INVALIDARG;
+    }
+    *pOutPhysId = 0;
+    const auto page = ParseXMemPageSize(ullPageSize);
+    uint64_t phys_id = 0;
+    const auto st = GetUnifiedMem().AllocatePhysical(dwSize, page, bGpuVisible != 0, phys_id);
+    if (!st.ok()) {
+        return XGR_E_FAIL;
+    }
+    *pOutPhysId = phys_id;
+    return XGR_S_OK;
+}
+
+XGameResult XMemFreePhysical(uint64_t ullPhysId) {
+    if (ullPhysId == 0) {
+        return XGR_E_INVALIDARG;
+    }
+    const auto st = GetUnifiedMem().FreePhysical(ullPhysId);
+    return st.ok() ? XGR_S_OK : XGR_E_INVALIDARG;
+}
+
+XGameResult XMemMapVirtual(
+    uint64_t ullPhysId,
+    size_t ullPhysOffset,
+    size_t dwSize,
+    uint32_t bWriteCombined,
+    void** ppOutVirtual) {
+    if (!ppOutVirtual || ullPhysId == 0 || dwSize == 0) {
+        return XGR_E_INVALIDARG;
+    }
+    *ppOutVirtual = nullptr;
+    blackwall::UnifiedMemoryBlock block{};
+    const auto st = GetUnifiedMem().MapVirtual(
+        ullPhysId, ullPhysOffset, dwSize, bWriteCombined != 0, block);
+    if (!st.ok() || !block.host_ptr) {
+        return XGR_E_INVALIDARG;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_xmem_map_mutex);
+        g_xmem_ptr_to_gpu_va[block.host_ptr] = block.gpu_va;
+    }
+    *ppOutVirtual = block.host_ptr;
+    return XGR_S_OK;
+}
+
+XGameResult XMemUnmapVirtual(void* lpAddress) {
+    if (!lpAddress) {
+        return XGR_E_INVALIDARG;
+    }
+    uint64_t gpu_va = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_xmem_map_mutex);
+        auto it = g_xmem_ptr_to_gpu_va.find(lpAddress);
+        if (it == g_xmem_ptr_to_gpu_va.end()) {
+            return XGR_E_INVALIDARG;
+        }
+        gpu_va = it->second;
+        g_xmem_ptr_to_gpu_va.erase(it);
+    }
+    const auto st = GetUnifiedMem().UnmapVirtual(gpu_va);
+    return st.ok() ? XGR_S_OK : XGR_E_FAIL;
+}
+
+XGameResult XMemGetPhysicalMemoryStats(XMEM_PHYSICAL_MEMORY_STATS* pOutStats) {
+    if (!pOutStats) {
+        return XGR_E_POINTER;
+    }
+    const auto& mgr = GetUnifiedMem();
+    pOutStats->TotalPhysicalBytes = mgr.TotalPhysicalBytes();
+    pOutStats->ActivePhysicalCount = mgr.ActivePhysicalCount();
+    pOutStats->TotalVirtualMappedBytes = mgr.TotalAllocatedBytes();
+    pOutStats->ActiveVirtualMappingCount = mgr.ActiveAllocationCount();
+    return XGR_S_OK;
+}
+
+XGameResult XMemGetTitleMemoryInfo(XMEM_TITLE_MEMORY_INFO* pOutInfo) {
+    if (!pOutInfo) {
+        return XGR_E_POINTER;
+    }
+    constexpr uint64_t kScarlettTitlePoolBytes = 13824ull * 1024ull * 1024ull;  // 13.5 GiB
+    const auto& mgr = GetUnifiedMem();
+    const uint64_t phys = mgr.TotalPhysicalBytes();
+    const uint64_t virt = mgr.TotalAllocatedBytes();
+    pOutInfo->TotalTitleMemoryBytes = kScarlettTitlePoolBytes;
+    pOutInfo->AllocatedPhysicalBytes = phys;
+    pOutInfo->AllocatedVirtualBytes = virt;
+    pOutInfo->AvailableMemoryBytes = (kScarlettTitlePoolBytes > phys) ? (kScarlettTitlePoolBytes - phys) : 0ull;
+    return XGR_S_OK;
+}
+
+namespace {
+
+constexpr size_t kXMemPageSize = 64u * 1024u;        // 64 KiB physical page
+constexpr size_t kXMemFramesPerPage = kXMemPageSize / 4096u;  // 16 (4 KiB frames)
+constexpr size_t kXMem2MiB = 2u * 1024u * 1024u;
+constexpr uint64_t kXMemGpuOptimalBytes = 10ull * 1024ull * 1024ull * 1024ull;  // 10 GiB
+constexpr uint64_t kXMemStandardBytes = 3584ull * 1024ull * 1024ull;            // 3.5 GiB
+
+struct XMemSection {
+#if defined(_WIN32)
+    HANDLE handle = nullptr;
+#endif
+    size_t num_pages = 0;
+    std::vector<uint8_t> fallback_storage;
+    ~XMemSection() {
+#if defined(_WIN32)
+        if (handle) {
+            CloseHandle(handle);
+            handle = nullptr;
+        }
+#endif
+    }
+};
+
+struct XMemPageSlice {
+    std::shared_ptr<XMemSection> section;
+    size_t index = 0;
+};
+
+struct XMemPageTable {
+    std::mutex mutex;
+    size_t next_frame = kXMemFramesPerPage;  // multiples of 16, starting at 16
+    std::unordered_map<size_t, XMemPageSlice> pages;
+    std::unordered_map<uintptr_t, std::pair<size_t, bool>> mapped_views;  // va -> (page_count, is_placeholder_view)
+};
+
+XMemPageTable& GetXMemPageTable() {
+    static XMemPageTable table;
+    return table;
+}
+
+std::atomic<size_t> g_xmem_transferred_bytes{0};
+
+#if defined(_WIN32)
+using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, PVOID, ULONG);
+using UnmapViewOfFile2Fn = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
+
+struct XMemWin32Ext {
+    MapViewOfFile3Fn map_view3 = nullptr;
+    UnmapViewOfFile2Fn unmap_view2 = nullptr;
+    XMemWin32Ext() {
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        if (kb) {
+            map_view3 = reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(kb, "MapViewOfFile3"));
+            unmap_view2 = reinterpret_cast<UnmapViewOfFile2Fn>(GetProcAddress(kb, "UnmapViewOfFile2"));
+        }
+    }
+};
+
+const XMemWin32Ext& GetXMemWin32Ext() {
+    static XMemWin32Ext ext;
+    return ext;
+}
+#endif
+
+}  // namespace
+
+int32_t XMemAllocatePhysicalPages(
+    uint64_t /*dwXMemFlags*/,
+    size_t* pNumberOfPages,
+    size_t* pPageArray) {
+    if (!pNumberOfPages || !pPageArray) {
+        return 0;
+    }
+    const size_t n = *pNumberOfPages;
+    if (n == 0) {
+        return 1;
+    }
+    auto section = std::make_shared<XMemSection>();
+    section->num_pages = n;
+    const uint64_t total_bytes = static_cast<uint64_t>(n) * kXMemPageSize;
+#if defined(_WIN32)
+    section->handle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE,
+        nullptr,
+        PAGE_READWRITE | SEC_COMMIT,
+        static_cast<DWORD>(total_bytes >> 32),
+        static_cast<DWORD>(total_bytes & 0xFFFFFFFFu),
+        nullptr);
+    if (!section->handle) {
+        return 0;
+    }
+#else
+    section->fallback_storage.resize(static_cast<size_t>(total_bytes), 0);
+#endif
+
+    auto& tbl = GetXMemPageTable();
+    size_t first_frame = 0;
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        first_frame = tbl.next_frame;
+        tbl.next_frame += n * kXMemFramesPerPage;
+        for (size_t i = 0; i < n; ++i) {
+            tbl.pages[first_frame + i * kXMemFramesPerPage] = XMemPageSlice{section, i};
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        pPageArray[i] = first_frame + i * kXMemFramesPerPage;
+    }
+    return 1;
+}
+
+int32_t XMemFreePhysicalPages(size_t numberOfPages, const size_t* pPageArray) {
+    if (!pPageArray) {
+        return 0;
+    }
+    std::vector<XMemPageSlice> removed;
+    removed.reserve(numberOfPages);
+    auto& tbl = GetXMemPageTable();
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        for (size_t i = 0; i < numberOfPages; ++i) {
+            auto it = tbl.pages.find(pPageArray[i]);
+            if (it != tbl.pages.end()) {
+                removed.push_back(std::move(it->second));
+                tbl.pages.erase(it);
+            }
+        }
+    }
+    return 1;
+}
+
+void* XMemMapPhysicalPages(
+    void* lpAddress,
+    size_t numberOfPages,
+    const size_t* pPageArray) {
+    if (!lpAddress) {
+        return nullptr;
+    }
+    auto& tbl = GetXMemPageTable();
+    const uintptr_t base = reinterpret_cast<uintptr_t>(lpAddress);
+
+    if (!pPageArray) {
+        // Unmap requested range
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        auto it = tbl.mapped_views.find(base);
+        if (it != tbl.mapped_views.end()) {
+#if defined(_WIN32)
+            if (it->second.second && GetXMemWin32Ext().unmap_view2) {
+                constexpr ULONG kMemPreservePlaceholder = 0x00000002u;
+                GetXMemWin32Ext().unmap_view2(GetCurrentProcess(), lpAddress, kMemPreservePlaceholder);
+            }
+#endif
+            tbl.mapped_views.erase(it);
+        }
+        return lpAddress;
+    }
+
+    if (numberOfPages == 0) {
+        return lpAddress;
+    }
+
+    std::vector<XMemPageSlice> slices;
+    slices.reserve(numberOfPages);
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        for (size_t i = 0; i < numberOfPages; ++i) {
+            auto it = tbl.pages.find(pPageArray[i]);
+            if (it == tbl.pages.end()) {
+                return nullptr;
+            }
+            slices.push_back(it->second);
+        }
+    }
+
+    bool mapped_placeholder = false;
+#if defined(_WIN32)
+    // If the target address is a Windows placeholder, replace it with MapViewOfFile3.
+    const auto& ext = GetXMemWin32Ext();
+    if (ext.map_view3) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(lpAddress, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_RESERVE) {
+            constexpr ULONG kMemReplacePlaceholder = 0x00004000u;
+            constexpr DWORD kMemPreservePlaceholder = 0x00000002u;
+            size_t i = 0;
+            bool all_ok = true;
+            while (i < numberOfPages) {
+                const auto& first = slices[i];
+                size_t run = 1;
+                while (i + run < numberOfPages &&
+                       slices[i + run].section == first.section &&
+                       slices[i + run].index == first.index + run) {
+                    ++run;
+                }
+                void* target = reinterpret_cast<void*>(base + i * kXMemPageSize);
+                const SIZE_T run_bytes = run * kXMemPageSize;
+                VirtualFree(target, run_bytes, MEM_RELEASE | kMemPreservePlaceholder);
+                void* view = ext.map_view3(
+                    first.section->handle,
+                    GetCurrentProcess(),
+                    target,
+                    static_cast<ULONG64>(first.index * kXMemPageSize),
+                    run_bytes,
+                    kMemReplacePlaceholder,
+                    PAGE_READWRITE,
+                    nullptr,
+                    0);
+                if (view != target) {
+                    all_ok = false;
+                    break;
+                }
+                i += run;
+            }
+            mapped_placeholder = all_ok;
+        }
+    }
+#endif
+
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        tbl.mapped_views[base] = {numberOfPages, mapped_placeholder};
+    }
+    return lpAddress;
+}
+
+int32_t XMemMapPhysicalPagesScatter(
+    void* const* lpAddresses,
+    size_t numberOfPages,
+    const size_t* pPageArray) {
+    if (!lpAddresses || !pPageArray) {
+        return 0;
+    }
+    for (size_t i = 0; i < numberOfPages; ++i) {
+        if (!lpAddresses[i]) {
+            return 0;
+        }
+        if (pPageArray[i] == 0) {
+            XMemMapPhysicalPages(lpAddresses[i], 1, nullptr);
+        } else {
+            if (!XMemMapPhysicalPages(lpAddresses[i], 1, &pPageArray[i])) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+int32_t XMemVirtualQuery(
+    void* hProcess,
+    const void* lpAddress,
+    XMEM_MEMORY_BASIC_INFORMATION* lpBuffer) {
+    if (!lpBuffer) {
+        return 0;
+    }
+    std::memset(lpBuffer, 0, sizeof(*lpBuffer));
+#if defined(_WIN32)
+    HANDLE proc = hProcess ? static_cast<HANDLE>(hProcess) : GetCurrentProcess();
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQueryEx(proc, lpAddress, &mbi, sizeof(mbi)) == 0) {
+        return 0;
+    }
+    static_assert(sizeof(MEMORY_BASIC_INFORMATION) == 48, "x64 MEMORY_BASIC_INFORMATION is 48 bytes");
+    std::memcpy(lpBuffer, &mbi, sizeof(mbi));
+    constexpr uint64_t kXMemFlagsGraphics = 3ull;
+    lpBuffer->XMemFlags = (mbi.State == MEM_COMMIT) ? kXMemFlagsGraphics : 0ull;
+    lpBuffer->TagCode = 0;
+    return 1;
+#else
+    (void)hProcess;
+    lpBuffer->BaseAddress = const_cast<void*>(lpAddress);
+    lpBuffer->AllocationBase = const_cast<void*>(lpAddress);
+    lpBuffer->RegionSize = kXMemPageSize;
+    lpBuffer->State = 0x1000u;  // MEM_COMMIT
+    lpBuffer->Protect = 0x04u;  // PAGE_READWRITE
+    lpBuffer->XMemFlags = 3ull;
+    return 1;
+#endif
+}
+
+int32_t XMemGetWorkingSetStatistics(
+    uint32_t /*dwWhich*/,
+    XMEM_WORKING_SET_STATISTICS* lpStats) {
+    if (!lpStats) {
+        return 0;
+    }
+    std::memset(lpStats, 0, sizeof(*lpStats));
+    const size_t transferred = g_xmem_transferred_bytes.load(std::memory_order_relaxed);
+    const size_t total_limit = static_cast<size_t>(kXMemGpuOptimalBytes + kXMemStandardBytes);
+    lpStats->TitleLimit = (total_limit > transferred) ? (total_limit - transferred) : 0u;
+    lpStats->GpuOptimalLimit = static_cast<size_t>(kXMemGpuOptimalBytes);
+    auto& tbl = GetXMemPageTable();
+    {
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        lpStats->PhysicalPages = static_cast<uint32_t>(tbl.pages.size());
+        lpStats->TitleUsed = tbl.pages.size() * kXMemPageSize +
+                             static_cast<size_t>(GetUnifiedMem().TotalPhysicalBytes());
+    }
+    return 1;
+}
+
+int32_t XMemTransferMemory(uint32_t dwKind, size_t dwSize) {
+    constexpr uint32_t kTitleToSystem = 0u;
+    if (dwSize == 0) {
+        return 1;
+    }
+    if (dwKind != kTitleToSystem) {
+        return 0;
+    }
+    const size_t aligned = ((dwSize + kXMem2MiB - 1u) / kXMem2MiB) * kXMem2MiB;
+    size_t cur = g_xmem_transferred_bytes.load(std::memory_order_relaxed);
+    while (true) {
+        if (cur + aligned > static_cast<size_t>(kXMemStandardBytes)) {
+            return 0;
+        }
+        if (g_xmem_transferred_bytes.compare_exchange_weak(cur, cur + aligned, std::memory_order_relaxed)) {
+            return 1;
+        }
+    }
+}
+
+int32_t XMemIsToolsMemAvailable(void) {
+    return 0;  // Retail console has no tools memory
+}
+
+uint32_t XThreadGetCurrentThreadId(void) {
+#if defined(_WIN32)
+    return static_cast<uint32_t>(GetCurrentThreadId());
+#else
+    return static_cast<uint32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+#endif
+}
+
 // ===========================================================================
 // XThread.h & XGame.h
 // ===========================================================================
@@ -1308,7 +2175,7 @@ XGameResult XGameGetXboxTitleId(uint32_t* titleId) {
     if (!titleId) {
         return XGR_E_POINTER;
     }
-    if (const char* env_tid = std::getenv("SCARLETTX_TITLE_ID"); env_tid && *env_tid) {
+    if (const char* env_tid = std::getenv("BLACKWALL_TITLE_ID"); env_tid && *env_tid) {
         char* end = nullptr;
         const unsigned long parsed = std::strtoul(env_tid, &end, 16);
         if (end && end != env_tid) {
@@ -1321,27 +2188,58 @@ XGameResult XGameGetXboxTitleId(uint32_t* titleId) {
 }
 
 void XErrorReport(XGameResult hr, const char* msg) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] XErrorReport(hr=0x%08X, msg=%s)\n",
+    std::fprintf(stderr, "[Blackwall][xgameruntime] XErrorReport(hr=0x%08X, msg=%s)\n",
                  static_cast<unsigned>(hr), msg ? msg : "<null>");
     std::fflush(stderr);
 }
 
 XGameResult InitializeApiImpl(uint32_t build, uint32_t revision) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] InitializeApiImpl(build=%u, rev=%u)\n",
+    std::fprintf(stderr, "[Blackwall][xgameruntime] InitializeApiImpl(build=%u, rev=%u)\n",
                  build, revision);
     std::fflush(stderr);
     return XGameRuntimeInitialize();
 }
 
 XGameResult InitializeApiImplEx(uint32_t build, uint32_t revision, uint64_t flags) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] InitializeApiImplEx(build=%u, rev=%u, flags=0x%llX)\n",
+    std::fprintf(stderr, "[Blackwall][xgameruntime] InitializeApiImplEx(build=%u, rev=%u, flags=0x%llX)\n",
                  build, revision, static_cast<unsigned long long>(flags));
     std::fflush(stderr);
     return XGameRuntimeInitialize();
 }
 
+XGameResult InitializeApiImplEx2(uint32_t build, uint32_t revision, uint64_t flags, const void* /*options*/) {
+    std::fprintf(stderr, "[Blackwall][xgameruntime] InitializeApiImplEx2(build=%u, rev=%u, flags=0x%llX)\n",
+                 build, revision, static_cast<unsigned long long>(flags));
+    std::fflush(stderr);
+    return XGameRuntimeInitialize();
+}
+
+static std::atomic<uint64_t> g_app_lifecycle_tokens{0xA9900001ull};
+
+uint32_t RegisterAppStateChangeNotification(
+    AppStateChangeRoutine* routine, void* /*context*/, uintptr_t* registration) {
+    if (!routine || !registration) {
+        return 87u;  // ERROR_INVALID_PARAMETER
+    }
+    *registration = static_cast<uintptr_t>(g_app_lifecycle_tokens.fetch_add(1));
+    return 0u;  // ERROR_SUCCESS
+}
+
+void UnregisterAppStateChangeNotification(uintptr_t /*registration*/) {}
+
+uint32_t RegisterAppConstrainedChangeNotification(
+    AppStateChangeRoutine* routine, void* /*context*/, uintptr_t* registration) {
+    if (!routine || !registration) {
+        return 87u;  // ERROR_INVALID_PARAMETER
+    }
+    *registration = static_cast<uintptr_t>(g_app_lifecycle_tokens.fetch_add(1));
+    return 0u;  // ERROR_SUCCESS
+}
+
+void UnregisterAppConstrainedChangeNotification(uintptr_t /*registration*/) {}
+
 void UninitializeApiImpl() {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] UninitializeApiImpl()\n");
+    std::fprintf(stderr, "[Blackwall][xgameruntime] UninitializeApiImpl()\n");
     std::fflush(stderr);
     XGameRuntimeUninitialize();
 }
@@ -1416,7 +2314,7 @@ struct XgrApiImpl073B7DCB {
     std::atomic<uint32_t> ref_count{1};
 };
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_QueryInterface(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl073B7DCB_QueryInterface(
     void* self_ptr,
     const void* riid,
     void** ppv) {
@@ -1436,7 +2334,7 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_QueryInterface(
     return static_cast<XGameResult>(0x80004002u);  // E_NOINTERFACE
 }
 
-uint32_t SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_AddRef(void* self_ptr) {
+uint32_t BLACKWALL_GDK_CALLBACK ApiImpl073B7DCB_AddRef(void* self_ptr) {
     if (!self_ptr) {
         return 0;
     }
@@ -1444,7 +2342,7 @@ uint32_t SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_AddRef(void* self_ptr) {
     return self->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-uint32_t SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_Release(void* self_ptr) {
+uint32_t BLACKWALL_GDK_CALLBACK ApiImpl073B7DCB_Release(void* self_ptr) {
     if (!self_ptr) {
         return 0;
     }
@@ -1461,7 +2359,7 @@ uint32_t SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_Release(void* self_ptr) {
 template <typename R, typename... A>
 struct ApiImplForward {
     template <R (*Fn)(A...)>
-    static R SCARLETTX_GDK_CALLBACK Call(void* /*self*/, A... args) {
+    static R BLACKWALL_GDK_CALLBACK Call(void* /*self*/, A... args) {
         return Fn(args...);
     }
 };
@@ -1503,9 +2401,9 @@ void Slot24_UnregisterMonitor(XTaskQueueHandle queue, uint64_t token) {
 }
 
 template <uint32_t SlotIndex>
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl073B7DCB_UnimplementedSlot(void* /*self_ptr*/) {
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl073B7DCB_UnimplementedSlot(void* /*self_ptr*/) {
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{073B7DCB}::+0x%X (slot %u) -> E_NOTIMPL\n",
+                 "[Blackwall][xgameruntime] ApiImpl{073B7DCB}::+0x%X (slot %u) -> E_NOTIMPL\n",
                  SlotIndex * 8u,
                  SlotIndex);
     std::fflush(stderr);
@@ -1592,7 +2490,7 @@ struct XgrApiImpl37E56907 {
 
 std::atomic<uint64_t> g_api37e5_next_token{1};
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_QueryInterface(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_QueryInterface(
     void* self_ptr,
     const void* riid,
     void** ppv) {
@@ -1613,7 +2511,7 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_QueryInterface(
     return static_cast<XGameResult>(0x80004002u);  // E_NOINTERFACE
 }
 
-uint32_t SCARLETTX_GDK_CALLBACK ApiImpl37E56907_AddRef(void* self_ptr) {
+uint32_t BLACKWALL_GDK_CALLBACK ApiImpl37E56907_AddRef(void* self_ptr) {
     if (!self_ptr) {
         return 0;
     }
@@ -1621,7 +2519,7 @@ uint32_t SCARLETTX_GDK_CALLBACK ApiImpl37E56907_AddRef(void* self_ptr) {
     return self->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-uint32_t SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Release(void* self_ptr) {
+uint32_t BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Release(void* self_ptr) {
     if (!self_ptr) {
         return 0;
     }
@@ -1633,19 +2531,19 @@ uint32_t SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Release(void* self_ptr) {
     return remaining;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot03(void* /*self_ptr*/) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x18() -> S_OK\n");
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot03(void* /*self_ptr*/) {
+    std::fprintf(stderr, "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x18() -> S_OK\n");
     std::fflush(stderr);
     return XGR_S_OK;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot04(void* /*self_ptr*/) {
-    std::fprintf(stderr, "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x20() -> S_OK\n");
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot04(void* /*self_ptr*/) {
+    std::fprintf(stderr, "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x20() -> S_OK\n");
     std::fflush(stderr);
     return XGR_S_OK;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot05(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot05(
     void* /*self_ptr*/,
     uintptr_t arg1,
     uint16_t* out_val) {
@@ -1654,13 +2552,13 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot05(
     }
     *out_val = 0;
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x28(a1=0x%llx) -> S_OK (val=0)\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x28(a1=0x%llx) -> S_OK (val=0)\n",
                  static_cast<unsigned long long>(arg1));
     std::fflush(stderr);
     return XGR_S_OK;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot06(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot06(
     void* /*self_ptr*/,
     uintptr_t arg1,
     uintptr_t arg2,
@@ -1672,7 +2570,7 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot06(
     const uint64_t tok = g_api37e5_next_token.fetch_add(1, std::memory_order_relaxed);
     *out_token = tok;
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x30(a1=0x%llx, a2=0x%llx, a3=0x%llx) -> S_OK (tok=%llu)\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x30(a1=0x%llx, a2=0x%llx, a3=0x%llx) -> S_OK (tok=%llu)\n",
                  static_cast<unsigned long long>(arg1),
                  static_cast<unsigned long long>(arg2),
                  static_cast<unsigned long long>(arg3),
@@ -1681,19 +2579,19 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot06(
     return XGR_S_OK;
 }
 
-bool SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot07(
+bool BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot07(
     void* /*self_ptr*/,
     uint64_t token,
     uint8_t flag) {
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x38(tok=%llu, flag=%u) -> true\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x38(tok=%llu, flag=%u) -> true\n",
                  static_cast<unsigned long long>(token),
                  static_cast<unsigned>(flag));
     std::fflush(stderr);
     return true;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot15(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot15(
     void* /*self_ptr*/,
     void* out_state) {
     if (!out_state) {
@@ -1705,13 +2603,13 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot15(
     std::memset(out_state, 0, 16);
     static_cast<uint8_t*>(out_state)[0x0c] = 1;
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x78(out=%p) -> S_OK (byte+0x0c=1)\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x78(out=%p) -> S_OK (byte+0x0c=1)\n",
                  out_state);
     std::fflush(stderr);
     return XGR_S_OK;
 }
 
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot16(
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot16(
     void* /*self_ptr*/,
     uintptr_t arg1,
     uintptr_t arg2,
@@ -1723,7 +2621,7 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot16(
     const uint64_t tok = g_api37e5_next_token.fetch_add(1, std::memory_order_relaxed);
     *out_token = tok;
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x80(a1=0x%llx, a2=0x%llx, a3=0x%llx) -> S_OK (tok=%llu)\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x80(a1=0x%llx, a2=0x%llx, a3=0x%llx) -> S_OK (tok=%llu)\n",
                  static_cast<unsigned long long>(arg1),
                  static_cast<unsigned long long>(arg2),
                  static_cast<unsigned long long>(arg3),
@@ -1732,12 +2630,12 @@ XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot16(
     return XGR_S_OK;
 }
 
-bool SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot17(
+bool BLACKWALL_GDK_CALLBACK ApiImpl37E56907_Slot17(
     void* /*self_ptr*/,
     uint64_t token,
     uint8_t flag) {
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x88(tok=%llu, flag=%u) -> true\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x88(tok=%llu, flag=%u) -> true\n",
                  static_cast<unsigned long long>(token),
                  static_cast<unsigned>(flag));
     std::fflush(stderr);
@@ -1745,9 +2643,9 @@ bool SCARLETTX_GDK_CALLBACK ApiImpl37E56907_Slot17(
 }
 
 template <uint32_t SlotIndex>
-XGameResult SCARLETTX_GDK_CALLBACK ApiImpl37E56907_UnimplementedSlot(void* /*self_ptr*/) {
+XGameResult BLACKWALL_GDK_CALLBACK ApiImpl37E56907_UnimplementedSlot(void* /*self_ptr*/) {
     std::fprintf(stderr,
-                 "[ScarlettX][xgameruntime] ApiImpl{37E56907}::+0x%X (slot %u) -> E_NOTIMPL\n",
+                 "[Blackwall][xgameruntime] ApiImpl{37E56907}::+0x%X (slot %u) -> E_NOTIMPL\n",
                  SlotIndex * 8u,
                  SlotIndex);
     std::fflush(stderr);
@@ -1805,7 +2703,7 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
         *out_impl = impl;
         if (TraceEnabled()) {
             std::fprintf(stderr,
-                         "[ScarlettX][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
+                         "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
                          api_str, iid_str, static_cast<void*>(impl));
             std::fflush(stderr);
         }
@@ -1823,18 +2721,18 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
         *out_impl = impl;
         if (TraceEnabled()) {
             std::fprintf(stderr,
-                         "[ScarlettX][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
+                         "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
                          api_str, iid_str, static_cast<void*>(impl));
             std::fflush(stderr);
         }
         return XGR_S_OK;
     }
 
-    if (void* table = scarlettx::xgr::CreateApiTable(api_id, riid)) {
+    if (void* table = blackwall::xgr::CreateApiTable(api_id, riid)) {
         *out_impl = table;
         if (TraceEnabled()) {
             std::fprintf(stderr,
-                         "[ScarlettX][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
+                         "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
                          api_str, iid_str, table);
             std::fflush(stderr);
         }
@@ -1852,11 +2750,271 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
     }
     if (first || TraceEnabled()) {
         std::fprintf(stderr,
-                     "[ScarlettX][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> E_NOINTERFACE\n",
+                     "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> E_NOINTERFACE\n",
                      api_str, iid_str);
         std::fflush(stderr);
     }
     return static_cast<XGameResult>(0x80004002u);
+}
+
+}  // extern "C"
+
+// ===========================================================================
+// XSAPI (Xbl*) & WinRT (XWinRT*) Offline HLE Services
+// ===========================================================================
+struct XblContextObject {
+    std::atomic<uint32_t> ref_count{1};
+    uint64_t xuid = 0;
+};
+
+struct XblAchievementsResultObject {
+    std::vector<XblAchievement> items;
+};
+
+struct XblMultiplayerSessionObject {
+    uint64_t xuid = 0;
+    std::string scid;
+    std::string template_name;
+    std::string session_name;
+    bool joined = false;
+};
+
+struct XWinRTStringObject {
+    std::string text;
+};
+
+namespace {
+
+std::mutex g_xbl_mutex;
+bool g_xbl_initialized = false;
+std::string g_xbl_scid;
+std::unordered_map<std::string, XblAchievement> g_xbl_achievements;
+std::atomic<uint32_t> g_winrt_init_depth{0};
+
+}  // namespace
+
+extern "C" {
+
+XGameResult XblInitialize(const XblInitArgs* args) {
+    std::lock_guard<std::mutex> lock(g_xbl_mutex);
+    g_xbl_initialized = true;
+    g_xbl_scid = (args && args->scid) ? args->scid : "00000000-0000-0000-0000-000000000000";
+    return XGR_S_OK;
+}
+
+void XblCleanup(void) {
+    std::lock_guard<std::mutex> lock(g_xbl_mutex);
+    g_xbl_initialized = false;
+    g_xbl_achievements.clear();
+}
+
+XGameResult XblContextCreateHandle(XUserHandle user, XblContextHandle* context) {
+    if (!user || !context) return XGR_E_INVALIDARG;
+    *context = nullptr;
+    uint64_t xuid = 0;
+    const XGameResult hr = XUserGetId(user, &xuid);
+    if (hr != XGR_S_OK) return hr;
+    auto* ctx = new (std::nothrow) XblContextObject();
+    if (!ctx) return XGR_E_OUTOFMEMORY;
+    ctx->xuid = xuid;
+    *context = ctx;
+    return XGR_S_OK;
+}
+
+void XblContextCloseHandle(XblContextHandle xboxLiveContextHandle) {
+    if (!xboxLiveContextHandle) return;
+    if (xboxLiveContextHandle->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete xboxLiveContextHandle;
+    }
+}
+
+XGameResult XblContextDuplicateHandle(
+    XblContextHandle xboxLiveContextHandle,
+    XblContextHandle* duplicatedHandle) {
+    if (!xboxLiveContextHandle || !duplicatedHandle) return XGR_E_INVALIDARG;
+    xboxLiveContextHandle->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *duplicatedHandle = xboxLiveContextHandle;
+    return XGR_S_OK;
+}
+
+XGameResult XblProfileGetUserProfileAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    XAsyncBlock* async) {
+    if (!xboxLiveContext || !async) return XGR_E_INVALIDARG;
+    const uint64_t xuid = xboxUserId ? xboxUserId : xboxLiveContext->xuid;
+    return BeginAsyncOperation(async, [xuid](XAsyncState* st) {
+        st->result_payload.resize(sizeof(XblUserProfile));
+        auto* prof = reinterpret_cast<XblUserProfile*>(st->result_payload.data());
+        std::memset(prof, 0, sizeof(*prof));
+        prof->xboxUserId = xuid;
+        std::snprintf(prof->appDisplayName, sizeof(prof->appDisplayName), "%s", "Blackwall Player");
+        std::snprintf(prof->gamertag, sizeof(prof->gamertag), "%s", "Blackwall");
+        prof->gamerscore = 1000u;
+        CompleteHleAsync(st, XGR_S_OK, sizeof(*prof));
+    });
+}
+
+XGameResult XblProfileGetUserProfileResult(XAsyncBlock* async, XblUserProfile* profile) {
+    if (!async || !profile) return XGR_E_INVALIDARG;
+    size_t used = 0;
+    return CopyAsyncPayloadBytes(async, sizeof(*profile), profile, &used);
+}
+
+XGameResult XblAchievementsUpdateAchievementAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t /*xboxUserId*/,
+    const char* achievementId,
+    uint32_t percentComplete,
+    XAsyncBlock* async) {
+    if (!xboxLiveContext || !achievementId || achievementId[0] == '\0' || !async) {
+        return XGR_E_INVALIDARG;
+    }
+    const std::string ach_id = achievementId;
+    return BeginAsyncOperation(async, [ach_id, percentComplete](XAsyncState* st) {
+        std::lock_guard<std::mutex> lock(g_xbl_mutex);
+        auto& ach = g_xbl_achievements[ach_id];
+        std::snprintf(ach.id, sizeof(ach.id), "%s", ach_id.c_str());
+        std::snprintf(ach.name, sizeof(ach.name), "Achievement %s", ach_id.c_str());
+        ach.percentComplete = std::min(percentComplete, 100u);
+        ach.progressState = (ach.percentComplete >= 100u) ? 1u : (ach.percentComplete > 0u ? 3u : 2u);
+        CompleteHleAsync(st, XGR_S_OK, 0);
+    });
+}
+
+XGameResult XblAchievementsGetAchievementsForTitleIdAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t /*xboxUserId*/,
+    uint32_t /*titleId*/,
+    uint32_t /*type*/,
+    bool unlockedOnly,
+    uint32_t /*orderBy*/,
+    uint32_t skipItems,
+    uint32_t maxItems,
+    XAsyncBlock* async) {
+    if (!xboxLiveContext || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [unlockedOnly, skipItems, maxItems](XAsyncState* st) {
+        auto* res = new (std::nothrow) XblAchievementsResultObject();
+        if (!res) {
+            CompleteHleAsync(st, XGR_E_OUTOFMEMORY, 0);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_xbl_mutex);
+            uint32_t skipped = 0;
+            for (const auto& kv : g_xbl_achievements) {
+                if (unlockedOnly && kv.second.progressState != 1u) continue;
+                if (skipped < skipItems) { ++skipped; continue; }
+                if (maxItems > 0 && res->items.size() >= maxItems) break;
+                res->items.push_back(kv.second);
+            }
+        }
+        st->result_payload.resize(sizeof(XblAchievementsResultHandle));
+        std::memcpy(st->result_payload.data(), &res, sizeof(res));
+        CompleteHleAsync(st, XGR_S_OK, sizeof(XblAchievementsResultHandle));
+    });
+}
+
+XGameResult XblAchievementsGetAchievementsForTitleIdResult(
+    XAsyncBlock* async,
+    XblAchievementsResultHandle* result) {
+    if (!async || !result) return XGR_E_INVALIDARG;
+    *result = nullptr;
+    size_t used = 0;
+    return CopyAsyncPayloadBytes(async, sizeof(*result), result, &used);
+}
+
+XGameResult XblAchievementsResultGetAchievements(
+    XblAchievementsResultHandle resultHandle,
+    const XblAchievement** achievements,
+    size_t* achievementsCount) {
+    if (!resultHandle || !achievements || !achievementsCount) return XGR_E_INVALIDARG;
+    *achievements = resultHandle->items.empty() ? nullptr : resultHandle->items.data();
+    *achievementsCount = resultHandle->items.size();
+    return XGR_S_OK;
+}
+
+void XblAchievementsResultCloseHandle(XblAchievementsResultHandle resultHandle) {
+    delete resultHandle;
+}
+
+XGameResult XblMultiplayerCreateSessionHandle(
+    uint64_t xuid,
+    const char* scid,
+    const char* sessionTemplateName,
+    const char* sessionName,
+    XblMultiplayerSessionHandle* handle) {
+    if (!handle || !scid || !sessionTemplateName || !sessionName) return XGR_E_INVALIDARG;
+    auto* sess = new (std::nothrow) XblMultiplayerSessionObject();
+    if (!sess) return XGR_E_OUTOFMEMORY;
+    sess->xuid = xuid;
+    sess->scid = scid;
+    sess->template_name = sessionTemplateName;
+    sess->session_name = sessionName;
+    *handle = sess;
+    return XGR_S_OK;
+}
+
+XGameResult XblMultiplayerSessionJoin(
+    XblMultiplayerSessionHandle handle,
+    const char* /*memberCustomConstantsJson*/,
+    bool /*initializeRequested*/,
+    bool /*joinWithActiveStatus*/) {
+    if (!handle) return XGR_E_INVALIDARG;
+    handle->joined = true;
+    return XGR_S_OK;
+}
+
+void XblMultiplayerSessionCloseHandle(XblMultiplayerSessionHandle handle) {
+    delete handle;
+}
+
+XGameResult XWinRTInitialize(uint32_t /*initType*/) {
+    g_winrt_init_depth.fetch_add(1, std::memory_order_relaxed);
+    return XGR_S_OK;
+}
+
+void XWinRTUninitialize(void) {
+    uint32_t cur = g_winrt_init_depth.load(std::memory_order_relaxed);
+    while (cur > 0 && !g_winrt_init_depth.compare_exchange_weak(cur, cur - 1)) {}
+}
+
+XGameResult XWinRTCreateString(
+    const char* sourceString,
+    uint32_t length,
+    XWinRTStringHandle* outString) {
+    if (!outString) return XGR_E_POINTER;
+    *outString = nullptr;
+    if (!sourceString && length > 0) return XGR_E_INVALIDARG;
+    auto* s = new (std::nothrow) XWinRTStringObject();
+    if (!s) return XGR_E_OUTOFMEMORY;
+    if (sourceString && length > 0) {
+        s->text.assign(sourceString, length);
+    }
+    *outString = s;
+    return XGR_S_OK;
+}
+
+void XWinRTDeleteString(XWinRTStringHandle str) {
+    delete str;
+}
+
+const char* XWinRTGetStringRawBuffer(XWinRTStringHandle str, uint32_t* outLength) {
+    if (!str) {
+        if (outLength) *outLength = 0;
+        return "";
+    }
+    if (outLength) *outLength = static_cast<uint32_t>(str->text.size());
+    return str->text.c_str();
+}
+
+XGameResult XWinRTGetActivationFactory(
+    const char* activatableClassId,
+    const void* iid,
+    void** outFactory) {
+    if (!activatableClassId || !iid || !outFactory) return XGR_E_INVALIDARG;
+    *outFactory = nullptr;
+    return static_cast<XGameResult>(0x80040111u);  // CLASS_E_CLASSNOTAVAILABLE (offline HLE)
 }
 
 }  // extern "C"

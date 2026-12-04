@@ -1,13 +1,17 @@
-#include "scarlettx/kernel/xmemory.h"
+#include "blackwall/kernel/xmemory.h"
 
 #include <cstdlib>
 #include <cstring>
 
 #if defined(_WIN32)
 #include <malloc.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -42,9 +46,23 @@ UnifiedMemoryManager::UnifiedMemoryManager() = default;
 UnifiedMemoryManager::~UnifiedMemoryManager() {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& [va, block] : blocks_) {
-        FreeAligned(block.host_ptr);
+        if (block.phys_id != 0) {
+#if defined(_WIN32)
+            UnmapViewOfFile(block.host_ptr);
+#endif
+        } else {
+            FreeAligned(block.host_ptr);
+        }
     }
     blocks_.clear();
+    for (auto& [pid, region] : physical_) {
+#if defined(_WIN32)
+        if (region.os_handle) CloseHandle(static_cast<HANDLE>(region.os_handle));
+#else
+        FreeAligned(region.os_handle);
+#endif
+    }
+    physical_.clear();
 }
 
 Status UnifiedMemoryManager::Allocate(size_t size,
@@ -88,7 +106,141 @@ Status UnifiedMemoryManager::Free(GpuVirtualAddress gpu_va) {
     if (it == blocks_.end()) {
         return Status::Error(StatusCode::NotFound, "Unknown GPU virtual address");
     }
+    if (it->second.phys_id != 0) {
+        return Status::Error(StatusCode::InvalidArgument, "Aliased mapping must be released via UnmapVirtual");
+    }
     FreeAligned(it->second.host_ptr);
+    total_allocated_bytes_ -= it->second.size;
+    blocks_.erase(it);
+    return Status::Ok();
+}
+
+Status UnifiedMemoryManager::AllocatePhysical(size_t size,
+                                              MemoryPageSize page_size,
+                                              bool gpu_visible,
+                                              uint64_t& out_phys_id) {
+    if (size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "Physical allocation size must be > 0");
+    }
+    const size_t alignment = static_cast<size_t>(page_size);
+    const size_t aligned_size = AlignUp(size, alignment);
+#if defined(_WIN32)
+    const DWORD hi = static_cast<DWORD>((static_cast<uint64_t>(aligned_size) >> 32) & 0xFFFFFFFFu);
+    const DWORD lo = static_cast<DWORD>(aligned_size & 0xFFFFFFFFu);
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, hi, lo, nullptr);
+    if (!mapping) {
+        return Status::Error(StatusCode::OutOfMemory, "CreateFileMappingW failed for physical region");
+    }
+    void* os_handle = static_cast<void*>(mapping);
+#else
+    void* os_handle = AllocAligned(aligned_size, alignment);
+    if (!os_handle) {
+        return Status::Error(StatusCode::OutOfMemory, "Physical allocation failed");
+    }
+    std::memset(os_handle, 0, aligned_size);
+#endif
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t pid = next_phys_id_++;
+    PhysicalMemoryRegion region{};
+    region.phys_id = pid;
+    region.size = aligned_size;
+    region.page_size = page_size;
+    region.gpu_visible = gpu_visible;
+    region.os_handle = os_handle;
+    physical_[pid] = region;
+    total_physical_bytes_ += aligned_size;
+    out_phys_id = pid;
+    return Status::Ok();
+}
+
+Status UnifiedMemoryManager::FreePhysical(uint64_t phys_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = physical_.find(phys_id);
+    if (it == physical_.end()) {
+        return Status::Error(StatusCode::NotFound, "Unknown physical memory region");
+    }
+    if (it->second.active_mappings != 0) {
+        return Status::Error(StatusCode::InvalidArgument, "Cannot free physical region with active virtual mappings");
+    }
+#if defined(_WIN32)
+    if (it->second.os_handle) CloseHandle(static_cast<HANDLE>(it->second.os_handle));
+#else
+    FreeAligned(it->second.os_handle);
+#endif
+    total_physical_bytes_ -= it->second.size;
+    physical_.erase(it);
+    return Status::Ok();
+}
+
+Status UnifiedMemoryManager::MapVirtual(uint64_t phys_id,
+                                        size_t phys_offset,
+                                        size_t size,
+                                        bool write_combined,
+                                        UnifiedMemoryBlock& out_block) {
+    if (size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "Mapping size must be > 0");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto pit = physical_.find(phys_id);
+    if (pit == physical_.end()) {
+        return Status::Error(StatusCode::NotFound, "Unknown physical memory region");
+    }
+    PhysicalMemoryRegion& region = pit->second;
+    const size_t granularity = 65536;  // Win32 MapViewOfFile allocation granularity (64 KB).
+    if ((phys_offset % granularity) != 0) {
+        return Status::Error(StatusCode::InvalidArgument, "Physical offset must be 64 KB aligned");
+    }
+    const size_t aligned_size = AlignUp(size, static_cast<size_t>(region.page_size));
+    if (phys_offset > region.size || aligned_size > region.size - phys_offset) {
+        return Status::Error(StatusCode::InvalidArgument, "Virtual mapping exceeds physical region bounds");
+    }
+
+#if defined(_WIN32)
+    const DWORD off_hi = static_cast<DWORD>((static_cast<uint64_t>(phys_offset) >> 32) & 0xFFFFFFFFu);
+    const DWORD off_lo = static_cast<DWORD>(phys_offset & 0xFFFFFFFFu);
+    void* view = MapViewOfFile(static_cast<HANDLE>(region.os_handle), FILE_MAP_ALL_ACCESS, off_hi, off_lo, aligned_size);
+    if (!view) {
+        return Status::Error(StatusCode::OutOfMemory, "MapViewOfFile failed for physical-virtual alias");
+    }
+#else
+    void* view = static_cast<uint8_t*>(region.os_handle) + phys_offset;
+#endif
+
+    const size_t alignment = static_cast<size_t>(region.page_size);
+    const GpuVirtualAddress va = AlignUp(static_cast<size_t>(next_gpu_va_), alignment);
+    next_gpu_va_ = va + aligned_size;
+
+    UnifiedMemoryBlock block{};
+    block.host_ptr = view;
+    block.gpu_va = va;
+    block.size = aligned_size;
+    block.page_size = region.page_size;
+    block.gpu_visible = region.gpu_visible;
+    block.write_combined = write_combined;
+    block.phys_id = phys_id;
+    block.phys_offset = phys_offset;
+
+    blocks_[va] = block;
+    ++region.active_mappings;
+    total_allocated_bytes_ += aligned_size;
+    out_block = block;
+    return Status::Ok();
+}
+
+Status UnifiedMemoryManager::UnmapVirtual(GpuVirtualAddress gpu_va) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = blocks_.find(gpu_va);
+    if (it == blocks_.end() || it->second.phys_id == 0) {
+        return Status::Error(StatusCode::NotFound, "Unknown aliased virtual address");
+    }
+    auto pit = physical_.find(it->second.phys_id);
+    if (pit != physical_.end() && pit->second.active_mappings > 0) {
+        --pit->second.active_mappings;
+    }
+#if defined(_WIN32)
+    UnmapViewOfFile(it->second.host_ptr);
+#endif
     total_allocated_bytes_ -= it->second.size;
     blocks_.erase(it);
     return Status::Ok();
@@ -116,4 +268,14 @@ size_t UnifiedMemoryManager::ActiveAllocationCount() const {
     return blocks_.size();
 }
 
-}  // namespace scarlettx
+size_t UnifiedMemoryManager::TotalPhysicalBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return total_physical_bytes_;
+}
+
+size_t UnifiedMemoryManager::ActivePhysicalCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return physical_.size();
+}
+
+}  // namespace blackwall

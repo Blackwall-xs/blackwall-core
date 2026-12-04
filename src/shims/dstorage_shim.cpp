@@ -1,4 +1,4 @@
-#include "scarlettx/io/dstorage_abi.h"
+#include "blackwall/io/dstorage_abi.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#include "scarlettx/loader/xvd_container.h"
+#include "blackwall/loader/xvd_container.h"
 
 namespace {
 
@@ -38,6 +38,328 @@ constexpr int32_t kE_DSTORAGE_BUFFER_TOO_SMALL = static_cast<int32_t>(0x8007007A
 //     if (ctrl & 0x80): repeat next byte ((ctrl & 0x7F) + 3) times
 //     else:             copy (ctrl + 1) literal bytes
 constexpr uint8_t kCodecMagic[4] = {'S', 'X', 'C', 'R'};
+constexpr uint8_t kGDeflateId = 0x04u;
+constexpr uint8_t kGDeflateMagic = 0xFBu;
+constexpr uint32_t kGDeflateTileSize = 65536u;
+constexpr uint32_t kGDeflateNumStreams = 32u;
+
+uint32_t ReadU32Le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+struct GDeflateBitReader {
+    const uint8_t* base = nullptr;
+    size_t byte_len = 0;
+    size_t word_cursor = 0;  // Next 32-bit word index across the 32-lane interleaved stream.
+
+    struct Lane {
+        uint64_t bits = 0;
+        int count = 0;
+    };
+    Lane lanes[kGDeflateNumStreams]{};
+
+    bool Init(const uint8_t* data, size_t len) {
+        if (!data || len < kGDeflateNumStreams * 4u) return false;
+        base = data;
+        byte_len = len;
+        word_cursor = 0;
+        for (uint32_t i = 0; i < kGDeflateNumStreams; ++i) {
+            lanes[i].bits = ReadU32Le(base + word_cursor * 4u);
+            lanes[i].count = 32;
+            ++word_cursor;
+        }
+        return true;
+    }
+
+    bool Ensure(uint32_t lane, int needed) {
+        Lane& l = lanes[lane];
+        if (l.count >= needed) return true;
+        if ((word_cursor + 1u) * 4u > byte_len) return false;
+        const uint64_t w = ReadU32Le(base + word_cursor * 4u);
+        ++word_cursor;
+        l.bits |= (w << l.count);
+        l.count += 32;
+        return l.count >= needed;
+    }
+
+    bool ReadBits(uint32_t lane, int n, uint32_t& out) {
+        if (n == 0) {
+            out = 0;
+            return true;
+        }
+        if (!Ensure(lane, n)) return false;
+        Lane& l = lanes[lane];
+        out = static_cast<uint32_t>(l.bits & ((1ull << n) - 1ull));
+        l.bits >>= n;
+        l.count -= n;
+        return true;
+    }
+
+    void AlignByte(uint32_t lane) {
+        const int drop = lanes[lane].count & 7;
+        lanes[lane].bits >>= drop;
+        lanes[lane].count -= drop;
+    }
+};
+
+struct HuffTable {
+    static constexpr int kMaxBits = 15;
+    int counts[kMaxBits + 1]{};
+    int symbols[288]{};
+    int num_symbols = 0;
+
+    bool Build(const int* lengths, int n) {
+        std::memset(counts, 0, sizeof(counts));
+        for (int i = 0; i < n; ++i) {
+            if (lengths[i] < 0 || lengths[i] > kMaxBits) return false;
+            ++counts[lengths[i]];
+        }
+        if (counts[0] == n) return true;
+
+        int left = 1;
+        for (int len = 1; len <= kMaxBits; ++len) {
+            left <<= 1;
+            left -= counts[len];
+            if (left < 0) return false;
+        }
+
+        int offs[kMaxBits + 1]{};
+        for (int len = 1; len < kMaxBits; ++len) {
+            offs[len + 1] = offs[len] + counts[len];
+        }
+        for (int sym = 0; sym < n; ++sym) {
+            if (lengths[sym] != 0) {
+                symbols[offs[lengths[sym]]++] = sym;
+            }
+        }
+        num_symbols = n;
+        return true;
+    }
+
+    bool Decode(GDeflateBitReader& br, uint32_t lane, int& out_sym) const {
+        int code = 0;
+        int first = 0;
+        int index = 0;
+        for (int len = 1; len <= kMaxBits; ++len) {
+            uint32_t bit = 0;
+            if (!br.ReadBits(lane, 1, bit)) return false;
+            code |= static_cast<int>(bit);
+            const int count = counts[len];
+            if (code - count < first) {
+                out_sym = symbols[index + (code - first)];
+                return true;
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        return false;
+    }
+};
+
+void BuildFixedTables(HuffTable& litlen, HuffTable& dist) {
+    int ll[288]{};
+    for (int i = 0; i <= 143; ++i) ll[i] = 8;
+    for (int i = 144; i <= 255; ++i) ll[i] = 9;
+    for (int i = 256; i <= 279; ++i) ll[i] = 7;
+    for (int i = 280; i <= 287; ++i) ll[i] = 8;
+    litlen.Build(ll, 288);
+
+    int dl[32]{};
+    for (int i = 0; i < 32; ++i) dl[i] = 5;
+    dist.Build(dl, 32);
+}
+
+bool DecodeDynamicTables(GDeflateBitReader& br, uint32_t lane, HuffTable& litlen, HuffTable& dist) {
+    constexpr int kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    uint32_t hlit = 0, hdist = 0, hclen = 0;
+    if (!br.ReadBits(lane, 5, hlit) || !br.ReadBits(lane, 5, hdist) || !br.ReadBits(lane, 4, hclen)) {
+        return false;
+    }
+    const int nlit = static_cast<int>(hlit) + 257;
+    const int ndist = static_cast<int>(hdist) + 1;
+    const int nclen = static_cast<int>(hclen) + 4;
+    if (nlit > 286 || ndist > 30) return false;
+
+    int cl_lens[19]{};
+    for (int i = 0; i < nclen; ++i) {
+        uint32_t v = 0;
+        if (!br.ReadBits(lane, 3, v)) return false;
+        cl_lens[kOrder[i]] = static_cast<int>(v);
+    }
+    HuffTable cl_table;
+    if (!cl_table.Build(cl_lens, 19)) return false;
+
+    int all_lens[286 + 30]{};
+    int idx = 0;
+    while (idx < nlit + ndist) {
+        int sym = 0;
+        if (!cl_table.Decode(br, lane, sym)) return false;
+        if (sym < 16) {
+            all_lens[idx++] = sym;
+        } else {
+            int rep_val = 0;
+            int rep_cnt = 0;
+            uint32_t extra = 0;
+            if (sym == 16) {
+                if (idx == 0 || !br.ReadBits(lane, 2, extra)) return false;
+                rep_val = all_lens[idx - 1];
+                rep_cnt = 3 + static_cast<int>(extra);
+            } else if (sym == 17) {
+                if (!br.ReadBits(lane, 3, extra)) return false;
+                rep_cnt = 3 + static_cast<int>(extra);
+            } else {
+                if (!br.ReadBits(lane, 7, extra)) return false;
+                rep_cnt = 11 + static_cast<int>(extra);
+            }
+            if (idx + rep_cnt > nlit + ndist) return false;
+            for (int r = 0; r < rep_cnt; ++r) all_lens[idx++] = rep_val;
+        }
+    }
+    return litlen.Build(all_lens, nlit) && dist.Build(all_lens + nlit, ndist);
+}
+
+bool DecodeGDeflateTile(const uint8_t* tile_data, size_t tile_len, uint8_t* out, size_t expected_out) {
+    GDeflateBitReader br;
+    if (!br.Init(tile_data, tile_len)) return false;
+
+    static const uint16_t kLenBase[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+    static const uint8_t kLenExtra[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    static const uint16_t kDistBase[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+    static const uint8_t kDistExtra[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+    size_t out_pos = 0;
+    bool bfinal = false;
+    uint32_t lane = 0;
+    HuffTable fixed_ll, fixed_dist;
+    BuildFixedTables(fixed_ll, fixed_dist);
+
+    while (!bfinal) {
+        uint32_t fin = 0, btype = 0;
+        if (!br.ReadBits(0, 1, fin) || !br.ReadBits(0, 2, btype)) return false;
+        bfinal = (fin != 0);
+
+        if (btype == 0) {
+            br.AlignByte(0);
+            uint32_t len_lo = 0, len_hi = 0, nlen_lo = 0, nlen_hi = 0;
+            if (!br.ReadBits(0, 8, len_lo) || !br.ReadBits(0, 8, len_hi) ||
+                !br.ReadBits(0, 8, nlen_lo) || !br.ReadBits(0, 8, nlen_hi)) {
+                return false;
+            }
+            const uint32_t len = len_lo | (len_hi << 8);
+            const uint32_t nlen = nlen_lo | (nlen_hi << 8);
+            if ((len ^ 0xFFFFu) != nlen || out_pos + len > expected_out) return false;
+            for (uint32_t i = 0; i < len; ++i) {
+                uint32_t b = 0;
+                if (!br.ReadBits(0, 8, b)) return false;
+                out[out_pos++] = static_cast<uint8_t>(b);
+            }
+            continue;
+        }
+
+        HuffTable dyn_ll, dyn_dist;
+        const HuffTable* ll = &fixed_ll;
+        const HuffTable* dl = &fixed_dist;
+        if (btype == 2) {
+            if (!DecodeDynamicTables(br, 0, dyn_ll, dyn_dist)) return false;
+            ll = &dyn_ll;
+            dl = &dyn_dist;
+        } else if (btype != 1) {
+            return false;
+        }
+
+        for (;;) {
+            int sym = 0;
+            if (!ll->Decode(br, lane, sym)) return false;
+            if (sym < 256) {
+                if (out_pos >= expected_out) return false;
+                out[out_pos++] = static_cast<uint8_t>(sym);
+            } else if (sym == 256) {
+                lane = (lane + 1u) % kGDeflateNumStreams;
+                break;
+            } else {
+                const int lidx = sym - 257;
+                if (lidx < 0 || lidx >= 29) return false;
+                uint32_t extra = 0;
+                if (!br.ReadBits(lane, kLenExtra[lidx], extra)) return false;
+                const uint32_t match_len = kLenBase[lidx] + extra;
+
+                int dsym = 0;
+                if (!dl->Decode(br, lane, dsym) || dsym < 0 || dsym >= 30) return false;
+                uint32_t dextra = 0;
+                if (!br.ReadBits(lane, kDistExtra[dsym], dextra)) return false;
+                const uint32_t match_dist = kDistBase[dsym] + dextra;
+                if (match_dist == 0 || match_dist > out_pos || out_pos + match_len > expected_out) return false;
+
+                for (uint32_t k = 0; k < match_len; ++k) {
+                    out[out_pos] = out[out_pos - match_dist];
+                    ++out_pos;
+                }
+            }
+            lane = (lane + 1u) % kGDeflateNumStreams;
+        }
+    }
+    return out_pos == expected_out;
+}
+
+int32_t DecompressGDeflate(
+    const uint8_t* src,
+    uint32_t src_size,
+    uint8_t* dst,
+    uint32_t dst_cap,
+    uint32_t* out_size) {
+    if (!src || src_size < 8 || !out_size) return kE_INVALIDARG;
+    if (src[0] != kGDeflateId || src[1] != kGDeflateMagic) return kE_FAIL;
+
+    const uint16_t num_tiles = static_cast<uint16_t>(src[2]) | (static_cast<uint16_t>(src[3]) << 8);
+    const uint32_t flags = ReadU32Le(src + 4);
+    const uint32_t tile_size_idx = flags & 0x3u;
+    if (tile_size_idx != 0) return kE_NOTIMPL;
+    const uint32_t last_tile_raw = (flags >> 2) & 0x3FFFFu;
+    const uint32_t last_tile_size = (last_tile_raw == 0) ? kGDeflateTileSize : last_tile_raw;
+
+    if (num_tiles == 0) {
+        *out_size = 0;
+        return kS_OK;
+    }
+
+    const uint64_t expected_u64 =
+        static_cast<uint64_t>(num_tiles - 1u) * kGDeflateTileSize + last_tile_size;
+    if (expected_u64 > 0xFFFFFFFFu) return kE_FAIL;
+    const uint32_t expected = static_cast<uint32_t>(expected_u64);
+    *out_size = expected;
+    if (!dst || dst_cap < expected) {
+        return kE_DSTORAGE_BUFFER_TOO_SMALL;
+    }
+
+    const size_t table_end = 8u + static_cast<size_t>(num_tiles) * 4u;
+    if (src_size < table_end) return kE_FAIL;
+
+    uint32_t prev_end = 0;
+    for (uint16_t t = 0; t < num_tiles; ++t) {
+        const uint32_t tile_end = ReadU32Le(src + 8u + static_cast<size_t>(t) * 4u);
+        if (tile_end < prev_end || table_end + tile_end > src_size) return kE_FAIL;
+        const size_t tile_out = (t + 1u == num_tiles) ? last_tile_size : kGDeflateTileSize;
+        if (!DecodeGDeflateTile(src + table_end + prev_end, tile_end - prev_end,
+                                dst + static_cast<size_t>(t) * kGDeflateTileSize, tile_out)) {
+            return kE_FAIL;
+        }
+        prev_end = tile_end;
+    }
+    return kS_OK;
+}
 
 int32_t CompressLzRle(
     const uint8_t* src,
@@ -142,7 +464,7 @@ struct FileObject {
     bool is_xvd = false;
     std::string path;
     uint64_t size = 0;
-    scarlettx::XvdContainer xvd;
+    blackwall::XvdContainer xvd;
 };
 
 struct StatusArrayObject {
@@ -280,12 +602,14 @@ int32_t ExecuteRequest(const DSTORAGE_REQUEST& req) {
     }
 
     if (req.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_LZ_RLE ||
-        req.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
+        req.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE ||
+        req.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_BCPACK) {
         uint32_t out_sz = 0;
-        return DecompressLzRle(
+        return DStorageDecompressBuffer(
+            req.CompressionFormat,
             raw.data(),
             static_cast<uint32_t>(raw.size()),
-            static_cast<uint8_t*>(req.DestinationMemory),
+            req.DestinationMemory,
             req.DestinationSize,
             &out_sz);
     }
@@ -680,6 +1004,34 @@ int32_t DStorageCompressBuffer(
         if (src_size > 0 && src) std::memcpy(dst, src, src_size);
         return kS_OK;
     }
+    if (format == DSTORAGE_COMPRESSION_FORMAT_BCPACK) {
+        if (!src || !out_compressed_size) return kE_INVALIDARG;
+        const uint32_t block_size = ((src_size % 16u) == 0u) ? 16u : (((src_size % 8u) == 0u) ? 8u : 1u);
+        std::vector<uint8_t> transposed(src_size);
+        const uint32_t num_blocks = src_size / block_size;
+        for (uint32_t b = 0; b < num_blocks; ++b) {
+            for (uint32_t lane = 0; lane < block_size; ++lane) {
+                transposed[static_cast<size_t>(lane) * num_blocks + b] =
+                    static_cast<const uint8_t*>(src)[static_cast<size_t>(b) * block_size + lane];
+            }
+        }
+        std::vector<uint8_t> inner(src_size * 2u + 64u);
+        uint32_t inner_sz = 0;
+        const int32_t rc = CompressLzRle(
+            transposed.data(), src_size, inner.data(), static_cast<uint32_t>(inner.size()), &inner_sz);
+        if (rc != kS_OK) return rc;
+        const uint32_t total = 12u + inner_sz;
+        *out_compressed_size = total;
+        if (!dst || dst_capacity < total) return kE_DSTORAGE_BUFFER_TOO_SMALL;
+        auto* out = static_cast<uint8_t*>(dst);
+        out[0] = 'B'; out[1] = 'C'; out[2] = 'P'; out[3] = 'K';
+        out[4] = static_cast<uint8_t>(block_size & 0xFFu);
+        out[5] = static_cast<uint8_t>((block_size >> 8) & 0xFFu);
+        out[6] = 0; out[7] = 0;
+        std::memcpy(out + 8, &src_size, 4);
+        std::memcpy(out + 12, inner.data(), inner_sz);
+        return kS_OK;
+    }
     if (format == DSTORAGE_COMPRESSION_FORMAT_LZ_RLE ||
         format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
         return CompressLzRle(
@@ -706,8 +1058,40 @@ int32_t DStorageDecompressBuffer(
         if (src_size > 0 && src) std::memcpy(dst, src, src_size);
         return kS_OK;
     }
-    if (format == DSTORAGE_COMPRESSION_FORMAT_LZ_RLE ||
-        format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
+    if (format == DSTORAGE_COMPRESSION_FORMAT_BCPACK) {
+        const auto* bytes = static_cast<const uint8_t*>(src);
+        if (!bytes || src_size < 12u || !out_decompressed_size) return kE_INVALIDARG;
+        if (bytes[0] != 'B' || bytes[1] != 'C' || bytes[2] != 'P' || bytes[3] != 'K') {
+            return kE_FAIL;
+        }
+        const uint32_t block_size = static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8);
+        const uint32_t expected = ReadU32Le(bytes + 8);
+        if (block_size == 0 || (expected % block_size) != 0) return kE_FAIL;
+        *out_decompressed_size = expected;
+        if (!dst || dst_capacity < expected) return kE_DSTORAGE_BUFFER_TOO_SMALL;
+        std::vector<uint8_t> transposed(expected);
+        uint32_t inner_out = 0;
+        const int32_t rc = DecompressLzRle(
+            bytes + 12, src_size - 12u, transposed.data(), expected, &inner_out);
+        if (rc != kS_OK || inner_out != expected) return kE_FAIL;
+        auto* out = static_cast<uint8_t*>(dst);
+        const uint32_t num_blocks = expected / block_size;
+        for (uint32_t b = 0; b < num_blocks; ++b) {
+            for (uint32_t lane = 0; lane < block_size; ++lane) {
+                out[static_cast<size_t>(b) * block_size + lane] =
+                    transposed[static_cast<size_t>(lane) * num_blocks + b];
+            }
+        }
+        return kS_OK;
+    }
+    if (format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
+        const auto* bytes = static_cast<const uint8_t*>(src);
+        if (bytes && src_size >= 2 && bytes[0] == kGDeflateId && bytes[1] == kGDeflateMagic) {
+            return DecompressGDeflate(bytes, src_size, static_cast<uint8_t*>(dst), dst_capacity, out_decompressed_size);
+        }
+        return DecompressLzRle(bytes, src_size, static_cast<uint8_t*>(dst), dst_capacity, out_decompressed_size);
+    }
+    if (format == DSTORAGE_COMPRESSION_FORMAT_LZ_RLE) {
         return DecompressLzRle(
             static_cast<const uint8_t*>(src),
             src_size,

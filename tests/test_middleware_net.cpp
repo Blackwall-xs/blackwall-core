@@ -1,7 +1,7 @@
-#include "scarlettx/middleware/bink2_abi.h"
-#include "scarlettx/middleware/ffx_abi.h"
-#include "scarlettx/net/httpclient_abi.h"
-#include "scarlettx/net/xcurl_abi.h"
+#include "blackwall/middleware/bink2_abi.h"
+#include "blackwall/middleware/ffx_abi.h"
+#include "blackwall/net/httpclient_abi.h"
+#include "blackwall/net/xcurl_abi.h"
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -13,6 +13,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -58,6 +60,73 @@ int main() {
         SX_CHECK(sum.Width == 320 && sum.Height == 180);
         SX_CHECK(sum.TotalPlayedFrames == 2);
         BinkClose(bnk);
+
+        // File-backed KB2 container with frame offset table + Y420 planar YCbCr frame
+        const auto bk2_path = std::filesystem::temp_directory_path() / "blackwall_test_y420.bk2";
+        {
+            std::vector<uint8_t> bk2(44 + 8, 0);
+            bk2[0] = 'K'; bk2[1] = 'B'; bk2[2] = '2'; bk2[3] = 'j';
+            auto put_u32 = [&](size_t off, uint32_t v) {
+                bk2[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+                bk2[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                bk2[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                bk2[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            };
+            put_u32(8, 1);    // Frames = 1
+            put_u32(20, 4);   // Width = 4
+            put_u32(24, 4);   // Height = 4
+            put_u32(28, 60);  // FPS = 60
+            put_u32(32, 1);   // FPS div = 1
+            put_u32(44, 52u | 1u);  // Frame 0 offset = 52 (keyframe)
+            put_u32(48, 52u + 4u + 16u + 4u + 4u);
+            // Frame 0 payload: "Y420" + Y(16 bytes=81) + Cb(4 bytes=90) + Cr(4 bytes=240) -> BT.601 red (~238, 1, 14)
+            bk2.insert(bk2.end(), {'Y', '4', '2', '0'});
+            bk2.insert(bk2.end(), 16, 81u);
+            bk2.insert(bk2.end(), 4, 90u);
+            bk2.insert(bk2.end(), 4, 240u);
+            std::ofstream out(bk2_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bk2.data()), static_cast<std::streamsize>(bk2.size()));
+        }
+        BINK* bnk_y420 = BinkOpen(bk2_path.string().c_str(), 0);
+        SX_CHECK(bnk_y420 != nullptr);
+        SX_CHECK(bnk_y420->Width == 4 && bnk_y420->Height == 4 && bnk_y420->FrameRate == 60);
+        SX_CHECK(BinkDoFrame(bnk_y420) == 0);
+        std::vector<uint8_t> y420_rgba(4 * 4 * 4, 0);
+        SX_CHECK(BinkCopyToBuffer(bnk_y420, y420_rgba.data(), 16, 4, 0, 0, BINKSURFACE32RGBA) == 0);
+        SX_CHECK(y420_rgba[0] > 200 && y420_rgba[1] < 30 && y420_rgba[2] < 30 && y420_rgba[3] == 255);
+        BinkClose(bnk_y420);
+        std::error_code ec;
+        std::filesystem::remove(bk2_path, ec);
+
+        // File-backed KB2 container with Y42A (YCbCr 4:2:0 + Alpha)
+        const auto bk2a_path = std::filesystem::temp_directory_path() / "blackwall_test_y42a.bk2";
+        {
+            std::vector<uint8_t> bk2(44 + 8, 0);
+            bk2[0] = 'K'; bk2[1] = 'B'; bk2[2] = '2'; bk2[3] = 'j';
+            auto put_u32 = [&](size_t off, uint32_t v) {
+                bk2[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+                bk2[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                bk2[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                bk2[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            };
+            put_u32(8, 1); put_u32(20, 4); put_u32(24, 4); put_u32(28, 30); put_u32(32, 1);
+            put_u32(44, 52u | 1u);
+            put_u32(48, 52u + 4u + 16u + 4u + 4u + 16u);
+            bk2.insert(bk2.end(), {'Y', '4', '2', 'A'});
+            bk2.insert(bk2.end(), 16, 128u);
+            bk2.insert(bk2.end(), 4, 128u);
+            bk2.insert(bk2.end(), 4, 128u);
+            bk2.insert(bk2.end(), 16, 0x7Fu);
+            std::ofstream out(bk2a_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bk2.data()), static_cast<std::streamsize>(bk2.size()));
+        }
+        BINK* bnk_y42a = BinkOpen(bk2a_path.string().c_str(), 0);
+        SX_CHECK(bnk_y42a != nullptr && BinkDoFrame(bnk_y42a) == 0);
+        std::vector<uint8_t> y42a_rgba(4 * 4 * 4, 0);
+        SX_CHECK(BinkCopyToBuffer(bnk_y42a, y42a_rgba.data(), 16, 4, 0, 0, BINKSURFACE32RGBA) == 0);
+        SX_CHECK(y42a_rgba[3] == 0x7Fu);
+        BinkClose(bnk_y42a);
+        std::filesystem::remove(bk2a_path, ec);
     }
 
     // 2. amd_fidelityfx_loader_xbox.dll -> amd_fidelityfx_upscaler_xbox.dll
@@ -137,7 +206,43 @@ int main() {
         SX_CHECK(ffxDispatch(&ctx, &dd.header) == FFX_API_RETURN_OK);
         SX_CHECK(hash != 0);
         SX_CHECK(dst[2] == 200 && dst[3] == 255);
+
+        // Verify jitter offset sensitivity and RCAS sharpening toggle produce distinct hashes
+        uint64_t hash_jitter = 0;
+        dd.jitterOffsetX = 0.25f;
+        dd.jitterOffsetY = -0.25f;
+        dd.outFrameHash = &hash_jitter;
+        SX_CHECK(ffxDispatch(&ctx, &dd.header) == FFX_API_RETURN_OK);
+        SX_CHECK(hash_jitter != hash);
+
+        cfg.enableSharpening = 0;
+        SX_CHECK(ffxConfigure(&ctx, &cfg.header) == FFX_API_RETURN_OK);
+        uint64_t hash_unsharp = 0;
+        dd.jitterOffsetX = 0.0f;
+        dd.jitterOffsetY = 0.0f;
+        dd.outFrameHash = &hash_unsharp;
+        SX_CHECK(ffxDispatch(&ctx, &dd.header) == FFX_API_RETURN_OK);
+        SX_CHECK(hash_unsharp != hash);
+
         SX_CHECK(ffxDestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+
+        // GPU compute-shader FSR dispatch (D3D12Backend WARP/HW)
+        ffxContext gpu_ctx = nullptr;
+        ffxCreateContextDescUpscale gpu_cdesc{};
+        gpu_cdesc.header.type = FFX_API_DESC_TYPE_UPSCALE_CREATE;
+        gpu_cdesc.flags = FFX_UPSCALE_ENABLE_GPU_COMPUTE;
+        gpu_cdesc.maxRenderWidth = 32;
+        gpu_cdesc.maxRenderHeight = 32;
+        gpu_cdesc.maxUpscaleWidth = 64;
+        gpu_cdesc.maxUpscaleHeight = 64;
+        SX_CHECK(ffxCreateContext(&gpu_ctx, &gpu_cdesc.header, nullptr) == FFX_API_RETURN_OK);
+        std::vector<uint8_t> gpu_dst(64 * 64 * 4, 0);
+        uint64_t gpu_hash = 0;
+        dd.outputRgba8 = gpu_dst.data();
+        dd.outFrameHash = &gpu_hash;
+        SX_CHECK(ffxDispatch(&gpu_ctx, &dd.header) == FFX_API_RETURN_OK);
+        SX_CHECK(gpu_hash != 0 && gpu_dst[2] == 200 && gpu_dst[3] == 255);
+        SX_CHECK(ffxDestroyContext(&gpu_ctx, nullptr) == FFX_API_RETURN_OK);
     }
 
     // 3. libHttpClient.GDK.dll
@@ -148,7 +253,7 @@ int main() {
         SX_CHECK(HCGetLibVersion(&hc_ver) == SX_S_OK && hc_ver != nullptr);
 
         HCHttpCallClearMocks();
-        const std::string mock_json = "{\"entitled\":true,\"title\":\"ScarlettX\"}";
+        const std::string mock_json = "{\"entitled\":true,\"title\":\"Blackwall\"}";
         SX_CHECK(HCHttpCallRegisterMock(
                      "GET", "https://title.mgt.xboxlive.com/", 200,
                      reinterpret_cast<const uint8_t*>(mock_json.data()),
@@ -189,14 +294,14 @@ int main() {
         xcurl_clear_mocks();
         const std::string payload = "{\"telemetry\":\"accepted\"}";
         SX_CHECK(xcurl_register_mock_response(
-                     "https://services.scarlettx.local/", 200,
+                     "https://services.blackwall.local/", 200,
                      "application/json", payload.data(), payload.size()) == CURLE_OK);
 
         CURL* curl = curl_easy_init();
         SX_CHECK(curl != nullptr);
-        curl_slist* hdrs = curl_slist_append(nullptr, "X-Client: ScarlettX");
+        curl_slist* hdrs = curl_slist_append(nullptr, "X-Client: Blackwall");
         std::string body_out;
-        SX_CHECK(curl_easy_setopt(curl, CURLOPT_URL, "https://services.scarlettx.local/ping") == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(curl, CURLOPT_URL, "https://services.blackwall.local/ping") == CURLE_OK);
         SX_CHECK(curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs) == CURLE_OK);
         SX_CHECK(curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &CurlWriteToString) == CURLE_OK);
         SX_CHECK(curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body_out) == CURLE_OK);

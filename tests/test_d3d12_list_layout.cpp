@@ -4,7 +4,7 @@
 // with: 83, or 85 from D3D12XboxCreateDevice version 0x20004 on, where two
 // methods were added at slots 59 and 60. In that later table slot 83 is a
 // different method and must not copy.
-#include "scarlettx/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
 #include "sx_check.h"
 
 #include <windows.h>
@@ -22,7 +22,7 @@ namespace {
 template <typename... Args>
 intptr_t Call(void* object, int slot, Args... args) {
     void** vtable = *reinterpret_cast<void***>(object);
-    using Fn = intptr_t (SCARLETTX_GDK_CALLBACK*)(void*, Args...);
+    using Fn = intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, Args...);
     return reinterpret_cast<Fn>(vtable[slot])(object, args...);
 }
 
@@ -140,6 +140,9 @@ void Check(const Layout& layout) {
     in_buffer.pResource = static_cast<ID3D12Resource*>(readback);
     Call(list, kListCopyTextureRegion, &in_buffer, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}, &in_texture,
          static_cast<void*>(nullptr));
+    // FlushPipelineX sits at slot 67 in v1 and shifts to 69 in 0x20004.
+    const int flush_pipeline_slot = (layout.version >= 0x20004u) ? 69 : 67;
+    SX_REQUIRE(Call(list, flush_pipeline_slot, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}) == 0);
     SX_REQUIRE(Call(list, kListClose) == 0);
 
     void* lists[] = {list};
@@ -166,7 +169,7 @@ void Check(const Layout& layout) {
 
 int main() {
     // Select the guest-facing proxies (also set by CTest for this test).
-    _putenv_s("SCARLETTX_REAL_TITLE", "1");
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
 
     Check({0x20001, 83, 85, 14});
     Check({0x20004, 85, 83, 16});

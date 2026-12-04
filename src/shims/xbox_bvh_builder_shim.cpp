@@ -1,5 +1,5 @@
-#define SCARLETTX_BUILDING_XBOX_BVH 1
-#include "scarlettx/gpu/d3d12_xs_abi.h"
+#define BLACKWALL_BUILDING_XBOX_BVH 1
+#include "blackwall/gpu/d3d12_xs_abi.h"
 
 #include <algorithm>
 #include <cstring>
@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "scarlettx/gpu/rt_bvh.h"
+#include "blackwall/gpu/rt_bvh.h"
 
 namespace {
 
@@ -17,13 +17,13 @@ uint64_t AlignUp(uint64_t v, uint64_t align) {
 }
 
 struct BlasEntry {
-    std::vector<scarlettx::RtTriangle> triangles;
+    std::vector<blackwall::RtTriangle> triangles;
     uint32_t build_flags = 0;
-    scarlettx::BvhAccelerationStructure bvh;
+    blackwall::BvhAccelerationStructure bvh;
 };
 
 struct TlasEntry {
-    scarlettx::BvhAccelerationStructure bvh;
+    blackwall::BvhAccelerationStructure bvh;
 };
 
 std::mutex g_bvh_mutex;
@@ -31,12 +31,12 @@ uint64_t g_next_bvh_handle = 0xB7000001ull;
 std::unordered_map<uint64_t, BlasEntry> g_blas_map;
 std::unordered_map<uint64_t, std::unique_ptr<TlasEntry>> g_tlas_map;
 
-std::vector<scarlettx::RtTriangle> ConvertTriangles(const SCARLETT_BVH_TRIANGLE* tris, uint32_t count) {
-    std::vector<scarlettx::RtTriangle> out;
+std::vector<blackwall::RtTriangle> ConvertTriangles(const SCARLETT_BVH_TRIANGLE* tris, uint32_t count) {
+    std::vector<blackwall::RtTriangle> out;
     out.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         const auto& src = tris[i];
-        scarlettx::RtTriangle tri{};
+        blackwall::RtTriangle tri{};
         tri.v0 = {src.v0[0], src.v0[1], src.v0[2]};
         tri.v1 = {src.v1[0], src.v1[1], src.v1[2]};
         tri.v2 = {src.v2[0], src.v2[1], src.v2[2]};
@@ -89,7 +89,7 @@ int32_t XboxBvhUpdateBlas(uint64_t blas_handle, const SCARLETT_BVH_BUILD_DESC* d
         return -1;
     }
     auto new_tris = ConvertTriangles(desc->Triangles, desc->TriangleCount);
-    scarlettx::BvhAccelerationStructure rebuilt;
+    blackwall::BvhAccelerationStructure rebuilt;
     auto st = rebuilt.Build(new_tris);
     if (!st.ok()) {
         return static_cast<int32_t>(st.code);
@@ -112,7 +112,7 @@ int32_t XboxBvhBuildTlas(const uint64_t* blas_handles,
         return -1;
     }
 
-    std::vector<scarlettx::RtTriangle> combined;
+    std::vector<blackwall::RtTriangle> combined;
     {
         std::lock_guard<std::mutex> lock(g_bvh_mutex);
         for (uint32_t i = 0; i < blas_count; ++i) {
@@ -144,7 +144,7 @@ int32_t XboxBvhGetStats(uint64_t handle, SCARLETT_BVH_STATS* out_stats) {
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_bvh_mutex);
-    const scarlettx::BvhAccelerationStructure* bvh = nullptr;
+    const blackwall::BvhAccelerationStructure* bvh = nullptr;
     if (auto it = g_tlas_map.find(handle); it != g_tlas_map.end()) {
         bvh = &it->second->bvh;
     } else if (auto bit = g_blas_map.find(handle); bit != g_blas_map.end()) {
@@ -178,13 +178,13 @@ int32_t XboxBvhTraceSingleRay(uint64_t tlas_handle,
         return -2;
     }
 
-    scarlettx::RtRay r{};
+    blackwall::RtRay r{};
     r.origin = {ray->Origin[0], ray->Origin[1], ray->Origin[2]};
     r.direction = {ray->Direction[0], ray->Direction[1], ray->Direction[2]};
     r.t_min = ray->TMin;
     r.t_max = ray->TMax;
 
-    scarlettx::RtHit hit{};
+    blackwall::RtHit hit{};
     if (it->second->bvh.TraceRay(r, hit, nullptr)) {
         out_hit->Hit = 1;
         out_hit->TriangleIndex = hit.triangle_index;
@@ -210,7 +210,7 @@ int32_t XboxBvhDispatchRays(uint64_t tlas_handle,
         return -2;
     }
 
-    scarlettx::RtDispatchParams params{};
+    blackwall::RtDispatchParams params{};
     params.width = desc->Width;
     params.height = desc->Height;
     params.camera_pos = {desc->CameraPos[0], desc->CameraPos[1], desc->CameraPos[2]};
@@ -218,7 +218,7 @@ int32_t XboxBvhDispatchRays(uint64_t tlas_handle,
     params.light_pos = {desc->LightPos[0], desc->LightPos[1], desc->LightPos[2]};
     params.max_bounces = desc->MaxBounces;
 
-    scarlettx::FrameBufferRgba8 fb;
+    blackwall::FrameBufferRgba8 fb;
     auto st = it->second->bvh.RenderScene(params, fb, nullptr);
     if (!st.ok()) {
         return static_cast<int32_t>(st.code);
@@ -239,5 +239,123 @@ int32_t XboxBvhDestroy(uint64_t handle) {
     }
     return -2;
 }
+
+// ===========================================================================
+// Retail MSVC x64 mangled XboxBvhBuilder C++ ABI (12 exports via .def)
+// Object layout in XboxBvhBuilder.dll is 24 bytes (3 pointers).
+// ===========================================================================
+struct XboxBvhObject {
+    void* device;
+    uint64_t flags;
+    uint64_t reserved;
+};
+
+struct XboxBuildInputsAbi {
+    uint32_t type;    // 0 = TLAS, 1 = BLAS
+    uint32_t flags;
+    uint32_t num_descs;
+    uint32_t descs_layout;
+    uint64_t ptr_or_va;
+};
+
+struct XboxPrebuildInfoAbi {
+    uint64_t result_data_max_size_in_bytes;
+    uint64_t scratch_data_size_in_bytes;
+    uint64_t update_scratch_data_size_in_bytes;
+};
+
+void* BwXboxBvhCtor(XboxBvhObject* self, void* device, bool rehydrate_only) {
+    if (self) {
+        self->device = device;
+        self->flags = rehydrate_only ? 1ull : 0ull;
+        self->reserved = 0;
+    }
+    return self;
+}
+
+void BwXboxBvhDtor(XboxBvhObject* self) {
+    if (self) {
+        std::memset(self, 0, sizeof(*self));
+    }
+}
+
+void BwXboxBvhSet64BitMortonCodes(XboxBvhObject* self, bool enable) {
+    if (self) {
+        if (enable) {
+            self->flags |= 2ull;
+        } else {
+            self->flags &= ~2ull;
+        }
+    }
+}
+
+void BwXboxBvhGetPrebuildInfoMangled(
+    XboxBvhObject* /*self*/,
+    const XboxBuildInputsAbi* inputs,
+    const void* /*stream_desc*/,
+    XboxPrebuildInfoAbi* out_info) {
+    if (!out_info) return;
+    const uint64_t n = (inputs && inputs->num_descs > 0) ? inputs->num_descs : 1u;
+    const uint32_t flags = inputs ? inputs->flags : 0u;
+    out_info->result_data_max_size_in_bytes = AlignUp(n * 512ull + 4096ull, 256ull);
+    out_info->scratch_data_size_in_bytes = AlignUp(n * 256ull + 4096ull, 256ull);
+    out_info->update_scratch_data_size_in_bytes =
+        (flags & D3D12XBOX_AS_BUILD_FLAG_ALLOW_UPDATE) ? AlignUp(n * 128ull + 2048ull, 256ull) : 0ull;
+}
+
+void BwXboxBvhBuildSingle(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    const void* /*desc*/,
+    uint32_t /*num_postbuild*/,
+    const void* /*postbuild*/) {}
+
+void BwXboxBvhBuildBatched2X(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    uint32_t /*num_descs*/,
+    const void* /*descs*/) {}
+
+void BwXboxBvhCopyAs(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    uint64_t /*dest_va*/,
+    uint64_t /*src_va*/,
+    uint32_t /*mode*/) {}
+
+int32_t BwXboxBvhRehydrateBatched2X(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    uint32_t /*num_descs*/,
+    const void* /*descs*/,
+    const uint64_t* /*src_vas*/) {
+    return 0;  // S_OK
+}
+
+int32_t BwXboxBvhRehydrateBatchedX(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    uint32_t /*num_descs*/,
+    const void* /*descs*/) {
+    return 0;  // S_OK
+}
+
+int32_t BwXboxBvhRehydrateX(
+    XboxBvhObject* /*self*/,
+    void* /*device*/,
+    const void* /*desc*/) {
+    return 0;  // S_OK
+}
+
+int32_t BwXboxBvhValidateRehydrate(
+    XboxBvhObject* /*self*/,
+    const void* /*desc*/) {
+    return 0;  // S_OK
+}
+
+void BwXboxBvhCpuValidateResultX(
+    XboxBvhObject* /*self*/,
+    void* /*cmd_list*/,
+    const void* /*desc*/) {}
 
 }  // extern "C"

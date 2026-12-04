@@ -1,10 +1,10 @@
-#include "scarlettx/gpu/rt_bvh.h"
+#include "blackwall/gpu/rt_bvh.h"
 
 #include <algorithm>
 #include <cmath>
 #include <numeric>
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -321,4 +321,4 @@ std::vector<RtTriangle> BuildDefaultRtTestScene() {
     return tris;
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

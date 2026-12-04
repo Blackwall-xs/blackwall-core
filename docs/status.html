@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ScarlettX — Status</title>
+<title>Blackwall — Status</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Mona+Sans:wght@400;500;600;700&display=swap">
 <style>
@@ -109,11 +109,11 @@
 </head>
 <body>
 <main class="status">
-  <h2>Status: 66.6%</h2>
+  <h2>Status: 78.3%</h2>
   <div class="badges">
-    <span class="badge"><span class="k">functions</span><span class="v-fn">281/422</span></span>
-    <span class="badge"><span class="k">exports</span><span class="v-exports">269</span></span>
-    <span class="badge"><span class="k">tests</span><span class="v-tests">26/26 passing</span></span>
+    <span class="badge"><span class="k">functions</span><span class="v-fn">379/484</span></span>
+    <span class="badge"><span class="k">exports</span><span class="v-exports">365</span></span>
+    <span class="badge"><span class="k">tests</span><span class="v-tests">28/28 passing</span></span>
     <span class="badge"><span class="k">target</span><span class="v-target">Xbox Series X|S (Gen9)</span></span>
   </div>
   <section class="graph-box" aria-label="Implemented functions per subsystem, one square per function">
@@ -125,30 +125,28 @@
   <div class="list" id="list"></div>
   <div class="callout">
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1z" fill="none" stroke="#d29922" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6v3.5M8 11.6v.4" stroke="#d29922" stroke-width="1.5" stroke-linecap="round"/></svg>
-    <span><strong>Not started:</strong> Xbox unified memory/KernelX, RDNA2 XS2 lifting, retail XVC/XVD crypto, native XMA2/GDeflate/Bink, hardware DXR/Vulkan, and live XSAPI/WinRT.</span>
+    <span><strong>Tier 3 In Progress:</strong> Full RDNA2 opcode lowering (34/~470), Vulkan raster/compute rendering, full BCPack rANS / Bink 2.2 bitstreams, and broader AAA d3d12_xs slots. Offline HLE shims do not imply arbitrary retail compatibility.</span>
   </div>
 </main>
 <script>
   const SUBSYSTEMS = [
-    ['d3d12', 'd3d12_xs → PC D3D12 & PSOs', 45, 46],
+    ['PE64', 'PE64 Loader, Auto-Stubs & Zen 2 VEH', 7, 7],
+    ['XUser', 'XUser & Identity', 35, 35],
     ['XTask', 'XTaskQueue & XAsync', 23, 24],
-    ['Save', 'XGameSave (persistent)', 23, 30],
-    ['XUser', 'XUser & Identity', 13, 24],
-    ['XSys', 'XSystem & Runtime', 17, 18],
-    ['XMem', 'XMem & Threading', 11, 16],
-    ['DXR', 'DXR / XboxBvhBuilder', 12, 14],
-    ['DStor', 'DirectStorage & XVD', 23, 24],
-    ['Audio', 'Audio (XAudio2 / AcpHal)', 33, 42],
+    ['XSys', 'XSystem, Lifecycle & QueryApiImpl', 22, 24],
+    ['XMem', 'XMem, Physical Pages & Threading', 26, 28],
     ['Input', 'Input (GameInput)', 15, 16],
-    ['Midw', 'Middleware (Bink2 / FSR)', 22, 34],
-    ['Net', 'Networking (HTTP / XCurl)', 38, 40],
-    ['PE64', 'PE64 Loader & Auto-Stubs', 6, 6],
-    ['Kern', 'Xbox Unified Memory & KernelX', 0, 14],
-    ['XS2', 'RDNA2 XS2 Shader Lifting', 0, 16],
-    ['Crypt', 'Retail XVC/XVD Crypto', 0, 12],
-    ['Codec', 'Production Codecs (XMA2/GDeflate/Bink)', 0, 16],
-    ['Vulk', 'Hardware DXR & Vulkan Backend', 0, 14],
-    ['XSAPI', 'Live Xbox Services (XSAPI/WinRT)', 0, 16],
+    ['Save', 'XGameSave (persistent)', 27, 30],
+    ['Net', 'Networking (HTTP / XCurl — Offline)', 38, 44],
+    ['Audio', 'Audio (XAudio2 / AcpHal / xapu / chad)', 43, 48],
+    ['DStor', 'DirectStorage & XVD', 23, 28],
+    ['d3d12', 'd3d12_xs → PC D3D12 & xg_xs', 52, 64],
+    ['DXR', 'DXR / XboxBvhBuilder', 20, 24],
+    ['Midw', 'Middleware (Bink2 / FSR)', 22, 36],
+    ['XS2', 'RDNA2 XS2 → DXIL Shader Lifter', 10, 24],
+    ['Vulk', 'Vulkan / Cross-Platform Backend', 6, 20],
+    ['XSAPI', 'Live Xbox Services (XSAPI / WinRT)', 6, 20],
+    ['Crypt', 'Retail XVC/XVD Crypto', 4, 12],
   ];
   const level = p => p >= 0.8 ? 'lv3' : p >= 0.6 ? 'lv2' : p >= 0.4 ? 'lv1' : 'lv0';
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };

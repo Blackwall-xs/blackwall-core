@@ -1,17 +1,17 @@
-#include "scarlettx/runtime/emulator.h"
+#include "blackwall/runtime/emulator.h"
 
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 
-#include "scarlettx/loader/pe_mapper.h"
-#include "scarlettx/runtime/virtual_drive.h"
+#include "blackwall/loader/pe_mapper.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 #if defined(_WIN32)
 #include <windows.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -72,7 +72,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
 
 #if defined(_WIN32)
     // Inject HLE shim directory at the front of PATH so guest imports of
-    // d3d12_xs.dll, xg_xs.dll, AcpHal.dll, xgameruntime.dll, etc. resolve to ScarlettX shims.
+    // d3d12_xs.dll, xg_xs.dll, AcpHal.dll, xgameruntime.dll, etc. resolve to Blackwall shims.
     std::string shim_dir = config_.shim_directory;
     if (shim_dir.empty()) {
         char exe_buf[MAX_PATH] = {};
@@ -96,16 +96,16 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         set_env("PATH", new_path.c_str());
     }
 
-    set_env("SCARLETTX_HEADLESS", config_.headless ? "1" : "0");
-    set_env("SCARLETTX_PREFER_WARP", config_.prefer_warp ? "1" : "0");
-    set_env("SCARLETTX_TRACE", config_.trace ? "1" : "0");
-    set_env("SCARLETTX_STATS", config_.stats ? "1" : "0");
-    set_env("SCARLETTX_FCAP", std::to_string(config_.fps_cap).c_str());
+    set_env("BLACKWALL_HEADLESS", config_.headless ? "1" : "0");
+    set_env("BLACKWALL_PREFER_WARP", config_.prefer_warp ? "1" : "0");
+    set_env("BLACKWALL_TRACE", config_.trace ? "1" : "0");
+    set_env("BLACKWALL_STATS", config_.stats ? "1" : "0");
+    set_env("BLACKWALL_FCAP", std::to_string(config_.fps_cap).c_str());
     if (!report.config.title_id.empty()) {
-        set_env("SCARLETTX_TITLE_ID", report.config.title_id.c_str());
+        set_env("BLACKWALL_TITLE_ID", report.config.title_id.c_str());
     }
     const std::string abs_pkg_dir = std::filesystem::absolute(package_dir).string();
-    set_env("SCARLETTX_PACKAGE_ROOT", abs_pkg_dir.c_str());
+    set_env("BLACKWALL_PACKAGE_ROOT", abs_pkg_dir.c_str());
 
     // Real Xbox Series X|S titles (e.g. Unity Game Core nativePlugins.txt) reference G:/.
     // The mapping is skipped when G: is already assigned on the host.
@@ -114,18 +114,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     } g_drive_guard;
     const bool drive_mapped = vfs::MapPackageDrive('G', abs_pkg_dir);
     if (drive_mapped) {
-        std::cout << "[ScarlettX][vfs] Mapped virtual G:\\ -> " << abs_pkg_dir << "\n";
+        std::cout << "[Blackwall][vfs] Mapped virtual G:\\ -> " << abs_pkg_dir << "\n";
     }
 
     if (config_.max_frames > 0) {
-        set_env("SCARLETTX_MAX_FRAMES", std::to_string(config_.max_frames).c_str());
+        set_env("BLACKWALL_MAX_FRAMES", std::to_string(config_.max_frames).c_str());
     }
     if (!config_.rt_dump_path.empty()) {
-        set_env("SCARLETTX_RT_DUMP",
+        set_env("BLACKWALL_RT_DUMP",
                 std::filesystem::absolute(config_.rt_dump_path).string().c_str());
     }
     if (!config_.raster_dump_path.empty()) {
-        set_env("SCARLETTX_RASTER_DUMP",
+        set_env("BLACKWALL_RASTER_DUMP",
                 std::filesystem::absolute(config_.raster_dump_path).string().c_str());
     }
 
@@ -141,7 +141,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         if (!map_st.ok()) {
             return map_st;
         }
-        std::cout << "[ScarlettX][loader] Mapped " << report.executable_path << " at 0x"
+        std::cout << "[Blackwall][loader] Mapped " << report.executable_path << " at 0x"
                   << std::hex << image.MappedBase() << std::dec
                   << " (relocated=" << (image.WasRelocated() ? "yes" : "no")
                   << ", relocs=" << image.RelocationsApplied()
@@ -166,10 +166,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         if (image.GetExportAddress(config_.in_process_entry) != nullptr) {
             call_st = image.CallExportedEntry(config_.in_process_entry, exit_code);
         } else {
-            set_env("SCARLETTX_REAL_TITLE", "1");
+            set_env("BLACKWALL_REAL_TITLE", "1");
             // A title's relative paths start at its package root, as on the console.
             SetCurrentDirectoryA(drive_mapped ? "G:\\" : abs_pkg_dir.c_str());
-            std::cout << "[ScarlettX][loader] Entering native PE entry point at "
+            std::cout << "[Blackwall][loader] Entering native PE entry point at "
                       << image.EntryPointAddress() << std::endl;
             call_st = image.CallEntryPoint(exit_code);
         }
@@ -235,4 +235,4 @@ Status Emulator::BootPackage(const std::string& package_dir) {
 #endif
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

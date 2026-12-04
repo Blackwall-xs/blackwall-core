@@ -1,0 +1,1243 @@
+#include "blackwall/gpu/dxil_bitcode.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+
+namespace blackwall::dxil {
+
+namespace {
+
+constexpr uint64_t kModuleBlock = 8;
+constexpr uint64_t kParamAttrBlock = 9;
+constexpr uint64_t kParamAttrGroupBlock = 10;
+constexpr uint64_t kConstantsBlock = 11;
+constexpr uint64_t kFunctionBlock = 12;
+constexpr uint64_t kValueSymtabBlock = 14;
+constexpr uint64_t kMetadataBlock = 15;
+constexpr uint64_t kTypeBlock = 17;
+
+uint64_t SignedVbr(int64_t v) {
+    if (v >= 0) return static_cast<uint64_t>(v) << 1;
+    const uint64_t mag = static_cast<uint64_t>(-(v + 1)) + 1ULL;
+    return (mag << 1) | 1ULL;
+}
+
+void AppendChars(std::vector<uint64_t>& dst, const std::string& s) {
+    for (unsigned char c : s) {
+        dst.push_back(static_cast<uint64_t>(c));
+    }
+}
+
+class BitcodeWriter {
+public:
+    uint32_t Width() const { return stack_.empty() ? 2u : stack_.back().first; }
+
+    void Emit(uint64_t v, uint32_t width) {
+        cur_ |= (v << bits_);
+        bits_ += width;
+        while (bits_ >= 32u) {
+            words_.push_back(static_cast<uint32_t>(cur_ & 0xFFFFFFFFULL));
+            cur_ >>= 32;
+            bits_ -= 32u;
+        }
+    }
+
+    void Vbr(uint64_t v, uint32_t width) {
+        const uint64_t hi = 1ULL << (width - 1u);
+        while (v >= hi) {
+            Emit((v & (hi - 1ULL)) | hi, width);
+            v >>= (width - 1u);
+        }
+        Emit(v, width);
+    }
+
+    void Align() {
+        if (bits_ > 0u) {
+            words_.push_back(static_cast<uint32_t>(cur_ & 0xFFFFFFFFULL));
+            cur_ = 0;
+            bits_ = 0;
+        }
+    }
+
+    void Bytes(const uint8_t* data, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            Emit(data[i], 8);
+        }
+    }
+
+    void Enter(uint64_t id, uint32_t width) {
+        Emit(1, Width());
+        Vbr(id, 8);
+        Vbr(width, 4);
+        Align();
+        words_.push_back(0);
+        stack_.emplace_back(width, words_.size());
+    }
+
+    void Exit() {
+        Emit(0, Width());
+        Align();
+        auto [w, start] = stack_.back();
+        (void)w;
+        stack_.pop_back();
+        words_[start - 1u] = static_cast<uint32_t>(words_.size() - start);
+    }
+
+    void Record(uint64_t code, const std::vector<uint64_t>& ops) {
+        Emit(3, Width());
+        Vbr(code, 6);
+        Vbr(ops.size(), 6);
+        for (uint64_t o : ops) {
+            Vbr(o, 6);
+        }
+    }
+
+    std::vector<uint8_t> Finish() {
+        Align();
+        std::vector<uint8_t> out;
+        out.reserve(words_.size() * 4u);
+        for (uint32_t w : words_) {
+            out.push_back(static_cast<uint8_t>(w & 0xFFu));
+            out.push_back(static_cast<uint8_t>((w >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((w >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((w >> 24) & 0xFFu));
+        }
+        return out;
+    }
+
+private:
+    std::vector<uint32_t> words_;
+    uint64_t cur_ = 0;
+    uint32_t bits_ = 0;
+    std::vector<std::pair<uint32_t, size_t>> stack_;
+};
+
+}  // namespace
+
+Ty BitcodeModule::InternType(TypeDef def) {
+    for (size_t i = 0; i < types_.size(); ++i) {
+        if (types_[i] == def) return Ty{static_cast<uint32_t>(i)};
+    }
+    const uint32_t id = static_cast<uint32_t>(types_.size());
+    types_.push_back(std::move(def));
+    return Ty{id};
+}
+
+V BitcodeModule::InternConst(ConstDef def) {
+    for (size_t i = 0; i < consts_.size(); ++i) {
+        if (consts_[i] == def) return V::Const(static_cast<uint32_t>(i));
+    }
+    const uint32_t id = static_cast<uint32_t>(consts_.size());
+    consts_.push_back(std::move(def));
+    return V::Const(id);
+}
+
+bool BitcodeModule::IsVoid(Ty t) const {
+    return types_[t.id].kind == TypeDef::Kind::Void;
+}
+
+Ty BitcodeModule::Void() { return InternType({TypeDef::Kind::Void}); }
+Ty BitcodeModule::Int(uint32_t bits) { return InternType({TypeDef::Kind::Int, bits}); }
+Ty BitcodeModule::Float() { return InternType({TypeDef::Kind::Float}); }
+Ty BitcodeModule::Double() { return InternType({TypeDef::Kind::Double}); }
+Ty BitcodeModule::Ptr(Ty to, uint32_t space) { return InternType({TypeDef::Kind::Ptr, to.id, space}); }
+Ty BitcodeModule::Array(uint32_t n, Ty elem) { return InternType({TypeDef::Kind::Array, n, elem.id}); }
+Ty BitcodeModule::Struct(std::vector<Ty> fields) {
+    return InternType({TypeDef::Kind::Struct, 0, 0, std::nullopt, std::move(fields)});
+}
+Ty BitcodeModule::NamedStruct(const std::string& name, std::vector<Ty> fields) {
+    return InternType({TypeDef::Kind::Struct, 0, 0, name, std::move(fields)});
+}
+Ty BitcodeModule::FuncTy(Ty ret, std::vector<Ty> params) {
+    return InternType({TypeDef::Kind::Func, ret.id, 0, std::nullopt, std::move(params)});
+}
+
+V BitcodeModule::IntConst(Ty ty, int64_t val) {
+    return InternConst({ty, ConstDef::Kind::Int, val, 0, {}});
+}
+V BitcodeModule::I32(uint32_t val) {
+    return IntConst(Int(32), static_cast<int64_t>(static_cast<int32_t>(val)));
+}
+V BitcodeModule::I8(uint8_t val) {
+    return IntConst(Int(8), static_cast<int64_t>(static_cast<int8_t>(val)));
+}
+V BitcodeModule::Bool(bool val) {
+    return IntConst(Int(1), val ? -1 : 0);
+}
+V BitcodeModule::F32Bits(uint32_t bits) {
+    return InternConst({Float(), ConstDef::Kind::Float, 0, bits, {}});
+}
+V BitcodeModule::Undef(Ty ty) {
+    return InternConst({ty, ConstDef::Kind::Undef, 0, 0, {}});
+}
+V BitcodeModule::Aggregate(Ty ty, const std::vector<V>& fields) {
+    std::vector<uint32_t> ids;
+    ids.reserve(fields.size());
+    for (const V& f : fields) {
+        assert(f.kind == V::Kind::Const);
+        ids.push_back(f.id);
+    }
+    return InternConst({ty, ConstDef::Kind::Aggregate, 0, 0, std::move(ids)});
+}
+
+V BitcodeModule::Function(
+    const std::string& name,
+    Ty ty,
+    std::optional<Attr> attr,
+    bool has_body) {
+    for (size_t i = 0; i < funcs_.size(); ++i) {
+        if (funcs_[i].name == name) return V::Func(static_cast<uint32_t>(i));
+    }
+    const uint32_t id = static_cast<uint32_t>(funcs_.size());
+    funcs_.push_back({name, ty, attr, has_body});
+    return V::Func(id);
+}
+
+V BitcodeModule::Global(const std::string& name, Ty ty, uint32_t space) {
+    const Ty ptr = Ptr(ty, space);
+    const uint32_t id = static_cast<uint32_t>(globals_.size());
+    globals_.push_back({name, ty, ptr, space, std::nullopt});
+    return V::Global(id);
+}
+
+V BitcodeModule::ConstantGlobal(const std::string& name, V init) {
+    assert(init.kind == V::Kind::Const);
+    const Ty ty = consts_[init.id].ty;
+    const V g = Global(name, ty, 0);
+    globals_[g.id].init = init.id;
+    return g;
+}
+
+size_t BitcodeModule::NewBlock() {
+    blocks_.push_back({});
+    return blocks_.size() - 1u;
+}
+
+Ty BitcodeModule::TypeOf(V v) const {
+    switch (v.kind) {
+        case V::Kind::Global: return globals_[v.id].ptr;
+        case V::Kind::Const: return consts_[v.id].ty;
+        case V::Kind::Inst: return insts_[v.id].ty;
+        case V::Kind::Func: {
+            const Ty ft = funcs_[v.id].ty;
+            for (size_t i = 0; i < types_.size(); ++i) {
+                if (types_[i].kind == TypeDef::Kind::Ptr && types_[i].a == ft.id && types_[i].b == 0) {
+                    return Ty{static_cast<uint32_t>(i)};
+                }
+            }
+            assert(false && "Function pointer type not interned");
+            return Ty{0};
+        }
+    }
+    return Ty{0};
+}
+
+V BitcodeModule::PushInst(size_t block, InstDef inst) {
+    const uint32_t id = static_cast<uint32_t>(insts_.size());
+    insts_.push_back(std::move(inst));
+    blocks_[block].body.push_back(id);
+    return V::Inst(id);
+}
+
+V BitcodeModule::EmitBin(size_t block, Bin op, V a, V b) {
+    InstDef inst{};
+    inst.ty = TypeOf(a);
+    inst.kind = InstDef::Kind::Bin;
+    inst.sub = static_cast<uint8_t>(op);
+    inst.args = {a, b};
+    return PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitCast(size_t block, Cast op, V v, Ty to) {
+    InstDef inst{};
+    inst.ty = to;
+    inst.kind = InstDef::Kind::Cast;
+    inst.sub = static_cast<uint8_t>(op);
+    inst.args = {v};
+    return PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitCmp(size_t block, uint8_t p, V a, V b) {
+    InstDef inst{};
+    inst.ty = Int(1);
+    inst.kind = InstDef::Kind::Cmp;
+    inst.sub = p;
+    inst.args = {a, b};
+    return PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitSelect(size_t block, V cond, V t, V f) {
+    InstDef inst{};
+    inst.ty = TypeOf(t);
+    inst.kind = InstDef::Kind::Select;
+    inst.args = {cond, t, f};
+    return PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitExtract(size_t block, V agg, uint32_t idx) {
+    const TypeDef& td = types_[TypeOf(agg).id];
+    Ty elem_ty{};
+    if (td.kind == TypeDef::Kind::Struct) {
+        elem_ty = td.elems[idx];
+    } else if (td.kind == TypeDef::Kind::Array) {
+        elem_ty = Ty{td.b};
+    }
+    InstDef inst{};
+    inst.ty = elem_ty;
+    inst.kind = InstDef::Kind::Extract;
+    inst.u32 = idx;
+    inst.args = {agg};
+    return PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitCall(size_t block, V func, std::vector<V> args) {
+    assert(func.kind == V::Kind::Func);
+    const Ty ret{types_[funcs_[func.id].ty.id].a};
+    InstDef inst{};
+    inst.ty = ret;
+    inst.kind = InstDef::Kind::Call;
+    inst.u32 = func.id;
+    inst.args = std::move(args);
+    return PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitPhi(size_t block, Ty ty) {
+    const uint32_t id = static_cast<uint32_t>(insts_.size());
+    InstDef inst{};
+    inst.ty = ty;
+    inst.kind = InstDef::Kind::Phi;
+    insts_.push_back(std::move(inst));
+    blocks_[block].phis.push_back(id);
+    return V::Inst(id);
+}
+
+void BitcodeModule::SetPhi(V phi, std::vector<std::pair<V, size_t>> incoming) {
+    assert(phi.kind == V::Kind::Inst);
+    insts_[phi.id].phi_in = std::move(incoming);
+}
+
+V BitcodeModule::EmitElement(size_t block, V ptr, V index) {
+    const TypeDef& ptd = types_[TypeOf(ptr).id];
+    assert(ptd.kind == TypeDef::Kind::Ptr);
+    const Ty arr{ptd.a};
+    const uint32_t space = ptd.b;
+    const TypeDef& atd = types_[arr.id];
+    assert(atd.kind == TypeDef::Kind::Array);
+    const Ty elem{atd.b};
+    const Ty res_ptr = Ptr(elem, space);
+    const V zero = I32(0);
+    InstDef inst{};
+    inst.ty = res_ptr;
+    inst.kind = InstDef::Kind::Gep;
+    inst.aux_ty = arr;
+    inst.args = {ptr, zero, index};
+    return PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitLoad(size_t block, V ptr) {
+    const TypeDef& ptd = types_[TypeOf(ptr).id];
+    assert(ptd.kind == TypeDef::Kind::Ptr);
+    InstDef inst{};
+    inst.ty = Ty{ptd.a};
+    inst.kind = InstDef::Kind::Load;
+    inst.args = {ptr};
+    return PushInst(block, std::move(inst));
+}
+
+void BitcodeModule::EmitStore(size_t block, V ptr, V val) {
+    InstDef inst{};
+    inst.ty = Void();
+    inst.kind = InstDef::Kind::Store;
+    inst.args = {ptr, val};
+    PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitAtomic(size_t block, Rmw op, V ptr, V val) {
+    InstDef inst{};
+    inst.ty = TypeOf(val);
+    inst.kind = InstDef::Kind::AtomicRmw;
+    inst.sub = static_cast<uint8_t>(op);
+    inst.args = {ptr, val};
+    return PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitCmpXchg(size_t block, V ptr, V expected, V desired) {
+    const Ty i32t = TypeOf(desired);
+    const Ty i1t = Int(1);
+    const Ty pair = Struct({i32t, i1t});
+    InstDef inst{};
+    inst.ty = pair;
+    inst.kind = InstDef::Kind::CmpXchg;
+    inst.args = {ptr, expected, desired};
+    const V res = PushInst(block, std::move(inst));
+    return EmitExtract(block, res, 0);
+}
+
+void BitcodeModule::Terminate(size_t block, Term term) {
+    blocks_[block].term = term;
+}
+
+Md BitcodeModule::MdStr(const std::string& s) {
+    const uint32_t id = static_cast<uint32_t>(mds_.size());
+    MdDef d{};
+    d.kind = MdDef::Kind::Str;
+    d.str = s;
+    mds_.push_back(std::move(d));
+    return {id};
+}
+
+Md BitcodeModule::MdValue(V v) {
+    const uint32_t id = static_cast<uint32_t>(mds_.size());
+    MdDef d{};
+    d.kind = MdDef::Kind::Value;
+    d.ty = TypeOf(v);
+    d.val = v;
+    mds_.push_back(std::move(d));
+    return {id};
+}
+
+Md BitcodeModule::MdNode(std::vector<std::optional<Md>> ops) {
+    const uint32_t id = static_cast<uint32_t>(mds_.size());
+    MdDef d{};
+    d.kind = MdDef::Kind::Node;
+    d.nodes = std::move(ops);
+    mds_.push_back(std::move(d));
+    return {id};
+}
+
+void BitcodeModule::NamedMd(const std::string& name, std::vector<Md> nodes) {
+    named_mds_.emplace_back(name, std::move(nodes));
+}
+
+bool BitcodeModule::HasNamedMd(const std::string& name) const {
+    for (const auto& [n, _] : named_mds_) {
+        if (n == name) return true;
+    }
+    return false;
+}
+
+std::vector<bool> BitcodeModule::ComputeLive() const {
+    std::vector<bool> live(insts_.size(), false);
+    std::vector<uint32_t> work;
+    auto mark = [&](V v) {
+        if (v.kind == V::Kind::Inst && !live[v.id]) {
+            live[v.id] = true;
+            work.push_back(v.id);
+        }
+    };
+    for (const auto& b : blocks_) {
+        for (uint32_t i : b.body) mark(V::Inst(i));
+        if (b.term.has_value() && b.term->kind == Term::Kind::CondBr) {
+            mark(b.term->cond);
+        }
+    }
+    while (!work.empty()) {
+        const uint32_t i = work.back();
+        work.pop_back();
+        const auto& inst = insts_[i];
+        for (const V& a : inst.args) mark(a);
+        for (const auto& [v, _] : inst.phi_in) mark(v);
+    }
+    return live;
+}
+
+std::vector<uint8_t> BitcodeModule::Write() const {
+    BitcodeWriter w;
+    static constexpr uint8_t kMagic[4] = {'B', 'C', 0xC0, 0xDE};
+    w.Bytes(kMagic, 4);
+    w.Enter(kModuleBlock, 3);
+    w.Record(1, {1});
+
+    w.Enter(kParamAttrGroupBlock, 3);
+    struct AttrGroup {
+        uint64_t id;
+        std::vector<uint64_t> kinds;
+    };
+    const AttrGroup groups[4] = {
+        {1, {18, 20}},
+        {2, {18}},
+        {3, {18, 21}},
+        {4, {12, 18}},
+    };
+    for (const auto& g : groups) {
+        std::vector<uint64_t> r = {g.id, 0xFFFFFFFFULL};
+        for (uint64_t k : g.kinds) {
+            r.push_back(0);
+            r.push_back(k);
+        }
+        w.Record(3, r);
+    }
+    w.Exit();
+
+    w.Enter(kParamAttrBlock, 3);
+    for (uint64_t id = 1; id <= 4; ++id) {
+        w.Record(2, {id});
+    }
+    w.Exit();
+
+    w.Enter(kTypeBlock, 4);
+    w.Record(1, {types_.size()});
+    for (const auto& t : types_) {
+        switch (t.kind) {
+            case TypeDef::Kind::Void: w.Record(2, {}); break;
+            case TypeDef::Kind::Float: w.Record(3, {}); break;
+            case TypeDef::Kind::Double: w.Record(4, {}); break;
+            case TypeDef::Kind::Int: w.Record(7, {t.a}); break;
+            case TypeDef::Kind::Ptr: w.Record(8, {t.a, t.b}); break;
+            case TypeDef::Kind::Array: w.Record(11, {t.a, t.b}); break;
+            case TypeDef::Kind::Struct: {
+                std::vector<uint64_t> r = {0};
+                for (Ty f : t.elems) r.push_back(f.id);
+                if (t.name.has_value()) {
+                    std::vector<uint64_t> nm;
+                    AppendChars(nm, *t.name);
+                    w.Record(19, nm);
+                    w.Record(20, r);
+                } else {
+                    w.Record(18, r);
+                }
+                break;
+            }
+            case TypeDef::Kind::Func: {
+                std::vector<uint64_t> r = {0, t.a};
+                for (Ty p : t.elems) r.push_back(p.id);
+                w.Record(21, r);
+                break;
+            }
+        }
+    }
+    w.Exit();
+
+    {
+        std::vector<uint64_t> triple;
+        AppendChars(triple, "dxil-ms-dx");
+        w.Record(2, triple);
+        std::vector<uint64_t> dl;
+        AppendChars(dl, "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64");
+        w.Record(3, dl);
+    }
+
+    const uint64_t first_const = globals_.size() + funcs_.size();
+    for (const auto& g : globals_) {
+        const uint64_t constant = g.init.has_value() ? 1ULL : 0ULL;
+        const uint64_t init = g.init.has_value() ? (first_const + *g.init + 1ULL) : 0ULL;
+        const uint64_t linkage = g.init.has_value() ? 3ULL : 0ULL;
+        w.Record(7, {g.ty.id, (static_cast<uint64_t>(g.space) << 2) | 2ULL | constant, init, linkage, 3, 0});
+    }
+    for (const auto& f : funcs_) {
+        const uint64_t attr = f.attr.has_value() ? static_cast<uint64_t>(*f.attr) : 0ULL;
+        w.Record(8, {f.ty.id, 0, f.body ? 0ULL : 1ULL, 0, attr, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    }
+
+    const uint32_t num_globals = static_cast<uint32_t>(globals_.size());
+    const uint32_t funcs_base = num_globals + static_cast<uint32_t>(funcs_.size());
+
+    w.Enter(kConstantsBlock, 4);
+    std::optional<Ty> cur_ty;
+    for (const auto& c : consts_) {
+        if (!cur_ty.has_value() || *cur_ty != c.ty) {
+            w.Record(1, {c.ty.id});
+            cur_ty = c.ty;
+        }
+        switch (c.kind) {
+            case ConstDef::Kind::Undef: w.Record(3, {}); break;
+            case ConstDef::Kind::Int: w.Record(4, {SignedVbr(c.iv)}); break;
+            case ConstDef::Kind::Float: w.Record(6, {c.fv}); break;
+            case ConstDef::Kind::Aggregate: {
+                std::vector<uint64_t> r;
+                r.reserve(c.agg.size());
+                for (uint32_t idx : c.agg) r.push_back(funcs_base + idx);
+                w.Record(7, r);
+                break;
+            }
+        }
+    }
+    w.Exit();
+
+    const std::vector<bool> live = ComputeLive();
+
+    auto succs = [&](size_t b) -> std::vector<size_t> {
+        if (!blocks_[b].term.has_value()) return {};
+        const auto& t = *blocks_[b].term;
+        if (t.kind == Term::Kind::Br) return {t.target};
+        if (t.kind == Term::Kind::CondBr) return {t.target, t.false_target};
+        return {};
+    };
+
+    std::vector<size_t> post;
+    if (!blocks_.empty()) {
+        std::vector<bool> seen(blocks_.size(), false);
+        std::vector<std::pair<size_t, size_t>> st = {{0, 0}};
+        seen[0] = true;
+        while (!st.empty()) {
+            auto& top = st.back();
+            auto s = succs(top.first);
+            if (top.second < s.size()) {
+                const size_t nxt = s[top.second++];
+                if (!seen[nxt]) {
+                    seen[nxt] = true;
+                    st.emplace_back(nxt, 0);
+                }
+            } else {
+                post.push_back(top.first);
+                st.pop_back();
+            }
+        }
+        std::reverse(post.begin(), post.end());
+    }
+
+    std::vector<uint64_t> pos(blocks_.size(), UINT64_MAX);
+    for (size_t i = 0; i < post.size(); ++i) pos[post[i]] = i;
+
+    std::vector<std::vector<size_t>> preds(blocks_.size());
+    for (size_t b : post) {
+        for (size_t s : succs(b)) preds[s].push_back(b);
+    }
+
+    std::vector<std::optional<std::pair<size_t, size_t>>> fold(blocks_.size());
+    for (size_t b : post) {
+        const auto& blk = blocks_[b];
+        bool all_phis_dead = true;
+        for (uint32_t pi : blk.phis) {
+            if (live[pi]) {
+                all_phis_dead = false;
+                break;
+            }
+        }
+        if (blk.term.has_value() && blk.term->kind == Term::Kind::Br &&
+            all_phis_dead && blk.body.empty() && preds[b].size() == 1u) {
+            const size_t h = blk.term->target;
+            const size_t p = preds[b][0];
+            auto ps = succs(p);
+            if (pos[h] < pos[b] && std::find(ps.begin(), ps.end(), h) == ps.end()) {
+                fold[b] = std::make_pair(p, h);
+            }
+        }
+    }
+
+    std::vector<size_t> layout;
+    layout.reserve(post.size());
+    for (size_t b : post) {
+        if (!fold[b].has_value()) layout.push_back(b);
+    }
+    std::fill(pos.begin(), pos.end(), UINT64_MAX);
+    for (size_t i = 0; i < layout.size(); ++i) pos[layout[i]] = i;
+
+    auto target = [&](size_t t) -> uint64_t {
+        return fold[t].has_value() ? pos[fold[t]->second] : pos[t];
+    };
+    auto from = [&](size_t b) -> uint64_t {
+        return fold[b].has_value() ? pos[fold[b]->first] : pos[b];
+    };
+
+    const uint32_t base = funcs_base + static_cast<uint32_t>(consts_.size());
+    std::vector<uint32_t> ids(insts_.size(), UINT32_MAX);
+    uint32_t next_id = base;
+    for (size_t bi : layout) {
+        const auto& blk = blocks_[bi];
+        for (uint32_t pi : blk.phis) {
+            if (live[pi] && !IsVoid(insts_[pi].ty)) ids[pi] = next_id++;
+        }
+        for (uint32_t ii : blk.body) {
+            if (!IsVoid(insts_[ii].ty)) ids[ii] = next_id++;
+        }
+    }
+
+    auto abs_id = [&](V v) -> uint32_t {
+        switch (v.kind) {
+            case V::Kind::Global: return v.id;
+            case V::Kind::Func: return num_globals + v.id;
+            case V::Kind::Const: return funcs_base + v.id;
+            case V::Kind::Inst:
+                assert(ids[v.id] != UINT32_MAX);
+                return ids[v.id];
+        }
+        return 0;
+    };
+
+    w.Enter(kMetadataBlock, 3);
+    for (const auto& m : mds_) {
+        if (m.kind == MdDef::Kind::Str) {
+            std::vector<uint64_t> r;
+            AppendChars(r, m.str);
+            w.Record(1, r);
+        } else if (m.kind == MdDef::Kind::Value) {
+            w.Record(2, {m.ty.id, abs_id(m.val)});
+        } else {
+            std::vector<uint64_t> r;
+            r.reserve(m.nodes.size());
+            for (const auto& o : m.nodes) r.push_back(o.has_value() ? (o->id + 1ULL) : 0ULL);
+            w.Record(3, r);
+        }
+    }
+    for (const auto& [name, nodes] : named_mds_) {
+        std::vector<uint64_t> nm;
+        AppendChars(nm, name);
+        w.Record(4, nm);
+        std::vector<uint64_t> r;
+        r.reserve(nodes.size());
+        for (Md m : nodes) r.push_back(m.id);
+        w.Record(10, r);
+    }
+    w.Exit();
+
+    w.Enter(kMetadataBlock, 3);
+    static constexpr const char* kMdKinds[] = {
+        "dbg", "tbaa", "prof", "fpmath", "range", "tbaa.struct", "invariant.load",
+        "alias.scope", "noalias", "nontemporal", "llvm.mem.parallel_loop_access",
+        "nonnull", "dereferenceable", "dereferenceable_or_null",
+    };
+    for (size_t id = 0; id < std::size(kMdKinds); ++id) {
+        std::vector<uint64_t> r = {id};
+        AppendChars(r, kMdKinds[id]);
+        w.Record(6, r);
+    }
+    w.Exit();
+
+    w.Enter(kValueSymtabBlock, 4);
+    size_t sym_idx = 0;
+    for (const auto& g : globals_) {
+        std::vector<uint64_t> r = {sym_idx++};
+        AppendChars(r, g.name);
+        w.Record(1, r);
+    }
+    for (const auto& f : funcs_) {
+        std::vector<uint64_t> r = {sym_idx++};
+        AppendChars(r, f.name);
+        w.Record(1, r);
+    }
+    w.Exit();
+
+    if (!layout.empty()) {
+        w.Enter(kFunctionBlock, 4);
+        w.Record(1, {layout.size()});
+        uint32_t inst_id = base;
+        std::vector<uint64_t> r;
+        for (size_t bi : layout) {
+            const auto& blk = blocks_[bi];
+            auto emit_inst = [&](uint32_t ii) {
+                const auto& inst = insts_[ii];
+                auto rel = [&](V v) -> uint64_t {
+                    const uint32_t a = abs_id(v);
+                    assert(a < inst_id);
+                    return static_cast<uint64_t>(inst_id - a);
+                };
+                switch (inst.kind) {
+                    case InstDef::Kind::Bin:
+                        w.Record(2, {rel(inst.args[0]), rel(inst.args[1]), inst.sub});
+                        break;
+                    case InstDef::Kind::Cast:
+                        w.Record(3, {rel(inst.args[0]), inst.ty.id, inst.sub});
+                        break;
+                    case InstDef::Kind::Cmp:
+                        w.Record(28, {rel(inst.args[0]), rel(inst.args[1]), inst.sub});
+                        break;
+                    case InstDef::Kind::Select:
+                        w.Record(29, {rel(inst.args[1]), rel(inst.args[2]), rel(inst.args[0])});
+                        break;
+                    case InstDef::Kind::Extract:
+                        w.Record(26, {rel(inst.args[0]), inst.u32});
+                        break;
+                    case InstDef::Kind::Call:
+                        r.clear();
+                        r.push_back(0);
+                        r.push_back(1ULL << 15);
+                        r.push_back(funcs_[inst.u32].ty.id);
+                        r.push_back(rel(V::Func(inst.u32)));
+                        for (const V& a : inst.args) r.push_back(rel(a));
+                        w.Record(34, r);
+                        break;
+                    case InstDef::Kind::Phi:
+                        r.clear();
+                        r.push_back(inst.ty.id);
+                        for (const auto& [v, b] : inst.phi_in) {
+                            r.push_back(SignedVbr(static_cast<int64_t>(inst_id) - static_cast<int64_t>(abs_id(v))));
+                            r.push_back(from(b));
+                        }
+                        w.Record(16, r);
+                        break;
+                    case InstDef::Kind::Gep:
+                        r.clear();
+                        r.push_back(0);
+                        r.push_back(inst.aux_ty.id);
+                        r.push_back(rel(inst.args[0]));
+                        for (size_t ai = 1; ai < inst.args.size(); ++ai) r.push_back(rel(inst.args[ai]));
+                        w.Record(43, r);
+                        break;
+                    case InstDef::Kind::Load:
+                        w.Record(20, {rel(inst.args[0]), inst.ty.id, 3, 0});
+                        break;
+                    case InstDef::Kind::Store:
+                        w.Record(44, {rel(inst.args[0]), rel(inst.args[1]), 3, 0});
+                        break;
+                    case InstDef::Kind::AtomicRmw:
+                        w.Record(38, {rel(inst.args[0]), rel(inst.args[1]), inst.sub, 0, 6, 1});
+                        break;
+                    case InstDef::Kind::CmpXchg:
+                        w.Record(46, {rel(inst.args[0]), rel(inst.args[1]), rel(inst.args[2]), 0, 6, 1, 6, 0});
+                        break;
+                }
+                if (!IsVoid(inst.ty)) ++inst_id;
+            };
+            for (uint32_t pi : blk.phis) {
+                if (live[pi]) emit_inst(pi);
+            }
+            for (uint32_t ii : blk.body) emit_inst(ii);
+            assert(blk.term.has_value());
+            const auto& term = *blk.term;
+            if (term.kind == Term::Kind::Ret) {
+                w.Record(10, {});
+            } else if (term.kind == Term::Kind::Br) {
+                w.Record(11, {target(term.target)});
+            } else {
+                const uint32_t a = abs_id(term.cond);
+                assert(a < inst_id);
+                w.Record(11, {target(term.target), target(term.false_target), static_cast<uint64_t>(inst_id - a)});
+            }
+        }
+        w.Exit();
+    }
+
+    w.Exit();
+    return w.Finish();
+}
+
+std::vector<uint8_t> WrapDxilProgram(
+    uint16_t prog_type,
+    uint8_t sm_major,
+    uint8_t sm_minor,
+    uint32_t dxil_version,
+    const std::vector<uint8_t>& bitcode) {
+    const uint32_t ver_token = (static_cast<uint32_t>(prog_type) << 16) |
+                               (static_cast<uint32_t>(sm_major & 0xFu) << 4) |
+                               static_cast<uint32_t>(sm_minor & 0xFu);
+    const size_t padded = (bitcode.size() + 3u) & ~size_t{3};
+    const uint32_t size_dwords = static_cast<uint32_t>((24u + padded) / 4u);
+
+    std::vector<uint8_t> out(24u + padded, 0);
+    auto write_u32 = [&](size_t off, uint32_t v) {
+        out[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        out[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        out[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        out[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+    write_u32(0, ver_token);
+    write_u32(4, size_dwords);
+    out[8] = 'D'; out[9] = 'X'; out[10] = 'I'; out[11] = 'L';
+    write_u32(12, dxil_version);
+    write_u32(16, 16u);
+    write_u32(20, static_cast<uint32_t>(bitcode.size()));
+    if (!bitcode.empty()) {
+        std::memcpy(out.data() + 24, bitcode.data(), bitcode.size());
+    }
+    return out;
+}
+
+namespace {
+
+uint32_t RotL32(uint32_t x, uint32_t n) {
+    return (x << n) | (x >> (32u - n));
+}
+
+void DxbcMd5Block(uint32_t state[4], const uint8_t block[64]) {
+    static constexpr uint32_t kS[16] = {
+        7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
+    static constexpr uint32_t kK[64] = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+        0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+        0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+        0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+        0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+        0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+        0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+        0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+        0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+        0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+        0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+        0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+        0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u};
+
+    uint32_t x[16]{};
+    for (int i = 0; i < 16; ++i) {
+        x[i] = static_cast<uint32_t>(block[4 * i]) |
+               (static_cast<uint32_t>(block[4 * i + 1]) << 8) |
+               (static_cast<uint32_t>(block[4 * i + 2]) << 16) |
+               (static_cast<uint32_t>(block[4 * i + 3]) << 24);
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    for (uint32_t i = 0; i < 64; ++i) {
+        uint32_t f = 0, g = 0;
+        if (i < 16) {
+            f = (b & c) | (~b & d);
+            g = i;
+        } else if (i < 32) {
+            f = (d & b) | (~d & c);
+            g = (5u * i + 1u) & 15u;
+        } else if (i < 48) {
+            f = b ^ c ^ d;
+            g = (3u * i + 5u) & 15u;
+        } else {
+            f = c ^ (b | ~d);
+            g = (7u * i) & 15u;
+        }
+        const uint32_t rot = RotL32(a + f + kK[i] + x[g], kS[(i / 16u) * 4u + (i & 3u)]);
+        a = d;
+        d = c;
+        c = b;
+        b = b + rot;
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+}
+
+void ComputeDxbcHash(const uint8_t* data, size_t len, uint8_t out_digest[16]) {
+    const size_t left = len % 64u;
+    std::vector<uint8_t> tail;
+    tail.reserve(128);
+    auto push_u32 = [&](uint32_t v) {
+        tail.push_back(static_cast<uint8_t>(v & 0xFFu));
+        tail.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        tail.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        tail.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+    if (left < 56u) {
+        push_u32(static_cast<uint32_t>(len) << 3);
+        tail.insert(tail.end(), data + (len - left), data + len);
+        tail.push_back(0x80u);
+        tail.resize(60u, 0u);
+    } else {
+        tail.insert(tail.end(), data + (len - left), data + len);
+        tail.push_back(0x80u);
+        tail.resize(64u, 0u);
+        push_u32(static_cast<uint32_t>(len) << 3);
+        tail.resize(124u, 0u);
+    }
+    push_u32((static_cast<uint32_t>(len) << 1) | 1u);
+
+    uint32_t state[4] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u};
+    for (size_t off = 0; off + 64u <= len - left; off += 64u) {
+        DxbcMd5Block(state, data + off);
+    }
+    for (size_t off = 0; off + 64u <= tail.size(); off += 64u) {
+        DxbcMd5Block(state, tail.data() + off);
+    }
+    for (int i = 0; i < 4; ++i) {
+        out_digest[4 * i + 0] = static_cast<uint8_t>(state[i] & 0xFFu);
+        out_digest[4 * i + 1] = static_cast<uint8_t>((state[i] >> 8) & 0xFFu);
+        out_digest[4 * i + 2] = static_cast<uint8_t>((state[i] >> 16) & 0xFFu);
+        out_digest[4 * i + 3] = static_cast<uint8_t>((state[i] >> 24) & 0xFFu);
+    }
+}
+
+}  // namespace
+
+std::vector<uint8_t> BuildDxbcContainer(
+    const std::vector<std::pair<std::string, std::vector<uint8_t>>>& parts) {
+    const size_t table = 32u + parts.size() * 4u;
+    size_t total = table;
+    for (const auto& [fcc, data] : parts) {
+        (void)fcc;
+        total += 8u + data.size();
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(total);
+    out.insert(out.end(), {'D', 'X', 'B', 'C'});
+    out.insert(out.end(), 16u, 0u);
+    auto push_u32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+    push_u32(1u);
+    push_u32(static_cast<uint32_t>(total));
+    push_u32(static_cast<uint32_t>(parts.size()));
+
+    size_t offset = table;
+    for (const auto& [fcc, data] : parts) {
+        (void)fcc;
+        push_u32(static_cast<uint32_t>(offset));
+        offset += 8u + data.size();
+    }
+    for (const auto& [fcc, data] : parts) {
+        for (size_t i = 0; i < 4; ++i) {
+            out.push_back(i < fcc.size() ? static_cast<uint8_t>(fcc[i]) : 0u);
+        }
+        push_u32(static_cast<uint32_t>(data.size()));
+        out.insert(out.end(), data.begin(), data.end());
+    }
+
+    uint8_t digest[16]{};
+    ComputeDxbcHash(out.data() + 20, out.size() - 20, digest);
+    std::memcpy(out.data() + 4, digest, 16);
+    return out;
+}
+
+namespace {
+
+uint32_t SigSystemValue(uint8_t kind) {
+    switch (kind) {
+        case 1: return 6;    // vertex id
+        case 2: return 8;    // instance id
+        case 3: return 1;    // position
+        case 4: return 4;    // render target array index
+        case 5: return 5;    // viewport array index
+        case 6: return 2;    // clip distance
+        case 7: return 3;    // cull distance
+        case 10: return 7;   // primitive id
+        case 12: return 10;
+        case 13: return 9;   // front face
+        case 14: return 66;
+        case 15: return 70;
+        case 16: return 64;  // target
+        case 17: return 65;  // depth
+        case 18: return 68;
+        case 19: return 67;
+        case 20: return 69;
+        case 28: return 23;  // barycentrics
+        case 30: return 25;  // cull primitive
+        default: return 0;
+    }
+}
+
+uint32_t SigComponentType(uint8_t comp) {
+    switch (comp) {
+        case 1:
+        case 5: return 1;  // bool / u32
+        case 4: return 2;  // i32
+        case 9: return 3;  // f32
+        default: return 0;
+    }
+}
+
+}  // namespace
+
+std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements, bool is_input) {
+    std::vector<uint8_t> out;
+    auto push_u32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+    push_u32(static_cast<uint32_t>(elements.size()));
+    push_u32(8u);
+
+    std::vector<uint32_t> offsets;
+    offsets.reserve(elements.size());
+    uint32_t next = 8u + 32u * static_cast<uint32_t>(elements.size());
+    std::vector<const std::string*> names;
+    for (size_t i = 0; i < elements.size(); ++i) {
+        std::optional<size_t> shared;
+        if (elements[i].kind != 0) {
+            for (size_t j = 0; j < i; ++j) {
+                if (elements[j].kind == elements[i].kind) {
+                    shared = j;
+                    break;
+                }
+            }
+        }
+        if (shared.has_value()) {
+            offsets.push_back(offsets[*shared]);
+        } else {
+            offsets.push_back(next);
+            next += static_cast<uint32_t>(elements[i].name.size()) + 1u;
+            names.push_back(&elements[i].name);
+        }
+    }
+
+    std::vector<size_t> order(elements.size());
+    for (size_t i = 0; i < elements.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const uint32_t ra = elements[a].row.value_or(UINT32_MAX);
+        const uint32_t rb = elements[b].row.value_or(UINT32_MAX);
+        if (ra != rb) return ra < rb;
+        return offsets[a] < offsets[b];
+    });
+
+    for (size_t idx : order) {
+        const auto& e = elements[idx];
+        const uint8_t used = static_cast<uint8_t>(e.usage << e.col);
+        const uint8_t rw = is_input ? used : static_cast<uint8_t>((~used) & 0x0Fu);
+        const uint8_t mask = static_cast<uint8_t>(((1u << e.cols) - 1u) << e.col);
+        push_u32(0u);
+        push_u32(offsets[idx]);
+        push_u32(e.index);
+        push_u32(SigSystemValue(e.kind));
+        push_u32(SigComponentType(e.comp));
+        push_u32(e.row.value_or(UINT32_MAX));
+        out.push_back(mask);
+        out.push_back(rw);
+        out.push_back(0u);
+        out.push_back(0u);
+        push_u32(0u);
+    }
+    for (const std::string* nm : names) {
+        out.insert(out.end(), nm->begin(), nm->end());
+        out.push_back(0u);
+    }
+    while ((out.size() % 4u) != 0u) out.push_back(0u);
+    return out;
+}
+
+std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
+    auto count_vectors = [](const std::vector<SigElement>& els) -> uint32_t {
+        uint32_t m = 0;
+        for (const auto& e : els) {
+            if (e.row.has_value()) m = std::max(m, *e.row + 1u);
+        }
+        return m;
+    };
+    const uint32_t in_vectors = count_vectors(p.inputs);
+    const uint32_t out_vectors = count_vectors(p.outputs);
+
+    std::vector<uint8_t> out;
+    auto push_u32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+
+    std::vector<uint8_t> strings = {0u};
+    uint32_t entry_name_off = 0;
+    if (!p.entry_name.empty()) {
+        entry_name_off = static_cast<uint32_t>(strings.size());
+        strings.insert(strings.end(), p.entry_name.begin(), p.entry_name.end());
+        strings.push_back(0u);
+    }
+
+    const uint32_t info_size = p.entry_name.empty() ? 48u : 52u;
+    push_u32(info_size);
+    std::array<uint8_t, 52> info{};
+    info[0] = p.flag ? 1u : 0u;
+    if (p.stage == 0u) {
+        for (const auto& e : p.inputs) {
+            if (e.interp == 6u || e.interp == 7u || e.kind == 12u) {
+                info[1] = 1u;
+                break;
+            }
+        }
+    }
+    const uint32_t wmin = p.wave_size.value_or(0u);
+    const uint32_t wmax = p.wave_size.value_or(UINT32_MAX);
+    std::memcpy(&info[16], &wmin, 4);
+    std::memcpy(&info[20], &wmax, 4);
+    info[24] = p.stage;
+    info[28] = static_cast<uint8_t>(p.inputs.size());
+    info[29] = static_cast<uint8_t>(p.outputs.size());
+    info[31] = static_cast<uint8_t>(in_vectors);
+    info[32] = static_cast<uint8_t>(out_vectors);
+    for (size_t k = 0; k < 3; ++k) {
+        std::memcpy(&info[36 + 4 * k], &p.threads[k], 4);
+    }
+    if (!p.entry_name.empty()) {
+        std::memcpy(&info[48], &entry_name_off, 4);
+    }
+    out.insert(out.end(), info.begin(), info.begin() + info_size);
+
+    push_u32(static_cast<uint32_t>(p.bindings.size()));
+    if (!p.bindings.empty()) {
+        push_u32(24u);
+        for (const auto& b : p.bindings) {
+            push_u32(b.kind);
+            push_u32(b.space);
+            push_u32(b.reg);
+            push_u32(b.reg);
+            push_u32(b.dxil_kind);
+            push_u32(0u);
+        }
+    }
+
+    std::vector<uint32_t> indices;
+    struct ElemRec {
+        uint32_t name_off;
+        uint32_t index_idx;
+        uint8_t start;
+        uint8_t cols;
+        const SigElement* elem;
+    };
+    std::vector<ElemRec> elems;
+    auto add_elem = [&](const SigElement& e) {
+        uint32_t name_off = 0;
+        if (e.kind == 0) {
+            name_off = static_cast<uint32_t>(strings.size());
+            strings.insert(strings.end(), e.name.begin(), e.name.end());
+            strings.push_back(0u);
+        }
+        uint32_t idx_pos = UINT32_MAX;
+        for (size_t i = 0; i < indices.size(); ++i) {
+            if (indices[i] == e.index) {
+                idx_pos = static_cast<uint32_t>(i);
+                break;
+            }
+        }
+        if (idx_pos == UINT32_MAX) {
+            idx_pos = static_cast<uint32_t>(indices.size());
+            indices.push_back(e.index);
+        }
+        const uint8_t start = e.row.has_value() ? static_cast<uint8_t>(*e.row) : 0u;
+        const uint8_t alloc = e.row.has_value() ? static_cast<uint8_t>(0x40u | (e.col << 4)) : 0u;
+        elems.push_back({name_off, idx_pos, start, static_cast<uint8_t>(e.cols | alloc), &e});
+    };
+    for (const auto& e : p.inputs) add_elem(e);
+    for (const auto& e : p.outputs) add_elem(e);
+
+    while ((strings.size() % 4u) != 0u) strings.push_back(0u);
+    push_u32(static_cast<uint32_t>(strings.size()));
+    out.insert(out.end(), strings.begin(), strings.end());
+    push_u32(static_cast<uint32_t>(indices.size()));
+    for (uint32_t ix : indices) push_u32(ix);
+    if (!elems.empty()) {
+        push_u32(16u);
+        for (const auto& er : elems) {
+            push_u32(er.name_off);
+            push_u32(er.index_idx);
+            out.push_back(1u);
+            out.push_back(er.start);
+            out.push_back(er.cols);
+            out.push_back(er.elem->kind);
+            out.push_back(static_cast<uint8_t>(SigComponentType(er.elem->comp)));
+            out.push_back(er.elem->interp);
+            out.push_back(0u);
+            out.push_back(0u);
+        }
+    }
+
+    if (in_vectors > 0 && out_vectors > 0) {
+        auto scalars = [](const std::vector<SigElement>& els) -> uint32_t {
+            uint32_t m = 0;
+            for (const auto& e : els) {
+                if (e.row.has_value()) {
+                    m = std::max(m, *e.row * 4u + static_cast<uint32_t>(e.col + e.cols));
+                }
+            }
+            return m;
+        };
+        const uint32_t ni = scalars(p.inputs);
+        const uint32_t no = scalars(p.outputs);
+        const uint32_t per = (out_vectors * 4u + 31u) / 32u;
+        for (uint32_t i = 0; i < in_vectors * 4u; ++i) {
+            for (uint32_t k = 0; k < per; ++k) {
+                uint32_t bits = 0;
+                if (i < ni && no > 32u * k) {
+                    bits = std::min<uint32_t>(no - 32u * k, 32u);
+                }
+                const uint32_t mask = (bits == 32u) ? UINT32_MAX : ((1u << bits) - 1u);
+                push_u32(mask);
+            }
+        }
+    }
+
+    return out;
+}
+
+}  // namespace blackwall::dxil

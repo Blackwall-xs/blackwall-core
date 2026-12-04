@@ -1,4 +1,5 @@
-#include "scarlettx/loader/pe_mapper.h"
+#include "blackwall/loader/pe_mapper.h"
+#include "blackwall/loader/console_insn.h"
 
 #include "guest_modules.h"
 
@@ -15,7 +16,7 @@
 #include <windows.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -103,12 +104,18 @@ std::string& GuestShimDirectory() {
 bool IsHleShimFilename(const std::string& lower_name) {
     static const char* const kShims[] = {
         "xgameruntime.dll",
+        "xmem.dll",
         "d3d12_xs.dll",
         "xg_xs.dll",
         "acphal.dll",
+        "xapu.dll",
+        "chad.dll",
+        "xboxbvhbuilder.dll",
         "gameinput.dll",
         "xaudio2_9.dll",
+        "dstorage.dll",
         "dstorage_xs.dll",
+        "xcrdapi.dll",
         "bink2scarlett.dll",
         "amd_fidelityfx_loader_xbox.dll",
         "amd_fidelityfx_upscaler_xbox.dll",
@@ -138,10 +145,10 @@ HMODULE TryLoadGuestShimA(const char* name) {
         HMODULE mod = LoadLibraryA(candidate.string().c_str());
         const DWORD error = mod ? 0 : GetLastError();
         if (mod) {
-            std::fprintf(stderr, "[ScarlettX][loader] Redirected dynamic load '%s' -> '%s' (handle=%p)\n",
+            std::fprintf(stderr, "[Blackwall][loader] Redirected dynamic load '%s' -> '%s' (handle=%p)\n",
                          name, candidate.string().c_str(), static_cast<void*>(mod));
         } else {
-            std::fprintf(stderr, "[ScarlettX][loader] Redirected dynamic load '%s' -> '%s' FAILED (error %lu)\n",
+            std::fprintf(stderr, "[Blackwall][loader] Redirected dynamic load '%s' -> '%s' FAILED (error %lu)\n",
                          name, candidate.string().c_str(), error);
             SetLastError(error);
         }
@@ -563,7 +570,7 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
 
                     // (a.5) Isolate guest CRT atexit registrations and intercept dynamic
                     // LoadLibrary* calls so LOAD_LIBRARY_SEARCH_SYSTEM32 for xgameruntime.dll
-                    // resolves to ScarlettX's shim directory.
+                    // resolves to Blackwall's shim directory.
                     if (!resolved && !by_ordinal) {
                         const std::string target_lower = ToLowerAscii(target_dll);
                         if ((target_lower == "ucrtbase.dll" || target_lower == "msvcrt.dll") &&
@@ -690,6 +697,10 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     }
     FlushInstructionCache(GetCurrentProcess(), mapped_base_, size_of_image_);
 
+    // Install Zen 2 console CPU instruction emulator (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ)
+    // before executing guest TLS callbacks or entry point.
+    console_insn::InstallVectoredHandler();
+
     // 6. Execute TLS callbacks if present.
     if (options.run_tls_callbacks &&
         nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS) {
@@ -805,4 +816,4 @@ Status MappedPeImage::CallEntryPoint(int& out_exit_code) const {
     return Status::Ok();
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

@@ -4,7 +4,7 @@
 #include <iostream>
 #include <vector>
 
-#include "scarlettx/audio/xaudio2_abi.h"
+#include "blackwall/audio/xaudio2_abi.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -40,7 +40,7 @@ int main() {
 
     // 1. Float32 mono sine wave panned hard-left via output matrix
     XAUDIO2_WAVE_FORMAT fmt_f32{};
-    fmt_f32.FormatTag = SCARLETTX_WAVE_FORMAT_IEEE_FLOAT;
+    fmt_f32.FormatTag = BLACKWALL_WAVE_FORMAT_IEEE_FLOAT;
     fmt_f32.Channels = 1;
     fmt_f32.SampleRate = 48000;
     fmt_f32.BitsPerSample = 32;
@@ -102,7 +102,7 @@ int main() {
     SX_CHECK_EQ(decoded_ch, 1u);
 
     XAUDIO2_WAVE_FORMAT fmt_xma{};
-    fmt_xma.FormatTag = SCARLETTX_WAVE_FORMAT_XMA2;
+    fmt_xma.FormatTag = BLACKWALL_WAVE_FORMAT_XMA2;
     fmt_xma.Channels = 1;
     fmt_xma.SampleRate = 48000;
     fmt_xma.BitsPerSample = 16;
@@ -135,7 +135,7 @@ int main() {
     SX_CHECK(right_energy > 1.0f);
 
     // 4. Write deterministic WAV file
-    const auto wav_path = (std::filesystem::path(SCARLETTX_BINARY_DIR) / "test_xaudio2_mix.wav").string();
+    const auto wav_path = (std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_xaudio2_mix.wav").string();
     SX_CHECK_EQ(XAudio2WriteWavFile(wav_path.c_str(), 48000, 2, mixed.data(), kFrames), 0);
     SX_CHECK(std::filesystem::exists(wav_path));
     SX_CHECK_EQ(std::filesystem::file_size(wav_path), 44u + kFrames * 2u * sizeof(int16_t));
@@ -151,6 +151,38 @@ int main() {
     SX_CHECK_EQ(perf.TotalFramesMixed, kFrames);
     SX_CHECK_EQ(perf.TotalSourceVoiceCount, 2u);
     SX_CHECK_EQ(perf.ActiveSubmixVoiceCount, 1u);
+
+    // 6. Production 2048-byte XMA2 packet decoder (WMA Pro 512-sample frame + 256-sample flush)
+    {
+        auto put_bits = [](std::vector<uint8_t>& buf, size_t pos, uint32_t n, uint32_t val) {
+            for (uint32_t i = 0; i < n; ++i) {
+                if ((val >> (n - 1 - i)) & 1u) {
+                    const size_t p = pos + i;
+                    buf[p / 8] |= static_cast<uint8_t>(1u << (7u - (p % 8)));
+                }
+            }
+        };
+        std::vector<uint8_t> pkt(2048, 0);
+        // Packet header: frames=1 (bits 31..26), first_frame_bit=0, skip=0
+        put_bits(pkt, 0, 32, 1u << 26);
+        // Frame at bit 32: len=48 bits (15 bits), then zeros (fixed=0, subframe=512,
+        // postproc=0, drc=0, trim=0, fill=0, reserved=0, ch_transform=0, transmit_coefs=0).
+        put_bits(pkt, 32, 15, 48u);
+
+        std::vector<float> out_pcm(2048 * 2, 0.0f);
+        uint32_t dec_frames = 0;
+        uint16_t dec_ch = 0;
+        SX_CHECK_EQ(Xma2DecodePacket(pkt.data(), static_cast<uint32_t>(pkt.size()), out_pcm.data(),
+                                     static_cast<uint32_t>(out_pcm.size()), &dec_frames, &dec_ch),
+                    0);
+        SX_CHECK_EQ(dec_frames, 768u);
+        SX_CHECK_EQ(dec_ch, 2u);
+
+        // Short packet without 'XMA2' synthetic magic must fail cleanly.
+        std::vector<uint8_t> short_pkt(64, 0);
+        SX_CHECK(Xma2DecodePacket(short_pkt.data(), static_cast<uint32_t>(short_pkt.size()), out_pcm.data(),
+                                  static_cast<uint32_t>(out_pcm.size()), &dec_frames, &dec_ch) < 0);
+    }
 
     SX_CHECK_EQ(XAudio2DestroyVoice(src_sine), 0);
     SX_CHECK_EQ(XAudio2DestroyVoice(src_xma), 0);

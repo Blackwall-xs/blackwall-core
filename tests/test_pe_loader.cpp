@@ -4,7 +4,7 @@
 #include <filesystem>
 #include <iostream>
 
-#include "scarlettx/loader/pe_loader.h"
+#include "blackwall/loader/pe_loader.h"
 
 namespace {
 
@@ -18,13 +18,13 @@ std::string ToLower(std::string s) {
 }  // namespace
 
 int main() {
-    scarlettx::DllRedirectionTable redirects;
+    blackwall::DllRedirectionTable redirects;
     const std::filesystem::path rt_exe =
-        std::filesystem::path(SCARLETTX_BINARY_DIR) / "packages" / "rt_showcase" / "rt_showcase.exe";
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "packages" / "rt_showcase" / "rt_showcase.exe";
     SX_REQUIRE(std::filesystem::exists(rt_exe));
 
-    scarlettx::PeImageInfo info;
-    auto st = scarlettx::InspectPeFile(rt_exe.string(), redirects, info);
+    blackwall::PeImageInfo info;
+    auto st = blackwall::InspectPeFile(rt_exe.string(), redirects, info);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(info.is_pe64);
     SX_REQUIRE(!info.sections.empty());

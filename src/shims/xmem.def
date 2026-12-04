@@ -1,0 +1,16 @@
+LIBRARY xmem
+EXPORTS
+    XMemAlloc=BwXMemAlloc
+    XMemFree=BwXMemFree
+    XMemAllocDefault=BwXMemAllocDefault
+    XMemFreeDefault=BwXMemFreeDefault
+    XMemVirtualAlloc=BwXMemVirtualAlloc
+    XMemVirtualFree=BwXMemVirtualFree
+    XMemAllocatePhysicalPages=BwXMemAllocatePhysicalPages
+    XMemFreePhysicalPages=BwXMemFreePhysicalPages
+    XMemMapPhysicalPages=BwXMemMapPhysicalPages
+    XMemMapPhysicalPagesScatter=BwXMemMapPhysicalPagesScatter
+    XMemVirtualQuery=BwXMemVirtualQuery
+    XMemGetWorkingSetStatistics=BwXMemGetWorkingSetStatistics
+    XMemTransferMemory=BwXMemTransferMemory
+    XMemIsToolsMemAvailable=BwXMemIsToolsMemAvailable

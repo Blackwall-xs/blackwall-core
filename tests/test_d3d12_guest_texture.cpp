@@ -3,8 +3,8 @@
 // console layout straight to that address; the data must reach the host
 // texture, and later writes must be picked up again. Everything goes through
 // the Xbox-facing COM proxies, as a guest would call them.
-#include "scarlettx/gpu/d3d12_xs_abi.h"
-#include "scarlettx/gpu/xg_layout.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/xg_layout.h"
 #include "sx_check.h"
 
 #include <windows.h>
@@ -18,14 +18,14 @@
 #include <memory>
 #include <vector>
 
-namespace xg = scarlettx::gpu::xg;
+namespace xg = blackwall::gpu::xg;
 
 namespace {
 
 template <typename... Args>
 intptr_t Call(void* object, int slot, Args... args) {
     void** vtable = *reinterpret_cast<void***>(object);
-    using Fn = intptr_t (SCARLETTX_GDK_CALLBACK*)(void*, Args...);
+    using Fn = intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, Args...);
     return reinterpret_cast<Fn>(vtable[slot])(object, args...);
 }
 
@@ -145,7 +145,7 @@ void ReadBackAndCompare(Context& c, const std::vector<Mip>& mips, bool first_pas
 
 int main() {
     // Select the guest-facing proxies (also set by CTest for this test).
-    _putenv_s("SCARLETTX_REAL_TITLE", "1");
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
 
     Context c;
     D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};

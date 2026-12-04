@@ -2,7 +2,7 @@
 #include <iostream>
 #include <string>
 
-#include "scarlettx/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
 
 int main() {
     if (XGameRuntimeInitialize() != 0) {
@@ -43,11 +43,11 @@ int main() {
               << " DXR_Tier=" << caps.RaytracingTier << "\n";
 
     uint32_t frames = 2;
-    if (const char* env_frames = std::getenv("SCARLETTX_MAX_FRAMES")) {
+    if (const char* env_frames = std::getenv("BLACKWALL_MAX_FRAMES")) {
         frames = static_cast<uint32_t>(std::strtoul(env_frames, nullptr, 10));
         if (frames == 0) frames = 1;
     }
-    const char* raster_dump = std::getenv("SCARLETTX_RASTER_DUMP");
+    const char* raster_dump = std::getenv("BLACKWALL_RASTER_DUMP");
 
     uint64_t first_hash = 0;
     for (uint32_t f = 0; f < frames; ++f) {

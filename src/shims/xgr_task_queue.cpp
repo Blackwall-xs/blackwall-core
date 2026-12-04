@@ -972,7 +972,7 @@ XGameResult InvokeProvider(AsyncState* s, XAsyncOp op, const XAsyncProviderData*
     return hr;
 }
 
-void SCARLETTX_GDK_CALLBACK AsyncCompletionCallback(void* context, bool /*canceled*/) {
+void BLACKWALL_GDK_CALLBACK AsyncCompletionCallback(void* context, bool /*canceled*/) {
     auto* s = static_cast<AsyncState*>(context);
     XAsyncBlock* block = s->data.async;
     XAsyncCompletionRoutine* callback = block->callback;
@@ -1040,7 +1040,7 @@ void CompleteState(AsyncState* s, XGameResult result, size_t required_size) {
     }
 }
 
-void SCARLETTX_GDK_CALLBACK AsyncWorkCallback(void* context, bool canceled) {
+void BLACKWALL_GDK_CALLBACK AsyncWorkCallback(void* context, bool canceled) {
     auto* s = static_cast<AsyncState*>(context);
     {
         std::lock_guard<std::mutex> lock(s->mutex);
@@ -1061,7 +1061,7 @@ struct RunContext {
     std::atomic<int> state{0};  // 0 = not started, 1 = work started, 2 = canceled
 };
 
-XGameResult SCARLETTX_GDK_CALLBACK RunProvider(XAsyncOp op, const XAsyncProviderData* data) {
+XGameResult BLACKWALL_GDK_CALLBACK RunProvider(XAsyncOp op, const XAsyncProviderData* data) {
     auto* ctx = static_cast<RunContext*>(data->context);
     switch (op) {
         case XAsyncOp_DoWork: {
@@ -1282,9 +1282,9 @@ namespace xgr {
 namespace {
 
 using HleRef = std::shared_ptr<HleAsyncState>;
-const char kHleIdentity[] = "ScarlettX HLE async";
+const char kHleIdentity[] = "Blackwall HLE async";
 
-XGameResult SCARLETTX_GDK_CALLBACK HleProvider(XAsyncOp op, const XAsyncProviderData* data) {
+XGameResult BLACKWALL_GDK_CALLBACK HleProvider(XAsyncOp op, const XAsyncProviderData* data) {
     auto* ref = static_cast<HleRef*>(data->context);
     HleAsyncState* st = ref->get();
     switch (op) {

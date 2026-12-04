@@ -4,7 +4,7 @@
 #include <iostream>
 #include <string>
 
-#include "scarlettx/input/gameinput_abi.h"
+#include "blackwall/input/gameinput_abi.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \

@@ -1,4 +1,5 @@
-#include "scarlettx/audio/xaudio2_abi.h"
+#include "blackwall/audio/xaudio2_abi.h"
+#include "xma2_decoder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,7 +17,7 @@
 #endif
 
 // xaudio2_guest.cpp
-extern "C" int32_t ScarlettXGuestXAudio2Create(void** out, uint32_t flags, uint32_t processor);
+extern "C" int32_t BlackwallGuestXAudio2Create(void** out, uint32_t flags, uint32_t processor);
 
 namespace {
 
@@ -81,38 +82,54 @@ int32_t DecodeXma2Internal(
     uint32_t packet_bytes,
     std::vector<float>& out_pcm,
     uint32_t& out_frames,
-    uint16_t& out_channels) {
-    if (!packet_data || packet_bytes < sizeof(XMA2_PACKET_HEADER)) {
+    uint16_t& out_channels,
+    uint16_t hint_channels = 2,
+    uint32_t hint_rate = 48000) {
+    if (!packet_data || packet_bytes < 4) {
         return kE_INVALIDARG;
     }
-    XMA2_PACKET_HEADER hdr{};
-    std::memcpy(&hdr, packet_data, sizeof(hdr));
-    if (hdr.Magic != 0x32414D58u || hdr.Channels == 0 || hdr.Channels > 8 || hdr.SampleCount == 0) {
-        return kE_INVALIDARG;
-    }
+    if (packet_bytes >= sizeof(XMA2_PACKET_HEADER)) {
+        XMA2_PACKET_HEADER hdr{};
+        std::memcpy(&hdr, packet_data, sizeof(hdr));
+        if (hdr.Magic == 0x32414D58u) {
+            if (hdr.Channels == 0 || hdr.Channels > 8 || hdr.SampleCount == 0) {
+                return kE_INVALIDARG;
+            }
+            const uint32_t total_samples = hdr.SampleCount * hdr.Channels;
+            const uint32_t payload_bytes = packet_bytes - static_cast<uint32_t>(sizeof(hdr));
+            if (payload_bytes < total_samples) {
+                return kE_INVALIDARG;
+            }
 
-    const uint32_t total_samples = hdr.SampleCount * hdr.Channels;
-    const uint32_t payload_bytes = packet_bytes - static_cast<uint32_t>(sizeof(hdr));
-    if (payload_bytes < total_samples) {
-        return kE_INVALIDARG;
-    }
+            // DPCM-style deterministic XMA2 test packet decoder (8-bit signed delta * StepSize).
+            out_pcm.resize(total_samples);
+            const int8_t* deltas = reinterpret_cast<const int8_t*>(packet_data + sizeof(hdr));
+            std::vector<int32_t> acc(hdr.Channels, hdr.InitialSample);
+            const int32_t step = hdr.StepSize > 0 ? hdr.StepSize : 64;
 
-    // DPCM-style deterministic XMA2 test packet decoder (8-bit signed delta * StepSize).
-    out_pcm.resize(total_samples);
-    const int8_t* deltas = reinterpret_cast<const int8_t*>(packet_data + sizeof(hdr));
-    std::vector<int32_t> acc(hdr.Channels, hdr.InitialSample);
-    const int32_t step = hdr.StepSize > 0 ? hdr.StepSize : 64;
+            for (uint32_t f = 0; f < hdr.SampleCount; ++f) {
+                for (uint16_t ch = 0; ch < hdr.Channels; ++ch) {
+                    const uint32_t idx = f * hdr.Channels + ch;
+                    acc[ch] = std::clamp(acc[ch] + static_cast<int32_t>(deltas[idx]) * step, -32768, 32767);
+                    out_pcm[idx] = static_cast<float>(acc[ch]) / 32768.0f;
+                }
+            }
 
-    for (uint32_t f = 0; f < hdr.SampleCount; ++f) {
-        for (uint16_t ch = 0; ch < hdr.Channels; ++ch) {
-            const uint32_t idx = f * hdr.Channels + ch;
-            acc[ch] = std::clamp(acc[ch] + static_cast<int32_t>(deltas[idx]) * step, -32768, 32767);
-            out_pcm[idx] = static_cast<float>(acc[ch]) / 32768.0f;
+            out_frames = hdr.SampleCount;
+            out_channels = hdr.Channels;
+            return kS_OK;
         }
     }
 
-    out_frames = hdr.SampleCount;
-    out_channels = hdr.Channels;
+    // Production 2048-byte XMA2 packet stream (WMA Pro 512-sample MDCT frames).
+    if (packet_bytes < blackwall::xma2::kPacketBytes) {
+        return kE_INVALIDARG;
+    }
+    const uint16_t ch = (hint_channels >= 1 && hint_channels <= 2) ? hint_channels : 2;
+    if (!blackwall::xma2::DecodeXma2Packets(packet_data, packet_bytes, ch, hint_rate, out_pcm, out_frames)) {
+        return kE_FAIL;
+    }
+    out_channels = ch;
     return kS_OK;
 }
 
@@ -199,7 +216,7 @@ int32_t XAudio2CreateMasteringVoice(
     auto v = std::make_shared<VoiceObject>();
     v->engine_handle = engine;
     v->kind = VoiceKind::kMastering;
-    v->format.FormatTag = SCARLETTX_WAVE_FORMAT_IEEE_FLOAT;
+    v->format.FormatTag = BLACKWALL_WAVE_FORMAT_IEEE_FLOAT;
     v->format.Channels = static_cast<uint16_t>(ch);
     v->format.SampleRate = sr;
     v->format.BitsPerSample = 32;
@@ -227,7 +244,7 @@ int32_t XAudio2CreateSubmixVoice(
     auto v = std::make_shared<VoiceObject>();
     v->engine_handle = engine;
     v->kind = VoiceKind::kSubmix;
-    v->format.FormatTag = SCARLETTX_WAVE_FORMAT_IEEE_FLOAT;
+    v->format.FormatTag = BLACKWALL_WAVE_FORMAT_IEEE_FLOAT;
     v->format.Channels = static_cast<uint16_t>(input_channels);
     v->format.SampleRate = input_sample_rate;
     v->format.BitsPerSample = 32;
@@ -249,9 +266,9 @@ int32_t XAudio2CreateSourceVoice(
     if (!format || !out_voice || format->Channels == 0 || format->SampleRate == 0) {
         return kE_INVALIDARG;
     }
-    if (format->FormatTag != SCARLETTX_WAVE_FORMAT_PCM &&
-        format->FormatTag != SCARLETTX_WAVE_FORMAT_IEEE_FLOAT &&
-        format->FormatTag != SCARLETTX_WAVE_FORMAT_XMA2) {
+    if (format->FormatTag != BLACKWALL_WAVE_FORMAT_PCM &&
+        format->FormatTag != BLACKWALL_WAVE_FORMAT_IEEE_FLOAT &&
+        format->FormatTag != BLACKWALL_WAVE_FORMAT_XMA2) {
         return kE_NOTIMPL;
     }
 
@@ -317,12 +334,12 @@ int32_t XAudio2VoiceSubmitSourceBuffer(uint64_t voice, const XAUDIO2_BUFFER* buf
     qbuf.context = buffer->Context;
     qbuf.channels = v.format.Channels;
 
-    if (v.format.FormatTag == SCARLETTX_WAVE_FORMAT_IEEE_FLOAT) {
+    if (v.format.FormatTag == BLACKWALL_WAVE_FORMAT_IEEE_FLOAT) {
         const uint32_t sample_count = buffer->AudioBytes / sizeof(float);
         qbuf.frame_count = sample_count / v.format.Channels;
         qbuf.samples.resize(qbuf.frame_count * v.format.Channels);
         std::memcpy(qbuf.samples.data(), buffer->AudioData, qbuf.samples.size() * sizeof(float));
-    } else if (v.format.FormatTag == SCARLETTX_WAVE_FORMAT_PCM && v.format.BitsPerSample == 16) {
+    } else if (v.format.FormatTag == BLACKWALL_WAVE_FORMAT_PCM && v.format.BitsPerSample == 16) {
         const uint32_t sample_count = buffer->AudioBytes / sizeof(int16_t);
         qbuf.frame_count = sample_count / v.format.Channels;
         qbuf.samples.resize(qbuf.frame_count * v.format.Channels);
@@ -330,14 +347,16 @@ int32_t XAudio2VoiceSubmitSourceBuffer(uint64_t voice, const XAUDIO2_BUFFER* buf
         for (size_t i = 0; i < qbuf.samples.size(); ++i) {
             qbuf.samples[i] = static_cast<float>(pcm16[i]) / 32768.0f;
         }
-    } else if (v.format.FormatTag == SCARLETTX_WAVE_FORMAT_XMA2) {
+    } else if (v.format.FormatTag == BLACKWALL_WAVE_FORMAT_XMA2) {
         uint16_t decoded_ch = 0;
         int32_t hr = DecodeXma2Internal(
             buffer->AudioData,
             buffer->AudioBytes,
             qbuf.samples,
             qbuf.frame_count,
-            decoded_ch);
+            decoded_ch,
+            v.format.Channels,
+            v.format.SampleRate);
         if (hr < 0) return hr;
         qbuf.channels = decoded_ch;
     } else {
@@ -565,7 +584,7 @@ int32_t Xma2DecodePacket(
 
 int32_t XAudio2Create(void** ppXAudio2, uint32_t flags, uint32_t xaudio2_processor) {
     // Always guest-facing objects, never the host COM pointer.
-    return ScarlettXGuestXAudio2Create(ppXAudio2, flags, xaudio2_processor);
+    return BlackwallGuestXAudio2Create(ppXAudio2, flags, xaudio2_processor);
 }
 
 }  // extern "C"

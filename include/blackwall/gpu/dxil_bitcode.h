@@ -1,0 +1,307 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace blackwall::dxil {
+
+struct Ty {
+    uint32_t id = 0;
+    bool operator==(const Ty& o) const { return id == o.id; }
+    bool operator!=(const Ty& o) const { return id != o.id; }
+};
+
+struct V {
+    enum class Kind : uint8_t { Global, Func, Const, Inst };
+    Kind kind = Kind::Const;
+    uint32_t id = 0;
+
+    static V Global(uint32_t i) { return {Kind::Global, i}; }
+    static V Func(uint32_t i) { return {Kind::Func, i}; }
+    static V Const(uint32_t i) { return {Kind::Const, i}; }
+    static V Inst(uint32_t i) { return {Kind::Inst, i}; }
+
+    bool operator==(const V& o) const { return kind == o.kind && id == o.id; }
+    bool operator!=(const V& o) const { return !(*this == o); }
+};
+
+struct Md {
+    uint32_t id = 0;
+};
+
+enum class Bin : uint8_t {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    UDiv = 3,
+    SDiv = 4,
+    URem = 5,
+    Shl = 7,
+    LShr = 8,
+    AShr = 9,
+    And = 10,
+    Or = 11,
+    Xor = 12,
+};
+
+enum class Rmw : uint8_t {
+    Xchg = 0,
+    Add = 1,
+    Sub = 2,
+    And = 3,
+    Or = 5,
+    Xor = 6,
+    Max = 7,
+    Min = 8,
+    UMax = 9,
+    UMin = 10,
+};
+
+enum class Cast : uint8_t {
+    Trunc = 0,
+    ZExt = 1,
+    SExt = 2,
+    FpToUi = 3,
+    FpToSi = 4,
+    UiToFp = 5,
+    SiToFp = 6,
+    FpExt = 8,
+    Bitcast = 11,
+};
+
+namespace pred {
+inline constexpr uint8_t kFalse = 0;
+inline constexpr uint8_t kOeq = 1;
+inline constexpr uint8_t kOgt = 2;
+inline constexpr uint8_t kOge = 3;
+inline constexpr uint8_t kOlt = 4;
+inline constexpr uint8_t kOle = 5;
+inline constexpr uint8_t kOrd = 7;
+inline constexpr uint8_t kUno = 8;
+inline constexpr uint8_t kUeq = 9;
+inline constexpr uint8_t kUgt = 10;
+inline constexpr uint8_t kUge = 11;
+inline constexpr uint8_t kUlt = 12;
+inline constexpr uint8_t kUle = 13;
+inline constexpr uint8_t kUne = 14;
+inline constexpr uint8_t kTrue = 15;
+inline constexpr uint8_t kEq = 32;
+inline constexpr uint8_t kNe = 33;
+inline constexpr uint8_t kUgtI = 34;
+inline constexpr uint8_t kUgeI = 35;
+inline constexpr uint8_t kUltI = 36;
+inline constexpr uint8_t kUleI = 37;
+inline constexpr uint8_t kSgt = 38;
+inline constexpr uint8_t kSge = 39;
+inline constexpr uint8_t kSlt = 40;
+inline constexpr uint8_t kSle = 41;
+}  // namespace pred
+
+enum class Attr : uint8_t {
+    ReadNone = 1,
+    NoUnwind = 2,
+    ReadOnly = 3,
+    NoDuplicate = 4,
+};
+
+struct Term {
+    enum class Kind : uint8_t { Ret, Br, CondBr };
+    Kind kind = Kind::Ret;
+    V cond{};
+    size_t target = 0;
+    size_t false_target = 0;
+
+    static Term Ret() { return {Kind::Ret, {}, 0, 0}; }
+    static Term Br(size_t t) { return {Kind::Br, {}, t, 0}; }
+    static Term CondBr(V c, size_t t, size_t f) { return {Kind::CondBr, c, t, f}; }
+};
+
+class BitcodeModule {
+public:
+    Ty Void();
+    Ty Int(uint32_t bits);
+    Ty Float();
+    Ty Double();
+    Ty Ptr(Ty to, uint32_t space = 0);
+    Ty Array(uint32_t n, Ty elem);
+    Ty Struct(std::vector<Ty> fields);
+    Ty NamedStruct(const std::string& name, std::vector<Ty> fields);
+    Ty FuncTy(Ty ret, std::vector<Ty> params);
+
+    V IntConst(Ty ty, int64_t val);
+    V I32(uint32_t val);
+    V I8(uint8_t val);
+    V Bool(bool val);
+    V F32Bits(uint32_t bits);
+    V Undef(Ty ty);
+    V Aggregate(Ty ty, const std::vector<V>& fields);
+
+    V Function(const std::string& name, Ty ty, std::optional<Attr> attr, bool has_body);
+    V Global(const std::string& name, Ty ty, uint32_t space);
+    V ConstantGlobal(const std::string& name, V init);
+
+    size_t NewBlock();
+    Ty TypeOf(V v) const;
+
+    V EmitBin(size_t block, Bin op, V a, V b);
+    V EmitCast(size_t block, Cast op, V v, Ty to);
+    V EmitCmp(size_t block, uint8_t p, V a, V b);
+    V EmitSelect(size_t block, V cond, V t, V f);
+    V EmitExtract(size_t block, V agg, uint32_t idx);
+    V EmitCall(size_t block, V func, std::vector<V> args);
+    V EmitPhi(size_t block, Ty ty);
+    void SetPhi(V phi, std::vector<std::pair<V, size_t>> incoming);
+    V EmitElement(size_t block, V ptr, V index);
+    V EmitLoad(size_t block, V ptr);
+    void EmitStore(size_t block, V ptr, V val);
+    V EmitAtomic(size_t block, Rmw op, V ptr, V val);
+    V EmitCmpXchg(size_t block, V ptr, V expected, V desired);
+    void Terminate(size_t block, Term term);
+
+    Md MdStr(const std::string& s);
+    Md MdValue(V v);
+    Md MdNode(std::vector<std::optional<Md>> ops);
+    void NamedMd(const std::string& name, std::vector<Md> nodes);
+
+    /// Returns true if a named metadata node with the given name exists.
+    bool HasNamedMd(const std::string& name) const;
+
+    std::vector<uint8_t> Write() const;
+
+private:
+    struct TypeDef {
+        enum class Kind : uint8_t { Void, Int, Float, Double, Ptr, Struct, Array, Func };
+        Kind kind = Kind::Void;
+        uint32_t a = 0;
+        uint32_t b = 0;
+        std::optional<std::string> name;
+        std::vector<Ty> elems;
+        bool operator==(const TypeDef& o) const {
+            return kind == o.kind && a == o.a && b == o.b && name == o.name && elems == o.elems;
+        }
+    };
+
+    struct ConstDef {
+        enum class Kind : uint8_t { Int, Float, Undef, Aggregate };
+        Ty ty{};
+        Kind kind = Kind::Undef;
+        int64_t iv = 0;
+        uint32_t fv = 0;
+        std::vector<uint32_t> agg;
+        bool operator==(const ConstDef& o) const {
+            return ty == o.ty && kind == o.kind && iv == o.iv && fv == o.fv && agg == o.agg;
+        }
+    };
+
+    struct GlobalDef {
+        std::string name;
+        Ty ty{};
+        Ty ptr{};
+        uint32_t space = 0;
+        std::optional<uint32_t> init;
+    };
+
+    struct FuncDef {
+        std::string name;
+        Ty ty{};
+        std::optional<Attr> attr;
+        bool body = false;
+    };
+
+    struct InstDef {
+        enum class Kind : uint8_t {
+            Bin, Cast, Cmp, Select, Extract, Call, Phi, Gep, Load, Store, AtomicRmw, CmpXchg
+        };
+        Ty ty{};
+        Kind kind = Kind::Bin;
+        uint8_t sub = 0;
+        uint32_t u32 = 0;
+        Ty aux_ty{};
+        std::vector<V> args;
+        std::vector<std::pair<V, size_t>> phi_in;
+    };
+
+    struct BlockDef {
+        std::vector<uint32_t> phis;
+        std::vector<uint32_t> body;
+        std::optional<Term> term;
+    };
+
+    struct MdDef {
+        enum class Kind : uint8_t { Str, Value, Node };
+        Kind kind = Kind::Str;
+        std::string str;
+        Ty ty{};
+        V val{};
+        std::vector<std::optional<Md>> nodes;
+    };
+
+    Ty InternType(TypeDef def);
+    V InternConst(ConstDef def);
+    bool IsVoid(Ty t) const;
+    V PushInst(size_t block, InstDef inst);
+    std::vector<bool> ComputeLive() const;
+
+    std::vector<TypeDef> types_;
+    std::vector<ConstDef> consts_;
+    std::vector<GlobalDef> globals_;
+    std::vector<FuncDef> funcs_;
+    std::vector<InstDef> insts_;
+    std::vector<BlockDef> blocks_;
+    std::vector<MdDef> mds_;
+    std::vector<std::pair<std::string, std::vector<Md>>> named_mds_;
+};
+
+// Wraps LLVM 3.7 bitcode into a standard 24-byte DXIL program header chunk payload.
+std::vector<uint8_t> WrapDxilProgram(
+    uint16_t prog_type,
+    uint8_t sm_major,
+    uint8_t sm_minor,
+    uint32_t dxil_version,
+    const std::vector<uint8_t>& bitcode);
+
+struct SigElement {
+    std::string name;
+    uint32_t index = 0;
+    uint8_t kind = 0;    // 0 arbitrary, 1 vertex id, 3 position, 16 target
+    uint8_t comp = 9;    // 1 i1, 4 i32, 5 u32, 9 f32
+    uint8_t interp = 0;  // 0 none, 1 constant, 2 linear
+    std::optional<uint32_t> row;
+    uint8_t col = 0;
+    uint8_t cols = 4;
+    uint8_t usage = 0xF;
+};
+
+struct PsvBinding {
+    uint32_t kind = 0;       // 1 sampler, 2 CBV, 4 raw SRV, 7 raw UAV
+    uint32_t space = 0;
+    uint32_t reg = 0;
+    uint32_t dxil_kind = 0;  // 13 cbuffer, 14 sampler, 11 raw_buffer, etc.
+};
+
+struct PsvInfo {
+    uint8_t stage = 5;  // 0 PS, 1 VS, 2 GS, 3 HS, 4 DS, 5 CS, 13 MS
+    bool flag = false;  // VS: writes SV_Position; PS: writes depth
+    std::vector<SigElement> inputs;
+    std::vector<SigElement> outputs;
+    std::vector<PsvBinding> bindings;
+    std::array<uint32_t, 3> threads = {0, 0, 0};
+    std::optional<uint32_t> wave_size;
+    std::string entry_name;
+};
+
+// Builds an ISG1/OSG1 signature chunk payload.
+std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements, bool is_input);
+
+// Builds a PSV0 runtime info v2 chunk payload.
+std::vector<uint8_t> BuildPsv0Part(const PsvInfo& info);
+
+// Packages FourCC chunks into a valid DXBC container with the D3D12 MD5 digest.
+std::vector<uint8_t> BuildDxbcContainer(
+    const std::vector<std::pair<std::string, std::vector<uint8_t>>>& parts);
+
+}  // namespace blackwall::dxil

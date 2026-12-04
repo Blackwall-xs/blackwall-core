@@ -1,0 +1,22 @@
+LIBRARY XboxBvhBuilder
+EXPORTS
+    XboxBvhGetPrebuildInfo
+    XboxBvhBuildBlas
+    XboxBvhUpdateBlas
+    XboxBvhBuildTlas
+    XboxBvhGetStats
+    XboxBvhTraceSingleRay
+    XboxBvhDispatchRays
+    XboxBvhDestroy
+    ??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z=BwXboxBvhCtor
+    ??1XboxBvhBuilder@@QEAA@XZ=BwXboxBvhDtor
+    ?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z=BwXboxBvhSet64BitMortonCodes
+    ?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z=BwXboxBvhGetPrebuildInfoMangled
+    ?BuildRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@IPEBUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC@@@Z=BwXboxBvhBuildSingle
+    ?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z=BwXboxBvhBuildBatched2X
+    ?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z=BwXboxBvhCopyAs
+    ?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z=BwXboxBvhRehydrateBatched2X
+    ?RehydrateRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z=BwXboxBvhRehydrateBatchedX
+    ?RehydrateRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJPEAUID3D12Device11@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z=BwXboxBvhRehydrateX
+    ?ValidateRehydrateAccelerationStructureBuildDesc@XboxBvhBuilder@@QEAAJPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z=BwXboxBvhValidateRehydrate
+    ?CpuValidateResultX@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z=BwXboxBvhCpuValidateResultX

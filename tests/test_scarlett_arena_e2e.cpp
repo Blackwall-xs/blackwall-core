@@ -8,11 +8,11 @@
 #include <string>
 #include <vector>
 
-#include "scarlettx/audio/xaudio2_abi.h"
-#include "scarlettx/gpu/d3d12_xs_abi.h"
-#include "scarlettx/io/dstorage_abi.h"
-#include "scarlettx/loader/xvd_container.h"
-#include "scarlettx/runtime/emulator.h"
+#include "blackwall/audio/xaudio2_abi.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/io/dstorage_abi.h"
+#include "blackwall/loader/xvd_container.h"
+#include "blackwall/runtime/emulator.h"
 #include "synthetic_games/scarlett_arena/arena_assets.h"
 
 namespace {
@@ -105,7 +105,7 @@ void SetEnv(const char* name, const std::string& val) {
 }  // namespace
 
 int main() {
-    const std::filesystem::path bin_dir = SCARLETTX_BINARY_DIR;
+    const std::filesystem::path bin_dir = BLACKWALL_BINARY_DIR;
     const std::filesystem::path pkg_dir = bin_dir / "packages" / "scarlett_arena";
     const std::filesystem::path xvd_path = pkg_dir / "arena_assets.xvd";
     const std::filesystem::path inproc_frame0 = bin_dir / "arena_inproc_frame0.ppm";
@@ -144,7 +144,7 @@ int main() {
                                     &comp_size) == 0);
     compressed.resize(comp_size);
 
-    std::vector<uint8_t> xvd_image = scarlettx::XvdContainer::BuildSyntheticXvd(compressed);
+    std::vector<uint8_t> xvd_image = blackwall::XvdContainer::BuildSyntheticXvd(compressed);
     SX_CHECK(!xvd_image.empty());
     {
         std::ofstream out(xvd_path, std::ios::binary);
@@ -154,12 +154,12 @@ int main() {
     SX_CHECK(std::filesystem::exists(xvd_path));
 
     // 2. Boot scarlett_arena through the IN-PROCESS PE64 mapper with forced relocation.
-    SetEnv("SCARLETTX_ARENA_XVD", xvd_path.string());
-    SetEnv("SCARLETTX_ARENA_BUNDLE_SIZE", std::to_string(raw_bundle.size()));
-    SetEnv("SCARLETTX_ARENA_LAST_FRAME", inproc_frame3.string());
-    SetEnv("SCARLETTX_ARENA_WAV", inproc_wav.string());
+    SetEnv("BLACKWALL_ARENA_XVD", xvd_path.string());
+    SetEnv("BLACKWALL_ARENA_BUNDLE_SIZE", std::to_string(raw_bundle.size()));
+    SetEnv("BLACKWALL_ARENA_LAST_FRAME", inproc_frame3.string());
+    SetEnv("BLACKWALL_ARENA_WAV", inproc_wav.string());
 
-    scarlettx::EmulatorConfig inproc_cfg{};
+    blackwall::EmulatorConfig inproc_cfg{};
     inproc_cfg.headless = true;
     inproc_cfg.prefer_warp = true;
     inproc_cfg.in_process = true;
@@ -167,7 +167,7 @@ int main() {
     inproc_cfg.in_process_entry = "ScarlettGuestMain";
     inproc_cfg.rt_dump_path = inproc_frame0.string();
 
-    scarlettx::Emulator emu(inproc_cfg);
+    blackwall::Emulator emu(inproc_cfg);
     auto st = emu.BootPackage(pkg_dir.string());
     if (!st.ok()) {
         std::cerr << "[FAIL] In-process boot failed: " << st.message << "\n";
@@ -188,10 +188,10 @@ int main() {
     }
 
     // 3. Boot scarlett_arena as a child process and verify byte-identical RT output.
-    SetEnv("SCARLETTX_ARENA_LAST_FRAME", proc_frame3.string());
-    SetEnv("SCARLETTX_ARENA_WAV", "");
+    SetEnv("BLACKWALL_ARENA_LAST_FRAME", proc_frame3.string());
+    SetEnv("BLACKWALL_ARENA_WAV", "");
 
-    scarlettx::EmulatorConfig proc_cfg{};
+    blackwall::EmulatorConfig proc_cfg{};
     proc_cfg.headless = true;
     proc_cfg.prefer_warp = true;
     proc_cfg.in_process = false;
@@ -200,7 +200,7 @@ int main() {
     std::error_code ec;
     std::filesystem::remove(proc_frame0, ec);
 
-    scarlettx::Emulator emu_proc(proc_cfg);
+    blackwall::Emulator emu_proc(proc_cfg);
     auto st2 = emu_proc.BootPackage(pkg_dir.string());
     if (!st2.ok()) {
         std::cerr << "[FAIL] Child-process boot failed: " << st2.message << "\n";

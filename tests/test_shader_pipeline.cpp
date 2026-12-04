@@ -1,5 +1,11 @@
-#include "scarlettx/gpu/d3d12_xs_abi.h"
-#include "scarlettx/gpu/shader_ir.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/rdna2_isa.h"
+#include "blackwall/gpu/rdna2_native.h"
+#include "blackwall/gpu/rdna2_ir.h"
+#include "blackwall/gpu/rdna2_lifter.h"
+#include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/dxil_validator.h"
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -55,7 +61,7 @@ std::vector<uint8_t> BuildSyntheticDxbc(
 }  // namespace
 
 int main() {
-    using namespace scarlettx;
+    using namespace blackwall;
 
     // 1. Synthetic DXIL raytracing library with Xbox private chunks + embedded root signature
     {
@@ -105,7 +111,7 @@ int main() {
         ShaderTranslationResult tr{};
         Status st = TranslateXboxShaderToPc(rdna2, tr);
         SX_CHECK(!st.ok());
-        SX_CHECK(st.code == StatusCode::UnsupportedFormat);
+        SX_CHECK(st.code == StatusCode::ShaderError);
     }
 
     // 3. ShaderCache hit/miss tracking
@@ -201,7 +207,7 @@ int main() {
     SX_CHECK(gfx_pso1 != 0 && gfx_pso2 != 0 && gfx_pso1 != gfx_pso2);
 
     // Render using the custom Graphics PSO and verify deterministic pixel hash
-    const std::string ppm_path = std::string(SCARLETTX_BINARY_DIR) + "/shader_pso_frame.ppm";
+    const std::string ppm_path = std::string(BLACKWALL_BINARY_DIR) + "/shader_pso_frame.ppm";
     uint64_t hash1 = 0, hash2 = 0;
     SX_CHECK(D3D12XboxRenderWithPipelineState(dev, gfx_pso1, 128, 128, 3, ppm_path.c_str(), &hash1) == 0);
     SX_CHECK(D3D12XboxRenderWithPipelineState(dev, gfx_pso2, 128, 128, 3, nullptr, &hash2) == 0);
@@ -263,6 +269,519 @@ int main() {
     SX_CHECK(D3D12XboxDestroyRootSignature(dev, gfx_rs) == 0);
     SX_CHECK(D3D12XboxDestroyRootSignature(dev, cs_rs) == 0);
     SX_CHECK(D3D12XboxDestroyDevice(dev) == 0);
+
+    // 5. Tier 3 Stage 1: RDNA2 / GFX10 control-flow-following ISA decoder
+    {
+        auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+        };
+        // Program:
+        //   0x00: s_mov_b32 s0, 0xFF (literal) -> 2 words (8 bytes): SOP1 op=3, sdst=0, ssrc0=0xFF
+        //   0x08: s_cbranch_scc1 +1 (skip 1 dword -> target 0x10) -> SOPP op=5
+        //   0x0C: v_mov_b32 v0, v1 -> VOP1 op=1
+        //   0x10: exp (2 words) -> EXP (0x3E << 26)
+        //   0x18: s_endpgm -> SOPP op=1
+        //   0x1C: trailing constant data (0xDEADBEEF) — unreachable, must not be decoded.
+        std::vector<uint8_t> code;
+        push_u32(code, (0x17Du << 23) | (0u << 16) | (3u << 8) | 0xFFu);  // s_mov_b32 s0, lit
+        push_u32(code, 0x12345678u);                                      // literal
+        push_u32(code, (0x17Fu << 23) | (5u << 16) | 1u);                 // s_cbranch_scc1 +1 -> 0x10
+        push_u32(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 0x101u);  // v_mov_b32 v0, v1
+        push_u32(code, (0x3Eu << 26));                                    // exp word 0
+        push_u32(code, 0u);                                               // exp word 1
+        push_u32(code, (0x17Fu << 23) | (1u << 16));                      // s_endpgm
+        push_u32(code, 0xDEADBEEFu);                                      // trailing data
+
+        std::vector<blackwall::rdna2::Instruction> insts;
+        SX_CHECK(blackwall::rdna2::DecodeProgram(code.data(), code.size(), insts).ok());
+        SX_CHECK(insts.size() == 5);
+        SX_CHECK(insts[0].encoding == blackwall::rdna2::Encoding::Sop1 && insts[0].words.size() == 2 &&
+                 insts[0].words[1] == 0x12345678u);
+        SX_CHECK(insts[1].encoding == blackwall::rdna2::Encoding::Sopp);
+        SX_CHECK(insts[2].encoding == blackwall::rdna2::Encoding::Vop1);
+        SX_CHECK(insts[3].encoding == blackwall::rdna2::Encoding::Exp && insts[3].words.size() == 2);
+        SX_CHECK(insts[4].encoding == blackwall::rdna2::Encoding::Sopp &&
+                 std::string(insts[4].name ? insts[4].name : "") == "s_endpgm");
+
+        // Out-of-bounds branch target must fail cleanly.
+        std::vector<uint8_t> bad_branch;
+        push_u32(bad_branch, (0x17Fu << 23) | (2u << 16) | 100u);  // s_branch +100
+        SX_CHECK(!blackwall::rdna2::DecodeProgram(bad_branch.data(), bad_branch.size(), insts).ok());
+    }
+
+    // 6. Tier 3 Stage 2: RDNA2 / GFX10 operand & field decoding
+    {
+        using namespace blackwall::rdna2;
+        auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+        };
+
+        std::vector<uint8_t> code;
+        // 0x00: s_mov_b32 s3, 0xCAFEBABE (SOP1 op=3, sdst=3, ssrc0=255)
+        push_u32(code, (0x17Du << 23) | (3u << 16) | (3u << 8) | 0xFFu);
+        push_u32(code, 0xCAFEBABEu);
+        // 0x08: s_load_dwordx4 s[8:11], s[4:5], 0x40 (SMEM: 0x3D << 26, op=2, glc=1(16), sdata=8(6), sbase=2(4>>1))
+        push_u32(code, (0x3Du << 26) | (2u << 18) | (1u << 16) | (8u << 6) | 2u);
+        push_u32(code, (125u << 25) | 0x40u);  // soffset=null(125), offset=0x40
+        // 0x10: v_add_nc_u32 v2, v0, v1 (VOP2 op=0x25: (0x25<<25)|(2<<17)|(1<<9)|0x100)
+        push_u32(code, (0x25u << 25) | (2u << 17) | (1u << 9) | 0x100u);
+        // 0x14: v_fma_f32 v5, s0, v1, v2 (VOP3: 0x35 << 26, op=0x14B << 16, vdst=5, clamp=1(15))
+        push_u32(code, (0x35u << 26) | (0x14Bu << 16) | (1u << 15) | 5u);
+        push_u32(code, (258u << 18) | (257u << 9) | 0u);  // src0=s0(0), src1=v1(257), src2=v2(258)
+        // 0x1C: exp mrt0, v10, v11, off, off done vm (EXP: 0x3E<<26, target=0, en=0b0011, done=1(11), vm=1(12))
+        push_u32(code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x3u);
+        push_u32(code, (11u << 8) | 10u);
+        // 0x24: s_endpgm
+        push_u32(code, (0x17Fu << 23) | (1u << 16));
+
+        std::vector<Instruction> insts;
+        SX_CHECK(DecodeProgram(code.data(), code.size(), insts).ok());
+        SX_CHECK(insts.size() == 6);
+
+        // Check SOP1 literal
+        {
+            auto f = DecodeFields(insts[0], 32);
+            SX_CHECK(std::holds_alternative<SopFields>(f));
+            const auto& sop = std::get<SopFields>(f);
+            SX_CHECK(sop.dst.has_value() && sop.dst->kind == Operand::Kind::Scalar && sop.dst->code == 3);
+            SX_CHECK(sop.src.size() == 1 && sop.src[0].kind == Operand::Kind::Literal &&
+                     sop.src[0].literal == 0xCAFEBABEu);
+        }
+        // Check SMEM s_load_dwordx4
+        {
+            auto f = DecodeFields(insts[1], 32);
+            SX_CHECK(std::holds_alternative<SmemFields>(f));
+            const auto& smem = std::get<SmemFields>(f);
+            SX_CHECK(smem.data.has_value() && smem.data->kind == Operand::Kind::Scalar &&
+                     smem.data->code == 8 && smem.data->dwords == 4);
+            SX_CHECK(smem.base.kind == Operand::Kind::Scalar && smem.base.code == 4 && smem.base.dwords == 2);
+            SX_CHECK(smem.offset == 0x40);
+            SX_CHECK(smem.soffset.kind == Operand::Kind::Scalar && smem.soffset.code == kOperandNull);
+            SX_CHECK(smem.cache.glc);
+        }
+        // Check VOP2 v_add_nc_u32
+        {
+            auto f = DecodeFields(insts[2], 32);
+            SX_CHECK(std::holds_alternative<ValuFields>(f));
+            const auto& valu = std::get<ValuFields>(f);
+            SX_CHECK(valu.dst.has_value() && valu.dst->kind == Operand::Kind::Vector && valu.dst->code == 2);
+            SX_CHECK(valu.src.size() == 2);
+            SX_CHECK(valu.src[0].kind == Operand::Kind::Vector && valu.src[0].code == 0);
+            SX_CHECK(valu.src[1].kind == Operand::Kind::Vector && valu.src[1].code == 1);
+        }
+        // Check VOP3 v_fma_f32
+        {
+            auto f = DecodeFields(insts[3], 32);
+            SX_CHECK(std::holds_alternative<ValuFields>(f));
+            const auto& valu = std::get<ValuFields>(f);
+            SX_CHECK(valu.clamp);
+            SX_CHECK(valu.dst.has_value() && valu.dst->kind == Operand::Kind::Vector && valu.dst->code == 5);
+            SX_CHECK(valu.src.size() == 3);
+            SX_CHECK(valu.src[0].kind == Operand::Kind::Scalar && valu.src[0].code == 0);
+            SX_CHECK(valu.src[1].kind == Operand::Kind::Vector && valu.src[1].code == 1);
+            SX_CHECK(valu.src[2].kind == Operand::Kind::Vector && valu.src[2].code == 2);
+        }
+        // Check EXP
+        {
+            auto f = DecodeFields(insts[4], 32);
+            SX_CHECK(std::holds_alternative<ExpFields>(f));
+            const auto& exp = std::get<ExpFields>(f);
+            SX_CHECK(exp.target == 0 && exp.done && exp.vm && !exp.compr);
+            SX_CHECK(exp.src[0].has_value() && exp.src[0]->code == 10);
+            SX_CHECK(exp.src[1].has_value() && exp.src[1]->code == 11);
+            SX_CHECK(!exp.src[2].has_value() && !exp.src[3].has_value());
+        }
+        // Check SOPP s_endpgm
+        {
+            auto f = DecodeFields(insts[5], 32);
+            SX_CHECK(std::holds_alternative<SoppFields>(f));
+            SX_CHECK(std::get<SoppFields>(f).imm == 0);
+        }
+    }
+
+    // 7. Tier 3 Stage 2: XDAT & FSPX container inspection
+    {
+        auto append_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        // Build a synthetic FSPX blob (kind=0 reg header + kind=6 native code)
+        std::vector<uint8_t> fspx;
+        fspx.insert(fspx.end(), {'F', 'S', 'P', 'X'});
+        append_u32(fspx, 1);    // version
+        append_u32(fspx, 2);    // entry_count
+        append_u32(fspx, 0);    // size
+        // Entry 0: kind=0, offset=48, size=28, 0
+        append_u32(fspx, 0); append_u32(fspx, 48); append_u32(fspx, 28); append_u32(fspx, 0);
+        // Entry 1: kind=6 (GFX10 code), offset=76, size=4, 0
+        append_u32(fspx, 6); append_u32(fspx, 76); append_u32(fspx, 4); append_u32(fspx, 0);
+        fspx.resize(76, 0);
+        append_u32(fspx, (0x17Fu << 23) | (1u << 16));  // s_endpgm
+
+        blackwall::ShaderModuleInfo fspx_info;
+        SX_CHECK(blackwall::InspectShaderContainer(fspx, fspx_info).ok());
+        SX_CHECK(fspx_info.kind == blackwall::ShaderContainerKind::ScarlettRdna2);
+        SX_CHECK(fspx_info.stage == blackwall::ShaderStage::Compute);
+        SX_CHECK(fspx_info.native_code_offset == 76);
+        SX_CHECK(fspx_info.native_code_size == 4);
+
+        // Build a synthetic DXIL chunk with an XDAT table (1 entry)
+        std::vector<uint8_t> dxil_part;
+        append_u32(dxil_part, (5u << 16) | 0x65u);  // cs_6_5
+        append_u32(dxil_part, 16);                  // size in dwords
+        dxil_part.insert(dxil_part.end(), {'D', 'X', 'I', 'L'});
+        append_u32(dxil_part, 0x105u);              // dxil version
+        append_u32(dxil_part, 32);                  // bitcode offset
+        append_u32(dxil_part, 4);                   // bitcode size
+        dxil_part.insert(dxil_part.end(), {'X', 'D', 'A', 'T'});
+        append_u32(dxil_part, 1);                   // 1 XDAT entry
+        append_u32(dxil_part, 0x24u);               // reserved
+        append_u32(dxil_part, 0x0Cu);               // kind = unpacked native
+        append_u32(dxil_part, 48);                  // offset
+        append_u32(dxil_part, 16);                  // size
+        dxil_part.resize(64, 0);
+
+        auto xdat_dxbc = BuildSyntheticDxbc({{"DXIL", dxil_part}});
+        blackwall::ShaderModuleInfo xdat_info;
+        SX_CHECK(blackwall::InspectShaderContainer(xdat_dxbc, xdat_info).ok());
+        SX_CHECK(xdat_info.kind == blackwall::ShaderContainerKind::Dxil);
+        SX_CHECK(xdat_info.stage == blackwall::ShaderStage::Compute);
+        SX_CHECK(xdat_info.has_xdat);
+        SX_CHECK(xdat_info.has_xbox_private_chunks);
+        SX_CHECK(xdat_info.xdat_entry_count == 1);
+    }
+
+    // 8. Tier 3 Stage 3A: InflateZlib + XBCH + FSSM native program extraction
+    {
+        using namespace blackwall::rdna2;
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_u64 = [&](std::vector<uint8_t>& b, uint64_t v) {
+            push_u32(b, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+            push_u32(b, static_cast<uint32_t>(v >> 32));
+        };
+
+        // Build minimal FSSM payload with a Compute stage (slot 0x60 -> record at 0x68)
+        std::vector<uint8_t> fssm;
+        fssm.insert(fssm.end(), {'F', 'S', 'S', 'M'});
+        push_u32(fssm, 0x101u);  // version
+        const uint64_t payload_start = 0x10u;
+        const uint64_t rec_off = 0x68u;
+        const uint64_t code_off = rec_off + 0x54u + 0x34u;
+        const uint64_t payload_size = code_off + 4u;
+        push_u64(fssm, payload_size);
+        fssm.resize(static_cast<size_t>(payload_start + payload_size), 0);
+
+        auto write_u64_at = [&](size_t pos, uint64_t v) {
+            for (int i = 0; i < 8; ++i) fssm[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+        auto write_u32_at = [&](size_t pos, uint32_t v) {
+            for (int i = 0; i < 4; ++i) fssm[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+
+        // Mark unused slots as 0xDEADBEEFDEADBEEF, CS slot (0x60) -> rec_off
+        const uint64_t kAbsent = 0xDEADBEEFDEADBEEFULL;
+        for (size_t s : {size_t{0x08}, size_t{0x10}, size_t{0x18}, size_t{0x20},
+                        size_t{0x28}, size_t{0x30}, size_t{0x48}}) {
+            write_u64_at(payload_start + s, kAbsent);
+        }
+        write_u64_at(payload_start + 0x60, rec_off);
+
+        // Record at payload_start + rec_off: code_off, code_size=4, flags=wave32(1<<5), regs=16 vgprs
+        write_u64_at(payload_start + rec_off + 0x00, code_off);
+        write_u64_at(payload_start + rec_off + 0x08, 4u);
+        write_u32_at(payload_start + rec_off + 0x14, 1u << 5);  // wave32
+        write_u32_at(payload_start + rec_off + 0x50, 16u);      // 16 vgprs
+        // CS threads: (8, 8, 1)
+        write_u32_at(payload_start + rec_off + 0x54 + 0x28, 8u);
+        write_u32_at(payload_start + rec_off + 0x54 + 0x2C, 8u);
+        write_u32_at(payload_start + rec_off + 0x54 + 0x30, 1u);
+        // Code: s_endpgm
+        write_u32_at(payload_start + code_off, (0x17Fu << 23) | (1u << 16));
+
+        // Wrap FSSM in a valid zlib stored-block stream (RFC 1950 + RFC 1951 BTYPE=00)
+        std::vector<uint8_t> zlib_stream;
+        zlib_stream.push_back(0x78u);  // CMF (deflate, 32K window)
+        zlib_stream.push_back(0x01u);  // FLG (no dict, FCHECK valid: 0x7801 % 31 == 0)
+        zlib_stream.push_back(0x01u);  // BFINAL=1, BTYPE=00 (stored)
+        const uint16_t len = static_cast<uint16_t>(fssm.size());
+        const uint16_t nlen = static_cast<uint16_t>(len ^ 0xFFFFu);
+        zlib_stream.push_back(static_cast<uint8_t>(len & 0xFFu));
+        zlib_stream.push_back(static_cast<uint8_t>(len >> 8));
+        zlib_stream.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+        zlib_stream.push_back(static_cast<uint8_t>(nlen >> 8));
+        zlib_stream.insert(zlib_stream.end(), fssm.begin(), fssm.end());
+        push_u32(zlib_stream, 0u);  // Adler-32 trailer
+
+        // Wrap zlib stream in XBCH v3 inside a DXIL part with XDAT kind=0x0D
+        std::vector<uint8_t> xbch;
+        xbch.insert(xbch.end(), {'X', 'B', 'C', 'H'});
+        push_u32(xbch, 3u);
+        push_u64(xbch, zlib_stream.size());
+        push_u64(xbch, fssm.size());
+        xbch.insert(xbch.end(), zlib_stream.begin(), zlib_stream.end());
+
+        std::vector<uint8_t> part(0x30u, 0u);
+        part[0x18] = 'X'; part[0x19] = 'D'; part[0x1A] = 'A'; part[0x1B] = 'T';
+        auto part_u32 = [&](size_t pos, uint32_t v) {
+            for (int i = 0; i < 4; ++i) part[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+        part_u32(0x1C, 1u);
+        part_u32(0x20, 0x24u);
+        part_u32(0x24, 0x0Du);
+        part_u32(0x28, 0x30u);
+        part_u32(0x2C, static_cast<uint32_t>(xbch.size()));
+        part.insert(part.end(), xbch.begin(), xbch.end());
+
+        std::vector<NativeProgram> progs;
+        SX_CHECK(ExtractNativePrograms(part.data(), part.size(), progs).ok());
+        SX_CHECK(progs.size() == 1);
+        SX_CHECK(progs[0].stage == HwStage::Cs);
+        SX_CHECK(!progs[0].wave64);
+        SX_CHECK(progs[0].vgprs == 16);
+        SX_CHECK(progs[0].threads[0] == 8 && progs[0].threads[1] == 8 && progs[0].threads[2] == 1);
+        SX_CHECK(progs[0].code.size() == 4);
+    }
+
+    // 9. Tier 3 Stage 3B: SSA IR construction (diamond CFG + Phi insertion)
+    {
+        using namespace blackwall::rdna2;
+        auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+        };
+        // Diamond CFG:
+        //   B0 (0x00): s_cmp_eq_u32 s0, s1 (SOPC op=0: (0x17E<<23)|(0<<16)|(1<<8)|0)
+        //              s_cbranch_scc1 +2  (SOPP op=5 -> target 0x14)
+        //   B1 (0x08): v_mov_b32 v0, 128  (const 0: (0x3F<<25)|(0<<17)|(1<<9)|128)
+        //              s_branch +1        (SOPP op=2 -> target 0x18)
+        //   B2 (0x14): v_mov_b32 v0, 129  (const 1: (0x3F<<25)|(0<<17)|(1<<9)|129)
+        //   B3 (0x18): exp mrt0, v0, off, off, off done vm
+        //              s_endpgm
+        std::vector<uint8_t> code;
+        push_u32(code, (0x17Eu << 23) | (0u << 16) | (1u << 8) | 0u);     // 0x00: s_cmp_eq_u32 s0, s1
+        push_u32(code, (0x17Fu << 23) | (5u << 16) | 2u);                 // 0x04: s_cbranch_scc1 +2 -> 0x10? Wait: next=0x08, +2*4=0x10
+        push_u32(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 128u);    // 0x08: v_mov_b32 v0, 0
+        push_u32(code, (0x17Fu << 23) | (2u << 16) | 1u);                 // 0x0C: s_branch +1 -> next=0x10, +4=0x14
+        push_u32(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 129u);    // 0x10: v_mov_b32 v0, 1
+        push_u32(code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);   // 0x14: exp mrt0, v0 (word 0)
+        push_u32(code, 0u);                                               // 0x18: exp (word 1)
+        push_u32(code, (0x17Fu << 23) | (1u << 16));                      // 0x1C: s_endpgm
+
+        IrProgram ir;
+        SX_CHECK(BuildSsaIr(code.data(), code.size(), false, 4, ir).ok());
+        SX_CHECK(ir.blocks.size() == 4);
+        SX_CHECK(ir.blocks[0].exit.kind == Exit::Kind::Branch);
+        // Merge block (block 3, offset 0x14) must have 2 preds and a Phi for v0
+        SX_CHECK(ir.blocks[3].preds.size() == 2);
+        bool has_v0_phi = false;
+        Value phi_v0 = kNoValue;
+        for (const auto& phi : ir.blocks[3].phis) {
+            if (phi.reg == Reg::V(0)) {
+                has_v0_phi = true;
+                phi_v0 = phi.value;
+                SX_CHECK(phi.args.size() == 2 && phi.args[0] != phi.args[1]);
+            }
+        }
+        SX_CHECK(has_v0_phi);
+        // The exp instruction in block 3 must read the Phi value of v0
+        SX_CHECK(!ir.blocks[3].insts.empty());
+        bool exp_reads_phi = false;
+        for (const auto& [r, val] : ir.blocks[3].insts[0].reads) {
+            if (r == Reg::V(0) && val == phi_v0) exp_reads_phi = true;
+        }
+        SX_CHECK(exp_reads_phi);
+    }
+
+    // 10. Tier 3 Stage 4A: LLVM 3.7 DXIL bitcode emission & DXBC wrapping
+    {
+        using namespace blackwall::dxil;
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        (void)main_fn;
+
+        const size_t entry = mod.NewBlock();
+        const V c1 = mod.I32(10);
+        const V c2 = mod.I32(32);
+        const V sum = mod.EmitBin(entry, Bin::Add, c1, c2);
+        const V cmp = mod.EmitCmp(entry, pred::kEq, sum, mod.I32(42));
+        const size_t then_b = mod.NewBlock();
+        const size_t else_b = mod.NewBlock();
+        mod.Terminate(entry, Term::CondBr(cmp, then_b, else_b));
+        mod.Terminate(then_b, Term::Ret());
+        mod.Terminate(else_b, Term::Ret());
+
+        const std::vector<uint8_t> bc = mod.Write();
+        SX_CHECK(bc.size() >= 16 && (bc.size() % 4) == 0);
+        SX_CHECK(bc[0] == 'B' && bc[1] == 'C' && bc[2] == 0xC0 && bc[3] == 0xDE);
+
+        const std::vector<uint8_t> dxil_chunk = WrapDxilProgram(5, 6, 0, 0x100u, bc);
+        SX_CHECK(dxil_chunk.size() >= 24 + bc.size());
+        SX_CHECK(dxil_chunk[24] == 'B' && dxil_chunk[25] == 'C' &&
+                 dxil_chunk[26] == 0xC0 && dxil_chunk[27] == 0xDE);
+
+        const auto dxbc = BuildSyntheticDxbc({{"DXIL", dxil_chunk}});
+        blackwall::ShaderModuleInfo info;
+        SX_CHECK(blackwall::InspectShaderContainer(dxbc, info).ok());
+        SX_CHECK(info.kind == blackwall::ShaderContainerKind::Dxil);
+        SX_CHECK(info.stage == blackwall::ShaderStage::Compute);
+        SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor == 0);
+        SX_CHECK(!info.has_xdat);
+    }
+
+    // 11. Tier 3 Stage 4B: End-to-end RDNA2 (XS2/FSPX) -> DXIL lifting via TranslateXboxShaderToPc
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        // Valid RDNA2 snippet with SMEM CBV load, VALU FMA, MRT0 export, and s_endpgm:
+        //   s_load_dwordx4 s[8:11], s[4:5], 0x40
+        //   v_mov_b32 v0, 242 (1.0f)
+        //   v_fma_f32 v1, v0, s8, v0
+        //   exp mrt0, v1, off, off, off done vm
+        //   s_endpgm
+        std::vector<uint8_t> rcode;
+        push_u32(rcode, (0x3Du << 26) | (2u << 18) | (1u << 16) | (8u << 6) | 2u);  // s_load_dwordx4 s[8:11], s[4:5], 0x40
+        push_u32(rcode, (125u << 25) | 0x40u);
+        push_u32(rcode, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);   // v_mov_b32 v0, 1.0f
+        push_u32(rcode, (0x35u << 26) | (0x14Bu << 16) | 1u);             // v_fma_f32 v1, ...
+        push_u32(rcode, (256u << 18) | (8u << 9) | 256u);                 // v0, s8, v0
+        push_u32(rcode, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);  // exp mrt0, v1
+        push_u32(rcode, 1u);                                              // src0 = v1
+        push_u32(rcode, (0x17Fu << 23) | (1u << 16));                     // s_endpgm
+
+        std::vector<uint8_t> xs2 = {'X', 'S', '2', '\0'};
+        xs2.insert(xs2.end(), rcode.begin(), rcode.end());
+
+        blackwall::ShaderTranslationResult lifted{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(xs2, lifted).ok());
+        SX_CHECK(lifted.source_info.kind == blackwall::ShaderContainerKind::ScarlettRdna2);
+        SX_CHECK(lifted.pc_bytecode.size() >= 32);
+
+        blackwall::ShaderModuleInfo pc_info{};
+        SX_CHECK(blackwall::InspectShaderContainer(lifted.pc_bytecode, pc_info).ok());
+        SX_CHECK(pc_info.kind == blackwall::ShaderContainerKind::Dxil);
+        SX_CHECK(pc_info.shader_model_major == 6 && pc_info.shader_model_minor == 0);
+        SX_CHECK(pc_info.chunk_count == 5);
+        SX_CHECK(pc_info.output_param_count == 1);
+    }
+
+    // 12. Tier 3 Stage 5B: dx.resources metadata + DXIL validator acceptance
+    {
+        using namespace blackwall::dxil;
+        // Verify that BitcodeModule reports named metadata correctly.
+        {
+            BitcodeModule mod;
+            SX_CHECK(!mod.HasNamedMd("dx.resources"));
+            const dxil::Ty void_t = mod.Void();
+            const dxil::Ty main_ty = mod.FuncTy(void_t, {});
+            (void)mod.Ptr(main_ty);
+            const dxil::V main_fn = mod.Function("main", main_ty, dxil::Attr::NoUnwind, true);
+            (void)main_fn;
+            const size_t entry = mod.NewBlock();
+            mod.Terminate(entry, dxil::Term::Ret());
+            mod.NamedMd("dx.resources", {mod.MdNode({})});
+            SX_CHECK(mod.HasNamedMd("dx.resources"));
+            SX_CHECK(!mod.HasNamedMd("dx.nonexistent"));
+        }
+
+        // Lift the same RDNA2 snippet as test 11 and validate with dxil.dll.
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        std::vector<uint8_t> rcode;
+        push_u32(rcode, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);   // v_mov_b32 v0, 1.0f
+        push_u32(rcode, (0x35u << 26) | (0x14Bu << 16) | 1u);             // v_fma_f32 v1
+        push_u32(rcode, (256u << 18) | (8u << 9) | 256u);                 // v0, s8, v0
+        push_u32(rcode, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);  // exp mrt0, v1
+        push_u32(rcode, 1u);                                              // src0 = v1
+        push_u32(rcode, (0x17Fu << 23) | (1u << 16));                     // s_endpgm
+
+        std::vector<uint8_t> xs2 = {'X', 'S', '2', '\0'};
+        xs2.insert(xs2.end(), rcode.begin(), rcode.end());
+
+        blackwall::ShaderTranslationResult lifted{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(xs2, lifted).ok());
+        SX_CHECK(lifted.pc_bytecode.size() >= 32);
+
+        // Validate with dxil.dll if available.
+        DxilValidationResult vr = ValidateDxbcContainer(lifted.pc_bytecode);
+        if (!vr.available) {
+            std::cout << "[SKIP] dxil.dll not found (" << vr.error << ")\n";
+        } else {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] DXIL validation error: " << vr.error << "\n";
+            }
+            SX_CHECK(vr.passed);
+        }
+    }
+
+    // 13. Tier 3: RDNA2 image_bvh_intersect_ray -> DXIL SM 6.5 inline RayQuery lowering
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        blackwall::rdna2::NativeProgram prog{};
+        prog.stage = blackwall::rdna2::HwStage::Cs;
+        prog.threads = {8u, 1u, 1u};
+        prog.wave64 = true;
+        prog.vgprs = 16;
+        prog.sgprs = 16;
+        // image_bvh_intersect_ray (MIMG op 0xE6: bit7=1 at bit 0, op[6:0]=0x66 at bits 24:18)
+        push_u32(prog.code, (0x3Cu << 26) | (0x66u << 18) | (0xFu << 8) | 1u);
+        push_u32(prog.code, (4u << 21) | (0u << 8) | 0u);  // srsrc=s[16:23], vdata=v0, vaddr=v0
+        push_u32(prog.code, (0x17Fu << 23) | (1u << 16));  // s_endpgm
+
+        std::vector<uint8_t> dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+        blackwall::ShaderModuleInfo info{};
+        SX_CHECK(blackwall::InspectShaderContainer(dxbc, info).ok());
+        SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor >= 5);
+    }
+
+    // 14. Tier 3 Batch 1A/1B: Extended Scalar & Vector ALU opcodes + dxil.dll validation
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        blackwall::rdna2::NativeProgram prog{};
+        prog.stage = blackwall::rdna2::HwStage::Cs;
+        prog.threads = {64u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 8;
+        prog.sgprs = 8;
+        // SOP2 s_lshl_b32 s0, s0, 2 (op=0x1E at bits 29:23, sdst=0 at 22:16, ssrc1=130(2) at 15:8, ssrc0=0 at 7:0)
+        push_u32(prog.code, (2u << 30) | (0x1Eu << 23) | (0u << 16) | (130u << 8) | 0u);
+        // SOP2 s_min_u32 s1, s0, 16 (op=0x07, sdst=1, ssrc1=144(16), ssrc0=0)
+        push_u32(prog.code, (2u << 30) | (0x07u << 23) | (1u << 16) | (144u << 8) | 0u);
+        // SOPP s_barrier (0x17F<<23 | 0xA<<16)
+        push_u32(prog.code, (0x17Fu << 23) | (0x0Au << 16));
+        // VOP1 v_cvt_f32_i32 v0, s1 (0x3F<<25 | vdst=0<<17 | op=5<<9 | src0=1)
+        push_u32(prog.code, (0x3Fu << 25) | (0u << 17) | (5u << 9) | 1u);
+        // VOP1 v_sqrt_f32 v1, v0 (0x3F<<25 | vdst=1<<17 | op=0x33<<9 | src0=0x100)
+        push_u32(prog.code, (0x3Fu << 25) | (1u << 17) | (0x33u << 9) | 0x100u);
+        // VOP1 v_floor_f32 v2, v1 (0x3F<<25 | vdst=2<<17 | op=0x24<<9 | src0=0x101)
+        push_u32(prog.code, (0x3Fu << 25) | (2u << 17) | (0x24u << 9) | 0x101u);
+        // VOP2 v_min_f32 v3, v2, v1 (op=0x0F<<25 | vdst=3<<17 | vsrc1=1<<9 | src0=0x102)
+        push_u32(prog.code, (0x0Fu << 25) | (3u << 17) | (1u << 9) | 0x102u);
+        // VOP2 v_lshlrev_b32 v4, 2, v3 (op=0x1A<<25 | vdst=4<<17 | vsrc1=3<<9 | src0=130(2))
+        push_u32(prog.code, (0x1Au << 25) | (4u << 17) | (3u << 9) | 130u);
+        // SOPP s_endpgm
+        push_u32(prog.code, (0x17Fu << 23) | (1u << 16));
+
+        std::vector<uint8_t> dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+        blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (vr.available) {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] Batch 1A/1B DXIL validation error: " << vr.error << "\n";
+            }
+            SX_CHECK(vr.passed);
+        }
+    }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;

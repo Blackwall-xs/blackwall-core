@@ -1,0 +1,984 @@
+#include "blackwall/gpu/rdna2_isa.h"
+#include "rdna2_opcodes.h"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <string_view>
+
+namespace blackwall::rdna2 {
+
+namespace {
+
+const char* BinarySearchOpcode(const OpcodeEntry* table, size_t count, uint16_t op) {
+    size_t lo = 0;
+    size_t hi = count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (table[mid].opcode < op) {
+            lo = mid + 1;
+        } else if (table[mid].opcode > op) {
+            hi = mid;
+        } else {
+            return table[mid].name;
+        }
+    }
+    return nullptr;
+}
+
+bool IsVop2MkAk(const char* n) {
+    if (!n) return false;
+    const std::string_view sv(n);
+    return sv == "v_madmk_f32" || sv == "v_madak_f32" || sv == "v_fmamk_f32" || sv == "v_fmaak_f32" ||
+           sv == "v_madmk_f16" || sv == "v_madak_f16" || sv == "v_fmamk_f16" || sv == "v_fmaak_f16";
+}
+
+bool HasLiteralSrc(uint32_t s) { return s == 0xFFu; }
+bool HasVopExtra(uint32_t src0) {
+    return src0 == 0xFFu || src0 == 0xF9u || src0 == 0xFAu || src0 == 0xE9u || src0 == 0xEAu;
+}
+
+Status DecodeOne(const uint8_t* code, size_t size, size_t offset, Instruction& out) {
+    auto read_word = [&](size_t idx, uint32_t& val) -> bool {
+        const size_t pos = offset + 4u * idx;
+        if (pos + 4u > size) return false;
+        std::memcpy(&val, code + pos, 4u);
+        return true;
+    };
+
+    uint32_t w = 0;
+    if (!read_word(0, w)) {
+        return Status::Error(StatusCode::ShaderError, "GFX10 instruction runs past end of code");
+    }
+
+    Encoding enc = Encoding::Sop1;
+    uint16_t op = 0;
+    size_t len = 1;
+
+    if ((w >> 31) == 0u) {
+        const uint32_t src0 = w & 0x1FFu;
+        const size_t extra = HasVopExtra(src0) ? 1u : 0u;
+        const uint32_t top7 = w >> 25;
+        if (top7 == 0x3Fu) {
+            enc = Encoding::Vop1;
+            op = static_cast<uint16_t>((w >> 9) & 0xFFu);
+            len = 1u + extra;
+        } else if (top7 == 0x3Eu) {
+            enc = Encoding::Vopc;
+            op = static_cast<uint16_t>((w >> 17) & 0xFFu);
+            len = 1u + extra;
+        } else {
+            enc = Encoding::Vop2;
+            op = static_cast<uint16_t>(top7);
+            const size_t mk_ak = IsVop2MkAk(LookupOpcodeName(Encoding::Vop2, op)) ? 1u : 0u;
+            len = 1u + std::max(extra, mk_ak);
+        }
+    } else if ((w >> 30) == 0b10u) {
+        const uint32_t top9 = w >> 23;
+        if (top9 == 0x17Du) {
+            enc = Encoding::Sop1;
+            op = static_cast<uint16_t>((w >> 8) & 0xFFu);
+            len = 1u + (HasLiteralSrc(w & 0xFFu) ? 1u : 0u);
+        } else if (top9 == 0x17Eu) {
+            enc = Encoding::Sopc;
+            op = static_cast<uint16_t>((w >> 16) & 0x7Fu);
+            len = 1u + ((HasLiteralSrc(w & 0xFFu) || HasLiteralSrc((w >> 8) & 0xFFu)) ? 1u : 0u);
+        } else if (top9 == 0x17Fu) {
+            enc = Encoding::Sopp;
+            op = static_cast<uint16_t>((w >> 16) & 0x7Fu);
+            len = 1u;
+        } else if ((w >> 28) == 0b1011u) {
+            enc = Encoding::Sopk;
+            op = static_cast<uint16_t>((w >> 23) & 0x1Fu);
+            const char* n = LookupOpcodeName(Encoding::Sopk, op);
+            len = 1u + ((n && std::string_view(n) == "s_setreg_imm32_b32") ? 1u : 0u);
+        } else {
+            enc = Encoding::Sop2;
+            op = static_cast<uint16_t>((w >> 23) & 0x7Fu);
+            len = 1u + ((HasLiteralSrc(w & 0xFFu) || HasLiteralSrc((w >> 8) & 0xFFu)) ? 1u : 0u);
+        }
+    } else {
+        auto vop3_len = [](uint32_t w1) -> size_t {
+            const bool lit = ((w1 & 0x1FFu) == 0xFFu) || (((w1 >> 9) & 0x1FFu) == 0xFFu) ||
+                             (((w1 >> 18) & 0x1FFu) == 0xFFu);
+            return 2u + (lit ? 1u : 0u);
+        };
+        uint32_t w1 = 0;
+        switch (w >> 26) {
+            case 0x32u:
+                enc = Encoding::Vintrp;
+                op = static_cast<uint16_t>((w >> 16) & 0x3u);
+                len = 1u;
+                break;
+            case 0x33u:
+                if (!read_word(1, w1)) return Status::Error(StatusCode::ShaderError, "Truncated VOP3P instruction");
+                enc = Encoding::Vop3p;
+                op = static_cast<uint16_t>((w >> 16) & 0x7Fu);
+                len = vop3_len(w1);
+                break;
+            case 0x35u:
+                if (!read_word(1, w1)) return Status::Error(StatusCode::ShaderError, "Truncated VOP3 instruction");
+                enc = Encoding::Vop3;
+                op = static_cast<uint16_t>((w >> 16) & 0x3FFu);
+                len = vop3_len(w1);
+                break;
+            case 0x36u:
+                enc = Encoding::Ds;
+                op = static_cast<uint16_t>((w >> 18) & 0xFFu);
+                len = 2u;
+                break;
+            case 0x37u: {
+                const uint32_t seg = (w >> 14) & 3u;
+                if (seg == 0) enc = Encoding::Flat;
+                else if (seg == 1) enc = Encoding::Scratch;
+                else if (seg == 2) enc = Encoding::Global;
+                else return Status::Error(StatusCode::ShaderError, "Reserved FLAT segment");
+                op = static_cast<uint16_t>((w >> 18) & 0x7Fu);
+                len = 2u;
+                break;
+            }
+            case 0x38u:
+                enc = Encoding::Mubuf;
+                op = static_cast<uint16_t>(((w >> 18) & 0x7Fu) | (((w >> 25) & 1u) << 7));
+                len = 2u;
+                break;
+            case 0x3Au:
+                if (!read_word(1, w1)) return Status::Error(StatusCode::ShaderError, "Truncated MTBUF instruction");
+                enc = Encoding::Mtbuf;
+                op = static_cast<uint16_t>(((w >> 16) & 0x7u) | (((w1 >> 21) & 1u) << 3));
+                len = 2u;
+                break;
+            case 0x3Cu:
+                enc = Encoding::Mimg;
+                op = static_cast<uint16_t>(((w >> 18) & 0x7Fu) | ((w & 1u) << 7));
+                len = 2u + ((w >> 1) & 3u);
+                break;
+            case 0x3Du:
+                enc = Encoding::Smem;
+                op = static_cast<uint16_t>((w >> 18) & 0xFFu);
+                len = 2u;
+                break;
+            case 0x3Eu:
+                enc = Encoding::Exp;
+                op = 0;
+                len = 2u;
+                break;
+            default:
+                return Status::Error(StatusCode::ShaderError, "Unknown GFX10 instruction encoding");
+        }
+    }
+
+    out.offset = offset;
+    out.encoding = enc;
+    out.opcode = op;
+    out.name = LookupOpcodeName(enc, op);
+    out.words.resize(len);
+    for (size_t i = 0; i < len; ++i) {
+        if (!read_word(i, out.words[i])) {
+            return Status::Error(StatusCode::ShaderError, "GFX10 instruction runs past end of code");
+        }
+    }
+    return Status::Ok();
+}
+
+enum class FlowKind { Next, Stop, Jump, Branch };
+
+bool ResolveFarJump(const std::map<size_t, Instruction>& found, const Instruction& setpc, size_t len, size_t& out_target) {
+    const uint32_t n = setpc.words[0] & 0xFFu;
+    bool has_delta = false;
+    int64_t delta = 0;
+    size_t at = setpc.offset;
+    for (int step = 0; step < 4; ++step) {
+        auto it = found.lower_bound(at);
+        if (it == found.begin()) break;
+        --it;
+        const Instruction& prev = it->second;
+        if (prev.offset + 4u * prev.words.size() != at) break;
+        const uint32_t w = prev.words[0];
+        const uint32_t sdst = (w >> 16) & 0x7Fu;
+        const uint32_t ssrc0 = w & 0xFFu;
+        const uint32_t ssrc1 = (w >> 8) & 0xFFu;
+        const std::string_view pnorm = prev.name ? std::string_view(prev.name) : std::string_view{};
+        if (prev.encoding == Encoding::Sop2 && (pnorm == "s_add_u32" || pnorm == "s_sub_u32") &&
+            sdst == n && ssrc0 == n && ssrc1 == 0xFFu && !has_delta && prev.words.size() > 1) {
+            const int64_t lit = static_cast<int32_t>(prev.words[1]);
+            delta = (pnorm == "s_add_u32") ? lit : -lit;
+            has_delta = true;
+        } else if (prev.encoding == Encoding::Sop1 && pnorm == "s_getpc_b64" && sdst == n) {
+            if (!has_delta) break;
+            const int64_t target = static_cast<int64_t>(prev.offset) + 4 + delta;
+            if (target < 0 || static_cast<size_t>(target) >= len) return false;
+            out_target = static_cast<size_t>(target);
+            return true;
+        }
+        at = prev.offset;
+    }
+    return false;
+}
+
+}  // namespace
+
+const char* LookupOpcodeName(Encoding encoding, uint16_t opcode) {
+    switch (encoding) {
+        case Encoding::Sop2: return BinarySearchOpcode(SOP2, SOP2_COUNT, opcode);
+        case Encoding::Sopk: return BinarySearchOpcode(SOPK, SOPK_COUNT, opcode);
+        case Encoding::Sop1: return BinarySearchOpcode(SOP1, SOP1_COUNT, opcode);
+        case Encoding::Sopc: return BinarySearchOpcode(SOPC, SOPC_COUNT, opcode);
+        case Encoding::Sopp: return BinarySearchOpcode(SOPP, SOPP_COUNT, opcode);
+        case Encoding::Smem: return BinarySearchOpcode(SMEM, SMEM_COUNT, opcode);
+        case Encoding::Vop2: return BinarySearchOpcode(VOP2, VOP2_COUNT, opcode);
+        case Encoding::Vop1: return BinarySearchOpcode(VOP1, VOP1_COUNT, opcode);
+        case Encoding::Vopc: return BinarySearchOpcode(VOPC, VOPC_COUNT, opcode);
+        case Encoding::Vop3:
+            if (opcode < 0x100u) return BinarySearchOpcode(VOPC, VOPC_COUNT, opcode);
+            if (opcode < 0x140u) return BinarySearchOpcode(VOP2, VOP2_COUNT, static_cast<uint16_t>(opcode - 0x100u));
+            if (opcode >= 0x180u && opcode < 0x200u)
+                return BinarySearchOpcode(VOP1, VOP1_COUNT, static_cast<uint16_t>(opcode - 0x180u));
+            return BinarySearchOpcode(VOP3, VOP3_COUNT, opcode);
+        case Encoding::Vop3p: return BinarySearchOpcode(VOP3P, VOP3P_COUNT, opcode);
+        case Encoding::Vintrp: return BinarySearchOpcode(VINTRP, VINTRP_COUNT, opcode);
+        case Encoding::Ds: return BinarySearchOpcode(DS, DS_COUNT, opcode);
+        case Encoding::Mubuf: return BinarySearchOpcode(MUBUF, MUBUF_COUNT, opcode);
+        case Encoding::Mtbuf: return BinarySearchOpcode(MTBUF, MTBUF_COUNT, opcode);
+        case Encoding::Mimg: return BinarySearchOpcode(MIMG, MIMG_COUNT, opcode);
+        case Encoding::Exp: return "exp";
+        case Encoding::Flat: return BinarySearchOpcode(FLAT, FLAT_COUNT, opcode);
+        case Encoding::Global: return BinarySearchOpcode(GLOBAL, GLOBAL_COUNT, opcode);
+        case Encoding::Scratch: return BinarySearchOpcode(SCRATCH, SCRATCH_COUNT, opcode);
+    }
+    return nullptr;
+}
+
+Status DecodeProgram(const uint8_t* code, size_t size, std::vector<Instruction>& out_insts) {
+    out_insts.clear();
+    if (!code || size == 0 || (size % 4u) != 0) {
+        return Status::Error(StatusCode::ShaderError, "GFX10 code size must be a non-zero multiple of 4");
+    }
+
+    std::map<size_t, Instruction> found;
+    std::vector<size_t> pending = {0};
+
+    while (!pending.empty()) {
+        size_t offset = pending.back();
+        pending.pop_back();
+        while (found.find(offset) == found.end()) {
+            Instruction inst;
+            Status st = DecodeOne(code, size, offset, inst);
+            if (!st.ok()) return st;
+            const size_t next = offset + 4u * inst.words.size();
+            const std::string_view nm = inst.name ? std::string_view(inst.name) : std::string_view{};
+
+            FlowKind fk = FlowKind::Next;
+            size_t branch_target = 0;
+            auto compute_branch = [&]() -> bool {
+                const int64_t delta = 4 * static_cast<int64_t>(static_cast<int16_t>(inst.words[0] & 0xFFFFu));
+                const int64_t t = static_cast<int64_t>(next) + delta;
+                if (t < 0 || static_cast<size_t>(t) >= size) return false;
+                branch_target = static_cast<size_t>(t);
+                return true;
+            };
+
+            if (inst.encoding == Encoding::Sopp &&
+                (nm == "s_endpgm" || nm == "s_endpgm_saved" || nm == "s_endpgm_ordered_ps_done" ||
+                 nm == "s_code_end")) {
+                fk = FlowKind::Stop;
+            } else if (inst.encoding == Encoding::Sopp && nm == "s_branch") {
+                if (!compute_branch()) return Status::Error(StatusCode::ShaderError, "Branch target outside code");
+                fk = FlowKind::Jump;
+            } else if (inst.encoding == Encoding::Sopp && nm.rfind("s_cbranch_", 0) == 0) {
+                if (!compute_branch()) return Status::Error(StatusCode::ShaderError, "Branch target outside code");
+                fk = FlowKind::Branch;
+            } else if (inst.encoding == Encoding::Sopk && nm == "s_call_b64") {
+                if (!compute_branch()) return Status::Error(StatusCode::ShaderError, "Call target outside code");
+                fk = FlowKind::Branch;
+            } else if (inst.encoding == Encoding::Sop1 && nm == "s_setpc_b64") {
+                if (ResolveFarJump(found, inst, size, branch_target)) {
+                    fk = FlowKind::Jump;
+                } else {
+                    fk = FlowKind::Stop;
+                }
+            }
+
+            found.emplace(offset, std::move(inst));
+            if (fk == FlowKind::Next) {
+                offset = next;
+            } else if (fk == FlowKind::Stop) {
+                break;
+            } else if (fk == FlowKind::Jump) {
+                offset = branch_target;
+            } else {
+                pending.push_back(branch_target);
+                offset = next;
+            }
+        }
+    }
+
+    out_insts.reserve(found.size());
+    for (auto& [off, inst] : found) {
+        if (!out_insts.empty()) {
+            const auto& prev = out_insts.back();
+            if (prev.offset + 4u * prev.words.size() > inst.offset) {
+                return Status::Error(StatusCode::ShaderError, "Branch lands inside an instruction");
+            }
+        }
+        out_insts.push_back(std::move(inst));
+    }
+    return Status::Ok();
+}
+
+namespace {
+
+uint8_t DivCeil2(uint8_t v) {
+    return static_cast<uint8_t>((v + 1u) / 2u);
+}
+
+uint8_t Popcount4(uint8_t v) {
+    uint8_t c = 0;
+    for (int i = 0; i < 4; ++i) {
+        if ((v >> i) & 1u) ++c;
+    }
+    return c;
+}
+
+bool Contains(std::string_view hay, std::string_view needle) {
+    return hay.find(needle) != std::string_view::npos;
+}
+
+bool StartsWith(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+}
+
+bool EndsWith(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+std::vector<std::string_view> SplitUnderscore(std::string_view s) {
+    std::vector<std::string_view> parts;
+    size_t start = 0;
+    while (start <= s.size()) {
+        size_t pos = s.find('_', start);
+        if (pos == std::string_view::npos) {
+            parts.push_back(s.substr(start));
+            break;
+        }
+        parts.push_back(s.substr(start, pos - start));
+        start = pos + 1;
+    }
+    return parts;
+}
+
+Operand SourceOperand(uint32_t code, uint8_t dwords, uint32_t literal) {
+    if (code <= 127u) return Operand::Scalar(static_cast<uint8_t>(code), dwords);
+    if (code == 255u) return Operand::Literal(literal);
+    if (code >= 256u) return Operand::Vector(static_cast<uint8_t>(code - 256u), dwords);
+    return Operand::Const(static_cast<uint8_t>(code));
+}
+
+Operand ValuDst(std::string_view name, uint32_t field, uint8_t dwords) {
+    if (name == "v_readlane_b32" || name == "v_readfirstlane_b32") {
+        return Operand::Scalar(static_cast<uint8_t>(field), 1);
+    }
+    return Operand::Vector(static_cast<uint8_t>(field), dwords);
+}
+
+bool IsDsPair(std::string_view name) {
+    for (auto tok : SplitUnderscore(name)) {
+        if (StartsWith(tok, "read2") || StartsWith(tok, "write2") || StartsWith(tok, "wrxchg2")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t TypeDwords(std::string_view token) {
+    if (token == "b64" || token == "u64" || token == "i64" || token == "f64") return 2;
+    return 1;
+}
+
+std::array<uint8_t, 3> SaluDwords(std::string_view name) {
+    if (name == "s_lshl_b64" || name == "s_lshr_b64" || name == "s_ashr_i64" ||
+        name == "s_bfe_u64" || name == "s_bfe_i64" || name == "s_bitcmp0_b64" ||
+        name == "s_bitcmp1_b64") {
+        return {2, 2, 1};
+    }
+    if (name == "s_bfm_b64" || name == "s_bitset0_b64" || name == "s_bitset1_b64" ||
+        name == "s_bitreplicate_b64_b32") {
+        return {2, 1, 1};
+    }
+    if (name == "s_bcnt0_i32_b64" || name == "s_bcnt1_i32_b64" || name == "s_ff0_i32_b64" ||
+        name == "s_ff1_i32_b64" || name == "s_flbit_i32_b64" || name == "s_flbit_i32_i64") {
+        return {1, 2, 2};
+    }
+    auto parts = SplitUnderscore(name);
+    uint8_t n = parts.empty() ? 1 : TypeDwords(parts.back());
+    return {n, n, n};
+}
+
+void ValuDwords(std::string_view name, uint8_t& out_dst, std::array<uint8_t, 3>& out_src) {
+    auto parts = SplitUnderscore(name);
+    if (name == "v_lshlrev_b64" || name == "v_lshrrev_b64" || name == "v_ashrrev_i64") {
+        out_dst = 2;
+        out_src = {1, 2, 2};
+        return;
+    }
+    if (name == "v_ldexp_f64" || name == "v_trig_preop_f64" ||
+        name == "v_cmp_class_f64" || name == "v_cmpx_class_f64") {
+        out_dst = 2;
+        out_src = {2, 1, 2};
+        return;
+    }
+    if (name == "v_mad_u64_u32" || name == "v_mad_i64_i32") {
+        out_dst = 2;
+        out_src = {1, 1, 2};
+        return;
+    }
+    if (name == "v_qsad_pk_u16_u8" || name == "v_mqsad_pk_u16_u8") {
+        out_dst = 2;
+        out_src = {2, 1, 2};
+        return;
+    }
+    if (name == "v_mqsad_u32_u8") {
+        out_dst = 4;
+        out_src = {2, 1, 4};
+        return;
+    }
+    if (name == "v_frexp_exp_i32_f64") {
+        out_dst = 1;
+        out_src = {2, 2, 2};
+        return;
+    }
+    if (parts.size() == 4 && parts[1] == "cvt") {
+        out_dst = TypeDwords(parts[2]);
+        uint8_t s = TypeDwords(parts[3]);
+        out_src = {s, s, s};
+        return;
+    }
+    uint8_t n = parts.empty() ? 1 : TypeDwords(parts.back());
+    out_dst = n;
+    out_src = {n, n, n};
+}
+
+uint8_t DataDwords(std::string_view name) {
+    uint8_t n = 1;
+    for (auto tok : SplitUnderscore(name)) {
+        if (tok == "dwordx2" || tok == "x2" || tok == "xy" ||
+            tok == "b64" || tok == "u64" || tok == "i64" || tok == "f64") {
+            n = 2;
+        } else if (tok == "dwordx3" || tok == "xyz" || tok == "b96") {
+            n = 3;
+        } else if (tok == "dwordx4" || tok == "xyzw" || tok == "b128") {
+            n = 4;
+        } else if (tok == "dwordx8") {
+            n = 8;
+        } else if (tok == "dwordx16") {
+            n = 16;
+        }
+    }
+    if (Contains(name, "cmpswap")) n = static_cast<uint8_t>(n * 2);
+    if (Contains(name, "format_d16")) n = DivCeil2(n);
+    return n;
+}
+
+uint8_t ImageAddrDwords(std::string_view name, uint8_t dim, bool a16) {
+    static constexpr std::array<std::pair<uint8_t, uint8_t>, 8> kDims = {{
+        {1, 1}, {2, 2}, {3, 3}, {3, 2}, {2, 1}, {3, 2}, {3, 2}, {4, 2},
+    }};
+    const auto [coords, grads] = kDims[dim & 7u];
+    if (name == "image_bvh_intersect_ray") return a16 ? 8 : 11;
+    if (name == "image_bvh64_intersect_ray") return a16 ? 9 : 12;
+    if (name == "image_get_resinfo") return 1;
+
+    uint8_t whole = 0;
+    uint8_t derivs = 0;
+    uint8_t packed = coords;
+    std::string_view rest;
+    bool has_prefix = false;
+    if (StartsWith(name, "image_sample")) {
+        rest = name.substr(std::string_view("image_sample").size());
+        has_prefix = true;
+    } else if (StartsWith(name, "image_gather4")) {
+        rest = name.substr(std::string_view("image_gather4").size());
+        has_prefix = true;
+    }
+    if (has_prefix) {
+        for (auto tok : SplitUnderscore(rest)) {
+            if (tok == "o" || tok == "b" || tok == "c") {
+                whole += 1;
+            } else if (tok == "d" || tok == "cd") {
+                derivs = grads;
+            } else if (tok == "l" || tok == "cl") {
+                packed += 1;
+            }
+        }
+    } else if (Contains(name, "_mip")) {
+        packed += 1;
+    }
+
+    if (a16) {
+        return static_cast<uint8_t>(whole + 2u * DivCeil2(derivs) + DivCeil2(packed));
+    }
+    return static_cast<uint8_t>(whole + 2u * derivs + packed);
+}
+
+bool IsVop3TwoSources(std::string_view name) {
+    static constexpr const char* kTwoSources[] = {
+        "v_add_f64", "v_mul_f64", "v_min_f64", "v_max_f64", "v_ldexp_f64",
+        "v_mul_lo_u32", "v_mul_hi_u32", "v_mul_lo_i32", "v_mul_hi_i32", "v_trig_preop_f64",
+        "v_lshlrev_b64", "v_lshrrev_b64", "v_ashrrev_i64", "v_add_nc_u16", "v_sub_nc_u16",
+        "v_mul_lo_u16", "v_lshrrev_b16", "v_ashrrev_i16", "v_max_u16", "v_max_i16",
+        "v_min_u16", "v_min_i16", "v_add_nc_i16", "v_sub_nc_i16", "v_add_co_u32",
+        "v_sub_co_u32", "v_subrev_co_u32", "v_pack_b32_f16", "v_cvt_pknorm_i16_f16",
+        "v_cvt_pknorm_u16_f16", "v_lshlrev_b16", "v_interp_p1ll_f16", "v_readlane_b32",
+        "v_writelane_b32", "v_ldexp_f32", "v_bfm_b32", "v_bcnt_u32_b32",
+        "v_mbcnt_lo_u32_b32", "v_mbcnt_hi_u32_b32", "v_cvt_pknorm_i16_f32",
+        "v_cvt_pknorm_u16_f32", "v_cvt_pk_u16_u32", "v_cvt_pk_i16_i32",
+        "v_sub_nc_i32", "v_add_nc_i32",
+    };
+    for (const char* s : kTwoSources) {
+        if (name == s) return true;
+    }
+    return false;
+}
+
+bool IsVop3b(std::string_view name) {
+    static constexpr const char* kVop3b[] = {
+        "v_add_co_u32", "v_sub_co_u32", "v_subrev_co_u32",
+        "v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32",
+        "v_div_scale_f32", "v_div_scale_f64",
+        "v_mad_u64_u32", "v_mad_i64_i32",
+    };
+    for (const char* s : kVop3b) {
+        if (name == s) return true;
+    }
+    return false;
+}
+
+ValuFields DecodeValuFields(const Instruction& inst, std::string_view name, uint8_t lanes) {
+    ValuFields v{};
+    if (name == "v_nop" || name == "v_pipeflush" || name == "v_clrexcp") {
+        return v;
+    }
+    auto w = [&](size_t i) -> uint32_t { return i < inst.words.size() ? inst.words[i] : 0u; };
+    const uint32_t w0 = w(0);
+    uint8_t dst_n = 1;
+    std::array<uint8_t, 3> src_n = {1, 1, 1};
+    ValuDwords(name, dst_n, src_n);
+
+    const bool compare =
+        (inst.encoding == Encoding::Vopc) ||
+        (inst.encoding == Encoding::Vop3 && inst.opcode < 0x100u);
+    const bool vop3b = IsVop3b(name);
+    const bool carry_in = EndsWith(name, "_co_ci_u32") || name == "v_cndmask_b32";
+
+    if (inst.encoding == Encoding::Vop1 || inst.encoding == Encoding::Vop2 ||
+        inst.encoding == Encoding::Vopc) {
+        const uint32_t ext = w(1);
+        uint32_t src0 = w0 & 0x1FFu;
+        const uint32_t vsrc1 = 256u + ((w0 >> 9) & 0xFFu);
+        uint32_t src1 = vsrc1;
+
+        if (src0 == 0xF9u) {
+            Sdwa sdwa{};
+            sdwa.dst_sel = static_cast<uint8_t>((ext >> 8) & 7u);
+            sdwa.dst_unused = static_cast<uint8_t>((ext >> 11) & 3u);
+            sdwa.src_sel = {
+                static_cast<uint8_t>((ext >> 16) & 7u),
+                static_cast<uint8_t>((ext >> 24) & 7u),
+            };
+            sdwa.sext = static_cast<uint8_t>(((ext >> 19) & 1u) | ((ext >> 26) & 2u));
+
+            src0 = (ext & 0xFFu) | (((ext >> 23) & 1u) == 0u ? 256u : 0u);
+            if ((ext >> 31) == 1u) {
+                src1 = vsrc1 - 256u;
+            }
+            v.neg = static_cast<uint8_t>(((ext >> 20) & 1u) | ((ext >> 27) & 2u));
+            v.abs = static_cast<uint8_t>(((ext >> 21) & 1u) | ((ext >> 28) & 2u));
+            if (compare) {
+                if (((ext >> 15) & 1u) == 1u) {
+                    v.dst = Operand::Scalar(static_cast<uint8_t>((ext >> 8) & 0x7Fu), lanes);
+                }
+                sdwa.dst_sel = 6;
+                sdwa.dst_unused = 0;
+                v.sdwa = sdwa;
+            } else {
+                v.clamp = ((ext >> 13) & 1u) == 1u;
+                v.omod = static_cast<uint8_t>((ext >> 14) & 3u);
+                v.sdwa = sdwa;
+            }
+        } else if (src0 == 0xFAu) {
+            src0 = 256u + (ext & 0xFFu);
+            v.neg = static_cast<uint8_t>(((ext >> 20) & 1u) | ((ext >> 21) & 2u));
+            v.abs = static_cast<uint8_t>(((ext >> 21) & 1u) | ((ext >> 22) & 2u));
+            DppRow row{};
+            row.ctrl = static_cast<uint16_t>((ext >> 8) & 0x1FFu);
+            row.row_mask = static_cast<uint8_t>(ext >> 28);
+            row.bank_mask = static_cast<uint8_t>((ext >> 24) & 0xFu);
+            row.bound_ctrl = ((ext >> 19) & 1u) == 1u;
+            row.fi = ((ext >> 18) & 1u) == 1u;
+            v.dpp = row;
+        } else if (src0 == 0xE9u || src0 == 0xEAu) {
+            DppLanes dpp_lanes{};
+            dpp_lanes.sel = ext >> 8;
+            dpp_lanes.fi = (src0 == 0xEAu);
+            v.dpp = dpp_lanes;
+            src0 = 256u + (ext & 0xFFu);
+        }
+
+        const Operand op0 = SourceOperand(src0, src_n[0], ext);
+        const Operand op1 = SourceOperand(src1, src_n[1], ext);
+        if (inst.encoding == Encoding::Vopc) {
+            const uint8_t mask = StartsWith(name, "v_cmpx") ? kOperandExec : kOperandVcc;
+            if (!v.dst.has_value()) {
+                v.dst = Operand::Scalar(mask, lanes);
+            }
+            v.src = {op0, op1};
+        } else if (inst.encoding == Encoding::Vop1) {
+            v.dst = ValuDst(name, (w0 >> 17) & 0xFFu, dst_n);
+            v.src = {op0};
+        } else {
+            v.dst = Operand::Vector(static_cast<uint8_t>((w0 >> 17) & 0xFFu), dst_n);
+            if (EndsWith(name, "mk_f32") || EndsWith(name, "mk_f16")) {
+                v.src = {op0, Operand::Literal(ext), op1};
+            } else if (EndsWith(name, "ak_f32") || EndsWith(name, "ak_f16")) {
+                v.src = {op0, op1, Operand::Literal(ext)};
+            } else {
+                v.src = {op0, op1};
+            }
+            if (carry_in) {
+                v.src.push_back(Operand::Scalar(kOperandVcc, lanes));
+            }
+            if (EndsWith(name, "_co_ci_u32")) {
+                v.carry = Operand::Scalar(kOperandVcc, lanes);
+            }
+        }
+        return v;
+    }
+
+    // Encoding::Vop3 | Encoding::Vop3p
+    const uint32_t w1 = w(1);
+    size_t count = 3;
+    if (inst.encoding == Encoding::Vop3p) {
+        if (StartsWith(name, "v_pk_") && !Contains(name, "_fma_") && !Contains(name, "_mad_")) {
+            count = 2;
+        } else {
+            count = 3;
+        }
+    } else if (inst.opcode < 0x100u) {
+        count = 2;
+    } else if (inst.opcode < 0x140u) {
+        count = 2u + (carry_in ? 1u : 0u);
+    } else if (inst.opcode >= 0x180u && inst.opcode < 0x200u) {
+        count = 1;
+    } else if (IsVop3TwoSources(name)) {
+        count = 2;
+    } else {
+        count = 3;
+    }
+
+    v.src.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t code = (w1 >> (9u * i)) & 0x1FFu;
+        if (i == 0 && StartsWith(name, "v_interp_")) {
+            v.src.push_back(Operand::Attr(
+                static_cast<uint8_t>(code & 0x3Fu),
+                static_cast<uint8_t>((code >> 6) & 3u),
+                ((code >> 8) & 1u) == 1u));
+        } else if (i == 2 && carry_in) {
+            v.src.push_back(SourceOperand(code, lanes, w(2)));
+        } else {
+            v.src.push_back(SourceOperand(code, src_n[i], w(2)));
+        }
+    }
+
+    v.clamp = ((w0 >> 15) & 1u) == 1u;
+    v.neg = static_cast<uint8_t>(w1 >> 29);
+    if (inst.encoding == Encoding::Vop3p) {
+        v.neg_hi = static_cast<uint8_t>((w0 >> 8) & 7u);
+        v.opsel = static_cast<uint8_t>((w0 >> 11) & 7u);
+        v.opsel_hi = static_cast<uint8_t>(((w1 >> 27) & 3u) | ((w0 >> 12) & 4u));
+    } else {
+        v.omod = static_cast<uint8_t>((w1 >> 27) & 3u);
+        if (vop3b) {
+            v.carry = Operand::Scalar(static_cast<uint8_t>((w0 >> 8) & 0x7Fu), lanes);
+        } else {
+            v.abs = static_cast<uint8_t>((w0 >> 8) & 7u);
+            v.opsel = static_cast<uint8_t>((w0 >> 11) & 0xFu);
+        }
+    }
+
+    const uint32_t vdst = w0 & 0xFFu;
+    if (compare) {
+        v.dst = Operand::Scalar(static_cast<uint8_t>(vdst), lanes);
+    } else {
+        v.dst = ValuDst(name, vdst, dst_n);
+    }
+    return v;
+}
+
+}  // namespace
+
+DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
+    const uint8_t lanes = (wave_size == 32) ? 1 : 2;
+    const std::string_view name = inst.name ? std::string_view(inst.name) : std::string_view{};
+    auto w = [&](size_t i) -> uint32_t { return i < inst.words.size() ? inst.words[i] : 0u; };
+    const uint32_t w0 = w(0);
+    const uint32_t w1 = w(1);
+    auto bit = [](uint32_t word, uint32_t n) -> bool { return ((word >> n) & 1u) != 0u; };
+    auto make_cache = [](bool glc, bool slc, bool dlc) -> Cache { return Cache{glc, slc, dlc}; };
+
+    switch (inst.encoding) {
+        case Encoding::Sop2:
+        case Encoding::Sop1:
+        case Encoding::Sopc: {
+            const auto [dst_dw, src0_dw, src1_dw] = SaluDwords(name);
+            const Operand sdst = Operand::Scalar(static_cast<uint8_t>((w0 >> 16) & 0x7Fu), dst_dw);
+            auto ssrc = [&](uint32_t shift, uint8_t dw) -> Operand {
+                return SourceOperand((w0 >> shift) & 0xFFu, dw, w1);
+            };
+            SopFields sop{};
+            if (inst.encoding == Encoding::Sop2) {
+                sop.dst = sdst;
+                sop.src = {ssrc(0, src0_dw), ssrc(8, src1_dw)};
+            } else if (inst.encoding == Encoding::Sopc) {
+                sop.src = {ssrc(0, src0_dw), ssrc(8, src1_dw)};
+            } else {
+                if (name == "s_getpc_b64") {
+                    sop.dst = sdst;
+                } else if (name == "s_setpc_b64" || name == "s_rfe_b64") {
+                    sop.src = {ssrc(0, src0_dw)};
+                } else {
+                    sop.dst = sdst;
+                    sop.src = {ssrc(0, src0_dw)};
+                }
+            }
+            return sop;
+        }
+        case Encoding::Sopk: {
+            const uint8_t dw = static_cast<uint8_t>(1u + (name == "s_call_b64" ? 1u : 0u));
+            const Operand sdst = Operand::Scalar(static_cast<uint8_t>((w0 >> 16) & 0x7Fu), dw);
+            SopFields sop{};
+            sop.imm = static_cast<uint16_t>(w0 & 0xFFFFu);
+            if (name == "s_setreg_imm32_b32") {
+                sop.src = {Operand::Literal(w1)};
+            } else if (name == "s_version") {
+                // no dst or src
+            } else if (StartsWith(name, "s_cmpk_") || StartsWith(name, "s_waitcnt_") ||
+                       name == "s_setreg_b32") {
+                sop.src = {sdst};
+            } else {
+                sop.dst = sdst;
+            }
+            return sop;
+        }
+        case Encoding::Sopp: {
+            return SoppFields{static_cast<uint16_t>(w0 & 0xFFFFu)};
+        }
+        case Encoding::Smem: {
+            const uint8_t sdata = static_cast<uint8_t>((w0 >> 6) & 0x7Fu);
+            const bool probe = (name == "s_atc_probe" || name == "s_atc_probe_buffer");
+            SmemFields smem{};
+            if (probe) {
+                smem.data = Operand::Literal(sdata);
+            } else if (name == "s_gl1_inv" || name == "s_dcache_inv" || name == "s_dcache_wb" ||
+                       StartsWith(name, "s_dcache_discard")) {
+                // no data operand
+            } else if (name == "s_memtime" || name == "s_memrealtime") {
+                smem.data = Operand::Scalar(sdata, 2);
+            } else {
+                smem.data = Operand::Scalar(sdata, DataDwords(name));
+            }
+            const uint8_t base_dw = static_cast<uint8_t>(
+                2u + 2u * ((StartsWith(name, "s_buffer_") || name == "s_atc_probe_buffer") ? 1u : 0u));
+            smem.base = Operand::Scalar(static_cast<uint8_t>((w0 & 0x3Fu) << 1), base_dw);
+            smem.offset = static_cast<int32_t>(w1 << 11) >> 11;
+            smem.soffset = Operand::Scalar(static_cast<uint8_t>(w1 >> 25), 1);
+            smem.cache = probe ? Cache{} : make_cache(bit(w0, 16), false, bit(w0, 14));
+            return smem;
+        }
+        case Encoding::Vop1:
+        case Encoding::Vop2:
+        case Encoding::Vopc:
+        case Encoding::Vop3:
+        case Encoding::Vop3p:
+            return DecodeValuFields(inst, name, lanes);
+        case Encoding::Vintrp: {
+            const uint8_t vsrc = static_cast<uint8_t>(w0 & 0xFFu);
+            VintrpFields vintrp{};
+            vintrp.dst = Operand::Vector(static_cast<uint8_t>((w0 >> 18) & 0xFFu), 1);
+            vintrp.src = (name == "v_interp_mov_f32") ? Operand::Const(vsrc) : Operand::Vector(vsrc, 1);
+            vintrp.attr = Operand::Attr(
+                static_cast<uint8_t>((w0 >> 10) & 0x3Fu),
+                static_cast<uint8_t>((w0 >> 8) & 3u),
+                false);
+            return vintrp;
+        }
+        case Encoding::Ds: {
+            const uint8_t ty = DataDwords(name);
+            const bool pair = IsDsPair(name);
+            const bool returns = Contains(name, "read") || Contains(name, "_rtn") ||
+                                 name == "ds_swizzle_b32" || name == "ds_permute_b32" ||
+                                 name == "ds_bpermute_b32" || name == "ds_append" ||
+                                 name == "ds_consume" || name == "ds_ordered_count";
+            const bool no_addr = StartsWith(name, "ds_gws") || Contains(name, "addtid") ||
+                                 name == "ds_nop" || name == "ds_append" || name == "ds_consume";
+            uint8_t data_count = 1;
+            if (Contains(name, "read") || Contains(name, "src2") ||
+                name == "ds_swizzle_b32" || name == "ds_nop" || name == "ds_append" ||
+                name == "ds_consume" || name == "ds_ordered_count" || name == "ds_gws_sema_v" ||
+                name == "ds_gws_sema_p" || name == "ds_gws_sema_release_all") {
+                data_count = 0;
+            } else if (pair || Contains(name, "cmpst") || Contains(name, "mskor")) {
+                data_count = 2;
+            }
+            DsFields ds{};
+            if (returns) {
+                ds.dst = Operand::Vector(
+                    static_cast<uint8_t>(w1 >> 24),
+                    static_cast<uint8_t>(ty * (1u + (pair ? 1u : 0u))));
+            }
+            if (!no_addr) {
+                ds.addr = Operand::Vector(static_cast<uint8_t>(w1 & 0xFFu), 1);
+            }
+            for (uint8_t i = 0; i < data_count; ++i) {
+                ds.data.push_back(Operand::Vector(static_cast<uint8_t>((w1 >> (8u + 8u * i)) & 0xFFu), ty));
+            }
+            ds.offset0 = static_cast<uint8_t>(w0 & 0xFFu);
+            ds.offset1 = static_cast<uint8_t>((w0 >> 8) & 0xFFu);
+            ds.gds = bit(w0, 17);
+            return ds;
+        }
+        case Encoding::Mubuf:
+        case Encoding::Mtbuf: {
+            const bool offen = bit(w0, 12);
+            const bool idxen = bit(w0, 13);
+            const bool tfe = bit(w1, 23);
+            const bool mtbuf = (inst.encoding == Encoding::Mtbuf);
+            BufferFields buf{};
+            if (!EndsWith(name, "_inv")) {
+                buf.data = Operand::Vector(
+                    static_cast<uint8_t>((w1 >> 8) & 0xFFu),
+                    static_cast<uint8_t>(DataDwords(name) + (tfe ? 1u : 0u)));
+            }
+            buf.addr = Operand::Vector(
+                static_cast<uint8_t>(w1 & 0xFFu),
+                static_cast<uint8_t>(1u + ((offen && idxen) ? 1u : 0u)));
+            buf.rsrc = Operand::Scalar(static_cast<uint8_t>(((w1 >> 16) & 0x1Fu) << 2), 4);
+            buf.soffset = SourceOperand(w1 >> 24, 1, 0);
+            buf.offset = static_cast<uint16_t>(w0 & 0xFFFu);
+            buf.offen = offen;
+            buf.idxen = idxen;
+            if (mtbuf) {
+                buf.format = static_cast<uint8_t>((w0 >> 19) & 0x7Fu);
+            }
+            buf.lds = !mtbuf && bit(w0, 16);
+            buf.tfe = tfe;
+            buf.cache = make_cache(bit(w0, 14), bit(w1, 22), bit(w0, 15));
+            return buf;
+        }
+        case Encoding::Mimg: {
+            const uint8_t dim = static_cast<uint8_t>((w0 >> 3) & 7u);
+            const uint8_t dmask = static_cast<uint8_t>((w0 >> 8) & 0xFu);
+            const bool a16 = bit(w1, 30);
+            const bool d16 = bit(w1, 31);
+            const bool r128 = bit(w0, 15);
+            const bool tfe = bit(w0, 16);
+            const bool lwe = bit(w0, 17);
+            uint8_t data = StartsWith(name, "image_gather4")
+                               ? static_cast<uint8_t>(4)
+                               : std::max<uint8_t>(Popcount4(dmask), 1);
+            if (d16) data = DivCeil2(data);
+
+            const uint8_t count = ImageAddrDwords(name, dim, a16);
+            ImageFields img{};
+            img.data = Operand::Vector(
+                static_cast<uint8_t>((w1 >> 8) & 0xFFu),
+                static_cast<uint8_t>(data + ((tfe || lwe) ? 1u : 0u)));
+            if (((w0 >> 1) & 3u) == 0u) {
+                img.addr.push_back(Operand::Vector(static_cast<uint8_t>(w1 & 0xFFu), count));
+            } else {
+                for (uint8_t i = 0; i < count; ++i) {
+                    if (i == 0) {
+                        img.addr.push_back(Operand::Vector(static_cast<uint8_t>(w1 & 0xFFu), 1));
+                    } else {
+                        const uint32_t extra = w(2u + (i - 1u) / 4u);
+                        const uint8_t reg = static_cast<uint8_t>((extra >> (8u * ((i - 1u) % 4u))) & 0xFFu);
+                        img.addr.push_back(Operand::Vector(reg, 1));
+                    }
+                }
+            }
+            const bool sampled = StartsWith(name, "image_sample") ||
+                                 StartsWith(name, "image_gather4") ||
+                                 StartsWith(name, "image_get_lod");
+            img.rsrc = Operand::Scalar(static_cast<uint8_t>(((w1 >> 16) & 0x1Fu) << 2), r128 ? 4 : 8);
+            if (sampled) {
+                img.sampler = Operand::Scalar(static_cast<uint8_t>(((w1 >> 21) & 0x1Fu) << 2), 4);
+            }
+            img.dmask = dmask;
+            img.dim = dim;
+            img.unorm = bit(w0, 12);
+            img.r128 = r128;
+            img.a16 = a16;
+            img.d16 = d16;
+            img.tfe = tfe;
+            img.lwe = lwe;
+            img.cache = make_cache(bit(w0, 13), bit(w0, 25), bit(w0, 7));
+            return img;
+        }
+        case Encoding::Flat:
+        case Encoding::Global:
+        case Encoding::Scratch: {
+            const uint8_t saddr = static_cast<uint8_t>((w1 >> 16) & 0x7Fu);
+            const bool glc = bit(w0, 16);
+            const uint8_t n = DataDwords(name);
+            const bool load = Contains(name, "_load_");
+            const bool atomic = Contains(name, "_atomic_");
+            const uint8_t ret = (atomic && Contains(name, "cmpswap")) ? static_cast<uint8_t>(n / 2u) : n;
+
+            FlatFields flat{};
+            if (load || (atomic && glc)) {
+                flat.dst = Operand::Vector(static_cast<uint8_t>(w1 >> 24), ret);
+            }
+            if (inst.encoding == Encoding::Flat) {
+                flat.addr = Operand::Vector(static_cast<uint8_t>(w1 & 0xFFu), 2);
+            } else if (inst.encoding == Encoding::Global) {
+                flat.addr = Operand::Vector(
+                    static_cast<uint8_t>(w1 & 0xFFu),
+                    static_cast<uint8_t>(1u + (saddr == kOperandNull ? 1u : 0u)));
+            } else if (saddr == kOperandNull) {
+                flat.addr = Operand::Vector(static_cast<uint8_t>(w1 & 0xFFu), 1);
+            }
+            if (!load) {
+                flat.data = Operand::Vector(static_cast<uint8_t>((w1 >> 8) & 0xFFu), n);
+            }
+            if (inst.encoding != Encoding::Flat) {
+                flat.saddr = Operand::Scalar(
+                    saddr,
+                    static_cast<uint8_t>(1u + (inst.encoding == Encoding::Global ? 1u : 0u)));
+            }
+            flat.offset = (inst.encoding == Encoding::Flat)
+                              ? static_cast<int16_t>(w0 & 0x7FFu)
+                              : static_cast<int16_t>(static_cast<int16_t>(w0 << 4) >> 4);
+            flat.lds = bit(w0, 13);
+            flat.cache = make_cache(glc, bit(w0, 17), bit(w0, 12));
+            return flat;
+        }
+        case Encoding::Exp: {
+            const bool compr = bit(w0, 10);
+            ExpFields exp{};
+            exp.target = static_cast<uint8_t>((w0 >> 4) & 0x3Fu);
+            for (uint32_t i = 0; i < 4; ++i) {
+                if (bit(w0, i)) {
+                    const uint32_t slot = compr ? (i / 2u) : i;
+                    exp.src[i] = Operand::Vector(static_cast<uint8_t>((w1 >> (8u * slot)) & 0xFFu), 1);
+                }
+            }
+            exp.compr = compr;
+            exp.done = bit(w0, 11);
+            exp.vm = bit(w0, 12);
+            return exp;
+        }
+    }
+    return SoppFields{};
+}
+
+}  // namespace blackwall::rdna2

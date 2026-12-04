@@ -1,6 +1,6 @@
 // Real-title proxy path: WaitFrameEventX paces frames to the interval set
 // with SetFrameIntervalX.
-#include "scarlettx/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
 #include "sx_check.h"
 
 #include <windows.h>
@@ -17,7 +17,7 @@ namespace {
 template <typename... Args>
 intptr_t Call(void* object, int slot, Args... args) {
     void** vtable = *reinterpret_cast<void***>(object);
-    using Fn = intptr_t (SCARLETTX_GDK_CALLBACK*)(void*, Args...);
+    using Fn = intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, Args...);
     return reinterpret_cast<Fn>(vtable[slot])(object, args...);
 }
 
@@ -39,7 +39,7 @@ double WaitFrames(void* device, int frames) {
 }  // namespace
 
 int main() {
-    _putenv_s("SCARLETTX_REAL_TITLE", "1");
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
 
     void* device = nullptr;
     D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};

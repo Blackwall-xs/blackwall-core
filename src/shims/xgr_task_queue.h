@@ -10,7 +10,7 @@
 #include <mutex>
 #include <vector>
 
-#include "scarlettx/gdk/xgameruntime_abi.h"
+#include "blackwall/gdk/xgameruntime_abi.h"
 
 namespace xgr {
 

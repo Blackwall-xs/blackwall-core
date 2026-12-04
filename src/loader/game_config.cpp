@@ -1,4 +1,4 @@
-#include "scarlettx/loader/game_config.h"
+#include "blackwall/loader/game_config.h"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,7 @@
 #include <string_view>
 #include <utility>
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -248,4 +248,4 @@ Status LoadGameConfigFile(const std::string& file_path, GameConfig& out_config) 
     return st;
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall

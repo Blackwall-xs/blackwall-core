@@ -26,7 +26,7 @@ constexpr int32_t kPointer = static_cast<int32_t>(0x80004003u);
 
 bool TraceEnabled() {
     static const bool on = [] {
-        const char* v = std::getenv("SCARLETTX_TRACE");
+        const char* v = std::getenv("BLACKWALL_TRACE");
         return v && v[0] != '\0' && v[0] != '0';
     }();
     return on;
@@ -37,7 +37,7 @@ bool TraceEnabled() {
     do {                                                                   \
         static std::atomic<int> xa2_trace_count{0};                        \
         if (TraceEnabled() && xa2_trace_count.fetch_add(1) < (limit)) {    \
-            std::fprintf(stderr, "[ScarlettX][xaudio2_9] " __VA_ARGS__);   \
+            std::fprintf(stderr, "[Blackwall][xaudio2_9] " __VA_ARGS__);   \
             std::fputc('\n', stderr);                                      \
         }                                                                  \
     } while (0)
@@ -143,7 +143,7 @@ struct EngineProxy {
 };
 
 // xaudio2_null_output.cpp
-extern "C" void* ScarlettXCreateNullXAudio2();
+extern "C" void* BlackwallCreateNullXAudio2();
 
 // Failures of CreateMasteringVoice that are about the call, not the device.
 bool IsCallError(int32_t hr) {
@@ -472,9 +472,9 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
         e->host, 7, &host_voice, channels, rate, flags, nullptr, nullptr, category);
     if (hr < 0 && !IsCallError(hr) && !e->silent) {
         // No usable audio device: keep the title's audio code running, silently.
-        if (void* silent_host = ScarlettXCreateNullXAudio2()) {
+        if (void* silent_host = BlackwallCreateNullXAudio2()) {
             std::fprintf(stderr,
-                         "[ScarlettX][xaudio2_9] CreateMasteringVoice failed on the host (0x%08x): "
+                         "[Blackwall][xaudio2_9] CreateMasteringVoice failed on the host (0x%08x): "
                          "no audio device, using silent output\n", static_cast<uint32_t>(hr));
             std::lock_guard<std::mutex> lock(e->mu);
             void* old_host = e->host;
@@ -518,7 +518,7 @@ void* const kEngineVtbl[13] = {
 
 }  // namespace
 
-extern "C" int32_t ScarlettXGuestXAudio2Create(void** out, uint32_t flags, uint32_t processor) {
+extern "C" int32_t BlackwallGuestXAudio2Create(void** out, uint32_t flags, uint32_t processor) {
     if (!out) return kInvalidArg;
     *out = nullptr;
     static const HMODULE host_dll = []() -> HMODULE {
@@ -542,7 +542,7 @@ extern "C" int32_t ScarlettXGuestXAudio2Create(void** out, uint32_t flags, uint3
         return increment && increment(&cookie) >= 0;
     }();
     (void)mta_held;
-    const char* force_silent = std::getenv("SCARLETTX_XAUDIO2_SILENT");
+    const char* force_silent = std::getenv("BLACKWALL_XAUDIO2_SILENT");
     void* host = nullptr;
     bool silent = false;
     int32_t hr = static_cast<int32_t>(0x80004005u);
@@ -551,7 +551,7 @@ extern "C" int32_t ScarlettXGuestXAudio2Create(void** out, uint32_t flags, uint3
         hr = create(&host, flags, 0);
     }
     if (hr < 0 || !host) {
-        host = ScarlettXCreateNullXAudio2();
+        host = BlackwallCreateNullXAudio2();
         silent = true;
         if (!host) return hr < 0 ? hr : static_cast<int32_t>(0x80004005u);
         hr = kOk;
@@ -568,7 +568,7 @@ extern "C" int32_t ScarlettXGuestXAudio2Create(void** out, uint32_t flags, uint3
 
 #else  // !_WIN32
 
-extern "C" int32_t ScarlettXGuestXAudio2Create(void** out, uint32_t, uint32_t) {
+extern "C" int32_t BlackwallGuestXAudio2Create(void** out, uint32_t, uint32_t) {
     if (out) *out = nullptr;
     return static_cast<int32_t>(0x80004001u);
 }

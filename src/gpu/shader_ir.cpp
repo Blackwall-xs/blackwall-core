@@ -1,4 +1,6 @@
-#include "scarlettx/gpu/shader_ir.h"
+#include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/rdna2_lifter.h"
+#include "blackwall/gpu/rdna2_native.h"
 
 #include <cstring>
 #include <utility>
@@ -8,7 +10,7 @@
 #include <d3dcompiler.h>
 #endif
 
-namespace scarlettx {
+namespace blackwall {
 
 namespace {
 
@@ -63,6 +65,60 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
 
     if (bytecode.size() >= 4 && std::memcmp(bytecode.data(), "XS2\0", 4) == 0) {
         out_info.kind = ShaderContainerKind::ScarlettRdna2;
+        if (bytecode.size() >= 20 && std::memcmp(bytecode.data() + 4, "FSPX", 4) == 0) {
+            const uint32_t entry_count = ReadU32(bytecode.data() + 12);
+            if (entry_count > 64u) {
+                return Status::Error(StatusCode::ShaderError, "Implausible FSPX entry count");
+            }
+            for (uint32_t i = 0; i < entry_count; ++i) {
+                const size_t at = 20ull + static_cast<size_t>(i) * 16ull;
+                if (at + 16ull > bytecode.size()) {
+                    return Status::Error(StatusCode::ShaderError, "FSPX entry table truncated");
+                }
+                const uint32_t kind = ReadU32(bytecode.data() + at);
+                const uint32_t off = ReadU32(bytecode.data() + at + 4);
+                const uint32_t sz = ReadU32(bytecode.data() + at + 8);
+                if (4ull + off + sz > bytecode.size()) {
+                    return Status::Error(StatusCode::ShaderError, "FSPX entry out of bounds");
+                }
+                if (kind == 0u) {
+                    out_info.stage = ShaderStage::Compute;
+                } else if (kind == 6u) {
+                    out_info.native_code_offset = 4u + off;
+                    out_info.native_code_size = sz;
+                }
+            }
+        } else if (bytecode.size() > 4) {
+            out_info.native_code_offset = 4u;
+            out_info.native_code_size = static_cast<uint32_t>(bytecode.size() - 4u);
+        }
+        return Status::Ok();
+    }
+
+    if (bytecode.size() >= 16 && std::memcmp(bytecode.data(), "FSPX", 4) == 0) {
+        out_info.kind = ShaderContainerKind::ScarlettRdna2;
+        const uint32_t entry_count = ReadU32(bytecode.data() + 8);
+        if (entry_count > 64u) {
+            return Status::Error(StatusCode::ShaderError, "Implausible FSPX entry count");
+        }
+        for (uint32_t i = 0; i < entry_count; ++i) {
+            const size_t at = 16ull + static_cast<size_t>(i) * 16ull;
+            if (at + 16ull > bytecode.size()) {
+                return Status::Error(StatusCode::ShaderError, "FSPX entry table truncated");
+            }
+            const uint32_t kind = ReadU32(bytecode.data() + at);
+            const uint32_t off = ReadU32(bytecode.data() + at + 4);
+            const uint32_t sz = ReadU32(bytecode.data() + at + 8);
+            if (static_cast<uint64_t>(off) + sz > bytecode.size()) {
+                return Status::Error(StatusCode::ShaderError, "FSPX entry out of bounds");
+            }
+            if (kind == 0u) {
+                out_info.stage = ShaderStage::Compute;
+            } else if (kind == 6u) {
+                out_info.native_code_offset = off;
+                out_info.native_code_size = sz;
+            }
+        }
         return Status::Ok();
     }
 
@@ -97,6 +153,28 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
                     out_info.stage = DecodeDxbcProgramType(prog_type);
                     out_info.shader_model_major = (ver_token >> 4) & 0xFu;
                     out_info.shader_model_minor = ver_token & 0xFu;
+                }
+                // Check for Xbox XDAT table at +0x18 inside the DXIL part.
+                if (chunk_size >= 36u && data_off + 36ull <= bytecode.size() &&
+                    std::memcmp(bytecode.data() + data_off + 24, "XDAT", 4) == 0) {
+                    out_info.has_xdat = true;
+                    out_info.has_xbox_private_chunks = true;
+                    const uint32_t xdat_count = ReadU32(bytecode.data() + data_off + 28);
+                    if (xdat_count > 64u) {
+                        return Status::Error(StatusCode::ShaderError, "Implausible XDAT entry count");
+                    }
+                    out_info.xdat_entry_count = xdat_count;
+                    for (uint32_t xi = 0; xi < xdat_count; ++xi) {
+                        const size_t xat = data_off + 36ull + static_cast<size_t>(xi) * 12ull;
+                        if (xat + 12ull > data_off + chunk_size || xat + 12ull > bytecode.size()) {
+                            return Status::Error(StatusCode::ShaderError, "XDAT entry table truncated");
+                        }
+                        const uint32_t xoff = ReadU32(bytecode.data() + xat + 4);
+                        const uint32_t xsz = ReadU32(bytecode.data() + xat + 8);
+                        if (static_cast<uint64_t>(xoff) + xsz > chunk_size) {
+                            return Status::Error(StatusCode::ShaderError, "XDAT entry out of bounds");
+                        }
+                    }
                 }
             } else if ((fourcc == "SHEX" || fourcc == "SHDR") &&
                        data_off + 4 <= bytecode.size() && chunk_size >= 4) {
@@ -147,9 +225,57 @@ Status TranslateXboxShaderToPc(
     }
 
     if (out_result.source_info.kind == ShaderContainerKind::ScarlettRdna2) {
-        return Status::Error(
-            StatusCode::UnsupportedFormat,
-            "Precompiled Scarlett RDNA2 (XS2) shader lifting to DXIL is not yet implemented");
+        std::vector<rdna2::NativeProgram> progs;
+        if (xbox_bytecode.size() >= 16 && std::memcmp(xbox_bytecode.data(), "FSPX", 4) == 0) {
+            st = rdna2::ExtractNativePrograms(xbox_bytecode.data(), xbox_bytecode.size(), progs);
+            if (!st.ok()) return st;
+        } else if (xbox_bytecode.size() >= 20 && std::memcmp(xbox_bytecode.data() + 4, "FSPX", 4) == 0) {
+            st = rdna2::ExtractNativePrograms(xbox_bytecode.data() + 4, xbox_bytecode.size() - 4, progs);
+            if (!st.ok()) return st;
+        } else if (out_result.source_info.native_code_size > 0 &&
+                   static_cast<size_t>(out_result.source_info.native_code_offset) +
+                       out_result.source_info.native_code_size <= xbox_bytecode.size()) {
+            rdna2::NativeProgram prog{};
+            // Infer stage from code content: exp with MRT targets (0-7) implies
+            // pixel shader; exp with position targets (12-15) implies vertex
+            // shader; otherwise default to compute.
+            prog.stage = rdna2::HwStage::Cs;
+            const uint8_t* code_start =
+                xbox_bytecode.data() + out_result.source_info.native_code_offset;
+            const size_t code_len = out_result.source_info.native_code_size;
+            for (size_t i = 0; i + 3 < code_len; i += 4) {
+                const uint32_t word = static_cast<uint32_t>(code_start[i]) |
+                                      (static_cast<uint32_t>(code_start[i + 1]) << 8) |
+                                      (static_cast<uint32_t>(code_start[i + 2]) << 16) |
+                                      (static_cast<uint32_t>(code_start[i + 3]) << 24);
+                if ((word >> 26) == 0x3Eu) {  // exp instruction
+                    const uint32_t target = word & 0x3Fu;
+                    if (target < 8u) {
+                        prog.stage = rdna2::HwStage::Ps;
+                        break;
+                    } else if (target >= 12u && target <= 15u) {
+                        prog.stage = rdna2::HwStage::Vs;
+                        break;
+                    }
+                }
+            }
+            prog.wave64 = true;
+            prog.vgprs = 64;
+            prog.sgprs = 64;
+            prog.code.assign(
+                xbox_bytecode.begin() + out_result.source_info.native_code_offset,
+                xbox_bytecode.begin() + out_result.source_info.native_code_offset +
+                    out_result.source_info.native_code_size);
+            progs.push_back(std::move(prog));
+        }
+        if (progs.empty()) {
+            return Status::Error(StatusCode::ShaderError, "No RDNA2 program found in Scarlett container");
+        }
+        st = rdna2::LiftRdna2ToDxil(progs[0], out_result.pc_bytecode);
+        if (!st.ok()) return st;
+        out_result.translated_hash =
+            HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
+        return Status::Ok();
     }
 
     if (!out_result.source_info.has_xbox_private_chunks) {
@@ -222,7 +348,7 @@ Status CompileHlslToDxbc(
     HRESULT hr = D3DCompile(
         hlsl_source.data(),
         hlsl_source.size(),
-        "scarlettx_inline.hlsl",
+        "blackwall_inline.hlsl",
         nullptr,
         nullptr,
         entry_point.c_str(),
@@ -295,4 +421,4 @@ size_t ShaderCache::entry_count() const {
     return entries_.size();
 }
 
-}  // namespace scarlettx
+}  // namespace blackwall
