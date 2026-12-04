@@ -1013,6 +1013,148 @@ Status VulkanBackend::Initialize() {
     impl_->unmap_mem = reinterpret_cast<PFN_vkUnmapMemory>(load("vkUnmapMemory"));
     impl_->cmd_copy_buffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(load("vkCmdCopyBuffer"));
 
+    if (!enum_phys || !get_props || !get_qfam || !create_dev || !get_queue) {
+        Shutdown();
+        return Status::Error(StatusCode::DeviceError, "Missing core Vulkan functions");
+    }
+
+    uint32_t phys_count = 0;
+    if (enum_phys(impl_->instance, &phys_count, nullptr) != VK_SUCCESS || phys_count == 0) {
+        Shutdown();
+        return Status::Error(StatusCode::DeviceError, "No Vulkan physical devices found");
+    }
+    std::vector<VkPhysicalDevice> phys_list(phys_count);
+    enum_phys(impl_->instance, &phys_count, phys_list.data());
+
+    // Prefer discrete GPU (2), then integrated (1), then any other device.
+    uint32_t chosen_idx = 0;
+    int best_score = -1;
+    for (uint32_t i = 0; i < phys_count; ++i) {
+        VkPhysicalDeviceProperties props{};
+        get_props(phys_list[i], &props);
+        int score = (props.deviceType == 2u) ? 3 : (props.deviceType == 1u ? 2 : 1);
+        if (score > best_score) {
+            best_score = score;
+            chosen_idx = i;
+        }
+    }
+    impl_->physical_device = phys_list[chosen_idx];
+
+    VkPhysicalDeviceProperties props{};
+    get_props(impl_->physical_device, &props);
+    adapter_info_.description = props.deviceName;
+    adapter_info_.api_version_major = (props.apiVersion >> 22) & 0x7Fu;
+    adapter_info_.api_version_minor = (props.apiVersion >> 12) & 0x3FFu;
+    adapter_info_.api_version_patch = props.apiVersion & 0xFFFu;
+    adapter_info_.vendor_id = props.vendorID;
+    adapter_info_.device_id = props.deviceID;
+    adapter_info_.device_type = props.deviceType;
+
+    if (enum_exts) {
+        uint32_t ext_count = 0;
+        if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
+            std::vector<VkExtensionProperties> exts(ext_count);
+            enum_exts(impl_->physical_device, nullptr, &ext_count, exts.data());
+            for (const auto& ext : exts) {
+                if (std::strcmp(ext.extensionName, "VK_KHR_ray_tracing_pipeline") == 0) {
+                    adapter_info_.supports_ray_tracing_pipeline = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_acceleration_structure") == 0) {
+                    adapter_info_.supports_acceleration_structure = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_ray_query") == 0) {
+                    adapter_info_.supports_ray_query = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_dynamic_rendering") == 0) {
+                    adapter_info_.supports_dynamic_rendering = true;
+                }
+            }
+        }
+    }
+
+    // The presentation: the surface extensions of the host.
+    {
+        const char* extensions[] = {"VK_KHR_surface", "VK_KHR_win32_surface"};
+        for (const char* name : extensions) {
+            bool found = false;
+            if (enum_exts) {
+                uint32_t ext_count = 0;
+                if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) ==
+                        VK_SUCCESS &&
+                    ext_count > 0) {
+                    std::vector<VkExtensionProperties> exts(ext_count);
+                    enum_exts(impl_->physical_device, nullptr, &ext_count, exts.data());
+                    for (const auto& ext : exts) {
+                        if (std::strcmp(ext.extensionName, name) == 0) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (found) {
+                presentation_supported_ = true;
+            }
+        }
+    }
+    if (presentation_supported_) {
+        impl_->create_surface = reinterpret_cast<PFN_vkCreateSurfaceKHR>(
+            load("vkCreateWin32KHRSurface"));
+        impl_->destroy_surface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(
+            load("vkDestroySurfaceKHR"));
+        impl_->get_present_modes = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
+            load("vkGetPhysicalDeviceSurfacePresentModesKHR"));
+    }
+
+    uint32_t qf_count = 0;
+    get_qfam(impl_->physical_device, &qf_count, nullptr);
+    if (qf_count == 0) {
+        Shutdown();
+        return Status::Error(StatusCode::DeviceError, "No Vulkan queue families");
+    }
+    std::vector<VkQueueFamilyProperties> qfams(qf_count);
+    get_qfam(impl_->physical_device, &qf_count, qfams.data());
+    uint32_t chosen_qf = 0;
+    bool found_qf = false;
+    for (uint32_t i = 0; i < qf_count; ++i) {
+        if ((qfams[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+            chosen_qf = i;
+            found_qf = true;
+            break;
+        }
+    }
+    if (!found_qf) {
+        for (uint32_t i = 0; i < qf_count; ++i) {
+            if (qfams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+                chosen_qf = i;
+                found_qf = true;
+                break;
+            }
+        }
+    }
+    if (!found_qf) {
+        Shutdown();
+        return Status::Error(StatusCode::DeviceError, "No graphics-capable Vulkan queue family");
+    }
+    impl_->queue_family = chosen_qf;
+
+    const float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = chosen_qf;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+
+    vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
+    if (vr != VK_SUCCESS || !impl_->device) {
+        Shutdown();
+        return Status::Error(StatusCode::DeviceError, "vkCreateDevice failed");
+    }
+    get_queue(impl_->device, chosen_qf, 0, &impl_->queue);
+
     // The device level functions (the command, the resource and the
     // descriptor ones) come from the device.
     impl_->get_device_proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
@@ -1100,147 +1242,6 @@ Status VulkanBackend::Initialize() {
             reinterpret_cast<PFN_vkQueuePresentKHR>(load_device("vkQueuePresentKHR"));
     }
 
-    // The presentation: the surface extensions of the host.
-    {
-        const char* extensions[] = {"VK_KHR_surface", "VK_KHR_win32_surface"};
-        for (const char* name : extensions) {
-            bool found = false;
-            if (enum_exts) {
-                uint32_t ext_count = 0;
-                if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) ==
-                        VK_SUCCESS &&
-                    ext_count > 0) {
-                    std::vector<VkExtensionProperties> exts(ext_count);
-                    enum_exts(impl_->physical_device, nullptr, &ext_count, exts.data());
-                    for (const auto& ext : exts) {
-                        if (std::strcmp(ext.extensionName, name) == 0) {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (found) {
-                presentation_supported_ = true;
-            }
-        }
-    }
-    if (presentation_supported_) {
-        impl_->create_surface = reinterpret_cast<PFN_vkCreateSurfaceKHR>(
-            load("vkCreateWin32KHRSurface"));
-        impl_->destroy_surface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(
-            load("vkDestroySurfaceKHR"));
-        impl_->get_present_modes = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
-            load("vkGetPhysicalDeviceSurfacePresentModesKHR"));
-    }
-
-    if (!enum_phys || !get_props || !get_qfam || !create_dev || !get_queue) {
-        Shutdown();
-        return Status::Error(StatusCode::DeviceError, "Missing core Vulkan functions");
-    }
-
-    uint32_t phys_count = 0;
-    if (enum_phys(impl_->instance, &phys_count, nullptr) != VK_SUCCESS || phys_count == 0) {
-        Shutdown();
-        return Status::Error(StatusCode::DeviceError, "No Vulkan physical devices found");
-    }
-    std::vector<VkPhysicalDevice> phys_list(phys_count);
-    enum_phys(impl_->instance, &phys_count, phys_list.data());
-
-    // Prefer discrete GPU (2), then integrated (1), then any other device.
-    uint32_t chosen_idx = 0;
-    int best_score = -1;
-    for (uint32_t i = 0; i < phys_count; ++i) {
-        VkPhysicalDeviceProperties props{};
-        get_props(phys_list[i], &props);
-        int score = (props.deviceType == 2u) ? 3 : (props.deviceType == 1u ? 2 : 1);
-        if (score > best_score) {
-            best_score = score;
-            chosen_idx = i;
-        }
-    }
-    impl_->physical_device = phys_list[chosen_idx];
-
-    VkPhysicalDeviceProperties props{};
-    get_props(impl_->physical_device, &props);
-    adapter_info_.description = props.deviceName;
-    adapter_info_.api_version_major = (props.apiVersion >> 22) & 0x7Fu;
-    adapter_info_.api_version_minor = (props.apiVersion >> 12) & 0x3FFu;
-    adapter_info_.api_version_patch = props.apiVersion & 0xFFFu;
-    adapter_info_.vendor_id = props.vendorID;
-    adapter_info_.device_id = props.deviceID;
-    adapter_info_.device_type = props.deviceType;
-
-    if (enum_exts) {
-        uint32_t ext_count = 0;
-        if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
-            std::vector<VkExtensionProperties> exts(ext_count);
-            enum_exts(impl_->physical_device, nullptr, &ext_count, exts.data());
-            for (const auto& ext : exts) {
-                if (std::strcmp(ext.extensionName, "VK_KHR_ray_tracing_pipeline") == 0) {
-                    adapter_info_.supports_ray_tracing_pipeline = true;
-                } else if (std::strcmp(ext.extensionName, "VK_KHR_acceleration_structure") == 0) {
-                    adapter_info_.supports_acceleration_structure = true;
-                } else if (std::strcmp(ext.extensionName, "VK_KHR_ray_query") == 0) {
-                    adapter_info_.supports_ray_query = true;
-                } else if (std::strcmp(ext.extensionName, "VK_KHR_dynamic_rendering") == 0) {
-                    adapter_info_.supports_dynamic_rendering = true;
-                }
-            }
-        }
-    }
-
-    uint32_t qf_count = 0;
-    get_qfam(impl_->physical_device, &qf_count, nullptr);
-    if (qf_count == 0) {
-        Shutdown();
-        return Status::Error(StatusCode::DeviceError, "No Vulkan queue families");
-    }
-    std::vector<VkQueueFamilyProperties> qfams(qf_count);
-    get_qfam(impl_->physical_device, &qf_count, qfams.data());
-    uint32_t chosen_qf = 0;
-    bool found_qf = false;
-    for (uint32_t i = 0; i < qf_count; ++i) {
-        if ((qfams[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
-            chosen_qf = i;
-            found_qf = true;
-            break;
-        }
-    }
-    if (!found_qf) {
-        for (uint32_t i = 0; i < qf_count; ++i) {
-            if (qfams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-                chosen_qf = i;
-                found_qf = true;
-                break;
-            }
-        }
-    }
-    if (!found_qf) {
-        Shutdown();
-        return Status::Error(StatusCode::DeviceError, "No graphics-capable Vulkan queue family");
-    }
-    impl_->queue_family = chosen_qf;
-
-    const float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{};
-    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    qci.queueFamilyIndex = chosen_qf;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &prio;
-
-    VkDeviceCreateInfo dci{};
-    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
-
-    vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
-    if (vr != VK_SUCCESS || !impl_->device) {
-        Shutdown();
-        return Status::Error(StatusCode::DeviceError, "vkCreateDevice failed");
-    }
-    get_queue(impl_->device, chosen_qf, 0, &impl_->queue);
     return Status::Ok();
 }
 

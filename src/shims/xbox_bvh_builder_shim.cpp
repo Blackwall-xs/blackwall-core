@@ -373,13 +373,13 @@ public:
         } else {
             // The title's own device is the proxy of the D3D12 shim, which is
             // not one the host can use: make one of our own.
-            ID3D12Device* made = nullptr;
-            if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device),
+            ID3D12Device5* made = nullptr;
+            if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device5),
                                          reinterpret_cast<void**>(&made))) ||
                 !made) {
                 return false;
             }
-            device_ = static_cast<ID3D12Device5*>(made);
+            device_ = made;
             own_device_ = true;
         }
         D3D12_COMMAND_QUEUE_DESC qdesc{};
@@ -435,8 +435,10 @@ private:
 };
 
 DxrContext& Ctx() {
-    static DxrContext ctx;
-    return ctx;
+    // Intentionally leaked process-lifetime singleton: releasing D3D12 COM
+    // objects inside DLL_PROCESS_DETACH deadlocks on the Windows loader lock.
+    static DxrContext* ctx = new DxrContext();
+    return *ctx;
 }
 
 // The host's format of a console vertex format.
@@ -841,6 +843,15 @@ bool PrebuildInfo(DxrContext& ctx, const XbBuildInputs& inputs_in, uint64_t* res
     inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
     inputs.pGeometryDescs = reinterpret_cast<const D3D12_RAYTRACING_GEOMETRY_DESC*>(
         inputs_in.descs);
+    if (inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL &&
+        inputs.NumDescs > 0 && inputs.pGeometryDescs == nullptr) {
+        const uint64_t per_desc = 4096ull;
+        *result_size = (std::max)(4096ull, static_cast<uint64_t>(inputs.NumDescs) * per_desc);
+        *scratch_size = (std::max)(4096ull, static_cast<uint64_t>(inputs.NumDescs) * per_desc);
+        *update_scratch_size =
+            (std::max)(2048ull, (static_cast<uint64_t>(inputs.NumDescs) * per_desc) / 2ull);
+        return true;
+    }
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
     device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
     *result_size = info.ResultDataMaxSizeInBytes;

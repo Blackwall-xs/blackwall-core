@@ -4435,7 +4435,21 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsEnableExperimentalFeatures(
 // reference is counted; the caller releases it.
 extern "C" BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device) {
 #if defined(_WIN32)
-    if (!xbox_device) {
+    if (!xbox_device || reinterpret_cast<uintptr_t>(xbox_device) < 0x10000) {
+        return nullptr;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(xbox_device, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+        (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+        return nullptr;
+    }
+    const auto offset = reinterpret_cast<uintptr_t>(xbox_device) -
+                        reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (offset > mbi.RegionSize ||
+        mbi.RegionSize - offset < sizeof(XboxD3D12DeviceProxy)) {
         return nullptr;
     }
     auto* proxy = static_cast<XboxD3D12DeviceProxy*>(xbox_device);

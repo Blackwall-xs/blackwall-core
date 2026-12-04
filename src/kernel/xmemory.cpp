@@ -41,7 +41,7 @@ void FreeAligned(void* ptr) {
 
 // The host's write watch: the pages of the region are watched, and the
 // writes of a thread that goes through them are told.
-constexpr DWORD kMemWriteWatch = 0x0020000;
+constexpr DWORD kMemWriteWatch = 0x00200000;
 
 // A region of watched memory: the pages the title wrote are known.
 void* AllocWatched(size_t size) {
