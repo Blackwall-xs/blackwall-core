@@ -58,6 +58,23 @@ enum D3D12XBOX_RT_BACKEND : uint32_t {
     D3D12XBOX_RT_BACKEND_SOFTWARE_BVH = 2,
 };
 
+enum D3D12XBOX_GPU_BACKEND : uint32_t {
+    D3D12XBOX_GPU_BACKEND_NONE = 0,
+    D3D12XBOX_GPU_BACKEND_D3D12 = 1,
+    D3D12XBOX_GPU_BACKEND_VULKAN = 2,
+    D3D12XBOX_GPU_BACKEND_VKD3D_PROTON = 3,
+};
+
+typedef struct D3D12XBOX_BACKEND_INFO {
+    uint32_t ActiveBackend;
+    uint32_t VulkanAvailable;
+    uint32_t Vkd3dProtonAvailable;
+    uint32_t VulkanApiVersion;
+    uint32_t SupportsRayTracingPipeline;
+    uint32_t SupportsRayQuery;
+    char AdapterName[128];
+} D3D12XBOX_BACKEND_INFO;
+
 enum D3D12XBOX_AS_TYPE : uint32_t {
     D3D12XBOX_AS_TYPE_TOP_LEVEL = 0,
     D3D12XBOX_AS_TYPE_BOTTOM_LEVEL = 1,
@@ -256,6 +273,12 @@ BLACKWALL_D3D12_API int32_t D3D12XboxQueryCapabilities(
 BLACKWALL_D3D12_API int32_t D3D12XboxQueryRaytracingCapabilities(
     uint64_t device_handle,
     D3D12XBOX_RAYTRACING_CAPABILITIES* out_rt_caps);
+BLACKWALL_D3D12_API int32_t D3D12XboxQueryBackendInfo(
+    uint64_t device_handle,
+    D3D12XBOX_BACKEND_INFO* out_info);
+BLACKWALL_D3D12_API int32_t D3D12XboxExecuteVulkanBufferCopy(
+    uint64_t device_handle,
+    uint32_t byte_size);
 BLACKWALL_D3D12_API int32_t D3D12XboxSetFrameIntervalX(
     uint64_t device_handle,
     uint32_t interval,

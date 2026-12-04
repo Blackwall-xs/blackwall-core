@@ -1,6 +1,7 @@
 #include "sx_check.h"
 #include <iostream>
 
+#include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/vulkan_backend.h"
 
 int main() {
@@ -19,6 +20,19 @@ int main() {
     SX_REQUIRE(vk.VerifyBufferRoundTrip(4096u).ok());
     vk.Shutdown();
     SX_REQUIRE(!vk.IsInitialized());
+
+    // Verify d3d12_xs -> VulkanBackend bridge (backend info + buffer copy)
+    uint64_t dev = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    SX_REQUIRE(D3D12XboxCreateSyntheticDevice(&params, &dev) == 0);
+    D3D12XBOX_BACKEND_INFO binfo{};
+    SX_REQUIRE(D3D12XboxQueryBackendInfo(dev, &binfo) == 0);
+    SX_REQUIRE(binfo.VulkanAvailable == 1u);
+    SX_REQUIRE(binfo.VulkanApiVersion != 0u);
+    SX_REQUIRE(D3D12XboxExecuteVulkanBufferCopy(dev, 4096u) == 0);
+    SX_REQUIRE(D3D12XboxDestroyDevice(dev) == 0);
 
     std::cout << "[PASS] test_vulkan_backend (adapter=" << info.description
               << ", vk=" << info.api_version_major << "." << info.api_version_minor

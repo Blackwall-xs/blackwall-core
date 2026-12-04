@@ -16,11 +16,11 @@
 | ![Concept Destruction main menu running in Blackwall](docs/image_00_01.png) | ![Concept Destruction gameplay running in Blackwall](docs/image_00_02.png) |
 | Max FPS: 1189<br>Average FPS: 1082<br>Minimum FPS: 264 | Max FPS: 247<br>Average FPS: 188<br>Minimum FPS: 91 |
 
-**Emulator Status:** `93.5%` (405 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `305` · **Tests:** `27/27` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Emulator Status:** `94.0%` (407 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `307` · **Tests:** `27/27` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
-| **d3d12_xs → PC D3D12 & PSOs** | `Graphics` | `48 of 46` | `100%` | 47 exports + DXIL/DXBC container parser & Xbox-chunk stripper; root signatures, descriptor heaps, graphics/compute/software-DXR PSOs, pipeline cache, WARP or hardware adapter |
+| **d3d12_xs → PC D3D12 & PSOs** | `Graphics` | `50 of 46` | `100%` | 49 exports + DXIL/DXBC container parser & Xbox-chunk stripper; root signatures, descriptor heaps, graphics/compute/software-DXR PSOs, pipeline cache, WARP or hardware adapter |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; synthetic Xbox Live profile, XUID, gamertag components, gamer picture, offline tokens/signatures, privileges, UI/deferrals |
 | **XMem & Threading** | `xgameruntime` | `18 of 16` | `100%` | 18 exports; default/custom alloc hooks, VirtualAlloc/Free, time-sensitive thread state |
 | **Live Xbox Services (XSAPI/WinRT)** | `Platform` | `16 of 16` | `100%` | Offline HLE XSAPI (XblInitialize, Context, Profile, Achievements, Multiplayer) & WinRT (XWinRT* string/activation) |

@@ -21,6 +21,7 @@
 #include "blackwall/gpu/d3d12_backend.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/vulkan_backend.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -175,6 +176,8 @@ struct PipelineStateEntry {
 
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
+    std::unique_ptr<blackwall::VulkanBackend> vk_backend;
+    bool use_vulkan = false;
     uint64_t next_frame_token = 1;
     uint64_t last_issued_token = 0;
     uint64_t last_presented_token = 0;
@@ -4427,11 +4430,29 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
     const bool prefer_warp = PreferWarpFromEnv(params ? (params->PreferWarp != 0) : true);
     const bool debug_layer = params ? (params->ProcessDebugFlags != 0) : false;
 
+    const char* gpu_env = std::getenv("BLACKWALL_GPU_BACKEND");
+    const bool want_vulkan =
+#if !defined(_WIN32)
+        true;
+    (void)gpu_env;
+#else
+        (gpu_env && (std::strcmp(gpu_env, "vulkan") == 0 || std::strcmp(gpu_env, "vkd3d") == 0));
+#endif
+
     auto state = std::make_unique<D3D12XsDeviceState>();
-    state->backend = std::make_unique<blackwall::D3D12Backend>();
-    auto st = state->backend->Initialize(prefer_warp, debug_layer);
-    if (!st.ok()) {
-        return static_cast<int32_t>(st.code);
+    if (want_vulkan) {
+        state->vk_backend = std::make_unique<blackwall::VulkanBackend>();
+        auto vst = state->vk_backend->Initialize();
+        if (!vst.ok()) {
+            return static_cast<int32_t>(vst.code);
+        }
+        state->use_vulkan = true;
+    } else {
+        state->backend = std::make_unique<blackwall::D3D12Backend>();
+        auto st = state->backend->Initialize(prefer_warp, debug_layer);
+        if (!st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -4460,6 +4481,9 @@ int32_t D3D12XboxGetNativeDevice(uint64_t device_handle, void** out_id3d12_devic
     auto it = g_devices.find(device_handle);
     if (it == g_devices.end()) {
         return -2;
+    }
+    if (!it->second->backend) {
+        return -3;
     }
     void* dev = it->second->backend->NativeDevice();
     if (!dev) {
@@ -4501,8 +4525,19 @@ int32_t D3D12XboxQueryRaytracingCapabilities(uint64_t device_handle,
     if (it == g_devices.end()) {
         return -2;
     }
-    const auto& info = it->second->backend->AdapterInfo();
     std::memset(out_rt_caps, 0, sizeof(*out_rt_caps));
+    if (it->second->use_vulkan && it->second->vk_backend) {
+        const auto& vinfo = it->second->vk_backend->AdapterInfo();
+        out_rt_caps->HardwareRaytracingTier = vinfo.supports_ray_tracing_pipeline ? 11u : 0u;
+        out_rt_caps->ActiveBackend = vinfo.supports_ray_tracing_pipeline
+            ? D3D12XBOX_RT_BACKEND_HARDWARE_DXR
+            : D3D12XBOX_RT_BACKEND_SOFTWARE_BVH;
+        out_rt_caps->SupportsInlineRaytracing = vinfo.supports_ray_query ? 1u : 0u;
+        out_rt_caps->MaxRecursionDepth = 31;
+        std::strncpy(out_rt_caps->AdapterName, vinfo.description.c_str(), sizeof(out_rt_caps->AdapterName) - 1);
+        return 0;
+    }
+    const auto& info = it->second->backend->AdapterInfo();
     out_rt_caps->HardwareRaytracingTier = info.raytracing_tier;
     out_rt_caps->ActiveBackend = (info.raytracing_tier >= 10)
         ? D3D12XBOX_RT_BACKEND_HARDWARE_DXR
@@ -4511,6 +4546,70 @@ int32_t D3D12XboxQueryRaytracingCapabilities(uint64_t device_handle,
     out_rt_caps->MaxRecursionDepth = 31;
     std::strncpy(out_rt_caps->AdapterName, info.description.c_str(), sizeof(out_rt_caps->AdapterName) - 1);
     return 0;
+}
+
+int32_t D3D12XboxQueryBackendInfo(uint64_t device_handle, D3D12XBOX_BACKEND_INFO* out_info) {
+    if (!out_info) {
+        return -1;
+    }
+    std::memset(out_info, 0, sizeof(*out_info));
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    if (!dev.vk_backend) {
+        auto probe = std::make_unique<blackwall::VulkanBackend>();
+        if (probe->Initialize().ok()) {
+            dev.vk_backend = std::move(probe);
+        }
+    }
+    if (dev.vk_backend && dev.vk_backend->IsInitialized()) {
+        const auto& vinfo = dev.vk_backend->AdapterInfo();
+        out_info->VulkanAvailable = 1u;
+        out_info->Vkd3dProtonAvailable = vinfo.vkd3d_proton_available ? 1u : 0u;
+        out_info->VulkanApiVersion = (vinfo.api_version_major << 22) |
+                                     (vinfo.api_version_minor << 12) |
+                                     vinfo.api_version_patch;
+        out_info->SupportsRayTracingPipeline = vinfo.supports_ray_tracing_pipeline ? 1u : 0u;
+        out_info->SupportsRayQuery = vinfo.supports_ray_query ? 1u : 0u;
+        if (dev.use_vulkan) {
+            out_info->ActiveBackend = vinfo.vkd3d_proton_available
+                ? D3D12XBOX_GPU_BACKEND_VKD3D_PROTON
+                : D3D12XBOX_GPU_BACKEND_VULKAN;
+            std::strncpy(out_info->AdapterName, vinfo.description.c_str(), sizeof(out_info->AdapterName) - 1);
+            return 0;
+        }
+    }
+    if (dev.backend) {
+        out_info->ActiveBackend = D3D12XBOX_GPU_BACKEND_D3D12;
+        std::strncpy(out_info->AdapterName, dev.backend->AdapterInfo().description.c_str(),
+                     sizeof(out_info->AdapterName) - 1);
+    }
+    return 0;
+}
+
+int32_t D3D12XboxExecuteVulkanBufferCopy(uint64_t device_handle, uint32_t byte_size) {
+    if (byte_size == 0) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    if (!dev.vk_backend) {
+        auto vk = std::make_unique<blackwall::VulkanBackend>();
+        auto st = vk->Initialize();
+        if (!st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
+        dev.vk_backend = std::move(vk);
+    }
+    auto st = dev.vk_backend->VerifyBufferRoundTrip(byte_size);
+    return st.ok() ? 0 : static_cast<int32_t>(st.code);
 }
 
 int32_t D3D12XboxSetFrameIntervalX(uint64_t device_handle, uint32_t interval, uint32_t flags) {
@@ -5186,23 +5285,25 @@ int32_t D3D12XboxCreateDescriptorHeap(
     entry->desc = *desc;
 
 #if defined(_WIN32)
-    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
-    if (!native_dev) {
-        return -3;
-    }
-    D3D12_DESCRIPTOR_HEAP_DESC hdesc{};
-    hdesc.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(desc->Type);
-    hdesc.NumDescriptors = desc->NumDescriptors;
-    hdesc.Flags = (desc->ShaderVisible &&
-                   (desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-                    desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER))
-                      ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
-                      : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    hdesc.NodeMask = 0;
-    HRESULT hr = native_dev->CreateDescriptorHeap(
-        &hdesc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&entry->native));
-    if (FAILED(hr) || !entry->native) {
-        return static_cast<int32_t>(hr);
+    if (!dev.use_vulkan && dev.backend) {
+        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        if (!native_dev) {
+            return -3;
+        }
+        D3D12_DESCRIPTOR_HEAP_DESC hdesc{};
+        hdesc.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(desc->Type);
+        hdesc.NumDescriptors = desc->NumDescriptors;
+        hdesc.Flags = (desc->ShaderVisible &&
+                       (desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+                        desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER))
+                          ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                          : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        hdesc.NodeMask = 0;
+        HRESULT hr = native_dev->CreateDescriptorHeap(
+            &hdesc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&entry->native));
+        if (FAILED(hr) || !entry->native) {
+            return static_cast<int32_t>(hr);
+        }
     }
 #endif
 
