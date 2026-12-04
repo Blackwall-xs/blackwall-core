@@ -708,6 +708,104 @@ BLACKWALL_XGR_API XGameResult XGameGetXboxTitleId(uint32_t* titleId);
 BLACKWALL_XGR_API void XErrorReport(XGameResult hr, const char* msg);
 BLACKWALL_XGR_API XGameResult InitializeApiImpl(uint32_t build, uint32_t revision);
 BLACKWALL_XGR_API XGameResult InitializeApiImplEx(uint32_t build, uint32_t revision, uint64_t flags);
+
+// ---------------------------------------------------------------------------
+// XSAPI (Xbl*) & WinRT (XWinRT*) Offline HLE Services
+// ---------------------------------------------------------------------------
+typedef struct XblContextObject* XblContextHandle;
+typedef struct XblAchievementsResultObject* XblAchievementsResultHandle;
+typedef struct XblMultiplayerSessionObject* XblMultiplayerSessionHandle;
+typedef struct XWinRTStringObject* XWinRTStringHandle;
+
+typedef struct XblInitArgs {
+    XTaskQueueHandle queue;
+    const char* scid;
+} XblInitArgs;
+
+typedef struct XblUserProfile {
+    uint64_t xboxUserId;
+    char appDisplayName[128];
+    char gamertag[64];
+    uint32_t gamerscore;
+} XblUserProfile;
+
+typedef struct XblAchievement {
+    char id[64];
+    char name[128];
+    uint32_t progressState;  // 0 = unknown, 1 = achieved, 2 = not started, 3 = in progress
+    uint32_t percentComplete;
+} XblAchievement;
+
+BLACKWALL_XGR_API XGameResult XblInitialize(const XblInitArgs* args);
+BLACKWALL_XGR_API void XblCleanup(void);
+BLACKWALL_XGR_API XGameResult XblContextCreateHandle(XUserHandle user, XblContextHandle* context);
+BLACKWALL_XGR_API void XblContextCloseHandle(XblContextHandle xboxLiveContextHandle);
+BLACKWALL_XGR_API XGameResult XblContextDuplicateHandle(
+    XblContextHandle xboxLiveContextHandle,
+    XblContextHandle* duplicatedHandle);
+
+BLACKWALL_XGR_API XGameResult XblProfileGetUserProfileAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    XAsyncBlock* async);
+BLACKWALL_XGR_API XGameResult XblProfileGetUserProfileResult(
+    XAsyncBlock* async,
+    XblUserProfile* profile);
+
+BLACKWALL_XGR_API XGameResult XblAchievementsUpdateAchievementAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    const char* achievementId,
+    uint32_t percentComplete,
+    XAsyncBlock* async);
+BLACKWALL_XGR_API XGameResult XblAchievementsGetAchievementsForTitleIdAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    uint32_t titleId,
+    uint32_t type,
+    bool unlockedOnly,
+    uint32_t orderBy,
+    uint32_t skipItems,
+    uint32_t maxItems,
+    XAsyncBlock* async);
+BLACKWALL_XGR_API XGameResult XblAchievementsGetAchievementsForTitleIdResult(
+    XAsyncBlock* async,
+    XblAchievementsResultHandle* result);
+BLACKWALL_XGR_API XGameResult XblAchievementsResultGetAchievements(
+    XblAchievementsResultHandle resultHandle,
+    const XblAchievement** achievements,
+    size_t* achievementsCount);
+BLACKWALL_XGR_API void XblAchievementsResultCloseHandle(
+    XblAchievementsResultHandle resultHandle);
+
+BLACKWALL_XGR_API XGameResult XblMultiplayerCreateSessionHandle(
+    uint64_t xuid,
+    const char* scid,
+    const char* sessionTemplateName,
+    const char* sessionName,
+    XblMultiplayerSessionHandle* handle);
+BLACKWALL_XGR_API XGameResult XblMultiplayerSessionJoin(
+    XblMultiplayerSessionHandle handle,
+    const char* memberCustomConstantsJson,
+    bool initializeRequested,
+    bool joinWithActiveStatus);
+BLACKWALL_XGR_API void XblMultiplayerSessionCloseHandle(
+    XblMultiplayerSessionHandle handle);
+
+BLACKWALL_XGR_API XGameResult XWinRTInitialize(uint32_t initType);
+BLACKWALL_XGR_API void XWinRTUninitialize(void);
+BLACKWALL_XGR_API XGameResult XWinRTCreateString(
+    const char* sourceString,
+    uint32_t length,
+    XWinRTStringHandle* outString);
+BLACKWALL_XGR_API void XWinRTDeleteString(XWinRTStringHandle str);
+BLACKWALL_XGR_API const char* XWinRTGetStringRawBuffer(
+    XWinRTStringHandle str,
+    uint32_t* outLength);
+BLACKWALL_XGR_API XGameResult XWinRTGetActivationFactory(
+    const char* activatableClassId,
+    const void* iid,
+    void** outFactory);
 BLACKWALL_XGR_API void UninitializeApiImpl();
 BLACKWALL_XGR_API XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl);
 

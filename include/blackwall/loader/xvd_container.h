@@ -46,7 +46,14 @@ public:
     const XvdHeaderInfo& Header() const { return header_; }
     const std::string& Path() const { return path_; }
 
-    // Reads bytes from the unencrypted user-data region of the XVD.
+    // Supplies a 128-bit Content Key (CIK) for decrypting encrypted XVC/XVD user-data pages.
+    void SetContentKey(const std::array<uint8_t, 16>& cik);
+    void ClearContentKey();
+
+    // Computes SHA-256 of the user-data region (requires decryption key if encrypted).
+    Status ComputeUserDataSha256(std::array<uint8_t, 32>& out_digest) const;
+
+    // Reads bytes from the user-data region of the XVD (decrypting if CIK is set).
     Status ReadUserData(uint64_t offset, uint64_t size, std::vector<uint8_t>& out_data) const;
 
     // Builds an unencrypted synthetic XVD image in memory for autonomous testing.
@@ -55,12 +62,22 @@ public:
         uint32_t content_type = 1,
         bool mark_encrypted = false);
 
+    // Builds an AES-128-CBC encrypted synthetic XVD image (4 KB pages) for testing.
+    static Status BuildEncryptedSyntheticXvd(
+        const std::vector<uint8_t>& user_data,
+        const std::array<uint8_t, 16>& cik,
+        std::vector<uint8_t>& out_image,
+        uint32_t content_type = 1);
+
 private:
     Status ParseHeaderFromBytes(const uint8_t* data, size_t size);
+    Status ReadRawRange(uint64_t abs_offset, uint64_t size, uint8_t* out_buf) const;
 
     std::string path_;
     std::vector<uint8_t> backing_bytes_;
     bool memory_backed_ = false;
+    bool has_content_key_ = false;
+    std::array<uint8_t, 16> content_key_{};
     XvdHeaderInfo header_{};
 };
 

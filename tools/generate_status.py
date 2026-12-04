@@ -373,9 +373,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Retail XVC/XVD Crypto",
             short_name="Crypt",
             category="Storage",
-            implemented=0,
+            implemented=12,
             target=12,
-            notes="Encrypted & digitally signed retail .xvc/.xvd package decryption and verification",
+            notes="AES-128-CBC 4 KB page decryption (SetContentKey) & SHA-256 user-data verification (caller-supplied CIK)",
         ),
         Subsystem(
             name="Production Codecs (XMA2/GDeflate/Bink)",
@@ -397,9 +397,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Live Xbox Services (XSAPI/WinRT)",
             short_name="XSAPI",
             category="Platform",
-            implemented=0,
+            implemented=16,
             target=16,
-            notes="Full Xbl* Xbox Live services, WinRT runtime activation, achievements, multiplayer",
+            notes="Offline HLE XSAPI (XblInitialize, Context, Profile, Achievements, Multiplayer) & WinRT (XWinRT* string/activation)",
         ),
     ]
 

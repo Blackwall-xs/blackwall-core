@@ -825,6 +825,54 @@ int main() {
     CHECK(XMemUnmapVirtual(alias_a) == XGR_S_OK);
     CHECK(XMemUnmapVirtual(alias_b) == XGR_S_OK);
     CHECK(XMemFreePhysical(phys_id) == XGR_S_OK);
+
+    // XSAPI (Xbl*) & WinRT (XWinRT*) offline HLE
+    XblInitArgs xbl_args{};
+    xbl_args.queue = tp_q;
+    xbl_args.scid = "00000000-0000-0000-0000-000000001234";
+    CHECK(XblInitialize(&xbl_args) == XGR_S_OK);
+    XblContextHandle xbl_ctx = nullptr;
+    CHECK(XblContextCreateHandle(user, &xbl_ctx) == XGR_S_OK);
+    CHECK(xbl_ctx != nullptr);
+
+    XAsyncBlock prof_async{};
+    prof_async.queue = tp_q;
+    CHECK(XblProfileGetUserProfileAsync(xbl_ctx, 0, &prof_async) == XGR_S_OK);
+    CHECK(XAsyncGetStatus(&prof_async, true) == XGR_S_OK);
+    XblUserProfile prof{};
+    CHECK(XblProfileGetUserProfileResult(&prof_async, &prof) == XGR_S_OK);
+    CHECK(std::strcmp(prof.gamertag, "Blackwall") == 0 && prof.gamerscore == 1000u);
+
+    XAsyncBlock ach_upd{};
+    ach_upd.queue = tp_q;
+    CHECK(XblAchievementsUpdateAchievementAsync(xbl_ctx, prof.xboxUserId, "ACH_1", 100u, &ach_upd) == XGR_S_OK);
+    CHECK(XAsyncGetStatus(&ach_upd, true) == XGR_S_OK);
+    XAsyncBlock ach_get{};
+    ach_get.queue = tp_q;
+    CHECK(XblAchievementsGetAchievementsForTitleIdAsync(xbl_ctx, prof.xboxUserId, 0, 0, true, 0, 0, 10, &ach_get) == XGR_S_OK);
+    CHECK(XAsyncGetStatus(&ach_get, true) == XGR_S_OK);
+    XblAchievementsResultHandle ach_res = nullptr;
+    CHECK(XblAchievementsGetAchievementsForTitleIdResult(&ach_get, &ach_res) == XGR_S_OK);
+    const XblAchievement *ach_ptr = nullptr;
+    size_t ach_cnt = 0;
+    CHECK(XblAchievementsResultGetAchievements(ach_res, &ach_ptr, &ach_cnt) == XGR_S_OK);
+    CHECK(ach_cnt == 1 && ach_ptr && ach_ptr[0].progressState == 1u);
+    XblAchievementsResultCloseHandle(ach_res);
+
+    XblMultiplayerSessionHandle mp_sess = nullptr;
+    CHECK(XblMultiplayerCreateSessionHandle(prof.xboxUserId, xbl_args.scid, "Match", "Lobby1", &mp_sess) == XGR_S_OK);
+    CHECK(XblMultiplayerSessionJoin(mp_sess, "{}", true, true) == XGR_S_OK);
+    XblMultiplayerSessionCloseHandle(mp_sess);
+    XblContextCloseHandle(xbl_ctx);
+    XblCleanup();
+
+    CHECK(XWinRTInitialize(1) == XGR_S_OK);
+    XWinRTStringHandle hstr = nullptr;
+    CHECK(XWinRTCreateString("Windows.Xbox.System", 19, &hstr) == XGR_S_OK);
+    uint32_t hlen = 0;
+    CHECK(std::strcmp(XWinRTGetStringRawBuffer(hstr, &hlen), "Windows.Xbox.System") == 0 && hlen == 19);
+    XWinRTDeleteString(hstr);
+    XWinRTUninitialize();
   }
 
   // Cleanup

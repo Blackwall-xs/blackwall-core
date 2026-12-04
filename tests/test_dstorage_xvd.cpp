@@ -419,6 +419,29 @@ int main() {
         SX_CHECK(bc_decomp == bc_blocks);
     }
 
+    // Encrypted XVD/XVC AES-128-CBC decryption + SHA-256 integrity
+    {
+        const std::array<uint8_t, 16> cik = {
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+            0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F};
+        std::vector<uint8_t> plain(5000);
+        for (size_t i = 0; i < plain.size(); ++i) {
+            plain[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
+        }
+        std::vector<uint8_t> enc_img;
+        SX_CHECK(blackwall::XvdContainer::BuildEncryptedSyntheticXvd(plain, cik, enc_img).ok());
+        blackwall::XvdContainer enc_xvd;
+        SX_CHECK(enc_xvd.OpenBytes(enc_img).ok());
+        SX_CHECK(enc_xvd.Header().is_encrypted);
+        std::vector<uint8_t> out_plain;
+        SX_CHECK(!enc_xvd.ReadUserData(0, plain.size(), out_plain).ok());  // fails without key
+        enc_xvd.SetContentKey(cik);
+        SX_CHECK(enc_xvd.ReadUserData(0, plain.size(), out_plain).ok());
+        SX_CHECK(out_plain == plain);
+        std::array<uint8_t, 32> sha{};
+        SX_CHECK(enc_xvd.ComputeUserDataSha256(sha).ok());
+    }
+
     SX_CHECK_EQ(DStorageCloseFile(xvd_file), 0);
     SX_CHECK_EQ(DStorageDestroyStatusArray(status_arr), 0);
     SX_CHECK_EQ(DStorageDestroyQueue(queue), 0);
