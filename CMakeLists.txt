@@ -34,6 +34,7 @@ add_library(blackwall_core STATIC
     src/gpu/xg_layout.cpp
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp
+    src/runtime/hle_api.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC

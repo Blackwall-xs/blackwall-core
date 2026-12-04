@@ -6,6 +6,8 @@
 #include <mutex>
 #include <vector>
 
+#include "blackwall/runtime/hle_api.h"
+
 #if defined(_WIN32)
 #  include <windows.h>
 #  include <tlhelp32.h>
@@ -702,6 +704,11 @@ void* FindModuleBase(const void* address) {
 }
 
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol) {
+    // The guest API emulation (the virtual drives, the offline network, the
+    // console's identity in the registry and the GUID calls).
+    if (void* emulated = hle::LookupOverride(target_dll_lower, symbol, false, 0)) {
+        return emulated;
+    }
     if (target_dll_lower != "kernel32.dll" && target_dll_lower != "kernelbase.dll" &&
         target_dll_lower != "ntdll.dll") {
         return nullptr;

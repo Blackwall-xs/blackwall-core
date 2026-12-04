@@ -1,7 +1,9 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -74,6 +76,111 @@ uint8_t PsvStageForHwStage(HwStage stage) {
     return 5;
 }
 
+// ---------------------------------------------------------------------------
+// GFX10 buffer formats (Batch 1E)
+//
+// A GFX10 buffer format (the unified format of typed buffer loads): the
+// channel widths from the lowest bits up, and how the channels convert.
+// Formats are numbered in families (`8`, `16`, `8_8`, ...: AMD names list
+// channels from the highest bits), each with its numeric formats in the order
+// unorm, snorm, uscaled, sscaled, uint, sint, float.  Ported from
+// `mandy-main`'s `leonida-shader/src/emit/lower.rs` (`buffer_format`).
+// ---------------------------------------------------------------------------
+
+enum class FormatNumeric : uint8_t {
+    kUnorm = 0,
+    kSnorm = 1,
+    kUscaled = 2,
+    kSscaled = 3,
+    kUint = 4,
+    kSint = 5,
+    kFloat = 6,
+};
+
+struct BufferFormatInfo {
+    std::array<uint32_t, 4> bits{};
+    uint32_t channels = 0;
+    FormatNumeric numeric = FormatNumeric::kUint;
+};
+
+struct FormatFamily {
+    std::array<uint32_t, 4> bits{};
+    uint32_t numeric_count = 0;
+    FormatNumeric first = FormatNumeric::kUnorm;
+    bool has_float = false;
+};
+
+// The fourteen families, in LLVM's `UfmtGFX10` order.  The numbers and the
+// order are from `SIDefines.h`; the channel order is from Mesa's
+// `ac_formats.c`: R11G11B10_FLOAT is 10_11_11, and 10_10_10_2 has its
+// 2-bit channel in the lowest bits.
+constexpr std::array<FormatFamily, 14> kFormatFamilies = {{
+    {{8, 0, 0, 0}, 6, FormatNumeric::kUnorm, false},        // 8
+    {{16, 0, 0, 0}, 7, FormatNumeric::kUnorm, true},        // 16
+    {{8, 8, 0, 0}, 6, FormatNumeric::kUnorm, false},        // 8_8
+    {{32, 0, 0, 0}, 3, FormatNumeric::kUint, true},          // 32
+    {{16, 16, 0, 0}, 7, FormatNumeric::kUnorm, true},        // 16_16
+    {{11, 11, 10, 0}, 7, FormatNumeric::kUnorm, true},      // 10_11_11
+    {{10, 11, 11, 0}, 7, FormatNumeric::kUnorm, true},      // 11_11_10
+    {{2, 10, 10, 10}, 6, FormatNumeric::kUnorm, false},    // 10_10_10_2
+    {{10, 10, 10, 2}, 6, FormatNumeric::kUnorm, false},    // 2_10_10_10
+    {{8, 8, 8, 8}, 6, FormatNumeric::kUnorm, false},        // 8_8_8_8
+    {{32, 32, 0, 0}, 3, FormatNumeric::kUint, true},        // 32_32
+    {{16, 16, 16, 16}, 7, FormatNumeric::kUnorm, true},    // 16_16_16_16
+    {{32, 32, 32, 0}, 3, FormatNumeric::kUint, true},      // 32_32_32
+    {{32, 32, 32, 32}, 3, FormatNumeric::kUint, true},     // 32_32_32_32
+}};
+
+// The format `format` names, or nothing when it names none (the GFX10
+// buffer formats are numbered from 1).
+std::optional<BufferFormatInfo> LookupBufferFormat(uint8_t format) {
+    if (format == 0) return std::nullopt;
+    uint32_t n = static_cast<uint32_t>(format) - 1u;
+    for (const FormatFamily& family : kFormatFamilies) {
+        if (n < family.numeric_count) {
+            BufferFormatInfo info{};
+            info.bits = family.bits;
+            info.numeric = static_cast<FormatNumeric>(static_cast<uint32_t>(family.first) + n);
+            uint32_t channels = 0;
+            for (uint32_t i = 0; i < 4u; ++i) {
+                if (family.bits[i] != 0u) ++channels;
+            }
+            info.channels = channels;
+            return info;
+        }
+        n -= family.numeric_count;
+    }
+    return std::nullopt;
+}
+
+// How far a float channel of `width` bits (16, or the unsigned 11- and
+// 10-bit floats of the packed formats) shifts up to be a half: the small
+// floats are a half's exponent (5 bits, biased 15) and the top of its
+// mantissa, without the sign, so `legacyF16ToF32` widens them exactly,
+// denormals, infinities and NaNs included.
+uint32_t HalfShift(uint32_t width) {
+    if (width == 16u) return 0u;
+    return 15u - width;
+}
+
+// The DXIL atomic operation codes of `dx.op.atomicBinOp.i32`: add 0, and 1,
+// or 2, xor 3, signed minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
+bool AtomicBinOpCode(std::string_view name, uint32_t& out_code) {
+    if (name == "add" || name == "sub" || name == "csub" || name == "inc" || name == "dec") {
+        out_code = 0u;
+        return true;
+    }
+    if (name == "and") { out_code = 1u; return true; }
+    if (name == "or") { out_code = 2u; return true; }
+    if (name == "xor") { out_code = 3u; return true; }
+    if (name == "smin") { out_code = 4u; return true; }
+    if (name == "smax") { out_code = 5u; return true; }
+    if (name == "umin") { out_code = 6u; return true; }
+    if (name == "umax") { out_code = 7u; return true; }
+    if (name == "swap") { out_code = 8u; return true; }
+    return false;
+}
+
 }  // namespace
 
 Status LiftRdna2ToDxil(
@@ -129,6 +236,62 @@ Status LiftRdna2ToDxil(
     const dxil::Ty wave_read_first_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
     const dxil::Ty wave_read_at_ty = mod.FuncTy(i32_t, {i32_t, i32_t, i32_t});
 
+    // Batch 1E: buffer, image and global memory.
+    const dxil::Ty dims_ty = mod.NamedStruct("dx.types.Dimensions", {i32_t, i32_t, i32_t, i32_t});
+    // dx.op.atomicBinOp.i32(handle, op, offset0, offset1, offset2, value).
+    const dxil::Ty atomic_binop_ty = mod.FuncTy(
+        i32_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t});
+    // dx.op.atomicCompareExchange.i32(handle, offset0, offset1, offset2, comparand, value).
+    const dxil::Ty atomic_cmpxchg_ty = mod.FuncTy(
+        i32_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t});
+    // dx.op.bufferLoad.i32(handle, index, out-of-range).
+    const dxil::Ty buffer_load_ty = mod.FuncTy(res_ret_i32_ty, {i32_t, handle_ty, i32_t, i32_t});
+    // dx.op.bufferStore.i32(handle, index, v0..v3).
+    const dxil::Ty buffer_store_ty = mod.FuncTy(
+        void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t});
+    // dx.op.textureStore.f32(texture, coord0..2, val0..3, mask).
+    const dxil::Ty tex_store_f32_ty = mod.FuncTy(
+        void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, f32_t, f32_t, f32_t, f32_t, i8_t});
+    // dx.op.textureStore.i32(texture, coord0..2, val0..3, mask).
+    const dxil::Ty tex_store_i32_ty = mod.FuncTy(
+        void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t});
+    // dx.op.textureSample.f32(texture, sampler, coord0..3, offset0..2, clamp, array).
+    const dxil::Ty tex_sample_ty = mod.FuncTy(
+        res_ret_f32_ty,
+        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t, f32_t, i32_t});
+    // dx.op.textureSampleLevel.f32 (lod in place of the clamp).
+    const dxil::Ty tex_sample_level_ty = mod.FuncTy(
+        res_ret_f32_ty,
+        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t, f32_t, i32_t});
+    // dx.op.textureSampleBias.f32 (bias in place of the clamp).
+    const dxil::Ty tex_sample_bias_ty = mod.FuncTy(
+        res_ret_f32_ty,
+        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t, f32_t, i32_t});
+    // dx.op.textureSampleGrad.f32 (four gradient components).
+    const dxil::Ty tex_sample_grad_ty = mod.FuncTy(
+        res_ret_f32_ty,
+        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t,
+         f32_t, f32_t, f32_t, f32_t, f32_t, i32_t});
+    // dx.op.textureSampleCmp.f32 (the reference value and the clamp).
+    const dxil::Ty tex_sample_cmp_ty = mod.FuncTy(
+        res_ret_f32_ty,
+        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t,
+         f32_t, f32_t, i32_t});
+    // dx.op.textureSampleCmpLevelZero.f32 (the reference value, no clamp).
+    const dxil::Ty tex_sample_cmp_lz_ty = mod.FuncTy(
+        res_ret_f32_ty,
+        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t,
+         f32_t, i32_t});
+    // dx.op.textureGather.f32(texture, coord0..3, offset0..2, offsets3, index, array).
+    const dxil::Ty tex_gather_ty = mod.FuncTy(
+        res_ret_f32_ty,
+        {i32_t, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t});
+    // dx.op.getDimensions(texture, mip).
+    const dxil::Ty get_dims_ty = mod.FuncTy(dims_ty, {i32_t, handle_ty, i32_t});
+    // dx.op.calculateLOD.f32(texture, sampler, coord0..2, clamped).
+    const dxil::Ty calc_lod_ty = mod.FuncTy(
+        f32_t, {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, i1_t});
+
     // Track which external functions are actually used so we only declare
     // those referenced by the shader (the DXIL validator rejects unused externals).
     bool use_store_out_f32 = false;
@@ -147,6 +310,21 @@ Status LiftRdna2ToDxil(
     bool use_wave_read_first = false;
     bool use_wave_read_at = false;
     bool use_lds = false;
+    bool use_atomic_binop = false;
+    bool use_atomic_cmpxchg = false;
+    bool use_buffer_load = false;
+    bool use_buffer_store = false;
+    bool use_tex_store_f32 = false;
+    bool use_tex_store_i32 = false;
+    bool use_tex_sample = false;
+    bool use_tex_sample_level = false;
+    bool use_tex_sample_bias = false;
+    bool use_tex_sample_grad = false;
+    bool use_tex_sample_cmp = false;
+    bool use_tex_sample_cmp_lz = false;
+    bool use_tex_gather = false;
+    bool use_get_dims = false;
+    bool use_calc_lod = false;
     dxil::V store_out_f32_fn{};
     dxil::V create_handle_fn{};
     dxil::V raw_buf_load_fn{};
@@ -167,6 +345,21 @@ Status LiftRdna2ToDxil(
     dxil::V wave_read_first_fn{};
     dxil::V wave_read_at_fn{};
     dxil::V lds_global{};
+    dxil::V atomic_binop_fn{};
+    dxil::V atomic_cmpxchg_fn{};
+    dxil::V buffer_load_fn{};
+    dxil::V buffer_store_fn{};
+    dxil::V tex_store_f32_fn{};
+    dxil::V tex_store_i32_fn{};
+    dxil::V tex_sample_fn{};
+    dxil::V tex_sample_level_fn{};
+    dxil::V tex_sample_bias_fn{};
+    dxil::V tex_sample_grad_fn{};
+    dxil::V tex_sample_cmp_fn{};
+    dxil::V tex_sample_cmp_lz_fn{};
+    dxil::V tex_gather_fn{};
+    dxil::V get_dims_fn{};
+    dxil::V calc_lod_fn{};
 
     auto ensure_store_out_f32 = [&]() -> dxil::V {
         if (!use_store_out_f32) {
@@ -281,6 +474,126 @@ Status LiftRdna2ToDxil(
         }
         return wave_read_at_fn;
     };
+    auto ensure_atomic_binop = [&]() -> dxil::V {
+        if (!use_atomic_binop) {
+            use_atomic_binop = true;
+            atomic_binop_fn = mod.Function(
+                "dx.op.atomicBinOp.i32", atomic_binop_ty, dxil::Attr::NoUnwind, false);
+        }
+        return atomic_binop_fn;
+    };
+    auto ensure_atomic_cmpxchg = [&]() -> dxil::V {
+        if (!use_atomic_cmpxchg) {
+            use_atomic_cmpxchg = true;
+            atomic_cmpxchg_fn = mod.Function(
+                "dx.op.atomicCompareExchange.i32", atomic_cmpxchg_ty, dxil::Attr::NoUnwind, false);
+        }
+        return atomic_cmpxchg_fn;
+    };
+    auto ensure_buffer_load = [&]() -> dxil::V {
+        if (!use_buffer_load) {
+            use_buffer_load = true;
+            buffer_load_fn = mod.Function(
+                "dx.op.bufferLoad.i32", buffer_load_ty, dxil::Attr::ReadOnly, false);
+        }
+        return buffer_load_fn;
+    };
+    auto ensure_buffer_store = [&]() -> dxil::V {
+        if (!use_buffer_store) {
+            use_buffer_store = true;
+            buffer_store_fn = mod.Function(
+                "dx.op.bufferStore.i32", buffer_store_ty, dxil::Attr::NoUnwind, false);
+        }
+        return buffer_store_fn;
+    };
+    auto ensure_tex_store_f32 = [&]() -> dxil::V {
+        if (!use_tex_store_f32) {
+            use_tex_store_f32 = true;
+            tex_store_f32_fn = mod.Function(
+                "dx.op.textureStore.f32", tex_store_f32_ty, dxil::Attr::NoUnwind, false);
+        }
+        return tex_store_f32_fn;
+    };
+    auto ensure_tex_store_i32 = [&]() -> dxil::V {
+        if (!use_tex_store_i32) {
+            use_tex_store_i32 = true;
+            tex_store_i32_fn = mod.Function(
+                "dx.op.textureStore.i32", tex_store_i32_ty, dxil::Attr::NoUnwind, false);
+        }
+        return tex_store_i32_fn;
+    };
+    auto ensure_tex_sample = [&]() -> dxil::V {
+        if (!use_tex_sample) {
+            use_tex_sample = true;
+            tex_sample_fn = mod.Function(
+                "dx.op.textureSample.f32", tex_sample_ty, dxil::Attr::ReadOnly, false);
+        }
+        return tex_sample_fn;
+    };
+    auto ensure_tex_sample_level = [&]() -> dxil::V {
+        if (!use_tex_sample_level) {
+            use_tex_sample_level = true;
+            tex_sample_level_fn = mod.Function(
+                "dx.op.textureSampleLevel.f32", tex_sample_level_ty, dxil::Attr::ReadOnly, false);
+        }
+        return tex_sample_level_fn;
+    };
+    auto ensure_tex_sample_bias = [&]() -> dxil::V {
+        if (!use_tex_sample_bias) {
+            use_tex_sample_bias = true;
+            tex_sample_bias_fn = mod.Function(
+                "dx.op.textureSampleBias.f32", tex_sample_bias_ty, dxil::Attr::ReadOnly, false);
+        }
+        return tex_sample_bias_fn;
+    };
+    auto ensure_tex_sample_grad = [&]() -> dxil::V {
+        if (!use_tex_sample_grad) {
+            use_tex_sample_grad = true;
+            tex_sample_grad_fn = mod.Function(
+                "dx.op.textureSampleGrad.f32", tex_sample_grad_ty, dxil::Attr::ReadOnly, false);
+        }
+        return tex_sample_grad_fn;
+    };
+    auto ensure_tex_sample_cmp = [&]() -> dxil::V {
+        if (!use_tex_sample_cmp) {
+            use_tex_sample_cmp = true;
+            tex_sample_cmp_fn = mod.Function(
+                "dx.op.textureSampleCmp.f32", tex_sample_cmp_ty, dxil::Attr::ReadOnly, false);
+        }
+        return tex_sample_cmp_fn;
+    };
+    auto ensure_tex_sample_cmp_lz = [&]() -> dxil::V {
+        if (!use_tex_sample_cmp_lz) {
+            use_tex_sample_cmp_lz = true;
+            tex_sample_cmp_lz_fn = mod.Function(
+                "dx.op.textureSampleCmpLevelZero.f32", tex_sample_cmp_lz_ty, dxil::Attr::ReadOnly, false);
+        }
+        return tex_sample_cmp_lz_fn;
+    };
+    auto ensure_tex_gather = [&]() -> dxil::V {
+        if (!use_tex_gather) {
+            use_tex_gather = true;
+            tex_gather_fn = mod.Function(
+                "dx.op.textureGather.f32", tex_gather_ty, dxil::Attr::ReadOnly, false);
+        }
+        return tex_gather_fn;
+    };
+    auto ensure_get_dims = [&]() -> dxil::V {
+        if (!use_get_dims) {
+            use_get_dims = true;
+            get_dims_fn = mod.Function(
+                "dx.op.getDimensions", get_dims_ty, dxil::Attr::ReadOnly, false);
+        }
+        return get_dims_fn;
+    };
+    auto ensure_calc_lod = [&]() -> dxil::V {
+        if (!use_calc_lod) {
+            use_calc_lod = true;
+            calc_lod_fn = mod.Function(
+                "dx.op.calculateLOD.f32", calc_lod_ty, dxil::Attr::ReadOnly, false);
+        }
+        return calc_lod_fn;
+    };
     const uint32_t lds_dwords = std::max<uint32_t>(1024u, (program.lds_bytes + 3u) / 4u);
     auto ensure_lds = [&]() -> dxil::V {
         if (!use_lds) {
@@ -366,6 +679,312 @@ Status LiftRdna2ToDxil(
     auto read_f32 = [&](size_t b, const IrInst& inst, const Operand& op) -> dxil::V {
         const dxil::V raw = read_op(b, inst, op);
         return mod.EmitCast(b, dxil::Cast::Bitcast, raw, f32_t);
+    };
+
+    // --- Batch 1E helpers -------------------------------------------------
+
+    // The VGPR `reg` of `inst` (the register alone, whatever width the
+    // operand declares).
+    auto read_vgpr = [&](size_t b, const IrInst& inst, uint8_t reg) -> dxil::V {
+        return read_op(b, inst, Operand::Vector(reg, 1));
+    };
+
+    // The `k`-th VGPR of a vector operand.
+    auto read_vgpr_at = [&](size_t b, const IrInst& inst, const Operand& op, uint32_t k) -> dxil::V {
+        if (op.kind != Operand::Kind::Vector) return mod.I32(0);
+        return read_vgpr(b, inst, static_cast<uint8_t>(op.code + k));
+    };
+
+    // The values the instruction writes, in order.
+    auto write_results = [&](const IrInst& inst, const std::vector<dxil::V>& vals) {
+        for (size_t k = 0; k < inst.writes.size() && k < vals.size(); ++k) {
+            val_map[inst.writes[k].second] = vals[k];
+        }
+    };
+
+    // A resource handle of kind `kind` (0 SRV, 1 UAV, 2 CBV, 3 sampler) for
+    // the binding `slot`, and the binding recorded for the root signature.
+    auto make_handle = [&](size_t b, uint8_t kind, uint32_t slot) -> dxil::V {
+        return mod.EmitCall(
+            b, ensure_create_handle(),
+            {mod.I32(57), mod.I8(kind), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+    };
+
+    // The bits of the float `v`.
+    auto f32_bits = [](float v) -> uint32_t {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return bits;
+    };
+
+    // The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
+    // `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for a
+    // normalized code.  `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)`
+    // with `K = floor(2^32 / d)` and `r = 2^32 mod d`.
+    auto norm_quotient = [&](size_t b, dxil::V a, uint32_t w) -> dxil::V {
+        const uint64_t d = (1ull << w) - 1ull;
+        const uint64_t kk = (1ull << 32) / d;
+        const uint64_t r = (1ull << 32) % d;
+        dxil::V q = mod.EmitBin(b, dxil::Bin::Mul, a, mod.I32(static_cast<uint32_t>(kk)));
+        if (r != 1ull) {
+            const dxil::V t = mod.EmitBin(b, dxil::Bin::Mul, a, mod.I32(static_cast<uint32_t>(r)));
+            const dxil::V more =
+                mod.EmitBin(b, dxil::Bin::UDiv, t, mod.I32(static_cast<uint32_t>(d)));
+            q = mod.EmitBin(b, dxil::Bin::Add, q, more);
+        }
+        // The exponent of `q >> 8` gives the bits to drop (1 to 8); none
+        // when `q` fits in 24 bits.
+        const dxil::V k8 = mod.I32(8);
+        dxil::V top = mod.EmitBin(b, dxil::Bin::LShr, q, k8);
+        top = mod.EmitCast(b, dxil::Cast::UiToFp, top, f32_t);
+        top = mod.EmitCast(b, dxil::Cast::Bitcast, top, i32_t);
+        const dxil::V k23 = mod.I32(23);
+        const dxil::V e = mod.EmitBin(b, dxil::Bin::LShr, top, k23);
+        const dxil::V bias = mod.I32(127 + 15);
+        dxil::V shift = mod.EmitBin(b, dxil::Bin::Sub, e, bias);
+        const dxil::V zero = mod.I32(0);
+        const dxil::V b24 = mod.I32(1u << 24);
+        const dxil::V fits = mod.EmitCmp(b, dxil::pred::kUltI, q, b24);
+        shift = mod.EmitSelect(b, fits, zero, shift);
+        // Rounded up when the highest dropped bit is set: `a / d` is never
+        // exact, so a dropped half is more than half, never a tie.
+        const dxil::V one = mod.I32(1);
+        const dxil::V up =
+            mod.EmitBin(b, dxil::Bin::LShr, mod.EmitBin(b, dxil::Bin::Shl, q, one), shift);
+        const dxil::V up1 = mod.EmitBin(b, dxil::Bin::And, up, one);
+        const dxil::V m =
+            mod.EmitBin(b, dxil::Bin::Add, mod.EmitBin(b, dxil::Bin::LShr, q, shift), up1);
+        const dxil::V f = mod.EmitCast(b, dxil::Cast::UiToFp, m, f32_t);
+        const dxil::V b95 = mod.I32(127 - 32);
+        dxil::V scale = mod.EmitBin(b, dxil::Bin::Add, shift, b95);
+        scale = mod.EmitBin(b, dxil::Bin::Shl, scale, k23);
+        scale = mod.EmitCast(b, dxil::Cast::Bitcast, scale, f32_t);
+        const dxil::V fs = mod.EmitBin(b, dxil::Bin::Mul, f, scale);
+        return mod.EmitCast(b, dxil::Cast::Bitcast, fs, i32_t);
+    };
+
+    // `n` dwords read from the raw buffer `h` at the byte `off`.
+    auto load_raw_dwords = [&](size_t b, const dxil::V& h, const dxil::V& off, uint32_t n) {
+        std::vector<dxil::V> out;
+        const dxil::V undef_i = mod.Undef(i32_t);
+        for (uint32_t k = 0; k < n; ++k) {
+            const dxil::V at = (k == 0u)
+                                   ? off
+                                   : mod.EmitBin(b, dxil::Bin::Add, off, mod.I32(4u * k));
+            const dxil::V r = mod.EmitCall(
+                b, ensure_raw_buf_load(),
+                {mod.I32(139), h, at, undef_i, mod.I8(0xF), mod.I32(4)});
+            // `dx.types.ResRet.i32` holds the dword as it is.
+            out.push_back(mod.EmitExtract(b, r, 0));
+        }
+        return out;
+    };
+
+    // The value of a buffer store in the format `info` says: the bits of
+    // the dwords the store writes.
+    auto format_store = [&](size_t b,
+                            const IrInst& inst,
+                            const Operand& data,
+                            const BufferFormatInfo& info,
+                            uint32_t channels) -> std::vector<dxil::V> {
+        std::vector<dxil::V> out;
+        for (uint32_t k = 0; k < channels; ++k) {
+            const dxil::V v = read_vgpr_at(b, inst, data, k);
+            const uint32_t width = info.bits[k];
+            dxil::V bits = v;
+            switch (info.numeric) {
+                case FormatNumeric::kUnorm: {
+                    // The value in [0, 1] scaled by the code's top.
+                    const uint32_t top = (1u << width) - 1u;
+                    const dxil::V f = mod.EmitCast(b, dxil::Cast::Bitcast, v, f32_t);
+                    const dxil::V zero = mod.F32Bits(f32_bits(0.0f));
+                    const dxil::V one = mod.F32Bits(f32_bits(1.0f));
+                    const dxil::V c = mod.EmitSelect(
+                        b, mod.EmitCmp(b, dxil::pred::kSlt, f, zero), zero, f);
+                    const dxil::V cc = mod.EmitSelect(
+                        b, mod.EmitCmp(b, dxil::pred::kOgt, c, one), one, c);
+                    const dxil::V scaled =
+                        mod.EmitBin(b, dxil::Bin::Mul, cc, mod.F32Bits(f32_bits(static_cast<float>(top))));
+                    const dxil::V r = mod.EmitCast(b, dxil::Cast::FpToUi, scaled, i32_t);
+                    bits = mod.EmitBin(b, dxil::Bin::And, r, mod.I32(top));
+                    break;
+                }
+                case FormatNumeric::kSnorm: {
+                    const uint32_t top = (1u << (width - 1u)) - 1u;
+                    const dxil::V f = mod.EmitCast(b, dxil::Cast::Bitcast, v, f32_t);
+                    const dxil::V neg_one = mod.F32Bits(f32_bits(-1.0f));
+                    const dxil::V one = mod.F32Bits(f32_bits(1.0f));
+                    const dxil::V lo = mod.EmitSelect(
+                        b, mod.EmitCmp(b, dxil::pred::kSlt, f, neg_one), neg_one, f);
+                    const dxil::V hi = mod.EmitSelect(
+                        b, mod.EmitCmp(b, dxil::pred::kOgt, lo, one), one, lo);
+                    const dxil::V scaled =
+                        mod.EmitBin(b, dxil::Bin::Mul, hi, mod.F32Bits(f32_bits(static_cast<float>(top))));
+                    const dxil::V r = mod.EmitCast(b, dxil::Cast::FpToSi, scaled, i32_t);
+                    bits = mod.EmitBin(b, dxil::Bin::And, r, mod.I32(top));
+                    break;
+                }
+                case FormatNumeric::kFloat: {
+                    const dxil::V f = mod.EmitCast(b, dxil::Cast::Bitcast, v, f32_t);
+                    const dxil::V h = mod.EmitCall(b, ensure_legacy_f32_to_f16(), {mod.I32(130), f});
+                    bits = h;
+                    break;
+                }
+                case FormatNumeric::kUscaled:
+                case FormatNumeric::kSscaled:
+                case FormatNumeric::kUint:
+                case FormatNumeric::kSint: {
+                    bits = v;
+                    break;
+                }
+            }
+            out.push_back(bits);
+        }
+        return out;
+    };
+
+    // The channels of the buffer format `format` read from the raw buffer
+    // `h` at the byte `off`, converted as the format says.  `channels` is
+    // how many the instruction wants.
+    auto format_load = [&](size_t b,
+                           const dxil::V& h,
+                           const dxil::V& off,
+                           uint8_t format,
+                           uint32_t channels) -> std::vector<dxil::V> {
+        std::vector<dxil::V> out;
+        const auto info = LookupBufferFormat(format);
+        if (!info) return out;
+        uint32_t total = 0;
+        for (uint32_t i = 0; i < info->channels; ++i) total += info->bits[i];
+        std::vector<dxil::V> words;
+        if (total < 32u) {
+            // A byte or half inside the dword that holds it.
+            const dxil::V at = mod.EmitBin(b, dxil::Bin::And, off, mod.I32(~3u));
+            const dxil::V w = load_raw_dwords(b, h, at, 1u)[0];
+            const dxil::V byte = mod.EmitBin(b, dxil::Bin::And, off, mod.I32(3u));
+            const dxil::V sh = mod.EmitBin(b, dxil::Bin::Shl, byte, mod.I32(3u));
+            words.push_back(mod.EmitBin(b, dxil::Bin::LShr, w, sh));
+        } else {
+            words = load_raw_dwords(b, h, off, total / 32u);
+        }
+        uint32_t at_bit = 0;
+        for (uint32_t i = 0; i < info->channels; ++i) {
+            const uint32_t w = info->bits[i];
+            const dxil::V word = words.at(at_bit / 32u);
+            dxil::V field = word;
+            if (w != 32u) {
+                const dxil::V sh = mod.I32(at_bit % 32u);
+                const dxil::V t = mod.EmitBin(b, dxil::Bin::LShr, word, sh);
+                const dxil::V m = mod.I32((1u << w) - 1u);
+                field = mod.EmitBin(b, dxil::Bin::And, t, m);
+            }
+            at_bit += w;
+            // Sign-extended from the field's top bit.
+            const auto signed_value = [&]() -> dxil::V {
+                if (w == 32u) return field;
+                const dxil::V k = mod.I32(32u - w);
+                const dxil::V t = mod.EmitBin(b, dxil::Bin::Shl, field, k);
+                return mod.EmitBin(b, dxil::Bin::AShr, t, k);
+            };
+            const auto to_float = [&](dxil::V bits) -> dxil::V {
+                return mod.EmitCast(b, dxil::Cast::Bitcast, bits, f32_t);
+            };
+            dxil::V x = field;
+            switch (info->numeric) {
+                case FormatNumeric::kUnorm: {
+                    const uint32_t top = (1u << w) - 1u;
+                    dxil::V q;
+                    if (w <= 16u) {
+                        q = to_float(norm_quotient(b, field, w));
+                    } else {
+                        const dxil::V f = mod.EmitCast(b, dxil::Cast::UiToFp, field, f32_t);
+                        const dxil::V max = mod.F32Bits(f32_bits(static_cast<float>(top)));
+                        q = mod.EmitBin(b, dxil::Bin::SDiv, f, max);
+                    }
+                    // A normalized format's ends are exactly 1.0 and -1.0.
+                    const dxil::V at_top =
+                        mod.EmitCmp(b, dxil::pred::kEq, field, mod.I32(top));
+                    q = mod.EmitSelect(b, at_top, mod.F32Bits(0x3F800000u), q);
+                    x = mod.EmitCast(b, dxil::Cast::Bitcast, q, i32_t);
+                    break;
+                }
+                case FormatNumeric::kSnorm: {
+                    const dxil::V s = signed_value();
+                    const uint32_t top = (1u << (w - 1u)) - 1u;
+                    dxil::V q;
+                    if (w <= 17u) {
+                        // The magnitude's quotient, signed.
+                        const dxil::V zero = mod.I32(0);
+                        const dxil::V sign = mod.I32(0x80000000u);
+                        const dxil::V neg = mod.EmitCmp(b, dxil::pred::kSlt, s, zero);
+                        const dxil::V minus = mod.EmitBin(b, dxil::Bin::Sub, zero, s);
+                        const dxil::V m = mod.EmitSelect(b, neg, minus, s);
+                        q = to_float(norm_quotient(b, m, w - 1u));
+                        const dxil::V sgn = mod.EmitSelect(b, neg, sign, zero);
+                        q = mod.EmitBin(b, dxil::Bin::Or, q, sgn);
+                    } else {
+                        const dxil::V f = mod.EmitCast(b, dxil::Cast::SiToFp, s, f32_t);
+                        const dxil::V max = mod.F32Bits(f32_bits(static_cast<float>(top)));
+                        q = mod.EmitBin(b, dxil::Bin::SDiv, f, max);
+                    }
+                    // The lowest value is -1.0 too, as is the one above it.
+                    const dxil::V at_top = mod.EmitCmp(b, dxil::pred::kSge, s, mod.I32(top));
+                    q = mod.EmitSelect(b, at_top, mod.F32Bits(0x3F800000u), q);
+                    const dxil::V at_bottom =
+                        mod.EmitCmp(b, dxil::pred::kSle, s, mod.I32(static_cast<uint32_t>(-top)));
+                    q = mod.EmitSelect(b, at_bottom, mod.F32Bits(0xBF800000u), q);
+                    x = mod.EmitCast(b, dxil::Cast::Bitcast, q, i32_t);
+                    break;
+                }
+                case FormatNumeric::kUscaled: {
+                    x = mod.EmitCast(b, dxil::Cast::Bitcast,
+                                     mod.EmitCast(b, dxil::Cast::UiToFp, field, f32_t), i32_t);
+                    break;
+                }
+                case FormatNumeric::kSscaled: {
+                    x = mod.EmitCast(b, dxil::Cast::Bitcast,
+                                     mod.EmitCast(b, dxil::Cast::SiToFp, signed_value(), f32_t),
+                                     i32_t);
+                    break;
+                }
+                case FormatNumeric::kUint: {
+                    x = field;
+                    break;
+                }
+                case FormatNumeric::kSint: {
+                    x = signed_value();
+                    break;
+                }
+                case FormatNumeric::kFloat: {
+                    if (w == 32u) {
+                        x = field;
+                    } else {
+                        // The unsigned 10- and 11-bit floats widen as a half.
+                        const uint32_t k = HalfShift(w);
+                        const dxil::V h = (k == 0u)
+                                              ? field
+                                              : mod.EmitBin(b, dxil::Bin::Shl, field, mod.I32(k));
+                        const dxil::V f = mod.EmitCall(
+                            b, ensure_legacy_f16_to_f32(), {mod.I32(131), h});
+                        x = mod.EmitCast(b, dxil::Cast::Bitcast, f, i32_t);
+                    }
+                    break;
+                }
+            }
+            out.push_back(x);
+        }
+        // The channels the instruction does not name are zero (the alpha one
+        // is one for a float format).
+        const bool is_float = info->numeric == FormatNumeric::kFloat;
+        for (uint32_t k = static_cast<uint32_t>(out.size()); k < channels; ++k) {
+            if (k == 3u && is_float) {
+                out.push_back(mod.I32(0x3F800000u));
+            } else {
+                out.push_back(mod.I32(0));
+            }
+        }
+        out.resize(std::min<uint32_t>(channels, static_cast<uint32_t>(out.size())));
+        return out;
     };
 
     auto assign_first_write = [&](const IrInst& inst, dxil::V v) {
@@ -574,25 +1193,170 @@ Status LiftRdna2ToDxil(
                 }
             } else if (const auto* buf = std::get_if<BufferFields>(&inst.fields)) {
                 const uint32_t slot = static_cast<uint32_t>(buf->rsrc.code >> 2);
-                const dxil::V idx = buf->idxen ? read_op(db, inst, buf->addr) : mod.I32(0);
-                const dxil::V off = mod.I32(buf->offset);
-                if (name.find("_store_") != std::string_view::npos && buf->data.has_value()) {
+                // The byte the access is at: the constant offset, the scalar
+                // offset register, the offset VGPR and the index.
+                const auto byte_offset = [&]() -> dxil::V {
+                    dxil::V at = mod.I32(buf->offset);
+                    if (buf->soffset.kind == Operand::Kind::Scalar &&
+                        buf->soffset.code != kOperandNull) {
+                        at = mod.EmitBin(db, dxil::Bin::Add, at, read_op(db, inst, buf->soffset));
+                    }
+                    if (buf->offen && buf->addr.kind == Operand::Kind::Vector &&
+                        buf->addr.dwords >= 2u) {
+                        at = mod.EmitBin(db, dxil::Bin::Add, at,
+                                         read_vgpr_at(db, inst, buf->addr, 1));
+                    }
+                    if (buf->idxen && buf->addr.kind == Operand::Kind::Vector) {
+                        at = mod.EmitBin(db, dxil::Bin::Add, at,
+                                         read_vgpr_at(db, inst, buf->addr, 0));
+                    }
+                    return at;
+                };
+                const bool is_atomic = name.starts_with("buffer_atomic_");
+                const bool is_store = name.find("_store_") != std::string_view::npos;
+                if ((is_atomic || is_store) && !buf->data.has_value()) {
+                    for (const auto& [r, sv] : inst.writes) {
+                        val_map[sv] = mod.I32(0);
+                    }
+                } else if (is_atomic) {
+                    const std::string_view op =
+                        name.substr(std::string_view("buffer_atomic_").size());
+                    uint32_t code = 0;
+                    const bool cmpswap = op.starts_with("cmpswap");
+                    if (!cmpswap && !AtomicBinOpCode(op, code)) {
+                        for (const auto& [r, sv] : inst.writes) {
+                            val_map[sv] = mod.I32(0);
+                        }
+                    } else {
+                        record_binding(7u, 11u, slot);  // UAV
+                        const dxil::V h = make_handle(db, 1, slot);
+                        const dxil::V at = byte_offset();
+                        const dxil::V undef_i = mod.Undef(i32_t);
+                        if (cmpswap) {
+                            // The data is the comparand and the new value.
+                            const dxil::V comparand = read_vgpr_at(db, inst, *buf->data, 0);
+                            const dxil::V value = read_vgpr_at(db, inst, *buf->data, 1);
+                            const dxil::V old = mod.EmitCall(
+                                db, ensure_atomic_cmpxchg(),
+                                {mod.I32(79), h, at, undef_i, undef_i, comparand, value});
+                            write_results(inst, {old});
+                        } else {
+                            dxil::V value = read_vgpr_at(db, inst, *buf->data, 0);
+                            if (op == "sub" || op == "csub") {
+                                // DXIL has no subtraction: the two's
+                                // complement of the operand is added.
+                                value = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(0), value);
+                            } else if (op == "inc") {
+                                value = mod.EmitBin(db, dxil::Bin::Add, value, mod.I32(1));
+                            } else if (op == "dec") {
+                                value = mod.EmitBin(db, dxil::Bin::Sub, value, mod.I32(1));
+                            }
+                            const dxil::V old = mod.EmitCall(
+                                db, ensure_atomic_binop(),
+                                {mod.I32(78), h, mod.I32(code), at, undef_i, undef_i, value});
+                            write_results(inst, {old});
+                        }
+                    }
+                } else if (is_store) {
                     record_binding(7u, 11u, slot);  // UAV
-                    const dxil::V h = mod.EmitCall(
-                        db, ensure_create_handle(), {mod.I32(57), mod.I8(1), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
-                    const dxil::V d0 = read_op(db, inst, *buf->data);
-                    mod.EmitCall(
-                        db, ensure_raw_buf_store(),
-                        {mod.I32(140), h, idx, off, d0, mod.Undef(i32_t), mod.Undef(i32_t), mod.Undef(i32_t), mod.I8(1), mod.I32(4)});
+                    const dxil::V h = make_handle(db, 1, slot);
+                    const dxil::V at = byte_offset();
+                    const dxil::V undef_i = mod.Undef(i32_t);
+                    // A raw store writes up to four dwords; the mask says how
+                    // many bytes of the access are written.
+                    uint32_t count = 1;
+                    uint32_t align = 4;
+                    uint8_t mask = 0xF;
+                    std::vector<dxil::V> vals;
+                    if (name.find("_format_") != std::string_view::npos) {
+                        const uint8_t format = buf->format.value_or(0);
+                        const auto info = LookupBufferFormat(format);
+                        if (!info) {
+                            return;
+                        }
+                        uint32_t want = 1;
+                        if (name.ends_with("_xy")) want = 2;
+                        else if (name.ends_with("_xyz")) want = 3;
+                        else if (name.ends_with("_xyzw")) want = 4;
+                        const uint32_t channels = std::min(want, info->channels);
+                        vals = format_store(db, inst, *buf->data, *info, channels);
+                        uint32_t bits = 0;
+                        for (uint32_t i = 0; i < channels; ++i) bits += info->bits[i];
+                        const uint32_t bytes = (bits + 7u) / 8u;
+                        mask = static_cast<uint8_t>((1u << bytes) - 1u);
+                    } else if (name.find("_byte") != std::string_view::npos) {
+                        align = 1;
+                        mask = 0x1;
+                        vals.push_back(read_vgpr_at(db, inst, *buf->data, 0));
+                    } else if (name.find("_short") != std::string_view::npos) {
+                        align = 2;
+                        mask = 0x3;
+                        vals.push_back(read_vgpr_at(db, inst, *buf->data, 0));
+                    } else {
+                        if (name.find("dwordx2") != std::string_view::npos) count = 2;
+                        else if (name.find("dwordx3") != std::string_view::npos) count = 3;
+                        else if (name.find("dwordx4") != std::string_view::npos) count = 4;
+                        for (uint32_t k = 0; k < count; ++k) {
+                            vals.push_back(read_vgpr_at(db, inst, *buf->data, k));
+                        }
+                    }
+                    for (uint32_t k = 0; k < count; ++k) {
+                        const dxil::V where = (k == 0u)
+                                                  ? at
+                                                  : mod.EmitBin(db, dxil::Bin::Add, at, mod.I32(4u * k));
+                        mod.EmitCall(
+                            db, ensure_raw_buf_store(),
+                            {mod.I32(140), h, where, undef_i, vals[k], undef_i, undef_i, undef_i,
+                             mod.I8(mask), mod.I32(align)});
+                    }
                 } else if (buf->data.has_value()) {
                     record_binding(4u, 11u, slot);  // SRV
-                    const dxil::V h = mod.EmitCall(
-                        db, ensure_create_handle(), {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
-                    const dxil::V res = mod.EmitCall(
-                        db, ensure_raw_buf_load(), {mod.I32(139), h, idx, off, mod.I8(0xF), mod.I32(4)});
-                    for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
-                        val_map[inst.writes[d].second] = mod.EmitExtract(db, res, d);
+                    const dxil::V h = make_handle(db, 0, slot);
+                    const dxil::V at = byte_offset();
+                    std::vector<dxil::V> vals;
+                    if (name.find("_format_") != std::string_view::npos) {
+                        const uint8_t format = buf->format.value_or(0);
+                        uint32_t want = 1;
+                        if (name.ends_with("_xy")) want = 2;
+                        else if (name.ends_with("_xyz")) want = 3;
+                        else if (name.ends_with("_xyzw")) want = 4;
+                        vals = format_load(db, h, at, format, want);
+                    } else {
+                        uint32_t count = 1;
+                        if (name.find("dwordx2") != std::string_view::npos) count = 2;
+                        else if (name.find("dwordx3") != std::string_view::npos) count = 3;
+                        else if (name.find("dwordx4") != std::string_view::npos) count = 4;
+                        const std::vector<dxil::V> words = load_raw_dwords(db, h, at, count);
+                        if (name.find("_ubyte") != std::string_view::npos) {
+                            // The byte in the dword that holds it.
+                            const dxil::V byte = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, byte, mod.I32(3u));
+                            vals.push_back(mod.EmitBin(db, dxil::Bin::LShr, words[0], sh));
+                        } else if (name.find("_sbyte") != std::string_view::npos) {
+                            const dxil::V byte = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, byte, mod.I32(3u));
+                            const dxil::V x = mod.EmitBin(db, dxil::Bin::LShr, words[0], sh);
+                            const dxil::V k = mod.I32(24);
+                            const dxil::V t = mod.EmitBin(db, dxil::Bin::Shl, x, k);
+                            vals.push_back(mod.EmitBin(db, dxil::Bin::AShr, t, k));
+                        } else if (name.find("_ushort") != std::string_view::npos) {
+                            const dxil::V half = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, half, mod.I32(3u));
+                            const dxil::V t = mod.EmitBin(db, dxil::Bin::LShr, words[0], sh);
+                            vals.push_back(mod.EmitBin(db, dxil::Bin::And, t, mod.I32(0xFFFFu)));
+                        } else if (name.find("_sshort") != std::string_view::npos) {
+                            const dxil::V half = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, half, mod.I32(3u));
+                            const dxil::V t = mod.EmitBin(db, dxil::Bin::LShr, words[0], sh);
+                            const dxil::V m = mod.EmitBin(db, dxil::Bin::And, t, mod.I32(0xFFFFu));
+                            const dxil::V k = mod.I32(16);
+                            const dxil::V s = mod.EmitBin(db, dxil::Bin::Shl, m, k);
+                            vals.push_back(mod.EmitBin(db, dxil::Bin::AShr, s, k));
+                        } else {
+                            vals = words;
+                        }
                     }
+                    write_results(inst, vals);
                 }
             } else if (const auto* img = std::get_if<ImageFields>(&inst.fields)) {
                 const uint32_t slot = static_cast<uint32_t>(img->rsrc.code >> 2);
@@ -638,16 +1402,472 @@ Status LiftRdna2ToDxil(
                         }
                     }
                 } else {
-                    record_binding(4u, 2u, slot);  // Texture2D SRV
-                    const dxil::V h = mod.EmitCall(
-                        db, ensure_create_handle(), {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
-                    const dxil::V c0 = img->addr.empty() ? mod.I32(0) : read_op(db, inst, img->addr[0]);
-                    const dxil::V res = mod.EmitCall(
-                        db, ensure_tex_load(),
-                        {mod.I32(66), h, mod.I32(0), c0, mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0)});
-                    for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
-                        const dxil::V f = mod.EmitExtract(db, res, d);
-                        val_map[inst.writes[d].second] = mod.EmitCast(db, dxil::Cast::Bitcast, f, i32_t);
+                    // The image access: a load, a store, an atomic, a
+                    // gather, a level query or a sample.  The DXIL
+                    // resource kind and how many coordinates the view takes
+                    // (mandy-main's `kind` and `coords`).
+                    const bool is_atomic = name.starts_with("image_atomic_");
+                    const bool is_store = name.starts_with("image_store");
+                    const bool is_resinfo = (name == "image_get_resinfo");
+                    const bool is_lod = (name == "image_get_lod");
+                    const bool is_gather = name.starts_with("image_gather4");
+                    const bool is_sample = name.starts_with("image_sample");
+                    uint32_t kind = 2u;
+                    uint32_t ncoords = 2u;
+                    switch (img->dim & 7u) {
+                        case 0: kind = 1u; ncoords = 1u; break;  // Texture1D
+                        case 1: kind = 2u; ncoords = 2u; break;  // Texture2D
+                        case 2: kind = 4u; ncoords = 3u; break;  // Texture3D
+                        case 3: kind = 5u; ncoords = 3u; break;  // TextureCube
+                        case 4: kind = 6u; ncoords = 2u; break;  // Texture1DArray
+                        case 5: kind = 7u; ncoords = 3u; break;  // Texture2DArray
+                        default: kind = 7u; ncoords = 3u; break;
+                    }
+                    // The address registers of the access: the texel offset
+                    // word, the bias, the comparison value, the gradients
+                    // and the coordinates, then the level or the clamp.
+                    uint32_t whole = 0u;
+                    bool has_offset = false;
+                    bool has_bias = false;
+                    bool has_compare = false;
+                    bool has_level = false;
+                    bool has_lz = false;
+                    bool has_clamp = false;
+                    bool has_grads = false;
+                    if (is_sample || is_gather) {
+                        const std::string_view rest = name.substr(
+                            is_gather ? std::string_view("image_gather4").size()
+                                      : std::string_view("image_sample").size());
+                        size_t at = 0u;
+                        while (at < rest.size()) {
+                            size_t end = rest.find('_', at);
+                            if (end == std::string_view::npos) end = rest.size();
+                            const std::string_view tok = rest.substr(at, end - at);
+                            if (tok == "o") {
+                                has_offset = true;
+                                ++whole;
+                            } else if (tok == "b") {
+                                has_bias = true;
+                                ++whole;
+                            } else if (tok == "c") {
+                                has_compare = true;
+                                ++whole;
+                            } else if (tok == "cd") {
+                                has_compare = true;
+                                has_grads = true;
+                                ++whole;
+                            } else if (tok == "l") {
+                                has_level = true;
+                            } else if (tok == "lz") {
+                                has_lz = true;
+                            } else if (tok == "cl") {
+                                has_clamp = true;
+                            } else if (tok == "d") {
+                                has_grads = true;
+                            }
+                            at = end + 1u;
+                        }
+                    }
+                    // The address register of the `k`-th address dword.
+                    const auto addr_reg = [&](uint32_t k) -> uint8_t {
+                        if (img->addr.empty()) return 0u;
+                        if (img->addr.size() == 1u) {
+                            return static_cast<uint8_t>(img->addr[0].code + k);
+                        }
+                        if (k < img->addr.size()) return img->addr[k].code;
+                        return img->addr.back().code;
+                    };
+                    // The gradients take a register each, or half of one.
+                    const uint32_t grad_regs = has_grads ? (img->a16 ? 1u : 2u) : 0u;
+                    const uint32_t coord_base = whole + grad_regs;
+                    // The `k`-th coordinate, as a float.
+                    const auto coord_f32 = [&](uint32_t k) -> dxil::V {
+                        const uint32_t reg_index = coord_base + (img->a16 ? (k / 2u) : k);
+                        dxil::V x = read_vgpr(db, inst, addr_reg(reg_index));
+                        if (img->a16) {
+                            if ((k % 2u) == 1u) {
+                                x = mod.EmitBin(db, dxil::Bin::LShr, x, mod.I32(16));
+                            }
+                            x = mod.EmitBin(db, dxil::Bin::And, x, mod.I32(0xFFFFu));
+                            return mod.EmitCall(db, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
+                        }
+                        return mod.EmitCast(db, dxil::Cast::Bitcast, x, f32_t);
+                    };
+                    // The address dword `k` of the access, as a float (the
+                    // comparison value or the bias).
+                    const auto addr_f32 = [&](uint32_t k) -> dxil::V {
+                        const uint32_t reg_index = k + (img->a16 ? (k / 2u) : 0u);
+                        dxil::V x = read_vgpr(db, inst, addr_reg(reg_index));
+                        if (img->a16) {
+                            if ((k % 2u) == 1u) {
+                                x = mod.EmitBin(db, dxil::Bin::LShr, x, mod.I32(16));
+                            }
+                            x = mod.EmitBin(db, dxil::Bin::And, x, mod.I32(0xFFFFu));
+                            return mod.EmitCall(db, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
+                        }
+                        return mod.EmitCast(db, dxil::Cast::Bitcast, x, f32_t);
+                    };
+                    // The coordinates of the access, as integers (a load or
+                    // an atomic).
+                    const auto coord_i32 = [&](uint32_t k) -> dxil::V {
+                        if (k >= ncoords) return mod.I32(0);
+                        return read_vgpr(db, inst, addr_reg(k));
+                    };
+                    const dxil::V zero_f = mod.F32Bits(f32_bits(0.0f));
+                    if (is_resinfo) {
+                        record_binding(4u, kind, slot);
+                        const dxil::V h = make_handle(db, 0, slot);
+                        const dxil::V mip = read_vgpr(db, inst, addr_reg(0));
+                        const dxil::V dims =
+                            mod.EmitCall(db, ensure_get_dims(), {mod.I32(72), h, mip});
+                        std::vector<dxil::V> vals;
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            vals.push_back(mod.EmitExtract(db, dims, k));
+                        }
+                        write_results(inst, vals);
+                    } else if (is_lod) {
+                        record_binding(4u, kind, slot);
+                        const uint32_t sslot = static_cast<uint32_t>(img->sampler->code >> 2);
+                        record_binding(1u, 14u, sslot);  // sampler
+                        const dxil::V h = make_handle(db, 0, slot);
+                        const dxil::V sh = make_handle(db, 3, sslot);
+                        const dxil::V clamped = mod.EmitCall(
+                            db, ensure_calc_lod(),
+                            {mod.I32(81), h, sh, coord_f32(0), coord_f32(1), coord_f32(2), mod.Bool(true)});
+                        const dxil::V raw = mod.EmitCall(
+                            db, ensure_calc_lod(),
+                            {mod.I32(81), h, sh, coord_f32(0), coord_f32(1), coord_f32(2), mod.Bool(false)});
+                        write_results(inst,
+                                      {mod.EmitCast(db, dxil::Cast::Bitcast, clamped, i32_t),
+                                       mod.EmitCast(db, dxil::Cast::Bitcast, raw, i32_t)});
+                    } else if (is_store) {
+                        record_binding(7u, kind, slot);  // UAV
+                        const dxil::V h = make_handle(db, 1, slot);
+                        std::vector<dxil::V> vals;
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            vals.push_back(mod.EmitCast(
+                                db, dxil::Cast::Bitcast,
+                                read_vgpr_at(db, inst, img->data, k), f32_t));
+                        }
+                        mod.EmitCall(
+                            db, ensure_tex_store_f32(),
+                            {mod.I32(67), h, coord_i32(0), coord_i32(1), coord_i32(2),
+                             vals[0], vals[1], vals[2], vals[3],
+                             mod.I8(img->dmask != 0u ? img->dmask : 0xFu)});
+                    } else if (is_atomic) {
+                        record_binding(7u, kind, slot);  // UAV
+                        const dxil::V h = make_handle(db, 1, slot);
+                        const std::string_view op =
+                            name.substr(std::string_view("image_atomic_").size());
+                        uint32_t code = 0u;
+                        const bool cmpswap = op.starts_with("cmpswap");
+                        if (cmpswap) {
+                            const dxil::V comparand = read_vgpr_at(db, inst, img->data, 0);
+                            const dxil::V value = read_vgpr_at(db, inst, img->data, 1);
+                            const dxil::V old = mod.EmitCall(
+                                db, ensure_atomic_cmpxchg(),
+                                {mod.I32(79), h, coord_i32(0), coord_i32(1), coord_i32(2),
+                                 comparand, value});
+                            write_results(inst, {old});
+                        } else if (AtomicBinOpCode(op, code)) {
+                            dxil::V value = read_vgpr_at(db, inst, img->data, 0);
+                            if (op == "sub" || op == "csub") {
+                                value = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(0), value);
+                            } else if (op == "inc") {
+                                value = mod.EmitBin(db, dxil::Bin::Add, value, mod.I32(1));
+                            } else if (op == "dec") {
+                                value = mod.EmitBin(db, dxil::Bin::Sub, value, mod.I32(1));
+                            }
+                            const dxil::V old = mod.EmitCall(
+                                db, ensure_atomic_binop(),
+                                {mod.I32(78), h, mod.I32(code), coord_i32(0), coord_i32(1),
+                                 coord_i32(2), value});
+                            write_results(inst, {old});
+                        }
+                    } else if (is_gather) {
+                        record_binding(4u, kind, slot);
+                        const dxil::V h = make_handle(db, 0, slot);
+                        std::vector<dxil::V> cs;
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            cs.push_back(k < ncoords ? coord_f32(k) : zero_f);
+                        }
+                        const dxil::V res = mod.EmitCall(
+                            db, ensure_tex_gather(),
+                            {mod.I32(73), h, cs[0], cs[1], cs[2], cs[3], mod.I32(0), mod.I32(0),
+                             mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0)});
+                        std::vector<dxil::V> vals;
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            vals.push_back(mod.EmitCast(
+                                db, dxil::Cast::Bitcast, mod.EmitExtract(db, res, k), i32_t));
+                        }
+                        write_results(inst, vals);
+                    } else if (is_sample) {
+                        record_binding(4u, kind, slot);
+                        const uint32_t sslot = static_cast<uint32_t>(img->sampler->code >> 2);
+                        record_binding(1u, 14u, sslot);  // sampler
+                        const dxil::V h = make_handle(db, 0, slot);
+                        const dxil::V sh = make_handle(db, 3, sslot);
+                        std::vector<dxil::V> cs;
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            cs.push_back(k < ncoords ? coord_f32(k) : zero_f);
+                        }
+                        // The texel offsets: x in bits 0-5 and y in 8-13
+                        // of the offset word, signed.
+                        std::vector<dxil::V> os = {mod.I32(0), mod.I32(0), mod.I32(0)};
+                        if (has_offset) {
+                            const dxil::V w = read_vgpr(db, inst, addr_reg(0));
+                            for (uint32_t k = 0; k < 2u; ++k) {
+                                const uint32_t shift = (k == 0u) ? 26u : 18u;
+                                const dxil::V t =
+                                    mod.EmitBin(db, dxil::Bin::Shl, w, mod.I32(shift));
+                                os[k] = mod.EmitBin(db, dxil::Bin::AShr, t, mod.I32(26));
+                            }
+                        }
+                        // The array index (the face of a cube).
+                        const dxil::V array = mod.I32(0);
+                        // The level, the bias, the comparison value and the
+                        // clamp, each in the register the ISA gives it.
+                        const uint32_t extra = coord_base + ncoords;
+                        const auto extra_f32 = [&]() -> dxil::V {
+                            if (img->a16) {
+                                dxil::V x = read_vgpr(db, inst, addr_reg(extra + ncoords / 2u));
+                                if ((ncoords % 2u) == 1u) {
+                                    x = mod.EmitBin(db, dxil::Bin::LShr, x, mod.I32(16));
+                                }
+                                x = mod.EmitBin(db, dxil::Bin::And, x, mod.I32(0xFFFFu));
+                                return mod.EmitCall(db, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
+                            }
+                            return mod.EmitCast(
+                                db, dxil::Cast::Bitcast, read_vgpr(db, inst, addr_reg(extra)),
+                                f32_t);
+                        };
+                        std::vector<dxil::V> args = {mod.I32(60), h, sh};
+                        args.insert(args.end(), cs.begin(), cs.end());
+                        args.insert(args.end(), os.begin(), os.end());
+                        dxil::V res{};
+                        if (has_compare && (has_level || has_lz)) {
+                            // The reference value is the register after the
+                            // texel offset word.
+                            const dxil::V cmp_value = addr_f32(has_offset ? 1u : 0u);
+                            args[0] = mod.I32(65);
+                            args.push_back(cmp_value);
+                            args.push_back(array);
+                            res = mod.EmitCall(db, ensure_tex_sample_cmp_lz(), args);
+                        } else if (has_compare) {
+                            const dxil::V cmp_value = addr_f32(has_offset ? 1u : 0u);
+                            args[0] = mod.I32(64);
+                            args.push_back(cmp_value);
+                            args.push_back(has_clamp ? extra_f32() : zero_f);
+                            args.push_back(array);
+                            res = mod.EmitCall(db, ensure_tex_sample_cmp(), args);
+                        } else if (has_grads) {
+                            // The gradients: dx in the first register and dy
+                            // in the second (a16: half a register each).
+                            const uint32_t g0 = whole;
+                            const uint32_t g1 = whole + (img->a16 ? 0u : 1u);
+                            const auto grad_f32 = [&](uint32_t k) -> dxil::V {
+                                if (!img->a16) {
+                                    return mod.EmitCast(
+                                        db, dxil::Cast::Bitcast,
+                                        read_vgpr(db, inst, addr_reg(k)), f32_t);
+                                }
+                                dxil::V x = read_vgpr(db, inst, addr_reg(k));
+                                if ((k % 2u) == 1u) {
+                                    x = mod.EmitBin(db, dxil::Bin::LShr, x, mod.I32(16));
+                                }
+                                x = mod.EmitBin(db, dxil::Bin::And, x, mod.I32(0xFFFFu));
+                                return mod.EmitCall(db, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
+                            };
+                            args[0] = mod.I32(63);
+                            args.push_back(grad_f32(g0));
+                            args.push_back(grad_f32(g0 + (img->a16 ? 1u : 0u)));
+                            args.push_back(grad_f32(g1));
+                            args.push_back(grad_f32(g1 + (img->a16 ? 1u : 0u)));
+                            args.push_back(has_clamp ? extra_f32() : zero_f);
+                            args.push_back(array);
+                            res = mod.EmitCall(db, ensure_tex_sample_grad(), args);
+                        } else if (has_bias) {
+                            // The bias is the register the offset word is
+                            // beside.
+                            const uint32_t bias_reg = has_offset ? 1u : 0u;
+                            dxil::V bias = mod.EmitCast(
+                                db, dxil::Cast::Bitcast,
+                                read_vgpr(db, inst, addr_reg(bias_reg)), f32_t);
+                            if (img->a16) {
+                                bias = mod.EmitCast(
+                                    db, dxil::Cast::Bitcast,
+                                    mod.EmitCall(db, ensure_legacy_f16_to_f32(),
+                                                {mod.I32(131), bias}),
+                                    f32_t);
+                            }
+                            args[0] = mod.I32(61);
+                            args.push_back(bias);
+                            args.push_back(array);
+                            res = mod.EmitCall(db, ensure_tex_sample_bias(), args);
+                        } else if (has_level || has_lz) {
+                            const dxil::V lod = has_level ? extra_f32() : zero_f;
+                            args[0] = mod.I32(62);
+                            args.push_back(lod);
+                            args.push_back(array);
+                            res = mod.EmitCall(db, ensure_tex_sample_level(), args);
+                        } else {
+                            args[0] = mod.I32(60);
+                            args.push_back(has_clamp ? extra_f32() : zero_f);
+                            args.push_back(array);
+                            res = mod.EmitCall(db, ensure_tex_sample(), args);
+                        }
+                        std::vector<dxil::V> vals;
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            vals.push_back(mod.EmitCast(
+                                db, dxil::Cast::Bitcast, mod.EmitExtract(db, res, k), i32_t));
+                        }
+                        write_results(inst, vals);
+                    } else {
+                        // A load.
+                        record_binding(4u, kind, slot);
+                        const dxil::V h = make_handle(db, 0, slot);
+                        const bool with_mip = (name == "image_load_mip");
+                        const dxil::V mip =
+                            with_mip ? read_vgpr(db, inst, addr_reg(0)) : mod.I32(0);
+                        const uint32_t base = with_mip ? 1u : 0u;
+                        const dxil::V res = mod.EmitCall(
+                            db, ensure_tex_load(),
+                            {mod.I32(66), h, mip,
+                             (base + 0u < ncoords) ? read_vgpr(db, inst, addr_reg(base + 0u)) : mod.I32(0),
+                             (base + 1u < ncoords) ? read_vgpr(db, inst, addr_reg(base + 1u)) : mod.I32(0),
+                             (base + 2u < ncoords) ? read_vgpr(db, inst, addr_reg(base + 2u)) : mod.I32(0),
+                             mod.I32(0), mod.I32(0), mod.I32(0)});
+                        std::vector<dxil::V> vals;
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            vals.push_back(mod.EmitCast(
+                                db, dxil::Cast::Bitcast, mod.EmitExtract(db, res, k), i32_t));
+                        }
+                        write_results(inst, vals);
+                    }
+                }
+            } else if (const auto* flat = std::get_if<FlatFields>(&inst.fields)) {
+                // The global memory access: the address is the scalar
+                // address, the vector address and the constant offset.  The
+                // console's pointers are 32 bits wide, so the low half of
+                // the address is the byte offset of the access.
+                if (name.starts_with("global_")) {
+                    const bool is_atomic = name.starts_with("global_atomic_");
+                    const bool is_store = name.find("_store_") != std::string_view::npos;
+                    // The global memory is one raw buffer of the root
+                    // signature (a UAV for a store or an atomic, an SRV for
+                    // a load); the register it sits at is the console's
+                    // global memory resource.
+                    constexpr uint32_t kGlobalSlot = 0u;
+                    const auto address = [&]() -> dxil::V {
+                        dxil::V at = mod.I32(static_cast<uint32_t>(flat->offset));
+                        if (flat->saddr.has_value() &&
+                            flat->saddr->kind == Operand::Kind::Scalar &&
+                            flat->saddr->code != kOperandNull) {
+                            at = mod.EmitBin(db, dxil::Bin::Add, at,
+                                             read_op(db, inst, *flat->saddr));
+                        }
+                        if (flat->addr.has_value()) {
+                            at = mod.EmitBin(db, dxil::Bin::Add, at,
+                                             read_op(db, inst, *flat->addr));
+                        }
+                        return at;
+                    };
+                    if (is_atomic) {
+                        const std::string_view op =
+                            name.substr(std::string_view("global_atomic_").size());
+                        uint32_t code = 0u;
+                        const bool cmpswap = op.starts_with("cmpswap");
+                        if (cmpswap) {
+                            record_binding(7u, 11u, kGlobalSlot);  // UAV
+                            const dxil::V h = make_handle(db, 1, kGlobalSlot);
+                            const dxil::V comparand = read_vgpr_at(db, inst, *flat->data, 0);
+                            const dxil::V value = read_vgpr_at(db, inst, *flat->data, 1);
+                            const dxil::V old = mod.EmitCall(
+                                db, ensure_atomic_cmpxchg(),
+                                {mod.I32(79), h, address(), mod.Undef(i32_t), mod.Undef(i32_t),
+                                 comparand, value});
+                            write_results(inst, {old});
+                        } else if (AtomicBinOpCode(op, code)) {
+                            record_binding(7u, 11u, kGlobalSlot);  // UAV
+                            const dxil::V h = make_handle(db, 1, kGlobalSlot);
+                            dxil::V value = read_vgpr_at(db, inst, *flat->data, 0);
+                            if (op == "sub" || op == "csub") {
+                                value = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(0), value);
+                            } else if (op == "inc") {
+                                value = mod.EmitBin(db, dxil::Bin::Add, value, mod.I32(1));
+                            } else if (op == "dec") {
+                                value = mod.EmitBin(db, dxil::Bin::Sub, value, mod.I32(1));
+                            }
+                            const dxil::V old = mod.EmitCall(
+                                db, ensure_atomic_binop(),
+                                {mod.I32(78), h, mod.I32(code), address(), mod.Undef(i32_t),
+                                 mod.Undef(i32_t), value});
+                            write_results(inst, {old});
+                        }
+                    } else if (is_store) {
+                        record_binding(7u, 11u, kGlobalSlot);  // UAV
+                        const dxil::V h = make_handle(db, 1, kGlobalSlot);
+                        const dxil::V undef_i = mod.Undef(i32_t);
+                        uint32_t count = 1;
+                        uint32_t align = 4;
+                        uint8_t mask = 0xF;
+                        if (name.find("_byte") != std::string_view::npos) {
+                            align = 1;
+                            mask = 0x1;
+                        } else if (name.find("_short") != std::string_view::npos) {
+                            align = 2;
+                            mask = 0x3;
+                        } else {
+                            if (name.find("dwordx2") != std::string_view::npos) count = 2;
+                            else if (name.find("dwordx3") != std::string_view::npos) count = 3;
+                            else if (name.find("dwordx4") != std::string_view::npos) count = 4;
+                        }
+                        for (uint32_t k = 0; k < count; ++k) {
+                            const dxil::V at = (k == 0u)
+                                                  ? address()
+                                                  : mod.EmitBin(db, dxil::Bin::Add, address(),
+                                                                mod.I32(4u * k));
+                            mod.EmitCall(
+                                db, ensure_raw_buf_store(),
+                                {mod.I32(140), h, at, undef_i,
+                                 read_vgpr_at(db, inst, *flat->data, k), undef_i, undef_i, undef_i,
+                                 mod.I8(mask), mod.I32(align)});
+                        }
+                    } else if (flat->dst.has_value()) {
+                        record_binding(4u, 11u, kGlobalSlot);  // SRV
+                        const dxil::V h = make_handle(db, 0, kGlobalSlot);
+                        const dxil::V at = address();
+                        uint32_t count = 1;
+                        if (name.find("dwordx2") != std::string_view::npos) count = 2;
+                        else if (name.find("dwordx3") != std::string_view::npos) count = 3;
+                        else if (name.find("dwordx4") != std::string_view::npos) count = 4;
+                        std::vector<dxil::V> vals = load_raw_dwords(db, h, at, count);
+                        if (name.find("_ubyte") != std::string_view::npos) {
+                            const dxil::V byte = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, byte, mod.I32(3u));
+                            vals = {mod.EmitBin(db, dxil::Bin::LShr, vals[0], sh)};
+                        } else if (name.find("_sbyte") != std::string_view::npos) {
+                            const dxil::V byte = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, byte, mod.I32(3u));
+                            const dxil::V x = mod.EmitBin(db, dxil::Bin::LShr, vals[0], sh);
+                            const dxil::V k = mod.I32(24);
+                            const dxil::V t = mod.EmitBin(db, dxil::Bin::Shl, x, k);
+                            vals = {mod.EmitBin(db, dxil::Bin::AShr, t, k)};
+                        } else if (name.find("_ushort") != std::string_view::npos) {
+                            const dxil::V half = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, half, mod.I32(3u));
+                            const dxil::V t = mod.EmitBin(db, dxil::Bin::LShr, vals[0], sh);
+                            vals = {mod.EmitBin(db, dxil::Bin::And, t, mod.I32(0xFFFFu))};
+                        } else if (name.find("_sshort") != std::string_view::npos) {
+                            const dxil::V half = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, half, mod.I32(3u));
+                            const dxil::V t = mod.EmitBin(db, dxil::Bin::LShr, vals[0], sh);
+                            const dxil::V m = mod.EmitBin(db, dxil::Bin::And, t, mod.I32(0xFFFFu));
+                            const dxil::V k = mod.I32(16);
+                            const dxil::V s = mod.EmitBin(db, dxil::Bin::Shl, m, k);
+                            vals = {mod.EmitBin(db, dxil::Bin::AShr, s, k)};
+                        }
+                        write_results(inst, vals);
                     }
                 }
             } else if (const auto* valu = std::get_if<ValuFields>(&inst.fields)) {
@@ -1076,7 +2296,7 @@ Status LiftRdna2ToDxil(
 
     // ---- dx.resources ----
     // Group bindings by resource class and assign per-class record ids.
-    // Class mapping: psv_kind 4→SRV(0), 7→UAV(1), 2→CBV(2), 1→Sampler(3).
+    // Class mapping: psv_kind 4â†’SRV(0), 7â†’UAV(1), 2â†’CBV(2), 1â†’Sampler(3).
     struct ResRec {
         uint32_t cls;       // 0=SRV, 1=UAV, 2=CBV, 3=Sampler
         uint32_t psv_kind;  // original PSV kind for PSV0 binding output
@@ -1276,7 +2496,7 @@ Status LiftRdna2ToDxil(
         const uint32_t ni = count_scalars({});
         const uint32_t no = count_scalars(outputs);
         std::vector<uint32_t> view_vals = {ni, no};
-        // Dependency masks: ni rows × ceil(no/32) words each.
+        // Dependency masks: ni rows Ã— ceil(no/32) words each.
         const uint32_t per = (no > 0) ? ((no + 31u) / 32u) : 0u;
         for (uint32_t i = 0; i < ni; ++i) {
             for (uint32_t k = 0; k < per; ++k) {
