@@ -16,13 +16,14 @@
 | ![Concept Destruction main menu running in Blackwall](docs/image_00_01.png) | ![Concept Destruction gameplay running in Blackwall](docs/image_00_02.png) |
 | Max FPS: 1189<br>Average FPS: 1082<br>Minimum FPS: 264 | Max FPS: 247<br>Average FPS: 188<br>Minimum FPS: 91 |
 
-**Emulator Status:** `79.2%` (343 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `298` · **Tests:** `26/26` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Emulator Status:** `81.5%` (353 of 433 tracked functions, including unimplemented `0%` subsystems) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `303` · **Tests:** `26/26` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
 | **d3d12_xs → PC D3D12 & PSOs** | `Graphics` | `48 of 46` | `100%` | 47 exports + DXIL/DXBC container parser & Xbox-chunk stripper; root signatures, descriptor heaps, graphics/compute/software-DXR PSOs, pipeline cache, WARP or hardware adapter |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; synthetic Xbox Live profile, XUID, gamertag components, gamer picture, offline tokens/signatures, privileges, UI/deferrals |
 | **RDNA2 XS2 Shader Lifting** | `Graphics` | `16 of 16` | `100%` | GFX10/RDNA2 ISA + operands, XDAT/XBCH/FSSM/FSPX, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dx.resources, EXEC & SMEM/MUBUF/MIMG lowering, and dxil.dll validation |
+| **XMem & Threading** | `xgameruntime` | `16 of 16` | `100%` | 16 exports; default/custom alloc hooks, VirtualAlloc/Free, time-sensitive thread state |
 | **PE64 Loader & Auto-Stubs** | `Core` | `6 of 6` | `100%` | PE32+ mapping, DIR64/HIGHLOW relocs, named/ordinal IAT, API-set redirection, x64 auto-stub thunks |
 | **DirectStorage & XVD** | `Storage` | `23 of 24` | `96%` | 22 DStorage exports + unencrypted XVD parser/PackageVfs mounting; async worker queues, fence/status arrays, cancellation, GDeflate (0x04 0xFB) & SXCR codecs |
 | **XTaskQueue & XAsync** | `xgameruntime` | `23 of 24` | `96%` | 15 XTaskQueue + 8 XAsync exports (manual/threadpool/delayed/monitors/cancel) |
@@ -32,10 +33,9 @@
 | **XGameSave (persistent)** | `xgameruntime` | `27 of 30` | `90%` | 27 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
 | **DXR / XboxBvhBuilder** | `Graphics` | `12 of 14` | `86%` | 8 BVH exports + DXR AS prebuild/build/destroy, BLAS update, single-ray trace, ID3D12Device5 Hardware DXR BLAS/TLAS builder + deterministic software BVH fallback |
 | **Audio (XAudio2 / AcpHal)** | `Media` | `33 of 42` | `79%` | 33 exports (XAudio2_9 ordinal #1 + AcpHal.dll APU/SHAPE shims); headless PCM mixer, WAV writer, fail-closed real-title COM guard, 2048-byte XMA2/WMA Pro decoder |
-| **XMem & Threading** | `xgameruntime` | `11 of 16` | `69%` | 11 exports; default/custom alloc hooks, VirtualAlloc/Free, time-sensitive thread state |
+| **Xbox Unified Memory & KernelX** | `Platform` | `10 of 14` | `71%` | MEM_GRAPHICS + 64 KB/4 MB physical-virtual aliasing (XMemAllocatePhysical/MapVirtual/UnmapVirtual/Stats); remaining KernelX services pending |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `22 of 34` | `65%` | 12 Bink2Scarlett + 10 amd_fidelityfx_loader/upscaler_xbox exports; deterministic offline HLE shims (synthetic RGBA/BGRA frames, bilinear upscale & hash) |
 | **Production Codecs (XMA2/GDeflate/Bink)** | `Media` | `8 of 16` | `50%` | 2048-byte XMA2/WMA Pro MDCT & GDeflate (0x04 0xFB) decoders done; BCPack, Bink2 & GPU FSR pending |
-| **Xbox Unified Memory & KernelX** | `Platform` | `5 of 14` | `36%` | MEM_GRAPHICS + 64 KB/4 MB physical-virtual aliasing (Win32 section mapping); full KernelX pending |
 | **Hardware DXR & Vulkan Backend** | `Graphics` | `4 of 14` | `29%` | Hardware DXR (ID3D12Device5 BLAS/TLAS) done; DXR DispatchRays & Vulkan / vkd3d-proton pending |
 | **Live Xbox Services (XSAPI/WinRT)** | `Platform` | `0 of 16` | `0%` | Full Xbl* Xbox Live services, WinRT runtime activation, achievements, multiplayer |
 | **Retail XVC/XVD Crypto** | `Storage` | `0 of 12` | `0%` | Encrypted & digitally signed retail .xvc/.xvd package decryption and verification |

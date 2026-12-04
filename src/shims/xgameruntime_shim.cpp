@@ -1,4 +1,5 @@
 #include "blackwall/gdk/xgameruntime_abi.h"
+#include "blackwall/kernel/xmemory.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1686,6 +1687,109 @@ bool XMemVirtualFree(void* address, size_t size, uint32_t freeType) {
     std::free(address);
     return true;
 #endif
+}
+
+namespace {
+
+blackwall::UnifiedMemoryManager& GetUnifiedMem() {
+    static blackwall::UnifiedMemoryManager mgr;
+    return mgr;
+}
+
+std::mutex g_xmem_map_mutex;
+std::unordered_map<void*, uint64_t> g_xmem_ptr_to_gpu_va;
+
+blackwall::MemoryPageSize ParseXMemPageSize(uint64_t page_bytes) {
+    switch (page_bytes) {
+        case 4096ull: return blackwall::MemoryPageSize::Page4KB;
+        case 65536ull: return blackwall::MemoryPageSize::Page64KB;
+        case 2ull * 1024ull * 1024ull: return blackwall::MemoryPageSize::Page2MB;
+        case 4ull * 1024ull * 1024ull: return blackwall::MemoryPageSize::Page4MB;
+        default: return blackwall::MemoryPageSize::Page64KB;
+    }
+}
+
+}  // namespace
+
+XGameResult XMemAllocatePhysical(
+    size_t dwSize,
+    uint64_t ullPageSize,
+    uint32_t bGpuVisible,
+    uint64_t* pOutPhysId) {
+    if (!pOutPhysId || dwSize == 0) {
+        return XGR_E_INVALIDARG;
+    }
+    *pOutPhysId = 0;
+    const auto page = ParseXMemPageSize(ullPageSize);
+    uint64_t phys_id = 0;
+    const auto st = GetUnifiedMem().AllocatePhysical(dwSize, page, bGpuVisible != 0, phys_id);
+    if (!st.ok()) {
+        return XGR_E_FAIL;
+    }
+    *pOutPhysId = phys_id;
+    return XGR_S_OK;
+}
+
+XGameResult XMemFreePhysical(uint64_t ullPhysId) {
+    if (ullPhysId == 0) {
+        return XGR_E_INVALIDARG;
+    }
+    const auto st = GetUnifiedMem().FreePhysical(ullPhysId);
+    return st.ok() ? XGR_S_OK : XGR_E_INVALIDARG;
+}
+
+XGameResult XMemMapVirtual(
+    uint64_t ullPhysId,
+    size_t ullPhysOffset,
+    size_t dwSize,
+    uint32_t bWriteCombined,
+    void** ppOutVirtual) {
+    if (!ppOutVirtual || ullPhysId == 0 || dwSize == 0) {
+        return XGR_E_INVALIDARG;
+    }
+    *ppOutVirtual = nullptr;
+    blackwall::UnifiedMemoryBlock block{};
+    const auto st = GetUnifiedMem().MapVirtual(
+        ullPhysId, ullPhysOffset, dwSize, bWriteCombined != 0, block);
+    if (!st.ok() || !block.host_ptr) {
+        return XGR_E_INVALIDARG;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_xmem_map_mutex);
+        g_xmem_ptr_to_gpu_va[block.host_ptr] = block.gpu_va;
+    }
+    *ppOutVirtual = block.host_ptr;
+    return XGR_S_OK;
+}
+
+XGameResult XMemUnmapVirtual(void* lpAddress) {
+    if (!lpAddress) {
+        return XGR_E_INVALIDARG;
+    }
+    uint64_t gpu_va = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_xmem_map_mutex);
+        auto it = g_xmem_ptr_to_gpu_va.find(lpAddress);
+        if (it == g_xmem_ptr_to_gpu_va.end()) {
+            return XGR_E_INVALIDARG;
+        }
+        gpu_va = it->second;
+        g_xmem_ptr_to_gpu_va.erase(it);
+    }
+    const auto st = GetUnifiedMem().UnmapVirtual(gpu_va);
+    return st.ok() ? XGR_S_OK : XGR_E_FAIL;
+}
+
+XGameResult XMemGetPhysicalMemoryStats(XMEM_PHYSICAL_MEMORY_STATS* pOutStats) {
+    if (!pOutStats) {
+        return XGR_E_POINTER;
+    }
+    const auto& mgr = GetUnifiedMem();
+    pOutStats->TotalPhysicalBytes = mgr.TotalPhysicalBytes();
+    pOutStats->ActivePhysicalCount = mgr.ActivePhysicalCount();
+    pOutStats->TotalVirtualMappedBytes = mgr.TotalAllocatedBytes();
+    pOutStats->ActiveVirtualMappingCount = mgr.ActiveAllocationCount();
+    return XGR_S_OK;
 }
 
 // ===========================================================================

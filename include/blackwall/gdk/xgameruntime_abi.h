@@ -658,6 +658,31 @@ BLACKWALL_XGR_API bool XMemVirtualFree(
     size_t size,
     uint32_t freeType);
 
+typedef struct XMEM_PHYSICAL_MEMORY_STATS {
+    uint64_t TotalPhysicalBytes;
+    uint64_t ActivePhysicalCount;
+    uint64_t TotalVirtualMappedBytes;
+    uint64_t ActiveVirtualMappingCount;
+} XMEM_PHYSICAL_MEMORY_STATS;
+
+BLACKWALL_XGR_API XGameResult XMemAllocatePhysical(
+    size_t dwSize,
+    uint64_t ullPageSize,
+    uint32_t bGpuVisible,
+    uint64_t* pOutPhysId);
+BLACKWALL_XGR_API XGameResult XMemFreePhysical(
+    uint64_t ullPhysId);
+BLACKWALL_XGR_API XGameResult XMemMapVirtual(
+    uint64_t ullPhysId,
+    size_t ullPhysOffset,
+    size_t dwSize,
+    uint32_t bWriteCombined,
+    void** ppOutVirtual);
+BLACKWALL_XGR_API XGameResult XMemUnmapVirtual(
+    void* lpAddress);
+BLACKWALL_XGR_API XGameResult XMemGetPhysicalMemoryStats(
+    XMEM_PHYSICAL_MEMORY_STATS* pOutStats);
+
 // ---------------------------------------------------------------------------
 // XThread.h & XGame.h
 // ---------------------------------------------------------------------------

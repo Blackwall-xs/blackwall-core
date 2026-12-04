@@ -802,6 +802,25 @@ int main() {
       w.join();
     }
     CHECK(thread_failures.load() == 0);
+
+    // XMem physical-virtual aliasing via xgameruntime.dll
+    uint64_t phys_id = 0;
+    CHECK(XMemAllocatePhysical(128u * 1024u, 65536ull, 1u, &phys_id) == XGR_S_OK);
+    CHECK(phys_id != 0);
+    void *alias_a = nullptr;
+    void *alias_b = nullptr;
+    CHECK(XMemMapVirtual(phys_id, 0, 65536u, 0u, &alias_a) == XGR_S_OK);
+    CHECK(XMemMapVirtual(phys_id, 0, 65536u, 1u, &alias_b) == XGR_S_OK);
+    CHECK(alias_a != nullptr && alias_b != nullptr && alias_a != alias_b);
+    *reinterpret_cast<volatile uint32_t *>(alias_a) = 0xCAFEBABEu;
+    CHECK(*reinterpret_cast<volatile uint32_t *>(alias_b) == 0xCAFEBABEu);
+    XMEM_PHYSICAL_MEMORY_STATS xstats{};
+    CHECK(XMemGetPhysicalMemoryStats(&xstats) == XGR_S_OK);
+    CHECK(xstats.ActivePhysicalCount >= 1);
+    CHECK(xstats.ActiveVirtualMappingCount >= 2);
+    CHECK(XMemUnmapVirtual(alias_a) == XGR_S_OK);
+    CHECK(XMemUnmapVirtual(alias_b) == XGR_S_OK);
+    CHECK(XMemFreePhysical(phys_id) == XGR_S_OK);
   }
 
   // Cleanup

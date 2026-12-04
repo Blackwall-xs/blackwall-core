@@ -357,9 +357,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Xbox Unified Memory & KernelX",
             short_name="Kern",
             category="Platform",
-            implemented=5,
+            implemented=10,
             target=14,
-            notes="MEM_GRAPHICS + 64 KB/4 MB physical-virtual aliasing (Win32 section mapping); full KernelX pending",
+            notes="MEM_GRAPHICS + 64 KB/4 MB physical-virtual aliasing (XMemAllocatePhysical/MapVirtual/UnmapVirtual/Stats); remaining KernelX services pending",
         ),
         Subsystem(
             name="RDNA2 XS2 Shader Lifting",
@@ -423,7 +423,7 @@ def collect_concept_destruction_metrics() -> list[Subsystem]:
             category="Runtime",
             implemented=6,
             target=6,
-            notes="Every QueryApiImpl table the title requests resolves (task queues, XNetworking, XGame, XSystem, XUser, XGameSave); XUserGetTokenAndSignatureAsync still E_NOTIMPL",
+            notes="Every QueryApiImpl table the title requests resolves (task queues, XNetworking, XGame, XSystem, XUser, XGameSave), including XUserGetTokenAndSignatureAsync",
         ),
         Subsystem(
             name="d3d12_xs Device & Resources",
@@ -447,7 +447,7 @@ def collect_concept_destruction_metrics() -> list[Subsystem]:
             category="Graphics",
             implemented=8,
             target=10,
-            notes="Command lists run through gameplay with no Close failure or device removal; slot 83 is CopyTextureRegionX, the texture upload; slot 67 (FlushPipelineX) still E_NOTIMPL",
+            notes="Command lists run through gameplay with no Close failure or device removal; slot 83 is CopyTextureRegionX, slot 67 is FlushPipelineX",
         ),
         Subsystem(
             name="Presentation & First Frame",

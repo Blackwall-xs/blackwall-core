@@ -4009,6 +4009,16 @@ void WaitForFrameOrigin() {
 #endif
 }
 
+intptr_t BLACKWALL_GDK_CALLBACK ProxyMakeResident(
+    void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*a3*/) {
+    return 0;  // S_OK (all guest/host resources stay resident in unified memory)
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyEvict(
+    void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*a3*/) {
+    return 0;  // S_OK
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
     void* /*self*/, uintptr_t eventType, uintptr_t timeoutMs, uintptr_t pEvent,
     uintptr_t flags, uintptr_t pToken) {
@@ -4051,6 +4061,8 @@ std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     vtbl[27] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource);           // +0xd8
     vtbl[28] = &ProxyCreateHeap;                                                       // +0xe0
     vtbl[29] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource);              // +0xe8
+    vtbl[34] = &ProxyMakeResident;                                                     // +0x110
+    vtbl[35] = &ProxyEvict;                                                            // +0x118
     vtbl[36] = reinterpret_cast<ComVtableFn>(&ProxyCreateFence);                       // +0x120
     vtbl[37] = &ProxyGetDeviceRemovedReason;                                           // +0x128
     vtbl[38] = reinterpret_cast<ComVtableFn>(&ProxyGetCopyableFootprints);             // +0x130
