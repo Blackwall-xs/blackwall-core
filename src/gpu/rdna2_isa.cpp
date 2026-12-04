@@ -660,6 +660,10 @@ ValuFields DecodeValuFields(const Instruction& inst, std::string_view name, uint
     if (inst.encoding == Encoding::Vop3p) {
         if (StartsWith(name, "v_pk_") && !Contains(name, "_fma_") && !Contains(name, "_mad_")) {
             count = 2;
+        } else if (StartsWith(name, "v_dot2")) {
+            // The two-source dot products: the `c` forms accumulate into the
+            // destination, so no third source is encoded.
+            count = 2;
         } else {
             count = 3;
         }

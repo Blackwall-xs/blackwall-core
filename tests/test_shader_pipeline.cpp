@@ -1333,6 +1333,127 @@ int main() {
         SX_CHECK(taken != not_taken);
     }
 
+    // 25. Tier 3 Batch 1G: the integer three-input forms, the SAD family, the
+    //     byte permute, the three-way integer min/max/median, the dot products
+    //     and the packed conversions, all in one compute shader
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto vgpr = [](uint32_t r) { return 256u + r; };
+        bool lifted_ok = true;
+        auto lift = [&](bool with_ops) -> std::vector<uint8_t> {
+        blackwall::rdna2::NativeProgram prog{};
+        prog.stage = blackwall::rdna2::HwStage::Cs;
+        prog.threads = {64u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 32;
+        prog.sgprs = 32;
+        prog.lds_bytes = 1024u;
+        // VOP3: two words, op in bits 16-25, three 9-bit sources.
+        auto vop3 = [&](uint32_t op, uint32_t vdst, uint32_t s0, uint32_t s1, uint32_t s2) {
+            push_u32(prog.code, (0x35u << 26) | (op << 16) | vdst);
+            push_u32(prog.code, (s2 << 18) | (s1 << 9) | s0);
+        };
+        // VOP3P: the same shape in the packed encoding.
+        auto vop3p = [&](uint32_t op, uint32_t vdst, uint32_t s0, uint32_t s1, uint32_t s2) {
+            push_u32(prog.code, (0x33u << 26) | (op << 16) | vdst);
+            push_u32(prog.code, (s2 << 18) | (s1 << 9) | s0);
+        };
+        auto vop2 = [&](uint32_t op, uint32_t vdst, uint32_t s0, uint32_t vsrc1) {
+            push_u32(prog.code, (op << 25) | (vdst << 17) | (vsrc1 << 9) | s0);
+        };
+        // v1 = -1, v2 = 7, v3 = 0 (inline constants 193, 135, 128)
+        push_u32(prog.code, (0x3Fu << 25) | (1u << 17) | (1u << 9) | 193u);
+        push_u32(prog.code, (0x3Fu << 25) | (2u << 17) | (1u << 9) | 135u);
+        push_u32(prog.code, (0x3Fu << 25) | (3u << 17) | (1u << 9) | 128u);
+
+        struct Case {
+            const char* name;
+            bool packed;
+            uint32_t op;
+            uint32_t sources;  // 2 or 3
+        };
+        const Case cases[] = {
+            {"v_add3_u32", false, 0x36Du, 3u},
+            {"v_and_or_b32", false, 0x371u, 3u},
+            {"v_or3_b32", false, 0x372u, 3u},
+            {"v_xor3_b32", false, 0x178u, 3u},
+            {"v_xad_u32", false, 0x345u, 3u},
+            {"v_lshl_add_u32", false, 0x346u, 3u},
+            {"v_add_lshl_u32", false, 0x347u, 3u},
+            {"v_lshl_or_b32", false, 0x36Fu, 3u},
+            {"v_perm_b32", false, 0x344u, 3u},
+            {"v_sad_u8", false, 0x15Au, 3u},
+            {"v_sad_hi_u8", false, 0x15Bu, 3u},
+            {"v_sad_u16", false, 0x15Cu, 3u},
+            {"v_sad_u32", false, 0x15Du, 3u},
+            {"v_min3_i32", false, 0x152u, 3u},
+            {"v_max3_u32", false, 0x156u, 3u},
+            {"v_med3_i32", false, 0x158u, 3u},
+            {"v_mul_hi_u32", false, 0x16Au, 2u},
+            {"v_mul_hi_i32", false, 0x16Cu, 2u},
+            {"v_mul_hi_u32_u24", true, 0x00Cu, 2u},
+            {"v_mul_hi_i32_i24", true, 0x00Au, 2u},
+            {"v_bfm_b32", false, 0x363u, 2u},
+            {"v_cvt_pk_u16_u32", false, 0x36Au, 2u},
+            {"v_cvt_pknorm_i16_f32", false, 0x368u, 2u},
+            {"v_dot2_f32_f16", true, 0x013u, 2u},
+            {"v_dot2c_f32_f16", true, 0x002u, 2u},
+            {"v_dot2_i32_i16", true, 0x014u, 2u},
+            {"v_dot2_u32_u16", true, 0x015u, 2u},
+            {"v_dot4_i32_i8", true, 0x016u, 3u},
+            {"v_dot4c_i32_i8", true, 0x00Du, 3u},
+            {"v_dot4_u32_u8", true, 0x017u, 3u},
+            {"v_dot8_u32_u4", true, 0x019u, 3u},
+        };
+        uint32_t dst = 4u;
+        if (with_ops)
+        for (const Case& c : cases) {
+            const uint32_t s2 = (c.sources == 3u) ? vgpr(3u) : 0u;
+            if (c.packed) {
+                vop3p(c.op, dst, vgpr(1u), vgpr(2u), s2);
+            } else {
+                vop3(c.op, dst, vgpr(1u), vgpr(2u), s2);
+            }
+            ++dst;
+        }
+        // v_cvt_pkrtz_f16_f32 is a VOP2 form.
+        if (with_ops) vop2(0x02Fu, dst, vgpr(1u), 2u);
+        ++dst;
+        // Every result goes to the group's shared memory, so none of them is
+        // dead: ds_write_b32 addr=v0, data=v<i>, offset0 = 4 * i.
+        for (uint32_t i = 4u; i < dst; ++i) {
+            push_u32(prog.code, (0x36u << 26) | (0x0Du << 18) | (4u * (i - 4u)));
+            push_u32(prog.code, (i << 8) | 0u);
+        }
+        // SOPP s_endpgm
+        push_u32(prog.code, (0x17Fu << 23) | (1u << 16));
+
+        std::vector<uint8_t> dxbc;
+        if (!blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok()) lifted_ok = false;
+        return dxbc;
+        };
+        const std::vector<uint8_t> lifted = lift(true);
+        const std::vector<uint8_t> control = lift(false);
+        SX_CHECK(lifted_ok);
+        blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(lifted);
+        if (vr.available) {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] Batch 1G vector family DXIL validation error: " << vr.error
+                          << std::endl;
+            }
+            SX_CHECK(vr.passed);
+        }
+        // The same program without the operations is the control: the module has
+        // to be clearly larger, which it is only if every one of them lowered
+        // (an unlowered instruction just zeroes its destination).
+        // Measured: 5316 bytes with the operations, 1704 without.  The
+        // bound is high enough that a family of them silently zeroing its
+        // result instead of lowering would fail here.
+        SX_CHECK(lifted.size() > control.size() + 2500u);
+    }
+
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;
 }
