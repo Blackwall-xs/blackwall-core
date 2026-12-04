@@ -146,7 +146,8 @@ void TestModuleQueries() {
     const auto file_name = reinterpret_cast<GetFileNameA>(guest::LookupImportOverride("kernel32.dll", "GetModuleFileNameA"));
     const auto pc_to_header = reinterpret_cast<PcToFileHeader>(guest::LookupImportOverride("ntdll.dll", "RtlPcToFileHeader"));
     SX_REQUIRE(handle_w && handle_a && handle_ex && file_name && pc_to_header);
-    SX_REQUIRE(guest::LookupImportOverride("kernel32.dll", "CreateFileW") == nullptr);
+    SX_REQUIRE(guest::LookupImportOverride("kernel32.dll", "CreateFileW") != nullptr);
+    SX_REQUIRE(guest::LookupImportOverride("kernel32.dll", "GetTickCount64") == nullptr);
     SX_REQUIRE(guest::LookupImportOverride("user32.dll", "GetModuleHandleW") == nullptr);
 
     // Without a guest executable the host answers.

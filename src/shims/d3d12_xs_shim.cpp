@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/vulkan_backend.h"
@@ -678,6 +679,12 @@ struct XboxD3D12SimpleObjectProxy {
     ID3D12Object* pc_obj = nullptr;
 #endif
     const char* kind = "Object";
+    // A command signature's indirect arguments (Tier 3, Track 3): the bytes
+    // of one record and what the record runs, so that the command list can
+    // bound the arguments before the host reads them.
+    bool has_indirect = false;
+    uint32_t indirect_stride = 0;
+    uint32_t indirect_kind = 0;  // 0 = a draw, 1 = a dispatch, 2 = a mesh dispatch
 };
 intptr_t BLACKWALL_GDK_CALLBACK SimpleObjQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
@@ -804,11 +811,17 @@ struct GuestTextureMemory {
     void* base = nullptr;
     size_t size = 0;
     XG_RESOURCE_LAYOUT layout{};
+    // The memory is watched: the pages the title wrote are known, so that
+    // only those are copied to the host's texture.
+    std::unique_ptr<blackwall::gpu::WriteWatch> watch;
 };
 std::mutex g_guest_textures_mutex;
 std::vector<XboxD3D12ResourceProxy*> g_guest_textures;
 std::atomic<uint64_t> g_upload_textures{0};
 std::atomic<uint64_t> g_upload_bytes{0};
+
+// The host's copies of the guest's memory, keyed by the guest's address.
+blackwall::gpu::ShadowBuffers g_shadows;
 
 // True when the guest layout describes the same rows as the host texture's
 // subresources. Rules out planar formats and element sizes the layout code
@@ -860,8 +873,12 @@ void* EnsureGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
         return nullptr;
     }
     mem->size = static_cast<size_t>(mem->layout.SizeBytes);
-    mem->base = VirtualAlloc(nullptr, mem->size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
-    if (!mem->base) return nullptr;
+    mem->watch = std::make_unique<blackwall::gpu::WriteWatch>();
+    if (!mem->watch->Allocate(mem->size).ok()) {
+        mem->watch.reset();
+        return nullptr;
+    }
+    mem->base = mem->watch->base();
     if (TraceEnabled()) {
         std::ostringstream os;
         os << "[Blackwall][d3d12_xs] texture " << d.Width << "x" << d.Height << " mips=" << d.MipLevels
@@ -879,7 +896,6 @@ void ReleaseGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
     if (!obj->guest_memory) return;
     g_guest_textures.erase(std::remove(g_guest_textures.begin(), g_guest_textures.end(), obj),
                            g_guest_textures.end());
-    VirtualFree(obj->guest_memory->base, 0, MEM_RELEASE);
     delete obj->guest_memory;
     obj->guest_memory = nullptr;
 }
@@ -1086,19 +1102,18 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     std::lock_guard<std::mutex> lock(g_guest_textures_mutex);
     if (g_guest_textures.empty() || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
     std::vector<GuestTextureUpload> uploads;
-    std::vector<void*> pages;
+    std::vector<blackwall::gpu::DirtyRange> ranges;
     std::vector<UINT> dirty;
     for (XboxD3D12ResourceProxy* tex : g_guest_textures) {
         GuestTextureMemory& mem = *tex->guest_memory;
-        pages.resize(mem.size / 4096 + 1);
-        ULONG_PTR count = pages.size();
-        DWORD granularity = 0;
-        // Reading resets the watch: a write that lands during the copy is picked up next time.
-        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, mem.base, mem.size, pages.data(), &count, &granularity) != 0 ||
-            count == 0) {
+        if (!mem.watch) {
             continue;
         }
-        pages.resize(count);
+        // Reading the watch resets it: a write that lands during the copy
+        // is picked up next time.
+        if (!mem.watch->TakeDirtyRanges(ranges).ok() || ranges.empty()) {
+            continue;
+        }
         // Only the subresources the title wrote to: the others may hold data
         // that arrived through command-list copies.
         const D3D12_RESOURCE_DESC d = tex->pc_res->GetDesc();
@@ -1108,11 +1123,12 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
             if (!blackwall::gpu::xg::SubresourceRange(mem.layout, s % d.MipLevels, s / d.MipLevels, &offset, &size)) {
                 continue;
             }
-            const auto* first = static_cast<const uint8_t*>(mem.base) + offset;
-            const bool written = std::any_of(pages.begin(), pages.end(), [&](void* page) {
-                const auto* p = static_cast<const uint8_t*>(page);
-                return p + granularity > first && p < first + size;
-            });
+            const uint64_t first = offset;
+            const uint64_t last = offset + size;
+            const bool written = std::any_of(
+                ranges.begin(), ranges.end(), [&](const blackwall::gpu::DirtyRange& range) {
+                    return range.offset < last && first < range.offset + range.size;
+                });
             if (written) dirty.push_back(s);
         }
         if (dirty.empty()) continue;
@@ -1414,6 +1430,87 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
 #endif
     return 0;
 }
+// ExecuteIndirect (Tier 3, Track 3): the arguments of an indirect draw or
+// dispatch run through the clamping pass before the host reads them.  The
+// console's arguments are in the title's own memory, which the host sees
+// through an upload-heap buffer, so the records are mapped, bounded by
+// `blackwall::gpu::ClampIndirectArguments` (the counts of a draw, the three
+// groups of a dispatch) and written back in place; a buffer the CPU cannot
+// see is forwarded as it is.  Ported from `mandy-main`'s
+// `leonida-gpu/src/indirect.rs`, whose clamp runs as a compute pass into a
+// scratch buffer.
+std::atomic<uint64_t> g_indirect_clamped{0};
+intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
+    void* self,
+    uintptr_t pCommandSignature,
+    uintptr_t maxCount,
+    uintptr_t pArgumentBuffer,
+    uintptr_t argumentBufferOffset,
+    uintptr_t pCountBuffer,
+    uintptr_t countBufferOffset) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (!obj || !obj->pc_list || !pCommandSignature || !pArgumentBuffer) return 0;
+    auto* sig = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pCommandSignature);
+    auto* arg = reinterpret_cast<XboxD3D12ResourceProxy*>(pArgumentBuffer);
+    ID3D12CommandSignature* pc_sig = reinterpret_cast<ID3D12CommandSignature*>(sig->pc_obj);
+    ID3D12Resource* pc_args = arg->pc_res;
+    ID3D12Resource* pc_counts = nullptr;
+    if (pCountBuffer) {
+        pc_counts = reinterpret_cast<XboxD3D12ResourceProxy*>(pCountBuffer)->pc_res;
+    }
+    if (!pc_sig || !pc_args) return 0;
+    const bool clamped = [&]() -> bool {
+        if (!sig->has_indirect || sig->indirect_stride == 0 || maxCount == 0 ||
+            maxCount > 0x10000u) {
+            return false;
+        }
+        const D3D12_RESOURCE_DESC desc = pc_args->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+        const uint64_t total_bytes =
+            static_cast<uint64_t>(maxCount) * sig->indirect_stride;
+        if (argumentBufferOffset > desc.Width ||
+            total_bytes > desc.Width - argumentBufferOffset) {
+            return false;
+        }
+        // Only a buffer the CPU can see is clamped where it lies; one the GPU
+        // alone fills is forwarded (the console's arguments are in its own
+        // memory, which the title has in an upload heap).
+        void* mapped = nullptr;
+        const D3D12_RANGE read_range{static_cast<SIZE_T>(argumentBufferOffset),
+                                     static_cast<SIZE_T>(argumentBufferOffset + total_bytes)};
+        if (FAILED(pc_args->Map(0, &read_range, &mapped)) || !mapped) return false;
+        auto* args = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(mapped) +
+                                                 argumentBufferOffset);
+        uint64_t buffer_sizes[1] = {desc.Width};
+        const blackwall::Status st = blackwall::gpu::ClampIndirectArguments(
+            sig->indirect_kind, sig->indirect_stride, static_cast<uint32_t>(maxCount), args,
+            buffer_sizes, 1);
+        pc_args->Unmap(0, &read_range);
+        if (!st.ok()) return false;
+        g_indirect_clamped.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }();
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::ExecuteIndirect(self=" << self
+                  << ", count=" << maxCount << ", args+" << argumentBufferOffset
+                  << ", clamp=" << (clamped ? "in place" : "forwarded") << ")\n";
+    }
+    obj->pc_list->ExecuteIndirect(
+        pc_sig, static_cast<UINT>(maxCount), pc_args, argumentBufferOffset, pc_counts,
+        countBufferOffset);
+#else
+    (void)self;
+    (void)pCommandSignature;
+    (void)maxCount;
+    (void)pArgumentBuffer;
+    (void)argumentBufferOffset;
+    (void)pCountBuffer;
+    (void)countBufferOffset;
+#endif
+    return 0;
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyBufferRegion(
     void* self, uintptr_t pDstBuf, uintptr_t dstOffset, uintptr_t pSrcBuf, uintptr_t srcOffset, uintptr_t numBytes) {
 #if defined(_WIN32)
@@ -2112,9 +2209,12 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     vtbl[50] = reinterpret_cast<ComVtableFn>(&CmdListOMSetRenderTargets);
     vtbl[51] = reinterpret_cast<ComVtableFn>(&CmdListClearDepthStencilViewTyped);
     vtbl[52] = reinterpret_cast<ComVtableFn>(&CmdListClearRenderTargetViewTyped);
-    vtbl[60] = &CmdListNoop;  // SetMarker
-    vtbl[61] = &CmdListNoop;  // BeginEvent
-    vtbl[62] = &CmdListNoop;  // EndEvent
+    // PC slot 56 (ExecuteIndirect) sits four slots later on the console's
+    // list, past SetMarker/BeginEvent/EndEvent of the PC slot 57..59 order.
+    vtbl[60] = reinterpret_cast<ComVtableFn>(&CmdListExecuteIndirect);
+    vtbl[61] = &CmdListNoop;  // SetMarker
+    vtbl[62] = &CmdListNoop;  // BeginEvent
+    vtbl[63] = &CmdListNoop;  // EndEvent
     vtbl[67] = &CmdListFlushPipelineX;
     return vtbl;
 }
@@ -3875,6 +3975,24 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_sig;
     proxy->kind = "CommandSignature";
+    // The record's size and what it runs, for the indirect clamping.
+    const auto* desc = reinterpret_cast<const D3D12_COMMAND_SIGNATURE_DESC*>(pDesc);
+    if (desc && desc->ByteStride != 0 && desc->NumArgumentDescs > 0 && desc->pArgumentDescs) {
+        proxy->indirect_stride = desc->ByteStride;
+        proxy->indirect_kind = 1u;
+        for (UINT i = 0; i < desc->NumArgumentDescs; ++i) {
+            const auto type = desc->pArgumentDescs[i].Type;
+            if (type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
+                type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) {
+                proxy->indirect_kind = 0u;
+                break;
+            }
+            if (type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) {
+                proxy->indirect_kind = 2u;
+            }
+        }
+        proxy->has_indirect = true;
+    }
     *out = proxy;
     return 0;
 #else
@@ -4416,6 +4534,44 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsEnableExperimentalFeatures(
 #else
     (void)numFeatures; (void)pIIDs; (void)pConfigurationStructs; (void)pConfigurationStructSizes;
     return XGR_S_OK;
+#endif
+}
+
+// The host's `ID3D12Device5` behind the title's device, so that a helper of
+// the title's (the console's `XboxBvhBuilder`) builds its acceleration
+// structures on the same device the title's own commands run on.  The
+// reference is counted; the caller releases it.
+extern "C" BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device) {
+#if defined(_WIN32)
+    if (!xbox_device || reinterpret_cast<uintptr_t>(xbox_device) < 0x10000) {
+        return nullptr;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(xbox_device, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+        (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+        return nullptr;
+    }
+    const auto offset = reinterpret_cast<uintptr_t>(xbox_device) -
+                        reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (offset > mbi.RegionSize ||
+        mbi.RegionSize - offset < sizeof(XboxD3D12DeviceProxy)) {
+        return nullptr;
+    }
+    auto* proxy = static_cast<XboxD3D12DeviceProxy*>(xbox_device);
+    if (proxy->lpVtbl != kXboxDeviceProxyVtbl.data() || !proxy->pc_device) {
+        return nullptr;
+    }
+    void* device = nullptr;
+    if (SUCCEEDED(proxy->pc_device->QueryInterface(__uuidof(ID3D12Device5), &device))) {
+        return device;
+    }
+    return nullptr;
+#else
+    (void)xbox_device;
+    return nullptr;
 #endif
 }
 
@@ -5130,6 +5286,61 @@ int32_t D3D12XboxDestroyRaytracingAccelerationStructure(uint64_t device_handle, 
 }
 
 // ---------------------------------------------------------------------------
+// The host's copy of the guest's memory (the console's shadow)
+// ---------------------------------------------------------------------------
+
+int32_t D3D12XboxAcquireShadow(uint64_t guest_va, uint64_t size, uint32_t* out_handle) {
+    if (!out_handle) {
+        return -1;
+    }
+    *out_handle = 0;
+    auto st = g_shadows.Acquire(guest_va, size, out_handle);
+    return st.ok() ? 0 : -1;
+}
+
+int32_t D3D12XboxTakeShadowDirtyRanges(uint64_t guest_va,
+                                       uint64_t* out_ranges,
+                                       uint32_t max_ranges,
+                                       uint32_t* out_count) {
+    if (!out_count) {
+        return -1;
+    }
+    *out_count = 0;
+    std::vector<blackwall::gpu::DirtyRange> ranges;
+    auto st = g_shadows.TakeDirtyRanges(guest_va, ranges);
+    if (!st.ok()) {
+        return -2;
+    }
+    for (const auto& range : ranges) {
+        if (*out_count >= max_ranges) {
+            break;
+        }
+        if (out_ranges) {
+            out_ranges[*out_count * 2] = range.offset;
+            out_ranges[*out_count * 2 + 1] = range.size;
+        }
+        ++(*out_count);
+    }
+    return 0;
+}
+
+int32_t D3D12XboxReadBackShadow(uint64_t guest_va, uint64_t offset, uint64_t size, void* dst) {
+    auto st = g_shadows.ReadBack(guest_va, offset, size, dst);
+    return st.ok() ? 0 : -1;
+}
+
+int32_t D3D12XboxClampIndirectArguments(uint32_t kind,
+                                        uint32_t stride,
+                                        uint32_t count,
+                                        uint32_t* args,
+                                        const uint64_t* buffer_sizes,
+                                        uint32_t buffer_count) {
+    auto st = blackwall::gpu::ClampIndirectArguments(
+        kind, stride, count, args, buffer_sizes, buffer_count);
+    return st.ok() ? 0 : -1;
+}
+
+// ---------------------------------------------------------------------------
 // Milestone 6: Shader Inspection, Root Signatures, Descriptor Heaps & PSOs
 // ---------------------------------------------------------------------------
 int32_t D3D12XboxInspectShader(
@@ -5598,7 +5809,8 @@ int32_t D3D12XboxDispatchCompute(
 
     cmd->SetComputeRootSignature(rs_it->second->native);
     if (rs_it->second->constants_param_idx >= 0 && root_constants && root_constant_count > 0) {
-        const uint32_t n = std::min(root_constant_count, rs_it->second->desc.NumRootConstants32Bit);
+        const uint32_t n =
+            (std::min)(root_constant_count, rs_it->second->desc.NumRootConstants32Bit);
         cmd->SetComputeRoot32BitConstants(
             static_cast<UINT>(rs_it->second->constants_param_idx), n, root_constants, 0);
     }

@@ -47,6 +47,16 @@ struct NativeProgram {
     uint16_t sgprs = 0;
     uint32_t lds_bytes = 0;
     std::array<uint32_t, 3> threads = {1, 1, 1};
+    // A mesh program's declared maxima (Tier 3, Track 1 Batch 1F).  The
+    // console asks for its group's counts with one lane's allocation request,
+    // which DXIL's one group-wide `SetMeshOutputCounts` cannot express, so the
+    // translation declares the maxima and culls every primitive slot first.
+    // 128 vertices and 128 primitives are what the heaviest mesh programs
+    // declare, and 2 is a mesh shader drawing triangles (the output topology
+    // of `D3D12_MESH_SHADER_OUTPUT_TOPOLOGY`).
+    uint32_t mesh_max_vertices = 128;
+    uint32_t mesh_max_primitives = 128;
+    uint32_t mesh_topology = 2;
     std::vector<uint8_t> code;
     std::vector<RootLayoutEntry> layout;
     std::vector<UsedResourceEntry> used;

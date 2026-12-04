@@ -1,5 +1,6 @@
 #include "blackwall/loader/pe_mapper.h"
 #include "blackwall/loader/console_insn.h"
+#include "blackwall/runtime/hle_api.h"
 
 #include "guest_modules.h"
 
@@ -597,10 +598,16 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                         }
                     }
 
-                    // (a.6) Module queries the OS loader cannot answer for a mapped image.
-                    if (!resolved && !by_ordinal) {
-                        if (void* replacement =
-                                guest::LookupImportOverride(ToLowerAscii(target_dll), sym_name)) {
+                    // (a.6) Module queries the OS loader cannot answer for a mapped image,
+                    // and the guest API emulation (the virtual drives, the offline
+                    // network, the console's identity and the GUID calls).
+                    if (!resolved) {
+                        const std::string target_lower = ToLowerAscii(target_dll);
+                        if (void* replacement = by_ordinal
+                                                  ? hle::LookupOverride(target_lower, std::string(),
+                                                                         true, ordinal)
+                                                  : guest::LookupImportOverride(target_lower,
+                                                                                sym_name)) {
                             resolved = replacement;
                             res.kind = ImportResolutionKind::HleRegistry;
                         }

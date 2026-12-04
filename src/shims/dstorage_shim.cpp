@@ -17,8 +17,12 @@
 #include <vector>
 
 #include "blackwall/loader/xvd_container.h"
+#include "blackwall/io/bcpack.h"
 
 namespace {
+
+// The BCPack decoder of the console's DirectStorage hardware.
+namespace bwio = blackwall::io;
 
 constexpr int32_t kS_OK = 0;
 constexpr int32_t kE_INVALIDARG = static_cast<int32_t>(0x80070057u);
@@ -48,6 +52,38 @@ uint32_t ReadU32Le(const uint8_t* p) {
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// The BCPack format of a BC number, and the size of its blocks.
+bool BcPackFormatOf(uint8_t bc, bwio::BcPackFormat* out_format, uint32_t* out_block_bytes) {
+    switch (bc) {
+        case 1:
+            *out_format = bwio::BcPackFormat::kBc1;
+            *out_block_bytes = 8u;
+            return true;
+        case 3:
+            *out_format = bwio::BcPackFormat::kBc3;
+            *out_block_bytes = 16u;
+            return true;
+        case 4:
+            *out_format = bwio::BcPackFormat::kBc4;
+            *out_block_bytes = 8u;
+            return true;
+        case 5:
+            *out_format = bwio::BcPackFormat::kBc5;
+            *out_block_bytes = 16u;
+            return true;
+        case 6:
+            *out_format = bwio::BcPackFormat::kBc6;
+            *out_block_bytes = 16u;
+            return true;
+        case 7:
+            *out_format = bwio::BcPackFormat::kBc7;
+            *out_block_bytes = 16u;
+            return true;
+        default:
+            return false;
+    }
 }
 
 struct GDeflateBitReader {
@@ -1069,6 +1105,23 @@ int32_t DStorageDecompressBuffer(
         if (block_size == 0 || (expected % block_size) != 0) return kE_FAIL;
         *out_decompressed_size = expected;
         if (!dst || dst_capacity < expected) return kE_DSTORAGE_BUFFER_TOO_SMALL;
+        // Byte 6 says what the payload is: 0 is the shim's own transposed
+        // stream, 1 a BCPack stream of the format in byte 7.
+        if (bytes[6] == 1u) {
+            bwio::BcPackFormat bc_format = bwio::BcPackFormat::kBc1;
+            uint32_t bc_block_bytes = 0;
+            if (!BcPackFormatOf(bytes[7], &bc_format, &bc_block_bytes)) return kE_FAIL;
+            if (bc_block_bytes != block_size) return kE_FAIL;
+            bwio::BcPackHeader header;
+            header.format = bc_format;
+            header.block_count = expected / block_size;
+            std::vector<uint8_t> blocks;
+            const blackwall::Status status =
+                bwio::DecodeBcPack(bytes + 12, src_size - 12u, header, blocks);
+            if (!status.ok() || blocks.size() != expected) return kE_FAIL;
+            std::memcpy(dst, blocks.data(), expected);
+            return kS_OK;
+        }
         std::vector<uint8_t> transposed(expected);
         uint32_t inner_out = 0;
         const int32_t rc = DecompressLzRle(
@@ -1100,6 +1153,31 @@ int32_t DStorageDecompressBuffer(
             out_decompressed_size);
     }
     return kE_NOTIMPL;
+}
+
+int32_t DStorageDecompressBcPack(
+    uint8_t bc_format,
+    const void* src,
+    uint32_t src_size,
+    void* dst,
+    uint32_t dst_capacity,
+    uint32_t* out_decompressed_size) {
+    if (!src || !out_decompressed_size) return kE_INVALIDARG;
+    bwio::BcPackFormat format = bwio::BcPackFormat::kBc1;
+    uint32_t block_bytes = 0;
+    if (!BcPackFormatOf(bc_format, &format, &block_bytes)) return kE_INVALIDARG;
+    if (dst_capacity % block_bytes != 0u) return kE_INVALIDARG;
+    bwio::BcPackHeader header;
+    header.format = format;
+    header.block_count = dst_capacity / block_bytes;
+    std::vector<uint8_t> blocks;
+    const blackwall::Status status = bwio::DecodeBcPack(
+        static_cast<const uint8_t*>(src), src_size, header, blocks);
+    if (!status.ok()) return kE_FAIL;
+    if (blocks.size() > dst_capacity) return kE_DSTORAGE_BUFFER_TOO_SMALL;
+    if (!blocks.empty()) std::memcpy(dst, blocks.data(), blocks.size());
+    *out_decompressed_size = static_cast<uint32_t>(blocks.size());
+    return kS_OK;
 }
 
 }  // extern "C"

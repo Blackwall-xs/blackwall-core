@@ -22,7 +22,9 @@ add_library(blackwall_core STATIC
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/d3d12_backend.cpp
+    src/gpu/coherence.cpp
     src/gpu/vulkan_backend.cpp
+    src/gpu/vulkan_translate.cpp
     src/gpu/rt_bvh.cpp
     src/gpu/rdna2_isa.cpp
     src/gpu/rdna2_native.cpp
@@ -32,8 +34,11 @@ add_library(blackwall_core STATIC
     src/gpu/dxil_validator.cpp
     src/gpu/shader_ir.cpp
     src/gpu/xg_layout.cpp
+    src/io/bcpack.cpp
+    src/io/bcpack_rans.cpp
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp
+    src/runtime/hle_api.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -379,6 +384,8 @@ target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
 blackwall_add_test(test_tier12_parity tests/test_tier12_parity.cpp)
 target_link_libraries(test_tier12_parity PRIVATE xgameruntime xg_xs xapu chad)
 add_dependencies(test_tier12_parity xmem XboxBvhBuilder)
+blackwall_add_test(test_tier3_runtime tests/test_tier3_runtime.cpp)
+target_link_libraries(test_tier3_runtime PRIVATE dstorage)
 add_dependencies(test_scarlett_arena_e2e
     scarlett_arena
     xgameruntime

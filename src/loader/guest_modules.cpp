@@ -6,6 +6,8 @@
 #include <mutex>
 #include <vector>
 
+#include "blackwall/runtime/hle_api.h"
+
 #if defined(_WIN32)
 #  include <windows.h>
 #  include <tlhelp32.h>
@@ -328,7 +330,7 @@ Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, Tl
             if (host_size > kMaxTlsBytes) {
                 return Status::Error(StatusCode::DeviceError, "Host TLS block is too large to shadow");
             }
-            block_size = std::max(block_size, AlignUp32(static_cast<uint32_t>(host_size), 16));
+            block_size = (std::max)(block_size, AlignUp32(static_cast<uint32_t>(host_size), 16));
         }
         saved_offset = block_size;
         zero_fill = block_size + 16 - raw_size;
@@ -702,6 +704,11 @@ void* FindModuleBase(const void* address) {
 }
 
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol) {
+    // The guest API emulation (the virtual drives, the offline network, the
+    // console's identity in the registry and the GUID calls).
+    if (void* emulated = hle::LookupOverride(target_dll_lower, symbol, false, 0)) {
+        return emulated;
+    }
     if (target_dll_lower != "kernel32.dll" && target_dll_lower != "kernelbase.dll" &&
         target_dll_lower != "ntdll.dll") {
         return nullptr;

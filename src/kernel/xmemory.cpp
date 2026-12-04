@@ -39,6 +39,79 @@ void FreeAligned(void* ptr) {
 #endif
 }
 
+// The host's write watch: the pages of the region are watched, and the
+// writes of a thread that goes through them are told.
+constexpr DWORD kMemWriteWatch = 0x00200000;
+
+// A region of watched memory: the pages the title wrote are known.
+void* AllocWatched(size_t size) {
+#if defined(_WIN32)
+    return VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT | kMemWriteWatch, PAGE_READWRITE);
+#else
+    (void)size;
+    return nullptr;
+#endif
+}
+
+void FreeWatched(void* ptr) {
+#if defined(_WIN32)
+    if (ptr) {
+        VirtualFree(ptr, 0, MEM_RELEASE);
+    }
+#else
+    (void)ptr;
+#endif
+}
+
+// The ranges of a watched region the title wrote since the last call.
+Status WatchedDirtyRanges(void* base, size_t size,
+                          std::vector<std::pair<uint64_t, uint64_t>>& out) {
+    out.clear();
+#if defined(_WIN32)
+    if (!base || size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "There is no watched memory");
+    }
+    constexpr size_t kPageSize = 4096;
+    const size_t pages = (size + kPageSize - 1) / kPageSize;
+    std::vector<void*> addresses(pages, nullptr);
+    ULONG_PTR count = static_cast<ULONG_PTR>(pages);
+    DWORD granularity = 0;
+    // Reading the watch resets it.
+    if (GetWriteWatch(0x01 /* WRITE_WATCH_FLAG_RESET */, base, size, addresses.data(), &count,
+                      &granularity) != 0) {
+        return Status::Error(StatusCode::InvalidArgument, "The watch could not be read");
+    }
+    uint64_t first = 0;
+    uint64_t last = 0;
+    bool open = false;
+    for (ULONG_PTR i = 0; i < count; ++i) {
+        const auto* address = static_cast<const uint8_t*>(addresses[i]);
+        const uint64_t offset = static_cast<uint64_t>(address - static_cast<const uint8_t*>(base));
+        if (open && offset == last) {
+            last = offset + granularity;
+            continue;
+        }
+        if (open) {
+            out.emplace_back(first, last - first);
+        }
+        first = offset;
+        last = offset + granularity;
+        open = true;
+    }
+    if (open) {
+        out.emplace_back(first, last - first);
+    }
+    for (auto& range : out) {
+        if (range.first + range.second > size) {
+            range.second = size > range.first ? size - range.first : 0;
+        }
+    }
+    return Status::Ok();
+#else
+    return Status::Error(StatusCode::NotImplemented, "Write watching needs Windows");
+#endif
+}
+
 }  // namespace
 
 UnifiedMemoryManager::UnifiedMemoryManager() = default;
@@ -76,7 +149,14 @@ Status UnifiedMemoryManager::Allocate(size_t size,
 
     const size_t alignment = static_cast<size_t>(page_size);
     const size_t aligned_size = AlignUp(size, alignment);
-    void* mem = AllocAligned(aligned_size, alignment);
+    // The memory the GPU may write is watched: the pages the title wrote
+    // are then known, so that only those are copied to the host's copy of
+    // the memory and back.
+    void* mem = gpu_visible ? AllocWatched(aligned_size) : nullptr;
+    const bool watched = mem != nullptr;
+    if (!mem) {
+        mem = AllocAligned(aligned_size, alignment);
+    }
     if (!mem) {
         return Status::Error(StatusCode::OutOfMemory, "Unified memory allocation failed");
     }
@@ -93,6 +173,7 @@ Status UnifiedMemoryManager::Allocate(size_t size,
     block.page_size = page_size;
     block.gpu_visible = gpu_visible;
     block.write_combined = write_combined;
+    block.write_watched = watched;
 
     blocks_[va] = block;
     total_allocated_bytes_ += aligned_size;
@@ -109,10 +190,29 @@ Status UnifiedMemoryManager::Free(GpuVirtualAddress gpu_va) {
     if (it->second.phys_id != 0) {
         return Status::Error(StatusCode::InvalidArgument, "Aliased mapping must be released via UnmapVirtual");
     }
-    FreeAligned(it->second.host_ptr);
+    if (it->second.write_watched) {
+        FreeWatched(it->second.host_ptr);
+    } else {
+        FreeAligned(it->second.host_ptr);
+    }
     total_allocated_bytes_ -= it->second.size;
     blocks_.erase(it);
     return Status::Ok();
+}
+
+Status UnifiedMemoryManager::TakeDirtyRanges(
+    GpuVirtualAddress gpu_va,
+    std::vector<std::pair<uint64_t, uint64_t>>& out) const {
+    out.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = blocks_.find(gpu_va);
+    if (it == blocks_.end()) {
+        return Status::Error(StatusCode::NotFound, "Unknown GPU virtual address");
+    }
+    if (!it->second.write_watched) {
+        return Status::Error(StatusCode::NotImplemented, "The memory is not watched");
+    }
+    return WatchedDirtyRanges(it->second.host_ptr, it->second.size, out);
 }
 
 Status UnifiedMemoryManager::AllocatePhysical(size_t size,

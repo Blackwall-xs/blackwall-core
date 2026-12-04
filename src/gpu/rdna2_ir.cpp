@@ -79,6 +79,29 @@ bool IsDroppedInst(std::string_view name) {
     return false;
 }
 
+/// Whether `name` writes one 16-bit half of its destination VGPR and keeps
+/// the other half (Batch 1F).  The IR records the destination as a read then,
+/// so the lowering can put the result beside the half that stays.
+bool WritesHalf(std::string_view name) {
+    static constexpr const char* kHalf[] = {
+        "v_add_f16", "v_sub_f16", "v_subrev_f16", "v_mul_f16", "v_max_f16",
+        "v_min_f16", "v_fma_f16", "v_fmac_f16", "v_mad_f16", "v_max3_f16",
+        "v_min3_f16", "v_med3_f16", "v_rcp_f16", "v_sqrt_f16", "v_rsq_f16",
+        "v_log_f16", "v_exp_f16", "v_fract_f16", "v_trunc_f16", "v_floor_f16",
+        "v_ceil_f16", "v_rndne_f16", "v_sin_f16", "v_cos_f16",
+        "v_cvt_f16_u16", "v_cvt_f16_i16", "v_cvt_u16_f16", "v_cvt_i16_f16",
+        "v_cvt_norm_i16_f16", "v_cvt_norm_u16_f16",
+        "v_add_nc_u16", "v_sub_nc_u16", "v_mul_lo_u16", "v_lshlrev_b16",
+        "v_lshrrev_b16", "v_ashrrev_i16", "v_max_u16", "v_max_i16", "v_min_u16",
+        "v_min_i16", "v_add_nc_i16", "v_sub_nc_i16", "v_mad_u16", "v_mad_i16",
+        "v_fma_mixlo_f16", "v_fma_mixhi_f16",
+    };
+    for (const char* n : kHalf) {
+        if (name == n) return true;
+    }
+    return false;
+}
+
 bool WritesScc(Encoding enc, std::string_view name) {
     if (enc == Encoding::Sopc) return true;
     if (enc == Encoding::Sopk) {
@@ -264,6 +287,13 @@ Status ComputeEffects(
         }
         if (valu->carry.has_value()) {
             Status st = add_regs(*valu->carry, out_writes);
+            if (!st.ok()) return st;
+        }
+        // A 16-bit result keeps the half it does not write, so the
+        // destination is an operand too.
+        if (WritesHalf(name) && valu->dst.has_value() &&
+            valu->dst->kind == Operand::Kind::Vector) {
+            Status st = add_regs(*valu->dst, out_reads);
             if (!st.ok()) return st;
         }
         if (name == "v_swap_b32") {

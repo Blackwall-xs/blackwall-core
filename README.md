@@ -16,7 +16,7 @@
 | ![Concept Destruction main menu running in Blackwall](docs/image_00_01.png) | ![Concept Destruction gameplay running in Blackwall](docs/image_00_02.png) |
 | Uncapped (`--fcap 0`): 1082 avg / 1189 max / 264 min FPS | Uncapped (`--fcap 0`): 188 avg / 247 max / 91 min FPS |
 
-**Emulator Coverage:** `78.7%` (381 of 484 tracked items across real-title & Tier 1–3 milestones) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `365` · **Tests:** `28/28` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Emulator Coverage:** `79.8%` (386 of 484 tracked items across real-title & Tier 1–3 milestones) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `370` · **Tests:** `29/29` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -28,10 +28,10 @@
 | **XSystem, Lifecycle & QueryApiImpl** | `xgameruntime` | `22 of 24` | `92%` | 22 exports (incl. InitializeApiImplEx2 & app-state notifications) + 14 QueryApiImpl runtime areas (XAsync, XNetworking, XGame, XSystem, XUser, XGameSave, XPackage, XStore, XGameUI, XPersistentLocalStorage, XDisplay, XSpeech) |
 | **XGameSave (persistent)** | `xgameruntime` | `27 of 30` | `90%` | 27 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
 | **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `43 of 48` | `90%` | 43 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough & silent fallback, 2048-byte XMA2 MDCT decoder (effect-chain passthrough not yet wired) |
+| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `56 of 64` | `88%` | 55 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; real-title verified on Concept Destruction & Unicorn Overlord (many AAA Xbox slots remain) |
 | **Networking (HTTP / XCurl — Offline)** | `Networking` | `38 of 44` | `86%` | 19 libHttpClient.GDK + 19 XCurl exports; deterministic offline mock registry, async callbacks, headers (live TLS/HTTP sockets not yet wired) |
+| **DirectStorage & XVD** | `Storage` | `24 of 28` | `86%` | 23 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), basic BCPack & SXCR (full rANS BCPack & streaming page-fault tracking remain) |
 | **DXR / XboxBvhBuilder** | `Graphics` | `20 of 24` | `83%` | 8 C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query + software BVH fallback (GPU rehydration/batched builds remain) |
-| **DirectStorage & XVD** | `Storage` | `23 of 28` | `82%` | 22 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), basic BCPack & SXCR (full rANS BCPack & streaming page-fault tracking remain) |
-| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `52 of 64` | `81%` | 51 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; real-title verified on Concept Destruction & Unicorn Overlord (many AAA Xbox slots remain) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `22 of 36` | `61%` | 12 Bink2Scarlett + 10 FidelityFX exports; KB2 Y420/Y42A/YRLE->RGBA8 & CPU+GPU D3D12 compute FSR EASU+RCAS (full Bink 2.2 DCT/wavelet & FSR 2/3 temporal remain) |
 | **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `12 of 24` | `50%` | Stages 1–5B + Batch 1A–1D: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 153 lowered opcodes (~332 remain for AAA) |
 | **Retail XVC/XVD Crypto** | `Storage` | `4 of 12` | `33%` | AES-128-CBC 4 KB page decryption (SetContentKey) & SHA-256 verification for caller-supplied CIKs (retail key/license acquisition is intentionally out of scope) |
