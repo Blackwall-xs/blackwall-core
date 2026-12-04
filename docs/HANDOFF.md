@@ -1,18 +1,17 @@
 # Blackwall — Living Progress & Agent Handoff
 
-Updated: 2026-12-06
+Updated: 2026-12-04
 
-Current repository state, build/test commands, completed milestones, and the active Tier 3 work queue so any contributor or agent can resume immediately.
+Current repository state, build/test commands, completed milestones, and the active AAA readiness work queue (`57.1%` overall) so any contributor or AI agent can resume immediately via PRs.
 
 ## 1. Repositories & CI
 
 * **Core repo (`Blackwall-6/Blackwall`)**:
-  * `main`: `120bf17` (Tier 1 & Tier 2 complete, PR `#1` merged).
-  * Active branch: `feat/tier3-port` (Tier 3 foundations + `test_tier3_runtime` verified, **29/29** CTest passing; remaining title-blocking `mandy-main` gaps tracked in `docs/TIER3_PROGRESS.md`).
-  * CI workflow: `.github/workflows/ci.yml` (`windows-latest` MSVC + Ninja + full CTest, `ubuntu-latest` core/status check).
+  * `main`: `aa16ad1` (PRs `#1`–`#9` merged; `29/29` CTest targets passing). PR `#10` (`n/rdna2-f64-forms`) open.
+  * AAA Roadmap & Operating Protocol: [AAA_READINESS.md](AAA_READINESS.md) (`57.1%` weighted readiness across Phases A–E) + [CONTRIBUTING.md](../CONTRIBUTING.md) (`n/`, `v/`, `fix/`, `docs/` PR-only workflow).
+  * CI workflow: `.github/workflows/ci.yml` (`pr-hygiene` PR template & personal-path check + `windows-latest` MSVC/Ninja full CTest).
 * **Planning repo (`Blackwall-6/Blackwall-private`)**:
-  * `ADR 0001` (`C++` core language, PR `#5`) and Stage 0 CI (`PR #3`) merged.
-  * Active real-title epic: Issue `#10` (*E1: Imports of the title executable*).
+  * `ADR 0001` (`C++` core language), Stage 0 `G1`–`G3` gates, and `E1`–`E6` study tasks (`#10`–`#15`).
 
 ## 2. Build & Test Commands (Windows MSVC + Ninja)
 
@@ -43,23 +42,23 @@ python tools/generate_status.py --build-dir build
   * All **12** MSVC-mangled `XboxBvhBuilder.dll` C++ ABI exports (`src/shims/xbox_bvh_builder.def`) + Hardware DXR Tier 1.0/1.1 (`ID3D12Device5`, RTPSO, SBT, `DispatchRays`, `TraceRayInline`).
   * Zen 2 console CPU instruction decoder & Windows VEH emulator (`include/blackwall/loader/console_insn.h`, `src/loader/console_insn.cpp`) for `CLWB`, `CLZERO` (+ 12-byte loop), `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, `EXTRQ`, and `INSERTQ`, wired into `pe_mapper.cpp`.
   * Production `GDeflate` (`0x04 0xFB`), 2048-byte `XMA2` / WMA Pro MDCT decoder, `Bink2` `Y420`/`Y42A`/`YRLE` → `RGBA8`, CPU + D3D12 compute FSR EASU+RCAS, basic `BCPack`, caller-keyed AES-128-CBC / SHA-256 `XvdContainer`, offline `Xbl*` XSAPI & `XWinRT*`.
-* **Tier 3 Completed & Verified (`feat/tier3-port`)**:
-  * **RDNA2 `XS2` → DXIL Lifter (Batches 1A–1F + opcode tail):** Scalar/Vector ALU (64-bit scalar forms and `s_addc`/`s_subb` included), Wave/Cross-Lane `WAVE_OPS`, `addrspace(3)` LDS `ds_*` (the compare-exchange `ds_sub_u32`/`ds_max_f32`/`ds_min_f32` loops included), buffer/image/global (`buffer_*`, `tbuffer_*`, `image_*`, `global_*`), the 16-bit and paired (`v_*_f16`/`u16`/`i16`, `v_pk_*`) forms, `omod`/`clamp` modifiers, sine and cosine in turns, mesh shaders (`setMeshOutputCounts`/`emitIndices`/`storeVertexOutput`), and the `dxil::BitcodeModule::Optimize()` pass; validated via `dxil.dll`.
-  * **GPU Coherence & Descriptors (`src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`):** `MEM_WRITE_WATCH` dirty-page tracking (`kMemWriteWatch = 0x00200000`), shadow host buffers, indirect argument clamping (`D3D12XboxClampIndirectArguments`, run from the command list's `ExecuteIndirect` slot), and 32/64-byte console descriptor/sampler decoders.
-  * **`XboxBvhBuilder` Hardware DXR (`src/shims/xbox_bvh_builder_shim.cpp`):** Wired `Build*`, `Copy*`, `Rehydrate*`, index clamping, NaN sanitization, and TLAS VA remapping to `ID3D12Device5`.
+* **Tier 3 Progress Landed on `main` (`aa16ad1`, PRs `#3`–`#9`)**:
+  * **RDNA2 `XS2` → DXIL Lifter:** **284** opcodes lowered (**243/468** `mandy-main` overlap), adding SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, mesh `ms_6_5`, and `dxil::BitcodeModule::Optimize()`.
+  * **GPU Coherence & Descriptors (`src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`):** `MEM_WRITE_WATCH` dirty-page tracking (`kMemWriteWatch = 0x00200000`), `ShadowBuffers`, CPU `CmdListExecuteIndirect` clamping (slot 60), and 32/64-byte console descriptor/sampler decoders.
+  * **`XboxBvhBuilder` Hardware DXR (`src/shims/xbox_bvh_builder_shim.cpp`):** Wired `Build*`, `Copy*`, `Rehydrate*`, CPU index clamping, NaN sanitization, and TLAS VA remapping to `ID3D12Device5`.
   * **`BCPack` Full rANS Decoder (`src/io/bcpack.cpp`, `src/io/bcpack_rans.cpp`, `src/shims/dstorage_shim.cpp`):** Cycle-accurate multi-lane rANS + BC1–BC7 block reconstruction.
-  * **Host HLE (`src/runtime/hle_api.cpp`):** 71 Win32/CRT VFS, offline Winsock/WinHTTP, Registry, and RPC UUID hooks.
-  * **`VulkanBackend` (`src/gpu/vulkan_backend.cpp`, `src/gpu/vulkan_translate.cpp`):** Full D3D12.X → Vulkan raster, compute, descriptor-heap, barrier, and swapchain presentation pipeline.
-  * Full **28/28** CTest suite passing (`test_tier12_parity`, `test_vulkan_backend`, `test_d3d12_guest_texture`, `test_guest_loader`, `test_dstorage_guest`, `test_middleware_net`, etc.).
+  * **Host HLE (`src/runtime/hle_api.cpp`):** 75 Win32/CRT VFS, offline Winsock/WinHTTP, OEM Registry (`ConsoleMode`), and RPC UUID hooks.
+  * **`VulkanBackend` (`src/gpu/vulkan_backend.cpp`, `src/gpu/vulkan_translate.cpp`):** Fixed ABI structs/extensions/dynamic rendering and verified live buffer/descriptor/barrier submission.
+  * Full **29/29** CTest suite passing (`test_tier12_parity`, `test_tier3_runtime`, `test_vulkan_backend`, `test_shader_pipeline`, etc.).
 
-## 4. Active Tier 3 Queue
+## 4. Active AAA Readiness Queue (57.1% → 100%)
 
-See [TIER3_PROGRESS.md](TIER3_PROGRESS.md) for the granular, file-by-file Tier 3 checklist and live opcode/module counts.
+See [AAA_READINESS.md](AAA_READINESS.md) for the weighted 0% → 100% tracker, stage-by-stage PR checklist, and operating rules (also [TIER3_PROGRESS.md](TIER3_PROGRESS.md) for historical opcode details).
 
-| Priority | Subsystem | Next Concrete Task |
+| Priority | Phase / Stage | Next Concrete PR |
 | :--- | :--- | :--- |
-| **P0** | RDNA2 `XS2` → DXIL Lifter | **Batch 1G:** Lower `s_load_dword*` (SMEM), `v_interp_*`, `v_cmpx_*`, `scratch_*` spill, and move sampler handles to `dx.op.createHandleFromBinding` |
-| **P0** | `d3d12_xs` Descriptors & Indirect | Wire `DecodeConsoleDescriptor`/`DecodeConsoleSampler` into live descriptor-heap translation and add GPU compute-shader indirect clamping for `DEFAULT`-heap buffers |
-| **P1** | GPU Coherence & DXR | Expand `ShadowBuffers`/`WriteWatch` to full per-draw/tiled sync (`watch.rs`/`shadow.rs`) and add GPU `clamp_ib`/`copy_vb` + live BLAS/TLAS tests |
-| **P1** | RDNA2 Opcode Tail & CFG | Remaining ~255 opcodes (`v_dot*`, `v_permlane`/DPP, `v_div_*`, 64-bit vector ops), full CFG structuring (`structure.rs`), Wave64-on-Wave32 (`wave.rs`), and DXIL opt pass (`opt.rs`) |
-| **P2** | Multi-Title Bring-Up | Drive `Blackwall-private#10` (E1) static import & runtime bring-up on additional Gen9 titles |
+| **P0** | Phase B (`B1`–`B4`) | Land `#10` (`_f64`), then `scratch_*` spill (`spill.rs`), full CFG structuring (`structure.rs`), and Wave64 / `v_permlane` (`wave.rs`) |
+| **P0** | Phase C (`C1`–`C2`) | Wire `DecodeConsoleDescriptor`/`DecodeConsoleSampler` into `d3d12_xs_shim.cpp` descriptor heaps + bindless root-signature translation |
+| **P1** | Phase D (`D1`–`D4`) | Per-draw `ShadowBuffers` dirty sync (`watch.rs`/`shadow.rs`), tiled texture sync, GPU compute indirect clamp (`indirect.rs`), GPU DXR sanitization |
+| **P1** | Phase B (`B5`–`B6`) | 64-bit integer vector ops, remaining `lower.rs` opcode tail (~190 ops), full DXIL optimizer (`opt.rs`), mesh PSV0 parity |
+| **P2** | Phase E (`E1`–`E3`) | Live Vulkan SPIR-V PSO + swapchain test, `Bink 2.2` bitstream decoding, TDR hardening & real Gen9 title boot-to-frame bring-up |
