@@ -1,0 +1,387 @@
+#include "blackwall/gpu/coherence.h"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
+
+namespace blackwall::gpu {
+namespace {
+
+constexpr size_t kPageSize = 4096;
+
+// The host's `MEM_WRITE_WATCH`: the pages of the region are watched, and
+// the writes of a thread that goes through them are told.
+constexpr DWORD kMemWriteWatch = 0x0020000;
+constexpr DWORD kMemReserve = 0x00002000;
+constexpr DWORD kMemCommit = 0x00001000;
+constexpr DWORD kWriteWatchFlagReset = 0x01;
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// The write watch
+// ---------------------------------------------------------------------------
+
+WriteWatch::~WriteWatch() {
+    Release();
+}
+
+bool WriteWatch::Supported() {
+#if defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+Status WriteWatch::Allocate(size_t size) {
+    Release();
+#if defined(_WIN32)
+    if (size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A watched region needs a size");
+    }
+    void* memory = VirtualAlloc(nullptr, size, kMemReserve | kMemCommit | kMemWriteWatch,
+                                PAGE_READWRITE);
+    if (!memory) {
+        return Status::Error(StatusCode::OutOfMemory, "The watched memory could not be allocated");
+    }
+    base_ = memory;
+    size_ = size;
+    return Status::Ok();
+#else
+    (void)size;
+    return Status::Error(StatusCode::NotImplemented, "Write watching needs Windows");
+#endif
+}
+
+void WriteWatch::Release() {
+#if defined(_WIN32)
+    if (base_) {
+        VirtualFree(base_, 0, MEM_RELEASE);
+    }
+#endif
+    base_ = nullptr;
+    size_ = 0;
+}
+
+Status WriteWatch::TakeDirtyRanges(std::vector<DirtyRange>& out) {
+    out.clear();
+#if defined(_WIN32)
+    if (!base_ || size_ == 0) {
+        return Status::Error(StatusCode::NotFound, "There is no watched memory");
+    }
+    const size_t pages = (size_ + kPageSize - 1) / kPageSize;
+    std::vector<void*> addresses(pages, nullptr);
+    ULONG count = static_cast<ULONG>(pages);
+    DWORD granularity = 0;
+    // Reading the watch resets it: the writes after this call are the ones
+    // the next one reports.
+    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, base_, size_, addresses.data(), &count,
+                      &granularity) != 0) {
+        return Status::Error(StatusCode::InvalidArgument, "The watch could not be read");
+    }
+    if (count == 0) {
+        return Status::Ok();
+    }
+    // The pages are the units the host reports; a range of the region is
+    // the pages that were written, joined where they follow each other.
+    uint64_t first = 0;
+    uint64_t last = 0;
+    bool open = false;
+    for (ULONG i = 0; i < count; ++i) {
+        const auto* address = static_cast<const uint8_t*>(addresses[i]);
+        const uint64_t offset = static_cast<uint64_t>(address - static_cast<const uint8_t*>(base_));
+        if (open && offset == last) {
+            last = offset + granularity;
+            continue;
+        }
+        if (open) {
+            out.push_back(DirtyRange{first, last - first});
+        }
+        first = offset;
+        last = offset + granularity;
+        open = true;
+    }
+    if (open) {
+        out.push_back(DirtyRange{first, last - first});
+    }
+    // A range past the end of the region is the end of it.
+    for (DirtyRange& range : out) {
+        if (range.offset + range.size > size_) {
+            range.size = size_ > range.offset ? size_ - range.offset : 0;
+        }
+    }
+    return Status::Ok();
+#else
+    return Status::Error(StatusCode::NotImplemented, "Write watching needs Windows");
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// The shadow buffers
+// ---------------------------------------------------------------------------
+
+ShadowBuffers::~ShadowBuffers() {
+    Clear();
+}
+
+ShadowBuffers::Entry* ShadowBuffers::Find(uint64_t guest_va) {
+    for (auto& entry : entries_) {
+        if (entry->guest_va == guest_va) {
+            return entry.get();
+        }
+    }
+    return nullptr;
+}
+
+Status ShadowBuffers::Acquire(uint64_t guest_va, uint64_t size, uint32_t* out_handle) {
+    if (guest_va == 0 || size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A shadow needs an address and a size");
+    }
+    if (Entry* existing = Find(guest_va)) {
+        if (out_handle) {
+            *out_handle = existing->handle;
+        }
+        return Status::Ok();
+    }
+    auto entry = std::make_unique<Entry>();
+    entry->guest_va = guest_va;
+    entry->size = size;
+    entry->handle = next_handle_++;
+    entry->watch = std::make_unique<WriteWatch>();
+    auto st = entry->watch->Allocate(static_cast<size_t>(size));
+    if (!st.ok()) {
+        return st;
+    }
+    Entry* raw = entry.get();
+    entries_.push_back(std::move(entry));
+    if (out_handle) {
+        *out_handle = raw->handle;
+    }
+    return Status::Ok();
+}
+
+Status ShadowBuffers::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>& out) {
+    out.clear();
+    Entry* entry = Find(guest_va);
+    if (!entry) {
+        return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
+    }
+    std::vector<DirtyRange> watched;
+    auto st = entry->watch->TakeDirtyRanges(watched);
+    if (!st.ok()) {
+        return st;
+    }
+    out = watched;
+    return Status::Ok();
+}
+
+Status ShadowBuffers::ReadBack(uint64_t guest_va, uint64_t offset, uint64_t size, void* dst) {
+    Entry* entry = Find(guest_va);
+    if (!entry) {
+        return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
+    }
+    if (!dst) {
+        return Status::Error(StatusCode::InvalidArgument, "A read back needs a place");
+    }
+    if (offset + size > entry->size) {
+        return Status::Error(StatusCode::InvalidArgument, "The read is past the shadow");
+    }
+    std::memcpy(dst, static_cast<const uint8_t*>(entry->watch->base()) + offset,
+                static_cast<size_t>(size));
+    return Status::Ok();
+}
+
+void ShadowBuffers::Forget(uint64_t guest_va) {
+    entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                                   [&](const std::unique_ptr<Entry>& entry) {
+                                       return entry->guest_va == guest_va;
+                                   }),
+                    entries_.end());
+}
+
+void ShadowBuffers::Clear() {
+    entries_.clear();
+}
+
+size_t ShadowBuffers::Count() const {
+    return entries_.size();
+}
+
+// ---------------------------------------------------------------------------
+// The console's raw descriptors
+// ---------------------------------------------------------------------------
+
+Status DecodeConsoleDescriptor(const void* data, size_t bytes, ConsoleDescriptor& out) {
+    if (!data || bytes < 8) {
+        return Status::Error(StatusCode::InvalidArgument, "A console descriptor has a size");
+    }
+    const uint32_t count = std::min<uint32_t>(27u, static_cast<uint32_t>(bytes / 4));
+    const auto* raw = static_cast<const uint8_t*>(data);
+    out.words[0] = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t word = 0;
+        std::memcpy(&word, raw + i * 4, 4);
+        out.words[i] = word;
+    }
+    out.word_count = count;
+    // The first word names the kind of the descriptor.
+    switch (out.words[0] & 0x3u) {
+        case 0: out.kind = ConsoleDescriptorKind::kSampler; break;
+        case 1: out.kind = ConsoleDescriptorKind::kShaderResource; break;
+        case 2: out.kind = ConsoleDescriptorKind::kUnorderedAccess; break;
+        default: out.kind = ConsoleDescriptorKind::kConstantBuffer; break;
+    }
+    // The payload: the address and the size the descriptor names.  A
+    // descriptor of 32 bytes has them in the first two words; one of 64
+    // bytes has them in the words the console's own layout puts them in.
+    if (out.kind != ConsoleDescriptorKind::kSampler) {
+        if (bytes >= 24) {
+            uint64_t address = 0;
+            uint64_t size = 0;
+            std::memcpy(&address, raw + 8, 8);
+            std::memcpy(&size, raw + 16, 8);
+            out.address = address;
+            out.size = size;
+        }
+        if (count > 5) {
+            out.format = out.words[5];
+        }
+        if (count > 6) {
+            out.flags = out.words[6];
+        }
+    }
+    return Status::Ok();
+}
+
+namespace {
+
+// The LOD bound the host takes: a NaN is the fallback, an infinity is
+// clamped.
+float FiniteLod(float value, float fallback) {
+    if (value != value) {
+        return fallback;
+    }
+    const float limit = 3.402823466e+38f;
+    return std::min(std::max(value, -limit), limit);
+}
+
+}  // namespace
+
+Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, HostSamplerDesc& out) {
+    if (!words) {
+        return Status::Error(StatusCode::InvalidArgument, "A sampler description has words");
+    }
+    const auto f = [&](size_t i) { return static_cast<float>(words[i]); };
+    const uint32_t mag = words[1];
+    const uint32_t min = words[2];
+    const uint32_t mip = words[3];
+    const uint32_t mode = words[5];
+    const uint32_t address[3] = {words[6], words[7], words[8]};
+    const float min_lod = FiniteLod(f(9), 0.0f);
+    const float max_lod = FiniteLod(f(10), min_lod);
+    const float bias = f(11);
+    const uint32_t anisotropy = words[13];
+    const uint32_t compare = words[16];
+
+    const auto linear = [](uint32_t filter) { return static_cast<uint32_t>(filter == 1u || filter == 3u); };
+    const bool aniso = mag >= 2u || min >= 2u;
+    // The console compares when the instruction says so, with the sampler's
+    // function; the host needs a comparison sampler for that.  A sampler
+    // given a real test (less ... greater-or-equal) is one; never, always
+    // and none are plain samplers.
+    constexpr uint32_t kLess = 2;
+    constexpr uint32_t kGreaterEqual = 7;
+    const bool compares = compare >= kLess && compare <= kGreaterEqual;
+    const uint32_t reduction = (mode == 1u) ? 2u : (mode == 2u ? 3u : static_cast<uint32_t>(compares));
+    uint32_t filter = 0;
+    if (aniso) {
+        // Anisotropic with point mips where the host has it, as for the
+        // static samplers; else with linear mips, the nearest.
+        filter = 0x54u | static_cast<uint32_t>(mip == 2u || !aniso_point_mip);
+    } else {
+        filter = (linear(min) << 4) | (linear(mag) << 2) | static_cast<uint32_t>(mip == 2u);
+    }
+    out.filter = (reduction << 7) | filter;
+    const auto address_mode = [](uint32_t mode) -> uint32_t {
+        return (mode >= 1u && mode <= 5u) ? mode : 3u;  // the host's clamp
+    };
+    out.address_u = address_mode(address[0]);
+    out.address_v = address_mode(address[1]);
+    out.address_w = address_mode(address[2]);
+    // A NaN bias is no bias; the host's bounds are narrow.
+    const float bias_limit = 15.99609375f;
+    out.mip_lod_bias = (bias != bias) ? 0.0f : std::min(std::max(bias, -bias_limit), bias_limit);
+    out.max_anisotropy = aniso ? std::min(std::max(anisotropy, 1u), 16u) : 1u;
+    out.comparison_func = (reduction == 1u) ? compare : 8u;  // never
+    out.border_color[0] = f(17);
+    out.border_color[1] = f(18);
+    out.border_color[2] = f(19);
+    out.border_color[3] = f(20);
+    // Without a mip filter the console clamps sampling to `min_lod`.
+    out.min_lod = min_lod;
+    out.max_lod = (mip == 0u) ? min_lod : std::max(FiniteLod(f(10), min_lod), min_lod);
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// The clamping of the indirect arguments
+// ---------------------------------------------------------------------------
+
+Status ClampIndirectArguments(
+    uint32_t kind,
+    uint32_t stride,
+    uint32_t count,
+    uint32_t* args,
+    const uint64_t* buffer_sizes,
+    size_t buffer_count) {
+    if (!args || count == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "An indirect command needs arguments");
+    }
+    if (stride == 0 || (stride % 4u) != 0u) {
+        return Status::Error(StatusCode::InvalidArgument, "An argument record has a size");
+    }
+    // The counts the console's arguments hold: the vertex count, the index
+    // count, the instance count and the dispatch's three groups.
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t* record = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(args) +
+                                                        static_cast<size_t>(i) * stride);
+        if (kind == 0u) {
+            // A draw: the vertex count (or the index count) and the
+            // instance count.
+            uint32_t* vertex = record;
+            uint32_t* instance = record + 1;
+            // The vertex buffer's size in vertices bounds the vertex count.
+            if (buffer_count > 0 && buffer_sizes[0] > 0) {
+                // The stride of the vertices is not known here; the count is
+                // bounded by the buffer's bytes, which is the most the
+                // hardware could read.
+                if (*vertex > buffer_sizes[0] / 4u) {
+                    *vertex = static_cast<uint32_t>(buffer_sizes[0] / 4u);
+                }
+            }
+            if (*instance > 0xFFFFFFFFu) {
+                *instance = 0xFFFFFFFFu;
+            }
+        } else {
+            // A dispatch: the three groups.  The host's limits are 65535
+            // groups in each dimension.
+            for (uint32_t k = 0; k < 3u; ++k) {
+                uint32_t* group = record + k;
+                if (*group > 65535u) {
+                    *group = 65535u;
+                }
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+}  // namespace blackwall::gpu

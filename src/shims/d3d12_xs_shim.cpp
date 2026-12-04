@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/vulkan_backend.h"
@@ -804,11 +805,17 @@ struct GuestTextureMemory {
     void* base = nullptr;
     size_t size = 0;
     XG_RESOURCE_LAYOUT layout{};
+    // The memory is watched: the pages the title wrote are known, so that
+    // only those are copied to the host's texture.
+    std::unique_ptr<blackwall::gpu::WriteWatch> watch;
 };
 std::mutex g_guest_textures_mutex;
 std::vector<XboxD3D12ResourceProxy*> g_guest_textures;
 std::atomic<uint64_t> g_upload_textures{0};
 std::atomic<uint64_t> g_upload_bytes{0};
+
+// The host's copies of the guest's memory, keyed by the guest's address.
+blackwall::gpu::ShadowBuffers g_shadows;
 
 // True when the guest layout describes the same rows as the host texture's
 // subresources. Rules out planar formats and element sizes the layout code
@@ -860,8 +867,12 @@ void* EnsureGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
         return nullptr;
     }
     mem->size = static_cast<size_t>(mem->layout.SizeBytes);
-    mem->base = VirtualAlloc(nullptr, mem->size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
-    if (!mem->base) return nullptr;
+    mem->watch = std::make_unique<blackwall::gpu::WriteWatch>();
+    if (!mem->watch->Allocate(mem->size).ok()) {
+        mem->watch.reset();
+        return nullptr;
+    }
+    mem->base = mem->watch->base();
     if (TraceEnabled()) {
         std::ostringstream os;
         os << "[Blackwall][d3d12_xs] texture " << d.Width << "x" << d.Height << " mips=" << d.MipLevels
@@ -879,7 +890,6 @@ void ReleaseGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
     if (!obj->guest_memory) return;
     g_guest_textures.erase(std::remove(g_guest_textures.begin(), g_guest_textures.end(), obj),
                            g_guest_textures.end());
-    VirtualFree(obj->guest_memory->base, 0, MEM_RELEASE);
     delete obj->guest_memory;
     obj->guest_memory = nullptr;
 }
@@ -1086,19 +1096,18 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     std::lock_guard<std::mutex> lock(g_guest_textures_mutex);
     if (g_guest_textures.empty() || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
     std::vector<GuestTextureUpload> uploads;
-    std::vector<void*> pages;
+    std::vector<blackwall::gpu::DirtyRange> ranges;
     std::vector<UINT> dirty;
     for (XboxD3D12ResourceProxy* tex : g_guest_textures) {
         GuestTextureMemory& mem = *tex->guest_memory;
-        pages.resize(mem.size / 4096 + 1);
-        ULONG_PTR count = pages.size();
-        DWORD granularity = 0;
-        // Reading resets the watch: a write that lands during the copy is picked up next time.
-        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, mem.base, mem.size, pages.data(), &count, &granularity) != 0 ||
-            count == 0) {
+        if (!mem.watch) {
             continue;
         }
-        pages.resize(count);
+        // Reading the watch resets it: a write that lands during the copy
+        // is picked up next time.
+        if (!mem.watch->TakeDirtyRanges(ranges).ok() || ranges.empty()) {
+            continue;
+        }
         // Only the subresources the title wrote to: the others may hold data
         // that arrived through command-list copies.
         const D3D12_RESOURCE_DESC d = tex->pc_res->GetDesc();
@@ -1108,11 +1117,12 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
             if (!blackwall::gpu::xg::SubresourceRange(mem.layout, s % d.MipLevels, s / d.MipLevels, &offset, &size)) {
                 continue;
             }
-            const auto* first = static_cast<const uint8_t*>(mem.base) + offset;
-            const bool written = std::any_of(pages.begin(), pages.end(), [&](void* page) {
-                const auto* p = static_cast<const uint8_t*>(page);
-                return p + granularity > first && p < first + size;
-            });
+            const uint64_t first = offset;
+            const uint64_t last = offset + size;
+            const bool written = std::any_of(
+                ranges.begin(), ranges.end(), [&](const blackwall::gpu::DirtyRange& range) {
+                    return range.offset < last && first < range.offset + range.size;
+                });
             if (written) dirty.push_back(s);
         }
         if (dirty.empty()) continue;
@@ -5151,6 +5161,61 @@ int32_t D3D12XboxDestroyRaytracingAccelerationStructure(uint64_t device_handle, 
         return -2;
     }
     return it->second->accel_structs.erase(as_handle) > 0 ? 0 : -2;
+}
+
+// ---------------------------------------------------------------------------
+// The host's copy of the guest's memory (the console's shadow)
+// ---------------------------------------------------------------------------
+
+int32_t D3D12XboxAcquireShadow(uint64_t guest_va, uint64_t size, uint32_t* out_handle) {
+    if (!out_handle) {
+        return -1;
+    }
+    *out_handle = 0;
+    auto st = g_shadows.Acquire(guest_va, size, out_handle);
+    return st.ok() ? 0 : -1;
+}
+
+int32_t D3D12XboxTakeShadowDirtyRanges(uint64_t guest_va,
+                                       uint64_t* out_ranges,
+                                       uint32_t max_ranges,
+                                       uint32_t* out_count) {
+    if (!out_count) {
+        return -1;
+    }
+    *out_count = 0;
+    std::vector<blackwall::gpu::DirtyRange> ranges;
+    auto st = g_shadows.TakeDirtyRanges(guest_va, ranges);
+    if (!st.ok()) {
+        return -2;
+    }
+    for (const auto& range : ranges) {
+        if (*out_count >= max_ranges) {
+            break;
+        }
+        if (out_ranges) {
+            out_ranges[*out_count * 2] = range.offset;
+            out_ranges[*out_count * 2 + 1] = range.size;
+        }
+        ++(*out_count);
+    }
+    return 0;
+}
+
+int32_t D3D12XboxReadBackShadow(uint64_t guest_va, uint64_t offset, uint64_t size, void* dst) {
+    auto st = g_shadows.ReadBack(guest_va, offset, size, dst);
+    return st.ok() ? 0 : -1;
+}
+
+int32_t D3D12XboxClampIndirectArguments(uint32_t kind,
+                                        uint32_t stride,
+                                        uint32_t count,
+                                        uint32_t* args,
+                                        const uint64_t* buffer_sizes,
+                                        uint32_t buffer_count) {
+    auto st = blackwall::gpu::ClampIndirectArguments(
+        kind, stride, count, args, buffer_sizes, buffer_count);
+    return st.ok() ? 0 : -1;
 }
 
 // ---------------------------------------------------------------------------

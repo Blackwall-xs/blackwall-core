@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "blackwall/core/status.h"
 #include "blackwall/core/types.h"
@@ -35,6 +37,8 @@ struct UnifiedMemoryBlock {
     bool write_combined = false;
     uint64_t phys_id = 0;
     size_t phys_offset = 0;
+    // The memory is watched: the pages the title wrote are known.
+    bool write_watched = false;
 };
 
 // Emulates Scarlett's unified CPU/GPU virtual address space (64KB/2MB/4MB title memory pools
@@ -69,6 +73,14 @@ public:
     Status UnmapVirtual(GpuVirtualAddress gpu_va);
 
     bool LookupByGpuVa(GpuVirtualAddress gpu_va, UnifiedMemoryBlock& out_block) const;
+
+    // The ranges of the block at `gpu_va` the title wrote since the last
+    // time they were asked for (the first byte and past the last).  The
+    // watch is reset, so the next call reports only what was written
+    // after it.  A block that is not watched has no ranges.
+    Status TakeDirtyRanges(GpuVirtualAddress gpu_va,
+                           std::vector<std::pair<uint64_t, uint64_t>>& out) const;
+
     size_t TotalAllocatedBytes() const;
     size_t ActiveAllocationCount() const;
     size_t TotalPhysicalBytes() const;

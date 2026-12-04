@@ -38,13 +38,13 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 - [ ] **Batch 1F — Paired FP16 (`v_*_f16`/`u16`/`i16`), Mesh Shaders (`mesh_counts`), & DXIL Opt Pass**
 
 ### Track 2 — GPU Memory Coherence & Shadow Buffers (`src/shims/d3d12_xs_shim.cpp`)
-- [ ] `MEM_WRITE_WATCH` dirty-page tracking (`GetWriteWatch` / `ResetWriteWatch`) for `XMemVirtualAlloc` regions
-- [ ] Shadow host `ID3D12Resource` buffer manager keyed by guest GPU VA
-- [ ] Selective dirty-range upload before `ExecuteCommandLists` and GPU-write readback after signal
+- [~] `MEM_WRITE_WATCH` dirty-page tracking (`GetWriteWatch` / `ResetWriteWatch`) for `XMemVirtualAlloc` regions: ported, pending build/test. `blackwall::gpu::WriteWatch` (`src/gpu/coherence.cpp`) watches a region and reports the pages that were written since the last time they were asked for; the guest's unified memory (`src/kernel/xmemory.cpp`) is allocated watched, and `UnifiedMemoryManager::TakeDirtyRanges` reports the ranges.
+- [~] Shadow host `ID3D12Resource` buffer manager keyed by guest GPU VA: ported, pending build/test. `blackwall::gpu::ShadowBuffers` keeps the host's copy of the guest's memory under the guest's address; the D3D12 shim reaches it through `D3D12XboxAcquireShadow`, `D3D12XboxTakeShadowDirtyRanges` and `D3D12XboxReadBackShadow`.
+- [~] Selective dirty-range upload before `ExecuteCommandLists` and GPU-write readback after signal: ported, pending build/test. The guest's texture memory is watched and only the subresources whose pages were written are uploaded, in one batch and one fence wait per frame.
 
 ### Track 3 — Indirect Clamping & Console Descriptors (`src/shims/d3d12_xs_shim.cpp`)
-- [ ] Compute-shader `ExecuteIndirect` argument clamping pass into scratch buffer
-- [ ] Raw 32-byte/64-byte console SRV/UAV/CBV/Sampler descriptor decoder
+- [~] Compute-shader `ExecuteIndirect` argument clamping pass into scratch buffer: ported, pending build/test. The clamping itself is in `blackwall::gpu::ClampIndirectArguments` (the vertex and instance counts of a draw and the three groups of a dispatch, bounded by the buffers they name and by the host's 65535), reached through `D3D12XboxClampIndirectArguments`. *Pending:* the `ExecuteIndirect` slot of the console's command list is still unmapped, so the pass is not yet run from the command list itself.
+- [~] Raw 32-byte/64-byte console SRV/UAV/CBV/Sampler descriptor decoder: ported, pending build/test. `blackwall::gpu::DecodeConsoleDescriptor` reads a console descriptor of 32 or 64 bytes and names its kind, its address, its size, its format and its flags; `DecodeConsoleSampler` turns the console's 27-word sampler description into the host's (the filter, the three address modes, the anisotropy, the comparison function, the border colour and the LOD bounds).
 
 ### Track 4 — `XboxBvhBuilder` Hardware DXR Execution (`src/shims/xbox_bvh_builder_shim.cpp`)
 - [~] Wire `BuildRaytracingAccelerationStructure`, `BuildRaytracingAccelerationStructureBatched2X`, `CopyRaytracingAccelerationStructure`, and `Rehydrate*` to `ID3D12Device5` / `ID3D12GraphicsCommandList4`: ported, pending build/test. The builder takes the host's device from the D3D12 shim (`BlackwallGetNativeDevice5`), keeps a host resource per guest address, asks the host for the prebuild sizes and builds through an `ID3D12GraphicsCommandList4`; the copy uses `CopyRaytracingAccelerationStructure` (clone and compact only), the rehydration rebuilds from the host's own geometry descs, and `ValidateRehydrateAccelerationStructureBuildDesc` refuses the descs that cannot be rebuilt (a bottom level without geometry, a top level of instances by pointer).

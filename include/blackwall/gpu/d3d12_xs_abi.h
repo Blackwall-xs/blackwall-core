@@ -341,6 +341,35 @@ BLACKWALL_D3D12_API int32_t D3D12XboxDestroyRaytracingAccelerationStructure(
     uint64_t device_handle,
     uint64_t as_handle);
 
+// The host's copy of the guest's memory, and the ranges the title wrote
+// into it since the last time they were asked for.  The host's copy is the
+// console's shadow: what the title fills on the CPU and what the GPU reads
+// have to agree, and only the pages that were written need to be copied.
+BLACKWALL_D3D12_API int32_t D3D12XboxAcquireShadow(
+    uint64_t guest_va,
+    uint64_t size,
+    uint32_t* out_handle);
+BLACKWALL_D3D12_API int32_t D3D12XboxTakeShadowDirtyRanges(
+    uint64_t guest_va,
+    uint64_t* out_ranges,
+    uint32_t max_ranges,
+    uint32_t* out_count);
+BLACKWALL_D3D12_API int32_t D3D12XboxReadBackShadow(
+    uint64_t guest_va,
+    uint64_t offset,
+    uint64_t size,
+    void* dst);
+
+// The arguments of an indirect draw or dispatch, clamped to what the
+// buffers they name can hold.  `kind`: 0 = a draw, 1 = a dispatch.
+BLACKWALL_D3D12_API int32_t D3D12XboxClampIndirectArguments(
+    uint32_t kind,
+    uint32_t stride,
+    uint32_t count,
+    uint32_t* args,
+    const uint64_t* buffer_sizes,
+    uint32_t buffer_count);
+
 // ---------------------------------------------------------------------------
 // Milestone 6: Shader Inspection, Root Signatures, Descriptor Heaps & PSOs
 // ---------------------------------------------------------------------------
