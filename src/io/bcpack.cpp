@@ -663,7 +663,7 @@ void Bc1Color(const uint8_t* ep, const uint8_t* ix, uint8_t* out) {
     out[1] = static_cast<uint8_t>(c0 >> 8);
     out[2] = static_cast<uint8_t>(c1 & 0xFFu);
     out[3] = static_cast<uint8_t>(c1 >> 8);
-    StoreU64Le(out + 4, bits);
+    StoreU32Le(out + 4, static_cast<uint32_t>(bits));
 }
 
 // The alpha half of a BC3, BC4 or BC5 block: the endpoints are kept 128

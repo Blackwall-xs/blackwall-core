@@ -16,7 +16,7 @@
 | ![Concept Destruction main menu running in Blackwall](docs/image_00_01.png) | ![Concept Destruction gameplay running in Blackwall](docs/image_00_02.png) |
 | Uncapped (`--fcap 0`): 1082 avg / 1189 max / 264 min FPS | Uncapped (`--fcap 0`): 188 avg / 247 max / 91 min FPS |
 
-**Emulator Coverage:** `79.8%` (386 of 484 tracked items across real-title & Tier 1–3 milestones) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `370` · **Tests:** `28/28` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Emulator Coverage:** `79.8%` (386 of 484 tracked items across real-title & Tier 1–3 milestones) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `370` · **Tests:** `29/29` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |

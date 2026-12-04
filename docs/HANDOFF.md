@@ -8,7 +8,7 @@ Current repository state, build/test commands, completed milestones, and the act
 
 * **Core repo (`Blackwall-6/Blackwall`)**:
   * `main`: `120bf17` (Tier 1 & Tier 2 complete, PR `#1` merged).
-  * Active branch: `feat/tier3-port` (all eight Tier 3 tracks implemented and verified, Track 1 through Batch 1F and its opcode tail; **28/28** CTest passing).
+  * Active branch: `feat/tier3-port` (Tier 3 foundations + `test_tier3_runtime` verified, **29/29** CTest passing; remaining title-blocking `mandy-main` gaps tracked in `docs/TIER3_PROGRESS.md`).
   * CI workflow: `.github/workflows/ci.yml` (`windows-latest` MSVC + Ninja + full CTest, `ubuntu-latest` core/status check).
 * **Planning repo (`Blackwall-6/Blackwall-private`)**:
   * `ADR 0001` (`C++` core language, PR `#5`) and Stage 0 CI (`PR #3`) merged.
@@ -58,6 +58,8 @@ See [TIER3_PROGRESS.md](TIER3_PROGRESS.md) for the granular, file-by-file Tier 3
 
 | Priority | Subsystem | Next Concrete Task |
 | :--- | :--- | :--- |
-| **P0** | `d3d12_xs` sampler table | Move sampler handles to `dx.op.createHandleFromBinding` so `dxil.dll` accepts a sampled pixel shader end to end (the two sampler reports `test_shader_pipeline` test 21 skips) |
-| **P1** | RDNA2 `XS2` → DXIL Lifter | The remaining ~228 opcodes of the `lower.rs` inventory (dot products, DPP/`v_permlane`, `v_interp`, 64-bit vector forms, the mesh primitive-output path) |
+| **P0** | RDNA2 `XS2` → DXIL Lifter | **Batch 1G:** Lower `s_load_dword*` (SMEM), `v_interp_*`, `v_cmpx_*`, `scratch_*` spill, and move sampler handles to `dx.op.createHandleFromBinding` |
+| **P0** | `d3d12_xs` Descriptors & Indirect | Wire `DecodeConsoleDescriptor`/`DecodeConsoleSampler` into live descriptor-heap translation and add GPU compute-shader indirect clamping for `DEFAULT`-heap buffers |
+| **P1** | GPU Coherence & DXR | Expand `ShadowBuffers`/`WriteWatch` to full per-draw/tiled sync (`watch.rs`/`shadow.rs`) and add GPU `clamp_ib`/`copy_vb` + live BLAS/TLAS tests |
+| **P1** | RDNA2 Opcode Tail & CFG | Remaining ~255 opcodes (`v_dot*`, `v_permlane`/DPP, `v_div_*`, 64-bit vector ops), full CFG structuring (`structure.rs`), Wave64-on-Wave32 (`wave.rs`), and DXIL opt pass (`opt.rs`) |
 | **P2** | Multi-Title Bring-Up | Drive `Blackwall-private#10` (E1) static import & runtime bring-up on additional Gen9 titles |

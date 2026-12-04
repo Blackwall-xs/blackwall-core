@@ -384,6 +384,8 @@ target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
 blackwall_add_test(test_tier12_parity tests/test_tier12_parity.cpp)
 target_link_libraries(test_tier12_parity PRIVATE xgameruntime xg_xs xapu chad)
 add_dependencies(test_tier12_parity xmem XboxBvhBuilder)
+blackwall_add_test(test_tier3_runtime tests/test_tier3_runtime.cpp)
+target_link_libraries(test_tier3_runtime PRIVATE dstorage)
 add_dependencies(test_scarlett_arena_e2e
     scarlett_arena
     xgameruntime

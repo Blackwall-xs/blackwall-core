@@ -1469,9 +1469,9 @@ extern "C" unsigned HleWinHttpGetProxyForUrlEx(HINTERNET resolver, const wchar_t
 // The registry: the console's identity
 // ---------------------------------------------------------------------------
 
-// `HKEY_LOCAL_MACHINE` is the value 0x80000002 as a handle.
+// `HKEY_LOCAL_MACHINE` is sign-extended to 0xFFFFFFFF80000002 on x64 Windows.
 HKEY LocalMachineKey() {
-    return reinterpret_cast<HKEY>(static_cast<ULONG_PTR>(0x80000002u));
+    return HKEY_LOCAL_MACHINE;
 }
 
 // Stands for the OEM key; never a host handle value.

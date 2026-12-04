@@ -37,6 +37,8 @@ constexpr uint32_t VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5;
 constexpr uint32_t VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39;
 constexpr uint32_t VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40;
 constexpr uint32_t VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42;
+constexpr uint32_t VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO = 1000044002u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES = 1000044003u;
 constexpr uint32_t VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001u;
 constexpr uint32_t VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002u;
 constexpr uint32_t VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002u;
@@ -135,6 +137,22 @@ struct VkDeviceCreateInfo {
     uint32_t enabledExtensionCount;
     const char* const* ppEnabledExtensionNames;
     const void* pEnabledFeatures;
+};
+
+struct VkPhysicalDeviceDynamicRenderingFeatures {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 dynamicRendering;
+};
+
+struct VkPipelineRenderingCreateInfo {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t viewMask;
+    uint32_t colorAttachmentCount;
+    const uint32_t* pColorAttachmentFormats;
+    uint32_t depthAttachmentFormat;
+    uint32_t stencilAttachmentFormat;
 };
 
 struct VkCommandPoolCreateInfo {
@@ -289,15 +307,15 @@ constexpr uint32_t VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO = 9;
 constexpr uint32_t VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44;
 constexpr uint32_t VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45;
 [[maybe_unused]] constexpr uint32_t VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46;
-constexpr uint32_t VK_STRUCTURE_TYPE_SURFACE_KHR_CREATE_INFO = 25;
-constexpr uint32_t VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR = 58;
-constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_INFO_KHR = 31;
+constexpr uint32_t VK_STRUCTURE_TYPE_SURFACE_KHR_CREATE_INFO = 1000009000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR = 1000001000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_INFO_KHR = 1000001001u;
 
 constexpr uint32_t VK_IMAGE_ASPECT_COLOR_BIT = 0x00000001u;
 constexpr uint32_t VK_IMAGE_ASPECT_DEPTH_BIT = 0x00000002u;
 constexpr uint32_t VK_IMAGE_ASPECT_STENCIL_BIT = 0x00000004u;
 constexpr uint32_t VK_IMAGE_VIEW_TYPE_2D = 1;
-constexpr uint32_t VK_IMAGE_VIEW_TYPE_CUBE = 2;
+constexpr uint32_t VK_IMAGE_VIEW_TYPE_CUBE = 3;
 [[maybe_unused]] constexpr uint32_t VK_FILTER_NEAREST = 0;
 [[maybe_unused]] constexpr uint32_t VK_FILTER_LINEAR = 1;
 constexpr uint32_t VK_SAMPLER_MIPMAP_MODE_NEAREST = 0;
@@ -496,8 +514,8 @@ struct VkWriteDescriptorSet {
     uint32_t dstArrayElement = 0;
     uint32_t descriptorCount = 0;
     uint32_t descriptorType = 0;
-    const VkDescriptorBufferInfo* pBufferInfo = nullptr;
     const VkDescriptorImageInfo* pImageInfo = nullptr;
+    const VkDescriptorBufferInfo* pBufferInfo = nullptr;
     const void* pTexelBufferView = nullptr;
 };
 
@@ -716,14 +734,21 @@ struct VkSurfaceKHRCreateInfo {
     void* hwnd = nullptr;
 };
 
+struct VkExtent2D {
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
 struct VkSwapchainCreateInfoKHR {
     uint32_t sType = 0;
     const void* pNext = nullptr;
+    VkFlags flags = 0;
     VkSurfaceKHR surface = nullptr;
     uint32_t minImageCount = 0;
     uint32_t imageFormat = 0;
     uint32_t imageColorSpace = 0;
-    uint32_t imageArraySize = 1;
+    VkExtent2D imageExtent{};
+    uint32_t imageArrayLayers = 1;
     uint32_t imageUsage = 0;
     uint32_t imageSharingMode = 0;
     uint32_t queueFamilyIndexCount = 0;
@@ -732,7 +757,6 @@ struct VkSwapchainCreateInfoKHR {
     uint32_t compositeAlpha = 0;
     uint32_t presentMode = 0;
     VkBool32 clipped = 1;
-    uint32_t flags = 0;
     VkSwapchainKHR oldSwapchain = nullptr;
 };
 
@@ -744,9 +768,7 @@ struct VkPresentInfoKHR {
     uint32_t swapchainCount = 0;
     const VkSwapchainKHR* pSwapchains = nullptr;
     const uint32_t* pImageIndices = nullptr;
-    const VkRect2D* pRects = nullptr;
-    uint32_t rectCount = 0;
-    VkBool32 clipped = 0;
+    VkResult* pResults = nullptr;
 };
 
 using PFN_vkGetDeviceProcAddr = PFN_vkVoidFunction(VKAPI_PTR*)(VkDevice, const char*);
@@ -774,9 +796,9 @@ using PFN_vkFreeDescriptorSets = VkResult(VKAPI_PTR*)(VkDevice, VkDescriptorPool
 using PFN_vkUpdateDescriptorSets = void(VKAPI_PTR*)(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const void*);
 using PFN_vkCreateSemaphore = VkResult(VKAPI_PTR*)(VkDevice, const VkSemaphoreCreateInfo*, const void*, VkSemaphore*);
 using PFN_vkDestroySemaphore = void(VKAPI_PTR*)(VkDevice, VkSemaphore, const void*);
-using PFN_vkCmdPipelineBarrier = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*);
+using PFN_vkCmdPipelineBarrier = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*);
 using PFN_vkCmdBindPipeline = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, VkPipeline);
-using PFN_vkCmdBindDescriptorSets = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
+using PFN_vkCmdBindDescriptorSets = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
 using PFN_vkCmdSetViewport = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, const VkViewport*);
 using PFN_vkCmdSetScissor = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D*);
 using PFN_vkCmdBindVertexBuffers = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*);
@@ -962,9 +984,45 @@ Status VulkanBackend::Initialize() {
     app_info.engineVersion = 1;
     app_info.apiVersion = (1u << 22) | (1u << 12);  // Vulkan 1.1
 
+    using PFN_vkEnumerateInstanceExtensionProperties =
+        VkResult(VKAPI_PTR*)(const char*, uint32_t*, VkExtensionProperties*);
+    auto enum_inst_exts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        impl_->get_instance_proc(nullptr, "vkEnumerateInstanceExtensionProperties"));
+    std::vector<const char*> enabled_inst_exts;
+    bool has_surface_ext = false;
+    bool has_platform_surface_ext = false;
+    if (enum_inst_exts) {
+        uint32_t inst_ext_count = 0;
+        if (enum_inst_exts(nullptr, &inst_ext_count, nullptr) == VK_SUCCESS && inst_ext_count > 0) {
+            std::vector<VkExtensionProperties> inst_exts(inst_ext_count);
+            enum_inst_exts(nullptr, &inst_ext_count, inst_exts.data());
+            for (const auto& ext : inst_exts) {
+                if (std::strcmp(ext.extensionName, "VK_KHR_surface") == 0) {
+                    has_surface_ext = true;
+                }
+#if defined(_WIN32)
+                if (std::strcmp(ext.extensionName, "VK_KHR_win32_surface") == 0) {
+                    has_platform_surface_ext = true;
+                }
+#endif
+            }
+        }
+    }
+    if (has_surface_ext) {
+        enabled_inst_exts.push_back("VK_KHR_surface");
+#if defined(_WIN32)
+        if (has_platform_surface_ext) {
+            enabled_inst_exts.push_back("VK_KHR_win32_surface");
+        }
+#endif
+    }
+
     VkInstanceCreateInfo inst_info{};
     inst_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     inst_info.pApplicationInfo = &app_info;
+    inst_info.enabledExtensionCount = static_cast<uint32_t>(enabled_inst_exts.size());
+    inst_info.ppEnabledExtensionNames =
+        enabled_inst_exts.empty() ? nullptr : enabled_inst_exts.data();
 
     VkResult vr = create_instance(&inst_info, nullptr, &impl_->instance);
     if (vr != VK_SUCCESS || !impl_->instance) {
@@ -1050,6 +1108,7 @@ Status VulkanBackend::Initialize() {
     adapter_info_.device_id = props.deviceID;
     adapter_info_.device_type = props.deviceType;
 
+    bool has_swapchain_ext = false;
     if (enum_exts) {
         uint32_t ext_count = 0;
         if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -1064,39 +1123,24 @@ Status VulkanBackend::Initialize() {
                     adapter_info_.supports_ray_query = true;
                 } else if (std::strcmp(ext.extensionName, "VK_KHR_dynamic_rendering") == 0) {
                     adapter_info_.supports_dynamic_rendering = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_swapchain") == 0) {
+                    has_swapchain_ext = true;
                 }
             }
         }
     }
 
-    // The presentation: the surface extensions of the host.
-    {
-        const char* extensions[] = {"VK_KHR_surface", "VK_KHR_win32_surface"};
-        for (const char* name : extensions) {
-            bool found = false;
-            if (enum_exts) {
-                uint32_t ext_count = 0;
-                if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) ==
-                        VK_SUCCESS &&
-                    ext_count > 0) {
-                    std::vector<VkExtensionProperties> exts(ext_count);
-                    enum_exts(impl_->physical_device, nullptr, &ext_count, exts.data());
-                    for (const auto& ext : exts) {
-                        if (std::strcmp(ext.extensionName, name) == 0) {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (found) {
-                presentation_supported_ = true;
-            }
-        }
-    }
+    // Presentation requires both instance surface extensions and device swapchain extension.
+#if defined(_WIN32)
+    presentation_supported_ = has_surface_ext && has_platform_surface_ext && has_swapchain_ext;
+#else
+    presentation_supported_ = has_surface_ext && has_swapchain_ext;
+#endif
     if (presentation_supported_) {
+#if defined(_WIN32)
         impl_->create_surface = reinterpret_cast<PFN_vkCreateSurfaceKHR>(
-            load("vkCreateWin32KHRSurface"));
+            load("vkCreateWin32SurfaceKHR"));
+#endif
         impl_->destroy_surface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(
             load("vkDestroySurfaceKHR"));
         impl_->get_present_modes = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
@@ -1143,12 +1187,40 @@ Status VulkanBackend::Initialize() {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
+    std::vector<const char*> enabled_dev_exts;
+    if (has_swapchain_ext) {
+        enabled_dev_exts.push_back("VK_KHR_swapchain");
+    }
+    VkPhysicalDeviceDynamicRenderingFeatures dyn_rendering{};
+    dyn_rendering.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+    dyn_rendering.dynamicRendering = 1u;
+
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    if (adapter_info_.supports_dynamic_rendering) {
+        enabled_dev_exts.push_back("VK_KHR_dynamic_rendering");
+        dci.pNext = &dyn_rendering;
+    }
+    dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
+    dci.ppEnabledExtensionNames =
+        enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
 
     vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
+    if ((vr != VK_SUCCESS || !impl_->device) && dci.pNext != nullptr) {
+        // Fallback without VK_KHR_dynamic_rendering if the ICD rejects the feature chain.
+        dci.pNext = nullptr;
+        enabled_dev_exts.clear();
+        if (has_swapchain_ext) {
+            enabled_dev_exts.push_back("VK_KHR_swapchain");
+        }
+        dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
+        dci.ppEnabledExtensionNames =
+            enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
+        adapter_info_.supports_dynamic_rendering = false;
+        vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
+    }
     if (vr != VK_SUCCESS || !impl_->device) {
         Shutdown();
         return Status::Error(StatusCode::DeviceError, "vkCreateDevice failed");
@@ -2248,8 +2320,20 @@ Status VulkanBackend::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc,
     dynamic_state.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
     dynamic_state.pDynamicStates = dynamic_states.data();
 
+    const uint32_t color_fmt = desc.color_format ? desc.color_format : 37u;
+    VkPipelineRenderingCreateInfo rendering_info{};
+    rendering_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering_info.viewMask = 0;
+    rendering_info.colorAttachmentCount = 1;
+    rendering_info.pColorAttachmentFormats = &color_fmt;
+    rendering_info.depthAttachmentFormat = desc.depth_format;
+    rendering_info.stencilAttachmentFormat = 0;
+
     VkGraphicsPipelineCreateInfo gpci{};
     gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    if (adapter_info_.supports_dynamic_rendering) {
+        gpci.pNext = &rendering_info;
+    }
     gpci.stageCount = 2;
     gpci.pStages = stages;
     gpci.pVertexInputState = &vertex_input;
@@ -2464,7 +2548,8 @@ void VulkanBackend::CmdTransitionBuffer(CommandList& list, const Buffer& buffer,
     memory_barrier.offset = 0;
     memory_barrier.size = VK_WHOLE_SIZE;
     impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), barrier.src_stage,
-                              barrier.dst_stage, nullptr, 0, &memory_barrier, 1, nullptr);
+                              barrier.dst_stage, 0u, 0u, nullptr, 1u, &memory_barrier, 0u,
+                              nullptr);
 }
 
 void VulkanBackend::CmdTransitionImage(CommandList& list, const Image& image,
@@ -2492,7 +2577,8 @@ void VulkanBackend::CmdTransitionImage(CommandList& list, const Image& image,
     memory_barrier.subresourceRange.baseArrayLayer = 0;
     memory_barrier.subresourceRange.layerCount = 1;
     impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), barrier.src_stage,
-                              barrier.dst_stage, nullptr, 0, nullptr, 1, &memory_barrier);
+                              barrier.dst_stage, 0u, 0u, nullptr, 0u, nullptr, 1u,
+                              &memory_barrier);
 }
 
 void VulkanBackend::CmdBindPipeline(CommandList& list, const Pipeline& pipeline) {
@@ -2500,9 +2586,9 @@ void VulkanBackend::CmdBindPipeline(CommandList& list, const Pipeline& pipeline)
     if (!impl.cmd_bind_pipeline || !list.handle_ || !pipeline.NativeHandle()) {
         return;
     }
-    const uint32_t stage = pipeline.IsCompute() ? gpu::vk::kPipelineStageComputeShaderBit
-                                                : gpu::vk::kPipelineStageAllGraphicsBit;
-    impl.cmd_bind_pipeline(static_cast<VkCommandBuffer>(list.handle_), stage,
+    // VkPipelineBindPoint: 0 = GRAPHICS, 1 = COMPUTE.
+    const uint32_t bind_point = pipeline.IsCompute() ? 1u : 0u;
+    impl.cmd_bind_pipeline(static_cast<VkCommandBuffer>(list.handle_), bind_point,
                            static_cast<VkPipeline>(pipeline.NativeHandle()));
 }
 
@@ -2510,15 +2596,16 @@ void VulkanBackend::CmdBindDescriptorSets(CommandList& list, const Pipeline& pip
                                           const DescriptorSetLayout& layout,
                                           const DescriptorSet& set, uint32_t first_binding) {
     Impl& impl = *impl_;
-    if (!impl.cmd_bind_descriptor_sets || !list.handle_ || !set.NativeHandle()) {
+    if (!impl.cmd_bind_descriptor_sets || !list.handle_ || !pipeline.NativeLayout() ||
+        !set.NativeHandle()) {
         return;
     }
     (void)layout;
+    const uint32_t bind_point = pipeline.IsCompute() ? 1u : 0u;
     const VkDescriptorSet sets[1] = {static_cast<VkDescriptorSet>(set.NativeHandle())};
-    const uint32_t offsets[1] = {0};
-    impl.cmd_bind_descriptor_sets(static_cast<VkCommandBuffer>(list.handle_), 0,
-                                   static_cast<VkPipelineLayout>(pipeline.NativeLayout()), 1, sets,
-                                   first_binding, offsets);
+    impl.cmd_bind_descriptor_sets(static_cast<VkCommandBuffer>(list.handle_), bind_point,
+                                  static_cast<VkPipelineLayout>(pipeline.NativeLayout()),
+                                  first_binding, 1u, sets, 0u, nullptr);
 }
 
 void VulkanBackend::CmdSetViewport(CommandList& list, float x, float y, float width, float height,
@@ -2742,7 +2829,8 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
     scci.minImageCount = image_count;
     scci.imageFormat = desc.format;
     scci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    scci.imageArraySize = 1;
+    scci.imageExtent = {desc.width, desc.height};
+    scci.imageArrayLayers = 1;
     scci.imageUsage = gpu::vk::TranslateSwapchainUsage(image_count, desc.srgb);
     scci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     scci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;

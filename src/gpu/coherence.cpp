@@ -279,7 +279,11 @@ Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, Host
     if (!words) {
         return Status::Error(StatusCode::InvalidArgument, "A sampler description has words");
     }
-    const auto f = [&](size_t i) { return static_cast<float>(words[i]); };
+    const auto f = [&](size_t i) {
+        float v = 0.0f;
+        std::memcpy(&v, &words[i], sizeof(v));
+        return v;
+    };
     const uint32_t mag = words[1];
     const uint32_t min = words[2];
     const uint32_t mip = words[3];

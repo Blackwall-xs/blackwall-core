@@ -285,6 +285,9 @@ public:
         uint32_t viewport_count = 1;
         // Whether the viewport and the scissor are set while recording.
         bool dynamic_viewport = true;
+        // Dynamic-rendering attachment formats (VkFormat; 37 = R8G8B8A8_UNORM).
+        uint32_t color_format = 37u;
+        uint32_t depth_format = 0u;
     };
 
     // A Vulkan pipeline (graphics or compute).
