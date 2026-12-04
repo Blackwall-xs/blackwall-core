@@ -1497,7 +1497,83 @@ int main() {
         SX_CHECK(lifted.size() > control.size() + 2500u);
     }
 
-    // 26. Tier 3 Batch 1G+: register spill and reload.  The console keeps a
+    // 26. Tier 3 Batch 1G: the 64-bit float forms, which move a register pair at
+    //     a time and make the module ask for the doubles feature.
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        bool lifted_ok = true;
+        auto lift = [&](bool with_ops) -> std::vector<uint8_t> {
+            auto vgpr = [](uint32_t r) { return 256u + r; };
+            blackwall::rdna2::NativeProgram prog{};
+            prog.stage = blackwall::rdna2::HwStage::Cs;
+            prog.threads = {64u, 1u, 1u};
+            prog.wave64 = false;
+            prog.vgprs = 32;
+            prog.sgprs = 32;
+            prog.lds_bytes = 1024u;
+            auto vop1 = [&](uint32_t op, uint32_t vdst, uint32_t s0) {
+                push_u32(prog.code, (0x3Fu << 25) | (vdst << 17) | (op << 9) | s0);
+            };
+            auto vop3 = [&](uint32_t op, uint32_t vdst, uint32_t s0, uint32_t s1, uint32_t s2) {
+                push_u32(prog.code, (0x35u << 26) | (op << 16) | vdst);
+                push_u32(prog.code, (s2 << 18) | (s1 << 9) | s0);
+            };
+            // VOPC keeps the compare operation in bits 24-17 and writes the
+            // mask register the instruction implies (VCC, or EXEC for `v_cmpx`).
+            auto vopc = [&](uint32_t op, uint32_t v0, uint32_t v1) {
+                push_u32(prog.code, (0x3Eu << 25) | (op << 17) | (v1 << 9) | vgpr(v0));
+            };
+            vop1(0x001u, 1u, 193u);  // v_mov_b32 v1, -1
+            vop1(0x001u, 2u, 135u);  // v_mov_b32 v2, 7
+            // Each 64-bit value starts at an even register, as the ISA asks.
+            vop1(0x004u, 4u, vgpr(2u));  // v_cvt_f64_i32 v[4:5], v2
+            vop1(0x016u, 6u, vgpr(2u));  // v_cvt_f64_u32 v[6:7], v2
+            if (with_ops) {
+                vop3(0x164u, 8u, vgpr(4u), vgpr(6u), 0u);         // v_add_f64
+                vop3(0x165u, 10u, vgpr(4u), vgpr(6u), 0u);        // v_mul_f64
+                vop3(0x14Cu, 12u, vgpr(4u), vgpr(6u), vgpr(8u));  // v_fma_f64
+                vop3(0x166u, 14u, vgpr(4u), vgpr(6u), 0u);        // v_min_f64
+                vop3(0x167u, 16u, vgpr(4u), vgpr(6u), 0u);        // v_max_f64
+                vop1(0x00Fu, 18u, vgpr(4u));                      // v_cvt_f32_f64
+                vop1(0x003u, 19u, vgpr(4u));                      // v_cvt_i32_f64
+                vop1(0x015u, 20u, vgpr(4u));                      // v_cvt_u32_f64
+                // A 64-bit compare writes a mask register, and the select that
+                // follows carries it into a dword this test can store.
+                vopc(0x021u, 4u, 6u);                  // v_cmp_lt_f64 vcc, v[4:5], v[6:7]
+                vop3(0x001u, 21u, vgpr(4u), vgpr(6u), 106u);  // v_cndmask_b32 v21, v4, v6, vcc
+            }
+            // The low dword of every result goes to shared memory so that none of
+            // them is dead.
+            const uint32_t stored[] = {4u, 6u, 8u, 10u, 12u, 14u, 16u, 18u, 19u, 20u, 21u};
+            for (uint32_t i = 0; i < 11u; ++i) {
+                push_u32(prog.code, (0x36u << 26) | (0x0Du << 18) | (4u * i));
+                push_u32(prog.code, (stored[i] << 8) | 0u);
+            }
+            push_u32(prog.code, (0x17Fu << 23) | (1u << 16));  // s_endpgm
+            std::vector<uint8_t> dxbc;
+            if (!blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok()) lifted_ok = false;
+            return dxbc;
+        };
+        const std::vector<uint8_t> lifted = lift(true);
+        const std::vector<uint8_t> control = lift(false);
+        SX_CHECK(lifted_ok);
+        blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(lifted);
+        if (vr.available) {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] 64-bit float forms DXIL validation error: " << vr.error
+                          << std::endl;
+            }
+            SX_CHECK(vr.passed);
+        }
+        // Each f64 operation is a handful of instructions (measured: 584 bytes
+        // for the ten of them), so an opcode that stopped lowering instead of
+        // zeroing its destination would show up here.
+        SX_CHECK(lifted.size() > control.size() + 300u);
+    }
+
+    // 27. Tier 3 Batch 1G+: register spill and reload.  The console keeps a
     //     thread's spilled registers in its scratch space, which the lowering
     //     reaches through one UAV raw buffer (the spill arena) at register 1,
     //     the class sibling of the global-memory buffer at register 0.
