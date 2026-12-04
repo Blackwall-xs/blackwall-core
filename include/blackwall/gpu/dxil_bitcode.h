@@ -167,6 +167,9 @@ public:
     Md MdNode(std::vector<std::optional<Md>> ops);
     void NamedMd(const std::string& name, std::vector<Md> nodes);
 
+    /// Returns true if a named metadata node with the given name exists.
+    bool HasNamedMd(const std::string& name) const;
+
     std::vector<uint8_t> Write() const;
 
 private:
@@ -288,6 +291,7 @@ struct PsvInfo {
     std::vector<PsvBinding> bindings;
     std::array<uint32_t, 3> threads = {0, 0, 0};
     std::optional<uint32_t> wave_size;
+    std::string entry_name;
 };
 
 // Builds an ISG1/OSG1 signature chunk payload.

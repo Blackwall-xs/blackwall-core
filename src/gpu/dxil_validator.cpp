@@ -1,0 +1,255 @@
+#include "blackwall/gpu/dxil_validator.h"
+
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace blackwall::dxil {
+
+namespace {
+
+// COM GUIDs for IDxcValidator (from dxcapi.h, hand-rolled to avoid SDK dep).
+struct Guid {
+    uint32_t a;
+    uint16_t b;
+    uint16_t c;
+    uint8_t d[8];
+};
+
+static constexpr Guid kClsidDxcValidator = {
+    0x8CA3E215, 0xF728, 0x4CF3, {0x8C, 0xDD, 0x88, 0xAF, 0x91, 0x75, 0x87, 0xA1}};
+static constexpr Guid kIidIdxcValidator = {
+    0xA6E82BD2, 0x1FD7, 0x4826, {0x98, 0x11, 0x28, 0x57, 0xE7, 0x97, 0xF4, 0x9A}};
+static constexpr Guid kIidUnknown = {
+    0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static constexpr Guid kIidIdxcBlob = {
+    0x8FBA5FB8, 0x5195, 0x40E2, {0xAC, 0x58, 0x0D, 0x98, 0x9C, 0x3A, 0x01, 0x02}};
+
+static constexpr uint32_t kInPlaceEdit = 1;
+
+using Hresult = int32_t;
+using Object = void**;
+
+template <typename F>
+static F VtableMethod(Object obj, size_t slot) {
+    // Read the vtable entry as a raw pointer-sized integer, then cast to F.
+    // Object is void**, so *obj is the vtable (void*), which we treat as an
+    // array of pointer-sized slots.
+    const auto* vtable = reinterpret_cast<const uintptr_t*>(*obj);
+    return reinterpret_cast<F>(vtable[slot]);
+}
+
+static void ReleaseCom(Object obj) {
+    if (obj && *obj) {
+        auto release = VtableMethod<uint32_t(__stdcall*)(Object)>(obj, 2);
+        release(obj);
+    }
+}
+
+// Minimal IDxcBlob implementation for passing container data to the validator.
+struct BlobVtable;
+struct Blob {
+    const BlobVtable* vtable;
+    uint8_t* data;
+    size_t len;
+};
+
+struct BlobVtable {
+    Hresult(__stdcall* qi)(Blob*, const Guid*, void**);
+    uint32_t(__stdcall* add_ref)(Blob*);
+    uint32_t(__stdcall* release)(Blob*);
+    uint8_t*(__stdcall* get_buffer_pointer)(Blob*);
+    size_t(__stdcall* get_buffer_size)(Blob*);
+};
+
+static Hresult __stdcall BlobQi(Blob* self, const Guid* iid, void** out) {
+    if (!iid || !out) return static_cast<Hresult>(0x80004003u);  // E_POINTER
+    if (std::memcmp(iid, &kIidUnknown, sizeof(Guid)) == 0 ||
+        std::memcmp(iid, &kIidIdxcBlob, sizeof(Guid)) == 0) {
+        *out = self;
+        return 0;
+    }
+    *out = nullptr;
+    return static_cast<Hresult>(0x80004002u);  // E_NOINTERFACE
+}
+static uint32_t __stdcall BlobAddRef(Blob*) { return 1; }
+static uint32_t __stdcall BlobRelease(Blob*) { return 1; }
+static uint8_t* __stdcall BlobGetPtr(Blob* self) { return self->data; }
+static size_t __stdcall BlobGetSize(Blob* self) { return self->len; }
+
+static const BlobVtable kBlobVtable = {BlobQi, BlobAddRef, BlobRelease, BlobGetPtr, BlobGetSize};
+
+static bool GuidEqual(const Guid& a, const Guid& b) {
+    return std::memcmp(&a, &b, sizeof(Guid)) == 0;
+}
+
+// Find the newest dxil.dll under Windows Kits\10\bin\<ver>\x64\.
+static std::string FindNewestKitsDll() {
+    namespace fs = std::filesystem;
+    const fs::path kits = R"(C:\Program Files (x86)\Windows Kits\10\bin)";
+    if (!fs::exists(kits)) return {};
+
+    std::string best;
+    std::vector<uint64_t> best_ver;
+    try {
+        for (const auto& entry : fs::directory_iterator(kits)) {
+            if (!entry.is_directory()) continue;
+            const auto dll = entry.path() / "x64" / "dxil.dll";
+            if (!fs::exists(dll)) continue;
+            // Parse version from directory name (e.g., "10.0.26100.0")
+            std::vector<uint64_t> ver;
+            std::string name = entry.path().filename().string();
+            size_t pos = 0;
+            while (pos < name.size()) {
+                size_t dot = name.find('.', pos);
+                std::string part = (dot == std::string::npos) ? name.substr(pos) : name.substr(pos, dot - pos);
+                try { ver.push_back(std::stoull(part)); } catch (...) { break; }
+                if (dot == std::string::npos) break;
+                pos = dot + 1;
+            }
+            if (ver.empty()) continue;
+            if (ver > best_ver || (ver == best_ver && dll.string() > best)) {
+                best_ver = std::move(ver);
+                best = dll.string();
+            }
+        }
+    } catch (...) {}
+    return best;
+}
+
+}  // namespace
+
+std::string FindDxilDllPath() {
+    // Environment override
+    const char* env = std::getenv("BLACKWALL_DXIL");
+    if (env && env[0] != '\0') return std::string(env);
+    return FindNewestKitsDll();
+}
+
+DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container) {
+    DxilValidationResult result;
+    if (container.empty()) {
+        result.error = "empty container";
+        return result;
+    }
+
+    const std::string dll_path = FindDxilDllPath();
+    result.dll_path = dll_path;
+
+    // Load dxil.dll
+    std::wstring wpath;
+    if (!dll_path.empty()) {
+        wpath.assign(dll_path.begin(), dll_path.end());
+    }
+    HMODULE mod = wpath.empty() ? LoadLibraryW(L"dxil.dll") : LoadLibraryW(wpath.c_str());
+    if (!mod) {
+        result.error = dll_path.empty() ? "dxil.dll not found in search path"
+                                         : "cannot load " + dll_path;
+        return result;
+    }
+
+    auto create_fn = reinterpret_cast<Hresult(__stdcall*)(const Guid*, const Guid*, void**)>(
+        GetProcAddress(mod, "DxcCreateInstance"));
+    if (!create_fn) {
+        FreeLibrary(mod);
+        result.error = "dxil.dll lacks DxcCreateInstance";
+        return result;
+    }
+
+    // Create IDxcValidator
+    void* validator_raw = nullptr;
+    Hresult hr = create_fn(&kClsidDxcValidator, &kIidIdxcValidator, &validator_raw);
+    if (hr < 0 || !validator_raw) {
+        FreeLibrary(mod);
+        result.error = "DxcCreateInstance(validator) failed: " + std::to_string(hr);
+        return result;
+    }
+    Object validator = static_cast<Object>(validator_raw);
+    result.available = true;
+
+    // Prepare blob with a mutable copy of the container (InPlaceEdit may modify it)
+    std::vector<uint8_t> buf(container);
+    Blob blob{&kBlobVtable, buf.data(), buf.size()};
+
+    // Call IDxcValidator::Validate (vtable slot 3)
+    using ValidateFn = Hresult(__stdcall*)(Object, Blob*, uint32_t, Object*);
+    auto validate = VtableMethod<ValidateFn>(validator, 3);
+    Object op_result = nullptr;
+    hr = validate(validator, &blob, kInPlaceEdit, &op_result);
+    if (hr < 0 || !op_result) {
+        ReleaseCom(validator);
+        FreeLibrary(mod);
+        result.error = "Validate call failed: " + std::to_string(hr);
+        return result;
+    }
+
+    // GetStatus (slot 3 of IDxcOperationResult)
+    using GetStatusFn = Hresult(__stdcall*)(Object, Hresult*);
+    auto get_status = VtableMethod<GetStatusFn>(op_result, 3);
+    Hresult status = 0;
+    get_status(op_result, &status);
+
+    if (status >= 0) {
+        result.passed = true;
+    } else {
+        // GetErrorBuffer (slot 5 of IDxcOperationResult)
+        using GetErrorsFn = Hresult(__stdcall*)(Object, Object*);
+        auto get_errors = VtableMethod<GetErrorsFn>(op_result, 5);
+        Object err_blob = nullptr;
+        if (get_errors(op_result, &err_blob) >= 0 && err_blob && *err_blob) {
+            using BufPtrFn = uint8_t*(__stdcall*)(Object);
+            using BufSizeFn = size_t(__stdcall*)(Object);
+            auto ptr_fn = VtableMethod<BufPtrFn>(err_blob, 3);
+            auto size_fn = VtableMethod<BufSizeFn>(err_blob, 4);
+            const uint8_t* p = ptr_fn(err_blob);
+            size_t n = size_fn(err_blob);
+            if (p && n > 0) {
+                // Trim trailing NULs and whitespace
+                while (n > 0 && (p[n - 1] == '\0' || p[n - 1] == '\n' || p[n - 1] == '\r')) --n;
+                result.error.assign(reinterpret_cast<const char*>(p), n);
+            }
+            ReleaseCom(err_blob);
+        }
+        if (result.error.empty()) {
+            char buf_hex[32];
+            std::snprintf(buf_hex, sizeof(buf_hex), "rejected (0x%08x)", static_cast<uint32_t>(status));
+            result.error = buf_hex;
+        }
+    }
+
+    ReleaseCom(op_result);
+    ReleaseCom(validator);
+    FreeLibrary(mod);
+    return result;
+}
+
+}  // namespace blackwall::dxil
+
+#else  // !_WIN32
+
+namespace blackwall::dxil {
+
+std::string FindDxilDllPath() { return {}; }
+
+DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>&) {
+    DxilValidationResult r;
+    r.error = "dxil validation requires Windows";
+    return r;
+}
+
+}  // namespace blackwall::dxil
+
+#endif  // _WIN32

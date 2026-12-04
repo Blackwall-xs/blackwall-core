@@ -236,7 +236,29 @@ Status TranslateXboxShaderToPc(
                    static_cast<size_t>(out_result.source_info.native_code_offset) +
                        out_result.source_info.native_code_size <= xbox_bytecode.size()) {
             rdna2::NativeProgram prog{};
+            // Infer stage from code content: exp with MRT targets (0-7) implies
+            // pixel shader; exp with position targets (12-15) implies vertex
+            // shader; otherwise default to compute.
             prog.stage = rdna2::HwStage::Cs;
+            const uint8_t* code_start =
+                xbox_bytecode.data() + out_result.source_info.native_code_offset;
+            const size_t code_len = out_result.source_info.native_code_size;
+            for (size_t i = 0; i + 3 < code_len; i += 4) {
+                const uint32_t word = static_cast<uint32_t>(code_start[i]) |
+                                      (static_cast<uint32_t>(code_start[i + 1]) << 8) |
+                                      (static_cast<uint32_t>(code_start[i + 2]) << 16) |
+                                      (static_cast<uint32_t>(code_start[i + 3]) << 24);
+                if ((word >> 26) == 0x3Eu) {  // exp instruction
+                    const uint32_t target = word & 0x3Fu;
+                    if (target < 8u) {
+                        prog.stage = rdna2::HwStage::Ps;
+                        break;
+                    } else if (target >= 12u && target <= 15u) {
+                        prog.stage = rdna2::HwStage::Vs;
+                        break;
+                    }
+                }
+            }
             prog.wave64 = true;
             prog.vgprs = 64;
             prog.sgprs = 64;

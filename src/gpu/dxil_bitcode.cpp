@@ -411,6 +411,13 @@ void BitcodeModule::NamedMd(const std::string& name, std::vector<Md> nodes) {
     named_mds_.emplace_back(name, std::move(nodes));
 }
 
+bool BitcodeModule::HasNamedMd(const std::string& name) const {
+    for (const auto& [n, _] : named_mds_) {
+        if (n == name) return true;
+    }
+    return false;
+}
+
 std::vector<bool> BitcodeModule::ComputeLive() const {
     std::vector<bool> live(insts_.size(), false);
     std::vector<uint32_t> work;
@@ -1077,6 +1084,7 @@ std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements,
         out.insert(out.end(), nm->begin(), nm->end());
         out.push_back(0u);
     }
+    while ((out.size() % 4u) != 0u) out.push_back(0u);
     return out;
 }
 
@@ -1099,8 +1107,17 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
         out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
     };
 
-    push_u32(48u);
-    std::array<uint8_t, 48> info{};
+    std::vector<uint8_t> strings = {0u};
+    uint32_t entry_name_off = 0;
+    if (!p.entry_name.empty()) {
+        entry_name_off = static_cast<uint32_t>(strings.size());
+        strings.insert(strings.end(), p.entry_name.begin(), p.entry_name.end());
+        strings.push_back(0u);
+    }
+
+    const uint32_t info_size = p.entry_name.empty() ? 48u : 52u;
+    push_u32(info_size);
+    std::array<uint8_t, 52> info{};
     info[0] = p.flag ? 1u : 0u;
     if (p.stage == 0u) {
         for (const auto& e : p.inputs) {
@@ -1122,7 +1139,10 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     for (size_t k = 0; k < 3; ++k) {
         std::memcpy(&info[36 + 4 * k], &p.threads[k], 4);
     }
-    out.insert(out.end(), info.begin(), info.end());
+    if (!p.entry_name.empty()) {
+        std::memcpy(&info[48], &entry_name_off, 4);
+    }
+    out.insert(out.end(), info.begin(), info.begin() + info_size);
 
     push_u32(static_cast<uint32_t>(p.bindings.size()));
     if (!p.bindings.empty()) {
@@ -1137,7 +1157,6 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
         }
     }
 
-    std::vector<uint8_t> strings = {0u};
     std::vector<uint32_t> indices;
     struct ElemRec {
         uint32_t name_off;

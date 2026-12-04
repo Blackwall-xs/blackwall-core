@@ -1,5 +1,6 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -106,30 +107,60 @@ Status LiftRdna2ToDxil(
         dxil::Attr::NoUnwind,
         false);
 
+    // External function types (declared lazily only when actually used).
     const dxil::Ty handle_ty = mod.NamedStruct("dx.types.Handle", {mod.Ptr(i8_t)});
     const dxil::Ty res_ret_i32_ty = mod.NamedStruct("dx.types.ResRet.i32", {i32_t, i32_t, i32_t, i32_t, i32_t});
     const dxil::Ty res_ret_f32_ty = mod.NamedStruct("dx.types.ResRet.f32", {f32_t, f32_t, f32_t, f32_t, i32_t});
     const dxil::Ty create_handle_ty = mod.FuncTy(handle_ty, {i32_t, i8_t, i32_t, i32_t, i1_t});
-    (void)mod.Ptr(create_handle_ty);
-    const dxil::V create_handle_fn = mod.Function(
-        "dx.op.createHandle", create_handle_ty, dxil::Attr::ReadOnly, false);
-
     const dxil::Ty raw_buf_load_ty = mod.FuncTy(res_ret_i32_ty, {i32_t, handle_ty, i32_t, i32_t, i8_t, i32_t});
-    (void)mod.Ptr(raw_buf_load_ty);
-    const dxil::V raw_buf_load_fn = mod.Function(
-        "dx.op.rawBufferLoad.i32", raw_buf_load_ty, dxil::Attr::ReadOnly, false);
-
     const dxil::Ty raw_buf_store_ty = mod.FuncTy(
         void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t, i32_t});
-    (void)mod.Ptr(raw_buf_store_ty);
-    const dxil::V raw_buf_store_fn = mod.Function(
-        "dx.op.rawBufferStore.i32", raw_buf_store_ty, dxil::Attr::NoUnwind, false);
-
     const dxil::Ty tex_load_ty = mod.FuncTy(
         res_ret_f32_ty, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t});
-    (void)mod.Ptr(tex_load_ty);
-    const dxil::V tex_load_fn = mod.Function(
-        "dx.op.textureLoad.f32", tex_load_ty, dxil::Attr::ReadOnly, false);
+
+    // Track which external functions are actually used so we only declare
+    // those referenced by the shader (the DXIL validator rejects unused externals).
+    bool use_create_handle = false;
+    bool use_raw_buf_load = false;
+    bool use_raw_buf_store = false;
+    bool use_tex_load = false;
+    dxil::V create_handle_fn{};
+    dxil::V raw_buf_load_fn{};
+    dxil::V raw_buf_store_fn{};
+    dxil::V tex_load_fn{};
+
+    auto ensure_create_handle = [&]() -> dxil::V {
+        if (!use_create_handle) {
+            use_create_handle = true;
+            create_handle_fn = mod.Function(
+                "dx.op.createHandle", create_handle_ty, dxil::Attr::ReadOnly, false);
+        }
+        return create_handle_fn;
+    };
+    auto ensure_raw_buf_load = [&]() -> dxil::V {
+        if (!use_raw_buf_load) {
+            use_raw_buf_load = true;
+            raw_buf_load_fn = mod.Function(
+                "dx.op.rawBufferLoad.i32", raw_buf_load_ty, dxil::Attr::ReadOnly, false);
+        }
+        return raw_buf_load_fn;
+    };
+    auto ensure_raw_buf_store = [&]() -> dxil::V {
+        if (!use_raw_buf_store) {
+            use_raw_buf_store = true;
+            raw_buf_store_fn = mod.Function(
+                "dx.op.rawBufferStore.i32", raw_buf_store_ty, dxil::Attr::NoUnwind, false);
+        }
+        return raw_buf_store_fn;
+    };
+    auto ensure_tex_load = [&]() -> dxil::V {
+        if (!use_tex_load) {
+            use_tex_load = true;
+            tex_load_fn = mod.Function(
+                "dx.op.textureLoad.f32", tex_load_ty, dxil::Attr::ReadOnly, false);
+        }
+        return tex_load_fn;
+    };
 
     std::vector<dxil::SigElement> outputs;
     std::vector<dxil::PsvBinding> bindings;
@@ -300,10 +331,10 @@ Status LiftRdna2ToDxil(
                     const uint32_t slot = static_cast<uint32_t>(smem->base.code >> 2);
                     record_binding(2u, 13u, slot);  // CBV
                     const dxil::V h = mod.EmitCall(
-                        db, create_handle_fn, {mod.I32(57), mod.I8(2), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                        db, ensure_create_handle(), {mod.I32(57), mod.I8(2), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
                     const dxil::V off = mod.I32(static_cast<uint32_t>(smem->offset));
                     const dxil::V res = mod.EmitCall(
-                        db, raw_buf_load_fn, {mod.I32(139), h, off, mod.I32(0), mod.I8(0xF), mod.I32(4)});
+                        db, ensure_raw_buf_load(), {mod.I32(139), h, off, mod.I32(0), mod.I8(0xF), mod.I32(4)});
                     for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
                         val_map[inst.writes[d].second] = mod.EmitExtract(db, res, d);
                     }
@@ -319,17 +350,17 @@ Status LiftRdna2ToDxil(
                 if (name.find("_store_") != std::string_view::npos && buf->data.has_value()) {
                     record_binding(7u, 11u, slot);  // UAV
                     const dxil::V h = mod.EmitCall(
-                        db, create_handle_fn, {mod.I32(57), mod.I8(1), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                        db, ensure_create_handle(), {mod.I32(57), mod.I8(1), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
                     const dxil::V d0 = read_op(db, inst, *buf->data);
                     mod.EmitCall(
-                        db, raw_buf_store_fn,
+                        db, ensure_raw_buf_store(),
                         {mod.I32(140), h, idx, off, d0, mod.Undef(i32_t), mod.Undef(i32_t), mod.Undef(i32_t), mod.I8(1), mod.I32(4)});
                 } else if (buf->data.has_value()) {
                     record_binding(4u, 11u, slot);  // SRV
                     const dxil::V h = mod.EmitCall(
-                        db, create_handle_fn, {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                        db, ensure_create_handle(), {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
                     const dxil::V res = mod.EmitCall(
-                        db, raw_buf_load_fn, {mod.I32(139), h, idx, off, mod.I8(0xF), mod.I32(4)});
+                        db, ensure_raw_buf_load(), {mod.I32(139), h, idx, off, mod.I8(0xF), mod.I32(4)});
                     for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
                         val_map[inst.writes[d].second] = mod.EmitExtract(db, res, d);
                     }
@@ -338,10 +369,10 @@ Status LiftRdna2ToDxil(
                 const uint32_t slot = static_cast<uint32_t>(img->rsrc.code >> 2);
                 record_binding(4u, 2u, slot);  // Texture2D SRV
                 const dxil::V h = mod.EmitCall(
-                    db, create_handle_fn, {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                    db, ensure_create_handle(), {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
                 const dxil::V c0 = img->addr.empty() ? mod.I32(0) : read_op(db, inst, img->addr[0]);
                 const dxil::V res = mod.EmitCall(
-                    db, tex_load_fn,
+                    db, ensure_tex_load(),
                     {mod.I32(66), h, mod.I32(0), c0, mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0)});
                 for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
                     const dxil::V f = mod.EmitExtract(db, res, d);
@@ -476,10 +507,10 @@ Status LiftRdna2ToDxil(
         }
     }
 
-    // Minimal DXIL module metadata
+    // ---- DXIL module metadata ----
     const dxil::Md ver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(0))});
     mod.NamedMd("dx.version", {ver});
-    const dxil::Md valver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(6))});
+    const dxil::Md valver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(8))});
     mod.NamedMd("dx.valver", {valver});
     const dxil::Md sm = mod.MdNode({
         mod.MdStr(ShaderModelTag(program.stage)),
@@ -487,14 +518,234 @@ Status LiftRdna2ToDxil(
         mod.MdValue(mod.I32(0)),
     });
     mod.NamedMd("dx.shaderModel", {sm});
+
+    // Helper to create an i32 metadata value.
+    auto md_i32 = [&](uint32_t v) -> dxil::Md { return mod.MdValue(mod.I32(v)); };
+    // Helper to create an i8 metadata value.
+    auto md_i8 = [&](uint8_t v) -> dxil::Md { return mod.MdValue(mod.I8(v)); };
+    // Helper to create a bool metadata value.
+    auto md_bool = [&](bool v) -> dxil::Md { return mod.MdValue(mod.Bool(v)); };
+    const dxil::Md empty_str = mod.MdStr("");
+
+    // ---- dx.resources ----
+    // Group bindings by resource class and assign per-class record ids.
+    // Class mapping: psv_kind 4→SRV(0), 7→UAV(1), 2→CBV(2), 1→Sampler(3).
+    struct ResRec {
+        uint32_t cls;       // 0=SRV, 1=UAV, 2=CBV, 3=Sampler
+        uint32_t psv_kind;  // original PSV kind for PSV0 binding output
+        uint32_t dxil_kind; // ResourceKind (shape)
+        uint32_t reg;       // lower bound (register)
+        uint32_t id;        // position within its class list
+    };
+    std::vector<ResRec> res_recs;
+    uint32_t next_cls_id[4] = {0, 0, 0, 0};
+    auto psv_to_cls = [](uint32_t pk) -> uint32_t {
+        switch (pk) {
+            case 4u: return 0u;  // SRV
+            case 7u: return 1u;  // UAV
+            case 2u: return 2u;  // CBV
+            case 1u: return 3u;  // Sampler
+            default: return 0u;
+        }
+    };
+    for (const auto& b : bindings) {
+        const uint32_t cls = psv_to_cls(b.kind);
+        // Deduplicate by (class, register).
+        bool found = false;
+        for (const auto& r : res_recs) {
+            if (r.cls == cls && r.reg == b.reg) { found = true; break; }
+        }
+        if (!found) {
+            res_recs.push_back({cls, b.kind, b.dxil_kind, b.reg, next_cls_id[cls]++});
+        }
+    }
+
+    // Build per-class resource record lists.
+    // SRV record: [id, var, name, space, lower, range, shape, sampleCount, tags]
+    // UAV record: [id, var, name, space, lower, range, shape, coherent, counter, rasterOrdered, tags]
+    // CBV record: [id, var, name, space, lower, range, sizeInBytes, tags]
+    // Sampler:    [id, var, name, space, lower, range, kind, tags]
+    auto build_class_list = [&](uint32_t cls) -> std::optional<dxil::Md> {
+        std::vector<std::optional<dxil::Md>> records;
+        for (const auto& r : res_recs) {
+            if (r.cls != cls) continue;
+            // Variable: undef pointer to a named struct type.
+            dxil::Ty struct_ty;
+            switch (cls) {
+                case 0u:  // SRV
+                    if (r.dxil_kind == 2u) {
+                        struct_ty = mod.NamedStruct("struct.Texture2D", {i32_t});
+                    } else {
+                        struct_ty = mod.NamedStruct("struct.ByteAddressBuffer", {i32_t});
+                    }
+                    break;
+                case 1u:  // UAV
+                    struct_ty = mod.NamedStruct("struct.RWByteAddressBuffer", {i32_t});
+                    break;
+                case 2u:  // CBV
+                    struct_ty = mod.NamedStruct("struct.ConstantBuffer", {i32_t});
+                    break;
+                case 3u:  // Sampler
+                    struct_ty = mod.NamedStruct("struct.SamplerState", {i32_t});
+                    break;
+                default:
+                    struct_ty = mod.NamedStruct("struct.Resource", {i32_t});
+                    break;
+            }
+            const dxil::Ty ptr_ty = mod.Ptr(struct_ty);
+            const dxil::V undef_var = mod.Undef(ptr_ty);
+            const dxil::Md var_md = mod.MdValue(undef_var);
+
+            if (cls == 0u) {
+                // SRV: [id, var, name, space, lower, range, shape, sampleCount, tags]
+                std::optional<dxil::Md> tags = std::nullopt;
+                if (r.dxil_kind == 2u) {
+                    // Texture2D: tag 0 (ElementType) = 9 (f32)
+                    tags = mod.MdNode({md_i32(0), md_i32(9)});
+                }
+                records.push_back(mod.MdNode({
+                    md_i32(r.id), var_md, empty_str,
+                    md_i32(0), md_i32(r.reg), md_i32(1),
+                    md_i32(r.dxil_kind), md_i32(0), tags,
+                }));
+            } else if (cls == 1u) {
+                // UAV: [id, var, name, space, lower, range, shape, coherent, counter, rasterOrdered, tags]
+                records.push_back(mod.MdNode({
+                    md_i32(r.id), var_md, empty_str,
+                    md_i32(0), md_i32(r.reg), md_i32(1),
+                    md_i32(r.dxil_kind), md_bool(false), md_bool(false), md_bool(false),
+                    std::nullopt,
+                }));
+            } else if (cls == 2u) {
+                // CBV: [id, var, name, space, lower, range, sizeInBytes, tags]
+                // Use 65536 as a safe upper bound for cbuffer size.
+                records.push_back(mod.MdNode({
+                    md_i32(r.id), var_md, empty_str,
+                    md_i32(0), md_i32(r.reg), md_i32(1),
+                    md_i32(65536), std::nullopt,
+                }));
+            } else {
+                // Sampler: [id, var, name, space, lower, range, kind, tags]
+                records.push_back(mod.MdNode({
+                    md_i32(r.id), var_md, empty_str,
+                    md_i32(0), md_i32(r.reg), md_i32(1),
+                    md_i32(0), std::nullopt,
+                }));
+            }
+        }
+        if (records.empty()) return std::nullopt;
+        return mod.MdNode(std::move(records));
+    };
+
+    const auto srvs = build_class_list(0);
+    const auto uavs = build_class_list(1);
+    const auto cbvs = build_class_list(2);
+    const auto samplers = build_class_list(3);
+    const dxil::Md res_node = mod.MdNode({srvs, uavs, cbvs, samplers});
+    mod.NamedMd("dx.resources", {res_node});
+
+    // ---- Signature metadata ----
+    // Element format: [id, name, comp(i8), kind(i8), indices, interp(i8),
+    //                  rows(i32=1), cols(i8), row(i32 or -1), col(i8 or 255), usage]
+    auto build_sig_md = [&](const std::vector<dxil::SigElement>& elems) -> std::optional<dxil::Md> {
+        if (elems.empty()) return std::nullopt;
+        std::vector<std::optional<dxil::Md>> list;
+        for (size_t i = 0; i < elems.size(); ++i) {
+            const auto& e = elems[i];
+            const dxil::Md idx_node = mod.MdNode({md_i32(e.index)});
+            std::optional<dxil::Md> usage_md = std::nullopt;
+            if (e.usage != 0) {
+                usage_md = mod.MdNode({md_i32(3), md_i32(static_cast<uint32_t>(e.usage))});
+            }
+            list.push_back(mod.MdNode({
+                md_i32(static_cast<uint32_t>(i)),
+                mod.MdStr(e.name),
+                md_i8(e.comp),
+                md_i8(e.kind),
+                idx_node,
+                md_i8(e.interp),
+                md_i32(1),  // rows
+                md_i8(e.cols),
+                md_i32(e.row.value_or(UINT32_MAX)),
+                md_i8(e.row.has_value() ? e.col : 0xFFu),
+                usage_md,
+            }));
+        }
+        return mod.MdNode(std::move(list));
+    };
+
+    const bool is_graphics = (program.stage != HwStage::Cs);
+    const auto ins_md = build_sig_md({});  // no inputs currently
+    const auto outs_md = build_sig_md(outputs);
+    std::optional<dxil::Md> sigs_md = std::nullopt;
+    if (is_graphics) {
+        sigs_md = mod.MdNode({ins_md, outs_md, std::nullopt});
+    }
+
+    // ---- Entry properties ----
+    std::vector<std::optional<dxil::Md>> prop_entries;
+    if (program.stage == HwStage::Cs) {
+        // Tag 4: thread group size [x, y, z]
+        prop_entries.push_back(md_i32(4));
+        prop_entries.push_back(mod.MdNode({
+            md_i32(program.threads[0]),
+            md_i32(program.threads[1]),
+            md_i32(program.threads[2]),
+        }));
+        // Tag 11: wave size (only for compute shaders per DXIL spec)
+        prop_entries.push_back(md_i32(11));
+        prop_entries.push_back(mod.MdNode({md_i32(program.wave64 ? 64u : 32u)}));
+    }
+    std::optional<dxil::Md> props_md = std::nullopt;
+    if (!prop_entries.empty()) {
+        props_md = mod.MdNode(std::move(prop_entries));
+    }
+
+    // ---- dx.viewIdState (graphics only) ----
+    if (is_graphics) {
+        // Compute scalar counts matching mandy's approach.
+        auto count_scalars = [](const std::vector<dxil::SigElement>& els) -> uint32_t {
+            uint32_t m = 0;
+            for (const auto& e : els) {
+                if (e.row.has_value()) {
+                    m = std::max(m, *e.row * 4u + static_cast<uint32_t>(e.col + e.cols));
+                }
+            }
+            return m;
+        };
+        const uint32_t ni = count_scalars({});
+        const uint32_t no = count_scalars(outputs);
+        std::vector<uint32_t> view_vals = {ni, no};
+        // Dependency masks: ni rows × ceil(no/32) words each.
+        const uint32_t per = (no > 0) ? ((no + 31u) / 32u) : 0u;
+        for (uint32_t i = 0; i < ni; ++i) {
+            for (uint32_t k = 0; k < per; ++k) {
+                const uint32_t bits = std::min<uint32_t>(no - 32u * k, 32u);
+                view_vals.push_back(bits == 32u ? UINT32_MAX : ((1u << bits) - 1u));
+            }
+        }
+        const dxil::Ty arr_ty = mod.Array(static_cast<uint32_t>(view_vals.size()), i32_t);
+        std::vector<dxil::V> arr_elems;
+        arr_elems.reserve(view_vals.size());
+        for (uint32_t v : view_vals) arr_elems.push_back(mod.I32(v));
+        const dxil::V arr_val = mod.Aggregate(arr_ty, arr_elems);
+        const dxil::Md view_node = mod.MdNode({mod.MdValue(arr_val)});
+        mod.NamedMd("dx.viewIdState", {view_node});
+    }
+
+    // ---- dx.entryPoints ----
     const dxil::Md entry = mod.MdNode({
         mod.MdValue(main_fn),
         mod.MdStr("main"),
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
+        sigs_md,
+        res_node,
+        props_md,
     });
     mod.NamedMd("dx.entryPoints", {entry});
+
+    // ---- llvm.ident ----
+    const dxil::Md ident = mod.MdNode({mod.MdStr("blackwall")});
+    mod.NamedMd("llvm.ident", {ident});
 
     const std::vector<uint8_t> bitcode = mod.Write();
     const std::vector<uint8_t> dxil_chunk =
@@ -503,12 +754,33 @@ Status LiftRdna2ToDxil(
     const std::vector<uint8_t> isg1 = dxil::BuildSignaturePart({}, true);
     const std::vector<uint8_t> osg1 = dxil::BuildSignaturePart(outputs, false);
 
+    // Sort PSV0 bindings by class order: CBV(2), Sampler(1), SRV(4), UAV(7).
+    // This matches the DxilModule internal ordering that the validator expects.
+    std::vector<dxil::PsvBinding> sorted_bindings = bindings;
+    auto psv_sort_key = [](uint32_t kind) -> uint32_t {
+        switch (kind) {
+            case 2u: return 0u;  // CBV first
+            case 1u: return 1u;  // Sampler second
+            case 4u: return 2u;  // SRV third
+            case 7u: return 3u;  // UAV last
+            default: return 4u;
+        }
+    };
+    std::stable_sort(sorted_bindings.begin(), sorted_bindings.end(),
+                     [&](const dxil::PsvBinding& a, const dxil::PsvBinding& b) {
+                         return psv_sort_key(a.kind) < psv_sort_key(b.kind);
+                     });
+
     dxil::PsvInfo psv_info{};
     psv_info.stage = PsvStageForHwStage(program.stage);
     psv_info.outputs = outputs;
-    psv_info.bindings = bindings;
-    psv_info.threads = program.threads;
-    psv_info.wave_size = program.wave64 ? 64u : 32u;
+    psv_info.bindings = sorted_bindings;
+    psv_info.entry_name = "main";
+    // Only set threads and wave_size in PSV0 for compute shaders to match DXIL entry properties.
+    if (program.stage == HwStage::Cs) {
+        psv_info.threads = program.threads;
+        psv_info.wave_size = program.wave64 ? 64u : 32u;
+    }
     const std::vector<uint8_t> psv0 = dxil::BuildPsv0Part(psv_info);
 
     out_dxbc = dxil::BuildDxbcContainer({

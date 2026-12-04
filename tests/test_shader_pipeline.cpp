@@ -4,6 +4,7 @@
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/rdna2_ir.h"
 #include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/dxil_validator.h"
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
         if (!(cond)) {                                                          \
@@ -665,6 +666,56 @@ int main() {
         SX_CHECK(pc_info.shader_model_major == 6 && pc_info.shader_model_minor == 0);
         SX_CHECK(pc_info.chunk_count == 5);
         SX_CHECK(pc_info.output_param_count == 1);
+    }
+
+    // 12. Tier 3 Stage 5B: dx.resources metadata + DXIL validator acceptance
+    {
+        using namespace blackwall::dxil;
+        // Verify that BitcodeModule reports named metadata correctly.
+        {
+            BitcodeModule mod;
+            SX_CHECK(!mod.HasNamedMd("dx.resources"));
+            const dxil::Ty void_t = mod.Void();
+            const dxil::Ty main_ty = mod.FuncTy(void_t, {});
+            (void)mod.Ptr(main_ty);
+            const dxil::V main_fn = mod.Function("main", main_ty, dxil::Attr::NoUnwind, true);
+            (void)main_fn;
+            const size_t entry = mod.NewBlock();
+            mod.Terminate(entry, dxil::Term::Ret());
+            mod.NamedMd("dx.resources", {mod.MdNode({})});
+            SX_CHECK(mod.HasNamedMd("dx.resources"));
+            SX_CHECK(!mod.HasNamedMd("dx.nonexistent"));
+        }
+
+        // Lift the same RDNA2 snippet as test 11 and validate with dxil.dll.
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        std::vector<uint8_t> rcode;
+        push_u32(rcode, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);   // v_mov_b32 v0, 1.0f
+        push_u32(rcode, (0x35u << 26) | (0x14Bu << 16) | 1u);             // v_fma_f32 v1
+        push_u32(rcode, (256u << 18) | (8u << 9) | 256u);                 // v0, s8, v0
+        push_u32(rcode, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);  // exp mrt0, v1
+        push_u32(rcode, 1u);                                              // src0 = v1
+        push_u32(rcode, (0x17Fu << 23) | (1u << 16));                     // s_endpgm
+
+        std::vector<uint8_t> xs2 = {'X', 'S', '2', '\0'};
+        xs2.insert(xs2.end(), rcode.begin(), rcode.end());
+
+        blackwall::ShaderTranslationResult lifted{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(xs2, lifted).ok());
+        SX_CHECK(lifted.pc_bytecode.size() >= 32);
+
+        // Validate with dxil.dll if available.
+        DxilValidationResult vr = ValidateDxbcContainer(lifted.pc_bytecode);
+        if (!vr.available) {
+            std::cout << "[SKIP] dxil.dll not found (" << vr.error << ")\n";
+        } else {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] DXIL validation error: " << vr.error << "\n";
+            }
+            SX_CHECK(vr.passed);
+        }
     }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
