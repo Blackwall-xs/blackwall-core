@@ -16,6 +16,7 @@
     } while (0)
 
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -758,6 +759,14 @@ int main() {
         blackwall::ShaderModuleInfo info{};
         SX_CHECK(blackwall::InspectShaderContainer(dxbc, info).ok());
         SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor >= 5);
+        // The acceleration structure's view declares the u32 element type
+        // dxil.dll requires of it, so the ray-traversal intrinsics are the
+        // only thing this module still needs (their names and opcodes are the
+        // next task); the resource declaration itself is accepted.
+        blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (vr.available) {
+            SX_CHECK(vr.error.find("Invalid resource return type") == std::string::npos);
+        }
     }
 
     // 14. Tier 3 Batch 1A/1B: Extended Scalar & Vector ALU opcodes + dxil.dll validation
