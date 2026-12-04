@@ -7,6 +7,9 @@
 #if defined(_WIN32)
 #  include <windows.h>
 #  include <immintrin.h>
+#  if defined(_MSC_VER)
+#    include <intrin.h>
+#  endif
 #endif
 
 namespace blackwall::console_insn {
@@ -44,10 +47,154 @@ std::optional<size_t> ModRmLength(const uint8_t* b, size_t avail) {
 }
 
 std::atomic<uint64_t> g_emulated_count{0};
+std::atomic<uint64_t> g_patched_count{0};
 
 #if defined(_WIN32)
 std::mutex g_veh_mutex;
+std::mutex g_patch_mutex;
 void* g_veh_handle = nullptr;
+
+uintptr_t g_stub_pool = 0;
+size_t g_stub_used = 0;
+constexpr size_t kStubPoolBytes = 64u * 1024u;
+
+bool EncodeJumpRel32(uintptr_t from, uintptr_t to, uint8_t out_jmp[5]) {
+    const int64_t diff = static_cast<int64_t>(to) - (static_cast<int64_t>(from) + 5ll);
+    if (diff < INT32_MIN || diff > INT32_MAX) return false;
+    const int32_t rel = static_cast<int32_t>(diff);
+    out_jmp[0] = 0xE9u;
+    std::memcpy(out_jmp + 1, &rel, 4);
+    return true;
+}
+
+uintptr_t AllocNearStubPool(uintptr_t near_addr) {
+    const uintptr_t base = near_addr & ~static_cast<uintptr_t>(0xFFFFu);
+    for (uintptr_t d = 0x100000u; d < 0x70000000u; d += 0x100000u) {
+        if (base > d) {
+            void* p = VirtualAlloc(reinterpret_cast<void*>(base - d), kStubPoolBytes,
+                                   MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            if (p) return reinterpret_cast<uintptr_t>(p);
+        }
+        if (base + d > base) {
+            void* p = VirtualAlloc(reinterpret_cast<void*>(base + d), kStubPoolBytes,
+                                   MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            if (p) return reinterpret_cast<uintptr_t>(p);
+        }
+    }
+    return 0;
+}
+
+bool AtomicPatchCode(uintptr_t at, const uint8_t* expected, const uint8_t* patch, size_t n) {
+    const uintptr_t off = at & 15u;
+    if (off + n > 16u || n == 0 || n > 16u) return false;
+    std::lock_guard<std::mutex> lock(g_patch_mutex);
+    uintptr_t word_addr = at & ~static_cast<uintptr_t>(15u);
+    DWORD old_prot = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(word_addr), 16u, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        return false;
+    }
+    bool done = false;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(__x86_64__))
+    alignas(16) int64_t cur[2] = {};
+    std::memcpy(cur, reinterpret_cast<const void*>(word_addr), 16u);
+    for (int tries = 0; tries < 8; ++tries) {
+        uint8_t bytes[16] = {};
+        std::memcpy(bytes, cur, 16u);
+        if (std::memcmp(bytes + off, patch, n) == 0) {
+            done = true;
+            break;
+        }
+        if (std::memcmp(bytes + off, expected, n) != 0) {
+            break;
+        }
+        std::memcpy(bytes + off, patch, n);
+        int64_t next[2] = {};
+        std::memcpy(next, bytes, 16u);
+        if (_InterlockedCompareExchange128(reinterpret_cast<volatile long long*>(word_addr),
+                                            next[1], next[0], reinterpret_cast<long long*>(cur))) {
+            done = true;
+            break;
+        }
+    }
+#else
+    uint8_t* ptr = reinterpret_cast<uint8_t*>(at);
+    if (std::memcmp(ptr, expected, n) == 0) {
+        std::memcpy(ptr, patch, n);
+        done = true;
+    }
+#endif
+    VirtualProtect(reinterpret_cast<void*>(word_addr), 16u, old_prot, &old_prot);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(word_addr), 16u);
+    if (done) g_patched_count.fetch_add(1, std::memory_order_relaxed);
+    return done;
+}
+
+bool TryPatchClzeroLoop(uintptr_t rip, const uint8_t* code12) {
+    if ((rip & 15u) + 5u > 16u) return false;
+    const uint8_t cmp[3] = {code12[7], code12[8], code12[9]};
+    if ((cmp[0] != 0x48u && cmp[0] != 0x4Cu) || cmp[1] != 0x39u ||
+        (cmp[2] & 0xC7u) != 0xC0u || (cmp[0] == 0x48u && cmp[2] == 0xC0u)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_patch_mutex);
+    if (!g_stub_pool) {
+        g_stub_pool = AllocNearStubPool(rip);
+        g_stub_used = 0;
+    }
+    if (!g_stub_pool) return false;
+
+    const uintptr_t stub = g_stub_pool + g_stub_used;
+    uint8_t body[128] = {};
+    size_t len = 0;
+    auto push = [&](std::initializer_list<uint8_t> bs) {
+        for (uint8_t b : bs) body[len++] = b;
+    };
+    push({0x51u, 0x48u, 0x89u, 0xC1u, 0x48u, 0x83u, 0xE1u, 0xC0u});  // push rcx; mov rcx, rax; and rcx, -64
+    for (uint8_t k = 0; k < 8u; ++k) {
+        push({0x48u, 0xC7u, 0x41u, static_cast<uint8_t>(k * 8u), 0u, 0u, 0u, 0u});
+    }
+    push({0x59u, 0x48u, 0x83u, 0xC0u, 0x40u});  // pop rcx; add rax, 0x40
+    push({cmp[0], cmp[1], cmp[2]});             // cmp rax, <end_reg>
+    const int8_t back = static_cast<int8_t>(-static_cast<int>(len + 2u));
+    push({0x72u, static_cast<uint8_t>(back)});  // jb start
+    uint8_t jmp_back[5] = {};
+    if (!EncodeJumpRel32(stub + len, rip + 12u, jmp_back)) return false;
+    for (uint8_t b : jmp_back) body[len++] = b;
+
+    if (g_stub_used + len > kStubPoolBytes) return false;
+    uint8_t jmp_to_stub[5] = {};
+    if (!EncodeJumpRel32(rip, stub, jmp_to_stub)) return false;
+
+    std::memcpy(reinterpret_cast<void*>(stub), body, len);
+    g_stub_used += (len + 15u) & ~static_cast<size_t>(15u);
+
+    // Release g_patch_mutex temporarily? No, avoid deadlock by calling AtomicPatchCode-like body inline:
+    uintptr_t word_addr = rip & ~static_cast<uintptr_t>(15u);
+    DWORD old_prot = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(word_addr), 16u, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        return false;
+    }
+    bool patched = false;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(__x86_64__))
+    const uintptr_t off = rip & 15u;
+    alignas(16) int64_t cur[2] = {};
+    std::memcpy(cur, reinterpret_cast<const void*>(word_addr), 16u);
+    uint8_t bytes[16] = {};
+    std::memcpy(bytes, cur, 16u);
+    if (std::memcmp(bytes + off, code12, 5u) == 0) {
+        std::memcpy(bytes + off, jmp_to_stub, 5u);
+        int64_t next[2] = {};
+        std::memcpy(next, bytes, 16u);
+        patched = _InterlockedCompareExchange128(
+            reinterpret_cast<volatile long long*>(word_addr),
+            next[1], next[0], reinterpret_cast<long long*>(cur)) != 0;
+    }
+#endif
+    VirtualProtect(reinterpret_cast<void*>(word_addr), 16u, old_prot, &old_prot);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(word_addr), 16u);
+    if (patched) g_patched_count.fetch_add(1, std::memory_order_relaxed);
+    return patched;
+}
 
 bool IsReadable(uintptr_t va, size_t bytes) {
     if (va + bytes < va) return false;
@@ -126,14 +273,30 @@ LONG WINAPI ConsoleInsnVeh(PEXCEPTION_POINTERS info) {
         &ctx->R12, &ctx->R13, &ctx->R14, &ctx->R15,
     };
 
+    const uint8_t* code_ptr = reinterpret_cast<const uint8_t*>(rip);
     switch (decoded->kind) {
-        case Kind::Clwb:
-            // Host memory is cache-coherent; skip CLWB.
+        case Kind::Clwb: {
+            // Host memory is cache-coherent; patch CLWB to NOPs so it never faults again.
+            if (decoded->length <= 16u) {
+                uint8_t nops[16] = {};
+                std::memset(nops, 0x90, decoded->length);
+                AtomicPatchCode(rip, code_ptr, nops, decoded->length);
+            }
             break;
+        }
         case Kind::Monitorx:
-        case Kind::Mwaitx:
+        case Kind::Mwaitx: {
+            if (decoded->length == 3u) {
+                const uint8_t patch[3] = {
+                    decoded->kind == Kind::Monitorx ? uint8_t{0x0Fu} : uint8_t{0xF3u},
+                    decoded->kind == Kind::Monitorx ? uint8_t{0x1Fu} : uint8_t{0x90u},
+                    decoded->kind == Kind::Monitorx ? uint8_t{0x00u} : uint8_t{0x90u},
+                };
+                AtomicPatchCode(rip, code_ptr, patch, 3u);
+            }
             _mm_pause();
             break;
+        }
         case Kind::Clzero: {
             const uintptr_t raw = decoded->addr_size_32
                                       ? static_cast<uintptr_t>(ctx->Rax & 0xFFFFFFFFull)
@@ -147,6 +310,9 @@ LONG WINAPI ConsoleInsnVeh(PEXCEPTION_POINTERS info) {
             break;
         }
         case Kind::ClzeroLoop: {
+            if (decoded->length == 12u) {
+                TryPatchClzeroLoop(rip, code_ptr);
+            }
             const uintptr_t start = static_cast<uintptr_t>(ctx->Rax);
             const uintptr_t end = static_cast<uintptr_t>(*gprs[decoded->reg & 15u]);
             const size_t wanted = (end > start) ? ((end - start + 63u) / 64u) : 1u;
@@ -437,6 +603,10 @@ void RemoveVectoredHandler() {
 
 uint64_t EmulatedInstructionCount() {
     return g_emulated_count.load(std::memory_order_relaxed);
+}
+
+uint64_t PatchedSiteCount() {
+    return g_patched_count.load(std::memory_order_relaxed);
 }
 
 }  // namespace blackwall::console_insn

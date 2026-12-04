@@ -16,7 +16,7 @@
 | ![Concept Destruction main menu running in Blackwall](docs/image_00_01.png) | ![Concept Destruction gameplay running in Blackwall](docs/image_00_02.png) |
 | Uncapped (`--fcap 0`): 1082 avg / 1189 max / 264 min FPS | Uncapped (`--fcap 0`): 188 avg / 247 max / 91 min FPS |
 
-**Emulator Coverage:** `77.9%` (377 of 484 tracked items across real-title & Tier 1–3 milestones) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `365` · **Tests:** `28/28` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Emulator Coverage:** `78.3%` (379 of 484 tracked items across real-title & Tier 1–3 milestones) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `365` · **Tests:** `28/28` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -33,7 +33,7 @@
 | **DirectStorage & XVD** | `Storage` | `23 of 28` | `82%` | 22 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), basic BCPack & SXCR (full rANS BCPack & streaming page-fault tracking remain) |
 | **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `52 of 64` | `81%` | 51 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; real-title verified on Concept Destruction & Unicorn Overlord (many AAA Xbox slots remain) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `22 of 36` | `61%` | 12 Bink2Scarlett + 10 FidelityFX exports; KB2 Y420/Y42A/YRLE->RGBA8 & CPU+GPU D3D12 compute FSR EASU+RCAS (full Bink 2.2 DCT/wavelet & FSR 2/3 temporal remain) |
-| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `8 of 24` | `33%` | Stages 1–5B complete: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dxil.dll validation, 34 lowered opcodes (~436 GFX10/RDNA2 opcodes remain for AAA) |
+| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `10 of 24` | `42%` | Stages 1–5B complete + Batch 1A/1B ALU: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6), 112 lowered opcodes (~361 remain for AAA) |
 | **Retail XVC/XVD Crypto** | `Storage` | `4 of 12` | `33%` | AES-128-CBC 4 KB page decryption (SetContentKey) & SHA-256 verification for caller-supplied CIKs (retail key/license acquisition is intentionally out of scope) |
 | **Live Xbox Services (XSAPI / WinRT)** | `Platform` | `6 of 20` | `30%` | 21 offline HLE exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); no live Xbox Live auth, matchmaking, or full WinRT activation factories |
 | **Vulkan / Cross-Platform Backend** | `Graphics` | `6 of 20` | `30%` | Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, VkDevice/queue/buffer round-trip, d3d12_xs dispatch bridge (full D3D12.X->Vulkan raster/compute/swapchain renderer not yet wired) |

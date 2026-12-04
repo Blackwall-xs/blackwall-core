@@ -48,5 +48,6 @@ uint64_t EvalInsertq(uint64_t dst, uint64_t src, uint8_t len, uint8_t idx);
 bool InstallVectoredHandler();
 void RemoveVectoredHandler();
 uint64_t EmulatedInstructionCount();
+uint64_t PatchedSiteCount();
 
 }  // namespace blackwall::console_insn

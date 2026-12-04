@@ -739,7 +739,48 @@ int main() {
         SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
         blackwall::ShaderModuleInfo info{};
         SX_CHECK(blackwall::InspectShaderContainer(dxbc, info).ok());
-        SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor == 5);
+        SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor >= 5);
+    }
+
+    // 14. Tier 3 Batch 1A/1B: Extended Scalar & Vector ALU opcodes + dxil.dll validation
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        blackwall::rdna2::NativeProgram prog{};
+        prog.stage = blackwall::rdna2::HwStage::Cs;
+        prog.threads = {64u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 8;
+        prog.sgprs = 8;
+        // SOP2 s_lshl_b32 s0, s0, 2 (op=0x1E at bits 29:23, sdst=0 at 22:16, ssrc1=130(2) at 15:8, ssrc0=0 at 7:0)
+        push_u32(prog.code, (2u << 30) | (0x1Eu << 23) | (0u << 16) | (130u << 8) | 0u);
+        // SOP2 s_min_u32 s1, s0, 16 (op=0x07, sdst=1, ssrc1=144(16), ssrc0=0)
+        push_u32(prog.code, (2u << 30) | (0x07u << 23) | (1u << 16) | (144u << 8) | 0u);
+        // SOPP s_barrier (0x17F<<23 | 0xA<<16)
+        push_u32(prog.code, (0x17Fu << 23) | (0x0Au << 16));
+        // VOP1 v_cvt_f32_i32 v0, s1 (0x3F<<25 | vdst=0<<17 | op=5<<9 | src0=1)
+        push_u32(prog.code, (0x3Fu << 25) | (0u << 17) | (5u << 9) | 1u);
+        // VOP1 v_sqrt_f32 v1, v0 (0x3F<<25 | vdst=1<<17 | op=0x33<<9 | src0=0x100)
+        push_u32(prog.code, (0x3Fu << 25) | (1u << 17) | (0x33u << 9) | 0x100u);
+        // VOP1 v_floor_f32 v2, v1 (0x3F<<25 | vdst=2<<17 | op=0x24<<9 | src0=0x101)
+        push_u32(prog.code, (0x3Fu << 25) | (2u << 17) | (0x24u << 9) | 0x101u);
+        // VOP2 v_min_f32 v3, v2, v1 (op=0x0F<<25 | vdst=3<<17 | vsrc1=1<<9 | src0=0x102)
+        push_u32(prog.code, (0x0Fu << 25) | (3u << 17) | (1u << 9) | 0x102u);
+        // VOP2 v_lshlrev_b32 v4, 2, v3 (op=0x1A<<25 | vdst=4<<17 | vsrc1=3<<9 | src0=130(2))
+        push_u32(prog.code, (0x1Au << 25) | (4u << 17) | (3u << 9) | 130u);
+        // SOPP s_endpgm
+        push_u32(prog.code, (0x17Fu << 23) | (1u << 16));
+
+        std::vector<uint8_t> dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+        blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (vr.available) {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] Batch 1A/1B DXIL validation error: " << vr.error << "\n";
+            }
+            SX_CHECK(vr.passed);
+        }
     }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";

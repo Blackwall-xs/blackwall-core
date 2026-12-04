@@ -402,11 +402,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="RDNA2 XS2 → DXIL Shader Lifter",
             short_name="XS2",
             category="Graphics",
-            implemented=8,
+            implemented=10,
             target=24,
             notes=(
-                "Stages 1–5B complete: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, "
-                "PSV0/ISG1/OSG1, dxil.dll validation, 34 lowered opcodes (~436 GFX10/RDNA2 opcodes remain for AAA)"
+                "Stages 1–5B complete + Batch 1A/1B ALU: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, "
+                "LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6), 112 lowered opcodes (~361 remain for AAA)"
             ),
         ),
         Subsystem(

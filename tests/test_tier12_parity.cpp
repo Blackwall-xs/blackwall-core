@@ -381,6 +381,44 @@ int main() {
 
 #if defined(_WIN32)
         CHECK(InstallVectoredHandler());
+        // Execute a real 12-byte CLZERO loop + RET in RWX memory to verify both
+        // native AMD execution and Intel VEH emulation + self-patching.
+        void* code_buf = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        void* zero_buf = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(code_buf != nullptr && zero_buf != nullptr);
+        std::memset(zero_buf, 0xAA, 256);
+        // Align code_buf + 16 so the 12-byte loop never crosses a 16-byte boundary
+        uint8_t* fn_bytes = static_cast<uint8_t*>(code_buf) + 16;
+        // void fn(void* start_rcx, void* end_rdx)
+        //   48 89 C8        mov rax, rcx
+        //   0F 01 FC        clzero
+        //   48 83 C0 40     add rax, 0x40
+        //   48 39 D0        cmp rax, rdx
+        //   72 F4           jb -12
+        //   C3              ret
+        const uint8_t prog[] = {
+            0x48, 0x89, 0xC8,
+            0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4,
+            0xC3,
+        };
+        std::memcpy(fn_bytes, prog, sizeof(prog));
+        FlushInstructionCache(GetCurrentProcess(), fn_bytes, sizeof(prog));
+        using ZeroLoopFn = void(*)(void*, void*);
+        auto zero_fn = reinterpret_cast<ZeroLoopFn>(fn_bytes);
+        zero_fn(zero_buf, static_cast<uint8_t*>(zero_buf) + 128);
+        for (int i = 0; i < 128; ++i) {
+            CHECK(static_cast<uint8_t*>(zero_buf)[i] == 0u);
+        }
+        CHECK(static_cast<uint8_t*>(zero_buf)[128] == 0xAAu);
+        // Run a second time to verify the patched stub (if VEH patched) also works!
+        std::memset(zero_buf, 0x55, 128);
+        zero_fn(zero_buf, static_cast<uint8_t*>(zero_buf) + 128);
+        for (int i = 0; i < 128; ++i) {
+            CHECK(static_cast<uint8_t*>(zero_buf)[i] == 0u);
+        }
+        (void)PatchedSiteCount();
+        VirtualFree(zero_buf, 0, MEM_RELEASE);
+        VirtualFree(code_buf, 0, MEM_RELEASE);
         RemoveVectoredHandler();
 #endif
     }

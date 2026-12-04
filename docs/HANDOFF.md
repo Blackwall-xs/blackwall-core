@@ -50,6 +50,8 @@ python tools/generate_status.py --build-dir build
 
 ## 4. Active Tier 3 Queue
 
+See [TIER3_PROGRESS.md](TIER3_PROGRESS.md) for the granular, file-by-file Tier 3 checklist and live opcode/module counts.
+
 | Priority | Subsystem | Next Concrete Task |
 | :--- | :--- | :--- |
 | **P0** | RDNA2 `XS2` → DXIL Lifter | Expand lowered GFX10/RDNA2 opcode coverage from 34 toward full `VOP1`/`VOP2`/`VOP3`/`SOP*`/`DS_*`/`MIMG` parity (~436 opcodes remaining) |
