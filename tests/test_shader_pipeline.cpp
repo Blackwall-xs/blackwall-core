@@ -16,6 +16,7 @@
     } while (0)
 
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -758,6 +759,14 @@ int main() {
         blackwall::ShaderModuleInfo info{};
         SX_CHECK(blackwall::InspectShaderContainer(dxbc, info).ok());
         SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor >= 5);
+        // The acceleration structure's view declares the u32 element type
+        // dxil.dll requires of it, so the ray-traversal intrinsics are the
+        // only thing this module still needs (their names and opcodes are the
+        // next task); the resource declaration itself is accepted.
+        blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (vr.available) {
+            SX_CHECK(vr.error.find("Invalid resource return type") == std::string::npos);
+        }
     }
 
     // 14. Tier 3 Batch 1A/1B: Extended Scalar & Vector ALU opcodes + dxil.dll validation
@@ -1204,6 +1213,65 @@ int main() {
                 }
                 SX_CHECK(vr.passed);
             }
+        }
+    }
+
+    // 23. Tier 3 Batch 1G: a compute shader names its resources with
+    //     `dx.op.createHandleFromBinding`, which shader model 6.6 requires (the
+    //     legacy `dx.op.createHandle` is refused there), so a compute program's
+    //     descriptor loads lower and validate
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_smem = [&](std::vector<uint8_t>& b, uint32_t op, uint32_t sdata,
+                             uint32_t sbase, uint32_t soffset, uint32_t offset) {
+            push_u32(b, (0x3Du << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+            push_u32(b, offset | (soffset << 25));
+        };
+        blackwall::rdna2::NativeProgram prog{};
+        prog.stage = blackwall::rdna2::HwStage::Cs;
+        prog.threads = {64u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 16;
+        prog.sgprs = 32;
+        prog.lds_bytes = 1024u;
+        // s_load_dwordx4 s[0:3], s[4:5], 0x10
+        push_smem(prog.code, 0x002u, 0u, 4u, 0x7Fu, 0x10u);
+        // s_load_dword s4, s[4:5], s6
+        push_smem(prog.code, 0x000u, 4u, 4u, 6u, 0u);
+        for (uint32_t i = 0; i < 5u; ++i) {
+            const uint32_t v = 8u + i;
+            // v_mov_b32 v<8+i>, s<i>
+            push_u32(prog.code, (0x3Fu << 25) | (v << 17) | (1u << 9) | i);
+            // ds_write_b32 addr=v0, data=v<8+i> (DS op=0x0D)
+            push_u32(prog.code, (0x36u << 26) | (0x0Du << 18));
+            push_u32(prog.code, (v << 8) | 0u);
+        }
+        // buffer_load_dword v12, v0, s[8:11], 0 offen (MUBUF op=0x00C)
+        push_u32(prog.code, (0x38u << 26) | (0x00Cu << 18) | (1u << 12));
+        push_u32(prog.code, (2u << 16) | (12u << 8) | 0u | (0x7Fu << 24));
+        // buffer_store_dword v12, v0, s[12:15], 0 offen (MUBUF op=0x01C)
+        push_u32(prog.code, (0x38u << 26) | (0x01Cu << 18) | (1u << 12));
+        push_u32(prog.code, (3u << 16) | (12u << 8) | 0u | (0x7Fu << 24));
+        // SOPP s_endpgm
+        push_u32(prog.code, (0x17Fu << 23) | (1u << 16));
+
+        std::vector<uint8_t> dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+        blackwall::ShaderModuleInfo info{};
+        SX_CHECK(blackwall::InspectShaderContainer(dxbc, info).ok());
+        SX_CHECK(info.shader_model_major == 6u && info.shader_model_minor >= 6u);
+        // dxil.dll is what proves the intrinsic names and their opcodes: a
+        // legacy `dx.op.createHandle` in a 6.6 module is refused outright, and
+        // so is any name or signature it does not know.
+        blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (vr.available) {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] Batch 1G compute handle DXIL validation error: " << vr.error
+                          << "\n";
+            }
+            SX_CHECK(vr.passed);
         }
     }
 
