@@ -783,6 +783,48 @@ int main() {
         }
     }
 
+    // 15. Tier 3 Batch 1C/1D: Wave/Cross-Lane + LDS (ds_*) opcodes + dxil.dll validation
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        blackwall::rdna2::NativeProgram prog{};
+        prog.stage = blackwall::rdna2::HwStage::Cs;
+        prog.threads = {64u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 8;
+        prog.sgprs = 8;
+        prog.lds_bytes = 4096u;
+        // VOP1 v_readfirstlane_b32 s0, v0 (0x3F<<25 | sdst=0<<17 | op=2<<9 | src0=0x100)
+        push_u32(prog.code, (0x3Fu << 25) | (0u << 17) | (2u << 9) | 0x100u);
+        // VOP1 v_ffbl_b32 v1, v0 (0x3F<<25 | vdst=1<<17 | op=0x3A<<9 | src0=0x100)
+        push_u32(prog.code, (0x3Fu << 25) | (1u << 17) | (0x3Au << 9) | 0x100u);
+        // VOP3 v_mbcnt_lo_u32_b32 v2, -1(193), 0(128) (0x35<<26 | op=0x365<<16 | vdst=2)
+        push_u32(prog.code, (0x35u << 26) | (0x365u << 16) | 2u);
+        push_u32(prog.code, (128u << 9) | 193u);
+        // DS ds_write_b32 addr=v2, data0=v1 (0x36<<26 | op=0x0D<<18 | offset1=0 | offset0=0)
+        push_u32(prog.code, (0x36u << 26) | (0x0Du << 18));
+        push_u32(prog.code, (1u << 8) | 2u);  // data0=v1, addr=v2
+        // DS ds_add_u32 addr=v2, data0=v1 (0x36<<26 | op=0x00<<18)
+        push_u32(prog.code, (0x36u << 26) | (0x00u << 18));
+        push_u32(prog.code, (1u << 8) | 2u);
+        // DS ds_read_b32 v3, addr=v2 (0x36<<26 | op=0x36<<18)
+        push_u32(prog.code, (0x36u << 26) | (0x36u << 18));
+        push_u32(prog.code, (3u << 24) | 2u);  // vdst=v3, addr=v2
+        // SOPP s_endpgm
+        push_u32(prog.code, (0x17Fu << 23) | (1u << 16));
+
+        std::vector<uint8_t> dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+        blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (vr.available) {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] Batch 1C/1D DXIL validation error: " << vr.error << "\n";
+            }
+            SX_CHECK(vr.passed);
+        }
+    }
+
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;
 }
