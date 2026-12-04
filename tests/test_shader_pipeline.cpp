@@ -1278,6 +1278,61 @@ int main() {
         }
     }
 
+    // 24. Tier 3 Batch 1G: `v_cmpx_*` writes the execution mask, so the compare
+    //     result reaches EXEC and, through it, the rest of the program
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        // A pixel shader that compares two constants with `v_cmpx_lt_f32`, copies
+        // EXEC's low dword out and writes it to an MRT: `true` when -1 < 0.
+        bool lifted_ok = true;
+        auto lift_exec_program = [&](bool true_compare) -> std::vector<uint8_t> {
+            blackwall::rdna2::NativeProgram prog{};
+            prog.stage = blackwall::rdna2::HwStage::Ps;
+            prog.threads = {1u, 1u, 1u};
+            prog.wave64 = false;
+            prog.vgprs = 8;
+            prog.sgprs = 32;
+            // v_mov_b32 v1, -1 (inline constant 193)
+            push_u32(prog.code, (0x3Fu << 25) | (1u << 17) | (1u << 9) | 193u);
+            // v_mov_b32 v2, 0 (inline constant 128)
+            push_u32(prog.code, (0x3Fu << 25) | (2u << 17) | (1u << 9) | 128u);
+            // v_cmpx_lt_f32 exec, v<true?1:2>, v<true?2:1> (VOPC op 0x011)
+            const uint32_t lhs = true_compare ? 1u : 2u;
+            const uint32_t rhs = true_compare ? 2u : 1u;
+            push_u32(prog.code, (0x3Eu << 25) | (0x011u << 17) | (rhs << 9) | (256u + lhs));
+            // s_mov_b32 s0, s126 (EXEC's low dword: SOP1 op 0x003)
+            push_u32(prog.code, (0b10u << 30) | (0x17Du << 23) | (0x003u << 8) | 126u);
+            // v_mov_b32 v0, s0
+            push_u32(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 0u);
+            // exp mrt0, v0, off, off, off done vm
+            push_u32(prog.code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);
+            push_u32(prog.code, 0u);
+            // SOPP s_endpgm
+            push_u32(prog.code, (0x17Fu << 23) | (1u << 16));
+
+            std::vector<uint8_t> dxbc;
+            if (!blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok()) lifted_ok = false;
+            return dxbc;
+        };
+        const std::vector<uint8_t> taken = lift_exec_program(true);
+        SX_CHECK(lifted_ok);
+        const std::vector<uint8_t> not_taken = lift_exec_program(false);
+        for (const std::vector<uint8_t>* m : {&taken, &not_taken}) {
+            blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(*m);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[FAIL] v_cmpx DXIL validation error: " << vr.error << std::endl;
+                }
+                SX_CHECK(vr.passed);
+            }
+        }
+        // The compare result has to reach the output: a lifter that dropped the
+        // mask would emit the same module for both comparisons.
+        SX_CHECK(taken != not_taken);
+    }
+
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;
 }
