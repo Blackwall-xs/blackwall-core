@@ -1088,27 +1088,16 @@ int main() {
         // dxil.dll takes the call only as `dx.op.sample.f32(texture, sampler,
         // four coordinates, three texel offsets, clamp)`: the texture first and
         // the sampler second, with the arity of the SM6 intrinsic.  Anything
-        // else is refused as "does not match an allowed overload signature",
-        // which is what this checks.  The sampler still reaches dxil.dll
-        // through `dx.op.createHandle`'s class 3, which this dxil.dll wants
-        // from `dx.op.createHandleFromBinding` instead (the sampler table is
-        // not reworked yet), so those two reports are the only ones allowed.
+        // else is refused as "does not match an allowed overload signature".
+        // The sampler's handle names its register and its PSV0 entry the view's
+        // typed class, so the call validates whole.
         blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxbc);
         if (vr.available) {
-            SX_CHECK(vr.error.find("does not match an allowed overload signature") ==
-                     std::string::npos);
             if (!vr.passed) {
-                const bool sampler_table_only =
-                    vr.error.find("sampler declared in default mode") != std::string::npos ||
-                    vr.error.find("Resource handle should returned by createHandle") !=
-                        std::string::npos;
-                if (!sampler_table_only) {
-                    std::cerr << "[FAIL] Batch 1E sample signature DXIL validation error: "
-                              << vr.error << "\n";
-                }
-                SX_CHECK(sampler_table_only);
-                std::cout << "[SKIP] sampler table (dxil.dll wants createHandleFromBinding)\n";
+                std::cerr << "[FAIL] Batch 1E sample signature DXIL validation error: " << vr.error
+                          << "\n";
             }
+            SX_CHECK(vr.passed);
         }
     }
 
