@@ -76,6 +76,49 @@ std::vector<uint8_t> FindDxbcChunk(const std::vector<uint8_t>& dxbc, const char*
     return {};
 }
 
+// The (res_type, register) pairs a container's PSV0 chunk lists, in order.  The
+// chunk states its runtime-info size first, then the resource binding count, the
+// stride of one entry and one entry per binding, so the record of a binding is
+// what the lowering recorded for it.
+std::vector<std::pair<uint32_t, uint32_t>> Psv0Bindings(const std::vector<uint8_t>& dxbc) {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    const std::vector<uint8_t> psv = FindDxbcChunk(dxbc, "PSV0");
+    if (psv.size() < 8u) return out;
+    uint32_t info_size = 0;
+    std::memcpy(&info_size, psv.data(), sizeof(info_size));
+    // The chunk opens with the size of the runtime info that follows it.
+    size_t at = 4u + static_cast<size_t>(info_size);
+    if (at + 4u > psv.size()) return out;
+    uint32_t count = 0;
+    std::memcpy(&count, psv.data() + at, sizeof(count));
+    at += 4u;
+    if (count == 0u) return out;
+    uint32_t stride = 0;
+    if (at + 4u > psv.size()) return out;
+    std::memcpy(&stride, psv.data() + at, sizeof(stride));
+    at += 4u;
+    if (stride < 12u) stride = 24u;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (at + 12u > psv.size()) break;
+        uint32_t res_type = 0;
+        uint32_t reg = 0;
+        std::memcpy(&res_type, psv.data() + at, sizeof(res_type));
+        std::memcpy(&reg, psv.data() + at + 8, sizeof(reg));
+        out.emplace_back(res_type, reg);
+        at += stride;
+    }
+    return out;
+}
+
+// Whether the container's PSV0 names a raw UAV at `reg`, which is how the
+// lowering satisfies a scratch (spill) access.
+bool HasRawUavBinding(const std::vector<uint8_t>& dxbc, uint32_t reg) {
+    for (const auto& [res_type, bound] : Psv0Bindings(dxbc)) {
+        if (res_type == 7u && bound == reg) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 int main() {
@@ -1528,6 +1571,115 @@ int main() {
         // for the ten of them), so an opcode that stopped lowering instead of
         // zeroing its destination would show up here.
         SX_CHECK(lifted.size() > control.size() + 300u);
+    }
+
+    // 27. Tier 3 Batch 1G+: register spill and reload.  The console keeps a
+    //     thread's spilled registers in its scratch space, which the lowering
+    //     reaches through one UAV raw buffer (the spill arena) at register 1,
+    //     the class sibling of the global-memory buffer at register 0.
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_smem = [&](std::vector<uint8_t>& b, uint32_t op, uint32_t sdata,
+                             uint32_t sbase, uint32_t soffset, uint32_t offset) {
+            push_u32(b, (0x3Du << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+            push_u32(b, offset | (soffset << 25));
+        };
+        // A FLAT-family access in the scratch segment (segment 1 in bits 14-15):
+        // `saddr` names the spill base, `vaddr` the per-thread byte offset and
+        // the immediate is the access's own constant offset.
+        auto push_scratch = [&](std::vector<uint8_t>& b, uint32_t op, uint32_t dst,
+                                uint32_t saddr, uint32_t data, uint32_t vaddr,
+                                uint32_t offset) {
+            push_u32(b, (0x37u << 26) | (1u << 14) | (op << 18) | (offset & 0xFFFu));
+            push_u32(b, (dst << 24) | (saddr << 16) | (data << 8) | vaddr);
+        };
+        const uint32_t kNullSoffset = 0x7Fu;
+        const uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
+
+        // (a) A compute shader that reloads a spilled dword, stores it back at
+        // another offset, reloads a vector of it and spills it wide: both the
+        // scalar and the vector forms of the scratch space are exercised, and
+        // every load feeds a store so none of them is dead.
+        {
+            blackwall::rdna2::NativeProgram prog{};
+            prog.stage = blackwall::rdna2::HwStage::Cs;
+            prog.threads = {64u, 1u, 1u};
+            prog.wave64 = false;
+            prog.vgprs = 8;
+            prog.sgprs = 32;
+            // s_scratch_load_dword s8, s[4:5], 0x10
+            push_smem(prog.code, 0x005u, 8u, 4u, kNullSoffset, 0x10u);
+            // v_mov_b32 v2, s8
+            push_u32(prog.code, (0x3Fu << 25) | (2u << 17) | (1u << 9) | 8u);
+            // scratch_store_dword v2, v0, s[4:5], 0x4
+            push_scratch(prog.code, 0x01Cu, 0u, 4u, 2u, 0u, 0x4u);
+            // scratch_load_dword v3, v0, s[4:5], 0x4
+            push_scratch(prog.code, 0x00Cu, 3u, 4u, 0u, 0u, 0x4u);
+            // scratch_store_dwordx2 v3, v0, s[4:5], 0x20
+            push_scratch(prog.code, 0x01Du, 0u, 4u, 3u, 0u, 0x20u);
+            // s_scratch_store_dwordx2 s[10:11], s[4:5], 0x40
+            push_smem(prog.code, 0x016u, 10u, 4u, kNullSoffset, 0x40u);
+            push_u32(prog.code, kEndpgm);
+
+            std::vector<uint8_t> dxbc;
+            SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+            SX_CHECK(dxbc.size() > 64u);
+            SX_CHECK(!FindDxbcChunk(dxbc, "DXIL").empty());
+            // The spill arena is a UAV of its own register, not the global
+            // memory buffer at register 0: a lowering that dropped these
+            // accesses records no binding at all.
+            SX_CHECK(HasRawUavBinding(dxbc, 1u));
+            SX_CHECK(!HasRawUavBinding(dxbc, 0u));
+            blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(dxbc);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[FAIL] scratch spill DXIL validation error: " << vr.error
+                              << "\n";
+                }
+                SX_CHECK(vr.passed);
+            }
+        }
+
+        // (b) A pixel shader whose spills are narrow: an unsigned byte and a
+        // signed short reload, a byte spill, and one of the console's
+        // 16-bit-packed forms, which stays at the conservative fallback and
+        // must not stop the module from validating.
+        {
+            blackwall::rdna2::NativeProgram prog{};
+            prog.stage = blackwall::rdna2::HwStage::Ps;
+            prog.threads = {1u, 1u, 1u};
+            prog.wave64 = false;
+            prog.vgprs = 8;
+            prog.sgprs = 32;
+            // scratch_load_ubyte v0, v0, s[4:5], 0x0
+            push_scratch(prog.code, 0x008u, 0u, 4u, 0u, 0u, 0x0u);
+            // scratch_load_sshort v1, v0, s[4:5], 0x2
+            push_scratch(prog.code, 0x00Bu, 1u, 4u, 0u, 0u, 0x2u);
+            // scratch_store_byte v0, v0, s[4:5], 0x1
+            push_scratch(prog.code, 0x018u, 0u, 4u, 0u, 0u, 0x1u);
+            // scratch_store_short_d16_hi v0, v0, s[4:5], 0x6 (fallback)
+            push_scratch(prog.code, 0x01Bu, 0u, 4u, 0u, 0u, 0x6u);
+            // exp mrt0, v0, v1, off, off done vm
+            push_u32(prog.code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x3u);
+            push_u32(prog.code, (1u << 8) | 0u);
+            push_u32(prog.code, kEndpgm);
+
+            std::vector<uint8_t> dxbc;
+            SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+            SX_CHECK(HasRawUavBinding(dxbc, 1u));
+            blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(dxbc);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[FAIL] scratch narrow-form DXIL validation error: " << vr.error
+                              << "\n";
+                }
+                SX_CHECK(vr.passed);
+            }
+        }
     }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";

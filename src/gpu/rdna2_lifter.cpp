@@ -1254,6 +1254,99 @@ Status LiftRdna2ToDxil(
         return out;
     };
 
+    // A raw-buffer dword store into the buffer `h` at byte `off`.  The mask
+    // picks the bytes the store writes and `align` is the least the console
+    // aligns the access to.  dxil.dll is exact about the two middle operands:
+    // a raw access carries no element offset (it must be undefined) while every
+    // value channel has to be defined, even the ones the mask does not select.
+    auto store_raw_dword = [&](size_t b, const dxil::V& h, const dxil::V& off,
+                               const dxil::V& val, uint8_t mask, uint32_t align) {
+        mod.EmitCall(b, ensure_raw_buf_store(),
+                     {mod.I32(140), h, off, mod.Undef(i32_t), val, mod.I32(0), mod.I32(0),
+                      mod.I32(0), mod.I8(mask), mod.I32(align)});
+    };
+
+    // The shape of a scratch (spill) access: the element it moves and how many
+    // dwords the access spans.
+    enum class ScratchShape { Dword, Ubyte, Sbyte, Ushort, Sshort };
+    auto scratch_shape = [](std::string_view op) {
+        ScratchShape shape = ScratchShape::Dword;
+        if (op.find("_ubyte") != std::string_view::npos) shape = ScratchShape::Ubyte;
+        else if (op.find("_sbyte") != std::string_view::npos) shape = ScratchShape::Sbyte;
+        else if (op.find("_ushort") != std::string_view::npos) shape = ScratchShape::Ushort;
+        else if (op.find("_sshort") != std::string_view::npos) shape = ScratchShape::Sshort;
+        uint32_t count = 1;
+        if (op.find("dwordx4") != std::string_view::npos) count = 4;
+        else if (op.find("dwordx3") != std::string_view::npos) count = 3;
+        else if (op.find("dwordx2") != std::string_view::npos) count = 2;
+        return std::pair{shape, count};
+    };
+
+    // Scratch (spill) memory is per-thread private space.  The lifted module
+    // reaches it through a UAV raw buffer, the spill arena, which the runtime
+    // binds at this register; the console's global memory takes register 0 of
+    // the same class.  A scratch access is the spill base the scalar address
+    // names plus the per-thread byte offset the vector address holds plus the
+    // immediate offset, and the console's pointers are 32 bits wide, so the
+    // low half of the base is the byte the access is at.
+    constexpr uint32_t kScratchSlot = 1u;
+    auto scratch_load = [&](const IrInst& inst, std::string_view op,
+                            const dxil::V& at) -> std::vector<dxil::V> {
+        record_binding(7u, 11u, kScratchSlot);  // UAV
+        const dxil::V h = make_handle(cur, 1u, kScratchSlot);
+        const auto [shape, count] = scratch_shape(op);
+        std::vector<dxil::V> vals = load_raw_dwords(cur, h, at, count);
+        const dxil::V byte = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
+        const dxil::V shift = mod.EmitBin(cur, dxil::Bin::Shl, byte, mod.I32(3u));
+        switch (shape) {
+            case ScratchShape::Ubyte:
+                vals = {mod.EmitBin(cur, dxil::Bin::LShr, vals[0], shift)};
+                break;
+            case ScratchShape::Sbyte: {
+                const dxil::V x = mod.EmitBin(cur, dxil::Bin::LShr, vals[0], shift);
+                const dxil::V t = mod.EmitBin(cur, dxil::Bin::Shl, x, mod.I32(24));
+                vals = {mod.EmitBin(cur, dxil::Bin::AShr, t, mod.I32(24))};
+                break;
+            }
+            case ScratchShape::Ushort: {
+                const dxil::V t = mod.EmitBin(cur, dxil::Bin::LShr, vals[0], shift);
+                vals = {mod.EmitBin(cur, dxil::Bin::And, t, mod.I32(0xFFFFu))};
+                break;
+            }
+            case ScratchShape::Sshort: {
+                const dxil::V t = mod.EmitBin(cur, dxil::Bin::LShr, vals[0], shift);
+                const dxil::V m = mod.EmitBin(cur, dxil::Bin::And, t, mod.I32(0xFFFFu));
+                const dxil::V s = mod.EmitBin(cur, dxil::Bin::Shl, m, mod.I32(16));
+                vals = {mod.EmitBin(cur, dxil::Bin::AShr, s, mod.I32(16))};
+                break;
+            }
+            case ScratchShape::Dword:
+                break;
+        }
+        return vals;
+    };
+    auto scratch_store = [&](std::string_view op, const dxil::V& at,
+                             const std::vector<dxil::V>& data) {
+        if (data.empty()) return;
+        record_binding(7u, 11u, kScratchSlot);  // UAV
+        const dxil::V h = make_handle(cur, 1u, kScratchSlot);
+        const auto [shape, count] = scratch_shape(op);
+        const uint8_t mask = (shape == ScratchShape::Dword) ? 0xFu
+                           : (shape == ScratchShape::Ubyte || shape == ScratchShape::Sbyte)
+                                 ? 0x1u
+                                 : 0x3u;
+        const uint32_t align = (shape == ScratchShape::Dword) ? 4u
+                             : (shape == ScratchShape::Ubyte || shape == ScratchShape::Sbyte)
+                                   ? 1u
+                                   : 2u;
+        for (uint32_t k = 0; k < count; ++k) {
+            dxil::V off = at;
+            if (k != 0u) off = mod.EmitBin(cur, dxil::Bin::Add, at, mod.I32(4u * k));
+            const dxil::V val = data[k < data.size() ? k : data.size() - 1u];
+            store_raw_dword(cur, h, off, val, mask, align);
+        }
+    };
+
     // The input signature element of attribute `attr`, added on first use.
     // Its place in the list is what `dx.op.loadInput`'s id names, and a pixel
     // shader's inputs take one 16-byte row each.
@@ -2613,14 +2706,37 @@ Status LiftRdna2ToDxil(
                 // A descriptor load (`s_load_dword*`/`s_buffer_load_dword*`):
                 // the dwords of the constant buffer the base SGPR pair names,
                 // at the immediate offset plus the scalar offset.  The
-                // console's spill/reload forms are its scratch space, which
-                // the lowering does not model yet.
+                // console's spill/reload forms reach its scratch space instead,
+                // which is one uniform access of the spill arena.
                 const bool is_load = name.find("_load_") != std::string_view::npos;
                 const bool is_scratch = name.rfind("s_scratch_", 0) == 0;
                 const bool has_soffset =
                     smem->soffset.kind == Operand::Kind::Scalar && smem->soffset.code != 0x7Fu &&
                     smem->soffset.code != kOperandNull;
-                if (is_load && !is_scratch && smem->data.has_value() && !inst.writes.empty()) {
+                if (is_scratch) {
+                    dxil::V at = mod.I32(static_cast<uint32_t>(smem->offset));
+                    if (smem->base.kind == Operand::Kind::Scalar &&
+                        smem->base.code != kOperandNull) {
+                        at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                         read_op(cur, inst, smem->base));
+                    }
+                    if (has_soffset) {
+                        at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                         read_op(cur, inst, smem->soffset));
+                    }
+                    if (is_load) {
+                        write_results(inst, scratch_load(inst, name, at));
+                    } else if (smem->data.has_value()) {
+                        const uint32_t count = static_cast<uint32_t>(smem->data->dwords);
+                        std::vector<dxil::V> vals;
+                        vals.reserve(count);
+                        for (uint32_t k = 0; k < count; ++k) {
+                            vals.push_back(read_op(cur, inst, Operand::Scalar(
+                                static_cast<uint8_t>(smem->data->code + k), 1)));
+                        }
+                        scratch_store(name, at, vals);
+                    }
+                } else if (is_load && smem->data.has_value() && !inst.writes.empty()) {
                     const uint32_t slot = static_cast<uint32_t>(smem->base.code >> 2);
                     record_binding(2u, 13u, slot);  // CBV
                     const dxil::V h = make_handle(cur, 2u, slot);
@@ -3315,11 +3431,8 @@ Status LiftRdna2ToDxil(
                                                   ? address()
                                                   : mod.EmitBin(cur, dxil::Bin::Add, address(),
                                                                 mod.I32(4u * k));
-                            mod.EmitCall(
-                                cur, ensure_raw_buf_store(),
-                                {mod.I32(140), h, at, undef_i,
-                                 read_vgpr_at(cur, inst, *flat->data, k), undef_i, undef_i, undef_i,
-                                 mod.I8(mask), mod.I32(align)});
+                            store_raw_dword(cur, h, at,
+                                            read_vgpr_at(cur, inst, *flat->data, k), mask, align);
                         }
                     } else if (flat->dst.has_value()) {
                         record_binding(4u, 11u, kGlobalSlot);  // SRV
@@ -3356,6 +3469,43 @@ Status LiftRdna2ToDxil(
                             vals = {mod.EmitBin(cur, dxil::Bin::AShr, s, k)};
                         }
                         write_results(inst, vals);
+                    }
+                } else if (name.starts_with("scratch_")) {
+                    // The per-thread private spill space: the byte the access
+                    // is at is the spill base the scalar address names, the
+                    // per-thread offset the vector address holds and the
+                    // immediate offset.  The console's 16-bit-packed forms
+                    // (`*_d16`, `*_d16_hi`) write half of a dword and are left
+                    // at the conservative fallback below.
+                    if (name.find("d16") == std::string_view::npos) {
+                        dxil::V at = mod.I32(static_cast<uint32_t>(flat->offset));
+                        if (flat->saddr.has_value() &&
+                            flat->saddr->kind == Operand::Kind::Scalar &&
+                            flat->saddr->code != kOperandNull) {
+                            at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                             read_op(cur, inst, *flat->saddr));
+                        }
+                        if (flat->addr.has_value()) {
+                            at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                             read_op(cur, inst, *flat->addr));
+                        }
+                        if (name.find("_store_") != std::string_view::npos) {
+                            const uint32_t count = flat->data.has_value()
+                                                       ? static_cast<uint32_t>(flat->data->dwords)
+                                                       : 0u;
+                            std::vector<dxil::V> vals;
+                            vals.reserve(count);
+                            for (uint32_t k = 0; k < count; ++k) {
+                                vals.push_back(read_vgpr_at(cur, inst, *flat->data, k));
+                            }
+                            scratch_store(name, at, vals);
+                        } else {
+                            write_results(inst, scratch_load(inst, name, at));
+                        }
+                    } else {
+                        for (const auto& [r, sv] : inst.writes) {
+                            val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
+                        }
                     }
                 }
             } else if (const auto* valu = std::get_if<ValuFields>(&inst.fields)) {
@@ -3874,8 +4024,15 @@ Status LiftRdna2ToDxil(
     // ---- DXIL module metadata ----
     // A mesh program and an inline RayQuery ask for shader model 6.5, a
     // compute program for 6.6 (whose wave size and 64-bit support it uses).
+    // A raw buffer access (`dx.op.rawBufferLoad`/`rawBufferStore`, which the
+    // global-memory and scratch lowerings emit) is a 6.2 opcode, so a graphics
+    // program that reaches memory that way is lifted to 6.2 rather than to the
+    // 6.0 a program without one stays at.
+    const uint32_t raw_buffer_minor = (use_raw_buf_load || use_raw_buf_store) ? 2u : 0u;
     const uint32_t sm_minor =
-        binding_handles ? 6u : ((use_ray_query || is_mesh) ? 5u : 0u);
+        binding_handles ? 6u
+                        : std::max<uint32_t>((use_ray_query || is_mesh) ? 5u : 0u,
+                                             raw_buffer_minor);
     const dxil::Md ver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(sm_minor))});
     mod.NamedMd("dx.version", {ver});
     const dxil::Md valver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(8))});
