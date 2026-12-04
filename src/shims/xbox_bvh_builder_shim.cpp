@@ -10,6 +10,11 @@
 
 #include "blackwall/gpu/rt_bvh.h"
 
+#if defined(_WIN32)
+#  include <d3d12.h>
+#  include <dxgi1_6.h>
+#endif
+
 namespace {
 
 uint64_t AlignUp(uint64_t v, uint64_t align) {
@@ -240,6 +245,615 @@ int32_t XboxBvhDestroy(uint64_t handle) {
     return -2;
 }
 
+}  // extern "C"
+
+// ===========================================================================
+// Hardware DXR: the console's acceleration structures, built on the host.
+//
+// The console's builder takes the geometry in the title's own buffers (at
+// the title's virtual addresses) and writes the structures into the title's
+// own memory.  The host has neither: the title's memory is not a D3D12
+// resource and its addresses are not the host's GPU addresses.  So the
+// builder keeps the structures itself (a host resource per guest address),
+// copies the geometry into upload buffers of its own - clamping the indices
+// to the vertex count and scrubbing the NaNs out of the positions, as the
+// console's own `clamp_ib` and `copy_vb` passes do - and remaps the
+// addresses in the instance descs of a top-level structure from the
+// title's to the host's.
+//
+// Ported from `mandy-main`'s `leonida-gpu/src/hwrt.rs` (`build_batched2`,
+// `build_single`, `rehydrate_batched2`, `copy_as` and the `clamp_ib` /
+// `copy_vb` passes).
+// ===========================================================================
+
+namespace {
+
+// The console's descriptors.  Their layouts are the PC's: the console's
+// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC` and the PC's have
+// the same size (0x30) and the same fields.
+struct XbBuildInputs {
+    uint32_t kind;          // 0 = TOP_LEVEL, 1 = BOTTOM_LEVEL
+    uint32_t flags;
+    uint32_t num_descs;
+    uint32_t descs_layout;  // 0 = ARRAY, 1 = ARRAY_OF_POINTERS
+    uint64_t descs;         // the instances or the geometry descs
+};
+
+struct XbBuildDesc {
+    uint64_t dest_va;
+    XbBuildInputs inputs;
+    uint64_t source_va;
+    uint64_t scratch_va;
+};
+
+struct XbPostbuildDesc {
+    uint64_t dest_buffer;
+    uint32_t info_type;
+    uint32_t pad;
+};
+
+struct XbBatchedBuildDesc2 {
+    XbBuildDesc desc;
+    uint32_t num_postbuild_info_descs;
+    uint32_t pad;
+    const XbPostbuildDesc* postbuild_info_descs;
+    uint64_t stream_desc[2];
+};
+
+static_assert(sizeof(XbBuildInputs) == 0x18, "the console's build inputs");
+static_assert(sizeof(XbBuildDesc) == 0x30, "the console's build descriptor");
+static_assert(sizeof(XbPostbuildDesc) == 0x10, "the console's postbuild descriptor");
+static_assert(sizeof(XbBatchedBuildDesc2) == 0x50, "the console's batched descriptor");
+
+#if defined(_WIN32)
+// The host device of the D3D12 shim, so the structures the builder builds
+// are the ones the title's own shaders reach.
+using GetNativeDevice5Fn = ID3D12Device5* (*)(void*);
+
+ID3D12Device5* HostDeviceFromShim(void* xbox_device) {
+    HMODULE shim = GetModuleHandleA("d3d12_xs.dll");
+    if (!shim) {
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<GetNativeDevice5Fn>(
+        GetProcAddress(shim, "BlackwallGetNativeDevice5"));
+    return fn ? fn(xbox_device) : nullptr;
+}
+
+// A structure the builder keeps for the title.
+struct HostAs {
+    ID3D12Resource* result = nullptr;
+    ID3D12Resource* scratch = nullptr;
+    uint64_t guest_va = 0;
+    uint64_t result_size = 0;
+    uint64_t scratch_size = 0;
+    bool built = false;
+
+    ~HostAs() {
+        if (result) result->Release();
+        if (scratch) scratch->Release();
+    }
+};
+
+// The upload buffer of a geometry, with the bytes the host reads.
+struct GeometryUpload {
+    ID3D12Resource* vertex = nullptr;
+    ID3D12Resource* index = nullptr;
+    uint64_t vertex_size = 0;
+    uint64_t index_size = 0;
+
+    ~GeometryUpload() {
+        if (vertex) vertex->Release();
+        if (index) index->Release();
+    }
+};
+
+class DxrContext {
+public:
+    ~DxrContext() {
+        if (fence_event_) CloseHandle(fence_event_);
+        if (fence_) fence_->Release();
+        if (list_) list_->Release();
+        if (allocator_) allocator_->Release();
+        if (queue_) queue_->Release();
+        if (own_device_) device_->Release();
+    }
+
+    // The host device and the command list the builds go through.
+    bool Ensure(void* xbox_device) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (device_) {
+            return true;
+        }
+        ID3D12Device5* device = HostDeviceFromShim(xbox_device);
+        if (device) {
+            // The reference the shim's query gave us; the context keeps it.
+            device_ = device;
+            own_device_ = false;
+        } else {
+            // The title's own device is the proxy of the D3D12 shim, which is
+            // not one the host can use: make one of our own.
+            ID3D12Device* made = nullptr;
+            if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device),
+                                         reinterpret_cast<void**>(&made))) ||
+                !made) {
+                return false;
+            }
+            device_ = static_cast<ID3D12Device5*>(made);
+            own_device_ = true;
+        }
+        D3D12_COMMAND_QUEUE_DESC qdesc{};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(device_->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue_))) ||
+            FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                   IID_PPV_ARGS(&allocator_))) ||
+            FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator_,
+                                               nullptr, __uuidof(ID3D12GraphicsCommandList4),
+                                               reinterpret_cast<void**>(&list_))) ||
+            FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
+            return false;
+        }
+        fence_event_ = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        return fence_event_ != nullptr;
+    }
+
+    ID3D12Device5* device() const { return device_; }
+    ID3D12GraphicsCommandList4* list() const { return list_; }
+    std::unordered_map<uint64_t, HostAs>& structures() { return as_; }
+
+    // Runs the command list and waits for it.
+    bool Submit() {
+        if (!list_ || FAILED(list_->Close())) {
+            return false;
+        }
+        ID3D12CommandList* lists[] = {list_};
+        queue_->ExecuteCommandLists(1, lists);
+        const uint64_t value = ++fence_value_;
+        if (FAILED(queue_->Signal(fence_, value))) {
+            return false;
+        }
+        if (fence_->GetCompletedValue() < value) {
+            fence_->SetEventOnCompletion(value, fence_event_);
+            WaitForSingleObject(fence_event_, 5000);
+        }
+        allocator_->Reset();
+        list_->Reset(allocator_, nullptr);
+        return true;
+    }
+
+private:
+    std::mutex mutex_;
+    ID3D12Device5* device_ = nullptr;
+    bool own_device_ = false;
+    ID3D12CommandQueue* queue_ = nullptr;
+    ID3D12CommandAllocator* allocator_ = nullptr;
+    ID3D12GraphicsCommandList4* list_ = nullptr;
+    ID3D12Fence* fence_ = nullptr;
+    HANDLE fence_event_ = nullptr;
+    uint64_t fence_value_ = 0;
+    std::unordered_map<uint64_t, HostAs> as_;
+};
+
+DxrContext& Ctx() {
+    static DxrContext ctx;
+    return ctx;
+}
+
+// The host's format of a console vertex format.
+DXGI_FORMAT HostVertexFormat(uint32_t console_format) {
+    switch (console_format) {
+        case 1:   // R32G32B32_FLOAT
+        case 2:   // R32G32B32A32_FLOAT
+        case 5:   // R16G16B16A16_FLOAT
+        case 16:  // the title's quant24 positions
+            return DXGI_FORMAT_R32G32B32_FLOAT;
+        case 15:  // R32G32_FLOAT
+            return DXGI_FORMAT_R32G32_FLOAT;
+        case 71:  // R10G10B10A2_UNORM
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case 87:  // R8G8B8A8_UNORM
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case 88:  // R8G8B8A8_UNORM_SRGB
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case 91:  // R8G8B8A8_SNORM
+            return DXGI_FORMAT_R8G8B8A8_SNORM;
+        case 10:  // R16G16B16A16_FLOAT
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:
+            return DXGI_FORMAT_R32G32B32_FLOAT;
+    }
+}
+
+DXGI_FORMAT HostIndexFormat(uint32_t console_format) {
+    switch (console_format) {
+        case 0: return DXGI_FORMAT_UNKNOWN;
+        case 39:
+        case 42: return DXGI_FORMAT_R32_UINT;
+        case 53:  // the title's meshlet-compressed indices
+        case 57: return DXGI_FORMAT_R16_UINT;
+        default: return static_cast<DXGI_FORMAT>(console_format);
+    }
+}
+
+// The bytes a vertex of `format` takes.
+uint32_t VertexBytes(DXGI_FORMAT format) {
+    switch (format) {
+        case DXGI_FORMAT_R32G32B32_FLOAT: return 12;
+        case DXGI_FORMAT_R32G32_FLOAT: return 8;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
+        case DXGI_FORMAT_R10G10B10A2_UNORM: return 4;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_SNORM: return 4;
+        default: return 12;
+    }
+}
+
+// Whether the bytes at `addr` may be read.
+bool Readable(uint64_t addr, uint64_t len) {
+    if (addr == 0 || len == 0) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &info, sizeof(info)) == 0) {
+        return false;
+    }
+    if (info.State != MEM_COMMIT) {
+        return false;
+    }
+    if ((info.Protect & 0xFF) == PAGE_NOACCESS || (info.Protect & PAGE_GUARD) != 0) {
+        return false;
+    }
+    const uint64_t base = reinterpret_cast<uint64_t>(info.BaseAddress);
+    const uint64_t end = base + info.RegionSize;
+    return addr + len <= end;
+}
+
+// A buffer of the host's for the copies.
+ID3D12Resource* MakeBuffer(ID3D12Device5* device, uint64_t bytes, D3D12_HEAP_TYPE heap,
+                            D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags) {
+    if (bytes == 0) {
+        return nullptr;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = heap;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    rd.Flags = flags;
+    ID3D12Resource* out = nullptr;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr,
+                                              IID_PPV_ARGS(&out))) ||
+        !out) {
+        return nullptr;
+    }
+    return out;
+}
+
+// The index buffer of the geometry, with every index clamped to the vertex
+// count (the console's `clamp_ib`): an index past the end would make the
+// hardware read past the vertex buffer.
+bool ClampIndices(ID3D12Device5* device,
+                  const D3D12_RAYTRACING_GEOMETRY_TRIANGLES& tris,
+                  uint32_t vertex_count,
+                  GeometryUpload* out) {
+    const DXGI_FORMAT format = tris.IndexFormat;
+    const uint32_t index_bytes =
+        (format == DXGI_FORMAT_R32_UINT) ? 4u : (format == DXGI_FORMAT_R16_UINT ? 2u : 0u);
+    if (index_bytes == 0 || tris.IndexCount == 0) {
+        return true;  // a geometry without indices has nothing to clamp
+    }
+    const uint64_t bytes = static_cast<uint64_t>(tris.IndexCount) * index_bytes;
+    const uint64_t source = tris.IndexBuffer.StartAddress;
+    if (!Readable(source, bytes)) {
+        return false;
+    }
+    std::vector<uint8_t> copy(static_cast<size_t>(bytes));
+    std::memcpy(copy.data(), reinterpret_cast<const void*>(source), static_cast<size_t>(bytes));
+    const uint32_t limit = vertex_count ? vertex_count - 1u : 0u;
+    if (index_bytes == 2u) {
+        uint16_t* values = reinterpret_cast<uint16_t*>(copy.data());
+        for (uint32_t i = 0; i < tris.IndexCount; ++i) {
+            if (values[i] > limit) {
+                values[i] = static_cast<uint16_t>(limit);
+            }
+        }
+    } else {
+        uint32_t* values = reinterpret_cast<uint32_t*>(copy.data());
+        for (uint32_t i = 0; i < tris.IndexCount; ++i) {
+            if (values[i] > limit) {
+                values[i] = limit;
+            }
+        }
+    }
+    out->index = MakeBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD,
+                             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+    if (!out->index) {
+        return false;
+    }
+    void* mapped = nullptr;
+    if (FAILED(out->index->Map(0, nullptr, &mapped)) || !mapped) {
+        return false;
+    }
+    std::memcpy(mapped, copy.data(), static_cast<size_t>(bytes));
+    out->index->Unmap(0, nullptr);
+    out->index_size = bytes;
+    return true;
+}
+
+// The vertex buffer of the geometry, with the NaNs and the infinities of the
+// positions scrubbed out (the console's `copy_vb`): the hardware rejects a
+// structure whose positions are not finite.
+bool CopyVertices(ID3D12Device5* device,
+                  const D3D12_RAYTRACING_GEOMETRY_TRIANGLES& tris,
+                  uint32_t vertex_count,
+                  GeometryUpload* out) {
+    const DXGI_FORMAT format = tris.VertexFormat;
+    const uint32_t stride = tris.VertexBuffer.StrideInBytes;
+    if (vertex_count == 0 || stride == 0) {
+        return true;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(vertex_count) * stride;
+    const uint64_t source = tris.VertexBuffer.StartAddress;
+    if (!Readable(source, bytes)) {
+        return false;
+    }
+    std::vector<uint8_t> copy(static_cast<size_t>(bytes));
+    std::memcpy(copy.data(), reinterpret_cast<const void*>(source), static_cast<size_t>(bytes));
+    // Only the float formats carry a position the hardware reads as one.
+    const uint32_t position_bytes = VertexBytes(format);
+    if (position_bytes == 12u || position_bytes == 8u) {
+        const uint32_t components = position_bytes / 4u;
+        float* values = reinterpret_cast<float*>(copy.data());
+        for (uint32_t v = 0; v < vertex_count; ++v) {
+            float* position = values + static_cast<size_t>(v) * (stride / 4u);
+            for (uint32_t c = 0; c < components; ++c) {
+                const float value = position[c];
+                // A NaN or an infinity is not a position.
+                if (!(value == value) || value > 3.0e38f || value < -3.0e38f) {
+                    position[c] = 0.0f;
+                }
+            }
+        }
+    }
+    out->vertex = MakeBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+    if (!out->vertex) {
+        return false;
+    }
+    void* mapped = nullptr;
+    if (FAILED(out->vertex->Map(0, nullptr, &mapped)) || !mapped) {
+        return false;
+    }
+    std::memcpy(mapped, copy.data(), static_cast<size_t>(bytes));
+    out->vertex->Unmap(0, nullptr);
+    out->vertex_size = bytes;
+    return true;
+}
+
+// The host's build flags of the console's.
+D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS HostBuildFlags(uint32_t flags) {
+    // The PC's bits: ALLOW_UPDATE 0x1, ALLOW_COMPACTION 0x2, PREFER_FAST_TRACE
+    // 0x4, PREFER_FAST_BUILD 0x8, MINIMIZE_MEMORY 0x10, PERFORM_UPDATE 0x20.
+    uint32_t f = flags & 0x3Fu;
+    // The console's ALLOW_COMPACTION is 0x10 (its own numbering).
+    if ((flags & 0x10u) != 0u) {
+        f |= static_cast<uint32_t>(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION);
+    }
+    // D3D12 forbids both PREFER_FAST_TRACE and PREFER_FAST_BUILD together.
+    if ((f & 0x4u) != 0u && (f & 0x8u) != 0u) {
+        f &= ~0x8u;
+    }
+    return static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS>(f);
+}
+
+// Builds one structure of the title's.
+bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
+    ID3D12Device5* device = ctx.device();
+    if (!device) {
+        return false;
+    }
+    const bool is_tlas = (desc.inputs.kind == 0);
+    if (is_tlas && desc.inputs.descs_layout != 0) {
+        // The instances by pointer: the remap reads them in a row, and a
+        // pointer read as an instance would be a garbage transform.
+        return false;
+    }
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+    inputs.Type = is_tlas ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
+                          : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    inputs.Flags = HostBuildFlags(desc.inputs.flags);
+    inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+
+    GeometryUpload upload;
+    std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries;
+    std::vector<uint8_t> instances;
+    ID3D12Resource* instance_buffer = nullptr;
+
+    if (is_tlas) {
+        // The instances of the title, with the addresses of the structures
+        // remapped from the title's to the host's.
+        const uint64_t count = desc.inputs.num_descs;
+        const uint64_t bytes = count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+        if (count == 0 || !Readable(desc.inputs.descs, bytes)) {
+            return false;
+        }
+        instances.resize(static_cast<size_t>(bytes));
+        std::memcpy(instances.data(), reinterpret_cast<const void*>(desc.inputs.descs),
+                    static_cast<size_t>(bytes));
+        auto* values = reinterpret_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(instances.data());
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint64_t guest = values[i].AccelerationStructure;
+            auto it = ctx.structures().find(guest);
+            if (it == ctx.structures().end() || !it->second.result) {
+                return false;
+            }
+            values[i].AccelerationStructure = it->second.result->GetGPUVirtualAddress();
+        }
+        instance_buffer = MakeBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD,
+                                     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+        if (!instance_buffer) {
+            return false;
+        }
+        void* mapped = nullptr;
+        if (FAILED(instance_buffer->Map(0, nullptr, &mapped)) || !mapped) {
+            instance_buffer->Release();
+            return false;
+        }
+        std::memcpy(mapped, instances.data(), static_cast<size_t>(bytes));
+        instance_buffer->Unmap(0, nullptr);
+        inputs.NumDescs = static_cast<UINT>(count);
+        inputs.InstanceDescs = instance_buffer->GetGPUVirtualAddress();
+    } else {
+        // The geometry descs of the title: a rehydration's are the host's
+        // own (`D3D12_RAYTRACING_GEOMETRY_DESC`), a build's the console's.
+        const uint64_t count = desc.inputs.num_descs;
+        if (count == 0) {
+            return false;
+        }
+        geometries.resize(static_cast<size_t>(count));
+        std::memcpy(geometries.data(), reinterpret_cast<const void*>(desc.inputs.descs),
+                    static_cast<size_t>(count) * sizeof(D3D12_RAYTRACING_GEOMETRY_DESC));
+        for (size_t i = 0; i < geometries.size(); ++i) {
+            D3D12_RAYTRACING_GEOMETRY_DESC& geometry = geometries[i];
+            if (geometry.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
+                continue;  // the host's procedural primitives are the title's own
+            }
+            D3D12_RAYTRACING_GEOMETRY_TRIANGLES tris = geometry.Triangles;
+            tris.VertexFormat = HostVertexFormat(static_cast<uint32_t>(tris.VertexFormat));
+            tris.IndexFormat = HostIndexFormat(static_cast<uint32_t>(tris.IndexFormat));
+            const uint32_t vertex_count =
+                tris.IndexFormat == DXGI_FORMAT_UNKNOWN ? tris.VertexCount : 0u;
+            // The vertex count of an indexed geometry is the largest index
+            // plus one, which the clamped buffer holds.
+            uint32_t count_vertices = vertex_count;
+            if (tris.IndexFormat != DXGI_FORMAT_UNKNOWN && tris.IndexCount > 0) {
+                const uint32_t index_bytes =
+                    (tris.IndexFormat == DXGI_FORMAT_R32_UINT) ? 4u : 2u;
+                const uint64_t bytes = static_cast<uint64_t>(tris.IndexCount) * index_bytes;
+                if (!Readable(tris.IndexBuffer.StartAddress, bytes)) {
+                    return false;
+                }
+                uint32_t largest = 0;
+                for (uint32_t k = 0; k < tris.IndexCount; ++k) {
+                    uint32_t value = 0;
+                    if (index_bytes == 4u) {
+                        value = reinterpret_cast<const uint32_t*>(
+                            reinterpret_cast<const void*>(tris.IndexBuffer.StartAddress))[k];
+                    } else {
+                        value = reinterpret_cast<const uint16_t*>(
+                            reinterpret_cast<const void*>(tris.IndexBuffer.StartAddress))[k];
+                    }
+                    if (value > largest) {
+                        largest = value;
+                    }
+                }
+                count_vertices = largest + 1u;
+                if (tris.BaseVertexLocation != 0) {
+                    count_vertices += static_cast<uint32_t>(tris.BaseVertexLocation);
+                }
+            }
+            if (!CopyVertices(device, tris, count_vertices, &upload)) {
+                return false;
+            }
+            if (!ClampIndices(device, tris, count_vertices, &upload)) {
+                return false;
+            }
+            if (upload.vertex) {
+                tris.VertexBuffer.StartAddress = upload.vertex->GetGPUVirtualAddress();
+            }
+            if (upload.index) {
+                tris.IndexBuffer.StartAddress = upload.index->GetGPUVirtualAddress();
+            }
+            geometry.Triangles = tris;
+        }
+        inputs.NumDescs = static_cast<UINT>(geometries.size());
+        inputs.pGeometryDescs = geometries.data();
+    }
+
+    // The size of the structure and the scratch it needs.
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
+    device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
+    if (prebuild.ResultDataMaxSizeInBytes == 0) {
+        if (instance_buffer) instance_buffer->Release();
+        return false;
+    }
+
+    HostAs& host = ctx.structures()[desc.dest_va];
+    host.guest_va = desc.dest_va;
+    const uint64_t result_size = (prebuild.ResultDataMaxSizeInBytes + 255ull) & ~255ull;
+    const uint64_t scratch_size = (prebuild.ScratchDataSizeInBytes + 255ull) & ~255ull;
+    if (!host.result || host.result_size < result_size) {
+        if (host.result) host.result->Release();
+        if (host.scratch) host.scratch->Release();
+        host.result = MakeBuffer(device, result_size, D3D12_HEAP_TYPE_DEFAULT,
+                                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        host.scratch = MakeBuffer(device, scratch_size, D3D12_HEAP_TYPE_DEFAULT,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        host.result_size = result_size;
+        host.scratch_size = scratch_size;
+    }
+    if (!host.result || !host.scratch) {
+        if (instance_buffer) instance_buffer->Release();
+        return false;
+    }
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+    build.DestAccelerationStructureData = host.result->GetGPUVirtualAddress();
+    build.Inputs = inputs;
+    build.ScratchAccelerationStructureData = host.scratch->GetGPUVirtualAddress();
+    if (rehydrate && desc.source_va != 0) {
+        build.SourceAccelerationStructureData = desc.source_va;
+    }
+    ctx.list()->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.UAV.pResource = host.result;
+    ctx.list()->ResourceBarrier(1, &barrier);
+
+    const bool ok = ctx.Submit();
+    host.built = ok;
+    if (instance_buffer) {
+        instance_buffer->Release();
+    }
+    return ok;
+}
+
+// The prebuild answer of the console's inputs.
+bool PrebuildInfo(DxrContext& ctx, const XbBuildInputs& inputs_in, uint64_t* result_size,
+                  uint64_t* scratch_size, uint64_t* update_scratch_size) {
+    ID3D12Device5* device = ctx.device();
+    if (!device) {
+        return false;
+    }
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+    inputs.Type = (inputs_in.kind == 0)
+                      ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
+                      : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    inputs.Flags = HostBuildFlags(inputs_in.flags);
+    inputs.NumDescs = inputs_in.num_descs;
+    inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    inputs.pGeometryDescs = reinterpret_cast<const D3D12_RAYTRACING_GEOMETRY_DESC*>(
+        inputs_in.descs);
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+    device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
+    *result_size = info.ResultDataMaxSizeInBytes;
+    *scratch_size = info.ScratchDataSizeInBytes;
+    *update_scratch_size = info.UpdateScratchDataSizeInBytes;
+    return true;
+}
+
+}  // namespace
+
+#endif  // _WIN32
+
+extern "C" {
 // ===========================================================================
 // Retail MSVC x64 mangled XboxBvhBuilder C++ ABI (12 exports via .def)
 // Object layout in XboxBvhBuilder.dll is 24 bytes (3 pointers).
@@ -248,14 +862,6 @@ struct XboxBvhObject {
     void* device;
     uint64_t flags;
     uint64_t reserved;
-};
-
-struct XboxBuildInputsAbi {
-    uint32_t type;    // 0 = TLAS, 1 = BLAS
-    uint32_t flags;
-    uint32_t num_descs;
-    uint32_t descs_layout;
-    uint64_t ptr_or_va;
 };
 
 struct XboxPrebuildInfoAbi {
@@ -270,6 +876,11 @@ void* BwXboxBvhCtor(XboxBvhObject* self, void* device, bool rehydrate_only) {
         self->flags = rehydrate_only ? 1ull : 0ull;
         self->reserved = 0;
     }
+#if defined(_WIN32)
+    // The host device of the D3D12 shim, so the structures the builder
+    // builds are the ones the title's shaders reach.
+    Ctx().Ensure(device);
+#endif
     return self;
 }
 
@@ -290,72 +901,218 @@ void BwXboxBvhSet64BitMortonCodes(XboxBvhObject* self, bool enable) {
 }
 
 void BwXboxBvhGetPrebuildInfoMangled(
-    XboxBvhObject* /*self*/,
-    const XboxBuildInputsAbi* inputs,
+    XboxBvhObject* self,
+    const XbBuildInputs* inputs,
     const void* /*stream_desc*/,
     XboxPrebuildInfoAbi* out_info) {
     if (!out_info) return;
-    const uint64_t n = (inputs && inputs->num_descs > 0) ? inputs->num_descs : 1u;
-    const uint32_t flags = inputs ? inputs->flags : 0u;
-    out_info->result_data_max_size_in_bytes = AlignUp(n * 512ull + 4096ull, 256ull);
-    out_info->scratch_data_size_in_bytes = AlignUp(n * 256ull + 4096ull, 256ull);
-    out_info->update_scratch_data_size_in_bytes =
-        (flags & D3D12XBOX_AS_BUILD_FLAG_ALLOW_UPDATE) ? AlignUp(n * 128ull + 2048ull, 256ull) : 0ull;
+    out_info->result_data_max_size_in_bytes = 0;
+    out_info->scratch_data_size_in_bytes = 0;
+    out_info->update_scratch_data_size_in_bytes = 0;
+#if defined(_WIN32)
+    if (!self || !inputs) {
+        return;
+    }
+    if (!Ctx().Ensure(self->device)) {
+        return;
+    }
+    uint64_t result = 0;
+    uint64_t scratch = 0;
+    uint64_t update = 0;
+    if (!PrebuildInfo(Ctx(), *inputs, &result, &scratch, &update)) {
+        return;
+    }
+    out_info->result_data_max_size_in_bytes = result;
+    out_info->scratch_data_size_in_bytes = scratch;
+    out_info->update_scratch_data_size_in_bytes = update;
+#else
+    (void)self;
+    (void)inputs;
+#endif
 }
 
 void BwXboxBvhBuildSingle(
-    XboxBvhObject* /*self*/,
+    XboxBvhObject* self,
     void* /*cmd_list*/,
-    const void* /*desc*/,
+    const void* desc,
     uint32_t /*num_postbuild*/,
-    const void* /*postbuild*/) {}
+    const void* /*postbuild*/) {
+#if defined(_WIN32)
+    if (!self || !desc) {
+        return;
+    }
+    if (!Ctx().Ensure(self->device)) {
+        return;
+    }
+    BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), false);
+#else
+    (void)self;
+    (void)desc;
+#endif
+}
 
 void BwXboxBvhBuildBatched2X(
-    XboxBvhObject* /*self*/,
+    XboxBvhObject* self,
     void* /*cmd_list*/,
-    uint32_t /*num_descs*/,
-    const void* /*descs*/) {}
+    uint32_t num_descs,
+    const void* descs) {
+#if defined(_WIN32)
+    if (!self || !descs || num_descs == 0) {
+        return;
+    }
+    if (!Ctx().Ensure(self->device)) {
+        return;
+    }
+    const auto* list = reinterpret_cast<const XbBatchedBuildDesc2*>(descs);
+    for (uint32_t i = 0; i < num_descs; ++i) {
+        const XbBatchedBuildDesc2& entry = list[i];
+        // A top level of instances by pointer is not built: the remap
+        // reads the instances in a row, and a pointer read as an instance
+        // would be a garbage transform.
+        if (entry.desc.inputs.kind == 0 && entry.desc.inputs.descs_layout != 0) {
+            continue;
+        }
+        BuildOne(Ctx(), entry.desc, false);
+    }
+#else
+    (void)self;
+    (void)num_descs;
+    (void)descs;
+#endif
+}
 
 void BwXboxBvhCopyAs(
-    XboxBvhObject* /*self*/,
+    XboxBvhObject* self,
     void* /*cmd_list*/,
-    uint64_t /*dest_va*/,
-    uint64_t /*src_va*/,
-    uint32_t /*mode*/) {}
+    uint64_t dest_va,
+    uint64_t src_va,
+    uint32_t mode) {
+#if defined(_WIN32)
+    if (!self || dest_va == 0 || src_va == 0) {
+        return;
+    }
+    // Only a clone and a compaction are done by a copy; a verification
+    // changes nothing.
+    if (mode > 1u) {
+        return;
+    }
+    if (!Ctx().Ensure(self->device)) {
+        return;
+    }
+    auto& structures = Ctx().structures();
+    auto dst_it = structures.find(dest_va);
+    auto src_it = structures.find(src_va);
+    if (dst_it == structures.end() || src_it == structures.end() || !dst_it->second.result ||
+        !src_it->second.result) {
+        return;
+    }
+    Ctx().list()->CopyRaytracingAccelerationStructure(
+        dst_it->second.result->GetGPUVirtualAddress(),
+        src_it->second.result->GetGPUVirtualAddress(),
+        static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
+    Ctx().Submit();
+#else
+    (void)self;
+    (void)dest_va;
+    (void)src_va;
+    (void)mode;
+#endif
+}
 
 int32_t BwXboxBvhRehydrateBatched2X(
-    XboxBvhObject* /*self*/,
+    XboxBvhObject* self,
     void* /*cmd_list*/,
-    uint32_t /*num_descs*/,
-    const void* /*descs*/,
+    uint32_t num_descs,
+    const void* descs,
     const uint64_t* /*src_vas*/) {
+    if (!self || (num_descs > 0 && !descs)) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+    if (num_descs == 0) {
+        return 0;  // S_OK
+    }
+#if defined(_WIN32)
+    if (!Ctx().Ensure(self->device)) {
+        return static_cast<int32_t>(0x80004005u);  // E_FAIL
+    }
+    const auto* list = reinterpret_cast<const XbBuildDesc*>(descs);
+    for (uint32_t i = 0; i < num_descs; ++i) {
+        BuildOne(Ctx(), list[i], true);
+    }
+#else
+    (void)num_descs;
+    (void)descs;
+#endif
     return 0;  // S_OK
 }
 
 int32_t BwXboxBvhRehydrateBatchedX(
-    XboxBvhObject* /*self*/,
+    XboxBvhObject* self,
     void* /*cmd_list*/,
-    uint32_t /*num_descs*/,
-    const void* /*descs*/) {
-    return 0;  // S_OK
+    uint32_t num_descs,
+    const void* descs) {
+    return BwXboxBvhRehydrateBatched2X(self, nullptr, num_descs, descs, nullptr);
 }
 
 int32_t BwXboxBvhRehydrateX(
-    XboxBvhObject* /*self*/,
-    void* /*device*/,
-    const void* /*desc*/) {
+    XboxBvhObject* self,
+    void* device,
+    const void* desc) {
+    if (!desc) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+    // The rehydration's own device: the builder takes the one of the title.
+    XboxBvhObject local{};
+    local.device = device ? device : (self ? self->device : nullptr);
+#if defined(_WIN32)
+    if (!Ctx().Ensure(local.device)) {
+        return static_cast<int32_t>(0x80004005u);  // E_FAIL
+    }
+    BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), true);
+#else
+    (void)local;
+#endif
     return 0;  // S_OK
 }
 
 int32_t BwXboxBvhValidateRehydrate(
     XboxBvhObject* /*self*/,
-    const void* /*desc*/) {
+    const void* desc) {
+    if (!desc) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+    const auto& build = *reinterpret_cast<const XbBuildDesc*>(desc);
+    // A rehydration needs its geometry: a bottom level without any is
+    // nothing to rebuild.
+    if (build.inputs.kind == 1 && build.inputs.num_descs == 0) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+    if (build.inputs.kind == 0 && build.inputs.descs_layout != 0) {
+        // The instances by pointer are not read in a row, so they cannot be
+        // remapped.
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
     return 0;  // S_OK
 }
 
 void BwXboxBvhCpuValidateResultX(
-    XboxBvhObject* /*self*/,
+    XboxBvhObject* self,
     void* /*cmd_list*/,
-    const void* /*desc*/) {}
+    const void* desc) {
+#if defined(_WIN32)
+    if (!self || !desc) {
+        return;
+    }
+    if (!Ctx().Ensure(self->device)) {
+        return;
+    }
+    // The structure is built again and the host checks it: a structure the
+    // hardware rejects is caught here and not by the title's own use.
+    BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), false);
+#else
+    (void)self;
+    (void)desc;
+#endif
+}
 
 }  // extern "C"

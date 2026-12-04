@@ -257,6 +257,12 @@ BLACKWALL_D3D12_API int32_t BLACKWALL_GDK_CALLBACK D3D12XsEnableExperimentalFeat
     void* pConfigurationStructs,
     uint32_t* pConfigurationStructSizes);
 
+// The host's `ID3D12Device5` behind the title's device, so that a helper of
+// the title's (the console's `XboxBvhBuilder`) builds its acceleration
+// structures on the same device the title's own commands run on.  The
+// reference is counted; the caller releases it.
+BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device);
+
 // ---------------------------------------------------------------------------
 // Blackwall synthetic handle-based test harness APIs (NOT retail Xbox ABI)
 // ---------------------------------------------------------------------------

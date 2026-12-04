@@ -4419,6 +4419,30 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsEnableExperimentalFeatures(
 #endif
 }
 
+// The host's `ID3D12Device5` behind the title's device, so that a helper of
+// the title's (the console's `XboxBvhBuilder`) builds its acceleration
+// structures on the same device the title's own commands run on.  The
+// reference is counted; the caller releases it.
+extern "C" BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device) {
+#if defined(_WIN32)
+    if (!xbox_device) {
+        return nullptr;
+    }
+    auto* proxy = static_cast<XboxD3D12DeviceProxy*>(xbox_device);
+    if (proxy->lpVtbl != kXboxDeviceProxyVtbl.data() || !proxy->pc_device) {
+        return nullptr;
+    }
+    void* device = nullptr;
+    if (SUCCEEDED(proxy->pc_device->QueryInterface(__uuidof(ID3D12Device5), &device))) {
+        return device;
+    }
+    return nullptr;
+#else
+    (void)xbox_device;
+    return nullptr;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Blackwall synthetic handle-based device, frame pipeline & DXR test helpers
 // ---------------------------------------------------------------------------

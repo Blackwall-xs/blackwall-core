@@ -47,8 +47,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 - [ ] Raw 32-byte/64-byte console SRV/UAV/CBV/Sampler descriptor decoder
 
 ### Track 4 — `XboxBvhBuilder` Hardware DXR Execution (`src/shims/xbox_bvh_builder_shim.cpp`)
-- [ ] Wire `BuildRaytracingAccelerationStructure`, `BuildRaytracingAccelerationStructureBatched2X`, `CopyRaytracingAccelerationStructure`, and `Rehydrate*` to `ID3D12Device5` / `ID3D12GraphicsCommandList4`
-- [ ] GPU index clamping (`clamp_ib`) & NaN vertex sanitization (`copy_vb`) + TLAS instance VA remapping
+- [~] Wire `BuildRaytracingAccelerationStructure`, `BuildRaytracingAccelerationStructureBatched2X`, `CopyRaytracingAccelerationStructure`, and `Rehydrate*` to `ID3D12Device5` / `ID3D12GraphicsCommandList4`: ported, pending build/test. The builder takes the host's device from the D3D12 shim (`BlackwallGetNativeDevice5`), keeps a host resource per guest address, asks the host for the prebuild sizes and builds through an `ID3D12GraphicsCommandList4`; the copy uses `CopyRaytracingAccelerationStructure` (clone and compact only), the rehydration rebuilds from the host's own geometry descs, and `ValidateRehydrateAccelerationStructureBuildDesc` refuses the descs that cannot be rebuilt (a bottom level without geometry, a top level of instances by pointer).
+- [~] GPU index clamping (`clamp_ib`) & NaN vertex sanitization (`copy_vb`) + TLAS instance VA remapping: ported, pending build/test. The geometry is copied into upload buffers of the builder's own: every index is clamped to the vertex count (the largest index of the buffer plus one, with the base vertex added) and every position that is not finite is set to zero; the instance descs of a top level are copied with the addresses of the bottom levels remapped from the title's to the host's.
 
 ### Track 5 — `BCPack` Full rANS Entropy Decoder (`src/shims/dstorage_shim.cpp`)
 - [ ] Port multi-stream rANS entropy decoder & BC1–BC7 block reconstruction tables
