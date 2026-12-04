@@ -7,18 +7,26 @@ creating avoidable merge conflicts.
 
 ## 1. Core Rules
 
-1. **Nobody pushes directly to `main`.** Every change enters `main` via a Pull
+1. **Work strictly through Issues and Pull Requests.** Every code or task change
+   starts from a claimed GitHub issue (`ready` label, unassigned) — claim it
+   first by assigning yourself and switching `ready` -> `in-progress`:
+   ```sh
+   gh issue edit <number> -R Blackwall-6/Blackwall --add-assignee <you> --remove-label ready --add-label in-progress
+   ```
+   Every PR must link its issue in `## Task` (`Closes #<number>`, or `no task`
+   only for trivial Class A doc fixes).
+2. **Nobody pushes directly to `main`.** Every change enters `main` via a Pull
    Request reviewed by another maintainer (`@7lokii`, `@xydrogen-z`,
    `@MarcosJava24`).
-2. **One focused change per PR.** Target ~400 changed lines of code per PR as a
+3. **One focused change per PR.** Target ~400 changed lines of code per PR as a
    reference. Large subsystems (such as Tier 3 shader/GPU tracks) must land in
-   small, independently testable stages — each stage its own branch and PR.
-   Do not mix refactoring with behaviour changes.
-3. **Never push to another contributor's branch.** Leave review feedback on
+   small, independently testable stages — each stage its own issue, branch, and
+   PR. Do not mix refactoring with behaviour changes.
+4. **Never push to another contributor's branch.** Leave review feedback on
    their PR instead.
-4. **Keep `main` fresh locally.** Before starting a new branch, run
+5. **Keep `main` fresh locally.** Before starting a new branch, run
    `git fetch origin` and branch from `origin/main`.
-5. **Enable the local pre-push guard** (recommended once per clone, since
+6. **Enable the local pre-push guard** (recommended once per clone, since
    GitHub free-plan private repositories do not support server-side branch
    protection):
    ```sh
@@ -68,5 +76,6 @@ An empty template is sent back.
 - **Never** put personal absolute paths (`C:\Users\...`, `E:\Workspace\...`,
   `/Users/...`, `/home/...`) in commits, docs, PRs, or issues.
 - **Never** force-push to `main` or rewrite `main` history.
+- **Never** start implementation before claiming an issue, and never open a non-doc PR without `Closes #<number>` in `## Task`.
 - **Never** mark tests or CI as passing without running CTest after your final
   edit.
