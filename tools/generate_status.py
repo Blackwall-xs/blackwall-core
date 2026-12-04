@@ -487,7 +487,7 @@ def render_svg(
     heading_prefix: str = "Status",
     callout_lead: str = "Not started:",
     callout_line1: str = "Retail XVC/XVD crypto and live XSAPI/WinRT services; full KernelX, BCPack/Bink2/GPU FSR, Vulkan,",
-    callout_line2: str = "and inline ray-query lowering are in progress. Synthetic offline shims do not imply retail compatibility.",
+    callout_line2: str = "and the Vulkan backend are in progress. Synthetic offline shims do not imply retail compatibility.",
 ) -> str:
     W = 900
     PAD_X = 36

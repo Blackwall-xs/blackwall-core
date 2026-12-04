@@ -117,6 +117,13 @@ Status LiftRdna2ToDxil(
         void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t, i32_t});
     const dxil::Ty tex_load_ty = mod.FuncTy(
         res_ret_f32_ty, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t});
+    const dxil::Ty rq_alloc_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
+    const dxil::Ty rq_trace_ty = mod.FuncTy(
+        void_t,
+        {i32_t, i32_t, handle_ty, i32_t, i32_t, f32_t, f32_t, f32_t, f32_t, f32_t, f32_t, f32_t, f32_t});
+    const dxil::Ty rq_proceed_ty = mod.FuncTy(i1_t, {i32_t, i32_t});
+    const dxil::Ty rq_status_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
+    const dxil::Ty rq_rayt_ty = mod.FuncTy(f32_t, {i32_t, i32_t});
 
     // Track which external functions are actually used so we only declare
     // those referenced by the shader (the DXIL validator rejects unused externals).
@@ -124,10 +131,16 @@ Status LiftRdna2ToDxil(
     bool use_raw_buf_load = false;
     bool use_raw_buf_store = false;
     bool use_tex_load = false;
+    bool use_ray_query = false;
     dxil::V create_handle_fn{};
     dxil::V raw_buf_load_fn{};
     dxil::V raw_buf_store_fn{};
     dxil::V tex_load_fn{};
+    dxil::V rq_alloc_fn{};
+    dxil::V rq_trace_fn{};
+    dxil::V rq_proceed_fn{};
+    dxil::V rq_status_fn{};
+    dxil::V rq_rayt_fn{};
 
     auto ensure_create_handle = [&]() -> dxil::V {
         if (!use_create_handle) {
@@ -160,6 +173,16 @@ Status LiftRdna2ToDxil(
                 "dx.op.textureLoad.f32", tex_load_ty, dxil::Attr::ReadOnly, false);
         }
         return tex_load_fn;
+    };
+    auto ensure_ray_query = [&]() {
+        if (!use_ray_query) {
+            use_ray_query = true;
+            rq_alloc_fn = mod.Function("dx.op.rayQuery_Allocate", rq_alloc_ty, dxil::Attr::NoUnwind, false);
+            rq_trace_fn = mod.Function("dx.op.rayQuery_TraceRayInline", rq_trace_ty, dxil::Attr::NoUnwind, false);
+            rq_proceed_fn = mod.Function("dx.op.rayQuery_Proceed", rq_proceed_ty, dxil::Attr::NoUnwind, false);
+            rq_status_fn = mod.Function("dx.op.rayQuery_CommittedStatus", rq_status_ty, dxil::Attr::ReadOnly, false);
+            rq_rayt_fn = mod.Function("dx.op.rayQuery_CommittedRayT", rq_rayt_ty, dxil::Attr::ReadOnly, false);
+        }
     };
 
     std::vector<dxil::SigElement> outputs;
@@ -367,16 +390,59 @@ Status LiftRdna2ToDxil(
                 }
             } else if (const auto* img = std::get_if<ImageFields>(&inst.fields)) {
                 const uint32_t slot = static_cast<uint32_t>(img->rsrc.code >> 2);
-                record_binding(4u, 2u, slot);  // Texture2D SRV
-                const dxil::V h = mod.EmitCall(
-                    db, ensure_create_handle(), {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
-                const dxil::V c0 = img->addr.empty() ? mod.I32(0) : read_op(db, inst, img->addr[0]);
-                const dxil::V res = mod.EmitCall(
-                    db, ensure_tex_load(),
-                    {mod.I32(66), h, mod.I32(0), c0, mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0)});
-                for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
-                    const dxil::V f = mod.EmitExtract(db, res, d);
-                    val_map[inst.writes[d].second] = mod.EmitCast(db, dxil::Cast::Bitcast, f, i32_t);
+                if (name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray") {
+                    // Lower RDNA2 BVH intersection to DXIL SM 6.5 inline RayQuery intrinsics.
+                    ensure_ray_query();
+                    record_binding(4u, 16u, slot);  // RTAccelerationStructure SRV (ResourceKind=16)
+                    const dxil::V tlas_h = mod.EmitCall(
+                        db, ensure_create_handle(), {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                    const dxil::V rq = mod.EmitCall(db, rq_alloc_fn, {mod.I32(178), mod.I32(0)});
+                    auto f32_const = [&](float f) -> dxil::V {
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &f, 4);
+                        return mod.F32Bits(bits);
+                    };
+                    auto addr_f32 = [&](size_t idx, float fallback) -> dxil::V {
+                        if (idx < img->addr.size()) {
+                            return mod.EmitCast(db, dxil::Cast::Bitcast, read_op(db, inst, img->addr[idx]), f32_t);
+                        }
+                        return f32_const(fallback);
+                    };
+                    const dxil::V ox = addr_f32(1, 0.0f);
+                    const dxil::V oy = addr_f32(2, 0.0f);
+                    const dxil::V oz = addr_f32(3, 0.0f);
+                    const dxil::V tmax = addr_f32(4, 1e6f);
+                    const dxil::V dx = addr_f32(5, 0.0f);
+                    const dxil::V dy = addr_f32(6, 0.0f);
+                    const dxil::V dz = addr_f32(7, 1.0f);
+                    mod.EmitCall(db, rq_trace_fn,
+                                 {mod.I32(179), rq, tlas_h, mod.I32(0), mod.I32(0xFFu),
+                                  ox, oy, oz, f32_const(0.001f), dx, dy, dz, tmax});
+                    (void)mod.EmitCall(db, rq_proceed_fn, {mod.I32(180), rq});
+                    const dxil::V status = mod.EmitCall(db, rq_status_fn, {mod.I32(185), rq});
+                    const dxil::V hit_t = mod.EmitCall(db, rq_rayt_fn, {mod.I32(189), rq});
+                    const dxil::V hit_t_bits = mod.EmitCast(db, dxil::Cast::Bitcast, hit_t, i32_t);
+                    for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
+                        if (d == 0) {
+                            val_map[inst.writes[d].second] = status;
+                        } else if (d == 1) {
+                            val_map[inst.writes[d].second] = hit_t_bits;
+                        } else {
+                            val_map[inst.writes[d].second] = mod.I32(0);
+                        }
+                    }
+                } else {
+                    record_binding(4u, 2u, slot);  // Texture2D SRV
+                    const dxil::V h = mod.EmitCall(
+                        db, ensure_create_handle(), {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                    const dxil::V c0 = img->addr.empty() ? mod.I32(0) : read_op(db, inst, img->addr[0]);
+                    const dxil::V res = mod.EmitCall(
+                        db, ensure_tex_load(),
+                        {mod.I32(66), h, mod.I32(0), c0, mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0)});
+                    for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
+                        const dxil::V f = mod.EmitExtract(db, res, d);
+                        val_map[inst.writes[d].second] = mod.EmitCast(db, dxil::Cast::Bitcast, f, i32_t);
+                    }
                 }
             } else if (const auto* valu = std::get_if<ValuFields>(&inst.fields)) {
                 if (name == "v_mov_b32" && !valu->src.empty()) {
@@ -512,10 +578,11 @@ Status LiftRdna2ToDxil(
     mod.NamedMd("dx.version", {ver});
     const dxil::Md valver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(8))});
     mod.NamedMd("dx.valver", {valver});
+    const uint32_t sm_minor = use_ray_query ? 5u : 0u;
     const dxil::Md sm = mod.MdNode({
         mod.MdStr(ShaderModelTag(program.stage)),
         mod.MdValue(mod.I32(6)),
-        mod.MdValue(mod.I32(0)),
+        mod.MdValue(mod.I32(sm_minor)),
     });
     mod.NamedMd("dx.shaderModel", {sm});
 
@@ -573,7 +640,9 @@ Status LiftRdna2ToDxil(
             dxil::Ty struct_ty;
             switch (cls) {
                 case 0u:  // SRV
-                    if (r.dxil_kind == 2u) {
+                    if (r.dxil_kind == 16u) {
+                        struct_ty = mod.NamedStruct("struct.RaytracingAccelerationStructure", {i32_t});
+                    } else if (r.dxil_kind == 2u) {
                         struct_ty = mod.NamedStruct("struct.Texture2D", {i32_t});
                     } else {
                         struct_ty = mod.NamedStruct("struct.ByteAddressBuffer", {i32_t});
@@ -749,7 +818,7 @@ Status LiftRdna2ToDxil(
 
     const std::vector<uint8_t> bitcode = mod.Write();
     const std::vector<uint8_t> dxil_chunk =
-        dxil::WrapDxilProgram(DxbcProgramTypeForStage(program.stage), 6, 0, 0x100u, bitcode);
+        dxil::WrapDxilProgram(DxbcProgramTypeForStage(program.stage), 6, sm_minor, 0x100u, bitcode);
     const std::vector<uint8_t> sfi0(8u, 0u);
     const std::vector<uint8_t> isg1 = dxil::BuildSignaturePart({}, true);
     const std::vector<uint8_t> osg1 = dxil::BuildSignaturePart(outputs, false);

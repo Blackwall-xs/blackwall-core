@@ -21,7 +21,7 @@ Tracking implementation tiers for the C++20/CMake Xbox Series X|S (Gen9) title r
 | Milestone | Scope | Status |
 |---|---|---|
 | **RDNA2 `XS2` → DXIL Shader Lifter** | Stages 1–5B done: `XDAT`/`XBCH`/`FSSM`/`FSPX` extraction (`rdna2_native`), GFX10/RDNA2 ISA & operand decoder (`rdna2_isa`), SSA IR (`rdna2_ir`), LLVM 3.7 bitcode & `PSV0`/`ISG1`/`OSG1` container (`dxil_bitcode`), `EXEC` tracking & `SMEM`/`MUBUF`/`MIMG` lowering (`rdna2_lifter`), `dx.resources` / `dx.viewIdState` metadata, and `dxil.dll` validator pass (`dxil_validator`) | **Done (Stage 5B)** |
-| **Hardware DXR `DispatchRays` & Shader Tables** | `ID3D12StateObject` RTPSO creation, `D3D12XboxGetShaderIdentifier` (`ID3D12StateObjectProperties`), SBT alignment validation, and `D3D12XboxDispatchRays` (`ID3D12GraphicsCommandList4::DispatchRays` + `SetPipelineState1` with software BVH fallback) | **Done (SBT/RTPSO/DispatchRays)** |
+| **Hardware DXR `DispatchRays` & Shader Tables** | `ID3D12StateObject` RTPSO creation, `D3D12XboxGetShaderIdentifier` (`ID3D12StateObjectProperties`), SBT alignment validation, `D3D12XboxDispatchRays` (`ID3D12GraphicsCommandList4::DispatchRays` + `SetPipelineState1` with software BVH fallback), `D3D12XboxTraceRayInline`, and RDNA2 `image_bvh_intersect_ray` → DXIL SM 6.5 `dx.op.rayQuery_*` lowering | **Done** |
 | **Full `KernelX` & Per-Title `d3d12_xs` Slots** | Additional undocumented `QueryApiImpl` / `d3d12_xs` slots discovered via `--trace` | Pending |
 | **Production `Bink2` & GPU `FSR`** | Native video/upscaler paths replacing deterministic offline shims | Pending |
 | **Vulkan / `vkd3d-proton` Backend** | Cross-platform GPU backend | Pending |

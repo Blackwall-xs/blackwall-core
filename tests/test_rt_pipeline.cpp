@@ -140,6 +140,26 @@ int main() {
         SX_REQUIRE(res1.FrameHash != 0);
         SX_REQUIRE(res1.FrameHash == res2.FrameHash);
 
+        // Inline ray-query execution (hit, miss, and zero inclusion mask).
+        SCARLETT_RAY_DESC ray{};
+        ray.Origin[0] = 0.0f; ray.Origin[1] = 0.0f; ray.Origin[2] = -2.0f;
+        ray.Direction[0] = 0.0f; ray.Direction[1] = 0.0f; ray.Direction[2] = 1.0f;
+        ray.TMin = 0.001f;
+        ray.TMax = 100.0f;
+        SCARLETT_RAY_HIT hit{};
+        SX_REQUIRE(D3D12XboxTraceRayInline(dev, tlas, &ray, 0, 0xFFu, &hit) == 0);
+        SX_REQUIRE(hit.Hit == 1);
+        SX_REQUIRE(hit.T > 0.0f);
+
+        SCARLETT_RAY_HIT masked_hit{};
+        SX_REQUIRE(D3D12XboxTraceRayInline(dev, tlas, &ray, 0, 0u, &masked_hit) == 0);
+        SX_REQUIRE(masked_hit.Hit == 0);
+
+        ray.Direction[0] = 0.0f; ray.Direction[1] = 0.0f; ray.Direction[2] = -1.0f;
+        SCARLETT_RAY_HIT miss{};
+        SX_REQUIRE(D3D12XboxTraceRayInline(dev, tlas, &ray, 0, 0xFFu, &miss) == 0);
+        SX_REQUIRE(miss.Hit == 0);
+
         SX_REQUIRE(D3D12XboxDestroyPipelineState(dev, rtpso) == 0);
         SX_REQUIRE(D3D12XboxDestroyRaytracingAccelerationStructure(dev, tlas) == 0);
         SX_REQUIRE(D3D12XboxDestroyRaytracingAccelerationStructure(dev, blas) == 0);

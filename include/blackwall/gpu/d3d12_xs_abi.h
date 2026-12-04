@@ -459,6 +459,13 @@ BLACKWALL_D3D12_API int32_t D3D12XboxDispatchRays(
     const D3D12XBOX_DISPATCH_RAYS_DESC* desc,
     const char* optional_ppm_path,
     D3D12XBOX_DISPATCH_RAYS_RESULT* out_result);
+BLACKWALL_D3D12_API int32_t D3D12XboxTraceRayInline(
+    uint64_t device_handle,
+    uint64_t tlas_handle,
+    const SCARLETT_RAY_DESC* ray,
+    uint32_t ray_flags,
+    uint32_t instance_inclusion_mask,
+    SCARLETT_RAY_HIT* out_hit);
 BLACKWALL_D3D12_API int32_t D3D12XboxDestroyPipelineState(
     uint64_t device_handle,
     uint64_t pso_handle);

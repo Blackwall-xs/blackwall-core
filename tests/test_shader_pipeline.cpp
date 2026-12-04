@@ -3,6 +3,7 @@
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/rdna2_ir.h"
+#include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_validator.h"
 #define SX_CHECK(cond)                                                          \
@@ -716,6 +717,29 @@ int main() {
             }
             SX_CHECK(vr.passed);
         }
+    }
+
+    // 13. Tier 3: RDNA2 image_bvh_intersect_ray -> DXIL SM 6.5 inline RayQuery lowering
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        blackwall::rdna2::NativeProgram prog{};
+        prog.stage = blackwall::rdna2::HwStage::Cs;
+        prog.threads = {8u, 1u, 1u};
+        prog.wave64 = true;
+        prog.vgprs = 16;
+        prog.sgprs = 16;
+        // image_bvh_intersect_ray (MIMG op 0xE6: bit7=1 at bit 0, op[6:0]=0x66 at bits 24:18)
+        push_u32(prog.code, (0x3Cu << 26) | (0x66u << 18) | (0xFu << 8) | 1u);
+        push_u32(prog.code, (4u << 21) | (0u << 8) | 0u);  // srsrc=s[16:23], vdata=v0, vaddr=v0
+        push_u32(prog.code, (0x17Fu << 23) | (1u << 16));  // s_endpgm
+
+        std::vector<uint8_t> dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok());
+        blackwall::ShaderModuleInfo info{};
+        SX_CHECK(blackwall::InspectShaderContainer(dxbc, info).ok());
+        SX_CHECK(info.shader_model_major == 6 && info.shader_model_minor == 5);
     }
 
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";

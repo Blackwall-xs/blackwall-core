@@ -5996,6 +5996,49 @@ int32_t D3D12XboxDispatchRays(
     return 0;
 }
 
+int32_t D3D12XboxTraceRayInline(
+    uint64_t device_handle,
+    uint64_t tlas_handle,
+    const SCARLETT_RAY_DESC* ray,
+    uint32_t ray_flags,
+    uint32_t instance_inclusion_mask,
+    SCARLETT_RAY_HIT* out_hit) {
+    if (!ray || !out_hit) {
+        return -1;
+    }
+    std::memset(out_hit, 0, sizeof(*out_hit));
+    if (instance_inclusion_mask == 0u) {
+        return 0;
+    }
+    (void)ray_flags;
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto as_it = dev_it->second->accel_structs.find(tlas_handle);
+    if (as_it == dev_it->second->accel_structs.end()) {
+        return -2;
+    }
+
+    blackwall::RtRay rt_ray{};
+    rt_ray.origin = {ray->Origin[0], ray->Origin[1], ray->Origin[2]};
+    rt_ray.direction = {ray->Direction[0], ray->Direction[1], ray->Direction[2]};
+    rt_ray.t_min = ray->TMin;
+    rt_ray.t_max = ray->TMax;
+    blackwall::RtHit hit{};
+    if (as_it->second->bvh.TraceRay(rt_ray, hit)) {
+        out_hit->Hit = 1;
+        out_hit->T = hit.t;
+        out_hit->TriangleIndex = hit.triangle_index;
+        out_hit->Normal[0] = hit.normal.x;
+        out_hit->Normal[1] = hit.normal.y;
+        out_hit->Normal[2] = hit.normal.z;
+    }
+    return 0;
+}
+
 int32_t D3D12XboxGetPipelineCacheStats(
     uint64_t device_handle,
     D3D12XBOX_PIPELINE_CACHE_STATS* out_stats) {
