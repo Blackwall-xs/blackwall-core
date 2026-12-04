@@ -3101,7 +3101,8 @@ Status LiftRdna2ToDxil(
                     const dxil::V m = read_op(cur, inst, valu->src[2]);
                     const dxil::V cond = mod.EmitCmp(cur, dxil::pred::kNe, m, mod.I32(0));
                     assign_first_write(inst, mod.EmitSelect(cur, cond, read_op(cur, inst, valu->src[1]), read_op(cur, inst, valu->src[0])));
-                } else if (name.rfind("v_cmp_", 0) == 0 && valu->src.size() >= 2) {
+                } else if ((name.rfind("v_cmp_", 0) == 0 || name.rfind("v_cmpx_", 0) == 0) &&
+                           valu->src.size() >= 2) {
                     const bool is_f32 = name.find("_f32") != std::string_view::npos;
                     const bool is_i32 = name.find("_i32") != std::string_view::npos;
                     uint8_t p = dxil::pred::kEq;
@@ -3115,7 +3116,21 @@ Status LiftRdna2ToDxil(
                     const dxil::V lhs = is_f32 ? read_f32(cur, inst, valu->src[0]) : read_op(cur, inst, valu->src[0]);
                     const dxil::V rhs = is_f32 ? read_f32(cur, inst, valu->src[1]) : read_op(cur, inst, valu->src[1]);
                     const dxil::V cond = mod.EmitCmp(cur, p, lhs, rhs);
-                    assign_first_write(inst, mod.EmitSelect(cur, cond, mod.I32(UINT32_MAX), mod.I32(0)));
+                    const dxil::V mask =
+                        mod.EmitSelect(cur, cond, mod.I32(UINT32_MAX), mod.I32(0));
+                    if (name.rfind("v_cmpx_", 0) == 0) {
+                        // `v_cmpx_*` writes the execution mask: the lanes the
+                        // compare passes keep running, and the branch on
+                        // `exec` that follows sees that.  `EXEC`'s dwords take
+                        // the same all-ones-or-zero mask `v_cmp` puts in a
+                        // scalar register.
+                        exec_pred = mod.EmitBin(cur, dxil::Bin::And, exec_pred, cond);
+                        for (const auto& [r, sv] : inst.writes) {
+                            val_map[sv] = mask;
+                        }
+                    } else {
+                        assign_first_write(inst, mask);
+                    }
                 } else if (name == "v_readfirstlane_b32" && !valu->src.empty()) {
                     assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), read_op(cur, inst, valu->src[0])}));
                 } else if (name == "v_readlane_b32" && valu->src.size() >= 2) {
