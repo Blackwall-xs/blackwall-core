@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
-Last Updated: 2026-12-04  
-Branch: `feat/xgameruntime-gaps`  
+Last Updated: 2026-12-05  
+Branch: `feat/tier3-port`  
 Reference Translator: `C:\Users\JoaoAcabou\Desktop\mandy-main`
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
