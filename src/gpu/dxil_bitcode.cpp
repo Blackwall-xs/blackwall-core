@@ -4,6 +4,8 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <unordered_map>
 
 namespace blackwall::dxil {
 
@@ -441,6 +443,229 @@ std::vector<bool> BitcodeModule::ComputeLive() const {
         for (const auto& [v, _] : inst.phi_in) mark(v);
     }
     return live;
+}
+
+// ---------------------------------------------------------------------------
+// The optimization pass (Tier 3, Track 1 Batch 1F)
+//
+// The translator emits one instruction per lowered machine instruction and
+// never looks back at them: a half turn reduced to `x - 0`, a constant fold
+// that a `v_mov_b32` already knew, an `and` of a half register against
+// `0xFFFF`.  The pass here folds what the module already knows — an
+// instruction whose operands are all constants becomes that constant, and the
+// integer identities drop the operation — and rewrites the uses.  The
+// instructions left without a use are dropped when the module is written
+// (`ComputeLive`).
+// ---------------------------------------------------------------------------
+
+size_t BitcodeModule::Optimize() {
+    std::unordered_map<uint32_t, V> subst;
+    auto resolve = [&](V v) -> V {
+        for (int n = 0; n < 64 && v.kind == V::Kind::Inst; ++n) {
+            auto it = subst.find(v.id);
+            if (it == subst.end()) break;
+            v = it->second;
+        }
+        return v;
+    };
+    auto int_const = [&](V v, uint64_t& out) -> bool {
+        if (v.kind != V::Kind::Const) return false;
+        const ConstDef& c = consts_[v.id];
+        if (c.kind != ConstDef::Kind::Int) return false;
+        if (types_[c.ty.id].kind != TypeDef::Kind::Int) return false;
+        out = static_cast<uint64_t>(c.iv);
+        return true;
+    };
+    auto int_bits = [&](Ty t) -> uint32_t {
+        return (types_[t.id].kind == TypeDef::Kind::Int) ? types_[t.id].a : 0u;
+    };
+    auto wrap = [](uint64_t v, uint32_t bits) -> uint64_t {
+        if (bits >= 64u) return v;
+        return v & ((1ull << bits) - 1ull);
+    };
+    auto sext = [&](uint64_t v, uint32_t bits) -> int64_t {
+        if (bits == 0u || bits >= 64u) return static_cast<int64_t>(v);
+        if (bits == 1u) return (v & 1ull) ? -1 : 0;
+        const uint64_t sign = 1ull << (bits - 1u);
+        const uint64_t masked = wrap(v, bits);
+        return (masked & sign) ? static_cast<int64_t>(masked | ~wrap(0ull, bits))
+                               : static_cast<int64_t>(masked);
+    };
+    auto const_i = [&](uint64_t v, uint32_t bits) -> V {
+        return InternConst({Int(bits), ConstDef::Kind::Int,
+                            static_cast<int64_t>(wrap(v, bits)), 0, {}});
+    };
+
+    // Folds one instruction; `out` receives what replaces it.
+    auto fold = [&](const InstDef& in, V& out) -> bool {
+        const uint32_t rbits = int_bits(in.ty);
+        if (in.kind == InstDef::Kind::Bin) {
+            if (rbits == 0u || in.args.size() < 2u) return false;
+            const auto op = static_cast<Bin>(in.sub);
+            uint64_t a = 0, b = 0;
+            const bool ca = int_const(resolve(in.args[0]), a);
+            const bool cb = int_const(resolve(in.args[1]), b);
+            if (ca && cb) {
+                uint64_t r = 0;
+                switch (op) {
+                    case Bin::Add: r = wrap(a + b, rbits); break;
+                    case Bin::Sub: r = wrap(a - b, rbits); break;
+                    case Bin::Mul: r = wrap(a * b, rbits); break;
+                    case Bin::UDiv: if (wrap(b, rbits) == 0u) return false; r = wrap(a, rbits) / wrap(b, rbits); break;
+                    case Bin::URem: if (wrap(b, rbits) == 0u) return false; r = wrap(a, rbits) % wrap(b, rbits); break;
+                    case Bin::SDiv: {
+                        const int64_t sa = sext(a, rbits), sb = sext(b, rbits);
+                        if (sb == 0) return false;
+                        if (sa == std::numeric_limits<int64_t>::min() && sb == -1 && rbits >= 64u) return false;
+                        r = static_cast<uint64_t>(sa / sb);
+                        break;
+                    }
+                    case Bin::Shl: r = wrap(a, rbits) << (wrap(b, rbits) & (rbits - 1u)); break;
+                    case Bin::LShr: r = wrap(a, rbits) >> (wrap(b, rbits) & (rbits - 1u)); break;
+                    case Bin::AShr:
+                        r = static_cast<uint64_t>(sext(a, rbits) >> (wrap(b, rbits) & (rbits - 1u)));
+                        break;
+                    case Bin::And: r = wrap(a & b, rbits); break;
+                    case Bin::Or: r = wrap(a | b, rbits); break;
+                    case Bin::Xor: r = wrap(a ^ b, rbits); break;
+                }
+                out = const_i(r, rbits);
+                return true;
+            }
+            // The identities of the integers: one operand a constant the
+            // operation cannot change anything with.
+            const uint64_t ones = wrap(0ull, rbits) == 0u ? ~0ull : ~wrap(0ull, rbits);
+            const bool ac = ca, bc = cb;
+            const V x = ac ? in.args[1] : in.args[0];
+            const uint64_t k = ac ? a : b;
+            if (!ac && !bc) return false;
+            switch (op) {
+                case Bin::Add:
+                case Bin::Or:
+                case Bin::Xor:
+                    if (wrap(k, rbits) == 0u) { out = x; return true; }
+                    return false;
+                case Bin::Sub:
+                    if (!ac && wrap(k, rbits) == 0u) { out = x; return true; }
+                    return false;
+                case Bin::Mul:
+                    if (wrap(k, rbits) == 1u) { out = x; return true; }
+                    if (wrap(k, rbits) == 0u) { out = const_i(0, rbits); return true; }
+                    return false;
+                case Bin::And:
+                    if (wrap(k, rbits) == 0u) { out = const_i(0, rbits); return true; }
+                    if (wrap(k, rbits) == wrap(ones, rbits)) { out = x; return true; }
+                    return false;
+                case Bin::Shl:
+                case Bin::LShr:
+                case Bin::AShr:
+                    // Only a zero *shift amount* (the second operand) at
+                    // zero leaves the value as it was.
+                    if (bc && wrap(b, rbits) == 0u) { out = in.args[0]; return true; }
+                    return false;
+                default:
+                    return false;
+            }
+        }
+        if (in.kind == InstDef::Kind::Cast && in.args.size() == 1u) {
+            uint64_t a = 0;
+            if (!int_const(resolve(in.args[0]), a)) return false;
+            const auto op = static_cast<Cast>(in.sub);
+            if (rbits != 0u) {
+                switch (op) {
+                    case Cast::Trunc: out = const_i(a, rbits); return true;
+                    case Cast::ZExt: out = const_i(a, rbits); return true;
+                    case Cast::SExt: out = const_i(static_cast<uint64_t>(sext(a, rbits)), rbits); return true;
+                    default: break;
+                }
+            }
+            // A bitcast between an i32 and an f32 constant keeps its bits.
+            const TypeDef& from = types_[consts_[in.args[0].id].ty.id];
+            const TypeDef& to = types_[in.ty.id];
+            if (op == Cast::Bitcast && from.kind == TypeDef::Kind::Int &&
+                from.a == 32u && to.kind == TypeDef::Kind::Float) {
+                out = InternConst({in.ty, ConstDef::Kind::Float, 0,
+                                   static_cast<uint32_t>(wrap(a, 32u)), {}});
+                return true;
+            }
+            if (op == Cast::Bitcast && from.kind == TypeDef::Kind::Float &&
+                to.kind == TypeDef::Kind::Int && to.a == 32u) {
+                out = const_i(consts_[in.args[0].id].fv, 32u);
+                return true;
+            }
+            return false;
+        }
+        if (in.kind == InstDef::Kind::Cmp && in.args.size() >= 2u) {
+            uint64_t a = 0, b = 0;
+            if (!int_const(resolve(in.args[0]), a) || !int_const(resolve(in.args[1]), b)) {
+                return false;
+            }
+            const uint32_t bits = int_bits(TypeOf(resolve(in.args[0])));
+            if (bits == 0u) return false;
+            const int64_t sa = sext(a, bits), sb = sext(b, bits);
+            const uint64_t ua = wrap(a, bits), ub = wrap(b, bits);
+            bool r = false;
+            switch (in.sub) {
+                case pred::kFalse: r = false; break;
+                case pred::kTrue: r = true; break;
+                case pred::kEq: r = ua == ub; break;
+                case pred::kNe: r = ua != ub; break;
+                case pred::kUgtI: r = ua > ub; break;
+                case pred::kUgeI: r = ua >= ub; break;
+                case pred::kUltI: r = ua < ub; break;
+                case pred::kUleI: r = ua <= ub; break;
+                case pred::kSgt: r = sa > sb; break;
+                case pred::kSge: r = sa >= sb; break;
+                case pred::kSlt: r = sa < sb; break;
+                case pred::kSle: r = sa <= sb; break;
+                default: return false;
+            }
+            out = Bool(r);
+            return true;
+        }
+        if (in.kind == InstDef::Kind::Select && in.args.size() >= 3u) {
+            uint64_t c = 0;
+            if (!int_const(resolve(in.args[0]), c)) return false;
+            out = (c != 0u) ? resolve(in.args[1]) : resolve(in.args[2]);
+            return true;
+        }
+        return false;
+    };
+
+    folded_.resize(insts_.size(), 0u);
+    size_t folded = 0;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (auto& block : blocks_) {
+            for (uint32_t id : block.body) {
+                if (subst.count(id) != 0u || folded_[id] != 0u) continue;
+                V replacement{};
+                if (fold(insts_[id], replacement)) {
+                    subst[id] = replacement;
+                    folded_[id] = 1u;
+                    ++folded;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (folded == 0u) return 0u;
+
+    // Rewrite every use of a folded value.
+    for (auto& block : blocks_) {
+        for (uint32_t id : block.body) {
+            for (V& a : insts_[id].args) a = resolve(a);
+            for (auto& [v, pred_block] : insts_[id].phi_in) {
+                (void)pred_block;
+                v = resolve(v);
+            }
+        }
+        if (block.term.has_value() && block.term->kind == Term::Kind::CondBr) {
+            block.term->cond = resolve(block.term->cond);
+        }
+    }
+    return folded;
 }
 
 std::vector<uint8_t> BitcodeModule::Write() const {
@@ -1115,6 +1340,9 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
         strings.push_back(0u);
     }
 
+    // A mesh program's runtime info is the common part only: dxil.dll derives
+    // its mesh state from the entry properties, and compares the container's
+    // PSV0 against exactly this size (Tier 3, Track 1 Batch 1F).
     const uint32_t info_size = p.entry_name.empty() ? 48u : 52u;
     push_u32(info_size);
     std::array<uint8_t, 52> info{};

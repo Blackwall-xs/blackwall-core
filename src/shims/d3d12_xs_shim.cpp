@@ -679,6 +679,12 @@ struct XboxD3D12SimpleObjectProxy {
     ID3D12Object* pc_obj = nullptr;
 #endif
     const char* kind = "Object";
+    // A command signature's indirect arguments (Tier 3, Track 3): the bytes
+    // of one record and what the record runs, so that the command list can
+    // bound the arguments before the host reads them.
+    bool has_indirect = false;
+    uint32_t indirect_stride = 0;
+    uint32_t indirect_kind = 0;  // 0 = a draw, 1 = a dispatch, 2 = a mesh dispatch
 };
 intptr_t BLACKWALL_GDK_CALLBACK SimpleObjQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
@@ -1424,6 +1430,87 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
 #endif
     return 0;
 }
+// ExecuteIndirect (Tier 3, Track 3): the arguments of an indirect draw or
+// dispatch run through the clamping pass before the host reads them.  The
+// console's arguments are in the title's own memory, which the host sees
+// through an upload-heap buffer, so the records are mapped, bounded by
+// `blackwall::gpu::ClampIndirectArguments` (the counts of a draw, the three
+// groups of a dispatch) and written back in place; a buffer the CPU cannot
+// see is forwarded as it is.  Ported from `mandy-main`'s
+// `leonida-gpu/src/indirect.rs`, whose clamp runs as a compute pass into a
+// scratch buffer.
+std::atomic<uint64_t> g_indirect_clamped{0};
+intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
+    void* self,
+    uintptr_t pCommandSignature,
+    uintptr_t maxCount,
+    uintptr_t pArgumentBuffer,
+    uintptr_t argumentBufferOffset,
+    uintptr_t pCountBuffer,
+    uintptr_t countBufferOffset) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (!obj || !obj->pc_list || !pCommandSignature || !pArgumentBuffer) return 0;
+    auto* sig = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pCommandSignature);
+    auto* arg = reinterpret_cast<XboxD3D12ResourceProxy*>(pArgumentBuffer);
+    ID3D12CommandSignature* pc_sig = reinterpret_cast<ID3D12CommandSignature*>(sig->pc_obj);
+    ID3D12Resource* pc_args = arg->pc_res;
+    ID3D12Resource* pc_counts = nullptr;
+    if (pCountBuffer) {
+        pc_counts = reinterpret_cast<XboxD3D12ResourceProxy*>(pCountBuffer)->pc_res;
+    }
+    if (!pc_sig || !pc_args) return 0;
+    const bool clamped = [&]() -> bool {
+        if (!sig->has_indirect || sig->indirect_stride == 0 || maxCount == 0 ||
+            maxCount > 0x10000u) {
+            return false;
+        }
+        const D3D12_RESOURCE_DESC desc = pc_args->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+        const uint64_t total_bytes =
+            static_cast<uint64_t>(maxCount) * sig->indirect_stride;
+        if (argumentBufferOffset > desc.Width ||
+            total_bytes > desc.Width - argumentBufferOffset) {
+            return false;
+        }
+        // Only a buffer the CPU can see is clamped where it lies; one the GPU
+        // alone fills is forwarded (the console's arguments are in its own
+        // memory, which the title has in an upload heap).
+        void* mapped = nullptr;
+        const D3D12_RANGE read_range{static_cast<SIZE_T>(argumentBufferOffset),
+                                     static_cast<SIZE_T>(argumentBufferOffset + total_bytes)};
+        if (FAILED(pc_args->Map(0, &read_range, &mapped)) || !mapped) return false;
+        auto* args = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(mapped) +
+                                                 argumentBufferOffset);
+        uint64_t buffer_sizes[1] = {desc.Width};
+        const blackwall::Status st = blackwall::gpu::ClampIndirectArguments(
+            sig->indirect_kind, sig->indirect_stride, static_cast<uint32_t>(maxCount), args,
+            buffer_sizes, 1);
+        pc_args->Unmap(0, &read_range);
+        if (!st.ok()) return false;
+        g_indirect_clamped.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }();
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::ExecuteIndirect(self=" << self
+                  << ", count=" << maxCount << ", args+" << argumentBufferOffset
+                  << ", clamp=" << (clamped ? "in place" : "forwarded") << ")\n";
+    }
+    obj->pc_list->ExecuteIndirect(
+        pc_sig, static_cast<UINT>(maxCount), pc_args, argumentBufferOffset, pc_counts,
+        countBufferOffset);
+#else
+    (void)self;
+    (void)pCommandSignature;
+    (void)maxCount;
+    (void)pArgumentBuffer;
+    (void)argumentBufferOffset;
+    (void)pCountBuffer;
+    (void)countBufferOffset;
+#endif
+    return 0;
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyBufferRegion(
     void* self, uintptr_t pDstBuf, uintptr_t dstOffset, uintptr_t pSrcBuf, uintptr_t srcOffset, uintptr_t numBytes) {
 #if defined(_WIN32)
@@ -2122,9 +2209,12 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     vtbl[50] = reinterpret_cast<ComVtableFn>(&CmdListOMSetRenderTargets);
     vtbl[51] = reinterpret_cast<ComVtableFn>(&CmdListClearDepthStencilViewTyped);
     vtbl[52] = reinterpret_cast<ComVtableFn>(&CmdListClearRenderTargetViewTyped);
-    vtbl[60] = &CmdListNoop;  // SetMarker
-    vtbl[61] = &CmdListNoop;  // BeginEvent
-    vtbl[62] = &CmdListNoop;  // EndEvent
+    // PC slot 56 (ExecuteIndirect) sits four slots later on the console's
+    // list, past SetMarker/BeginEvent/EndEvent of the PC slot 57..59 order.
+    vtbl[60] = reinterpret_cast<ComVtableFn>(&CmdListExecuteIndirect);
+    vtbl[61] = &CmdListNoop;  // SetMarker
+    vtbl[62] = &CmdListNoop;  // BeginEvent
+    vtbl[63] = &CmdListNoop;  // EndEvent
     vtbl[67] = &CmdListFlushPipelineX;
     return vtbl;
 }
@@ -3885,6 +3975,24 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_sig;
     proxy->kind = "CommandSignature";
+    // The record's size and what it runs, for the indirect clamping.
+    const auto* desc = reinterpret_cast<const D3D12_COMMAND_SIGNATURE_DESC*>(pDesc);
+    if (desc && desc->ByteStride != 0 && desc->NumArgumentDescs > 0 && desc->pArgumentDescs) {
+        proxy->indirect_stride = desc->ByteStride;
+        proxy->indirect_kind = 1u;
+        for (UINT i = 0; i < desc->NumArgumentDescs; ++i) {
+            const auto type = desc->pArgumentDescs[i].Type;
+            if (type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
+                type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) {
+                proxy->indirect_kind = 0u;
+                break;
+            }
+            if (type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) {
+                proxy->indirect_kind = 2u;
+            }
+        }
+        proxy->has_indirect = true;
+    }
     *out = proxy;
     return 0;
 #else

@@ -170,6 +170,13 @@ public:
     /// Returns true if a named metadata node with the given name exists.
     bool HasNamedMd(const std::string& name) const;
 
+    /// Folds what the module already knows: an instruction whose operands are
+    /// all constants becomes that constant, and the integer identities
+    /// (`x + 0`, `x * 1`, `x & -1`, ...) drop the operation.  Uses are
+    /// rewritten, and the instructions left dead are dropped when the module
+    /// is written.  Returns how many instructions were folded away.
+    size_t Optimize();
+
     std::vector<uint8_t> Write() const;
 
 private:
@@ -253,6 +260,8 @@ private:
     std::vector<InstDef> insts_;
     std::vector<BlockDef> blocks_;
     std::vector<MdDef> mds_;
+    // Instruction ids the optimization pass has already folded away.
+    std::vector<uint8_t> folded_;
     std::vector<std::pair<std::string, std::vector<Md>>> named_mds_;
 };
 
@@ -292,6 +301,10 @@ struct PsvInfo {
     std::array<uint32_t, 3> threads = {0, 0, 0};
     std::optional<uint32_t> wave_size;
     std::string entry_name;
+    // A mesh program's declared maxima and output topology (stage 13).
+    uint32_t mesh_max_vertices = 0;
+    uint32_t mesh_max_primitives = 0;
+    uint32_t mesh_topology = 0;
 };
 
 // Builds an ISG1/OSG1 signature chunk payload.

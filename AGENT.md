@@ -1,6 +1,6 @@
 # AGENT.md — Blackwall AI Checkpoint & Continuation Guide
 
-**Updated:** 2026-12-04  
+**Updated:** 2026-12-06  
 **Repository:** `Blackwall-6/Blackwall` (`c:\Users\JoaoAcabou\Desktop\Blackwall`, GPL-3.0-or-later)  
 **Current Branch:** `feat/tier3-port` (branched from `main` `120bf17`; `feat/xgameruntime-gaps` deleted)  
 **Reference Translator:** `C:\Users\JoaoAcabou\Desktop\mandy-main` (Rust Xbox Series X|S translator, GPL-3.0)  
@@ -15,8 +15,8 @@
   - **GDK Runtime:** `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications, **14** `QueryApiImpl` COM tables, persistent `XGameSave`, offline `XUser`/`Xbl*` XSAPI/`XWinRT*`.
   - **Console Memory & CPU:** `XMemAllocatePhysicalPages`/`Free`/`Map`/`Scatter` (`CreateFileMappingW` + `MEM_RESERVE_PLACEHOLDER`/`MapViewOfFile3`), `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `UnifiedMemoryManager` (64 KB/4 MB aliasing), and Zen 2 CPU VEH + `cmpxchg16b` self-patching (`src/loader/console_insn.cpp`).
 - **Tier 3 (Verified on `feat/tier3-port`, `28/28` CTest passing):**
-  - **RDNA2 `XS2` → DXIL Lifter (Track 1 Batches 1A–1E):** **153+ opcodes** + buffer/image/global lowering (`src/gpu/rdna2_lifter.cpp`: Scalar/Vector ALU, Wave/Cross-Lane `WAVE_OPS`, `addrspace(3)` LDS `ds_*`, `buffer_*`, `tbuffer_*`, `image_*`, `global_*`), validated with `dxil.dll` in `test_shader_pipeline`.
-  - **GPU Memory Coherence & Descriptors (Tracks 2 & 3):** `MEM_WRITE_WATCH` dirty-page tracking (`src/gpu/coherence.cpp`, `src/kernel/xmemory.cpp`), shadow host buffers (`src/shims/d3d12_xs_shim.cpp`), compute indirect arg clamping (`D3D12XboxClampIndirectArguments`), and 32/64B console descriptor/sampler decoders. *(Only the command-list `ExecuteIndirect` vtable slot remains unmapped.)*
+  - **RDNA2 `XS2` → DXIL Lifter (Track 1 Batches 1A–1F + opcode tail):** **241 opcodes** + buffer/image/global lowering (`src/gpu/rdna2_lifter.cpp`: Scalar/Vector ALU with the 64-bit scalar forms and `s_addc`/`s_subb`, Wave/Cross-Lane `WAVE_OPS`, `addrspace(3)` LDS `ds_*` with the compare-exchange `ds_sub_u32`/`ds_max_f32`/`ds_min_f32` loops, `buffer_*`, `tbuffer_*`, `image_*`, `global_*`, the 16-bit and paired `v_*_f16`/`u16`/`i16` and `v_pk_*` forms, `omod`/`clamp`, sine and cosine in turns, mesh shaders, and the `dxil::BitcodeModule::Optimize()` pass), validated with `dxil.dll` in `test_shader_pipeline`.
+  - **GPU Memory Coherence & Descriptors (Tracks 2 & 3):** `MEM_WRITE_WATCH` dirty-page tracking (`src/gpu/coherence.cpp`, `src/kernel/xmemory.cpp`), shadow host buffers (`src/shims/d3d12_xs_shim.cpp`), indirect argument clamping (`D3D12XboxClampIndirectArguments`, run from the command list's `ExecuteIndirect` slot before the host reads the records), and 32/64B console descriptor/sampler decoders.
   - **`XboxBvhBuilder` Hardware DXR (Track 4):** Wired `Build*`, `Copy*`, `Rehydrate*`, index clamping, NaN sanitization, and TLAS VA remapping to `ID3D12Device5` (`src/shims/xbox_bvh_builder_shim.cpp`).
   - **`BCPack` Full rANS Decoder (Track 5):** Multi-lane cycle-accurate rANS + BC1–BC7 block reconstruction (`src/io/bcpack.cpp`, `src/io/bcpack_rans.cpp`, `src/shims/dstorage_shim.cpp`).
   - **Win32 / CRT / Net / Registry HLE (Track 6):** 71 hooks across VFS file APIs, offline Winsock/WinHTTP, Registry, and RPC UUID (`src/runtime/hle_api.cpp`).
@@ -46,8 +46,8 @@ python tools/generate_status.py --build-dir build
 1. **Read the living Tier 3 tracker first:** [docs/TIER3_PROGRESS.md](docs/TIER3_PROGRESS.md) (lists all 8 Tier 3 tracks, exact checkboxes, opcode gaps, and `mandy-main` reference files).
 2. **Create a new branch from `main`** (e.g., `git checkout -b feat/tier3-rdna2-lds-wave` or `feat/tier3-bcpack-rans`) before making edits.
 3. **Recommended Next Tier 3 Priorities:**
-   - **Track 1 (Batch 1F & opcode tail):** Paired FP16 (`v_*_f16`/`u16`/`i16`), mesh shaders (`mesh_counts`), DXIL optimization pass, plus 64-bit scalar ops, transcendental domain scaling / NaN / `sat` modifiers, and `ds_sub_u32` / `ds_max_f32` / `ds_min_f32` in `src/gpu/rdna2_lifter.cpp`.
-   - **Track 3 (`ExecuteIndirect` slot):** Map the `ExecuteIndirect` command-list vtable slot in `src/shims/d3d12_xs_shim.cpp` to invoke `D3D12XboxClampIndirectArguments`.
+   - **Track 1 remainder:** the ~228 opcodes of `lower.rs` still outside the lifter (dot products, DPP/`v_permlane`, `v_interp`, the 64-bit vector forms, the mesh primitive-output path).
+   - **Sampler table:** move sampler handles to `dx.op.createHandleFromBinding` so `dxil.dll` takes a sampled pixel shader end to end (`test_shader_pipeline` test 21 skips the two sampler reports).
    - **PR & Merge:** Open/merge `feat/tier3-port` into `main` once ready.
 4. **Verify & Update Checkpoints:**
    - Add unit tests in `tests/` and verify **100% CTest pass** (`dxil.dll` validation for shader changes).

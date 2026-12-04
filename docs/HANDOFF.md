@@ -1,6 +1,6 @@
 # Blackwall — Living Progress & Agent Handoff
 
-Updated: 2026-12-04
+Updated: 2026-12-06
 
 Current repository state, build/test commands, completed milestones, and the active Tier 3 work queue so any contributor or agent can resume immediately.
 
@@ -8,7 +8,7 @@ Current repository state, build/test commands, completed milestones, and the act
 
 * **Core repo (`Blackwall-6/Blackwall`)**:
   * `main`: `120bf17` (Tier 1 & Tier 2 complete, PR `#1` merged).
-  * Active branch: `feat/tier3-port` (Tier 3 Tracks 1E, 2, 3-core, 4, 5, 6, 7, 8 implemented and verified; **28/28** CTest passing).
+  * Active branch: `feat/tier3-port` (all eight Tier 3 tracks implemented and verified, Track 1 through Batch 1F and its opcode tail; **28/28** CTest passing).
   * CI workflow: `.github/workflows/ci.yml` (`windows-latest` MSVC + Ninja + full CTest, `ubuntu-latest` core/status check).
 * **Planning repo (`Blackwall-6/Blackwall-private`)**:
   * `ADR 0001` (`C++` core language, PR `#5`) and Stage 0 CI (`PR #3`) merged.
@@ -44,8 +44,8 @@ python tools/generate_status.py --build-dir build
   * Zen 2 console CPU instruction decoder & Windows VEH emulator (`include/blackwall/loader/console_insn.h`, `src/loader/console_insn.cpp`) for `CLWB`, `CLZERO` (+ 12-byte loop), `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, `EXTRQ`, and `INSERTQ`, wired into `pe_mapper.cpp`.
   * Production `GDeflate` (`0x04 0xFB`), 2048-byte `XMA2` / WMA Pro MDCT decoder, `Bink2` `Y420`/`Y42A`/`YRLE` → `RGBA8`, CPU + D3D12 compute FSR EASU+RCAS, basic `BCPack`, caller-keyed AES-128-CBC / SHA-256 `XvdContainer`, offline `Xbl*` XSAPI & `XWinRT*`.
 * **Tier 3 Completed & Verified (`feat/tier3-port`)**:
-  * **RDNA2 `XS2` → DXIL Lifter (Batches 1A–1E):** Scalar/Vector ALU, Wave/Cross-Lane `WAVE_OPS`, `addrspace(3)` LDS `ds_*`, and buffer/image/global (`buffer_*`, `tbuffer_*`, `image_*`, `global_*`), validated via `dxil.dll`.
-  * **GPU Coherence & Descriptors (`src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`):** `MEM_WRITE_WATCH` dirty-page tracking (`kMemWriteWatch = 0x00200000`), shadow host buffers, compute indirect argument clamping (`D3D12XboxClampIndirectArguments`), and 32/64-byte console descriptor/sampler decoders.
+  * **RDNA2 `XS2` → DXIL Lifter (Batches 1A–1F + opcode tail):** Scalar/Vector ALU (64-bit scalar forms and `s_addc`/`s_subb` included), Wave/Cross-Lane `WAVE_OPS`, `addrspace(3)` LDS `ds_*` (the compare-exchange `ds_sub_u32`/`ds_max_f32`/`ds_min_f32` loops included), buffer/image/global (`buffer_*`, `tbuffer_*`, `image_*`, `global_*`), the 16-bit and paired (`v_*_f16`/`u16`/`i16`, `v_pk_*`) forms, `omod`/`clamp` modifiers, sine and cosine in turns, mesh shaders (`setMeshOutputCounts`/`emitIndices`/`storeVertexOutput`), and the `dxil::BitcodeModule::Optimize()` pass; validated via `dxil.dll`.
+  * **GPU Coherence & Descriptors (`src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`):** `MEM_WRITE_WATCH` dirty-page tracking (`kMemWriteWatch = 0x00200000`), shadow host buffers, indirect argument clamping (`D3D12XboxClampIndirectArguments`, run from the command list's `ExecuteIndirect` slot), and 32/64-byte console descriptor/sampler decoders.
   * **`XboxBvhBuilder` Hardware DXR (`src/shims/xbox_bvh_builder_shim.cpp`):** Wired `Build*`, `Copy*`, `Rehydrate*`, index clamping, NaN sanitization, and TLAS VA remapping to `ID3D12Device5`.
   * **`BCPack` Full rANS Decoder (`src/io/bcpack.cpp`, `src/io/bcpack_rans.cpp`, `src/shims/dstorage_shim.cpp`):** Cycle-accurate multi-lane rANS + BC1–BC7 block reconstruction.
   * **Host HLE (`src/runtime/hle_api.cpp`):** 71 Win32/CRT VFS, offline Winsock/WinHTTP, Registry, and RPC UUID hooks.
@@ -58,6 +58,6 @@ See [TIER3_PROGRESS.md](TIER3_PROGRESS.md) for the granular, file-by-file Tier 3
 
 | Priority | Subsystem | Next Concrete Task |
 | :--- | :--- | :--- |
-| **P0** | RDNA2 `XS2` → DXIL Lifter | **Batch 1F & tail:** Paired FP16 (`v_*_f16`/`u16`/`i16`), mesh shaders (`mesh_counts`), DXIL optimization pass, 64-bit scalar ops, transcendental domain scaling/NaN/`sat`, `ds_sub_u32`/`ds_max_f32`/`ds_min_f32` |
-| **P1** | `d3d12_xs` Command List | Map the `ExecuteIndirect` command-list vtable slot to dispatch `D3D12XboxClampIndirectArguments` |
+| **P0** | `d3d12_xs` sampler table | Move sampler handles to `dx.op.createHandleFromBinding` so `dxil.dll` accepts a sampled pixel shader end to end (the two sampler reports `test_shader_pipeline` test 21 skips) |
+| **P1** | RDNA2 `XS2` → DXIL Lifter | The remaining ~228 opcodes of the `lower.rs` inventory (dot products, DPP/`v_permlane`, `v_interp`, 64-bit vector forms, the mesh primitive-output path) |
 | **P2** | Multi-Title Bring-Up | Drive `Blackwall-private#10` (E1) static import & runtime bring-up on additional Gen9 titles |

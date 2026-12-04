@@ -283,6 +283,31 @@ int main() {
     SX_CHECK_EQ(XboxBvhDestroy(tlas), 0);
     SX_CHECK_EQ(XboxBvhDestroy(blas), 0);
 
+    // Tier 3, Track 3: the argument-clamping pass the command list's
+    // ExecuteIndirect runs before it forwards.  A draw's counts are bounded
+    // by the buffer they name and a dispatch's groups by the host's 65535.
+    {
+        uint32_t draw[4] = {0x00FFFFFFu, 0xFFFFFFFFu, 0u, 0u};
+        const uint64_t sizes[1] = {4096u};
+        SX_CHECK_EQ(D3D12XboxClampIndirectArguments(0u, 16u, 1u, draw, sizes, 1u), 0);
+        SX_CHECK(draw[0] == 4096u / 4u);
+        SX_CHECK(draw[1] == 0xFFFFFFFFu);
+
+        uint32_t dispatch[3] = {0xFFFFFu, 0x12345u, 7u};
+        SX_CHECK_EQ(D3D12XboxClampIndirectArguments(1u, 12u, 1u, dispatch, nullptr, 0u), 0);
+        SX_CHECK(dispatch[0] == 65535u);
+        SX_CHECK(dispatch[1] == 65535u);
+        SX_CHECK(dispatch[2] == 7u);
+
+        // Two records at a stride of 16, both clamped.
+        uint32_t two[8] = {0x100000u, 1u, 0u, 0u, 8u, 0x7FFFFFFFu, 0u, 0u};
+        SX_CHECK_EQ(D3D12XboxClampIndirectArguments(0u, 16u, 2u, two, sizes, 1u), 0);
+        SX_CHECK(two[0] == 1024u);
+        SX_CHECK(two[4] == 8u);
+
+        SX_CHECK(D3D12XboxClampIndirectArguments(0u, 16u, 1u, nullptr, sizes, 1u) != 0);
+    }
+
     std::cout << "[PASS] test_d3d12_xs_abi (adapter=" << rt_caps.AdapterName
               << ", hw_dxr_tier=" << rt_caps.HardwareRaytracingTier
               << ", active_rt_backend="

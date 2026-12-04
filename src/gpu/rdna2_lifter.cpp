@@ -23,7 +23,7 @@ uint16_t DxbcProgramTypeForStage(HwStage stage) {
         case HwStage::Gs: return 2;
         case HwStage::Hs: return 3;
         case HwStage::Cs: return 5;
-        case HwStage::Ms: return 14;
+        case HwStage::Ms: return 13;
         case HwStage::Ls: return 1;
     }
     return 5;
@@ -40,6 +40,25 @@ const char* ShaderModelTag(HwStage stage) {
         case HwStage::Ls: return "vs";
     }
     return "cs";
+}
+
+constexpr float kTwoPi = 6.283185307179586476925286766559f;
+
+uint32_t F32BitsOf(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+// The f16 bits of the inline float constants 240..248 (0.5, -0.5, 1.0, -1.0,
+// 2.0, -2.0, 4.0, -4.0 and 1 / (2 pi)): a 16-bit operation reads its inline
+// constant from the low half of the operand.
+uint32_t InlineF16Bits(uint8_t code) {
+    static constexpr std::array<uint32_t, 9> kHalf = {
+        0x3800u, 0xB800u, 0x3C00u, 0xBC00u, 0x4000u, 0xC000u, 0x4400u, 0xC400u, 0x3118u,
+    };
+    if (code >= 240u && code <= 248u) return kHalf[code - 240u];
+    return 0u;
 }
 
 uint32_t InlineConstBits(uint8_t code) {
@@ -231,6 +250,20 @@ Status LiftRdna2ToDxil(
     const dxil::Ty unary_bits_i32_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
     const dxil::Ty legacy_f32_to_f16_ty = mod.FuncTy(i32_t, {i32_t, f32_t});
     const dxil::Ty legacy_f16_to_f32_ty = mod.FuncTy(f32_t, {i32_t, i32_t});
+    // Batch 1F: a fused multiply-add in floats, the group's twice-paired
+    // 16-bit results, and a mesh program's counts and outputs.
+    const dxil::Ty tertiary_f32_ty = mod.FuncTy(f32_t, {i32_t, f32_t, f32_t, f32_t});
+    // dx.op.flattenedThreadIdInGroup.i32().
+    const dxil::Ty flat_thread_ty = mod.FuncTy(i32_t, {i32_t});
+    // dx.op.setMeshOutputCounts(i32, i32).
+    const dxil::Ty set_counts_ty = mod.FuncTy(void_t, {i32_t, i32_t, i32_t});
+    // dx.op.emitIndices(i32 index, i32, i32, i32).
+    const dxil::Ty emit_indices_ty = mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i32_t, i32_t});
+    // dx.op.storeVertexOutput.f32(i32 row, i32 colIndex, i8 col, f32 value, i32 thread).
+    const dxil::Ty store_vertex_out_ty =
+        mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t, i32_t});
+    const dxil::Ty store_primitive_out_ty =
+        mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t, i32_t});
     const dxil::Ty barrier_ty = mod.FuncTy(void_t, {i32_t, i32_t});
     const dxil::Ty wave_lane_idx_ty = mod.FuncTy(i32_t, {i32_t});
     const dxil::Ty wave_read_first_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
@@ -255,33 +288,31 @@ Status LiftRdna2ToDxil(
     // dx.op.textureStore.i32(texture, coord0..2, val0..3, mask).
     const dxil::Ty tex_store_i32_ty = mod.FuncTy(
         void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t});
-    // dx.op.textureSample.f32(texture, sampler, coord0..3, offset0..2, clamp, array).
-    const dxil::Ty tex_sample_ty = mod.FuncTy(
-        res_ret_f32_ty,
-        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t, f32_t, i32_t});
+    // The DXIL sample intrinsics, as dxil.dll declares them: the SM6 names
+    // (`dx.op.textureSample.f32` and its Level, Bias, Grad and Cmp forms) with
+    // the texture first and the sampler second, four coordinates and four
+    // texel offsets, and the clamp (or the level, the bias, the four
+    // gradients or the comparison value) before the array index.
+    using ty_list = std::vector<dxil::Ty>;
+    const ty_list sample_head = {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t,
+                                 i32_t, i32_t,  i32_t};
+    auto sample_ty = [&](const ty_list& tail) -> dxil::Ty {
+        ty_list all = sample_head;
+        all.insert(all.end(), tail.begin(), tail.end());
+        return mod.FuncTy(res_ret_f32_ty, all);
+    };
+    // dx.op.textureSample.f32 (offset0..2, clamp).
+    const dxil::Ty tex_sample_ty = sample_ty({f32_t});
     // dx.op.textureSampleLevel.f32 (lod in place of the clamp).
-    const dxil::Ty tex_sample_level_ty = mod.FuncTy(
-        res_ret_f32_ty,
-        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t, f32_t, i32_t});
+    const dxil::Ty tex_sample_level_ty = sample_ty({f32_t});
     // dx.op.textureSampleBias.f32 (bias in place of the clamp).
-    const dxil::Ty tex_sample_bias_ty = mod.FuncTy(
-        res_ret_f32_ty,
-        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t, f32_t, i32_t});
-    // dx.op.textureSampleGrad.f32 (four gradient components).
-    const dxil::Ty tex_sample_grad_ty = mod.FuncTy(
-        res_ret_f32_ty,
-        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t,
-         f32_t, f32_t, f32_t, f32_t, f32_t, i32_t});
+    const dxil::Ty tex_sample_bias_ty = sample_ty({f32_t});
+    // dx.op.textureSampleGrad.f32 (four gradient components, then the clamp).
+    const dxil::Ty tex_sample_grad_ty = sample_ty({f32_t, f32_t, f32_t, f32_t, f32_t});
     // dx.op.textureSampleCmp.f32 (the reference value and the clamp).
-    const dxil::Ty tex_sample_cmp_ty = mod.FuncTy(
-        res_ret_f32_ty,
-        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t,
-         f32_t, f32_t, i32_t});
+    const dxil::Ty tex_sample_cmp_ty = sample_ty({f32_t, f32_t});
     // dx.op.textureSampleCmpLevelZero.f32 (the reference value, no clamp).
-    const dxil::Ty tex_sample_cmp_lz_ty = mod.FuncTy(
-        res_ret_f32_ty,
-        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t,
-         f32_t, i32_t});
+    const dxil::Ty tex_sample_cmp_lz_ty = sample_ty({f32_t});
     // dx.op.textureGather.f32(texture, coord0..3, offset0..2, offsets3, index, array).
     const dxil::Ty tex_gather_ty = mod.FuncTy(
         res_ret_f32_ty,
@@ -305,11 +336,18 @@ Status LiftRdna2ToDxil(
     bool use_unary_bits = false;
     bool use_legacy_f32_to_f16 = false;
     bool use_legacy_f16_to_f32 = false;
+    bool use_tertiary_f32 = false;
+    bool use_flat_thread = false;
+    bool use_set_counts = false;
+    bool use_emit_indices = false;
+    bool use_store_vertex_out = false;
+    bool use_store_primitive_out = false;
     bool use_barrier = false;
     bool use_wave_lane_idx = false;
     bool use_wave_read_first = false;
     bool use_wave_read_at = false;
     bool use_lds = false;
+    bool use_int64 = false;
     bool use_atomic_binop = false;
     bool use_atomic_cmpxchg = false;
     bool use_buffer_load = false;
@@ -340,6 +378,12 @@ Status LiftRdna2ToDxil(
     dxil::V unary_bits_fn{};
     dxil::V legacy_f32_to_f16_fn{};
     dxil::V legacy_f16_to_f32_fn{};
+    dxil::V tertiary_f32_fn{};
+    dxil::V flat_thread_fn{};
+    dxil::V set_counts_fn{};
+    dxil::V emit_indices_fn{};
+    dxil::V store_vertex_out_fn{};
+    dxil::V store_primitive_out_fn{};
     dxil::V barrier_fn{};
     dxil::V wave_lane_idx_fn{};
     dxil::V wave_read_first_fn{};
@@ -446,6 +490,54 @@ Status LiftRdna2ToDxil(
         }
         return legacy_f16_to_f32_fn;
     };
+    auto ensure_tertiary_f32 = [&]() -> dxil::V {
+        if (!use_tertiary_f32) {
+            use_tertiary_f32 = true;
+            tertiary_f32_fn = mod.Function(
+                "dx.op.tertiary.f32", tertiary_f32_ty, dxil::Attr::ReadNone, false);
+        }
+        return tertiary_f32_fn;
+    };
+    auto ensure_flat_thread = [&]() -> dxil::V {
+        if (!use_flat_thread) {
+            use_flat_thread = true;
+            flat_thread_fn = mod.Function(
+                "dx.op.flattenedThreadIdInGroup.i32", flat_thread_ty, dxil::Attr::ReadNone, false);
+        }
+        return flat_thread_fn;
+    };
+    auto ensure_set_counts = [&]() -> dxil::V {
+        if (!use_set_counts) {
+            use_set_counts = true;
+            set_counts_fn = mod.Function(
+                "dx.op.setMeshOutputCounts", set_counts_ty, dxil::Attr::NoUnwind, false);
+        }
+        return set_counts_fn;
+    };
+    auto ensure_emit_indices = [&]() -> dxil::V {
+        if (!use_emit_indices) {
+            use_emit_indices = true;
+            emit_indices_fn = mod.Function(
+                "dx.op.emitIndices", emit_indices_ty, dxil::Attr::NoUnwind, false);
+        }
+        return emit_indices_fn;
+    };
+    auto ensure_store_vertex_out = [&]() -> dxil::V {
+        if (!use_store_vertex_out) {
+            use_store_vertex_out = true;
+            store_vertex_out_fn = mod.Function(
+                "dx.op.storeVertexOutput.f32", store_vertex_out_ty, dxil::Attr::NoUnwind, false);
+        }
+        return store_vertex_out_fn;
+    };
+    auto ensure_store_primitive_out = [&]() -> dxil::V {
+        if (!use_store_primitive_out) {
+            use_store_primitive_out = true;
+            store_primitive_out_fn = mod.Function(
+                "dx.op.storePrimitiveOutput.f32", store_primitive_out_ty, dxil::Attr::NoUnwind, false);
+        }
+        return store_primitive_out_fn;
+    };
     auto ensure_barrier = [&]() -> dxil::V {
         if (!use_barrier) {
             use_barrier = true;
@@ -526,7 +618,7 @@ Status LiftRdna2ToDxil(
         if (!use_tex_sample) {
             use_tex_sample = true;
             tex_sample_fn = mod.Function(
-                "dx.op.textureSample.f32", tex_sample_ty, dxil::Attr::ReadOnly, false);
+                "dx.op.sample.f32", tex_sample_ty, dxil::Attr::ReadOnly, false);
         }
         return tex_sample_fn;
     };
@@ -534,7 +626,7 @@ Status LiftRdna2ToDxil(
         if (!use_tex_sample_level) {
             use_tex_sample_level = true;
             tex_sample_level_fn = mod.Function(
-                "dx.op.textureSampleLevel.f32", tex_sample_level_ty, dxil::Attr::ReadOnly, false);
+                "dx.op.sampleLevel.f32", tex_sample_level_ty, dxil::Attr::ReadOnly, false);
         }
         return tex_sample_level_fn;
     };
@@ -542,7 +634,7 @@ Status LiftRdna2ToDxil(
         if (!use_tex_sample_bias) {
             use_tex_sample_bias = true;
             tex_sample_bias_fn = mod.Function(
-                "dx.op.textureSampleBias.f32", tex_sample_bias_ty, dxil::Attr::ReadOnly, false);
+                "dx.op.sampleBias.f32", tex_sample_bias_ty, dxil::Attr::ReadOnly, false);
         }
         return tex_sample_bias_fn;
     };
@@ -550,7 +642,7 @@ Status LiftRdna2ToDxil(
         if (!use_tex_sample_grad) {
             use_tex_sample_grad = true;
             tex_sample_grad_fn = mod.Function(
-                "dx.op.textureSampleGrad.f32", tex_sample_grad_ty, dxil::Attr::ReadOnly, false);
+                "dx.op.sampleGrad.f32", tex_sample_grad_ty, dxil::Attr::ReadOnly, false);
         }
         return tex_sample_grad_fn;
     };
@@ -558,7 +650,7 @@ Status LiftRdna2ToDxil(
         if (!use_tex_sample_cmp) {
             use_tex_sample_cmp = true;
             tex_sample_cmp_fn = mod.Function(
-                "dx.op.textureSampleCmp.f32", tex_sample_cmp_ty, dxil::Attr::ReadOnly, false);
+                "dx.op.sampleCmp.f32", tex_sample_cmp_ty, dxil::Attr::ReadOnly, false);
         }
         return tex_sample_cmp_fn;
     };
@@ -566,7 +658,7 @@ Status LiftRdna2ToDxil(
         if (!use_tex_sample_cmp_lz) {
             use_tex_sample_cmp_lz = true;
             tex_sample_cmp_lz_fn = mod.Function(
-                "dx.op.textureSampleCmpLevelZero.f32", tex_sample_cmp_lz_ty, dxil::Attr::ReadOnly, false);
+                "dx.op.sampleCmpLevelZero.f32", tex_sample_cmp_lz_ty, dxil::Attr::ReadOnly, false);
         }
         return tex_sample_cmp_lz_fn;
     };
@@ -605,11 +697,29 @@ Status LiftRdna2ToDxil(
 
     std::vector<dxil::SigElement> outputs;
     std::vector<dxil::PsvBinding> bindings;
+    // Tier 3, Track 1 Batch 1F: a mesh program's counts, its primitive slots
+    // and its vertex outputs.  Each export target is one output element, named
+    // by its place in the signature.
+    const bool is_mesh = program.stage == HwStage::Ms;
+    std::vector<std::pair<uint32_t, uint32_t>> mesh_out_ids;
     auto record_binding = [&](uint32_t psv_kind, uint32_t dxil_kind, uint32_t reg) {
         for (const auto& b : bindings) {
             if (b.kind == psv_kind && b.reg == reg) return;
         }
         bindings.push_back({psv_kind, 0u, reg, dxil_kind});
+    };
+    // `dx.resources` names a binding by its place in its class list, and
+    // `dx.op.createHandle` takes that id as the range it indexes.  The class
+    // order is SRV, UAV, CBV, Sampler.
+    std::array<std::vector<uint32_t>, 4> class_regs;
+    auto binding_id = [&](uint32_t cls, uint32_t reg) -> uint32_t {
+        if (cls > 3u) cls = 0u;
+        std::vector<uint32_t>& regs = class_regs[cls];
+        for (size_t i = 0; i < regs.size(); ++i) {
+            if (regs[i] == reg) return static_cast<uint32_t>(i);
+        }
+        regs.push_back(reg);
+        return static_cast<uint32_t>(regs.size() - 1u);
     };
     dxil::V exec_pred = mod.Bool(true);
 
@@ -681,6 +791,12 @@ Status LiftRdna2ToDxil(
         return mod.EmitCast(b, dxil::Cast::Bitcast, raw, f32_t);
     };
 
+    // The DXIL block being lowered.  A lowering that needs a loop of its own
+    // (the LDS compare-exchange ones, Batch 1F) ends this block and goes on in
+    // the loop's join, so every instruction after it is emitted there.
+    size_t cur = 0;
+    std::vector<size_t> block_end(ir.blocks.size(), 0);
+
     // --- Batch 1E helpers -------------------------------------------------
 
     // The VGPR `reg` of `inst` (the register alone, whatever width the
@@ -705,9 +821,10 @@ Status LiftRdna2ToDxil(
     // A resource handle of kind `kind` (0 SRV, 1 UAV, 2 CBV, 3 sampler) for
     // the binding `slot`, and the binding recorded for the root signature.
     auto make_handle = [&](size_t b, uint8_t kind, uint32_t slot) -> dxil::V {
+        const uint32_t id = binding_id(kind, slot);
         return mod.EmitCall(
             b, ensure_create_handle(),
-            {mod.I32(57), mod.I8(kind), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+            {mod.I32(57), mod.I8(kind), mod.I32(id), mod.I32(0), mod.Bool(false)});
     };
 
     // The bits of the float `v`.
@@ -715,6 +832,243 @@ Status LiftRdna2ToDxil(
         uint32_t bits = 0;
         std::memcpy(&bits, &v, sizeof(bits));
         return bits;
+    };
+
+    // --- Batch 1F helpers -------------------------------------------------
+
+    auto unary_f32 = [&](dxil::V x, uint32_t op) -> dxil::V {
+        return mod.EmitCall(cur, ensure_unary_f32(), {mod.I32(op), x});
+    };
+    auto binary_f32 = [&](uint32_t op, dxil::V a, dxil::V b) -> dxil::V {
+        return mod.EmitCall(cur, ensure_binary_f32(), {mod.I32(op), a, b});
+    };
+    auto tertiary_f32 = [&](uint32_t op, dxil::V a, dxil::V b, dxil::V c) -> dxil::V {
+        return mod.EmitCall(cur, ensure_tertiary_f32(), {mod.I32(op), a, b, c});
+    };
+    auto as_f32 = [&](dxil::V bits) -> dxil::V {
+        return mod.EmitCast(cur, dxil::Cast::Bitcast, bits, f32_t);
+    };
+    auto as_i32 = [&](dxil::V f) -> dxil::V {
+        return mod.EmitCast(cur, dxil::Cast::Bitcast, f, i32_t);
+    };
+    auto float_const = [&](float f) -> dxil::V { return mod.F32Bits(F32BitsOf(f)); };
+
+    // Whether the float `f` is a NaN, by its bits: an unordered compare may be
+    // folded away where nothing reads its result.
+    auto is_nan_f32 = [&](dxil::V f) -> dxil::V {
+        const dxil::V abs = mod.EmitBin(cur, dxil::Bin::And, as_i32(f), mod.I32(0x7FFFFFFFu));
+        return mod.EmitCmp(cur, dxil::pred::kUgtI, abs, mod.I32(0x7F800000u));
+    };
+
+    // The result of a float operation on its way out: the output modifiers of
+    // the ISA (VOP3 `omod` multiplies by 1, 2, 4 or a half; `clamp` saturates
+    // to [0, 1], NaN giving 0), then the bits the IR keeps.
+    auto f32_result = [&](const IrInst& inst, dxil::V f) -> dxil::V {
+        if (const auto* v = std::get_if<ValuFields>(&inst.fields)) {
+            if (v->omod != 0u) {
+                static constexpr std::array<float, 4> kFactor = {1.0f, 2.0f, 4.0f, 0.5f};
+                const float k = kFactor[(v->omod > 3u) ? 3u : v->omod];
+                f = mod.EmitBin(cur, dxil::Bin::Mul, f, float_const(k));
+            }
+            if (v->clamp) {
+                // `dx.op.unary.f32` op 7 is the saturate: 0 below, 1 above, and
+                // 0 for a NaN.
+                f = unary_f32(f, 7u);
+            }
+        }
+        return as_i32(f);
+    };
+
+    // The hardware's maximum (`max`) or minimum of two floats: DXIL's FMax and
+    // FMin, but -0 orders below +0 (RDNA2's `v_max_f32`), where the compare and
+    // select DXIL specifies gives either zero.
+    auto max_min = [&](dxil::V a, dxil::V b, bool max) -> dxil::V {
+        const dxil::V r = binary_f32(max ? 35u : 36u, a, b);
+        const dxil::V ia = as_i32(a);
+        const dxil::V ib = as_i32(b);
+        const dxil::V either = mod.EmitBin(cur, dxil::Bin::Or, ia, ib);
+        const dxil::V magnitude = mod.EmitBin(cur, dxil::Bin::And, either, mod.I32(0x7FFFFFFFu));
+        const dxil::V zeros = mod.EmitCmp(cur, dxil::pred::kEq, magnitude, mod.I32(0));
+        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
+        const dxil::V sign = mod.EmitBin(cur, max ? dxil::Bin::And : dxil::Bin::Or, ia, ib);
+        return mod.EmitSelect(cur, zeros, as_f32(sign), r);
+    };
+
+    // `x` (a float) as the nearest f16 in the low half of an i32.
+    auto to_f16 = [&](dxil::V f) -> dxil::V {
+        return mod.EmitCall(cur, ensure_legacy_f32_to_f16(), {mod.I32(130), f});
+    };
+    auto from_f16 = [&](dxil::V h) -> dxil::V {
+        return mod.EmitCall(cur, ensure_legacy_f16_to_f32(), {mod.I32(131), h});
+    };
+
+    // Sine, or cosine, of an angle in turns, as the hardware takes it: the
+    // whole turns come off first (`x - round_even(x)`, exact), so a large angle
+    // keeps its fraction.  A zero passes unreduced (the sine of -0 is -0), and
+    // the sine of a half turn and the cosine of a quarter turn are exactly +0,
+    // where the host's function of the rounded angle gives about 1e-7.
+    auto trig_turns = [&](dxil::V x, bool cosine) -> dxil::V {
+        const dxil::V whole = unary_f32(x, 26u);
+        const dxil::V part0 = mod.EmitBin(cur, dxil::Bin::Sub, x, whole);
+        const dxil::V is_zero = mod.EmitCmp(cur, dxil::pred::kOeq, x, float_const(0.0f));
+        const dxil::V part = mod.EmitSelect(cur, is_zero, x, part0);
+        const dxil::V angle = mod.EmitBin(cur, dxil::Bin::Mul, part, float_const(kTwoPi));
+        const dxil::V r = unary_f32(angle, cosine ? 12u : 13u);
+        const dxil::V size = unary_f32(part, 6u);
+        const dxil::V exact =
+            mod.EmitCmp(cur, dxil::pred::kOeq, size, float_const(cosine ? 0.25f : 0.5f));
+        return mod.EmitSelect(cur, exact, float_const(0.0f), r);
+    };
+
+    // `fract` as the hardware gives it: any value in (threshold, 1) comes back
+    // as `below_one`, one step of the last place lower than 1.
+    auto fract_f32 = [&](dxil::V a, float threshold, float below_one) -> dxil::V {
+        const dxil::V r = unary_f32(a, 22u);
+        const dxil::V over = mod.EmitCmp(cur, dxil::pred::kOge, r, float_const(threshold));
+        return mod.EmitSelect(cur, over, float_const(below_one), r);
+    };
+
+    // The median of three, as the hardware gives it: with a NaN among them the
+    // minimum of the three (the host's minimum skips NaNs).
+    auto med3 = [&](dxil::V a, dxil::V b, dxil::V third) -> dxil::V {
+        const dxil::V lo = max_min(a, b, false);
+        const dxil::V hi = max_min(a, b, true);
+        const dxil::V t = max_min(third, lo, true);
+        const dxil::V m = max_min(t, hi, false);
+        const dxil::V bad = mod.EmitBin(
+            cur, dxil::Bin::Or, is_nan_f32(a),
+            mod.EmitBin(cur, dxil::Bin::Or, is_nan_f32(b), is_nan_f32(third)));
+        const dxil::V least = max_min(max_min(a, b, false), third, false);
+        return mod.EmitSelect(cur, bad, least, m);
+    };
+
+    // The bits of the 16-bit source `k` of a 16-bit operation, in the low half
+    // of an i32: `op_sel` picks the high half of the register, and an inline
+    // float constant is an f16 value there.
+    auto half_src = [&](const IrInst& inst, const ValuFields& v, uint32_t k) -> dxil::V {
+        if (k >= v.src.size()) return mod.I32(0);
+        const Operand& op = v.src[k];
+        if (op.kind == Operand::Kind::Const && op.code >= 240u && op.code <= 248u) {
+            return mod.I32(InlineF16Bits(op.code));
+        }
+        dxil::V x = read_op(cur, inst, op);
+        if (((v.opsel >> k) & 1u) != 0u) {
+            x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
+        }
+        return mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu));
+    };
+
+    // A 16-bit float source as an f32 (exact), with its abs and neg modifiers.
+    auto half_fsrc = [&](const IrInst& inst, const ValuFields& v, uint32_t k) -> dxil::V {
+        dxil::V f = from_f16(half_src(inst, v, k));
+        if (((v.abs >> k) & 1u) != 0u) f = unary_f32(f, 6u);
+        if (((v.neg >> k) & 1u) != 0u) {
+            f = mod.EmitBin(cur, dxil::Bin::Sub, mod.F32Bits(0x80000000u), f);
+        }
+        return f;
+    };
+
+    // A 16-bit integer source, zero- or sign-extended to an i32.
+    auto half_src_u32 = [&](const IrInst& inst, const ValuFields& v, uint32_t k) -> dxil::V {
+        return half_src(inst, v, k);
+    };
+    auto half_src_i32 = [&](const IrInst& inst, const ValuFields& v, uint32_t k) -> dxil::V {
+        const dxil::V x = half_src(inst, v, k);
+        const dxil::V k16 = mod.I32(16);
+        return mod.EmitBin(cur, dxil::Bin::AShr, mod.EmitBin(cur, dxil::Bin::Shl, x, k16), k16);
+    };
+
+    // Writes a 16-bit result (`x`, bits 0-15) into one half of the destination
+    // and keeps the other half.
+    auto write_half = [&](const IrInst& inst, const ValuFields& v, dxil::V x, bool high) {
+        if (!v.dst.has_value()) return;
+        const dxil::V old = read_op(cur, inst, *v.dst);
+        const dxil::V bits = mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu));
+        dxil::V placed = bits;
+        dxil::V keep = mod.I32(0xFFFF0000u);
+        if (high) {
+            placed = mod.EmitBin(cur, dxil::Bin::Shl, bits, mod.I32(16));
+            keep = mod.I32(0x0000FFFFu);
+        }
+        const dxil::V kept = mod.EmitBin(cur, dxil::Bin::And, old, keep);
+        if (!inst.writes.empty()) {
+            val_map[inst.writes[0].second] = mod.EmitBin(cur, dxil::Bin::Or, kept, placed);
+        }
+    };
+
+    // --- Batch 1F: 64-bit scalars -----------------------------------------
+
+    const dxil::Ty i64_t = mod.Int(64);
+
+    // The `h`-th dword of the 64-bit scalar operand `op` names.
+    auto read_sop_half = [&](const IrInst& inst, const Operand& op, uint32_t h) -> dxil::V {
+        if (op.kind == Operand::Kind::Scalar && op.code != kOperandNull && op.dwords > h) {
+            for (const auto& [r, sv] : inst.reads) {
+                if (r == Reg::S(static_cast<uint8_t>(op.code + h))) return get_val(sv, i32_t);
+            }
+            return mod.I32(0);
+        }
+        return read_op(cur, inst, op);
+    };
+
+    // The 64-bit value of the pair (low dword, high dword).
+    auto join_u64 = [&](dxil::V lo, dxil::V hi) -> dxil::V {
+        const dxil::V a = mod.EmitCast(cur, dxil::Cast::ZExt, lo, i64_t);
+        const dxil::V b = mod.EmitCast(cur, dxil::Cast::ZExt, hi, i64_t);
+        const dxil::V sh = mod.IntConst(i64_t, 32);
+        return mod.EmitBin(cur, dxil::Bin::Or, a, mod.EmitBin(cur, dxil::Bin::Shl, b, sh));
+    };
+    auto split_u64 = [&](dxil::V x, dxil::V& lo, dxil::V& hi) {
+        const dxil::V sh = mod.IntConst(i64_t, 32);
+        lo = mod.EmitCast(cur, dxil::Cast::Trunc, x, i32_t);
+        hi = mod.EmitCast(cur, dxil::Cast::Trunc, mod.EmitBin(cur, dxil::Bin::LShr, x, sh), i32_t);
+    };
+
+    // The two dwords a 64-bit scalar instruction writes, in the order its
+    // destination operand names them.
+    auto write_sop_pair = [&](const IrInst& inst, dxil::V lo, dxil::V hi) {
+        if (inst.writes.size() >= 2) {
+            val_map[inst.writes[0].second] = lo;
+            val_map[inst.writes[1].second] = hi;
+        } else if (!inst.writes.empty()) {
+            val_map[inst.writes[0].second] = lo;
+        }
+    };
+
+    // The SCC the scalar instruction reads, as an i1.
+    auto scc_in = [&](const IrInst& inst) -> dxil::V {
+        for (const auto& [r, sv] : inst.reads) {
+            if (r.kind == Reg::Kind::Scc) return get_val(sv, i1_t);
+        }
+        return mod.Bool(false);
+    };
+
+    // The high dword of a 32 x 32-bit product.
+    auto mul_hi = [&](dxil::V a, dxil::V b, bool is_signed) -> dxil::V {
+        const dxil::Cast ext = is_signed ? dxil::Cast::SExt : dxil::Cast::ZExt;
+        const dxil::V x = mod.EmitCast(cur, ext, a, i64_t);
+        const dxil::V y = mod.EmitCast(cur, ext, b, i64_t);
+        const dxil::V m = mod.EmitBin(cur, dxil::Bin::Mul, x, y);
+        const dxil::V sh = mod.IntConst(i64_t, 32);
+        return mod.EmitCast(cur, dxil::Cast::Trunc, mod.EmitBin(cur, dxil::Bin::LShr, m, sh), i32_t);
+    };
+
+    // `a + b + carry` or `a - b - borrow`, and whether it carried on.
+    auto add_sub_carry = [&](bool add, dxil::V a, dxil::V b, dxil::V cin, dxil::V& out_carry) {        const dxil::Bin op = add ? dxil::Bin::Add : dxil::Bin::Sub;
+        const dxil::V t = mod.EmitBin(cur, op, a, b);
+        // Without a carry in: `a + b` wraps below `a`; `a - b` borrows when
+        // `a < b`.
+        dxil::V carry = add ? mod.EmitCmp(cur, dxil::pred::kUltI, t, a)
+                            : mod.EmitCmp(cur, dxil::pred::kUltI, a, b);
+        const dxil::V cin32 = mod.EmitCast(cur, dxil::Cast::ZExt, cin, i32_t);
+        const dxil::V r = mod.EmitBin(cur, op, t, cin32);
+        // The carry in carries on when the partial result is all ones (add)
+        // or zero (sub).
+        const dxil::V edge = mod.I32(add ? 0xFFFFFFFFu : 0u);
+        const dxil::V at_edge = mod.EmitCmp(cur, dxil::pred::kEq, t, edge);
+        const dxil::V more = mod.EmitBin(cur, dxil::Bin::And, cin, at_edge);
+        out_carry = mod.EmitBin(cur, dxil::Bin::Or, carry, more);
+        return r;
     };
 
     // The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
@@ -1001,9 +1355,411 @@ Status LiftRdna2ToDxil(
         }
     };
 
+    // --- Batch 1F: LDS float minimum and maximum ---------------------------
+
+    // What `ds_max_f32` (`max`) or `ds_min_f32` writes over the LDS dword
+    // `mem` with the float bits `data`, as the hardware gives it (measured on
+    // gfx1036): an sNaN, data first then memory, is written quieted;
+    // otherwise a NaN loses to a number (two quiet NaNs give the data);
+    // numbers compare as floats with -0 below +0.
+    auto lds_float_pick = [&](dxil::V mem, dxil::V data, bool max) -> dxil::V {
+        const dxil::V abs_mask = mod.I32(0x7FFFFFFFu);
+        const dxil::V inf = mod.I32(0x7F800000u);
+        const dxil::V quiet = mod.I32(0x00400000u);
+        auto nan_of = [&](dxil::V x) -> dxil::V {
+            const dxil::V m = mod.EmitBin(cur, dxil::Bin::And, x, abs_mask);
+            return mod.EmitCmp(cur, dxil::pred::kUgtI, m, inf);
+        };
+        auto snan_of = [&](dxil::V x) -> dxil::V {
+            const dxil::V n = nan_of(x);
+            const dxil::V q = mod.EmitBin(cur, dxil::Bin::And, x, quiet);
+            const dxil::V sig = mod.EmitCmp(cur, dxil::pred::kEq, q, mod.I32(0));
+            return mod.EmitBin(cur, dxil::Bin::And, n, sig);
+        };
+        // A total order of the numbers as signed integers, -0 below +0:
+        // the magnitude bits of a negative float reversed.
+        auto key = [&](dxil::V x) -> dxil::V {
+            const dxil::V sign = mod.EmitBin(cur, dxil::Bin::AShr, x, mod.I32(31));
+            const dxil::V flip = mod.EmitBin(cur, dxil::Bin::And, sign, abs_mask);
+            return mod.EmitBin(cur, dxil::Bin::Xor, x, flip);
+        };
+        const dxil::V dk = key(data);
+        const dxil::V mk = key(mem);
+        const dxil::V take = mod.EmitCmp(
+            cur, max ? dxil::pred::kSgt : dxil::pred::kSlt, dk, mk);
+        dxil::V r = mod.EmitSelect(cur, take, data, mem);
+        const dxil::V dn = nan_of(data);
+        const dxil::V mn = nan_of(mem);
+        // One NaN: the number; two quiet NaNs: the data.
+        r = mod.EmitSelect(cur, mn, data, r);
+        const dxil::V both = mod.EmitBin(cur, dxil::Bin::And, dn, mn);
+        const dxil::V only_data = mod.EmitBin(
+            cur, dxil::Bin::And, dn,
+            mod.EmitBin(cur, dxil::Bin::Xor, both, mod.Bool(true)));
+        r = mod.EmitSelect(cur, only_data, mem, r);
+        // Signalling NaNs win, quieted: the data's first.
+        const dxil::V qm = mod.EmitBin(cur, dxil::Bin::Or, mem, quiet);
+        r = mod.EmitSelect(cur, snan_of(mem), qm, r);
+        const dxil::V qd = mod.EmitBin(cur, dxil::Bin::Or, data, quiet);
+        return mod.EmitSelect(cur, snan_of(data), qd, r);
+    };
+
+    // A read-modify-write of the LDS dword at `ptr` as a compare-exchange
+    // loop, which DXIL can express where it has no atomic: the dword less
+    // `data` (`ds_sub_u32`), and the float minimum or maximum
+    // (`ds_max_f32` / `ds_min_f32`).  The old dword comes back; the lowering
+    // goes on in the loop's join block (`cur`).
+    auto lds_rmw_loop = [&](dxil::V ptr, dxil::V data, bool is_sub, bool is_float, bool max) -> dxil::V {
+        const size_t pre = cur;
+        const dxil::V init = mod.EmitLoad(pre, ptr);
+        const size_t loop_b = mod.NewBlock();
+        const size_t exit_b = mod.NewBlock();
+        mod.Terminate(pre, dxil::Term::Br(loop_b));
+        const dxil::V phi = mod.EmitPhi(loop_b, i32_t);
+        cur = loop_b;
+        dxil::V next{};
+        if (is_float) {
+            next = lds_float_pick(phi, data, max);
+        } else if (is_sub) {
+            next = mod.EmitBin(loop_b, dxil::Bin::Sub, phi, data);
+        } else {
+            next = phi;
+        }
+        const dxil::V prev = mod.EmitCmpXchg(loop_b, ptr, phi, next);
+        const dxil::V done = mod.EmitCmp(loop_b, dxil::pred::kEq, prev, phi);
+        mod.SetPhi(phi, {{init, pre}, {prev, loop_b}});
+        mod.Terminate(loop_b, dxil::Term::CondBr(done, exit_b, loop_b));
+        cur = exit_b;
+        return phi;
+    };
+
+    // --- Batch 1F: 16-bit and paired (packed) results -----------------------
+
+    // The 16-bit float result of `f`: the output modifiers, then the f16 the
+    // console rounds to.
+    auto f16_result = [&](const IrInst& inst, dxil::V f) -> dxil::V {
+        if (const auto* v = std::get_if<ValuFields>(&inst.fields)) {
+            if (v->omod != 0u) {
+                static constexpr std::array<float, 4> kFactor = {1.0f, 2.0f, 4.0f, 0.5f};
+                f = mod.EmitBin(cur, dxil::Bin::Mul, f,
+                                float_const(kFactor[(v->omod > 3u) ? 3u : v->omod]));
+            }
+            if (v->clamp) f = unary_f32(f, 7u);
+        }
+        return to_f16(f);
+    };
+
+    // One half of a packed (VOP3P) 16-bit source: `op_sel` picks the half for
+    // the low result and `op_sel_hi` for the high one.
+    auto packed_src = [&](const IrInst& inst, const ValuFields& v, uint32_t k, bool high,
+                          bool is_float) -> dxil::V {
+        if (k >= v.src.size()) return mod.I32(0);
+        const Operand& op = v.src[k];
+        dxil::V x = mod.I32(0);
+        if (is_float && op.kind == Operand::Kind::Const && op.code >= 240u && op.code <= 248u) {
+            x = mod.I32(InlineF16Bits(op.code));
+        } else {
+            x = read_op(cur, inst, op);
+        }
+        const uint32_t sel = (high ? v.opsel_hi : v.opsel) >> (k & 1u);
+        if ((sel & 1u) != 0u) x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
+        return mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu));
+    };
+
+    // The low 16 bits of a signed 16-bit value in an i32.
+    auto sext16 = [&](dxil::V x) -> dxil::V {
+        const dxil::V k16 = mod.I32(16);
+        return mod.EmitBin(cur, dxil::Bin::AShr, mod.EmitBin(cur, dxil::Bin::Shl, x, k16), k16);
+    };
+
+    // The single-half 16-bit operations (`v_*_f16`, `v_*_u16`, `v_*_i16`): the
+    // result keeps the destination half it does not write.  Returns whether
+    // `name` is one of them.
+    auto valu16_op = [&](const IrInst& inst, const ValuFields& v, std::string_view name) -> bool {
+        const auto one_of = [&](std::initializer_list<std::string_view> names) {
+            for (std::string_view n : names) {
+                if (name == n) return true;
+            }
+            return false;
+        };
+        const bool high = ((v.opsel >> 3) & 1u) != 0u;
+        if (one_of({"v_add_f16", "v_sub_f16", "v_subrev_f16", "v_mul_f16", "v_max_f16",
+                    "v_min_f16"})) {
+            if (v.src.size() < 2) return true;
+            const dxil::V a = half_fsrc(inst, v, 0);
+            const dxil::V b = half_fsrc(inst, v, 1);
+            dxil::V r{};
+            if (name == "v_add_f16") r = mod.EmitBin(cur, dxil::Bin::Add, a, b);
+            else if (name == "v_sub_f16") r = mod.EmitBin(cur, dxil::Bin::Sub, a, b);
+            else if (name == "v_subrev_f16") r = mod.EmitBin(cur, dxil::Bin::Sub, b, a);
+            else if (name == "v_mul_f16") r = mod.EmitBin(cur, dxil::Bin::Mul, a, b);
+            else r = max_min(a, b, name == "v_max_f16");
+            write_half(inst, v, f16_result(inst, r), high);
+            return true;
+        }
+        if (one_of({"v_fma_f16", "v_mad_f16", "v_fmac_f16", "v_mac_f16", "v_max3_f16",
+                    "v_min3_f16", "v_med3_f16"})) {
+            if (v.src.size() < 2) return true;
+            const dxil::V a = half_fsrc(inst, v, 0);
+            const dxil::V b = half_fsrc(inst, v, 1);
+            dxil::V acc{};
+            if (name == "v_fmac_f16" || name == "v_mac_f16") {
+                // The accumulator is the destination's half that is written.
+                dxil::V x = v.dst.has_value() ? read_op(cur, inst, *v.dst) : mod.I32(0);
+                if (high) x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
+                acc = from_f16(mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu)));
+            } else {
+                acc = half_fsrc(inst, v, 2);
+            }
+            dxil::V r{};
+            if (name == "v_max3_f16") r = max_min(max_min(a, b, true), acc, true);
+            else if (name == "v_min3_f16") r = max_min(max_min(a, b, false), acc, false);
+            else if (name == "v_med3_f16") r = med3(a, b, acc);
+            else r = tertiary_f32(46u, a, b, acc);
+            write_half(inst, v, f16_result(inst, r), high);
+            return true;
+        }
+        if (one_of({"v_cvt_f16_u16", "v_cvt_f16_i16"})) {
+            if (v.src.empty()) return true;
+            const dxil::V x = (name == "v_cvt_f16_i16") ? half_src_i32(inst, v, 0)
+                                                        : half_src_u32(inst, v, 0);
+            const dxil::Cast cop =
+                (name == "v_cvt_f16_i16") ? dxil::Cast::SiToFp : dxil::Cast::UiToFp;
+            const dxil::V f = mod.EmitCast(cur, cop, x, f32_t);
+            write_half(inst, v, f16_result(inst, f), high);
+            return true;
+        }
+        if (one_of({"v_rcp_f16", "v_sqrt_f16", "v_rsq_f16", "v_log_f16", "v_exp_f16",
+                    "v_fract_f16", "v_trunc_f16", "v_floor_f16", "v_ceil_f16", "v_rndne_f16",
+                    "v_sin_f16", "v_cos_f16"})) {
+            if (v.src.empty()) return true;
+            const dxil::V a = half_fsrc(inst, v, 0);
+            dxil::V r{};
+            if (name == "v_rcp_f16") {
+                r = mod.EmitBin(cur, dxil::Bin::SDiv, float_const(1.0f), a);
+            } else if (name == "v_sin_f16" || name == "v_cos_f16") {
+                r = trig_turns(a, name == "v_cos_f16");
+            } else if (name == "v_fract_f16") {
+                // Any f16 in (-2^-11, 0) has a fract of 1 - 2^-12 or more.
+                r = fract_f32(a, 1.0f - 1.0f / 4096.0f, 1.0f - 1.0f / 2048.0f);
+            } else {
+                uint32_t op = 24u;
+                if (name == "v_rsq_f16") op = 25u;
+                else if (name == "v_log_f16") op = 23u;
+                else if (name == "v_exp_f16") op = 21u;
+                else if (name == "v_trunc_f16") op = 29u;
+                else if (name == "v_floor_f16") op = 27u;
+                else if (name == "v_ceil_f16") op = 28u;
+                else if (name == "v_rndne_f16") op = 26u;
+                r = unary_f32(a, op);
+            }
+            write_half(inst, v, f16_result(inst, r), high);
+            return true;
+        }
+        if (one_of({"v_cvt_u16_f16", "v_cvt_i16_f16"})) {
+            // Toward zero, saturating at the 16-bit range, NaN giving 0.
+            if (v.src.empty()) return true;
+            const dxil::V a = half_fsrc(inst, v, 0);
+            const bool is_u = name == "v_cvt_u16_f16";
+            dxil::V t = max_min(a, float_const(is_u ? 0.0f : -32768.0f), true);
+            t = max_min(t, float_const(is_u ? 65535.0f : 32767.0f), false);
+            const dxil::V x = mod.EmitSelect(cur, is_nan_f32(a), float_const(0.0f), t);
+            const dxil::V r =
+                mod.EmitCast(cur, is_u ? dxil::Cast::FpToUi : dxil::Cast::FpToSi, x, i32_t);
+            write_half(inst, v, r, high);
+            return true;
+        }
+        if (one_of({"v_cvt_norm_i16_f16", "v_cvt_norm_u16_f16"})) {
+            // A value in [-1, 1] (signed) or [0, 1] (unsigned) as the 16-bit
+            // normalized code, to nearest.
+            if (v.src.empty()) return true;
+            const bool is_signed = name == "v_cvt_norm_i16_f16";
+            dxil::V f = half_fsrc(inst, v, 0);
+            f = max_min(f, float_const(is_signed ? -1.0f : 0.0f), true);
+            f = max_min(f, float_const(1.0f), false);
+            const dxil::V scaled =
+                mod.EmitBin(cur, dxil::Bin::Mul, f, float_const(is_signed ? 32767.0f : 65535.0f));
+            const dxil::V rounded = unary_f32(scaled, 26u);
+            write_half(inst, v, mod.EmitCast(cur, dxil::Cast::FpToSi, rounded, i32_t), high);
+            return true;
+        }
+        if (one_of({"v_add_nc_u16", "v_sub_nc_u16", "v_mul_lo_u16", "v_lshlrev_b16",
+                    "v_lshrrev_b16", "v_ashrrev_i16", "v_max_u16", "v_max_i16", "v_min_u16",
+                    "v_min_i16", "v_add_nc_i16", "v_sub_nc_i16", "v_mad_u16", "v_mad_i16"})) {
+            if (v.src.size() < 2) return true;
+            const bool is_signed =
+                name.size() >= 4 && name.substr(name.size() - 4) == "_i16";
+            dxil::V a = half_src(inst, v, 0);
+            dxil::V b = half_src(inst, v, 1);
+            if (is_signed) {
+                a = sext16(a);
+                b = sext16(b);
+            }
+            dxil::V r{};
+            if (name == "v_add_nc_u16" || name == "v_add_nc_i16") {
+                r = mod.EmitBin(cur, dxil::Bin::Add, a, b);
+            } else if (name == "v_sub_nc_u16" || name == "v_sub_nc_i16") {
+                r = mod.EmitBin(cur, dxil::Bin::Sub, a, b);
+            } else if (name == "v_mul_lo_u16") {
+                r = mod.EmitBin(cur, dxil::Bin::Mul, a, b);
+            } else if (name == "v_mad_u16" || name == "v_mad_i16") {
+                const dxil::V c = (v.src.size() >= 3) ? half_src(inst, v, 2) : mod.I32(0);
+                r = mod.EmitBin(cur, dxil::Bin::Add, mod.EmitBin(cur, dxil::Bin::Mul, a, b),
+                                is_signed ? sext16(c) : c);
+            } else if (name == "v_lshlrev_b16" || name == "v_lshrrev_b16" ||
+                       name == "v_ashrrev_i16") {
+                const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, a, mod.I32(15u));
+                const dxil::Bin bop = (name == "v_lshlrev_b16")
+                                          ? dxil::Bin::Shl
+                                          : (name == "v_lshrrev_b16" ? dxil::Bin::LShr
+                                                                     : dxil::Bin::AShr);
+                r = mod.EmitBin(cur, bop, name == "v_ashrrev_i16" ? sext16(b) : b, sh);
+            } else {
+                const uint8_t p =
+                    (name == "v_max_u16") ? dxil::pred::kUgtI
+                    : (name == "v_min_u16") ? dxil::pred::kUltI
+                    : (name == "v_max_i16") ? dxil::pred::kSgt
+                                            : dxil::pred::kSlt;
+                r = mod.EmitSelect(cur, mod.EmitCmp(cur, p, a, b), a, b);
+            }
+            write_half(inst, v, r, high);
+            return true;
+        }
+        return false;
+    };
+
+    // The paired 16-bit operations (`v_pk_*`, VOP3P): both halves of the result
+    // at once, each from its own half of the sources.
+    auto packed16_op = [&](const IrInst& inst, const ValuFields& v, std::string_view name) -> bool {
+        if (name.size() < 6 || name.substr(0, 5) != "v_pk_") return false;
+        const std::string_view op = name.substr(5);
+        const bool is_float = op.size() >= 4 && op.substr(op.size() - 4) == "_f16";
+        uint32_t n = 0;
+        if (op == "fma_f16" || op == "fmac_f16" || op == "mad_u16" || op == "mad_i16") {
+            n = 3;
+        } else if (op == "add_f16" || op == "mul_f16" || op == "min_f16" || op == "max_f16" ||
+                   op == "add_u16" || op == "sub_u16" || op == "add_i16" || op == "sub_i16" ||
+                   op == "mul_lo_u16" || op == "lshlrev_b16" || op == "lshrrev_b16" ||
+                   op == "ashrrev_i16" || op == "max_u16" || op == "min_u16" ||
+                   op == "max_i16" || op == "min_i16") {
+            n = 2;
+        } else {
+            return false;
+        }
+        std::array<dxil::V, 2> halves{};
+        for (uint32_t h = 0; h < 2u; ++h) {
+            const bool high = h == 1u;
+            std::array<dxil::V, 3> xs{};
+            for (uint32_t k = 0; k < n; ++k) {
+                dxil::V x{};
+                if (op == "fmac_f16" && k == 2u) {
+                    // A VOP2 operation (no op_sel) whose third source is its
+                    // destination.
+                    dxil::V raw = v.dst.has_value() ? read_op(cur, inst, *v.dst) : mod.I32(0);
+                    if (high) raw = mod.EmitBin(cur, dxil::Bin::LShr, raw, mod.I32(16));
+                    x = mod.EmitBin(cur, dxil::Bin::And, raw, mod.I32(0xFFFFu));
+                } else {
+                    x = packed_src(inst, v, k, high, is_float);
+                }
+                xs[k] = x;
+            }
+            dxil::V r{};
+            if (is_float) {
+                std::array<dxil::V, 3> fs{};
+                for (uint32_t k = 0; k < n; ++k) {
+                    fs[k] = from_f16(xs[k]);
+                    const uint8_t neg = high ? v.neg_hi : v.neg;
+                    if (((neg >> k) & 1u) != 0u) {
+                        fs[k] = mod.EmitBin(cur, dxil::Bin::Sub, mod.F32Bits(0x80000000u), fs[k]);
+                    }
+                }
+                dxil::V f{};
+                if (op == "add_f16") f = mod.EmitBin(cur, dxil::Bin::Add, fs[0], fs[1]);
+                else if (op == "mul_f16") f = mod.EmitBin(cur, dxil::Bin::Mul, fs[0], fs[1]);
+                else if (op == "min_f16") f = max_min(fs[0], fs[1], false);
+                else if (op == "max_f16") f = max_min(fs[0], fs[1], true);
+                else f = tertiary_f32(46u, fs[0], fs[1], fs[2]);
+                if (v.clamp) f = unary_f32(f, 7u);
+                r = to_f16(f);
+            } else {
+                dxil::V a = xs[0];
+                dxil::V b = xs[1];
+                if (op.size() >= 4 && op.substr(op.size() - 4) == "_i16") {
+                    a = sext16(a);
+                    b = sext16(b);
+                }
+                if (op == "add_u16" || op == "add_i16") {
+                    r = mod.EmitBin(cur, dxil::Bin::Add, a, b);
+                } else if (op == "sub_u16" || op == "sub_i16") {
+                    r = mod.EmitBin(cur, dxil::Bin::Sub, a, b);
+                } else if (op == "mul_lo_u16") {
+                    r = mod.EmitBin(cur, dxil::Bin::Mul, a, b);
+                } else if (op == "mad_u16" || op == "mad_i16") {
+                    dxil::V c = xs[2];
+                    if (op == "mad_i16") c = sext16(c);
+                    r = mod.EmitBin(cur, dxil::Bin::Add, mod.EmitBin(cur, dxil::Bin::Mul, a, b), c);
+                } else if (op == "lshlrev_b16" || op == "lshrrev_b16" || op == "ashrrev_i16") {
+                    const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, a, mod.I32(15u));
+                    const dxil::Bin bop = (op == "lshlrev_b16")
+                                              ? dxil::Bin::Shl
+                                              : (op == "lshrrev_b16" ? dxil::Bin::LShr
+                                                                     : dxil::Bin::AShr);
+                    r = mod.EmitBin(cur, bop, op == "ashrrev_i16" ? sext16(b) : b, sh);
+                } else {
+                    const uint8_t p =
+                        (op == "max_u16") ? dxil::pred::kUgtI
+                        : (op == "min_u16") ? dxil::pred::kUltI
+                        : (op == "max_i16") ? dxil::pred::kSgt
+                                            : dxil::pred::kSlt;
+                    r = mod.EmitSelect(cur, mod.EmitCmp(cur, p, a, b), a, b);
+                }
+            }
+            halves[h] = mod.EmitBin(cur, dxil::Bin::And, r, mod.I32(0xFFFFu));
+        }
+        const dxil::V result =
+            mod.EmitBin(cur, dxil::Bin::Or, halves[0],
+                        mod.EmitBin(cur, dxil::Bin::Shl, halves[1], mod.I32(16)));
+        if (!inst.writes.empty()) val_map[inst.writes[0].second] = result;
+        return true;
+    };
+
+    // A mesh program's flat thread id inside its group: the group's first
+    // lane (which the host reports per wave) rounded down, plus the lane.
+    auto mesh_thread = [&]() -> dxil::V {
+        const size_t e = dxil_blocks.empty() ? 0u : dxil_blocks[0];
+        const dxil::V flat = mod.EmitCall(e, ensure_flat_thread(), {mod.I32(96)});
+        const dxil::V first = mod.EmitCall(e, ensure_wave_read_first(), {mod.I32(118), flat});
+        const uint32_t wave = program.wave64 ? 64u : 32u;
+        const dxil::V base =
+            mod.EmitBin(e, dxil::Bin::And, first, mod.I32(~(wave - 1u)));
+        const dxil::V lane = mod.EmitCall(e, ensure_wave_lane_idx(), {mod.I32(111)});
+        return mod.EmitBin(e, dxil::Bin::Add, base, lane);
+    };
+
     for (size_t b = 0; b < ir.blocks.size(); ++b) {
         const size_t db = dxil_blocks[b];
+        cur = db;
         const auto& block = ir.blocks[b];
+        if (is_mesh && b == 0u) {
+            // The mesh prologue: the declared maxima as the group's counts,
+            // then every primitive slot of the count culled.  A mesh lane
+            // writes its own vertex and its own primitive.
+            const dxil::V flat = mesh_thread();
+            mod.EmitCall(cur, ensure_set_counts(),
+                         {mod.I32(168), mod.I32(program.mesh_max_vertices),
+                          mod.I32(program.mesh_max_primitives)});
+            const uint32_t lanes = std::max<uint32_t>(1u, program.threads[0]);
+            const uint32_t passes =
+                (program.mesh_max_primitives + lanes - 1u) / lanes;
+            for (uint32_t pass = 0; pass < passes; ++pass) {
+                dxil::V index = flat;
+                if (pass != 0u) {
+                    index = mod.EmitBin(cur, dxil::Bin::Add, flat, mod.I32(pass * lanes));
+                }
+                mod.EmitCall(cur, ensure_emit_indices(),
+                             {mod.I32(169), index, mod.I32(0), mod.I32(0), mod.I32(0)});
+            }
+        }
         for (const auto& inst : block.insts) {
             const std::string_view name =
                 inst.machine.name ? std::string_view(inst.machine.name) : std::string_view{};
@@ -1013,160 +1769,259 @@ Status LiftRdna2ToDxil(
                     const dxil::V v = (name == "s_movk_i32" && sop->imm.has_value())
                                           ? mod.I32(static_cast<uint32_t>(static_cast<int32_t>(
                                                 static_cast<int16_t>(*sop->imm))))
-                                          : read_op(db, inst, sop->src[0]);
+                                          : read_op(cur, inst, sop->src[0]);
                     assign_first_write(inst, v);
                 } else if ((name == "s_add_u32" || name == "s_add_i32") && sop->src.size() >= 2) {
-                    const dxil::V a = read_op(db, inst, sop->src[0]);
-                    const dxil::V c = read_op(db, inst, sop->src[1]);
-                    const dxil::V res = mod.EmitBin(db, dxil::Bin::Add, a, c);
+                    const dxil::V a = read_op(cur, inst, sop->src[0]);
+                    const dxil::V c = read_op(cur, inst, sop->src[1]);
+                    const dxil::V res = mod.EmitBin(cur, dxil::Bin::Add, a, c);
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, res, mod.I32(0)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, res, mod.I32(0)));
                 } else if ((name == "s_sub_u32" || name == "s_sub_i32") && sop->src.size() >= 2) {
-                    const dxil::V a = read_op(db, inst, sop->src[0]);
-                    const dxil::V c = read_op(db, inst, sop->src[1]);
-                    const dxil::V res = mod.EmitBin(db, dxil::Bin::Sub, a, c);
+                    const dxil::V a = read_op(cur, inst, sop->src[0]);
+                    const dxil::V c = read_op(cur, inst, sop->src[1]);
+                    const dxil::V res = mod.EmitBin(cur, dxil::Bin::Sub, a, c);
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, res, mod.I32(0)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, res, mod.I32(0)));
                 } else if (name == "s_and_b32" && sop->src.size() >= 2) {
                     const dxil::V res = mod.EmitBin(
-                        db, dxil::Bin::And, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1]));
+                        cur, dxil::Bin::And, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1]));
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, res, mod.I32(0)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, res, mod.I32(0)));
                 } else if (name == "s_or_b32" && sop->src.size() >= 2) {
                     const dxil::V res = mod.EmitBin(
-                        db, dxil::Bin::Or, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1]));
+                        cur, dxil::Bin::Or, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1]));
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, res, mod.I32(0)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, res, mod.I32(0)));
                 } else if (name == "s_xor_b32" && sop->src.size() >= 2) {
                     const dxil::V res = mod.EmitBin(
-                        db, dxil::Bin::Xor, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1]));
+                        cur, dxil::Bin::Xor, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1]));
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, res, mod.I32(0)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, res, mod.I32(0)));
                 } else if (name == "s_cmp_eq_u32" || name == "s_cmp_eq_i32") {
                     const dxil::V c = mod.EmitCmp(
-                        db, dxil::pred::kEq, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1]));
+                        cur, dxil::pred::kEq, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1]));
                     assign_scc_write(inst, c);
                 } else if (name == "s_cmp_lg_u32" || name == "s_cmp_lg_i32") {
                     const dxil::V c = mod.EmitCmp(
-                        db, dxil::pred::kNe, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1]));
+                        cur, dxil::pred::kNe, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1]));
                     assign_scc_write(inst, c);
                 } else if (name == "s_cmp_lt_u32") {
                     assign_scc_write(inst, mod.EmitCmp(
-                        db, dxil::pred::kUltI, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                        cur, dxil::pred::kUltI, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if (name == "s_cmp_lt_i32") {
                     assign_scc_write(inst, mod.EmitCmp(
-                        db, dxil::pred::kSlt, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                        cur, dxil::pred::kSlt, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if (name == "s_cmp_gt_u32") {
                     assign_scc_write(inst, mod.EmitCmp(
-                        db, dxil::pred::kUgtI, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                        cur, dxil::pred::kUgtI, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if (name == "s_cmp_gt_i32") {
                     assign_scc_write(inst, mod.EmitCmp(
-                        db, dxil::pred::kSgt, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                        cur, dxil::pred::kSgt, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if (name == "s_cmp_le_u32") {
                     assign_scc_write(inst, mod.EmitCmp(
-                        db, dxil::pred::kUleI, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                        cur, dxil::pred::kUleI, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if (name == "s_cmp_le_i32") {
                     assign_scc_write(inst, mod.EmitCmp(
-                        db, dxil::pred::kSle, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                        cur, dxil::pred::kSle, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if (name == "s_cmp_ge_u32") {
                     assign_scc_write(inst, mod.EmitCmp(
-                        db, dxil::pred::kUgeI, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                        cur, dxil::pred::kUgeI, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if (name == "s_cmp_ge_i32") {
                     assign_scc_write(inst, mod.EmitCmp(
-                        db, dxil::pred::kSge, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                        cur, dxil::pred::kSge, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if (name == "s_mul_i32" && sop->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Mul, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                        cur, dxil::Bin::Mul, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if ((name == "s_andn2_b32" || name == "s_orn2_b32" || name == "s_nand_b32" ||
                             name == "s_nor_b32" || name == "s_xnor_b32") && sop->src.size() >= 2) {
-                    const dxil::V a = read_op(db, inst, sop->src[0]);
-                    dxil::V bval = read_op(db, inst, sop->src[1]);
+                    const dxil::V a = read_op(cur, inst, sop->src[0]);
+                    dxil::V bval = read_op(cur, inst, sop->src[1]);
                     if (name == "s_andn2_b32" || name == "s_orn2_b32") {
-                        bval = mod.EmitBin(db, dxil::Bin::Xor, bval, mod.I32(UINT32_MAX));
+                        bval = mod.EmitBin(cur, dxil::Bin::Xor, bval, mod.I32(UINT32_MAX));
                     }
                     const dxil::Bin bop = (name == "s_andn2_b32" || name == "s_nand_b32")
                                               ? dxil::Bin::And
                                               : ((name == "s_orn2_b32" || name == "s_nor_b32") ? dxil::Bin::Or : dxil::Bin::Xor);
-                    dxil::V res = mod.EmitBin(db, bop, a, bval);
+                    dxil::V res = mod.EmitBin(cur, bop, a, bval);
                     if (name == "s_nand_b32" || name == "s_nor_b32" || name == "s_xnor_b32") {
-                        res = mod.EmitBin(db, dxil::Bin::Xor, res, mod.I32(UINT32_MAX));
+                        res = mod.EmitBin(cur, dxil::Bin::Xor, res, mod.I32(UINT32_MAX));
                     }
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, res, mod.I32(0)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, res, mod.I32(0)));
                 } else if ((name == "s_lshl_b32" || name == "s_lshr_b32" || name == "s_ashr_i32") && sop->src.size() >= 2) {
-                    const dxil::V a = read_op(db, inst, sop->src[0]);
-                    const dxil::V sh = mod.EmitBin(db, dxil::Bin::And, read_op(db, inst, sop->src[1]), mod.I32(31u));
+                    const dxil::V a = read_op(cur, inst, sop->src[0]);
+                    const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, sop->src[1]), mod.I32(31u));
                     const dxil::Bin bop = (name == "s_lshl_b32")
                                               ? dxil::Bin::Shl
                                               : (name == "s_lshr_b32" ? dxil::Bin::LShr : dxil::Bin::AShr);
-                    const dxil::V res = mod.EmitBin(db, bop, a, sh);
+                    const dxil::V res = mod.EmitBin(cur, bop, a, sh);
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, res, mod.I32(0)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, res, mod.I32(0)));
                 } else if ((name == "s_lshl1_add_u32" || name == "s_lshl2_add_u32" ||
                             name == "s_lshl3_add_u32" || name == "s_lshl4_add_u32") && sop->src.size() >= 2) {
                     const uint32_t shift = static_cast<uint32_t>(name[6] - '0');
-                    const dxil::V t = mod.EmitBin(db, dxil::Bin::Shl, read_op(db, inst, sop->src[0]), mod.I32(shift));
-                    const dxil::V res = mod.EmitBin(db, dxil::Bin::Add, t, read_op(db, inst, sop->src[1]));
+                    const dxil::V t = mod.EmitBin(cur, dxil::Bin::Shl, read_op(cur, inst, sop->src[0]), mod.I32(shift));
+                    const dxil::V res = mod.EmitBin(cur, dxil::Bin::Add, t, read_op(cur, inst, sop->src[1]));
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kUltI, res, t));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kUltI, res, t));
                 } else if ((name == "s_min_u32" || name == "s_max_u32" || name == "s_min_i32" || name == "s_max_i32") &&
                            sop->src.size() >= 2) {
-                    const dxil::V a = read_op(db, inst, sop->src[0]);
-                    const dxil::V c = read_op(db, inst, sop->src[1]);
+                    const dxil::V a = read_op(cur, inst, sop->src[0]);
+                    const dxil::V c = read_op(cur, inst, sop->src[1]);
                     const uint8_t p = (name == "s_min_u32") ? dxil::pred::kUltI
                                       : (name == "s_max_u32" ? dxil::pred::kUgtI
                                                              : (name == "s_min_i32" ? dxil::pred::kSlt : dxil::pred::kSgt));
-                    const dxil::V cond = mod.EmitCmp(db, p, a, c);
-                    assign_first_write(inst, mod.EmitSelect(db, cond, a, c));
+                    const dxil::V cond = mod.EmitCmp(cur, p, a, c);
+                    assign_first_write(inst, mod.EmitSelect(cur, cond, a, c));
                     assign_scc_write(inst, cond);
                 } else if (name == "s_abs_i32" && !sop->src.empty()) {
-                    const dxil::V a = read_op(db, inst, sop->src[0]);
-                    const dxil::V neg = mod.EmitCmp(db, dxil::pred::kSlt, a, mod.I32(0));
-                    const dxil::V na = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(0), a);
-                    assign_first_write(inst, mod.EmitSelect(db, neg, na, a));
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, a, mod.I32(0)));
+                    const dxil::V a = read_op(cur, inst, sop->src[0]);
+                    const dxil::V neg = mod.EmitCmp(cur, dxil::pred::kSlt, a, mod.I32(0));
+                    const dxil::V na = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(0), a);
+                    assign_first_write(inst, mod.EmitSelect(cur, neg, na, a));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, a, mod.I32(0)));
                 } else if (name == "s_cselect_b32" && sop->src.size() >= 2) {
                     dxil::V scc_val = mod.Bool(false);
                     for (const auto& [r, sv] : inst.reads) {
                         if (r.kind == Reg::Kind::Scc) { scc_val = get_val(sv, i1_t); break; }
                     }
-                    assign_first_write(inst, mod.EmitSelect(db, scc_val, read_op(db, inst, sop->src[0]), read_op(db, inst, sop->src[1])));
+                    assign_first_write(inst, mod.EmitSelect(cur, scc_val, read_op(cur, inst, sop->src[0]), read_op(cur, inst, sop->src[1])));
                 } else if ((name == "s_bitcmp0_b32" || name == "s_bitcmp1_b32") && sop->src.size() >= 2) {
-                    const dxil::V a = read_op(db, inst, sop->src[0]);
-                    const dxil::V sh = mod.EmitBin(db, dxil::Bin::And, read_op(db, inst, sop->src[1]), mod.I32(31u));
-                    const dxil::V bit = mod.EmitBin(db, dxil::Bin::And, mod.EmitBin(db, dxil::Bin::LShr, a, sh), mod.I32(1u));
+                    const dxil::V a = read_op(cur, inst, sop->src[0]);
+                    const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, sop->src[1]), mod.I32(31u));
+                    const dxil::V bit = mod.EmitBin(cur, dxil::Bin::And, mod.EmitBin(cur, dxil::Bin::LShr, a, sh), mod.I32(1u));
                     const uint8_t p = (name == "s_bitcmp0_b32") ? dxil::pred::kEq : dxil::pred::kNe;
-                    assign_scc_write(inst, mod.EmitCmp(db, p, bit, mod.I32(0)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, p, bit, mod.I32(0)));
                 } else if ((name == "s_bfe_u32" || name == "s_bfe_i32") && sop->src.size() >= 2) {
-                    const dxil::V a = read_op(db, inst, sop->src[0]);
-                    const dxil::V ctrl = read_op(db, inst, sop->src[1]);
-                    const dxil::V off = mod.EmitBin(db, dxil::Bin::And, ctrl, mod.I32(31u));
-                    const dxil::V w = mod.EmitBin(db, dxil::Bin::And, mod.EmitBin(db, dxil::Bin::LShr, ctrl, mod.I32(16u)), mod.I32(0x7Fu));
-                    const dxil::V w_clamped = mod.EmitSelect(db, mod.EmitCmp(db, dxil::pred::kUgtI, w, mod.I32(32u)), mod.I32(32u), w);
-                    const dxil::V w_zero = mod.EmitCmp(db, dxil::pred::kEq, w_clamped, mod.I32(0));
-                    const dxil::V sh_left = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(32u), w_clamped);
-                    const dxil::V shifted = mod.EmitBin(db, dxil::Bin::LShr, a, off);
-                    const dxil::V up = mod.EmitBin(db, dxil::Bin::Shl, shifted, sh_left);
-                    const dxil::V down = mod.EmitBin(db, (name == "s_bfe_i32") ? dxil::Bin::AShr : dxil::Bin::LShr, up, sh_left);
-                    const dxil::V res = mod.EmitSelect(db, w_zero, mod.I32(0), down);
+                    const dxil::V a = read_op(cur, inst, sop->src[0]);
+                    const dxil::V ctrl = read_op(cur, inst, sop->src[1]);
+                    const dxil::V off = mod.EmitBin(cur, dxil::Bin::And, ctrl, mod.I32(31u));
+                    const dxil::V w = mod.EmitBin(cur, dxil::Bin::And, mod.EmitBin(cur, dxil::Bin::LShr, ctrl, mod.I32(16u)), mod.I32(0x7Fu));
+                    const dxil::V w_clamped = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUgtI, w, mod.I32(32u)), mod.I32(32u), w);
+                    const dxil::V w_zero = mod.EmitCmp(cur, dxil::pred::kEq, w_clamped, mod.I32(0));
+                    const dxil::V sh_left = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(32u), w_clamped);
+                    const dxil::V shifted = mod.EmitBin(cur, dxil::Bin::LShr, a, off);
+                    const dxil::V up = mod.EmitBin(cur, dxil::Bin::Shl, shifted, sh_left);
+                    const dxil::V down = mod.EmitBin(cur, (name == "s_bfe_i32") ? dxil::Bin::AShr : dxil::Bin::LShr, up, sh_left);
+                    const dxil::V res = mod.EmitSelect(cur, w_zero, mod.I32(0), down);
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, res, mod.I32(0)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, res, mod.I32(0)));
                 } else if (name == "s_bfm_b32" && sop->src.size() >= 2) {
-                    const dxil::V w = mod.EmitBin(db, dxil::Bin::And, read_op(db, inst, sop->src[0]), mod.I32(31u));
-                    const dxil::V off = mod.EmitBin(db, dxil::Bin::And, read_op(db, inst, sop->src[1]), mod.I32(31u));
-                    const dxil::V mask = mod.EmitBin(db, dxil::Bin::Sub, mod.EmitBin(db, dxil::Bin::Shl, mod.I32(1u), w), mod.I32(1u));
-                    assign_first_write(inst, mod.EmitBin(db, dxil::Bin::Shl, mask, off));
+                    const dxil::V w = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, sop->src[0]), mod.I32(31u));
+                    const dxil::V off = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, sop->src[1]), mod.I32(31u));
+                    const dxil::V mask = mod.EmitBin(cur, dxil::Bin::Sub, mod.EmitBin(cur, dxil::Bin::Shl, mod.I32(1u), w), mod.I32(1u));
+                    assign_first_write(inst, mod.EmitBin(cur, dxil::Bin::Shl, mask, off));
                 } else if ((name == "s_ff1_i32_b32" || name == "s_bcnt1_i32_b32") && !sop->src.empty()) {
                     const uint32_t op_id = (name == "s_ff1_i32_b32") ? 32u : 31u;
-                    const dxil::V res = mod.EmitCall(db, ensure_unary_bits(), {mod.I32(op_id), read_op(db, inst, sop->src[0])});
+                    const dxil::V res = mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(op_id), read_op(cur, inst, sop->src[0])});
                     assign_first_write(inst, res);
-                    assign_scc_write(inst, mod.EmitCmp(db, dxil::pred::kNe, res, mod.I32(op_id == 32u ? UINT32_MAX : 0u)));
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, res, mod.I32(op_id == 32u ? UINT32_MAX : 0u)));
                 } else if (name == "s_barrier") {
-                    mod.EmitCall(db, ensure_barrier(), {mod.I32(80u), mod.I32(0x0B00u)});
+                    mod.EmitCall(cur, ensure_barrier(), {mod.I32(80u), mod.I32(0x0B00u)});
+                } else if (name == "s_addc_u32" || name == "s_subb_u32") {
+                    // `src0 + src1 + SCC` / `src0 - src1 - SCC`, the carry out
+                    // in SCC (Batch 1F).
+                    if (sop->src.size() >= 2) {
+                        dxil::V carry = mod.Bool(false);
+                        const dxil::V r = add_sub_carry(
+                            name == "s_addc_u32", read_op(cur, inst, sop->src[0]),
+                            read_op(cur, inst, sop->src[1]), scc_in(inst), carry);
+                        assign_first_write(inst, r);
+                        assign_scc_write(inst, carry);
+                    }
+                } else if (name == "s_mul_hi_u32" || name == "s_mul_hi_i32") {
+                    if (sop->src.size() >= 2) {
+                        assign_first_write(
+                            inst, mul_hi(read_op(cur, inst, sop->src[0]),
+                                         read_op(cur, inst, sop->src[1]), name == "s_mul_hi_i32"));
+                        use_int64 = true;
+                    }
+                } else if ((name == "s_and_b64" || name == "s_or_b64" || name == "s_xor_b64" || name == "s_andn2_b64" ||
+                            name == "s_orn2_b64" || name == "s_nand_b64" || name == "s_nor_b64" ||
+                            name == "s_xnor_b64" || name == "s_not_b64") && sop->dst.has_value()) {
+                    // The two dwords of the pair, half by half.
+                    std::array<dxil::V, 2> r{};
+                    for (uint32_t h = 0; h < 2u; ++h) {
+                        const dxil::V a = read_sop_half(inst, sop->src[0], h);
+                        dxil::V x = a;
+                        if (name != "s_not_b64") {
+                            dxil::V b = read_sop_half(inst, sop->src[1], h);
+                            const bool invert_b = name == "s_andn2_b64" || name == "s_orn2_b64";
+                            if (invert_b) b = mod.EmitBin(cur, dxil::Bin::Xor, b, mod.I32(UINT32_MAX));
+                            const dxil::Bin bop = (name == "s_and_b64" || name == "s_andn2_b64" ||
+                                                   name == "s_nand_b64")
+                                                      ? dxil::Bin::And
+                                                      : ((name == "s_or_b64" || name == "s_orn2_b64" ||
+                                                          name == "s_nor_b64")
+                                                             ? dxil::Bin::Or
+                                                             : dxil::Bin::Xor);
+                            x = mod.EmitBin(cur, bop, a, b);
+                            if (name == "s_nand_b64" || name == "s_nor_b64" || name == "s_xnor_b64") {
+                                x = mod.EmitBin(cur, dxil::Bin::Xor, x, mod.I32(UINT32_MAX));
+                            }
+                        } else {
+                            x = mod.EmitBin(cur, dxil::Bin::Xor, a, mod.I32(UINT32_MAX));
+                        }
+                        r[h] = x;
+                    }
+                    write_sop_pair(inst, r[0], r[1]);
+                    const dxil::V nz = mod.EmitBin(cur, dxil::Bin::Or, r[0], r[1]);
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, nz, mod.I32(0)));
+                } else if ((name == "s_lshl_b64" || name == "s_lshr_b64" || name == "s_ashr_i64") &&
+                           sop->dst.has_value()) {
+                    const dxil::V x = join_u64(read_sop_half(inst, sop->src[0], 0),
+                                               read_sop_half(inst, sop->src[0], 1));
+                    const dxil::V n = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, sop->src[1]),
+                                                  mod.I32(63u));
+                    const dxil::V n64 = mod.EmitCast(cur, dxil::Cast::ZExt, n, i64_t);
+                    const dxil::Bin bop = (name == "s_lshl_b64")
+                                              ? dxil::Bin::Shl
+                                              : (name == "s_lshr_b64" ? dxil::Bin::LShr : dxil::Bin::AShr);
+                    dxil::V lo{};
+                    dxil::V hi{};
+                    split_u64(mod.EmitBin(cur, bop, x, n64), lo, hi);
+                    write_sop_pair(inst, lo, hi);
+                    use_int64 = true;
+                } else if (name == "s_mov_b64" && sop->dst.has_value()) {
+                    write_sop_pair(inst, read_sop_half(inst, sop->src[0], 0),
+                                   read_sop_half(inst, sop->src[0], 1));
+                } else if (name == "s_cselect_b64" && sop->dst.has_value()) {
+                    const dxil::V cond = scc_in(inst);
+                    write_sop_pair(
+                        inst,
+                        mod.EmitSelect(cur, cond, read_sop_half(inst, sop->src[0], 0),
+                                       read_sop_half(inst, sop->src[1], 0)),
+                        mod.EmitSelect(cur, cond, read_sop_half(inst, sop->src[0], 1),
+                                       read_sop_half(inst, sop->src[1], 1)));
+                } else if ((name == "s_bcnt1_i32_b64" || name == "s_bcnt0_i32_b64") &&
+                           sop->dst.has_value()) {
+                    const dxil::V a = read_sop_half(inst, sop->src[0], 0);
+                    const dxil::V b = read_sop_half(inst, sop->src[0], 1);
+                    const dxil::V na = mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(31u), a});
+                    const dxil::V nb = mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(31u), b});
+                    dxil::V r = mod.EmitBin(cur, dxil::Bin::Add, na, nb);
+                    if (name == "s_bcnt0_i32_b64") {
+                        r = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(64u), r);
+                    }
+                    assign_first_write(inst, r);
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kNe, r, mod.I32(0)));
+                } else if ((name == "s_ff1_i32_b64" || name == "s_ff0_i32_b64") &&
+                           sop->dst.has_value()) {
+                    // The lowest set bit; -1 for none (DXIL's first bit low).
+                    const dxil::V a = read_sop_half(inst, sop->src[0], 0);
+                    const dxil::V b = read_sop_half(inst, sop->src[0], 1);
+                    const dxil::V fa = mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(32u), a});
+                    const dxil::V fb = mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(32u), b});
+                    const dxil::V fb32 = mod.EmitBin(cur, dxil::Bin::Add, fb, mod.I32(32u));
+                    const dxil::V none = mod.EmitCmp(cur, dxil::pred::kEq, b, mod.I32(0));
+                    const dxil::V hi = mod.EmitSelect(cur, none, fb, fb32);
+                    const dxil::V low = mod.EmitCmp(cur, dxil::pred::kNe, a, mod.I32(0));
+                    assign_first_write(inst, mod.EmitSelect(cur, low, fa, hi));
                 } else if (name.find("saveexec") != std::string_view::npos && !sop->src.empty()) {
-                    const dxil::V mask = read_op(db, inst, sop->src[0]);
-                    const dxil::V nonzero = mod.EmitCmp(db, dxil::pred::kNe, mask, mod.I32(0));
-                    exec_pred = mod.EmitBin(db, dxil::Bin::And, exec_pred, nonzero);
+                    const dxil::V mask = read_op(cur, inst, sop->src[0]);
+                    const dxil::V nonzero = mod.EmitCmp(cur, dxil::pred::kNe, mask, mod.I32(0));
+                    exec_pred = mod.EmitBin(cur, dxil::Bin::And, exec_pred, nonzero);
                     assign_first_write(inst, mask);
                     assign_scc_write(inst, exec_pred);
                 } else {
@@ -1178,13 +2033,12 @@ Status LiftRdna2ToDxil(
                 if (smem->data.has_value() && name.find("_load_") != std::string_view::npos) {
                     const uint32_t slot = static_cast<uint32_t>(smem->base.code >> 2);
                     record_binding(2u, 13u, slot);  // CBV
-                    const dxil::V h = mod.EmitCall(
-                        db, ensure_create_handle(), {mod.I32(57), mod.I8(2), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
+                    const dxil::V h = make_handle(cur, 2u, slot);
                     const dxil::V off = mod.I32(static_cast<uint32_t>(smem->offset));
                     const dxil::V res = mod.EmitCall(
-                        db, ensure_raw_buf_load(), {mod.I32(139), h, off, mod.I32(0), mod.I8(0xF), mod.I32(4)});
+                        cur, ensure_raw_buf_load(), {mod.I32(139), h, off, mod.I32(0), mod.I8(0xF), mod.I32(4)});
                     for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
-                        val_map[inst.writes[d].second] = mod.EmitExtract(db, res, d);
+                        val_map[inst.writes[d].second] = mod.EmitExtract(cur, res, d);
                     }
                 } else {
                     for (const auto& [r, sv] : inst.writes) {
@@ -1199,16 +2053,16 @@ Status LiftRdna2ToDxil(
                     dxil::V at = mod.I32(buf->offset);
                     if (buf->soffset.kind == Operand::Kind::Scalar &&
                         buf->soffset.code != kOperandNull) {
-                        at = mod.EmitBin(db, dxil::Bin::Add, at, read_op(db, inst, buf->soffset));
+                        at = mod.EmitBin(cur, dxil::Bin::Add, at, read_op(cur, inst, buf->soffset));
                     }
                     if (buf->offen && buf->addr.kind == Operand::Kind::Vector &&
                         buf->addr.dwords >= 2u) {
-                        at = mod.EmitBin(db, dxil::Bin::Add, at,
-                                         read_vgpr_at(db, inst, buf->addr, 1));
+                        at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                         read_vgpr_at(cur, inst, buf->addr, 1));
                     }
                     if (buf->idxen && buf->addr.kind == Operand::Kind::Vector) {
-                        at = mod.EmitBin(db, dxil::Bin::Add, at,
-                                         read_vgpr_at(db, inst, buf->addr, 0));
+                        at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                         read_vgpr_at(cur, inst, buf->addr, 0));
                     }
                     return at;
                 };
@@ -1229,37 +2083,37 @@ Status LiftRdna2ToDxil(
                         }
                     } else {
                         record_binding(7u, 11u, slot);  // UAV
-                        const dxil::V h = make_handle(db, 1, slot);
+                        const dxil::V h = make_handle(cur, 1, slot);
                         const dxil::V at = byte_offset();
                         const dxil::V undef_i = mod.Undef(i32_t);
                         if (cmpswap) {
                             // The data is the comparand and the new value.
-                            const dxil::V comparand = read_vgpr_at(db, inst, *buf->data, 0);
-                            const dxil::V value = read_vgpr_at(db, inst, *buf->data, 1);
+                            const dxil::V comparand = read_vgpr_at(cur, inst, *buf->data, 0);
+                            const dxil::V value = read_vgpr_at(cur, inst, *buf->data, 1);
                             const dxil::V old = mod.EmitCall(
-                                db, ensure_atomic_cmpxchg(),
+                                cur, ensure_atomic_cmpxchg(),
                                 {mod.I32(79), h, at, undef_i, undef_i, comparand, value});
                             write_results(inst, {old});
                         } else {
-                            dxil::V value = read_vgpr_at(db, inst, *buf->data, 0);
+                            dxil::V value = read_vgpr_at(cur, inst, *buf->data, 0);
                             if (op == "sub" || op == "csub") {
                                 // DXIL has no subtraction: the two's
                                 // complement of the operand is added.
-                                value = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(0), value);
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(0), value);
                             } else if (op == "inc") {
-                                value = mod.EmitBin(db, dxil::Bin::Add, value, mod.I32(1));
+                                value = mod.EmitBin(cur, dxil::Bin::Add, value, mod.I32(1));
                             } else if (op == "dec") {
-                                value = mod.EmitBin(db, dxil::Bin::Sub, value, mod.I32(1));
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, value, mod.I32(1));
                             }
                             const dxil::V old = mod.EmitCall(
-                                db, ensure_atomic_binop(),
+                                cur, ensure_atomic_binop(),
                                 {mod.I32(78), h, mod.I32(code), at, undef_i, undef_i, value});
                             write_results(inst, {old});
                         }
                     }
                 } else if (is_store) {
                     record_binding(7u, 11u, slot);  // UAV
-                    const dxil::V h = make_handle(db, 1, slot);
+                    const dxil::V h = make_handle(cur, 1, slot);
                     const dxil::V at = byte_offset();
                     const dxil::V undef_i = mod.Undef(i32_t);
                     // A raw store writes up to four dwords; the mask says how
@@ -1281,7 +2135,7 @@ Status LiftRdna2ToDxil(
                         else if (name.ends_with("_xyz")) want = 3;
                         else if (name.ends_with("_xyzw")) want = 4;
                         const uint32_t channels = std::min(want, info->channels);
-                        vals = format_store(db, inst, *buf->data, *info, channels);
+                        vals = format_store(cur, inst, *buf->data, *info, channels);
                         uint32_t bits = 0;
                         for (uint32_t i = 0; i < channels; ++i) bits += info->bits[i];
                         const uint32_t bytes = (bits + 7u) / 8u;
@@ -1289,31 +2143,31 @@ Status LiftRdna2ToDxil(
                     } else if (name.find("_byte") != std::string_view::npos) {
                         align = 1;
                         mask = 0x1;
-                        vals.push_back(read_vgpr_at(db, inst, *buf->data, 0));
+                        vals.push_back(read_vgpr_at(cur, inst, *buf->data, 0));
                     } else if (name.find("_short") != std::string_view::npos) {
                         align = 2;
                         mask = 0x3;
-                        vals.push_back(read_vgpr_at(db, inst, *buf->data, 0));
+                        vals.push_back(read_vgpr_at(cur, inst, *buf->data, 0));
                     } else {
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;
                         else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                         else if (name.find("dwordx4") != std::string_view::npos) count = 4;
                         for (uint32_t k = 0; k < count; ++k) {
-                            vals.push_back(read_vgpr_at(db, inst, *buf->data, k));
+                            vals.push_back(read_vgpr_at(cur, inst, *buf->data, k));
                         }
                     }
                     for (uint32_t k = 0; k < count; ++k) {
                         const dxil::V where = (k == 0u)
                                                   ? at
-                                                  : mod.EmitBin(db, dxil::Bin::Add, at, mod.I32(4u * k));
+                                                  : mod.EmitBin(cur, dxil::Bin::Add, at, mod.I32(4u * k));
                         mod.EmitCall(
-                            db, ensure_raw_buf_store(),
+                            cur, ensure_raw_buf_store(),
                             {mod.I32(140), h, where, undef_i, vals[k], undef_i, undef_i, undef_i,
                              mod.I8(mask), mod.I32(align)});
                     }
                 } else if (buf->data.has_value()) {
                     record_binding(4u, 11u, slot);  // SRV
-                    const dxil::V h = make_handle(db, 0, slot);
+                    const dxil::V h = make_handle(cur, 0, slot);
                     const dxil::V at = byte_offset();
                     std::vector<dxil::V> vals;
                     if (name.find("_format_") != std::string_view::npos) {
@@ -1322,38 +2176,38 @@ Status LiftRdna2ToDxil(
                         if (name.ends_with("_xy")) want = 2;
                         else if (name.ends_with("_xyz")) want = 3;
                         else if (name.ends_with("_xyzw")) want = 4;
-                        vals = format_load(db, h, at, format, want);
+                        vals = format_load(cur, h, at, format, want);
                     } else {
                         uint32_t count = 1;
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;
                         else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                         else if (name.find("dwordx4") != std::string_view::npos) count = 4;
-                        const std::vector<dxil::V> words = load_raw_dwords(db, h, at, count);
+                        const std::vector<dxil::V> words = load_raw_dwords(cur, h, at, count);
                         if (name.find("_ubyte") != std::string_view::npos) {
                             // The byte in the dword that holds it.
-                            const dxil::V byte = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
-                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, byte, mod.I32(3u));
-                            vals.push_back(mod.EmitBin(db, dxil::Bin::LShr, words[0], sh));
+                            const dxil::V byte = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::Shl, byte, mod.I32(3u));
+                            vals.push_back(mod.EmitBin(cur, dxil::Bin::LShr, words[0], sh));
                         } else if (name.find("_sbyte") != std::string_view::npos) {
-                            const dxil::V byte = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
-                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, byte, mod.I32(3u));
-                            const dxil::V x = mod.EmitBin(db, dxil::Bin::LShr, words[0], sh);
+                            const dxil::V byte = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::Shl, byte, mod.I32(3u));
+                            const dxil::V x = mod.EmitBin(cur, dxil::Bin::LShr, words[0], sh);
                             const dxil::V k = mod.I32(24);
-                            const dxil::V t = mod.EmitBin(db, dxil::Bin::Shl, x, k);
-                            vals.push_back(mod.EmitBin(db, dxil::Bin::AShr, t, k));
+                            const dxil::V t = mod.EmitBin(cur, dxil::Bin::Shl, x, k);
+                            vals.push_back(mod.EmitBin(cur, dxil::Bin::AShr, t, k));
                         } else if (name.find("_ushort") != std::string_view::npos) {
-                            const dxil::V half = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
-                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, half, mod.I32(3u));
-                            const dxil::V t = mod.EmitBin(db, dxil::Bin::LShr, words[0], sh);
-                            vals.push_back(mod.EmitBin(db, dxil::Bin::And, t, mod.I32(0xFFFFu)));
+                            const dxil::V half = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::Shl, half, mod.I32(3u));
+                            const dxil::V t = mod.EmitBin(cur, dxil::Bin::LShr, words[0], sh);
+                            vals.push_back(mod.EmitBin(cur, dxil::Bin::And, t, mod.I32(0xFFFFu)));
                         } else if (name.find("_sshort") != std::string_view::npos) {
-                            const dxil::V half = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
-                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, half, mod.I32(3u));
-                            const dxil::V t = mod.EmitBin(db, dxil::Bin::LShr, words[0], sh);
-                            const dxil::V m = mod.EmitBin(db, dxil::Bin::And, t, mod.I32(0xFFFFu));
+                            const dxil::V half = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::Shl, half, mod.I32(3u));
+                            const dxil::V t = mod.EmitBin(cur, dxil::Bin::LShr, words[0], sh);
+                            const dxil::V m = mod.EmitBin(cur, dxil::Bin::And, t, mod.I32(0xFFFFu));
                             const dxil::V k = mod.I32(16);
-                            const dxil::V s = mod.EmitBin(db, dxil::Bin::Shl, m, k);
-                            vals.push_back(mod.EmitBin(db, dxil::Bin::AShr, s, k));
+                            const dxil::V s = mod.EmitBin(cur, dxil::Bin::Shl, m, k);
+                            vals.push_back(mod.EmitBin(cur, dxil::Bin::AShr, s, k));
                         } else {
                             vals = words;
                         }
@@ -1366,9 +2220,8 @@ Status LiftRdna2ToDxil(
                     // Lower RDNA2 BVH intersection to DXIL SM 6.5 inline RayQuery intrinsics.
                     ensure_ray_query();
                     record_binding(4u, 16u, slot);  // RTAccelerationStructure SRV (ResourceKind=16)
-                    const dxil::V tlas_h = mod.EmitCall(
-                        db, ensure_create_handle(), {mod.I32(57), mod.I8(0), mod.I32(slot), mod.I32(slot), mod.Bool(false)});
-                    const dxil::V rq = mod.EmitCall(db, rq_alloc_fn, {mod.I32(178), mod.I32(0)});
+                    const dxil::V tlas_h = make_handle(cur, 0u, slot);
+                    const dxil::V rq = mod.EmitCall(cur, rq_alloc_fn, {mod.I32(178), mod.I32(0)});
                     auto f32_const = [&](float f) -> dxil::V {
                         uint32_t bits = 0;
                         std::memcpy(&bits, &f, 4);
@@ -1376,7 +2229,7 @@ Status LiftRdna2ToDxil(
                     };
                     auto addr_f32 = [&](size_t idx, float fallback) -> dxil::V {
                         if (idx < img->addr.size()) {
-                            return mod.EmitCast(db, dxil::Cast::Bitcast, read_op(db, inst, img->addr[idx]), f32_t);
+                            return mod.EmitCast(cur, dxil::Cast::Bitcast, read_op(cur, inst, img->addr[idx]), f32_t);
                         }
                         return f32_const(fallback);
                     };
@@ -1387,13 +2240,13 @@ Status LiftRdna2ToDxil(
                     const dxil::V dx = addr_f32(5, 0.0f);
                     const dxil::V dy = addr_f32(6, 0.0f);
                     const dxil::V dz = addr_f32(7, 1.0f);
-                    mod.EmitCall(db, rq_trace_fn,
+                    mod.EmitCall(cur, rq_trace_fn,
                                  {mod.I32(179), rq, tlas_h, mod.I32(0), mod.I32(0xFFu),
                                   ox, oy, oz, f32_const(0.001f), dx, dy, dz, tmax});
-                    (void)mod.EmitCall(db, rq_proceed_fn, {mod.I32(180), rq});
-                    const dxil::V status = mod.EmitCall(db, rq_status_fn, {mod.I32(185), rq});
-                    const dxil::V hit_t = mod.EmitCall(db, rq_rayt_fn, {mod.I32(189), rq});
-                    const dxil::V hit_t_bits = mod.EmitCast(db, dxil::Cast::Bitcast, hit_t, i32_t);
+                    (void)mod.EmitCall(cur, rq_proceed_fn, {mod.I32(180), rq});
+                    const dxil::V status = mod.EmitCall(cur, rq_status_fn, {mod.I32(185), rq});
+                    const dxil::V hit_t = mod.EmitCall(cur, rq_rayt_fn, {mod.I32(189), rq});
+                    const dxil::V hit_t_bits = mod.EmitCast(cur, dxil::Cast::Bitcast, hit_t, i32_t);
                     for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
                         if (d == 0) {
                             val_map[inst.writes[d].second] = status;
@@ -1485,162 +2338,173 @@ Status LiftRdna2ToDxil(
                     // The `k`-th coordinate, as a float.
                     const auto coord_f32 = [&](uint32_t k) -> dxil::V {
                         const uint32_t reg_index = coord_base + (img->a16 ? (k / 2u) : k);
-                        dxil::V x = read_vgpr(db, inst, addr_reg(reg_index));
+                        dxil::V x = read_vgpr(cur, inst, addr_reg(reg_index));
                         if (img->a16) {
                             if ((k % 2u) == 1u) {
-                                x = mod.EmitBin(db, dxil::Bin::LShr, x, mod.I32(16));
+                                x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
                             }
-                            x = mod.EmitBin(db, dxil::Bin::And, x, mod.I32(0xFFFFu));
-                            return mod.EmitCall(db, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
+                            x = mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu));
+                            return mod.EmitCall(cur, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
                         }
-                        return mod.EmitCast(db, dxil::Cast::Bitcast, x, f32_t);
+                        return mod.EmitCast(cur, dxil::Cast::Bitcast, x, f32_t);
                     };
                     // The address dword `k` of the access, as a float (the
                     // comparison value or the bias).
                     const auto addr_f32 = [&](uint32_t k) -> dxil::V {
                         const uint32_t reg_index = k + (img->a16 ? (k / 2u) : 0u);
-                        dxil::V x = read_vgpr(db, inst, addr_reg(reg_index));
+                        dxil::V x = read_vgpr(cur, inst, addr_reg(reg_index));
                         if (img->a16) {
                             if ((k % 2u) == 1u) {
-                                x = mod.EmitBin(db, dxil::Bin::LShr, x, mod.I32(16));
+                                x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
                             }
-                            x = mod.EmitBin(db, dxil::Bin::And, x, mod.I32(0xFFFFu));
-                            return mod.EmitCall(db, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
+                            x = mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu));
+                            return mod.EmitCall(cur, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
                         }
-                        return mod.EmitCast(db, dxil::Cast::Bitcast, x, f32_t);
+                        return mod.EmitCast(cur, dxil::Cast::Bitcast, x, f32_t);
                     };
                     // The coordinates of the access, as integers (a load or
                     // an atomic).
                     const auto coord_i32 = [&](uint32_t k) -> dxil::V {
                         if (k >= ncoords) return mod.I32(0);
-                        return read_vgpr(db, inst, addr_reg(k));
+                        return read_vgpr(cur, inst, addr_reg(k));
                     };
                     const dxil::V zero_f = mod.F32Bits(f32_bits(0.0f));
                     if (is_resinfo) {
                         record_binding(4u, kind, slot);
-                        const dxil::V h = make_handle(db, 0, slot);
-                        const dxil::V mip = read_vgpr(db, inst, addr_reg(0));
+                        const dxil::V h = make_handle(cur, 0, slot);
+                        const dxil::V mip = read_vgpr(cur, inst, addr_reg(0));
                         const dxil::V dims =
-                            mod.EmitCall(db, ensure_get_dims(), {mod.I32(72), h, mip});
+                            mod.EmitCall(cur, ensure_get_dims(), {mod.I32(72), h, mip});
                         std::vector<dxil::V> vals;
                         for (uint32_t k = 0; k < 4u; ++k) {
-                            vals.push_back(mod.EmitExtract(db, dims, k));
+                            vals.push_back(mod.EmitExtract(cur, dims, k));
                         }
                         write_results(inst, vals);
                     } else if (is_lod) {
                         record_binding(4u, kind, slot);
                         const uint32_t sslot = static_cast<uint32_t>(img->sampler->code >> 2);
                         record_binding(1u, 14u, sslot);  // sampler
-                        const dxil::V h = make_handle(db, 0, slot);
-                        const dxil::V sh = make_handle(db, 3, sslot);
+                        const dxil::V h = make_handle(cur, 0, slot);
+                        const dxil::V sh = make_handle(cur, 3, sslot);
                         const dxil::V clamped = mod.EmitCall(
-                            db, ensure_calc_lod(),
+                            cur, ensure_calc_lod(),
                             {mod.I32(81), h, sh, coord_f32(0), coord_f32(1), coord_f32(2), mod.Bool(true)});
                         const dxil::V raw = mod.EmitCall(
-                            db, ensure_calc_lod(),
+                            cur, ensure_calc_lod(),
                             {mod.I32(81), h, sh, coord_f32(0), coord_f32(1), coord_f32(2), mod.Bool(false)});
                         write_results(inst,
-                                      {mod.EmitCast(db, dxil::Cast::Bitcast, clamped, i32_t),
-                                       mod.EmitCast(db, dxil::Cast::Bitcast, raw, i32_t)});
+                                      {mod.EmitCast(cur, dxil::Cast::Bitcast, clamped, i32_t),
+                                       mod.EmitCast(cur, dxil::Cast::Bitcast, raw, i32_t)});
                     } else if (is_store) {
                         record_binding(7u, kind, slot);  // UAV
-                        const dxil::V h = make_handle(db, 1, slot);
+                        const dxil::V h = make_handle(cur, 1, slot);
                         std::vector<dxil::V> vals;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             vals.push_back(mod.EmitCast(
-                                db, dxil::Cast::Bitcast,
-                                read_vgpr_at(db, inst, img->data, k), f32_t));
+                                cur, dxil::Cast::Bitcast,
+                                read_vgpr_at(cur, inst, img->data, k), f32_t));
                         }
                         mod.EmitCall(
-                            db, ensure_tex_store_f32(),
+                            cur, ensure_tex_store_f32(),
                             {mod.I32(67), h, coord_i32(0), coord_i32(1), coord_i32(2),
                              vals[0], vals[1], vals[2], vals[3],
                              mod.I8(img->dmask != 0u ? img->dmask : 0xFu)});
                     } else if (is_atomic) {
                         record_binding(7u, kind, slot);  // UAV
-                        const dxil::V h = make_handle(db, 1, slot);
+                        const dxil::V h = make_handle(cur, 1, slot);
                         const std::string_view op =
                             name.substr(std::string_view("image_atomic_").size());
                         uint32_t code = 0u;
                         const bool cmpswap = op.starts_with("cmpswap");
                         if (cmpswap) {
-                            const dxil::V comparand = read_vgpr_at(db, inst, img->data, 0);
-                            const dxil::V value = read_vgpr_at(db, inst, img->data, 1);
+                            const dxil::V comparand = read_vgpr_at(cur, inst, img->data, 0);
+                            const dxil::V value = read_vgpr_at(cur, inst, img->data, 1);
                             const dxil::V old = mod.EmitCall(
-                                db, ensure_atomic_cmpxchg(),
+                                cur, ensure_atomic_cmpxchg(),
                                 {mod.I32(79), h, coord_i32(0), coord_i32(1), coord_i32(2),
                                  comparand, value});
                             write_results(inst, {old});
                         } else if (AtomicBinOpCode(op, code)) {
-                            dxil::V value = read_vgpr_at(db, inst, img->data, 0);
+                            dxil::V value = read_vgpr_at(cur, inst, img->data, 0);
                             if (op == "sub" || op == "csub") {
-                                value = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(0), value);
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(0), value);
                             } else if (op == "inc") {
-                                value = mod.EmitBin(db, dxil::Bin::Add, value, mod.I32(1));
+                                value = mod.EmitBin(cur, dxil::Bin::Add, value, mod.I32(1));
                             } else if (op == "dec") {
-                                value = mod.EmitBin(db, dxil::Bin::Sub, value, mod.I32(1));
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, value, mod.I32(1));
                             }
                             const dxil::V old = mod.EmitCall(
-                                db, ensure_atomic_binop(),
+                                cur, ensure_atomic_binop(),
                                 {mod.I32(78), h, mod.I32(code), coord_i32(0), coord_i32(1),
                                  coord_i32(2), value});
                             write_results(inst, {old});
                         }
                     } else if (is_gather) {
                         record_binding(4u, kind, slot);
-                        const dxil::V h = make_handle(db, 0, slot);
+                        const dxil::V h = make_handle(cur, 0, slot);
                         std::vector<dxil::V> cs;
                         for (uint32_t k = 0; k < 4u; ++k) {
-                            cs.push_back(k < ncoords ? coord_f32(k) : zero_f);
+                            cs.push_back(k < ncoords ? coord_f32(k) : mod.Undef(f32_t));
                         }
                         const dxil::V res = mod.EmitCall(
-                            db, ensure_tex_gather(),
+                            cur, ensure_tex_gather(),
                             {mod.I32(73), h, cs[0], cs[1], cs[2], cs[3], mod.I32(0), mod.I32(0),
                              mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0)});
                         std::vector<dxil::V> vals;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             vals.push_back(mod.EmitCast(
-                                db, dxil::Cast::Bitcast, mod.EmitExtract(db, res, k), i32_t));
+                                cur, dxil::Cast::Bitcast, mod.EmitExtract(cur, res, k), i32_t));
                         }
                         write_results(inst, vals);
                     } else if (is_sample) {
                         record_binding(4u, kind, slot);
                         const uint32_t sslot = static_cast<uint32_t>(img->sampler->code >> 2);
                         record_binding(1u, 14u, sslot);  // sampler
-                        const dxil::V h = make_handle(db, 0, slot);
-                        const dxil::V sh = make_handle(db, 3, sslot);
+                        const dxil::V h = make_handle(cur, 0, slot);
+                        const dxil::V sh = make_handle(cur, 3, sslot);
+                        // The coordinates of the view, and `undef` for the
+                        // ones its dimensions do not take (dxil.dll refuses a
+                        // value there).
                         std::vector<dxil::V> cs;
                         for (uint32_t k = 0; k < 4u; ++k) {
-                            cs.push_back(k < ncoords ? coord_f32(k) : zero_f);
+                            cs.push_back(k < ncoords ? coord_f32(k) : mod.Undef(f32_t));
                         }
                         // The texel offsets: x in bits 0-5 and y in 8-13
                         // of the offset word, signed.
-                        std::vector<dxil::V> os = {mod.I32(0), mod.I32(0), mod.I32(0)};
+                        // The texel offsets: as many as the view has spatial
+                        // dimensions, `undef` past them (dxil.dll refuses a
+                        // value there).
+                        const uint32_t spatial =
+                            (img->dim & 7u) == 2u ? 3u
+                            : (((img->dim & 7u) == 0u || (img->dim & 7u) == 4u) ? 1u : 2u);
+                        std::vector<dxil::V> os = {mod.Undef(i32_t), mod.Undef(i32_t),
+                                                   mod.Undef(i32_t)};
                         if (has_offset) {
-                            const dxil::V w = read_vgpr(db, inst, addr_reg(0));
-                            for (uint32_t k = 0; k < 2u; ++k) {
+                            const dxil::V w = read_vgpr(cur, inst, addr_reg(0));
+                            for (uint32_t k = 0; k < 2u && k < spatial; ++k) {
                                 const uint32_t shift = (k == 0u) ? 26u : 18u;
                                 const dxil::V t =
-                                    mod.EmitBin(db, dxil::Bin::Shl, w, mod.I32(shift));
-                                os[k] = mod.EmitBin(db, dxil::Bin::AShr, t, mod.I32(26));
+                                    mod.EmitBin(cur, dxil::Bin::Shl, w, mod.I32(shift));
+                                os[k] = mod.EmitBin(cur, dxil::Bin::AShr, t, mod.I32(26));
                             }
                         }
-                        // The array index (the face of a cube).
-                        const dxil::V array = mod.I32(0);
+                        for (uint32_t k = 0; k < 2u && k < spatial; ++k) {
+                            if (!has_offset) os[k] = mod.I32(0);
+                        }
                         // The level, the bias, the comparison value and the
                         // clamp, each in the register the ISA gives it.
                         const uint32_t extra = coord_base + ncoords;
                         const auto extra_f32 = [&]() -> dxil::V {
                             if (img->a16) {
-                                dxil::V x = read_vgpr(db, inst, addr_reg(extra + ncoords / 2u));
+                                dxil::V x = read_vgpr(cur, inst, addr_reg(extra + ncoords / 2u));
                                 if ((ncoords % 2u) == 1u) {
-                                    x = mod.EmitBin(db, dxil::Bin::LShr, x, mod.I32(16));
+                                    x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
                                 }
-                                x = mod.EmitBin(db, dxil::Bin::And, x, mod.I32(0xFFFFu));
-                                return mod.EmitCall(db, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
+                                x = mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu));
+                                return mod.EmitCall(cur, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
                             }
                             return mod.EmitCast(
-                                db, dxil::Cast::Bitcast, read_vgpr(db, inst, addr_reg(extra)),
+                                cur, dxil::Cast::Bitcast, read_vgpr(cur, inst, addr_reg(extra)),
                                 f32_t);
                         };
                         std::vector<dxil::V> args = {mod.I32(60), h, sh};
@@ -1653,15 +2517,13 @@ Status LiftRdna2ToDxil(
                             const dxil::V cmp_value = addr_f32(has_offset ? 1u : 0u);
                             args[0] = mod.I32(65);
                             args.push_back(cmp_value);
-                            args.push_back(array);
-                            res = mod.EmitCall(db, ensure_tex_sample_cmp_lz(), args);
+                            res = mod.EmitCall(cur, ensure_tex_sample_cmp_lz(), args);
                         } else if (has_compare) {
                             const dxil::V cmp_value = addr_f32(has_offset ? 1u : 0u);
                             args[0] = mod.I32(64);
                             args.push_back(cmp_value);
                             args.push_back(has_clamp ? extra_f32() : zero_f);
-                            args.push_back(array);
-                            res = mod.EmitCall(db, ensure_tex_sample_cmp(), args);
+                            res = mod.EmitCall(cur, ensure_tex_sample_cmp(), args);
                         } else if (has_grads) {
                             // The gradients: dx in the first register and dy
                             // in the second (a16: half a register each).
@@ -1670,15 +2532,15 @@ Status LiftRdna2ToDxil(
                             const auto grad_f32 = [&](uint32_t k) -> dxil::V {
                                 if (!img->a16) {
                                     return mod.EmitCast(
-                                        db, dxil::Cast::Bitcast,
-                                        read_vgpr(db, inst, addr_reg(k)), f32_t);
+                                        cur, dxil::Cast::Bitcast,
+                                        read_vgpr(cur, inst, addr_reg(k)), f32_t);
                                 }
-                                dxil::V x = read_vgpr(db, inst, addr_reg(k));
+                                dxil::V x = read_vgpr(cur, inst, addr_reg(k));
                                 if ((k % 2u) == 1u) {
-                                    x = mod.EmitBin(db, dxil::Bin::LShr, x, mod.I32(16));
+                                    x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
                                 }
-                                x = mod.EmitBin(db, dxil::Bin::And, x, mod.I32(0xFFFFu));
-                                return mod.EmitCall(db, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
+                                x = mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu));
+                                return mod.EmitCall(cur, ensure_legacy_f16_to_f32(), {mod.I32(131), x});
                             };
                             args[0] = mod.I32(63);
                             args.push_back(grad_f32(g0));
@@ -1686,63 +2548,59 @@ Status LiftRdna2ToDxil(
                             args.push_back(grad_f32(g1));
                             args.push_back(grad_f32(g1 + (img->a16 ? 1u : 0u)));
                             args.push_back(has_clamp ? extra_f32() : zero_f);
-                            args.push_back(array);
-                            res = mod.EmitCall(db, ensure_tex_sample_grad(), args);
+                            res = mod.EmitCall(cur, ensure_tex_sample_grad(), args);
                         } else if (has_bias) {
                             // The bias is the register the offset word is
                             // beside.
                             const uint32_t bias_reg = has_offset ? 1u : 0u;
                             dxil::V bias = mod.EmitCast(
-                                db, dxil::Cast::Bitcast,
-                                read_vgpr(db, inst, addr_reg(bias_reg)), f32_t);
+                                cur, dxil::Cast::Bitcast,
+                                read_vgpr(cur, inst, addr_reg(bias_reg)), f32_t);
                             if (img->a16) {
                                 bias = mod.EmitCast(
-                                    db, dxil::Cast::Bitcast,
-                                    mod.EmitCall(db, ensure_legacy_f16_to_f32(),
+                                    cur, dxil::Cast::Bitcast,
+                                    mod.EmitCall(cur, ensure_legacy_f16_to_f32(),
                                                 {mod.I32(131), bias}),
                                     f32_t);
                             }
                             args[0] = mod.I32(61);
                             args.push_back(bias);
-                            args.push_back(array);
-                            res = mod.EmitCall(db, ensure_tex_sample_bias(), args);
+                            res = mod.EmitCall(cur, ensure_tex_sample_bias(), args);
                         } else if (has_level || has_lz) {
                             const dxil::V lod = has_level ? extra_f32() : zero_f;
                             args[0] = mod.I32(62);
                             args.push_back(lod);
-                            args.push_back(array);
-                            res = mod.EmitCall(db, ensure_tex_sample_level(), args);
+                            res = mod.EmitCall(cur, ensure_tex_sample_level(), args);
                         } else {
                             args[0] = mod.I32(60);
                             args.push_back(has_clamp ? extra_f32() : zero_f);
-                            args.push_back(array);
-                            res = mod.EmitCall(db, ensure_tex_sample(), args);
+                            res = mod.EmitCall(cur, ensure_tex_sample(), args);
                         }
                         std::vector<dxil::V> vals;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             vals.push_back(mod.EmitCast(
-                                db, dxil::Cast::Bitcast, mod.EmitExtract(db, res, k), i32_t));
+                                cur, dxil::Cast::Bitcast, mod.EmitExtract(cur, res, k), i32_t));
                         }
                         write_results(inst, vals);
                     } else {
                         // A load.
                         record_binding(4u, kind, slot);
-                        const dxil::V h = make_handle(db, 0, slot);
+                        const dxil::V h = make_handle(cur, 0, slot);
                         const bool with_mip = (name == "image_load_mip");
                         const dxil::V mip =
-                            with_mip ? read_vgpr(db, inst, addr_reg(0)) : mod.I32(0);
+                            with_mip ? read_vgpr(cur, inst, addr_reg(0)) : mod.I32(0);
                         const uint32_t base = with_mip ? 1u : 0u;
                         const dxil::V res = mod.EmitCall(
-                            db, ensure_tex_load(),
+                            cur, ensure_tex_load(),
                             {mod.I32(66), h, mip,
-                             (base + 0u < ncoords) ? read_vgpr(db, inst, addr_reg(base + 0u)) : mod.I32(0),
-                             (base + 1u < ncoords) ? read_vgpr(db, inst, addr_reg(base + 1u)) : mod.I32(0),
-                             (base + 2u < ncoords) ? read_vgpr(db, inst, addr_reg(base + 2u)) : mod.I32(0),
+                             (base + 0u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 0u)) : mod.I32(0),
+                             (base + 1u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 1u)) : mod.I32(0),
+                             (base + 2u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 2u)) : mod.I32(0),
                              mod.I32(0), mod.I32(0), mod.I32(0)});
                         std::vector<dxil::V> vals;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             vals.push_back(mod.EmitCast(
-                                db, dxil::Cast::Bitcast, mod.EmitExtract(db, res, k), i32_t));
+                                cur, dxil::Cast::Bitcast, mod.EmitExtract(cur, res, k), i32_t));
                         }
                         write_results(inst, vals);
                     }
@@ -1765,12 +2623,12 @@ Status LiftRdna2ToDxil(
                         if (flat->saddr.has_value() &&
                             flat->saddr->kind == Operand::Kind::Scalar &&
                             flat->saddr->code != kOperandNull) {
-                            at = mod.EmitBin(db, dxil::Bin::Add, at,
-                                             read_op(db, inst, *flat->saddr));
+                            at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                             read_op(cur, inst, *flat->saddr));
                         }
                         if (flat->addr.has_value()) {
-                            at = mod.EmitBin(db, dxil::Bin::Add, at,
-                                             read_op(db, inst, *flat->addr));
+                            at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                             read_op(cur, inst, *flat->addr));
                         }
                         return at;
                     };
@@ -1781,34 +2639,34 @@ Status LiftRdna2ToDxil(
                         const bool cmpswap = op.starts_with("cmpswap");
                         if (cmpswap) {
                             record_binding(7u, 11u, kGlobalSlot);  // UAV
-                            const dxil::V h = make_handle(db, 1, kGlobalSlot);
-                            const dxil::V comparand = read_vgpr_at(db, inst, *flat->data, 0);
-                            const dxil::V value = read_vgpr_at(db, inst, *flat->data, 1);
+                            const dxil::V h = make_handle(cur, 1, kGlobalSlot);
+                            const dxil::V comparand = read_vgpr_at(cur, inst, *flat->data, 0);
+                            const dxil::V value = read_vgpr_at(cur, inst, *flat->data, 1);
                             const dxil::V old = mod.EmitCall(
-                                db, ensure_atomic_cmpxchg(),
+                                cur, ensure_atomic_cmpxchg(),
                                 {mod.I32(79), h, address(), mod.Undef(i32_t), mod.Undef(i32_t),
                                  comparand, value});
                             write_results(inst, {old});
                         } else if (AtomicBinOpCode(op, code)) {
                             record_binding(7u, 11u, kGlobalSlot);  // UAV
-                            const dxil::V h = make_handle(db, 1, kGlobalSlot);
-                            dxil::V value = read_vgpr_at(db, inst, *flat->data, 0);
+                            const dxil::V h = make_handle(cur, 1, kGlobalSlot);
+                            dxil::V value = read_vgpr_at(cur, inst, *flat->data, 0);
                             if (op == "sub" || op == "csub") {
-                                value = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(0), value);
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(0), value);
                             } else if (op == "inc") {
-                                value = mod.EmitBin(db, dxil::Bin::Add, value, mod.I32(1));
+                                value = mod.EmitBin(cur, dxil::Bin::Add, value, mod.I32(1));
                             } else if (op == "dec") {
-                                value = mod.EmitBin(db, dxil::Bin::Sub, value, mod.I32(1));
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, value, mod.I32(1));
                             }
                             const dxil::V old = mod.EmitCall(
-                                db, ensure_atomic_binop(),
+                                cur, ensure_atomic_binop(),
                                 {mod.I32(78), h, mod.I32(code), address(), mod.Undef(i32_t),
                                  mod.Undef(i32_t), value});
                             write_results(inst, {old});
                         }
                     } else if (is_store) {
                         record_binding(7u, 11u, kGlobalSlot);  // UAV
-                        const dxil::V h = make_handle(db, 1, kGlobalSlot);
+                        const dxil::V h = make_handle(cur, 1, kGlobalSlot);
                         const dxil::V undef_i = mod.Undef(i32_t);
                         uint32_t count = 1;
                         uint32_t align = 4;
@@ -1827,199 +2685,225 @@ Status LiftRdna2ToDxil(
                         for (uint32_t k = 0; k < count; ++k) {
                             const dxil::V at = (k == 0u)
                                                   ? address()
-                                                  : mod.EmitBin(db, dxil::Bin::Add, address(),
+                                                  : mod.EmitBin(cur, dxil::Bin::Add, address(),
                                                                 mod.I32(4u * k));
                             mod.EmitCall(
-                                db, ensure_raw_buf_store(),
+                                cur, ensure_raw_buf_store(),
                                 {mod.I32(140), h, at, undef_i,
-                                 read_vgpr_at(db, inst, *flat->data, k), undef_i, undef_i, undef_i,
+                                 read_vgpr_at(cur, inst, *flat->data, k), undef_i, undef_i, undef_i,
                                  mod.I8(mask), mod.I32(align)});
                         }
                     } else if (flat->dst.has_value()) {
                         record_binding(4u, 11u, kGlobalSlot);  // SRV
-                        const dxil::V h = make_handle(db, 0, kGlobalSlot);
+                        const dxil::V h = make_handle(cur, 0, kGlobalSlot);
                         const dxil::V at = address();
                         uint32_t count = 1;
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;
                         else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                         else if (name.find("dwordx4") != std::string_view::npos) count = 4;
-                        std::vector<dxil::V> vals = load_raw_dwords(db, h, at, count);
+                        std::vector<dxil::V> vals = load_raw_dwords(cur, h, at, count);
                         if (name.find("_ubyte") != std::string_view::npos) {
-                            const dxil::V byte = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
-                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, byte, mod.I32(3u));
-                            vals = {mod.EmitBin(db, dxil::Bin::LShr, vals[0], sh)};
+                            const dxil::V byte = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::Shl, byte, mod.I32(3u));
+                            vals = {mod.EmitBin(cur, dxil::Bin::LShr, vals[0], sh)};
                         } else if (name.find("_sbyte") != std::string_view::npos) {
-                            const dxil::V byte = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
-                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, byte, mod.I32(3u));
-                            const dxil::V x = mod.EmitBin(db, dxil::Bin::LShr, vals[0], sh);
+                            const dxil::V byte = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::Shl, byte, mod.I32(3u));
+                            const dxil::V x = mod.EmitBin(cur, dxil::Bin::LShr, vals[0], sh);
                             const dxil::V k = mod.I32(24);
-                            const dxil::V t = mod.EmitBin(db, dxil::Bin::Shl, x, k);
-                            vals = {mod.EmitBin(db, dxil::Bin::AShr, t, k)};
+                            const dxil::V t = mod.EmitBin(cur, dxil::Bin::Shl, x, k);
+                            vals = {mod.EmitBin(cur, dxil::Bin::AShr, t, k)};
                         } else if (name.find("_ushort") != std::string_view::npos) {
-                            const dxil::V half = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
-                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, half, mod.I32(3u));
-                            const dxil::V t = mod.EmitBin(db, dxil::Bin::LShr, vals[0], sh);
-                            vals = {mod.EmitBin(db, dxil::Bin::And, t, mod.I32(0xFFFFu))};
+                            const dxil::V half = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::Shl, half, mod.I32(3u));
+                            const dxil::V t = mod.EmitBin(cur, dxil::Bin::LShr, vals[0], sh);
+                            vals = {mod.EmitBin(cur, dxil::Bin::And, t, mod.I32(0xFFFFu))};
                         } else if (name.find("_sshort") != std::string_view::npos) {
-                            const dxil::V half = mod.EmitBin(db, dxil::Bin::And, at, mod.I32(3u));
-                            const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, half, mod.I32(3u));
-                            const dxil::V t = mod.EmitBin(db, dxil::Bin::LShr, vals[0], sh);
-                            const dxil::V m = mod.EmitBin(db, dxil::Bin::And, t, mod.I32(0xFFFFu));
+                            const dxil::V half = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
+                            const dxil::V sh = mod.EmitBin(cur, dxil::Bin::Shl, half, mod.I32(3u));
+                            const dxil::V t = mod.EmitBin(cur, dxil::Bin::LShr, vals[0], sh);
+                            const dxil::V m = mod.EmitBin(cur, dxil::Bin::And, t, mod.I32(0xFFFFu));
                             const dxil::V k = mod.I32(16);
-                            const dxil::V s = mod.EmitBin(db, dxil::Bin::Shl, m, k);
-                            vals = {mod.EmitBin(db, dxil::Bin::AShr, s, k)};
+                            const dxil::V s = mod.EmitBin(cur, dxil::Bin::Shl, m, k);
+                            vals = {mod.EmitBin(cur, dxil::Bin::AShr, s, k)};
                         }
                         write_results(inst, vals);
                     }
                 }
             } else if (const auto* valu = std::get_if<ValuFields>(&inst.fields)) {
                 if (name == "v_mov_b32" && !valu->src.empty()) {
-                    assign_first_write(inst, read_op(db, inst, valu->src[0]));
+                    assign_first_write(inst, read_op(cur, inst, valu->src[0]));
                 } else if (name == "v_add_nc_u32" && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Add, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])));
+                        cur, dxil::Bin::Add, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
                 } else if (name == "v_sub_nc_u32" && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Sub, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])));
+                        cur, dxil::Bin::Sub, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
                 } else if (name == "v_mul_lo_u32" && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Mul, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])));
+                        cur, dxil::Bin::Mul, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
                 } else if (name == "v_and_b32" && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::And, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])));
+                        cur, dxil::Bin::And, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
                 } else if (name == "v_or_b32" && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Or, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])));
+                        cur, dxil::Bin::Or, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
                 } else if (name == "v_xor_b32" && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Xor, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])));
+                        cur, dxil::Bin::Xor, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
                 } else if (name == "v_add_f32" && valu->src.size() >= 2) {
                     const dxil::V sum = mod.EmitBin(
-                        db, dxil::Bin::Add, read_f32(db, inst, valu->src[0]), read_f32(db, inst, valu->src[1]));
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, sum, i32_t));
+                        cur, dxil::Bin::Add, read_f32(cur, inst, valu->src[0]), read_f32(cur, inst, valu->src[1]));
+                    assign_first_write(inst, f32_result(inst, sum));
                 } else if (name == "v_sub_f32" && valu->src.size() >= 2) {
                     const dxil::V diff = mod.EmitBin(
-                        db, dxil::Bin::Sub, read_f32(db, inst, valu->src[0]), read_f32(db, inst, valu->src[1]));
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, diff, i32_t));
+                        cur, dxil::Bin::Sub, read_f32(cur, inst, valu->src[0]), read_f32(cur, inst, valu->src[1]));
+                    assign_first_write(inst, f32_result(inst, diff));
                 } else if (name == "v_mul_f32" && valu->src.size() >= 2) {
                     const dxil::V prod = mod.EmitBin(
-                        db, dxil::Bin::Mul, read_f32(db, inst, valu->src[0]), read_f32(db, inst, valu->src[1]));
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, prod, i32_t));
+                        cur, dxil::Bin::Mul, read_f32(cur, inst, valu->src[0]), read_f32(cur, inst, valu->src[1]));
+                    assign_first_write(inst, f32_result(inst, prod));
                 } else if ((name == "v_fma_f32" || name == "v_mad_f32" || name == "v_madak_f32" || name == "v_madmk_f32") &&
                            valu->src.size() >= 3) {
                     const dxil::V prod = mod.EmitBin(
-                        db, dxil::Bin::Mul, read_f32(db, inst, valu->src[0]), read_f32(db, inst, valu->src[1]));
+                        cur, dxil::Bin::Mul, read_f32(cur, inst, valu->src[0]), read_f32(cur, inst, valu->src[1]));
                     const dxil::V fma = mod.EmitBin(
-                        db, dxil::Bin::Add, prod, read_f32(db, inst, valu->src[2]));
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, fma, i32_t));
+                        cur, dxil::Bin::Add, prod, read_f32(cur, inst, valu->src[2]));
+                    assign_first_write(inst, f32_result(inst, fma));
                 } else if ((name == "v_add_co_u32" || name == "v_add_co_ci_u32") && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Add, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])));
+                        cur, dxil::Bin::Add, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
                 } else if (name == "v_sub_co_u32" && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Sub, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])));
+                        cur, dxil::Bin::Sub, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
                 } else if ((name == "v_subrev_nc_u32" || name == "v_subrev_co_u32") && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Sub, read_op(db, inst, valu->src[1]), read_op(db, inst, valu->src[0])));
+                        cur, dxil::Bin::Sub, read_op(cur, inst, valu->src[1]), read_op(cur, inst, valu->src[0])));
                 } else if (name == "v_subrev_f32" && valu->src.size() >= 2) {
                     const dxil::V diff = mod.EmitBin(
-                        db, dxil::Bin::Sub, read_f32(db, inst, valu->src[1]), read_f32(db, inst, valu->src[0]));
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, diff, i32_t));
+                        cur, dxil::Bin::Sub, read_f32(cur, inst, valu->src[1]), read_f32(cur, inst, valu->src[0]));
+                    assign_first_write(inst, f32_result(inst, diff));
                 } else if ((name == "v_mul_i32_i24" || name == "v_mul_u32_u24") && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
-                        db, dxil::Bin::Mul, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])));
+                        cur, dxil::Bin::Mul, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
                 } else if ((name == "v_mad_u32_u24" || name == "v_mad_i32_i24") && valu->src.size() >= 3) {
                     const dxil::V prod = mod.EmitBin(
-                        db, dxil::Bin::Mul, read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1]));
-                    assign_first_write(inst, mod.EmitBin(db, dxil::Bin::Add, prod, read_op(db, inst, valu->src[2])));
+                        cur, dxil::Bin::Mul, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1]));
+                    assign_first_write(inst, mod.EmitBin(cur, dxil::Bin::Add, prod, read_op(cur, inst, valu->src[2])));
                 } else if ((name == "v_lshlrev_b32" || name == "v_lshrrev_b32" || name == "v_ashrrev_i32") && valu->src.size() >= 2) {
-                    const dxil::V sh = mod.EmitBin(db, dxil::Bin::And, read_op(db, inst, valu->src[0]), mod.I32(31u));
-                    const dxil::V val = read_op(db, inst, valu->src[1]);
+                    const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, valu->src[0]), mod.I32(31u));
+                    const dxil::V val = read_op(cur, inst, valu->src[1]);
                     const dxil::Bin bop = (name == "v_lshlrev_b32")
                                               ? dxil::Bin::Shl
                                               : (name == "v_lshrrev_b32" ? dxil::Bin::LShr : dxil::Bin::AShr);
-                    assign_first_write(inst, mod.EmitBin(db, bop, val, sh));
+                    assign_first_write(inst, mod.EmitBin(cur, bop, val, sh));
                 } else if ((name == "v_bfe_u32" || name == "v_bfe_i32") && valu->src.size() >= 3) {
-                    const dxil::V a = read_op(db, inst, valu->src[0]);
-                    const dxil::V off = mod.EmitBin(db, dxil::Bin::And, read_op(db, inst, valu->src[1]), mod.I32(31u));
-                    const dxil::V w = mod.EmitBin(db, dxil::Bin::And, read_op(db, inst, valu->src[2]), mod.I32(31u));
-                    const dxil::V w_zero = mod.EmitCmp(db, dxil::pred::kEq, w, mod.I32(0));
-                    const dxil::V sh_left = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(32u), w);
-                    const dxil::V shifted = mod.EmitBin(db, dxil::Bin::LShr, a, off);
-                    const dxil::V up = mod.EmitBin(db, dxil::Bin::Shl, shifted, sh_left);
-                    const dxil::V down = mod.EmitBin(db, (name == "v_bfe_i32") ? dxil::Bin::AShr : dxil::Bin::LShr, up, sh_left);
-                    assign_first_write(inst, mod.EmitSelect(db, w_zero, mod.I32(0), down));
+                    const dxil::V a = read_op(cur, inst, valu->src[0]);
+                    const dxil::V off = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, valu->src[1]), mod.I32(31u));
+                    const dxil::V w = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, valu->src[2]), mod.I32(31u));
+                    const dxil::V w_zero = mod.EmitCmp(cur, dxil::pred::kEq, w, mod.I32(0));
+                    const dxil::V sh_left = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(32u), w);
+                    const dxil::V shifted = mod.EmitBin(cur, dxil::Bin::LShr, a, off);
+                    const dxil::V up = mod.EmitBin(cur, dxil::Bin::Shl, shifted, sh_left);
+                    const dxil::V down = mod.EmitBin(cur, (name == "v_bfe_i32") ? dxil::Bin::AShr : dxil::Bin::LShr, up, sh_left);
+                    assign_first_write(inst, mod.EmitSelect(cur, w_zero, mod.I32(0), down));
                 } else if (name == "v_bfi_b32" && valu->src.size() >= 3) {
-                    const dxil::V m = read_op(db, inst, valu->src[0]);
-                    const dxil::V t = read_op(db, inst, valu->src[1]);
-                    const dxil::V f = read_op(db, inst, valu->src[2]);
-                    const dxil::V nm = mod.EmitBin(db, dxil::Bin::Xor, m, mod.I32(UINT32_MAX));
-                    assign_first_write(inst, mod.EmitBin(db, dxil::Bin::Or, mod.EmitBin(db, dxil::Bin::And, m, t), mod.EmitBin(db, dxil::Bin::And, nm, f)));
-                } else if (name == "v_alignbit_b32" && valu->src.size() >= 3) {
-                    const dxil::V hi = read_op(db, inst, valu->src[0]);
-                    const dxil::V lo = read_op(db, inst, valu->src[1]);
-                    const dxil::V sh = mod.EmitBin(db, dxil::Bin::And, read_op(db, inst, valu->src[2]), mod.I32(31u));
-                    const dxil::V inv = mod.EmitBin(db, dxil::Bin::Sub, mod.I32(32u), sh);
-                    const dxil::V p1 = mod.EmitBin(db, dxil::Bin::LShr, lo, sh);
-                    const dxil::V p2 = mod.EmitSelect(db, mod.EmitCmp(db, dxil::pred::kEq, sh, mod.I32(0)), mod.I32(0), mod.EmitBin(db, dxil::Bin::Shl, hi, inv));
-                    assign_first_write(inst, mod.EmitBin(db, dxil::Bin::Or, p1, p2));
+                    const dxil::V m = read_op(cur, inst, valu->src[0]);
+                    const dxil::V t = read_op(cur, inst, valu->src[1]);
+                    const dxil::V f = read_op(cur, inst, valu->src[2]);
+                    const dxil::V nm = mod.EmitBin(cur, dxil::Bin::Xor, m, mod.I32(UINT32_MAX));
+                    assign_first_write(inst, mod.EmitBin(cur, dxil::Bin::Or, mod.EmitBin(cur, dxil::Bin::And, m, t), mod.EmitBin(cur, dxil::Bin::And, nm, f)));
+                } else if ((name == "v_alignbit_b32" || name == "v_alignbyte_b32") && valu->src.size() >= 3) {
+                    const dxil::V hi = read_op(cur, inst, valu->src[0]);
+                    const dxil::V lo = read_op(cur, inst, valu->src[1]);
+                    // `v_alignbyte_b32` counts bytes where `v_alignbit_b32`
+                    // counts bits.
+                    dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, valu->src[2]), mod.I32(31u));
+                    if (name == "v_alignbyte_b32") {
+                        sh = mod.EmitBin(cur, dxil::Bin::Shl,
+                                         mod.EmitBin(cur, dxil::Bin::And, sh, mod.I32(3u)),
+                                         mod.I32(3u));
+                    }
+                    const dxil::V inv = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(32u), sh);
+                    const dxil::V p1 = mod.EmitBin(cur, dxil::Bin::LShr, lo, sh);
+                    const dxil::V p2 = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kEq, sh, mod.I32(0)), mod.I32(0), mod.EmitBin(cur, dxil::Bin::Shl, hi, inv));
+                    assign_first_write(inst, mod.EmitBin(cur, dxil::Bin::Or, p1, p2));
                 } else if ((name == "v_min_f32" || name == "v_max_f32") && valu->src.size() >= 2) {
-                    const uint32_t op_id = (name == "v_min_f32") ? 36u : 35u;
-                    const dxil::V res = mod.EmitCall(db, ensure_binary_f32(), {mod.I32(op_id), read_f32(db, inst, valu->src[0]), read_f32(db, inst, valu->src[1])});
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, res, i32_t));
+                    const dxil::V res = max_min(read_f32(cur, inst, valu->src[0]),
+                                                read_f32(cur, inst, valu->src[1]),
+                                                name == "v_max_f32");
+                    assign_first_write(inst, f32_result(inst, res));
+                } else if ((name == "v_min3_f32" || name == "v_max3_f32" || name == "v_med3_f32") &&
+                           valu->src.size() >= 3) {
+                    const dxil::V a = read_f32(cur, inst, valu->src[0]);
+                    const dxil::V b = read_f32(cur, inst, valu->src[1]);
+                    const dxil::V c = read_f32(cur, inst, valu->src[2]);
+                    dxil::V res{};
+                    if (name == "v_med3_f32") {
+                        res = med3(a, b, c);
+                    } else {
+                        const bool max = name == "v_max3_f32";
+                        res = max_min(max_min(a, b, max), c, max);
+                    }
+                    assign_first_write(inst, f32_result(inst, res));
                 } else if ((name == "v_min_i32" || name == "v_max_i32" || name == "v_min_u32" || name == "v_max_u32") && valu->src.size() >= 2) {
-                    const dxil::V a = read_op(db, inst, valu->src[0]);
-                    const dxil::V c = read_op(db, inst, valu->src[1]);
+                    const dxil::V a = read_op(cur, inst, valu->src[0]);
+                    const dxil::V c = read_op(cur, inst, valu->src[1]);
                     const uint8_t p = (name == "v_min_u32") ? dxil::pred::kUltI
                                       : (name == "v_max_u32" ? dxil::pred::kUgtI
                                                              : (name == "v_min_i32" ? dxil::pred::kSlt : dxil::pred::kSgt));
-                    assign_first_write(inst, mod.EmitSelect(db, mod.EmitCmp(db, p, a, c), a, c));
+                    assign_first_write(inst, mod.EmitSelect(cur, mod.EmitCmp(cur, p, a, c), a, c));
                 } else if ((name == "v_rcp_f32" || name == "v_rcp_iflag_f32") && !valu->src.empty()) {
-                    const dxil::V res = mod.EmitBin(db, dxil::Bin::SDiv, mod.F32Bits(0x3F800000u), read_f32(db, inst, valu->src[0]));
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, res, i32_t));
+                    const dxil::V res = mod.EmitBin(cur, dxil::Bin::SDiv, mod.F32Bits(0x3F800000u), read_f32(cur, inst, valu->src[0]));
+                    assign_first_write(inst, f32_result(inst, res));
                 } else if (name == "v_fract_f32" && !valu->src.empty()) {
-                    const dxil::V x = read_f32(db, inst, valu->src[0]);
-                    const dxil::V fl = mod.EmitCall(db, ensure_unary_f32(), {mod.I32(27u), x});
-                    const dxil::V res = mod.EmitBin(db, dxil::Bin::Sub, x, fl);
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, res, i32_t));
+                    assign_first_write(
+                        inst, f32_result(inst, fract_f32(read_f32(cur, inst, valu->src[0]),
+                                                         1.0f, 0.99999994f)));
                 } else if ((name == "v_rsq_f32" || name == "v_sqrt_f32" || name == "v_log_f32" || name == "v_exp_f32" ||
                             name == "v_trunc_f32" || name == "v_floor_f32" || name == "v_ceil_f32" ||
                             name == "v_rndne_f32" || name == "v_sin_f32" || name == "v_cos_f32") && !valu->src.empty()) {
-                    uint32_t op_id = 24u;
-                    if (name == "v_rsq_f32") op_id = 25u;
-                    else if (name == "v_sqrt_f32") op_id = 24u;
-                    else if (name == "v_log_f32") op_id = 23u;
-                    else if (name == "v_exp_f32") op_id = 21u;
-                    else if (name == "v_trunc_f32") op_id = 29u;
-                    else if (name == "v_floor_f32") op_id = 27u;
-                    else if (name == "v_ceil_f32") op_id = 28u;
-                    else if (name == "v_rndne_f32") op_id = 26u;
-                    else if (name == "v_sin_f32") op_id = 13u;
-                    else if (name == "v_cos_f32") op_id = 12u;
-                    const dxil::V res = mod.EmitCall(db, ensure_unary_f32(), {mod.I32(op_id), read_f32(db, inst, valu->src[0])});
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, res, i32_t));
+                    // The sines and cosines take their angle in turns, as the
+                    // hardware does, and the host's take radians.
+                    const dxil::V a = read_f32(cur, inst, valu->src[0]);
+                    dxil::V res{};
+                    if (name == "v_sin_f32" || name == "v_cos_f32") {
+                        res = trig_turns(a, name == "v_cos_f32");
+                    } else {
+                        uint32_t op_id = 24u;
+                        if (name == "v_rsq_f32") op_id = 25u;
+                        else if (name == "v_sqrt_f32") op_id = 24u;
+                        else if (name == "v_log_f32") op_id = 23u;
+                        else if (name == "v_exp_f32") op_id = 21u;
+                        else if (name == "v_trunc_f32") op_id = 29u;
+                        else if (name == "v_floor_f32") op_id = 27u;
+                        else if (name == "v_ceil_f32") op_id = 28u;
+                        else if (name == "v_rndne_f32") op_id = 26u;
+                        res = mod.EmitCall(cur, ensure_unary_f32(), {mod.I32(op_id), a});
+                    }
+                    assign_first_write(inst, f32_result(inst, res));
                 } else if ((name == "v_cvt_i32_f32" || name == "v_cvt_u32_f32") && !valu->src.empty()) {
                     const dxil::Cast cop = (name == "v_cvt_u32_f32") ? dxil::Cast::FpToUi : dxil::Cast::FpToSi;
-                    assign_first_write(inst, mod.EmitCast(db, cop, read_f32(db, inst, valu->src[0]), i32_t));
+                    assign_first_write(inst, mod.EmitCast(cur, cop, read_f32(cur, inst, valu->src[0]), i32_t));
                 } else if ((name == "v_cvt_f32_i32" || name == "v_cvt_f32_u32") && !valu->src.empty()) {
                     const dxil::Cast cop = (name == "v_cvt_f32_i32") ? dxil::Cast::SiToFp : dxil::Cast::UiToFp;
-                    const dxil::V f = mod.EmitCast(db, cop, read_op(db, inst, valu->src[0]), f32_t);
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, f, i32_t));
+                    const dxil::V f = mod.EmitCast(cur, cop, read_op(cur, inst, valu->src[0]), f32_t);
+                    assign_first_write(inst, f32_result(inst, f));
                 } else if (name.rfind("v_cvt_f32_ubyte", 0) == 0 && !valu->src.empty()) {
                     const uint32_t byte_idx = static_cast<uint32_t>(name.back() - '0') & 3u;
-                    const dxil::V shifted = mod.EmitBin(db, dxil::Bin::LShr, read_op(db, inst, valu->src[0]), mod.I32(byte_idx * 8u));
-                    const dxil::V masked = mod.EmitBin(db, dxil::Bin::And, shifted, mod.I32(0xFFu));
-                    const dxil::V f = mod.EmitCast(db, dxil::Cast::UiToFp, masked, f32_t);
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, f, i32_t));
+                    const dxil::V shifted = mod.EmitBin(cur, dxil::Bin::LShr, read_op(cur, inst, valu->src[0]), mod.I32(byte_idx * 8u));
+                    const dxil::V masked = mod.EmitBin(cur, dxil::Bin::And, shifted, mod.I32(0xFFu));
+                    const dxil::V f = mod.EmitCast(cur, dxil::Cast::UiToFp, masked, f32_t);
+                    assign_first_write(inst, f32_result(inst, f));
                 } else if (name == "v_cvt_f16_f32" && !valu->src.empty()) {
-                    assign_first_write(inst, mod.EmitCall(db, ensure_legacy_f32_to_f16(), {mod.I32(130u), read_f32(db, inst, valu->src[0])}));
+                    assign_first_write(inst, mod.EmitCall(cur, ensure_legacy_f32_to_f16(), {mod.I32(130u), read_f32(cur, inst, valu->src[0])}));
                 } else if (name == "v_cvt_f32_f16" && !valu->src.empty()) {
-                    const dxil::V f = mod.EmitCall(db, ensure_legacy_f16_to_f32(), {mod.I32(131u), read_op(db, inst, valu->src[0])});
-                    assign_first_write(inst, mod.EmitCast(db, dxil::Cast::Bitcast, f, i32_t));
+                    const dxil::V f = mod.EmitCall(cur, ensure_legacy_f16_to_f32(), {mod.I32(131u), read_op(cur, inst, valu->src[0])});
+                    assign_first_write(inst, f32_result(inst, f));
                 } else if (name == "v_cndmask_b32" && valu->src.size() >= 3) {
-                    const dxil::V m = read_op(db, inst, valu->src[2]);
-                    const dxil::V cond = mod.EmitCmp(db, dxil::pred::kNe, m, mod.I32(0));
-                    assign_first_write(inst, mod.EmitSelect(db, cond, read_op(db, inst, valu->src[1]), read_op(db, inst, valu->src[0])));
+                    const dxil::V m = read_op(cur, inst, valu->src[2]);
+                    const dxil::V cond = mod.EmitCmp(cur, dxil::pred::kNe, m, mod.I32(0));
+                    assign_first_write(inst, mod.EmitSelect(cur, cond, read_op(cur, inst, valu->src[1]), read_op(cur, inst, valu->src[0])));
                 } else if (name.rfind("v_cmp_", 0) == 0 && valu->src.size() >= 2) {
                     const bool is_f32 = name.find("_f32") != std::string_view::npos;
                     const bool is_i32 = name.find("_i32") != std::string_view::npos;
@@ -2031,35 +2915,39 @@ Status LiftRdna2ToDxil(
                     else if (name.find("_le_") != std::string_view::npos) p = is_f32 ? dxil::pred::kOle : (is_i32 ? dxil::pred::kSle : dxil::pred::kUleI);
                     else if (name.find("_gt_") != std::string_view::npos) p = is_f32 ? dxil::pred::kOgt : (is_i32 ? dxil::pred::kSgt : dxil::pred::kUgtI);
                     else if (name.find("_ge_") != std::string_view::npos) p = is_f32 ? dxil::pred::kOge : (is_i32 ? dxil::pred::kSge : dxil::pred::kUgeI);
-                    const dxil::V lhs = is_f32 ? read_f32(db, inst, valu->src[0]) : read_op(db, inst, valu->src[0]);
-                    const dxil::V rhs = is_f32 ? read_f32(db, inst, valu->src[1]) : read_op(db, inst, valu->src[1]);
-                    const dxil::V cond = mod.EmitCmp(db, p, lhs, rhs);
-                    assign_first_write(inst, mod.EmitSelect(db, cond, mod.I32(UINT32_MAX), mod.I32(0)));
+                    const dxil::V lhs = is_f32 ? read_f32(cur, inst, valu->src[0]) : read_op(cur, inst, valu->src[0]);
+                    const dxil::V rhs = is_f32 ? read_f32(cur, inst, valu->src[1]) : read_op(cur, inst, valu->src[1]);
+                    const dxil::V cond = mod.EmitCmp(cur, p, lhs, rhs);
+                    assign_first_write(inst, mod.EmitSelect(cur, cond, mod.I32(UINT32_MAX), mod.I32(0)));
                 } else if (name == "v_readfirstlane_b32" && !valu->src.empty()) {
-                    assign_first_write(inst, mod.EmitCall(db, ensure_wave_read_first(), {mod.I32(118u), read_op(db, inst, valu->src[0])}));
+                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), read_op(cur, inst, valu->src[0])}));
                 } else if (name == "v_readlane_b32" && valu->src.size() >= 2) {
-                    assign_first_write(inst, mod.EmitCall(db, ensure_wave_read_at(), {mod.I32(117u), read_op(db, inst, valu->src[0]), read_op(db, inst, valu->src[1])}));
+                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])}));
                 } else if (name == "v_writelane_b32" && valu->src.size() >= 2 && valu->dst.has_value()) {
-                    const dxil::V lane = mod.EmitCall(db, ensure_wave_lane_idx(), {mod.I32(111u)});
-                    const dxil::V eq = mod.EmitCmp(db, dxil::pred::kEq, lane, read_op(db, inst, valu->src[1]));
-                    const dxil::V old_v = read_op(db, inst, *valu->dst);
-                    assign_first_write(inst, mod.EmitSelect(db, eq, read_op(db, inst, valu->src[0]), old_v));
+                    const dxil::V lane = mod.EmitCall(cur, ensure_wave_lane_idx(), {mod.I32(111u)});
+                    const dxil::V eq = mod.EmitCmp(cur, dxil::pred::kEq, lane, read_op(cur, inst, valu->src[1]));
+                    const dxil::V old_v = read_op(cur, inst, *valu->dst);
+                    assign_first_write(inst, mod.EmitSelect(cur, eq, read_op(cur, inst, valu->src[0]), old_v));
                 } else if ((name == "v_mbcnt_lo_u32_b32" || name == "v_mbcnt_hi_u32_b32") && valu->src.size() >= 2) {
-                    const dxil::V lane = mod.EmitCall(db, ensure_wave_lane_idx(), {mod.I32(111u)});
+                    const dxil::V lane = mod.EmitCall(cur, ensure_wave_lane_idx(), {mod.I32(111u)});
                     dxil::V below = lane;
                     if (name == "v_mbcnt_hi_u32_b32") {
-                        const dxil::V t = mod.EmitBin(db, dxil::Bin::Sub, lane, mod.I32(32u));
-                        below = mod.EmitSelect(db, mod.EmitCmp(db, dxil::pred::kUltI, lane, mod.I32(32u)), mod.I32(0), t);
+                        const dxil::V t = mod.EmitBin(cur, dxil::Bin::Sub, lane, mod.I32(32u));
+                        below = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUltI, lane, mod.I32(32u)), mod.I32(0), t);
                     }
-                    const dxil::V sh = mod.EmitBin(db, dxil::Bin::And, below, mod.I32(31u));
-                    const dxil::V raw_m = mod.EmitBin(db, dxil::Bin::Sub, mod.EmitBin(db, dxil::Bin::Shl, mod.I32(1u), sh), mod.I32(1u));
-                    const dxil::V m = mod.EmitSelect(db, mod.EmitCmp(db, dxil::pred::kUgeI, below, mod.I32(32u)), mod.I32(UINT32_MAX), raw_m);
-                    const dxil::V masked = mod.EmitBin(db, dxil::Bin::And, read_op(db, inst, valu->src[0]), m);
-                    const dxil::V cnt = mod.EmitCall(db, ensure_unary_bits(), {mod.I32(31u), masked});
-                    assign_first_write(inst, mod.EmitBin(db, dxil::Bin::Add, cnt, read_op(db, inst, valu->src[1])));
+                    const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, below, mod.I32(31u));
+                    const dxil::V raw_m = mod.EmitBin(cur, dxil::Bin::Sub, mod.EmitBin(cur, dxil::Bin::Shl, mod.I32(1u), sh), mod.I32(1u));
+                    const dxil::V m = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUgeI, below, mod.I32(32u)), mod.I32(UINT32_MAX), raw_m);
+                    const dxil::V masked = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, valu->src[0]), m);
+                    const dxil::V cnt = mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(31u), masked});
+                    assign_first_write(inst, mod.EmitBin(cur, dxil::Bin::Add, cnt, read_op(cur, inst, valu->src[1])));
                 } else if ((name == "v_ffbl_b32" || name == "v_ffbh_u32" || name == "v_ffbh_i32" || name == "v_bcnt_u32_b32") && !valu->src.empty()) {
                     const uint32_t op_id = (name == "v_ffbl_b32") ? 32u : (name == "v_ffbh_u32" ? 33u : (name == "v_ffbh_i32" ? 34u : 31u));
-                    assign_first_write(inst, mod.EmitCall(db, ensure_unary_bits(), {mod.I32(op_id), read_op(db, inst, valu->src[0])}));
+                    assign_first_write(inst, mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(op_id), read_op(cur, inst, valu->src[0])}));
+                } else if (valu16_op(inst, *valu, name)) {
+                    // A 16-bit result, written into its half of the register.
+                } else if (packed16_op(inst, *valu, name)) {
+                    // A paired 16-bit result, both halves at once.
                 } else {
                     for (const auto& [r, sv] : inst.writes) {
                         val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
@@ -2068,57 +2956,57 @@ Status LiftRdna2ToDxil(
             } else if (const auto* ds = std::get_if<DsFields>(&inst.fields)) {
                 const uint32_t ds_off = static_cast<uint32_t>(ds->offset0) | (static_cast<uint32_t>(ds->offset1) << 8);
                 auto read_vgpr_n = [&](const Operand& base, uint32_t k) -> dxil::V {
-                    if (base.kind != Operand::Kind::Vector) return read_op(db, inst, base);
+                    if (base.kind != Operand::Kind::Vector) return read_op(cur, inst, base);
                     Operand elem = base;
                     elem.code = static_cast<uint8_t>(base.code + k);
-                    return read_op(db, inst, elem);
+                    return read_op(cur, inst, elem);
                 };
                 auto lds_ptr = [&](uint32_t byte_off) -> dxil::V {
-                    const dxil::V a = ds->addr.has_value() ? read_op(db, inst, *ds->addr) : mod.I32(0);
-                    const dxil::V byte_at = mod.EmitBin(db, dxil::Bin::Add, a, mod.I32(byte_off));
-                    const dxil::V dw_idx = mod.EmitBin(db, dxil::Bin::LShr, byte_at, mod.I32(2u));
+                    const dxil::V a = ds->addr.has_value() ? read_op(cur, inst, *ds->addr) : mod.I32(0);
+                    const dxil::V byte_at = mod.EmitBin(cur, dxil::Bin::Add, a, mod.I32(byte_off));
+                    const dxil::V dw_idx = mod.EmitBin(cur, dxil::Bin::LShr, byte_at, mod.I32(2u));
                     const dxil::V bounded = mod.EmitSelect(
-                        db, mod.EmitCmp(db, dxil::pred::kUltI, dw_idx, mod.I32(lds_dwords)), dw_idx, mod.I32(0));
-                    return mod.EmitElement(db, ensure_lds(), bounded);
+                        cur, mod.EmitCmp(cur, dxil::pred::kUltI, dw_idx, mod.I32(lds_dwords)), dw_idx, mod.I32(0));
+                    return mod.EmitElement(cur, ensure_lds(), bounded);
                 };
 
                 if (name == "ds_nop") {
                     // no-op
                 } else if (name == "ds_swizzle_b32" && ds->addr.has_value()) {
-                    const dxil::V x = read_op(db, inst, *ds->addr);
-                    const dxil::V lane = mod.EmitCall(db, ensure_wave_lane_idx(), {mod.I32(111u)});
+                    const dxil::V x = read_op(cur, inst, *ds->addr);
+                    const dxil::V lane = mod.EmitCall(cur, ensure_wave_lane_idx(), {mod.I32(111u)});
                     dxil::V src_lane = lane;
                     if (ds_off & 0x8000u) {
-                        const dxil::V sel = mod.EmitBin(db, dxil::Bin::And, lane, mod.I32(3u));
+                        const dxil::V sel = mod.EmitBin(cur, dxil::Bin::And, lane, mod.I32(3u));
                         const dxil::V pick = mod.EmitBin(
-                            db, dxil::Bin::And,
-                            mod.EmitBin(db, dxil::Bin::LShr, mod.I32(ds_off & 0xFFu), mod.EmitBin(db, dxil::Bin::Shl, sel, mod.I32(1u))),
+                            cur, dxil::Bin::And,
+                            mod.EmitBin(cur, dxil::Bin::LShr, mod.I32(ds_off & 0xFFu), mod.EmitBin(cur, dxil::Bin::Shl, sel, mod.I32(1u))),
                             mod.I32(3u));
-                        src_lane = mod.EmitBin(db, dxil::Bin::Or, mod.EmitBin(db, dxil::Bin::And, lane, mod.I32(~3u)), pick);
+                        src_lane = mod.EmitBin(cur, dxil::Bin::Or, mod.EmitBin(cur, dxil::Bin::And, lane, mod.I32(~3u)), pick);
                     } else {
                         const dxil::V t = mod.EmitBin(
-                            db, dxil::Bin::Or,
-                            mod.EmitBin(db, dxil::Bin::And, lane, mod.I32((ds_off & 0x1Fu) | ~0x1Fu)),
+                            cur, dxil::Bin::Or,
+                            mod.EmitBin(cur, dxil::Bin::And, lane, mod.I32((ds_off & 0x1Fu) | ~0x1Fu)),
                             mod.I32((ds_off >> 5) & 0x1Fu));
-                        src_lane = mod.EmitBin(db, dxil::Bin::Xor, t, mod.I32((ds_off >> 10) & 0x1Fu));
+                        src_lane = mod.EmitBin(cur, dxil::Bin::Xor, t, mod.I32((ds_off >> 10) & 0x1Fu));
                     }
-                    assign_first_write(inst, mod.EmitCall(db, ensure_wave_read_at(), {mod.I32(117u), x, src_lane}));
+                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), x, src_lane}));
                 } else if ((name == "ds_bpermute_b32" || name == "ds_permute_b32") && ds->addr.has_value() && !ds->data.empty()) {
-                    const dxil::V at = mod.EmitBin(db, dxil::Bin::Add, read_op(db, inst, *ds->addr), mod.I32(ds_off));
-                    const dxil::V src_lane = mod.EmitBin(db, dxil::Bin::And, mod.EmitBin(db, dxil::Bin::LShr, at, mod.I32(2u)), mod.I32(31u));
-                    assign_first_write(inst, mod.EmitCall(db, ensure_wave_read_at(), {mod.I32(117u), read_op(db, inst, ds->data[0]), src_lane}));
+                    const dxil::V at = mod.EmitBin(cur, dxil::Bin::Add, read_op(cur, inst, *ds->addr), mod.I32(ds_off));
+                    const dxil::V src_lane = mod.EmitBin(cur, dxil::Bin::And, mod.EmitBin(cur, dxil::Bin::LShr, at, mod.I32(2u)), mod.I32(31u));
+                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, ds->data[0]), src_lane}));
                 } else if (name == "ds_read_u8" || name == "ds_read_i8" || name == "ds_read_u16" || name == "ds_read_i16") {
                     const uint32_t bits = (name.find("16") != std::string_view::npos) ? 16u : 8u;
-                    const dxil::V a = ds->addr.has_value() ? read_op(db, inst, *ds->addr) : mod.I32(0);
-                    const dxil::V byte_at = mod.EmitBin(db, dxil::Bin::Add, a, mod.I32(ds_off));
-                    const dxil::V sh = mod.EmitBin(db, dxil::Bin::Shl, mod.EmitBin(db, dxil::Bin::And, byte_at, mod.I32(3u)), mod.I32(3u));
-                    const dxil::V w = mod.EmitLoad(db, lds_ptr(ds_off));
-                    dxil::V x = mod.EmitBin(db, dxil::Bin::LShr, w, sh);
+                    const dxil::V a = ds->addr.has_value() ? read_op(cur, inst, *ds->addr) : mod.I32(0);
+                    const dxil::V byte_at = mod.EmitBin(cur, dxil::Bin::Add, a, mod.I32(ds_off));
+                    const dxil::V sh = mod.EmitBin(cur, dxil::Bin::Shl, mod.EmitBin(cur, dxil::Bin::And, byte_at, mod.I32(3u)), mod.I32(3u));
+                    const dxil::V w = mod.EmitLoad(cur, lds_ptr(ds_off));
+                    dxil::V x = mod.EmitBin(cur, dxil::Bin::LShr, w, sh);
                     if (name.find("_i") != std::string_view::npos) {
                         const dxil::V k = mod.I32(32u - bits);
-                        x = mod.EmitBin(db, dxil::Bin::AShr, mod.EmitBin(db, dxil::Bin::Shl, x, k), k);
+                        x = mod.EmitBin(cur, dxil::Bin::AShr, mod.EmitBin(cur, dxil::Bin::Shl, x, k), k);
                     } else {
-                        x = mod.EmitBin(db, dxil::Bin::And, x, mod.I32((1u << bits) - 1u));
+                        x = mod.EmitBin(cur, dxil::Bin::And, x, mod.I32((1u << bits) - 1u));
                     }
                     assign_first_write(inst, x);
                 } else if (name.rfind("ds_read", 0) == 0) {
@@ -2131,14 +3019,14 @@ Status LiftRdna2ToDxil(
                         const uint32_t off_b = static_cast<uint32_t>(ds->offset1) * scale;
                         uint32_t out_i = 0;
                         for (uint32_t k = 0; k < w && out_i < inst.writes.size(); ++k, ++out_i) {
-                            val_map[inst.writes[out_i].second] = mod.EmitLoad(db, lds_ptr(off_a + 4u * k));
+                            val_map[inst.writes[out_i].second] = mod.EmitLoad(cur, lds_ptr(off_a + 4u * k));
                         }
                         for (uint32_t k = 0; k < w && out_i < inst.writes.size(); ++k, ++out_i) {
-                            val_map[inst.writes[out_i].second] = mod.EmitLoad(db, lds_ptr(off_b + 4u * k));
+                            val_map[inst.writes[out_i].second] = mod.EmitLoad(cur, lds_ptr(off_b + 4u * k));
                         }
                     } else {
                         for (uint32_t k = 0; k < w && k < inst.writes.size(); ++k) {
-                            val_map[inst.writes[k].second] = mod.EmitLoad(db, lds_ptr(ds_off + 4u * k));
+                            val_map[inst.writes[k].second] = mod.EmitLoad(cur, lds_ptr(ds_off + 4u * k));
                         }
                     }
                 } else if (name.rfind("ds_write", 0) == 0 && !ds->data.empty()) {
@@ -2150,22 +3038,34 @@ Status LiftRdna2ToDxil(
                         const uint32_t off_a = static_cast<uint32_t>(ds->offset0) * scale;
                         const uint32_t off_b = static_cast<uint32_t>(ds->offset1) * scale;
                         for (uint32_t k = 0; k < w; ++k) {
-                            mod.EmitStore(db, lds_ptr(off_a + 4u * k), read_vgpr_n(ds->data[0], k));
+                            mod.EmitStore(cur, lds_ptr(off_a + 4u * k), read_vgpr_n(ds->data[0], k));
                         }
                         for (uint32_t k = 0; k < w; ++k) {
-                            mod.EmitStore(db, lds_ptr(off_b + 4u * k), read_vgpr_n(ds->data[1], k));
+                            mod.EmitStore(cur, lds_ptr(off_b + 4u * k), read_vgpr_n(ds->data[1], k));
                         }
                     } else {
                         for (uint32_t k = 0; k < w; ++k) {
-                            mod.EmitStore(db, lds_ptr(ds_off + 4u * k), read_vgpr_n(ds->data[0], k));
+                            mod.EmitStore(cur, lds_ptr(ds_off + 4u * k), read_vgpr_n(ds->data[0], k));
                         }
                     }
                 } else if (!ds->data.empty()) {
                     const dxil::V ptr = lds_ptr(ds_off);
-                    const dxil::V v0 = read_op(db, inst, ds->data[0]);
+                    const dxil::V v0 = read_op(cur, inst, ds->data[0]);
                     if (name == "ds_cmpst_b32" || name == "ds_cmpst_rtn_b32") {
-                        const dxil::V v1 = (ds->data.size() >= 2) ? read_op(db, inst, ds->data[1]) : mod.I32(0);
-                        assign_first_write(inst, mod.EmitCmpXchg(db, ptr, v0, v1));
+                        const dxil::V v1 = (ds->data.size() >= 2) ? read_op(cur, inst, ds->data[1]) : mod.I32(0);
+                        assign_first_write(inst, mod.EmitCmpXchg(cur, ptr, v0, v1));
+                    } else if (name == "ds_max_f32" || name == "ds_min_f32" ||
+                               name == "ds_max_rtn_f32" || name == "ds_min_rtn_f32") {
+                        // The hardware's float order, as a compare-exchange
+                        // loop: DXIL has no float atomics on group-shared
+                        // memory.
+                        assign_first_write(
+                            inst, lds_rmw_loop(ptr, v0, false, true,
+                                               name.find("max") != std::string_view::npos));
+                    } else if (name == "ds_sub_u32" || name == "ds_sub_rtn_u32") {
+                        // `ds_sub_u32`, the dword less the data, as a
+                        // compare-exchange loop ([`lds_rmw_loop`]).
+                        assign_first_write(inst, lds_rmw_loop(ptr, v0, true, false, false));
                     } else {
                         std::optional<dxil::Rmw> rmw;
                         if (name == "ds_add_u32" || name == "ds_add_rtn_u32") rmw = dxil::Rmw::Add;
@@ -2178,7 +3078,7 @@ Status LiftRdna2ToDxil(
                         else if (name == "ds_max_u32" || name == "ds_max_rtn_u32") rmw = dxil::Rmw::UMax;
                         else if (name == "ds_wrxchg_b32" || name == "ds_wrxchg_rtn_b32") rmw = dxil::Rmw::Xchg;
                         if (rmw.has_value()) {
-                            assign_first_write(inst, mod.EmitAtomic(db, *rmw, ptr, v0));
+                            assign_first_write(inst, mod.EmitAtomic(cur, *rmw, ptr, v0));
                         } else {
                             for (const auto& [r, sv] : inst.writes) {
                                 val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
@@ -2192,14 +3092,36 @@ Status LiftRdna2ToDxil(
                 }
             } else if (const auto* exp = std::get_if<ExpFields>(&inst.fields)) {
                 uint8_t usage = 0;
+                // A mesh program writes its own vertex (the position and the
+                // attributes of the lane's vertex), not a pixel or a clip
+                // space export; `storeVertexOutput` names the output by its
+                // place in the signature, not by its register row.
+                const dxil::V thread = is_mesh ? mesh_thread() : dxil::V{};
+                uint32_t mesh_id = 0;
+                if (is_mesh) {
+                    for (const auto& [target, id] : mesh_out_ids) {
+                        if (target == exp->target) {
+                            mesh_id = id;
+                        }
+                    }
+                    if (mesh_out_ids.size() == mesh_id) {
+                        mesh_out_ids.emplace_back(exp->target, mesh_id);
+                    }
+                }
                 for (uint8_t col = 0; col < 4u; ++col) {
                     if (exp->src[col].has_value()) {
                         usage |= static_cast<uint8_t>(1u << col);
-                        const dxil::V fval = read_f32(db, inst, *exp->src[col]);
-                        mod.EmitCall(
-                            db,
-                            ensure_store_out_f32(),
-                            {mod.I32(5), mod.I32(exp->target), mod.I32(0), mod.I8(col), fval});
+                        const dxil::V fval = read_f32(cur, inst, *exp->src[col]);
+                        if (is_mesh) {
+                            mod.EmitCall(cur, ensure_store_vertex_out(),
+                                         {mod.I32(171), mod.I32(mesh_id), mod.I32(0),
+                                          mod.I8(col), fval, thread});
+                        } else {
+                            mod.EmitCall(
+                                cur,
+                                ensure_store_out_f32(),
+                                {mod.I32(5), mod.I32(exp->target), mod.I32(0), mod.I8(col), fval});
+                        }
                     }
                 }
                 if (usage != 0) {
@@ -2211,7 +3133,9 @@ Status LiftRdna2ToDxil(
                     se.kind = is_mrt ? 16u : (is_pos ? 3u : 0u);
                     se.comp = 9u;
                     se.interp = 0u;
-                    se.row = exp->target;
+                    // A mesh program's outputs are its vertices': each one
+                    // takes a row of its own, named by its place in the list.
+                    se.row = is_mesh ? mesh_id : exp->target;
                     se.col = 0u;
                     se.cols = 4u;
                     se.usage = usage;
@@ -2225,7 +3149,7 @@ Status LiftRdna2ToDxil(
         }
 
         if (block.exit.kind == Exit::Kind::Jump) {
-            mod.Terminate(db, dxil::Term::Br(dxil_blocks[block.exit.taken]));
+            mod.Terminate(cur, dxil::Term::Br(dxil_blocks[block.exit.taken]));
         } else if (block.exit.kind == Exit::Kind::Branch) {
             dxil::V cond = mod.Bool(false);
             bool invert = false;
@@ -2246,18 +3170,19 @@ Status LiftRdna2ToDxil(
                     }
                 }
                 if (invert) {
-                    cond = mod.EmitBin(db, dxil::Bin::Xor, cond, mod.Bool(true));
+                    cond = mod.EmitBin(cur, dxil::Bin::Xor, cond, mod.Bool(true));
                 }
             }
             mod.Terminate(
-                db,
+                cur,
                 dxil::Term::CondBr(
                     cond,
                     dxil_blocks[block.exit.taken],
                     dxil_blocks[block.exit.not_taken]));
         } else {
-            mod.Terminate(db, dxil::Term::Ret());
+            mod.Terminate(cur, dxil::Term::Ret());
         }
+        block_end[b] = cur;
     }
 
     // Wire up Phi incoming values now that all blocks are lowered
@@ -2269,14 +3194,17 @@ Status LiftRdna2ToDxil(
             std::vector<std::pair<dxil::V, size_t>> inc;
             inc.reserve(phi.args.size());
             for (size_t k = 0; k < phi.args.size(); ++k) {
-                inc.emplace_back(get_val(phi.args[k], pty), dxil_blocks[block.preds[k]]);
+                inc.emplace_back(get_val(phi.args[k], pty), block_end[block.preds[k]]);
             }
             mod.SetPhi(block_phis[b][pi], std::move(inc));
         }
     }
 
     // ---- DXIL module metadata ----
-    const uint32_t sm_minor = (program.stage == HwStage::Cs) ? 6u : (use_ray_query ? 5u : 0u);
+    // A mesh program and an inline RayQuery ask for shader model 6.5, a
+    // compute program for 6.6 (whose wave size and 64-bit support it uses).
+    const uint32_t sm_minor =
+        (program.stage == HwStage::Cs) ? 6u : ((use_ray_query || is_mesh) ? 5u : 0u);
     const dxil::Md ver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(sm_minor))});
     mod.NamedMd("dx.version", {ver});
     const dxil::Md valver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(8))});
@@ -2458,6 +3386,9 @@ Status LiftRdna2ToDxil(
     if (use_wave_lane_idx || use_wave_read_first || use_wave_read_at) {
         shader_flags |= (1ull << 19);  // WAVE_OPS (524288)
     }
+    if (use_int64) {
+        shader_flags |= (1ull << 20);  // INT64_OPS
+    }
     if (use_ray_query) {
         shader_flags |= (1ull << 25);  // RAYTRACING_TIER_1_1
     }
@@ -2477,6 +3408,19 @@ Status LiftRdna2ToDxil(
         // Tag 11: wave size (only for compute shaders per DXIL spec)
         prop_entries.push_back(md_i32(11));
         prop_entries.push_back(mod.MdNode({md_i32(program.wave64 ? 64u : 32u)}));
+    }
+    if (is_mesh) {
+        // Tag 9: mesh state - the thread-group size, the declared maxima, the
+        // output topology and the payload bytes.
+        prop_entries.push_back(md_i32(9));
+        prop_entries.push_back(mod.MdNode({
+            mod.MdNode({md_i32(program.threads[0]), md_i32(program.threads[1]),
+                        md_i32(program.threads[2])}),
+            md_i32(program.mesh_max_vertices),
+            md_i32(program.mesh_max_primitives),
+            md_i32(program.mesh_topology),
+            md_i32(0),
+        }));
     }
     std::optional<dxil::Md> props_md = std::nullopt;
     if (!prop_entries.empty()) {
@@ -2498,6 +3442,9 @@ Status LiftRdna2ToDxil(
         const uint32_t ni = count_scalars({});
         const uint32_t no = count_scalars(outputs);
         std::vector<uint32_t> view_vals = {ni, no};
+        // A mesh program has no inputs: the third count is its primitive
+        // outputs' (none are written as such here).
+        if (is_mesh) view_vals.push_back(0u);
         // Dependency masks: ni rows Ã— ceil(no/32) words each.
         const uint32_t per = (no > 0) ? ((no + 31u) / 32u) : 0u;
         for (uint32_t i = 0; i < ni; ++i) {
@@ -2534,6 +3481,7 @@ Status LiftRdna2ToDxil(
         dxil::WrapDxilProgram(DxbcProgramTypeForStage(program.stage), 6, sm_minor, 0x100u, bitcode);
     uint64_t sfi0_features = 0;
     if (shader_flags & (1ull << 19)) sfi0_features |= 0x4000ull;     // D3D_SHADER_FEATURE_WAVE_OPS
+    if (shader_flags & (1ull << 20)) sfi0_features |= 0x8000ull;     // D3D_SHADER_FEATURE_INT64_OPS
     if (shader_flags & (1ull << 25)) sfi0_features |= 0x100000ull;   // D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1
     std::vector<uint8_t> sfi0(8u, 0u);
     std::memcpy(sfi0.data(), &sfi0_features, sizeof(sfi0_features));
@@ -2566,6 +3514,12 @@ Status LiftRdna2ToDxil(
     if (program.stage == HwStage::Cs) {
         psv_info.threads = program.threads;
         psv_info.wave_size = program.wave64 ? 64u : 32u;
+    }
+    if (is_mesh) {
+        psv_info.threads = program.threads;
+        psv_info.mesh_max_vertices = program.mesh_max_vertices;
+        psv_info.mesh_max_primitives = program.mesh_max_primitives;
+        psv_info.mesh_topology = program.mesh_topology;
     }
     const std::vector<uint8_t> psv0 = dxil::BuildPsv0Part(psv_info);
 
