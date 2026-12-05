@@ -344,6 +344,153 @@ void TestPresentWithoutSwapChain() {
     SX_REQUIRE(!plan.diagnostics.empty());
 }
 
+// --- 5. Descriptors -------------------------------------------------------
+
+void TestStrategySelection() {
+    const StrategyChoice unmapped =
+        SelectDescriptorStrategy(DescriptorStrategy::VaIdentity, false, false);
+    SX_REQUIRE(unmapped.effective == DescriptorStrategy::ShadowBindTime);
+    SX_REQUIRE(!unmapped.notes.empty());
+
+    const StrategyChoice identity =
+        SelectDescriptorStrategy(DescriptorStrategy::VaIdentity, true, true);
+    SX_REQUIRE(identity.effective == DescriptorStrategy::VaIdentity);
+
+    const StrategyChoice rewritten_heap =
+        SelectDescriptorStrategy(DescriptorStrategy::RealHeapPlusMirror, false, true);
+    SX_REQUIRE(rewritten_heap.effective == DescriptorStrategy::ShadowBindTime);
+
+    const StrategyChoice mirrored =
+        SelectDescriptorStrategy(DescriptorStrategy::RealHeapPlusMirror, false, false);
+    SX_REQUIRE(mirrored.effective == DescriptorStrategy::RealHeapPlusMirror);
+
+    const StrategyChoice shadow = SelectDescriptorStrategy(DescriptorStrategy::ShadowBindTime, true, false);
+    SX_REQUIRE(shadow.effective == DescriptorStrategy::ShadowBindTime);
+}
+
+void TestHeapPlans() {
+    const HeapPlan views =
+        PlanDescriptorHeap(DescriptorStrategy::ShadowBindTime, DescriptorKind::TextureShaderResource, true);
+    SX_REQUIRE(views.heap_class == DescriptorHeapClass::Views);
+    SX_REQUIRE(views.shader_visible);
+    SX_REQUIRE(views.needs_scratch_heap);
+    SX_REQUIRE(!views.needs_mirror);
+    SX_REQUIRE(!views.separate_from_view_heap);
+    SX_REQUIRE(views.increment_from_device);
+
+    const HeapPlan samplers =
+        PlanDescriptorHeap(DescriptorStrategy::RealHeapPlusMirror, DescriptorKind::Sampler, true);
+    SX_REQUIRE(samplers.heap_class == DescriptorHeapClass::Samplers);
+    SX_REQUIRE(samplers.shader_visible);
+    SX_REQUIRE(samplers.needs_mirror);
+    SX_REQUIRE(samplers.separate_from_view_heap);
+
+    // A render target view is consumed by CPU handle: never shader visible.
+    const HeapPlan rtv = PlanDescriptorHeap(DescriptorStrategy::ShadowBindTime, DescriptorKind::RenderTargetView, true);
+    SX_REQUIRE(rtv.heap_class == DescriptorHeapClass::RenderTargets);
+    SX_REQUIRE(!rtv.shader_visible);
+    SX_REQUIRE(!rtv.needs_scratch_heap);
+
+    const HeapPlan dsv = PlanDescriptorHeap(DescriptorStrategy::ShadowBindTime, DescriptorKind::DepthStencilView, false);
+    SX_REQUIRE(dsv.heap_class == DescriptorHeapClass::DepthStencils);
+}
+
+void TestHandleResolution() {
+    HeapRegion heap;
+    heap.base = 0x1000;
+    heap.size = 0x100;
+    heap.console_increment = 32;
+    heap.kind = DescriptorKind::BufferShaderResource;
+    heap.heap_object = true;
+
+    HeapRegion table;
+    table.base = 0x8000;
+    table.size = 0x200;
+    table.console_increment = 64;
+    table.kind = DescriptorKind::TextureShaderResource;
+    table.heap_object = false;
+
+    HeapRegion unmeasured;
+    unmeasured.base = 0x20000;
+    unmeasured.size = 0x100;
+    unmeasured.console_increment = 0;
+
+    const std::vector<HeapRegion> regions = {heap, table, unmeasured};
+
+    const HandleResolution known = ResolveHandle(0x1040, regions);
+    SX_REQUIRE(known.which == HandleCase::KnownHeap);
+    SX_REQUIRE(known.region == 0);
+    SX_REQUIRE(known.index == 2);
+
+    const HandleResolution handed = ResolveHandle(0x8080, regions);
+    SX_REQUIRE(handed.which == HandleCase::HandBuiltTable);
+    SX_REQUIRE(handed.region == 1);
+    SX_REQUIRE(handed.index == 2);
+
+    // Inside a heap but not on a descriptor boundary: a diagnostic, not a guess.
+    const HandleResolution misaligned = ResolveHandle(0x1041, regions);
+    SX_REQUIRE(misaligned.which == HandleCase::Unmapped);
+    SX_REQUIRE(!misaligned.diagnostic.empty());
+
+    const HandleResolution unknown = ResolveHandle(0x9999, regions);
+    SX_REQUIRE(unknown.which == HandleCase::Unmapped);
+
+    const HandleResolution no_increment = ResolveHandle(0x20000, regions);
+    SX_REQUIRE(no_increment.which == HandleCase::Unmapped);
+    SX_REQUIRE(!no_increment.diagnostic.empty());
+}
+
+void TestConstantBufferViewTranslation() {
+    CbvRequest request;
+    request.title_buffer_location = 0x10100;
+    request.title_resource_base = 0x10000;
+    request.pc_resource_gpu_va = 0x20000;
+    request.pc_resource_size = 0x1000;
+    request.requested_size = 0x100;
+    request.required_alignment = 0x100;
+
+    const CbvTranslation valid = TranslateConstantBufferView(request);
+    SX_REQUIRE(valid.ok);
+    SX_REQUIRE(valid.location == 0x20100);
+    // The rule of E4 section 6.4: the title's address never reaches the host.
+    SX_REQUIRE(valid.location != request.title_buffer_location);
+    SX_REQUIRE(valid.size == 0x100);
+    SX_REQUIRE(!valid.clamped);
+
+    request.requested_size = 0x2000;
+    const CbvTranslation clamped = TranslateConstantBufferView(request);
+    SX_REQUIRE(clamped.ok);
+    SX_REQUIRE(clamped.clamped);
+    SX_REQUIRE(clamped.size == 0xF00);
+    SX_REQUIRE(!clamped.diagnostic.empty());
+
+    request.requested_size = 0x100;
+    request.title_buffer_location = 0x10110;
+    const CbvTranslation unaligned = TranslateConstantBufferView(request);
+    SX_REQUIRE(!unaligned.ok);
+    SX_REQUIRE(unaligned.diagnostic.find("aligned") != std::string::npos);
+
+    request.title_buffer_location = 0x12000;
+    const CbvTranslation past_end = TranslateConstantBufferView(request);
+    SX_REQUIRE(!past_end.ok);
+
+    request.title_buffer_location = 0x10100;
+    request.requested_size = 0;
+    const CbvTranslation empty = TranslateConstantBufferView(request);
+    SX_REQUIRE(!empty.ok);
+    SX_REQUIRE(!empty.diagnostic.empty());
+}
+
+void TestLoudOnce() {
+    LoudOnce once;
+    SX_REQUIRE(once.FirstSeen("cbv"));
+    SX_REQUIRE(!once.FirstSeen("cbv"));
+    SX_REQUIRE(once.Count("cbv") == 2);
+    SX_REQUIRE(once.Count("other") == 0);
+    SX_REQUIRE(once.FirstSeen("other"));
+    SX_REQUIRE(once.Distinct() == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -362,6 +509,11 @@ int main() {
     TestPresentBlit();
     TestPresentRegionPaths();
     TestPresentWithoutSwapChain();
+    TestStrategySelection();
+    TestHeapPlans();
+    TestHandleResolution();
+    TestConstantBufferViewTranslation();
+    TestLoudOnce();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;
