@@ -4,6 +4,91 @@
 
 > **Legal notice:** Blackwall does not include, decrypt, or distribute any proprietary Microsoft/Xbox binaries, keys, firmware, or commercial game assets. All automated CI and unit tests run against synthetic x86-64 PE titles built from source in this repository.
 
+## Requirements
+
+Blackwall builds and runs on **Windows x64 only**. Everything below is what this
+repository actually asks for; where a number appears, it comes from the tree
+rather than from a guess.
+
+* **Windows 10 x64 or newer.** The build needs the Windows 10 SDK (below), and the
+  unified-memory path loads `MapViewOfFile3` and `VirtualAlloc2` from
+  `kernelbase.dll` (`src/shims/xgameruntime_shim.cpp`), which Windows has shipped
+  since Windows 10 version 1803 (build 17134). x64 is not a preference: the runner
+  maps x86-64 guest PE32+ images into its own process.
+* **CMake 3.20 or newer** — `cmake_minimum_required(VERSION 3.20)`, the first line
+  of `CMakeLists.txt`.
+* **A C++20 compiler.** `CMAKE_CXX_STANDARD 20` with
+  `CMAKE_CXX_STANDARD_REQUIRED ON` (`CMakeLists.txt`). CI uses **MSVC**: the
+  `build-and-test` job on `windows-latest` sets up the x64 environment with
+  `ilammy/msvc-dev-cmd` (`.github/workflows/ci.yml`), so the toolset this project
+  is known to build with is the Visual Studio 2022 x64 MSVC toolset.
+  `CMakeLists.txt` also has a MinGW-w64 branch, but CI does not build it.
+* **Ninja** — every configure line in the tree (`ci.yml`, `.gitlab-ci.yml`) passes
+  `-G Ninja`.
+* **The Windows SDK** installed by the same Visual Studio workload. The build
+  links `d3d12`, `dxgi`, `d3dcompiler`, `ole32` and `uuid` (`CMakeLists.txt`) and
+  includes `d3d12.h` and `dxgi1_6.h`; no SDK version is pinned anywhere in the
+  tree, so any recent SDK that ships those headers and import libraries works.
+* **A D3D12 driver at feature level 12_0 or 11_0.** `D3D12Backend::Initialize`
+  asks for `D3D_FEATURE_LEVEL_12_0` and falls back to `D3D_FEATURE_LEVEL_11_0`
+  (`src/gpu/d3d12_backend.cpp`); if no adapter gives either one, startup fails with
+  `Failed to create any D3D12 device (HW or WARP)`. Nothing in the tree queries or
+  requires a WDDM version — there is no reference to WDDM in the sources or the
+  build files — so the only driver requirement stated here is the one the code
+  enforces. In practice a D3D12 device at that feature level means a WDDM 2.0 or
+  newer driver.
+
+**No discrete GPU is required.** The runner and the entire test suite work on
+**WARP**, Windows' software rasterizer, which is why the graphics tests can run on
+CI hardware with no GPU. WARP is slow and is not representative of in-game
+performance: passing tests on WARP say nothing about frame rate.
+
+## Fresh clone
+
+These steps assume nothing beyond a fresh Windows machine with `git` and a
+GitHub account a maintainer has invited — this repository is private and entered
+by invitation.
+
+1. **Install the build tools.** In the Visual Studio Installer, install
+   **Visual Studio 2022 Build Tools** (or any Visual Studio 2022 edition) with the
+   **Desktop development with C++** workload. That workload provides the x64 MSVC
+   compiler and the Windows SDK, and its **C++ CMake tools for Windows** component
+   provides the `cmake` and `ninja` that the developer shell uses.
+2. **Clone the repository.** `gh repo clone Blackwall-6/blackwall-core` if the
+   GitHub CLI is authenticated, otherwise
+   `git clone https://github.com/Blackwall-6/blackwall-core.git`.
+3. **Open a shell that already has the compiler.** Either start **x64 Native Tools
+   Command Prompt for VS 2022** from the Start menu, or locate `vcvars64.bat` with
+   `vswhere` and call it from `cmd` — never hardcode an installation path:
+   ```bat
+   for /f "usebackq tokens=*" %i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%i"
+   call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat"
+   ```
+   `where cl` printing a path means the shell is ready. A plain `cmd` or PowerShell
+   window is not: without this step configure fails looking for the compiler.
+4. **Configure, build and test** from the repository root:
+   ```bat
+   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+   cmake --build build
+   ctest --test-dir build --output-on-failure
+   ```
+   `ctest` must pass in full (`100% tests passed, 0 tests failed`) before you open
+   a pull request.
+5. **Enable the repository hooks.** This is expected of every clone, not an
+   optional extra — private repositories on the free plan have no server-side
+   branch protection, so the hook is what stops an accidental push to `main`:
+   ```bat
+   git config core.hooksPath .githooks
+   ```
+   `git config --get core.hooksPath` must print `.githooks`.
+6. **Know where the local gates are.** This repository ships **no** gate script —
+   there is no `tools/check-gates.ps1` — so the local gates are the Release
+   configure, build and full `ctest` run above plus the pre-push hook. After you
+   open the pull request, `.github/workflows/ci.yml` adds `pr-hygiene` (every
+   required template section present, `## Task` naming an issue or `no task`, and
+   no personal absolute paths in added lines) and `build-and-test` on
+   `windows-latest` with the same three commands.
+
 <!-- BLACKWALL_STATUS_START -->
 ## Status
 
@@ -76,14 +161,13 @@ Testing against legally obtained, unencrypted commercial Xbox Series X|S (`Scarl
 * **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` (full rANS entropy decoder) and `Bink2` (full Bink 2.2 DCT/wavelet bitstream) are partial. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline HLE implementations—there is no live Xbox Live connectivity, and retail XVD decryption requires caller-supplied keys (no retail key acquisition).
 * **Child-process boot:** Without `--in-process`, Blackwall sets the shim directory ahead of `System32`, but any DLL placed directly beside the guest executable still takes loader precedence.
 
-See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-6/Blackwall-private`.
+See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-6/blackwall-plan-tasks`.
 
 ## Building & Running Tests
 
-Requirements on Windows (x86-64):
-* CMake 3.20+ and Ninja
-* C++20 compiler (MSVC 2022/2026 via `vcvars64.bat` or MinGW-w64 GCC 13+)
-* Windows D3D12 runtime + WARP (included in Windows 10/11 & Server 2022)
+The host requirements are listed under [Requirements](#requirements) and the
+step-by-step for a fresh machine under [Fresh clone](#fresh-clone). From a
+developer shell in the repository root:
 
 ```bat
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
