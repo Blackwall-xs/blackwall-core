@@ -109,4 +109,11 @@ private:
     HostModuleProbe host_module_probe_;
 };
 
+// Appends the call records of every logged stub to the post-run report.
+// The report is a local diagnostic artifact: it is git-ignored, it is never
+// committed, and it carries no import table, image size or module list.
+Status WriteRunReportJson(const std::string& path,
+                          const ImportRoutingSummary& routing,
+                          const std::vector<StubCallRecord>& stub_calls);
+
 }  // namespace blackwall

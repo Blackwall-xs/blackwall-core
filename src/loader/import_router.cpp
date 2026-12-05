@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <system_error>
 
 namespace blackwall {
@@ -47,6 +51,44 @@ void InsertShippedDlls(std::unordered_set<std::string>& into, const std::string&
             into.insert(NormalizeModuleName(name));
         }
     }
+}
+
+std::string EscapeJson(const std::string& value) {
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (const char c : value) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (u < 0x20) {
+                    char buf[8] = {};
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", u);
+                    out += buf;
+                } else {
+                    out += c;
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string HexValue(uint64_t value) {
+    std::ostringstream out;
+    out << "0x" << std::hex << value;
+    return out.str();
+}
+
+std::string StubSymbolKey(const StubCallRecord& record) {
+    if (record.by_ordinal) {
+        return "#" + std::to_string(record.ordinal);
+    }
+    return record.symbol_name;
 }
 
 }  // namespace
@@ -156,6 +198,62 @@ ImportRoute ImportRouter::Classify(const std::string& module_name,
     // Rule 4: unclassified, bind a logged diagnostic stub.
     route.bucket = ImportBucket::LoggedStub;
     return route;
+}
+
+Status WriteRunReportJson(const std::string& path,
+                          const ImportRoutingSummary& routing,
+                          const std::vector<StubCallRecord>& stub_calls) {
+    if (path.empty()) {
+        return Status::Error(StatusCode::InvalidArgument, "Run report path is empty");
+    }
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return Status::Error(StatusCode::IoError, "Cannot open run report for writing: " + path);
+    }
+
+    uint64_t total_hits = 0;
+    for (const auto& record : stub_calls) {
+        total_hits += record.hit_count;
+    }
+
+    out << "{\n";
+    out << "  \"schema\": \"blackwall.run-report.v1\",\n";
+    out << "  \"import_routing\": {\n";
+    out << "    \"replacement\": " << routing.replacement << ",\n";
+    out << "    \"title_dll\": " << routing.title_dll << ",\n";
+    out << "    \"windows_dll\": " << routing.windows_dll << ",\n";
+    out << "    \"logged_stub\": " << routing.logged_stub << "\n";
+    out << "  },\n";
+    out << "  \"stub_calls\": [";
+    for (size_t i = 0; i < stub_calls.size(); ++i) {
+        const auto& record = stub_calls[i];
+        out << (i == 0 ? "\n" : ",\n");
+        out << "    {\n";
+        out << "      \"module\": \"" << EscapeJson(record.dll_name) << "\",\n";
+        out << "      \"symbol\": \"" << EscapeJson(StubSymbolKey(record)) << "\",\n";
+        out << "      \"by_ordinal\": " << (record.by_ordinal ? "true" : "false") << ",\n";
+        out << "      \"ordinal\": " << record.ordinal << ",\n";
+        out << "      \"hits\": " << record.hit_count << ",\n";
+        out << "      \"return_value\": \"" << HexValue(record.return_value) << "\",\n";
+        out << "      \"last_args\": [";
+        for (int a = 0; a < 4; ++a) {
+            out << (a == 0 ? "" : ", ") << "\"" << HexValue(record.last_args[a]) << "\"";
+        }
+        out << "]\n";
+        out << "    }";
+    }
+    if (!stub_calls.empty()) {
+        out << "\n  ";
+    }
+    out << "],\n";
+    out << "  \"stub_hits_total\": " << total_hits << "\n";
+    out << "}\n";
+
+    if (!out) {
+        return Status::Error(StatusCode::IoError, "Failed while writing run report: " + path);
+    }
+    return Status::Ok();
 }
 
 }  // namespace blackwall

@@ -134,6 +134,20 @@ int main() {
     SX_REQUIRE(routing.logged_stub >= 2);
     SX_REQUIRE(routing.title_dll == 0);
 
+    // The post-run report records the routing counts and every logged stub.
+    // Content is verified by test_import_router; this checks the real load.
+    {
+        const std::filesystem::path report_path =
+            std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_inproc_loader_report.json";
+        SX_REQUIRE(blackwall::WriteRunReportJson(report_path.string(), routing,
+                                                 mapped.Stubs().SnapshotRecords())
+                       .ok());
+        SX_REQUIRE(std::filesystem::exists(report_path));
+        SX_REQUIRE(std::filesystem::file_size(report_path) > 0);
+        std::error_code ec;
+        std::filesystem::remove(report_path, ec);
+    }
+
     // 4. Execute relocated global pointer probe.
     using ProbeRelocFn = uint64_t (*)();
     auto probe_reloc = reinterpret_cast<ProbeRelocFn>(mapped.GetExportAddress("ProbeRelocatedGlobal"));

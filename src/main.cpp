@@ -12,8 +12,9 @@ void PrintUsage() {
     std::cout << "Blackwall - Xbox Series X|S (Scarlett) HLE Emulator\n"
               << "Usage:\n"
               << "  blackwall inspect <package_dir>\n"
-              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--import-routing] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
-              << "    --import-routing classifies every import into the E1 routing buckets (off by default).\n"
+              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--import-routing] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "    --import-routing classifies every import into the E1 routing buckets (off by default);\n"
+              << "    --report writes the route and stub report of an --import-routing in-process run.\n"
               << "  blackwall diag\n";
 }
 
@@ -98,6 +99,8 @@ int main(int argc, char** argv) {
                 cfg.max_frames = static_cast<uint32_t>(frames);
             } else if (arg == "--import-routing") {
                 cfg.import_routing = true;
+            } else if (arg == "--report" && i + 1 < argc) {
+                cfg.report_path = argv[++i];
             } else if (arg == "--rt-dump" && i + 1 < argc) {
                 cfg.rt_dump_path = argv[++i];
             } else if (arg == "--raster-dump" && i + 1 < argc) {
