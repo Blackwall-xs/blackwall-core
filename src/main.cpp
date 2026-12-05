@@ -1,8 +1,10 @@
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/runtime/emulator.h"
@@ -16,7 +18,10 @@ void PrintUsage() {
               << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
               << "    --xmem-mapping turns on the N4 XMem mapping engine (off by default).\n"
               << "  blackwall diag\n"
-              << "  blackwall xmem-selftest\n";
+              << "  blackwall xmem-selftest [--gpu] [--existing-heaps] [--large]\n"
+              << "    --gpu uses the hardware adapter instead of WARP.\n"
+              << "    --existing-heaps runs the D3D12 existing-heap probe over synthetic memory.\n"
+              << "    --large adds the section rows above 4 GiB (commits several GiB).\n";
 }
 
 }  // namespace
@@ -44,8 +49,24 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "xmem-selftest") {
+        bool prefer_warp = true;
+        bool probe_existing_heaps = false;
+        bool large = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--gpu") {
+                prefer_warp = false;
+            } else if (arg == "--existing-heaps") {
+                probe_existing_heaps = true;
+            } else if (arg == "--large") {
+                large = true;
+            } else {
+                std::cerr << "[xmem] unknown option: " << arg << "\n";
+                return 2;
+            }
+        }
         blackwall::D3D12Backend backend;
-        auto st = backend.Initialize(true, false);
+        auto st = backend.Initialize(prefer_warp, false);
         if (!st.ok()) {
             std::cerr << "[xmem] D3D12 init failed: " << st.message << "\n";
             return 1;
@@ -81,6 +102,35 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << "[xmem] selftest " << summary << "\n";
+
+        if (probe_existing_heaps) {
+            blackwall::XMemExistingHeapProbeReport report;
+            st = blackwall::RunXMemExistingHeapProbe(backend.NativeDevice(), large, report);
+            std::cout << "[xmem] probe has_device=" << (report.has_device ? "yes" : "no")
+                      << " feature_supported=" << (report.feature_supported ? "yes" : "no")
+                      << " device3=" << (report.has_device3 ? "yes" : "no")
+                      << " device13=" << (report.has_device13 ? "yes" : "no") << "\n";
+            for (const auto& row : report.rows) {
+                std::cout << "[xmem] probe test=" << row.test
+                          << " outcome=" << blackwall::XMemProbeOutcomeName(row.outcome);
+                if (row.error != 0) {
+                    char code[16] = {};
+                    std::snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(row.error));
+                    std::cout << (row.from_win32_error ? " error=" : " hr=") << code;
+                }
+                std::cout << " note=\"" << row.note << "\"\n";
+            }
+            std::cout << "[xmem] probe-summary rows=" << report.rows.size()
+                      << " ok=" << report.Count(blackwall::XMemProbeOutcome::Ok)
+                      << " refused=" << report.Count(blackwall::XMemProbeOutcome::Refused)
+                      << " unsupported=" << report.Count(blackwall::XMemProbeOutcome::Unsupported)
+                      << " skipped=" << report.Count(blackwall::XMemProbeOutcome::Skipped)
+                      << " failed=" << report.Count(blackwall::XMemProbeOutcome::Failed) << "\n";
+            if (!st.ok()) {
+                std::cerr << "[xmem] probe failed: " << st.message << "\n";
+                return 1;
+            }
+        }
         return 0;
     }
 
