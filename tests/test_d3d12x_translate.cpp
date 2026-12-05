@@ -4,6 +4,7 @@
 
 #include "blackwall/gpu/d3d12x_translate.h"
 
+#include "blackwall/gpu/dxil_bitcode.h"
 #include "sx_check.h"
 
 #include <cstdint>
@@ -14,6 +15,13 @@
 namespace {
 
 using namespace blackwall::gpu::d3d12x;
+
+std::vector<std::uint8_t> MakeDxilContainer() {
+    const std::vector<std::uint8_t> bitcode = {'B', 'C', 0xC0, 0xDE, 0x00, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> chunk =
+        blackwall::dxil::WrapDxilProgram(5, 6, 0, 0x100u, bitcode);
+    return blackwall::dxil::BuildDxbcContainer({{"DXIL", chunk}});
+}
 
 bool HasDiagnosticContaining(const std::vector<std::string>& diagnostics, const std::string& needle) {
     for (const std::string& line : diagnostics) {
@@ -491,6 +499,104 @@ void TestLoudOnce() {
     SX_REQUIRE(once.Distinct() == 2);
 }
 
+// --- 6. Shader translation ------------------------------------------------
+
+void TestShaderIntegrationAcceptsV1Output() {
+    const std::vector<std::uint8_t> container = MakeDxilContainer();
+    SX_REQUIRE(container.size() > 32);
+
+    const std::vector<ChunkInfo> chunks = ParseDxbcChunks(ShaderBlob{container.data(), container.size()});
+    SX_REQUIRE(chunks.size() == 1);
+    SX_REQUIRE(chunks[0].fourcc == "DXIL");
+    SX_REQUIRE(chunks[0].offset + chunks[0].size <= container.size());
+
+    ShaderIntegrationRequest request;
+    request.dxil = ShaderBlob{container.data(), container.size()};
+    request.stage = ShaderStage::Compute;
+    request.entry_point = "main";
+    request.dxil_version = 0x100;
+    request.bindings = {DescriptorKind::ConstantBufferView, DescriptorKind::TextureShaderResource,
+                        DescriptorKind::Sampler};
+
+    const ShaderModule module = IntegrateTranslatedShader(request);
+    SX_REQUIRE(module.ok);
+    SX_REQUIRE(module.stage == ShaderStage::Compute);
+    SX_REQUIRE(module.entry_point == "main");
+    SX_REQUIRE(module.bytecode.data == container.data());
+    SX_REQUIRE(module.bytecode.size == container.size());
+    SX_REQUIRE(!module.diagnostics.empty());
+
+    const BindingLayout layout = PlanBindings(request.bindings);
+    SX_REQUIRE(layout.views.size() == 2);
+    SX_REQUIRE(layout.samplers.size() == 1);
+    SX_REQUIRE(layout.needs_view_heap);
+    SX_REQUIRE(layout.needs_sampler_heap);
+}
+
+void TestShaderIntegrationRefusesWhatD3D12WouldRefuse() {
+    const std::vector<std::uint8_t> container = MakeDxilContainer();
+    ShaderIntegrationRequest request;
+    request.dxil = ShaderBlob{container.data(), container.size()};
+    request.stage = ShaderStage::Pixel;
+    request.entry_point = "main";
+    request.dxil_version = 0x100;
+
+    ShaderIntegrationRequest empty = request;
+    empty.dxil = ShaderBlob{};
+    SX_REQUIRE(!IntegrateTranslatedShader(empty).ok);
+
+    // Raw LLVM bitcode is what a translator that skips the container emits.
+    const std::vector<std::uint8_t> raw = {'B', 'C', 0xC0, 0xDE, 0x00, 0x00, 0x00, 0x00};
+    ShaderIntegrationRequest bitcode = request;
+    bitcode.dxil = ShaderBlob{raw.data(), raw.size()};
+    const ShaderModule raw_module = IntegrateTranslatedShader(bitcode);
+    SX_REQUIRE(!raw_module.ok);
+    SX_REQUIRE(HasDiagnosticContaining(raw_module.diagnostics, "raw LLVM bitcode"));
+
+    const std::vector<std::uint8_t> not_a_container = {'h', 'e', 'l', 'l', 'o', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                                       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    ShaderIntegrationRequest wrong = request;
+    wrong.dxil = ShaderBlob{not_a_container.data(), not_a_container.size()};
+    const ShaderModule wrong_module = IntegrateTranslatedShader(wrong);
+    SX_REQUIRE(!wrong_module.ok);
+    SX_REQUIRE(HasDiagnosticContaining(wrong_module.diagnostics, "not a DXBC container"));
+
+    // A container without a DXIL part is not a translated program.
+    const std::vector<std::uint8_t> psv_only =
+        blackwall::dxil::BuildDxbcContainer({{"PSV0", {1, 2, 3, 4}}});
+    ShaderIntegrationRequest no_dxil = request;
+    no_dxil.dxil = ShaderBlob{psv_only.data(), psv_only.size()};
+    const ShaderModule no_dxil_module = IntegrateTranslatedShader(no_dxil);
+    SX_REQUIRE(!no_dxil_module.ok);
+    SX_REQUIRE(HasDiagnosticContaining(no_dxil_module.diagnostics, "no DXIL part"));
+
+    ShaderIntegrationRequest no_entry = request;
+    no_entry.entry_point.clear();
+    SX_REQUIRE(!IntegrateTranslatedShader(no_entry).ok);
+
+    ShaderIntegrationRequest spaced_entry = request;
+    spaced_entry.entry_point = "main ps";
+    SX_REQUIRE(!IntegrateTranslatedShader(spaced_entry).ok);
+
+    ShaderIntegrationRequest no_version = request;
+    no_version.dxil_version = 0;
+    SX_REQUIRE(!IntegrateTranslatedShader(no_version).ok);
+}
+
+void TestBindingsPlanEmpty() {
+    const BindingLayout layout = PlanBindings({});
+    SX_REQUIRE(layout.views.empty());
+    SX_REQUIRE(layout.samplers.empty());
+    SX_REQUIRE(!layout.needs_view_heap);
+    SX_REQUIRE(!layout.needs_sampler_heap);
+
+    // A render target view is not a shader binding.
+    const BindingLayout with_rtv = PlanBindings({DescriptorKind::RenderTargetView, DescriptorKind::Sampler});
+    SX_REQUIRE(with_rtv.views.empty());
+    SX_REQUIRE(with_rtv.samplers.size() == 1);
+    SX_REQUIRE(!with_rtv.needs_view_heap);
+}
+
 }  // namespace
 
 int main() {
@@ -514,6 +620,9 @@ int main() {
     TestHandleResolution();
     TestConstantBufferViewTranslation();
     TestLoudOnce();
+    TestShaderIntegrationAcceptsV1Output();
+    TestShaderIntegrationRefusesWhatD3D12WouldRefuse();
+    TestBindingsPlanEmpty();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;

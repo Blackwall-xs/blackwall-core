@@ -553,4 +553,61 @@ private:
     std::map<std::string, std::uint64_t> counts_;
 };
 
+// ---------------------------------------------------------------------------
+// 6. Shader translation
+// ---------------------------------------------------------------------------
+
+enum class ShaderStage : std::uint8_t { Vertex, Hull, Domain, Geometry, Pixel, Compute, Amplification, Mesh };
+std::string_view ShaderStageName(ShaderStage stage);
+
+struct ShaderBlob {
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    bool empty() const { return data == nullptr || size == 0; }
+};
+
+struct ChunkInfo {
+    std::string fourcc;
+    std::uint32_t offset = 0;
+    std::uint32_t size = 0;
+};
+
+// Reads the chunk table of a DXBC container, which is what the V1 translator
+// emits and what the host accepts (E6 and the V1 task file).
+std::vector<ChunkInfo> ParseDxbcChunks(ShaderBlob container);
+
+struct ShaderIntegrationRequest {
+    // The V1 output: a DXBC container whose DXIL part holds the program.
+    ShaderBlob dxil;
+    ShaderStage stage = ShaderStage::Pixel;
+    std::string entry_point;
+    std::uint32_t dxil_version = 0;
+    // The bindings the translator read from the program's reflection.
+    std::vector<DescriptorKind> bindings;
+};
+
+struct ShaderModule {
+    bool ok = false;
+    ShaderStage stage = ShaderStage::Pixel;
+    std::string entry_point;
+    // What a D3D12_SHADER_BYTECODE carries: the container, byte for byte.
+    ShaderBlob bytecode;
+    std::uint32_t dxil_version = 0;
+    std::vector<std::string> diagnostics;
+};
+
+ShaderModule IntegrateTranslatedShader(const ShaderIntegrationRequest& request);
+
+// The two heap groups a program's bindings need, in the order the PC API
+// requires them: the view heap holds CBV, SRV and UAV together, and samplers
+// live apart (E4 section 3.2).
+struct BindingLayout {
+    std::vector<DescriptorKind> views;
+    std::vector<DescriptorKind> samplers;
+    bool needs_view_heap = false;
+    bool needs_sampler_heap = false;
+};
+
+BindingLayout PlanBindings(const std::vector<DescriptorKind>& bindings);
+
 }  // namespace blackwall::gpu::d3d12x

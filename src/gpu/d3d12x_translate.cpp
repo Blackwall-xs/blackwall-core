@@ -16,6 +16,11 @@ namespace {
 constexpr std::uint32_t kDebugFlag = 0x1;  // the public D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG
 constexpr std::uint32_t kInstrumentedFlag = 0x2;
 
+std::uint32_t ReadU32(const std::uint8_t* p) {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
 template <typename Role>
 bool BaselineIndexOf(const std::vector<Role>& baseline, Role role, std::size_t* out) {
     for (std::size_t i = 0; i < baseline.size(); ++i) {
@@ -711,6 +716,129 @@ bool LoudOnce::FirstSeen(const std::string& key) {
 std::uint64_t LoudOnce::Count(const std::string& key) const {
     const auto it = counts_.find(key);
     return it == counts_.end() ? 0 : it->second;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Shader translation
+// ---------------------------------------------------------------------------
+
+std::string_view ShaderStageName(ShaderStage stage) {
+    switch (stage) {
+        case ShaderStage::Vertex: return "vs";
+        case ShaderStage::Hull: return "hs";
+        case ShaderStage::Domain: return "ds";
+        case ShaderStage::Geometry: return "gs";
+        case ShaderStage::Pixel: return "ps";
+        case ShaderStage::Compute: return "cs";
+        case ShaderStage::Amplification: return "as";
+        case ShaderStage::Mesh: return "ms";
+    }
+    return "unknown";
+}
+
+std::vector<ChunkInfo> ParseDxbcChunks(ShaderBlob container) {
+    std::vector<ChunkInfo> chunks;
+    if (container.empty() || container.size < 32) return chunks;
+    const std::uint8_t* p = container.data;
+    if (std::memcmp(p, "DXBC", 4) != 0) return chunks;
+
+    const std::uint32_t total = ReadU32(p + 24);
+    const std::uint32_t count = ReadU32(p + 28);
+    if (total > container.size || count == 0 || count > 64) return chunks;
+
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::size_t offset_at = 32 + static_cast<std::size_t>(i) * 4;
+        if (offset_at + 4 > total) return chunks;
+        const std::uint32_t chunk_at = ReadU32(p + offset_at);
+        if (static_cast<std::uint64_t>(chunk_at) + 8 > total) return chunks;
+        ChunkInfo info;
+        for (int c = 0; c < 4; ++c) {
+            const char ch = static_cast<char>(p[chunk_at + static_cast<std::uint32_t>(c)]);
+            info.fourcc.push_back(ch == '\0' ? ' ' : ch);
+        }
+        info.size = ReadU32(p + chunk_at + 4);
+        info.offset = chunk_at + 8;
+        if (static_cast<std::uint64_t>(info.offset) + info.size > total) return chunks;
+        chunks.push_back(info);
+    }
+    return chunks;
+}
+
+ShaderModule IntegrateTranslatedShader(const ShaderIntegrationRequest& request) {
+    ShaderModule module;
+    module.stage = request.stage;
+    module.entry_point = request.entry_point;
+    module.dxil_version = request.dxil_version;
+
+    if (request.dxil.empty()) {
+        module.diagnostics.push_back("no DXIL blob was handed to the translation");
+        return module;
+    }
+    if (request.dxil.size >= 4 && std::memcmp(request.dxil.data, "BC\xC0\xDE", 4) == 0) {
+        module.diagnostics.push_back(
+            "the translator returned raw LLVM bitcode; it must be wrapped as a DXIL program and placed in a "
+            "DXBC container before the host sees it");
+        return module;
+    }
+    if (request.dxil.size < 4 || std::memcmp(request.dxil.data, "DXBC", 4) != 0) {
+        module.diagnostics.push_back("the blob is not a DXBC container");
+        return module;
+    }
+
+    const std::vector<ChunkInfo> chunks = ParseDxbcChunks(request.dxil);
+    std::string parts;
+    bool has_dxil = false;
+    for (const ChunkInfo& chunk : chunks) {
+        if (!parts.empty()) parts += ",";
+        parts += chunk.fourcc;
+        if (chunk.fourcc == "DXIL") has_dxil = true;
+    }
+    if (chunks.empty()) {
+        module.diagnostics.push_back("the container's chunk table could not be read");
+        return module;
+    }
+    if (!has_dxil) {
+        module.diagnostics.push_back("the container has no DXIL part (parts seen: " + parts + ")");
+        return module;
+    }
+    if (request.entry_point.empty()) {
+        module.diagnostics.push_back("the program names no entry point");
+        return module;
+    }
+    if (request.entry_point.size() > 128 ||
+        request.entry_point.find_first_of(" \t\r\n") != std::string::npos) {
+        module.diagnostics.push_back("the entry point is not a plain shader entry name");
+        return module;
+    }
+    if (request.dxil_version == 0) {
+        module.diagnostics.push_back("the translator reported no DXIL version");
+        return module;
+    }
+
+    module.ok = true;
+    module.bytecode = request.dxil;
+    module.diagnostics.push_back("the container is forwarded unchanged; it is what a D3D12_SHADER_BYTECODE carries");
+    return module;
+}
+
+BindingLayout PlanBindings(const std::vector<DescriptorKind>& bindings) {
+    BindingLayout layout;
+    for (DescriptorKind kind : bindings) {
+        switch (HeapClassOf(kind)) {
+            case DescriptorHeapClass::Samplers:
+                layout.samplers.push_back(kind);
+                break;
+            case DescriptorHeapClass::Views:
+                layout.views.push_back(kind);
+                break;
+            default:
+                // A render target or depth view is not a shader binding.
+                break;
+        }
+    }
+    layout.needs_view_heap = !layout.views.empty();
+    layout.needs_sampler_heap = !layout.samplers.empty();
+    return layout;
 }
 
 }  // namespace blackwall::gpu::d3d12x
