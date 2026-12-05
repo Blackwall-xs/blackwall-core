@@ -67,6 +67,25 @@ created with the selected plan, a 2 MiB identity range with read-back, and a
 two-page scatter round-trip. It prints the mapping mode, heap plan,
 page-operation counts, average page-op cost and copied bytes.
 
+## Existing-heaps probe
+
+`blackwall xmem-selftest --existing-heaps` opens a D3D12 heap over a committed
+`VirtualAlloc` region and over a pagefile section, and records what Win32
+refuses while the heap stands. `--large` adds the two section rows above 4 GiB.
+
+The two rows, one run on WARP (Microsoft Basic Render Driver) on Windows 11
+24H2:
+
+| Row | Size | Result |
+| :--- | :--- | :--- |
+| `section-sec-commit-4095mib` | 4293918720 bytes | opens, `open_us=223.2` |
+| `section-sec-commit-4096mib` | 4294967296 bytes | `CreateFileMapping` refused, `0x5AA` (`ERROR_NO_SYSTEM_RESOURCES`) |
+
+On the software adapter the section is backed by the pagefile, so the ceiling
+here is a host commit limit, not a device limit. The same two rows have not
+been run on a GPU adapter: the run needs 4 GiB of pagefile and is left to
+whoever asks for it. One run per row is an observation, not a range.
+
 ## Limits
 
 - The selftest is not a title run. It proves the mapping engine and the heap
