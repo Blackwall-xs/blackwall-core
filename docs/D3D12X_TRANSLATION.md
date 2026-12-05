@@ -98,3 +98,35 @@ ordinary committed resource whose "present" state is bookkeeping (E3 section
 The copy rides on the queue that presented, so it is ordered after that queue's
 submissions. The present interval is one, which is the runner's approximation of
 scanout.
+
+## 6. Descriptors
+
+The three strategies of the V3 proof of concept are selectable by name.
+Selection follows V3's finding:
+
+- Bind-time translation (strategy 2) is the base whenever the requested strategy
+  cannot hold: address-space identity is not mapped yet, or the title writes
+  descriptor memory directly and a mirror would never see it.
+- VA identity (strategy 3) is used only when the title's address really is a
+  host address. A handle still has to be resolved to its heap before a table
+  bind.
+- A host heap with a mirror (strategy 1) is used when the title does not write
+  descriptor memory itself; the mirror is refreshed before every bind.
+
+Heap plans follow E4 section 3: CBV, SRV and UAV share one view heap and one
+increment, samplers live in a separate heap, and render target and depth views
+are consumed by CPU handle, so they are never shader visible. The increment is
+always queried from the device per heap type; this layer carries no descriptor
+size.
+
+Handle resolution covers the three documented cases: a known heap object (the
+index is arithmetic on the measured console increment), a table the title built
+by hand in its own memory, and an address the runner cannot account for, which
+is a diagnostic and not a crash. An address inside a heap but off a descriptor
+boundary is also a diagnostic: the translation does not round it to a guess.
+
+Constant buffer views are rebuilt under the rules of E4 section 6.4: the title's
+address never reaches the host, the size is clamped to the resource and rounded
+down to the placement alignment, and a misaligned address is refused instead of
+being left to the driver. A `LoudOnce` latch keeps a per-draw flood from hiding
+the first sign of a translation gap.

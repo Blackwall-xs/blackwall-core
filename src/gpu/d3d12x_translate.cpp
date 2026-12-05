@@ -523,4 +523,194 @@ PcPresentPlan PlanPresent(const ConsolePresent& present, const PresentTarget& ta
     return plan;
 }
 
+// ---------------------------------------------------------------------------
+// 5. Descriptors
+// ---------------------------------------------------------------------------
+
+std::string_view DescriptorStrategyName(DescriptorStrategy strategy) {
+    switch (strategy) {
+        case DescriptorStrategy::RealHeapPlusMirror: return "real-heap-plus-mirror";
+        case DescriptorStrategy::ShadowBindTime: return "shadow-and-bind-time";
+        case DescriptorStrategy::VaIdentity: return "va-identity";
+    }
+    return "unknown";
+}
+
+StrategyChoice SelectDescriptorStrategy(DescriptorStrategy requested,
+                                        bool va_identity_available,
+                                        bool title_writes_heap_memory) {
+    StrategyChoice choice;
+    switch (requested) {
+        case DescriptorStrategy::VaIdentity:
+            if (!va_identity_available) {
+                choice.effective = DescriptorStrategy::ShadowBindTime;
+                choice.notes.push_back(
+                    "address-space identity is not mapped, so the title's addresses are not host addresses; "
+                    "bind-time translation is used instead");
+            } else {
+                choice.effective = DescriptorStrategy::VaIdentity;
+                choice.notes.push_back(
+                    "the title's address is a host address; a handle still has to be resolved to its heap before "
+                    "a table bind");
+            }
+            break;
+        case DescriptorStrategy::RealHeapPlusMirror:
+            if (title_writes_heap_memory) {
+                choice.effective = DescriptorStrategy::ShadowBindTime;
+                choice.notes.push_back(
+                    "the title writes descriptor memory directly, which a mirror cannot observe; "
+                    "bind-time translation is used instead");
+            } else {
+                choice.effective = DescriptorStrategy::RealHeapPlusMirror;
+                choice.notes.push_back("a host heap is mirrored; the mirror is refreshed before every bind");
+            }
+            break;
+        case DescriptorStrategy::ShadowBindTime:
+        default:
+            choice.effective = DescriptorStrategy::ShadowBindTime;
+            choice.notes.push_back("every descriptor is rebuilt at bind time, which is the one place the CBV "
+                                   "rules can be applied to all of them");
+            break;
+    }
+    return choice;
+}
+
+DescriptorHeapClass HeapClassOf(DescriptorKind kind) {
+    switch (kind) {
+        case DescriptorKind::Sampler:
+            return DescriptorHeapClass::Samplers;
+        case DescriptorKind::RenderTargetView:
+            return DescriptorHeapClass::RenderTargets;
+        case DescriptorKind::DepthStencilView:
+            return DescriptorHeapClass::DepthStencils;
+        default:
+            return DescriptorHeapClass::Views;
+    }
+}
+
+std::string_view DescriptorKindName(DescriptorKind kind) {
+    switch (kind) {
+        case DescriptorKind::ConstantBufferView: return "cbv";
+        case DescriptorKind::BufferShaderResource: return "buffer-srv";
+        case DescriptorKind::TextureShaderResource: return "texture-srv";
+        case DescriptorKind::BufferUnorderedAccess: return "buffer-uav";
+        case DescriptorKind::TextureUnorderedAccess: return "texture-uav";
+        case DescriptorKind::Sampler: return "sampler";
+        case DescriptorKind::RenderTargetView: return "rtv";
+        case DescriptorKind::DepthStencilView: return "dsv";
+    }
+    return "unknown";
+}
+
+HeapPlan PlanDescriptorHeap(DescriptorStrategy strategy, DescriptorKind kind, bool shader_visible) {
+    HeapPlan plan;
+    plan.heap_class = HeapClassOf(kind);
+    const bool can_be_shader_visible =
+        plan.heap_class == DescriptorHeapClass::Views || plan.heap_class == DescriptorHeapClass::Samplers;
+    plan.shader_visible = shader_visible && can_be_shader_visible;
+    plan.separate_from_view_heap = plan.heap_class == DescriptorHeapClass::Samplers;
+    plan.needs_mirror = strategy == DescriptorStrategy::RealHeapPlusMirror;
+    plan.needs_scratch_heap = strategy == DescriptorStrategy::ShadowBindTime && plan.shader_visible;
+    // A render target or depth view is consumed by CPU handle on the command
+    // list: it never needs a shader-visible copy.
+    return plan;
+}
+
+std::string_view HandleCaseName(HandleCase which) {
+    switch (which) {
+        case HandleCase::KnownHeap: return "known-heap";
+        case HandleCase::HandBuiltTable: return "hand-built-table";
+        case HandleCase::Unmapped: return "unmapped";
+    }
+    return "unknown";
+}
+
+HandleResolution ResolveHandle(std::uint64_t address, const std::vector<HeapRegion>& regions) {
+    for (std::size_t i = 0; i < regions.size(); ++i) {
+        const HeapRegion& region = regions[i];
+        if (address < region.base || address >= region.base + region.size) continue;
+
+        HandleResolution out;
+        out.region = i;
+        if (region.console_increment == 0) {
+            out.which = HandleCase::Unmapped;
+            out.diagnostic = "the address is inside a tracked region whose console increment was never measured; "
+                             "no index can be derived from it";
+            return out;
+        }
+        const std::uint64_t offset = address - region.base;
+        if (offset % region.console_increment != 0) {
+            out.which = HandleCase::Unmapped;
+            out.diagnostic = "the address is inside a tracked region but not on a descriptor boundary; "
+                             "the region's console increment does not divide the offset";
+            return out;
+        }
+        out.index = offset / region.console_increment;
+        out.which = region.heap_object ? HandleCase::KnownHeap : HandleCase::HandBuiltTable;
+        return out;
+    }
+
+    HandleResolution out;
+    out.which = HandleCase::Unmapped;
+    out.diagnostic = "the address is not inside any region the runner tracks; it is a diagnostic, not a crash";
+    return out;
+}
+
+CbvTranslation TranslateConstantBufferView(const CbvRequest& request) {
+    CbvTranslation out;
+    const std::uint64_t alignment = request.required_alignment == 0 ? 1u : request.required_alignment;
+
+    if (request.title_buffer_location < request.title_resource_base) {
+        out.diagnostic = "the view's address is below the allocation it is supposed to belong to";
+        return out;
+    }
+    const std::uint64_t offset = request.title_buffer_location - request.title_resource_base;
+    if (offset >= request.pc_resource_size) {
+        out.diagnostic = "the view's address falls past the end of the translated resource";
+        return out;
+    }
+    if (offset % alignment != 0 || request.pc_resource_gpu_va % alignment != 0) {
+        out.diagnostic = "the view is not aligned to the host's constant-buffer placement alignment";
+        return out;
+    }
+    if (request.requested_size == 0) {
+        out.diagnostic = "a constant buffer view with no size cannot be created";
+        return out;
+    }
+
+    std::uint64_t size = request.requested_size;
+    const std::uint64_t available = request.pc_resource_size - offset;
+    if (size > available) {
+        size = available;
+        out.clamped = true;
+    }
+    size = (size / alignment) * alignment;
+    if (size == 0) {
+        out.diagnostic = "the clamped view size is zero; the resource has no room left for the view";
+        return out;
+    }
+
+    out.ok = true;
+    out.offset = offset;
+    out.size = static_cast<std::uint32_t>(size);
+    // The host address is the resource's own, never the title's. This is the
+    // rule that keeps the CBV off the INVALID_CALL path of E4 section 6.
+    out.location = request.pc_resource_gpu_va + offset;
+    if (out.clamped) {
+        out.diagnostic = "the view's size ran past the end of the resource and was clamped to its last alignment unit";
+    }
+    return out;
+}
+
+bool LoudOnce::FirstSeen(const std::string& key) {
+    std::uint64_t& count = counts_[key];
+    ++count;
+    return count == 1;
+}
+
+std::uint64_t LoudOnce::Count(const std::string& key) const {
+    const auto it = counts_.find(key);
+    return it == counts_.end() ? 0 : it->second;
+}
+
 }  // namespace blackwall::gpu::d3d12x

@@ -422,4 +422,135 @@ struct PcPresentPlan {
 
 PcPresentPlan PlanPresent(const ConsolePresent& present, const PresentTarget& target);
 
+// ---------------------------------------------------------------------------
+// 5. Descriptors
+// ---------------------------------------------------------------------------
+
+// The three strategies of the V3 proof of concept, in its own names.
+enum class DescriptorStrategy : std::uint8_t {
+    // A PC heap of the same kind and count, mirrored as the title writes.
+    RealHeapPlusMirror,
+    // The console bytes stay in the runner's memory and a PC descriptor is
+    // built at bind time, in one place that can validate it.
+    ShadowBindTime,
+    // The title's address is also a valid PC address, so its bytes pass through.
+    VaIdentity,
+};
+
+std::string_view DescriptorStrategyName(DescriptorStrategy strategy);
+
+struct StrategyChoice {
+    DescriptorStrategy effective = DescriptorStrategy::ShadowBindTime;
+    std::vector<std::string> notes;
+};
+
+// Mirrors the V3 recommendation: bind-time translation is the base, because it
+// is the single place where every descriptor can be checked; VA identity is
+// used only when the address space really is shared, and a heap the title
+// rewrites behind the runner's back is left to the mirror strategy.
+StrategyChoice SelectDescriptorStrategy(DescriptorStrategy requested,
+                                        bool va_identity_available,
+                                        bool title_writes_heap_memory);
+
+enum class DescriptorKind : std::uint8_t {
+    ConstantBufferView,
+    BufferShaderResource,
+    TextureShaderResource,
+    BufferUnorderedAccess,
+    TextureUnorderedAccess,
+    Sampler,
+    RenderTargetView,
+    DepthStencilView,
+};
+
+enum class DescriptorHeapClass : std::uint8_t { Views, Samplers, RenderTargets, DepthStencils };
+
+DescriptorHeapClass HeapClassOf(DescriptorKind kind);
+std::string_view DescriptorKindName(DescriptorKind kind);
+
+struct HeapPlan {
+    DescriptorHeapClass heap_class = DescriptorHeapClass::Views;
+    // Only view and sampler heaps may be shader visible.
+    bool shader_visible = false;
+    // Strategy 1 keeps a PC heap and mirrors the title's writes into it.
+    bool needs_mirror = false;
+    // Strategy 2 builds descriptors into a scratch shader-visible heap.
+    bool needs_scratch_heap = false;
+    // A sampler handle cannot be resolved through a view heap's increment.
+    bool separate_from_view_heap = false;
+    // The host increment is queried from the device per heap type. Nothing in
+    // this layer carries a descriptor size.
+    bool increment_from_device = true;
+};
+
+HeapPlan PlanDescriptorHeap(DescriptorStrategy strategy, DescriptorKind kind, bool shader_visible);
+
+// A region of title memory that holds descriptors, as the runner knows it. The
+// increment is the console's, measured for the console build in scope, and is
+// supplied by the caller rather than written here.
+struct HeapRegion {
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    std::uint32_t console_increment = 0;
+    DescriptorKind kind = DescriptorKind::BufferShaderResource;
+    // True for a heap object the runner created, false for title memory the
+    // title filled with descriptors by hand.
+    bool heap_object = true;
+};
+
+enum class HandleCase : std::uint8_t {
+    // Inside a heap object the runner created: the index is arithmetic.
+    KnownHeap,
+    // Inside title memory that holds a table built by hand.
+    HandBuiltTable,
+    // Not accounted for: a diagnostic, never a crash (E4 section 4.4).
+    Unmapped,
+};
+
+std::string_view HandleCaseName(HandleCase which);
+
+struct HandleResolution {
+    HandleCase which = HandleCase::Unmapped;
+    std::size_t region = 0;
+    std::uint64_t index = 0;
+    std::string diagnostic;
+};
+
+HandleResolution ResolveHandle(std::uint64_t address, const std::vector<HeapRegion>& regions);
+
+// A constant-buffer view, translated under the rules of E4 section 6.4: the
+// title's address never reaches the host, the size is clamped to the resource,
+// and a misaligned address is refused rather than left to the driver.
+struct CbvRequest {
+    std::uint64_t title_buffer_location = 0;
+    std::uint64_t title_resource_base = 0;
+    std::uint64_t pc_resource_gpu_va = 0;
+    std::uint64_t pc_resource_size = 0;
+    std::uint32_t requested_size = 0;
+    std::uint32_t required_alignment = 0;
+};
+
+struct CbvTranslation {
+    bool ok = false;
+    std::uint64_t location = 0;
+    std::uint32_t size = 0;
+    std::uint64_t offset = 0;
+    bool clamped = false;
+    std::string diagnostic;
+};
+
+CbvTranslation TranslateConstantBufferView(const CbvRequest& request);
+
+// Counts the occurrences of a diagnostic and lets the first one through: a
+// per-draw flood hides the first sign of a translation gap.
+class LoudOnce {
+public:
+    bool FirstSeen(const std::string& key);
+    std::uint64_t Count(const std::string& key) const;
+    std::size_t Distinct() const { return counts_.size(); }
+
+private:
+    std::map<std::string, std::uint64_t> counts_;
+};
+
 }  // namespace blackwall::gpu::d3d12x
