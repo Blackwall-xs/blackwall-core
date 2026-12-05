@@ -1,0 +1,341 @@
+// The decision half of the console-to-PC D3D12 translation.
+//
+// Every function here answers a question the shim would otherwise answer with
+// a constant or with a comment. Nothing allocates a device, calls a driver or
+// reads a title binary, which is why the rules of the E2, E3 and E4 findings
+// can be tested on any machine.
+
+#include "blackwall/gpu/d3d12x_translate.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace blackwall::gpu::d3d12x {
+namespace {
+
+template <typename Role>
+bool BaselineIndexOf(const std::vector<Role>& baseline, Role role, std::size_t* out) {
+    for (std::size_t i = 0; i < baseline.size(); ++i) {
+        if (baseline[i] == role) {
+            *out = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename Role>
+struct Confirmed {
+    Role role{};
+    std::size_t baseline_index = 0;
+    std::uint32_t slot = 0;
+    std::int64_t offset = 0;
+};
+
+template <typename Role>
+RoleMap<Role> ResolveRolesImpl(const std::vector<Role>& baseline,
+                               const std::vector<RoleAnchor<Role>>& anchors,
+                               bool (*is_anchor)(Role),
+                               std::string_view (*role_name)(Role)) {
+    RoleMap<Role> map;
+
+    std::vector<Confirmed<Role>> confirmed;
+    for (const RoleAnchor<Role>& anchor : anchors) {
+        std::size_t index = 0;
+        if (!BaselineIndexOf(baseline, anchor.role, &index)) {
+            map.findings.push_back(std::string(role_name(anchor.role)) +
+                                   " is not a role of this object and was ignored");
+            continue;
+        }
+        if (!is_anchor(anchor.role)) {
+            map.findings.push_back(std::string(role_name(anchor.role)) +
+                                   " has no unambiguous call shape, so it cannot anchor the map");
+            continue;
+        }
+        bool duplicate = false;
+        for (const Confirmed<Role>& entry : confirmed) {
+            if (entry.role == anchor.role) duplicate = true;
+        }
+        if (duplicate) {
+            map.findings.push_back(std::string(role_name(anchor.role)) +
+                                   " was reported twice; the second report was ignored");
+            continue;
+        }
+        Confirmed<Role> entry;
+        entry.role = anchor.role;
+        entry.baseline_index = index;
+        entry.slot = anchor.slot;
+        entry.offset = static_cast<std::int64_t>(anchor.slot) - static_cast<std::int64_t>(index);
+        confirmed.push_back(entry);
+    }
+
+    if (confirmed.empty()) {
+        map.findings.push_back("no anchor was confirmed, so no role has a position");
+        map.unresolved = baseline;
+        map.trailing_segment_unconfirmed = true;
+        return map;
+    }
+
+    std::stable_sort(confirmed.begin(), confirmed.end(),
+                     [](const Confirmed<Role>& a, const Confirmed<Role>& b) {
+                         return a.baseline_index < b.baseline_index;
+                     });
+
+    auto place = [&map, &baseline](std::size_t index, std::int64_t offset) {
+        const std::int64_t slot = static_cast<std::int64_t>(index) + offset;
+        if (slot < 0) return false;
+        map.resolved.push_back(RoleSlot<Role>{baseline[index], static_cast<std::uint32_t>(slot)});
+        return true;
+    };
+
+    for (std::size_t a = 0; a < confirmed.size(); ++a) {
+        const Confirmed<Role>& cur = confirmed[a];
+        if (a + 1 < confirmed.size() && confirmed[a + 1].slot <= cur.slot) {
+            map.findings.push_back("two anchors were reported at the same or at a decreasing position; " +
+                                   std::string(role_name(cur.role)) + " and " +
+                                   std::string(role_name(confirmed[a + 1].role)) +
+                                   " cannot both be right");
+        }
+
+        if (a == 0) {
+            // From the start of the table to the first anchor.
+            if (cur.offset < 0) {
+                map.findings.push_back(
+                    "the first anchor answers before the baseline order leaves room for it; the roles "
+                    "before it stay unresolved");
+                for (std::size_t i = 0; i < cur.baseline_index; ++i) map.unresolved.push_back(baseline[i]);
+            } else {
+                for (std::size_t i = 0; i < cur.baseline_index; ++i) place(i, cur.offset);
+            }
+        } else {
+            const Confirmed<Role>& prev = confirmed[a - 1];
+            const std::size_t expected = cur.baseline_index - prev.baseline_index;
+            const std::size_t observed = static_cast<std::size_t>(cur.slot - prev.slot);
+            if (expected == observed) {
+                for (std::size_t i = prev.baseline_index + 1; i < cur.baseline_index; ++i) {
+                    place(i, cur.offset);
+                }
+            } else {
+                map.findings.push_back(
+                    "between " + std::string(role_name(prev.role)) + " and " + std::string(role_name(cur.role)) +
+                    " the baseline order has " + std::to_string(expected) + " positions and the table has " +
+                    std::to_string(observed) + "; the roles between them stay unresolved");
+                for (std::size_t i = prev.baseline_index + 1; i < cur.baseline_index; ++i) {
+                    map.unresolved.push_back(baseline[i]);
+                }
+            }
+        }
+
+        place(cur.baseline_index, cur.offset);
+    }
+
+    // The roles past the last anchor: the offset is the last confirmed one, so
+    // their positions are derived rather than measured.
+    const Confirmed<Role>& last = confirmed.back();
+    if (last.offset >= 0) {
+        for (std::size_t i = last.baseline_index + 1; i < baseline.size(); ++i) place(i, last.offset);
+        map.trailing_segment_unconfirmed = true;
+    } else {
+        for (std::size_t i = last.baseline_index + 1; i < baseline.size(); ++i) map.unresolved.push_back(baseline[i]);
+    }
+
+    std::sort(map.resolved.begin(), map.resolved.end(),
+              [](const RoleSlot<Role>& a, const RoleSlot<Role>& b) { return a.slot < b.slot; });
+    std::sort(map.unresolved.begin(), map.unresolved.end(),
+              [&baseline](Role a, Role b) {
+                  std::size_t ia = 0;
+                  std::size_t ib = 0;
+                  BaselineIndexOf(baseline, a, &ia);
+                  BaselineIndexOf(baseline, b, &ib);
+                  return ia < ib;
+              });
+    return map;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// 1. Role maps
+// ---------------------------------------------------------------------------
+
+bool IsDeviceAnchor(DeviceRole role) {
+    // The four anchors of E2 section 3, step M5.
+    switch (role) {
+        case DeviceRole::GetNodeCount:
+        case DeviceRole::GetDescriptorHandleIncrementSize:
+        case DeviceRole::CheckFeatureSupport:
+        case DeviceRole::CreateCommandQueue:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsQueueAnchor(QueueRole role) {
+    // The queue's own equivalents: a write to one caller-owned block, a write to
+    // one counter, a count with an array, a fence and a value.
+    switch (role) {
+        case QueueRole::ExecuteCommandLists:
+        case QueueRole::Signal:
+        case QueueRole::GetTimestampFrequency:
+        case QueueRole::GetDesc:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::string_view DeviceRoleName(DeviceRole role) {
+    switch (role) {
+        case DeviceRole::QueryInterface: return "QueryInterface";
+        case DeviceRole::AddRef: return "AddRef";
+        case DeviceRole::Release: return "Release";
+        case DeviceRole::GetPrivateData: return "GetPrivateData";
+        case DeviceRole::SetPrivateData: return "SetPrivateData";
+        case DeviceRole::SetPrivateDataInterface: return "SetPrivateDataInterface";
+        case DeviceRole::SetName: return "SetName";
+        case DeviceRole::GetNodeCount: return "GetNodeCount";
+        case DeviceRole::GetAdapterLuid: return "GetAdapterLuid";
+        case DeviceRole::CheckFeatureSupport: return "CheckFeatureSupport";
+        case DeviceRole::GetDeviceRemovedReason: return "GetDeviceRemovedReason";
+        case DeviceRole::GetDescriptorHandleIncrementSize: return "GetDescriptorHandleIncrementSize";
+        case DeviceRole::GetResourceAllocationInfo: return "GetResourceAllocationInfo";
+        case DeviceRole::GetCopyableFootprints: return "GetCopyableFootprints";
+        case DeviceRole::GetCustomHeapProperties: return "GetCustomHeapProperties";
+        case DeviceRole::SetStablePowerState: return "SetStablePowerState";
+        case DeviceRole::CreateCommandQueue: return "CreateCommandQueue";
+        case DeviceRole::CreateCommandAllocator: return "CreateCommandAllocator";
+        case DeviceRole::CreateCommandList: return "CreateCommandList";
+        case DeviceRole::CreateCommandSignature: return "CreateCommandSignature";
+        case DeviceRole::CreateFence: return "CreateFence";
+        case DeviceRole::CreateRootSignature: return "CreateRootSignature";
+        case DeviceRole::CreateGraphicsPipelineState: return "CreateGraphicsPipelineState";
+        case DeviceRole::CreateComputePipelineState: return "CreateComputePipelineState";
+        case DeviceRole::CreateHeap: return "CreateHeap";
+        case DeviceRole::CreateCommittedResource: return "CreateCommittedResource";
+        case DeviceRole::CreatePlacedResource: return "CreatePlacedResource";
+        case DeviceRole::CreateReservedResource: return "CreateReservedResource";
+        case DeviceRole::CreateQueryHeap: return "CreateQueryHeap";
+        case DeviceRole::CreateDescriptorHeap: return "CreateDescriptorHeap";
+        case DeviceRole::CreateConstantBufferView: return "CreateConstantBufferView";
+        case DeviceRole::CreateShaderResourceView: return "CreateShaderResourceView";
+        case DeviceRole::CreateUnorderedAccessView: return "CreateUnorderedAccessView";
+        case DeviceRole::CreateRenderTargetView: return "CreateRenderTargetView";
+        case DeviceRole::CreateDepthStencilView: return "CreateDepthStencilView";
+        case DeviceRole::CreateSampler: return "CreateSampler";
+        case DeviceRole::CopyDescriptors: return "CopyDescriptors";
+        case DeviceRole::CopyDescriptorsSimple: return "CopyDescriptorsSimple";
+        case DeviceRole::MakeResident: return "MakeResident";
+        case DeviceRole::Evict: return "Evict";
+        case DeviceRole::CreateSharedHandle: return "CreateSharedHandle";
+        case DeviceRole::OpenSharedHandle: return "OpenSharedHandle";
+        case DeviceRole::OpenSharedHandleByName: return "OpenSharedHandleByName";
+        case DeviceRole::CreatePipelineLibrary: return "CreatePipelineLibrary";
+        case DeviceRole::SetEventOnMultipleFenceCompletion: return "SetEventOnMultipleFenceCompletion";
+        case DeviceRole::SetResidencyPriority: return "SetResidencyPriority";
+        case DeviceRole::CreatePipelineState: return "CreatePipelineState";
+        case DeviceRole::OpenExistingHeapFromAddress: return "OpenExistingHeapFromAddress";
+        case DeviceRole::OpenExistingHeapFromFileMapping: return "OpenExistingHeapFromFileMapping";
+        case DeviceRole::EnqueueMakeResident: return "EnqueueMakeResident";
+        case DeviceRole::CreateCommandList1: return "CreateCommandList1";
+        case DeviceRole::CreateCommittedResource1: return "CreateCommittedResource1";
+        case DeviceRole::CreateHeap1: return "CreateHeap1";
+        case DeviceRole::CreateReservedResource1: return "CreateReservedResource1";
+        case DeviceRole::CreateProtectedResourceSession: return "CreateProtectedResourceSession";
+        case DeviceRole::CreateStateObject: return "CreateStateObject";
+        case DeviceRole::AddToStateObject: return "AddToStateObject";
+        case DeviceRole::GetRaytracingAccelerationStructurePrebuildInfo:
+            return "GetRaytracingAccelerationStructurePrebuildInfo";
+        case DeviceRole::EnumerateMetaCommands: return "EnumerateMetaCommands";
+        case DeviceRole::EnumerateMetaCommandParameters: return "EnumerateMetaCommandParameters";
+        case DeviceRole::CreateMetaCommand: return "CreateMetaCommand";
+        case DeviceRole::CreateLifetimeTracker: return "CreateLifetimeTracker";
+        case DeviceRole::RemoveDevice: return "RemoveDevice";
+        case DeviceRole::CheckDriverMatchingIdentifier: return "CheckDriverMatchingIdentifier";
+        case DeviceRole::SetBackgroundProcessingMode: return "SetBackgroundProcessingMode";
+        case DeviceRole::CreateShaderCacheSession: return "CreateShaderCacheSession";
+        case DeviceRole::ShaderCacheControl: return "ShaderCacheControl";
+        case DeviceRole::CreateCommandQueue1: return "CreateCommandQueue1";
+        case DeviceRole::GetResourceAllocationInfo2: return "GetResourceAllocationInfo2";
+        case DeviceRole::CreateCommittedResource2: return "CreateCommittedResource2";
+        case DeviceRole::CreatePlacedResource1: return "CreatePlacedResource1";
+        case DeviceRole::GetCopyableFootprints1: return "GetCopyableFootprints1";
+        case DeviceRole::CreateSamplerFeedbackUnorderedAccessView: return "CreateSamplerFeedbackUnorderedAccessView";
+        case DeviceRole::ConsoleSetProcessDebugFlags: return "ConsoleSetProcessDebugFlags";
+        case DeviceRole::ConsoleWaitFrameEvent: return "ConsoleWaitFrameEvent";
+        case DeviceRole::ConsoleSetFrameInterval: return "ConsoleSetFrameInterval";
+    }
+    return "UnknownDeviceRole";
+}
+
+std::string_view QueueRoleName(QueueRole role) {
+    switch (role) {
+        case QueueRole::QueryInterface: return "QueryInterface";
+        case QueueRole::AddRef: return "AddRef";
+        case QueueRole::Release: return "Release";
+        case QueueRole::GetPrivateData: return "GetPrivateData";
+        case QueueRole::SetPrivateData: return "SetPrivateData";
+        case QueueRole::SetPrivateDataInterface: return "SetPrivateDataInterface";
+        case QueueRole::SetName: return "SetName";
+        case QueueRole::GetDevice: return "GetDevice";
+        case QueueRole::UpdateTileMappings: return "UpdateTileMappings";
+        case QueueRole::CopyTileMappings: return "CopyTileMappings";
+        case QueueRole::ExecuteCommandLists: return "ExecuteCommandLists";
+        case QueueRole::SetMarker: return "SetMarker";
+        case QueueRole::BeginEvent: return "BeginEvent";
+        case QueueRole::EndEvent: return "EndEvent";
+        case QueueRole::Signal: return "Signal";
+        case QueueRole::Wait: return "Wait";
+        case QueueRole::GetTimestampFrequency: return "GetTimestampFrequency";
+        case QueueRole::GetClockCalibration: return "GetClockCalibration";
+        case QueueRole::GetDesc: return "GetDesc";
+        case QueueRole::ExecuteCommandListsX: return "ExecuteCommandListsX";
+        case QueueRole::SignalX: return "SignalX";
+        case QueueRole::PresentX: return "PresentX";
+    }
+    return "UnknownQueueRole";
+}
+
+const std::vector<DeviceRole>& DeviceRoleBaseline() {
+    static const std::vector<DeviceRole> baseline = [] {
+        std::vector<DeviceRole> roles;
+        for (std::uint32_t i = 0; i <= static_cast<std::uint32_t>(DeviceRole::ConsoleSetFrameInterval); ++i) {
+            roles.push_back(static_cast<DeviceRole>(i));
+        }
+        return roles;
+    }();
+    return baseline;
+}
+
+const std::vector<QueueRole>& QueueRoleBaseline() {
+    static const std::vector<QueueRole> baseline = [] {
+        std::vector<QueueRole> roles;
+        for (std::uint32_t i = 0; i <= static_cast<std::uint32_t>(QueueRole::PresentX); ++i) {
+            roles.push_back(static_cast<QueueRole>(i));
+        }
+        return roles;
+    }();
+    return baseline;
+}
+
+const std::vector<DescriptorHeapRole>& DescriptorHeapRoleBaseline() {
+    static const std::vector<DescriptorHeapRole> baseline = [] {
+        std::vector<DescriptorHeapRole> roles;
+        for (std::uint32_t i = 0; i <= static_cast<std::uint32_t>(DescriptorHeapRole::GetGPUDescriptorHandleForHeapStart);
+             ++i) {
+            roles.push_back(static_cast<DescriptorHeapRole>(i));
+        }
+        return roles;
+    }();
+    return baseline;
+}
+
+RoleMap<DeviceRole> ResolveDeviceRoles(const std::vector<RoleAnchor<DeviceRole>>& anchors) {
+    return ResolveRolesImpl<DeviceRole>(DeviceRoleBaseline(), anchors, &IsDeviceAnchor, &DeviceRoleName);
+}
+
+RoleMap<QueueRole> ResolveQueueRoles(const std::vector<RoleAnchor<QueueRole>>& anchors) {
+    return ResolveRolesImpl<QueueRole>(QueueRoleBaseline(), anchors, &IsQueueAnchor, &QueueRoleName);
+}
+
+}  // namespace blackwall::gpu::d3d12x
