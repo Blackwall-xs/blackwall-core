@@ -448,5 +448,79 @@ PcSubmission TranslateExecuteCommandLists(const Submission& submission) {
 }
 
 // ---------------------------------------------------------------------------
+// 4. PresentX
+// ---------------------------------------------------------------------------
+
+std::string_view PresentPlanKindName(PresentPlanKind kind) {
+    switch (kind) {
+        case PresentPlanKind::Release: return "release";
+        case PresentPlanKind::Blit: return "blit";
+        case PresentPlanKind::BlitRegion: return "blit-region";
+        case PresentPlanKind::Deferred: return "deferred";
+    }
+    return "unknown";
+}
+
+PcPresentPlan PlanPresent(const ConsolePresent& present, const PresentTarget& target) {
+    PcPresentPlan plan;
+    plan.sync_interval = 1;
+
+    if (present.plane_count == 0) {
+        // A present with no planes is the teardown call of E3 section 6.1.
+        plan.kind = PresentPlanKind::Release;
+        return plan;
+    }
+    if (present.planes == nullptr) {
+        plan.kind = PresentPlanKind::Deferred;
+        plan.diagnostics.push_back("a present names planes but carries no plane parameters; the frame is dropped");
+        return plan;
+    }
+
+    const PresentPlane& plane = present.planes[0];
+    plan.plane_index = 0;
+    plan.token = plane.token;
+
+    if (plane.resource_count == 0 || plane.first_resource == nullptr) {
+        plan.kind = PresentPlanKind::Release;
+        return plan;
+    }
+    plan.source = plane.first_resource;
+
+    if (!target.swap_chain_ready) {
+        plan.kind = PresentPlanKind::Deferred;
+        plan.diagnostics.push_back("the runner has no swap chain yet; the frame is dropped and the loop keeps running");
+        return plan;
+    }
+    if (!target.flip_model) {
+        plan.diagnostics.push_back("the runner's swap chain is not the flip model; presentation is still valid but "
+                                   "the presented frame may not be the one the title finished");
+    }
+    if (!target.source_in_present_state) {
+        plan.needs_source_transition = true;
+        plan.diagnostics.push_back("the presented resource is not in the present state; a transition is inserted "
+                                   "around the copy");
+    }
+
+    const bool rect_usable = plane.has_source_rect && !plane.source_rect.empty();
+    if (plane.has_source_rect && !rect_usable) {
+        plan.diagnostics.push_back("the plane carries an empty source rectangle; it is treated as no rectangle");
+    }
+    const bool same_extent = target.source_width == target.back_buffer_width &&
+                             target.source_height == target.back_buffer_height;
+    const bool same_format = target.source_format == target.back_buffer_format;
+
+    if (same_extent && same_format && !rect_usable) {
+        plan.kind = PresentPlanKind::Blit;
+        return plan;
+    }
+    if (!same_extent || !same_format) {
+        plan.diagnostics.push_back("the presented resource and the back buffer differ in size or format; "
+                                   "the copy takes the source rectangle");
+    }
+    plan.kind = PresentPlanKind::BlitRegion;
+    plan.use_source_rect = rect_usable;
+    plan.source_rect = plane.source_rect;
+    return plan;
+}
 
 }  // namespace blackwall::gpu::d3d12x

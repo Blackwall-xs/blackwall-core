@@ -74,3 +74,27 @@ is called, because the proxy knows which role it was reached as.
 | `Wait(fence, value)` | Forwarded, same identity and value |
 | A signal or wait naming a fence the runner never handed out | Forwarded, and reported: dropping it would turn a shim defect into a stall |
 | A submission with no lists | Dropped, with a diagnostic |
+
+## 5. PresentX
+
+The plane parameter block is read by role: the frame token, the resource count,
+the resource array and, when the title sets one, the source rectangle. The
+runner's swap chain is its own, flip model, and the presented resource is an
+ordinary committed resource whose "present" state is bookkeeping (E3 section
+6.2).
+
+| Situation | Plan |
+|---|---|
+| No planes | `Release`: nothing is queued, and that is the teardown call, not an error |
+| A plane with no resources | `Release` |
+| Planes named without plane parameters | `Deferred`, with a diagnostic |
+| The runner has no swap chain yet | `Deferred`: the frame is dropped and the loop keeps running |
+| The presented resource is not in the present state | A transition is inserted around the copy, with a diagnostic |
+| Same format, same size, no source rectangle | `Blit`: one copy, no shader |
+| Different size or format, or a source rectangle | `BlitRegion`: the copy takes the source rectangle |
+| An empty source rectangle | Treated as no rectangle, with a diagnostic |
+| A swap chain that is not the flip model | A diagnostic; the copy is still valid |
+
+The copy rides on the queue that presented, so it is ordered after that queue's
+submissions. The present interval is one, which is the runner's approximation of
+scanout.

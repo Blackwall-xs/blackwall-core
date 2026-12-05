@@ -347,4 +347,79 @@ struct PcSubmission {
 
 PcSubmission TranslateExecuteCommandLists(const Submission& submission);
 
+// ---------------------------------------------------------------------------
+// 4. PresentX
+// ---------------------------------------------------------------------------
+
+struct Rect {
+    std::int32_t left = 0;
+    std::int32_t top = 0;
+    std::int32_t right = 0;
+    std::int32_t bottom = 0;
+    bool empty() const { return right <= left || bottom <= top; }
+    std::int32_t width() const { return right - left; }
+    std::int32_t height() const { return bottom - top; }
+};
+
+// One display plane, by role: the frame token the title was handed, the number
+// of resources the plane carries, the resources themselves and, when the title
+// sets one, the source rectangle the copy must use.
+struct PresentPlane {
+    std::uint64_t token = 0;
+    std::uint32_t resource_count = 0;
+    const void* first_resource = nullptr;
+    bool has_source_rect = false;
+    Rect source_rect;
+};
+
+struct ConsolePresent {
+    std::size_t plane_count = 0;
+    const PresentPlane* planes = nullptr;
+    bool has_present_parameters = false;
+    std::uint32_t immediate_threshold_percent = 0;
+};
+
+// What the runner's own swap chain and the presented resource look like right
+// now. The caller fills it from the D3D12 descriptions it already holds.
+struct PresentTarget {
+    bool swap_chain_ready = false;
+    bool flip_model = false;
+    std::uint32_t back_buffer_width = 0;
+    std::uint32_t back_buffer_height = 0;
+    std::uint32_t back_buffer_format = 0;
+    bool source_in_present_state = false;
+    std::uint32_t source_width = 0;
+    std::uint32_t source_height = 0;
+    std::uint32_t source_format = 0;
+};
+
+enum class PresentPlanKind : std::uint8_t {
+    // A present with no planes is a release: nothing is queued and that is not
+    // an error (E3 section 6.1).
+    Release,
+    // One resource copy, formats and sizes equal: a single CopyResource.
+    Blit,
+    // A copy that needs the source rectangle, or that scales.
+    BlitRegion,
+    // The frame is dropped with a diagnostic: the swap chain or the resource
+    // was not ready. The title keeps running.
+    Deferred,
+};
+
+std::string_view PresentPlanKindName(PresentPlanKind kind);
+
+struct PcPresentPlan {
+    PresentPlanKind kind = PresentPlanKind::Deferred;
+    std::size_t plane_index = 0;
+    const void* source = nullptr;
+    std::uint64_t token = 0;
+    bool needs_source_transition = false;
+    bool use_source_rect = false;
+    Rect source_rect;
+    std::uint32_t sync_interval = 1;
+    std::vector<std::string> diagnostics;
+};
+
+PcPresentPlan PlanPresent(const ConsolePresent& present, const PresentTarget& target);
+
 }  // namespace blackwall::gpu::d3d12x
