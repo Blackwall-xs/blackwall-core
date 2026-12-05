@@ -254,6 +254,17 @@ if(WIN32)
         tests/synthetic_games/iat_probe/xdelayload_probe.def
     )
 
+    # A real module that ships side-by-side with the title (E1 rule 2).
+    add_library(xtitleside SHARED
+        tests/synthetic_games/iat_probe/xtitleside.cpp
+        tests/synthetic_games/iat_probe/xtitleside.def
+    )
+    set_target_properties(xtitleside PROPERTIES
+        PREFIX ""
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/iat_probe"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/dummy_import_libs"
+    )
+
     add_library(iat_probe SHARED
         tests/synthetic_games/iat_probe/iat_probe.cpp
     )
@@ -263,6 +274,7 @@ if(WIN32)
         xgameoverlay_missing
         xtelemetry_missing
         xdelayload_probe
+        xtitleside
     )
     # One delay-load import (never shipped) exercises the delay IAT path.
     target_link_options(iat_probe PRIVATE "/DELAYLOAD:xdelayload_probe.dll")
@@ -333,7 +345,7 @@ add_dependencies(test_pe_loader hello_scarlett rt_showcase)
 
 if(WIN32)
     blackwall_add_test(test_inproc_loader tests/test_inproc_loader.cpp)
-    add_dependencies(test_inproc_loader iat_probe xgameruntime)
+    add_dependencies(test_inproc_loader iat_probe xtitleside xgameruntime)
     blackwall_add_test(test_guest_loader tests/test_guest_loader.cpp)
 endif()
 
