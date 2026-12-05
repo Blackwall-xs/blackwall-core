@@ -86,6 +86,8 @@ int main() {
     opts.auto_stub_missing = true;
     opts.default_stub_return = 0x55AA1234ull;
     opts.shim_directory = BLACKWALL_BINARY_DIR;
+    opts.title_module_directory = probe_dir.string();
+    opts.import_routing = true;
 
     blackwall::MappedPeImage mapped;
     auto st = mapped.MapFile(probe_dll.string(), redirects, hle_reg, opts);
@@ -123,6 +125,42 @@ int main() {
     SX_REQUIRE(resolved_host_xgr);
     SX_REQUIRE(resolved_stub_named);
     SX_REQUIRE(resolved_stub_ord);
+
+    // 3.5 Import routing table: one bucket per classification rule, with the
+    //     switch on. Bucket semantics are unit-tested by test_import_router.
+    const auto routing = mapped.RoutingSummary();
+    SX_REQUIRE(routing.total() == mapped.Resolutions().size());
+    SX_REQUIRE(routing.replacement > 0);
+    SX_REQUIRE(routing.windows_dll > 0);
+    SX_REQUIRE(routing.logged_stub >= 2);
+    SX_REQUIRE(routing.title_dll >= 1);
+    SX_REQUIRE(mapped.DelayLoadImportCount() >= 1);
+    bool saw_delay_stub = false;
+    for (const auto& r : mapped.Resolutions()) {
+        if (ToLower(r.dll_name) == "xdelayload_probe.dll") {
+            SX_REQUIRE(r.delay_load);
+            SX_REQUIRE(r.kind == blackwall::ImportResolutionKind::StubThunk);
+            SX_REQUIRE(r.bucket == blackwall::ImportBucket::LoggedStub);
+            saw_delay_stub = true;
+        }
+    }
+    SX_REQUIRE(saw_delay_stub);
+
+
+    // The post-run report records the routing counts and every logged stub.
+    // Content is verified by test_import_router; this checks the real load.
+    {
+        const std::filesystem::path report_path =
+            std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_inproc_loader_report.json";
+        SX_REQUIRE(blackwall::WriteRunReportJson(report_path.string(), routing,
+                                                 mapped.DelayLoadImportCount(),
+                                                 mapped.Stubs().SnapshotRecords())
+                       .ok());
+        SX_REQUIRE(std::filesystem::exists(report_path));
+        SX_REQUIRE(std::filesystem::file_size(report_path) > 0);
+        std::error_code ec;
+        std::filesystem::remove(report_path, ec);
+    }
 
     // 4. Execute relocated global pointer probe.
     using ProbeRelocFn = uint64_t (*)();
@@ -259,6 +297,39 @@ int main() {
     }
     SX_REQUIRE(checked_named_args);
     SX_REQUIRE(checked_ord_args);
+
+    // The side-by-side module resolves from the package directory, not the host.
+    bool saw_title_dll = false;
+    for (const auto& r : mapped.Resolutions()) {
+        if (ToLower(r.dll_name) == "xtitleside.dll") {
+            SX_REQUIRE(r.kind == blackwall::ImportResolutionKind::TitleDll);
+            SX_REQUIRE(r.bucket == blackwall::ImportBucket::TitleDll);
+            saw_title_dll = true;
+        }
+    }
+    SX_REQUIRE(saw_title_dll);
+    using TitleSideFn = uint64_t (*)();
+    auto title_side =
+        reinterpret_cast<TitleSideFn>(mapped.GetExportAddress("ProbeTitleDllImport"));
+    SX_REQUIRE(title_side != nullptr);
+    SX_REQUIRE(title_side() == 0xB1AC0DEull);
+
+    // 6.5 The delay IAT is patched eagerly, not left to the Windows delay-load
+    //     helper: the call goes through the stub thunk and records its arguments.
+    using DelayProbeFn = uint64_t (*)();
+    auto delay_probe = reinterpret_cast<DelayProbeFn>(mapped.GetExportAddress("ProbeDelayLoadStub"));
+    SX_REQUIRE(delay_probe != nullptr);
+    SX_REQUIRE(delay_probe() == 0x55AA1234ull);
+    bool saw_delay_hit = false;
+    for (const auto& rec : mapped.Stubs().SnapshotRecords()) {
+        if (ToLower(rec.dll_name) == "xdelayload_probe.dll") {
+            SX_REQUIRE(rec.hit_count == 1);
+            SX_REQUIRE(rec.last_args[0] == 0x1ull);
+            SX_REQUIRE(rec.last_args[3] == 0x4ull);
+            saw_delay_hit = true;
+        }
+    }
+    SX_REQUIRE(saw_delay_hit);
 
     // 7. Verify Emulator::BootPackage with in_process=true runs ScarlettGuestMain cleanly.
     blackwall::EmulatorConfig cfg;
