@@ -2,7 +2,7 @@
 
 **Updated:** 2026-12-04  
 **Repository:** `Blackwall-6/Blackwall` (GPL-3.0-or-later)  
-**Default Branch:** `main` (`aa16ad1`)  
+**Default Branch:** `main` (`3b8deee`)  
 **Reference Translator:** local `<mandy-main>` checkout (Rust Xbox Series X|S translator, GPL-3.0)  
 **Planning Repo:** `Blackwall-6/Blackwall-private` (plan, studies `E1`–`E6`, ADRs, `check-gates.ps1`)
 
@@ -14,8 +14,8 @@
   - **18 DLL Shims:** `xgameruntime`, `xmem`, `d3d12_xs`, `xg_xs`, `XboxBvhBuilder` (8 C + 12 MSVC-mangled C++ ABI exports), `dstorage`, `dstorage_xs`, `xcrdapi`, `AcpHal`, `xapu`, `chad`, `xaudio2_9`, `GameInput`, `Bink2Scarlett`, `amd_fidelityfx_loader_xbox`, `amd_fidelityfx_upscaler_xbox`, `libHttpClient.GDK`, `XCurl`.
   - **GDK Runtime:** `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications, **14** `QueryApiImpl` COM tables, persistent `XGameSave`, offline `XUser`/`Xbl*` XSAPI/`XWinRT*`.
   - **Console Memory & CPU:** `XMemAllocatePhysicalPages`/`Free`/`Map`/`Scatter` (`CreateFileMappingW` + `MEM_RESERVE_PLACEHOLDER`/`MapViewOfFile3`), `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `UnifiedMemoryManager` (64 KB/4 MB aliasing), and Zen 2 CPU VEH + `cmpxchg16b` self-patching (`src/loader/console_insn.cpp`).
-- **Overall AAA Title Readiness: 57.1% (see [docs/AAA_READINESS.md](docs/AAA_READINESS.md)):**
-  - **RDNA2 `XS2` → DXIL Lifter:** **284** opcodes lowered (**243/468** `mandy-main` overlap — ~55% of shader parity), including SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, mesh `ms_6_5`, and `dxil::BitcodeModule::Optimize()`. PR `#10` (`n/rdna2-f64-forms`) is open for `_f64`. **Major gaps left:** `scratch_*` spill, full CFG structuring, Wave64-on-Wave32, `v_permlane`/DPP, and ~225 remaining opcodes.
+- **Overall AAA Title Readiness: 61.6% (see [docs/AAA_READINESS.md](docs/AAA_READINESS.md)):**
+  - **RDNA2 `XS2` → DXIL Lifter (Phase B — 73%):** **300+** lowered opcodes including SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, mesh `ms_6_5`, `dxil::BitcodeModule::Optimize()`, 64-bit float `_f64` forms (PR `#10`), and 20 `scratch_*` / `s_scratch_*` spill opcodes (PR `#12`). **Next open issues:** `#13` (`B3` CFG structuring), `#14` (`B4` Wave64 / `v_permlane`), `#15` (`B5` `_i64`/`_u64` & opcode tail), `#16` (`B6` DXIL opt & mesh PSV0).
   - **GPU Memory Coherence & Descriptors (`coherence.cpp`, `d3d12_xs_shim.cpp`):** Core `WriteWatch` / `ShadowBuffers` / `DecodeConsoleDescriptor` / `DecodeConsoleSampler` / CPU `ExecuteIndirect` clamping verified in `test_tier3_runtime`. **Major gaps left:** live console descriptor-heap / bindless root-signature translation, GPU compute-shader indirect clamping for `DEFAULT`-heap buffers, and full per-draw/tiled texture coherence.
   - **`XboxBvhBuilder` Hardware DXR (`xbox_bvh_builder_shim.cpp`):** `ID3D12Device5` scaffolding verified (`test_tier12_parity`); GPU `clamp_ib`/`copy_vb` and live BLAS/TLAS execution test remain.
   - **`BCPack`, Win32/CRT/Net/Reg HLE, Zen 2:** Verified on `main` (`test_tier3_runtime`, `test_tier12_parity`).
@@ -39,17 +39,23 @@ python tools/generate_status.py --build-dir build
 
 ---
 
-## 3. How to Continue Work (Step-by-Step)
+## 3. How to Continue Work (Issues + PRs Only)
 
-1. **Read the AAA tracker & rules first:** [docs/AAA_READINESS.md](docs/AAA_READINESS.md) (weighted 0% → 100% roadmap + PR protocol), [CONTRIBUTING.md](CONTRIBUTING.md), and [docs/TIER3_PROGRESS.md](docs/TIER3_PROGRESS.md).
-2. **Check open PRs and sync `main`:** Run `gh pr list -R Blackwall-6/Blackwall --state open` and `git fetch origin`. Never push to `main` or another PR's branch.
-3. **Pick the next unchecked stage (`[ ]`) in `docs/AAA_READINESS.md`:**
-   - **Next Shader Stages (Phase B):** `B2` (`n/rdna2-scratch-spill`), `B3` (`n/rdna2-cfg-structure`), `B4` (`n/rdna2-wave64-permlane`).
-   - **Next GPU Runtime Stages (Phases C & D):** `C1` (`n/d3d12-descriptor-heap-wire`), `C2` (`n/d3d12-bindless-root-sig`), `D1` (`n/d3d12-shadow-draw-sync`), `D3` (`n/d3d12-gpu-indirect-clamp`).
+1. **Read the AAA tracker & rules first:** [docs/AAA_READINESS.md](docs/AAA_READINESS.md) (weighted 0% → 100% roadmap + issue links `#13`–`#26`), [CONTRIBUTING.md](CONTRIBUTING.md), and [docs/TIER3_PROGRESS.md](docs/TIER3_PROGRESS.md).
+2. **Claim an unassigned `ready` GitHub issue before coding:**
+   ```bat
+   gh issue list -R Blackwall-6/Blackwall --label ready --state open
+   gh pr list -R Blackwall-6/Blackwall --state open
+   gh issue edit <number> -R Blackwall-6/Blackwall --add-assignee <you> --remove-label ready --add-label in-progress
+   ```
+   Never push to `main` and never push to someone else's branch.
+3. **Pick the next ready stage in `docs/AAA_READINESS.md`:**
+   - **Next Shader Stages (Phase B):** `#13` (`B3` `n/rdna2-cfg-structure`), `#14` (`B4` `n/rdna2-wave64-permlane`), `#15` (`B5` `n/rdna2-i64-and-tail`), `#16` (`B6` `n/rdna2-dxil-opt-full`).
+   - **Next GPU Runtime Stages (Phases C & D):** `#17` (`C1` `n/d3d12-descriptor-heap-wire`), `#18` (`C2` `n/d3d12-bindless-root-sig`), `#20` (`D1` `n/d3d12-shadow-draw-sync`), `#22` (`D3` `n/d3d12-gpu-indirect-clamp`).
 4. **Branch, Verify & Open a Small PR (~400 LOC):**
    - Branch from `origin/main` with the stage's `n/` name, add unit tests in `tests/`, and verify **100% CTest pass** (`dxil.dll` validation for shader changes).
    - Update checkboxes and percentages in [docs/AAA_READINESS.md](docs/AAA_READINESS.md) (plus [docs/TIER3_PROGRESS.md](docs/TIER3_PROGRESS.md) if applicable) in the same PR.
-   - Check zero user home-directory absolute paths, fill every section of `.github/pull_request_template.md`, include `Co-Authored-By:` on AI commits, and request review from `@7lokii` and `@MarcosJava24`.
+   - Check zero user home-directory absolute paths, fill every section of `.github/pull_request_template.md` with `Closes #<number>` in `## Task`, include `Co-Authored-By:` on AI commits, and request review from `@7lokii` and `@MarcosJava24`.
 
 ---
 

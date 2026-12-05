@@ -1,0 +1,3 @@
+LIBRARY xdelayload_probe.dll
+EXPORTS
+    XDelayedTelemetry
