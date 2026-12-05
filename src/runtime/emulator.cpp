@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 
 #include "blackwall/loader/pe_mapper.h"
 #include "blackwall/runtime/virtual_drive.h"
@@ -68,6 +69,23 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     if (!report.config.IsNativeScarlett()) {
         return Status::Error(StatusCode::UnsupportedFormat,
                              "Package is not a native XboxGen9/Scarlett Game Core target");
+    }
+
+    // N4: the mapping engine is a switch that is off (--xmem-mapping). When it
+    // is off the runtime is never built: no store, no adapter query, no log.
+    if (config_.enable_xmem_mapping) {
+        xmem_ = std::make_unique<XMemRuntime>();
+        const XMemAdapterMemoryInfo adapter_info = QueryXMemAdapterMemoryInfo();
+        const Status xmem_status = xmem_->Initialize(adapter_info);
+        if (!xmem_status.ok()) {
+            xmem_.reset();
+            return xmem_status;
+        }
+        std::cout << "[Blackwall][xmem] mode=" << XMemVirtualAllocator::MappingModeName()
+                  << " adapter=" << (adapter_info.description.empty() ? "unknown" : adapter_info.description)
+                  << " class=" << XMemAdapterClassName(xmem_->HeapPlan().adapter_class)
+                  << " heap=" << xmem_->HeapPlan().name
+                  << " staging=" << (xmem_->HeapPlan().needs_staging_copy ? "yes" : "no") << std::endl;
     }
 
 #if defined(_WIN32)

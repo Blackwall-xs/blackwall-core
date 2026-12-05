@@ -4,9 +4,8 @@ The runner-side implementation of the memory design studied in `E5` and
 proved in `V2`: the console has one page table for CPU and GPU memory, and a
 title's game virtual address must not be translated by the host.
 
-This page documents the mapping engine and the per-adapter D3D12 heap plan.
-The `blackwall xmem-selftest` command and the runner wiring arrive in the
-next stage.
+This page documents the mapping engine, the per-adapter D3D12 heap plan and
+the runner-side selftest.
 
 The code lives in `include/blackwall/kernel/xmem_mapping.h` and
 `src/kernel/xmem_mapping.cpp`. Tests live in `tests/test_xmem_mapping.cpp`.
@@ -49,13 +48,29 @@ No title binary, asset, offset or capture is used by either.
 
 ## Runner integration
 
-None in this stage: no runner code constructs the engine or asks for a heap
-plan yet, so nothing in it runs during `blackwall boot`. The tests construct
-their own store, allocator and metrics block, and the heap-plan test creates
-and releases a heap only when it is run.
+The engine is a switch that is off. `Emulator` builds an `XMemRuntime` only
+when `EmulatorConfig::enable_xmem_mapping` is set (`blackwall boot ...
+--xmem-mapping`); with the switch off the runtime object is never created, no
+adapter is queried and no log line is printed, so `blackwall boot` behaves
+exactly as before. When it is on, `BootPackage` classifies the host adapter,
+selects the heap plan and logs it:
+
+```
+[Blackwall][xmem] mode=exact-host-va adapter=... class=discrete heap=discrete-staged staging=yes
+```
+
+`Emulator::XMem()` returns `nullptr` while the switch is off.
+
+`blackwall xmem-selftest` runs the acceptance checks in the runner binary and
+is the only other entry point: adapter classification, a real D3D12 heap
+created with the selected plan, a 2 MiB identity range with read-back, and a
+two-page scatter round-trip. It prints the mapping mode, heap plan,
+page-operation counts, average page-op cost and copied bytes.
 
 ## Limits
 
+- The selftest is not a title run. It proves the mapping engine and the heap
+  selection, not AAA title memory behaviour.
 - Not a title run. Nothing here proves AAA title memory behaviour.
 - 2 MiB pages are allocated and tracked as clusters, but the platform view is
   still mapped in 64 KiB placeholders. There is no single 2 MiB view yet.

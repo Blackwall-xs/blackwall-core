@@ -1,4 +1,4 @@
-// N4 - XMem mapping engine and heap-plan tests. Synthetic values only; no game data.
+// N4 - XMem mapping tests. Synthetic addresses and pages only; no game data.
 #include "sx_check.h"
 
 #include <cstring>
@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/runtime/emulator.h"
 
 #if defined(_WIN32)
 #include "blackwall/gpu/d3d12_backend.h"
@@ -200,6 +201,37 @@ void TestHeapPlanSelection() {
     SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Integrated);
 }
 
+void TestRuntimeSelfTest() {
+    XMemAdapterMemoryInfo adapter{};
+    adapter.description = "synthetic";
+    adapter.dedicated_video_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    XMemRuntime runtime(32ull * 1024ull * 1024ull);
+    SX_REQUIRE(runtime.Initialize(adapter).ok());
+    SX_REQUIRE(runtime.IsInitialized());
+
+    std::string summary;
+    const Status st = runtime.RunSelfTest(summary);
+    SX_REQUIRE(st.ok());
+    SX_REQUIRE(summary.find("mode=") != std::string::npos);
+    SX_REQUIRE(summary.find("page_ops=") != std::string::npos);
+    SX_REQUIRE(runtime.Store().UsedPageCount() == 1);
+    SX_REQUIRE(runtime.Allocator().MappedPageCount() == 0);
+}
+
+void TestRuntimeIsOptIn() {
+    // Class B switch: the runner holds no XMem runtime unless the
+    // switch is on, so nothing in it runs during a normal boot.
+    EmulatorConfig config{};
+    SX_REQUIRE(!config.enable_xmem_mapping);
+    Emulator emulator(config);
+    SX_REQUIRE(emulator.XMem() == nullptr);
+
+    EmulatorConfig switched_on{};
+    switched_on.enable_xmem_mapping = true;
+    Emulator opted_in(switched_on);
+    SX_REQUIRE(opted_in.XMem() == nullptr);  // still only created by BootPackage
+}
+
 #if defined(_WIN32)
 void TestD3D12HeapPlanOnAdapter() {
     D3D12Backend backend;
@@ -229,6 +261,9 @@ int main() {
     TestIdentityAllocator();
     TestMetricsFrames();
     TestHeapPlanSelection();
+    TestRuntimeSelfTest();
+    TestRuntimeIsOptIn();
+    TestRuntimeSelfTest();
 #if defined(_WIN32)
     TestD3D12HeapPlanOnAdapter();
 #endif
