@@ -13,6 +13,9 @@
 namespace blackwall::gpu::d3d12x {
 namespace {
 
+constexpr std::uint32_t kDebugFlag = 0x1;  // the public D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG
+constexpr std::uint32_t kInstrumentedFlag = 0x2;
+
 template <typename Role>
 bool BaselineIndexOf(const std::vector<Role>& baseline, Role role, std::size_t* out) {
     for (std::size_t i = 0; i < baseline.size(); ++i) {
@@ -337,5 +340,113 @@ RoleMap<DeviceRole> ResolveDeviceRoles(const std::vector<RoleAnchor<DeviceRole>>
 RoleMap<QueueRole> ResolveQueueRoles(const std::vector<RoleAnchor<QueueRole>>& anchors) {
     return ResolveRolesImpl<QueueRole>(QueueRoleBaseline(), anchors, &IsQueueAnchor, &QueueRoleName);
 }
+
+// ---------------------------------------------------------------------------
+// 2. Device creation
+// ---------------------------------------------------------------------------
+
+std::string_view HostFeatureLevelName(HostFeatureLevel level) {
+    switch (level) {
+        case HostFeatureLevel::Level12_1: return "12_1";
+        case HostFeatureLevel::Level12_0: return "12_0";
+        case HostFeatureLevel::Level11_1: return "11_1";
+        case HostFeatureLevel::Level11_0: return "11_0";
+    }
+    return "unknown";
+}
+
+PcDevicePlan TranslateDeviceCreation(const ConsoleDeviceRequest& request) {
+    PcDevicePlan plan;
+
+    plan.enable_debug_layer = (request.process_debug_flags & kDebugFlag) != 0;
+    plan.prefer_warp_adapter = request.prefer_warp;
+    plan.fall_back_to_warp = true;
+
+    // The shared surface the runner needs is 12_0 (bindless tables, DXR
+    // interfaces behind optional tiers). 12_1 is not requested: asking for it
+    // on a host without it fails the whole creation instead of the feature.
+    plan.feature_levels = {HostFeatureLevel::Level12_0, HostFeatureLevel::Level11_0};
+
+    // The console sizes are carried, never applied: the PC has no command ring
+    // and no scratch memory of its own, and inventing an equivalent would put a
+    // console number into a host allocation.
+    plan.console_ring_bytes = request.graphics_queue_ring_bytes;
+    plan.console_graphics_scratch_bytes = request.graphics_scratch_bytes;
+    plan.console_compute_scratch_bytes = request.compute_scratch_bytes;
+    if (request.graphics_queue_ring_bytes != 0) {
+        plan.notes.push_back("the title's queue ring size is recorded, not applied: the host owns its ring");
+    }
+    if (request.graphics_scratch_bytes != 0 || request.compute_scratch_bytes != 0) {
+        plan.notes.push_back("the title's scratch sizes are recorded, not applied: the host owns its scratch memory");
+    }
+    if ((request.process_debug_flags & kInstrumentedFlag) != 0) {
+        plan.notes.push_back("the instrumented debug flag has no host equivalent; only the debug layer is enabled");
+    }
+    if (request.version == 0) {
+        plan.notes.push_back("the creation block names no SDK version; the unversioned role baseline is used");
+    }
+    return plan;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Command queue operations
+// ---------------------------------------------------------------------------
+
+std::string_view QueueKindName(QueueKind kind) {
+    switch (kind) {
+        case QueueKind::Direct: return "direct";
+        case QueueKind::Compute: return "compute";
+        case QueueKind::Copy: return "copy";
+    }
+    return "unknown";
+}
+
+void FenceRegistry::Track(std::uint64_t fence_id) { tracked_[fence_id] = true; }
+
+bool FenceRegistry::Tracks(std::uint64_t fence_id) const { return tracked_.find(fence_id) != tracked_.end(); }
+
+PcFenceOp TranslateSignal(const FenceOp& op, const FenceRegistry& fences) {
+    PcFenceOp out;
+    out.fence_id = op.fence_id;
+    out.value = op.value;
+    out.flush_word_ignored = op.has_flush_word;
+    if (!fences.Tracks(op.fence_id)) {
+        out.diagnostic =
+            "a signal names a fence the runner did not create; forwarded as-is so the title cannot hang, "
+            "but the fence identity is a shim defect";
+    }
+    out.forward = true;
+    return out;
+}
+
+PcFenceOp TranslateWait(const FenceOp& op, const FenceRegistry& fences) {
+    PcFenceOp out = TranslateSignal(op, fences);
+    out.diagnostic.clear();
+    out.flush_word_ignored = false;
+    if (!fences.Tracks(op.fence_id)) {
+        out.diagnostic =
+            "a wait names a fence the runner did not create; forwarded as-is, which is the only answer that "
+            "cannot turn a shim defect into a stall";
+    }
+    return out;
+}
+
+PcSubmission TranslateExecuteCommandLists(const Submission& submission) {
+    PcSubmission out;
+    out.list_count = submission.list_count;
+    out.extra_words_logged = submission.has_extra_words;
+    out.forward = submission.list_count != 0;
+    if (!out.forward) {
+        out.diagnostic = "a submission with no command lists is dropped";
+        return out;
+    }
+    if (submission.has_extra_words) {
+        out.diagnostic = "the console submission variant carries words after the count and the array; "
+                         "they are logged and not acted on";
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 
 }  // namespace blackwall::gpu::d3d12x
