@@ -10,7 +10,7 @@ Current repository state, build/test commands, completed milestones, and the act
   * `main`: `aa16ad1` (PRs `#1`–`#9` merged; `29/29` CTest targets passing). PR `#10` (`n/rdna2-f64-forms`) open.
   * AAA Roadmap & Operating Protocol: [AAA_READINESS.md](AAA_READINESS.md) (`57.1%` weighted readiness across Phases A–E) + [CONTRIBUTING.md](../CONTRIBUTING.md) (`n/`, `v/`, `fix/`, `docs/` PR-only workflow).
   * CI workflow: `.github/workflows/ci.yml` (`pr-hygiene` PR template & personal-path check + `windows-latest` MSVC/Ninja full CTest).
-* **Planning repo (`Blackwall-6/Blackwall-private`)**:
+* **Planning repo (`Blackwall-6/blackwall-plan-tasks`)**:
   * `ADR 0001` (`C++` core language), Stage 0 `G1`–`G3` gates, and `E1`–`E6` study tasks (`#10`–`#15`).
 
 ## 2. Build & Test Commands (Windows MSVC + Ninja)

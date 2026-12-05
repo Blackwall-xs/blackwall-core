@@ -4,7 +4,7 @@
 **Repository:** `Blackwall-6/Blackwall` (GPL-3.0-or-later)  
 **Default Branch:** `main` (`aa16ad1`)  
 **Reference Translator:** local `<mandy-main>` checkout (Rust Xbox Series X|S translator, GPL-3.0)  
-**Planning Repo:** `Blackwall-6/Blackwall-private` (plan, studies `E1`–`E6`, ADRs, `check-gates.ps1`)
+**Planning Repo:** `Blackwall-6/blackwall-plan-tasks` (plan, studies `E1`–`E6`, ADRs, `check-gates.ps1`)
 
 ---
 

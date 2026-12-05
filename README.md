@@ -76,14 +76,15 @@ Testing against legally obtained, unencrypted commercial Xbox Series X|S (`Scarl
 * **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` (full rANS entropy decoder) and `Bink2` (full Bink 2.2 DCT/wavelet bitstream) are partial. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline HLE implementations—there is no live Xbox Live connectivity, and retail XVD decryption requires caller-supplied keys (no retail key acquisition).
 * **Child-process boot:** Without `--in-process`, Blackwall sets the shim directory ahead of `System32`, but any DLL placed directly beside the guest executable still takes loader precedence.
 
-See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-6/Blackwall-private`.
+See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-6/blackwall-plan-tasks`.
 
 **Language and licence.** The core is C++20/CMake under GPL-3.0-or-later, per
 ADR 0001 of the plan repository
-(`docs/adr/0001-cplusplus-core-language.md` in `Blackwall-6/Blackwall-private`):
+(`docs/adr/0001-cplusplus-core-language.md` in `Blackwall-6/blackwall-plan-tasks`):
 C++, adapted from ScarlettX, with any per-component exception carrying a
-measurement. [`LICENSE`](LICENSE) holds the GPL-3.0 text, and source files carry
-an `SPDX-License-Identifier: GPL-3.0-or-later` line.
+measurement. [`LICENSE`](LICENSE) holds the GPL-3.0 text, and every source file
+in the tree (`src/`, `include/`, `tests/`, `tools/`) carries an
+`SPDX-License-Identifier: GPL-3.0-or-later` line.
 
 ## Building & Running Tests
 
