@@ -3,7 +3,7 @@
 **Updated:** 2026-12-04  
 **Repository:** `Blackwall-6/Blackwall` (GPL-3.0-or-later)  
 **Default Branch:** `main` (`3b8deee`)  
-**Reference Translator:** local `<mandy-main>` checkout (Rust Xbox Series X|S translator, GPL-3.0)  
+**Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)  
 **Planning Repo:** `Blackwall-6/Blackwall-private` (plan, studies `E1`–`E6`, ADRs, `check-gates.ps1`)
 
 ---

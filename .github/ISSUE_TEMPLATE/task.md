@@ -14,7 +14,7 @@ labels: task, ready
 * **AAA Readiness Stage:** `<ID>` (see `docs/AAA_READINESS.md`)
 * **Recommended Branch:** `<prefix>/<slug>` (branched from `origin/main`)
 * **Primary Target Files:** `<file list>`
-* **Reference Modules (`mandy-main`):** `<module list>`
+* **Sources of the Behaviour:** `<ISA manual sections, public API documentation, retail-data test vectors>`
 
 ## Acceptance Criteria
 
