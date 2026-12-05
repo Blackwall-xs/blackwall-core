@@ -181,6 +181,19 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                       << image.EntryPointAddress() << std::endl;
             call_st = image.CallEntryPoint(exit_code);
         }
+        if (config_.import_routing && !config_.report_path.empty() &&
+            config_.report_path != "-") {
+            const Status report_st = WriteRunReportJson(config_.report_path,
+                                                        image.RoutingSummary(),
+                                                        image.Stubs().SnapshotRecords());
+            if (!report_st.ok()) {
+                std::cerr << "[Blackwall][loader] Run report not written: " << report_st.message
+                          << "\n";
+            } else {
+                std::cout << "[Blackwall][loader] Run report written to " << config_.report_path
+                          << "\n";
+            }
+        }
         if (!call_st.ok()) {
             return call_st;
         }

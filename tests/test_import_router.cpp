@@ -6,10 +6,12 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "sx_check.h"
 
 #include "blackwall/loader/import_router.h"
+#include "blackwall/loader/pe_loader.h"
 
 namespace {
 
@@ -17,6 +19,12 @@ using blackwall::ImportBucket;
 using blackwall::ImportRouter;
 using blackwall::ImportRoutingSummary;
 using blackwall::ImportRoute;
+using blackwall::StubCallRecord;
+
+std::string ReadFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
 
 void WriteDummyDll(const std::filesystem::path& dir, const std::string& name) {
     std::ofstream(dir / name, std::ios::binary) << "not a real image\n";
@@ -101,6 +109,50 @@ int main() {
     SX_REQUIRE(summary.replacement == 2);
     SX_REQUIRE(summary.title_dll == 1 && summary.windows_dll == 1 && summary.logged_stub == 1);
     SX_REQUIRE(summary.total() == 5);
+
+    // 6. report.json records every logged stub and the routing counts.
+    {
+        StubCallRecord named;
+        named.stub_id = 0;
+        named.dll_name = "xgameoverlay_missing.dll";
+        named.symbol_name = "XOverlayShowNotice";
+        named.hit_count = 3;
+        named.return_value = 0x55AA1234ull;
+        named.last_args[0] = 0x10;
+
+        StubCallRecord ordinal;
+        ordinal.stub_id = 1;
+        ordinal.dll_name = "xtelemetry_missing.dll";
+        ordinal.by_ordinal = true;
+        ordinal.ordinal = 42;
+        ordinal.hit_count = 1;
+        ordinal.return_value = 0;
+
+        ImportRoutingSummary report_summary;
+        report_summary.replacement = 41;
+        report_summary.windows_dll = 128;
+        report_summary.logged_stub = 2;
+
+        const std::filesystem::path report_path = scratch / "report.json";
+        auto st = blackwall::WriteRunReportJson(report_path.string(), report_summary,
+                                                {named, ordinal});
+        SX_REQUIRE(st.ok());
+
+        const std::string json = ReadFile(report_path);
+        SX_REQUIRE(!json.empty());
+        SX_REQUIRE(json.find("\"replacement\": 41") != std::string::npos);
+        SX_REQUIRE(json.find("\"windows_dll\": 128") != std::string::npos);
+        SX_REQUIRE(json.find("\"logged_stub\": 2") != std::string::npos);
+        SX_REQUIRE(json.find("xgameoverlay_missing.dll") != std::string::npos);
+        SX_REQUIRE(json.find("XOverlayShowNotice") != std::string::npos);
+        SX_REQUIRE(json.find("\"symbol\": \"#42\"") != std::string::npos);
+        SX_REQUIRE(json.find("\"hits\": 3") != std::string::npos);
+        SX_REQUIRE(json.find("\"return_value\": \"0x55aa1234\"") != std::string::npos);
+        SX_REQUIRE(json.find("\"stub_hits_total\": 4") != std::string::npos);
+    }
+
+    // 7. The writer refuses an empty path instead of silently dropping the report.
+    SX_REQUIRE(!blackwall::WriteRunReportJson("", summary, {}).ok());
 
     std::filesystem::remove_all(scratch);
     std::cout << "[test_import_router] PASSED\n";
