@@ -15,6 +15,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -916,6 +917,117 @@ size_t XMemVirtualAllocator::MappedPageCount() const {
 bool XMemVirtualAllocator::IsMapped(void* va) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return pages_.find(reinterpret_cast<uintptr_t>(va)) != pages_.end();
+}
+
+// ---------------------------------------------------------------------------
+// Adapter classification and heap selection
+// ---------------------------------------------------------------------------
+
+const char* XMemAdapterClassName(XMemAdapterClass adapter_class) noexcept {
+    switch (adapter_class) {
+        case XMemAdapterClass::Integrated: return "integrated";
+        case XMemAdapterClass::Discrete: return "discrete";
+        case XMemAdapterClass::Software: return "software";
+        default: return "unknown";
+    }
+}
+
+XMemAdapterClass ClassifyXMemAdapter(const XMemAdapterMemoryInfo& info) noexcept {
+    if (info.software) {
+        return XMemAdapterClass::Software;
+    }
+    if (info.uma) {
+        return XMemAdapterClass::Integrated;
+    }
+    constexpr uint64_t kIntegratedDedicatedCeiling = 512ull * 1024ull * 1024ull;
+    if (info.dedicated_video_memory == 0) {
+        return XMemAdapterClass::Integrated;
+    }
+    if (info.dedicated_video_memory < kIntegratedDedicatedCeiling) {
+        return XMemAdapterClass::Integrated;
+    }
+    if (info.shared_system_memory > info.dedicated_video_memory * 2ull) {
+        return XMemAdapterClass::Integrated;
+    }
+    return XMemAdapterClass::Discrete;
+}
+
+XMemHeapPlan SelectXMemHeapPlan(const XMemAdapterMemoryInfo& info) noexcept {
+    XMemHeapPlan plan{};
+    plan.adapter_class = ClassifyXMemAdapter(info);
+    plan.cluster_bytes = kXMemClusterBytes;
+    switch (plan.adapter_class) {
+        case XMemAdapterClass::Integrated:
+            plan.kind = XMemHeapKind::CustomUma;
+            plan.needs_staging_copy = false;
+            plan.gpu_can_read_identity_pages = true;
+            plan.write_combined = true;
+            plan.name = "uma-identity";
+            break;
+        case XMemAdapterClass::Discrete:
+            plan.kind = XMemHeapKind::Default;
+            plan.needs_staging_copy = true;
+            plan.gpu_can_read_identity_pages = false;
+            plan.name = "discrete-staged";
+            break;
+        case XMemAdapterClass::Software:
+            plan.kind = XMemHeapKind::Default;
+            plan.needs_staging_copy = true;
+            plan.gpu_can_read_identity_pages = false;
+            plan.name = "software-staged";
+            break;
+        default:
+            plan.kind = XMemHeapKind::Default;
+            plan.needs_staging_copy = true;
+            plan.gpu_can_read_identity_pages = false;
+            plan.name = "unknown-staged";
+            break;
+    }
+    return plan;
+}
+
+XMemAdapterMemoryInfo QueryXMemAdapterMemoryInfo() {
+    XMemAdapterMemoryInfo info{};
+#if defined(_WIN32)
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
+        return info;
+    }
+    IDXGIAdapter1* best = nullptr;
+    DXGI_ADAPTER_DESC1 best_desc{};
+    for (UINT index = 0;; ++index) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+            if (!best || desc.DedicatedVideoMemory > best_desc.DedicatedVideoMemory) {
+                if (best) {
+                    best->Release();
+                }
+                best = adapter;
+                best_desc = desc;
+                continue;
+            }
+        }
+        adapter->Release();
+    }
+    if (best) {
+        const int needed = WideCharToMultiByte(CP_UTF8, 0, best_desc.Description, -1, nullptr, 0, nullptr, nullptr);
+        if (needed > 1) {
+            info.description.resize(static_cast<size_t>(needed - 1));
+            WideCharToMultiByte(CP_UTF8, 0, best_desc.Description, -1, info.description.data(), needed, nullptr, nullptr);
+        }
+        info.dedicated_video_memory = static_cast<uint64_t>(best_desc.DedicatedVideoMemory);
+        info.shared_system_memory = static_cast<uint64_t>(best_desc.SharedSystemMemory);
+        info.software = false;
+        info.uma = info.dedicated_video_memory < 512ull * 1024ull * 1024ull;
+        best->Release();
+    }
+    factory->Release();
+#endif
+    return info;
 }
 
 }  // namespace blackwall

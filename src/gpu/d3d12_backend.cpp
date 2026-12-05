@@ -1,5 +1,8 @@
 #include "blackwall/gpu/d3d12_backend.h"
 
+#include "blackwall/kernel/xmem_mapping.h"
+
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -246,9 +249,18 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
         adapter_info_.is_warp = (adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
         adapter_info_.vendor_id = adesc.VendorId;
         adapter_info_.device_id = adesc.DeviceId;
+        adapter_info_.dedicated_video_memory = static_cast<uint64_t>(adesc.DedicatedVideoMemory);
+        adapter_info_.shared_system_memory = static_cast<uint64_t>(adesc.SharedSystemMemory);
         std::cerr << "[Blackwall][d3d12] Adapter: "
                   << (adapter_info_.description.empty() ? "unknown" : adapter_info_.description)
                   << (adapter_info_.is_warp ? " (WARP/software)" : " (hardware)") << "\n";
+    }
+
+    D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
+    architecture.NodeIndex = 0;
+    if (SUCCEEDED(impl_->device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture,
+                                                      sizeof(architecture)))) {
+        adapter_info_.is_uma = architecture.UMA != FALSE;
     }
 
     if (SUCCEEDED(impl_->device->QueryInterface(IID_PPV_ARGS(&impl_->device5))) && impl_->device5) {
@@ -539,6 +551,49 @@ Status D3D12Backend::RenderTestTriangle(uint32_t width, uint32_t height, FrameBu
     return Status::Ok();
 }
 
+Status D3D12Backend::ValidateXMemHeapPlan(const XMemHeapPlan& plan, uint64_t size,
+                                          std::string& out_detail) {
+    out_detail.clear();
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "D3D12Backend is not initialized");
+    }
+    D3D12_HEAP_DESC desc{};
+    desc.SizeInBytes = size == 0 ? kXMemClusterBytes : size;
+    desc.Alignment = 0;
+    switch (plan.kind) {
+        case XMemHeapKind::CustomUma:
+            desc.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+            desc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+            desc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+            break;
+        case XMemHeapKind::Upload:
+            desc.Properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+            break;
+        case XMemHeapKind::Default:
+        default:
+            desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+            break;
+    }
+    desc.Properties.VisibleNodeMask = 1;
+    desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    ID3D12Heap* heap = nullptr;
+    const HRESULT hr = impl_->device->CreateHeap(&desc, IID_PPV_ARGS(&heap));
+    if (heap) {
+        heap->Release();
+    }
+    char buffer[256] = {};
+    std::snprintf(buffer, sizeof(buffer), "heap=%s type=%u cpu=%u pool=%u flags=0x%x hr=0x%08lX", plan.name,
+                  static_cast<unsigned>(desc.Properties.Type),
+                  static_cast<unsigned>(desc.Properties.CPUPageProperty),
+                  static_cast<unsigned>(desc.Properties.MemoryPoolPreference),
+                  static_cast<unsigned>(desc.Flags), static_cast<unsigned long>(hr));
+    out_detail = buffer;
+    if (FAILED(hr)) {
+        return Status::Error(StatusCode::DeviceError, "CreateHeap failed for the XMem heap plan: " + out_detail);
+    }
+    return Status::Ok();
+}
+
 #else
 
 struct D3D12Backend::Impl {};
@@ -550,6 +605,9 @@ Status D3D12Backend::Initialize(bool, bool) {
 }
 void D3D12Backend::Shutdown() {}
 Status D3D12Backend::RenderTestTriangle(uint32_t, uint32_t, FrameBufferRgba8&) {
+    return Status::Error(StatusCode::NotImplemented, "D3D12Backend requires Windows");
+}
+Status D3D12Backend::ValidateXMemHeapPlan(const XMemHeapPlan&, uint64_t, std::string&) {
     return Status::Error(StatusCode::NotImplemented, "D3D12Backend requires Windows");
 }
 

@@ -4,9 +4,9 @@ The runner-side implementation of the memory design studied in `E5` and
 proved in `V2`: the console has one page table for CPU and GPU memory, and a
 title's game virtual address must not be translated by the host.
 
-This page documents the mapping engine. The per-adapter D3D12 heap plan
-arrives in the next stage, and the `blackwall xmem-selftest` command that
-exercises the engine end to end arrives after that.
+This page documents the mapping engine and the per-adapter D3D12 heap plan.
+The `blackwall xmem-selftest` command and the runner wiring arrive in the
+next stage.
 
 The code lives in `include/blackwall/kernel/xmem_mapping.h` and
 `src/kernel/xmem_mapping.cpp`. Tests live in `tests/test_xmem_mapping.cpp`.
@@ -33,12 +33,26 @@ No title binary, asset, offset or capture is used by either.
 - **Metrics.** Per-operation count, total and maximum nanoseconds for reserve,
   commit, decommit, release, map, unmap and scatter. Copied bytes are recorded
   in total and per frame; `BeginFrame`/`EndFrame` roll the per-frame counter.
+- **Per-adapter-class D3D12 heap plan.** The adapter is classified integrated,
+  discrete or software and the plan selects a real heap type:
+
+  | Adapter class | Heap kind | Staging copy | GPU reads identity pages |
+  | :--- | :--- | :--- | :--- |
+  | Integrated (UMA) | `D3D12_HEAP_TYPE_CUSTOM`, `WRITE_BACK`, `L0` | no | yes |
+  | Discrete | `D3D12_HEAP_TYPE_DEFAULT` | yes | no |
+  | Software (WARP) | `D3D12_HEAP_TYPE_DEFAULT` | yes | no |
+
+  `D3D12Backend::ValidateXMemHeapPlan` creates the selected heap on the live
+  device and releases it, so the selection is checked against D3D12 rather
+  than only against a table. `D3D12AdapterInfo` now carries the DXGI memory
+  sizes and the D3D12 `UMA` capability that the classification reads.
 
 ## Runner integration
 
-None in this stage: no runner code constructs the engine yet, so nothing in it
-runs during `blackwall boot`. The tests construct their own store, allocator
-and metrics block.
+None in this stage: no runner code constructs the engine or asks for a heap
+plan yet, so nothing in it runs during `blackwall boot`. The tests construct
+their own store, allocator and metrics block, and the heap-plan test creates
+and releases a heap only when it is run.
 
 ## Limits
 

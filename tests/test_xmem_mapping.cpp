@@ -1,10 +1,15 @@
-// N4 - XMem mapping engine tests. Synthetic addresses and pages only; no game data.
+// N4 - XMem mapping engine and heap-plan tests. Synthetic values only; no game data.
 #include "sx_check.h"
 
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "blackwall/kernel/xmem_mapping.h"
+
+#if defined(_WIN32)
+#include "blackwall/gpu/d3d12_backend.h"
+#endif
 
 namespace {
 
@@ -160,11 +165,72 @@ void TestMetricsFrames() {
     SX_REQUIRE(rolled.bytes_copied_total == 12288);
 }
 
+void TestHeapPlanSelection() {
+    XMemAdapterMemoryInfo integrated{};
+    integrated.description = "synthetic iGPU";
+    integrated.dedicated_video_memory = 128ull * 1024ull * 1024ull;
+    integrated.shared_system_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    integrated.uma = true;
+    XMemHeapPlan plan = SelectXMemHeapPlan(integrated);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Integrated);
+    SX_REQUIRE(plan.kind == XMemHeapKind::CustomUma);
+    SX_REQUIRE(plan.gpu_can_read_identity_pages);
+    SX_REQUIRE(!plan.needs_staging_copy);
+
+    XMemAdapterMemoryInfo discrete{};
+    discrete.description = "synthetic dGPU";
+    discrete.dedicated_video_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    discrete.shared_system_memory = 16ull * 1024ull * 1024ull * 1024ull;
+    plan = SelectXMemHeapPlan(discrete);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Discrete);
+    SX_REQUIRE(plan.kind == XMemHeapKind::Default);
+    SX_REQUIRE(!plan.gpu_can_read_identity_pages);
+    SX_REQUIRE(plan.needs_staging_copy);
+    SX_REQUIRE(std::string(plan.name) == "discrete-staged");
+
+    XMemAdapterMemoryInfo software{};
+    software.software = true;
+    plan = SelectXMemHeapPlan(software);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Software);
+    SX_REQUIRE(plan.kind == XMemHeapKind::Default);
+    SX_REQUIRE(plan.needs_staging_copy);
+
+    XMemAdapterMemoryInfo unknown{};
+    plan = SelectXMemHeapPlan(unknown);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Integrated);
+}
+
+#if defined(_WIN32)
+void TestD3D12HeapPlanOnAdapter() {
+    D3D12Backend backend;
+    const Status init = backend.Initialize(true, false);
+    SX_REQUIRE(init.ok());
+
+    const auto& d3d = backend.AdapterInfo();
+    XMemAdapterMemoryInfo info{};
+    info.description = d3d.description;
+    info.dedicated_video_memory = d3d.dedicated_video_memory;
+    info.shared_system_memory = d3d.shared_system_memory;
+    info.software = d3d.is_warp;
+    info.uma = d3d.is_uma;
+
+    const XMemHeapPlan plan = SelectXMemHeapPlan(info);
+    std::string detail;
+    const Status st = backend.ValidateXMemHeapPlan(plan, kXMemClusterBytes, detail);
+    SX_REQUIRE(st.ok());
+    SX_REQUIRE(detail.find("type=") != std::string::npos);
+}
+#endif
+
 }  // namespace
 
 int main() {
     TestPhysicalPageStore();
     TestIdentityAllocator();
     TestMetricsFrames();
+    TestHeapPlanSelection();
+#if defined(_WIN32)
+    TestD3D12HeapPlanOnAdapter();
+#endif
     return 0;
 }

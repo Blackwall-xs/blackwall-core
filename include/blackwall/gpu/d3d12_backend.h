@@ -9,6 +9,8 @@
 
 namespace blackwall {
 
+struct XMemHeapPlan;
+
 struct D3D12AdapterInfo {
     std::string description;
     bool is_warp = false;
@@ -16,6 +18,9 @@ struct D3D12AdapterInfo {
     uint32_t device_id = 0;
     uint32_t raytracing_tier = 0;  // Matches D3D12_RAYTRACING_TIER (0, 10=1.0, 11=1.1)
     bool supports_device5 = false;
+    bool is_uma = false;                  // D3D12_FEATURE_DATA_ARCHITECTURE.UMA
+    uint64_t dedicated_video_memory = 0;  // DXGI_ADAPTER_DESC1.DedicatedVideoMemory
+    uint64_t shared_system_memory = 0;    // DXGI_ADAPTER_DESC1.SharedSystemMemory
 };
 
 struct FrameBufferRgba8 {
@@ -45,6 +50,11 @@ public:
 
     // Compiles HLSL shaders via D3DCompile, renders an RGB triangle on D3D12, and reads back RGBA8.
     Status RenderTestTriangle(uint32_t width, uint32_t height, FrameBufferRgba8& out_frame);
+
+    // Creates one heap with the properties the XMem heap plan selects for this
+    // adapter class, then releases it. Proves the per-adapter selection is a
+    // real D3D12 heap and not only a table.
+    Status ValidateXMemHeapPlan(const XMemHeapPlan& plan, uint64_t size, std::string& out_detail);
 
 private:
     struct Impl;
