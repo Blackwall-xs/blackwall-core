@@ -73,18 +73,31 @@ page-operation counts, average page-op cost and copied bytes.
 `VirtualAlloc` region and over a pagefile section, and records what Win32
 refuses while the heap stands. `--large` adds the two section rows above 4 GiB.
 
-The two rows, one run on WARP (Microsoft Basic Render Driver) on Windows 11
-24H2:
+The boundary between the two rows is host commit charge, not a limit inside the
+API. Two clean runs on WARP (Microsoft Basic Render Driver) on Windows 11 24H2
+reproduce the same pair:
 
-| Row | Size | Result |
+| Row | Size | Result, two clean runs |
 | :--- | :--- | :--- |
-| `section-sec-commit-4095mib` | 4293918720 bytes | opens, `open_us=223.2` |
+| `section-sec-commit-4095mib` | 4293918720 bytes | opens, `open_us` 188.6 to 223.2 |
 | `section-sec-commit-4096mib` | 4294967296 bytes | `CreateFileMapping` refused, `0x5AA` (`ERROR_NO_SYSTEM_RESOURCES`) |
 
-On the software adapter the section is backed by the pagefile, so the ceiling
-here is a host commit limit, not a device limit. The same two rows have not
-been run on a GPU adapter: the run needs 4 GiB of pagefile and is left to
-whoever asks for it. One run per row is an observation, not a range.
+A run taken while another process on the same host was also committing a 4 GiB
+section gave the opposite pair: 4095 MiB failed at `CreateFileMapping` with
+`0x5AA`, and 4096 MiB created the section and was refused by the heap open with
+`0x80070057` in 36.6 us. Two outcomes with two causes: at 4095 MiB the section
+needs about 4 GiB of commit and fails when the host cannot supply it, and at
+4096 MiB a section can exist while the open still refuses it. Which one appears
+depends on what else is committing at that moment.
+
+On the software adapter the section is pagefile-backed, so this is a host commit
+limit, not a device limit. The same rows have not been run on a GPU adapter: each
+needs 4 GiB of pagefile and is left to whoever asks for it. A row here samples a
+boundary, it does not fix a constant.
+
+A `CreateFileMapping` failure caused by commit pressure is counted as `failed` in
+`probe-summary`, which reads like a defect in the probe. It is the host refusing
+a commit, not the code being wrong.
 
 ## Limits
 
