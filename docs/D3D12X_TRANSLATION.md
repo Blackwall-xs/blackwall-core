@@ -130,3 +130,78 @@ address never reaches the host, the size is clamped to the resource and rounded
 down to the placement alignment, and a misaligned address is refused instead of
 being left to the driver. A `LoudOnce` latch keeps a per-draw flood from hiding
 the first sign of a translation gap.
+
+## 7. Shaders
+
+V1's output contract is a DXBC container whose `DXIL` part holds the program,
+which is exactly what a `D3D12_SHADER_BYTECODE` carries. The integration
+validates and forwards:
+
+| Check | Reason |
+|---|---|
+| The blob is a DXBC container | The host accepts a container, not a program header |
+| The container has a `DXIL` part | A container without one is not a translated program, and the diagnostic names the parts it did find |
+| Raw LLVM bitcode is refused | A translator that skips the wrapper produces a blob the host cannot load, and that failure is easier to read here |
+| The entry point is a plain name | Empty, whitespace-bearing or over-long entry names fail at pipeline creation |
+| The DXIL version is present | A version of zero is a translator defect |
+| Bindings split into a view group and a sampler group | The PC API takes at most one of each (E4 section 3.2) |
+
+The container is then forwarded byte for byte. The layer does not rewrite the
+program, and the host's own validation stays the authority.
+
+## 8. What is wired, what is only tested, and the switch
+
+Everything below the shim is a decision over plain values, so none of it runs
+unless `src/shims/d3d12_xs_shim.cpp` calls it. Only three call sites do, and
+each is guarded by `BLACKWALL_D3D12X_TRANSLATE`, which is **off** unless a run
+sets it to `1`. With the switch off the shim computes exactly what it computed
+before this layer existed, which is what makes the change class B.
+
+Behind the switch in `src/shims/d3d12_xs_shim.cpp`:
+
+- device creation (`D3D12XboxCreateDevice`): the debug layer and the adapter
+  preference come from the translation, and the console sizes are recorded;
+- submission (`ExecuteCommandLists`): the console extra word is read by role
+  and the translated submission is logged; the count and array forwarded are
+  the same ones the unswitched path forwards;
+- present (`PresentX`): the plane block is read by role instead of by raw word
+  offsets, and the plan's diagnostics are logged when tracing is on. The copy
+  itself is still the code that already ran, so the plan is consumed for its
+diagnostics only.
+
+Tested but not wired at all, because each needs a call site this layer does not
+own:
+
+- the fence registry (needs one lock-free identity table on the device's fence
+  creation path, which is a hot path and its own review);
+- the descriptor heap and view paths (they are the console descriptor decoders
+  and the bindless root signature work, C1 and C2 in the readiness tracker);
+- the shader integration (needs the shim's pipeline creation to take the
+  translator's container, which is where V1 lands).
+
+## 9. What this change does not prove
+
+- No host run, with or without the switch: no D3D12 device was created here, so
+  the copy strategy, the present interval and the per-driver symptoms of a bad
+  descriptor are unmeasured. The switch has never been turned on against a
+  title, so its on-path is unproven as well as unreviewed by a driver.
+- No A/B measurement. This layer is deliberately class B instead: the switch is
+  off, so a run of `main` and a run of this branch with the switch off take the
+  same path. The measurement against a control from `main` is owed by the
+  change that first turns the switch on.
+- V1 is still open (issue #26). The integration side of the contract is
+  implemented and tested against a container this repository produces; the
+  translator that fills that container is not part of this change.
+- The mirror strategy assumes a refresh before every bind. Observing the title's
+  own writes to descriptor memory is E4 open question 5 and is not solved here.
+- No real console table was mapped. The resolution rules are exercised against
+  synthetic anchor sets, including one that disagrees with the baseline.
+
+## 10. Running the evidence
+
+```
+ctest --test-dir build -R test_d3d12x_translate --output-on-failure
+```
+
+The test needs no GPU and no host adapter: every case is a call into the
+decisions described above.
