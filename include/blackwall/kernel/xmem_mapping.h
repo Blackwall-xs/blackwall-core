@@ -214,8 +214,15 @@ private:
     uintptr_t next_va_ = 0x0000010000000000ull;
 };
 
-// Host adapter information used to choose the D3D12 heap class. The values
-// come from DXGI on Windows; a test can supply synthetic values.
+// Host adapter information used to choose the D3D12 heap class. The memory
+// sizes and the software flag come from DXGI on Windows; a test can supply
+// synthetic values.
+//
+// `uma` is the D3D12_FEATURE_DATA_ARCHITECTURE.UMA capability, and that query
+// is the only authoritative source for it: it needs a D3D12 device, so the
+// DXGI-only QueryXMemAdapterMemoryInfo cannot observe it and leaves `uma`
+// false. Callers that hold a device copy D3D12AdapterInfo::is_uma into this
+// field. A missing `uma` never implies UMA.
 struct XMemAdapterMemoryInfo {
     std::string description;
     uint64_t dedicated_video_memory = 0;
@@ -241,13 +248,14 @@ enum class XMemHeapKind : uint32_t {
 // identity pages are already visible to the GPU, so no copy is needed. On a
 // discrete adapter the game pages live in system memory and a staging copy
 // into a default heap must be recorded. Software adapters take the staged
-// path with default heaps.
+// path with default heaps. An adapter whose class cannot be determined takes
+// the same conservative staged path, so every field describes the heap that
+// ValidateXMemHeapPlan actually creates for that kind.
 struct XMemHeapPlan {
     XMemAdapterClass adapter_class = XMemAdapterClass::Unknown;
     XMemHeapKind kind = XMemHeapKind::Default;
     bool needs_staging_copy = true;
     bool gpu_can_read_identity_pages = false;
-    bool write_combined = false;
     uint64_t cluster_bytes = kXMemClusterBytes;
     const char* name = "default-staged";
 };

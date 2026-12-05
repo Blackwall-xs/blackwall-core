@@ -34,13 +34,23 @@ No title binary, asset, offset or capture is used by either.
   commit, decommit, release, map, unmap and scatter. Copied bytes are recorded
   in total and per frame; `BeginFrame`/`EndFrame` roll the per-frame counter.
 - **Per-adapter-class D3D12 heap plan.** The adapter is classified integrated,
-  discrete or software and the plan selects a real heap type:
+  discrete, software or unknown, and the plan selects a real heap type:
 
-  | Adapter class | Heap kind | Staging copy | GPU reads identity pages |
-  | :--- | :--- | :--- | :--- |
-  | Integrated (UMA) | `D3D12_HEAP_TYPE_CUSTOM`, `WRITE_BACK`, `L0` | no | yes |
-  | Discrete | `D3D12_HEAP_TYPE_DEFAULT` | yes | no |
-  | Software (WARP) | `D3D12_HEAP_TYPE_DEFAULT` | yes | no |
+  | Adapter class | How it is decided | Heap kind | Staging copy | GPU reads identity pages |
+  | :--- | :--- | :--- | :--- | :--- |
+  | Integrated | D3D12 `UMA` capability is true | `D3D12_HEAP_TYPE_CUSTOM`, `WRITE_BACK`, `L0` | no | yes |
+  | Discrete | not UMA, dedicated video memory above zero | `D3D12_HEAP_TYPE_DEFAULT` | yes | no |
+  | Software | DXGI software adapter (WARP) | `D3D12_HEAP_TYPE_DEFAULT` | yes | no |
+  | Unknown | class never observed | `D3D12_HEAP_TYPE_DEFAULT` | yes | no |
+
+  The `UMA` capability from `D3D12_FEATURE_DATA_ARCHITECTURE` is the only
+  authoritative source for UMA, and `D3D12Backend::Initialize` exposes it as
+  `D3D12AdapterInfo::is_uma`. The DXGI-only `QueryXMemAdapterMemoryInfo` cannot
+  observe it, so it reports `uma` false instead of guessing. Shared system
+  memory is not a signal: a discrete card on a host with far more RAM than
+  VRAM stays discrete. An adapter whose class cannot be determined is
+  `Unknown` and takes the conservative staged path, never an optimistic UMA
+  one.
 
   `D3D12Backend::ValidateXMemHeapPlan` creates the selected heap on the live
   device and releases it, so the selection is checked against D3D12 rather
