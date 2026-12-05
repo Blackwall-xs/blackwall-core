@@ -1,4 +1,5 @@
 // Silent XAudio2 output for hosts without an audio device.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Objects with the vtable shapes of the host's IXAudio2 and voices, so the
 // guest-facing proxies in xaudio2_guest.cpp can sit on top of them unchanged.

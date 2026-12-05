@@ -1,4 +1,5 @@
 // Blackwall — Dedicated console xmem.dll shim forwarding to xgameruntime HLE memory engine.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "blackwall/gdk/xgameruntime_abi.h"
 
 #if defined(_WIN32)

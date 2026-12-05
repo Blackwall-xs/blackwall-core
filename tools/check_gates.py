@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """check_gates.py - local and CI gates for the Blackwall core repository.
 
 Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):

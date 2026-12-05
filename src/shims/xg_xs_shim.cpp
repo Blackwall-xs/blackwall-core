@@ -1,3 +1,6 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #define BLACKWALL_BUILDING_XG_XS 1
 #include "blackwall/gpu/xg_xs_abi.h"
 #include "blackwall/gpu/xg_layout.h"

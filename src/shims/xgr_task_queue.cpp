@@ -1,4 +1,5 @@
 // Self-contained implementation of the XTaskQueue / XAsync / XAsyncProvider
+// SPDX-License-Identifier: GPL-3.0-or-later
 // contracts described by the public GDK headers. No third-party code.
 //
 // Locking: one engine mutex guards all queue, port, timer and waiter state.
