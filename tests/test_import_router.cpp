@@ -12,6 +12,7 @@
 
 #include "blackwall/loader/import_router.h"
 #include "blackwall/loader/pe_loader.h"
+#include "blackwall/loader/pe_loader.h"
 
 namespace {
 
@@ -99,7 +100,13 @@ int main() {
     empty.SetTitleModuleDirectory("");
     SX_REQUIRE(empty.Classify("d3d12_xs.dll").bucket == ImportBucket::LoggedStub);
 
-    // 5. Routing summary counters.
+    // 5. Delay-load descriptor field decoding (RVA-based and VA-based forms).
+    SX_REQUIRE(blackwall::DelayLoadFieldToRva(1, 0x1234, 0x140000000ull) == 0x1234u);
+    SX_REQUIRE(blackwall::DelayLoadFieldToRva(0, 0x10001234u, 0x10000000ull) == 0x1234u);
+    SX_REQUIRE(blackwall::DelayLoadFieldToRva(1, 0, 0x140000000ull) == 0u);
+    SX_REQUIRE(blackwall::DelayLoadFieldToRva(0, 0, 0x140000000ull) == 0u);
+
+    // 6. Routing summary counters.
     ImportRoutingSummary summary;
     summary.Count(ImportBucket::Replacement);
     summary.Count(ImportBucket::Replacement);
@@ -134,7 +141,7 @@ int main() {
         report_summary.logged_stub = 2;
 
         const std::filesystem::path report_path = scratch / "report.json";
-        auto st = blackwall::WriteRunReportJson(report_path.string(), report_summary,
+        auto st = blackwall::WriteRunReportJson(report_path.string(), report_summary, 5,
                                                 {named, ordinal});
         SX_REQUIRE(st.ok());
 
@@ -143,6 +150,7 @@ int main() {
         SX_REQUIRE(json.find("\"replacement\": 41") != std::string::npos);
         SX_REQUIRE(json.find("\"windows_dll\": 128") != std::string::npos);
         SX_REQUIRE(json.find("\"logged_stub\": 2") != std::string::npos);
+        SX_REQUIRE(json.find("\"delay_load_imports\": 5") != std::string::npos);
         SX_REQUIRE(json.find("xgameoverlay_missing.dll") != std::string::npos);
         SX_REQUIRE(json.find("XOverlayShowNotice") != std::string::npos);
         SX_REQUIRE(json.find("\"symbol\": \"#42\"") != std::string::npos);
@@ -152,7 +160,7 @@ int main() {
     }
 
     // 7. The writer refuses an empty path instead of silently dropping the report.
-    SX_REQUIRE(!blackwall::WriteRunReportJson("", summary, {}).ok());
+    SX_REQUIRE(!blackwall::WriteRunReportJson("", summary, 0, {}).ok());
 
     std::filesystem::remove_all(scratch);
     std::cout << "[test_import_router] PASSED\n";

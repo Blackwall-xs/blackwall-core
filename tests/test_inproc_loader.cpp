@@ -133,6 +133,18 @@ int main() {
     SX_REQUIRE(routing.windows_dll > 0);
     SX_REQUIRE(routing.logged_stub >= 2);
     SX_REQUIRE(routing.title_dll == 0);
+    SX_REQUIRE(mapped.DelayLoadImportCount() >= 1);
+    bool saw_delay_stub = false;
+    for (const auto& r : mapped.Resolutions()) {
+        if (ToLower(r.dll_name) == "xdelayload_probe.dll") {
+            SX_REQUIRE(r.delay_load);
+            SX_REQUIRE(r.kind == blackwall::ImportResolutionKind::StubThunk);
+            SX_REQUIRE(r.bucket == blackwall::ImportBucket::LoggedStub);
+            saw_delay_stub = true;
+        }
+    }
+    SX_REQUIRE(saw_delay_stub);
+
 
     // The post-run report records the routing counts and every logged stub.
     // Content is verified by test_import_router; this checks the real load.
@@ -140,6 +152,7 @@ int main() {
         const std::filesystem::path report_path =
             std::filesystem::path(BLACKWALL_BINARY_DIR) / "test_inproc_loader_report.json";
         SX_REQUIRE(blackwall::WriteRunReportJson(report_path.string(), routing,
+                                                 mapped.DelayLoadImportCount(),
                                                  mapped.Stubs().SnapshotRecords())
                        .ok());
         SX_REQUIRE(std::filesystem::exists(report_path));
@@ -283,6 +296,23 @@ int main() {
     }
     SX_REQUIRE(checked_named_args);
     SX_REQUIRE(checked_ord_args);
+
+    // 6.5 The delay IAT is patched eagerly, not left to the Windows delay-load
+    //     helper: the call goes through the stub thunk and records its arguments.
+    using DelayProbeFn = uint64_t (*)();
+    auto delay_probe = reinterpret_cast<DelayProbeFn>(mapped.GetExportAddress("ProbeDelayLoadStub"));
+    SX_REQUIRE(delay_probe != nullptr);
+    SX_REQUIRE(delay_probe() == 0x55AA1234ull);
+    bool saw_delay_hit = false;
+    for (const auto& rec : mapped.Stubs().SnapshotRecords()) {
+        if (ToLower(rec.dll_name) == "xdelayload_probe.dll") {
+            SX_REQUIRE(rec.hit_count == 1);
+            SX_REQUIRE(rec.last_args[0] == 0x1ull);
+            SX_REQUIRE(rec.last_args[3] == 0x4ull);
+            saw_delay_hit = true;
+        }
+    }
+    SX_REQUIRE(saw_delay_hit);
 
     // 7. Verify Emulator::BootPackage with in_process=true runs ScarlettGuestMain cleanly.
     blackwall::EmulatorConfig cfg;
