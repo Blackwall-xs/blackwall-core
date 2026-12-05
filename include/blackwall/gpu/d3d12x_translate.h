@@ -246,4 +246,105 @@ struct RoleMap {
 RoleMap<DeviceRole> ResolveDeviceRoles(const std::vector<RoleAnchor<DeviceRole>>& anchors);
 RoleMap<QueueRole> ResolveQueueRoles(const std::vector<RoleAnchor<QueueRole>>& anchors);
 
+// ---------------------------------------------------------------------------
+// 2. Device creation
+// ---------------------------------------------------------------------------
+
+// The title's creation request, by role: the fields a GDK title fills in before
+// it calls the console creation entry point.
+struct ConsoleDeviceRequest {
+    std::uint32_t version = 0;
+    std::uint32_t process_debug_flags = 0;
+    std::uint32_t graphics_queue_ring_bytes = 0;
+    std::uint32_t graphics_scratch_bytes = 0;
+    std::uint32_t compute_scratch_bytes = 0;
+    bool prefer_warp = false;
+};
+
+// The features the runner asks the host for, in the order it asks for them.
+enum class HostFeatureLevel : std::uint8_t { Level12_1, Level12_0, Level11_1, Level11_0 };
+
+std::string_view HostFeatureLevelName(HostFeatureLevel level);
+
+struct PcDevicePlan {
+    bool enable_debug_layer = false;
+    // Set when the title asked for the software adapter.
+    bool prefer_warp_adapter = false;
+    // The runner always keeps the software adapter as the last resort: a host
+    // without a usable graphics adapter still has to boot.
+    bool fall_back_to_warp = true;
+    std::vector<HostFeatureLevel> feature_levels;
+    // The console sizes the title named. The PC has no queue ring and no
+    // scratch memory, so they are carried for the log and never applied.
+    std::uint32_t console_ring_bytes = 0;
+    std::uint32_t console_graphics_scratch_bytes = 0;
+    std::uint32_t console_compute_scratch_bytes = 0;
+    // Set when the request asks for something the host cannot express.
+    std::vector<std::string> notes;
+};
+
+PcDevicePlan TranslateDeviceCreation(const ConsoleDeviceRequest& request);
+
+// ---------------------------------------------------------------------------
+// 3. Command queue operations
+// ---------------------------------------------------------------------------
+
+enum class QueueKind : std::uint8_t { Direct, Compute, Copy };
+std::string_view QueueKindName(QueueKind kind);
+
+// A fence is identified by the title's own object, and its values are the
+// title's. The translation never renumbers either: a title compares the values
+// it assigned (E3 section 5, rule 2).
+struct FenceOp {
+    std::uint64_t fence_id = 0;
+    std::uint64_t value = 0;
+    bool has_flush_word = false;
+    std::uint32_t flush_word = 0;
+};
+
+struct PcFenceOp {
+    bool forward = false;
+    std::uint64_t fence_id = 0;
+    std::uint64_t value = 0;
+    // The console's cache-flush word. The PC runtime does its own visibility
+    // work at submission, so the word is carried, logged and not acted on.
+    bool flush_word_ignored = false;
+    std::string diagnostic;
+};
+
+// The fences the runner handed out. A signal or a wait naming a fence outside
+// this set is a defect in the shim, not a title behaviour, and dropping it
+// would hang the title, so the translation refuses it loudly.
+class FenceRegistry {
+public:
+    void Track(std::uint64_t fence_id);
+    bool Tracks(std::uint64_t fence_id) const;
+    std::size_t size() const { return tracked_.size(); }
+
+private:
+    std::map<std::uint64_t, bool> tracked_;
+};
+
+PcFenceOp TranslateSignal(const FenceOp& op, const FenceRegistry& fences);
+PcFenceOp TranslateWait(const FenceOp& op, const FenceRegistry& fences);
+
+struct Submission {
+    std::size_t list_count = 0;
+    bool has_extra_words = false;
+    std::uint32_t extra_word_0 = 0;
+    std::uint32_t extra_word_1 = 0;
+};
+
+struct PcSubmission {
+    bool forward = false;
+    std::size_t list_count = 0;
+    // The console submission variant carries words after the count and the
+    // array. They are logged and not acted on until a log shows the title
+    // depending on them (E3 section 4.2).
+    bool extra_words_logged = false;
+    std::string diagnostic;
+};
+
+PcSubmission TranslateExecuteCommandLists(const Submission& submission);
+
 }  // namespace blackwall::gpu::d3d12x

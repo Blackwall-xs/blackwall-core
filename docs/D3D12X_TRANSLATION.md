@@ -51,3 +51,26 @@ The trailing segment is the honest weak spot: the roles after the last anchor
 rest on the last confirmed offset. The map says so
 (`trailing_segment_unconfirmed`), and each role is confirmed the first time it
 is called, because the proxy knows which role it was reached as.
+
+## 3. Device creation
+
+| Console request (role) | Host decision |
+|---|---|
+| Debug flag in the process debug flags | The debug layer is enabled; the instrumented flag has no host equivalent and produces a note |
+| The title asked for the software adapter | The software adapter is preferred for the device |
+| The title did not | A hardware adapter is chosen first, and the software adapter stays as the last resort: a host without a usable adapter still has to boot |
+| Feature level | `12_0`, then `11_0`. `12_1` is not requested: asking for it on a host without it fails the whole creation instead of the feature |
+| Queue ring size, graphics and compute scratch sizes | Recorded and never applied. The host owns its ring and its scratch memory, and inventing an equivalent would put a console number into a host allocation |
+| SDK version | Names which role baseline applies; zero means the unversioned baseline, and that is a note |
+
+## 4. Command queue
+
+| Console call | Translation |
+|---|---|
+| `ExecuteCommandLists(count, lists)` | Forwarded unchanged |
+| The console submission variant with words after the count and the array | Count and array are forwarded; the extra words are logged and not acted on, until a log shows the title depending on them (E3 section 4.2) |
+| `Signal(fence, value)` | Forwarded; the fence identity and the value are the title's and are never renumbered |
+| `SignalX(fence, value, flush)` | The documented signal, with the flush word carried, logged and not acted on: the host runtime does its own visibility work at submission |
+| `Wait(fence, value)` | Forwarded, same identity and value |
+| A signal or wait naming a fence the runner never handed out | Forwarded, and reported: dropping it would turn a shim defect into a stall |
+| A submission with no lists | Dropped, with a diagnostic |

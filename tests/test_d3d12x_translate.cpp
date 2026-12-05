@@ -130,6 +130,106 @@ void TestEveryRoleHasAName() {
     }
 }
 
+// --- 2. Device creation ---------------------------------------------------
+
+void TestDeviceCreationTranslation() {
+    ConsoleDeviceRequest request;
+    request.version = 0x20004;
+    request.process_debug_flags = 0x1;
+    request.graphics_queue_ring_bytes = 0x200000;
+    request.graphics_scratch_bytes = 0x100000;
+    request.compute_scratch_bytes = 0x80000;
+    request.prefer_warp = true;
+
+    const PcDevicePlan plan = TranslateDeviceCreation(request);
+    SX_REQUIRE(plan.enable_debug_layer);
+    SX_REQUIRE(plan.prefer_warp_adapter);
+    SX_REQUIRE(plan.fall_back_to_warp);
+    SX_REQUIRE(plan.feature_levels.size() == 2);
+    SX_REQUIRE(plan.feature_levels[0] == HostFeatureLevel::Level12_0);
+    SX_REQUIRE(plan.feature_levels[1] == HostFeatureLevel::Level11_0);
+    // The console sizes are carried for the log and never applied.
+    SX_REQUIRE(plan.console_ring_bytes == 0x200000);
+    SX_REQUIRE(plan.console_graphics_scratch_bytes == 0x100000);
+    SX_REQUIRE(plan.console_compute_scratch_bytes == 0x80000);
+    SX_REQUIRE(plan.notes.size() == 2);
+}
+
+void TestDeviceCreationWithoutDebugFlags() {
+    ConsoleDeviceRequest request;
+    request.version = 0x20001;
+    request.process_debug_flags = 0x2;  // instrumented only
+    const PcDevicePlan plan = TranslateDeviceCreation(request);
+    SX_REQUIRE(!plan.enable_debug_layer);
+    SX_REQUIRE(!plan.prefer_warp_adapter);
+    SX_REQUIRE(plan.notes.size() == 1);
+    SX_REQUIRE(plan.notes[0].find("instrumented") != std::string::npos);
+
+    const PcDevicePlan bare = TranslateDeviceCreation(ConsoleDeviceRequest{});
+    SX_REQUIRE(bare.notes.size() == 1);
+    SX_REQUIRE(bare.notes[0].find("no SDK version") != std::string::npos);
+}
+
+// --- 3. Queue operations --------------------------------------------------
+
+void TestFenceTranslationPreservesIdentityAndValue() {
+    FenceRegistry fences;
+    fences.Track(1);
+    SX_REQUIRE(fences.Tracks(1));
+    SX_REQUIRE(!fences.Tracks(2));
+    SX_REQUIRE(fences.size() == 1);
+
+    FenceOp op;
+    op.fence_id = 1;
+    op.value = 42;
+    op.has_flush_word = true;
+    op.flush_word = 0x3;
+
+    const PcFenceOp signal = TranslateSignal(op, fences);
+    SX_REQUIRE(signal.forward);
+    SX_REQUIRE(signal.fence_id == 1);
+    SX_REQUIRE(signal.value == 42);
+    SX_REQUIRE(signal.flush_word_ignored);
+    SX_REQUIRE(signal.diagnostic.empty());
+
+    const PcFenceOp wait = TranslateWait(op, fences);
+    SX_REQUIRE(wait.forward);
+    SX_REQUIRE(wait.value == 42);
+    SX_REQUIRE(!wait.flush_word_ignored);
+    SX_REQUIRE(wait.diagnostic.empty());
+
+    // A fence the runner never handed out is reported, and still forwarded:
+    // dropping it would turn a shim defect into a stall.
+    op.fence_id = 9;
+    const PcFenceOp unknown = TranslateSignal(op, fences);
+    SX_REQUIRE(unknown.forward);
+    SX_REQUIRE(!unknown.diagnostic.empty());
+}
+
+void TestSubmissionTranslation() {
+    Submission empty;
+    const PcSubmission dropped = TranslateExecuteCommandLists(empty);
+    SX_REQUIRE(!dropped.forward);
+    SX_REQUIRE(!dropped.diagnostic.empty());
+
+    Submission plain;
+    plain.list_count = 2;
+    const PcSubmission forwarded = TranslateExecuteCommandLists(plain);
+    SX_REQUIRE(forwarded.forward);
+    SX_REQUIRE(forwarded.list_count == 2);
+    SX_REQUIRE(!forwarded.extra_words_logged);
+    SX_REQUIRE(forwarded.diagnostic.empty());
+
+    Submission variant;
+    variant.list_count = 3;
+    variant.has_extra_words = true;
+    variant.extra_word_0 = 1;
+    const PcSubmission console = TranslateExecuteCommandLists(variant);
+    SX_REQUIRE(console.forward);
+    SX_REQUIRE(console.extra_words_logged);
+    SX_REQUIRE(console.diagnostic.find("logged") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -140,6 +240,10 @@ int main() {
     TestDeviceRoleMapReportsAnAnchorBelowTheBaseline();
     TestQueueRoleMap();
     TestEveryRoleHasAName();
+    TestDeviceCreationTranslation();
+    TestDeviceCreationWithoutDebugFlags();
+    TestFenceTranslationPreservesIdentityAndValue();
+    TestSubmissionTranslation();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;
