@@ -136,6 +136,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         map_opts.force_relocate = config_.force_relocate;
         map_opts.auto_stub_missing = true;
         map_opts.shim_directory = shim_dir;
+        map_opts.import_routing = config_.import_routing;
 
         Status map_st = image.MapFile(report.executable_path, redirects_, hle_registry, map_opts);
         if (!map_st.ok()) {
@@ -147,6 +148,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                   << ", relocs=" << image.RelocationsApplied()
                   << ", imports=" << image.Resolutions().size()
                   << ", stubs=" << image.Stubs().StubCount() << ")" << std::endl;
+        if (config_.import_routing) {
+            const ImportRoutingSummary routing = image.RoutingSummary();
+            std::cout << "[Blackwall][loader] Routing: replacement=" << routing.replacement
+                      << ", title_dll=" << routing.title_dll
+                      << ", windows_dll=" << routing.windows_dll
+                      << ", logged_stub=" << routing.logged_stub << std::endl;
+        }
         if (image.Stubs().StubCount() > 0) {
             for (const auto& res : image.Resolutions()) {
                 if (res.kind == ImportResolutionKind::StubThunk) {

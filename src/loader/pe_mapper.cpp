@@ -217,6 +217,31 @@ DWORD SectionCharsToPageProtect(uint32_t ch) {
 
 }  // namespace
 
+namespace {
+
+// True when a stock Windows x64 host can resolve the module name. The probe
+// loads it as a data file, so no host DllMain runs during classification.
+bool HostModuleResolvable(const std::string& module_name) {
+#if defined(_WIN32)
+    if (module_name.empty()) {
+        return false;
+    }
+    const std::string host_name = ResolveApiSetDll(module_name);
+    HMODULE mod = LoadLibraryExA(host_name.c_str(), nullptr,
+                                 LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if (!mod) {
+        return false;
+    }
+    FreeLibrary(mod);
+    return true;
+#else
+    (void)module_name;
+    return false;
+#endif
+}
+
+}  // namespace
+
 std::string ResolveApiSetDll(const std::string& dll_name) {
     const std::string lower = ToLowerAscii(dll_name);
     if (StartsWith(lower, "api-ms-win-crt-")) {
@@ -321,6 +346,15 @@ void MappedPeImage::Unmap() {
     is_dll_ = false;
     dll_attached_ = false;
     resolutions_.clear();
+    router_ = ImportRouter{};
+}
+
+ImportRoutingSummary MappedPeImage::RoutingSummary() const noexcept {
+    ImportRoutingSummary summary;
+    for (const auto& resolution : resolutions_) {
+        summary.Count(resolution.bucket);
+    }
+    return summary;
 }
 
 Status MappedPeImage::MapFile(const std::string& pe_path,
@@ -488,13 +522,17 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         }
     }
 
-    // 4. Resolve Import Address Table (IAT):
-    //    Order: HleSymbolRegistry -> redirected/API-set host DLL -> x86-64 StubThunkTable.
+    // 4. Resolve the import address table.
+    //    Order: HleSymbolRegistry -> redirected/API-set host DLL -> x86-64
+    //    StubThunkTable. With PeMapOptions::import_routing on, the ordered E1
+    //    routing table decides the bucket of every import first; with the switch
+    //    off the resolution order above is unchanged and no table is built.
     if (!options.shim_directory.empty()) {
         GuestShimDirectory() = options.shim_directory;
     }
     stubs_.SetVerboseLogging(options.verbose_stub_logging);
     std::unordered_map<std::string, HMODULE> module_cache;
+    std::unordered_map<std::string, bool> host_probe_cache;
 
     auto load_target_module = [&](const std::string& target_dll, bool is_hle) -> HMODULE {
         const std::string key = ToLowerAscii(target_dll);
@@ -517,6 +555,153 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         }
         module_cache[key] = mod;
         return mod;
+    };
+
+    // (a) In-process HLE symbol registry, the guest CRT atexit isolation, the
+    //     LoadLibrary* interception and the guest API overrides. Shared by the
+    //     replacement symbol probe and the resolution below.
+    auto lookup_replacement = [&](const std::string& guest_dll, const std::string& target_dll,
+                                  const std::string& sym_name, bool by_ordinal,
+                                  uint16_t ordinal) -> void* {
+        void* resolved = by_ordinal ? hle_registry.LookupOrdinal(guest_dll, ordinal)
+                                    : hle_registry.LookupSymbol(guest_dll, sym_name);
+        if (!resolved && ToLowerAscii(target_dll) != ToLowerAscii(guest_dll)) {
+            resolved = by_ordinal ? hle_registry.LookupOrdinal(target_dll, ordinal)
+                                  : hle_registry.LookupSymbol(target_dll, sym_name);
+        }
+        if (!resolved && !by_ordinal) {
+            const std::string target_lower = ToLowerAscii(target_dll);
+            if ((target_lower == "ucrtbase.dll" || target_lower == "msvcrt.dll") &&
+                (sym_name == "_crt_atexit" || sym_name == "atexit" ||
+                 sym_name == "_crt_at_quick_exit")) {
+                resolved = reinterpret_cast<void*>(&GuestIsolatedAtExit);
+            } else if (!options.shim_directory.empty() &&
+                       (target_lower == "kernel32.dll" || target_lower == "kernelbase.dll")) {
+                if (sym_name == "LoadLibraryExA") {
+                    resolved = reinterpret_cast<void*>(&GuestLoadLibraryExA);
+                } else if (sym_name == "LoadLibraryA") {
+                    resolved = reinterpret_cast<void*>(&GuestLoadLibraryA);
+                } else if (sym_name == "LoadLibraryExW") {
+                    resolved = reinterpret_cast<void*>(&GuestLoadLibraryExW);
+                } else if (sym_name == "LoadLibraryW") {
+                    resolved = reinterpret_cast<void*>(&GuestLoadLibraryW);
+                }
+            }
+        }
+        if (!resolved) {
+            const std::string target_lower = ToLowerAscii(target_dll);
+            if (void* replacement =
+                    by_ordinal
+                        ? hle::LookupOverride(target_lower, std::string(), true, ordinal)
+                        : guest::LookupImportOverride(target_lower, sym_name)) {
+                resolved = replacement;
+            }
+        }
+        return resolved;
+    };
+
+    if (options.import_routing) {
+        router_ = ImportRouter{};
+        router_.SetShimDirectory(options.shim_directory);
+        redirects.ForEachRedirect(
+            [&](const std::string& guest_dll, const std::string& host_dll, bool is_hle) {
+                if (is_hle) {
+                    router_.RegisterReplacementModule(guest_dll);
+                    router_.RegisterReplacementModule(host_dll);
+                }
+            });
+        router_.SetHostModuleProbe([&](const std::string& module) {
+            auto it = host_probe_cache.find(module);
+            if (it != host_probe_cache.end()) {
+                return it->second;
+            }
+            const bool available = HostModuleResolvable(module);
+            host_probe_cache.emplace(module, available);
+            return available;
+        });
+        router_.SetReplacementSymbolProbe(
+            [&](const std::string& module, const std::string& symbol, bool by_ordinal,
+                uint16_t ordinal) {
+                return lookup_replacement(module, module, symbol, by_ordinal, ordinal) != nullptr;
+            });
+    }
+
+    // Resolves one thunk, records the route of the import, and patches the IAT
+    // slot. The recorded bucket follows what actually happened, so the table can
+    // never claim a replacement that fell through to the host or a stub.
+    auto resolve_thunk = [&](const std::string& guest_dll, const std::string& target_dll,
+                             bool is_hle, const std::string& sym_name, bool by_ordinal,
+                             uint16_t ordinal, IMAGE_THUNK_DATA64* iat_slot) -> Status {
+        PeImportResolution res;
+        res.dll_name = guest_dll;
+        res.target_dll = target_dll;
+        res.symbol_name = sym_name;
+        res.ordinal = ordinal;
+        res.by_ordinal = by_ordinal;
+
+        // With routing off the only buckets main's order can reach are a
+        // replacement or a host DLL; the stub fallback follows below.
+        ImportBucket bucket = ImportBucket::WindowsDll;
+        if (options.import_routing) {
+            bucket = router_.Classify(guest_dll, sym_name, by_ordinal, ordinal).bucket;
+        }
+        res.bucket = bucket;
+
+        void* resolved = nullptr;
+        if (bucket == ImportBucket::Replacement || bucket == ImportBucket::WindowsDll) {
+            resolved = lookup_replacement(guest_dll, target_dll, sym_name, by_ordinal, ordinal);
+            if (resolved) {
+                res.kind = ImportResolutionKind::HleRegistry;
+            }
+        }
+        if (!resolved &&
+            (bucket == ImportBucket::Replacement || bucket == ImportBucket::WindowsDll)) {
+            HMODULE mod = load_target_module(target_dll, is_hle);
+            if (mod) {
+                FARPROC proc = by_ordinal
+                                   ? GetProcAddress(mod, MAKEINTRESOURCEA(ordinal))
+                                   : GetProcAddress(mod, sym_name.c_str());
+                if (proc) {
+                    resolved = reinterpret_cast<void*>(proc);
+                    res.kind = ImportResolutionKind::HostDll;
+                }
+            }
+        }
+
+        if (resolved) {
+            iat_slot->u1.Function = reinterpret_cast<ULONGLONG>(resolved);
+            res.resolved_address = reinterpret_cast<uint64_t>(resolved);
+        } else {
+            if (!options.auto_stub_missing) {
+                return Status::Error(StatusCode::NotFound,
+                                     "Unresolved import: " + guest_dll + "!" +
+                                         (by_ordinal ? ("#" + std::to_string(ordinal))
+                                                     : sym_name));
+            }
+            uint32_t stub_id = 0;
+            Status st = stubs_.AllocateStub(guest_dll, sym_name, by_ordinal, ordinal,
+                                            options.default_stub_return, resolved, &stub_id);
+            if (!st.ok()) {
+                return st;
+            }
+            res.kind = ImportResolutionKind::StubThunk;
+            res.stub_id = stub_id;
+            iat_slot->u1.Function = reinterpret_cast<ULONGLONG>(resolved);
+            res.resolved_address = reinterpret_cast<uint64_t>(resolved);
+        }
+
+        if (res.kind == ImportResolutionKind::HleRegistry) {
+            res.bucket = ImportBucket::Replacement;
+        } else if (res.kind == ImportResolutionKind::StubThunk) {
+            res.bucket = ImportBucket::LoggedStub;
+        } else if (res.kind == ImportResolutionKind::HostDll) {
+            res.bucket = (router_.IsReplacementModule(guest_dll) ||
+                          router_.IsReplacementModule(target_dll))
+                             ? ImportBucket::Replacement
+                             : ImportBucket::WindowsDll;
+        }
+        resolutions_.push_back(std::move(res));
+        return Status::Ok();
     };
 
     if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
@@ -551,106 +736,12 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                         sym_name = reinterpret_cast<const char*>(ibn->Name);
                     }
 
-                    PeImportResolution res;
-                    res.dll_name = guest_dll;
-                    res.target_dll = target_dll;
-                    res.symbol_name = sym_name;
-                    res.ordinal = ordinal;
-                    res.by_ordinal = by_ordinal;
-
-                    // (a) Check explicit in-process HLE symbol registry first.
-                    void* resolved = by_ordinal ? hle_registry.LookupOrdinal(guest_dll, ordinal)
-                                                : hle_registry.LookupSymbol(guest_dll, sym_name);
-                    if (!resolved && ToLowerAscii(target_dll) != ToLowerAscii(guest_dll)) {
-                        resolved = by_ordinal ? hle_registry.LookupOrdinal(target_dll, ordinal)
-                                              : hle_registry.LookupSymbol(target_dll, sym_name);
+                    Status st = resolve_thunk(guest_dll, target_dll, is_hle, sym_name, by_ordinal,
+                                              ordinal, iat_thunk);
+                    if (!st.ok()) {
+                        Unmap();
+                        return st;
                     }
-                    if (resolved) {
-                        res.kind = ImportResolutionKind::HleRegistry;
-                    }
-
-                    // (a.5) Isolate guest CRT atexit registrations and intercept dynamic
-                    // LoadLibrary* calls so LOAD_LIBRARY_SEARCH_SYSTEM32 for xgameruntime.dll
-                    // resolves to Blackwall's shim directory.
-                    if (!resolved && !by_ordinal) {
-                        const std::string target_lower = ToLowerAscii(target_dll);
-                        if ((target_lower == "ucrtbase.dll" || target_lower == "msvcrt.dll") &&
-                            (sym_name == "_crt_atexit" || sym_name == "atexit" ||
-                             sym_name == "_crt_at_quick_exit")) {
-                            resolved = reinterpret_cast<void*>(&GuestIsolatedAtExit);
-                            res.kind = ImportResolutionKind::HleRegistry;
-                        } else if (!options.shim_directory.empty() &&
-                                   (target_lower == "kernel32.dll" ||
-                                    target_lower == "kernelbase.dll")) {
-                            if (sym_name == "LoadLibraryExA") {
-                                resolved = reinterpret_cast<void*>(&GuestLoadLibraryExA);
-                                res.kind = ImportResolutionKind::HleRegistry;
-                            } else if (sym_name == "LoadLibraryA") {
-                                resolved = reinterpret_cast<void*>(&GuestLoadLibraryA);
-                                res.kind = ImportResolutionKind::HleRegistry;
-                            } else if (sym_name == "LoadLibraryExW") {
-                                resolved = reinterpret_cast<void*>(&GuestLoadLibraryExW);
-                                res.kind = ImportResolutionKind::HleRegistry;
-                            } else if (sym_name == "LoadLibraryW") {
-                                resolved = reinterpret_cast<void*>(&GuestLoadLibraryW);
-                                res.kind = ImportResolutionKind::HleRegistry;
-                            }
-                        }
-                    }
-
-                    // (a.6) Module queries the OS loader cannot answer for a mapped image,
-                    // and the guest API emulation (the virtual drives, the offline
-                    // network, the console's identity and the GUID calls).
-                    if (!resolved) {
-                        const std::string target_lower = ToLowerAscii(target_dll);
-                        if (void* replacement = by_ordinal
-                                                  ? hle::LookupOverride(target_lower, std::string(),
-                                                                         true, ordinal)
-                                                  : guest::LookupImportOverride(target_lower,
-                                                                                sym_name)) {
-                            resolved = replacement;
-                            res.kind = ImportResolutionKind::HleRegistry;
-                        }
-                    }
-
-                    // (b) Check host / HLE shim DLL via LoadLibrary + GetProcAddress.
-                    if (!resolved) {
-                        HMODULE mod = load_target_module(target_dll, is_hle);
-                        if (mod) {
-                            FARPROC proc = by_ordinal
-                                               ? GetProcAddress(mod, MAKEINTRESOURCEA(ordinal))
-                                               : GetProcAddress(mod, sym_name.c_str());
-                            if (proc) {
-                                resolved = reinterpret_cast<void*>(proc);
-                                res.kind = ImportResolutionKind::HostDll;
-                            }
-                        }
-                    }
-
-                    // (c) Fallback to dynamically generated x86-64 stub thunk.
-                    if (!resolved) {
-                        if (!options.auto_stub_missing) {
-                            Unmap();
-                            return Status::Error(
-                                StatusCode::NotFound,
-                                "Unresolved import: " + guest_dll + "!" +
-                                    (by_ordinal ? ("#" + std::to_string(ordinal)) : sym_name));
-                        }
-                        uint32_t stub_id = 0;
-                        Status st = stubs_.AllocateStub(guest_dll, sym_name, by_ordinal, ordinal,
-                                                        options.default_stub_return, resolved,
-                                                        &stub_id);
-                        if (!st.ok()) {
-                            Unmap();
-                            return st;
-                        }
-                        res.kind = ImportResolutionKind::StubThunk;
-                        res.stub_id = stub_id;
-                    }
-
-                    iat_thunk->u1.Function = reinterpret_cast<ULONGLONG>(resolved);
-                    res.resolved_address = reinterpret_cast<uint64_t>(resolved);
-                    resolutions_.push_back(std::move(res));
                 }
             }
         }
@@ -727,6 +818,11 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
             }
         }
     }
+
+    // The routing probes capture mapping-local state (caches, the options and
+    // the HLE registry). Drop them so the router stays safe after MapFile.
+    router_.SetHostModuleProbe(nullptr);
+    router_.SetReplacementSymbolProbe(nullptr);
 
     // 7. For DLL images, invoke DllMain(DLL_PROCESS_ATTACH).
     if (is_dll_ && entry_point_rva_ != 0) {

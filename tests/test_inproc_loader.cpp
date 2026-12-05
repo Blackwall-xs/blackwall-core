@@ -86,6 +86,7 @@ int main() {
     opts.auto_stub_missing = true;
     opts.default_stub_return = 0x55AA1234ull;
     opts.shim_directory = BLACKWALL_BINARY_DIR;
+    opts.import_routing = true;
 
     blackwall::MappedPeImage mapped;
     auto st = mapped.MapFile(probe_dll.string(), redirects, hle_reg, opts);
@@ -123,6 +124,15 @@ int main() {
     SX_REQUIRE(resolved_host_xgr);
     SX_REQUIRE(resolved_stub_named);
     SX_REQUIRE(resolved_stub_ord);
+
+    // 3.5 Import routing table: one bucket per classification rule, with the
+    //     switch on. Bucket semantics are unit-tested by test_import_router.
+    const auto routing = mapped.RoutingSummary();
+    SX_REQUIRE(routing.total() == mapped.Resolutions().size());
+    SX_REQUIRE(routing.replacement > 0);
+    SX_REQUIRE(routing.windows_dll > 0);
+    SX_REQUIRE(routing.logged_stub >= 2);
+    SX_REQUIRE(routing.title_dll == 0);
 
     // 4. Execute relocated global pointer probe.
     using ProbeRelocFn = uint64_t (*)();
