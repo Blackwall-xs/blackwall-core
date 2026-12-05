@@ -177,7 +177,8 @@ own:
 - the descriptor heap and view paths (they are the console descriptor decoders
   and the bindless root signature work, C1 and C2 in the readiness tracker);
 - the shader integration (needs the shim's pipeline creation to take the
-  translator's container, which is where V1 lands).
+  translator's container; V1 landed in plan PR 39, so what is missing is the
+  wiring, not the translator).
 
 ## 9. What this change does not prove
 
@@ -189,9 +190,11 @@ own:
   off, so a run of `main` and a run of this branch with the switch off take the
   same path. The measurement against a control from `main` is owed by the
   change that first turns the switch on.
-- V1 is still open (issue #26). The integration side of the contract is
-  implemented and tested against a container this repository produces; the
-  translator that fills that container is not part of this change.
+- V1 landed on 2026-12-05 (plan PR 39, issue #26), so a translator now fills
+  the container this layer expects. What is added here is the integration side:
+  what a pipeline accepts, and the failures a translator defect produces before
+  the host sees the blob. Nothing yet feeds the shim's pipeline creation from
+  the translator's output, which is the follow-up wiring.
 - The mirror strategy assumes a refresh before every bind. Observing the title's
   own writes to descriptor memory is E4 open question 5 and is not solved here.
 - No real console table was mapped. The resolution rules are exercised against
