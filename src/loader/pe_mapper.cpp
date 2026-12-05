@@ -547,6 +547,7 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     }
     stubs_.SetVerboseLogging(options.verbose_stub_logging);
     std::unordered_map<std::string, HMODULE> module_cache;
+    std::unordered_map<std::string, HMODULE> title_module_cache;
     std::unordered_map<std::string, bool> host_probe_cache;
     delay_load_imports_ = 0;
 
@@ -570,6 +571,32 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
             loaded_modules_.push_back(mod);
         }
         module_cache[key] = mod;
+        return mod;
+    };
+
+    // E1 rule 2: a module that ships side-by-side with the title is loaded from
+    // the package directory, never from the host search path.
+    auto load_title_module = [&](const std::string& target_dll) -> HMODULE {
+        if (options.title_module_directory.empty()) {
+            return nullptr;
+        }
+        const std::string key = ToLowerAscii(target_dll);
+        auto it = title_module_cache.find(key);
+        if (it != title_module_cache.end()) {
+            return it->second;
+        }
+        HMODULE mod = nullptr;
+        std::error_code ec;
+        const auto candidate = std::filesystem::absolute(
+            std::filesystem::path(options.title_module_directory) / key, ec);
+        if (!ec && std::filesystem::exists(candidate, ec) && !ec) {
+            mod = LoadLibraryExA(candidate.string().c_str(), nullptr,
+                                 LOAD_WITH_ALTERED_SEARCH_PATH);
+        }
+        if (mod) {
+            loaded_modules_.push_back(mod);
+        }
+        title_module_cache[key] = mod;
         return mod;
     };
 
@@ -619,6 +646,7 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     if (options.import_routing) {
         router_ = ImportRouter{};
         router_.SetShimDirectory(options.shim_directory);
+        router_.SetTitleModuleDirectory(options.title_module_directory);
         redirects.ForEachRedirect(
             [&](const std::string& guest_dll, const std::string& host_dll, bool is_hle) {
                 if (is_hle) {
@@ -686,6 +714,22 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
             }
         }
 
+        if (!resolved && bucket == ImportBucket::TitleDll) {
+            HMODULE mod = load_title_module(guest_dll);
+            if (!mod && ToLowerAscii(guest_dll) != ToLowerAscii(target_dll)) {
+                mod = load_title_module(target_dll);
+            }
+            if (mod) {
+                FARPROC proc = by_ordinal
+                                   ? GetProcAddress(mod, MAKEINTRESOURCEA(ordinal))
+                                   : GetProcAddress(mod, sym_name.c_str());
+                if (proc) {
+                    resolved = reinterpret_cast<void*>(proc);
+                    res.kind = ImportResolutionKind::TitleDll;
+                }
+            }
+        }
+
         if (resolved) {
             iat_slot->u1.Function = reinterpret_cast<ULONGLONG>(resolved);
             res.resolved_address = reinterpret_cast<uint64_t>(resolved);
@@ -712,6 +756,8 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
             res.bucket = ImportBucket::Replacement;
         } else if (res.kind == ImportResolutionKind::StubThunk) {
             res.bucket = ImportBucket::LoggedStub;
+        } else if (res.kind == ImportResolutionKind::TitleDll) {
+            res.bucket = ImportBucket::TitleDll;
         } else if (res.kind == ImportResolutionKind::HostDll) {
             res.bucket = (router_.IsReplacementModule(guest_dll) ||
                           router_.IsReplacementModule(target_dll))

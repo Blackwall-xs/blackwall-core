@@ -136,6 +136,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         map_opts.force_relocate = config_.force_relocate;
         map_opts.auto_stub_missing = true;
         map_opts.shim_directory = shim_dir;
+        map_opts.title_module_directory = abs_pkg_dir;
         map_opts.import_routing = config_.import_routing;
 
         Status map_st = image.MapFile(report.executable_path, redirects_, hle_registry, map_opts);

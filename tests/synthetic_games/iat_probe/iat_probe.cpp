@@ -17,6 +17,9 @@ __declspec(dllimport) uint64_t XTelemetryRecord(uint64_t a, uint64_t b, uint64_t
 // Delay-loaded from xdelayload_probe.dll, which is never shipped: the loader
 // must resolve the delay IAT through the routing table like a static import.
 __declspec(dllimport) uint64_t XDelayedTelemetry(uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+
+// Imported from xtitleside.dll, which ships inside the title package.
+__declspec(dllimport) uint64_t XTitleSideValue();
 }
 
 namespace {
@@ -72,6 +75,10 @@ __declspec(dllexport) uint64_t ProbeMissingNamedStub() {
 
 __declspec(dllexport) uint64_t ProbeMissingOrdinalStub() {
     return XTelemetryRecord(0xAAAAull, 0xBBBBull, 0xCCCCull, 0xDDDDull);
+}
+
+__declspec(dllexport) uint64_t ProbeTitleDllImport() {
+    return XTitleSideValue();
 }
 
 // Exported, not called from the guest main: the delay IAT is resolved only

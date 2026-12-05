@@ -15,6 +15,7 @@ namespace blackwall {
 enum class ImportResolutionKind {
     HleRegistry,
     HostDll,
+    TitleDll,
     StubThunk,
 };
 
@@ -62,6 +63,9 @@ struct PeMapOptions {
     bool run_tls_callbacks = true;
     bool verbose_stub_logging = false;
     std::string shim_directory;
+    // Title package directory. DLLs that ship side-by-side with the title are
+    // loaded from here (E1 rule 2) instead of from the host search path.
+    std::string title_module_directory;
 };
 
 // Maps a PE32+ (x86-64) image directly into the current process, applies base

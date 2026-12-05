@@ -86,6 +86,7 @@ int main() {
     opts.auto_stub_missing = true;
     opts.default_stub_return = 0x55AA1234ull;
     opts.shim_directory = BLACKWALL_BINARY_DIR;
+    opts.title_module_directory = probe_dir.string();
     opts.import_routing = true;
 
     blackwall::MappedPeImage mapped;
@@ -132,7 +133,7 @@ int main() {
     SX_REQUIRE(routing.replacement > 0);
     SX_REQUIRE(routing.windows_dll > 0);
     SX_REQUIRE(routing.logged_stub >= 2);
-    SX_REQUIRE(routing.title_dll == 0);
+    SX_REQUIRE(routing.title_dll >= 1);
     SX_REQUIRE(mapped.DelayLoadImportCount() >= 1);
     bool saw_delay_stub = false;
     for (const auto& r : mapped.Resolutions()) {
@@ -296,6 +297,22 @@ int main() {
     }
     SX_REQUIRE(checked_named_args);
     SX_REQUIRE(checked_ord_args);
+
+    // The side-by-side module resolves from the package directory, not the host.
+    bool saw_title_dll = false;
+    for (const auto& r : mapped.Resolutions()) {
+        if (ToLower(r.dll_name) == "xtitleside.dll") {
+            SX_REQUIRE(r.kind == blackwall::ImportResolutionKind::TitleDll);
+            SX_REQUIRE(r.bucket == blackwall::ImportBucket::TitleDll);
+            saw_title_dll = true;
+        }
+    }
+    SX_REQUIRE(saw_title_dll);
+    using TitleSideFn = uint64_t (*)();
+    auto title_side =
+        reinterpret_cast<TitleSideFn>(mapped.GetExportAddress("ProbeTitleDllImport"));
+    SX_REQUIRE(title_side != nullptr);
+    SX_REQUIRE(title_side() == 0xB1AC0DEull);
 
     // 6.5 The delay IAT is patched eagerly, not left to the Windows delay-load
     //     helper: the call goes through the stub thunk and records its arguments.
