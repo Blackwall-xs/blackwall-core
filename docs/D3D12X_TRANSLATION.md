@@ -193,8 +193,14 @@ own:
 - V1 landed on 2026-12-05 (plan PR 39, issue #26), so a translator now fills
   the container this layer expects. What is added here is the integration side:
   what a pipeline accepts, and the failures a translator defect produces before
-  the host sees the blob. Nothing yet feeds the shim's pipeline creation from
-  the translator's output, which is the follow-up wiring.
+  the host sees the blob.
+- The checks have not been run against the output of plan PR 39. Every container
+  they saw was built by this repository's own helper in
+  `tests/test_d3d12x_translate.cpp`, so what is proven is that a well-formed
+  container of the expected shape is accepted and that malformed blobs are
+  refused. Whether a real translation from V1 passes the same checks is
+  unmeasured. Nothing yet feeds the shim's pipeline creation from the
+  translator's output, which is the follow-up wiring tracked on plan issue #32.
 - The mirror strategy assumes a refresh before every bind. Observing the title's
   own writes to descriptor memory is E4 open question 5 and is not solved here.
 - No real console table was mapped. The resolution rules are exercised against
