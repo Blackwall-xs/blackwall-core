@@ -154,6 +154,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         map_opts.force_relocate = config_.force_relocate;
         map_opts.auto_stub_missing = true;
         map_opts.shim_directory = shim_dir;
+        map_opts.title_module_directory = abs_pkg_dir;
+        map_opts.import_routing = config_.import_routing;
 
         Status map_st = image.MapFile(report.executable_path, redirects_, hle_registry, map_opts);
         if (!map_st.ok()) {
@@ -165,6 +167,14 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                   << ", relocs=" << image.RelocationsApplied()
                   << ", imports=" << image.Resolutions().size()
                   << ", stubs=" << image.Stubs().StubCount() << ")" << std::endl;
+        if (config_.import_routing) {
+            const ImportRoutingSummary routing = image.RoutingSummary();
+            std::cout << "[Blackwall][loader] Routing: replacement=" << routing.replacement
+                      << ", title_dll=" << routing.title_dll
+                      << ", windows_dll=" << routing.windows_dll
+                      << ", logged_stub=" << routing.logged_stub
+                      << ", delay_load=" << image.DelayLoadImportCount() << std::endl;
+        }
         if (image.Stubs().StubCount() > 0) {
             for (const auto& res : image.Resolutions()) {
                 if (res.kind == ImportResolutionKind::StubThunk) {
@@ -190,6 +200,20 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             std::cout << "[Blackwall][loader] Entering native PE entry point at "
                       << image.EntryPointAddress() << std::endl;
             call_st = image.CallEntryPoint(exit_code);
+        }
+        if (config_.import_routing && !config_.report_path.empty() &&
+            config_.report_path != "-") {
+            const Status report_st = WriteRunReportJson(config_.report_path,
+                                                        image.RoutingSummary(),
+                                                        image.DelayLoadImportCount(),
+                                                        image.Stubs().SnapshotRecords());
+            if (!report_st.ok()) {
+                std::cerr << "[Blackwall][loader] Run report not written: " << report_st.message
+                          << "\n";
+            } else {
+                std::cout << "[Blackwall][loader] Run report written to " << config_.report_path
+                          << "\n";
+            }
         }
         if (!call_st.ok()) {
             return call_st;

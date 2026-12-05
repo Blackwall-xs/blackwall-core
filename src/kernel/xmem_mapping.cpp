@@ -936,20 +936,20 @@ XMemAdapterClass ClassifyXMemAdapter(const XMemAdapterMemoryInfo& info) noexcept
     if (info.software) {
         return XMemAdapterClass::Software;
     }
+    // Integrated means the adapter is unified with system memory, and only the
+    // D3D12 architecture query proves that. A zero or missing VRAM value says
+    // nothing about uniformity, so it does not imply an integrated adapter.
     if (info.uma) {
         return XMemAdapterClass::Integrated;
     }
-    constexpr uint64_t kIntegratedDedicatedCeiling = 512ull * 1024ull * 1024ull;
-    if (info.dedicated_video_memory == 0) {
-        return XMemAdapterClass::Integrated;
+    // Outside a UMA adapter, dedicated video memory is what separates a card
+    // from an adapter whose class was never observed. Shared system memory is
+    // not a signal: a discrete card on a host with more than twice its VRAM in
+    // RAM is still discrete.
+    if (info.dedicated_video_memory > 0) {
+        return XMemAdapterClass::Discrete;
     }
-    if (info.dedicated_video_memory < kIntegratedDedicatedCeiling) {
-        return XMemAdapterClass::Integrated;
-    }
-    if (info.shared_system_memory > info.dedicated_video_memory * 2ull) {
-        return XMemAdapterClass::Integrated;
-    }
-    return XMemAdapterClass::Discrete;
+    return XMemAdapterClass::Unknown;
 }
 
 XMemHeapPlan SelectXMemHeapPlan(const XMemAdapterMemoryInfo& info) noexcept {
@@ -961,7 +961,6 @@ XMemHeapPlan SelectXMemHeapPlan(const XMemAdapterMemoryInfo& info) noexcept {
             plan.kind = XMemHeapKind::CustomUma;
             plan.needs_staging_copy = false;
             plan.gpu_can_read_identity_pages = true;
-            plan.write_combined = true;
             plan.name = "uma-identity";
             break;
         case XMemAdapterClass::Discrete:
@@ -997,21 +996,30 @@ XMemAdapterMemoryInfo QueryXMemAdapterMemoryInfo() {
     DXGI_ADAPTER_DESC1 best_desc{};
     for (UINT index = 0;; ++index) {
         IDXGIAdapter1* adapter = nullptr;
-        if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) {
+        const HRESULT enum_hr = factory->EnumAdapters1(index, &adapter);
+        if (enum_hr == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        if (FAILED(enum_hr) || !adapter) {
+            // No adapter to query on this index: stop instead of reading
+            // through a pointer that was never set.
+            if (adapter) {
+                adapter->Release();
+            }
             break;
         }
         DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
-            if (!best || desc.DedicatedVideoMemory > best_desc.DedicatedVideoMemory) {
-                if (best) {
-                    best->Release();
-                }
-                best = adapter;
-                best_desc = desc;
-                continue;
+        const bool usable =
+            SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0;
+        if (usable && (!best || desc.DedicatedVideoMemory > best_desc.DedicatedVideoMemory)) {
+            if (best) {
+                best->Release();
             }
+            best = adapter;  // adopted: released once, when the loop is done
+            best_desc = desc;
+            continue;
         }
-        adapter->Release();
+        adapter->Release();  // skipped: released here, never adopted
     }
     if (best) {
         const int needed = WideCharToMultiByte(CP_UTF8, 0, best_desc.Description, -1, nullptr, 0, nullptr, nullptr);
@@ -1022,7 +1030,12 @@ XMemAdapterMemoryInfo QueryXMemAdapterMemoryInfo() {
         info.dedicated_video_memory = static_cast<uint64_t>(best_desc.DedicatedVideoMemory);
         info.shared_system_memory = static_cast<uint64_t>(best_desc.SharedSystemMemory);
         info.software = false;
-        info.uma = info.dedicated_video_memory < 512ull * 1024ull * 1024ull;
+        // The UMA capability comes from D3D12_FEATURE_DATA_ARCHITECTURE, which
+        // D3D12Backend::Initialize queries and exposes as
+        // D3D12AdapterInfo::is_uma. That query is authoritative; DXGI alone
+        // cannot tell a UMA adapter from a small-VRAM card, so this path leaves
+        // `uma` false rather than guessing.
+        info.uma = false;
         best->Release();
     }
     factory->Release();

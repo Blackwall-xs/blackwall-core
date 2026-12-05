@@ -20,19 +20,24 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           python3 - <<'PY'
-          import os, sys
+          import os, re, sys
           body = os.environ.get("PR_BODY", "")
           required = [
               "## PR class",
               "## What this change proves",
               "## What it does not prove",
               "## Local gates",
+              "## Task",
           ]
           missing = [h for h in required if h not in body]
           if missing:
               print("PR description is missing required template sections:", ", ".join(missing))
               sys.exit(1)
-          print("PR template sections verified.")
+          task_section = body.split("## Task", 1)[1].strip()
+          if not re.search(r"(#\d+|no task)", task_section, re.IGNORECASE):
+              print("## Task must reference a GitHub issue (#<number>) or state 'no task' for trivial Class A docs.")
+              sys.exit(1)
+          print("PR template sections and Task issue reference verified.")
           PY
 
       - name: Check added lines for personal paths

@@ -13,6 +13,7 @@ add_library(blackwall_core STATIC
     src/loader/game_config.cpp
     src/loader/pe_loader.cpp
     src/loader/pe_mapper.cpp
+    src/loader/import_router.cpp
     src/loader/guest_modules.cpp
     src/loader/stub_thunk.cpp
     src/loader/package_vfs.cpp
@@ -24,6 +25,7 @@ add_library(blackwall_core STATIC
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/d3d12_backend.cpp
+    src/gpu/d3d12x_translate.cpp
     src/gpu/coherence.cpp
     src/gpu/vulkan_backend.cpp
     src/gpu/vulkan_translate.cpp
@@ -249,6 +251,21 @@ if(WIN32)
         tests/synthetic_games/iat_probe/xtelemetry_missing_stub.c
         tests/synthetic_games/iat_probe/xtelemetry_missing.def
     )
+    blackwall_add_dummy_import_lib(xdelayload_probe
+        tests/synthetic_games/iat_probe/xdelayload_probe_stub.c
+        tests/synthetic_games/iat_probe/xdelayload_probe.def
+    )
+
+    # A real module that ships side-by-side with the title (E1 rule 2).
+    add_library(xtitleside SHARED
+        tests/synthetic_games/iat_probe/xtitleside.cpp
+        tests/synthetic_games/iat_probe/xtitleside.def
+    )
+    set_target_properties(xtitleside PROPERTIES
+        PREFIX ""
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/iat_probe"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/dummy_import_libs"
+    )
 
     add_library(iat_probe SHARED
         tests/synthetic_games/iat_probe/iat_probe.cpp
@@ -258,7 +275,12 @@ if(WIN32)
         xordinal_hle
         xgameoverlay_missing
         xtelemetry_missing
+        xdelayload_probe
+        xtitleside
     )
+    # One delay-load import (never shipped) exercises the delay IAT path.
+    target_link_options(iat_probe PRIVATE "/DELAYLOAD:xdelayload_probe.dll")
+    target_link_libraries(iat_probe PRIVATE delayimp)
     set_target_properties(iat_probe PROPERTIES
         PREFIX ""
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/iat_probe"
@@ -320,11 +342,12 @@ endfunction()
 
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
+blackwall_add_test(test_import_router tests/test_import_router.cpp)
 add_dependencies(test_pe_loader hello_scarlett rt_showcase)
 
 if(WIN32)
     blackwall_add_test(test_inproc_loader tests/test_inproc_loader.cpp)
-    add_dependencies(test_inproc_loader iat_probe xgameruntime)
+    add_dependencies(test_inproc_loader iat_probe xtitleside xgameruntime)
     blackwall_add_test(test_guest_loader tests/test_guest_loader.cpp)
 endif()
 
@@ -354,6 +377,7 @@ target_link_libraries(test_d3d12_frame_pacing PRIVATE d3d12_xs)
 set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
 blackwall_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
 target_link_libraries(test_d3d12_xs_abi PRIVATE d3d12_xs XboxBvhBuilder)
+blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
