@@ -127,6 +127,20 @@ void DllRedirectionTable::ForEachRedirect(
     }
 }
 
+uint32_t DelayLoadFieldToRva(uint32_t attributes, uint32_t field,
+                             uint64_t preferred_image_base) noexcept {
+    if (field == 0) {
+        return 0;
+    }
+    // Bit 0 of Attributes is dlattrRva. When it is clear the descriptor holds
+    // virtual addresses in the image's own address space.
+    if ((attributes & 1u) != 0) {
+        return field;
+    }
+    const uint64_t base = preferred_image_base;
+    return field >= base ? static_cast<uint32_t>(field - base) : field;
+}
+
 bool DllRedirectionTable::Resolve(const std::string& guest_dll,
                                   std::string& out_host_dll,
                                   bool& out_is_hle) const {

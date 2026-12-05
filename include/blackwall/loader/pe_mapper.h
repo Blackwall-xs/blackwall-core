@@ -28,6 +28,7 @@ struct PeImportResolution {
     // The routing table's decision for this import. Filled only when
     // PeMapOptions::import_routing is on; otherwise it follows the kind.
     ImportBucket bucket = ImportBucket::WindowsDll;
+    bool delay_load = false;
     uint64_t resolved_address = 0;
     uint32_t stub_id = 0;
 };
@@ -53,6 +54,10 @@ struct PeMapOptions {
     // four buckets and record it. With the switch off the loader resolves
     // imports exactly as before and keeps no routing table.
     bool import_routing = false;
+    // Resolve the delay-load IAT eagerly through the routing table instead of
+    // leaving it to the Windows delay-load helper. Only taken with
+    // import_routing on.
+    bool resolve_delay_imports = true;
     uint64_t default_stub_return = 0;
     bool run_tls_callbacks = true;
     bool verbose_stub_logging = false;
@@ -101,6 +106,7 @@ public:
     // The routing table of the mapped image and its per-bucket counts.
     const ImportRouter& Router() const noexcept { return router_; }
     ImportRoutingSummary RoutingSummary() const noexcept;
+    size_t DelayLoadImportCount() const noexcept { return delay_load_imports_; }
 
 private:
     uint8_t* mapped_base_ = nullptr;
@@ -116,6 +122,7 @@ private:
     std::vector<void*> loaded_modules_;
     void* loader_state_ = nullptr;  // TLS binding, unwind table and module registration
     ImportRouter router_;
+    size_t delay_load_imports_ = 0;
     std::vector<PeImportResolution> resolutions_;
     StubThunkTable stubs_;
 };

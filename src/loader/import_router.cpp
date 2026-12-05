@@ -202,6 +202,7 @@ ImportRoute ImportRouter::Classify(const std::string& module_name,
 
 Status WriteRunReportJson(const std::string& path,
                           const ImportRoutingSummary& routing,
+                          size_t delay_load_imports,
                           const std::vector<StubCallRecord>& stub_calls) {
     if (path.empty()) {
         return Status::Error(StatusCode::InvalidArgument, "Run report path is empty");
@@ -223,7 +224,8 @@ Status WriteRunReportJson(const std::string& path,
     out << "    \"replacement\": " << routing.replacement << ",\n";
     out << "    \"title_dll\": " << routing.title_dll << ",\n";
     out << "    \"windows_dll\": " << routing.windows_dll << ",\n";
-    out << "    \"logged_stub\": " << routing.logged_stub << "\n";
+    out << "    \"logged_stub\": " << routing.logged_stub << ",\n";
+    out << "    \"delay_load_imports\": " << delay_load_imports << "\n";
     out << "  },\n";
     out << "  \"stub_calls\": [";
     for (size_t i = 0; i < stub_calls.size(); ++i) {

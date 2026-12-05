@@ -64,6 +64,12 @@ private:
     std::unordered_map<std::string, Entry> entries_;
 };
 
+// Converts one field of an IMAGE_DELAYLOAD_DESCRIPTOR to an RVA. Modern
+// descriptors (Attributes bit 0 set) already hold RVAs; older ones hold virtual
+// addresses relative to the preferred image base. Zero fields stay zero.
+uint32_t DelayLoadFieldToRva(uint32_t attributes, uint32_t field,
+                              uint64_t preferred_image_base) noexcept;
+
 Status InspectPeFile(const std::string& pe_path,
                      const DllRedirectionTable& redirects,
                      PeImageInfo& out_info);

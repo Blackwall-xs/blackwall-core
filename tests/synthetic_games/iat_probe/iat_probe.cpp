@@ -13,6 +13,10 @@ __declspec(dllimport) uint64_t XOverlayShowNotice(uint64_t a, uint64_t b, uint64
 
 // Imported by ordinal #42 from xtelemetry_missing.dll (auto-stubbed via x86-64 thunk).
 __declspec(dllimport) uint64_t XTelemetryRecord(uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+
+// Delay-loaded from xdelayload_probe.dll, which is never shipped: the loader
+// must resolve the delay IAT through the routing table like a static import.
+__declspec(dllimport) uint64_t XDelayedTelemetry(uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 }
 
 namespace {
@@ -68,6 +72,12 @@ __declspec(dllexport) uint64_t ProbeMissingNamedStub() {
 
 __declspec(dllexport) uint64_t ProbeMissingOrdinalStub() {
     return XTelemetryRecord(0xAAAAull, 0xBBBBull, 0xCCCCull, 0xDDDDull);
+}
+
+// Exported, not called from the guest main: the delay IAT is resolved only
+// with --import-routing, so an unswitched run must never touch it.
+__declspec(dllexport) uint64_t ProbeDelayLoadStub() {
+    return XDelayedTelemetry(0x1ull, 0x2ull, 0x3ull, 0x4ull);
 }
 
 __declspec(dllexport) int ScarlettGuestMain() {

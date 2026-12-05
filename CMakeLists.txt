@@ -249,6 +249,10 @@ if(WIN32)
         tests/synthetic_games/iat_probe/xtelemetry_missing_stub.c
         tests/synthetic_games/iat_probe/xtelemetry_missing.def
     )
+    blackwall_add_dummy_import_lib(xdelayload_probe
+        tests/synthetic_games/iat_probe/xdelayload_probe_stub.c
+        tests/synthetic_games/iat_probe/xdelayload_probe.def
+    )
 
     add_library(iat_probe SHARED
         tests/synthetic_games/iat_probe/iat_probe.cpp
@@ -258,7 +262,11 @@ if(WIN32)
         xordinal_hle
         xgameoverlay_missing
         xtelemetry_missing
+        xdelayload_probe
     )
+    # One delay-load import (never shipped) exercises the delay IAT path.
+    target_link_options(iat_probe PRIVATE "/DELAYLOAD:xdelayload_probe.dll")
+    target_link_libraries(iat_probe PRIVATE delayimp)
     set_target_properties(iat_probe PROPERTIES
         PREFIX ""
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/iat_probe"

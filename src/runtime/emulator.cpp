@@ -153,7 +153,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             std::cout << "[Blackwall][loader] Routing: replacement=" << routing.replacement
                       << ", title_dll=" << routing.title_dll
                       << ", windows_dll=" << routing.windows_dll
-                      << ", logged_stub=" << routing.logged_stub << std::endl;
+                      << ", logged_stub=" << routing.logged_stub
+                      << ", delay_load=" << image.DelayLoadImportCount() << std::endl;
         }
         if (image.Stubs().StubCount() > 0) {
             for (const auto& res : image.Resolutions()) {
@@ -185,6 +186,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             config_.report_path != "-") {
             const Status report_st = WriteRunReportJson(config_.report_path,
                                                         image.RoutingSummary(),
+                                                        image.DelayLoadImportCount(),
                                                         image.Stubs().SnapshotRecords());
             if (!report_st.ok()) {
                 std::cerr << "[Blackwall][loader] Run report not written: " << report_st.message

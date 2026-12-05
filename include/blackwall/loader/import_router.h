@@ -114,6 +114,7 @@ private:
 // committed, and it carries no import table, image size or module list.
 Status WriteRunReportJson(const std::string& path,
                           const ImportRoutingSummary& routing,
+                          size_t delay_load_imports,
                           const std::vector<StubCallRecord>& stub_calls);
 
 }  // namespace blackwall

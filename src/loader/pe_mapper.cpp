@@ -213,6 +213,20 @@ DWORD SectionCharsToPageProtect(uint32_t ch) {
     if (read) return PAGE_READONLY;
     return PAGE_NOACCESS;
 }
+
+// IMAGE_DELAYLOAD_DESCRIPTOR (ImgDelayDescr). windows.h does not expose it.
+// Field order matters: the module handle sits between the name and the IAT.
+// Attributes bit 0 (dlattrRva) selects RVA-based fields.
+struct ImageDelayLoadDescriptor {
+    uint32_t attributes;
+    uint32_t name;
+    uint32_t module_handle;
+    uint32_t import_address_table;
+    uint32_t import_name_table;
+    uint32_t bound_import_address_table;
+    uint32_t unload_information_table;
+    uint32_t timestamp;
+};
 #endif
 
 }  // namespace
@@ -346,6 +360,7 @@ void MappedPeImage::Unmap() {
     is_dll_ = false;
     dll_attached_ = false;
     resolutions_.clear();
+    delay_load_imports_ = 0;
     router_ = ImportRouter{};
 }
 
@@ -533,6 +548,7 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     stubs_.SetVerboseLogging(options.verbose_stub_logging);
     std::unordered_map<std::string, HMODULE> module_cache;
     std::unordered_map<std::string, bool> host_probe_cache;
+    delay_load_imports_ = 0;
 
     auto load_target_module = [&](const std::string& target_dll, bool is_hle) -> HMODULE {
         const std::string key = ToLowerAscii(target_dll);
@@ -631,13 +647,15 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     // never claim a replacement that fell through to the host or a stub.
     auto resolve_thunk = [&](const std::string& guest_dll, const std::string& target_dll,
                              bool is_hle, const std::string& sym_name, bool by_ordinal,
-                             uint16_t ordinal, IMAGE_THUNK_DATA64* iat_slot) -> Status {
+                             uint16_t ordinal, IMAGE_THUNK_DATA64* iat_slot,
+                             bool delay_load = false) -> Status {
         PeImportResolution res;
         res.dll_name = guest_dll;
         res.target_dll = target_dll;
         res.symbol_name = sym_name;
         res.ordinal = ordinal;
         res.by_ordinal = by_ordinal;
+        res.delay_load = delay_load;
 
         // With routing off the only buckets main's order can reach are a
         // replacement or a host DLL; the stub fallback follows below.
@@ -743,6 +761,95 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                         return st;
                     }
                 }
+            }
+        }
+    }
+
+    // 4.4 Delay-load imports. The delay IAT is resolved eagerly through the
+    //     same routing table, so a lazily loaded Windows DLL or logged stub
+    //     behaves exactly like a static one.
+    if (options.import_routing && options.resolve_delay_imports &&
+        nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) {
+        const auto& delay_dir =
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+        if (delay_dir.VirtualAddress != 0 &&
+            static_cast<size_t>(delay_dir.VirtualAddress) + delay_dir.Size > size_of_image_) {
+            Unmap();
+            return Status::Error(StatusCode::ParseError,
+                                 "Delay-load directory exceeds PE image size");
+        }
+        const uint32_t descriptor_count =
+            delay_dir.VirtualAddress != 0
+                ? delay_dir.Size / static_cast<uint32_t>(sizeof(ImageDelayLoadDescriptor))
+                : 0;
+        for (uint32_t d = 0; d < descriptor_count; ++d) {
+            const auto* desc = reinterpret_cast<const ImageDelayLoadDescriptor*>(
+                mapped_base_ + delay_dir.VirtualAddress + d * sizeof(ImageDelayLoadDescriptor));
+            if (desc->name == 0) {
+                break;
+            }
+            const uint32_t name_rva =
+                DelayLoadFieldToRva(desc->attributes, desc->name, preferred_image_base_);
+            const uint32_t int_rva = DelayLoadFieldToRva(desc->attributes,
+                                                         desc->import_name_table,
+                                                         preferred_image_base_);
+            const uint32_t iat_rva = DelayLoadFieldToRva(
+                desc->attributes, desc->import_address_table, preferred_image_base_);
+            if (name_rva == 0 || name_rva >= size_of_image_ || iat_rva == 0 ||
+                iat_rva >= size_of_image_) {
+                Unmap();
+                return Status::Error(StatusCode::ParseError,
+                                     "Delay-load descriptor field is out of bounds");
+            }
+
+            const std::string guest_dll(reinterpret_cast<const char*>(mapped_base_ + name_rva));
+            std::string target_dll;
+            bool is_hle = false;
+            if (!redirects.Resolve(guest_dll, target_dll, is_hle)) {
+                target_dll = ResolveApiSetDll(guest_dll);
+                is_hle = false;
+            }
+
+            const uint32_t thunk_source = int_rva != 0 ? int_rva : iat_rva;
+            if (thunk_source >= size_of_image_) {
+                Unmap();
+                return Status::Error(StatusCode::ParseError,
+                                     "Delay-load thunk table is out of bounds");
+            }
+            const auto* orig_thunk =
+                reinterpret_cast<const IMAGE_THUNK_DATA64*>(mapped_base_ + thunk_source);
+            auto* iat_thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(mapped_base_ + iat_rva);
+            for (;;) {
+                if (reinterpret_cast<const uint8_t*>(orig_thunk + 1) >
+                        mapped_base_ + size_of_image_ ||
+                    reinterpret_cast<const uint8_t*>(iat_thunk + 1) >
+                        mapped_base_ + size_of_image_) {
+                    Unmap();
+                    return Status::Error(StatusCode::ParseError,
+                                         "Delay-load thunk table is out of bounds");
+                }
+                if (orig_thunk->u1.AddressOfData == 0) {
+                    break;
+                }
+                const bool by_ordinal = IMAGE_SNAP_BY_ORDINAL64(orig_thunk->u1.Ordinal) != 0;
+                uint16_t ordinal = 0;
+                std::string sym_name;
+                if (by_ordinal) {
+                    ordinal = static_cast<uint16_t>(IMAGE_ORDINAL64(orig_thunk->u1.Ordinal));
+                } else {
+                    const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                        mapped_base_ + orig_thunk->u1.AddressOfData);
+                    sym_name = reinterpret_cast<const char*>(ibn->Name);
+                }
+                Status st = resolve_thunk(guest_dll, target_dll, is_hle, sym_name, by_ordinal,
+                                          ordinal, iat_thunk, true);
+                if (!st.ok()) {
+                    Unmap();
+                    return st;
+                }
+                ++delay_load_imports_;
+                ++orig_thunk;
+                ++iat_thunk;
             }
         }
     }
