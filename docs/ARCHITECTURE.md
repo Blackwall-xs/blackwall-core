@@ -8,7 +8,7 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 | :--- | :--- |
 | `include/blackwall/` | Public C ABI headers (`gdk/`, `gpu/`, `audio/`, `input/`, `io/`, `middleware/`, `net/`) and internal C++ headers (`core/`, `kernel/`, `loader/`, `runtime/`) |
 | `src/core/` | Config, status codes (`Status`), and shared types |
-| `src/loader/` | `MicrosoftGame.Config` parser, `PackageVfs`, `.xvd` container parser & AES-128-CBC/SHA-256 crypto (`xvd_container`), PE32+ parser (`pe_loader`), in-process PE mapper (`pe_mapper`), guest TLS/module helpers (`guest_modules`), x64 auto-stub thunks (`stub_thunk`), and Zen 2 console CPU VEH emulator (`console_insn`) |
+| `src/loader/` | `MicrosoftGame.Config` parser, `PackageVfs`, `.xvd` container parser & AES-128-CBC/SHA-256 crypto (`xvd_container`), PE32+ parser (`pe_loader`), in-process PE mapper (`pe_mapper`), E1 import routing table and run report (`import_router`), guest TLS/module helpers (`guest_modules`), x64 auto-stub thunks (`stub_thunk`), and Zen 2 console CPU VEH emulator (`console_insn`) |
 | `src/kernel/` | `xmemory` (`UnifiedMemoryManager` physical-virtual aliasing), `xruntime`, `xstorage` |
 | `src/runtime/` | `emulator` orchestration and `virtual_drive` mapping |
 | `src/gpu/` | `d3d12_backend`, `vulkan_backend` (dynamic Vulkan/`vkd3d-proton` bridge), `xg_layout` (console `4KB_S` swizzle/tiling), `shader_ir` (DXIL/DXBC/`XDAT`/`FSPX` parser & stripper), `rdna2_isa` / `rdna2_native` / `rdna2_ir` / `dxil_bitcode` / `rdna2_lifter` / `dxil_validator` (RDNA2 `XS2` → DXIL lifter), `rt_bvh` (acceleration structures + software BVH) |
@@ -19,7 +19,7 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 ## 2. Execution Flow
 
 1. **Package Inspection & Mounting** (`game_config.cpp`, `package_vfs.cpp`, `xvd_container.cpp`): Parses `MicrosoftGame.Config` (`XboxGen9`/`Scarlett`), mounts package directories or `.xvd` containers (unencrypted or caller-keyed AES-128-CBC with SHA-256 verification), and locates the guest entry point.
-2. **PE32+ Loading, Import Resolution & Zen 2 VEH** (`pe_loader.cpp`, `pe_mapper.cpp`, `guest_modules.cpp`, `console_insn.cpp`): Maps the x86-64 PE32+ image in-process (`--in-process`) or launches a child process with the shim directory prioritized ahead of `System32`. Applies `DIR64`/`HIGHLOW` relocations, provisions guest implicit TLS via a carrier DLL, redirects API-sets and dynamic `LoadLibrary` shim loads, emits x64 auto-stub thunks (`stub_thunk.cpp`) for unknown imports, and installs the Windows Vectored Exception Handler (`console_insn::InstallVectoredHandler`) to emulate Zen 2 / SSE4a instructions (`CLWB`, `CLZERO` & 12-byte `CLZERO` loop, `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, `EXTRQ`, `INSERTQ`) on host CPUs that lack them.
+2. **PE32+ Loading, Import Routing & Zen 2 VEH** (`pe_loader.cpp`, `pe_mapper.cpp`, `import_router.cpp`, `guest_modules.cpp`, `console_insn.cpp`): Maps the x86-64 PE32+ image in-process (`--in-process`) or launches a child process with the shim directory prioritized ahead of `System32`. Applies `DIR64`/`HIGHLOW` relocations, provisions guest implicit TLS via a carrier DLL, redirects API-sets and dynamic `LoadLibrary` shim loads, emits x64 auto-stub thunks (`stub_thunk.cpp`) for unknown imports. With `--import-routing` (off by default) every static import is classified by the ordered `ImportRouter` rule into one of four buckets — `replacement` (shim or targeted HLE override), `title_dll` (module shipped inside the title package), `windows_dll` (stock Windows x64) and `logged_stub` (unresolved). The loader also installs the Windows Vectored Exception Handler (`console_insn::InstallVectoredHandler`) to emulate Zen 2 / SSE4a instructions (`CLWB`, `CLZERO` & 12-byte `CLZERO` loop, `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, `EXTRQ`, `INSERTQ`) on host CPUs that lack them.
 3. **Runtime & Hardware Proxying** (`src/shims/`): Intercepts GDK, memory, D3D12.X, DXR, DirectStorage, audio, input, middleware, and networking calls through Blackwall's 18 DLL shims.
 
 ## 3. GDK Runtime, Memory & `QueryApiImpl` (`xgameruntime` / `xmem`)
@@ -49,5 +49,5 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 
 ## 6. Verification & Status Generation
 
-* **Build & Tests**: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure` (**28/28** CTest targets).
+* **Build & Tests**: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure` (**30/30** CTest targets).
 * **Status Dashboard**: `python tools/generate_status.py --build-dir build` inspects ABI headers, `.def` files, `CMakeLists.txt`, and `LastTest.log` to regenerate `docs/status.svg`, `docs/status_concept_destruction.svg`, `docs/status.html`, and the `README.md` status block.

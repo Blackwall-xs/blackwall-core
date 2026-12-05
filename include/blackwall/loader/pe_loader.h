@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -49,6 +50,11 @@ public:
 
     void RegisterRedirect(const std::string& guest_dll, const std::string& host_dll, bool is_hle);
     bool Resolve(const std::string& guest_dll, std::string& out_host_dll, bool& out_is_hle) const;
+
+    // Visits every registered (guest_dll, host_dll, is_hle) entry. Guest names
+    // are lower-case as stored in the table.
+    void ForEachRedirect(
+        const std::function<void(const std::string&, const std::string&, bool)>& visit) const;
 
 private:
     struct Entry {

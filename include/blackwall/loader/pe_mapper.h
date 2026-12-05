@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/loader/import_router.h"
 #include "blackwall/loader/pe_loader.h"
 #include "blackwall/loader/stub_thunk.h"
 
@@ -24,6 +25,9 @@ struct PeImportResolution {
     uint16_t ordinal = 0;
     bool by_ordinal = false;
     ImportResolutionKind kind = ImportResolutionKind::HostDll;
+    // The routing table's decision for this import. Filled only when
+    // PeMapOptions::import_routing is on; otherwise it follows the kind.
+    ImportBucket bucket = ImportBucket::WindowsDll;
     uint64_t resolved_address = 0;
     uint32_t stub_id = 0;
 };
@@ -45,6 +49,10 @@ private:
 struct PeMapOptions {
     bool force_relocate = false;
     bool auto_stub_missing = true;
+    // E1 import routing (off by default): classify every import into one of the
+    // four buckets and record it. With the switch off the loader resolves
+    // imports exactly as before and keeps no routing table.
+    bool import_routing = false;
     uint64_t default_stub_return = 0;
     bool run_tls_callbacks = true;
     bool verbose_stub_logging = false;
@@ -90,6 +98,10 @@ public:
     const std::vector<PeImportResolution>& Resolutions() const noexcept { return resolutions_; }
     const StubThunkTable& Stubs() const noexcept { return stubs_; }
 
+    // The routing table of the mapped image and its per-bucket counts.
+    const ImportRouter& Router() const noexcept { return router_; }
+    ImportRoutingSummary RoutingSummary() const noexcept;
+
 private:
     uint8_t* mapped_base_ = nullptr;
     uint64_t preferred_image_base_ = 0;
@@ -103,6 +115,7 @@ private:
 
     std::vector<void*> loaded_modules_;
     void* loader_state_ = nullptr;  // TLS binding, unwind table and module registration
+    ImportRouter router_;
     std::vector<PeImportResolution> resolutions_;
     StubThunkTable stubs_;
 };

@@ -13,6 +13,7 @@ add_library(blackwall_core STATIC
     src/loader/game_config.cpp
     src/loader/pe_loader.cpp
     src/loader/pe_mapper.cpp
+    src/loader/import_router.cpp
     src/loader/guest_modules.cpp
     src/loader/stub_thunk.cpp
     src/loader/package_vfs.cpp
@@ -318,6 +319,7 @@ endfunction()
 
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
+blackwall_add_test(test_import_router tests/test_import_router.cpp)
 add_dependencies(test_pe_loader hello_scarlett rt_showcase)
 
 if(WIN32)
