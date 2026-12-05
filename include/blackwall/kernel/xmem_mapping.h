@@ -1,0 +1,215 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <vector>
+
+#include "blackwall/core/status.h"
+
+// N4 - XMem memory mapping for the runner core.
+//
+// The console treats game memory as GPU memory: one virtual address space,
+// 64 KiB physical page frames, 2 MiB clusters, and a page table that maps
+// PFNs into that same address space. This module implements the mapping
+// design from the E5 study: game VA == host VA (identity) and a
+// section-backed page store.
+//
+// The virtual allocator never translates an address. A title that receives
+// 0x0000010000000000 as game VA reads and writes 0x0000010000000000 on the
+// host. On Windows the page store is a pagefile section mapped at that exact
+// address with MapViewOfFile3. Where those APIs are missing the allocator
+// keeps identity but copies page contents between the store and private
+// committed pages, and records the bytes copied.
+
+namespace blackwall {
+
+inline constexpr uint64_t kXMemPageBytes = 64ull * 1024ull;
+inline constexpr uint64_t kXMemClusterBytes = 2ull * 1024ull * 1024ull;
+inline constexpr uint32_t kXMemClusterPages = static_cast<uint32_t>(kXMemClusterBytes / kXMemPageBytes);
+
+enum class XMemPageSize : uint64_t {
+    Page64KB = kXMemPageBytes,
+    Page2MB = kXMemClusterBytes,
+};
+
+// A physical page frame number in 64 KiB units. Zero is the invalid PFN.
+using XMemPfn = uint32_t;
+inline constexpr XMemPfn kXMemInvalidPfn = 0;
+
+enum class XMemPageOp : uint32_t {
+    Reserve = 0,
+    Commit,
+    Decommit,
+    Release,
+    Map,
+    Unmap,
+    Scatter,
+    Count,
+};
+
+const char* XMemPageOpName(XMemPageOp op) noexcept;
+
+struct XMemPageOpStats {
+    uint64_t count = 0;
+    uint64_t total_ns = 0;
+    uint64_t max_ns = 0;
+
+    uint64_t AverageNs() const noexcept { return count == 0 ? 0 : total_ns / count; }
+};
+
+struct XMemMetricsSnapshot {
+    XMemPageOpStats ops[static_cast<size_t>(XMemPageOp::Count)]{};
+    uint64_t page_ops = 0;
+    uint64_t page_op_total_ns = 0;
+    uint64_t page_op_max_ns = 0;
+    uint64_t bytes_copied_total = 0;
+    uint64_t bytes_copied_frame = 0;
+    uint64_t frames = 0;
+    uint64_t mapped_pages = 0;
+    uint64_t used_pfns = 0;
+};
+
+// Thread-safe page operation metrics. A frame boundary rolls the per-frame
+// copy counter; the total counters keep growing until Reset().
+class XMemMetrics {
+public:
+    void Record(XMemPageOp op, uint64_t elapsed_ns);
+    void RecordCopiedBytes(uint64_t bytes);
+    void BeginFrame();
+    void EndFrame();
+    XMemMetricsSnapshot Snapshot(uint64_t mapped_pages, uint64_t used_pfns) const;
+    void Reset();
+
+private:
+    mutable std::mutex mutex_;
+    XMemPageOpStats ops_[static_cast<size_t>(XMemPageOp::Count)]{};
+    uint64_t bytes_copied_total_ = 0;
+    uint64_t bytes_copied_frame_ = 0;
+    uint64_t frames_ = 0;
+};
+
+// Backing store for physical page frames. PFNs are 64 KiB frames grouped in
+// 2 MiB clusters; backing for a cluster is created on first use, so a large
+// logical title pool costs only the pages the title touches.
+class XMemPhysicalPageStore {
+public:
+    explicit XMemPhysicalPageStore(uint64_t capacity_bytes = 13ull * 1024ull * 1024ull * 1024ull);
+    ~XMemPhysicalPageStore();
+
+    XMemPhysicalPageStore(const XMemPhysicalPageStore&) = delete;
+    XMemPhysicalPageStore& operator=(const XMemPhysicalPageStore&) = delete;
+
+    // Allocates page_count individual 64 KiB frames. PFNs are not guaranteed
+    // contiguous. A request of a full cluster (32 pages) is placed in one
+    // 2 MiB cluster.
+    Status AllocatePages(size_t page_count, std::vector<XMemPfn>& out_pfns);
+
+    // Allocates exactly one 2 MiB cluster (32 contiguous PFNs).
+    Status AllocateCluster(std::vector<XMemPfn>& out_pfns);
+
+    Status FreePages(const std::vector<XMemPfn>& pfns);
+
+    bool IsAllocated(XMemPfn pfn) const;
+    bool IsClusterAligned(XMemPfn pfn) const;
+
+    // Platform section handle for the cluster that holds pfn. Created on
+    // first use. Used by the exact-host-VA mapping path.
+    void* ClusterSection(XMemPfn pfn);
+
+    Status CopyPageFromStore(XMemPfn pfn, void* dst, size_t bytes);
+    Status CopyPageToStore(XMemPfn pfn, const void* src, size_t bytes);
+
+    size_t CapacityPages() const noexcept { return capacity_pages_; }
+    size_t UsedPageCount() const;
+    size_t FreePageCount() const;
+    size_t ClusterCount() const;
+
+private:
+    struct Cluster {
+        uint32_t used_mask = 0;  // bit i set: page i of the cluster is allocated
+        void* section = nullptr;
+    };
+
+    Status CopyToFromStore(bool to_store, XMemPfn pfn, void* buffer, size_t bytes);
+
+    mutable std::mutex mutex_;
+    size_t capacity_pages_ = 0;
+    size_t cluster_count_ = 0;
+    size_t used_pages_ = 0;
+    std::vector<Cluster> clusters_;
+};
+
+// XMem virtual allocator with identity mapping: the virtual address returned
+// to the title is the host address. Ranges are reserved in page-sized
+// placeholders on Windows so a physical page view can replace the
+// placeholder at the same address.
+class XMemVirtualAllocator {
+public:
+    XMemVirtualAllocator(XMemPhysicalPageStore& store, XMemMetrics& metrics);
+    ~XMemVirtualAllocator();
+
+    XMemVirtualAllocator(const XMemVirtualAllocator&) = delete;
+    XMemVirtualAllocator& operator=(const XMemVirtualAllocator&) = delete;
+
+    // Reserves a range. With a non-null hint the reservation is made exactly
+    // at that address or the call fails. Returns the game/host address.
+    Status Reserve(void* hint, size_t size, XMemPageSize page_size, void** out_va);
+
+    // Allocates PFNs for the range and maps them at the same address.
+    Status Commit(void* va, size_t size, XMemPageSize page_size);
+
+    // Releases the committed pages but keeps the reservation.
+    Status Decommit(void* va, size_t size);
+
+    // Releases the reservation and every page under it.
+    Status Release(void* va, size_t size);
+
+    // Maps a list of PFNs into a reserved range, one PFN per 64 KiB page.
+    Status Map(void* va, const std::vector<XMemPfn>& pfns);
+
+    // Maps one PFN per virtual page, each address 64 KiB aligned.
+    Status MapScatter(const std::vector<std::pair<void*, XMemPfn>>& entries);
+
+    // Unmaps pages. On the exact path the page views are preserved as
+    // placeholders so the address can be mapped again.
+    Status Unmap(void* va, size_t size);
+
+    // True when the platform can place a section view at the exact requested
+    // address. Both modes keep game VA == host VA; only the copy cost differs.
+    static bool ExactHostVaSupported() noexcept;
+    static const char* MappingModeName() noexcept;
+
+    size_t MappedPageCount() const;
+    bool IsMapped(void* va) const;
+
+private:
+    struct Region {
+        uintptr_t base = 0;
+        size_t size = 0;
+        XMemPageSize page_size = XMemPageSize::Page64KB;
+        size_t committed_bytes = 0;
+        bool exact = false;  // page-sized placeholders on the exact path
+    };
+
+    struct Binding {
+        XMemPfn pfn = kXMemInvalidPfn;
+        bool exact_view = false;  // mapped at the address with MapViewOfFile3
+    };
+
+    Status AllocateForPageSize(size_t pages, XMemPageSize page_size, std::vector<XMemPfn>& out);
+    Status BindPage(uintptr_t address, XMemPfn pfn, bool exact);
+    Status UnbindPage(uintptr_t address, bool drop_pages);
+    const Region* FindRegion(uintptr_t address) const;
+    uintptr_t ChooseFreeVa(size_t size) const;
+
+    XMemPhysicalPageStore& store_;
+    XMemMetrics& metrics_;
+    mutable std::mutex mutex_;
+    std::map<uintptr_t, Region> regions_;
+    std::map<uintptr_t, Binding> pages_;
+    uintptr_t next_va_ = 0x0000010000000000ull;
+};
+
+}  // namespace blackwall
