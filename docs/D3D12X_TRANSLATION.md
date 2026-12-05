@@ -1,0 +1,53 @@
+# The D3D12.X to PC D3D12 translation layer
+
+Scope: plan task N3 (`docs/tasks/core/N03-d3d12x-translation-layer.md` in the
+plan repo, issue #32). Code: `include/blackwall/gpu/d3d12x_translate.h` and
+`src/gpu/d3d12x_translate.cpp`. Evidence: `tests/test_d3d12x_translate.cpp`.
+
+The console's graphics API is the PC one with four differences: how a device is
+created, how a frame is presented, what a descriptor is, and how memory works.
+This layer holds the translation for the first three. Memory belongs to the
+XMem mapping (N4) and is out of scope here.
+
+## 1. Two rules the layer is built on
+
+**Roles, never positions.** A console method is named by what it does
+(`CreateCommandQueue`, `Signal`, `PresentX`). The position it occupies in a
+published table is derived at run time from the public declaration order of the
+shared interfaces plus the anchor calls whose argument shapes cannot be
+mistaken for a neighbour's (E2 section 3, steps M1 and M5). No slot number, byte
+offset or structure size taken from a title binary appears in this layer, in its
+test or in this page.
+
+**Conclusions, not devices.** Every function here is a decision over plain
+values. Nothing allocates a device, calls a driver or reads a title. That is
+why the whole layer is testable on a machine with no GPU, and why the shim
+stays the only place that issues D3D12 calls.
+
+## 2. Role maps
+
+`DeviceRole`, `QueueRole` and `DescriptorHeapRole` are ordered lists that follow
+the interfaces' declaration order: `IUnknown`, then `ID3D12Object`, then each
+numbered interface appending its members. The console's own methods are an
+extension layer at the end of the list. The list order is the baseline
+hypothesis of E2, not a measurement.
+
+`ResolveDeviceRoles` and `ResolveQueueRoles` take the anchors a live probe
+confirmed and place every role:
+
+| Situation | What the map does |
+|---|---|
+| All anchors agree with the baseline distance between them | Every role gets a position; roles past the last anchor are marked unconfirmed |
+| Two anchors disagree with the baseline distance | The findings name the two roles and both counts; the roles between them stay unresolved, because a console table that inserts a method inside a shared layer can only be settled by an anchor inside that layer |
+| An anchor is reported for a role whose call shape is ambiguous | The anchor is refused, with a finding |
+| The same anchor is reported twice | The second report is refused, with a finding |
+| No anchor at all | Nothing is placed; every role is unresolved |
+| The first anchor answers before the baseline leaves room for it | That anchor is placed; the roles in front of it are unresolved and nothing is derived from a negative offset |
+
+Findings name roles and counts and never print a position, so a log line or an
+issue comment can be pasted without carrying a value measured from a title.
+
+The trailing segment is the honest weak spot: the roles after the last anchor
+rest on the last confirmed offset. The map says so
+(`trailing_segment_unconfirmed`), and each role is confirmed the first time it
+is called, because the proxy knows which role it was reached as.

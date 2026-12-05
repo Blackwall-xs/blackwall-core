@@ -22,6 +22,7 @@ add_library(blackwall_core STATIC
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/d3d12_backend.cpp
+    src/gpu/d3d12x_translate.cpp
     src/gpu/coherence.cpp
     src/gpu/vulkan_backend.cpp
     src/gpu/vulkan_translate.cpp
@@ -350,6 +351,7 @@ target_link_libraries(test_d3d12_frame_pacing PRIVATE d3d12_xs)
 set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
 blackwall_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
 target_link_libraries(test_d3d12_xs_abi PRIVATE d3d12_xs XboxBvhBuilder)
+blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
