@@ -1,0 +1,629 @@
+// The translation layer's own evidence. No device is created: every rule of the
+// E2, E3 and E4 findings and the V1 DXIL contract is a decision over plain
+// values, so the acceptance criteria of N3 are checked here without a GPU.
+
+#include "blackwall/gpu/d3d12x_translate.h"
+
+#include "blackwall/gpu/dxil_bitcode.h"
+#include "sx_check.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace blackwall::gpu::d3d12x;
+
+std::vector<std::uint8_t> MakeDxilContainer() {
+    const std::vector<std::uint8_t> bitcode = {'B', 'C', 0xC0, 0xDE, 0x00, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> chunk =
+        blackwall::dxil::WrapDxilProgram(5, 6, 0, 0x100u, bitcode);
+    return blackwall::dxil::BuildDxbcContainer({{"DXIL", chunk}});
+}
+
+bool HasDiagnosticContaining(const std::vector<std::string>& diagnostics, const std::string& needle) {
+    for (const std::string& line : diagnostics) {
+        if (line.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// --- 1. Role maps ---------------------------------------------------------
+
+void TestDeviceRoleMapFollowsAnchors() {
+    // The four anchors of E2 section 3, measured three positions later than the
+    // public declaration order. Nothing else says where a role sits.
+    const std::vector<RoleAnchor<DeviceRole>> anchors = {
+        {DeviceRole::GetNodeCount, 10},
+        {DeviceRole::CheckFeatureSupport, 12},
+        {DeviceRole::GetDescriptorHandleIncrementSize, 14},
+        {DeviceRole::CreateCommandQueue, 19},
+    };
+    const RoleMap<DeviceRole> map = ResolveDeviceRoles(anchors);
+    SX_REQUIRE(map.complete());
+    SX_REQUIRE(map.findings.empty());
+    SX_REQUIRE(map.trailing_segment_unconfirmed);
+    SX_REQUIRE(map.SlotOf(DeviceRole::Release).value() == 5);
+    SX_REQUIRE(map.SlotOf(DeviceRole::GetNodeCount).value() == 10);
+    SX_REQUIRE(map.SlotOf(DeviceRole::CheckFeatureSupport).value() == 12);
+    SX_REQUIRE(map.SlotOf(DeviceRole::CreateCommandQueue).value() == 19);
+    // A trailing role is derived from the last confirmed offset, and the map
+    // says so instead of pretending it was measured.
+    SX_REQUIRE(map.SlotOf(DeviceRole::ConsoleWaitFrameEvent).has_value());
+    SX_REQUIRE(map.MaxSlot() >= map.SlotOf(DeviceRole::ConsoleWaitFrameEvent).value());
+}
+
+void TestDeviceRoleMapReportsASegmentThatDisagrees() {
+    // Two console methods sit between CheckFeatureSupport and
+    // CreateCommandQueue. The anchors show it; the interior cannot be named.
+    const std::vector<RoleAnchor<DeviceRole>> anchors = {
+        {DeviceRole::GetNodeCount, 7},
+        {DeviceRole::CheckFeatureSupport, 9},
+        {DeviceRole::CreateCommandQueue, 18},
+    };
+    const RoleMap<DeviceRole> map = ResolveDeviceRoles(anchors);
+    SX_REQUIRE(!map.complete());
+    SX_REQUIRE(map.findings.size() == 1);
+    SX_REQUIRE(map.findings[0].find("positions") != std::string::npos);
+    // Six roles sit between the two anchors in the baseline: they stay open.
+    SX_REQUIRE(map.unresolved.size() == 6);
+    bool removed_left_unresolved = false;
+    for (const DeviceRole role : map.unresolved) {
+        if (role == DeviceRole::GetDeviceRemovedReason) removed_left_unresolved = true;
+    }
+    SX_REQUIRE(removed_left_unresolved);
+    SX_REQUIRE(map.SlotOf(DeviceRole::GetAdapterLuid).value() == 8);
+    SX_REQUIRE(map.SlotOf(DeviceRole::CreateCommandQueue).value() == 18);
+    SX_REQUIRE(!map.SlotOf(DeviceRole::GetDeviceRemovedReason).has_value());
+}
+
+void TestDeviceRoleMapRejectsWeakAnchors() {
+    // A role without an unambiguous call shape cannot place anything, and two
+    // reports of the same anchor are a defect, not a second opinion.
+    const std::vector<RoleAnchor<DeviceRole>> anchors = {
+        {DeviceRole::AddRef, 1},
+        {DeviceRole::GetNodeCount, 7},
+        {DeviceRole::GetNodeCount, 70},
+    };
+    const RoleMap<DeviceRole> map = ResolveDeviceRoles(anchors);
+    SX_REQUIRE(!map.complete());
+    SX_REQUIRE(map.findings.size() == 2);
+    SX_REQUIRE(map.SlotOf(DeviceRole::GetNodeCount).value() == 7);
+}
+
+void TestDeviceRoleMapWithoutAnchorsResolvesNothing() {
+    const RoleMap<DeviceRole> map = ResolveDeviceRoles({});
+    SX_REQUIRE(!map.complete());
+    SX_REQUIRE(map.resolved.empty());
+    SX_REQUIRE(map.unresolved.size() == DeviceRoleBaseline().size());
+    SX_REQUIRE(map.findings.size() == 1);
+}
+
+void TestDeviceRoleMapReportsAnAnchorBelowTheBaseline() {
+    // The table answers the first anchor before the baseline order leaves room
+    // for it: the roles in front of it are unknown, and the ones behind it are
+    // not derived from a negative offset.
+    const std::vector<RoleAnchor<DeviceRole>> anchors = {{DeviceRole::GetNodeCount, 3}};
+    const RoleMap<DeviceRole> map = ResolveDeviceRoles(anchors);
+    SX_REQUIRE(!map.complete());
+    SX_REQUIRE(map.SlotOf(DeviceRole::GetNodeCount).value() == 3);
+    SX_REQUIRE(!map.SlotOf(DeviceRole::Release).has_value());
+    SX_REQUIRE(map.unresolved.size() == DeviceRoleBaseline().size() - 1);
+}
+
+void TestQueueRoleMap() {
+    const std::vector<RoleAnchor<QueueRole>> anchors = {
+        {QueueRole::ExecuteCommandLists, 10},
+        {QueueRole::Signal, 14},
+        {QueueRole::GetTimestampFrequency, 16},
+        {QueueRole::GetDesc, 18},
+    };
+    const RoleMap<QueueRole> map = ResolveQueueRoles(anchors);
+    SX_REQUIRE(map.complete());
+    SX_REQUIRE(map.SlotOf(QueueRole::PresentX).value() == 21);
+    SX_REQUIRE(map.SlotOf(QueueRole::SignalX).value() == 20);
+    // The console variants are past every anchor, so they are the roles the map
+    // is least sure of, and it says so.
+    SX_REQUIRE(map.trailing_segment_unconfirmed);
+}
+
+void TestEveryRoleHasAName() {
+    for (const DeviceRole role : DeviceRoleBaseline()) {
+        SX_REQUIRE(DeviceRoleName(role) != "UnknownDeviceRole");
+    }
+    for (const QueueRole role : QueueRoleBaseline()) {
+        SX_REQUIRE(QueueRoleName(role) != "UnknownQueueRole");
+    }
+}
+
+// --- 2. Device creation ---------------------------------------------------
+
+void TestDeviceCreationTranslation() {
+    ConsoleDeviceRequest request;
+    request.version = 0x20004;
+    request.process_debug_flags = 0x1;
+    request.graphics_queue_ring_bytes = 0x200000;
+    request.graphics_scratch_bytes = 0x100000;
+    request.compute_scratch_bytes = 0x80000;
+    request.prefer_warp = true;
+
+    const PcDevicePlan plan = TranslateDeviceCreation(request);
+    SX_REQUIRE(plan.enable_debug_layer);
+    SX_REQUIRE(plan.prefer_warp_adapter);
+    SX_REQUIRE(plan.fall_back_to_warp);
+    SX_REQUIRE(plan.feature_levels.size() == 2);
+    SX_REQUIRE(plan.feature_levels[0] == HostFeatureLevel::Level12_0);
+    SX_REQUIRE(plan.feature_levels[1] == HostFeatureLevel::Level11_0);
+    // The console sizes are carried for the log and never applied.
+    SX_REQUIRE(plan.console_ring_bytes == 0x200000);
+    SX_REQUIRE(plan.console_graphics_scratch_bytes == 0x100000);
+    SX_REQUIRE(plan.console_compute_scratch_bytes == 0x80000);
+    SX_REQUIRE(plan.notes.size() == 2);
+}
+
+void TestDeviceCreationWithoutDebugFlags() {
+    ConsoleDeviceRequest request;
+    request.version = 0x20001;
+    request.process_debug_flags = 0x2;  // instrumented only
+    const PcDevicePlan plan = TranslateDeviceCreation(request);
+    SX_REQUIRE(!plan.enable_debug_layer);
+    SX_REQUIRE(!plan.prefer_warp_adapter);
+    SX_REQUIRE(plan.notes.size() == 1);
+    SX_REQUIRE(plan.notes[0].find("instrumented") != std::string::npos);
+
+    const PcDevicePlan bare = TranslateDeviceCreation(ConsoleDeviceRequest{});
+    SX_REQUIRE(bare.notes.size() == 1);
+    SX_REQUIRE(bare.notes[0].find("no SDK version") != std::string::npos);
+}
+
+// --- 3. Queue operations --------------------------------------------------
+
+void TestFenceTranslationPreservesIdentityAndValue() {
+    FenceRegistry fences;
+    fences.Track(1);
+    SX_REQUIRE(fences.Tracks(1));
+    SX_REQUIRE(!fences.Tracks(2));
+    SX_REQUIRE(fences.size() == 1);
+
+    FenceOp op;
+    op.fence_id = 1;
+    op.value = 42;
+    op.has_flush_word = true;
+    op.flush_word = 0x3;
+
+    const PcFenceOp signal = TranslateSignal(op, fences);
+    SX_REQUIRE(signal.forward);
+    SX_REQUIRE(signal.fence_id == 1);
+    SX_REQUIRE(signal.value == 42);
+    SX_REQUIRE(signal.flush_word_ignored);
+    SX_REQUIRE(signal.diagnostic.empty());
+
+    const PcFenceOp wait = TranslateWait(op, fences);
+    SX_REQUIRE(wait.forward);
+    SX_REQUIRE(wait.value == 42);
+    SX_REQUIRE(!wait.flush_word_ignored);
+    SX_REQUIRE(wait.diagnostic.empty());
+
+    // A fence the runner never handed out is reported, and still forwarded:
+    // dropping it would turn a shim defect into a stall.
+    op.fence_id = 9;
+    const PcFenceOp unknown = TranslateSignal(op, fences);
+    SX_REQUIRE(unknown.forward);
+    SX_REQUIRE(!unknown.diagnostic.empty());
+}
+
+void TestSubmissionTranslation() {
+    Submission empty;
+    const PcSubmission dropped = TranslateExecuteCommandLists(empty);
+    SX_REQUIRE(!dropped.forward);
+    SX_REQUIRE(!dropped.diagnostic.empty());
+
+    Submission plain;
+    plain.list_count = 2;
+    const PcSubmission forwarded = TranslateExecuteCommandLists(plain);
+    SX_REQUIRE(forwarded.forward);
+    SX_REQUIRE(forwarded.list_count == 2);
+    SX_REQUIRE(!forwarded.extra_words_logged);
+    SX_REQUIRE(forwarded.diagnostic.empty());
+
+    Submission variant;
+    variant.list_count = 3;
+    variant.has_extra_words = true;
+    variant.extra_word_0 = 1;
+    const PcSubmission console = TranslateExecuteCommandLists(variant);
+    SX_REQUIRE(console.forward);
+    SX_REQUIRE(console.extra_words_logged);
+    SX_REQUIRE(console.diagnostic.find("logged") != std::string::npos);
+}
+
+// --- 4. PresentX ----------------------------------------------------------
+
+PresentTarget ReadyTarget() {
+    PresentTarget target;
+    target.swap_chain_ready = true;
+    target.flip_model = true;
+    target.back_buffer_width = 1280;
+    target.back_buffer_height = 720;
+    target.back_buffer_format = 28;
+    target.source_in_present_state = true;
+    target.source_width = 1280;
+    target.source_height = 720;
+    target.source_format = 28;
+    return target;
+}
+
+void TestPresentReleasePaths() {
+    const PcPresentPlan no_planes = PlanPresent(ConsolePresent{}, ReadyTarget());
+    SX_REQUIRE(no_planes.kind == PresentPlanKind::Release);
+    SX_REQUIRE(no_planes.diagnostics.empty());
+    SX_REQUIRE(no_planes.sync_interval == 1);
+
+    PresentPlane plane;
+    plane.resource_count = 0;
+    ConsolePresent present;
+    present.plane_count = 1;
+    present.planes = &plane;
+    const PcPresentPlan empty_plane = PlanPresent(present, ReadyTarget());
+    SX_REQUIRE(empty_plane.kind == PresentPlanKind::Release);
+
+    ConsolePresent malformed;
+    malformed.plane_count = 1;
+    malformed.planes = nullptr;
+    const PcPresentPlan malformed_plan = PlanPresent(malformed, ReadyTarget());
+    SX_REQUIRE(malformed_plan.kind == PresentPlanKind::Deferred);
+    SX_REQUIRE(!malformed_plan.diagnostics.empty());
+}
+
+void TestPresentBlit() {
+    int resource = 0;
+    PresentPlane plane;
+    plane.token = 77;
+    plane.resource_count = 1;
+    plane.first_resource = &resource;
+
+    ConsolePresent present;
+    present.plane_count = 1;
+    present.planes = &plane;
+
+    const PcPresentPlan blit = PlanPresent(present, ReadyTarget());
+    SX_REQUIRE(blit.kind == PresentPlanKind::Blit);
+    SX_REQUIRE(blit.source == &resource);
+    SX_REQUIRE(blit.token == 77);
+    SX_REQUIRE(!blit.needs_source_transition);
+    SX_REQUIRE(!blit.use_source_rect);
+    SX_REQUIRE(blit.diagnostics.empty());
+
+    PresentTarget not_presented = ReadyTarget();
+    not_presented.source_in_present_state = false;
+    const PcPresentPlan transitioned = PlanPresent(present, not_presented);
+    SX_REQUIRE(transitioned.kind == PresentPlanKind::Blit);
+    SX_REQUIRE(transitioned.needs_source_transition);
+    SX_REQUIRE(!transitioned.diagnostics.empty());
+}
+
+void TestPresentRegionPaths() {
+    int resource = 0;
+    PresentPlane plane;
+    plane.resource_count = 1;
+    plane.first_resource = &resource;
+    ConsolePresent present;
+    present.plane_count = 1;
+    present.planes = &plane;
+
+    PresentTarget scaled = ReadyTarget();
+    scaled.source_width = 1920;
+    const PcPresentPlan scaled_plan = PlanPresent(present, scaled);
+    SX_REQUIRE(scaled_plan.kind == PresentPlanKind::BlitRegion);
+    SX_REQUIRE(!scaled_plan.use_source_rect);
+    SX_REQUIRE(HasDiagnosticContaining(scaled_plan.diagnostics, "differ in size"));
+
+    plane.has_source_rect = true;
+    plane.source_rect.left = 0;
+    plane.source_rect.top = 0;
+    plane.source_rect.right = 1280;
+    plane.source_rect.bottom = 720;
+    const PcPresentPlan rect_plan = PlanPresent(present, ReadyTarget());
+    SX_REQUIRE(rect_plan.kind == PresentPlanKind::BlitRegion);
+    SX_REQUIRE(rect_plan.use_source_rect);
+    SX_REQUIRE(rect_plan.source_rect.width() == 1280);
+    SX_REQUIRE(rect_plan.source_rect.height() == 720);
+
+    // An empty rectangle is no rectangle.
+    plane.source_rect.right = 0;
+    const PcPresentPlan empty_rect = PlanPresent(present, ReadyTarget());
+    SX_REQUIRE(empty_rect.kind == PresentPlanKind::Blit);
+    SX_REQUIRE(HasDiagnosticContaining(empty_rect.diagnostics, "empty source rectangle"));
+}
+
+void TestPresentWithoutSwapChain() {
+    int resource = 0;
+    PresentPlane plane;
+    plane.resource_count = 1;
+    plane.first_resource = &resource;
+    ConsolePresent present;
+    present.plane_count = 1;
+    present.planes = &plane;
+
+    PresentTarget cold;
+    const PcPresentPlan plan = PlanPresent(present, cold);
+    SX_REQUIRE(plan.kind == PresentPlanKind::Deferred);
+    SX_REQUIRE(!plan.diagnostics.empty());
+}
+
+// --- 5. Descriptors -------------------------------------------------------
+
+void TestStrategySelection() {
+    const StrategyChoice unmapped =
+        SelectDescriptorStrategy(DescriptorStrategy::VaIdentity, false, false);
+    SX_REQUIRE(unmapped.effective == DescriptorStrategy::ShadowBindTime);
+    SX_REQUIRE(!unmapped.notes.empty());
+
+    const StrategyChoice identity =
+        SelectDescriptorStrategy(DescriptorStrategy::VaIdentity, true, true);
+    SX_REQUIRE(identity.effective == DescriptorStrategy::VaIdentity);
+
+    const StrategyChoice rewritten_heap =
+        SelectDescriptorStrategy(DescriptorStrategy::RealHeapPlusMirror, false, true);
+    SX_REQUIRE(rewritten_heap.effective == DescriptorStrategy::ShadowBindTime);
+
+    const StrategyChoice mirrored =
+        SelectDescriptorStrategy(DescriptorStrategy::RealHeapPlusMirror, false, false);
+    SX_REQUIRE(mirrored.effective == DescriptorStrategy::RealHeapPlusMirror);
+
+    const StrategyChoice shadow = SelectDescriptorStrategy(DescriptorStrategy::ShadowBindTime, true, false);
+    SX_REQUIRE(shadow.effective == DescriptorStrategy::ShadowBindTime);
+}
+
+void TestHeapPlans() {
+    const HeapPlan views =
+        PlanDescriptorHeap(DescriptorStrategy::ShadowBindTime, DescriptorKind::TextureShaderResource, true);
+    SX_REQUIRE(views.heap_class == DescriptorHeapClass::Views);
+    SX_REQUIRE(views.shader_visible);
+    SX_REQUIRE(views.needs_scratch_heap);
+    SX_REQUIRE(!views.needs_mirror);
+    SX_REQUIRE(!views.separate_from_view_heap);
+    SX_REQUIRE(views.increment_from_device);
+
+    const HeapPlan samplers =
+        PlanDescriptorHeap(DescriptorStrategy::RealHeapPlusMirror, DescriptorKind::Sampler, true);
+    SX_REQUIRE(samplers.heap_class == DescriptorHeapClass::Samplers);
+    SX_REQUIRE(samplers.shader_visible);
+    SX_REQUIRE(samplers.needs_mirror);
+    SX_REQUIRE(samplers.separate_from_view_heap);
+
+    // A render target view is consumed by CPU handle: never shader visible.
+    const HeapPlan rtv = PlanDescriptorHeap(DescriptorStrategy::ShadowBindTime, DescriptorKind::RenderTargetView, true);
+    SX_REQUIRE(rtv.heap_class == DescriptorHeapClass::RenderTargets);
+    SX_REQUIRE(!rtv.shader_visible);
+    SX_REQUIRE(!rtv.needs_scratch_heap);
+
+    const HeapPlan dsv = PlanDescriptorHeap(DescriptorStrategy::ShadowBindTime, DescriptorKind::DepthStencilView, false);
+    SX_REQUIRE(dsv.heap_class == DescriptorHeapClass::DepthStencils);
+}
+
+void TestHandleResolution() {
+    HeapRegion heap;
+    heap.base = 0x1000;
+    heap.size = 0x100;
+    heap.console_increment = 32;
+    heap.kind = DescriptorKind::BufferShaderResource;
+    heap.heap_object = true;
+
+    HeapRegion table;
+    table.base = 0x8000;
+    table.size = 0x200;
+    table.console_increment = 64;
+    table.kind = DescriptorKind::TextureShaderResource;
+    table.heap_object = false;
+
+    HeapRegion unmeasured;
+    unmeasured.base = 0x20000;
+    unmeasured.size = 0x100;
+    unmeasured.console_increment = 0;
+
+    const std::vector<HeapRegion> regions = {heap, table, unmeasured};
+
+    const HandleResolution known = ResolveHandle(0x1040, regions);
+    SX_REQUIRE(known.which == HandleCase::KnownHeap);
+    SX_REQUIRE(known.region == 0);
+    SX_REQUIRE(known.index == 2);
+
+    const HandleResolution handed = ResolveHandle(0x8080, regions);
+    SX_REQUIRE(handed.which == HandleCase::HandBuiltTable);
+    SX_REQUIRE(handed.region == 1);
+    SX_REQUIRE(handed.index == 2);
+
+    // Inside a heap but not on a descriptor boundary: a diagnostic, not a guess.
+    const HandleResolution misaligned = ResolveHandle(0x1041, regions);
+    SX_REQUIRE(misaligned.which == HandleCase::Unmapped);
+    SX_REQUIRE(!misaligned.diagnostic.empty());
+
+    const HandleResolution unknown = ResolveHandle(0x9999, regions);
+    SX_REQUIRE(unknown.which == HandleCase::Unmapped);
+
+    const HandleResolution no_increment = ResolveHandle(0x20000, regions);
+    SX_REQUIRE(no_increment.which == HandleCase::Unmapped);
+    SX_REQUIRE(!no_increment.diagnostic.empty());
+}
+
+void TestConstantBufferViewTranslation() {
+    CbvRequest request;
+    request.title_buffer_location = 0x10100;
+    request.title_resource_base = 0x10000;
+    request.pc_resource_gpu_va = 0x20000;
+    request.pc_resource_size = 0x1000;
+    request.requested_size = 0x100;
+    request.required_alignment = 0x100;
+
+    const CbvTranslation valid = TranslateConstantBufferView(request);
+    SX_REQUIRE(valid.ok);
+    SX_REQUIRE(valid.location == 0x20100);
+    // The rule of E4 section 6.4: the title's address never reaches the host.
+    SX_REQUIRE(valid.location != request.title_buffer_location);
+    SX_REQUIRE(valid.size == 0x100);
+    SX_REQUIRE(!valid.clamped);
+
+    request.requested_size = 0x2000;
+    const CbvTranslation clamped = TranslateConstantBufferView(request);
+    SX_REQUIRE(clamped.ok);
+    SX_REQUIRE(clamped.clamped);
+    SX_REQUIRE(clamped.size == 0xF00);
+    SX_REQUIRE(!clamped.diagnostic.empty());
+
+    request.requested_size = 0x100;
+    request.title_buffer_location = 0x10110;
+    const CbvTranslation unaligned = TranslateConstantBufferView(request);
+    SX_REQUIRE(!unaligned.ok);
+    SX_REQUIRE(unaligned.diagnostic.find("aligned") != std::string::npos);
+
+    request.title_buffer_location = 0x12000;
+    const CbvTranslation past_end = TranslateConstantBufferView(request);
+    SX_REQUIRE(!past_end.ok);
+
+    request.title_buffer_location = 0x10100;
+    request.requested_size = 0;
+    const CbvTranslation empty = TranslateConstantBufferView(request);
+    SX_REQUIRE(!empty.ok);
+    SX_REQUIRE(!empty.diagnostic.empty());
+}
+
+void TestLoudOnce() {
+    LoudOnce once;
+    SX_REQUIRE(once.FirstSeen("cbv"));
+    SX_REQUIRE(!once.FirstSeen("cbv"));
+    SX_REQUIRE(once.Count("cbv") == 2);
+    SX_REQUIRE(once.Count("other") == 0);
+    SX_REQUIRE(once.FirstSeen("other"));
+    SX_REQUIRE(once.Distinct() == 2);
+}
+
+// --- 6. Shader translation ------------------------------------------------
+
+void TestShaderIntegrationAcceptsV1Output() {
+    const std::vector<std::uint8_t> container = MakeDxilContainer();
+    SX_REQUIRE(container.size() > 32);
+
+    const std::vector<ChunkInfo> chunks = ParseDxbcChunks(ShaderBlob{container.data(), container.size()});
+    SX_REQUIRE(chunks.size() == 1);
+    SX_REQUIRE(chunks[0].fourcc == "DXIL");
+    SX_REQUIRE(chunks[0].offset + chunks[0].size <= container.size());
+
+    ShaderIntegrationRequest request;
+    request.dxil = ShaderBlob{container.data(), container.size()};
+    request.stage = ShaderStage::Compute;
+    request.entry_point = "main";
+    request.dxil_version = 0x100;
+    request.bindings = {DescriptorKind::ConstantBufferView, DescriptorKind::TextureShaderResource,
+                        DescriptorKind::Sampler};
+
+    const ShaderModule module = IntegrateTranslatedShader(request);
+    SX_REQUIRE(module.ok);
+    SX_REQUIRE(module.stage == ShaderStage::Compute);
+    SX_REQUIRE(module.entry_point == "main");
+    SX_REQUIRE(module.bytecode.data == container.data());
+    SX_REQUIRE(module.bytecode.size == container.size());
+    SX_REQUIRE(!module.diagnostics.empty());
+
+    const BindingLayout layout = PlanBindings(request.bindings);
+    SX_REQUIRE(layout.views.size() == 2);
+    SX_REQUIRE(layout.samplers.size() == 1);
+    SX_REQUIRE(layout.needs_view_heap);
+    SX_REQUIRE(layout.needs_sampler_heap);
+}
+
+void TestShaderIntegrationRefusesWhatD3D12WouldRefuse() {
+    const std::vector<std::uint8_t> container = MakeDxilContainer();
+    ShaderIntegrationRequest request;
+    request.dxil = ShaderBlob{container.data(), container.size()};
+    request.stage = ShaderStage::Pixel;
+    request.entry_point = "main";
+    request.dxil_version = 0x100;
+
+    ShaderIntegrationRequest empty = request;
+    empty.dxil = ShaderBlob{};
+    SX_REQUIRE(!IntegrateTranslatedShader(empty).ok);
+
+    // Raw LLVM bitcode is what a translator that skips the container emits.
+    const std::vector<std::uint8_t> raw = {'B', 'C', 0xC0, 0xDE, 0x00, 0x00, 0x00, 0x00};
+    ShaderIntegrationRequest bitcode = request;
+    bitcode.dxil = ShaderBlob{raw.data(), raw.size()};
+    const ShaderModule raw_module = IntegrateTranslatedShader(bitcode);
+    SX_REQUIRE(!raw_module.ok);
+    SX_REQUIRE(HasDiagnosticContaining(raw_module.diagnostics, "raw LLVM bitcode"));
+
+    const std::vector<std::uint8_t> not_a_container = {'h', 'e', 'l', 'l', 'o', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                                       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    ShaderIntegrationRequest wrong = request;
+    wrong.dxil = ShaderBlob{not_a_container.data(), not_a_container.size()};
+    const ShaderModule wrong_module = IntegrateTranslatedShader(wrong);
+    SX_REQUIRE(!wrong_module.ok);
+    SX_REQUIRE(HasDiagnosticContaining(wrong_module.diagnostics, "not a DXBC container"));
+
+    // A container without a DXIL part is not a translated program.
+    const std::vector<std::uint8_t> psv_only =
+        blackwall::dxil::BuildDxbcContainer({{"PSV0", {1, 2, 3, 4}}});
+    ShaderIntegrationRequest no_dxil = request;
+    no_dxil.dxil = ShaderBlob{psv_only.data(), psv_only.size()};
+    const ShaderModule no_dxil_module = IntegrateTranslatedShader(no_dxil);
+    SX_REQUIRE(!no_dxil_module.ok);
+    SX_REQUIRE(HasDiagnosticContaining(no_dxil_module.diagnostics, "no DXIL part"));
+
+    ShaderIntegrationRequest no_entry = request;
+    no_entry.entry_point.clear();
+    SX_REQUIRE(!IntegrateTranslatedShader(no_entry).ok);
+
+    ShaderIntegrationRequest spaced_entry = request;
+    spaced_entry.entry_point = "main ps";
+    SX_REQUIRE(!IntegrateTranslatedShader(spaced_entry).ok);
+
+    ShaderIntegrationRequest no_version = request;
+    no_version.dxil_version = 0;
+    SX_REQUIRE(!IntegrateTranslatedShader(no_version).ok);
+}
+
+void TestBindingsPlanEmpty() {
+    const BindingLayout layout = PlanBindings({});
+    SX_REQUIRE(layout.views.empty());
+    SX_REQUIRE(layout.samplers.empty());
+    SX_REQUIRE(!layout.needs_view_heap);
+    SX_REQUIRE(!layout.needs_sampler_heap);
+
+    // A render target view is not a shader binding.
+    const BindingLayout with_rtv = PlanBindings({DescriptorKind::RenderTargetView, DescriptorKind::Sampler});
+    SX_REQUIRE(with_rtv.views.empty());
+    SX_REQUIRE(with_rtv.samplers.size() == 1);
+    SX_REQUIRE(!with_rtv.needs_view_heap);
+}
+
+}  // namespace
+
+int main() {
+    TestDeviceRoleMapFollowsAnchors();
+    TestDeviceRoleMapReportsASegmentThatDisagrees();
+    TestDeviceRoleMapRejectsWeakAnchors();
+    TestDeviceRoleMapWithoutAnchorsResolvesNothing();
+    TestDeviceRoleMapReportsAnAnchorBelowTheBaseline();
+    TestQueueRoleMap();
+    TestEveryRoleHasAName();
+    TestDeviceCreationTranslation();
+    TestDeviceCreationWithoutDebugFlags();
+    TestFenceTranslationPreservesIdentityAndValue();
+    TestSubmissionTranslation();
+    TestPresentReleasePaths();
+    TestPresentBlit();
+    TestPresentRegionPaths();
+    TestPresentWithoutSwapChain();
+    TestStrategySelection();
+    TestHeapPlans();
+    TestHandleResolution();
+    TestConstantBufferViewTranslation();
+    TestLoudOnce();
+    TestShaderIntegrationAcceptsV1Output();
+    TestShaderIntegrationRefusesWhatD3D12WouldRefuse();
+    TestBindingsPlanEmpty();
+
+    std::printf("test_d3d12x_translate: all checks passed\n");
+    return 0;
+}

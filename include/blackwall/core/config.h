@@ -22,6 +22,11 @@ struct EmulatorConfig {
     DeviceType emulated_device = DeviceType::XboxScarlettAnaconda;
     RaytracingBackend rt_backend = RaytracingBackend::Auto;
     std::string shim_directory;
+    // E1 import routing, off by default (PeMapOptions::import_routing).
+    bool import_routing = false;
+    // Post-run route and stub report. Written only when asked for explicitly:
+    // empty means no report, "-" means none as well.
+    std::string report_path;
     std::string in_process_entry = "ScarlettGuestMain";
     std::string rt_dump_path;
     std::string raster_dump_path;

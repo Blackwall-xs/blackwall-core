@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +51,11 @@ public:
     void RegisterRedirect(const std::string& guest_dll, const std::string& host_dll, bool is_hle);
     bool Resolve(const std::string& guest_dll, std::string& out_host_dll, bool& out_is_hle) const;
 
+    // Visits every registered (guest_dll, host_dll, is_hle) entry. Guest names
+    // are lower-case as stored in the table.
+    void ForEachRedirect(
+        const std::function<void(const std::string&, const std::string&, bool)>& visit) const;
+
 private:
     struct Entry {
         std::string host_dll;
@@ -57,6 +63,12 @@ private:
     };
     std::unordered_map<std::string, Entry> entries_;
 };
+
+// Converts one field of an IMAGE_DELAYLOAD_DESCRIPTOR to an RVA. Modern
+// descriptors (Attributes bit 0 set) already hold RVAs; older ones hold virtual
+// addresses relative to the preferred image base. Zero fields stay zero.
+uint32_t DelayLoadFieldToRva(uint32_t attributes, uint32_t field,
+                              uint64_t preferred_image_base) noexcept;
 
 Status InspectPeFile(const std::string& pe_path,
                      const DllRedirectionTable& redirects,
