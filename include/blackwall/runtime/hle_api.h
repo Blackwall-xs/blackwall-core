@@ -13,9 +13,6 @@
 //    key), so code linked into the title reads the device type it expects;
 //  * the GUID calls of `rpcrt4.dll`, with version-four identifiers that
 //    carry no MAC address of this machine.
-//
-// Ported from `mandy-main`'s `leonida-hle/src/modules/{files,net,rpcrt4,
-// xsystem}.rs`.
 
 #include <cstdint>
 #include <string>
