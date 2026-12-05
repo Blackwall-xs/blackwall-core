@@ -2,7 +2,7 @@
 
 Last Updated: 2026-12-06  
 Branch: `feat/tier3-port`  
-Reference Translator: `C:\Users\JoaoAcabou\Desktop\mandy-main`
+Reference Translator: `<mandy-main>` (local checkout)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -109,7 +109,7 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
   3. **`dx.op.createHandle` takes the register**, not 0: `make_handle` now passes the resource's register as the range's index, which is what `dxil.dll` checks against the range's lower bound (a constant buffer at `b1` was refused as an out-of-range constant). This is a pre-existing bug that only showed once a descriptor lived past register 0.
   4. **`PSV0` binding kinds** (`src/gpu/dxil_bitcode.cpp`) — an entry names the view's shape (typed / raw / structured) rather than its resource class, as `dxil.dll` derives it (`3`/`4`/`5` for SRVs, `6`/`7`/`8` for UAVs, `1` sampler, `2` CBV, measured against `dxc.exe`'s own containers). Raw-buffer programs are unaffected; sampled textures were mis-typed before.
   5. **Tests** — `test_shader_pipeline` test 22 (a pixel shader with a constant-buffer dword, a `v_interp` pair and a `v_interp_mov_f32`, its input signature checked element by element, and a pixel shader with an eight-dword `s_buffer_load_dwordx8` at a constant offset plus a dword at a computed one), both validated with `dxil.dll`; test 21 no longer tolerates any sampler report. **29/29** CTest.
-- **2026-12-04 (Deep Audit vs `mandy-main` & Runtime Verification on `feat/tier3-port`):** Audited all 8 tracks against `C:\Users\JoaoAcabou\Desktop\mandy-main`, added `test_tier3_runtime` (bringing CTest to **29/29 passing**), and fixed 4 serious bugs uncovered by runtime testing:
+- **2026-12-04 (Deep Audit vs `mandy-main` & Runtime Verification on `feat/tier3-port`):** Audited all 8 tracks against the local `<mandy-main>` checkout, added `test_tier3_runtime` (bringing CTest to **29/29 passing**), and fixed 4 serious bugs uncovered by runtime testing:
   1. `src/io/bcpack.cpp` (`Bc1Color`): fixed 4-byte heap buffer overflow (`StoreU64Le` → `StoreU32Le`) on every BC1/BC3 block.
   2. `src/runtime/hle_api.cpp` (`LocalMachineKey`): returned `HKEY_LOCAL_MACHINE` directly instead of zero-extended `0x80000002u`, fixing x64 OEM `ConsoleMode` registry spoofing.
   3. `src/gpu/coherence.cpp` (`DecodeConsoleSampler`): fixed `static_cast<float>(words[i])` → IEEE-754 `std::memcpy` bit-cast for LOD bounds, mip bias, and border color.

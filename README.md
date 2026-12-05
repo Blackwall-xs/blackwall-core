@@ -78,6 +78,13 @@ Testing against legally obtained, unencrypted commercial Xbox Series X|S (`Scarl
 
 See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-6/Blackwall-private`.
 
+**Language and licence.** The core is C++20/CMake under GPL-3.0-or-later, per
+ADR 0001 of the plan repository
+(`docs/adr/0001-cplusplus-core-language.md` in `Blackwall-6/Blackwall-private`):
+C++, adapted from ScarlettX, with any per-component exception carrying a
+measurement. [`LICENSE`](LICENSE) holds the GPL-3.0 text, and source files carry
+an `SPDX-License-Identifier: GPL-3.0-or-later` line.
+
 ## Building & Running Tests
 
 Requirements on Windows (x86-64):
@@ -90,6 +97,25 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
+
+`./build/blackwall --version` prints the project version and licence. The
+version lives in one place, `project(Blackwall VERSION x.y.z ...)` in
+[`CMakeLists.txt`](CMakeLists.txt); the build passes it to
+[`include/blackwall/version.hpp`](include/blackwall/version.hpp), and
+`test_version` checks the two agree. Add `-DBLACKWALL_WARNINGS_AS_ERRORS=ON` to
+treat warnings as errors, which is what CI does; the scaffolding targets
+compile clean at `/W4` (MSVC) and `-Wall -Wextra` (GCC/Clang).
+
+## Repository gates
+
+```bash
+python tools/check_gates.py
+```
+
+`G1 (hygiene)` rejects personal absolute paths and forbidden binary/game-asset
+files in the tracked tree, `G2 (docs)` rejects broken relative markdown links,
+and `G3 (scripts)` checks that `tools/*.py` parses. CI runs the same script on
+every push and pull request.
 
 ## Running the Synthetic Test Titles
 

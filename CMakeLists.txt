@@ -1,9 +1,41 @@
 cmake_minimum_required(VERSION 3.20)
+# The project version here is the single source of truth: the build passes it to
+# include/blackwall/version.hpp as BLACKWALL_VERSION_*, which is what the runner
+# prints and what tests/test_version.cpp checks. Bump it in one place only.
 project(Blackwall VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# ---------------------------------------------------------------------------
+# Warnings
+#
+# The N1 scaffolding targets (the `blackwall` runner and the version test)
+# compile warning-clean at the levels below, and CI sets
+# BLACKWALL_WARNINGS_AS_ERRORS so they stay that way. The option is off by
+# default so a local tree with a newer compiler still builds.
+#
+# `blackwall_core` (the loader, GPU and shim sources) is not brought up to
+# /W4 yet: pass it to blackwall_enable_warnings() only once the warnings it
+# reports today (unused locals, structure padding) are gone, so this does not
+# turn into a /WX build that fails on code nobody touched in the change.
+# ---------------------------------------------------------------------------
+option(BLACKWALL_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+
+function(blackwall_enable_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive-)
+        if(BLACKWALL_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+        if(BLACKWALL_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
+    endif()
+endfunction()
 
 enable_testing()
 
@@ -43,6 +75,17 @@ add_library(blackwall_core STATIC
 
 target_include_directories(blackwall_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+# Version and licence identity, from project(... VERSION ...) above into
+# include/blackwall/version.hpp. PUBLIC so every binary and test that links
+# blackwall_core sees the same values.
+target_compile_definitions(blackwall_core PUBLIC
+    BLACKWALL_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    BLACKWALL_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    BLACKWALL_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    BLACKWALL_VERSION_STRING="${PROJECT_VERSION}"
+    BLACKWALL_LICENSE="GPL-3.0-or-later"
 )
 
 if(WIN32)
@@ -171,6 +214,7 @@ target_compile_definitions(XCurl PRIVATE BLACKWALL_BUILDING_XCURL=1)
 # ---------------------------------------------------------------------------
 add_executable(blackwall src/main.cpp)
 target_link_libraries(blackwall PRIVATE blackwall_core)
+blackwall_enable_warnings(blackwall)
 add_dependencies(blackwall
     d3d12_xs
     xg_xs
@@ -316,6 +360,8 @@ function(blackwall_add_test name src)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
+blackwall_add_test(test_version tests/test_version.cpp)
+blackwall_enable_warnings(test_version)
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
 add_dependencies(test_pe_loader hello_scarlett rt_showcase)
