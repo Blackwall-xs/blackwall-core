@@ -230,6 +230,120 @@ void TestSubmissionTranslation() {
     SX_REQUIRE(console.diagnostic.find("logged") != std::string::npos);
 }
 
+// --- 4. PresentX ----------------------------------------------------------
+
+PresentTarget ReadyTarget() {
+    PresentTarget target;
+    target.swap_chain_ready = true;
+    target.flip_model = true;
+    target.back_buffer_width = 1280;
+    target.back_buffer_height = 720;
+    target.back_buffer_format = 28;
+    target.source_in_present_state = true;
+    target.source_width = 1280;
+    target.source_height = 720;
+    target.source_format = 28;
+    return target;
+}
+
+void TestPresentReleasePaths() {
+    const PcPresentPlan no_planes = PlanPresent(ConsolePresent{}, ReadyTarget());
+    SX_REQUIRE(no_planes.kind == PresentPlanKind::Release);
+    SX_REQUIRE(no_planes.diagnostics.empty());
+    SX_REQUIRE(no_planes.sync_interval == 1);
+
+    PresentPlane plane;
+    plane.resource_count = 0;
+    ConsolePresent present;
+    present.plane_count = 1;
+    present.planes = &plane;
+    const PcPresentPlan empty_plane = PlanPresent(present, ReadyTarget());
+    SX_REQUIRE(empty_plane.kind == PresentPlanKind::Release);
+
+    ConsolePresent malformed;
+    malformed.plane_count = 1;
+    malformed.planes = nullptr;
+    const PcPresentPlan malformed_plan = PlanPresent(malformed, ReadyTarget());
+    SX_REQUIRE(malformed_plan.kind == PresentPlanKind::Deferred);
+    SX_REQUIRE(!malformed_plan.diagnostics.empty());
+}
+
+void TestPresentBlit() {
+    int resource = 0;
+    PresentPlane plane;
+    plane.token = 77;
+    plane.resource_count = 1;
+    plane.first_resource = &resource;
+
+    ConsolePresent present;
+    present.plane_count = 1;
+    present.planes = &plane;
+
+    const PcPresentPlan blit = PlanPresent(present, ReadyTarget());
+    SX_REQUIRE(blit.kind == PresentPlanKind::Blit);
+    SX_REQUIRE(blit.source == &resource);
+    SX_REQUIRE(blit.token == 77);
+    SX_REQUIRE(!blit.needs_source_transition);
+    SX_REQUIRE(!blit.use_source_rect);
+    SX_REQUIRE(blit.diagnostics.empty());
+
+    PresentTarget not_presented = ReadyTarget();
+    not_presented.source_in_present_state = false;
+    const PcPresentPlan transitioned = PlanPresent(present, not_presented);
+    SX_REQUIRE(transitioned.kind == PresentPlanKind::Blit);
+    SX_REQUIRE(transitioned.needs_source_transition);
+    SX_REQUIRE(!transitioned.diagnostics.empty());
+}
+
+void TestPresentRegionPaths() {
+    int resource = 0;
+    PresentPlane plane;
+    plane.resource_count = 1;
+    plane.first_resource = &resource;
+    ConsolePresent present;
+    present.plane_count = 1;
+    present.planes = &plane;
+
+    PresentTarget scaled = ReadyTarget();
+    scaled.source_width = 1920;
+    const PcPresentPlan scaled_plan = PlanPresent(present, scaled);
+    SX_REQUIRE(scaled_plan.kind == PresentPlanKind::BlitRegion);
+    SX_REQUIRE(!scaled_plan.use_source_rect);
+    SX_REQUIRE(HasDiagnosticContaining(scaled_plan.diagnostics, "differ in size"));
+
+    plane.has_source_rect = true;
+    plane.source_rect.left = 0;
+    plane.source_rect.top = 0;
+    plane.source_rect.right = 1280;
+    plane.source_rect.bottom = 720;
+    const PcPresentPlan rect_plan = PlanPresent(present, ReadyTarget());
+    SX_REQUIRE(rect_plan.kind == PresentPlanKind::BlitRegion);
+    SX_REQUIRE(rect_plan.use_source_rect);
+    SX_REQUIRE(rect_plan.source_rect.width() == 1280);
+    SX_REQUIRE(rect_plan.source_rect.height() == 720);
+
+    // An empty rectangle is no rectangle.
+    plane.source_rect.right = 0;
+    const PcPresentPlan empty_rect = PlanPresent(present, ReadyTarget());
+    SX_REQUIRE(empty_rect.kind == PresentPlanKind::Blit);
+    SX_REQUIRE(HasDiagnosticContaining(empty_rect.diagnostics, "empty source rectangle"));
+}
+
+void TestPresentWithoutSwapChain() {
+    int resource = 0;
+    PresentPlane plane;
+    plane.resource_count = 1;
+    plane.first_resource = &resource;
+    ConsolePresent present;
+    present.plane_count = 1;
+    present.planes = &plane;
+
+    PresentTarget cold;
+    const PcPresentPlan plan = PlanPresent(present, cold);
+    SX_REQUIRE(plan.kind == PresentPlanKind::Deferred);
+    SX_REQUIRE(!plan.diagnostics.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -244,6 +358,10 @@ int main() {
     TestDeviceCreationWithoutDebugFlags();
     TestFenceTranslationPreservesIdentityAndValue();
     TestSubmissionTranslation();
+    TestPresentReleasePaths();
+    TestPresentBlit();
+    TestPresentRegionPaths();
+    TestPresentWithoutSwapChain();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;

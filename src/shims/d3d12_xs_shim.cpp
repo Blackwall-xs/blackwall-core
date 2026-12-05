@@ -2825,8 +2825,30 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    // The console plane block begins with the frame token, then the resource
+    // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
+    // Reading it by role is what keeps this file free of raw offsets.
+    d3d12x::PresentPlane plane;
     XboxD3D12ResourceProxy* src_proxy = nullptr;
-    if (pPlaneParams && planeCount > 0) {
+    if (D3d12xTranslateEnabled()) {
+        if (pPlaneParams && planeCount > 0) {
+            const auto* qwords = reinterpret_cast<const uint64_t*>(pPlaneParams);
+            plane.token = qwords[0];
+            plane.resource_count = static_cast<uint32_t>(qwords[1]);
+            plane.first_resource = reinterpret_cast<const void*>(qwords[2]);
+        }
+        if (plane.resource_count > 0 && plane.first_resource != nullptr) {
+            auto* cand = reinterpret_cast<XboxD3D12ResourceProxy*>(const_cast<void*>(plane.first_resource));
+            if (cand->lpVtbl == kXboxResourceProxyVtbl.data()) {
+                src_proxy = cand;
+            } else {
+                auto* deref = *reinterpret_cast<XboxD3D12ResourceProxy* const*>(plane.first_resource);
+                if (deref && deref->lpVtbl == kXboxResourceProxyVtbl.data()) {
+                    src_proxy = deref;
+                }
+            }
+        }
+    } else if (pPlaneParams && planeCount > 0) {
         const auto* qwords = reinterpret_cast<const uint64_t*>(pPlaneParams);
         if (qwords[1] > 0 && qwords[2] != 0) {
             auto* cand = reinterpret_cast<XboxD3D12ResourceProxy*>(qwords[2]);
@@ -2847,6 +2869,33 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
 
         const auto cur_state = static_cast<D3D12_RESOURCE_STATES>(
             src_proxy->tracked_state.load(std::memory_order_relaxed));
+
+        if (D3d12xTranslateEnabled()) {
+            // The plan says whether the copy below is the right copy, and its
+            // diagnostics are what a mismatched frame looks like in the log.
+            d3d12x::ConsolePresent console_present;
+            console_present.plane_count = plane.resource_count > 0 ? 1 : 0;
+            console_present.planes = plane.resource_count > 0 ? &plane : nullptr;
+
+            d3d12x::PresentTarget present_target;
+            present_target.swap_chain_ready = obj->swapchain != nullptr;
+            present_target.flip_model = true;  // EnsurePresentSwapChain asks for FLIP_DISCARD
+            present_target.back_buffer_width = obj->swap_w;
+            present_target.back_buffer_height = obj->swap_h;
+            present_target.back_buffer_format = static_cast<uint32_t>(obj->swap_fmt);
+            present_target.source_in_present_state = cur_state == D3D12_RESOURCE_STATE_PRESENT;
+            present_target.source_width = static_cast<uint32_t>(sdesc.Width);
+            present_target.source_height = sdesc.Height;
+            present_target.source_format = static_cast<uint32_t>(sdesc.Format);
+
+            const d3d12x::PcPresentPlan present_plan =
+                d3d12x::PlanPresent(console_present, present_target);
+            if (TraceEnabled()) {
+                for (const std::string& note : present_plan.diagnostics) {
+                    std::cerr << "[Blackwall][d3d12_xs] PresentX(#" << n << "): " << note << "\n";
+                }
+            }
+        }
 
         if (obj->swapchain && obj->present_alloc && obj->present_list && obj->present_fence && obj->present_event) {
             const UINT bb_idx = obj->swapchain->GetCurrentBackBufferIndex();
