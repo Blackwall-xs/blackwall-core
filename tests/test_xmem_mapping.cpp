@@ -316,7 +316,6 @@ int main() {
     TestHeapPlanSelection();
     TestRuntimeSelfTest();
     TestRuntimeIsOptIn();
-    TestRuntimeSelfTest();
 #if defined(_WIN32)
     TestD3D12HeapPlanOnAdapter();
 #endif
