@@ -160,7 +160,13 @@ public:
 
 private:
     // Calls the log sink. Every caller calls this with `mutex_` released, so a
-    // sink that reads the gate cannot re-enter the non-recursive mutex.
+    // sink that reads the gate cannot re-enter the non-recursive mutex. A sink
+    // must not call a mutating entry point (`Transition`, `Offer`, `ReleaseHeld`,
+    // `DiscardHeld`, `OnFrame`): that would re-enter `Publish` from inside its own
+    // line. Reading through `Snapshot`, `state`, `held_count` or
+    // `faulted_subsystem` is safe. Sink calls are not serialised against each
+    // other, so a sink shared between threads must tolerate concurrent calls, and
+    // the gate itself is single-threaded by design.
     void Publish(const std::vector<std::string>& lines) const;
 
     bool enabled_ = false;
