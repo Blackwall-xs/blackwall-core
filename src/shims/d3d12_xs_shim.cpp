@@ -796,6 +796,15 @@ struct XboxD3D12SimpleObjectProxy {
     bool has_indirect = false;
     uint32_t indirect_stride = 0;
     uint32_t indirect_kind = 0;  // 0 = a draw, 1 = a dispatch, 2 = a mesh dispatch
+    // Set on the root signature object D3D12XboxGetBindlessRootSignatureObject
+    // hands out: the handle-based device and the console signature it stands
+    // for. A guest command list that is given this object publishes the
+    // bindings recorded on that signature at its next draw or dispatch, which
+    // is what makes the console binding model reach a guest list at all. Both
+    // are zero on every other object, so an ordinary root signature clears the
+    // list's binding instead of publishing one.
+    uint64_t bindless_device_handle = 0;
+    uint64_t bindless_root_sig_handle = 0;
     // N7: the shader bytes this object holds against the ceiling, 0 when the
     // switch was off at the compile that made it. Handing them back when the
     // last reference goes is what lets a title that rebuilds pipelines keep
@@ -1401,14 +1410,35 @@ struct XboxD3D12GraphicsCommandListProxy {
         bool compute = false;
     };
     std::vector<PendingRootTable> pending_tables;
+    // The bindless signature the guest set on this list, as the (device,
+    // signature) handles its root signature object carries. The host keeps one
+    // graphics and one compute signature, so the list tracks them apart.
+    uint64_t bindless_graphics_device = 0;
+    uint64_t bindless_graphics_rs = 0;
+    uint64_t bindless_compute_device = 0;
+    uint64_t bindless_compute_rs = 0;
 #endif
 };
+
+#if defined(_WIN32)
+// Publishes the bindings of the bindless signature the guest set on `obj`,
+// immediately before the draw or the dispatch that reads them. Defined with the
+// binding machinery itself, further down the file.
+static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute);
+#endif
 
 #if defined(_WIN32)
 static void RecordPendingRootTable(XboxD3D12GraphicsCommandListProxy* obj,
                                    UINT slot,
                                    D3D12_GPU_DESCRIPTOR_HANDLE handle,
                                    bool compute) {
+    // A host root signature holds at most 64 parameters, because each one costs
+    // at least one of its 64 DWORDs. A slot past them names a parameter no
+    // signature has, so it is not kept: the record stays bounded by the table a
+    // guest can actually bind instead of growing with every slot it names.
+    if (slot >= D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) {
+        return;
+    }
     for (auto& t : obj->pending_tables) {
         if (t.slot == slot && t.compute == compute) {
             t.handle = handle;
@@ -1417,6 +1447,13 @@ static void RecordPendingRootTable(XboxD3D12GraphicsCommandListProxy* obj,
     }
     obj->pending_tables.push_back(XboxD3D12GraphicsCommandListProxy::PendingRootTable{slot, handle, compute});
 }
+
+// A raw table a guest list re-published, and one dropped because the list's
+// descriptor heap set changed under it. They are process wide rather than per
+// device: a guest command list is made by a device proxy and is not tied to a
+// handle-based device, so there is no device state to keep them in.
+std::atomic<uint64_t> g_guest_tables_republished{0};
+std::atomic<uint64_t> g_guest_tables_dropped{0};
 
 // Publishes the tables the guest bound, immediately before the draw or the
 // dispatch that reads them. A table the guest set before its root signature is
@@ -1431,6 +1468,7 @@ static void FlushPendingRootTables(XboxD3D12GraphicsCommandListProxy* obj) {
         } else {
             obj->pc_list->SetGraphicsRootDescriptorTable(t.slot, t.handle);
         }
+        g_guest_tables_republished.fetch_add(1, std::memory_order_relaxed);
     }
 }
 #endif
@@ -1500,6 +1538,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
         pc_pso = reinterpret_cast<ID3D12PipelineState*>(pso_proxy->pc_obj);
     }
     obj->pending_tables.clear();
+    // A reset list has no root signature at all, so the bindless signature the
+    // guest set on it is forgotten here too and not published at the first draw
+    // of the next recording.
+    obj->bindless_graphics_device = 0;
+    obj->bindless_graphics_rs = 0;
+    obj->bindless_compute_device = 0;
+    obj->bindless_compute_rs = 0;
     const HRESULT hr = obj->pc_list->Reset(alloc_proxy->pc_alloc, pc_pso);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::Reset(self=" << self << ", alloc=" << alloc_proxy
@@ -1515,6 +1560,17 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetDescriptorHeaps(void* self, uintptr_t 
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (!obj->pc_list || !ppHeaps || num == 0) return 0;
+    // The tables a guest recorded name a handle inside the heap set that was
+    // current when it recorded them. The set is being replaced here, so those
+    // handles no longer name a descriptor of any heap the list has: they are
+    // dropped instead of being re-published at the next draw, which would name
+    // a descriptor outside every heap the host holds. The bindless path is
+    // unaffected, because a table it publishes is resolved from its own heap
+    // and never from the list's set.
+    if (!obj->pending_tables.empty()) {
+        g_guest_tables_dropped.fetch_add(obj->pending_tables.size(), std::memory_order_relaxed);
+        obj->pending_tables.clear();
+    }
     auto** guest_heaps = reinterpret_cast<XboxD3D12DescriptorHeapProxy**>(ppHeaps);
     std::vector<ID3D12DescriptorHeap*> pc_heaps;
     pc_heaps.reserve(num);
@@ -1659,6 +1715,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
                   << ", count=" << maxCount << ", args+" << argumentBufferOffset
                   << ", clamp=" << (clamped ? "in place" : "forwarded") << ")\n";
     }
+    // Which root signature an indirect record reads is what the command
+    // signature says it runs: a dispatch record publishes the compute side, a
+    // draw or a mesh record the graphics side.
+    ApplyGuestRootBindings(obj, sig->has_indirect && sig->indirect_kind == 1u);
     FlushPendingRootTables(obj);
     obj->pc_list->ExecuteIndirect(
         pc_sig, static_cast<UINT>(maxCount), pc_args, argumentBufferOffset, pc_counts,
@@ -1886,6 +1946,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
+        ApplyGuestRootBindings(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
         obj->pc_list->DrawInstanced(static_cast<UINT>(vCount), static_cast<UINT>(iCount),
                                     static_cast<UINT>(startV), static_cast<UINT>(startI));
@@ -1920,6 +1981,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
         }
     }
     if (obj->pc_list) {
+        ApplyGuestRootBindings(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
         obj->pc_list->DrawIndexedInstanced(static_cast<UINT>(idxCount), static_cast<UINT>(instCount),
                                            static_cast<UINT>(startIdx), static_cast<INT>(baseVertex),
@@ -1932,6 +1994,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
+        ApplyGuestRootBindings(obj, /*compute=*/true);
         FlushPendingRootTables(obj);
         obj->pc_list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
     }
@@ -2039,6 +2102,11 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintp
         if (pRs) {
             auto* rs = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pRs);
             pc_rs = reinterpret_cast<ID3D12RootSignature*>(rs->pc_obj);
+            obj->bindless_compute_device = rs->bindless_device_handle;
+            obj->bindless_compute_rs = rs->bindless_root_sig_handle;
+        } else {
+            obj->bindless_compute_device = 0;
+            obj->bindless_compute_rs = 0;
         }
         obj->pc_list->SetComputeRootSignature(pc_rs);
     }
@@ -2054,6 +2122,11 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uint
         if (pRs) {
             auto* rs = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pRs);
             pc_rs = reinterpret_cast<ID3D12RootSignature*>(rs->pc_obj);
+            obj->bindless_graphics_device = rs->bindless_device_handle;
+            obj->bindless_graphics_rs = rs->bindless_root_sig_handle;
+        } else {
+            obj->bindless_graphics_device = 0;
+            obj->bindless_graphics_rs = 0;
         }
         obj->pc_list->SetGraphicsRootSignature(pc_rs);
     }
@@ -6022,6 +6095,16 @@ int32_t D3D12XboxCreateBindlessRootSignature(
     }
     *out_root_sig_handle = 0;
 
+    // The console's own count is untrusted, so it is bounded here, before any
+    // array is sized from it: a count past the host's 64-DWORD root signature
+    // budget names a signature the host could not take anyway, and sizing a
+    // vector from it would ask the process for that many remaps. The plan below
+    // applies the same limit, but only after this allocation has happened.
+    if (desc->NumParameters == 0u ||
+        desc->NumParameters > D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) {
+        return -1;
+    }
+
     // The plan is a decision over plain values, so it is made before the device
     // is held and before any host signature is built from it.
     std::vector<D3D12XBOX_ROOT_PARAMETER_REMAP> remaps(desc->NumParameters);
@@ -6476,7 +6559,87 @@ int32_t D3D12XboxGetRootBindingStats(uint64_t device_handle,
         return -2;
     }
     *out_stats = it->second->root_binding_stats;
+    // The guest command-list counters are process wide (see their comment by
+    // the pending-table record), so they are read from there rather than from
+    // the device state.
+    out_stats->GuestTablesRepublished =
+        g_guest_tables_republished.load(std::memory_order_relaxed);
+    out_stats->GuestTablesDropped = g_guest_tables_dropped.load(std::memory_order_relaxed);
     return 0;
+}
+
+int32_t D3D12XboxGetBindlessRootSignatureObject(uint64_t device_handle,
+                                               uint64_t root_sig_handle,
+                                               void** out_root_signature) {
+    if (!out_root_signature) {
+        return -1;
+    }
+    *out_root_signature = nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto rs_it = dev_it->second->root_signatures.find(root_sig_handle);
+    if (rs_it == dev_it->second->root_signatures.end()) {
+        return -2;
+    }
+#if defined(_WIN32)
+    RootSignatureEntry& rs = *rs_it->second;
+    if (!rs.native) {
+        return -3;
+    }
+    // The object stands for the host signature the console one was remapped
+    // into, and carries the two handles it came from. A guest list that is
+    // given it publishes what was recorded on the signature at its next draw or
+    // dispatch, which is the only way the console binding model reaches a guest
+    // command list.
+    auto* proxy = new XboxD3D12SimpleObjectProxy();
+    proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
+    rs.native->AddRef();
+    proxy->pc_obj = rs.native;
+    proxy->kind = "RootSignature";
+    proxy->bindless_device_handle = device_handle;
+    proxy->bindless_root_sig_handle = root_sig_handle;
+    *out_root_signature = proxy;
+    return 0;
+#else
+    return -3;
+#endif
+}
+
+int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_device) {
+    if (!out_guest_device) {
+        return -1;
+    }
+    *out_guest_device = nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+#if defined(_WIN32)
+    if (!it->second->backend) {
+        return -3;
+    }
+    auto* native = static_cast<ID3D12Device*>(it->second->backend->NativeDevice());
+    if (!native) {
+        return -3;
+    }
+    // A title-facing device proxy over the handle-based device's own host
+    // device, so a harness drives the COM command-list path a real title calls
+    // against the same device the handle APIs describe.
+    auto* proxy = new XboxD3D12DeviceProxy();
+    proxy->lpVtbl = kXboxDeviceProxyVtbl.data();
+    proxy->sdk_version = 0x20004u;
+    native->AddRef();
+    proxy->pc_device = native;
+    proxy->pc_adapter = nullptr;
+    *out_guest_device = proxy;
+    return 0;
+#else
+    return -3;
+#endif
 }
 
 int32_t D3D12XboxCreateDescriptorHeap(
@@ -8014,3 +8177,41 @@ int32_t D3D12XboxGetPipelineCacheStats(
 }
 
 }  // extern "C"
+
+// Publishes the bindless signature a guest set on this command list, from the
+// list's own draw and dispatch paths. The bindings live on the signature, under
+// the device that owns it, so they are resolved here rather than kept on the
+// list: a table re-bound through the console API between two draws is published
+// as it stands at the draw that reads it. Nothing is published when the list was
+// never given a bindless signature object, and nothing is published onto a list
+// of another host device, whose heaps are not this signature's heaps.
+namespace {
+#if defined(_WIN32)
+static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute) {
+    if (!obj->pc_list) {
+        return 0;
+    }
+    const uint64_t device_handle =
+        compute ? obj->bindless_compute_device : obj->bindless_graphics_device;
+    const uint64_t rs_handle = compute ? obj->bindless_compute_rs : obj->bindless_graphics_rs;
+    if (device_handle == 0u || rs_handle == 0u) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return 0;
+    }
+    auto& dev = *dev_it->second;
+    auto rs_it = dev.root_signatures.find(rs_handle);
+    if (rs_it == dev.root_signatures.end()) {
+        return 0;
+    }
+    if (!dev.backend || !obj->pc_device ||
+        static_cast<ID3D12Device*>(dev.backend->NativeDevice()) != obj->pc_device) {
+        return 0;
+    }
+    return ApplyRootBindings(dev, *rs_it->second, obj->pc_list, compute);
+}
+#endif
+}  // namespace

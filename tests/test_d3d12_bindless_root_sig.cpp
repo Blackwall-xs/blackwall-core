@@ -16,6 +16,12 @@
 // checked against the table entries it was given. The table is re-staged and
 // re-bound between dispatches, so the run also proves the table window and the
 // re-resolution of a heap that moved are real and not reported.
+//
+// The shaders here are SM 5.1 DXBC (the translator compiles them with
+// D3DCompile), so no dxil.dll validation applies to them; the DXIL half of the
+// shader criterion is covered by test_shader_pipeline's validated SM 6.6
+// module. The last part is live too: a guest command list publishes a bindless
+// signature before its own draw and dispatch, which is the guest COM path.
 
 #include <cstdint>
 #include <cstring>
@@ -358,6 +364,26 @@ constexpr uint32_t kElemsPerRegion = kRegionBytes / sizeof(uint32_t);
 constexpr uint32_t kEntries = 4u;
 constexpr uint32_t kSecondWindow = 8u;   // the table's second staged window
 
+// One method of a guest proxy, called the way a title calls it.
+template <typename... Args>
+intptr_t CallGuest(void* object, int slot, Args... args) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    using Fn = intptr_t(BLACKWALL_GDK_CALLBACK*)(void*, Args...);
+    return reinterpret_cast<Fn>(vtable[slot])(object, args...);
+}
+
+// The console slots this file drives: the device calls that make a guest
+// command list, and the list calls the binding paths sit on.
+constexpr int kGuestRelease = 2;
+constexpr int kGuestDevCreateCommandAllocator = 9;
+constexpr int kGuestDevCreateCommandList = 12;
+constexpr int kGuestListDrawInstanced = 12;
+constexpr int kGuestListDispatch = 14;
+constexpr int kGuestListSetDescriptorHeaps = 32;
+constexpr int kGuestListSetComputeRootSignature = 33;
+constexpr int kGuestListSetGraphicsRootSignature = 34;
+constexpr int kGuestListSetGraphicsRootDescriptorTable = 36;
+
 bool CreateLiveDevice(LiveDevice& live) {
     D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
     params.Version = 1;
@@ -664,6 +690,25 @@ int TestLiveBindlessTableView() {
         SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(0xDEADBEEFull, &bad_desc, &bad_rs), -2);
         SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(live.handle, nullptr, &bad_rs), -1);
         SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(live.handle, &bad_desc, nullptr), -1);
+
+        // An untrusted parameter count is refused before any array is sized
+        // from it. The count is the title's, so 0xFFFFFFFF must be a refusal
+        // like any other: sizing the remap array from it first asks the process
+        // for 206 GB and takes the runner down instead of returning -1.
+        D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC huge_desc{};
+        huge_desc.NumParameters = 0xFFFFFFFFu;
+        huge_desc.Parameters = bad_params.data();
+        uint64_t huge_rs = 0xFFFFu;
+        SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(live.handle, &huge_desc, &huge_rs), -1);
+        SX_CHECK_EQ(huge_rs, 0ull);
+        // The bound is the host's own root signature budget, so one past it is
+        // refused too, and an empty signature as well.
+        huge_desc.NumParameters = D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT + 1u;
+        SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(live.handle, &huge_desc, &huge_rs), -1);
+        huge_desc.NumParameters = 0u;
+        SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(live.handle, &huge_desc, &huge_rs), -1);
+        huge_desc.NumParameters = 0xFFFFFFFFu;
+        SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(0xDEADBEEFull, &huge_desc, &huge_rs), -1);
     }
 
     SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(live.handle, hidden_heap), 0);
@@ -771,6 +816,159 @@ int TestLiveGraphicsRemap() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Live: a guest command list publishes a bindless signature before its draw or
+// its dispatch
+// ---------------------------------------------------------------------------
+int TestGuestComFlush() {
+    LiveDevice live;
+    if (!CreateLiveDevice(live)) {
+        return 1;
+    }
+    // One window of four table entries over regions 0..3, as the compute half
+    // builds: the table this run publishes is a real window of a real heap.
+    for (uint32_t region = 0; region < kEntries; ++region) {
+        FillRegion(live, region, 100u * region, 1u);
+    }
+    uint32_t staged = 0;
+    const std::vector<uint8_t> window = BuildConsoleTable(kEntries, 64u, 1u, live.buffer_va,
+                                                         kRegionBytes, kRegionBytes);
+    SX_CHECK_EQ(D3D12XboxStageConsoleDescriptorTable(
+                    live.handle, live.view_heap, 0u, window.data(), window.size(), 64u, 0u,
+                    D3D12XBOX_CONSOLE_VIEW_STRUCTURED_BUFFER, 4u, kRegionBytes, &staged),
+                0);
+    SX_CHECK_EQ(staged, kEntries);
+
+    std::vector<D3D12XBOX_ROOT_PARAMETER_DESC> params = {
+        ConstantsParam(0u, 4u),
+        TableParam(0u, D3D12XBOX_DESCRIPTOR_RANGE_SRV,
+                   D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 0u, kEntries),
+    };
+    D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC sig_desc{};
+    sig_desc.NumParameters = static_cast<uint32_t>(params.size());
+    sig_desc.Parameters = params.data();
+    uint64_t rs = 0;
+    SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(live.handle, &sig_desc, &rs), 0);
+    const uint32_t constants[4] = {7u, 9u, 11u, 13u};
+    SX_CHECK_EQ(D3D12XboxSetRootConstants(live.handle, rs, 0u, constants, 4u, 0u), 0);
+    SX_CHECK_EQ(D3D12XboxSetRootTable(live.handle, rs, 1u, live.view_heap, 0u, kEntries), 0);
+
+    // The guest half: the object a title would set as its root signature, and a
+    // command list made by the title-facing device proxy on the same host
+    // device.
+    void* rs_object = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetBindlessRootSignatureObject(live.handle, rs, &rs_object), 0);
+    SX_CHECK(rs_object != nullptr);
+    void* guest_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(live.handle, &guest_device), 0);
+    SX_CHECK(guest_device != nullptr);
+    void* allocator = nullptr;
+    void* list = nullptr;
+    SX_REQUIRE(CallGuest(guest_device, kGuestDevCreateCommandAllocator,
+                         uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, static_cast<void*>(nullptr),
+                         &allocator) == 0 &&
+               allocator != nullptr);
+    SX_REQUIRE(CallGuest(guest_device, kGuestDevCreateCommandList, uintptr_t{0},
+                         uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, allocator,
+                         static_cast<void*>(nullptr), static_cast<void*>(nullptr), &list) == 0 &&
+               list != nullptr);
+
+    D3D12XBOX_ROOT_BINDING_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    // Control: a list that was never given the signature publishes nothing.
+    SX_CHECK_EQ(CallGuest(list, kGuestListDispatch, uintptr_t{1}, uintptr_t{1}, uintptr_t{1}), 0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.DispatchesApplied, 0ull);
+    SX_CHECK_EQ(stats.DrawsApplied, 0ull);
+
+    // The compute side: the recorded constants and the recorded table are
+    // published on the guest list, immediately before its dispatch.
+    SX_CHECK_EQ(CallGuest(list, kGuestListSetComputeRootSignature, rs_object, uintptr_t{0},
+                          uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallGuest(list, kGuestListDispatch, uintptr_t{4}, uintptr_t{1}, uintptr_t{1}), 0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.DispatchesApplied, 1ull);
+
+    D3D12XBOX_ROOT_BINDING_INFO info{};
+    SX_CHECK_EQ(D3D12XboxGetRootBindingInfo(live.handle, rs, 0u, &info), 0);
+    SX_CHECK_EQ(info.Bound, 1u);
+    SX_CHECK_EQ(info.Num32BitValues, 4u);
+    SX_CHECK_EQ(info.AppliedCount, 1u);  // the dispatch published the constants
+    SX_CHECK_EQ(D3D12XboxGetRootBindingInfo(live.handle, rs, 1u, &info), 0);
+    SX_CHECK_EQ(info.Bound, 1u);
+    SX_CHECK(info.TableGpuHandle != 0ull);
+    SX_CHECK_EQ(info.AppliedCount, 1u);  // and the table, resolved from its heap
+
+    // The graphics side publishes the same signature's bindings before a draw.
+    SX_CHECK_EQ(CallGuest(list, kGuestListSetGraphicsRootSignature, rs_object, uintptr_t{0},
+                          uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallGuest(list, kGuestListDrawInstanced, uintptr_t{3}, uintptr_t{1}, uintptr_t{0},
+                          uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.DrawsApplied, 1ull);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingInfo(live.handle, rs, 1u, &info), 0);
+    SX_CHECK_EQ(info.AppliedCount, 2u);
+
+    // A raw table the guest recorded is re-published at the next draw, and one
+    // recorded before a descriptor heap switch is dropped: the handle it names
+    // belongs to the set that was just replaced.
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    const uint64_t republished = stats.GuestTablesRepublished;
+    const uint64_t dropped = stats.GuestTablesDropped;
+    SX_CHECK_EQ(CallGuest(list, kGuestListSetGraphicsRootDescriptorTable, uintptr_t{0},
+                          uintptr_t{0x1234u}, uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallGuest(list, kGuestListDrawInstanced, uintptr_t{3}, uintptr_t{1}, uintptr_t{0},
+                          uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.GuestTablesRepublished, republished + 1ull);
+    SX_CHECK_EQ(stats.GuestTablesDropped, dropped);
+
+    SX_CHECK_EQ(CallGuest(list, kGuestListSetGraphicsRootDescriptorTable, uintptr_t{0},
+                          uintptr_t{0x5678u}, uintptr_t{0}),
+                0);
+    void* heaps[1] = {nullptr};  // the set is replaced, whatever it holds
+    SX_CHECK_EQ(CallGuest(list, kGuestListSetDescriptorHeaps, uintptr_t{1},
+                          static_cast<void*>(heaps), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallGuest(list, kGuestListDrawInstanced, uintptr_t{3}, uintptr_t{1}, uintptr_t{0},
+                          uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.GuestTablesRepublished, republished + 1ull);  // nothing new
+    SX_CHECK_EQ(stats.GuestTablesDropped, dropped + 1ull);
+
+    // A slot no host signature can have is not kept, so the record stays
+    // bounded by the signature a guest can build instead of growing with every
+    // slot it names.
+    SX_CHECK_EQ(CallGuest(list, kGuestListSetGraphicsRootDescriptorTable, uintptr_t{1000},
+                          uintptr_t{0x9ABCu}, uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallGuest(list, kGuestListDrawInstanced, uintptr_t{3}, uintptr_t{1}, uintptr_t{0},
+                          uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.GuestTablesRepublished, republished + 1ull);
+
+    CallGuest(list, kGuestRelease);
+    CallGuest(allocator, kGuestRelease);
+    CallGuest(guest_device, kGuestRelease);
+    CallGuest(rs_object, kGuestRelease);
+
+    SX_CHECK_EQ(D3D12XboxDestroyRootSignature(live.handle, rs), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(live.handle, live.view_heap), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(live.handle, live.sampler_heap), 0);
+    live.buffer->Unmap(0, nullptr);
+    live.buffer->Release();
+    live.native->Release();
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(live.handle), 0);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -778,6 +976,7 @@ int main() {
     if (TestPlanRefusals() != 0) return 1;
     if (TestLiveBindlessTableView() != 0) return 1;
     if (TestLiveGraphicsRemap() != 0) return 1;
+    if (TestGuestComFlush() != 0) return 1;
 
     std::cout << "[PASS] test_d3d12_bindless_root_sig\n";
     return 0;

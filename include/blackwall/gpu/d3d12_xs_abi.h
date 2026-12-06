@@ -276,6 +276,13 @@ BLACKWALL_D3D12_API int32_t D3D12XboxDestroyDevice(uint64_t device_handle);
 BLACKWALL_D3D12_API int32_t D3D12XboxGetNativeDevice(
     uint64_t device_handle,
     void** out_id3d12_device);
+// A title-facing device proxy over the handle-based device's own host device,
+// so a harness can drive the guest COM command-list path a real title calls
+// against the same device the handle APIs describe. Reference counted; release
+// it through its own vtable (slot 2).
+BLACKWALL_D3D12_API int32_t D3D12XboxCreateGuestDevice(
+    uint64_t device_handle,
+    void** out_guest_device);
 BLACKWALL_D3D12_API int32_t D3D12XboxQueryCapabilities(
     uint64_t device_handle,
     D3D12XBOX_CAPABILITIES* out_caps);
@@ -775,11 +782,32 @@ typedef struct D3D12XBOX_ROOT_BINDING_STATS {
     uint64_t ConstantsBound;
     uint64_t DrawsApplied;
     uint64_t DispatchesApplied;
+    // The guest command-list half. A guest list re-publishes the raw GPU table
+    // handles it was given at its next draw or dispatch; one of those handles
+    // names a descriptor of the heap set it was recorded under, so it is dropped
+    // when the list's descriptor heaps are replaced. A guest list is made by a
+    // device proxy and belongs to no handle-based device, so these two are
+    // process wide while the counters above are per device.
+    uint64_t GuestTablesRepublished;
+    uint64_t GuestTablesDropped;
 } D3D12XBOX_ROOT_BINDING_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetRootBindingStats(
     uint64_t device_handle,
     D3D12XBOX_ROOT_BINDING_STATS* out_stats);
+
+// The guest-facing object of a bindless signature, for
+// SetGraphicsRootSignature and SetComputeRootSignature. When a guest command
+// list has this object set, its next DrawInstanced, DrawIndexedInstanced,
+// Dispatch or ExecuteIndirect publishes the bindings recorded through
+// D3D12XboxSetRootTable, D3D12XboxSetRootConstants and
+// D3D12XboxSetRootDescriptor before it is submitted, which is what makes the
+// console binding model reach a guest command list. Reference counted; release
+// it through its own vtable (slot 2), as any COM object.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetBindlessRootSignatureObject(
+    uint64_t device_handle,
+    uint64_t root_sig_handle,
+    void** out_root_signature);
 
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateGraphicsPipelineState(
     uint64_t device_handle,
