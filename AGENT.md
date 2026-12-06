@@ -1,10 +1,10 @@
 # AGENT.md — Blackwall AI Checkpoint & Continuation Guide
 
-**Updated:** 2026-12-04  
-**Repository:** `Blackwall-6/Blackwall` (GPL-3.0-or-later)  
-**Default Branch:** `main` (`3b8deee`)  
-**Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)  
-**Planning Repo:** `Blackwall-6/Blackwall-private` (plan, studies `E1`–`E6`, ADRs, `check-gates.ps1`)
+**Updated:** 2026-12-05  
+**Repository:** `Blackwall-6/blackwall-core` (GPL-3.0-or-later)  
+**Default Branch:** `main` (branch from `origin/main`; this guide pins no commit)  
+**Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4). The ScarlettX base authorisation covers that base only, never another project (see `docs/PROVENANCE.md`).  
+**Planning Repo:** `Blackwall-6/blackwall-plan-tasks` (plan, studies `E1`–`E6`, ADRs, `tools/check-gates.ps1`)
 
 ---
 

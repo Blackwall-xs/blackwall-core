@@ -1,7 +1,8 @@
 # Security Policy
 
-Blackwall is a local Windows application: an emulator and title runner that
-loads untrusted guest binaries into the caller's own process. A defect here can
+Blackwall is a local Windows application: a native x64 title runner that
+loads untrusted guest binaries into the caller's own process. It is not an
+emulator: no console CPU and no console hardware is emulated. A defect here can
 mean a crash, unsupported-memory access, or a path that lets a guest binary do
 something on the host it should not. Reports about that class of problem are
 welcome.

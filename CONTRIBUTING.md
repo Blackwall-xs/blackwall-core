@@ -4,6 +4,24 @@ This repository follows the **Blackwall-6** organization workflow so all
 maintainers and contributors can work in parallel without breaking `main` or
 creating avoidable merge conflicts.
 
+## 0. Access and what this project is
+
+- **Access is by invitation.** This repository is private and entered by
+  invitation. The way in is the Blackwall Discord
+  (<https://discord.gg/eeuYhcP3av>): join it, say what you want to work on, and
+  a maintainer sends the invitation. There is no public issue tracker and no
+  anonymous contribution path.
+- **No build is published.** No release, no installer, no download and no CI
+  artifact to install, because nothing runs end to end yet. What you run is
+  what you build from your own checkout.
+- **Blackwall is a title runner, not an emulator.** It maps a title's own x64
+  code and replaces console libraries; it emulates no console CPU and no
+  console hardware. Write about it that way in code, docs, issues and pull
+  requests.
+- **The base is licensed by permission, not by a licence file.** See
+  [`docs/PROVENANCE.md`](docs/PROVENANCE.md) before you reason about where a
+  file came from.
+
 ## 1. Core Rules
 
 1. **Work strictly through Issues and Pull Requests.** Every code or task change
@@ -44,7 +62,7 @@ referenced:
 
 | Repository | Purpose |
 | :--- | :--- |
-| `Blackwall-6/blackwall-core` | This repository: the emulator core, HLE shims, tests and CI. |
+| `Blackwall-6/blackwall-core` | This repository: the runner core, HLE shims, tests and CI. |
 | `Blackwall-6/blackwall-plan-tasks` | Planning, ADRs, reverse-engineering studies and task breakdowns. |
 | `Blackwall-6/blackwall-site` | The public project site. |
 
@@ -108,6 +126,13 @@ The rule:
 
 If you cannot explain a change without pasting what you read, that is a sign the
 mechanism is not understood yet. Ask a maintainer instead.
+
+**The one permission we hold is not a general one.** The authorisation for
+the ScarlettX base covers that base and its derivative work here, and
+nothing else. It does not cover the Rust translator earlier notes call
+`mandy-main`, another compatibility layer, or any other project: those are
+read under this rule only. The full statement is in
+[`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 
 ## 5. Branch Naming Convention
 

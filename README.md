@@ -4,7 +4,20 @@
 
 **No title runs end to end today.** The loader, the memory layer, the `d3d12_xs` → PC D3D12 layer, the RDNA2 → DXIL lifter and the shim DLLs exist and are exercised by the test suite, but the path from booting a real package to a playable, presentable title is not finished, and this repository holds no capture of a commercial title running.
 
-> **Legal notice:** Blackwall does not include, decrypt, or distribute any proprietary Microsoft/Xbox binaries, keys, firmware, or commercial game assets. All automated CI and unit tests run against synthetic x86-64 PE titles built from source in this repository.
+> **Legal notice:** Blackwall does not include, decrypt, or distribute any proprietary Microsoft/Xbox binaries, keys, firmware, or commercial game assets. All automated CI and unit tests run against synthetic x86-64 PE titles built from source in this repository. The tree is built on a C++ base imported from `Freminet/ScarlettX`, used under an authorisation held by the maintainers; that authorisation covers ScarlettX only. See [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
+
+## Access and distribution
+
+- **This repository is private and entered by invitation.** The way in is the
+  Blackwall Discord (<https://discord.gg/eeuYhcP3av>): join it, say what you
+  want to work on, and a maintainer sends the invitation. There is no public
+  issue tracker and no anonymous contribution path.
+- **No build is published.** There is no release, no installer, no download
+  and no CI artifact to install, because nothing runs end to end yet. What you
+  run is what you build from your own checkout.
+- **Blackwall is a title runner, not an emulator.** The project-level decision
+  is recorded in the plan repo as ADR 0003
+  (`Blackwall-6/blackwall-plan-tasks/docs/adr/0003-native-runner-no-published-build.md`).
 
 ## Requirements
 
@@ -48,8 +61,7 @@ performance: passing tests on WARP say nothing about frame rate.
 ## Fresh clone
 
 These steps assume nothing beyond a fresh Windows machine with `git` and a
-GitHub account a maintainer has invited — this repository is private and entered
-by invitation.
+GitHub account a maintainer has invited.
 
 1. **Install the build tools.** In the Visual Studio Installer, install
    **Visual Studio 2022 Build Tools** (or any Visual Studio 2022 edition) with the
