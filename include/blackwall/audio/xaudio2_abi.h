@@ -57,6 +57,73 @@ struct XAUDIO2_PERFORMANCE_DATA {
     uint64_t TotalFramesMixed;
 };
 
+// Send list: where a voice's output goes. A zero OutputVoice means the
+// engine's mastering voice, which is XAudio2's "send to the only output"
+// default.
+struct XAUDIO2_SEND_DESCRIPTOR {
+    uint32_t Flags;
+    uint64_t OutputVoice;
+};
+
+struct XAUDIO2_VOICE_SENDS {
+    uint32_t SendCount;
+    const XAUDIO2_SEND_DESCRIPTOR* pSends;
+};
+
+// Voice filter state (IXAudio2Voice::SetFilterParameters).
+static constexpr uint32_t BLACKWALL_FILTER_LOWPASS = 0;
+static constexpr uint32_t BLACKWALL_FILTER_BANDPASS = 1;
+static constexpr uint32_t BLACKWALL_FILTER_HIGHPASS = 2;
+static constexpr uint32_t BLACKWALL_FILTER_NOTCH = 3;
+
+struct XAUDIO2_FILTER_PARAMETERS {
+    uint32_t Type;
+    float Frequency;  // Hz, clamped to the open interval (0, sample_rate / 2)
+    float OneOverQ;   // clamped to a stable range
+};
+
+// Effect chain descriptors. The built-in effect types below are the DSP the
+// shim can run itself; a descriptor naming any other type is refused rather
+// than silently dropped, so a title never believes an effect is processing.
+static constexpr uint32_t BLACKWALL_FX_VOLUME_METER = 1;
+static constexpr uint32_t BLACKWALL_FX_REVERB = 2;
+static constexpr uint32_t BLACKWALL_FX_EQUALIZER = 3;
+
+static constexpr uint32_t BLACKWALL_MAX_EFFECTS_PER_CHAIN = 8;
+static constexpr uint32_t BLACKWALL_FX_EQ_BANDS = 3;
+
+struct XAUDIO2_EFFECT_DESCRIPTOR {
+    uint32_t EffectType;
+    uint32_t InitialState;   // non-zero means the effect starts enabled
+    uint32_t OutputChannels; // 0 keeps the voice's own channel count
+};
+
+struct XAUDIO2_EFFECT_CHAIN {
+    uint32_t EffectCount;
+    const XAUDIO2_EFFECT_DESCRIPTOR* pEffectDescriptors;
+};
+
+// Post-processing volume meter. Written by the mixer, read back with
+// XAudio2VoiceGetEffectParameters.
+struct BLACKWALL_FX_VOLUME_METER_PARAMETERS {
+    float Peak;
+    float Rms;
+};
+
+// Damped feedback-comb reverb. WetDryMix is a percentage.
+struct BLACKWALL_FX_REVERB_PARAMETERS {
+    float WetDryMix;
+    float RoomSize;
+    float Damping;
+    float DecayTime;
+};
+
+// Low / mid / high split equalizer, gains in dB.
+struct BLACKWALL_FX_EQUALIZER_PARAMETERS {
+    uint32_t BandCount;
+    float BandGainDb[BLACKWALL_FX_EQ_BANDS];
+};
+
 // Synthetic XMA2 packet header used by Blackwall's XMA2->PCM bridge.
 struct XMA2_PACKET_HEADER {
     uint32_t Magic;         // 'XMA2' (0x32414D58)
@@ -98,6 +165,9 @@ BLACKWALL_XAUDIO2_API int32_t XAudio2CreateSourceVoice(
     uint32_t flags,
     float max_frequency_ratio,
     uint64_t* out_voice);
+BLACKWALL_XAUDIO2_API int32_t XAudio2SourceVoiceSetSampleRate(
+    uint64_t voice,
+    uint32_t sample_rate);
 BLACKWALL_XAUDIO2_API int32_t XAudio2DestroyVoice(uint64_t voice);
 
 BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceStart(uint64_t voice, uint32_t flags);
@@ -119,6 +189,58 @@ BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceSetOutputMatrix(
     uint32_t src_channels,
     uint32_t dst_channels,
     const float* level_matrix);
+
+// Submix routing: the send list decides which voices a voice feeds into.
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceSetOutputVoices(
+    uint64_t voice,
+    const XAUDIO2_VOICE_SENDS* sends);
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceGetOutputVoices(
+    uint64_t voice,
+    XAUDIO2_SEND_DESCRIPTOR* out_sends,
+    uint32_t capacity,
+    uint32_t* out_count);
+
+// Effect chain state and its per-effect parameters.
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceSetEffectChain(
+    uint64_t voice,
+    const XAUDIO2_EFFECT_CHAIN* chain);
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceGetEffectChain(
+    uint64_t voice,
+    XAUDIO2_EFFECT_DESCRIPTOR* out_effects,
+    uint32_t capacity,
+    uint32_t* out_count);
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceEnableEffect(
+    uint64_t voice,
+    uint32_t effect_index,
+    uint32_t operation_set);
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceDisableEffect(
+    uint64_t voice,
+    uint32_t effect_index,
+    uint32_t operation_set);
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceGetEffectState(
+    uint64_t voice,
+    uint32_t effect_index,
+    int32_t* out_enabled);
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceSetEffectParameters(
+    uint64_t voice,
+    uint32_t effect_index,
+    const void* params,
+    uint32_t params_bytes,
+    uint32_t operation_set);
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceGetEffectParameters(
+    uint64_t voice,
+    uint32_t effect_index,
+    void* params,
+    uint32_t params_bytes);
+
+// Voice filter state (the pre-effect input filter of IXAudio2Voice).
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceSetFilterParameters(
+    uint64_t voice,
+    const XAUDIO2_FILTER_PARAMETERS* params,
+    uint32_t operation_set);
+BLACKWALL_XAUDIO2_API int32_t XAudio2VoiceGetFilterParameters(
+    uint64_t voice,
+    XAUDIO2_FILTER_PARAMETERS* params);
 
 // Headless deterministic software mixer & WAV export
 BLACKWALL_XAUDIO2_API int32_t XAudio2RenderAudioFrames(

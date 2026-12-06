@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
 **Updated:** 2026-12-06  
-**Base Branch:** `main` (`35eaaf5`, merge of PR `#59`)  
-**Current Overall Progress:** **70.1%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **42/42** CTest targets passing (`100%`, measured 2026-12-06 on `35eaaf5`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
+**Base Branch:** `main` (`5630438`, merge of PR `#61`)  
+**Current Overall Progress:** **72.1%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
+**Test Baseline:** **44/44** CTest targets passing (`100%`, measured 2026-12-06 on `5630438` with this branch merged into it: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
@@ -30,19 +30,22 @@
 > `41/41` and Phase C from `15%` to `45%`. **B3** (control-flow structuring on
 > `n/rdna2-cfg-structure`, issue `#13`) added the `test_rdna2_cfg` target,
 > taking the baseline from `41/41` to `42/42` and Phase B from `73%` to `83%`.
+> **CORE-E2** (`Bink 2.2` bitstream and `XAudio2` effects on
+> `n/bink2-bitstream`, issue `#25`) added the `test_bink2_bitstream` and
+> `test_xaudio2_effects` targets, taking the baseline from `42/42` to `44/44`
+> and Phase E from `30%` to `50%`.
 > **CORE-E1** (live Vulkan pipelines and the Win32 swap chain on
 > `n/vulkan-pso-swapchain-test`, issue `#24`) extended `test_vulkan_backend`
 > with a live compute dispatch whose results are read back and checked, a
 > Win32 surface and swap chain that is acquired, cleared and presented, and a
-> graphics pipeline drawn into an offscreen target; Phase E moves from `30%`
-> to `45%`. The graphics stage reports a skip on a host whose Vulkan ICD
-> cannot create a graphics pipeline instead of hiding that (see the E1 entry
-> below).
+> graphics pipeline drawn into an offscreen target whose texels are read back
+> and checked; Phase E moves from `50%` to `65%`. All three stages run and
+> pass on the host ICD with no skip.
 > The opcode counts quoted per stage
 > are the figure recorded at that stage; the batch-by-batch list in
 > [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) is the live tracker.
 
-This file is the **single source of truth** for driving Blackwall from its current foundation (`70.1%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`–`#26`) following the protocol below.
+This file is the **single source of truth** for driving Blackwall from its current foundation (`72.1%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`–`#26`) following the protocol below.
 
 ---
 
@@ -54,8 +57,8 @@ This file is the **single source of truth** for driving Blackwall from its curre
 | **Phase B — RDNA2 → DXIL Shader Lifter Parity** | **25%** | **83%** | **20.8%** | 243 of the 468 GFX10 opcodes the tracker counts (Batches 1A–1G, PRs `#5`–`#10`, `#12`: SMEM, `v_interp_*`, `createHandleFromBinding`, RayQuery, `v_cmpx_*`, `v_dot*`, mesh, `_f64`, `scratch_*` spill), and the control-flow structuring of stage B3 (dominators, natural loops and their nesting, execution-mask data flow) |
 | **Phase C — Live `D3D12.X` Descriptor Heaps & Bindless** | **15%** | **45%** | **6.8%** | Raw 32/64B descriptor & sampler decoders (`coherence.cpp`), live descriptor-heap translation, bindless root signatures, PSO cache |
 | **Phase D — Full Unified-Memory Coherence & GPU Safety** | **15%** | **20%** | **3.0%** | `WriteWatch`/`ShadowBuffers` helpers, per-draw dirty sync, tiled textures, GPU indirect clamping, DXR GPU geometry sanitization |
-| **Phase E — Cross-Platform Vulkan & AAA Title Bring-Up** | **10%** | **45%** | **4.5%** | `VulkanBackend` ABI/resources/descriptors/barriers, live PSO/swapchain test, `Bink 2.2` bitstream, TDR hardening & real-title bring-up |
-| **Total AAA Title Readiness** | **100%** | — | **70.1%** | `sum(Weight * Phase Completion)` |
+| **Phase E - Cross-Platform Vulkan & AAA Title Bring-Up** | **10%** | **65%** | **6.5%** | `VulkanBackend` ABI/resources/descriptors/barriers, live PSO/swapchain test, `Bink 2.2` bitstream, TDR hardening & real-title bring-up |
+| **Total AAA Title Readiness** | **100%** | - | **72.1%** | `sum(Weight * Phase Completion)` |
 
 > **Formula:** When you finish a PR stage, mark its checkbox `[x]`, update its phase's completion percentage and weighted contribution above, recalculate **Total AAA Title Readiness**, and commit those doc updates in the same PR.
 
@@ -90,7 +93,7 @@ This file is the **single source of truth** for driving Blackwall from its curre
 - [ ] **D3 — GPU Compute Indirect Clamping ([Issue #22](https://github.com/Blackwall-6/blackwall-core/issues/22), `n/d3d12-gpu-indirect-clamp`):** Dispatch a GPU compute clamping pass for `DEFAULT`-heap (GPU-written) indirect argument buffers in `CmdListExecuteIndirect`. *(~15% of Phase D)*
 - [ ] **D4 — GPU-Side DXR Sanitization & Live BLAS/TLAS ([Issue #23](https://github.com/Blackwall-6/blackwall-core/issues/23), `n/dxr-gpu-sanitize`):** Handle `DEFAULT`-heap geometry buffers (`clamp_ib` / `copy_vb`) in `XboxBvhBuilder` and add a live BLAS/TLAS build/copy/rehydrate test. *(~15% of Phase D)*
 
-### Phase E — Cross-Platform Vulkan & AAA Title Bring-Up (10% weight — 45% complete)
+### Phase E - Cross-Platform Vulkan & AAA Title Bring-Up (10% weight - 65% complete)
 
 > The stage IDs below carry a `CORE-` prefix because issues `#13`–`#26` share
 > this taxonomy while the plan repo's own `E1`–`E6` are separate study tasks
@@ -98,8 +101,8 @@ This file is the **single source of truth** for driving Blackwall from its curre
 > `[CORE-E2]` is `#25`, `[CORE-E3]` is `#26`.
 
 - [x] **E0 — `VulkanBackend` Core Bring-Up (`vulkan_backend.cpp`):** Fixed ABI structs, extensions (`surface`/`swapchain`/`dynamic_rendering`), and `VkPipelineRenderingCreateInfo`; verified buffer/descriptor/barrier submission in `test_vulkan_backend` & `test_tier3_runtime`. *(30% of Phase E)*
-- [x] **CORE-E1 — Live Vulkan PSOs & Win32 Swapchain Test ([Issue #24](https://github.com/Blackwall-6/blackwall-core/issues/24), `n/vulkan-pso-swapchain-test`):** `test_vulkan_backend` runs the console's own paths on the host device. A compute pipeline is built from SPIR-V, dispatched over two storage buffers, and its 256 results are copied back and checked value by value; a graphics pipeline is built from SPIR-V and drawn into an offscreen RGBA8 target with a depth attachment, and the texels are read back and checked; and a Win32 surface plus swap chain on a hidden, non-activating `HWND` is created, acquired, transitioned, cleared with a dynamic rendering pass and presented. `VulkanBackend` gained the render pass (`CmdBeginRendering`/`CmdEndRendering`), the image to buffer readback and swap chain image transition commands, the acquire/render/present semaphores the present path needs, and surface capability, format and present support negotiation; the depth stencil, colour blend and graphics pipeline create infos were completed so the structures the device reads match the specification. On the desktop used for this stage the host's Vulkan ICD (the AMDVLK build of AMD driver 26.11.2 on RDNA2) faults inside `vkCreateGraphicsPipelines` for every graphics pipeline, including one whose vertex shader does nothing at all, so the graphics stage reports `[SKIP] graphics pipeline: the Vulkan ICD faulted inside vkCreateGraphicsPipelines` there while the compute and the swap chain stages are live; a host whose ICD creates pipelines normally runs the whole stage and its pixels are checked. *(~15% of Phase E)*
-- [ ] **CORE-E2 — `Bink 2.2` Bitstream & `XAudio2` Effects ([Issue #25](https://github.com/Blackwall-6/blackwall-core/issues/25), `n/bink2-bitstream`):** Full `Bink 2.2` DCT/wavelet video decoding and `XAudio2` submix/effect forwarding. *(~20% of Phase E)*
+- [x] **CORE-E1 - Live Vulkan PSOs & Win32 Swapchain Test ([Issue #24](https://github.com/Blackwall-6/blackwall-core/issues/24), `n/vulkan-pso-swapchain-test`):** `test_vulkan_backend` runs the console's own paths on the host device and all three stages pass there. A compute pipeline is built from SPIR-V, dispatched over two storage buffers, and its 256 results are copied back and checked value by value (`3 * input + 7`); a graphics pipeline is built from SPIR-V and drawn into an offscreen `R8G8B8A8_UNORM` target with a `D32_SFLOAT` depth attachment, and the 256 texels are read back and checked (128 written by the fragment stage, 128 left at the clear colour); and a Win32 surface plus swap chain on a hidden, non-activating `HWND` is created, acquired, transitioned, cleared with a dynamic rendering pass and presented. `VulkanBackend` gained the render pass (`CmdBeginRendering`/`CmdEndRendering`), the image to buffer readback and swap chain image transition commands, the acquire/render/present semaphores the present path needs, and surface capability, format and present support negotiation. Three specification defects found while making the graphics stage render were fixed and are now guarded at compile time: `VkGraphicsPipelineCreateInfo` was missing `pTessellationState`, which moved every member from `pViewportState` on by 8 bytes so the ICD read `layout` as `pDynamicState` and faulted inside `vkCreateGraphicsPipelines`; `VkImageViewCreateInfo` was missing `components`, which moved the view's subresource range by 16 bytes; and the colour-attachment and depth-stencil-attachment usage bits were swapped in `vulkan_translate.h`, so a colour target was created as a depth target. The draw itself produced no fragments because the vertex module's two masking steps were emitted as `OpBitwiseOr` instead of `OpBitwiseAnd`, which put all three vertices outside the clip volume. `VkPipelineDepthStencilStateCreateInfo`, the colour blend state and the compute pipeline create info were completed to the specification as well. Offsets of every structure the ICD reads are asserted with `static_assert`, so a missing or misplaced member breaks the build instead of faulting in the driver. Issue `#24` names `dxil.dll` validation for its shader stages; the shaders this stage submits are SPIR-V modules handed to the Vulkan driver, which validates and compiles them itself, so `dxil.dll` has nothing to check here. The lifter's DXIL output is still validated by `dxil.dll` in `test_shader_pipeline`. *(~15% of Phase E)*
+- [x] **CORE-E2 - `Bink 2.2` Bitstream & `XAudio2` Effects ([Issue #25](https://github.com/Blackwall-6/blackwall-core/issues/25), `n/bink2-bitstream`):** `src/shims/bink2_scarlett_shim.cpp` reads the `KB2` / `BIK` container (signature, frame count, dimensions, frame rate and divisor, video flags, audio tracks, the `Frames + 1` keyframe-bit offset table) and decodes a `B2BS` bit-packed video frame: a bounds-checked LSB-first bit reader, a data-driven canonical Huffman magnitude code with an escape, zigzag DC plus run-length and Huffman coded AC coefficients, dequantization, the orthonormal 8x8 inverse DCT, and one or two levels of inverse Haar wavelet with transmitted `HL`/`LH`/`HH` detail bands reconstructing `Y`/`Cr`/`Cb` (and an optional alpha plane) into the RGBA frame buffer. Seeking decodes the file's own frame, `BINKLOOP` wraps playback, presentation timing is exposed per frame, and a truncated, mis-versioned or non-monotonic stream is reported through `BinkGetError` and `ReadError` instead of inventing a picture. `src/shims/xaudio2_shim.cpp` gains a real submix graph (`SetOutputVoices` send lists with cycle and source-voice-destination refusal, topological submix ordering), effect chain descriptors with `EnableEffect` / `DisableEffect` / `SetEffectParameters` / `GetEffectParameters` over built-in volume meter, damped feedback-comb reverb and low/mid/high equalizer DSP, voice filter parameters, and frequency-ratio clamping, all rendered deterministically by the headless mixer (`test_bink2_bitstream`, `test_xaudio2_effects`). *(20% of Phase E)*
 - [ ] **CORE-E3 — Real-Title Bring-Up & TDR Hardening ([Issue #26](https://github.com/Blackwall-6/blackwall-core/issues/26), `n/title-bringup-tdr`):** Missing `D3D12.X` vtable slot telemetry, TDR/device-removal recovery, shader/descriptor edge-case fixes, and a verified Gen9 title boot-to-rendered-frame. **No title boots end to end today**, so this stage is unstarted: its completion is the first honest claim that a commercial title runs, and it is the one place a frame-rate figure could ever be recorded. *(~35% of Phase E)*
 
 ---
