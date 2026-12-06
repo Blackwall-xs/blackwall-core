@@ -339,6 +339,101 @@ Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, Host
 }
 
 // ---------------------------------------------------------------------------
+// The host's views of the console's descriptors
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The host's placement alignment for a constant buffer, and the most a
+// constant buffer view may cover (D3D12's own limits).
+constexpr uint64_t kConstantBufferAlignment = 256;
+constexpr uint64_t kMaxConstantBufferBytes = 65536;
+
+// The bytes one 32-bit value takes, which is the element of a typed view.
+constexpr uint64_t kTypedElementBytes = 4;
+
+}  // namespace
+
+Status TranslateConsoleBufferView(
+    const ConsoleDescriptor& in,
+    uint32_t element_stride,
+    HostBufferView& out) {
+    out = HostBufferView{};
+    if (in.kind == ConsoleDescriptorKind::kSampler) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A sampler has no buffer view");
+    }
+    // The host takes a structured buffer stride as a multiple of four and
+    // below the 2048-byte ceiling its own limit sets.
+    if (element_stride != 0 && ((element_stride % 4u) != 0u || element_stride > 2048u)) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A buffer view stride is a multiple of four below 2048");
+    }
+    if (in.address == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A buffer view names an address");
+    }
+    out.buffer_location = in.address;
+    out.size_in_bytes = in.size;
+    out.structure_stride = element_stride;
+    const uint64_t element_bytes = element_stride == 0 ? kTypedElementBytes : element_stride;
+    // A size that is not a whole number of elements cannot be a count, so
+    // the tail is dropped rather than rounded up into the title's next
+    // allocation.
+    uint64_t elements = in.size / element_bytes;
+    constexpr uint64_t kMaxElements = 0xFFFFFFFFull;
+    if (elements > kMaxElements) {
+        elements = kMaxElements;
+    }
+    out.num_elements = static_cast<uint32_t>(elements);
+    out.size_in_bytes = elements * element_bytes;
+    return Status::Ok();
+}
+
+Status TranslateConsoleConstantBufferView(
+    const ConsoleDescriptor& in,
+    uint64_t resource_size,
+    HostConstantBufferView& out) {
+    out = HostConstantBufferView{};
+    if (in.kind == ConsoleDescriptorKind::kSampler) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A sampler has no constant buffer view");
+    }
+    if (in.address == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A constant buffer view names an address");
+    }
+    // A view the host cannot place is refused here rather than left to the
+    // driver, which reports it far from the title code that caused it.
+    if ((in.address % kConstantBufferAlignment) != 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A constant buffer view address is 256-byte aligned");
+    }
+    uint64_t size = in.size;
+    // The view cannot be larger than the whole resource it names: the bytes
+    // past its end are not readable, so the view stops there. A resource size
+    // of zero is a resource the caller did not look up, and then the size the
+    // console wrote is all there is to go on.
+    if (resource_size != 0 && size > resource_size) {
+        size = resource_size;
+        out.clamped = true;
+    }
+    if (size > kMaxConstantBufferBytes) {
+        size = kMaxConstantBufferBytes;
+        out.clamped = true;
+    }
+    // The host rounds the size down: a view that covers half a placement
+    // reads the placements the size actually reaches.
+    const uint64_t rounded = size - (size % kConstantBufferAlignment);
+    if (rounded != size) {
+        out.clamped = true;
+    }
+    out.buffer_location = in.address;
+    out.size_in_bytes = static_cast<uint32_t>(rounded);
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
 // The clamping of the indirect arguments
 // ---------------------------------------------------------------------------
 

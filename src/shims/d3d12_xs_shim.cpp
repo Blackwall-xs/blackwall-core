@@ -156,6 +156,10 @@ struct RootSignatureEntry {
 
 struct DescriptorHeapEntry {
     D3D12XBOX_DESCRIPTOR_HEAP_DESC desc{};
+    // The stride between two descriptors of this heap, as the host reports
+    // it. It is queried once, when the heap is made, because the console's
+    // own heap carries no descriptor size and every write needs it.
+    uint32_t increment = 0;
 #if defined(_WIN32)
     ID3D12DescriptorHeap* native = nullptr;
     ~DescriptorHeapEntry() {
@@ -5712,8 +5716,21 @@ int32_t D3D12XboxCreateDescriptorHeap(
         if (FAILED(hr) || !entry->native) {
             return static_cast<int32_t>(hr);
         }
+        // The stride between two descriptors is the host's, never the console's:
+        // the console's own heap carries no descriptor size. It is read here,
+        // while the device is held anyway, so that a console-layout write into
+        // the heap needs no second lookup and no second lock.
+        const auto inc_type = desc->Type <= 3u
+                                  ? static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(desc->Type)
+                                  : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        entry->increment = native_dev->GetDescriptorHandleIncrementSize(inc_type);
     }
 #endif
+    if (entry->increment == 0) {
+        // 32 is what the host reports for a 64-bit build; a heap on the
+        // Vulkan backend has no host descriptor stride at all yet.
+        entry->increment = 32;
+    }
 
     const uint64_t handle = dev.next_heap_handle++;
     dev.descriptor_heaps[handle] = std::move(entry);
@@ -5745,6 +5762,273 @@ uint32_t D3D12XboxGetDescriptorHandleIncrementSize(uint64_t device_handle, uint3
 #endif
     (void)heap_type;
     return 32;
+}
+
+// ---------------------------------------------------------------------------
+// Console-layout descriptors and samplers
+// ---------------------------------------------------------------------------
+//
+// A title writes descriptors of its own 32- or 64-byte layout into a heap
+// rather than through the host's view descriptions. Everything below is where
+// that layout is read: the bytes are decoded, held to the host's view limits,
+// and written to the host heap at the index the title names. A descriptor the
+// host cannot take is refused here, with the failing field, rather than
+// handed to the driver.
+
+// The console writes a descriptor in a 32- or a 64-byte slot and in no other
+// size, so a size that is neither is not a descriptor this runner can read.
+static bool IsConsoleDescriptorSize(uint64_t bytes) {
+    return bytes == 32 || bytes == 64;
+}
+
+// Whether the console's dimension is a raw buffer view, which the host spells
+// with an element stride of zero and an element type of R32_TYPELESS. The
+// console's buffer, structured-buffer and raw-buffer dimensions are all a
+// buffer view on the host; the element stride and the format are what tell
+// them apart.
+static bool IsRawBufferDimension(uint32_t view_dimension) {
+    return view_dimension == D3D12XBOX_CONSOLE_VIEW_RAW_BUFFER;
+}
+
+int32_t D3D12XboxInspectConsoleDescriptor(
+    const void* raw_descriptor,
+    uint64_t raw_bytes,
+    D3D12XBOX_CONSOLE_DESCRIPTOR_INFO* out_info) {
+    if (!raw_descriptor || !out_info || !IsConsoleDescriptorSize(raw_bytes)) {
+        return -1;
+    }
+    blackwall::gpu::ConsoleDescriptor decoded{};
+    const auto st = blackwall::gpu::DecodeConsoleDescriptor(
+        raw_descriptor, static_cast<size_t>(raw_bytes), decoded);
+    if (!st.ok()) {
+        return -1;
+    }
+    out_info->Kind = static_cast<uint32_t>(decoded.kind);
+    out_info->WordCount = decoded.word_count;
+    out_info->Address = decoded.address;
+    out_info->SizeInBytes = decoded.size;
+    out_info->Format = decoded.format;
+    out_info->Flags = decoded.flags;
+    return 0;
+}
+
+int32_t D3D12XboxInspectConsoleSampler(
+    const uint32_t words[27],
+    int32_t aniso_point_mip,
+    D3D12XBOX_CONSOLE_SAMPLER_INFO* out_info) {
+    if (!words || !out_info) {
+        return -1;
+    }
+    blackwall::gpu::HostSamplerDesc decoded{};
+    const auto st = blackwall::gpu::DecodeConsoleSampler(words, aniso_point_mip != 0, decoded);
+    if (!st.ok()) {
+        return -1;
+    }
+    out_info->Filter = decoded.filter;
+    out_info->AddressU = decoded.address_u;
+    out_info->AddressV = decoded.address_v;
+    out_info->AddressW = decoded.address_w;
+    out_info->MipLodBias = decoded.mip_lod_bias;
+    out_info->MaxAnisotropy = decoded.max_anisotropy;
+    out_info->ComparisonFunc = decoded.comparison_func;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        out_info->BorderColor[i] = decoded.border_color[i];
+    }
+    out_info->MinLod = decoded.min_lod;
+    out_info->MaxLod = decoded.max_lod;
+    return 0;
+}
+
+int32_t D3D12XboxWriteConsoleDescriptor(
+    uint64_t device_handle,
+    uint64_t heap_handle,
+    uint32_t descriptor_index,
+    const void* raw_descriptor,
+    uint64_t raw_bytes,
+    uint32_t dxgi_format,
+    uint32_t view_dimension,
+    uint32_t element_stride,
+    uint64_t resource_size_in_bytes) {
+    if (!raw_descriptor || !IsConsoleDescriptorSize(raw_bytes)) {
+        return -1;
+    }
+    if (view_dimension > D3D12XBOX_CONSOLE_VIEW_RAW_BUFFER) {
+        return -1;
+    }
+    blackwall::gpu::ConsoleDescriptor decoded{};
+    if (!blackwall::gpu::DecodeConsoleDescriptor(
+              raw_descriptor, static_cast<size_t>(raw_bytes), decoded)
+             .ok()) {
+        return -1;
+    }
+    if (decoded.kind == blackwall::gpu::ConsoleDescriptorKind::kSampler) {
+        // A sampler is not a view; the caller wants
+        // D3D12XboxWriteConsoleSampler for it.
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *dev_it->second;
+    auto heap_it = dev.descriptor_heaps.find(heap_handle);
+    if (heap_it == dev.descriptor_heaps.end()) {
+        return -2;
+    }
+    DescriptorHeapEntry& heap = *heap_it->second;
+    if (descriptor_index >= heap.desc.NumDescriptors) {
+        return -1;  // the index is past the heap the title made
+    }
+    // A sampler heap holds samplers and a view heap holds views: a write that
+    // crosses them is the title's bug, and the host would corrupt the heap.
+    if (heap.desc.Type != D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        return -1;
+    }
+
+    // The element arithmetic and the constant-buffer limits are decisions
+    // over plain values, so they are made in one place and checked without a
+    // device. A descriptor the host cannot take never reaches it.
+    blackwall::gpu::HostBufferView buffer_view{};
+    blackwall::gpu::HostConstantBufferView cbv{};
+    if (decoded.kind == blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer) {
+        if (!blackwall::gpu::TranslateConsoleConstantBufferView(
+                 decoded, resource_size_in_bytes, cbv)
+                 .ok()) {
+            return -1;
+        }
+    } else if (!blackwall::gpu::TranslateConsoleBufferView(decoded, element_stride, buffer_view)
+                    .ok()) {
+        return -1;
+    }
+
+#if defined(_WIN32)
+    if (dev.use_vulkan || !heap.native) {
+        // The Vulkan backend has no D3D12 view to write; its descriptor path
+        // is a later stage, and a silent success here would hide that.
+        return -3;
+    }
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+    if (!native_dev) {
+        return -3;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE handle = heap.native->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += static_cast<SIZE_T>(descriptor_index) * heap.increment;
+
+    switch (decoded.kind) {
+        case blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer: {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
+            d.BufferLocation = cbv.buffer_location;
+            d.SizeInBytes = cbv.size_in_bytes;
+            native_dev->CreateConstantBufferView(&d, handle);
+            break;
+        }
+        case blackwall::gpu::ConsoleDescriptorKind::kShaderResource: {
+            D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+            d.Format = IsRawBufferDimension(view_dimension)
+                           ? DXGI_FORMAT_R32_TYPELESS
+                           : static_cast<DXGI_FORMAT>(dxgi_format);
+            d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            d.Buffer.FirstElement = buffer_view.first_element;
+            d.Buffer.NumElements = buffer_view.num_elements;
+            d.Buffer.StructureByteStride = buffer_view.structure_stride;
+            native_dev->CreateShaderResourceView(nullptr, &d, handle);
+            break;
+        }
+        case blackwall::gpu::ConsoleDescriptorKind::kUnorderedAccess: {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+            d.Format = IsRawBufferDimension(view_dimension)
+                           ? DXGI_FORMAT_R32_TYPELESS
+                           : static_cast<DXGI_FORMAT>(dxgi_format);
+            d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            d.Buffer.FirstElement = buffer_view.first_element;
+            d.Buffer.NumElements = buffer_view.num_elements;
+            d.Buffer.StructureByteStride = buffer_view.structure_stride;
+            d.Buffer.CounterOffsetInBytes = 0;
+            native_dev->CreateUnorderedAccessView(nullptr, nullptr, &d, handle);
+            break;
+        }
+        default:
+            return -1;
+    }
+    return 0;
+#else
+    (void)cbv;
+    (void)buffer_view;
+    (void)dxgi_format;
+    (void)view_dimension;
+    (void)resource_size_in_bytes;
+    return -3;  // no host view to write without D3D12
+#endif
+}
+
+int32_t D3D12XboxWriteConsoleSampler(
+    uint64_t device_handle,
+    uint64_t heap_handle,
+    uint32_t descriptor_index,
+    const uint32_t words[27],
+    int32_t aniso_point_mip) {
+    if (!words) {
+        return -1;
+    }
+    blackwall::gpu::HostSamplerDesc decoded{};
+    if (!blackwall::gpu::DecodeConsoleSampler(words, aniso_point_mip != 0, decoded).ok()) {
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *dev_it->second;
+    auto heap_it = dev.descriptor_heaps.find(heap_handle);
+    if (heap_it == dev.descriptor_heaps.end()) {
+        return -2;
+    }
+    DescriptorHeapEntry& heap = *heap_it->second;
+    if (descriptor_index >= heap.desc.NumDescriptors) {
+        return -1;
+    }
+    // A sampler belongs in the sampler heap and nowhere else: the host's
+    // sampler descriptors are a different size from its view descriptors, so
+    // writing one into the other heap would corrupt both.
+    if (heap.desc.Type != D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        return -1;
+    }
+
+#if defined(_WIN32)
+    if (dev.use_vulkan || !heap.native) {
+        return -3;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE handle = heap.native->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += static_cast<SIZE_T>(descriptor_index) * heap.increment;
+
+    D3D12_SAMPLER_DESC d{};
+    d.Filter = static_cast<D3D12_FILTER>(decoded.filter);
+    d.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_u);
+    d.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_v);
+    d.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_w);
+    d.MipLODBias = decoded.mip_lod_bias;
+    d.MaxAnisotropy = decoded.max_anisotropy;
+    d.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(decoded.comparison_func);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        d.BorderColor[i] = decoded.border_color[i];
+    }
+    d.MinLOD = decoded.min_lod;
+    d.MaxLOD = decoded.max_lod;
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+    if (!native_dev) {
+        return -3;
+    }
+    native_dev->CreateSampler(&d, handle);
+    return 0;
+#else
+    (void)aniso_point_mip;
+    return -3;
+#endif
 }
 
 int32_t D3D12XboxCreateGraphicsPipelineState(

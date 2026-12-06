@@ -174,8 +174,11 @@ own:
 
 - the fence registry (needs one lock-free identity table on the device's fence
   creation path, which is a hot path and its own review);
-- the descriptor heap and view paths (they are the console descriptor decoders
-  and the bindless root signature work, C1 and C2 in the readiness tracker);
+- the bindless tables (they are the root-signature remapping work, C2 in the
+  readiness tracker). The console descriptor decoders this bullet used to name
+  are now wired: `D3D12XboxWriteConsoleDescriptor` and
+  `D3D12XboxWriteConsoleSampler` read the console's raw descriptor and write the
+  host's view or sampler into a live heap (C1);
 - the shader integration (needs the shim's pipeline creation to take the
   translator's container; V1 landed in plan PR 39, so what is missing is the
   wiring, not the translator).
