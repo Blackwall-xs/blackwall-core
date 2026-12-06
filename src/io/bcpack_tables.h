@@ -1,4 +1,5 @@
 // The constant tables of the BCPack format.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The 128 rANS models of the format (the frequency of each of a model's
 // nine buckets), the rank tables of the index residuals, the BC7 control

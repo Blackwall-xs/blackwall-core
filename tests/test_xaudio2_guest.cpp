@@ -1,4 +1,5 @@
 // Drives the guest-facing XAudio2 objects the way a title does: through raw
+// SPDX-License-Identifier: GPL-3.0-or-later
 // vtable slots, with callback objects implemented here.
 #include <atomic>
 #include <cmath>

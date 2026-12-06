@@ -1,3 +1,6 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "blackwall/middleware/bink2_abi.h"
 #include "blackwall/middleware/ffx_abi.h"
 #include "blackwall/net/httpclient_abi.h"

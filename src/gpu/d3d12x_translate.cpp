@@ -1,4 +1,5 @@
 // The decision half of the console-to-PC D3D12 translation.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Every function here answers a question the shim would otherwise answer with
 // a constant or with a comment. Nothing allocates a device, calls a driver or

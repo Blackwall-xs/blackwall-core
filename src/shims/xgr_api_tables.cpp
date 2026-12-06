@@ -1,4 +1,5 @@
 // Blackwall — xgameruntime QueryApiImpl tables.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Slot layouts were read from the console runtime: each table is IUnknown
 // followed by the listed methods, and every method takes the table as its
