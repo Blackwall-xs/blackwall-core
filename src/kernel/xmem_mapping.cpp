@@ -1262,12 +1262,15 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
             // below: a failed unbind means a platform view of the frame may
             // still be mapped at this address, and the store must never hand out
             // a frame an address still holds. The frame stays allocated and is
-            // never reissued, on every host. What the address space does is
-            // platform dependent: on Windows the release below fails on this
-            // address as well, so the placeholder and its reservation leak with
-            // the frame, while on Linux the munmap succeeds and only the frame
-            // leaks. Either way it is a bounded leak in an already failing
-            // teardown, taken over a frame that two addresses would alias.
+            // never reissued, on every host. What the address space does depends
+            // on the path. On an exact-host reservation the release below fails
+            // on this address as well, so the placeholder and its reservation
+            // are not released and the address range leaks with the frame. On a
+            // non-exact region the release below succeeds, and on Linux the
+            // munmap succeeds: both reclaim the address space and leave only the
+            // frame allocated. Either way it is a bounded leak in an already
+            // failing teardown, taken over a frame that two addresses would
+            // alias.
             if (first_error.ok()) {
                 first_error = unbound;
             }
