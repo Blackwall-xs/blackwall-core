@@ -1,0 +1,652 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Covers stage C1 of docs/AAA_READINESS.md: the console's raw 32/64-byte
+// descriptors and its 27-word sampler description, decoded and written into a
+// live host descriptor heap.
+//
+// The first half needs no device at all: the element arithmetic and the
+// constant-buffer limits are decisions over plain values, and they are made
+// in `src/gpu/coherence.cpp` so they can be checked here without an adapter.
+// The second half is the wiring itself: `D3D12XboxWriteConsoleDescriptor` and
+// `D3D12XboxWriteConsoleSampler` decode, check and write through
+// `src/shims/d3d12_xs_shim.cpp`, and the cases below are run against a real
+// host device (WARP when no adapter is present).
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+
+#include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
+
+#define SX_CHECK(cond)                                                          \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            std::cerr << "[test_d3d12_console_descriptor] FAILED: " #cond       \
+                      << " at line " << __LINE__ << "\n";                       \
+            return 1;                                                           \
+        }                                                                       \
+    } while (0)
+
+#define SX_CHECK_EQ(a, b)                                                       \
+    do {                                                                        \
+        const auto _a = (a);                                                    \
+        const auto _b = (b);                                                    \
+        if (!(_a == _b)) {                                                      \
+            std::cerr << "[test_d3d12_console_descriptor] FAILED: " #a " == " #b\
+                      << " (" << _a << " != " << _b << ") at line " << __LINE__ \
+                      << "\n";                                                  \
+            return 1;                                                           \
+        }                                                                       \
+    } while (0)
+
+namespace {
+
+using blackwall::gpu::ConsoleDescriptor;
+using blackwall::gpu::ConsoleDescriptorKind;
+using blackwall::gpu::HostBufferView;
+using blackwall::gpu::HostConstantBufferView;
+
+uint32_t FloatBits(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+// A console descriptor of `bytes` carrying `kind` at `address` and `size`.
+// The console puts the kind in the low two bits of the first word and the
+// address and size in the two 64-bit words that follow it.
+void BuildConsoleDescriptor(uint8_t* raw, size_t bytes, uint32_t kind,
+                            uint64_t address, uint64_t size) {
+    std::memset(raw, 0, bytes);
+    const uint32_t w0 = kind & 0x3u;
+    std::memcpy(raw + 0, &w0, 4);
+    std::memcpy(raw + 8, &address, 8);
+    std::memcpy(raw + 16, &size, 8);
+}
+
+ConsoleDescriptor DecodeOrDie(const uint8_t* raw, size_t bytes) {
+    ConsoleDescriptor decoded{};
+    if (!blackwall::gpu::DecodeConsoleDescriptor(raw, bytes, decoded).ok()) {
+        std::cerr << "[test_d3d12_console_descriptor] decode failed at a case that "
+                     "expected to succeed\n";
+    }
+    return decoded;
+}
+
+// ---------------------------------------------------------------------------
+// The buffer view arithmetic
+// ---------------------------------------------------------------------------
+int TestBufferViewArithmetic() {
+    constexpr uint64_t kAddress = 0x40000000ull;
+
+    // A typed view: no stride, so an element is one 32-bit value.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 1024u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        SX_CHECK_EQ(static_cast<uint32_t>(d.kind),
+                    static_cast<uint32_t>(ConsoleDescriptorKind::kShaderResource));
+        HostBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleBufferView(d, 0u, view).ok());
+        SX_CHECK_EQ(view.buffer_location, kAddress);
+        SX_CHECK_EQ(view.structure_stride, 0u);
+        SX_CHECK_EQ(view.num_elements, 256u);
+        SX_CHECK_EQ(view.size_in_bytes, 1024ull);
+        SX_CHECK_EQ(view.first_element, 0u);
+    }
+
+    // A structured view: the stride is the console's, and the element count
+    // is the size divided by it.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 4096u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleBufferView(d, 16u, view).ok());
+        SX_CHECK_EQ(view.structure_stride, 16u);
+        SX_CHECK_EQ(view.num_elements, 256u);
+        SX_CHECK_EQ(view.size_in_bytes, 4096ull);
+    }
+
+    // A raw view: no stride and an element count in 32-bit values.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 2u, kAddress, 4096u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleBufferView(d, 0u, view).ok());
+        SX_CHECK_EQ(view.structure_stride, 0u);
+        SX_CHECK_EQ(view.num_elements, 1024u);
+    }
+
+    // A size that is not a whole number of elements loses its tail rather
+    // than reading into the title's next allocation.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 1000u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleBufferView(d, 16u, view).ok());
+        SX_CHECK_EQ(view.num_elements, 62u);            // 1000 / 16
+        SX_CHECK_EQ(view.size_in_bytes, 992ull);        // and not 1000
+    }
+
+    // A descriptor of no size names no elements but is still a view.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 0u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleBufferView(d, 0u, view).ok());
+        SX_CHECK_EQ(view.num_elements, 0u);
+        SX_CHECK_EQ(view.size_in_bytes, 0ull);
+    }
+
+    // The stride the host accepts is a multiple of four and below 2048; a
+    // four-byte and a 2048-byte stride are inside it and a misaligned one is
+    // not.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 4096u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleBufferView(d, 4u, view).ok());
+        SX_CHECK_EQ(view.num_elements, 1024u);
+        SX_CHECK(blackwall::gpu::TranslateConsoleBufferView(d, 2048u, view).ok());
+        SX_CHECK_EQ(view.num_elements, 2u);
+        SX_CHECK(!blackwall::gpu::TranslateConsoleBufferView(d, 6u, view).ok());
+        SX_CHECK(!blackwall::gpu::TranslateConsoleBufferView(d, 2052u, view).ok());
+    }
+
+    // A descriptor with no address and a sampler are both refused: there is
+    // no view to build from either.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0u, 256u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferView view{};
+        SX_CHECK(!blackwall::gpu::TranslateConsoleBufferView(d, 0u, view).ok());
+
+        uint8_t sampler_raw[32] = {};
+        BuildConsoleDescriptor(sampler_raw, sizeof(sampler_raw), 0u, kAddress, 256u);
+        const ConsoleDescriptor s = DecodeOrDie(sampler_raw, sizeof(sampler_raw));
+        SX_CHECK_EQ(static_cast<uint32_t>(s.kind),
+                    static_cast<uint32_t>(ConsoleDescriptorKind::kSampler));
+        SX_CHECK(!blackwall::gpu::TranslateConsoleBufferView(s, 0u, view).ok());
+    }
+
+    // A size the element count cannot hold is bounded rather than wrapped.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, ~0ull);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleBufferView(d, 0u, view).ok());
+        SX_CHECK_EQ(view.num_elements, 0xFFFFFFFFu);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The constant buffer limits
+// ---------------------------------------------------------------------------
+int TestConstantBufferLimits() {
+    constexpr uint64_t kAligned = 0x50000000ull;  // 256-byte aligned
+
+    // A view that fits every limit is passed through unchanged.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, kAligned, 256u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        SX_CHECK_EQ(static_cast<uint32_t>(d.kind),
+                    static_cast<uint32_t>(ConsoleDescriptorKind::kConstantBuffer));
+        HostConstantBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleConstantBufferView(d, 0u, view).ok());
+        SX_CHECK_EQ(view.buffer_location, kAligned);
+        SX_CHECK_EQ(view.size_in_bytes, 256u);
+        SX_CHECK(!view.clamped);
+    }
+
+    // Half a placement is rounded down: the host reads whole placements.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, kAligned, 300u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostConstantBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleConstantBufferView(d, 0u, view).ok());
+        SX_CHECK_EQ(view.size_in_bytes, 256u);
+        SX_CHECK(view.clamped);
+    }
+
+    // The host's own ceiling is 65536 bytes, and a larger view stops there.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, kAligned, 65536u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostConstantBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleConstantBufferView(d, 0u, view).ok());
+        SX_CHECK_EQ(view.size_in_bytes, 65536u);
+        SX_CHECK(!view.clamped);
+
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, kAligned, 131072u);
+        const ConsoleDescriptor big = DecodeOrDie(raw, sizeof(raw));
+        SX_CHECK(blackwall::gpu::TranslateConsoleConstantBufferView(big, 0u, view).ok());
+        SX_CHECK_EQ(view.size_in_bytes, 65536u);
+        SX_CHECK(view.clamped);
+    }
+
+    // The view stops at the end of the resource it names.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, kAligned, 1024u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostConstantBufferView view{};
+        SX_CHECK(blackwall::gpu::TranslateConsoleConstantBufferView(d, 512u, view).ok());
+        SX_CHECK_EQ(view.size_in_bytes, 512u);
+        SX_CHECK(view.clamped);
+
+        // A resource smaller than one placement leaves nothing a view can
+        // cover, and the size the host takes is zero.
+        SX_CHECK(blackwall::gpu::TranslateConsoleConstantBufferView(d, 64u, view).ok());
+        SX_CHECK_EQ(view.size_in_bytes, 0u);
+        SX_CHECK(view.clamped);
+
+        // A resource the caller did not look up leaves only the host's own
+        // ceiling in force.
+        SX_CHECK(blackwall::gpu::TranslateConsoleConstantBufferView(d, 0u, view).ok());
+        SX_CHECK_EQ(view.size_in_bytes, 1024u);
+        SX_CHECK(!view.clamped);
+    }
+
+    // An address the host cannot place is refused here rather than left to
+    // the driver, which reports it far from the title code that caused it.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, kAligned + 8u, 256u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostConstantBufferView view{};
+        SX_CHECK(!blackwall::gpu::TranslateConsoleConstantBufferView(d, 0u, view).ok());
+    }
+
+    // A descriptor with no address and a sampler have no constant buffer
+    // view either.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, 0u, 256u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostConstantBufferView view{};
+        SX_CHECK(!blackwall::gpu::TranslateConsoleConstantBufferView(d, 0u, view).ok());
+
+        uint8_t sampler_raw[64] = {};
+        BuildConsoleDescriptor(sampler_raw, sizeof(sampler_raw), 0u, kAligned, 256u);
+        const ConsoleDescriptor s = DecodeOrDie(sampler_raw, sizeof(sampler_raw));
+        SX_CHECK(!blackwall::gpu::TranslateConsoleConstantBufferView(s, 0u, view).ok());
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The ABI's read-only inspection of both decoders
+// ---------------------------------------------------------------------------
+int TestInspectDescriptor() {
+    // Every kind the console writes, in both of its slot sizes.
+    const struct {
+        uint32_t kind;
+        D3D12XBOX_CONSOLE_DESCRIPTOR_KIND expected;
+    } kinds[] = {
+        {0u, D3D12XBOX_CONSOLE_DESCRIPTOR_SAMPLER},
+        {1u, D3D12XBOX_CONSOLE_DESCRIPTOR_SHADER_RESOURCE},
+        {2u, D3D12XBOX_CONSOLE_DESCRIPTOR_UNORDERED_ACCESS},
+        {3u, D3D12XBOX_CONSOLE_DESCRIPTOR_CONSTANT_BUFFER},
+    };
+    for (const auto& k : kinds) {
+        for (size_t bytes : {size_t{32}, size_t{64}}) {
+            uint8_t raw[64] = {};
+            // A size that fits in one word keeps the word after it free for
+            // the kind test to read back.
+            BuildConsoleDescriptor(raw, bytes, k.kind, 0x60000000ull, 4096u);
+            const uint32_t flags = 0xC0DEu;
+            std::memcpy(raw + 24, &flags, 4);
+
+            D3D12XBOX_CONSOLE_DESCRIPTOR_INFO info{};
+            SX_CHECK_EQ(D3D12XboxInspectConsoleDescriptor(raw, bytes, &info), 0);
+            SX_CHECK_EQ(info.Kind, static_cast<uint32_t>(k.expected));
+            SX_CHECK_EQ(info.WordCount, static_cast<uint32_t>(bytes / 4));
+            if (k.expected == D3D12XBOX_CONSOLE_DESCRIPTOR_SAMPLER) {
+                // A sampler's payload is its own words, not an address and a
+                // size, so the decoder carries neither for one.
+                SX_CHECK_EQ(info.Address, 0ull);
+                SX_CHECK_EQ(info.SizeInBytes, 0ull);
+                SX_CHECK_EQ(info.Flags, 0u);
+            } else {
+                SX_CHECK_EQ(info.Address, 0x60000000ull);
+                SX_CHECK_EQ(info.SizeInBytes, 4096ull);
+                SX_CHECK_EQ(info.Flags, flags);
+                SX_CHECK_EQ(info.Format, 0u);  // the upper half of the size above
+            }
+        }
+    }
+
+    // The report is the decoder's own, word for word: nothing is invented
+    // between the two.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 2u, 0x70000000ull, 8192ull);
+        ConsoleDescriptor direct{};
+        SX_CHECK(blackwall::gpu::DecodeConsoleDescriptor(raw, sizeof(raw), direct).ok());
+        D3D12XBOX_CONSOLE_DESCRIPTOR_INFO info{};
+        SX_CHECK_EQ(D3D12XboxInspectConsoleDescriptor(raw, sizeof(raw), &info), 0);
+        SX_CHECK_EQ(info.Address, direct.address);
+        SX_CHECK_EQ(info.SizeInBytes, direct.size);
+        SX_CHECK_EQ(info.Flags, direct.flags);
+        SX_CHECK_EQ(info.Format, direct.format);
+        SX_CHECK_EQ(info.WordCount, direct.word_count);
+    }
+
+    // A size that is neither 32 nor 64 bytes is not a console descriptor, and
+    // neither is a null pointer or nowhere to put the answer.
+    {
+        uint8_t raw[64] = {};
+        D3D12XBOX_CONSOLE_DESCRIPTOR_INFO info{};
+        SX_CHECK_EQ(D3D12XboxInspectConsoleDescriptor(raw, 16u, &info), -1);
+        SX_CHECK_EQ(D3D12XboxInspectConsoleDescriptor(raw, 31u, &info), -1);
+        SX_CHECK_EQ(D3D12XboxInspectConsoleDescriptor(raw, 33u, &info), -1);
+        SX_CHECK_EQ(D3D12XboxInspectConsoleDescriptor(raw, 65u, &info), -1);
+        SX_CHECK_EQ(D3D12XboxInspectConsoleDescriptor(nullptr, 32u, &info), -1);
+        SX_CHECK_EQ(D3D12XboxInspectConsoleDescriptor(raw, 32u, nullptr), -1);
+    }
+    return 0;
+}
+
+int TestInspectSampler() {
+    uint32_t words[27] = {};
+    words[1] = 2u;  // magnification filter: anisotropic
+    words[2] = 2u;  // minification filter: anisotropic
+    words[3] = 2u;  // mip filter: linear
+    words[5] = 0u;  // the console's reduction mode
+    words[6] = 1u;  // address u: wrap
+    words[7] = 3u;  // address v: clamp
+    words[8] = 4u;  // address w: border
+    words[9] = FloatBits(0.5f);   // min lod
+    words[10] = FloatBits(12.0f); // max lod
+    words[11] = FloatBits(-1.25f);
+    words[13] = 8u;  // max anisotropy
+    words[16] = 4u;  // comparison: less-equal
+    words[17] = FloatBits(1.0f);
+    words[18] = FloatBits(0.5f);
+    words[19] = FloatBits(0.25f);
+    words[20] = FloatBits(0.75f);
+
+    D3D12XBOX_CONSOLE_SAMPLER_INFO info{};
+    SX_CHECK_EQ(D3D12XboxInspectConsoleSampler(words, 1, &info), 0);
+    SX_CHECK_EQ(info.AddressU, 1u);
+    SX_CHECK_EQ(info.AddressV, 3u);
+    SX_CHECK_EQ(info.AddressW, 4u);
+    SX_CHECK_EQ(info.MaxAnisotropy, 8u);
+    SX_CHECK_EQ(info.ComparisonFunc, 4u);
+    SX_CHECK(std::fabs(info.MipLodBias - (-1.25f)) < 1e-6f);
+    SX_CHECK(std::fabs(info.MinLod - 0.5f) < 1e-6f);
+    SX_CHECK(std::fabs(info.MaxLod - 12.0f) < 1e-6f);
+    SX_CHECK(std::fabs(info.BorderColor[0] - 1.0f) < 1e-6f);
+    SX_CHECK(std::fabs(info.BorderColor[1] - 0.5f) < 1e-6f);
+    SX_CHECK(std::fabs(info.BorderColor[2] - 0.25f) < 1e-6f);
+    SX_CHECK(std::fabs(info.BorderColor[3] - 0.75f) < 1e-6f);
+    // A comparison sampler carries its function in the reduction bits and
+    // the function field.
+    SX_CHECK_EQ(info.Filter & 0x80u, 0x80u);
+
+    // The report is the decoder's own.
+    {
+        blackwall::gpu::HostSamplerDesc direct{};
+        SX_CHECK(blackwall::gpu::DecodeConsoleSampler(words, true, direct).ok());
+        SX_CHECK_EQ(info.Filter, direct.filter);
+        SX_CHECK_EQ(info.MaxAnisotropy, direct.max_anisotropy);
+        SX_CHECK_EQ(info.ComparisonFunc, direct.comparison_func);
+    }
+
+    // A NaN is a fallback, not a value the host will take.
+    {
+        uint32_t nan_words[27] = {};
+        nan_words[9] = 0x7FC00000u;
+        nan_words[10] = 0x7FC00000u;
+        nan_words[11] = 0x7FC00000u;
+        D3D12XBOX_CONSOLE_SAMPLER_INFO nan_info{};
+        SX_CHECK_EQ(D3D12XboxInspectConsoleSampler(nan_words, 0, &nan_info), 0);
+        SX_CHECK_EQ(nan_info.MinLod, 0.0f);
+        SX_CHECK_EQ(nan_info.MipLodBias, 0.0f);
+        SX_CHECK(nan_info.MaxLod >= nan_info.MinLod);
+    }
+
+    // Point mips on an anisotropic sampler take the host's anisotropic-with-
+    // point-mips filter where it exists, and the flag picks between them.
+    {
+        D3D12XBOX_CONSOLE_SAMPLER_INFO mip_point{};
+        D3D12XBOX_CONSOLE_SAMPLER_INFO mip_linear{};
+        uint32_t aniso[27] = {};
+        aniso[1] = 2u;
+        aniso[2] = 2u;
+        aniso[3] = 0u;  // point mips
+        aniso[13] = 4u;
+        SX_CHECK_EQ(D3D12XboxInspectConsoleSampler(aniso, 1, &mip_point), 0);
+        SX_CHECK_EQ(D3D12XboxInspectConsoleSampler(aniso, 0, &mip_linear), 0);
+        SX_CHECK(mip_point.Filter != mip_linear.Filter);
+    }
+
+    SX_CHECK_EQ(D3D12XboxInspectConsoleSampler(nullptr, 0, &info), -1);
+    SX_CHECK_EQ(D3D12XboxInspectConsoleSampler(words, 0, nullptr), -1);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The live heap: decode, check and write
+// ---------------------------------------------------------------------------
+int TestLiveHeapWrites() {
+    uint64_t dev = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &dev), 0);
+    SX_CHECK(dev != 0);
+
+    SX_CHECK(D3D12XboxGetDescriptorHandleIncrementSize(dev, D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) > 0);
+    SX_CHECK(D3D12XboxGetDescriptorHandleIncrementSize(dev, D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER) > 0);
+    SX_CHECK_EQ(D3D12XboxGetDescriptorHandleIncrementSize(0xDEADBEEFull, 0u), 0u);
+
+    // The two heaps a title keeps: one for views, one for samplers. A sampler
+    // descriptor is not the size of a view descriptor, so they are never
+    // mixed.
+    D3D12XBOX_DESCRIPTOR_HEAP_DESC view_desc{};
+    view_desc.Type = D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    view_desc.NumDescriptors = 8;
+    view_desc.ShaderVisible = 1;
+    uint64_t view_heap = 0;
+    SX_CHECK_EQ(D3D12XboxCreateDescriptorHeap(dev, &view_desc, &view_heap), 0);
+
+    D3D12XBOX_DESCRIPTOR_HEAP_DESC sampler_desc{};
+    sampler_desc.Type = D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    sampler_desc.NumDescriptors = 4;
+    sampler_desc.ShaderVisible = 1;
+    uint64_t sampler_heap = 0;
+    SX_CHECK_EQ(D3D12XboxCreateDescriptorHeap(dev, &sampler_desc, &sampler_heap), 0);
+
+    // A constant buffer of 512 bytes at an aligned address.
+    constexpr uint64_t kCbvAddress = 0x50000000ull;
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, kCbvAddress, 512u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 0u, raw, sizeof(raw),
+                                                   0u, D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 512u),
+                    0);
+    }
+
+    // A typed buffer: an R32_UINT shader resource view over 256 elements.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0x60000000ull, 1024u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 1u, raw, sizeof(raw),
+                                                   42u /* DXGI_FORMAT_R32_UINT */,
+                                                   D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 1024u),
+                    0);
+    }
+
+    // A structured unordered access view.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 2u, 0x70000000ull, 4096u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 2u, raw, sizeof(raw), 0u,
+                                                   D3D12XBOX_CONSOLE_VIEW_STRUCTURED_BUFFER, 16u,
+                                                   4096u),
+                    0);
+    }
+
+    // A raw unordered access view.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 2u, 0x80000000ull, 4096u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 3u, raw, sizeof(raw), 0u,
+                                                   D3D12XBOX_CONSOLE_VIEW_RAW_BUFFER, 0u, 4096u),
+                    0);
+    }
+
+    // An anisotropic comparison sampler.
+    {
+        uint32_t words[27] = {};
+        words[1] = 2u;
+        words[2] = 2u;
+        words[3] = 2u;
+        words[6] = 3u;
+        words[7] = 3u;
+        words[8] = 3u;
+        words[9] = FloatBits(0.0f);
+        words[10] = FloatBits(16.0f);
+        words[13] = 16u;
+        words[16] = 4u;
+        SX_CHECK_EQ(D3D12XboxWriteConsoleSampler(dev, sampler_heap, 0u, words, 1), 0);
+    }
+
+    // A point sampler with no comparison.
+    {
+        uint32_t words[27] = {};
+        words[3] = 0u;
+        words[6] = 3u;
+        words[7] = 3u;
+        words[8] = 3u;
+        SX_CHECK_EQ(D3D12XboxWriteConsoleSampler(dev, sampler_heap, 1u, words, 1), 0);
+    }
+
+    // The last slot of each heap is still inside it.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0x90000000ull, 512u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 7u, raw, sizeof(raw),
+                                                   42u, D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 512u),
+                    0);
+        uint32_t words[27] = {};
+        SX_CHECK_EQ(D3D12XboxWriteConsoleSampler(dev, sampler_heap, 3u, words, 0), 0);
+    }
+
+    // Past the end of the heap is refused, and so is a slot of one heap
+    // written through the other's call.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0x90000000ull, 512u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 8u, raw, sizeof(raw),
+                                                   42u, D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 512u),
+                    -1);
+        uint32_t words[27] = {};
+        SX_CHECK_EQ(D3D12XboxWriteConsoleSampler(dev, sampler_heap, 4u, words, 0), -1);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleSampler(dev, view_heap, 4u, words, 0), -1);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, sampler_heap, 0u, raw, sizeof(raw),
+                                                   42u, D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 512u),
+                    -1);
+    }
+
+    // A descriptor the host cannot take never reaches the device: a
+    // misaligned constant buffer address, a stride the host refuses, and a
+    // sampler handed to the view call.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, kCbvAddress + 16u, 512u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 4u, raw, sizeof(raw), 0u,
+                                                   D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 512u),
+                    -1);
+
+        uint8_t srv[32] = {};
+        BuildConsoleDescriptor(srv, sizeof(srv), 1u, 0x60000000ull, 1024u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 4u, srv, sizeof(srv), 42u,
+                                                   D3D12XBOX_CONSOLE_VIEW_STRUCTURED_BUFFER, 6u,
+                                                   1024u),
+                    -1);
+
+        uint8_t sampler_kind[32] = {};
+        BuildConsoleDescriptor(sampler_kind, sizeof(sampler_kind), 0u, 0x60000000ull, 1024u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 4u, sampler_kind,
+                                                   sizeof(sampler_kind), 42u,
+                                                   D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 1024u),
+                    -1);
+    }
+
+    // A size that is not a console slot size, a dimension out of range, and a
+    // missing argument are all the caller's error.
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0x60000000ull, 1024u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 4u, raw, 16u, 42u,
+                                                   D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 1024u),
+                    -1);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 4u, raw, sizeof(raw), 42u,
+                                                   99u, 0u, 1024u),
+                    -1);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 4u, nullptr, 32u, 42u,
+                                                   D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 1024u),
+                    -1);
+        uint32_t words[27] = {};
+        SX_CHECK_EQ(D3D12XboxWriteConsoleSampler(dev, sampler_heap, 2u, nullptr, 0), -1);
+    }
+
+    // An unknown device or heap is not found, not invalid.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0x60000000ull, 512u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(0xDEADBEEFull, view_heap, 0u, raw,
+                                                   sizeof(raw), 42u,
+                                                   D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 512u),
+                    -2);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, 0xDEADBEEFull, 0u, raw, sizeof(raw),
+                                                   42u, D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 512u),
+                    -2);
+        uint32_t words[27] = {};
+        SX_CHECK_EQ(D3D12XboxWriteConsoleSampler(0xDEADBEEFull, sampler_heap, 0u, words, 0), -2);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleSampler(dev, 0xDEADBEEFull, 0u, words, 0), -2);
+    }
+
+    // A heap that is gone refuses writes against it.
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(dev, view_heap), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(dev, sampler_heap), 0);
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0x60000000ull, 512u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(dev, view_heap, 0u, raw, sizeof(raw), 42u,
+                                                   D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 512u),
+                    -2);
+    }
+
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(dev), 0);
+    return 0;
+}
+
+}  // namespace
+
+int main() {
+    if (TestBufferViewArithmetic() != 0) return 1;
+    if (TestConstantBufferLimits() != 0) return 1;
+    if (TestInspectDescriptor() != 0) return 1;
+    if (TestInspectSampler() != 0) return 1;
+    if (TestLiveHeapWrites() != 0) return 1;
+
+    std::cout << "[PASS] test_d3d12_console_descriptor\n";
+    return 0;
+}

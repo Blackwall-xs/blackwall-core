@@ -498,6 +498,84 @@ BLACKWALL_D3D12_API uint32_t D3D12XboxGetDescriptorHandleIncrementSize(
     uint64_t device_handle,
     uint32_t heap_type);
 
+// ---------------------------------------------------------------------------
+// Console-layout (raw 32/64-byte) descriptors
+// ---------------------------------------------------------------------------
+//
+// A title writes its own descriptors into a heap in the console's 32- or
+// 64-byte layout rather than through the host's view descriptions. These
+// calls are where that layout is read: the raw bytes are decoded, checked,
+// and written to the host's heap at the index the title asked for.
+
+typedef enum D3D12XBOX_CONSOLE_DESCRIPTOR_KIND {
+    D3D12XBOX_CONSOLE_DESCRIPTOR_SAMPLER = 0,
+    D3D12XBOX_CONSOLE_DESCRIPTOR_SHADER_RESOURCE = 1,
+    D3D12XBOX_CONSOLE_DESCRIPTOR_UNORDERED_ACCESS = 2,
+    D3D12XBOX_CONSOLE_DESCRIPTOR_CONSTANT_BUFFER = 3
+} D3D12XBOX_CONSOLE_DESCRIPTOR_KIND;
+
+typedef enum D3D12XBOX_CONSOLE_VIEW_DIMENSION {
+    D3D12XBOX_CONSOLE_VIEW_BUFFER = 0,
+    D3D12XBOX_CONSOLE_VIEW_STRUCTURED_BUFFER = 1,
+    D3D12XBOX_CONSOLE_VIEW_RAW_BUFFER = 2
+} D3D12XBOX_CONSOLE_VIEW_DIMENSION;
+
+typedef struct D3D12XBOX_CONSOLE_DESCRIPTOR_INFO {
+    uint32_t Kind;        // D3D12XBOX_CONSOLE_DESCRIPTOR_KIND
+    uint32_t WordCount;   // the words of the descriptor that were read
+    uint64_t Address;     // the GPU address the descriptor names
+    uint64_t SizeInBytes; // the bytes the descriptor covers
+    uint32_t Format;      // the console's own format word
+    uint32_t Flags;
+} D3D12XBOX_CONSOLE_DESCRIPTOR_INFO;
+
+typedef struct D3D12XBOX_CONSOLE_SAMPLER_INFO {
+    uint32_t Filter;          // D3D12_FILTER bits
+    uint32_t AddressU;
+    uint32_t AddressV;
+    uint32_t AddressW;
+    float MipLodBias;
+    uint32_t MaxAnisotropy;
+    uint32_t ComparisonFunc;  // D3D12_COMPARISON_FUNC
+    float BorderColor[4];
+    float MinLod;
+    float MaxLod;
+} D3D12XBOX_CONSOLE_SAMPLER_INFO;
+
+// Reads a console descriptor without writing anything: what a heap write
+// would decode, so a diagnostic can ask without taking a slot.
+BLACKWALL_D3D12_API int32_t D3D12XboxInspectConsoleDescriptor(
+    const void* raw_descriptor,
+    uint64_t raw_bytes,
+    D3D12XBOX_CONSOLE_DESCRIPTOR_INFO* out_info);
+BLACKWALL_D3D12_API int32_t D3D12XboxInspectConsoleSampler(
+    const uint32_t words[27],
+    int32_t aniso_point_mip,
+    D3D12XBOX_CONSOLE_SAMPLER_INFO* out_info);
+
+// Writes the view a console descriptor names into `heap_handle` at
+// `descriptor_index`. `dxgi_format` is the host format the caller resolved
+// for the resource the descriptor names (0 for a buffer view that is
+// typeless). `element_stride` is the structure stride of a structured buffer
+// view and zero for a typed or raw one. `resource_size_in_bytes` is what the
+// resource can hold, or zero when the caller does not know it.
+BLACKWALL_D3D12_API int32_t D3D12XboxWriteConsoleDescriptor(
+    uint64_t device_handle,
+    uint64_t heap_handle,
+    uint32_t descriptor_index,
+    const void* raw_descriptor,
+    uint64_t raw_bytes,
+    uint32_t dxgi_format,
+    uint32_t view_dimension,
+    uint32_t element_stride,
+    uint64_t resource_size_in_bytes);
+BLACKWALL_D3D12_API int32_t D3D12XboxWriteConsoleSampler(
+    uint64_t device_handle,
+    uint64_t heap_handle,
+    uint32_t descriptor_index,
+    const uint32_t words[27],
+    int32_t aniso_point_mip);
+
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateGraphicsPipelineState(
     uint64_t device_handle,
     const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
