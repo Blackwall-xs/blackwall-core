@@ -25,6 +25,7 @@
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/rt_bvh.h"
+#include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/vulkan_backend.h"
 
@@ -256,6 +257,50 @@ bool D3d12xTranslateEnabled() {
     }();
     return enabled;
 }
+
+// N7: the shader-heap ceiling in front of the graphics pipeline compile. A class
+// B change, so it is off unless the run asks for it. The runner publishes the
+// switch in the process environment (`--shader-heap-ceiling`), because this DLL
+// carries its own copy of the core library and never sees the runner's
+// `EmulatorConfig`; with the switch off no byte is counted, nothing is admitted
+// and every compile below is the single driver call it was before.
+bool ShaderHeapCeilingArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kShaderHeapCeilingEnvVar);
+        return blackwall::gpu::ShaderHeapCeilingSwitchIsOn(std::getenv(name.c_str()));
+    }();
+    return armed;
+}
+
+// The ceiling this module's pipelines are measured against: one budget for the
+// process, at the limit the runner published and the header's floor and headroom,
+// built on first use so a run with the switch off never constructs it.
+blackwall::gpu::ShaderHeap& ShimShaderHeap() {
+    static blackwall::gpu::ShaderHeap heap([]() {
+        blackwall::gpu::ShaderHeapCeiling ceiling;
+        const std::string limit_name(blackwall::gpu::kShaderHeapLimitEnvVar);
+        ceiling.limit_bytes =
+            blackwall::gpu::ShaderHeapLimitFromValue(std::getenv(limit_name.c_str()));
+        return ceiling;
+    }());
+    return heap;
+}
+
+// The bytes a graphics pipeline state asks the driver for: the stages it names.
+// A stage that is not set carries no bytecode, so the sum is over the stages the
+// description actually has.
+#if defined(_WIN32)
+std::uint64_t GraphicsShaderBytecodeBytes(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+    std::uint64_t bytes = 0;
+    const D3D12_SHADER_BYTECODE* stages[] = {&desc.VS, &desc.PS, &desc.DS, &desc.HS, &desc.GS};
+    for (const D3D12_SHADER_BYTECODE* stage : stages) {
+        if (stage->pShaderBytecode != nullptr) {
+            bytes += static_cast<std::uint64_t>(stage->BytecodeLength);
+        }
+    }
+    return bytes;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Xbox ID3D12Device / IDXGIDevice / IDXGIAdapter / ID3D12CommandQueue COM
@@ -703,6 +748,11 @@ struct XboxD3D12SimpleObjectProxy {
     bool has_indirect = false;
     uint32_t indirect_stride = 0;
     uint32_t indirect_kind = 0;  // 0 = a draw, 1 = a dispatch, 2 = a mesh dispatch
+    // N7: the shader bytes this object holds against the ceiling, 0 when the
+    // switch was off at the compile that made it. Handing them back when the
+    // last reference goes is what lets a title that rebuilds pipelines keep
+    // building them.
+    std::uint64_t shader_heap_bytes = 0;
 };
 intptr_t BLACKWALL_GDK_CALLBACK SimpleObjQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
@@ -723,6 +773,11 @@ intptr_t BLACKWALL_GDK_CALLBACK SimpleObjRelease(void* self, uintptr_t, uintptr_
 #if defined(_WIN32)
         if (obj->pc_obj) obj->pc_obj->Release();
 #endif
+        // N7: the pipeline's shader bytes go back to the ceiling with it. This is
+        // 0 for every object built while the switch was off.
+        if (obj->shader_heap_bytes != 0) {
+            ShimShaderHeap().Release(obj->shader_heap_bytes);
+        }
         delete obj;
     }
     return static_cast<intptr_t>(rem);
@@ -3427,7 +3482,36 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
             reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)->pc_obj);
     }
     ID3D12PipelineState* pc_pso = nullptr;
-    const HRESULT hr = obj->pc_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pc_pso));
+    HRESULT hr = E_FAIL;
+    // N7: with the switch off this is one driver call and nothing else, exactly
+    // as before. With it on, the ceiling is checked first: CompileShader refuses
+    // before the driver is reached, and the refusal is reported to the title as
+    // E_OUTOFMEMORY with the ceiling's line on stderr, rather than as a device
+    // that stopped answering.
+    std::uint64_t shader_bytes = 0;
+    if (ShaderHeapCeilingArmed()) {
+        shader_bytes = GraphicsShaderBytecodeBytes(desc);
+        const blackwall::Status compiled = blackwall::gpu::CompileShader(
+            ShimShaderHeap(), shader_bytes,
+            [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
+                hr = obj->pc_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pc_pso));
+                if (FAILED(hr) || !pc_pso) {
+                    // The driver built nothing, so the ceiling takes the
+                    // reservation back inside CompileShader and this answers with
+                    // the driver's own failure, not with a refusal.
+                    return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                    "CreateGraphicsPipelineState failed");
+                }
+                return blackwall::Status::Ok();
+            });
+        if (!compiled.ok()) {
+            std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
+            return static_cast<intptr_t>(
+                compiled.code == blackwall::StatusCode::ShaderError ? E_OUTOFMEMORY : hr);
+        }
+    } else {
+        hr = obj->pc_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pc_pso));
+    }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateGraphicsPipelineState("
                   << "vs=" << desc.VS.BytecodeLength << ", ps=" << desc.PS.BytecodeLength
@@ -3444,6 +3528,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_pso;
     proxy->kind = "PipelineState";
+    // N7: the bytes this pipeline holds against the ceiling. 0 while the switch
+    // is off, and 0 as well when the description names no shader stages.
+    proxy->shader_heap_bytes = shader_bytes;
     *out = proxy;
     return 0;
 #else
@@ -5736,10 +5823,37 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
         pso_desc.SampleDesc.Count = desc->SampleCount ? desc->SampleCount : 1u;
 
-        HRESULT hr = native_dev->CreateGraphicsPipelineState(
-            &pso_desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&entry->native));
-        if (FAILED(hr) || !entry->native) {
-            return static_cast<int32_t>(hr);
+        HRESULT hr = E_FAIL;
+        const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
+            hr = native_dev->CreateGraphicsPipelineState(
+                &pso_desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&entry->native));
+            if (FAILED(hr) || !entry->native) {
+                return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                "CreateGraphicsPipelineState failed");
+            }
+            return blackwall::Status::Ok();
+        };
+        // N7: the second graphics pipeline entry point goes through the same
+        // ceiling, so a cache miss that would cross it is refused before the
+        // driver is asked. A cache hit above adds no bytes and is not measured,
+        // and the pipeline this builds is cached for the device's life, so in this
+        // path the bytes are held rather than handed back.
+        if (ShaderHeapCeilingArmed()) {
+            const std::uint64_t shader_bytes =
+                static_cast<std::uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
+            const blackwall::Status compiled =
+                blackwall::gpu::CompileShader(ShimShaderHeap(), shader_bytes, build);
+            if (!compiled.ok()) {
+                std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
+                return compiled.code == blackwall::StatusCode::ShaderError
+                           ? static_cast<int32_t>(E_OUTOFMEMORY)
+                           : static_cast<int32_t>(hr);
+            }
+        } else {
+            const blackwall::Status built = build(0);
+            if (!built.ok()) {
+                return static_cast<int32_t>(hr);
+            }
         }
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
