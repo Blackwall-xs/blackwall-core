@@ -157,6 +157,47 @@ struct HostSamplerDesc {
 // console's `CreateSamplerX` takes).
 Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, HostSamplerDesc& out);
 
+// The buffer view a decoded console descriptor becomes: the element
+// arithmetic the host's buffer views take, which the console's raw size and
+// stride do not match on their own.
+//
+// A stride of zero is a typed view, whose elements are one 32-bit value
+// wide; a stride that is not a multiple of four is refused, because the host
+// takes no such stride. The element count is bounded by the bytes the
+// console sized the descriptor to, so a size that is not a multiple of the
+// stride loses its tail. A descriptor of size zero names no elements.
+struct HostBufferView {
+    uint64_t buffer_location = 0;   // the address the descriptor names
+    uint64_t size_in_bytes = 0;     // the bytes the descriptor covers
+    uint32_t first_element = 0;
+    uint32_t num_elements = 0;
+    uint32_t structure_stride = 0;  // 0 for a typed view
+};
+
+Status TranslateConsoleBufferView(
+    const ConsoleDescriptor& in,
+    uint32_t element_stride,
+    HostBufferView& out);
+
+// The constant buffer view a decoded console descriptor becomes, under the
+// rules the host's own views are held to: a size rounded down to the host's
+// placement alignment of 256 bytes, a size of at most 65536 bytes, and a
+// location that is refused when the host would not take it.
+//
+// `resource_size` is what the resource the descriptor names can hold; a
+// requested size past it is clamped to it. A resource size of zero is taken
+// as unknown, and then only the host's own maximum applies.
+struct HostConstantBufferView {
+    uint64_t buffer_location = 0;
+    uint32_t size_in_bytes = 0;  // 0 until the tail of the buffer is reached
+    bool clamped = false;        // the size was cut down to fit
+};
+
+Status TranslateConsoleConstantBufferView(
+    const ConsoleDescriptor& in,
+    uint64_t resource_size,
+    HostConstantBufferView& out);
+
 // The arguments of an indirect draw or dispatch, clamped to what the
 // buffers they name can hold.
 //
