@@ -1,6 +1,6 @@
 # Blackwall Architecture
 
-Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9 Game Core) high-level emulation (HLE) runner (GPL-3.0-or-later).
+Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9 Game Core) title runner (GPL-3.0-or-later). It is not an emulator: it maps a title's own x64 code and replaces console libraries, and it emulates no console CPU and no console hardware. "HLE" in this tree means reimplementing a console library's API on host services, not hardware emulation.
 
 ## 1. Repository Layout
 
@@ -8,13 +8,13 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 | :--- | :--- |
 | `include/blackwall/` | Public C ABI headers (`gdk/`, `gpu/`, `audio/`, `input/`, `io/`, `middleware/`, `net/`) and internal C++ headers (`core/`, `kernel/`, `loader/`, `runtime/`) |
 | `src/core/` | Config, status codes (`Status`), and shared types |
-| `src/loader/` | `MicrosoftGame.Config` parser, `PackageVfs`, `.xvd` container parser & AES-128-CBC/SHA-256 crypto (`xvd_container`), PE32+ parser (`pe_loader`), in-process PE mapper (`pe_mapper`), E1 import routing table and run report (`import_router`), guest TLS/module helpers (`guest_modules`), x64 auto-stub thunks (`stub_thunk`), and Zen 2 console CPU VEH emulator (`console_insn`) |
+| `src/loader/` | `MicrosoftGame.Config` parser, `PackageVfs`, `.xvd` container parser & AES-128-CBC/SHA-256 crypto (`xvd_container`), PE32+ parser (`pe_loader`), in-process PE mapper (`pe_mapper`), E1 import routing table and run report (`import_router`), guest TLS/module helpers (`guest_modules`), x64 auto-stub thunks (`stub_thunk`), and the Zen 2 console CPU VEH instruction handler (`console_insn`; individual instructions, not CPU emulation) |
 | `src/kernel/` | `xmemory` (`UnifiedMemoryManager` physical-virtual aliasing), `xmem_mapping` (N4 mapping engine: identity game VA = host VA, 64 KiB PFNs, 2 MiB clusters), `xruntime`, `xstorage` |
-| `src/runtime/` | `emulator` orchestration and `virtual_drive` mapping |
+| `src/runtime/` | `emulator` orchestration and `virtual_drive` mapping (the module name is historical: it is the runner's top-level state machine, not hardware emulation) |
 | `src/gpu/` | `d3d12_backend`, `vulkan_backend` (dynamic Vulkan/`vkd3d-proton` bridge), `xg_layout` (console `4KB_S` swizzle/tiling), `shader_ir` (DXIL/DXBC/`XDAT`/`FSPX` parser & stripper), `rdna2_isa` / `rdna2_native` / `rdna2_ir` / `dxil_bitcode` / `rdna2_lifter` / `dxil_validator` (RDNA2 `XS2` → DXIL lifter), `rt_bvh` (acceleration structures + software BVH) |
 | `src/shims/` | 18 guest-facing DLL shims: `xgameruntime`, `xmem`, `d3d12_xs`, `xg_xs`, `XboxBvhBuilder`, `dstorage`, `dstorage_xs`, `xcrdapi`, `AcpHal`, `xapu`, `chad`, `xaudio2_9`, `GameInput`, `Bink2Scarlett`, `amd_fidelityfx_loader_xbox`, `amd_fidelityfx_upscaler_xbox`, `libHttpClient.GDK`, `XCurl` |
-| `tests/` | 30 CTest unit/integration targets (including `test_tier12_parity`) and synthetic Gen9 test titles (`hello_scarlett`, `rt_showcase`, `scarlett_arena`, `iat_probe`) |
-| `.github/workflows/` | GitHub Actions CI (`ci.yml`) building and running CTest on `windows-latest`, and building and running the mapping engine tests on `ubuntu-latest` |
+| `tests/` | 31 CTest unit/integration targets (30 `blackwall_add_test` targets including `test_tier12_parity`, plus the non-Windows-only `test_xmem_mapping_host`), and synthetic Gen9 test titles (`hello_scarlett`, `rt_showcase`, `scarlett_arena`, `iat_probe`) |
+| `.github/workflows/` | GitHub Actions CI (`ci.yml`): `build-and-test` builds and runs the whole CTest suite on `windows-latest`, `xmem-mapping-linux` builds and runs the mapping engine tests on `ubuntu-latest`, and the pull-request-only `pr-hygiene` job runs on `ubuntu-latest` |
 
 ## 2. Execution Flow
 
@@ -49,5 +49,5 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 
 ## 6. Verification & Status Generation
 
-* **Build & Tests**: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure` (**32/32** CTest targets).
+* **Build & Tests**: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure` (**32/32** CTest targets, measured 2026-12-06 on Windows; the 33rd registration, `test_xmem_mapping_host`, is registered and run on non-Windows hosts only).
 * **Status Dashboard**: `python tools/generate_status.py --build-dir build` inspects ABI headers, `.def` files, `CMakeLists.txt`, and `LastTest.log` to regenerate `docs/status.svg`, `docs/status_concept_destruction.svg`, `docs/status.html`, and the `README.md` status block.
