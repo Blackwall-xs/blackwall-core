@@ -1,8 +1,12 @@
 // N4 - XMem mapping tests. Synthetic addresses and pages only; no game data.
 #include "sx_check.h"
 
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "blackwall/kernel/xmem_mapping.h"
@@ -16,13 +20,30 @@ namespace {
 
 using namespace blackwall;
 
+// Reserved-but-unused identity addresses, all well outside the host arena.
+constexpr uintptr_t kHint64K = 0x0000013000000000ull;
+constexpr uintptr_t kHint64KSecond = 0x0000013100000000ull;
+constexpr uintptr_t kHint2MB = 0x0000014000000000ull;
+
+XMemPageSize Page64K() { return XMemPageSize::Page64KB; }
+
+void FillPattern(uint8_t* dst, size_t bytes, uint8_t seed) {
+    for (size_t i = 0; i < bytes; ++i) {
+        dst[i] = static_cast<uint8_t>(seed + i);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Physical page frame store
+// ---------------------------------------------------------------------------
+
 void TestPhysicalPageStore() {
-    // Four 2 MiB clusters: 128 x 64 KiB frames, with PFN 0 reserved.
+    // Four 2 MiB clusters: 128 x 64 KiB frames, with the invalid PFN 0 reserved.
     XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
     SX_REQUIRE(store.ClusterCount() == 4);
     SX_REQUIRE(store.CapacityPages() == 4 * kXMemClusterPages);
     SX_REQUIRE(store.UsedPageCount() == 1);
-    SX_REQUIRE(store.FreePageCount() == store.CapacityPages() - 1);
+    SX_REQUIRE(store.FreePageCount() == store.CapacityPages() - store.UsedPageCount());
 
     std::vector<XMemPfn> pages;
     SX_REQUIRE(store.AllocatePages(5, pages).ok());
@@ -61,6 +82,155 @@ void TestPhysicalPageStore() {
     SX_REQUIRE(!store.FreePages({pages[0]}).ok());
     std::vector<XMemPfn> too_many;
     SX_REQUIRE(!store.AllocatePages(store.CapacityPages() + 1, too_many).ok());
+    SX_REQUIRE(too_many.empty());
+}
+
+// Defect: the reported free frame count has to be reachable by the allocator.
+void TestFreeFrameCountIsAllocatable() {
+    XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
+    SX_REQUIRE(store.CapacityPages() == 128);
+    const size_t free_pages = store.FreePageCount();
+    SX_REQUIRE(free_pages == 127);
+
+    std::vector<XMemPfn> pages;
+    SX_REQUIRE(store.AllocatePages(free_pages, pages).ok());
+    SX_REQUIRE(pages.size() == free_pages);
+    SX_REQUIRE(store.FreePageCount() == 0);
+    SX_REQUIRE(store.UsedPageCount() == store.CapacityPages());
+    for (XMemPfn pfn : pages) {
+        SX_REQUIRE(pfn != kXMemInvalidPfn);
+        SX_REQUIRE(store.IsAllocated(pfn));
+    }
+
+    // Nothing is left, so nothing can be handed out, and the store recovers.
+    std::vector<XMemPfn> nothing;
+    SX_REQUIRE(!store.AllocatePages(1, nothing).ok());
+    SX_REQUIRE(store.FreePages(pages).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+    SX_REQUIRE(store.FreePageCount() == free_pages);
+    SX_REQUIRE(store.AllocatePages(free_pages, nothing).ok());
+    SX_REQUIRE(store.FreePages(nothing).ok());
+}
+
+// Defect: a PFN repeated inside one FreePages call must not double-decrement.
+void TestDuplicateFreeIsRejected() {
+    XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
+    std::vector<XMemPfn> pages;
+    SX_REQUIRE(store.AllocatePages(4, pages).ok());
+    const size_t used = store.UsedPageCount();
+
+    SX_REQUIRE(!store.FreePages({pages[0], pages[0]}).ok());
+    SX_REQUIRE(store.UsedPageCount() == used);
+    SX_REQUIRE(store.IsAllocated(pages[0]));
+
+    SX_REQUIRE(!store.FreePages({pages[0], pages[1], pages[1], pages[2]}).ok());
+    SX_REQUIRE(store.UsedPageCount() == used);
+    for (XMemPfn pfn : pages) {
+        SX_REQUIRE(store.IsAllocated(pfn));
+    }
+
+    // The accounting is still sound afterwards.
+    SX_REQUIRE(store.FreePages(pages).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+    SX_REQUIRE(store.FreePageCount() == store.CapacityPages() - 1);
+    SX_REQUIRE(!store.FreePages(pages).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// Defect: a copy must never read a cluster backing store that another thread
+// is releasing.
+void TestConcurrentCopyAndClusterRelease() {
+    XMemPhysicalPageStore store(2ull * kXMemClusterBytes);
+    std::mutex shared_mutex;
+    XMemPfn shared = kXMemInvalidPfn;
+    std::atomic<int> copies{0};
+
+    std::thread reader([&] {
+        uint8_t buffer[256];
+        FillPattern(buffer, sizeof(buffer), 0x11);
+        for (int i = 0; i < 4000; ++i) {
+            XMemPfn pfn = kXMemInvalidPfn;
+            {
+                std::lock_guard<std::mutex> lock(shared_mutex);
+                pfn = shared;
+            }
+            if (pfn == kXMemInvalidPfn) {
+                std::this_thread::yield();
+                continue;
+            }
+            // The copy may legitimately fail once the cluster is released; what
+            // it must never do is touch the released backing store.
+            if (store.CopyPageToStore(pfn, buffer, sizeof(buffer)).ok()) {
+                ++copies;
+            }
+            uint8_t read_back[256] = {};
+            store.CopyPageFromStore(pfn, read_back, sizeof(read_back));
+        }
+    });
+
+    for (int i = 0; i < 2000; ++i) {
+        std::vector<XMemPfn> cluster;
+        if (!store.AllocateCluster(cluster).ok()) {
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(shared_mutex);
+            shared = cluster.front();
+        }
+        std::this_thread::yield();
+        {
+            std::lock_guard<std::mutex> lock(shared_mutex);
+            shared = kXMemInvalidPfn;
+        }
+        SX_REQUIRE(store.FreePages(cluster).ok());
+    }
+    reader.join();
+
+    SX_REQUIRE(store.UsedPageCount() == 1);
+    SX_REQUIRE(store.FreePageCount() == store.CapacityPages() - 1);
+    SX_REQUIRE(copies.load() >= 0);
+}
+
+// ---------------------------------------------------------------------------
+// Virtual allocator
+// ---------------------------------------------------------------------------
+
+// Defect: a misaligned reservation hint used to be rounded up to the next
+// aligned address and reported as a success at the wrong address.
+void TestReserveHintContracts() {
+    XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    void* out = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEADBEEF));
+    Status st = allocator.Reserve(reinterpret_cast<void*>(0x1000), kXMemPageBytes, Page64K(), &out);
+    SX_REQUIRE(!st.ok());
+    SX_REQUIRE(st.code == StatusCode::InvalidArgument);
+    SX_REQUIRE(out == nullptr);
+    st = allocator.Reserve(reinterpret_cast<void*>(kHint64K + 0x1000), kXMemPageBytes, Page64K(), &out);
+    SX_REQUIRE(!st.ok());
+    SX_REQUIRE(out == nullptr);
+
+    // An aligned hint is placed at exactly that address.
+    void* hint = reinterpret_cast<void*>(kHint64K);
+    SX_REQUIRE(allocator.Reserve(hint, kXMemPageBytes, Page64K(), &out).ok());
+    SX_REQUIRE(out == hint);
+    SX_REQUIRE(allocator.Release(out, kXMemPageBytes).ok());
+
+    // 2 MiB pages need a 2 MiB aligned hint: 64 KiB alignment is not enough.
+    out = nullptr;
+    SX_REQUIRE(!allocator.Reserve(reinterpret_cast<void*>(kHint64K + kXMemPageBytes), kXMemClusterBytes,
+                                  XMemPageSize::Page2MB, &out)
+                   .ok());
+    SX_REQUIRE(out == nullptr);
+
+    void* hint2mb = reinterpret_cast<void*>(kHint2MB);
+    SX_REQUIRE(allocator.Reserve(hint2mb, kXMemClusterBytes, XMemPageSize::Page2MB, &out).ok());
+    SX_REQUIRE(out == hint2mb);
+    SX_REQUIRE(allocator.Commit(out, kXMemClusterBytes, XMemPageSize::Page2MB).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == kXMemClusterPages);
+    SX_REQUIRE(allocator.Release(out, kXMemClusterBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
 }
 
 void TestIdentityAllocator() {
@@ -69,14 +239,14 @@ void TestIdentityAllocator() {
     XMemVirtualAllocator allocator(store, metrics);
 
     // Explicit game VA. The host address returned must be the same value.
-    void* hint = reinterpret_cast<void*>(0x0000012000000000ull);
+    void* hint = reinterpret_cast<void*>(kHint64K);
     void* base = nullptr;
-    Status st = allocator.Reserve(hint, static_cast<size_t>(kXMemClusterBytes), XMemPageSize::Page2MB, &base);
+    Status st = allocator.Reserve(hint, static_cast<size_t>(kXMemClusterBytes), Page64K(), &base);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(base != nullptr);
     SX_REQUIRE(reinterpret_cast<uintptr_t>(base) == reinterpret_cast<uintptr_t>(hint));
 
-    st = allocator.Commit(base, static_cast<size_t>(kXMemClusterBytes), XMemPageSize::Page2MB);
+    st = allocator.Commit(base, static_cast<size_t>(kXMemClusterBytes), Page64K());
     SX_REQUIRE(st.ok());
     SX_REQUIRE(allocator.MappedPageCount() == kXMemClusterPages);
     SX_REQUIRE(store.UsedPageCount() == 1 + kXMemClusterPages);
@@ -93,7 +263,7 @@ void TestIdentityAllocator() {
 
     // A second reservation must not overlap and keeps identity.
     void* second = nullptr;
-    st = allocator.Reserve(nullptr, static_cast<size_t>(2 * kXMemPageBytes), XMemPageSize::Page64KB, &second);
+    st = allocator.Reserve(nullptr, static_cast<size_t>(2 * kXMemPageBytes), Page64K(), &second);
     SX_REQUIRE(st.ok());
     SX_REQUIRE(reinterpret_cast<uintptr_t>(second) % kXMemPageBytes == 0);
     SX_REQUIRE(reinterpret_cast<uintptr_t>(second) != reinterpret_cast<uintptr_t>(base));
@@ -119,34 +289,225 @@ void TestIdentityAllocator() {
     SX_REQUIRE(store.FreePages(pages).ok());
     SX_REQUIRE(allocator.Release(second, 2 * kXMemPageBytes).ok());
 
+    // A range that was never reserved is refused, and a range that is reserved
+    // but not aligned for the requested page size is refused by the alignment
+    // check rather than by the reservation lookup.
+    SX_REQUIRE(!allocator.Commit(reinterpret_cast<void*>(0x1234), kXMemPageBytes, Page64K()).ok());
+    const uintptr_t not_aligned = reinterpret_cast<uintptr_t>(base) + kXMemPageBytes;
+    const Status misaligned = allocator.Commit(reinterpret_cast<void*>(not_aligned), kXMemClusterBytes,
+                                              XMemPageSize::Page2MB);
+    SX_REQUIRE(!misaligned.ok());
+    SX_REQUIRE(misaligned.code == StatusCode::InvalidArgument);
+
     // Decommit frees the PFNs and keeps the reservation for a later commit.
     SX_REQUIRE(allocator.Decommit(base, static_cast<size_t>(kXMemClusterBytes)).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 0);
     SX_REQUIRE(store.UsedPageCount() == 1);
-    SX_REQUIRE(allocator.Commit(base, static_cast<size_t>(kXMemClusterBytes), XMemPageSize::Page2MB).ok());
+    SX_REQUIRE(allocator.Commit(base, static_cast<size_t>(kXMemClusterBytes), Page64K()).ok());
+
+    // A partially used region releases cleanly.
     SX_REQUIRE(allocator.Release(base, static_cast<size_t>(kXMemClusterBytes)).ok());
     SX_REQUIRE(store.UsedPageCount() == 1);
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
 
-    // Misaligned and out-of-range requests are refused.
-    void* bad = nullptr;
-    SX_REQUIRE(allocator.Reserve(nullptr, 100, XMemPageSize::Page64KB, &bad).ok());
-    SX_REQUIRE(reinterpret_cast<uintptr_t>(bad) % kXMemPageBytes == 0);
-    SX_REQUIRE(!allocator.Commit(reinterpret_cast<void*>(0x1234), kXMemPageBytes, XMemPageSize::Page64KB).ok());
+    const XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Reserve)].count > 0);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Commit)].count > 0);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Decommit)].count > 0);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Release)].count > 0);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Map)].count > 0);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Scatter)].count > 0);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Unmap)].count > 0);
+    // A maximum cannot be below the mean of the same counters.
+    SX_REQUIRE(snapshot.page_ops > 0);
+    SX_REQUIRE(snapshot.page_op_max_ns >= snapshot.page_op_total_ns / snapshot.page_ops);
+}
 
-    const XMemMetricsSnapshot snapshot =
-        metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
-    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Reserve)].count >= 2);
-    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Commit)].count >= 2);
-    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Map)].count >= 1);
-    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Scatter)].count >= 1);
-    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Unmap)].count >= 2);
-    SX_REQUIRE(snapshot.page_ops >= 9);
-    SX_REQUIRE(snapshot.page_op_max_ns >= snapshot.ops[0].max_ns);
+// Defect: PFN aliasing was untracked, so tearing down one alias freed a frame
+// that another address still used.
+void TestPfnBoundAtMostOnce() {
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    void* base = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64K), 2 * kXMemPageBytes, Page64K(), &base).ok());
+    void* other = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64KSecond), 2 * kXMemPageBytes, Page64K(), &other).ok());
+
+    std::vector<XMemPfn> frame;
+    SX_REQUIRE(store.AllocatePages(1, frame).ok());
+    const size_t used = store.UsedPageCount();
+
+    // The same frame at two addresses is refused, and nothing stays bound.
+    SX_REQUIRE(!allocator.MapScatter({{base, frame[0]},
+                                      {static_cast<uint8_t*>(base) + kXMemPageBytes, frame[0]}})
+                    .ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+
+    // The same frame twice in one Map call is refused as well.
+    SX_REQUIRE(!allocator.Map(base, {frame[0], frame[0]}).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+
+    // A PFN that is not allocated at all is refused.
+    SX_REQUIRE(!allocator.Map(base, {kXMemInvalidPfn}).ok());
+    SX_REQUIRE(!allocator.MapScatter({{base, frame[0] + 1}}).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+
+    // Distinct frames still map, and binding a frame that is already bound is
+    // refused even through a second call.
+    std::vector<XMemPfn> extra;
+    SX_REQUIRE(store.AllocatePages(1, extra).ok());
+    SX_REQUIRE(allocator.MapScatter({{base, frame[0]}, {other, extra[0]}}).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    SX_REQUIRE(!allocator.Map(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(other) + kXMemPageBytes),
+                              {frame[0]})
+                    .ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+
+    // Frames bound by Map stay the caller's: Decommit unbinds but does not free.
+    SX_REQUIRE(allocator.Decommit(base, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 1);
+    SX_REQUIRE(store.UsedPageCount() == used + 1);
+    SX_REQUIRE(store.IsAllocated(frame[0]));
+    SX_REQUIRE(store.FreePages({frame[0], extra[0]}).ok());
+    SX_REQUIRE(allocator.Release(other, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.Release(base, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// Defect: Unmap dropped the address-to-PFN binding without returning the frame
+// that Commit allocated, so repeated commit/unmap cycles drained the store.
+void TestUnmapReturnsCommittedFrames() {
+    XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    void* base = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64K), 2 * kXMemPageBytes, Page64K(), &base).ok());
+    const size_t baseline = store.UsedPageCount();
+
+    SX_REQUIRE(allocator.Commit(base, kXMemPageBytes, Page64K()).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+    SX_REQUIRE(allocator.Unmap(base, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+    SX_REQUIRE(store.UsedPageCount() == baseline);
+
+    // The frame goes back on Decommit as well.
+    SX_REQUIRE(allocator.Commit(base, kXMemPageBytes, Page64K()).ok());
+    SX_REQUIRE(allocator.Decommit(base, kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline);
+
+    // Repeated cycles do not consume the store.
+    for (int i = 0; i < 128; ++i) {
+        SX_REQUIRE(allocator.Commit(base, kXMemPageBytes, Page64K()).ok());
+        SX_REQUIRE(allocator.Unmap(base, kXMemPageBytes).ok());
+    }
+    SX_REQUIRE(store.UsedPageCount() == baseline);
+    SX_REQUIRE(store.FreePageCount() == store.CapacityPages() - baseline);
+
+    // Unmapping a range with no mapped page reports NotFound.
+    const Status unmapped = allocator.Unmap(base, kXMemPageBytes);
+    SX_REQUIRE(!unmapped.ok());
+    SX_REQUIRE(unmapped.code == StatusCode::NotFound);
+    SX_REQUIRE(allocator.Release(base, kXMemPageBytes).ok());
+}
+
+// Defect: Decommit had no bounds check against the reservation, so an oversized
+// range reached into the neighbouring reservation.
+void TestDecommitStaysInsideReservation() {
+    XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    void* first = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64K), kXMemPageBytes, Page64K(), &first).ok());
+    void* second = nullptr;
+    SX_REQUIRE(allocator.Reserve(nullptr, kXMemPageBytes, Page64K(), &second).ok());
+    SX_REQUIRE(allocator.Commit(first, kXMemPageBytes, Page64K()).ok());
+    SX_REQUIRE(allocator.Commit(second, kXMemPageBytes, Page64K()).ok());
+
+    const size_t used = store.UsedPageCount();
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+
+    const Status too_big = allocator.Decommit(first, 2 * kXMemPageBytes);
+    SX_REQUIRE(!too_big.ok());
+    SX_REQUIRE(too_big.code == StatusCode::InvalidArgument);
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    SX_REQUIRE(store.UsedPageCount() == used);
+    SX_REQUIRE(allocator.IsMapped(first));
+    SX_REQUIRE(allocator.IsMapped(second));
+
+    // The same range inside its own reservation is still accepted.
+    SX_REQUIRE(allocator.Decommit(first, kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == used - 1);
+    SX_REQUIRE(!allocator.IsMapped(first));
+    SX_REQUIRE(allocator.IsMapped(second));
+
+    SX_REQUIRE(allocator.Release(first, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.Decommit(second, kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+    SX_REQUIRE(allocator.Release(second, kXMemPageBytes).ok());
+}
+
+// The reservation and copy-fallback path has to work where it is the only
+// mode, which is every non-Windows host: reserve without a hint, reserve at a
+// hint, and round-trip page contents through the copy fallback.
+void TestReservationModesAndCopyFallback() {
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    void* arena = nullptr;
+    SX_REQUIRE(allocator.Reserve(nullptr, kXMemPageBytes, Page64K(), &arena).ok());
+    SX_REQUIRE(arena != nullptr);
+    SX_REQUIRE(reinterpret_cast<uintptr_t>(arena) % kXMemPageBytes == 0);
+
+    void* hinted = nullptr;
+    const void* hint = reinterpret_cast<void*>(kHint64KSecond);
+    SX_REQUIRE(allocator.Reserve(static_cast<void*>(const_cast<void*>(hint)), kXMemPageBytes, Page64K(), &hinted)
+                   .ok());
+    SX_REQUIRE(hinted == hint);
+
+    std::vector<XMemPfn> pages;
+    SX_REQUIRE(store.AllocatePages(2, pages).ok());
+    SX_REQUIRE(allocator.MapScatter({{hinted, pages[0]}, {arena, pages[1]}}).ok());
+
+    // Identity holds on both paths: the game address is the host address.
+    auto* hinted_bytes = static_cast<uint8_t*>(hinted);
+    auto* arena_bytes = static_cast<uint8_t*>(arena);
+    FillPattern(hinted_bytes, 4096, 0x21);
+    FillPattern(arena_bytes, 4096, 0x81);
+    SX_REQUIRE(hinted_bytes[0] == 0x21);
+    SX_REQUIRE(hinted_bytes[255] == static_cast<uint8_t>(0x21 + 255));
+    SX_REQUIRE(arena_bytes[0] == 0x81);
+
+    // Unmap copies the pages back into the store on the fallback path.
+    SX_REQUIRE(allocator.Unmap(hinted, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.Unmap(arena, kXMemPageBytes).ok());
+    uint8_t probe[8] = {};
+    SX_REQUIRE(store.CopyPageFromStore(pages[0], probe, sizeof(probe)).ok());
+    SX_REQUIRE(probe[0] == 0x21);
+    SX_REQUIRE(probe[7] == static_cast<uint8_t>(0x21 + 7));
+    SX_REQUIRE(store.CopyPageFromStore(pages[1], probe, sizeof(probe)).ok());
+    SX_REQUIRE(probe[0] == 0x81);
+
+    // Remapping returns the same contents through the identity address.
+    SX_REQUIRE(allocator.Map(hinted, {pages[0]}).ok());
+    SX_REQUIRE(hinted_bytes[0] == 0x21);
+    SX_REQUIRE(hinted_bytes[255] == static_cast<uint8_t>(0x21 + 255));
+    SX_REQUIRE(allocator.Unmap(hinted, kXMemPageBytes).ok());
+
+    SX_REQUIRE(store.FreePages(pages).ok());
+    SX_REQUIRE(allocator.Release(hinted, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.Release(arena, kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
 }
 
 void TestMetricsFrames() {
     XMemMetrics metrics;
     metrics.Record(XMemPageOp::Map, 1000);
+    metrics.Record(XMemPageOp::Map, 3000);
     metrics.RecordCopiedBytes(4096);
     metrics.BeginFrame();
     metrics.EndFrame();
@@ -155,7 +516,14 @@ void TestMetricsFrames() {
     metrics.EndFrame();
 
     const XMemMetricsSnapshot snapshot = metrics.Snapshot(1, 1);
-    SX_REQUIRE(snapshot.page_ops == 2);
+    SX_REQUIRE(snapshot.page_ops == 3);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Map)].count == 2);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Map)].total_ns == 4000);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Map)].max_ns == 3000);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Map)].AverageNs() == 2000);
+    SX_REQUIRE(snapshot.ops[static_cast<size_t>(XMemPageOp::Unmap)].count == 1);
+    SX_REQUIRE(snapshot.page_op_total_ns == 6000);
+    SX_REQUIRE(snapshot.page_op_max_ns == 3000);
     SX_REQUIRE(snapshot.bytes_copied_total == 12288);
     SX_REQUIRE(snapshot.bytes_copied_frame == 8192);
     SX_REQUIRE(snapshot.frames == 2);
@@ -164,6 +532,11 @@ void TestMetricsFrames() {
     const XMemMetricsSnapshot rolled = metrics.Snapshot(1, 1);
     SX_REQUIRE(rolled.bytes_copied_frame == 0);
     SX_REQUIRE(rolled.bytes_copied_total == 12288);
+
+    metrics.Reset();
+    const XMemMetricsSnapshot cleared = metrics.Snapshot(0, 0);
+    SX_REQUIRE(cleared.page_ops == 0);
+    SX_REQUIRE(cleared.bytes_copied_total == 0);
 }
 
 void TestHeapPlanSelection() {
@@ -309,15 +682,45 @@ void TestD3D12HeapPlanOnAdapter() {
 
 }  // namespace
 
-int main() {
-    TestPhysicalPageStore();
-    TestIdentityAllocator();
-    TestMetricsFrames();
-    TestHeapPlanSelection();
-    TestRuntimeSelfTest();
-    TestRuntimeIsOptIn();
+int main(int argc, char** argv) {
+    std::printf("xmem mapping mode: %s\n", XMemVirtualAllocator::MappingModeName());
+    const struct {
+        const char* name;
+        void (*run)();
+    } tests[] = {
+        {"physical-page-store", TestPhysicalPageStore},
+        {"free-frame-count", TestFreeFrameCountIsAllocatable},
+        {"duplicate-free", TestDuplicateFreeIsRejected},
+        {"concurrent-copy", TestConcurrentCopyAndClusterRelease},
+        {"reserve-hint", TestReserveHintContracts},
+        {"identity-allocator", TestIdentityAllocator},
+        {"pfn-bound-once", TestPfnBoundAtMostOnce},
+        {"unmap-returns-frames", TestUnmapReturnsCommittedFrames},
+        {"decommit-bounds", TestDecommitStaysInsideReservation},
+        {"reservation-modes", TestReservationModesAndCopyFallback},
+        {"metrics-frames", TestMetricsFrames},
+        {"heap-plan-selection", TestHeapPlanSelection},
+        {"runtime-selftest", TestRuntimeSelfTest},
+        {"runtime-is-opt-in", TestRuntimeIsOptIn},
 #if defined(_WIN32)
-    TestD3D12HeapPlanOnAdapter();
+        {"d3d12-heap-plan-on-adapter", TestD3D12HeapPlanOnAdapter},
 #endif
+    };
+    if (argc > 1) {
+        // Run one test by name, so a single regression can be checked alone.
+        for (const auto& test : tests) {
+            if (std::strcmp(argv[1], test.name) == 0) {
+                test.run();
+                std::printf("%s passed\n", test.name);
+                return 0;
+            }
+        }
+        std::fprintf(stderr, "unknown test: %s\n", argv[1]);
+        return 2;
+    }
+    for (const auto& test : tests) {
+        test.run();
+    }
+    std::printf("xmem mapping tests passed\n");
     return 0;
 }

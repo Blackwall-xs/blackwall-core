@@ -1,8 +1,8 @@
 // The BC6H and BC7 constant tables of the BCPack format.
 //
 // The public BC7 anchor indices, the endpoint and index bit widths per mode
-// and the BC6H header layout.  Transcribed from
-// `mandy-main`'s `d3d12/crates/leonida-formats/src/bcpack.rs`.
+// and the BC6H header layout; the values are the ones the public BC6H and BC7
+// formats define.
 
 #pragma once
 

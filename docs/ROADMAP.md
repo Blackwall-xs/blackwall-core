@@ -15,7 +15,7 @@ Implementation tiers and honest remaining gaps for the C++20/CMake Xbox Series X
 
 * **Console `xmem.dll` & Physical Pages**: Standalone `xmem.dll` shim + `xgameruntime` implementation of `XMemAllocatePhysicalPages`, `XMemFreePhysicalPages`, `XMemMapPhysicalPages` (backed by Win32 `CreateFileMappingW` + `MEM_RESERVE_PLACEHOLDER` / `MapViewOfFile3`), `XMemMapPhysicalPagesScatter`, `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `XMemIsToolsMemAvailable`, plus `MEM_GRAPHICS` & 64 KB / 4 MB physical-virtual aliasing.
 * **Mangled `XboxBvhBuilder.dll` C++ ABI**: All **12** retail MSVC-mangled `XboxBvhBuilder` exports (`xbox_bvh_builder.def`), plus Hardware DXR Tier 1.0/1.1 (`ID3D12Device5`, `ID3D12StateObject` RTPSO, `D3D12XboxGetShaderIdentifier`, `D3D12XboxDispatchRays`, `D3D12XboxTraceRayInline`) and software BVH fallback.
-* **Zen 2 Console CPU VEH Emulator**: `console_insn.{h,cpp}` decoding and emulating `CLWB`, `CLZERO` (including 12-byte `CLZERO` loops), `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, and SSE4a `EXTRQ`/`INSERTQ` via Windows `AddVectoredExceptionHandler`.
+* **Zen 2 Console CPU VEH Instruction Handler**: `console_insn.{h,cpp}` decoding and handling `CLWB`, `CLZERO` (including 12-byte `CLZERO` loops), `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, and SSE4a `EXTRQ`/`INSERTQ` via Windows `AddVectoredExceptionHandler`.
 * **Production Codecs & CI**: Real `GDeflate` (`0x04 0xFB` 32-lane DEFLATE), 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoder, `Bink2` `Y420`/`Y42A`/`YRLE` → `RGBA8`, CPU+GPU D3D12 compute FSR EASU+RCAS, caller-keyed AES-128-CBC/SHA-256 XVD crypto, and GitHub Actions CI (`windows-latest` + `ubuntu-latest`).
 
 ## Tier 3 — AAA Shader Lifter, Full Vulkan Renderer & Extended Title Compatibility (In Progress)

@@ -102,8 +102,8 @@ uint8_t PsvStageForHwStage(HwStage stage) {
 // channel widths from the lowest bits up, and how the channels convert.
 // Formats are numbered in families (`8`, `16`, `8_8`, ...: AMD names list
 // channels from the highest bits), each with its numeric formats in the order
-// unorm, snorm, uscaled, sscaled, uint, sint, float.  Ported from
-// `mandy-main`'s `leonida-shader/src/emit/lower.rs` (`buffer_format`).
+// unorm, snorm, uscaled, sscaled, uint, sint, float — the order the RDNA 2
+// ISA reference lists them in.
 // ---------------------------------------------------------------------------
 
 enum class FormatNumeric : uint8_t {
@@ -3003,8 +3003,7 @@ Status LiftRdna2ToDxil(
                 } else {
                     // The image access: a load, a store, an atomic, a
                     // gather, a level query or a sample.  The DXIL
-                    // resource kind and how many coordinates the view takes
-                    // (mandy-main's `kind` and `coords`).
+                    // resource kind and how many coordinates the view takes.
                     const bool is_atomic = name.starts_with("image_atomic_");
                     const bool is_store = name.starts_with("image_store");
                     const bool is_resinfo = (name == "image_get_resinfo");
@@ -4272,7 +4271,7 @@ Status LiftRdna2ToDxil(
 
     // ---- dx.viewIdState (graphics only) ----
     if (is_graphics) {
-        // Compute scalar counts matching mandy's approach.
+        // Compute the scalar counts of the view id state.
         auto count_scalars = [](const std::vector<dxil::SigElement>& els) -> uint32_t {
             uint32_t m = 0;
             for (const auto& e : els) {

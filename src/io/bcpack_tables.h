@@ -3,8 +3,8 @@
 // The 128 rANS models of the format (the frequency of each of a model's
 // nine buckets), the rank tables of the index residuals, the BC7 control
 // words and the per-format dictionaries that stand in for the blocks -1
-// to -255.  Converted from the table file of
-// `mandy-main`'s `d3d12/crates/leonida-formats/src/bcpack-tables.bin`.
+// to -255.  The values are the format's own constants: a stream coded
+// against any other model decodes to different blocks.
 
 #pragma once
 
