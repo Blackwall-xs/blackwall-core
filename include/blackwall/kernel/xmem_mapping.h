@@ -211,8 +211,10 @@ struct XMemFrameOutcome {
 // only if every occurrence of it may be freed, so one occurrence that says "keep
 // allocated" keeps the PFN out of the batch for every occurrence of it.
 //
-// This is the whole decision, so the rollback of a failed multi-page bind and the
-// teardown of a reservation share one implementation and one test.
+// This is the whole decision, so every path that drops a binding builds its list
+// through the same function and shares one implementation and one test: the
+// rollback of a failed multi-page bind in Commit, Unmap, Decommit, Release and
+// the destructor.
 std::vector<XMemPfn> FramesToFree(const std::vector<XMemFrameOutcome>& outcomes);
 
 }  // namespace detail
