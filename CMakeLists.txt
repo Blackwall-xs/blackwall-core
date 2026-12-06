@@ -96,6 +96,12 @@ add_library(blackwall_core STATIC
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
     src/runtime/readiness_gate.cpp
+    src/bench/frame_time.cpp
+    src/bench/memory_cost.cpp
+    src/bench/adapter_compare.cpp
+    src/bench/title_json.cpp
+    src/bench/title_text.cpp
+    src/bench/workload.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -260,6 +266,23 @@ add_dependencies(blackwall
     libHttpClient_GDK
     XCurl
 )
+
+# ---------------------------------------------------------------------------
+# M1 Benchmark Harness Runner
+#
+# Measures the synthetic frame loop once per adapter the host offers and prints
+# the per-title report of docs/BENCHMARKS.md. It takes no game, package or
+# title data: see include/blackwall/bench/benchmark.h.
+# ---------------------------------------------------------------------------
+add_executable(blackwall_bench src/bench/main.cpp)
+target_link_libraries(blackwall_bench PRIVATE blackwall_core)
+blackwall_enable_warnings(blackwall_bench)
+blackwall_enable_warnings_for_source(src/bench/frame_time.cpp)
+blackwall_enable_warnings_for_source(src/bench/memory_cost.cpp)
+blackwall_enable_warnings_for_source(src/bench/adapter_compare.cpp)
+blackwall_enable_warnings_for_source(src/bench/title_json.cpp)
+blackwall_enable_warnings_for_source(src/bench/title_text.cpp)
+blackwall_enable_warnings_for_source(src/bench/workload.cpp)
 
 # ---------------------------------------------------------------------------
 # Synthetic Scarlett GDK Test Games (compile as real x86-64 PEs linking HLE DLLs)
@@ -507,6 +530,15 @@ target_link_libraries(test_middleware_net PRIVATE
     XCurl
     xgameruntime
 )
+
+blackwall_add_test(test_bench_frame_time tests/test_bench_frame_time.cpp)
+blackwall_enable_warnings(test_bench_frame_time)
+blackwall_add_test(test_bench_memory_cost tests/test_bench_memory_cost.cpp)
+blackwall_enable_warnings(test_bench_memory_cost)
+blackwall_add_test(test_bench_report tests/test_bench_report.cpp)
+blackwall_enable_warnings(test_bench_report)
+blackwall_add_test(test_bench_workload tests/test_bench_workload.cpp)
+blackwall_enable_warnings(test_bench_workload)
 
 blackwall_add_test(test_scarlett_arena_e2e tests/test_scarlett_arena_e2e.cpp)
 target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
