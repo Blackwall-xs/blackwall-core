@@ -135,6 +135,67 @@ struct DppLanes {
 
 using Dpp = std::variant<DppRow, DppLanes>;
 
+// The lanes of a wave, as the cross-lane instructions name them.  A wave64 wave
+// has lanes 0-63 and a wave32 wave lanes 0-31; a lane select the ISA stores in
+// a register is masked to that width (`v_readlane_b32`, `v_writelane_b32`,
+// `ds_bpermute_b32`).
+inline constexpr uint32_t kWave64Lanes = 64;
+inline constexpr uint32_t kWave32Lanes = 32;
+
+uint32_t WaveLaneMask(uint8_t wave_size);
+
+// What a data parallel primitive (DPP) control selects, as a table over the
+// lanes of the group the control permutes within: a quad permute works within 4
+// lanes, a DPP8 control within 8 and a row control within the 16 lanes of a row.
+// A control the RDNA2 ISA does not define - the wave-wide shifts and the row
+// broadcasts an earlier family had - has no table, and a lowering that meets
+// one refuses instead of guessing.
+struct DppLaneMap {
+    uint8_t group = 0;        // lanes per group: 4, 8 or 16
+    uint8_t offset[16] = {};  // source lane within the group, per position
+    bool in_bounds[16] = {};  // false where the control reads past the group
+};
+
+std::optional<DppLaneMap> Dpp16LaneMap(uint16_t ctrl);
+DppLaneMap Dpp8LaneMap(uint32_t sel);
+
+// What a DPP control does to one destination lane: the lane it reads, whether
+// the row and bank masks leave this destination lane alone, and whether the
+// source lane is inside the group at all.
+struct DppLane {
+    uint32_t source = 0;
+    bool written = false;
+    bool in_bounds = false;
+};
+
+DppLane Dpp16Lane(const DppRow& dpp, const DppLaneMap& map, uint32_t lane, uint8_t wave_size);
+DppLane Dpp8Lane(const DppLanes& dpp, uint32_t lane, uint8_t wave_size);
+
+// Whether the control leaves every lane of the wave reading its own value, so
+// the lowering can keep the source operand instead of permuting it.
+bool Dpp16IsIdentity(const DppRow& dpp, uint8_t wave_size);
+bool Dpp8IsIdentity(const DppLanes& dpp, uint8_t wave_size);
+
+// The lane `v_permlane16_b32` (`cross` false) or `v_permlanex16_b32` (`cross`
+// true) reads for `lane`.  The selector is one nibble per lane of the 16-lane
+// row: nibbles 0-7 come from the low dword of `selectors` and nibbles 8-15 from
+// its high dword, so the pair the instruction names as {src2, src1} is the
+// 64-bit value this takes.  The x16 form reads the other row of the same
+// 32-lane half, never the other half.
+uint32_t PermLaneSource(uint64_t selectors, uint32_t lane, bool cross);
+
+// A wave64 program run on 32-lane host waves is two host waves per guest wave:
+// the low half of the guest wave (lanes 0-31) and its high half (lanes 32-63).
+// The guest lane is the host's lane index plus 32 for the high half, and a
+// thread's half is its position in its group, so the emulation derives it from
+// the group's flat thread index.
+inline constexpr uint32_t kWave64HalfLanes = 32;
+
+uint32_t GuestLaneIndex(uint32_t host_lane, uint32_t half);
+// The host wave's own view of a guest lane: the low five bits, which is the
+// lane the host wave holding that guest lane can address.
+uint32_t HostLaneOf(uint32_t guest_lane);
+
 struct SopFields {
     std::optional<Operand> dst;
     std::vector<Operand> src;

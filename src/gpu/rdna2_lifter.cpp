@@ -209,7 +209,47 @@ bool AtomicBinOpCode(std::string_view name, uint32_t& out_code) {
 Status LiftRdna2ToDxil(
     const NativeProgram& program,
     std::vector<uint8_t>& out_dxbc) {
+    return LiftRdna2ToDxil(program, out_dxbc, LiftOptions{});
+}
+
+Status LiftRdna2ToDxil(
+    const NativeProgram& program,
+    std::vector<uint8_t>& out_dxbc,
+    const LiftOptions& options) {
     out_dxbc.clear();
+
+    // The wave the emitted DXIL declares, and whether a 64-lane program is
+    // emulated on 32-lane host waves.  The emulation splits every guest wave in
+    // two: guest lanes 0-31 are one host wave and 32-63 the other, so a
+    // thread's half follows from its place in its group and its guest lane is
+    // its host lane plus 32 for the upper half.  That needs a group holding
+    // whole 64-lane waves and a stage whose threads have a group-wide index.
+    const uint8_t guest_wave = program.wave64 ? 64u : 32u;
+    uint8_t host_wave = guest_wave;
+    bool emulate_wave64 = false;
+    if (options.host_wave_size != 0 && options.host_wave_size != guest_wave) {
+        if (options.host_wave_size != 32u || !program.wave64) {
+            return Status::Error(
+                StatusCode::UnsupportedFormat,
+                "only a 64-lane program on 32-lane host waves is emulated");
+        }
+        if (program.stage != HwStage::Cs && program.stage != HwStage::Ms) {
+            return Status::Error(
+                StatusCode::UnsupportedFormat,
+                "a wave64 program of this stage has no group-wide thread index to take its half from");
+        }
+        const uint64_t group_threads = static_cast<uint64_t>(program.threads[0]) *
+                                       static_cast<uint64_t>(program.threads[1]) *
+                                       static_cast<uint64_t>(program.threads[2]);
+        if (group_threads % kWave64Lanes != 0u) {
+            return Status::Error(
+                StatusCode::UnsupportedFormat,
+                "a thread group that does not hold whole 64-lane waves cannot place both halves");
+        }
+        emulate_wave64 = true;
+        host_wave = 32u;
+    }
+
     IrProgram ir;
     Status st = BuildSsaIr(
         program.code.data(),
@@ -296,6 +336,10 @@ Status LiftRdna2ToDxil(
     const dxil::Ty wave_lane_idx_ty = mod.FuncTy(i32_t, {i32_t});
     const dxil::Ty wave_read_first_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
     const dxil::Ty wave_read_at_ty = mod.FuncTy(i32_t, {i32_t, i32_t, i32_t});
+    // dx.op.waveActiveBallot(i1) -> the wave's active lanes as four dwords,
+    // which is what says whether a lane a modifier names may be read at all.
+    const dxil::Ty fouri32_ty = mod.NamedStruct("dx.types.fouri32", {i32_t, i32_t, i32_t, i32_t});
+    const dxil::Ty wave_ballot_ty = mod.FuncTy(fouri32_ty, {i32_t, i1_t});
 
     // Batch 1E: buffer, image and global memory.
     const dxil::Ty dims_ty = mod.NamedStruct("dx.types.Dimensions", {i32_t, i32_t, i32_t, i32_t});
@@ -379,6 +423,7 @@ Status LiftRdna2ToDxil(
     bool use_wave_lane_idx = false;
     bool use_wave_read_first = false;
     bool use_wave_read_at = false;
+    bool use_wave_ballot = false;
     bool use_lds = false;
     bool use_int64 = false;
     bool use_doubles = false;
@@ -427,6 +472,7 @@ Status LiftRdna2ToDxil(
     dxil::V wave_lane_idx_fn{};
     dxil::V wave_read_first_fn{};
     dxil::V wave_read_at_fn{};
+    dxil::V wave_ballot_fn{};
     dxil::V lds_global{};
     dxil::V atomic_binop_fn{};
     dxil::V atomic_cmpxchg_fn{};
@@ -651,6 +697,13 @@ Status LiftRdna2ToDxil(
         }
         return wave_read_at_fn;
     };
+    auto ensure_wave_ballot = [&]() -> dxil::V {
+        if (!use_wave_ballot) {
+            use_wave_ballot = true;
+            wave_ballot_fn = mod.Function("dx.op.waveActiveBallot", wave_ballot_ty, dxil::Attr::ReadNone, false);
+        }
+        return wave_ballot_fn;
+    };
     auto ensure_atomic_binop = [&]() -> dxil::V {
         if (!use_atomic_binop) {
             use_atomic_binop = true;
@@ -853,7 +906,21 @@ Status LiftRdna2ToDxil(
         return (expected_ty == i1_t) ? mod.Bool(false) : mod.I32(0);
     };
 
+    // The lane-permuted value a DPP modifier puts in the instruction's first
+    // source, once the instruction under lowering has one.  The modifier names
+    // a source lane instead of the lane's own value, so every read of that
+    // operand answers with the permuted value.
+    struct DppOverride {
+        std::optional<Operand> op;
+        dxil::V value{};
+    };
+    std::optional<DppOverride> dpp_override;
+
     auto read_op = [&](size_t b, const IrInst& inst, const Operand& op) -> dxil::V {
+        if (dpp_override.has_value() && dpp_override->op.has_value() &&
+            dpp_override->op->kind == op.kind && dpp_override->op->code == op.code) {
+            return dpp_override->value;
+        }
         if (op.kind == Operand::Kind::Literal) {
             return mod.I32(op.literal);
         }
@@ -1749,6 +1816,176 @@ Status LiftRdna2ToDxil(
         }
     };
 
+    // --- Cross-lane lane numbering -----------------------------------------
+
+    // The lane the host wave gives this invocation.
+    auto host_lane_at = [&](size_t b) -> dxil::V {
+        return mod.EmitCall(b, ensure_wave_lane_idx(), {mod.I32(111u)});
+    };
+    // The guest wave's lane number of the same invocation.  A wave32 host wave
+    // in front of a wave64 program holds one half of the guest wave, and the
+    // half is where the thread sits in its group, so the guest lane is the host
+    // lane plus 32 when that bit is set.
+    auto guest_lane_at = [&](size_t b) -> dxil::V {
+        const dxil::V lane = host_lane_at(b);
+        if (!emulate_wave64) return lane;
+        const dxil::V flat = mod.EmitCall(b, ensure_flat_thread(), {mod.I32(96u)});
+        const dxil::V half = mod.EmitBin(b, dxil::Bin::And,
+                                        mod.EmitBin(b, dxil::Bin::LShr, flat, mod.I32(5u)),
+                                        mod.I32(1u));
+        return mod.EmitBin(b, dxil::Bin::Add, lane,
+                           mod.EmitBin(b, dxil::Bin::Shl, half, mod.I32(5u)));
+    };
+    const uint32_t guest_lane_mask = WaveLaneMask(guest_wave);
+
+    // Whether `idx` names a lane the host wave can read at all.  A read from an
+    // invocation that is not active is not defined, so the wave's ballot is what
+    // decides it; the console's own lane mask says the same about the lanes its
+    // program left enabled.
+    auto lane_is_active = [&](size_t b, dxil::V idx) -> dxil::V {
+        const dxil::V ballot = mod.EmitCall(b, ensure_wave_ballot(), {mod.I32(116u), mod.Bool(true)});
+        const dxil::V lo = mod.EmitExtract(b, ballot, 0u);
+        const dxil::V hi = mod.EmitExtract(b, ballot, 1u);
+        const dxil::V below = mod.EmitCmp(b, dxil::pred::kUltI, idx, mod.I32(32u));
+        const dxil::V word = mod.EmitSelect(b, below, lo, hi);
+        const dxil::V bit = mod.EmitBin(b, dxil::Bin::And, idx, mod.I32(31u));
+        const dxil::V shifted = mod.EmitBin(b, dxil::Bin::LShr, word, bit);
+        return mod.EmitCmp(b, dxil::pred::kNe,
+                           mod.EmitBin(b, dxil::Bin::And, shifted, mod.I32(1u)), mod.I32(0u));
+    };
+
+    // What a lane modifier writes into the instruction's destination: the
+    // source lane's value where the control reaches it and the lane is active
+    // (always, when `fi` asks for an inactive lane to be fetched), a zero where
+    // `bound_ctrl` asks for one and the destination's own value everywhere else.
+    auto permuted_value = [&](size_t b, dxil::V value, dxil::V src, dxil::V written,
+                              dxil::V in_bounds, bool fi, bool bound_ctrl, dxil::V own) -> dxil::V {
+        const dxil::V usable =
+            fi ? in_bounds : mod.EmitBin(b, dxil::Bin::And, in_bounds, lane_is_active(b, src));
+        // The shuffle is only defined for a lane of the wave, so an index the
+        // control does not reach reads lane zero and its result is discarded.
+        const dxil::V read_at = mod.EmitSelect(b, usable, src, mod.I32(0u));
+        const dxil::V fetched =
+            mod.EmitCall(b, ensure_wave_read_at(), {mod.I32(117u), value, read_at});
+        const dxil::V miss = bound_ctrl ? mod.I32(0u) : own;
+        const dxil::V picked = mod.EmitSelect(b, usable, fetched, miss);
+        if (written == mod.Bool(true)) return picked;
+        return mod.EmitSelect(b, written, picked, own);
+    };
+
+    // The wave's lanes as one select chain over the positions of a control's
+    // group: the ISA module's table is the single description of what a control
+    // selects, and this turns it into lane arithmetic.
+    auto table_index = [&](size_t b, dxil::V lane, const DppLaneMap& map) -> dxil::V {
+        const dxil::V pos = mod.EmitBin(b, dxil::Bin::And, lane, mod.I32(map.group - 1u));
+        const dxil::V base = mod.EmitBin(
+            b, dxil::Bin::And, lane,
+            mod.I32(~static_cast<uint32_t>(map.group - 1u)));
+        dxil::V off = mod.I32(map.offset[0]);
+        for (uint8_t k = 1; k < map.group; ++k) {
+            off = mod.EmitSelect(b, mod.EmitCmp(b, dxil::pred::kEq, pos, mod.I32(k)),
+                                 mod.I32(map.offset[k]), off);
+        }
+        return mod.EmitBin(b, dxil::Bin::Or, base, off);
+    };
+    auto table_in_bounds = [&](size_t b, dxil::V lane, const DppLaneMap& map) -> dxil::V {
+        bool all = true;
+        for (uint8_t k = 0; k < map.group; ++k) all = all && map.in_bounds[k];
+        if (all) return mod.Bool(true);
+        const dxil::V pos = mod.EmitBin(b, dxil::Bin::And, lane, mod.I32(map.group - 1u));
+        dxil::V ok = mod.Bool(map.in_bounds[0]);
+        for (uint8_t k = 1; k < map.group; ++k) {
+            ok = mod.EmitSelect(b, mod.EmitCmp(b, dxil::pred::kEq, pos, mod.I32(k)),
+                                mod.Bool(map.in_bounds[k]), ok);
+        }
+        return ok;
+    };
+
+    // The first source of a data parallel primitive, permuted per lane, and the
+    // refusals a control or an emulated wave deserves instead of a guess.
+    auto prepare_dpp = [&](size_t b, const IrInst& inst, const ValuFields& v) -> Status {
+        if (!v.dpp.has_value()) return Status::Ok();
+        if (v.src.empty()) return Status::Ok();
+        if (!v.dst.has_value() || v.dst->kind != Operand::Kind::Vector) {
+            return Status::Error(
+                StatusCode::UnsupportedFormat,
+                "a DPP source on a form that writes a wave mask, which keeps no per-lane value");
+        }
+        DppLaneMap map{};
+        bool fi = false;
+        bool bound_ctrl = false;
+        dxil::V written = mod.Bool(true);
+        if (const auto* row = std::get_if<DppRow>(&*v.dpp)) {
+            const std::optional<DppLaneMap> table = Dpp16LaneMap(row->ctrl);
+            if (!table.has_value()) {
+                return Status::Error(
+                    StatusCode::UnsupportedFormat,
+                    "a DPP control RDNA2 does not define (a wave shift or a row broadcast)");
+            }
+            if (Dpp16IsIdentity(*row, guest_wave)) return Status::Ok();
+            if (emulate_wave64) {
+                // The row mask names the guest wave's four rows.  In the
+                // emulation the upper two are the other host wave's rows, so a
+                // mask that treats the halves differently would need a half the
+                // destination lane does not know at compile time.
+                if ((row->row_mask & 0x3u) != ((row->row_mask >> 2) & 0x3u)) {
+                    return Status::Error(
+                        StatusCode::UnsupportedFormat,
+                        "a DPP row mask that differs between the halves of an emulated wave");
+                }
+            }
+            map = *table;
+            fi = row->fi;
+            bound_ctrl = row->bound_ctrl;
+            const dxil::V lane = guest_lane_at(b);
+            auto mask_bit = [&](dxil::V index, uint32_t bits) -> dxil::V {
+                return mod.EmitCmp(
+                    b, dxil::pred::kNe,
+                    mod.EmitBin(b, dxil::Bin::And,
+                                mod.EmitBin(b, dxil::Bin::LShr, mod.I32(bits), index),
+                                mod.I32(1u)),
+                    mod.I32(0u));
+            };
+            const dxil::V row_bit = (row->row_mask == 0xFu)
+                                        ? mod.Bool(true)
+                                        : mask_bit(mod.EmitBin(b, dxil::Bin::LShr, lane, mod.I32(4u)),
+                                                   row->row_mask);
+            const dxil::V bank_bit =
+                (row->bank_mask == 0xFu)
+                    ? mod.Bool(true)
+                    : mask_bit(mod.EmitBin(b, dxil::Bin::And,
+                                           mod.EmitBin(b, dxil::Bin::LShr, lane, mod.I32(2u)),
+                                           mod.I32(3u)),
+                               row->bank_mask);
+            written = (row->row_mask == 0xFu && row->bank_mask == 0xFu)
+                          ? mod.Bool(true)
+                          : mod.EmitBin(b, dxil::Bin::And, row_bit, bank_bit);
+        } else {
+            const auto& eight = std::get<DppLanes>(*v.dpp);
+            if (Dpp8IsIdentity(eight, guest_wave)) return Status::Ok();
+            // A DPP8 control carries no row, bank or bound control: it permutes
+            // within the eight-lane group of every lane, so each destination
+            // lane is written.
+            map = Dpp8LaneMap(eight.sel);
+            fi = eight.fi;
+        }
+        const dxil::V lane = guest_lane_at(b);
+        dxil::V src = table_index(b, lane, map);
+        const dxil::V in_bounds = table_in_bounds(b, lane, map);
+        if (emulate_wave64) {
+            // The source stays inside its 16-lane row, which is inside the host
+            // wave the destination lane is in, so the host's own lane number is
+            // the low five bits.
+            src = mod.EmitBin(b, dxil::Bin::And, src, mod.I32(kWave64HalfLanes - 1u));
+        }
+        const dxil::V value = read_op(b, inst, v.src[0]);
+        const dxil::V own = read_op(b, inst, *v.dst);
+        dpp_override = DppOverride{v.src[0],
+                                   permuted_value(b, value, src, written, in_bounds, fi,
+                                                  bound_ctrl, own)};
+        return Status::Ok();
+    };
+
     // --- Batch 1F: LDS float minimum and maximum ---------------------------
 
     // What `ds_max_f32` (`max`) or `ds_min_f32` writes over the LDS dword
@@ -2540,7 +2777,7 @@ Status LiftRdna2ToDxil(
         const size_t e = dxil_blocks.empty() ? 0u : dxil_blocks[0];
         const dxil::V flat = mod.EmitCall(e, ensure_flat_thread(), {mod.I32(96)});
         const dxil::V first = mod.EmitCall(e, ensure_wave_read_first(), {mod.I32(118), flat});
-        const uint32_t wave = program.wave64 ? 64u : 32u;
+        const uint32_t wave = host_wave;
         const dxil::V base =
             mod.EmitBin(e, dxil::Bin::And, first, mod.I32(~(wave - 1u)));
         const dxil::V lane = mod.EmitCall(e, ensure_wave_lane_idx(), {mod.I32(111)});
@@ -3657,8 +3894,53 @@ Status LiftRdna2ToDxil(
                     }
                 }
             } else if (const auto* valu = std::get_if<ValuFields>(&inst.fields)) {
+                // A DPP modifier rewrites the first source before the operation
+                // runs, so it is prepared here and taken away again once the
+                // instruction has been lowered.
+                dpp_override.reset();
+                if (const Status dpp_status = prepare_dpp(cur, inst, *valu); !dpp_status.ok()) {
+                    return dpp_status;
+                }
                 if (name == "v_mov_b32" && !valu->src.empty()) {
                     assign_first_write(inst, read_op(cur, inst, valu->src[0]));
+                } else if ((name == "v_permlane16_b32" || name == "v_permlanex16_b32") &&
+                           valu->src.size() >= 3 && valu->dst.has_value()) {
+                    // The two selector sources as one 64-bit selector: a 4-bit
+                    // lane number per lane of the row, the low half of the pair
+                    // naming the first eight lanes and the high half the rest.
+                    const bool cross = name == "v_permlanex16_b32";
+                    const dxil::V lo = read_op(cur, inst, valu->src[1]);
+                    const dxil::V hi = read_op(cur, inst, valu->src[2]);
+                    const dxil::V lane = guest_lane_at(cur);
+                    const dxil::V pos = mod.EmitBin(cur, dxil::Bin::And, lane, mod.I32(15u));
+                    const dxil::V first_half =
+                        mod.EmitCmp(cur, dxil::pred::kUltI, pos, mod.I32(8u));
+                    const dxil::V packed = mod.EmitSelect(cur, first_half, lo, hi);
+                    const dxil::V shift = mod.EmitBin(
+                        cur, dxil::Bin::Mul,
+                        mod.EmitBin(cur, dxil::Bin::And, pos, mod.I32(7u)), mod.I32(4u));
+                    const dxil::V nibble = mod.EmitBin(
+                        cur, dxil::Bin::And,
+                        mod.EmitBin(cur, dxil::Bin::LShr, packed, shift), mod.I32(15u));
+                    dxil::V row = mod.EmitBin(cur, dxil::Bin::And, lane, mod.I32(~15u));
+                    if (cross) row = mod.EmitBin(cur, dxil::Bin::Xor, row, mod.I32(16u));
+                    dxil::V src = mod.EmitBin(cur, dxil::Bin::Or, row, nibble);
+                    if (emulate_wave64) {
+                        // The row the control names is one of the two rows of
+                        // the destination lane's own 32-lane half, so the host
+                        // lane is the low five bits of the guest lane.
+                        src = mod.EmitBin(cur, dxil::Bin::And, src,
+                                          mod.I32(kWave64HalfLanes - 1u));
+                    }
+                    // The two selector bits of `op_sel` are the form's own: the
+                    // first fetches an inactive lane and the second asks for a
+                    // zero where the control reaches past the row it selects
+                    // from.
+                    const bool fi = (valu->opsel & 1u) != 0u;
+                    const bool bound_ctrl = ((valu->opsel >> 1) & 1u) != 0u;
+                    assign_first_write(inst, permuted_value(
+                        cur, read_op(cur, inst, valu->src[0]), src, mod.Bool(true),
+                        mod.Bool(true), fi, bound_ctrl, read_op(cur, inst, *valu->dst)));
                 } else if (name == "v_add_nc_u32" && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
                         cur, dxil::Bin::Add, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
@@ -3881,16 +4163,41 @@ Status LiftRdna2ToDxil(
                         }
                     }
                 } else if (name == "v_readfirstlane_b32" && !valu->src.empty()) {
+                    if (emulate_wave64) {
+                        return Status::Error(
+                            StatusCode::UnsupportedFormat,
+                            "a wave64 program reads the first active lane of both 32-lane halves (v_readfirstlane_b32)");
+                    }
                     assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), read_op(cur, inst, valu->src[0])}));
                 } else if (name == "v_readlane_b32" && valu->src.size() >= 2) {
-                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])}));
+                    // The lane a scalar is read from is masked to the wave's own
+                    // width, so a select past the last lane names a lane of the
+                    // wave again.
+                    if (emulate_wave64) {
+                        return Status::Error(
+                            StatusCode::UnsupportedFormat,
+                            "a wave64 program reads a lane of the other 32-lane half (v_readlane_b32)");
+                    }
+                    const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
+                                                   read_op(cur, inst, valu->src[1]),
+                                                   mod.I32(guest_lane_mask));
+                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, valu->src[0]), at}));
                 } else if (name == "v_writelane_b32" && valu->src.size() >= 2 && valu->dst.has_value()) {
-                    const dxil::V lane = mod.EmitCall(cur, ensure_wave_lane_idx(), {mod.I32(111u)});
-                    const dxil::V eq = mod.EmitCmp(cur, dxil::pred::kEq, lane, read_op(cur, inst, valu->src[1]));
+                    // Each host wave writes its own copy of the register, so the
+                    // guest lane number is what decides whether this invocation is
+                    // the one the scalar is written into.
+                    const dxil::V lane = guest_lane_at(cur);
+                    const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
+                                                   read_op(cur, inst, valu->src[1]),
+                                                   mod.I32(guest_lane_mask));
+                    const dxil::V eq = mod.EmitCmp(cur, dxil::pred::kEq, lane, at);
                     const dxil::V old_v = read_op(cur, inst, *valu->dst);
                     assign_first_write(inst, mod.EmitSelect(cur, eq, read_op(cur, inst, valu->src[0]), old_v));
                 } else if ((name == "v_mbcnt_lo_u32_b32" || name == "v_mbcnt_hi_u32_b32") && valu->src.size() >= 2) {
-                    const dxil::V lane = mod.EmitCall(cur, ensure_wave_lane_idx(), {mod.I32(111u)});
+                    // The count runs over the guest wave's lanes, which is what
+                    // makes the high form count the upper 32 lanes even when the
+                    // host wave running it holds only the low ones.
+                    const dxil::V lane = guest_lane_at(cur);
                     dxil::V below = lane;
                     if (name == "v_mbcnt_hi_u32_b32") {
                         const dxil::V t = mod.EmitBin(cur, dxil::Bin::Sub, lane, mod.I32(32u));
@@ -3922,6 +4229,7 @@ Status LiftRdna2ToDxil(
                         val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
                     }
                 }
+                dpp_override.reset();
             } else if (const auto* ds = std::get_if<DsFields>(&inst.fields)) {
                 const uint32_t ds_off = static_cast<uint32_t>(ds->offset0) | (static_cast<uint32_t>(ds->offset1) << 8);
                 auto read_vgpr_n = [&](const Operand& base, uint32_t k) -> dxil::V {
@@ -3942,8 +4250,16 @@ Status LiftRdna2ToDxil(
                 if (name == "ds_nop") {
                     // no-op
                 } else if (name == "ds_swizzle_b32" && ds->addr.has_value()) {
+                    // A swizzle names another lane of the wave, so it reads
+                    // across the halves of an emulated wave as easily as a
+                    // lane-addressed read does.
+                    if (emulate_wave64) {
+                        return Status::Error(
+                            StatusCode::UnsupportedFormat,
+                            "a wave64 program swizzles a lane of the other 32-lane half (ds_swizzle_b32)");
+                    }
                     const dxil::V x = read_op(cur, inst, *ds->addr);
-                    const dxil::V lane = mod.EmitCall(cur, ensure_wave_lane_idx(), {mod.I32(111u)});
+                    const dxil::V lane = host_lane_at(cur);
                     dxil::V src_lane = lane;
                     if (ds_off & 0x8000u) {
                         const dxil::V sel = mod.EmitBin(cur, dxil::Bin::And, lane, mod.I32(3u));
@@ -3959,10 +4275,17 @@ Status LiftRdna2ToDxil(
                             mod.I32((ds_off >> 5) & 0x1Fu));
                         src_lane = mod.EmitBin(cur, dxil::Bin::Xor, t, mod.I32((ds_off >> 10) & 0x1Fu));
                     }
-                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), x, src_lane}));
+                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), x, mod.EmitBin(cur, dxil::Bin::And, src_lane, mod.I32(guest_lane_mask))}));
                 } else if ((name == "ds_bpermute_b32" || name == "ds_permute_b32") && ds->addr.has_value() && !ds->data.empty()) {
+                    // The byte address's lane field is as wide as the wave, so a
+                    // 64-lane program may name a lane past 31.
+                    if (emulate_wave64) {
+                        return Status::Error(
+                            StatusCode::UnsupportedFormat,
+                            "a wave64 program permutes a lane of the other 32-lane half (ds_bpermute_b32)");
+                    }
                     const dxil::V at = mod.EmitBin(cur, dxil::Bin::Add, read_op(cur, inst, *ds->addr), mod.I32(ds_off));
-                    const dxil::V src_lane = mod.EmitBin(cur, dxil::Bin::And, mod.EmitBin(cur, dxil::Bin::LShr, at, mod.I32(2u)), mod.I32(31u));
+                    const dxil::V src_lane = mod.EmitBin(cur, dxil::Bin::And, mod.EmitBin(cur, dxil::Bin::LShr, at, mod.I32(2u)), mod.I32(guest_lane_mask));
                     assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, ds->data[0]), src_lane}));
                 } else if (name == "ds_read_u8" || name == "ds_read_i8" || name == "ds_read_u16" || name == "ds_read_i16") {
                     const uint32_t bits = (name.find("16") != std::string_view::npos) ? 16u : 8u;
@@ -4370,7 +4693,7 @@ Status LiftRdna2ToDxil(
 
     // ---- Entry properties ----
     uint64_t shader_flags = 0;
-    if (use_wave_lane_idx || use_wave_read_first || use_wave_read_at) {
+    if (use_wave_lane_idx || use_wave_read_first || use_wave_read_at || use_wave_ballot) {
         shader_flags |= (1ull << 19);  // WAVE_OPS (524288)
     }
     if (use_int64) {
@@ -4405,7 +4728,7 @@ Status LiftRdna2ToDxil(
         }));
         // Tag 11: wave size (only for compute shaders per DXIL spec)
         prop_entries.push_back(md_i32(11));
-        prop_entries.push_back(mod.MdNode({md_i32(program.wave64 ? 64u : 32u)}));
+        prop_entries.push_back(mod.MdNode({md_i32(host_wave)}));
     }
     if (is_mesh) {
         // Tag 9: mesh state - the thread-group size, the declared maxima, the
@@ -4516,7 +4839,7 @@ Status LiftRdna2ToDxil(
     // Only set threads and wave_size in PSV0 for compute shaders to match DXIL entry properties.
     if (program.stage == HwStage::Cs) {
         psv_info.threads = program.threads;
-        psv_info.wave_size = program.wave64 ? 64u : 32u;
+        psv_info.wave_size = host_wave;
     }
     if (is_mesh) {
         psv_info.threads = program.threads;
