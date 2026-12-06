@@ -49,5 +49,5 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 
 ## 6. Verification & Status Generation
 
-* **Build & Tests**: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure` (**32/32** CTest targets).
+* **Build & Tests**: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure` (**33/33** CTest targets).
 * **Status Dashboard**: `python tools/generate_status.py --build-dir build` inspects ABI headers, `.def` files, `CMakeLists.txt`, and `LastTest.log` to regenerate `docs/status.svg`, `docs/status_concept_destruction.svg`, `docs/status.html`, and the `README.md` status block.
