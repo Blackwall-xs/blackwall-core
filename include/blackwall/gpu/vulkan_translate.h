@@ -49,8 +49,11 @@ constexpr uint32_t kImageUsageTransferSrcBit = 0x00000001u;
 constexpr uint32_t kImageUsageTransferDstBit = 0x00000002u;
 constexpr uint32_t kImageUsageSampledBit = 0x00000004u;
 constexpr uint32_t kImageUsageStorageBit = 0x00000008u;
-constexpr uint32_t kImageUsageDepthStencilAttachmentBit = 0x00000010u;
-constexpr uint32_t kImageUsageColorAttachmentBit = 0x00000020u;
+// These two are one bit apart and were written the other way round for a
+// while, so a colour target was created as a depth target and a depth target as
+// a colour target. The values are the specification's.
+constexpr uint32_t kImageUsageColorAttachmentBit = 0x00000010u;
+constexpr uint32_t kImageUsageDepthStencilAttachmentBit = 0x00000020u;
 constexpr uint32_t kImageUsageInputAttachmentBit = 0x00000080u;
 
 // VkShaderStageFlagBits.

@@ -299,6 +299,24 @@ Status ComputeEffects(
             Status st = add_regs(*valu->dst, out_reads);
             if (!st.ok()) return st;
         }
+        // A lane modifier reads the destination: a lane a row or bank mask
+        // leaves alone, and a lane whose source the control does not reach,
+        // keeps the value the register already had.  A control that leaves every
+        // lane reading its own value reads nothing.
+        bool lane_modifier = name == "v_permlane16_b32" || name == "v_permlanex16_b32";
+        if (valu->dpp.has_value()) {
+            const uint8_t wave = static_cast<uint8_t>(lanes == 1u ? 32u : 64u);
+            if (const auto* row = std::get_if<DppRow>(&*valu->dpp)) {
+                lane_modifier = !Dpp16IsIdentity(*row, wave);
+            } else {
+                lane_modifier = !Dpp8IsIdentity(std::get<DppLanes>(*valu->dpp), wave);
+            }
+        }
+        if (lane_modifier && valu->dst.has_value() &&
+            valu->dst->kind == Operand::Kind::Vector) {
+            Status st = add_regs(*valu->dst, out_reads);
+            if (!st.ok()) return st;
+        }
         if (name == "v_swap_b32") {
             if (!valu->src.empty()) {
                 Status st = add_regs(valu->src[0], out_writes);

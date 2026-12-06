@@ -90,6 +90,10 @@ public:
     void Reset();
     bool IsOpen() const noexcept { return heap_ != nullptr; }
     const std::string& Detail() const noexcept { return detail_; }
+    // The opened heap as an ID3D12Heap*, handed over as void* for the same
+    // reason the device is. Null until Open() succeeds. A caller that places a
+    // resource on it needs it, and it stays owned here.
+    void* NativeHeap() const noexcept { return heap_; }
 
 private:
     void* heap_ = nullptr;
