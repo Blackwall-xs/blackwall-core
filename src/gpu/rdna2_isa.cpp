@@ -724,6 +724,170 @@ ValuFields DecodeValuFields(const Instruction& inst, std::string_view name, uint
 
 }  // namespace
 
+// --- Cross-lane lane model ------------------------------------------------
+//
+// What a lane-selecting form reads, kept apart from anything that emits code so
+// the tests can check the same description the lowering reads.  The controls
+// and the lane arithmetic are the ones the RDNA2 ISA reference guide describes
+// for the VALU lane modifiers; the wave64 emulation split is the lifter's own
+// model of running a 64-lane program on 32-lane host waves.
+
+uint32_t WaveLaneMask(uint8_t wave_size) {
+    return (wave_size == kWave32Lanes) ? (kWave32Lanes - 1u) : (kWave64Lanes - 1u);
+}
+
+std::optional<DppLaneMap> Dpp16LaneMap(uint16_t ctrl) {
+    DppLaneMap map{};
+    // A quad permute packs four 2-bit lane selectors, one per position in the
+    // four-lane quad it permutes.
+    if (ctrl <= 0x0FFu) {
+        map.group = 4;
+        for (uint8_t pos = 0; pos < 4; ++pos) {
+            map.offset[pos] = static_cast<uint8_t>((ctrl >> (2u * pos)) & 3u);
+            map.in_bounds[pos] = true;
+        }
+        return map;
+    }
+    // Row shifts and rotates, then the mirrors.
+    const uint16_t kind = static_cast<uint16_t>(ctrl & 0xFFF0u);
+    const uint16_t arg = static_cast<uint16_t>(ctrl & 0x000Fu);
+    switch (kind) {
+        case 0x100u:  // row_shl
+        case 0x110u:  // row_shr
+        case 0x120u: {  // row_ror
+            if (arg == 0x0u) return std::nullopt;
+            map.group = 16;
+            for (uint8_t pos = 0; pos < 16; ++pos) {
+                if (kind == 0x100u) {
+                    map.offset[pos] = static_cast<uint8_t>(pos + arg);
+                    map.in_bounds[pos] = static_cast<uint16_t>(pos) + arg < 16u;
+                } else if (kind == 0x110u) {
+                    map.offset[pos] = static_cast<uint8_t>((static_cast<uint16_t>(pos) + 16u - arg) & 0x0Fu);
+                    map.in_bounds[pos] = pos >= arg;
+                } else {
+                    map.offset[pos] = static_cast<uint8_t>((static_cast<uint16_t>(pos) + 16u - arg) & 0x0Fu);
+                    map.in_bounds[pos] = true;
+                }
+            }
+            return map;
+        }
+        case 0x140u: {  // row_mirror, row_half_mirror
+            if (arg > 1u) return std::nullopt;
+            map.group = 16;
+            for (uint8_t pos = 0; pos < 16; ++pos) {
+                if (arg == 0u) {
+                    map.offset[pos] = static_cast<uint8_t>(15u - pos);
+                } else {
+                    map.offset[pos] = static_cast<uint8_t>((pos & 0x8u) | (7u - (pos & 0x7u)));
+                }
+                map.in_bounds[pos] = true;
+            }
+            return map;
+        }
+        case 0x150u:  // row_share
+        case 0x160u: {  // row_xmask
+            // Both belong to the gfx11 (RDNA3) `dpp16_ctrl` set: LLVM lists them
+            // only for gfx11 and later, and Mesa guards its use of them behind
+            // `gfx_level >= GFX11`.  The gfx10 (RDNA2) set that this lifter
+            // covers does not define them, so they are refused like the wave
+            // shifts and the row broadcasts rather than lowered as if they were
+            // controls the console has.
+            return std::nullopt;
+        }
+        default:
+            // The wave-wide shifts, the row broadcasts, the gfx11 row controls
+            // and the unused codes are not controls RDNA2 has.
+            return std::nullopt;
+    }
+}
+
+DppLaneMap Dpp8LaneMap(uint32_t sel) {
+    DppLaneMap map{};
+    map.group = 8;
+    for (uint8_t pos = 0; pos < 8; ++pos) {
+        map.offset[pos] = static_cast<uint8_t>((sel >> (3u * pos)) & 0x7u);
+        map.in_bounds[pos] = true;
+    }
+    return map;
+}
+
+DppLane Dpp16Lane(const DppRow& dpp, const DppLaneMap& map, uint32_t lane, uint8_t wave_size) {
+    DppLane out{};
+    if (map.group == 0) return out;
+    const uint32_t wave = (wave_size == kWave32Lanes) ? kWave32Lanes : kWave64Lanes;
+    if (lane >= wave) return out;
+    const uint32_t row = lane >> 4;
+    const uint32_t bank = (lane >> 2) & 3u;
+    out.written = ((dpp.row_mask >> row) & 1u) != 0u && ((dpp.bank_mask >> bank) & 1u) != 0u;
+    const uint32_t pos = lane & (map.group - 1u);
+    const uint32_t base = lane & ~static_cast<uint32_t>(map.group - 1u);
+    out.source = base | map.offset[pos];
+    out.in_bounds = map.in_bounds[pos];
+    return out;
+}
+
+DppLane Dpp8Lane(const DppLanes& dpp, uint32_t lane, uint8_t wave_size) {
+    const DppLaneMap map = Dpp8LaneMap(dpp.sel);
+    DppLane out{};
+    const uint32_t wave = (wave_size == kWave32Lanes) ? kWave32Lanes : kWave64Lanes;
+    if (lane >= wave) return out;
+    // A DPP8 control has no row or bank mask: it permutes within the eight-lane
+    // group the lane is in, so every destination lane of the wave is written.
+    out.written = true;
+    const uint32_t pos = lane & 7u;
+    out.source = (lane & ~7u) | map.offset[pos];
+    out.in_bounds = true;
+    return out;
+}
+
+bool Dpp16IsIdentity(const DppRow& dpp, uint8_t wave_size) {
+    const std::optional<DppLaneMap> map = Dpp16LaneMap(dpp.ctrl);
+    if (!map.has_value()) return false;
+    const uint32_t wave = (wave_size == kWave32Lanes) ? kWave32Lanes : kWave64Lanes;
+    for (uint32_t lane = 0; lane < wave; ++lane) {
+        const DppLane sel = Dpp16Lane(dpp, *map, lane, wave_size);
+        if (!sel.written || !sel.in_bounds || sel.source != lane) return false;
+    }
+    return true;
+}
+
+bool Dpp8IsIdentity(const DppLanes& dpp, uint8_t wave_size) {
+    const uint32_t wave = (wave_size == kWave32Lanes) ? kWave32Lanes : kWave64Lanes;
+    for (uint32_t lane = 0; lane < wave; ++lane) {
+        const DppLane sel = Dpp8Lane(dpp, lane, wave_size);
+        if (!sel.written || !sel.in_bounds || sel.source != lane) return false;
+    }
+    return true;
+}
+
+bool DppPermutesOperand(const DecodedFields& fields, const Operand& op) {
+    const auto* valu = std::get_if<ValuFields>(&fields);
+    if (valu == nullptr || valu->src.empty()) return false;
+    // The operand's place in the instruction is what decides this, so the
+    // comparison is against the first source itself.  Comparing the two
+    // operands' fields instead would also match a second source that names the
+    // same register, which the ISA reads as the thread's own lane.
+    return &valu->src[0] == &op;
+}
+
+uint32_t PermLaneSource(uint64_t selectors, uint32_t lane, bool cross) {
+    const uint32_t pos = lane & 0x0Fu;
+    const uint32_t packed = (pos < 8u) ? static_cast<uint32_t>(selectors)
+                                      : static_cast<uint32_t>(selectors >> 32u);
+    const uint32_t nibble = (packed >> (4u * (pos & 7u))) & 0x0Fu;
+    uint32_t row = lane & ~0x0Fu;
+    if (cross) row ^= 0x10u;
+    return row | nibble;
+}
+
+uint32_t GuestLaneIndex(uint32_t host_lane, uint32_t half) {
+    return host_lane + kWave64HalfLanes * (half & 1u);
+}
+
+uint32_t HostLaneOf(uint32_t guest_lane) {
+    return guest_lane & (kWave64HalfLanes - 1u);
+}
+
 DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
     const uint8_t lanes = (wave_size == 32) ? 1 : 2;
     const std::string_view name = inst.name ? std::string_view(inst.name) : std::string_view{};
