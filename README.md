@@ -1,79 +1,157 @@
 # Blackwall
 
-**Blackwall** is an experimental, open-source high-level emulator (HLE) and title runner for **Xbox Series X|S (Scarlett / Gen9 Game Core)** x86-64 software (C++20 / CMake, GPL-3.0-or-later). Because Gen9 Xbox executables are native x86-64 PE32+ binaries targeting Microsoft's Game Development Kit (GDK), Blackwall runs guest code natively and translates the console OS, Game Core runtime, unified memory model, `d3d12_xs` graphics stack, and ray-tracing APIs onto a host PC.
+**Blackwall** is an experimental, open-source native x64 title runner for **Xbox Series X|S (Scarlett / Gen9 Game Core)** software (C++20 / CMake, GPL-3.0-or-later). It is not an emulator: it emulates no console CPU and no console hardware. Gen9 Xbox executables are native x86-64 PE32+ binaries targeting Microsoft's Game Development Kit (GDK), so the runner maps a title's own x64 code into an x64 host process and translates the console OS, Game Core runtime, unified memory model, `d3d12_xs` graphics stack and ray-tracing APIs onto a host PC: `d3d12_xs` calls become PC D3D12 and RDNA2 shader containers become DXIL.
+
+**No title runs end to end today.** The loader, the memory layer, the `d3d12_xs` → PC D3D12 layer, the RDNA2 → DXIL lifter and the shim DLLs exist and are exercised by the test suite, but the path from booting a real package to a playable, presentable title is not finished, and this repository holds no capture of a commercial title running.
 
 > **Legal notice:** Blackwall does not include, decrypt, or distribute any proprietary Microsoft/Xbox binaries, keys, firmware, or commercial game assets. All automated CI and unit tests run against synthetic x86-64 PE titles built from source in this repository.
+
+## Requirements
+
+Blackwall builds and runs on **Windows x64 only**. Everything below is what this
+repository actually asks for; where a number appears, it comes from the tree
+rather than from a guess.
+
+* **Windows 10 x64 or newer.** The build needs the Windows 10 SDK (below), and the
+  unified-memory path loads `MapViewOfFile3` and `VirtualAlloc2` from
+  `kernelbase.dll` (`src/shims/xgameruntime_shim.cpp`), which Windows has shipped
+  since Windows 10 version 1803 (build 17134). x64 is not a preference: the runner
+  maps x86-64 guest PE32+ images into its own process.
+* **CMake 3.20 or newer** — `cmake_minimum_required(VERSION 3.20)`, the first line
+  of `CMakeLists.txt`.
+* **A C++20 compiler.** `CMAKE_CXX_STANDARD 20` with
+  `CMAKE_CXX_STANDARD_REQUIRED ON` (`CMakeLists.txt`). CI uses **MSVC**: the
+  `build-and-test` job on `windows-latest` sets up the x64 environment with
+  `ilammy/msvc-dev-cmd` (`.github/workflows/ci.yml`), so the toolset this project
+  is known to build with is the Visual Studio 2022 x64 MSVC toolset.
+  `CMakeLists.txt` also has a MinGW-w64 branch, but CI does not build it.
+* **Ninja** — every configure line in the tree (`ci.yml`, `.gitlab-ci.yml`) passes
+  `-G Ninja`.
+* **The Windows SDK** installed by the same Visual Studio workload. The build
+  links `d3d12`, `dxgi`, `d3dcompiler`, `ole32` and `uuid` (`CMakeLists.txt`) and
+  includes `d3d12.h` and `dxgi1_6.h`; no SDK version is pinned anywhere in the
+  tree, so any recent SDK that ships those headers and import libraries works.
+* **A D3D12 driver at feature level 12_0 or 11_0.** `D3D12Backend::Initialize`
+  asks for `D3D_FEATURE_LEVEL_12_0` and falls back to `D3D_FEATURE_LEVEL_11_0`
+  (`src/gpu/d3d12_backend.cpp`); if no adapter gives either one, startup fails with
+  `Failed to create any D3D12 device (HW or WARP)`. Nothing in the tree queries or
+  requires a WDDM version — there is no reference to WDDM in the sources or the
+  build files — so the only driver requirement stated here is the one the code
+  enforces. In practice a D3D12 device at that feature level means a WDDM 2.0 or
+  newer driver.
+
+**No discrete GPU is required.** The runner and the entire test suite work on
+**WARP**, Windows' software rasterizer, which is why the graphics tests can run on
+CI hardware with no GPU. WARP is slow and is not representative of in-game
+performance: passing tests on WARP say nothing about frame rate.
+
+## Fresh clone
+
+These steps assume nothing beyond a fresh Windows machine with `git` and a
+GitHub account a maintainer has invited — this repository is private and entered
+by invitation.
+
+1. **Install the build tools.** In the Visual Studio Installer, install
+   **Visual Studio 2022 Build Tools** (or any Visual Studio 2022 edition) with the
+   **Desktop development with C++** workload. That workload provides the x64 MSVC
+   compiler and the Windows SDK, and its **C++ CMake tools for Windows** component
+   provides the `cmake` and `ninja` that the developer shell uses.
+2. **Clone the repository.** `gh repo clone Blackwall-6/blackwall-core` if the
+   GitHub CLI is authenticated, otherwise
+   `git clone https://github.com/Blackwall-6/blackwall-core.git`.
+3. **Open a shell that already has the compiler.** Either start **x64 Native Tools
+   Command Prompt for VS 2022** from the Start menu, or locate `vcvars64.bat` with
+   `vswhere` and call it from `cmd` — never hardcode an installation path:
+   ```bat
+   for /f "usebackq tokens=*" %i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%i"
+   call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat"
+   ```
+   `where cl` printing a path means the shell is ready. A plain `cmd` or PowerShell
+   window is not: without this step configure fails looking for the compiler.
+4. **Configure, build and test** from the repository root:
+   ```bat
+   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+   cmake --build build
+   ctest --test-dir build --output-on-failure
+   ```
+   `ctest` must pass in full (`100% tests passed, 0 tests failed`) before you open
+   a pull request.
+5. **Enable the repository hooks.** This is expected of every clone, not an
+   optional extra — private repositories on the free plan have no server-side
+   branch protection, so the hook is what stops an accidental push to `main`:
+   ```bat
+   git config core.hooksPath .githooks
+   ```
+   `git config --get core.hooksPath` must print `.githooks`.
+6. **Know where the local gates are.** This repository ships **no** gate script —
+   there is no `tools/check-gates.ps1` — so the local gates are the Release
+   configure, build and full `ctest` run above plus the pre-push hook. After you
+   open the pull request, `.github/workflows/ci.yml` adds `pr-hygiene` (every
+   required template section present, `## Task` naming an issue or `no task`, and
+   no personal absolute paths in added lines) and `build-and-test` on
+   `windows-latest` with the same three commands.
 
 <!-- BLACKWALL_STATUS_START -->
 ## Status
 
 ![Blackwall Status](docs/status.svg)
 
-![Status of the game Concept Destruction](docs/status_concept_destruction.svg)
+Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-| Main menu | In game |
-| :---: | :---: |
-| ![Concept Destruction main menu running in Blackwall](docs/image_00_01.png) | ![Concept Destruction gameplay running in Blackwall](docs/image_00_02.png) |
-| Uncapped (`--fcap 0`): 1082 avg / 1189 max / 264 min FPS | Uncapped (`--fcap 0`): 188 avg / 247 max / 91 min FPS |
-
-**Emulator Coverage:** `79.8%` (386 of 484 tracked items across real-title & Tier 1–3 milestones) · **Concept Destruction:** `91.3%` (42 of 46 bring-up milestones) · **Exports:** `370` · **Tests:** `29/29` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `79.8%` (386 of 484 tracked shim and API items across Tier 1–3 milestones) · **Exports:** `370` · **Tests:** `29/29` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, offline XBL3.0 tokens/signatures, privileges, UI/deferrals |
-| **PE64 Loader, Auto-Stubs & Zen 2 VEH** | `Core` | `7 of 7` | `100%` | PE32+ mapping, DIR64/HIGHLOW relocs, guest TLS, named/ordinal IAT, API-sets, x64 auto-stubs, Zen 2 VEH emulator (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ) |
+| **PE64 Loader, Auto-Stubs & Zen 2 VEH** | `Core` | `7 of 7` | `100%` | PE32+ mapping, DIR64/HIGHLOW relocs, guest TLS, named/ordinal IAT, API-sets, x64 auto-stubs, Zen 2 VEH handling for the instructions Intel CPUs lack (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ) |
 | **XTaskQueue & XAsync** | `xgameruntime` | `23 of 24` | `96%` | 15 XTaskQueue + 8 XAsync exports (manual/threadpool/delayed/monitors/cancel) |
 | **Input (GameInput)** | `Input` | `15 of 16` | `94%` | 15 exports; virtual Xbox Series controller & keyboard, reading history (Current/Next/Previous), state injection, XInput controller & rumble forwarding |
 | **XMem, Physical Pages & Threading** | `xgameruntime` | `26 of 28` | `93%` | 26 exports (xgameruntime + xmem.dll); hooks, MEM_GRAPHICS, 64 KB/4 MB physical-virtual aliasing, 64 KiB physical page table & scatter map, VirtualQuery, WorkingSet, TransferMemory |
 | **XSystem, Lifecycle & QueryApiImpl** | `xgameruntime` | `22 of 24` | `92%` | 22 exports (incl. InitializeApiImplEx2 & app-state notifications) + 14 QueryApiImpl runtime areas (XAsync, XNetworking, XGame, XSystem, XUser, XGameSave, XPackage, XStore, XGameUI, XPersistentLocalStorage, XDisplay, XSpeech) |
 | **XGameSave (persistent)** | `xgameruntime` | `27 of 30` | `90%` | 27 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
 | **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `43 of 48` | `90%` | 43 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough & silent fallback, 2048-byte XMA2 MDCT decoder (effect-chain passthrough not yet wired) |
-| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `56 of 64` | `88%` | 55 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; real-title verified on Concept Destruction & Unicorn Overlord (many AAA Xbox slots remain) |
+| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `56 of 64` | `88%` | 55 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; exercised by the synthetic packages only, so many AAA Xbox slots remain |
 | **Networking (HTTP / XCurl — Offline)** | `Networking` | `38 of 44` | `86%` | 19 libHttpClient.GDK + 19 XCurl exports; deterministic offline mock registry, async callbacks, headers (live TLS/HTTP sockets not yet wired) |
 | **DirectStorage & XVD** | `Storage` | `24 of 28` | `86%` | 23 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), basic BCPack & SXCR (full rANS BCPack & streaming page-fault tracking remain) |
 | **DXR / XboxBvhBuilder** | `Graphics` | `20 of 24` | `83%` | 8 C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query + software BVH fallback (GPU rehydration/batched builds remain) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `22 of 36` | `61%` | 12 Bink2Scarlett + 10 FidelityFX exports; KB2 Y420/Y42A/YRLE->RGBA8 & CPU+GPU D3D12 compute FSR EASU+RCAS (full Bink 2.2 DCT/wavelet & FSR 2/3 temporal remain) |
 | **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `12 of 24` | `50%` | Stages 1–5B + Batch 1A–1D: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 153 lowered opcodes (~332 remain for AAA) |
 | **Retail XVC/XVD Crypto** | `Storage` | `4 of 12` | `33%` | AES-128-CBC 4 KB page decryption (SetContentKey) & SHA-256 verification for caller-supplied CIKs (retail key/license acquisition is intentionally out of scope) |
-| **Live Xbox Services (XSAPI / WinRT)** | `Platform` | `6 of 20` | `30%` | 21 offline HLE exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); no live Xbox Live auth, matchmaking, or full WinRT activation factories |
+| **Live Xbox Services (XSAPI / WinRT)** | `Platform` | `6 of 20` | `30%` | 21 offline shim exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); no live Xbox Live auth, matchmaking, or full WinRT activation factories |
 | **Vulkan / Cross-Platform Backend** | `Graphics` | `6 of 20` | `30%` | Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, VkDevice/queue/buffer round-trip, d3d12_xs dispatch bridge (full D3D12.X->Vulkan raster/compute/swapchain renderer not yet wired) |
 
-> **Tier 3 In Progress:** Full RDNA2 opcode coverage (34/~470 opcodes lowered), end-to-end Vulkan raster/compute rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA `d3d12_xs` slots. Offline HLE shims and synthetic tests do not imply arbitrary commercial retail title compatibility.
+> **Tier 3 In Progress:** Full RDNA2 opcode coverage (34/~470 opcodes lowered), end-to-end Vulkan raster/compute rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA `d3d12_xs` slots. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.
 
-_Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; the test numbers are read from that tree's last `ctest` run._
+_This section is maintained by hand until `tools/generate_status.py` is rewritten to stop emitting the older coverage claims. The numbers count shim and API items covered by the test suite, and the test count is the last `ctest` run of a Release build tree._
 <!-- BLACKWALL_STATUS_END -->
 
 ## Architecture Overview
 
 | Subsystem | Shims & Core Modules | Maturity |
 | :--- | :--- | :--- |
-| **Package, PE64 Loader & Zen 2 CPU VEH** | `MicrosoftGame.Config` parser (`XboxGen9`/`Scarlett`), `PackageVfs`, PE32+ in-process mapper (`DIR64`/`HIGHLOW` relocs, guest TLS carrier, named/ordinal IAT, API-set redirection, dynamic `LoadLibrary` shim routing, x64 auto-stubs), and Windows VEH emulator for Zen 2 / SSE4a instructions missing on Intel CPUs (`CLWB`, `CLZERO` + 12-byte loop, `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, `EXTRQ`, `INSERTQ`) | **Real-title verified + tests** |
-| **GDK Runtime (`xgameruntime.dll`)** | C ABI for `XGameRuntime*`, `XTaskQueue*`, `XAsync*`, `XUser*` (offline profile, XUID, gamertag components, gamer picture, offline `XBL3.0` tokens/signatures, privileges, deferrals), disk-backed `XGameSave*`, `XSystem*`, `XThread*`, `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications (`RegisterApp*ChangeNotification`), **14** `QueryApiImpl` COM tables (`XAsync`/`XTaskQueue`, `XNetworking`, `XGame`, `XSystem`, `XUser`, `XGameSave`, `XFeature`, `XGameEvent`, `XPackage`, `XStore`, `XGameUI`, `XPersistentLocalStorage`, `XDisplay`, `XSpeechSynthesizer`), plus offline `Xbl*` XSAPI & `XWinRT*` helpers | **Real-title verified (core GDK); offline HLE (XSAPI/Store/UI)** |
+| **Package, PE64 Loader & Zen 2 CPU VEH** | `MicrosoftGame.Config` parser (`XboxGen9`/`Scarlett`), `PackageVfs`, PE32+ in-process mapper (`DIR64`/`HIGHLOW` relocs, guest TLS carrier, named/ordinal IAT, API-set redirection, dynamic `LoadLibrary` shim routing, x64 auto-stubs), and Windows VEH handling for the Zen 2 / SSE4a instructions missing on Intel CPUs (`CLWB`, `CLZERO` + 12-byte loop, `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, `EXTRQ`, `INSERTQ`) | **Synthetic tests** |
+| **GDK Runtime (`xgameruntime.dll`)** | C ABI for `XGameRuntime*`, `XTaskQueue*`, `XAsync*`, `XUser*` (offline profile, XUID, gamertag components, gamer picture, offline `XBL3.0` tokens/signatures, privileges, deferrals), disk-backed `XGameSave*`, `XSystem*`, `XThread*`, `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications (`RegisterApp*ChangeNotification`), **14** `QueryApiImpl` COM tables (`XAsync`/`XTaskQueue`, `XNetworking`, `XGame`, `XSystem`, `XUser`, `XGameSave`, `XFeature`, `XGameEvent`, `XPackage`, `XStore`, `XGameUI`, `XPersistentLocalStorage`, `XDisplay`, `XSpeechSynthesizer`), plus offline `Xbl*` XSAPI & `XWinRT*` helpers | **Synthetic tests (core GDK); offline shims (XSAPI/Store/UI)** |
 | **Console Memory (`xmem.dll` / `xgameruntime.dll`)** | `XMemAlloc`/`Free` hooks, `XMemVirtualAlloc`/`Free` (`MEM_GRAPHICS`, 64 KB/2 MB/4 MB pages, Win32 `MEM_RESERVE_PLACEHOLDER`), 64 KiB physical page table (`XMemAllocatePhysicalPages`, `FreePhysicalPages`, `MapPhysicalPages` via `MapViewOfFile3`, `MapPhysicalPagesScatter`), `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `XMemIsToolsMemAvailable`, and `UnifiedMemoryManager` physical-virtual aliasing | **Tier 2 complete + tests** |
-| **Graphics (`d3d12_xs.dll` / `xg_xs.dll`)** | `d3d12_xs.dll` Xbox COM proxy wrappers over PC D3D12 (`--gpu` or `--warp`: device, queues `0x2`/`0x10`, fences, descriptor heaps, allocators, root signatures, PSOs, `CreateHeap`/`CreatePlacedResource`, residency/tiling slots, `FlushPipelineX`, `PresentX` frame pacing, guest texture upload) + `xg_xs.dll` (`XGComputeOptimalSwizzleMode`, `XGSuggestSwizzleMode`, `XGCreateTexture2DComputer`, `XGCreateTextureComputer`, console `4KB_S` swizzle layout) | **Real-title verified (2 titles); AAA slots in progress** |
-| **Ray Tracing (`XboxBvhBuilder.dll` / DXR)** | 8 C exports + all **12** MSVC-mangled `XboxBvhBuilder` C++ ABI exports, `ID3D12Device5` Hardware DXR BLAS/TLAS & `ID3D12StateObject` RTPSO, `D3D12XboxGetShaderIdentifier`, SBT validation, `D3D12XboxDispatchRays`, `D3D12XboxTraceRayInline`, and deterministic software BVH fallback (`rt_bvh.cpp`) | **Tier 2/3 HLE + tests** |
+| **Graphics (`d3d12_xs.dll` / `xg_xs.dll`)** | `d3d12_xs.dll` Xbox COM proxy wrappers over PC D3D12 (`--gpu` or `--warp`: device, queues `0x2`/`0x10`, fences, descriptor heaps, allocators, root signatures, PSOs, `CreateHeap`/`CreatePlacedResource`, residency/tiling slots, `FlushPipelineX`, `PresentX` frame pacing, guest texture upload) + `xg_xs.dll` (`XGComputeOptimalSwizzleMode`, `XGSuggestSwizzleMode`, `XGCreateTexture2DComputer`, `XGCreateTextureComputer`, console `4KB_S` swizzle layout) | **Synthetic tests only; AAA slots in progress** |
+| **Ray Tracing (`XboxBvhBuilder.dll` / DXR)** | 8 C exports + all **12** MSVC-mangled `XboxBvhBuilder` C++ ABI exports, `ID3D12Device5` Hardware DXR BLAS/TLAS & `ID3D12StateObject` RTPSO, `D3D12XboxGetShaderIdentifier`, SBT validation, `D3D12XboxDispatchRays`, `D3D12XboxTraceRayInline`, and deterministic software BVH fallback (`rt_bvh.cpp`) | **Tier 2/3 shims + tests** |
 | **Shader Pipeline & Vulkan Bridge** | DXIL/DXBC/`XDAT`/`FSPX`/`XS2` container parser & Xbox-chunk stripper; GFX10/RDNA2 → DXIL lifter (ISA/operand decoder, SSA IR, LLVM 3.7 bitcode, `PSV0`/`ISG1`/`OSG1`, `dx.resources`, `dxil.dll` validation — **34 opcodes lowered**); dynamic `VulkanBackend` (`vulkan-1`/`libvulkan`, `vkd3d-proton` probe, device/queue/buffer copy, `d3d12_xs` dispatch bridge) | **Tier 3 in progress** |
 | **DirectStorage & XVD (`dstorage_xs.dll` / `dstorage.dll` / `xcrdapi.dll`)** | Async worker queues, file/memory/XVD reads, fence callbacks, status arrays, cancellation, `GDeflate` (`0x04 0xFB` 32-lane DEFLATE), basic `BCPack` & `'SXCR'` codecs, unencrypted `.xvd` parser + `PackageVfs::MountXvd`, and caller-keyed AES-128-CBC / SHA-256 XVD decryption (`SetContentKey`) | **Tier 2 complete + tests** |
-| **Audio (`xaudio2_9.dll` / `AcpHal.dll` / `xapu.dll` / `chad.dll`)** | Guest-facing `IXAudio2` & voices over host XAudio2 2.9 (or silent headless output), 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoder, `AcpHal.dll` APU/SHAPE memory & context shims, `xapu.dll` command/result queue, and `chad.dll` hardware DSP stream shim | **Real-title verified (XAudio2); HLE shims (AcpHal/xapu/chad)** |
-| **Input (`GameInput.dll`)** | Ordinal `#1` (`GameInputCreate`), virtual Xbox Series controller & keyboard, reading history (`Current`/`Next`/`Previous`), deterministic input injection, XInput host controller polling & dual-motor rumble forwarding | **Real-title verified + tests** |
-| **Middleware & Networking (`Bink2Scarlett`, `amd_fidelityfx_*`, `libHttpClient.GDK`, `XCurl`)** | `Bink2Scarlett.dll` (`KB2` frame table + BT.601 `Y420`/`Y42A`/`YRLE` → `RGBA8`), `amd_fidelityfx_loader/upscaler_xbox.dll` (CPU + D3D12 compute FSR EASU/RCAS), and deterministic offline `libHttpClient.GDK.dll` / `XCurl.dll` registries | **Offline/partial HLE + tests** |
+| **Audio (`xaudio2_9.dll` / `AcpHal.dll` / `xapu.dll` / `chad.dll`)** | Guest-facing `IXAudio2` & voices over host XAudio2 2.9 (or silent headless output), 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoder, `AcpHal.dll` APU/SHAPE memory & context shims, `xapu.dll` command/result queue, and `chad.dll` hardware DSP stream shim | **Synthetic tests (XAudio2); shims (AcpHal/xapu/chad)** |
+| **Input (`GameInput.dll`)** | Ordinal `#1` (`GameInputCreate`), virtual Xbox Series controller & keyboard, reading history (`Current`/`Next`/`Previous`), deterministic input injection, XInput host controller polling & dual-motor rumble forwarding | **Synthetic tests** |
+| **Middleware & Networking (`Bink2Scarlett`, `amd_fidelityfx_*`, `libHttpClient.GDK`, `XCurl`)** | `Bink2Scarlett.dll` (`KB2` frame table + BT.601 `Y420`/`Y42A`/`YRLE` → `RGBA8`), `amd_fidelityfx_loader/upscaler_xbox.dll` (CPU + D3D12 compute FSR EASU/RCAS), and deterministic offline `libHttpClient.GDK.dll` / `XCurl.dll` registries | **Offline/partial shims + tests** |
 
-## Real-Title Bring-Up
+## What runs today
 
-Testing against legally obtained, unencrypted commercial Xbox Series X|S (`Scarlett`) titles (kept strictly outside this repository) has verified the following:
-
-* **Playable titles (`--in-process --gpu`):** **Concept Destruction** (Unity IL2CPP) and **Unicorn Overlord** reach in-game gameplay on a hardware GPU with audible XAudio2 sound, keyboard and XInput controller input, controller rumble, persistent disk saves, and Alt+Enter borderless fullscreen.
-* **Concept Destruction milestones:**
-  * All 405 static imports resolve with zero auto-stubs via Blackwall's `d3d12_xs.dll`, `xg_xs.dll`, `AcpHal.dll`, `xgameruntime.dll`, `xaudio2_9.dll`, and `GameInput.dll`.
-  * Cooked `4KB_S` textures written by the title to `ID3D12Resource::GetGPUVirtualAddress` are converted and uploaded via `xg_layout` + `d3d12_xs`, rendering logos, intro cutscene, menus, and full Championship driving events through to the results screen.
-  * Performance on a hardware GPU reaches ~110–140 FPS during gameplay with frame pacing enabled (the uncapped screenshot captions above were recorded with `--fcap 0` prior to frame pacing); WARP software rendering runs at ~2–3 FPS.
+* **Nothing commercial, and nothing end to end.** The runner is not at the point where a retail package boots, draws and stays playable, so this repository carries no frame-rate figure, no capture and no compatibility list for any commercial title. Any such claim elsewhere is ahead of the code.
+* **What the test suite does run:** the synthetic x86-64 PE packages built from source here (`hello_scarlett`, `rt_showcase`, `scarlett_arena`), through the same PE loader, XMem layer, `d3d12_xs` translation and present path, headless on WARP in CI and on a hardware adapter locally. The commands are in [Running the Synthetic Test Titles](#running-the-synthetic-test-titles).
+* **What that proves:** that each layer loads, links and returns the values the tests expect, and that the end-to-end synthetic demo completes. It does not prove that an arbitrary commercial title boots, renders or reaches a playable frame rate.
 
 ## Current Limitations
 
 * **RDNA2 shader opcode coverage:** The `XS2` → DXIL lifter validates end-to-end through `dxil.dll` for 34 lowered opcodes, but commercial AAA titles compiling native GFX10/RDNA2 shaders require ~470 opcodes (most scalar/vector ALU, LDS, atomics, and image/sample variants remain Tier 3 work).
-* **D3D12.X & Vulkan coverage:** `d3d12_xs` COM proxies cover the vtable slots exercised by **Concept Destruction** and **Unicorn Overlord**; broader AAA titles will hit unimplemented Xbox-specific slots. `VulkanBackend` currently bridges device/queue/buffer operations and `vkd3d-proton` probing, not full D3D12.X raster/compute/swapchain rendering.
+* **D3D12.X & Vulkan coverage:** `d3d12_xs` COM proxies cover the vtable slots exercised by the synthetic packages; a commercial title will hit unimplemented Xbox-specific slots. `VulkanBackend` currently bridges device/queue/buffer operations and `vkd3d-proton` probing, not full D3D12.X raster/compute/swapchain rendering.
 * **Presentation & guest uploads:** Alt+Enter toggles borderless fullscreen (no exclusive fullscreen). `WaitFrameEventX` paces on a timer (`SetFrameIntervalX` or `--fcap N`) rather than hardware VSync. Guest CPU writes to texture addresses are uploaded once per presented frame before the first submit.
-* **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` (full rANS entropy decoder) and `Bink2` (full Bink 2.2 DCT/wavelet bitstream) are partial. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline HLE implementations—there is no live Xbox Live connectivity, and retail XVD decryption requires caller-supplied keys (no retail key acquisition).
+* **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` (full rANS entropy decoder) and `Bink2` (full Bink 2.2 DCT/wavelet bitstream) are partial. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline shim implementations—there is no live Xbox Live connectivity, and retail XVD decryption requires caller-supplied keys (no retail key acquisition).
 * **Child-process boot:** Without `--in-process`, Blackwall sets the shim directory ahead of `System32`, but any DLL placed directly beside the guest executable still takes loader precedence.
 
 See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-6/blackwall-plan-tasks`.
@@ -88,10 +166,9 @@ in the tree (`src/`, `include/`, `tests/`, `tools/`) carries an
 
 ## Building & Running Tests
 
-Requirements on Windows (x86-64):
-* CMake 3.20+ and Ninja
-* C++20 compiler (MSVC 2022/2026 via `vcvars64.bat` or MinGW-w64 GCC 13+)
-* Windows D3D12 runtime + WARP (included in Windows 10/11 & Server 2022)
+The host requirements are listed under [Requirements](#requirements) and the
+step-by-step for a fresh machine under [Fresh clone](#fresh-clone). From a
+developer shell in the repository root:
 
 ```bat
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -134,13 +211,15 @@ every push and pull request.
 ./build/test_scarlett_arena_e2e
 ```
 
-## Running a Real Title
+## Running a Package
+
+This is the intended path for a package the user already owns. It is wired up and documented here so the shape of the work is visible, but it is **not** verified end to end on a commercial title today.
 
 ```bash
 # From the directory containing blackwall.exe and the shim DLLs
 blackwall boot "<extracted package>\Mount" --in-process --gpu --stats
 ```
 
-* **Flags:** `--in-process` maps the guest PE into the emulator process (standard path for real titles); `--gpu` (default) uses the hardware adapter while `--warp` selects the software rasterizer; `--stats` prints FPS and D3D12 counts every second; `--fcap N` sets the frame cap (`--fcap 0` uncapped); `--trace` logs shim calls.
+* **Flags:** `--in-process` maps the guest PE into the runner process (the standard path for a real package); `--gpu` (default) uses the hardware adapter while `--warp` selects the software rasterizer; `--stats` prints FPS and D3D12 counts every second; `--fcap N` sets the frame cap (`--fcap 0` uncapped); `--trace` logs shim calls.
 * **Controls:** Keyboard when focused (Arrows = D-pad, WASD = left stick, IJKL = right stick, Enter/Space = A, Esc/Backspace = B, X = X, Y = Y, Q/E = shoulders, 1/3 = triggers, Tab = View, P = Menu) or the first connected XInput controller (with rumble).
-* **Exit & saves:** Stop the emulator with `Ctrl+C` in the console. Save files are stored under `%TEMP%\blackwall_saves` (override with `BLACKWALL_SAVE_ROOT`).
+* **Exit & saves:** Stop the runner with `Ctrl+C` in the console. Save files are stored under `%TEMP%\blackwall_saves` (override with `BLACKWALL_SAVE_ROOT`).

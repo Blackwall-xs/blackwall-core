@@ -5,8 +5,8 @@
 
 // The multi-lane MDU rANS decoder (the entropy layer of BCPack).
 //
-// Each lane is a cycle-level port of the `decoder` module in Microsoft's
-// MIT-licensed `silicon-rans` reference Verilog (`mdu_minirans.v`): two
+// Each lane follows the `decoder` module of Microsoft's MIT-licensed
+// `silicon-rans` reference Verilog (`mdu_minirans.v`) cycle by cycle: two
 // phases per clock, a one-byte input buffer, a one-symbol output buffer,
 // the HDR0/HDR1/HDR2/PROCESSING/DRAINING control states, the flush bit, the
 // 2-bit alphabet narrowing, 8/16-bit fragment lengths (+1 / +257) and the
@@ -21,8 +21,6 @@
 //  * symbol vector: one slot per lane; a lane may hand over a symbol only
 //    while its slot is empty, and all slots are released together once every
 //    lane that is still active holds a symbol (lockstep).
-//
-// Ported from `mandy-main`'s `third_party/bcpack-rs/src/rans.rs`.
 
 #include <cstddef>
 #include <cstdint>

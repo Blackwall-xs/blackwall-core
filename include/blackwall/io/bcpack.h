@@ -13,9 +13,6 @@
 // references (to one of the last 256 blocks, or to a per-format dictionary
 // that stands in for the blocks -1 to -255) and the residuals of the
 // endpoints and the indices against them.
-//
-// Ported from `mandy-main`'s `d3d12/crates/leonida-formats/src/bcpack.rs`
-// and `third_party/bcpack-rs/src/rans.rs`.
 
 #include <cstddef>
 #include <cstdint>

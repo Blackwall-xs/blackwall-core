@@ -1837,7 +1837,7 @@ struct Entry {
 
 const Entry* Entries(size_t* count) {
     static const Entry kEntries[] = {
-        // The virtual drives (`files.rs`).
+        // The virtual drives.
         {"kernel32.dll", "CreateFileW", reinterpret_cast<void*>(&HleCreateFileW)},
         {"kernel32.dll", "CreateFileA", reinterpret_cast<void*>(&HleCreateFileA)},
         {"kernel32.dll", "CreateFile2", reinterpret_cast<void*>(&HleCreateFile2)},
@@ -1873,7 +1873,7 @@ const Entry* Entries(size_t* count) {
         {"msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
          reinterpret_cast<void*>(&HleFiopen)},
 #if defined(_WIN32)
-        // The offline network (`net.rs`).
+        // The offline network.
         {"ws2_32.dll", "connect", reinterpret_cast<void*>(&HleConnect)},
         {"ws2_32.dll", "WSAConnect", reinterpret_cast<void*>(&HleWSAConnect)},
         {"ws2_32.dll", "WSAConnectByNameA", reinterpret_cast<void*>(&HleWSAConnectByNameA)},
@@ -1899,12 +1899,12 @@ const Entry* Entries(size_t* count) {
          reinterpret_cast<void*>(&HleWinHttpDetectAutoProxyConfigUrl)},
         {"winhttp.dll", "WinHttpGetProxyForUrl", reinterpret_cast<void*>(&HleWinHttpGetProxyForUrl)},
         {"winhttp.dll", "WinHttpGetProxyForUrlEx", reinterpret_cast<void*>(&HleWinHttpGetProxyForUrlEx)},
-        // The console's identity in the registry (`xsystem.rs`).
+        // The console's identity in the registry.
         {"advapi32.dll", "RegOpenKeyW", reinterpret_cast<void*>(&HleRegOpenKeyW)},
         {"advapi32.dll", "RegOpenKeyExW", reinterpret_cast<void*>(&HleRegOpenKeyExW)},
         {"advapi32.dll", "RegQueryValueExW", reinterpret_cast<void*>(&HleRegQueryValueExW)},
         {"advapi32.dll", "RegCloseKey", reinterpret_cast<void*>(&HleRegCloseKey)},
-        // The GUID calls of `rpcrt4.dll` (`rpcrt4.rs`).
+        // The GUID calls of `rpcrt4.dll`.
         {"rpcrt4.dll", "UuidCreate", reinterpret_cast<void*>(&HleUuidCreate)},
         {"rpcrt4.dll", "UuidCreateSequential", reinterpret_cast<void*>(&HleUuidCreateSequential)},
         {"rpcrt4.dll", "UuidFromStringA", reinterpret_cast<void*>(&HleUuidFromStringA)},

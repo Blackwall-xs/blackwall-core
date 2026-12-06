@@ -43,7 +43,7 @@ python tools/generate_status.py --build-dir build
   * Zen 2 console CPU instruction decoder & Windows VEH emulator (`include/blackwall/loader/console_insn.h`, `src/loader/console_insn.cpp`) for `CLWB`, `CLZERO` (+ 12-byte loop), `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, `EXTRQ`, and `INSERTQ`, wired into `pe_mapper.cpp`.
   * Production `GDeflate` (`0x04 0xFB`), 2048-byte `XMA2` / WMA Pro MDCT decoder, `Bink2` `Y420`/`Y42A`/`YRLE` → `RGBA8`, CPU + D3D12 compute FSR EASU+RCAS, basic `BCPack`, caller-keyed AES-128-CBC / SHA-256 `XvdContainer`, offline `Xbl*` XSAPI & `XWinRT*`.
 * **Tier 3 Progress Landed on `main` (`aa16ad1`, PRs `#3`–`#9`)**:
-  * **RDNA2 `XS2` → DXIL Lifter:** **284** opcodes lowered (**243/468** `mandy-main` overlap), adding SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, mesh `ms_6_5`, and `dxil::BitcodeModule::Optimize()`.
+  * **RDNA2 `XS2` → DXIL Lifter:** **284** opcodes lowered (**243** of the **468** the ISA defines), adding SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, mesh `ms_6_5`, and `dxil::BitcodeModule::Optimize()`.
   * **GPU Coherence & Descriptors (`src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`):** `MEM_WRITE_WATCH` dirty-page tracking (`kMemWriteWatch = 0x00200000`), `ShadowBuffers`, CPU `CmdListExecuteIndirect` clamping (slot 60), and 32/64-byte console descriptor/sampler decoders.
   * **`XboxBvhBuilder` Hardware DXR (`src/shims/xbox_bvh_builder_shim.cpp`):** Wired `Build*`, `Copy*`, `Rehydrate*`, CPU index clamping, NaN sanitization, and TLAS VA remapping to `ID3D12Device5`.
   * **`BCPack` Full rANS Decoder (`src/io/bcpack.cpp`, `src/io/bcpack_rans.cpp`, `src/shims/dstorage_shim.cpp`):** Cycle-accurate multi-lane rANS + BC1–BC7 block reconstruction.
@@ -57,8 +57,8 @@ See [AAA_READINESS.md](AAA_READINESS.md) for the weighted 0% → 100% tracker, s
 
 | Priority | Phase / Stage | Next Concrete PR |
 | :--- | :--- | :--- |
-| **P0** | Phase B (`B1`–`B4`) | Land `#10` (`_f64`), then `scratch_*` spill (`spill.rs`), full CFG structuring (`structure.rs`), and Wave64 / `v_permlane` (`wave.rs`) |
+| **P0** | Phase B (`B1`–`B4`) | Land `#10` (`_f64`), then `scratch_*` spill, full CFG structuring, and Wave64 / `v_permlane` |
 | **P0** | Phase C (`C1`–`C2`) | Wire `DecodeConsoleDescriptor`/`DecodeConsoleSampler` into `d3d12_xs_shim.cpp` descriptor heaps + bindless root-signature translation |
-| **P1** | Phase D (`D1`–`D4`) | Per-draw `ShadowBuffers` dirty sync (`watch.rs`/`shadow.rs`), tiled texture sync, GPU compute indirect clamp (`indirect.rs`), GPU DXR sanitization |
-| **P1** | Phase B (`B5`–`B6`) | 64-bit integer vector ops, remaining `lower.rs` opcode tail (~190 ops), full DXIL optimizer (`opt.rs`), mesh PSV0 parity |
+| **P1** | Phase D (`D1`–`D4`) | Per-draw `ShadowBuffers` dirty sync, tiled texture sync, GPU compute indirect clamp, GPU DXR sanitization |
+| **P1** | Phase B (`B5`–`B6`) | 64-bit integer vector ops, remaining ISA opcode tail (~190 ops), full DXIL optimizer, mesh PSV0 parity |
 | **P2** | Phase E (`E1`–`E3`) | Live Vulkan SPIR-V PSO + swapchain test, `Bink 2.2` bitstream decoding, TDR hardening & real Gen9 title boot-to-frame bring-up |

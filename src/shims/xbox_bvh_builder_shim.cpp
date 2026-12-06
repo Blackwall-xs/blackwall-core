@@ -264,9 +264,10 @@ int32_t XboxBvhDestroy(uint64_t handle) {
 // addresses in the instance descs of a top-level structure from the
 // title's to the host's.
 //
-// Ported from `mandy-main`'s `leonida-gpu/src/hwrt.rs` (`build_batched2`,
-// `build_single`, `rehydrate_batched2`, `copy_as` and the `clamp_ib` /
-// `copy_vb` passes).
+// The batched and the single builds, the rehydration of a structure the
+// title's own passes wrote, the copies between the guest's memory and the
+// host's structures, and the CPU `clamp_ib` / `copy_vb` passes are here; the
+// GPU-side forms of the two passes are `D4` in `docs/AAA_READINESS.md`.
 // ===========================================================================
 
 namespace {

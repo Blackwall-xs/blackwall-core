@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -39,6 +40,9 @@
 #else
 #define BLACKWALL_RETURN_ADDRESS() __builtin_return_address(0)
 #endif
+
+// The console-to-PC decisions of docs/D3D12X_TRANSLATION.md, by short name.
+namespace d3d12x = blackwall::gpu::d3d12x;
 
 namespace {
 
@@ -240,6 +244,17 @@ bool PreferWarpFromEnv(bool fallback) {
         return fallback;
     }
     return v[0] != '0';
+}
+
+// The console-to-PC translation layer is a class B change: off unless a run
+// asks for it (docs/D3D12X_TRANSLATION.md, section 8). With the switch off,
+// every call site that consults it computes exactly what it computed before.
+bool D3d12xTranslateEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_D3D12X_TRANSLATE");
+        return v && v[0] == '1';
+    }();
+    return enabled;
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,10 +1453,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
 // console's arguments are in the title's own memory, which the host sees
 // through an upload-heap buffer, so the records are mapped, bounded by
 // `blackwall::gpu::ClampIndirectArguments` (the counts of a draw, the three
-// groups of a dispatch) and written back in place; a buffer the CPU cannot
-// see is forwarded as it is.  Ported from `mandy-main`'s
-// `leonida-gpu/src/indirect.rs`, whose clamp runs as a compute pass into a
-// scratch buffer.
+// groups of a dispatch) and written back in place.  A buffer the CPU cannot
+// see is forwarded as it is: bounding its records needs a clamping pass on
+// the GPU, which is `D3` in `docs/AAA_READINESS.md`.
 std::atomic<uint64_t> g_indirect_clamped{0};
 intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
     void* self,
@@ -2345,9 +2359,30 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeQueueProxyVtable(std::i
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
-    void* self, uintptr_t num, uintptr_t ppLists, uintptr_t) {
+    void* self, uintptr_t num, uintptr_t ppLists, uintptr_t extra0) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    if (D3d12xTranslateEnabled()) {
+        // The console submission variant leaves one extra word after the array;
+        // reading it by role is what keeps this file free of raw offsets. The
+        // submission itself is unchanged: the word is logged, not acted on
+        // (docs/D3D12X_TRANSLATION.md, section 4).
+        d3d12x::Submission submission;
+        submission.list_count = num;
+        submission.has_extra_words = extra0 != 0;
+        submission.extra_word_0 = static_cast<uint32_t>(extra0);
+        const d3d12x::PcSubmission translated_submission =
+            d3d12x::TranslateExecuteCommandLists(submission);
+        if (translated_submission.extra_words_logged) {
+            static std::atomic<uint64_t> extra_word_events{0};
+            const uint64_t event = extra_word_events.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (event <= 5 || (event % 1000) == 0) {
+                std::cerr << "[Blackwall][d3d12_xs] ExecuteCommandListsX: console extra word 0x"
+                          << std::hex << submission.extra_word_0 << std::dec << " (event " << event
+                          << ")\n";
+            }
+        }
+    }
     if (!obj->pc_queue || !ppLists || num == 0) return 0;
     auto** guest_lists = reinterpret_cast<XboxD3D12GraphicsCommandListProxy**>(ppLists);
     std::vector<ID3D12CommandList*> pc_lists;
@@ -2792,8 +2827,30 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    // The console plane block begins with the frame token, then the resource
+    // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
+    // Reading it by role is what keeps this file free of raw offsets.
+    d3d12x::PresentPlane plane;
     XboxD3D12ResourceProxy* src_proxy = nullptr;
-    if (pPlaneParams && planeCount > 0) {
+    if (D3d12xTranslateEnabled()) {
+        if (pPlaneParams && planeCount > 0) {
+            const auto* qwords = reinterpret_cast<const uint64_t*>(pPlaneParams);
+            plane.token = qwords[0];
+            plane.resource_count = static_cast<uint32_t>(qwords[1]);
+            plane.first_resource = reinterpret_cast<const void*>(qwords[2]);
+        }
+        if (plane.resource_count > 0 && plane.first_resource != nullptr) {
+            auto* cand = reinterpret_cast<XboxD3D12ResourceProxy*>(const_cast<void*>(plane.first_resource));
+            if (cand->lpVtbl == kXboxResourceProxyVtbl.data()) {
+                src_proxy = cand;
+            } else {
+                auto* deref = *reinterpret_cast<XboxD3D12ResourceProxy* const*>(plane.first_resource);
+                if (deref && deref->lpVtbl == kXboxResourceProxyVtbl.data()) {
+                    src_proxy = deref;
+                }
+            }
+        }
+    } else if (pPlaneParams && planeCount > 0) {
         const auto* qwords = reinterpret_cast<const uint64_t*>(pPlaneParams);
         if (qwords[1] > 0 && qwords[2] != 0) {
             auto* cand = reinterpret_cast<XboxD3D12ResourceProxy*>(qwords[2]);
@@ -2814,6 +2871,33 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
 
         const auto cur_state = static_cast<D3D12_RESOURCE_STATES>(
             src_proxy->tracked_state.load(std::memory_order_relaxed));
+
+        if (D3d12xTranslateEnabled()) {
+            // The plan says whether the copy below is the right copy, and its
+            // diagnostics are what a mismatched frame looks like in the log.
+            d3d12x::ConsolePresent console_present;
+            console_present.plane_count = plane.resource_count > 0 ? 1 : 0;
+            console_present.planes = plane.resource_count > 0 ? &plane : nullptr;
+
+            d3d12x::PresentTarget present_target;
+            present_target.swap_chain_ready = obj->swapchain != nullptr;
+            present_target.flip_model = true;  // EnsurePresentSwapChain asks for FLIP_DISCARD
+            present_target.back_buffer_width = obj->swap_w;
+            present_target.back_buffer_height = obj->swap_h;
+            present_target.back_buffer_format = static_cast<uint32_t>(obj->swap_fmt);
+            present_target.source_in_present_state = cur_state == D3D12_RESOURCE_STATE_PRESENT;
+            present_target.source_width = static_cast<uint32_t>(sdesc.Width);
+            present_target.source_height = sdesc.Height;
+            present_target.source_format = static_cast<uint32_t>(sdesc.Format);
+
+            const d3d12x::PcPresentPlan present_plan =
+                d3d12x::PlanPresent(console_present, present_target);
+            if (TraceEnabled()) {
+                for (const std::string& note : present_plan.diagnostics) {
+                    std::cerr << "[Blackwall][d3d12_xs] PresentX(#" << n << "): " << note << "\n";
+                }
+            }
+        }
 
         if (obj->swapchain && obj->present_alloc && obj->present_list && obj->present_fence && obj->present_event) {
             const UINT bb_idx = obj->swapchain->GetCurrentBackBufferIndex();
@@ -4314,12 +4398,35 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
                   << std::dec << ")\n";
     }
 
-    const bool prefer_warp =
-        PreferWarpFromEnv(pParameters ? (pParameters->PreferWarp != 0) : true);
     const uint32_t dbg_flags =
         (pParameters ? pParameters->ProcessDebugFlags : 0u) |
         g_process_debug_flags.load(std::memory_order_relaxed);
-    const bool debug_layer = (dbg_flags & D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG) != 0;
+    bool prefer_warp =
+        PreferWarpFromEnv(pParameters ? (pParameters->PreferWarp != 0) : true);
+    bool debug_layer = (dbg_flags & D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG) != 0;
+    if (D3d12xTranslateEnabled()) {
+        // The console creation block is read by role and translated: the host
+        // has no queue ring and no scratch memory, so those sizes are recorded,
+        // never applied (docs/D3D12X_TRANSLATION.md, section 3).
+        d3d12x::ConsoleDeviceRequest creation;
+        creation.version = pParameters ? pParameters->Version : 0;
+        creation.process_debug_flags = dbg_flags;
+        creation.graphics_queue_ring_bytes =
+            pParameters ? pParameters->GraphicsCommandQueueRingSizeBytes : 0u;
+        creation.graphics_scratch_bytes =
+            pParameters ? pParameters->GraphicsScratchMemorySizeBytes : 0u;
+        creation.compute_scratch_bytes =
+            pParameters ? pParameters->ComputeScratchMemorySizeBytes : 0u;
+        creation.prefer_warp = pParameters ? (pParameters->PreferWarp != 0) : true;
+        const d3d12x::PcDevicePlan creation_plan = d3d12x::TranslateDeviceCreation(creation);
+        prefer_warp = PreferWarpFromEnv(creation_plan.prefer_warp_adapter);
+        debug_layer = creation_plan.enable_debug_layer;
+        if (TraceEnabled()) {
+            for (const std::string& note : creation_plan.notes) {
+                std::cerr << "[Blackwall][d3d12_xs] D3D12XboxCreateDevice: " << note << "\n";
+            }
+        }
+    }
 
     const char* env_d3d_debug = std::getenv("BLACKWALL_D3D12_DEBUG");
     const bool force_debug_layer = env_d3d_debug && env_d3d_debug[0] == '1';

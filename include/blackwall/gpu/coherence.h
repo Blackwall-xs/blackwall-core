@@ -14,10 +14,6 @@
 //    console counts are bounded by the buffers they name, and a count past
 //    the end would have the hardware read past it;
 //  * the console's raw descriptors (32 or 64 bytes) decoded into the host's.
-//
-// Ported from `mandy-main`'s `leonida-gpu/src/watch.rs` (the dirty-page
-// tracking), `shadow.rs` (the shadow buffers), `indirect.rs` (the argument
-// clamping) and `descriptor.rs` (the console descriptors).
 
 #include <cstdint>
 #include <memory>

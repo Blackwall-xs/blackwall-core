@@ -16,3 +16,6 @@ out/
 compile_commands.json
 CMakeUserPresets.json
 Testing/
+
+# Post-run loader report (local diagnostic, never committed)
+report.json
