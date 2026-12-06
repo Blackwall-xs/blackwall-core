@@ -14,6 +14,7 @@ using blackwall::XMemAdapterMemoryInfo;
 using blackwall::bench::AdapterMeasurement;
 using blackwall::bench::BenchOptions;
 using blackwall::bench::EnumerateAdapters;
+using blackwall::bench::kMaxBenchPages;
 using blackwall::bench::RunSyntheticBenchmark;
 
 // A 256 MiB page store is far more than the workload's few pages need, and it
@@ -66,7 +67,7 @@ void TestRefusesImpossibleOptions() {
     SX_REQUIRE(!RunSyntheticBenchmark(runtime, no_pages, measured).ok());
 
     BenchOptions too_many_pages = SmallRun();
-    too_many_pages.pages_per_frame = 33;
+    too_many_pages.pages_per_frame = kMaxBenchPages + 1;
     SX_REQUIRE(!RunSyntheticBenchmark(runtime, too_many_pages, measured).ok());
 }
 

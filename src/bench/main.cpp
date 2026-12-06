@@ -1,12 +1,14 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// `blackwall_bench` - the M1 harness as a command.
+// `blackwall_bench` - the M1 + M2 harness as a command.
 //
-// It runs the synthetic workload once per adapter the host offers and prints
-// the per-title report of docs/BENCHMARKS.md, optionally storing the same
-// numbers as JSON. No title, no package and no game data take part: what is
-// measured is the runner's own frame loop and memory machinery on this host.
+// It runs the synthetic workload on the adapters the host offers: the
+// resolution ladder by default, or one of the ADR 0004 experiment arms when
+// `--arm` names one. It prints the per-title report of docs/BENCHMARKS.md and
+// optionally stores the same numbers as JSON. No title, no package and no game
+// data take part: what is measured is the runner's own frame loop and memory
+// machinery on this host.
 
 #include <cstdint>
 #include <cstdio>
@@ -31,8 +33,10 @@
 namespace {
 
 // The store the synthetic frames allocate from. It is a ceiling and not an
-// allocation: backing is created per cluster as the frames touch it.
-constexpr uint64_t kStoreCapacityBytes = 256ull * 1024ull * 1024ull;
+// allocation: backing is created per cluster as the frames touch it. It is
+// larger than M1's because an ADR 0004 arm puts a 64 MiB range and its staging
+// copy in the store at the same time.
+constexpr uint64_t kStoreCapacityBytes = 1024ull * 1024ull * 1024ull;
 
 struct CliOptions {
     blackwall::bench::BenchOptions bench{};
@@ -42,14 +46,23 @@ struct CliOptions {
 
 void PrintUsage() {
     std::printf(
-        "usage: blackwall_bench [--frames N] [--warmup N] [--pages N]\n"
-        "                       [--title ID] [--json PATH]\n"
+        "usage: blackwall_bench [options]\n"
         "\n"
-        "  --frames N   recorded frames per adapter (default 120)\n"
-        "  --warmup N   frames run and discarded first (default 4)\n"
-        "  --pages N    64 KiB pages a frame's sample range covers (1-32, default 32)\n"
-        "  --title ID   the title id the report is filed under\n"
-        "  --json PATH  also write the machine-readable report\n");
+        "  --frames N                 recorded frames per rung (default 120)\n"
+        "  --warmup N                 frames run and discarded first (default 4)\n"
+        "  --pages N                  64 KiB pages a frame's sample range covers (1-512,\n"
+        "                             default 32; the ladder derives its own from the rung)\n"
+        "  --title ID                 the title id the report is filed under\n"
+        "  --json PATH                also write the machine-readable report\n"
+        "  --output-resolution WxH    the one output resolution (default 1920x1080)\n"
+        "  --internal-resolutions LIST comma-separated WxH rungs, e.g. 1280x720,1920x1080,\n"
+        "                             2560x1440 (default: the three-rung ladder)\n"
+        "  --cache-mode MODE          cold or warm (default warm)\n"
+        "  --arm NAME                 frame-loop (default) or one of the ADR 0004 arms:\n"
+        "                             r1-rung2-vs-rung3, r2-rung3-faults, r3-rowmajor-sample\n"
+        "  --duration-s SEC           run each rung for this many seconds instead of --frames\n"
+        "  --present-divisor N        one present per N rendered frames (default 1)\n"
+        "  --present-delay-ms MS      delay added before each present (default 0)\n");
 }
 
 bool ParseCount(const char* text, uint64_t& out) {
@@ -63,6 +76,100 @@ bool ParseCount(const char* text, uint64_t& out) {
     }
     out = static_cast<uint64_t>(value);
     return true;
+}
+
+bool ParseSeconds(const char* text, double& out) {
+    if (text == nullptr || text[0] == '\0') {
+        return false;
+    }
+    char* end = nullptr;
+    const double value = std::strtod(text, &end);
+    if (end == nullptr || *end != '\0' || value < 0.0) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool ParseResolution(const std::string& text, blackwall::bench::Resolution& out) {
+    const size_t cross = text.find('x');
+    if (cross == std::string::npos || cross == 0 || cross + 1 >= text.size()) {
+        return false;
+    }
+    const std::string width_text = text.substr(0, cross);
+    const std::string height_text = text.substr(cross + 1);
+    char* width_end = nullptr;
+    char* height_end = nullptr;
+    const unsigned long width = std::strtoul(width_text.c_str(), &width_end, 10);
+    const unsigned long height = std::strtoul(height_text.c_str(), &height_end, 10);
+    if (width_end == nullptr || *width_end != '\0' || height_end == nullptr ||
+        *height_end != '\0') {
+        return false;
+    }
+    if (width == 0 || height == 0) {
+        return false;
+    }
+    out.width = static_cast<uint32_t>(width);
+    out.height = static_cast<uint32_t>(height);
+    return true;
+}
+
+bool ParseResolutionList(const char* text, std::vector<blackwall::bench::Resolution>& out) {
+    if (text == nullptr || text[0] == '\0') {
+        return false;
+    }
+    std::vector<blackwall::bench::Resolution> rungs;
+    const std::string all = text;
+    size_t start = 0;
+    while (start <= all.size()) {
+        const size_t comma = all.find(',', start);
+        const std::string item =
+            comma == std::string::npos ? all.substr(start) : all.substr(start, comma - start);
+        blackwall::bench::Resolution rung{};
+        if (!ParseResolution(item, rung)) {
+            return false;
+        }
+        rungs.push_back(rung);
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    if (rungs.empty()) {
+        return false;
+    }
+    out = std::move(rungs);
+    return true;
+}
+
+bool ParseCacheMode(const char* text, blackwall::bench::CacheMode& out) {
+    const std::string mode = text != nullptr ? text : "";
+    if (mode == "cold") {
+        out = blackwall::bench::CacheMode::Cold;
+        return true;
+    }
+    if (mode == "warm") {
+        out = blackwall::bench::CacheMode::Warm;
+        return true;
+    }
+    return false;
+}
+
+bool ParseArm(const char* text, blackwall::bench::Arm& out) {
+    const std::string name = text != nullptr ? text : "";
+    const blackwall::bench::Arm arms[] = {
+        blackwall::bench::Arm::FrameLoop,
+        blackwall::bench::Arm::R1Rung2VsRung3,
+        blackwall::bench::Arm::R2Rung3Faults,
+        blackwall::bench::Arm::R3RowmajorSample,
+    };
+    for (const blackwall::bench::Arm arm : arms) {
+        if (name == blackwall::bench::ArmName(arm)) {
+            out = arm;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Returns false when the arguments do not parse; *ok_to_run says whether the
@@ -87,8 +194,23 @@ bool ParseArguments(int argc, char** argv, CliOptions& options, bool& ok_to_run)
             options.title_id = argv[++index];
         } else if (flag == "--json" && has_value) {
             options.json_path = argv[++index];
+        } else if (flag == "--output-resolution" && has_value) {
+            if (!ParseResolution(argv[++index], options.bench.output_resolution)) return false;
+        } else if (flag == "--internal-resolutions" && has_value) {
+            if (!ParseResolutionList(argv[++index], options.bench.internal_resolutions)) return false;
+        } else if (flag == "--cache-mode" && has_value) {
+            if (!ParseCacheMode(argv[++index], options.bench.cache_mode)) return false;
+        } else if (flag == "--arm" && has_value) {
+            if (!ParseArm(argv[++index], options.bench.arm)) return false;
+        } else if (flag == "--duration-s" && has_value) {
+            if (!ParseSeconds(argv[++index], options.bench.duration_seconds)) return false;
+        } else if (flag == "--present-divisor" && has_value) {
+            if (!ParseCount(argv[++index], options.bench.present_divisor)) return false;
+        } else if (flag == "--present-delay-ms" && has_value) {
+            if (!ParseSeconds(argv[++index], options.bench.present_delay_ms)) return false;
         } else {
-            std::fprintf(stderr, "blackwall_bench: unknown or incomplete argument: %s\n", flag.c_str());
+            std::fprintf(stderr, "blackwall_bench: unknown or incomplete argument: %s\n",
+                         flag.c_str());
             return false;
         }
     }
@@ -129,7 +251,8 @@ std::string BuildDescription() {
 }
 
 // What a reader of the report has to know about it, in the report itself.
-std::vector<std::string> DefaultNotes(const std::vector<blackwall::XMemAdapterMemoryInfo>& adapters) {
+std::vector<std::string> DefaultNotes(const std::vector<blackwall::XMemAdapterMemoryInfo>& adapters,
+                                      const blackwall::bench::BenchOptions& options) {
     std::vector<std::string> notes;
     notes.push_back(
         "Synthetic workload: the frame loop and the N4 page store were measured; no title ran and "
@@ -138,8 +261,23 @@ std::vector<std::string> DefaultNotes(const std::vector<blackwall::XMemAdapterMe
         "A staging copy is paid only where ADR 0004's rung names one, so copied bytes differ "
         "between a host that reads the identity pages in place and one that copies.");
     notes.push_back(
-        "A frame takes reserve, commit, unmap and release; page map and scatter costs are "
-        "exercised by the N4 mapping tests, not by this workload.");
+        "Rendered and presented fps are two recorders over two different timestamps; a skipped "
+        "present is counted as a dropped present and a delayed one as a paced present.");
+    notes.push_back(
+        "Peak RSS and peak commit come from GetProcessMemoryInfo. The OS peaks are process "
+        "lifetime; the observed peaks are the maxima this run itself sampled.");
+    notes.push_back(
+        "A ladder rung's range is one 64-bit RGBA target of its internal resolution, rounded up "
+        "to whole 64 KiB pages and clamped to the harness's ceiling; the output resolution is "
+        "one for every rung.");
+    notes.push_back(
+        std::string("Cache mode: ") + blackwall::bench::CacheModeName(options.cache_mode) +
+        " - a cold run clears the translation cache before its recorded frames, a warm one "
+        "keeps what its warm-up produced.");
+    notes.push_back(
+        "The ADR 0004 arms run the same range on rung 2 and rung 3 and compare the two. A rung "
+        "the adapter cannot open falls back to rung 2, so two matching rung names mean the arm "
+        "measured the same path twice.");
     if (adapters.empty()) {
         notes.push_back("No adapter was observable through DXGI on this host.");
     }
@@ -159,30 +297,92 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    const std::vector<blackwall::XMemAdapterMemoryInfo> adapters = blackwall::bench::EnumerateAdapters();
+    const std::vector<blackwall::XMemAdapterMemoryInfo> adapters =
+        blackwall::bench::EnumerateAdapters();
     blackwall::bench::TitleMeasurement measurement{};
     measurement.title_id = options.title_id;
     measurement.build = BuildDescription();
     measurement.host = HostDescription();
-    measurement.arms = {blackwall::bench::ArmName(blackwall::bench::Arm::FrameLoop)};
-    measurement.notes = DefaultNotes(adapters);
+    measurement.arms = {blackwall::bench::ArmName(options.bench.arm)};
+    measurement.notes = DefaultNotes(adapters, options.bench);
 
-    for (const blackwall::XMemAdapterMemoryInfo& adapter : adapters) {
+    const bool arm_mode = options.bench.arm != blackwall::bench::Arm::FrameLoop;
+
+    if (!arm_mode) {
+        for (const blackwall::XMemAdapterMemoryInfo& adapter : adapters) {
+            blackwall::XMemRuntime runtime(kStoreCapacityBytes);
+            const blackwall::Status initialized = runtime.Initialize(adapter);
+            if (!initialized.ok()) {
+                std::fprintf(stderr, "blackwall_bench: adapter '%s' was not initialized: %s\n",
+                             adapter.description.c_str(), initialized.message.c_str());
+                return 1;
+            }
+            blackwall::bench::AdapterMeasurement measured{};
+            const blackwall::Status ran =
+                blackwall::bench::RunResolutionLadder(runtime, options.bench, measured);
+            if (!ran.ok()) {
+                std::fprintf(stderr, "blackwall_bench: the ladder on '%s' failed: %s\n",
+                             adapter.description.c_str(), ran.message.c_str());
+                return 1;
+            }
+            measurement.adapters.push_back(std::move(measured));
+        }
+    } else {
+        // An arm is a comparison on one host, so it runs on one adapter: the
+        // first discrete one when the host offers one, else the first observed.
+        const blackwall::XMemAdapterMemoryInfo* chosen = nullptr;
+        for (const blackwall::XMemAdapterMemoryInfo& adapter : adapters) {
+            if (chosen == nullptr) {
+                chosen = &adapter;
+            }
+            if (blackwall::ClassifyXMemAdapter(adapter) == blackwall::XMemAdapterClass::Discrete) {
+                chosen = &adapter;
+                break;
+            }
+        }
+        if (chosen == nullptr) {
+            std::fprintf(stderr, "blackwall_bench: no adapter was observable for the arm\n");
+            return 1;
+        }
         blackwall::XMemRuntime runtime(kStoreCapacityBytes);
-        const blackwall::Status initialized = runtime.Initialize(adapter);
+        const blackwall::Status initialized = runtime.Initialize(*chosen);
         if (!initialized.ok()) {
             std::fprintf(stderr, "blackwall_bench: adapter '%s' was not initialized: %s\n",
-                         adapter.description.c_str(), initialized.message.c_str());
+                         chosen->description.c_str(), initialized.message.c_str());
             return 1;
         }
-        blackwall::bench::AdapterMeasurement measured{};
-        const blackwall::Status ran = blackwall::bench::RunSyntheticBenchmark(runtime, options.bench, measured);
+        blackwall::bench::ArmMeasurement arm{};
+        const blackwall::Status ran = blackwall::bench::RunArm(runtime, options.bench, arm);
         if (!ran.ok()) {
-            std::fprintf(stderr, "blackwall_bench: the run on '%s' failed: %s\n",
-                         adapter.description.c_str(), ran.message.c_str());
+            std::fprintf(stderr, "blackwall_bench: arm '%s' failed: %s\n",
+                         blackwall::bench::ArmName(options.bench.arm), ran.message.c_str());
             return 1;
+        }
+
+        // The adapter row carries the arm's candidate rung, so the report still
+        // has one adapter measurement to be about.
+        blackwall::bench::AdapterMeasurement measured{};
+        measured.description = runtime.Adapter().description;
+        measured.adapter_class = runtime.HeapPlan().adapter_class;
+        measured.heap_plan = runtime.HeapPlan().name != nullptr ? runtime.HeapPlan().name : "";
+        measured.needs_staging_copy = runtime.HeapPlan().needs_staging_copy;
+        measured.dedicated_video_memory = runtime.Adapter().dedicated_video_memory;
+        measured.shared_system_memory = runtime.Adapter().shared_system_memory;
+        measured.output_resolution = options.bench.output_resolution;
+        measured.cache_mode = blackwall::bench::CacheModeName(options.bench.cache_mode);
+        if (!arm.rungs.empty()) {
+            const blackwall::bench::ArmRungMeasurement& candidate = arm.rungs.back();
+            measured.r2_rung = candidate.rung;
+            measured.frame_time = candidate.frame_time;
+            measured.page_ops = candidate.page_ops;
+            measured.copies = candidate.copies;
+            measured.rendered = candidate.rendered;
+            measured.presented = candidate.presented;
+            measured.memory = candidate.memory;
+            measured.cache = candidate.cache;
         }
         measurement.adapters.push_back(std::move(measured));
+        measurement.arm_results.push_back(std::move(arm));
     }
 
     std::string text;

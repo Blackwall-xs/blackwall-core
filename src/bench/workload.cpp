@@ -1,7 +1,9 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// M1: the synthetic workload the harness measures, and the adapters it runs on.
+// M1 and M2: the synthetic workload the harness measures, the resolution ladder
+// it sweeps, the ADR 0004 experiment arms it runs, and the adapters all three
+// run on.
 //
 // The workload is a frame loop over N4's own memory machinery: one range is
 // reserved, committed, written and released per frame through the allocator,
@@ -11,12 +13,22 @@
 // really moves the bytes it counts. That is what makes the integrated-against-
 // discrete comparison a measurement instead of an assumption.
 //
-// Nothing here reads game data. Every address is the harness's own and the
-// only contents moved are a scratch pattern.
+// M2 adds the four things a third-party performance claim is compared against:
+// the two throughput counters (rendered frames and presented frames are timed
+// by two recorders), this process's own peak RSS and peak commit, a ladder of
+// internal render resolutions presented onto one output resolution, and cold
+// against warm starts of the harness's translation cache. It also runs the three
+// ADR 0004 arms M1 named and left unrun.
+//
+// Nothing here reads game data. Every address is the harness's own and the only
+// contents moved are a scratch pattern.
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -42,6 +54,11 @@ namespace {
 // the descriptor's shape and class, not the address, so the harness does not
 // take a fixed address from the host for a measurement.
 constexpr uint64_t kSampleBase = 0x0000010000000000ull;
+
+// Sample the process's memory at most once per this many recorded frames, plus
+// the last frame. `GetProcessMemoryInfo` is cheap, but a 60 s arm does not need
+// one reading per frame to know its peak.
+constexpr uint64_t kMemorySampleStride = 8;
 
 #if defined(_WIN32)
 std::string Narrow(const wchar_t* wide) {
@@ -109,23 +126,34 @@ void DescribeAdapter(const XMemRuntime& runtime, AdapterMeasurement& out) {
     out.shared_system_memory = adapter.shared_system_memory;
 }
 
-// The R2 sample range: a buffer the GPU writes and the CPU reads back, its own
-// committed allocation, with the cross-adapter flag. It holds every clause of
-// ADR 0004's predicate, so on a host where the opened heap is available the
-// range reaches rung 3 and the measurement says the copy could stop.
-XMemRangeDescriptor SampleRange(uint64_t range_bytes, bool cross_adapter_flag) {
+// The descriptor of one range the harness puts on the policy. The size, class,
+// shape and cross-adapter flag are arguments because an ADR 0004 arm varies
+// exactly those and nothing else.
+XMemRangeDescriptor MakeRange(uint64_t range_bytes, XMemRangeClass range_class,
+                              XMemRangeShape shape, bool texture_row_major,
+                              bool cross_adapter_flag, bool gpu_writes) {
     XMemRangeDescriptor range{};
     range.base = kSampleBase;
     range.size = range_bytes;
     range.allocation_base = kSampleBase;
     range.allocation_size = range_bytes;
-    range.range_class = XMemRangeClass::R2CpuAndGpu;
-    range.shape = XMemRangeShape::Buffer;
+    range.range_class = range_class;
+    range.shape = shape;
+    range.texture_row_major = texture_row_major;
     range.committed = true;
     range.one_protection = true;
     range.cross_adapter_flag = cross_adapter_flag;
-    range.gpu_writes = true;
+    range.gpu_writes = gpu_writes;
     return range;
+}
+
+// The R2 sample range the frame loop commits: its own committed allocation,
+// with the cross-adapter flag. It holds every clause of ADR 0004's predicate,
+// so on a host where the opened heap is available the range reaches rung 3 and
+// the measurement says the copy could stop.
+XMemRangeDescriptor SampleRange(uint64_t range_bytes, bool cross_adapter_flag) {
+    return MakeRange(range_bytes, XMemRangeClass::R2CpuAndGpu, XMemRangeShape::Buffer, false,
+                     cross_adapter_flag, true);
 }
 
 // Moves the bytes a staging copy owes through the page store, then records
@@ -192,6 +220,241 @@ Status RunOneFrame(XMemRuntime& runtime, const XMemRangeServed& served,
     return status.ok() ? released : status;
 }
 
+// What one frame loop produced, before it is mapped into a report struct.
+struct RunResult {
+    std::string rung;
+    FrameTimeReport frame_time;
+    PageOpCostReport page_ops;
+    CopyTrafficReport copies;
+    FramerateReport rendered;
+    FramerateReport presented;
+    ProcessMemoryReport memory;
+    CacheStats cache;
+    uint64_t draw_count = 0;
+    double duration_seconds = 0.0;
+};
+
+// Everything a single frame loop needs that is not the runtime.
+struct RunSpec {
+    XMemRangeDescriptor range{};
+    // Zero means the frame count in `BenchOptions` decides the length.
+    double duration_seconds = 0.0;
+    CacheMode cache_mode = CacheMode::Warm;
+    XMemRungPolicyOptions policy_options{};
+};
+
+// Replaces the runtime's policy options for one run and puts the accepted ones
+// back when the run ends, however it ends.
+class PolicyOptionsScope {
+public:
+    PolicyOptionsScope(XMemRuntime& runtime, const XMemRungPolicyOptions& options)
+        : runtime_(runtime), saved_(runtime.Policy().Options()) {
+        runtime_.Policy().Configure(runtime_.Adapter(), options);
+    }
+    ~PolicyOptionsScope() { runtime_.Policy().Configure(runtime_.Adapter(), saved_); }
+
+    PolicyOptionsScope(const PolicyOptionsScope&) = delete;
+    PolicyOptionsScope& operator=(const PolicyOptionsScope&) = delete;
+
+private:
+    XMemRuntime& runtime_;
+    XMemRungPolicyOptions saved_;
+};
+
+// Runs one frame loop: `spec.range` on the rung ADR 0004 gives it, for as long
+// as `spec.duration_seconds` or `options.frames` says, with the cache mode the
+// spec names. Records rendered and presented throughput separately.
+Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const RunSpec& spec,
+                    RunResult& out) {
+    out = RunResult{};
+    const uint64_t range_bytes = spec.range.size;
+    if (range_bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A frame's sample range cannot be empty");
+    }
+    if (options.present_divisor == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "The present divisor must be at least 1");
+    }
+
+    PolicyOptionsScope policy_scope(runtime, spec.policy_options);
+
+    std::vector<uint8_t> scratch(static_cast<size_t>(range_bytes), 0x5A);
+    TranslationCache cache;
+    CacheStats warmup_stats{};
+
+    // Warm-up frames are measured nowhere: they warm the cache and pay the
+    // first-touch faults, so neither shows up as a recorded frame's cost.
+    for (uint64_t index = 0; index < options.warmup_frames; ++index) {
+        const XMemRangeServed served =
+            ResolveRange(runtime.Policy(), cache, spec.range, warmup_stats);
+        const Status warmed = RunOneFrame(runtime, served, scratch);
+        if (!warmed.ok()) {
+            return warmed;
+        }
+    }
+
+    // A cold run drops the cache the warm-up produced, so the first recorded
+    // frame translates and the rest hit. A warm run keeps it, so every recorded
+    // frame hits.
+    if (spec.cache_mode == CacheMode::Cold) {
+        cache.Clear();
+    }
+
+    CacheStats stats{};
+    runtime.Metrics().Reset();
+    ProcessMemorySampler memory;
+    CopyTrafficRecorder copies;
+
+    const bool count_limited = spec.duration_seconds <= 0.0;
+    const uint64_t duration_ns =
+        static_cast<uint64_t>(std::max(0.0, spec.duration_seconds) * 1'000'000'000.0);
+    const uint64_t loop_start_ns = NowNs();
+
+    std::vector<double> rendered_ms;
+    std::vector<double> present_ms;
+    uint64_t presents = 0;
+    uint64_t dropped = 0;
+    uint64_t coalesced = 0;
+    uint64_t paced = 0;
+    uint64_t frames_since_present = 0;
+    uint64_t last_present_end_ns = 0;
+    uint64_t recorded_frames = 0;
+    XMemMetricsSnapshot snapshot{};
+    std::string last_rung;
+
+    for (uint64_t index = 0;; ++index) {
+        if (count_limited ? index >= options.frames
+                          : (index > 0 && (NowNs() - loop_start_ns) >= duration_ns)) {
+            break;
+        }
+
+        const uint64_t start_ns = NowNs();
+        runtime.Metrics().BeginFrame();
+        const XMemRangeServed served = ResolveRange(runtime.Policy(), cache, spec.range, stats);
+        const Status status = RunOneFrame(runtime, served, scratch);
+        const uint64_t frame_end_ns = NowNs();
+        runtime.Metrics().EndFrame();
+        snapshot = runtime.Metrics().Snapshot(runtime.Allocator().MappedPageCount(),
+                                             runtime.Store().UsedPageCount());
+        if (!status.ok()) {
+            return status;
+        }
+        last_rung = XMemRungName(served.rung);
+
+        rendered_ms.push_back(static_cast<double>(frame_end_ns - start_ns) / 1'000'000.0);
+        ++recorded_frames;
+        if (recorded_frames % kMemorySampleStride == 1) {
+            memory.Sample();
+        }
+
+        // The present decision is its own counter. A divisor above one skips
+        // presents, so rendered frames and presents disagree by construction
+        // rather than by measurement drift.
+        ++frames_since_present;
+        const bool present_now = (index % options.present_divisor) == 0;
+        if (present_now) {
+            if (options.present_delay_ms > 0.0) {
+                std::this_thread::sleep_for(
+                    std::chrono::duration<double, std::milli>(options.present_delay_ms));
+                ++paced;
+            }
+            const uint64_t present_end_ns = NowNs();
+            if (presents > 0) {
+                present_ms.push_back(static_cast<double>(present_end_ns - last_present_end_ns) /
+                                     1'000'000.0);
+            }
+            last_present_end_ns = present_end_ns;
+            ++presents;
+            if (frames_since_present > 1) {
+                ++coalesced;
+            }
+            frames_since_present = 0;
+        } else {
+            ++dropped;
+        }
+        copies.RecordFrame(snapshot);
+    }
+
+    // The last reading is the one that sees the final frame's peak.
+    memory.Sample();
+
+    out.rung = last_rung;
+    out.draw_count = recorded_frames;
+    out.duration_seconds = static_cast<double>(NowNs() - loop_start_ns) / 1'000'000'000.0;
+    out.frame_time = ComputeFrameTimeReport(rendered_ms);
+    out.rendered = ComputeFramerateReport(rendered_ms);
+    out.rendered.dropped_presents = dropped;
+    out.rendered.coalesced_presents = coalesced;
+    out.rendered.paced_presents = paced;
+    out.presented = ComputeFramerateReport(present_ms);
+    out.presented.dropped_presents = dropped;
+    out.presented.coalesced_presents = coalesced;
+    out.presented.paced_presents = paced;
+    out.page_ops = ComputePageOpCost(snapshot);
+    out.memory = memory.Report();
+    stats.entries = cache.Size();
+    out.cache = stats;
+    out.copies = copies.Report();
+    return Status::Ok();
+}
+
+// The 64 KiB pages one rung's range covers: one 64-bit RGBA target of the
+// internal resolution, rounded up to whole pages and clamped to the harness's
+// ceiling.
+uint64_t PagesForResolution(Resolution internal) {
+    const uint64_t bytes = static_cast<uint64_t>(internal.width) * internal.height * 4ull;
+    const uint64_t pages = (bytes + kXMemPageBytes - 1) / kXMemPageBytes;
+    return std::clamp<uint64_t>(pages, 1, kMaxBenchPages);
+}
+
+// The ADR 0004 row an arm moves, in one sentence, for the report's own text.
+std::string ArmHypothesis(Arm arm) {
+    switch (arm) {
+        case Arm::R1Rung2VsRung3:
+            return "Rung 3 lowers the frame time or the copied bytes of the same 64 MiB R1 range "
+                   "without raising faults on the same discrete host.";
+        case Arm::R2Rung3Faults:
+            return "Rung 3 serves an R2 range the CPU reads back after the GPU writes it with no "
+                   "readback stall and no extra page faults.";
+        case Arm::R3RowmajorSample:
+            return "Sampling one 64 MiB ROW_MAJOR texture through the opened heap does not raise "
+                   "the sampling cost against the staging copy.";
+        case Arm::FrameLoop:
+        default:
+            return "The synthetic frame loop, which measures its own path and not an ADR row.";
+    }
+}
+
+// One arm rung's worth of report fields, from the frame loop that produced it.
+void FillRungFromResult(const RunResult& result, ArmRungMeasurement& out) {
+    out.rung = result.rung;
+    out.duration_seconds = result.duration_seconds;
+    out.draw_count = result.draw_count;
+    out.frame_time = result.frame_time;
+    out.page_ops = result.page_ops;
+    out.copies = result.copies;
+    out.rendered = result.rendered;
+    out.presented = result.presented;
+    out.memory = result.memory;
+    out.cache = result.cache;
+}
+
+// One ladder rung's worth of report fields, from the frame loop that produced it.
+void FillLadderRung(const RunResult& result, const Resolution& internal, const Resolution& output,
+                    uint64_t pages_per_frame, CacheMode cache_mode,
+                    ResolutionRungMeasurement& out) {
+    out.internal = internal;
+    out.output = output;
+    out.pages_per_frame = pages_per_frame;
+    out.cache_mode = CacheModeName(cache_mode);
+    out.frame_time = result.frame_time;
+    out.page_ops = result.page_ops;
+    out.copies = result.copies;
+    out.rendered = result.rendered;
+    out.presented = result.presented;
+    out.memory = result.memory;
+    out.cache = result.cache;
+}
+
 }  // namespace
 
 std::vector<XMemAdapterMemoryInfo> EnumerateAdapters() {
@@ -241,58 +504,165 @@ Status RunSyntheticBenchmark(XMemRuntime& runtime, const BenchOptions& options,
     if (!runtime.IsInitialized()) {
         return Status::Error(StatusCode::InvalidArgument, "The benchmark needs an initialized runtime");
     }
-    if (options.frames == 0) {
-        return Status::Error(StatusCode::InvalidArgument, "A benchmark needs at least one recorded frame");
-    }
-    if (options.pages_per_frame == 0 || options.pages_per_frame > kXMemClusterPages) {
+    if (options.frames == 0 && options.duration_seconds <= 0.0) {
         return Status::Error(StatusCode::InvalidArgument,
-                             "A frame's sample range is 1 to 32 pages of 64 KiB");
+                             "A benchmark needs at least one recorded frame or a duration");
+    }
+    if (options.pages_per_frame == 0 || options.pages_per_frame > kMaxBenchPages) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A frame's sample range is 1 to kMaxBenchPages pages of 64 KiB");
     }
 
     DescribeAdapter(runtime, out);
     const uint64_t range_bytes = options.pages_per_frame * kXMemPageBytes;
-    const XMemRangeServed served =
-        runtime.Policy().Apply(SampleRange(range_bytes, options.sample_cross_adapter));
-    out.r2_rung = XMemRungName(served.rung);
+    RunSpec spec{};
+    spec.range = SampleRange(range_bytes, options.sample_cross_adapter);
+    spec.duration_seconds = options.duration_seconds;
+    spec.cache_mode = options.cache_mode;
 
-    // The scratch buffer is the destination of the staging copy and the source
-    // of the frame's own write, so it is one frame's range and never larger.
-    std::vector<uint8_t> scratch(static_cast<size_t>(range_bytes), 0x5A);
-    FrameTimeRecorder frame_times;
-    CopyTrafficRecorder copies;
-
-    for (uint64_t index = 0; index < options.warmup_frames; ++index) {
-        const Status warmed = RunOneFrame(runtime, served, scratch);
-        if (!warmed.ok()) {
-            return warmed;
-        }
-    }
-    // The page-op counters belong to the recorded frames: the warm-up is
-    // measured nowhere, so the reported cost is not an average over it.
-    runtime.Metrics().Reset();
-
-    XMemMetricsSnapshot snapshot{};
-    for (uint64_t index = 0; index < options.frames; ++index) {
-        const uint64_t start_ns = NowNs();
-        runtime.Metrics().BeginFrame();
-        const Status status = RunOneFrame(runtime, served, scratch);
-        runtime.Metrics().EndFrame();
-        snapshot = runtime.Metrics().Snapshot(runtime.Allocator().MappedPageCount(),
-                                             runtime.Store().UsedPageCount());
-        if (!status.ok()) {
-            return status;
-        }
-        const uint64_t end_ns = NowNs();
-        const Status recorded = frame_times.RecordFrame(start_ns, end_ns);
-        if (!recorded.ok()) {
-            return recorded;
-        }
-        copies.RecordFrame(snapshot);
+    RunResult result;
+    const Status ran = RunFrameLoop(runtime, options, spec, result);
+    if (!ran.ok()) {
+        return ran;
     }
 
-    out.frame_time = frame_times.Report();
-    out.page_ops = ComputePageOpCost(snapshot);
-    out.copies = copies.Report();
+    out.r2_rung = result.rung;
+    out.output_resolution = options.output_resolution;
+    out.cache_mode = CacheModeName(options.cache_mode);
+    out.cache = result.cache;
+    out.memory = result.memory;
+    out.rendered = result.rendered;
+    out.presented = result.presented;
+    out.frame_time = result.frame_time;
+    out.page_ops = result.page_ops;
+    out.copies = result.copies;
+
+    ResolutionRungMeasurement rung{};
+    FillLadderRung(result, options.output_resolution, options.output_resolution,
+                   options.pages_per_frame, options.cache_mode, rung);
+    out.rungs = {rung};
+    return Status::Ok();
+}
+
+Status RunResolutionLadder(XMemRuntime& runtime, const BenchOptions& options,
+                           AdapterMeasurement& out) {
+    out = AdapterMeasurement{};
+    if (!runtime.IsInitialized()) {
+        return Status::Error(StatusCode::InvalidArgument, "The ladder needs an initialized runtime");
+    }
+    if (options.frames == 0 && options.duration_seconds <= 0.0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A ladder needs at least one recorded frame or a duration");
+    }
+
+    const std::vector<Resolution> ladder =
+        options.internal_resolutions.empty() ? DefaultResolutionLadder()
+                                             : options.internal_resolutions;
+    if (ladder.empty()) {
+        return Status::Error(StatusCode::InvalidArgument, "The ladder needs at least one rung");
+    }
+
+    DescribeAdapter(runtime, out);
+    out.output_resolution = options.output_resolution;
+    out.cache_mode = CacheModeName(options.cache_mode);
+
+    // The rung that matches the output resolution is the one the adapter row
+    // reports; the last rung stands in when none matches.
+    size_t primary_index = ladder.size() - 1;
+    for (size_t index = 0; index < ladder.size(); ++index) {
+        if (ladder[index] == options.output_resolution) {
+            primary_index = index;
+            break;
+        }
+    }
+
+    RunResult primary{};
+    for (size_t index = 0; index < ladder.size(); ++index) {
+        const uint64_t pages = PagesForResolution(ladder[index]);
+        RunSpec spec{};
+        spec.range = SampleRange(pages * kXMemPageBytes, options.sample_cross_adapter);
+        spec.duration_seconds = options.duration_seconds;
+        spec.cache_mode = options.cache_mode;
+
+        RunResult result;
+        const Status ran = RunFrameLoop(runtime, options, spec, result);
+        if (!ran.ok()) {
+            return ran;
+        }
+        ResolutionRungMeasurement rung{};
+        FillLadderRung(result, ladder[index], options.output_resolution, pages, options.cache_mode,
+                       rung);
+        out.rungs.push_back(std::move(rung));
+        if (index == primary_index) {
+            primary = result;
+        }
+    }
+
+    out.r2_rung = primary.rung;
+    out.cache = primary.cache;
+    out.memory = primary.memory;
+    out.rendered = primary.rendered;
+    out.presented = primary.presented;
+    out.frame_time = primary.frame_time;
+    out.page_ops = primary.page_ops;
+    out.copies = primary.copies;
+    return Status::Ok();
+}
+
+Status RunArm(XMemRuntime& runtime, const BenchOptions& options, ArmMeasurement& out) {
+    out = ArmMeasurement{};
+    if (!runtime.IsInitialized()) {
+        return Status::Error(StatusCode::InvalidArgument, "An arm needs an initialized runtime");
+    }
+    if (options.arm == Arm::FrameLoop) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "RunArm needs one of the three ADR 0004 arms");
+    }
+    if (options.arm_range_bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "An arm's range cannot be empty");
+    }
+    if (options.frames == 0 && options.duration_seconds <= 0.0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "An arm needs at least one recorded frame or a duration");
+    }
+
+    const ArmRangeSpec range_spec = ArmRange(options.arm);
+    out.arm = options.arm;
+    out.name = ArmName(options.arm);
+    out.duration_seconds = options.duration_seconds;
+    out.hypothesis = ArmHypothesis(options.arm);
+
+    // Side 0 is the rung 2 baseline (the predicate's cross-adapter clause is
+    // false); side 1 is the rung 3 candidate (the clause holds, and for R3 the
+    // promotion the ADR gates behind this arm is granted).
+    for (int side = 0; side < 2; ++side) {
+        const bool opened_heap = side == 1;
+        RunSpec spec{};
+        spec.range = MakeRange(options.arm_range_bytes, range_spec.range_class, range_spec.shape,
+                               range_spec.texture_row_major, opened_heap, range_spec.gpu_writes);
+        spec.duration_seconds = options.duration_seconds;
+        spec.cache_mode = options.cache_mode;
+        if (range_spec.promote_row_major_texture && opened_heap) {
+            spec.policy_options.promote_row_major_texture_to_opened_heap = true;
+        }
+
+        RunResult result;
+        const Status ran = RunFrameLoop(runtime, options, spec, result);
+        if (!ran.ok()) {
+            return ran;
+        }
+        ArmRungMeasurement rung{};
+        rung.range_class = XMemRangeClassName(range_spec.range_class);
+        rung.shape = range_spec.shape == XMemRangeShape::Texture ? "texture" : "buffer";
+        rung.texture_row_major = range_spec.texture_row_major;
+        rung.range_bytes = options.arm_range_bytes;
+        FillRungFromResult(result, rung);
+        out.rungs.push_back(std::move(rung));
+    }
+
+    out.note =
+        "The same range ran on rung 2 and on rung 3. Two rung names that match mean the adapter "
+        "could not open the heap, so the arm measured the same path twice and not a comparison.";
     return Status::Ok();
 }
 
