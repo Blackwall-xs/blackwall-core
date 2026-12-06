@@ -21,8 +21,11 @@ void PrintUsage() {
               << "Usage:\n"
               << "  blackwall --version\n"
               << "  blackwall inspect <package_dir>\n"
-              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--import-routing] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--import-routing] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
               << "    --xmem-mapping turns on the N4 XMem mapping engine (off by default).\n"
+              << "    --readiness-gate turns on the N6 pipeline readiness gate (off by default): input is\n"
+              << "      held until the pipeline is ready, refused when it is faulted, and the boot-to-ready\n"
+              << "      frames and milliseconds are counted.\n"
               << "    --import-routing classifies every import into the E1 routing buckets (off by default);\n"
               << "    --report writes the route and stub report of an --import-routing in-process run.\n"
               << "  blackwall diag\n"
@@ -195,6 +198,8 @@ int main(int argc, char** argv) {
                 cfg.force_relocate = true;
             } else if (arg == "--xmem-mapping") {
                 cfg.enable_xmem_mapping = true;
+            } else if (arg == "--readiness-gate") {
+                cfg.enable_readiness_gate = true;
             } else if (arg == "--frames" && i + 1 < argc) {
                 char* end = nullptr;
                 const unsigned long frames = std::strtoul(argv[++i], &end, 10);
