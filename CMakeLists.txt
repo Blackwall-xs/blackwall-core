@@ -354,6 +354,24 @@ endif()
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
+if(NOT WIN32)
+    # The runner target is Windows-only, but the mapping engine and its tests
+    # are portable. Build them standalone on other hosts, so the non-Windows
+    # reservation path and the copy fallback are compiled and exercised in CI.
+    # The target is excluded from the default build and built by name.
+    find_package(Threads REQUIRED)
+    add_executable(test_xmem_mapping_host EXCLUDE_FROM_ALL
+        tests/test_xmem_mapping.cpp
+        src/kernel/xmem_mapping.cpp
+        src/core/status.cpp
+    )
+    target_include_directories(test_xmem_mapping_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_link_libraries(test_xmem_mapping_host PRIVATE Threads::Threads)
+    add_test(NAME test_xmem_mapping_host COMMAND test_xmem_mapping_host)
+endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
 blackwall_add_test(test_query_api_impl tests/test_query_api_impl.cpp)
