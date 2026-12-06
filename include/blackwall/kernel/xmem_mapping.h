@@ -19,9 +19,17 @@
 // The virtual allocator never translates an address. A title that receives
 // 0x0000010000000000 as game VA reads and writes 0x0000010000000000 on the
 // host. On Windows the page store is a pagefile section mapped at that exact
-// address with MapViewOfFile3. Where those APIs are missing the allocator
-// keeps identity but copies page contents between the store and private
-// committed pages, and records the bytes copied.
+// address with MapViewOfFile3. On Linux, where that API set is missing, the
+// allocator keeps identity but reserves with MAP_FIXED_NOREPLACE, copies page
+// contents between the store and private committed pages, and records the
+// bytes copied.
+//
+// The copy fallback needs a fixed-address reservation: a relocated mapping
+// would break identity. MAP_FIXED_NOREPLACE is a Linux-only flag, so where a
+// POSIX host does not define it the reservation request is advisory only: the
+// engine cannot keep the requested address, and it reports a failed reservation
+// instead of returning a relocated one. Windows and Linux are the supported
+// hosts.
 
 namespace blackwall {
 
@@ -103,10 +111,16 @@ public:
 
     // Allocates page_count individual 64 KiB frames. PFNs are not guaranteed
     // contiguous. A request of a full cluster (32 pages) is placed in one
-    // 2 MiB cluster when a whole cluster is free.
+    // 2 MiB cluster when a whole cluster is free, and falls back to individual
+    // frames when none is.
     //
     // Every frame the store reports as free can be handed out: the call
     // succeeds if and only if page_count does not exceed FreePageCount().
+    //
+    // That fragmented fallback belongs to this 64 KiB call only. A 2 MiB page
+    // committed by XMemVirtualAllocator goes through AllocateCluster, so it
+    // needs one whole free 2 MiB cluster and has no fallback to fragmented
+    // frames: see XMemVirtualAllocator::Commit.
     Status AllocatePages(size_t page_count, std::vector<XMemPfn>& out_pfns);
 
     // Allocates exactly one 2 MiB cluster (32 contiguous PFNs).
@@ -118,12 +132,6 @@ public:
 
     bool IsAllocated(XMemPfn pfn) const;
     bool IsClusterAligned(XMemPfn pfn) const;
-
-    // Platform section handle for the cluster that holds pfn. Created on
-    // first use. Used by the exact-host-VA mapping path. The handle is only
-    // valid until the cluster is released, so a caller that uses it has to
-    // keep the cluster allocated, or go through MapPageAtIdentity().
-    void* ClusterSection(XMemPfn pfn);
 
     // Maps the 64 KiB frame of pfn at the exact identity address on the
     // exact-host-VA path. The store lock is held for the whole call so the
@@ -177,6 +185,11 @@ public:
     // Allocates PFNs for the range and maps them at the same address. The
     // frames belong to the allocator: they return to the page store when the
     // binding goes away through Unmap, Decommit or Release.
+    //
+    // With Page2MB every 2 MiB page needs one whole free 2 MiB cluster: there
+    // is no fallback to fragmented 64 KiB frames, so the call fails with
+    // OutOfMemory when the free frames exist but no whole cluster is free.
+    // With Page64KB any free frame can be used.
     Status Commit(void* va, size_t size, XMemPageSize page_size);
 
     // Releases the pages of the range but keeps the reservation. The range
@@ -186,9 +199,11 @@ public:
     Status Decommit(void* va, size_t size);
 
     // Releases the whole reservation that contains va and every page under
-    // it. size is accepted for symmetry with Decommit but does not select a
-    // sub-range: the reservation is always released as a whole. Frames
-    // allocated by Commit return to the page store.
+    // it. va is looked up by containment, so any address inside the
+    // reservation selects it, not only its base. size is accepted for
+    // symmetry with Decommit but does not select a sub-range: the reservation
+    // is always released as a whole. Frames allocated by Commit return to the
+    // page store; frames bound by Map stay the caller's to free.
     Status Release(void* va, size_t size);
 
     // Maps a list of PFNs into a reserved range, one PFN per 64 KiB page.
@@ -200,10 +215,12 @@ public:
     // at-most-once rule applies per PFN.
     Status MapScatter(const std::vector<std::pair<void*, XMemPfn>>& entries);
 
-    // Unmaps pages. On the exact path the page views are preserved as
-    // placeholders so the address can be mapped again. Frames allocated by
-    // Commit return to the page store here as well; frames bound by Map stay
-    // with the caller.
+    // Unmaps pages. The range must lie inside the reservation that contains
+    // va, exactly like Decommit: a range that leaves the reservation is
+    // refused and changes nothing. On the exact path the page views are
+    // preserved as placeholders so the address can be mapped again. Frames
+    // allocated by Commit return to the page store here as well; frames bound
+    // by Map stay with the caller.
     Status Unmap(void* va, size_t size);
 
     // True when the platform can place a section view at the exact requested
@@ -237,8 +254,17 @@ private:
     // Drops a binding without touching the platform pages. Used by teardown
     // paths that have already given up on the address.
     void ForgetBinding(uintptr_t address, std::vector<XMemPfn>& released);
+    // Rolls one already-bound page of a failed multi-page bind back. The
+    // binding is always dropped, so a failed call never leaves the address
+    // reporting a mapped page. A frame whose unbind failed is not returned to
+    // the store: it stays allocated and is never handed out again, because the
+    // store must not give away a frame an address still holds page contents
+    // for.
+    Status RollbackBinding(uintptr_t address);
     const Region* FindRegion(uintptr_t address) const;
-    uintptr_t ChooseFreeVa(size_t size) const;
+    // Returns a free address aligned to alignment (the requested page size),
+    // so a reservation can always be committed at that page size.
+    uintptr_t ChooseFreeVa(size_t size, uint64_t alignment) const;
 
     XMemPhysicalPageStore& store_;
     XMemMetrics& metrics_;
