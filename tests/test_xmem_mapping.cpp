@@ -680,7 +680,8 @@ void TestFailedMapRollsBackBindings() {
 //   a bound frame whose unbind FAILED is not freed at all;
 //   a frame that was never bound is freed exactly once;
 //   a caller-owned frame is never freed here;
-//   no frame is freed twice.
+//   no frame is freed twice, and a PFN that appears twice is decided over the
+//   whole batch, conservatively, so the store never rejects the batch.
 void TestFramesToFree() {
     const auto outcome = [](XMemPfn pfn, bool owned, bool bound, bool unbound) {
         detail::XMemFrameOutcome o;
@@ -724,6 +725,39 @@ void TestFramesToFree() {
     // The shape Map produces: caller-owned frames are never freed here, whatever
     // the unbind did.
     SX_REQUIRE(detail::FramesToFree({outcome(31, false, true, true), outcome(32, false, true, false)}).empty());
+
+    // A PFN that appears more than once in the input. The store rejects a whole
+    // batch that repeats a frame, atomically, and the never-bound frames of the
+    // batch would be lost with it, so the function decides it over the whole
+    // list. Expected values below come from the stated rule, not from the
+    // implementation.
+
+    // Every occurrence may be freed: the PFN comes back once, in its first
+    // position.
+    SX_REQUIRE(detail::FramesToFree({outcome(51, true, false, false),
+                                     outcome(51, true, true, true)}) == (std::vector<XMemPfn>{51}));
+    SX_REQUIRE(detail::FramesToFree({outcome(52, true, true, true),
+                                     outcome(53, true, false, false),
+                                     outcome(52, true, false, false)}) == (std::vector<XMemPfn>{52, 53}));
+
+    // One occurrence says "keep allocated": the conservative answer wins and the
+    // PFN is not returned at all, not even from the occurrence that allowed it.
+    SX_REQUIRE(detail::FramesToFree({outcome(54, true, true, true),
+                                     outcome(54, true, true, false)}).empty());
+    SX_REQUIRE(detail::FramesToFree({outcome(55, true, false, false),
+                                     outcome(55, true, true, false),
+                                     outcome(56, true, false, false)}) == (std::vector<XMemPfn>{56}));
+
+    // A caller-owned occurrence is a "keep allocated" as well, so it vetoes the
+    // PFN for the whole batch.
+    SX_REQUIRE(detail::FramesToFree({outcome(57, true, true, true),
+                                     outcome(57, false, true, false)}).empty());
+
+    // Input order is kept for the returned entries.
+    SX_REQUIRE(detail::FramesToFree({outcome(59, true, false, false),
+                                     outcome(58, true, false, false),
+                                     outcome(59, true, true, true),
+                                     outcome(58, true, true, true)}) == (std::vector<XMemPfn>{59, 58}));
 
     // Exhaustive over three allocator-owned frames, every combination of bound
     // and unbound, compared against a list built from the rule stated above.
@@ -842,6 +876,40 @@ void TestReservationModesAndCopyFallback() {
     SX_REQUIRE(allocator.Release(hinted, kXMemPageBytes).ok());
     SX_REQUIRE(allocator.Release(arena, kXMemPageBytes).ok());
     SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// The destructor tears the page views and their reservations down before it
+// returns the owned frames to the store, so the store never holds a frame whose
+// view is still mapped. What a test can observe of that is the frame count: every
+// allocator-owned frame is back in the store once the allocator is gone, in one
+// batch the store accepted, and a caller-owned frame is still the caller's. A
+// batch that repeated a frame would have been rejected as a whole, which is why
+// the count is checked and not only the calls.
+void TestDestructorReturnsOwnedFrames() {
+    XMemPhysicalPageStore store;
+    XMemMetrics metrics;
+    const size_t baseline = store.UsedPageCount();
+
+    std::vector<XMemPfn> caller_frames;
+    SX_REQUIRE(store.AllocatePages(1, caller_frames).ok());
+
+    {
+        XMemVirtualAllocator allocator(store, metrics);
+        void* committed = nullptr;
+        SX_REQUIRE(allocator.Reserve(nullptr, 2 * kXMemPageBytes, XMemPageSize::Page64KB, &committed).ok());
+        SX_REQUIRE(allocator.Commit(committed, 2 * kXMemPageBytes, XMemPageSize::Page64KB).ok());
+        void* mapped = nullptr;
+        SX_REQUIRE(allocator.Reserve(nullptr, kXMemPageBytes, XMemPageSize::Page64KB, &mapped).ok());
+        SX_REQUIRE(allocator.Map(mapped, caller_frames).ok());
+        SX_REQUIRE(store.UsedPageCount() == baseline + 3);
+    }
+
+    // The two frames Commit allocated are back in the store, exactly once each.
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+    // The frame Map bound is still the caller's to free.
+    SX_REQUIRE(store.IsAllocated(caller_frames[0]));
+    SX_REQUIRE(store.FreePages(caller_frames).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline);
 }
 
 void TestMetricsFrames() {
@@ -1043,6 +1111,7 @@ int main(int argc, char** argv) {
         {"frames-to-free", TestFramesToFree},
         {"hintless-2mb-reservation", TestHintless2MBReservationIsCommittable},
         {"reservation-modes", TestReservationModesAndCopyFallback},
+        {"destructor-teardown", TestDestructorReturnsOwnedFrames},
         {"metrics-frames", TestMetricsFrames},
         {"heap-plan-selection", TestHeapPlanSelection},
         {"runtime-selftest", TestRuntimeSelfTest},
