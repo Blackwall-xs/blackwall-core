@@ -103,20 +103,32 @@ public:
 
     // Allocates page_count individual 64 KiB frames. PFNs are not guaranteed
     // contiguous. A request of a full cluster (32 pages) is placed in one
-    // 2 MiB cluster.
+    // 2 MiB cluster when a whole cluster is free.
+    //
+    // Every frame the store reports as free can be handed out: the call
+    // succeeds if and only if page_count does not exceed FreePageCount().
     Status AllocatePages(size_t page_count, std::vector<XMemPfn>& out_pfns);
 
     // Allocates exactly one 2 MiB cluster (32 contiguous PFNs).
     Status AllocateCluster(std::vector<XMemPfn>& out_pfns);
 
+    // Frees each PFN exactly once. A PFN that is out of range, not allocated
+    // or repeated inside the same call is rejected and nothing is freed.
     Status FreePages(const std::vector<XMemPfn>& pfns);
 
     bool IsAllocated(XMemPfn pfn) const;
     bool IsClusterAligned(XMemPfn pfn) const;
 
     // Platform section handle for the cluster that holds pfn. Created on
-    // first use. Used by the exact-host-VA mapping path.
+    // first use. Used by the exact-host-VA mapping path. The handle is only
+    // valid until the cluster is released, so a caller that uses it has to
+    // keep the cluster allocated, or go through MapPageAtIdentity().
     void* ClusterSection(XMemPfn pfn);
+
+    // Maps the 64 KiB frame of pfn at the exact identity address on the
+    // exact-host-VA path. The store lock is held for the whole call so the
+    // cluster backing store cannot be released under the mapping call.
+    Status MapPageAtIdentity(XMemPfn pfn, void* address);
 
     Status CopyPageFromStore(XMemPfn pfn, void* dst, size_t bytes);
     Status CopyPageToStore(XMemPfn pfn, const void* src, size_t bytes);
@@ -133,6 +145,8 @@ private:
     };
 
     Status CopyToFromStore(bool to_store, XMemPfn pfn, void* buffer, size_t bytes);
+    void* EnsureSectionLocked(size_t cluster);
+    void ReleaseSectionLocked(size_t cluster);
 
     mutable std::mutex mutex_;
     size_t capacity_pages_ = 0;
@@ -153,27 +167,43 @@ public:
     XMemVirtualAllocator(const XMemVirtualAllocator&) = delete;
     XMemVirtualAllocator& operator=(const XMemVirtualAllocator&) = delete;
 
-    // Reserves a range. With a non-null hint the reservation is made exactly
-    // at that address or the call fails. Returns the game/host address.
+    // Reserves a range. With a non-null hint the reservation is placed at
+    // exactly that address or the call fails; the hint itself must already be
+    // aligned to the range alignment (64 KiB, or 2 MiB for Page2MB), else the
+    // call fails with InvalidArgument and *out_va stays null. The address is
+    // never rounded, shifted or moved. Returns the game/host address.
     Status Reserve(void* hint, size_t size, XMemPageSize page_size, void** out_va);
 
-    // Allocates PFNs for the range and maps them at the same address.
+    // Allocates PFNs for the range and maps them at the same address. The
+    // frames belong to the allocator: they return to the page store when the
+    // binding goes away through Unmap, Decommit or Release.
     Status Commit(void* va, size_t size, XMemPageSize page_size);
 
-    // Releases the committed pages but keeps the reservation.
+    // Releases the pages of the range but keeps the reservation. The range
+    // must lie inside the reservation that contains va, exactly like Commit.
+    // Frames allocated by Commit return to the page store; frames bound by
+    // Map stay allocated and remain the caller's to free.
     Status Decommit(void* va, size_t size);
 
-    // Releases the reservation and every page under it.
+    // Releases the whole reservation that contains va and every page under
+    // it. size is accepted for symmetry with Decommit but does not select a
+    // sub-range: the reservation is always released as a whole. Frames
+    // allocated by Commit return to the page store.
     Status Release(void* va, size_t size);
 
     // Maps a list of PFNs into a reserved range, one PFN per 64 KiB page.
+    // The caller keeps ownership of the frames. A PFN may be bound at most
+    // once: a PFN that is already bound at any address is refused.
     Status Map(void* va, const std::vector<XMemPfn>& pfns);
 
-    // Maps one PFN per virtual page, each address 64 KiB aligned.
+    // Maps one PFN per virtual page, each address 64 KiB aligned. The same
+    // at-most-once rule applies per PFN.
     Status MapScatter(const std::vector<std::pair<void*, XMemPfn>>& entries);
 
     // Unmaps pages. On the exact path the page views are preserved as
-    // placeholders so the address can be mapped again.
+    // placeholders so the address can be mapped again. Frames allocated by
+    // Commit return to the page store here as well; frames bound by Map stay
+    // with the caller.
     Status Unmap(void* va, size_t size);
 
     // True when the platform can place a section view at the exact requested
@@ -189,18 +219,24 @@ private:
         uintptr_t base = 0;
         size_t size = 0;
         XMemPageSize page_size = XMemPageSize::Page64KB;
-        size_t committed_bytes = 0;
         bool exact = false;  // page-sized placeholders on the exact path
     };
 
     struct Binding {
         XMemPfn pfn = kXMemInvalidPfn;
         bool exact_view = false;  // mapped at the address with MapViewOfFile3
+        bool owned = false;       // frame came from Commit and returns to the store
     };
 
     Status AllocateForPageSize(size_t pages, XMemPageSize page_size, std::vector<XMemPfn>& out);
-    Status BindPage(uintptr_t address, XMemPfn pfn, bool exact);
-    Status UnbindPage(uintptr_t address, bool drop_pages);
+    Status BindPage(uintptr_t address, XMemPfn pfn, bool exact, bool owned);
+    // Unbinds a page. Frames owned by the allocator are appended to released
+    // instead of being freed here, so a caller can free them in one call. The
+    // binding is only dropped when the call succeeds.
+    Status UnbindPage(uintptr_t address, std::vector<XMemPfn>& released);
+    // Drops a binding without touching the platform pages. Used by teardown
+    // paths that have already given up on the address.
+    void ForgetBinding(uintptr_t address, std::vector<XMemPfn>& released);
     const Region* FindRegion(uintptr_t address) const;
     uintptr_t ChooseFreeVa(size_t size) const;
 
@@ -209,6 +245,8 @@ private:
     mutable std::mutex mutex_;
     std::map<uintptr_t, Region> regions_;
     std::map<uintptr_t, Binding> pages_;
+    // Inverse of pages_ over the PFN: a frame is bound at most once.
+    std::map<XMemPfn, uintptr_t> pfn_owners_;
     uintptr_t next_va_ = 0x0000010000000000ull;
 };
 

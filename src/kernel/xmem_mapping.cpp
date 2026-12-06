@@ -1,6 +1,7 @@
 #include "blackwall/kernel/xmem_mapping.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,12 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+
+// Linux gained MAP_FIXED_NOREPLACE in 4.17; older headers do not define it.
+// The value is the same on every architecture that supports the flag.
+#if !defined(MAP_FIXED_NOREPLACE) && defined(__linux__)
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
 #endif
 
 namespace blackwall {
@@ -26,12 +33,26 @@ namespace {
 
 constexpr uint64_t kGranularity = kXMemPageBytes;
 
-uint64_t AlignUp(uint64_t value, uint64_t alignment) {
-    return (value + alignment - 1) & ~(alignment - 1);
+// Rounds a size up to alignment. Returns false instead of wrapping below the
+// requested size when value is close to the top of the address space.
+bool AlignUpChecked(uint64_t value, uint64_t alignment, uint64_t& out) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        return false;
+    }
+    const uint64_t add = alignment - 1;
+    if (value > std::numeric_limits<uint64_t>::max() - add) {
+        return false;
+    }
+    out = (value + add) & ~add;
+    return true;
 }
 
 uintptr_t AlignUpPtr(uintptr_t value, uint64_t alignment) {
-    return static_cast<uintptr_t>(AlignUp(static_cast<uint64_t>(value), alignment));
+    uint64_t aligned = 0;
+    if (!AlignUpChecked(static_cast<uint64_t>(value), alignment, aligned)) {
+        return value;
+    }
+    return static_cast<uintptr_t>(aligned);
 }
 
 uint64_t NowNs() {
@@ -199,24 +220,26 @@ void XMemMetrics::Reset() {
 XMemPhysicalPageStore::XMemPhysicalPageStore(uint64_t capacity_bytes) {
     const uint64_t minimum = static_cast<uint64_t>(kXMemClusterPages) * kXMemPageBytes;
     const uint64_t bytes = std::max(capacity_bytes, minimum);
-    cluster_count_ = static_cast<size_t>(AlignUp(bytes, kXMemClusterBytes) / kXMemClusterBytes);
+    uint64_t rounded = 0;
+    if (!AlignUpChecked(bytes, kXMemClusterBytes, rounded)) {
+        rounded = 0;
+    }
+    cluster_count_ = static_cast<size_t>(rounded / kXMemClusterBytes);
+    if (cluster_count_ == 0) {
+        cluster_count_ = 1;  // an unrepresentable capacity still gets one cluster
+    }
     capacity_pages_ = cluster_count_ * kXMemClusterPages;
     clusters_.resize(cluster_count_);
-    // PFN 0 is the invalid frame and is never handed out.
+    // PFN 0 is the invalid frame and is never handed out. Every other frame of
+    // cluster 0 is allocatable, so the advertised capacity and the reachable
+    // frames are the same set.
     clusters_[0].used_mask = 1u;
     used_pages_ = 1;
 }
 
 XMemPhysicalPageStore::~XMemPhysicalPageStore() {
-    for (auto& cluster : clusters_) {
-        if (cluster.section) {
-#if defined(_WIN32)
-            CloseHandle(static_cast<HANDLE>(cluster.section));
-#else
-            std::free(cluster.section);
-#endif
-            cluster.section = nullptr;
-        }
+    for (size_t cluster = 0; cluster < clusters_.size(); ++cluster) {
+        ReleaseSectionLocked(cluster);
     }
 }
 
@@ -258,13 +281,19 @@ Status XMemPhysicalPageStore::AllocatePages(size_t page_count, std::vector<XMemP
         return Status::Error(StatusCode::InvalidArgument, "Page count must be > 0");
     }
     if (page_count == kXMemClusterPages) {
-        return AllocateCluster(out_pfns);
+        // Prefer one contiguous 2 MiB cluster, but fall back to individual
+        // frames so every frame the store reports free can be handed out.
+        const Status clustered = AllocateCluster(out_pfns);
+        if (clustered.ok()) {
+            return clustered;
+        }
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     out_pfns.reserve(page_count);
-    // Prefer partially used clusters so small allocations do not spread.
-    for (size_t cluster = 1; cluster < cluster_count_ && out_pfns.size() < page_count; ++cluster) {
+    // Cluster 0 is allocatable apart from PFN 0, the invalid frame, so the
+    // advertised free count and the reachable frames are the same set.
+    for (size_t cluster = 0; cluster < cluster_count_ && out_pfns.size() < page_count; ++cluster) {
         uint32_t mask = clusters_[cluster].used_mask;
         if (mask == 0 || mask == 0xFFFFFFFFu) {
             continue;
@@ -279,7 +308,7 @@ Status XMemPhysicalPageStore::AllocatePages(size_t page_count, std::vector<XMemP
             }
         }
     }
-    for (size_t cluster = 1; cluster < cluster_count_ && out_pfns.size() < page_count; ++cluster) {
+    for (size_t cluster = 0; cluster < cluster_count_ && out_pfns.size() < page_count; ++cluster) {
         if (clusters_[cluster].used_mask != 0) {
             continue;
         }
@@ -306,38 +335,44 @@ Status XMemPhysicalPageStore::AllocatePages(size_t page_count, std::vector<XMemP
 
 Status XMemPhysicalPageStore::FreePages(const std::vector<XMemPfn>& pfns) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // Validate and clear in one pass so a repeated PFN is caught by the same
+    // check as an unallocated one: the first clear makes the second lookup
+    // fail. Nothing is counted or freed until every PFN is known good, and a
+    // rejected call puts the cleared bits back.
+    std::vector<XMemPfn> cleared;
+    cleared.reserve(pfns.size());
     for (XMemPfn pfn : pfns) {
         if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
+            for (XMemPfn done : cleared) {
+                clusters_[done / kXMemClusterPages].used_mask |= 1u << (done % kXMemClusterPages);
+            }
             return Status::Error(StatusCode::InvalidArgument, "PFN is outside the page store");
         }
         const size_t cluster = pfn / kXMemClusterPages;
         const uint32_t bit = 1u << (pfn % kXMemClusterPages);
         if ((clusters_[cluster].used_mask & bit) == 0) {
-            return Status::Error(StatusCode::InvalidArgument, "PFN is not allocated");
+            for (XMemPfn done : cleared) {
+                clusters_[done / kXMemClusterPages].used_mask |= 1u << (done % kXMemClusterPages);
+            }
+            return Status::Error(StatusCode::InvalidArgument, "PFN is not allocated or is repeated in this call");
         }
+        clusters_[cluster].used_mask &= ~bit;
+        cleared.push_back(pfn);
     }
-    for (XMemPfn pfn : pfns) {
+    used_pages_ -= cleared.size();
+    for (XMemPfn pfn : cleared) {
         const size_t cluster = pfn / kXMemClusterPages;
-        clusters_[cluster].used_mask &= ~(1u << (pfn % kXMemClusterPages));
-        --used_pages_;
-        if (clusters_[cluster].used_mask == 0 && clusters_[cluster].section) {
-#if defined(_WIN32)
-            CloseHandle(static_cast<HANDLE>(clusters_[cluster].section));
-#else
-            std::free(clusters_[cluster].section);
-#endif
-            clusters_[cluster].section = nullptr;
+        if (clusters_[cluster].used_mask == 0) {
+            ReleaseSectionLocked(cluster);
         }
     }
     return Status::Ok();
 }
 
-void* XMemPhysicalPageStore::ClusterSection(XMemPfn pfn) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
+void* XMemPhysicalPageStore::EnsureSectionLocked(size_t cluster) {
+    if (cluster >= clusters_.size()) {
         return nullptr;
     }
-    const size_t cluster = pfn / kXMemClusterPages;
     if (clusters_[cluster].section) {
         return clusters_[cluster].section;
     }
@@ -360,18 +395,67 @@ void* XMemPhysicalPageStore::ClusterSection(XMemPfn pfn) {
     return clusters_[cluster].section;
 }
 
+void XMemPhysicalPageStore::ReleaseSectionLocked(size_t cluster) {
+    if (cluster >= clusters_.size() || !clusters_[cluster].section) {
+        return;
+    }
+#if defined(_WIN32)
+    CloseHandle(static_cast<HANDLE>(clusters_[cluster].section));
+#else
+    std::free(clusters_[cluster].section);
+#endif
+    clusters_[cluster].section = nullptr;
+}
+
+void* XMemPhysicalPageStore::ClusterSection(XMemPfn pfn) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
+        return nullptr;
+    }
+    return EnsureSectionLocked(pfn / kXMemClusterPages);
+}
+
+Status XMemPhysicalPageStore::MapPageAtIdentity(XMemPfn pfn, void* address) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
+        return Status::Error(StatusCode::InvalidArgument, "PFN is outside the page store");
+    }
+    void* section = EnsureSectionLocked(pfn / kXMemClusterPages);
+    if (!section) {
+        return Status::Error(StatusCode::OutOfMemory, "Physical page section is unavailable");
+    }
+    const uint64_t offset = static_cast<uint64_t>(pfn % kXMemClusterPages) * kXMemPageBytes;
+    void* view = MappingApi().map_view3(static_cast<HANDLE>(section), GetCurrentProcess(), address, offset,
+                                        kXMemPageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+    if (view != address) {
+        return Status::Error(StatusCode::DeviceError, "MapViewOfFile3 failed at the identity address");
+    }
+    return Status::Ok();
+#else
+    (void)pfn;
+    (void)address;
+    return Status::Error(StatusCode::NotImplemented, "Exact identity mapping needs Windows");
+#endif
+}
+
 Status XMemPhysicalPageStore::CopyToFromStore(bool to_store, XMemPfn pfn, void* buffer, size_t bytes) {
+    // The store lock is held for the whole copy: the cluster backing store
+    // cannot be released while a thread is still reading or writing it, and a
+    // concurrent FreePages of the last page of the cluster waits until the
+    // copy is done.
+    std::lock_guard<std::mutex> lock(mutex_);
     if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
         return Status::Error(StatusCode::InvalidArgument, "PFN is outside the page store");
     }
     if (bytes > kXMemPageBytes) {
         return Status::Error(StatusCode::InvalidArgument, "A page copy cannot cross a 64 KB frame");
     }
-    void* section = ClusterSection(pfn);
+    const size_t cluster = pfn / kXMemClusterPages;
+    void* section = EnsureSectionLocked(cluster);
     if (!section) {
         return Status::Error(StatusCode::OutOfMemory, "Physical page store backing is unavailable");
     }
-    const size_t cluster = pfn / kXMemClusterPages;
     const size_t page_in_cluster = pfn % kXMemClusterPages;
     const size_t offset = page_in_cluster * kXMemPageBytes;
 #if defined(_WIN32)
@@ -389,7 +473,7 @@ Status XMemPhysicalPageStore::CopyToFromStore(bool to_store, XMemPfn pfn, void* 
     }
     UnmapViewOfFile(view);
 #else
-    auto* base = static_cast<uint8_t*>(clusters_[cluster].section);
+    auto* base = static_cast<uint8_t*>(section);
     if (to_store) {
         std::memcpy(base + offset, buffer, bytes);
     } else {
@@ -430,16 +514,31 @@ XMemVirtualAllocator::XMemVirtualAllocator(XMemPhysicalPageStore& store, XMemMet
     : store_(store), metrics_(metrics) {}
 
 XMemVirtualAllocator::~XMemVirtualAllocator() {
-    std::vector<uintptr_t> bases;
-    for (const auto& [base, region] : regions_) {
-        (void)region;
-        bases.push_back(base);
+    // Return every frame the allocator owns before the store goes away, and
+    // drop the page views before their reservations are released: a section
+    // view left in place would survive the release of the placeholder under
+    // it and leak that part of the address space.
+    std::vector<XMemPfn> released;
+    for (const auto& entry : pages_) {
+        if (entry.second.owned) {
+            released.push_back(entry.second.pfn);
+        }
     }
-    for (uintptr_t base : bases) {
-        const size_t size = regions_[base].size;
-        const bool exact = regions_[base].exact;
+    const Status freed = store_.FreePages(released);
+    (void)freed;
+
+    for (const auto& entry : regions_) {
+        const uintptr_t base = entry.second.base;
+        const size_t size = entry.second.size;
+        const bool exact = entry.second.exact;
 #if defined(_WIN32)
         if (exact) {
+            for (const auto& page : pages_) {
+                if (page.first >= base && page.first < base + size && page.second.exact_view) {
+                    MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(page.first),
+                                             MEM_PRESERVE_PLACEHOLDER);
+                }
+            }
             for (uintptr_t p = base; p < base + size; p += kGranularity) {
                 ReleasePlaceholder(p);
             }
@@ -451,8 +550,9 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         munmap(reinterpret_cast<void*>(base), size);
 #endif
     }
-    regions_.clear();
     pages_.clear();
+    pfn_owners_.clear();
+    regions_.clear();
 }
 
 bool XMemVirtualAllocator::ExactHostVaSupported() noexcept {
@@ -503,8 +603,27 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
     }
     *out_va = nullptr;
     const uint64_t alignment = std::max<uint64_t>(kGranularity, static_cast<uint64_t>(page_size));
-    const size_t aligned_size = static_cast<size_t>(AlignUp(size, alignment));
+    uint64_t aligned = 0;
+    if (!AlignUpChecked(static_cast<uint64_t>(size), alignment, aligned)) {
+        return Status::Error(StatusCode::InvalidArgument, "Reserve size overflows the address space");
+    }
+    const size_t aligned_size = static_cast<size_t>(aligned);
     const bool exact = ExactHostVaSupported();
+
+    if (hint) {
+        const uintptr_t requested = reinterpret_cast<uintptr_t>(hint);
+        // A hint is a request for that exact address. Rounding it up would
+        // hand the title a different address than the one it asked for, so
+        // an unaligned hint is refused here and never shifted.
+        if (requested % alignment != 0) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "Reservation hint is not aligned to the page size");
+        }
+        if (requested > std::numeric_limits<uintptr_t>::max() - aligned_size) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "Reservation hint plus size overflows the address space");
+        }
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     ScopedOpTimer timer(metrics_, XMemPageOp::Reserve);
@@ -512,7 +631,7 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
     for (int attempt = 0; attempt < 8; ++attempt) {
         uintptr_t base = 0;
         if (hint) {
-            base = AlignUpPtr(reinterpret_cast<uintptr_t>(hint), alignment);
+            base = reinterpret_cast<uintptr_t>(hint);
             for (const auto& [other_base, region] : regions_) {
                 if (base < other_base + region.size && other_base < base + aligned_size) {
                     return Status::Error(StatusCode::InvalidArgument, "Reservation overlaps an existing range");
@@ -541,10 +660,13 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
             void* got = VirtualAlloc(reinterpret_cast<void*>(base), aligned_size, MEM_RESERVE, PAGE_NOACCESS);
             ok = got != nullptr && reinterpret_cast<uintptr_t>(got) == base;
 #else
+            // MAP_FIXED_NOREPLACE places the mapping at base or fails with
+            // EEXIST when the range is already in use; without a hint the
+            // address is not advisory, so the copy fallback can rely on it.
             void* got = mmap(reinterpret_cast<void*>(base), aligned_size, PROT_NONE,
                              MAP_PRIVATE | MAP_ANONYMOUS
 #if defined(MAP_FIXED_NOREPLACE)
-                                 | (hint ? MAP_FIXED_NOREPLACE : 0)
+                                 | MAP_FIXED_NOREPLACE
 #endif
                              ,
                              -1, 0);
@@ -578,26 +700,23 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
     return Status::Error(StatusCode::OutOfMemory, "Could not reserve an identity range");
 }
 
-Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact) {
+Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact, bool owned) {
     if (!store_.IsAllocated(pfn)) {
         return Status::Error(StatusCode::InvalidArgument, "PFN is not allocated");
     }
+    if (pfn_owners_.find(pfn) != pfn_owners_.end()) {
+        // One frame, one binding: a second binding would make the first
+        // Unmap or Decommit free a frame that is still live elsewhere.
+        return Status::Error(StatusCode::InvalidArgument, "PFN is already bound at another address");
+    }
+    if (pages_.find(address) != pages_.end()) {
+        return Status::Error(StatusCode::InvalidArgument, "Address is already mapped");
+    }
     if (exact) {
-#if defined(_WIN32)
-        void* section = store_.ClusterSection(pfn);
-        if (!section) {
-            return Status::Error(StatusCode::OutOfMemory, "Physical page section is unavailable");
+        const Status mapped = store_.MapPageAtIdentity(pfn, reinterpret_cast<void*>(address));
+        if (!mapped.ok()) {
+            return mapped;
         }
-        const uint64_t offset = static_cast<uint64_t>(pfn % kXMemClusterPages) * kXMemPageBytes;
-        void* view = MappingApi().map_view3(static_cast<HANDLE>(section), GetCurrentProcess(),
-                                            reinterpret_cast<void*>(address), offset, kXMemPageBytes,
-                                            MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
-        if (view != reinterpret_cast<void*>(address)) {
-            return Status::Error(StatusCode::DeviceError, "MapViewOfFile3 failed at the identity address");
-        }
-#else
-        return Status::Error(StatusCode::NotImplemented, "Exact identity mapping needs Windows");
-#endif
     } else {
         // Fallback: commit a private page at the exact address and copy the
         // frame in. The address is still identical to the game VA.
@@ -617,6 +736,14 @@ Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact
 #endif
         const Status copied = store_.CopyPageFromStore(pfn, reinterpret_cast<void*>(address), kXMemPageBytes);
         if (!copied.ok()) {
+            // The page was committed for this binding only: give it back so a
+            // failed bind does not leak a committed page.
+#if defined(_WIN32)
+            VirtualFree(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_DECOMMIT);
+#else
+            mmap(reinterpret_cast<void*>(address), kXMemPageBytes, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+#endif
             return copied;
         }
         metrics_.RecordCopiedBytes(kXMemPageBytes);
@@ -624,17 +751,19 @@ Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact
     Binding binding{};
     binding.pfn = pfn;
     binding.exact_view = exact;
+    binding.owned = owned;
     pages_[address] = binding;
+    pfn_owners_[pfn] = address;
     return Status::Ok();
 }
 
-Status XMemVirtualAllocator::UnbindPage(uintptr_t address, bool drop_pages) {
-    (void)drop_pages;
+Status XMemVirtualAllocator::UnbindPage(uintptr_t address, std::vector<XMemPfn>& released) {
     auto it = pages_.find(address);
     if (it == pages_.end()) {
         return Status::Error(StatusCode::NotFound, "The address is not mapped");
     }
-    if (it->second.exact_view) {
+    const Binding binding = it->second;
+    if (binding.exact_view) {
 #if defined(_WIN32)
         if (!MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(address),
                                       MEM_PRESERVE_PLACEHOLDER)) {
@@ -644,7 +773,10 @@ Status XMemVirtualAllocator::UnbindPage(uintptr_t address, bool drop_pages) {
         return Status::Error(StatusCode::NotImplemented, "Exact identity mapping needs Windows");
 #endif
     } else {
-        const Status copied = store_.CopyPageToStore(it->second.pfn, reinterpret_cast<void*>(address), kXMemPageBytes);
+        // Copy the frame back before the private page goes away. On failure the
+        // binding and the page stay in place, so the caller can retry and the
+        // frame is never orphaned.
+        const Status copied = store_.CopyPageToStore(binding.pfn, reinterpret_cast<void*>(address), kXMemPageBytes);
         if (!copied.ok()) {
             return copied;
         }
@@ -656,8 +788,35 @@ Status XMemVirtualAllocator::UnbindPage(uintptr_t address, bool drop_pages) {
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 #endif
     }
+    if (binding.owned) {
+        released.push_back(binding.pfn);
+    }
     pages_.erase(it);
+    pfn_owners_.erase(binding.pfn);
     return Status::Ok();
+}
+
+void XMemVirtualAllocator::ForgetBinding(uintptr_t address, std::vector<XMemPfn>& released) {
+    auto it = pages_.find(address);
+    if (it == pages_.end()) {
+        return;
+    }
+    const Binding binding = it->second;
+#if defined(_WIN32)
+    // Best effort: the reservation is being torn down, so the view has to go
+    // even when the unbind above failed.
+    if (binding.exact_view) {
+        MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(address),
+                                 MEM_PRESERVE_PLACEHOLDER);
+    } else {
+        VirtualFree(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_DECOMMIT);
+    }
+#endif
+    if (binding.owned) {
+        released.push_back(binding.pfn);
+    }
+    pfn_owners_.erase(binding.pfn);
+    pages_.erase(it);
 }
 
 Status XMemVirtualAllocator::AllocateForPageSize(size_t pages, XMemPageSize page_size,
@@ -694,8 +853,13 @@ Status XMemVirtualAllocator::Commit(void* va, size_t size, XMemPageSize page_siz
         return Status::Error(StatusCode::NotFound, "Commit address is not reserved");
     }
     const uint64_t alignment = std::max<uint64_t>(kGranularity, static_cast<uint64_t>(page_size));
-    const size_t aligned_size = static_cast<size_t>(AlignUp(size, alignment));
-    if (address % alignment != 0 || address + aligned_size > region->base + region->size) {
+    uint64_t aligned = 0;
+    if (!AlignUpChecked(static_cast<uint64_t>(size), alignment, aligned)) {
+        return Status::Error(StatusCode::InvalidArgument, "Commit size overflows the address space");
+    }
+    const size_t aligned_size = static_cast<size_t>(aligned);
+    const uintptr_t offset = address - region->base;
+    if (address % alignment != 0 || offset > region->size || aligned_size > region->size - offset) {
         return Status::Error(StatusCode::InvalidArgument, "Commit range is not aligned or is outside the reservation");
     }
     const size_t pages = aligned_size / kXMemPageBytes;
@@ -711,18 +875,19 @@ Status XMemVirtualAllocator::Commit(void* va, size_t size, XMemPageSize page_siz
         return allocated;
     }
     const bool exact = region->exact;
+    std::vector<XMemPfn> released;
     for (size_t i = 0; i < pages; ++i) {
-        const Status bound = BindPage(address + i * kXMemPageBytes, pfns[i], exact);
+        const Status bound = BindPage(address + i * kXMemPageBytes, pfns[i], exact, true);
         if (!bound.ok()) {
             for (size_t j = 0; j < i; ++j) {
-                UnbindPage(address + j * kXMemPageBytes, false);
+                UnbindPage(address + j * kXMemPageBytes, released);
             }
+            // Everything allocated here goes back, including the frames the
+            // rollback just unbound.
             store_.FreePages(pfns);
             return bound;
         }
     }
-    auto region_it = regions_.find(region->base);
-    region_it->second.committed_bytes += aligned_size;
     return Status::Ok();
 }
 
@@ -738,19 +903,24 @@ Status XMemVirtualAllocator::Map(void* va, const std::vector<XMemPfn>& pfns) {
     if (!region) {
         return Status::Error(StatusCode::NotFound, "Map address is not reserved");
     }
-    if (address % kXMemPageBytes != 0 || address + pfns.size() * kXMemPageBytes > region->base + region->size) {
-        return Status::Error(StatusCode::InvalidArgument, "Map range is not aligned or is outside the reservation");
+    if (address % kXMemPageBytes != 0) {
+        return Status::Error(StatusCode::InvalidArgument, "Map address is not 64 KB aligned");
+    }
+    const uintptr_t offset = address - region->base;
+    if (offset > region->size || pfns.size() * kXMemPageBytes > region->size - offset) {
+        return Status::Error(StatusCode::InvalidArgument, "Map range is outside the reservation");
     }
     for (size_t i = 0; i < pfns.size(); ++i) {
         if (pages_.find(address + i * kXMemPageBytes) != pages_.end()) {
             return Status::Error(StatusCode::InvalidArgument, "Map range is already mapped");
         }
     }
+    std::vector<XMemPfn> released;
     for (size_t i = 0; i < pfns.size(); ++i) {
-        const Status bound = BindPage(address + i * kXMemPageBytes, pfns[i], region->exact);
+        const Status bound = BindPage(address + i * kXMemPageBytes, pfns[i], region->exact, false);
         if (!bound.ok()) {
             for (size_t j = 0; j < i; ++j) {
-                UnbindPage(address + j * kXMemPageBytes, false);
+                UnbindPage(address + j * kXMemPageBytes, released);
             }
             return bound;
         }
@@ -764,19 +934,35 @@ Status XMemVirtualAllocator::MapScatter(const std::vector<std::pair<void*, XMemP
     }
     std::lock_guard<std::mutex> lock(mutex_);
     ScopedOpTimer timer(metrics_, XMemPageOp::Scatter);
-    for (size_t i = 0; i < entries.size(); ++i) {
-        const uintptr_t address = reinterpret_cast<uintptr_t>(entries[i].first);
-        if (address % kXMemPageBytes != 0 || !FindRegion(address)) {
+
+    // Validate the whole request before anything is mapped, so a rejected
+    // scatter leaves no bindings behind. A PFN that appears twice is caught by
+    // the same check as a PFN that is already bound elsewhere.
+    std::vector<uintptr_t> addresses;
+    addresses.reserve(entries.size());
+    for (const auto& entry : entries) {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(entry.first);
+        const Region* region = FindRegion(address);
+        if (address % kXMemPageBytes != 0 || !region) {
             return Status::Error(StatusCode::InvalidArgument, "Scatter address is not a reserved page");
         }
         if (pages_.find(address) != pages_.end()) {
             return Status::Error(StatusCode::InvalidArgument, "Scatter address is already mapped");
         }
+        if (std::find(addresses.begin(), addresses.end(), address) != addresses.end()) {
+            return Status::Error(StatusCode::InvalidArgument, "Scatter address appears more than once");
+        }
+        addresses.push_back(address);
+    }
+
+    std::vector<XMemPfn> released;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(entries[i].first);
         const Region* region = FindRegion(address);
-        const Status bound = BindPage(address, entries[i].second, region->exact);
+        const Status bound = BindPage(address, entries[i].second, region->exact, false);
         if (!bound.ok()) {
             for (size_t j = 0; j < i; ++j) {
-                UnbindPage(reinterpret_cast<uintptr_t>(entries[j].first), false);
+                UnbindPage(reinterpret_cast<uintptr_t>(entries[j].first), released);
             }
             return bound;
         }
@@ -792,21 +978,41 @@ Status XMemVirtualAllocator::Unmap(void* va, size_t size) {
     ScopedOpTimer timer(metrics_, XMemPageOp::Unmap);
 
     const uintptr_t address = reinterpret_cast<uintptr_t>(va);
-    const size_t pages = static_cast<size_t>(AlignUp(size, kXMemPageBytes) / kXMemPageBytes);
     if (address % kXMemPageBytes != 0) {
         return Status::Error(StatusCode::InvalidArgument, "Unmap address is not 64 KB aligned");
     }
+    uint64_t aligned = 0;
+    if (!AlignUpChecked(static_cast<uint64_t>(size), kXMemPageBytes, aligned)) {
+        return Status::Error(StatusCode::InvalidArgument, "Unmap size overflows the address space");
+    }
+    const size_t pages = static_cast<size_t>(aligned / kXMemPageBytes);
+    std::vector<XMemPfn> released;
+    Status first_error = Status::Ok();
     bool any = false;
     for (size_t i = 0; i < pages; ++i) {
         const uintptr_t page = address + i * kXMemPageBytes;
         if (pages_.find(page) == pages_.end()) {
             continue;
         }
-        const Status unbound = UnbindPage(page, false);
+        const Status unbound = UnbindPage(page, released);
         if (!unbound.ok()) {
-            return unbound;
+            // Keep unbinding the rest: a frame is never orphaned because the
+            // failed binding is still recorded and still owns its frame.
+            if (first_error.ok()) {
+                first_error = unbound;
+            }
+            continue;
         }
         any = true;
+    }
+    if (!released.empty()) {
+        const Status freed = store_.FreePages(released);
+        if (first_error.ok() && !freed.ok()) {
+            first_error = freed;
+        }
+    }
+    if (!first_error.ok()) {
+        return first_error;
     }
     if (!any) {
         return Status::Error(StatusCode::NotFound, "Unmap range contains no mapped pages");
@@ -822,40 +1028,44 @@ Status XMemVirtualAllocator::Decommit(void* va, size_t size) {
     ScopedOpTimer timer(metrics_, XMemPageOp::Decommit);
 
     const uintptr_t address = reinterpret_cast<uintptr_t>(va);
-    auto region_it = regions_.find(address);
-    if (region_it == regions_.end()) {
-        const Region* region = FindRegion(address);
-        if (!region) {
-            return Status::Error(StatusCode::NotFound, "Decommit address is not reserved");
-        }
-        region_it = regions_.find(region->base);
+    const Region* region = FindRegion(address);
+    if (!region) {
+        return Status::Error(StatusCode::NotFound, "Decommit address is not reserved");
     }
-    const size_t aligned_size = static_cast<size_t>(AlignUp(size, kXMemPageBytes));
-    const size_t pages = aligned_size / kXMemPageBytes;
+    if (address % kXMemPageBytes != 0) {
+        return Status::Error(StatusCode::InvalidArgument, "Decommit address is not 64 KB aligned");
+    }
+    uint64_t aligned = 0;
+    if (!AlignUpChecked(static_cast<uint64_t>(size), kXMemPageBytes, aligned)) {
+        return Status::Error(StatusCode::InvalidArgument, "Decommit size overflows the address space");
+    }
+    // The range has to stay inside this reservation. Reservations can be
+    // packed next to each other, so an unchecked size would unbind and free a
+    // neighbouring reservation's pages.
+    const uintptr_t offset = address - region->base;
+    if (offset > region->size || aligned > region->size - offset) {
+        return Status::Error(StatusCode::InvalidArgument, "Decommit range leaves the reservation");
+    }
+    const size_t pages = static_cast<size_t>(aligned / kXMemPageBytes);
     std::vector<XMemPfn> released;
+    Status first_error = Status::Ok();
     for (size_t i = 0; i < pages; ++i) {
         const uintptr_t page = address + i * kXMemPageBytes;
-        auto it = pages_.find(page);
-        if (it == pages_.end()) {
+        if (pages_.find(page) == pages_.end()) {
             continue;
         }
-        released.push_back(it->second.pfn);
-        const Status unbound = UnbindPage(page, false);
-        if (!unbound.ok()) {
-            return unbound;
+        const Status unbound = UnbindPage(page, released);
+        if (!unbound.ok() && first_error.ok()) {
+            first_error = unbound;
         }
     }
     if (!released.empty()) {
         const Status freed = store_.FreePages(released);
-        if (!freed.ok()) {
-            return freed;
+        if (first_error.ok() && !freed.ok()) {
+            first_error = freed;
         }
     }
-    if (region_it != regions_.end()) {
-        region_it->second.committed_bytes =
-            region_it->second.committed_bytes > aligned_size ? region_it->second.committed_bytes - aligned_size : 0;
-    }
-    return Status::Ok();
+    return first_error;
 }
 
 Status XMemVirtualAllocator::Release(void* va, size_t size) {
@@ -871,25 +1081,30 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
         return Status::Error(StatusCode::NotFound, "Release address is not a reservation base");
     }
     const Region region = region_it->second;
+    // Release always drops the whole reservation, whatever size says; the
+    // argument is accepted for symmetry with Decommit.
     (void)size;
 
     std::vector<XMemPfn> released;
-    for (auto it = pages_.begin(); it != pages_.end();) {
-        if (it->first >= region.base && it->first < region.base + region.size) {
-            released.push_back(it->second.pfn);
-            const Status unbound = UnbindPage(it->first, false);
-            if (!unbound.ok()) {
-                return unbound;
+    Status first_error = Status::Ok();
+    for (auto it = pages_.lower_bound(region.base);
+         it != pages_.end() && it->first < region.base + region.size;) {
+        const uintptr_t page = it->first;
+        const Status unbound = UnbindPage(page, released);
+        if (!unbound.ok()) {
+            // The reservation is going away regardless, so the binding is
+            // dropped and its frame still goes back to the store.
+            if (first_error.ok()) {
+                first_error = unbound;
             }
-            it = pages_.begin();
-            continue;
+            ForgetBinding(page, released);
         }
-        ++it;
+        it = pages_.lower_bound(region.base);
     }
     if (!released.empty()) {
         const Status freed = store_.FreePages(released);
-        if (!freed.ok()) {
-            return freed;
+        if (first_error.ok() && !freed.ok()) {
+            first_error = freed;
         }
     }
 
@@ -905,7 +1120,7 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
     munmap(reinterpret_cast<void*>(region.base), region.size);
 #endif
     regions_.erase(region_it);
-    return Status::Ok();
+    return first_error;
 }
 
 size_t XMemVirtualAllocator::MappedPageCount() const {
