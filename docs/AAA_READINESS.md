@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
-**Updated:** 2026-12-09  
-**Base Branch:** `main` (`e6f7c47`, merge of PR `#58`)  
-**Current Overall Progress:** **68.6%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **42/42** CTest targets passing (`100%`, measured 2026-12-09 on `e6f7c47` merged with `n/rdna2-cfg-structure`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
+**Updated:** 2026-12-06  
+**Base Branch:** `main` (`35eaaf5`, merge of PR `#59`)  
+**Current Overall Progress:** **70.8%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
+**Test Baseline:** **43/43** CTest targets passing (`100%`, measured 2026-12-06 on `35eaaf5` with `n/dxr-gpu-sanitize`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
@@ -30,11 +30,14 @@
 > `41/41` and Phase C from `15%` to `45%`. **B3** (control-flow structuring on
 > `n/rdna2-cfg-structure`, issue `#13`) added the `test_rdna2_cfg` target,
 > taking the baseline from `41/41` to `42/42` and Phase B from `73%` to `83%`.
+> **D4** (GPU-side DXR geometry sanitization on `n/dxr-gpu-sanitize`, issue
+> `#23`) added the `test_dxr_gpu_sanitize` target, taking the baseline from
+> `42/42` to `43/43` and Phase D from `20%` to `35%`.
 > The opcode counts quoted per stage
 > are the figure recorded at that stage; the batch-by-batch list in
 > [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) is the live tracker.
 
-This file is the **single source of truth** for driving Blackwall from its current foundation (`68.6%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`–`#26`) following the protocol below.
+This file is the **single source of truth** for driving Blackwall from its current foundation (`70.8%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`–`#26`) following the protocol below.
 
 ---
 
@@ -45,9 +48,9 @@ This file is the **single source of truth** for driving Blackwall from its curre
 | **Phase A — Non-GPU Runtime & Tier 1/2 Foundation** | **35%** | **100%** | **35.0%** | PE loader, 18 DLL shims, GDK (`XUser`/`XGameSave`/`XAsync`), `XMem`, `DirectStorage`/`GDeflate`/`BCPack`, `XAudio2`/`XMA2`, `GameInput`, 75 HLE hooks, Zen 2 self-patching |
 | **Phase B — RDNA2 → DXIL Shader Lifter Parity** | **25%** | **83%** | **20.8%** | 243 of the 468 GFX10 opcodes the tracker counts (Batches 1A–1G, PRs `#5`–`#10`, `#12`: SMEM, `v_interp_*`, `createHandleFromBinding`, RayQuery, `v_cmpx_*`, `v_dot*`, mesh, `_f64`, `scratch_*` spill), and the control-flow structuring of stage B3 (dominators, natural loops and their nesting, execution-mask data flow) |
 | **Phase C — Live `D3D12.X` Descriptor Heaps & Bindless** | **15%** | **45%** | **6.8%** | Raw 32/64B descriptor & sampler decoders (`coherence.cpp`), live descriptor-heap translation, bindless root signatures, PSO cache |
-| **Phase D — Full Unified-Memory Coherence & GPU Safety** | **15%** | **20%** | **3.0%** | `WriteWatch`/`ShadowBuffers` helpers, per-draw dirty sync, tiled textures, GPU indirect clamping, DXR GPU geometry sanitization |
+| **Phase D — Full Unified-Memory Coherence & GPU Safety** | **15%** | **35%** | **5.3%** | `WriteWatch`/`ShadowBuffers` helpers, per-draw dirty sync, tiled textures, GPU indirect clamping, DXR GPU geometry sanitization |
 | **Phase E — Cross-Platform Vulkan & AAA Title Bring-Up** | **10%** | **30%** | **3.0%** | `VulkanBackend` ABI/resources/descriptors/barriers, live PSO/swapchain test, `Bink 2.2` bitstream, TDR hardening & real-title bring-up |
-| **Total AAA Title Readiness** | **100%** | — | **68.6%** | `sum(Weight * Phase Completion)` |
+| **Total AAA Title Readiness** | **100%** | — | **70.8%** | `sum(Weight * Phase Completion)` |
 
 > **Formula:** When you finish a PR stage, mark its checkbox `[x]`, update its phase's completion percentage and weighted contribution above, recalculate **Total AAA Title Readiness**, and commit those doc updates in the same PR.
 
@@ -75,12 +78,12 @@ This file is the **single source of truth** for driving Blackwall from its curre
 - [ ] **C2 — Live Bindless Tables & Root Signature Remapping ([Issue #18](https://github.com/Blackwall-6/blackwall-core/issues/18), `n/d3d12-bindless-root-sig`):** Translate GPU-written descriptor tables, bindless SRV/UAV/CBV/Sampler heaps, and root parameters before draws/dispatches. *(~40% of Phase C)*
 - [ ] **C3 — PSO & Shader Disk Cache / Warm-Up ([Issue #19](https://github.com/Blackwall-6/blackwall-core/issues/19), `n/d3d12-pipeline-library`):** Implement pipeline library serialization and shader translation disk cache. *(~15% of Phase C)*
 
-### Phase D — Full Unified-Memory Coherence & GPU Safety (15% weight — 20% complete)
+### Phase D — Full Unified-Memory Coherence & GPU Safety (15% weight — 35% complete)
 - [x] **D0 — Coherence Building Blocks & CPU Indirect Clamp (`coherence.cpp`, `d3d12_xs_shim.cpp`):** `WriteWatch` (`MEM_WRITE_WATCH = 0x00200000`), `ShadowBuffers`, and CPU `CmdListExecuteIndirect` clamping verified in `test_tier3_runtime` & `test_d3d12_xs_abi`. *(20% of Phase D)*
 - [ ] **D1 — Per-Draw Shadow Sync ([Issue #20](https://github.com/Blackwall-6/blackwall-core/issues/20), `n/d3d12-shadow-draw-sync`):** Hook `ShadowBuffers` + `WriteWatch` into placed/committed resources, `ExecuteCommandLists` dirty upload, and post-signal GPU readback. *(~30% of Phase D)*
 - [ ] **D2 — Placed & Tiled Texture Coherence ([Issue #21](https://github.com/Blackwall-6/blackwall-core/issues/21), `n/d3d12-tiled-texture-sync`):** Subresource dirty-page sync, console-to-PC texture detiling updates, and tiled/reserved resource coherence. *(~20% of Phase D)*
 - [ ] **D3 — GPU Compute Indirect Clamping ([Issue #22](https://github.com/Blackwall-6/blackwall-core/issues/22), `n/d3d12-gpu-indirect-clamp`):** Dispatch a GPU compute clamping pass for `DEFAULT`-heap (GPU-written) indirect argument buffers in `CmdListExecuteIndirect`. *(~15% of Phase D)*
-- [ ] **D4 — GPU-Side DXR Sanitization & Live BLAS/TLAS ([Issue #23](https://github.com/Blackwall-6/blackwall-core/issues/23), `n/dxr-gpu-sanitize`):** Handle `DEFAULT`-heap geometry buffers (`clamp_ib` / `copy_vb`) in `XboxBvhBuilder` and add a live BLAS/TLAS build/copy/rehydrate test. *(~15% of Phase D)*
+- [x] **D4 — GPU-Side DXR Sanitization & Live BLAS/TLAS ([Issue #23](https://github.com/Blackwall-6/blackwall-core/issues/23), `n/dxr-gpu-sanitize`):** `clamp_ib` and `copy_vb` run as compute dispatches for a geometry the CPU cannot read (`src/shims/xbox_bvh_builder_gpu.h`): the two programs are assembled as DXIL, accepted by `dxil.dll`, and dispatched into `DEFAULT`-heap buffers behind a clean root signature, cached pipeline states, the source/destination transitions and a UAV barrier. `XboxBvhBuilder` picks the GPU form for a geometry it cannot read (`src/shims/xbox_bvh_builder_shim.cpp`), and `test_dxr_gpu_sanitize` reads the results back and walks a live BLAS build, clone, compaction, serialize/deserialize and TLAS build over them on hardware and WARP DXR. *(~15% of Phase D)*
 
 ### Phase E — Cross-Platform Vulkan & AAA Title Bring-Up (10% weight — 30% complete)
 

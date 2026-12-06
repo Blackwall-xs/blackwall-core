@@ -508,6 +508,13 @@ blackwall_enable_warnings(test_shader_heap)
 blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
+# D4: the GPU-side geometry sanitization lives in a header the shim builds with
+# the rest of the builder, and the test builds it too so it can drive the same
+# dispatches against a live device.
+blackwall_add_test(test_dxr_gpu_sanitize tests/test_dxr_gpu_sanitize.cpp)
+target_include_directories(test_dxr_gpu_sanitize PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
+)
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
 target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
