@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
-**Updated:** 2026-12-09  
-**Base Branch:** `main` (`e6f7c47`, merge of PR `#58`)  
-**Current Overall Progress:** **68.6%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **42/42** CTest targets passing (`100%`, measured 2026-12-09 on `e6f7c47` merged with `n/rdna2-cfg-structure`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
+**Updated:** 2026-12-10  
+**Base Branch:** `main` (`35eaaf5`, merge of PR `#59`)  
+**Current Overall Progress:** **74.6%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
+**Test Baseline:** **43/43** CTest targets passing (`100%`, measured 2026-12-10 on `35eaaf5` merged with `n/d3d12-bindless-root-sig`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
@@ -30,11 +30,15 @@
 > `41/41` and Phase C from `15%` to `45%`. **B3** (control-flow structuring on
 > `n/rdna2-cfg-structure`, issue `#13`) added the `test_rdna2_cfg` target,
 > taking the baseline from `41/41` to `42/42` and Phase B from `73%` to `83%`.
+> **C2** (live bindless tables and root signature remapping on
+> `n/d3d12-bindless-root-sig`, issue `#18`) added the
+> `test_d3d12_bindless_root_sig` target, taking the baseline from `42/42` to
+> `43/43` and Phase C from `45%` to `85%`.
 > The opcode counts quoted per stage
 > are the figure recorded at that stage; the batch-by-batch list in
 > [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) is the live tracker.
 
-This file is the **single source of truth** for driving Blackwall from its current foundation (`68.6%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`–`#26`) following the protocol below.
+This file is the **single source of truth** for driving Blackwall from its current foundation (`74.6%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`–`#26`) following the protocol below.
 
 ---
 
@@ -44,10 +48,10 @@ This file is the **single source of truth** for driving Blackwall from its curre
 | :--- | :---: | :---: | :---: | :--- |
 | **Phase A — Non-GPU Runtime & Tier 1/2 Foundation** | **35%** | **100%** | **35.0%** | PE loader, 18 DLL shims, GDK (`XUser`/`XGameSave`/`XAsync`), `XMem`, `DirectStorage`/`GDeflate`/`BCPack`, `XAudio2`/`XMA2`, `GameInput`, 75 HLE hooks, Zen 2 self-patching |
 | **Phase B — RDNA2 → DXIL Shader Lifter Parity** | **25%** | **83%** | **20.8%** | 243 of the 468 GFX10 opcodes the tracker counts (Batches 1A–1G, PRs `#5`–`#10`, `#12`: SMEM, `v_interp_*`, `createHandleFromBinding`, RayQuery, `v_cmpx_*`, `v_dot*`, mesh, `_f64`, `scratch_*` spill), and the control-flow structuring of stage B3 (dominators, natural loops and their nesting, execution-mask data flow) |
-| **Phase C — Live `D3D12.X` Descriptor Heaps & Bindless** | **15%** | **45%** | **6.8%** | Raw 32/64B descriptor & sampler decoders (`coherence.cpp`), live descriptor-heap translation, bindless root signatures, PSO cache |
+| **Phase C — Live `D3D12.X` Descriptor Heaps & Bindless** | **15%** | **85%** | **12.8%** | Raw 32/64B descriptor & sampler decoders (`coherence.cpp`), live descriptor-heap translation, bindless descriptor tables and root signature remapping, PSO cache |
 | **Phase D — Full Unified-Memory Coherence & GPU Safety** | **15%** | **20%** | **3.0%** | `WriteWatch`/`ShadowBuffers` helpers, per-draw dirty sync, tiled textures, GPU indirect clamping, DXR GPU geometry sanitization |
 | **Phase E — Cross-Platform Vulkan & AAA Title Bring-Up** | **10%** | **30%** | **3.0%** | `VulkanBackend` ABI/resources/descriptors/barriers, live PSO/swapchain test, `Bink 2.2` bitstream, TDR hardening & real-title bring-up |
-| **Total AAA Title Readiness** | **100%** | — | **68.6%** | `sum(Weight * Phase Completion)` |
+| **Total AAA Title Readiness** | **100%** | — | **74.6%** | `sum(Weight * Phase Completion)` |
 
 > **Formula:** When you finish a PR stage, mark its checkbox `[x]`, update its phase's completion percentage and weighted contribution above, recalculate **Total AAA Title Readiness**, and commit those doc updates in the same PR.
 
@@ -69,10 +73,10 @@ This file is the **single source of truth** for driving Blackwall from its curre
 - [ ] **B5 — 64-bit Integer Vector & Opcode Tail ([Issue #15](https://github.com/Blackwall-6/blackwall-core/issues/15), `n/rdna2-i64-and-tail`):** `_i64`/`_u64` vector arithmetic/compares, remaining ISA opcodes (~190 gaps, `v_div_*`, `_d16` scratch). *(~6% of Phase B)*
 - [ ] **B6 — Full DXIL Optimizer & Mesh PSV0 Parity ([Issue #16](https://github.com/Blackwall-6/blackwall-core/issues/16), `n/rdna2-dxil-opt-full`):** Expand `dxil::BitcodeModule::Optimize()` and complete mesh primitive-output / PSV0 parity. *(~4% of Phase B)*
 
-### Phase C — Live `D3D12.X` Descriptor Heaps & Bindless Translation (15% weight — 45% complete)
+### Phase C — Live `D3D12.X` Descriptor Heaps & Bindless Translation (15% weight — 85% complete)
 - [x] **C0 — Console Descriptor & Sampler Decoders (`coherence.cpp`):** `DecodeConsoleDescriptor` (32/64B) and `DecodeConsoleSampler` verified in `test_tier3_runtime`. *(15% of Phase C)*
 - [x] **C1 — Wire Console Descriptor Heap Translation ([Issue #17](https://github.com/Blackwall-6/blackwall-core/issues/17), `n/d3d12-descriptor-heap-wire`):** `DecodeConsoleDescriptor` and `DecodeConsoleSampler` are called by `D3D12XboxWriteConsoleDescriptor` / `D3D12XboxWriteConsoleSampler` in `d3d12_xs_shim.cpp` and write the host view or sampler into a live heap; the element arithmetic and constant-buffer limits are `TranslateConsoleBufferView` / `TranslateConsoleConstantBufferView` in `coherence.cpp`, verified in `test_d3d12_console_descriptor`. *(30% of Phase C)*
-- [ ] **C2 — Live Bindless Tables & Root Signature Remapping ([Issue #18](https://github.com/Blackwall-6/blackwall-core/issues/18), `n/d3d12-bindless-root-sig`):** Translate GPU-written descriptor tables, bindless SRV/UAV/CBV/Sampler heaps, and root parameters before draws/dispatches. *(~40% of Phase C)*
+- [x] **C2 — Live Bindless Tables & Root Signature Remapping ([Issue #18](https://github.com/Blackwall-6/blackwall-core/issues/18), `n/d3d12-bindless-root-sig`):** `D3D12XboxPlanBindlessRootSignature` remaps a console root signature onto the host's, keeping the console's slot order and holding every parameter to the host's 64-DWORD budget, root-constant ceiling and register windows; `D3D12XboxCreateBindlessRootSignature` builds the host signature with a descriptor table per bindless parameter. `D3D12XboxStageConsoleDescriptorTable` decodes a table of 32/64-byte console descriptors into a live heap (resolving each address against `D3D12XboxRegisterResourceRange`, so a table entry is a real view), and `D3D12XboxSetRootTable` / `SetRootConstants` / `SetRootDescriptor` bind the console parameters. The bindings are published immediately before `DrawInstanced`, `DrawIndexedInstanced`, `Dispatch` and `ExecuteIndirect` together with the heaps they resolve from, and a table whose heap was written since it was bound is re-resolved at that point. Verified live on WARP in `test_d3d12_bindless_root_sig`: a compute shader indexes a 4-entry bindless SRV table through a root constant and the dispatch's UAV readback matches the table entries, across a second heap window and a re-staged table. *(~40% of Phase C)*
 - [ ] **C3 — PSO & Shader Disk Cache / Warm-Up ([Issue #19](https://github.com/Blackwall-6/blackwall-core/issues/19), `n/d3d12-pipeline-library`):** Implement pipeline library serialization and shader translation disk cache. *(~15% of Phase C)*
 
 ### Phase D — Full Unified-Memory Coherence & GPU Safety (15% weight — 20% complete)

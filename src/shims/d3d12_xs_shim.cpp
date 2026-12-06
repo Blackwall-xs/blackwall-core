@@ -142,10 +142,36 @@ struct AccelerationStructureEntry {
 #endif
 };
 
+// What one console root parameter has been bound to, and how a draw or a
+// dispatch published it. A table is a window of a shader-visible heap, so the
+// host GPU handle it resolves to is remembered together with the heap's write
+// generation: a heap that was written since is re-resolved before the next
+// draw or dispatch instead of being drawn with a stale handle.
+struct RootParameterBinding {
+    bool bound = false;
+    uint64_t heap_handle = 0;
+    uint32_t base_descriptor = 0;
+    uint32_t num_descriptors = 0;
+    uint64_t heap_generation = 0;
+    uint64_t table_gpu_handle = 0;
+    uint64_t gpu_address = 0;
+    std::vector<uint32_t> constants;
+    uint32_t constants_set = 0;
+    uint32_t constants_offset = 0;
+    uint32_t applied_count = 0;
+    uint32_t stale_resyncs = 0;
+};
+
 struct RootSignatureEntry {
     D3D12XBOX_ROOT_SIGNATURE_DESC desc{};
     int32_t constants_param_idx = -1;
     int32_t uav0_param_idx = -1;
+    // Set when the signature came from D3D12XboxCreateBindlessRootSignature: the
+    // console's own slot order is kept, so `remap[i]` is the host slot of the
+    // console's parameter `i`, and `bindings[i]` is what it is bound to.
+    bool bindless = false;
+    std::vector<D3D12XBOX_ROOT_PARAMETER_REMAP> remap;
+    std::vector<RootParameterBinding> bindings;
 #if defined(_WIN32)
     ID3D12RootSignature* native = nullptr;
     ~RootSignatureEntry() {
@@ -160,6 +186,10 @@ struct DescriptorHeapEntry {
     // it. It is queried once, when the heap is made, because the console's
     // own heap carries no descriptor size and every write needs it.
     uint32_t increment = 0;
+    // Bumped by every write into this heap (a console descriptor, a sampler,
+    // or a staged table). A root table binding remembers it, so a draw or a
+    // dispatch can tell that the window it is about to name moved.
+    uint64_t write_generation = 0;
 #if defined(_WIN32)
     ID3D12DescriptorHeap* native = nullptr;
     ~DescriptorHeapEntry() {
@@ -211,6 +241,20 @@ struct D3D12XsDeviceState {
     std::unordered_map<uint64_t, std::unique_ptr<PipelineStateEntry>> psos;
     uint64_t pso_cache_hits = 0;
     uint64_t pso_cache_misses = 0;
+    // What the bindless binding path did, so a run can report whether a draw or
+    // a dispatch really applied a console root signature (stage C2).
+    D3D12XBOX_ROOT_BINDING_STATS root_binding_stats{};
+    // The host resources the runner has registered, by the range of GPU
+    // addresses each one owns. A console descriptor names an address rather
+    // than a resource, and the host cannot build a shader resource or
+    // unordered access view from an address alone, so a descriptor that names
+    // one is resolved against this table before the view is built.
+    struct ResourceRange {
+        uint64_t gpu_address = 0;
+        uint64_t size = 0;
+        void* resource = nullptr;  // an ID3D12Resource the caller owns
+    };
+    std::vector<ResourceRange> resource_ranges;
 #if defined(_WIN32)
     std::unordered_map<uint64_t, ID3D12PipelineState*> pso_cache;
     ~D3D12XsDeviceState() {
@@ -1346,8 +1390,50 @@ struct XboxD3D12GraphicsCommandListProxy {
     ID3D12Resource* scratch_buf = nullptr;
     uint64_t scratch_size = 0;
     std::vector<ID3D12Resource*> retired_scratch;
+    // The descriptor tables a guest has published on this list. A console list
+    // may set a table before it sets the root signature that owns the slot, and
+    // the host forgets the binding when the signature is set, so the draw or the
+    // dispatch that needs the binding publishes it again from here. One entry
+    // per (slot, compute-or-graphics): a table re-bound in place replaces it.
+    struct PendingRootTable {
+        UINT slot = 0;
+        D3D12_GPU_DESCRIPTOR_HANDLE handle{};
+        bool compute = false;
+    };
+    std::vector<PendingRootTable> pending_tables;
 #endif
 };
+
+#if defined(_WIN32)
+static void RecordPendingRootTable(XboxD3D12GraphicsCommandListProxy* obj,
+                                   UINT slot,
+                                   D3D12_GPU_DESCRIPTOR_HANDLE handle,
+                                   bool compute) {
+    for (auto& t : obj->pending_tables) {
+        if (t.slot == slot && t.compute == compute) {
+            t.handle = handle;
+            return;
+        }
+    }
+    obj->pending_tables.push_back(XboxD3D12GraphicsCommandListProxy::PendingRootTable{slot, handle, compute});
+}
+
+// Publishes the tables the guest bound, immediately before the draw or the
+// dispatch that reads them. A table the guest set before its root signature is
+// therefore still bound when the shader indexes it.
+static void FlushPendingRootTables(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (!obj->pc_list || obj->pending_tables.empty()) {
+        return;
+    }
+    for (const auto& t : obj->pending_tables) {
+        if (t.compute) {
+            obj->pc_list->SetComputeRootDescriptorTable(t.slot, t.handle);
+        } else {
+            obj->pc_list->SetGraphicsRootDescriptorTable(t.slot, t.handle);
+        }
+    }
+}
+#endif
 intptr_t BLACKWALL_GDK_CALLBACK CmdListQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
@@ -1413,6 +1499,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
         auto* pso_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pPso);
         pc_pso = reinterpret_cast<ID3D12PipelineState*>(pso_proxy->pc_obj);
     }
+    obj->pending_tables.clear();
     const HRESULT hr = obj->pc_list->Reset(alloc_proxy->pc_alloc, pc_pso);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::Reset(self=" << self << ", alloc=" << alloc_proxy
@@ -1572,6 +1659,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
                   << ", count=" << maxCount << ", args+" << argumentBufferOffset
                   << ", clamp=" << (clamped ? "in place" : "forwarded") << ")\n";
     }
+    FlushPendingRootTables(obj);
     obj->pc_list->ExecuteIndirect(
         pc_sig, static_cast<UINT>(maxCount), pc_args, argumentBufferOffset, pc_counts,
         countBufferOffset);
@@ -1798,6 +1886,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
+        FlushPendingRootTables(obj);
         obj->pc_list->DrawInstanced(static_cast<UINT>(vCount), static_cast<UINT>(iCount),
                                     static_cast<UINT>(startV), static_cast<UINT>(startI));
     }
@@ -1831,6 +1920,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
         }
     }
     if (obj->pc_list) {
+        FlushPendingRootTables(obj);
         obj->pc_list->DrawIndexedInstanced(static_cast<UINT>(idxCount), static_cast<UINT>(instCount),
                                            static_cast<UINT>(startIdx), static_cast<INT>(baseVertex),
                                            static_cast<UINT>(startInst));
@@ -1842,6 +1932,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
+        FlushPendingRootTables(obj);
         obj->pc_list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
     }
 #endif
@@ -1975,6 +2066,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
+        RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/true);
         obj->pc_list->SetComputeRootDescriptorTable(static_cast<UINT>(rootParamIdx), h);
     }
 #endif
@@ -1991,6 +2083,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
     }
     if (obj->pc_list) {
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
+        RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/false);
         obj->pc_list->SetGraphicsRootDescriptorTable(static_cast<UINT>(rootParamIdx), h);
     }
 #endif
@@ -5679,6 +5772,713 @@ int32_t D3D12XboxDestroyRootSignature(uint64_t device_handle, uint64_t root_sig_
     return it->second->root_signatures.erase(root_sig_handle) > 0 ? 0 : -2;
 }
 
+// ---------------------------------------------------------------------------
+// C2: bindless descriptor tables and root signature remapping
+// ---------------------------------------------------------------------------
+//
+// A console root signature is not written the way a host one is: a bindless
+// table is a window of the shader-visible heap that the title indexes into
+// freely, and its root parameters name the console's registers directly. The
+// host wants a descriptor table over a fixed register range and a GPU handle
+// published at draw time.
+//
+// So a console signature is remapped once, when it is made (the plan below
+// keeps the console's slot order, so a title's
+// `SetGraphicsRootDescriptorTable(n, ...)` reaches the parameter it named), and
+// its parameters are bound as the title binds them. Nothing is published on the
+// host until a draw or a dispatch actually needs it, and a heap that was
+// written since a table was bound is resolved again before that draw or
+// dispatch runs.
+
+// The DWORDs one host root parameter costs against the host's documented
+// 64-DWORD root signature budget: one per 32-bit constant, one per descriptor
+// table, and two per root descriptor.
+static uint32_t RootParameterCost(uint32_t kind, uint32_t num_32bit_values) {
+    switch (kind) {
+        case D3D12XBOX_ROOT_PARAMETER_KIND_CONSTANTS:
+            return num_32bit_values;
+        case D3D12XBOX_ROOT_PARAMETER_KIND_TABLE:
+            return 1u;
+        default:
+            return 2u;
+    }
+}
+
+// The register class a parameter binds into, and the register window it covers,
+// so that two parameters of one signature cannot claim the same register. A
+// bindless table claims the registers its entry count spans, because that is
+// the range the host table is declared over.
+static bool RootParameterRegisterWindow(const D3D12XBOX_ROOT_PARAMETER_DESC& p,
+                                        uint32_t& out_class,
+                                        uint32_t& out_begin,
+                                        uint32_t& out_end) {
+    uint32_t span = 1u;
+    switch (p.Kind) {
+        case D3D12XBOX_ROOT_PARAMETER_KIND_CONSTANTS:
+            out_class = 0u;  // the b registers
+            break;
+        case D3D12XBOX_ROOT_PARAMETER_KIND_CBV:
+            out_class = 1u;
+            break;
+        case D3D12XBOX_ROOT_PARAMETER_KIND_SRV:
+            out_class = 2u;
+            break;
+        case D3D12XBOX_ROOT_PARAMETER_KIND_UAV:
+            out_class = 3u;
+            break;
+        case D3D12XBOX_ROOT_PARAMETER_KIND_TABLE:
+            switch (p.RangeType) {
+                case D3D12XBOX_DESCRIPTOR_RANGE_CBV: out_class = 1u; break;
+                case D3D12XBOX_DESCRIPTOR_RANGE_SRV: out_class = 2u; break;
+                case D3D12XBOX_DESCRIPTOR_RANGE_UAV: out_class = 3u; break;
+                case D3D12XBOX_DESCRIPTOR_RANGE_SAMPLER: out_class = 4u; break;
+                default: return false;
+            }
+            span = p.NumDescriptors;
+            break;
+        default:
+            return false;
+    }
+    if (span == 0u || p.ShaderRegister > 0xFFFFFFFFu - span) {
+        return false;
+    }
+    out_begin = p.ShaderRegister;
+    out_end = p.ShaderRegister + span;
+    return true;
+}
+
+int32_t D3D12XboxPlanBindlessRootSignature(
+    const D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC* desc,
+    D3D12XBOX_ROOT_PARAMETER_REMAP* remaps,
+    uint32_t capacity,
+    D3D12XBOX_ROOT_SIGNATURE_PLAN* out_plan,
+    uint32_t* out_bad_parameter) {
+    if (out_bad_parameter) {
+        *out_bad_parameter = 0xFFFFFFFFu;
+    }
+    if (!desc || !out_plan || !desc->Parameters) {
+        return -1;
+    }
+    if (desc->NumParameters == 0 || desc->NumParameters > D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) {
+        return -1;
+    }
+    // The per-parameter remap is optional (a caller that only wants the totals
+    // and the refusals passes none), but a caller that asks for it gets all of
+    // it or none.
+    if (remaps != nullptr) {
+        if (capacity < desc->NumParameters) {
+            return -1;
+        }
+    } else if (capacity != 0) {
+        return -1;
+    }
+
+    D3D12XBOX_ROOT_SIGNATURE_PLAN plan{};
+    plan.NumParameters = desc->NumParameters;
+    plan.FirstUavRootDescriptor = 0xFFFFFFFFu;
+
+    // A parameter the host cannot take names itself: every refusal below
+    // reports its index, so a title's own signature can be pointed at.
+    const auto fail = [&](uint32_t index) {
+        if (out_bad_parameter) {
+            *out_bad_parameter = index;
+        }
+        return -1;
+    };
+
+    uint32_t total_cost = 0;
+    for (uint32_t i = 0; i < desc->NumParameters; ++i) {
+        const D3D12XBOX_ROOT_PARAMETER_DESC& p = desc->Parameters[i];
+        if (p.Flags != 0u) {
+            return fail(i);
+        }
+        // The host's own shader visibilities end at mesh shaders; a value past
+        // them is not one the host will take.
+        if (p.Visibility > 7u) {
+            return fail(i);
+        }
+
+        D3D12XBOX_ROOT_PARAMETER_REMAP r{};
+        r.HostSlot = i;  // the console's parameter order is the host's slot order
+        r.Kind = p.Kind;
+        r.ShaderRegister = p.ShaderRegister;
+        r.RegisterSpace = p.RegisterSpace;
+
+        switch (p.Kind) {
+            case D3D12XBOX_ROOT_PARAMETER_KIND_CONSTANTS:
+                if (p.Num32BitValues == 0u || p.Num32BitValues > D3D12XBOX_ROOT_CONSTANTS_MAX) {
+                    return fail(i);
+                }
+                r.HostType = static_cast<uint32_t>(D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+                r.NumDescriptors = p.Num32BitValues;
+                plan.Total32BitValues += p.Num32BitValues;
+                break;
+            case D3D12XBOX_ROOT_PARAMETER_KIND_CBV:
+            case D3D12XBOX_ROOT_PARAMETER_KIND_SRV:
+            case D3D12XBOX_ROOT_PARAMETER_KIND_UAV:
+                r.HostType = p.Kind == D3D12XBOX_ROOT_PARAMETER_KIND_CBV
+                                 ? static_cast<uint32_t>(D3D12_ROOT_PARAMETER_TYPE_CBV)
+                                 : (p.Kind == D3D12XBOX_ROOT_PARAMETER_KIND_SRV
+                                        ? static_cast<uint32_t>(D3D12_ROOT_PARAMETER_TYPE_SRV)
+                                        : static_cast<uint32_t>(D3D12_ROOT_PARAMETER_TYPE_UAV));
+                r.NumDescriptors = 1u;
+                plan.NumRootDescriptors += 1u;
+                if (p.Kind == D3D12XBOX_ROOT_PARAMETER_KIND_UAV &&
+                    plan.FirstUavRootDescriptor == 0xFFFFFFFFu) {
+                    plan.FirstUavRootDescriptor = i;
+                }
+                break;
+            case D3D12XBOX_ROOT_PARAMETER_KIND_TABLE:
+                if (p.NumDescriptors == 0u) {
+                    return fail(i);
+                }
+                if (p.RangeType > D3D12XBOX_DESCRIPTOR_RANGE_SAMPLER) {
+                    return fail(i);
+                }
+                if (p.BaseDescriptor > 0xFFFFFFFFu - p.NumDescriptors) {
+                    return fail(i);
+                }
+                // A sampler table comes from the sampler heap and a CBV/SRV/UAV
+                // table from the view heap: the host's two heaps hold
+                // descriptors of different sizes, so a table cannot be resolved
+                // from the wrong one.
+                if ((p.RangeType == D3D12XBOX_DESCRIPTOR_RANGE_SAMPLER) !=
+                    (p.HeapType == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
+                    return fail(i);
+                }
+                if (p.HeapType != D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                    p.HeapType != D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+                    return fail(i);
+                }
+                r.HostType = static_cast<uint32_t>(D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+                r.RangeType = p.RangeType;
+                r.HeapType = p.HeapType;
+                r.BaseDescriptor = p.BaseDescriptor;
+                r.NumDescriptors = p.NumDescriptors;
+                plan.NumTables += 1u;
+                if (p.HeapType == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+                    plan.NumTablesFromSamplerHeap += 1u;
+                } else {
+                    plan.NumTablesFromViewHeap += 1u;
+                }
+                break;
+            default:
+                return fail(i);
+        }
+
+        uint32_t cls = 0u;
+        uint32_t begin = 0u;
+        uint32_t end = 0u;
+        if (!RootParameterRegisterWindow(p, cls, begin, end)) {
+            return fail(i);
+        }
+        r.Cost = RootParameterCost(p.Kind, p.Num32BitValues);
+        total_cost += r.Cost;
+        if (total_cost > D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) {
+            return fail(i);
+        }
+        if (remaps != nullptr) {
+            remaps[i] = r;
+        }
+    }
+
+    // Two parameters of the same kind and space whose register windows overlap
+    // cannot both be bound: the host would read the second over the first.
+    for (uint32_t i = 0; i < desc->NumParameters; ++i) {
+        uint32_t class_i = 0u;
+        uint32_t begin_i = 0u;
+        uint32_t end_i = 0u;
+        if (!RootParameterRegisterWindow(desc->Parameters[i], class_i, begin_i, end_i)) {
+            return fail(i);
+        }
+        for (uint32_t j = i + 1u; j < desc->NumParameters; ++j) {
+            uint32_t class_j = 0u;
+            uint32_t begin_j = 0u;
+            uint32_t end_j = 0u;
+            if (!RootParameterRegisterWindow(desc->Parameters[j], class_j, begin_j, end_j)) {
+                return fail(j);
+            }
+            if (class_i != class_j ||
+                desc->Parameters[i].RegisterSpace != desc->Parameters[j].RegisterSpace) {
+                continue;
+            }
+            if (begin_i < end_j && begin_j < end_i) {
+                return fail(j);
+            }
+        }
+    }
+
+    plan.Cost = total_cost;
+    *out_plan = plan;
+    return 0;
+}
+
+int32_t D3D12XboxCreateBindlessRootSignature(
+    uint64_t device_handle,
+    const D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC* desc,
+    uint64_t* out_root_sig_handle) {
+    if (!desc || !out_root_sig_handle) {
+        return -1;
+    }
+    *out_root_sig_handle = 0;
+
+    // The plan is a decision over plain values, so it is made before the device
+    // is held and before any host signature is built from it.
+    std::vector<D3D12XBOX_ROOT_PARAMETER_REMAP> remaps(desc->NumParameters);
+    D3D12XBOX_ROOT_SIGNATURE_PLAN plan{};
+    if (D3D12XboxPlanBindlessRootSignature(desc, remaps.data(),
+                                           static_cast<uint32_t>(remaps.size()), &plan,
+                                           nullptr) != 0) {
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    auto entry = std::make_unique<RootSignatureEntry>();
+
+#if defined(_WIN32)
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+    if (!native_dev) {
+        return -3;
+    }
+    // One range per table, reserved up front: the root parameters point into
+    // this array, so it must not grow while they are being filled.
+    std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
+    ranges.reserve(plan.NumTables);
+    std::vector<D3D12_ROOT_PARAMETER> params(desc->NumParameters);
+    for (uint32_t i = 0; i < desc->NumParameters; ++i) {
+        const D3D12XBOX_ROOT_PARAMETER_DESC& p = desc->Parameters[i];
+        const D3D12XBOX_ROOT_PARAMETER_REMAP& r = remaps[i];
+        D3D12_ROOT_PARAMETER cp{};
+        cp.ParameterType = static_cast<D3D12_ROOT_PARAMETER_TYPE>(r.HostType);
+        cp.ShaderVisibility = p.Visibility == 0u
+                                  ? D3D12_SHADER_VISIBILITY_ALL
+                                  : static_cast<D3D12_SHADER_VISIBILITY>(p.Visibility);
+        switch (p.Kind) {
+            case D3D12XBOX_ROOT_PARAMETER_KIND_CONSTANTS:
+                cp.Constants.ShaderRegister = p.ShaderRegister;
+                cp.Constants.RegisterSpace = p.RegisterSpace;
+                cp.Constants.Num32BitValues = p.Num32BitValues;
+                break;
+            case D3D12XBOX_ROOT_PARAMETER_KIND_CBV:
+            case D3D12XBOX_ROOT_PARAMETER_KIND_SRV:
+            case D3D12XBOX_ROOT_PARAMETER_KIND_UAV:
+                cp.Descriptor.ShaderRegister = p.ShaderRegister;
+                cp.Descriptor.RegisterSpace = p.RegisterSpace;
+                break;
+            case D3D12XBOX_ROOT_PARAMETER_KIND_TABLE: {
+                D3D12_DESCRIPTOR_RANGE range{};
+                range.RangeType = p.RangeType == D3D12XBOX_DESCRIPTOR_RANGE_SAMPLER
+                                      ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER
+                                      : (p.RangeType == D3D12XBOX_DESCRIPTOR_RANGE_CBV
+                                             ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV
+                                             : (p.RangeType == D3D12XBOX_DESCRIPTOR_RANGE_SRV
+                                                    ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                                                    : D3D12_DESCRIPTOR_RANGE_TYPE_UAV));
+                // The console's table is a window of the heap that the title
+                // indexes by entry; the host's range is that many registers of
+                // the same kind, starting at the register the console named.
+                range.NumDescriptors = p.NumDescriptors;
+                range.BaseShaderRegister = p.ShaderRegister;
+                range.RegisterSpace = p.RegisterSpace;
+                range.OffsetInDescriptorsFromTableStart = 0;
+                ranges.push_back(range);
+                cp.DescriptorTable.NumDescriptorRanges = 1;
+                cp.DescriptorTable.pDescriptorRanges = &ranges.back();
+                break;
+            }
+            default:
+                return -1;
+        }
+        params[i] = cp;
+    }
+
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.NumParameters = static_cast<UINT>(params.size());
+    rs_desc.pParameters = params.empty() ? nullptr : params.data();
+    rs_desc.NumStaticSamplers = 0;
+    rs_desc.pStaticSamplers = nullptr;
+    rs_desc.Flags = desc->Flags
+                        ? static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(desc->Flags)
+                        : D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+    ID3DBlob* sig_blob = nullptr;
+    ID3DBlob* err_blob = nullptr;
+    HRESULT hr = CallSystemD3D12SerializeRootSignature(
+        &rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &err_blob);
+    if (err_blob) err_blob->Release();
+    if (FAILED(hr) || !sig_blob) {
+        if (sig_blob) sig_blob->Release();
+        return static_cast<int32_t>(hr);
+    }
+    hr = native_dev->CreateRootSignature(
+        0,
+        sig_blob->GetBufferPointer(),
+        sig_blob->GetBufferSize(),
+        __uuidof(ID3D12RootSignature),
+        reinterpret_cast<void**>(&entry->native));
+    sig_blob->Release();
+    if (FAILED(hr) || !entry->native) {
+        return static_cast<int32_t>(hr);
+    }
+#endif
+
+    entry->bindless = true;
+    entry->remap = remaps;
+    entry->bindings.resize(remaps.size());
+    entry->uav0_param_idx = plan.FirstUavRootDescriptor == 0xFFFFFFFFu
+                                ? -1
+                                : static_cast<int32_t>(plan.FirstUavRootDescriptor);
+
+    const uint64_t handle = dev.next_root_sig_handle++;
+    dev.root_signatures[handle] = std::move(entry);
+    *out_root_sig_handle = handle;
+    return 0;
+}
+
+// The host GPU handle of the first entry of a shader-visible heap, or false
+// when the heap cannot be named by a shader at all.
+static bool ResolveHeapGpuStart(const DescriptorHeapEntry& heap, uint64_t& out) {
+#if defined(_WIN32)
+    if (!heap.native) {
+        return false;
+    }
+    if (heap.desc.ShaderVisible == 0u ||
+        (heap.desc.Type != D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+         heap.desc.Type != D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
+        return false;
+    }
+    out = heap.native->GetGPUDescriptorHandleForHeapStart().ptr;
+    return true;
+#else
+    (void)heap;
+    (void)out;
+    return false;
+#endif
+}
+
+int32_t D3D12XboxSetRootTable(uint64_t device_handle,
+                              uint64_t root_sig_handle,
+                              uint32_t root_param_index,
+                              uint64_t heap_handle,
+                              uint32_t base_descriptor,
+                              uint32_t num_descriptors) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *dev_it->second;
+    auto rs_it = dev.root_signatures.find(root_sig_handle);
+    if (rs_it == dev.root_signatures.end()) {
+        return -2;
+    }
+    RootSignatureEntry& rs = *rs_it->second;
+    if (!rs.bindless || root_param_index >= rs.remap.size()) {
+        return -1;
+    }
+    const D3D12XBOX_ROOT_PARAMETER_REMAP& r = rs.remap[root_param_index];
+    if (r.Kind != D3D12XBOX_ROOT_PARAMETER_KIND_TABLE) {
+        dev.root_binding_stats.TablesRefused += 1;
+        return -1;
+    }
+    if (num_descriptors == 0u || num_descriptors != r.NumDescriptors) {
+        // The register range the signature declares is fixed, so a window of a
+        // different size is a different table and cannot use this parameter.
+        dev.root_binding_stats.TablesRefused += 1;
+        return -1;
+    }
+    auto heap_it = dev.descriptor_heaps.find(heap_handle);
+    if (heap_it == dev.descriptor_heaps.end()) {
+        return -2;
+    }
+    DescriptorHeapEntry& heap = *heap_it->second;
+    if (heap.desc.Type != r.HeapType || heap.desc.ShaderVisible == 0u) {
+        dev.root_binding_stats.TablesRefused += 1;
+        return -1;
+    }
+    if (base_descriptor >= heap.desc.NumDescriptors ||
+        num_descriptors > heap.desc.NumDescriptors - base_descriptor) {
+        dev.root_binding_stats.TablesRefused += 1;
+        return -1;
+    }
+    uint64_t gpu_start = 0;
+    if (!ResolveHeapGpuStart(heap, gpu_start)) {
+        dev.root_binding_stats.TablesRefused += 1;
+        return -1;
+    }
+
+    RootParameterBinding& b = rs.bindings[root_param_index];
+    b.bound = true;
+    b.heap_handle = heap_handle;
+    b.base_descriptor = base_descriptor;
+    b.num_descriptors = num_descriptors;
+    b.heap_generation = heap.write_generation;
+    b.table_gpu_handle = gpu_start + static_cast<uint64_t>(base_descriptor) * heap.increment;
+    dev.root_binding_stats.TablesBound += 1;
+    return 0;
+}
+
+int32_t D3D12XboxSetRootConstants(uint64_t device_handle,
+                                  uint64_t root_sig_handle,
+                                  uint32_t root_param_index,
+                                  const uint32_t* values,
+                                  uint32_t count,
+                                  uint32_t dest_offset) {
+    if (!values || count == 0u) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *dev_it->second;
+    auto rs_it = dev.root_signatures.find(root_sig_handle);
+    if (rs_it == dev.root_signatures.end()) {
+        return -2;
+    }
+    RootSignatureEntry& rs = *rs_it->second;
+    if (!rs.bindless || root_param_index >= rs.remap.size()) {
+        return -1;
+    }
+    const D3D12XBOX_ROOT_PARAMETER_REMAP& r = rs.remap[root_param_index];
+    if (r.Kind != D3D12XBOX_ROOT_PARAMETER_KIND_CONSTANTS) {
+        return -1;
+    }
+    const uint32_t total = r.NumDescriptors;  // the parameter's 32-bit value count
+    if (dest_offset >= total || count > total - dest_offset) {
+        return -1;
+    }
+    RootParameterBinding& b = rs.bindings[root_param_index];
+    b.constants.resize(total, 0u);
+    for (uint32_t i = 0; i < count; ++i) {
+        b.constants[dest_offset + i] = values[i];
+    }
+    b.bound = true;
+    b.constants_set = (std::max)(b.constants_set, dest_offset + count);
+    dev.root_binding_stats.ConstantsBound += 1;
+    return 0;
+}
+
+int32_t D3D12XboxSetRootDescriptor(uint64_t device_handle,
+                                   uint64_t root_sig_handle,
+                                   uint32_t root_param_index,
+                                   uint64_t gpu_address) {
+    if (gpu_address == 0u) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *dev_it->second;
+    auto rs_it = dev.root_signatures.find(root_sig_handle);
+    if (rs_it == dev.root_signatures.end()) {
+        return -2;
+    }
+    RootSignatureEntry& rs = *rs_it->second;
+    if (!rs.bindless || root_param_index >= rs.remap.size()) {
+        return -1;
+    }
+    const D3D12XBOX_ROOT_PARAMETER_REMAP& r = rs.remap[root_param_index];
+    if (r.Kind != D3D12XBOX_ROOT_PARAMETER_KIND_CBV &&
+        r.Kind != D3D12XBOX_ROOT_PARAMETER_KIND_SRV &&
+        r.Kind != D3D12XBOX_ROOT_PARAMETER_KIND_UAV) {
+        return -1;
+    }
+    RootParameterBinding& b = rs.bindings[root_param_index];
+    b.bound = true;
+    b.gpu_address = gpu_address;
+    dev.root_binding_stats.RootDescriptorsBound += 1;
+    return 0;
+}
+
+// Publishes the recorded bindings on `cmd`, which is what the console does when
+// its command list reaches a draw or a dispatch. A table whose heap moved since
+// it was bound is resolved again here, so a stale window never reaches the
+// driver. Returns how many parameters were published.
+static uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
+                                  RootSignatureEntry& rs,
+                                  ID3D12GraphicsCommandList* cmd,
+                                  bool compute) {
+#if defined(_WIN32)
+    if (!rs.bindless || !cmd) {
+        return 0;
+    }
+    uint32_t published = 0u;
+    // A shader-visible table is read out of the heap the command list has set,
+    // not out of the handle alone, so the heaps the bound tables come from are
+    // set here first. One heap of each kind is all the host accepts.
+    {
+        ID3D12DescriptorHeap* heaps[2] = {nullptr, nullptr};
+        UINT heap_count = 0u;
+        for (size_t i = 0; i < rs.remap.size(); ++i) {
+            if (rs.remap[i].Kind != D3D12XBOX_ROOT_PARAMETER_KIND_TABLE ||
+                !rs.bindings[i].bound) {
+                continue;
+            }
+            auto heap_it = dev.descriptor_heaps.find(rs.bindings[i].heap_handle);
+            if (heap_it == dev.descriptor_heaps.end() || !heap_it->second->native) {
+                continue;
+            }
+            ID3D12DescriptorHeap* const native = heap_it->second->native;
+            const uint32_t slot = heap_it->second->desc.Type ==
+                                          D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER
+                                      ? 1u
+                                      : 0u;
+            if (heaps[slot] == nullptr) {
+                heaps[slot] = native;
+                heap_count += 1u;
+            }
+        }
+        if (heap_count > 0u) {
+            if (heaps[0] == nullptr) {
+                heaps[0] = heaps[1];
+            }
+            cmd->SetDescriptorHeaps(heap_count, heaps);
+        }
+    }
+    for (size_t i = 0; i < rs.remap.size(); ++i) {
+        const D3D12XBOX_ROOT_PARAMETER_REMAP& r = rs.remap[i];
+        RootParameterBinding& b = rs.bindings[i];
+        if (!b.bound) {
+            continue;
+        }
+        const UINT slot = static_cast<UINT>(r.HostSlot);
+        switch (r.Kind) {
+            case D3D12XBOX_ROOT_PARAMETER_KIND_CONSTANTS:
+                if (b.constants_set == 0u || b.constants.empty()) {
+                    continue;
+                }
+                if (compute) {
+                    cmd->SetComputeRoot32BitConstants(slot, b.constants_set, b.constants.data(), 0);
+                } else {
+                    cmd->SetGraphicsRoot32BitConstants(slot, b.constants_set, b.constants.data(), 0);
+                }
+                break;
+            case D3D12XBOX_ROOT_PARAMETER_KIND_CBV:
+                if (compute) {
+                    cmd->SetComputeRootConstantBufferView(slot, b.gpu_address);
+                } else {
+                    cmd->SetGraphicsRootConstantBufferView(slot, b.gpu_address);
+                }
+                break;
+            case D3D12XBOX_ROOT_PARAMETER_KIND_SRV:
+                if (compute) {
+                    cmd->SetComputeRootShaderResourceView(slot, b.gpu_address);
+                } else {
+                    cmd->SetGraphicsRootShaderResourceView(slot, b.gpu_address);
+                }
+                break;
+            case D3D12XBOX_ROOT_PARAMETER_KIND_UAV:
+                if (compute) {
+                    cmd->SetComputeRootUnorderedAccessView(slot, b.gpu_address);
+                } else {
+                    cmd->SetGraphicsRootUnorderedAccessView(slot, b.gpu_address);
+                }
+                break;
+            case D3D12XBOX_ROOT_PARAMETER_KIND_TABLE: {
+                auto heap_it = dev.descriptor_heaps.find(b.heap_handle);
+                if (heap_it == dev.descriptor_heaps.end() || !heap_it->second->native) {
+                    continue;  // the heap is gone; there is no window to name
+                }
+                DescriptorHeapEntry& heap = *heap_it->second;
+                if (b.heap_generation != heap.write_generation) {
+                    uint64_t gpu_start = 0;
+                    if (!ResolveHeapGpuStart(heap, gpu_start)) {
+                        continue;
+                    }
+                    b.table_gpu_handle =
+                        gpu_start + static_cast<uint64_t>(b.base_descriptor) * heap.increment;
+                    b.heap_generation = heap.write_generation;
+                    b.stale_resyncs += 1u;
+                    dev.root_binding_stats.TablesResynced += 1;
+                }
+                const D3D12_GPU_DESCRIPTOR_HANDLE h{b.table_gpu_handle};
+                if (compute) {
+                    cmd->SetComputeRootDescriptorTable(slot, h);
+                } else {
+                    cmd->SetGraphicsRootDescriptorTable(slot, h);
+                }
+                break;
+            }
+            default:
+                continue;
+        }
+        b.applied_count += 1u;
+        published += 1u;
+    }
+    if (compute) {
+        dev.root_binding_stats.DispatchesApplied += 1;
+    } else {
+        dev.root_binding_stats.DrawsApplied += 1;
+    }
+    return published;
+#else
+    (void)dev;
+    (void)rs;
+    (void)cmd;
+    (void)compute;
+    return 0;
+#endif
+}
+
+int32_t D3D12XboxGetRootBindingInfo(uint64_t device_handle,
+                                    uint64_t root_sig_handle,
+                                    uint32_t root_param_index,
+                                    D3D12XBOX_ROOT_BINDING_INFO* out_info) {
+    if (!out_info) {
+        return -1;
+    }
+    std::memset(out_info, 0, sizeof(*out_info));
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto rs_it = dev_it->second->root_signatures.find(root_sig_handle);
+    if (rs_it == dev_it->second->root_signatures.end()) {
+        return -2;
+    }
+    RootSignatureEntry& rs = *rs_it->second;
+    if (!rs.bindless || root_param_index >= rs.remap.size()) {
+        return -1;
+    }
+    const D3D12XBOX_ROOT_PARAMETER_REMAP& r = rs.remap[root_param_index];
+    const RootParameterBinding& b = rs.bindings[root_param_index];
+    out_info->Kind = r.Kind;
+    out_info->Bound = b.bound ? 1u : 0u;
+    out_info->AppliedCount = b.applied_count;
+    out_info->StaleResyncs = b.stale_resyncs;
+    out_info->HeapHandle = b.heap_handle;
+    out_info->BaseDescriptor = b.base_descriptor;
+    out_info->NumDescriptors = b.num_descriptors;
+    out_info->TableGpuHandle = b.table_gpu_handle;
+    out_info->GpuAddress = b.gpu_address;
+    out_info->Num32BitValues = b.constants_set;
+    return 0;
+}
+
+int32_t D3D12XboxGetRootBindingStats(uint64_t device_handle,
+                                     D3D12XBOX_ROOT_BINDING_STATS* out_stats) {
+    if (!out_stats) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    *out_stats = it->second->root_binding_stats;
+    return 0;
+}
+
 int32_t D3D12XboxCreateDescriptorHeap(
     uint64_t device_handle,
     const D3D12XBOX_DESCRIPTOR_HEAP_DESC* desc,
@@ -5839,6 +6639,158 @@ int32_t D3D12XboxInspectConsoleSampler(
     return 0;
 }
 
+// What a console view write needs from the caller: the host format resolved
+// for the resource the descriptor names (0 for a typeless buffer view), the
+// dimension of the view, the structure stride of a structured buffer view, and
+// how many bytes the resource can hold (0 when the caller does not know).
+struct ConsoleViewInputs {
+    uint32_t dxgi_format = 0;
+    uint32_t view_dimension = 0;
+    uint32_t element_stride = 0;
+    uint64_t resource_size_in_bytes = 0;
+};
+
+// The host view a decoded console descriptor becomes. A sampler is not a view,
+// so it has no plan here at all.
+struct ConsoleViewPlan {
+    blackwall::gpu::HostBufferView buffer{};
+    blackwall::gpu::HostConstantBufferView cbv{};
+};
+
+// Holds a decoded console descriptor to the host's own rules: the element
+// arithmetic of a buffer view and the placement limits of a constant buffer
+// view are decisions over plain values (`coherence.cpp`), so a whole table of
+// descriptors can be checked here before any of it reaches a heap.
+static bool PlanConsoleView(const blackwall::gpu::ConsoleDescriptor& decoded,
+                            const ConsoleViewInputs& in,
+                            ConsoleViewPlan& out) {
+    switch (decoded.kind) {
+        case blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer:
+            return blackwall::gpu::TranslateConsoleConstantBufferView(
+                       decoded, in.resource_size_in_bytes, out.cbv)
+                .ok();
+        case blackwall::gpu::ConsoleDescriptorKind::kShaderResource:
+        case blackwall::gpu::ConsoleDescriptorKind::kUnorderedAccess:
+            return blackwall::gpu::TranslateConsoleBufferView(decoded, in.element_stride, out.buffer)
+                .ok();
+        default:
+            return false;
+    }
+}
+
+// The resource that owns `address`, and how many bytes from its start the
+// address is. A descriptor names an address, so this is what turns one into the
+// resource the host needs to build a view; a range the runner does not know is
+// not one the host can build a view from.
+static bool LookupResourceRange(D3D12XsDeviceState& dev,
+                                uint64_t address,
+                                void*& out_resource,
+                                uint64_t& out_offset) {
+    for (const auto& range : dev.resource_ranges) {
+        if (range.resource == nullptr || range.size == 0) {
+            continue;
+        }
+        if (address < range.gpu_address) {
+            continue;
+        }
+        const uint64_t offset = address - range.gpu_address;
+        if (offset >= range.size) {
+            continue;
+        }
+        out_resource = range.resource;
+        out_offset = offset;
+        return true;
+    }
+    return false;
+}
+
+// Writes one console view into `heap` at `entry`. `inputs` and `plan` are what
+// the caller already held the descriptor to (PlanConsoleView), so a value the
+// host would refuse cannot reach it from here. `resource` is the host resource
+// the descriptor's address resolves to, and `resource_offset` is how far into it
+// the descriptor starts; a view of a buffer is placed by that offset, which is
+// what makes a table entry read the bytes it names. A successful write moves the
+// heap's generation, which is what a root table binding watches.
+static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
+                                       DescriptorHeapEntry& heap,
+                                       uint32_t entry,
+                                       const blackwall::gpu::ConsoleDescriptor& decoded,
+                                       const ConsoleViewInputs& inputs,
+                                       const ConsoleViewPlan& plan,
+                                       void* resource = nullptr,
+                                       uint64_t resource_offset = 0) {
+#if defined(_WIN32)
+    if (dev.use_vulkan || !heap.native) {
+        // The Vulkan backend has no D3D12 view to write; its descriptor path is
+        // a later stage, and a silent success here would hide that.
+        return -3;
+    }
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+    if (!native_dev) {
+        return -3;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE handle = heap.native->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += static_cast<SIZE_T>(entry) * heap.increment;
+    auto* const view_resource = static_cast<ID3D12Resource*>(resource);
+
+    switch (decoded.kind) {
+        case blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer: {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
+            d.BufferLocation = plan.cbv.buffer_location;
+            d.SizeInBytes = plan.cbv.size_in_bytes;
+            native_dev->CreateConstantBufferView(&d, handle);
+            break;
+        }
+        case blackwall::gpu::ConsoleDescriptorKind::kShaderResource: {
+            const uint32_t element_bytes =
+                plan.buffer.structure_stride != 0u ? plan.buffer.structure_stride : 4u;
+            const uint64_t shift = resource != nullptr ? resource_offset / element_bytes : 0u;
+            D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+            d.Format = IsRawBufferDimension(inputs.view_dimension)
+                           ? DXGI_FORMAT_R32_TYPELESS
+                           : static_cast<DXGI_FORMAT>(inputs.dxgi_format);
+            d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            d.Buffer.FirstElement = plan.buffer.first_element + static_cast<uint32_t>(shift);
+            d.Buffer.NumElements = plan.buffer.num_elements;
+            d.Buffer.StructureByteStride = plan.buffer.structure_stride;
+            native_dev->CreateShaderResourceView(view_resource, &d, handle);
+            break;
+        }
+        case blackwall::gpu::ConsoleDescriptorKind::kUnorderedAccess: {
+            const uint32_t element_bytes =
+                plan.buffer.structure_stride != 0u ? plan.buffer.structure_stride : 4u;
+            const uint64_t shift = resource != nullptr ? resource_offset / element_bytes : 0u;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+            d.Format = IsRawBufferDimension(inputs.view_dimension)
+                           ? DXGI_FORMAT_R32_TYPELESS
+                           : static_cast<DXGI_FORMAT>(inputs.dxgi_format);
+            d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            d.Buffer.FirstElement = plan.buffer.first_element + static_cast<uint32_t>(shift);
+            d.Buffer.NumElements = plan.buffer.num_elements;
+            d.Buffer.StructureByteStride = plan.buffer.structure_stride;
+            d.Buffer.CounterOffsetInBytes = 0;
+            native_dev->CreateUnorderedAccessView(view_resource, nullptr, &d, handle);
+            break;
+        }
+        default:
+            return -1;
+    }
+    heap.write_generation += 1;
+    return 0;
+#else
+    (void)dev;
+    (void)heap;
+    (void)entry;
+    (void)decoded;
+    (void)inputs;
+    (void)plan;
+    (void)resource;
+    (void)resource_offset;
+    return -3;  // no host view to write without D3D12
+#endif
+}
+
 int32_t D3D12XboxWriteConsoleDescriptor(
     uint64_t device_handle,
     uint64_t heap_handle,
@@ -5887,81 +6839,157 @@ int32_t D3D12XboxWriteConsoleDescriptor(
         return -1;
     }
 
-    // The element arithmetic and the constant-buffer limits are decisions
-    // over plain values, so they are made in one place and checked without a
-    // device. A descriptor the host cannot take never reaches it.
-    blackwall::gpu::HostBufferView buffer_view{};
-    blackwall::gpu::HostConstantBufferView cbv{};
-    if (decoded.kind == blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer) {
-        if (!blackwall::gpu::TranslateConsoleConstantBufferView(
-                 decoded, resource_size_in_bytes, cbv)
+    const ConsoleViewInputs inputs{dxgi_format, view_dimension, element_stride,
+                                  resource_size_in_bytes};
+    ConsoleViewPlan plan{};
+    if (!PlanConsoleView(decoded, inputs, plan)) {
+        return -1;
+    }
+    return WritePlannedConsoleView(dev, heap, descriptor_index, decoded, inputs, plan);
+}
+
+int32_t D3D12XboxRegisterResourceRange(uint64_t device_handle,
+                                       void* resource,
+                                       uint64_t gpu_address,
+                                       uint64_t size_in_bytes) {
+    if (!resource || gpu_address == 0u || size_in_bytes == 0u) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& ranges = it->second->resource_ranges;
+    for (auto& range : ranges) {
+        if (range.resource == resource) {
+            range.gpu_address = gpu_address;
+            range.size = size_in_bytes;
+            return 0;
+        }
+    }
+    ranges.push_back(D3D12XsDeviceState::ResourceRange{gpu_address, size_in_bytes, resource});
+    return 0;
+}
+
+int32_t D3D12XboxUnregisterResourceRange(uint64_t device_handle, void* resource) {
+    if (!resource) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& ranges = it->second->resource_ranges;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if (ranges[i].resource == resource) {
+            ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
+            return 0;
+        }
+    }
+    return -2;
+}
+
+int32_t D3D12XboxStageConsoleDescriptorTable(
+    uint64_t device_handle,
+    uint64_t heap_handle,
+    uint32_t base_descriptor,
+    const void* raw,
+    uint64_t raw_bytes,
+    uint32_t descriptor_bytes,
+    uint32_t dxgi_format,
+    uint32_t view_dimension,
+    uint32_t element_stride,
+    uint64_t resource_size_in_bytes,
+    uint32_t* out_staged) {
+    if (!raw || !out_staged || !IsConsoleDescriptorSize(descriptor_bytes) ||
+        raw_bytes < descriptor_bytes) {
+        return -1;
+    }
+    if (view_dimension > D3D12XBOX_CONSOLE_VIEW_RAW_BUFFER) {
+        return -1;
+    }
+    // Every entry of the table shares the heap's slot size, so a byte count that
+    // is not a whole number of descriptors is a table the title did not finish
+    // writing and is refused rather than truncated.
+    if (raw_bytes % descriptor_bytes != 0) {
+        return -1;
+    }
+    const uint64_t count64 = raw_bytes / descriptor_bytes;
+    if (count64 == 0 || count64 > 0xFFFFFFFFull) {
+        return -1;
+    }
+    const uint32_t count = static_cast<uint32_t>(count64);
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *dev_it->second;
+    auto heap_it = dev.descriptor_heaps.find(heap_handle);
+    if (heap_it == dev.descriptor_heaps.end()) {
+        return -2;
+    }
+    DescriptorHeapEntry& heap = *heap_it->second;
+    if (heap.desc.Type != D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        return -1;
+    }
+    if (base_descriptor >= heap.desc.NumDescriptors ||
+        count > heap.desc.NumDescriptors - base_descriptor) {
+        return -1;  // the table does not fit the heap it names
+    }
+
+    const ConsoleViewInputs inputs{dxgi_format, view_dimension, element_stride,
+                                  resource_size_in_bytes};
+    // First pass: decode and hold every entry to the host's rules. A table that
+    // contains one descriptor the host cannot take writes none of them, so a
+    // half-staged window is never left behind a heap.
+    std::vector<blackwall::gpu::ConsoleDescriptor> decoded(count);
+    std::vector<ConsoleViewPlan> plans(count);
+    std::vector<void*> resources(count, nullptr);
+    std::vector<uint64_t> offsets(count, 0);
+    const auto* base = static_cast<const uint8_t*>(raw);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!blackwall::gpu::DecodeConsoleDescriptor(
+                 base + static_cast<size_t>(i) * descriptor_bytes,
+                 static_cast<size_t>(descriptor_bytes), decoded[i])
                  .ok()) {
             return -1;
         }
-    } else if (!blackwall::gpu::TranslateConsoleBufferView(decoded, element_stride, buffer_view)
-                    .ok()) {
-        return -1;
-    }
-
-#if defined(_WIN32)
-    if (dev.use_vulkan || !heap.native) {
-        // The Vulkan backend has no D3D12 view to write; its descriptor path
-        // is a later stage, and a silent success here would hide that.
-        return -3;
-    }
-    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
-    if (!native_dev) {
-        return -3;
-    }
-    D3D12_CPU_DESCRIPTOR_HANDLE handle = heap.native->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr += static_cast<SIZE_T>(descriptor_index) * heap.increment;
-
-    switch (decoded.kind) {
-        case blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer: {
-            D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
-            d.BufferLocation = cbv.buffer_location;
-            d.SizeInBytes = cbv.size_in_bytes;
-            native_dev->CreateConstantBufferView(&d, handle);
-            break;
-        }
-        case blackwall::gpu::ConsoleDescriptorKind::kShaderResource: {
-            D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-            d.Format = IsRawBufferDimension(view_dimension)
-                           ? DXGI_FORMAT_R32_TYPELESS
-                           : static_cast<DXGI_FORMAT>(dxgi_format);
-            d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            d.Buffer.FirstElement = buffer_view.first_element;
-            d.Buffer.NumElements = buffer_view.num_elements;
-            d.Buffer.StructureByteStride = buffer_view.structure_stride;
-            native_dev->CreateShaderResourceView(nullptr, &d, handle);
-            break;
-        }
-        case blackwall::gpu::ConsoleDescriptorKind::kUnorderedAccess: {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-            d.Format = IsRawBufferDimension(view_dimension)
-                           ? DXGI_FORMAT_R32_TYPELESS
-                           : static_cast<DXGI_FORMAT>(dxgi_format);
-            d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            d.Buffer.FirstElement = buffer_view.first_element;
-            d.Buffer.NumElements = buffer_view.num_elements;
-            d.Buffer.StructureByteStride = buffer_view.structure_stride;
-            d.Buffer.CounterOffsetInBytes = 0;
-            native_dev->CreateUnorderedAccessView(nullptr, nullptr, &d, handle);
-            break;
-        }
-        default:
+        if (!PlanConsoleView(decoded[i], inputs, plans[i])) {
             return -1;
+        }
+        if (decoded[i].kind == blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer) {
+            // A constant buffer view is placed by its address alone, so it
+            // needs no resource.
+            continue;
+        }
+        // A shader resource or unordered access view of a buffer is built from
+        // the resource the address belongs to, so an address the runner does
+        // not know is a table entry the host cannot read and is refused with
+        // the rest of the table.
+        const uint32_t element_bytes =
+            inputs.element_stride != 0u ? inputs.element_stride : 4u;
+        if (!LookupResourceRange(dev, decoded[i].address, resources[i], offsets[i]) ||
+            offsets[i] % element_bytes != 0u) {
+            return -1;
+        }
     }
+
+    // Second pass: the same write a single console descriptor takes, so a
+    // staged table entry and a directly written one are the same descriptor.
+    for (uint32_t i = 0; i < count; ++i) {
+        const int32_t rc = WritePlannedConsoleView(dev, heap, base_descriptor + i, decoded[i],
+                                                   inputs, plans[i], resources[i], offsets[i]);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    dev.root_binding_stats.DescriptorsStaged += count;
+    *out_staged = count;
     return 0;
-#else
-    (void)cbv;
-    (void)buffer_view;
-    (void)dxgi_format;
-    (void)view_dimension;
-    (void)resource_size_in_bytes;
-    return -3;  // no host view to write without D3D12
-#endif
 }
 
 int32_t D3D12XboxWriteConsoleSampler(
@@ -6024,6 +7052,8 @@ int32_t D3D12XboxWriteConsoleSampler(
         return -3;
     }
     native_dev->CreateSampler(&d, handle);
+    // A sampler table bound from this heap is re-resolved before the next draw.
+    heap.write_generation += 1;
     return 0;
 #else
     (void)aniso_point_mip;
@@ -6316,7 +7346,14 @@ int32_t D3D12XboxDispatchCompute(
     if (FAILED(hr)) { cleanup(); return static_cast<int32_t>(hr); }
 
     cmd->SetComputeRootSignature(rs_it->second->native);
-    if (rs_it->second->constants_param_idx >= 0 && root_constants && root_constant_count > 0) {
+    if (rs_it->second->bindless) {
+        // The console's own root parameters, bound as the title bound them and
+        // published here, immediately before the dispatch: a table whose heap
+        // moved since it was bound is resolved again at this point and not
+        // earlier.
+        ApplyRootBindings(dev, *rs_it->second, cmd, /*compute=*/true);
+    } else if (rs_it->second->constants_param_idx >= 0 && root_constants &&
+               root_constant_count > 0) {
         const uint32_t n =
             (std::min)(root_constant_count, rs_it->second->desc.NumRootConstants32Bit);
         cmd->SetComputeRoot32BitConstants(
@@ -6489,6 +7526,9 @@ int32_t D3D12XboxRenderWithPipelineState(
     D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
     D3D12_RECT sc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     cmd->SetGraphicsRootSignature(rs_it->second->native);
+    // A console root signature is published right before the draw, which is
+    // where the console publishes it too.
+    ApplyRootBindings(dev, *rs_it->second, cmd, /*compute=*/false);
     cmd->RSSetViewports(1, &vp);
     cmd->RSSetScissorRects(1, &sc);
     cmd->OMSetRenderTargets(1, &rtv_handle, FALSE, nullptr);

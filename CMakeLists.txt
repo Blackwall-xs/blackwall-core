@@ -500,6 +500,8 @@ blackwall_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
 target_link_libraries(test_d3d12_xs_abi PRIVATE d3d12_xs XboxBvhBuilder)
 blackwall_add_test(test_d3d12_console_descriptor tests/test_d3d12_console_descriptor.cpp)
 target_link_libraries(test_d3d12_console_descriptor PRIVATE d3d12_xs)
+blackwall_add_test(test_d3d12_bindless_root_sig tests/test_d3d12_bindless_root_sig.cpp)
+target_link_libraries(test_d3d12_bindless_root_sig PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # The N7 shader-heap ceiling and its test are warning-clean at the policy levels
 # and are pinned to them here, as the N4 pair above is.

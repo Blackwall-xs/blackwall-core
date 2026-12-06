@@ -576,6 +576,211 @@ BLACKWALL_D3D12_API int32_t D3D12XboxWriteConsoleSampler(
     const uint32_t words[27],
     int32_t aniso_point_mip);
 
+// ---------------------------------------------------------------------------
+// Bindless descriptor tables and root signature remapping (stage C2)
+// ---------------------------------------------------------------------------
+//
+// A console root signature names its bindings differently from the host's: a
+// bindless table is a range of the shader-visible heap (a base index and a
+// count), and a single resource is a root descriptor over a GPU address. Both
+// are described here in the console's own terms, so the host signature the
+// runner builds can keep the console's slot order and the console's register
+// numbering.
+
+// The host's root signature has a documented budget of 64 DWORDs: a 32-bit
+// constant is one DWORD, a bindless table is one DWORD and a root descriptor is
+// two. A signature over budget cannot be serialized on the host at all, so the
+// plan below refuses it before the driver sees it.
+#define D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT 64u
+// The most 32-bit values one root-constant parameter may carry.
+#define D3D12XBOX_ROOT_CONSTANTS_MAX 64u
+
+typedef enum D3D12XBOX_ROOT_PARAMETER_KIND {
+    D3D12XBOX_ROOT_PARAMETER_KIND_CONSTANTS = 0,  // 32-bit constants
+    D3D12XBOX_ROOT_PARAMETER_KIND_CBV = 1,        // a root constant buffer view
+    D3D12XBOX_ROOT_PARAMETER_KIND_SRV = 2,        // a root shader resource view
+    D3D12XBOX_ROOT_PARAMETER_KIND_UAV = 3,        // a root unordered access view
+    D3D12XBOX_ROOT_PARAMETER_KIND_TABLE = 4       // a bindless descriptor table
+} D3D12XBOX_ROOT_PARAMETER_KIND;
+
+typedef enum D3D12XBOX_DESCRIPTOR_RANGE_TYPE {
+    D3D12XBOX_DESCRIPTOR_RANGE_CBV = 0,
+    D3D12XBOX_DESCRIPTOR_RANGE_SRV = 1,
+    D3D12XBOX_DESCRIPTOR_RANGE_UAV = 2,
+    D3D12XBOX_DESCRIPTOR_RANGE_SAMPLER = 3
+} D3D12XBOX_DESCRIPTOR_RANGE_TYPE;
+
+// One root parameter as the console declares it. `ShaderRegister` is the
+// console's register within `RangeType` (or within constants/CBV), and for a
+// table `BaseDescriptor`/`NumDescriptors` are the window of the shader-visible
+// heap the title indexes into. `Visibility` is a D3D12_SHADER_VISIBILITY with 0
+// meaning the host's ALL.
+typedef struct D3D12XBOX_ROOT_PARAMETER_DESC {
+    uint32_t Kind;             // D3D12XBOX_ROOT_PARAMETER_KIND
+    uint32_t ShaderRegister;
+    uint32_t RegisterSpace;
+    uint32_t Num32BitValues;   // KIND_CONSTANTS
+    uint32_t RangeType;        // KIND_TABLE: D3D12XBOX_DESCRIPTOR_RANGE_TYPE
+    uint32_t HeapType;         // KIND_TABLE: D3D12XBOX_DESCRIPTOR_HEAP_TYPE
+    uint32_t BaseDescriptor;   // KIND_TABLE: the first heap index of the table
+    uint32_t NumDescriptors;   // KIND_TABLE: how many entries the table spans
+    uint32_t Visibility;       // D3D12_SHADER_VISIBILITY, 0 = ALL
+    uint32_t Flags;            // reserved, must be 0
+} D3D12XBOX_ROOT_PARAMETER_DESC;
+
+typedef struct D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC {
+    uint32_t NumParameters;
+    uint32_t Flags;  // D3D12_ROOT_SIGNATURE_FLAGS, 0 = the host's 32-bit default
+    const D3D12XBOX_ROOT_PARAMETER_DESC* Parameters;
+} D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC;
+
+// What one console root parameter becomes on the host. `HostSlot` is the slot
+// the parameter takes in the host signature and is the console's own order, so
+// a title's `SetGraphicsRootDescriptorTable(n, ...)` reaches the same parameter
+// it named.
+typedef struct D3D12XBOX_ROOT_PARAMETER_REMAP {
+    uint32_t HostSlot;         // the host root parameter index
+    uint32_t HostType;         // D3D12_ROOT_PARAMETER_TYPE as an integer
+    uint32_t Kind;             // D3D12XBOX_ROOT_PARAMETER_KIND
+    uint32_t RangeType;        // D3D12XBOX_DESCRIPTOR_RANGE_TYPE of a table
+    uint32_t HeapType;         // the heap a table is resolved from
+    uint32_t ShaderRegister;
+    uint32_t RegisterSpace;
+    uint32_t BaseDescriptor;   // a table's first console heap index
+    uint32_t NumDescriptors;   // a table's entry count, or the constant count
+    uint32_t Cost;             // the DWORDs this parameter costs
+} D3D12XBOX_ROOT_PARAMETER_REMAP;
+
+// The whole remap: the per-parameter slots (in the caller's array) and the
+// totals the host signature is held to.
+typedef struct D3D12XBOX_ROOT_SIGNATURE_PLAN {
+    uint32_t NumParameters;
+    uint32_t NumTables;
+    uint32_t NumRootDescriptors;
+    uint32_t NumTablesFromSamplerHeap;  // tables that must resolve from the sampler heap
+    uint32_t NumTablesFromViewHeap;     // tables that must resolve from the CBV/SRV/UAV heap
+    uint32_t Total32BitValues;
+    uint32_t Cost;                      // DWORDs, at most the limit above
+    uint32_t FirstUavRootDescriptor;    // host slot of the first root UAV, or 0xFFFFFFFF
+} D3D12XBOX_ROOT_SIGNATURE_PLAN;
+
+// Plans the host signature for a console one: validates every parameter against
+// the host's limits and fills `remaps` (up to `capacity`) and `out_plan`. Needs
+// no device. A signature that cannot be remapped is refused with the offending
+// parameter index reported in `out_bad_parameter` when that pointer is not null.
+// `remaps` may be null when only the totals and the refusals are wanted.
+BLACKWALL_D3D12_API int32_t D3D12XboxPlanBindlessRootSignature(
+    const D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC* desc,
+    D3D12XBOX_ROOT_PARAMETER_REMAP* remaps,
+    uint32_t capacity,
+    D3D12XBOX_ROOT_SIGNATURE_PLAN* out_plan,
+    uint32_t* out_bad_parameter);
+
+BLACKWALL_D3D12_API int32_t D3D12XboxCreateBindlessRootSignature(
+    uint64_t device_handle,
+    const D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC* desc,
+    uint64_t* out_root_sig_handle);
+
+// Registers the GPU address range a host resource owns, so that a console
+// descriptor naming one of those addresses can be resolved to the resource the
+// host has to build a shader resource or unordered access view from. The runner
+// registers what it creates; `resource` is an ID3D12Resource the caller keeps
+// alive, and registering the same resource again replaces its range.
+BLACKWALL_D3D12_API int32_t D3D12XboxRegisterResourceRange(
+    uint64_t device_handle,
+    void* resource,
+    uint64_t gpu_address,
+    uint64_t size_in_bytes);
+BLACKWALL_D3D12_API int32_t D3D12XboxUnregisterResourceRange(
+    uint64_t device_handle,
+    void* resource);
+
+// Stages a table of console descriptors the title wrote into its own memory:
+// `raw` holds `raw_bytes` bytes of console descriptors, each `descriptor_bytes`
+// long (32 or 64), decoded and written into `heap_handle` starting at
+// `base_descriptor`. Every descriptor is held to the same rules a single console
+// write is (`dxgi_format`, `view_dimension`, `element_stride` and
+// `resource_size_in_bytes` say what a view of it needs); one the host cannot
+// take refuses the whole table, so a partial table is never left behind.
+// `out_staged` reports how many entries reached the heap.
+BLACKWALL_D3D12_API int32_t D3D12XboxStageConsoleDescriptorTable(
+    uint64_t device_handle,
+    uint64_t heap_handle,
+    uint32_t base_descriptor,
+    const void* raw,
+    uint64_t raw_bytes,
+    uint32_t descriptor_bytes,
+    uint32_t dxgi_format,
+    uint32_t view_dimension,
+    uint32_t element_stride,
+    uint64_t resource_size_in_bytes,
+    uint32_t* out_staged);
+
+// Records the table a console root parameter binds. The window is checked
+// against the plan the signature was built from and against the heap's own
+// size; a table that does not fit is refused here rather than read past the
+// heap by the driver.
+BLACKWALL_D3D12_API int32_t D3D12XboxSetRootTable(
+    uint64_t device_handle,
+    uint64_t root_sig_handle,
+    uint32_t root_param_index,
+    uint64_t heap_handle,
+    uint32_t base_descriptor,
+    uint32_t num_descriptors);
+
+// Records the 32-bit constants of a console root-constant parameter.
+BLACKWALL_D3D12_API int32_t D3D12XboxSetRootConstants(
+    uint64_t device_handle,
+    uint64_t root_sig_handle,
+    uint32_t root_param_index,
+    const uint32_t* values,
+    uint32_t count,
+    uint32_t dest_offset);
+
+// Records the GPU address of a console root descriptor (CBV, SRV or UAV).
+BLACKWALL_D3D12_API int32_t D3D12XboxSetRootDescriptor(
+    uint64_t device_handle,
+    uint64_t root_sig_handle,
+    uint32_t root_param_index,
+    uint64_t gpu_address);
+
+// What the last draw or dispatch applied for one root parameter.
+typedef struct D3D12XBOX_ROOT_BINDING_INFO {
+    uint32_t Kind;              // D3D12XBOX_ROOT_PARAMETER_KIND
+    uint32_t Bound;             // a binding is recorded for this parameter
+    uint32_t AppliedCount;      // draws/dispatches that applied this parameter
+    uint32_t StaleResyncs;      // times the table was re-resolved because its heap moved
+    uint64_t HeapHandle;        // the heap a table was resolved from
+    uint32_t BaseDescriptor;
+    uint32_t NumDescriptors;
+    uint64_t TableGpuHandle;    // the host GPU descriptor handle the draw/dispatch used
+    uint64_t GpuAddress;        // the address a root descriptor names
+    uint32_t Num32BitValues;    // constants set
+} D3D12XBOX_ROOT_BINDING_INFO;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetRootBindingInfo(
+    uint64_t device_handle,
+    uint64_t root_sig_handle,
+    uint32_t root_param_index,
+    D3D12XBOX_ROOT_BINDING_INFO* out_info);
+
+// What the binding path did in total, so a run can say whether a draw or a
+// dispatch actually applied a console root signature.
+typedef struct D3D12XBOX_ROOT_BINDING_STATS {
+    uint64_t TablesBound;
+    uint64_t TablesRefused;
+    uint64_t TablesResynced;
+    uint64_t DescriptorsStaged;
+    uint64_t RootDescriptorsBound;
+    uint64_t ConstantsBound;
+    uint64_t DrawsApplied;
+    uint64_t DispatchesApplied;
+} D3D12XBOX_ROOT_BINDING_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetRootBindingStats(
+    uint64_t device_handle,
+    D3D12XBOX_ROOT_BINDING_STATS* out_stats);
+
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateGraphicsPipelineState(
     uint64_t device_handle,
     const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
