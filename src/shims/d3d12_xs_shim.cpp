@@ -1450,10 +1450,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
 // console's arguments are in the title's own memory, which the host sees
 // through an upload-heap buffer, so the records are mapped, bounded by
 // `blackwall::gpu::ClampIndirectArguments` (the counts of a draw, the three
-// groups of a dispatch) and written back in place; a buffer the CPU cannot
-// see is forwarded as it is.  Ported from `mandy-main`'s
-// `leonida-gpu/src/indirect.rs`, whose clamp runs as a compute pass into a
-// scratch buffer.
+// groups of a dispatch) and written back in place.  A buffer the CPU cannot
+// see is forwarded as it is: bounding its records needs a clamping pass on
+// the GPU, which is `D3` in `docs/AAA_READINESS.md`.
 std::atomic<uint64_t> g_indirect_clamped{0};
 intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
     void* self,
