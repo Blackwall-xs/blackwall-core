@@ -499,6 +499,31 @@ size_t XMemPhysicalPageStore::ClusterCount() const {
 }
 
 // ---------------------------------------------------------------------------
+// Rollback decision
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+std::vector<XMemPfn> FramesToFree(const std::vector<XMemFrameOutcome>& outcomes) {
+    std::vector<XMemPfn> to_free;
+    to_free.reserve(outcomes.size());
+    for (const XMemFrameOutcome& outcome : outcomes) {
+        if (outcome.pfn == kXMemInvalidPfn || !outcome.owned) {
+            continue;
+        }
+        if (outcome.bound && !outcome.unbound) {
+            // A view of this frame may still be mapped at the address, so it
+            // stays allocated and is never reissued.
+            continue;
+        }
+        to_free.push_back(outcome.pfn);
+    }
+    return to_free;
+}
+
+}  // namespace detail
+
+// ---------------------------------------------------------------------------
 // Virtual allocator
 // ---------------------------------------------------------------------------
 
@@ -754,12 +779,20 @@ Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact
     return Status::Ok();
 }
 
-Status XMemVirtualAllocator::UnbindPage(uintptr_t address, std::vector<XMemPfn>& released) {
+Status XMemVirtualAllocator::UnbindPage(uintptr_t address, detail::XMemFrameOutcome* outcome) {
     auto it = pages_.find(address);
     if (it == pages_.end()) {
         return Status::Error(StatusCode::NotFound, "The address is not mapped");
     }
     const Binding binding = it->second;
+    if (outcome) {
+        // Reported before the platform call so a failed unbind still tells the
+        // caller whose frame is at stake.
+        outcome->pfn = binding.pfn;
+        outcome->owned = binding.owned;
+        outcome->bound = true;
+        outcome->unbound = false;
+    }
     if (binding.exact_view) {
 #if defined(_WIN32)
         if (!MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(address),
@@ -785,15 +818,15 @@ Status XMemVirtualAllocator::UnbindPage(uintptr_t address, std::vector<XMemPfn>&
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 #endif
     }
-    if (binding.owned) {
-        released.push_back(binding.pfn);
+    if (outcome) {
+        outcome->unbound = true;
     }
     pages_.erase(it);
     pfn_owners_.erase(binding.pfn);
     return Status::Ok();
 }
 
-void XMemVirtualAllocator::ForgetBinding(uintptr_t address, std::vector<XMemPfn>& released) {
+void XMemVirtualAllocator::ForgetBinding(uintptr_t address) {
     auto it = pages_.find(address);
     if (it == pages_.end()) {
         return;
@@ -809,32 +842,27 @@ void XMemVirtualAllocator::ForgetBinding(uintptr_t address, std::vector<XMemPfn>
         VirtualFree(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_DECOMMIT);
     }
 #endif
-    if (binding.owned) {
-        released.push_back(binding.pfn);
-    }
+    // The frame is deliberately not handed back to anyone. This path is only
+    // reached when the unbind failed, so a platform view of the frame may still
+    // be mapped at this address; returning the frame to the store would let a
+    // second address alias it.
     pfn_owners_.erase(binding.pfn);
     pages_.erase(it);
 }
 
-Status XMemVirtualAllocator::RollbackBinding(uintptr_t address) {
-    std::vector<XMemPfn> released;
-    const Status unbound = UnbindPage(address, released);
+Status XMemVirtualAllocator::RollbackBinding(uintptr_t address, detail::XMemFrameOutcome* outcome) {
+    const Status unbound = UnbindPage(address, outcome);
     if (unbound.ok()) {
-        // The frame is bound nowhere now, so an owned frame can go back to the
-        // store and a caller-owned frame stays with its owner.
-        if (!released.empty()) {
-            store_.FreePages(released);
-        }
         return unbound;
     }
     // The platform page could not be handed back. The binding still goes: the
     // call that created it is failing, so this address must not keep reporting
-    // a mapped page. The frame bound there is deliberately NOT returned to the
-    // store, because the store would hand it out again while this address may
-    // still hold page contents for it; it stays allocated and is never reused.
-    // A bounded leak is the price of never leaving a frame both bound and free.
-    std::vector<XMemPfn> discarded;
-    ForgetBinding(address, discarded);
+    // a mapped page. The frame bound there is left allocated on purpose: the
+    // outcome says the unbind failed, so detail::FramesToFree keeps it out of
+    // the store, because the store would hand it out again while this address
+    // may still hold page contents for it. A bounded leak is the price of never
+    // leaving a frame both bound and free.
+    ForgetBinding(address);
     return unbound;
 }
 
@@ -897,21 +925,32 @@ Status XMemVirtualAllocator::Commit(void* va, size_t size, XMemPageSize page_siz
     for (size_t i = 0; i < pages; ++i) {
         const Status bound = BindPage(address + i * kXMemPageBytes, pfns[i], exact, true);
         if (!bound.ok()) {
+            // One outcome per frame the failed call allocated, and one decision
+            // over all of them. The frames that were never bound are the ones
+            // from the failing page onwards: that is known from the structure of
+            // the call, so nothing is reconstructed from the live bindings.
+            std::vector<detail::XMemFrameOutcome> outcomes;
+            outcomes.reserve(pages);
             for (size_t j = 0; j < i; ++j) {
-                RollbackBinding(address + j * kXMemPageBytes);
+                detail::XMemFrameOutcome outcome;
+                RollbackBinding(address + j * kXMemPageBytes, &outcome);
+                outcomes.push_back(outcome);
             }
-            // Return every frame that is no longer bound. A frame whose
-            // rollback could not unbind it is left out on purpose: it stays
-            // allocated and is never handed out again, so the store can never
-            // give away a frame that an address still holds a page for.
-            std::vector<XMemPfn> unbound_frames;
-            unbound_frames.reserve(pfns.size());
-            for (XMemPfn pfn : pfns) {
-                if (pfn_owners_.find(pfn) == pfn_owners_.end()) {
-                    unbound_frames.push_back(pfn);
-                }
+            for (size_t j = i; j < pages; ++j) {
+                detail::XMemFrameOutcome outcome;
+                outcome.pfn = pfns[j];
+                outcome.owned = true;
+                outcome.bound = false;  // never bound: no address can hold it
+                outcomes.push_back(outcome);
             }
-            store_.FreePages(unbound_frames);
+            // One batch, built once: a frame whose unbind succeeded and a frame
+            // that was never bound are both freed exactly once, a frame whose
+            // unbind failed is kept allocated instead of being handed to a
+            // second address, and no frame is freed twice.
+            const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
+            if (!to_free.empty()) {
+                store_.FreePages(to_free);
+            }
             return bound;
         }
     }
@@ -947,7 +986,8 @@ Status XMemVirtualAllocator::Map(void* va, const std::vector<XMemPfn>& pfns) {
         if (!bound.ok()) {
             // The frames are caller-owned, so the rollback only has to drop the
             // bindings it already made: the address must not report mapped
-            // pages for a call that failed.
+            // pages for a call that failed, and detail::FramesToFree would free
+            // nothing for them.
             for (size_t j = 0; j < i; ++j) {
                 RollbackBinding(address + j * kXMemPageBytes);
             }
@@ -1030,7 +1070,8 @@ Status XMemVirtualAllocator::Unmap(void* va, size_t size) {
         return Status::Error(StatusCode::InvalidArgument, "Unmap range leaves the reservation");
     }
     const size_t pages = static_cast<size_t>(aligned / kXMemPageBytes);
-    std::vector<XMemPfn> released;
+    std::vector<detail::XMemFrameOutcome> outcomes;
+    outcomes.reserve(pages);
     Status first_error = Status::Ok();
     bool any = false;
     for (size_t i = 0; i < pages; ++i) {
@@ -1038,7 +1079,9 @@ Status XMemVirtualAllocator::Unmap(void* va, size_t size) {
         if (pages_.find(page) == pages_.end()) {
             continue;
         }
-        const Status unbound = UnbindPage(page, released);
+        detail::XMemFrameOutcome outcome;
+        const Status unbound = UnbindPage(page, &outcome);
+        outcomes.push_back(outcome);
         if (!unbound.ok()) {
             // Keep unbinding the rest: a frame is never orphaned because the
             // failed binding is still recorded and still owns its frame.
@@ -1049,8 +1092,9 @@ Status XMemVirtualAllocator::Unmap(void* va, size_t size) {
         }
         any = true;
     }
-    if (!released.empty()) {
-        const Status freed = store_.FreePages(released);
+    const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
+    if (!to_free.empty()) {
+        const Status freed = store_.FreePages(to_free);
         if (first_error.ok() && !freed.ok()) {
             first_error = freed;
         }
@@ -1091,20 +1135,24 @@ Status XMemVirtualAllocator::Decommit(void* va, size_t size) {
         return Status::Error(StatusCode::InvalidArgument, "Decommit range leaves the reservation");
     }
     const size_t pages = static_cast<size_t>(aligned / kXMemPageBytes);
-    std::vector<XMemPfn> released;
+    std::vector<detail::XMemFrameOutcome> outcomes;
+    outcomes.reserve(pages);
     Status first_error = Status::Ok();
     for (size_t i = 0; i < pages; ++i) {
         const uintptr_t page = address + i * kXMemPageBytes;
         if (pages_.find(page) == pages_.end()) {
             continue;
         }
-        const Status unbound = UnbindPage(page, released);
+        detail::XMemFrameOutcome outcome;
+        const Status unbound = UnbindPage(page, &outcome);
+        outcomes.push_back(outcome);
         if (!unbound.ok() && first_error.ok()) {
             first_error = unbound;
         }
     }
-    if (!released.empty()) {
-        const Status freed = store_.FreePages(released);
+    const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
+    if (!to_free.empty()) {
+        const Status freed = store_.FreePages(to_free);
         if (first_error.ok() && !freed.ok()) {
             first_error = freed;
         }
@@ -1137,24 +1185,34 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
     // argument is accepted for symmetry with Decommit.
     (void)size;
 
-    std::vector<XMemPfn> released;
+    std::vector<detail::XMemFrameOutcome> outcomes;
     Status first_error = Status::Ok();
     for (auto it = pages_.lower_bound(region.base);
          it != pages_.end() && it->first < region.base + region.size;) {
         const uintptr_t page = it->first;
-        const Status unbound = UnbindPage(page, released);
+        detail::XMemFrameOutcome outcome;
+        const Status unbound = UnbindPage(page, &outcome);
+        outcomes.push_back(outcome);
         if (!unbound.ok()) {
             // The reservation is going away regardless, so the binding is
-            // dropped and its frame still goes back to the store.
+            // dropped. Its frame stays out of the free list through the outcome
+            // below: a failed unbind means a platform view of the frame may
+            // still be mapped at this address, and the store must never hand out
+            // a frame an address still holds. The frame stays allocated, which
+            // leaks it on purpose. The VirtualFree below then fails on that
+            // address as well, so the view and its address space leak with it: a
+            // bounded leak in an already failing teardown, taken over a frame
+            // that two addresses would alias.
             if (first_error.ok()) {
                 first_error = unbound;
             }
-            ForgetBinding(page, released);
+            ForgetBinding(page);
         }
         it = pages_.lower_bound(region.base);
     }
-    if (!released.empty()) {
-        const Status freed = store_.FreePages(released);
+    const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
+    if (!to_free.empty()) {
+        const Status freed = store_.FreePages(to_free);
         if (first_error.ok() && !freed.ok()) {
             first_error = freed;
         }

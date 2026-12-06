@@ -30,6 +30,14 @@
 // engine cannot keep the requested address, and it reports a failed reservation
 // instead of returning a relocated one. Windows and Linux are the supported
 // hosts.
+//
+// Frame ownership invariant, held on every path including the failing ones:
+// a physical frame is in exactly one of two states, bound to an address or free
+// in the store. Never both, never neither, and never free in the store while a
+// platform view of it is still mapped at a live address. A teardown that cannot
+// unbind a page therefore keeps that page's frame allocated instead of handing
+// it back: a bounded leak is taken over giving one 64 KiB frame to two
+// addresses.
 
 namespace blackwall {
 
@@ -163,6 +171,35 @@ private:
     std::vector<Cluster> clusters_;
 };
 
+namespace detail {
+
+// One frame's fate in a rollback or a teardown, with no platform call in it.
+//
+// owned: the allocator allocated the frame (Commit), rather than binding one the
+// caller supplied (Map, MapScatter).
+// bound: the frame was bound to an address, so an address may hold its contents.
+// unbound: the binding is gone and the platform was told to drop the view, so no
+// address holds the frame any more.
+struct XMemFrameOutcome {
+    XMemPfn pfn = kXMemInvalidPfn;
+    bool owned = false;
+    bool bound = false;
+    bool unbound = false;
+};
+
+// The frames a failed operation or a teardown hands back to the store, in input
+// order, each at most once: a frame the allocator owns that no address can still
+// hold, which is a frame that was never bound or whose unbind succeeded. A frame
+// whose unbind failed is left out on purpose, because a platform view of it may
+// still be mapped at a live address and the store must not give it to a second
+// address. A frame the allocator does not own is never freed here.
+//
+// This is the whole decision, so the rollback of a failed multi-page bind and the
+// teardown of a reservation share one implementation and one test.
+std::vector<XMemPfn> FramesToFree(const std::vector<XMemFrameOutcome>& outcomes);
+
+}  // namespace detail
+
 // XMem virtual allocator with identity mapping: the virtual address returned
 // to the title is the host address. Ranges are reserved in page-sized
 // placeholders on Windows so a physical page view can replace the
@@ -203,7 +240,10 @@ public:
     // reservation selects it, not only its base. size is accepted for
     // symmetry with Decommit but does not select a sub-range: the reservation
     // is always released as a whole. Frames allocated by Commit return to the
-    // page store; frames bound by Map stay the caller's to free.
+    // page store; frames bound by Map stay the caller's to free. A page whose
+    // unbind fails loses its binding but keeps its frame allocated instead of
+    // returning it to the store, because a view of that frame may still be
+    // mapped at the address: see the invariant at the top of this file.
     Status Release(void* va, size_t size);
 
     // Maps a list of PFNs into a reserved range, one PFN per 64 KiB page.
@@ -247,20 +287,22 @@ private:
 
     Status AllocateForPageSize(size_t pages, XMemPageSize page_size, std::vector<XMemPfn>& out);
     Status BindPage(uintptr_t address, XMemPfn pfn, bool exact, bool owned);
-    // Unbinds a page. Frames owned by the allocator are appended to released
-    // instead of being freed here, so a caller can free them in one call. The
-    // binding is only dropped when the call succeeds.
-    Status UnbindPage(uintptr_t address, std::vector<XMemPfn>& released);
-    // Drops a binding without touching the platform pages. Used by teardown
-    // paths that have already given up on the address.
-    void ForgetBinding(uintptr_t address, std::vector<XMemPfn>& released);
-    // Rolls one already-bound page of a failed multi-page bind back. The
-    // binding is always dropped, so a failed call never leaves the address
-    // reporting a mapped page. A frame whose unbind failed is not returned to
-    // the store: it stays allocated and is never handed out again, because the
-    // store must not give away a frame an address still holds page contents
-    // for.
-    Status RollbackBinding(uintptr_t address);
+    // Unbinds a page, recording its frame's fate in *outcome when given. The
+    // binding is only dropped when the call succeeds. The frame is never freed
+    // here: the caller passes the outcome to detail::FramesToFree, which decides
+    // whether it returns to the store, together with the frames of the same
+    // operation that were never bound.
+    Status UnbindPage(uintptr_t address, detail::XMemFrameOutcome* outcome = nullptr);
+    // Drops a binding that could not be unbound, after one last best-effort
+    // platform unmap. The frame is never handed back, not to the store and not
+    // to a caller: a view of it may still be mapped at the address, so it stays
+    // allocated and is never reissued.
+    void ForgetBinding(uintptr_t address);
+    // Rolls one already-bound page of a failed multi-page bind back: unbinds it
+    // and records its frame's fate in *outcome when given, or drops the binding
+    // when the unbind fails. The binding is always dropped, so a failed call
+    // never leaves the address reporting a mapped page. Nothing is freed here.
+    Status RollbackBinding(uintptr_t address, detail::XMemFrameOutcome* outcome = nullptr);
     const Region* FindRegion(uintptr_t address) const;
     // Returns a free address aligned to alignment (the requested page size),
     // so a reservation can always be committed at that page size.
