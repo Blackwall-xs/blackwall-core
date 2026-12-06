@@ -205,6 +205,17 @@ fails with `OutOfMemory`.
   snapshot semantics per view rather than the shared memory of the exact
   Windows path. One PFN cannot be mapped twice, so there is no second view to
   keep in sync.
+- **The allocator destructor never copies a fallback page back to the store.**
+  On a host without exact-host-VA the page contents live in a private page at
+  the identity address, and `CopyPageToStore` runs only inside `UnbindPage`, so
+  `Unmap`, `Decommit` and `Release` do keep what the title wrote. The
+  `XMemVirtualAllocator` destructor drops each remaining view through
+  `DropPageView`, which frees or decommits the page and calls no copy, so bytes
+  written to a fallback page that is still bound at teardown are lost. This is
+  a recorded behaviour of the engine, not a text bug in this page: a title that
+  needs those bytes has to unbind the page before the allocator is destroyed.
+  The engine is class B, opt-in behind `--xmem-mapping` and off by default, so
+  no current title path reaches this limit.
 - The existing `xgameruntime` / `xmem.dll` shim page table remains in place.
   Routing guest XMem calls through this engine is a later stage and would
   change current title behaviour.
