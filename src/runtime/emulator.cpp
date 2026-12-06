@@ -3,6 +3,7 @@
 
 #include "blackwall/runtime/emulator.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -28,6 +29,34 @@ std::string FindGameConfigInDir(const std::string& package_dir) {
         }
     }
     return {};
+}
+
+// One line for the readiness counter: where the gate ended up, how long the
+// wait was, and how much input was held or lost on the way. Printed only when
+// the N6 switch is on.
+void ReportReadiness(const ReadinessGate* gate) {
+    if (gate == nullptr) {
+        return;
+    }
+    const ReadinessSnapshot snapshot = gate->Snapshot();
+    std::cout << "[Blackwall][readiness] summary state=" << ReadinessStateName(snapshot.state)
+              << " ready_reached=" << (snapshot.ready_reached ? "yes" : "no")
+              << " frames_to_ready=" << snapshot.counters.frames_to_ready
+              << " ms_to_ready=";
+    {
+        char ms[32] = {};
+        std::snprintf(ms, sizeof(ms), "%.3f", snapshot.counters.ms_to_ready);
+        std::cout << ms;
+    }
+    std::cout << " peak_held=" << snapshot.counters.peak_held
+              << " held_offers=" << snapshot.counters.held_offers
+              << " refused_offers=" << snapshot.counters.refused_offers
+              << " dropped_offers=" << snapshot.counters.dropped_offers
+              << " released_events=" << snapshot.counters.released_events;
+    if (!snapshot.faulted_subsystem.empty()) {
+        std::cout << " subsystem=" << snapshot.faulted_subsystem;
+    }
+    std::cout << std::endl;
 }
 
 }  // namespace
@@ -73,6 +102,29 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         return Status::Error(StatusCode::UnsupportedFormat,
                              "Package is not a native XboxGen9/Scarlett Game Core target");
     }
+
+    // N6: the readiness gate is a switch that is off (--readiness-gate). With
+    // the switch off no gate exists, so input is never held, never refused and
+    // nothing is logged; the run is byte-identical to one before this task.
+    // With it on the gate starts `cold` and the code that builds the pipeline
+    // (N3/V1) moves it along the edges of ReadinessTransitionAllowed(), which
+    // is what makes boot-to-ready measurable instead of guessed.
+    if (config_.enable_readiness_gate) {
+        readiness_ = std::make_unique<ReadinessGate>(config_, ReadinessClock{},
+                                                     [](const std::string& line) {
+                                                         std::cout << line << std::endl;
+                                                     });
+        std::cout << "[Blackwall][readiness] gate=armed state="
+                  << ReadinessStateName(readiness_->state())
+                  << " queue_capacity=" << ReadinessGate::kDefaultCapacity << std::endl;
+    }
+
+    // Whatever path the run leaves by, the readiness counter is reported once.
+    struct ReadinessReportGuard {
+        const ReadinessGate* gate;
+        ~ReadinessReportGuard() { ReportReadiness(gate); }
+    } readiness_report_guard{readiness_.get()};
+    (void)readiness_report_guard;
 
     // N4: the mapping engine is a switch that is off (--xmem-mapping). When it
     // is off the runtime is never built: no store, no adapter query, no log.
