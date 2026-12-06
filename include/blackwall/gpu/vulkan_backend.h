@@ -399,8 +399,13 @@ public:
 
         void* NativeHandle() const noexcept { return handle_; }
         uint32_t ImageCount() const noexcept { return static_cast<uint32_t>(images_.size()); }
+        // The image at the index (null when the index is out of range).
+        void* NativeImage(uint32_t index) const;
         // The view of the image at the index.
         void* ImageView(uint32_t index) const;
+        uint32_t Width() const noexcept { return width_; }
+        uint32_t Height() const noexcept { return height_; }
+        uint32_t Format() const noexcept { return format_; }
 
     private:
         friend class VulkanBackend;
@@ -411,15 +416,85 @@ public:
         uint32_t width_ = 0;
         uint32_t height_ = 0;
         uint32_t format_ = 0;
+        // The semaphore the acquire signals and the submit waits on.
         void* semaphore_ = nullptr;
+        // The semaphore the submit signals and the present waits on.
+        void* render_finished_ = nullptr;
+        // The render finished semaphore of the previous present. The
+        // presentation engine may hold it when vkQueuePresentKHR returns, so
+        // it is kept one present longer instead of being destroyed in use.
+        void* retired_semaphore_ = nullptr;
         VulkanBackend* owner_ = nullptr;
     };
 
     Status CreateSwapchain(const SwapchainDesc& desc, Swapchain& out);
     // Takes the next image of the swap chain (the console's present).
     Status AcquireNextImage(Swapchain& chain, uint32_t* out_index);
+    // Submits the command list, waiting on the swap chain's acquire semaphore
+    // and signalling its render finished semaphore (the console's
+    // ExecuteCommandLists before a present).
+    Status SubmitAndWaitForSwapchain(CommandList& list, Swapchain& chain);
     // Presents the image at the index.
     Status Present(Swapchain& chain, uint32_t image_index);
+
+    // --- The render passes -----------------------------------------------------
+
+    // One colour attachment of a render pass (the console's render target).
+    struct ColorAttachment {
+        // The VkImageView of the attachment (an Image's view or a swap chain
+        // image's).
+        void* view = nullptr;
+        // The VkImageLayout the attachment is in when the pass runs.
+        uint32_t layout = gpu::vk::kImageLayoutColorAttachmentOptimal;
+        // Whether the pass clears the attachment instead of loading it.
+        bool clear = false;
+        // The RGBA clear colour, used when `clear` is set.
+        float clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    };
+
+    // The description of a render pass (the console's OMSetRenderTargets and
+    // its clear, over one render area of the target).
+    struct RenderingDesc {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        // The number of colour attachments (0 to 4).
+        uint32_t color_count = 0;
+        ColorAttachment colors[4]{};
+        // The format of the colour attachments (the pipeline's color_format).
+        uint32_t color_format = gpu::vk::kFormatR8G8B8A8Unorm;
+        // The depth attachment (optional).
+        void* depth_view = nullptr;
+        uint32_t depth_format = gpu::vk::kFormatUndefined;
+        uint32_t depth_layout = gpu::vk::kImageLayoutDepthStencilAttachmentOptimal;
+        bool depth_clear = false;
+        float depth_clear_value = 1.0f;
+    };
+
+    // Whether the host's device runs the dynamic rendering the render passes
+    // are recorded with (VK_KHR_dynamic_rendering).
+    bool SupportsRenderPasses() const noexcept {
+        return adapter_info_.supports_dynamic_rendering;
+    }
+
+    // Begins and ends a render pass (the console's render target binding and
+    // its clear) without a VkRenderPass object.
+    void CmdBeginRendering(CommandList& list, const RenderingDesc& desc);
+    void CmdEndRendering(CommandList& list);
+
+    // Transitions a texture for a first use, when the console's resource
+    // states do not name the layout it starts from.
+    void CmdTransitionImageLayout(CommandList& list, const Image& image,
+                                  gpu::vk::ResourceState before,
+                                  gpu::vk::ResourceState after, bool depth,
+                                  bool discard_contents);
+    // Transitions one of the swap chain's images.
+    void CmdTransitionSwapchainImage(CommandList& list, const Swapchain& chain, uint32_t index,
+                                     gpu::vk::ResourceState before,
+                                     gpu::vk::ResourceState after, bool discard_contents);
+    // Copies the texels of a texture into a buffer (the console's readback of
+    // a render target).
+    void CmdCopyImageToBuffer(CommandList& list, const Image& image, const Buffer& destination,
+                              gpu::vk::ResourceState state);
 
     // Whether the swap chain presentation is available (the surface
     // extensions of the host).
