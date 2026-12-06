@@ -81,7 +81,6 @@ page-operation counts, average page-op cost and copied bytes.
 
 - The selftest is not a title run. It proves the mapping engine and the heap
   selection, not AAA title memory behaviour.
-- Not a title run. Nothing here proves AAA title memory behaviour.
 - 2 MiB pages are allocated and tracked as clusters, but the platform view is
   still mapped in 64 KiB placeholders. There is no single 2 MiB view yet.
 - The copy fallback has snapshot semantics per view: two virtual aliases of one
