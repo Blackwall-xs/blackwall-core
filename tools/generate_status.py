@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Generate Blackwall's Status dashboard (variant E: purple GitHub contribution graph).
 
 Inspects the actual C++ headers, shim exports, and CTest targets in the repo so

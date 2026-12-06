@@ -1,4 +1,5 @@
 // Real-title proxy path: WaitFrameEventX paces frames to the interval set
+// SPDX-License-Identifier: GPL-3.0-or-later
 // with SetFrameIntervalX.
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "sx_check.h"

@@ -1,4 +1,5 @@
 // Blackwall — Tier 1 & Tier 2 console parity unit tests.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Covers: InitializeApiImplEx2, app lifecycle notifications, 5 new QueryApiImpl areas
 // (XStore, XGameUI, XPersistentLocalStorage, XDisplay, XSpeechSynthesizer),
 // xapu.dll, chad.dll, xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer,

@@ -1,4 +1,5 @@
 // Guest-facing DirectStorage objects for real titles.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // A title imports a single function, XCRDAPI.dll!DStorageGetFactory, and
 // drives everything else through COM-style objects: the factory, queues,

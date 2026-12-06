@@ -7,6 +7,15 @@ on:
     branches: [main]
 
 jobs:
+  gates:
+    name: Gates G1-G3
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run G1 (hygiene), G2 (docs), G3 (scripts)
+        run: python3 tools/check_gates.py
+
   pr-hygiene:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -50,7 +59,7 @@ jobs:
           base = os.environ["BASE_SHA"]
           head = os.environ["HEAD_SHA"]
           diff = subprocess.check_output(
-              ["git", "diff", "-U0", f"{base}...{head}", "--", ".", ":(exclude).github/workflows/ci.yml", ":(exclude)CONTRIBUTING.md"],
+              ["git", "diff", "-U0", f"{base}...{head}", "--", ".", ":(exclude).github/workflows/ci.yml", ":(exclude)CONTRIBUTING.md", ":(exclude)tools/check_gates.py"],
               text=True,
               errors="ignore",
           )
@@ -82,13 +91,16 @@ jobs:
           arch: x64
 
       - name: Configure CMake
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
       - name: Build
         run: cmake --build build
 
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
+
+      - name: Runner reports its version
+        run: ./build/blackwall.exe --version
 
   # The mapping engine is the one part of the runner that has to work where the
   # exact-host-VA APIs are missing, so its tests are built and run on a

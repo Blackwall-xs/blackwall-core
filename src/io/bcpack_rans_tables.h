@@ -1,4 +1,5 @@
 // The exact rANS model tables of the Xbox Series MDU decoder.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Generated from `mdu_minirans.v` in
 // https://github.com/microsoft/silicon-rans (commit 2f6827d), MIT License,

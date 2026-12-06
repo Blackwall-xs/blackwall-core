@@ -1,4 +1,5 @@
 // The translation layer's own evidence. No device is created: every rule of the
+// SPDX-License-Identifier: GPL-3.0-or-later
 // E2, E3 and E4 findings and the V1 DXIL contract is a decision over plain
 // values, so the acceptance criteria of N3 are checked here without a GPU.
 

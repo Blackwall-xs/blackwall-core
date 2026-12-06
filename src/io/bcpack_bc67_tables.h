@@ -1,4 +1,5 @@
 // The BC6H and BC7 constant tables of the BCPack format.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The public BC7 anchor indices, the endpoint and index bit widths per mode
 // and the BC6H header layout; the values are the ones the public BC6H and BC7
