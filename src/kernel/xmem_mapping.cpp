@@ -408,14 +408,6 @@ void XMemPhysicalPageStore::ReleaseSectionLocked(size_t cluster) {
     clusters_[cluster].section = nullptr;
 }
 
-void* XMemPhysicalPageStore::ClusterSection(XMemPfn pfn) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
-        return nullptr;
-    }
-    return EnsureSectionLocked(pfn / kXMemClusterPages);
-}
-
 Status XMemPhysicalPageStore::MapPageAtIdentity(XMemPfn pfn, void* address) {
 #if defined(_WIN32)
     std::lock_guard<std::mutex> lock(mutex_);
@@ -568,15 +560,20 @@ const char* XMemVirtualAllocator::MappingModeName() noexcept {
     return ExactHostVaSupported() ? "exact-host-va" : "identity-copy-fallback";
 }
 
-uintptr_t XMemVirtualAllocator::ChooseFreeVa(size_t size) const {
-    uintptr_t candidate = AlignUpPtr(next_va_, kGranularity);
+uintptr_t XMemVirtualAllocator::ChooseFreeVa(size_t size, uint64_t alignment) const {
+    // The candidate is aligned to the page size of the reservation that is
+    // being placed, not only to the 64 KiB granularity: Commit requires the
+    // address to be aligned to the page size it is asked for, so an allocator
+    // that handed out a 2 MiB reservation at a 64 KiB aligned address would
+    // hand out a range it refuses to commit.
+    uintptr_t candidate = AlignUpPtr(next_va_, alignment);
     while (true) {
         bool overlaps = false;
         for (const auto& [base, region] : regions_) {
             const uintptr_t end = base + region.size;
             if (candidate < end && base < candidate + size) {
                 overlaps = true;
-                candidate = AlignUpPtr(end, kGranularity);
+                candidate = AlignUpPtr(end, alignment);
                 break;
             }
         }
@@ -639,7 +636,7 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
                 }
             }
         } else {
-            base = ChooseFreeVa(aligned_size);
+            base = ChooseFreeVa(aligned_size, alignment);
         }
 
         bool ok = true;
@@ -820,6 +817,28 @@ void XMemVirtualAllocator::ForgetBinding(uintptr_t address, std::vector<XMemPfn>
     pages_.erase(it);
 }
 
+Status XMemVirtualAllocator::RollbackBinding(uintptr_t address) {
+    std::vector<XMemPfn> released;
+    const Status unbound = UnbindPage(address, released);
+    if (unbound.ok()) {
+        // The frame is bound nowhere now, so an owned frame can go back to the
+        // store and a caller-owned frame stays with its owner.
+        if (!released.empty()) {
+            store_.FreePages(released);
+        }
+        return unbound;
+    }
+    // The platform page could not be handed back. The binding still goes: the
+    // call that created it is failing, so this address must not keep reporting
+    // a mapped page. The frame bound there is deliberately NOT returned to the
+    // store, because the store would hand it out again while this address may
+    // still hold page contents for it; it stays allocated and is never reused.
+    // A bounded leak is the price of never leaving a frame both bound and free.
+    std::vector<XMemPfn> discarded;
+    ForgetBinding(address, discarded);
+    return unbound;
+}
+
 Status XMemVirtualAllocator::AllocateForPageSize(size_t pages, XMemPageSize page_size,
                                                  std::vector<XMemPfn>& out) {
     out.clear();
@@ -876,16 +895,24 @@ Status XMemVirtualAllocator::Commit(void* va, size_t size, XMemPageSize page_siz
         return allocated;
     }
     const bool exact = region->exact;
-    std::vector<XMemPfn> released;
     for (size_t i = 0; i < pages; ++i) {
         const Status bound = BindPage(address + i * kXMemPageBytes, pfns[i], exact, true);
         if (!bound.ok()) {
             for (size_t j = 0; j < i; ++j) {
-                UnbindPage(address + j * kXMemPageBytes, released);
+                RollbackBinding(address + j * kXMemPageBytes);
             }
-            // Everything allocated here goes back, including the frames the
-            // rollback just unbound.
-            store_.FreePages(pfns);
+            // Return every frame that is no longer bound. A frame whose
+            // rollback could not unbind it is left out on purpose: it stays
+            // allocated and is never handed out again, so the store can never
+            // give away a frame that an address still holds a page for.
+            std::vector<XMemPfn> unbound_frames;
+            unbound_frames.reserve(pfns.size());
+            for (XMemPfn pfn : pfns) {
+                if (pfn_owners_.find(pfn) == pfn_owners_.end()) {
+                    unbound_frames.push_back(pfn);
+                }
+            }
+            store_.FreePages(unbound_frames);
             return bound;
         }
     }
@@ -916,12 +943,14 @@ Status XMemVirtualAllocator::Map(void* va, const std::vector<XMemPfn>& pfns) {
             return Status::Error(StatusCode::InvalidArgument, "Map range is already mapped");
         }
     }
-    std::vector<XMemPfn> released;
     for (size_t i = 0; i < pfns.size(); ++i) {
         const Status bound = BindPage(address + i * kXMemPageBytes, pfns[i], region->exact, false);
         if (!bound.ok()) {
+            // The frames are caller-owned, so the rollback only has to drop the
+            // bindings it already made: the address must not report mapped
+            // pages for a call that failed.
             for (size_t j = 0; j < i; ++j) {
-                UnbindPage(address + j * kXMemPageBytes, released);
+                RollbackBinding(address + j * kXMemPageBytes);
             }
             return bound;
         }
@@ -956,17 +985,19 @@ Status XMemVirtualAllocator::MapScatter(const std::vector<std::pair<void*, XMemP
         addresses.push_back(address);
     }
 
-    std::vector<XMemPfn> released;
+    std::vector<uintptr_t> bound_addresses;
+    bound_addresses.reserve(entries.size());
     for (size_t i = 0; i < entries.size(); ++i) {
         const uintptr_t address = reinterpret_cast<uintptr_t>(entries[i].first);
         const Region* region = FindRegion(address);
         const Status bound = BindPage(address, entries[i].second, region->exact, false);
         if (!bound.ok()) {
-            for (size_t j = 0; j < i; ++j) {
-                UnbindPage(reinterpret_cast<uintptr_t>(entries[j].first), released);
+            for (uintptr_t done : bound_addresses) {
+                RollbackBinding(done);
             }
             return bound;
         }
+        bound_addresses.push_back(address);
     }
     return Status::Ok();
 }
@@ -979,12 +1010,25 @@ Status XMemVirtualAllocator::Unmap(void* va, size_t size) {
     ScopedOpTimer timer(metrics_, XMemPageOp::Unmap);
 
     const uintptr_t address = reinterpret_cast<uintptr_t>(va);
+    const Region* region = FindRegion(address);
+    if (!region) {
+        return Status::Error(StatusCode::NotFound, "Unmap address is not reserved");
+    }
     if (address % kXMemPageBytes != 0) {
         return Status::Error(StatusCode::InvalidArgument, "Unmap address is not 64 KB aligned");
     }
     uint64_t aligned = 0;
     if (!AlignUpChecked(static_cast<uint64_t>(size), kXMemPageBytes, aligned)) {
         return Status::Error(StatusCode::InvalidArgument, "Unmap size overflows the address space");
+    }
+    // The range has to stay inside this reservation, exactly like Decommit.
+    // Reservations are packed by ChooseFreeVa, so the next one usually starts
+    // at the very next 64 KiB; without this check an oversized Unmap would
+    // unbind and free the neighbour's pages while its owner still holds the
+    // address.
+    const uintptr_t offset = address - region->base;
+    if (offset > region->size || aligned > region->size - offset) {
+        return Status::Error(StatusCode::InvalidArgument, "Unmap range leaves the reservation");
     }
     const size_t pages = static_cast<size_t>(aligned / kXMemPageBytes);
     std::vector<XMemPfn> released;
@@ -1077,9 +1121,17 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
     ScopedOpTimer timer(metrics_, XMemPageOp::Release);
 
     const uintptr_t address = reinterpret_cast<uintptr_t>(va);
-    auto region_it = regions_.find(address);
-    if (region_it == regions_.end()) {
-        return Status::Error(StatusCode::NotFound, "Release address is not a reservation base");
+    // The whole reservation is dropped, so any address inside it selects it and
+    // not only the base. Matching the base alone would report NotFound for a
+    // release by an interior address, which the contract promises to accept.
+    auto region_it = regions_.upper_bound(address);
+    if (region_it == regions_.begin()) {
+        return Status::Error(StatusCode::NotFound, "Release address is not inside a reservation");
+    }
+    --region_it;
+    if (address < region_it->second.base ||
+        address >= region_it->second.base + region_it->second.size) {
+        return Status::Error(StatusCode::NotFound, "Release address is not inside a reservation");
     }
     const Region region = region_it->second;
     // Release always drops the whole reservation, whatever size says; the
