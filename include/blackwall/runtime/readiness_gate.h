@@ -138,12 +138,17 @@ public:
 
     // Hand the held events back, in the order they were offered. Only valid in
     // `ready`: the point of the gate is that held input is delivered once the
-    // pipeline can act on it.
+    // pipeline can act on it. The events are appended to `out`, not inserted at
+    // the front, so a caller that already has events in the vector keeps them
+    // first. A caller must call this before offering more input in `ready`, or
+    // the newest event is handed to the title ahead of the older held ones;
+    // `Offer` itself does not enforce that order.
     Status ReleaseHeld(std::vector<ReadinessInputEvent>& out);
 
-    // Drop the held events explicitly, counted and logged. Used when the
-    // pipeline faults and the held input can never be delivered; the count
-    // lands in `dropped_offers` so the loss is never silent.
+    // Drop the held events explicitly, counted and logged. A transition into
+    // `faulted` already drops and counts whatever was held, so this is for a
+    // caller that gives up on the wait without faulting. The count lands in
+    // `dropped_offers` so the loss is never silent.
     uint32_t DiscardHeld();
 
     // Advance the frame counter by one frame. When input is held, the held
@@ -154,7 +159,9 @@ public:
     ReadinessSnapshot Snapshot() const;
 
 private:
-    void LogLocked(const std::string& line) const;
+    // Calls the log sink. Every caller calls this with `mutex_` released, so a
+    // sink that reads the gate cannot re-enter the non-recursive mutex.
+    void Publish(const std::vector<std::string>& lines) const;
 
     bool enabled_ = false;
     uint32_t capacity_ = kDefaultCapacity;

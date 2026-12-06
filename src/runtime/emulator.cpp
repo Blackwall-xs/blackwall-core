@@ -3,8 +3,8 @@
 
 #include "blackwall/runtime/emulator.h"
 
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -141,9 +141,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                   << " class=" << XMemAdapterClassName(xmem_->HeapPlan().adapter_class)
                   << " heap=" << xmem_->HeapPlan().name
                   << " staging=" << (xmem_->HeapPlan().needs_staging_copy ? "yes" : "no")
-                  // ADR 0004: the heap plan is one per adapter, the rung is one
-                  // per range, so the plan alone no longer describes the cost.
-                  << " rungs=per-range-adr0004" << std::endl;
+                  << std::endl;
     }
 
 #if defined(_WIN32)

@@ -9,11 +9,13 @@
 
 #include "sx_check.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "blackwall/core/config.h"
@@ -293,6 +295,14 @@ void TestFaultedRefusalNamesSubsystem() {
     SX_REQUIRE(gate.faulted_subsystem() == "d3d12-pipeline");
     SX_REQUIRE(Contains(LastLine(lines), "subsystem=d3d12-pipeline"));
 
+    // The one event held when the pipeline faulted can never be delivered, so it
+    // is dropped and counted on the fault edge rather than stranded in the queue
+    // with a held count that no longer describes anything.
+    SX_REQUIRE(Contains(LastLine(lines), "held=1"));
+    SX_REQUIRE(Contains(LastLine(lines), "dropped=1"));
+    SX_REQUIRE(gate.held_count() == 0);
+    SX_REQUIRE(gate.Snapshot().counters.dropped_offers == 1);
+
     // Refused, and the line a user reads names what failed.
     const size_t before = lines.size();
     SX_REQUIRE(gate.Offer(1) == ReadinessOfferOutcome::Refused);
@@ -415,6 +425,64 @@ void TestV4ReadsOneTruth() {
     std::cout << "[test] v4 read path: single snapshot, no second state machine\n";
 }
 
+void TestDefaultClockCountsFromConstruction() {
+    // The default clock must be relative to this gate, not to the process and not
+    // to the first Transition() call. The interval between the gate being armed
+    // (boot) and the pipeline build starting is part of the wait the counter
+    // exists to make attributable, so it has to be counted. A function-local
+    // static origin put the zero point at the first transition and reported
+    // roughly 0 ms for a boot that really took the whole sleep below.
+    ReadinessGate gate(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    SX_REQUIRE(gate.Transition(ReadinessState::Compiling).ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    SX_REQUIRE(gate.Transition(ReadinessState::Ready).ok());
+
+    const ReadinessSnapshot snapshot = gate.Snapshot();
+    SX_REQUIRE(snapshot.ready_reached);
+    // Loose bounds: the two sleeps total 60 ms and a loaded machine only makes
+    // the interval longer, never shorter. The upper bound only catches a value
+    // that is not monotonic milliseconds.
+    SX_REQUIRE(snapshot.counters.ms_to_ready >= 55.0);
+    SX_REQUIRE(snapshot.counters.ms_to_ready < 60000.0);
+
+    // A second gate has its own origin. Sharing one would inflate the second
+    // gate's boot-to-ready by the first gate's whole age.
+    ReadinessGate second(true);
+    SX_REQUIRE(second.Transition(ReadinessState::Compiling).ok());
+    SX_REQUIRE(second.Transition(ReadinessState::Ready).ok());
+    SX_REQUIRE(second.Snapshot().counters.ms_to_ready < 55.0);
+
+    std::cout << "[test] default clock: ms_to_ready=" << snapshot.counters.ms_to_ready
+              << " second_gate_ms_to_ready=" << second.Snapshot().counters.ms_to_ready << "\n";
+}
+
+void TestLogSinkMayReadTheGate() {
+    // The sink is called with the gate's mutex released, so a consumer that reads
+    // the gate from inside its own log line - the obvious thing for V4 to do -
+    // does not re-enter the non-recursive mutex and hang.
+    size_t sink_calls = 0;
+    uint64_t transitions_seen = 0;
+    ReadinessGate* gate_ptr = nullptr;
+    auto log = [&](const std::string&) {
+        ++sink_calls;
+        transitions_seen = gate_ptr->Snapshot().counters.transitions;
+    };
+    ReadinessGate gate(true, ReadinessGate::kDefaultCapacity, {}, log);
+    gate_ptr = &gate;
+
+    SX_REQUIRE(gate.Transition(ReadinessState::Compiling).ok());
+    SX_REQUIRE(sink_calls == 1);
+    SX_REQUIRE(transitions_seen == 1);
+    SX_REQUIRE(gate.Offer(7) == ReadinessOfferOutcome::Held);
+    gate.OnFrame();
+    SX_REQUIRE(gate.Transition(ReadinessState::Ready).ok());
+    std::vector<blackwall::ReadinessInputEvent> released;
+    SX_REQUIRE(gate.ReleaseHeld(released).ok());
+    SX_REQUIRE(released.size() == 1);
+    std::cout << "[test] log sink: " << sink_calls << " calls, none under the lock\n";
+}
+
 }  // namespace
 
 int main() {
@@ -425,6 +493,8 @@ int main() {
     TestFaultedRefusalNamesSubsystem();
     TestSyntheticPipelineCounter();
     TestV4ReadsOneTruth();
+    TestDefaultClockCountsFromConstruction();
+    TestLogSinkMayReadTheGate();
     std::cout << "[test_readiness_gate] all checks passed\n";
     return 0;
 }
