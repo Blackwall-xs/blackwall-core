@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <set>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -505,15 +506,39 @@ size_t XMemPhysicalPageStore::ClusterCount() const {
 namespace detail {
 
 std::vector<XMemPfn> FramesToFree(const std::vector<XMemFrameOutcome>& outcomes) {
-    std::vector<XMemPfn> to_free;
-    to_free.reserve(outcomes.size());
+    // Decided over the whole list, conservatively: one occurrence that says
+    // "keep allocated" keeps the PFN out of the batch, whatever the other
+    // occurrences say. A batch the store rejects as a whole would lose the
+    // never-bound frames with it, so a duplicate is resolved here, locally,
+    // instead of being handed to the store.
+    std::set<XMemPfn> may_free;
+    std::set<XMemPfn> must_keep;
     for (const XMemFrameOutcome& outcome : outcomes) {
-        if (outcome.pfn == kXMemInvalidPfn || !outcome.owned) {
+        if (outcome.pfn == kXMemInvalidPfn) {
             continue;
         }
-        if (outcome.bound && !outcome.unbound) {
-            // A view of this frame may still be mapped at the address, so it
-            // stays allocated and is never reissued.
+        const bool frees = outcome.owned && (!outcome.bound || outcome.unbound);
+        if (frees) {
+            may_free.insert(outcome.pfn);
+        } else {
+            // A frame the allocator does not own, or one whose platform view may
+            // still be mapped at the address it was bound to.
+            must_keep.insert(outcome.pfn);
+        }
+    }
+
+    std::vector<XMemPfn> to_free;
+    to_free.reserve(may_free.size());
+    std::set<XMemPfn> emitted;
+    for (const XMemFrameOutcome& outcome : outcomes) {
+        // Input order is what the caller sees; the batch itself is unordered.
+        if (may_free.find(outcome.pfn) == may_free.end()) {
+            continue;
+        }
+        if (must_keep.find(outcome.pfn) != must_keep.end()) {
+            continue;
+        }
+        if (!emitted.insert(outcome.pfn).second) {
             continue;
         }
         to_free.push_back(outcome.pfn);
@@ -531,18 +556,27 @@ XMemVirtualAllocator::XMemVirtualAllocator(XMemPhysicalPageStore& store, XMemMet
     : store_(store), metrics_(metrics) {}
 
 XMemVirtualAllocator::~XMemVirtualAllocator() {
-    // Return every frame the allocator owns before the store goes away, and
-    // drop the page views before their reservations are released: a section
-    // view left in place would survive the release of the placeholder under
-    // it and leak that part of the address space.
-    std::vector<XMemPfn> released;
-    for (const auto& entry : pages_) {
-        if (entry.second.owned) {
-            released.push_back(entry.second.pfn);
-        }
+    // Order matters for the invariant at the top of the header. The page views
+    // and their reservations go first, and the owned frames return to the store
+    // afterwards: freeing first would leave every owned frame in the store while
+    // a platform view of it was still mapped at its address. The frames' backing
+    // is the cluster store rather than the reservation, so freeing last is safe,
+    // and store_ is a member that outlives this body, so the store is still
+    // alive when FreePages runs.
+    //
+    // A page whose platform view the host refused to drop keeps its frame
+    // allocated, the same rule the rest of the engine follows: the frame is
+    // retained and never reissued, because a second address must not alias it.
+    std::vector<detail::XMemFrameOutcome> outcomes;
+    outcomes.reserve(pages_.size());
+    for (const auto& page : pages_) {
+        detail::XMemFrameOutcome outcome;
+        outcome.pfn = page.second.pfn;
+        outcome.owned = page.second.owned;
+        outcome.bound = true;
+        outcome.unbound = DropPageView(page.first, page.second.exact_view);
+        outcomes.push_back(outcome);
     }
-    const Status freed = store_.FreePages(released);
-    (void)freed;
 
     for (const auto& entry : regions_) {
         const uintptr_t base = entry.second.base;
@@ -550,12 +584,6 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         const bool exact = entry.second.exact;
 #if defined(_WIN32)
         if (exact) {
-            for (const auto& page : pages_) {
-                if (page.first >= base && page.first < base + size && page.second.exact_view) {
-                    MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(page.first),
-                                             MEM_PRESERVE_PLACEHOLDER);
-                }
-            }
             for (uintptr_t p = base; p < base + size; p += kGranularity) {
                 ReleasePlaceholder(p);
             }
@@ -567,9 +595,34 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         munmap(reinterpret_cast<void*>(base), size);
 #endif
     }
+
+    const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
+    if (!to_free.empty()) {
+        // A destructor cannot report a failure and nothing is left to retry, so a
+        // frame the store refuses to take back simply stays allocated. That is
+        // the conservative direction: the frame is retained, never reissued.
+        (void)store_.FreePages(to_free);
+    }
+
     pages_.clear();
     pfn_owners_.clear();
     regions_.clear();
+}
+
+bool XMemVirtualAllocator::DropPageView(uintptr_t address, bool exact_view) noexcept {
+#if defined(_WIN32)
+    if (exact_view) {
+        return MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(address),
+                                        MEM_PRESERVE_PLACEHOLDER) != FALSE;
+    }
+    return VirtualFree(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_DECOMMIT) != 0;
+#else
+    // The copy fallback puts a private page at the identity address. A teardown
+    // has nothing to copy back, so the page is only dropped.
+    (void)exact_view;
+    return mmap(reinterpret_cast<void*>(address), kXMemPageBytes, PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
+#endif
 }
 
 bool XMemVirtualAllocator::ExactHostVaSupported() noexcept {
@@ -946,10 +999,20 @@ Status XMemVirtualAllocator::Commit(void* va, size_t size, XMemPageSize page_siz
             // One batch, built once: a frame whose unbind succeeded and a frame
             // that was never bound are both freed exactly once, a frame whose
             // unbind failed is kept allocated instead of being handed to a
-            // second address, and no frame is freed twice.
+            // second address, and no frame that appears twice in the batch is
+            // handed to the store, which would reject the whole batch.
             const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
             if (!to_free.empty()) {
-                store_.FreePages(to_free);
+                const Status freed = store_.FreePages(to_free);
+                if (!freed.ok()) {
+                    // The status carries one error, and the bind is the one that
+                    // made this call fail: its code is what the caller acts on.
+                    // The rejected rollback free is reported in the same
+                    // message, so it is never swallowed. The frames it covers
+                    // stay allocated, which is the conservative direction.
+                    return Status::Error(bound.code,
+                                         bound.message + "; rollback free failed: " + freed.message);
+                }
             }
             return bound;
         }
@@ -1198,11 +1261,13 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
             // dropped. Its frame stays out of the free list through the outcome
             // below: a failed unbind means a platform view of the frame may
             // still be mapped at this address, and the store must never hand out
-            // a frame an address still holds. The frame stays allocated, which
-            // leaks it on purpose. The VirtualFree below then fails on that
-            // address as well, so the view and its address space leak with it: a
-            // bounded leak in an already failing teardown, taken over a frame
-            // that two addresses would alias.
+            // a frame an address still holds. The frame stays allocated and is
+            // never reissued, on every host. What the address space does is
+            // platform dependent: on Windows the release below fails on this
+            // address as well, so the placeholder and its reservation leak with
+            // the frame, while on Linux the munmap succeeds and only the frame
+            // leaks. Either way it is a bounded leak in an already failing
+            // teardown, taken over a frame that two addresses would alias.
             if (first_error.ok()) {
                 first_error = unbound;
             }
