@@ -1,12 +1,19 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
-Last Updated: 2026-12-06  
-Branch: `feat/tier3-port`
+Last Updated: 2026-12-09  
+Branch: `main` (the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
 2. Pick the next unchecked (`[ ]`) item, implement it with unit tests, and verify with `ctest --test-dir build --output-on-failure`.
 3. Update the checkboxes, counts, and handoff notes here before committing.
+
+> **What these tracks do and do not measure.** Every `[x]` below means the
+> lowering, shim or helper exists in the tree and a test exercises it. None of
+> them means a commercial title runs: no title boots, draws and stays playable
+> on this runner today and no build is published (ADR 0003 in
+> `Blackwall-6/blackwall-plan-tasks`). The CTest baseline on `main` (`c69bbf6`)
+> is **40/40**.
 
 ---
 
@@ -14,7 +21,7 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 
 | Tier 3 Track | Baseline (Start) | Current | Target | Primary Blackwall Files |
 | :--- | :---: | :---: | :---: | :--- |
-| **1. RDNA2 `XS2` → DXIL Opcodes** | 34 opcodes | **260 / 468 opcodes (~48%; missing DPP/Wave64/CFG/Opt)** | 468 opcodes + CFG/Wave64/Opt | `src/gpu/rdna2_lifter.cpp`, `rdna2_ir.cpp`, `dxil_bitcode.cpp` |
+| **1. RDNA2 `XS2` → DXIL Opcodes** | 34 opcodes | **243 of the 468 GFX10 opcodes the tracker counts** (Batches 1A–1G; the batch list below is the figure of record) — missing DPP/Wave64/CFG/optimizer and the `_f64` rounding and root forms | the full table + CFG/Wave64/Opt | `src/gpu/rdna2_lifter.cpp`, `rdna2_ir.cpp`, `dxil_bitcode.cpp` |
 | **2. GPU Memory Coherence (`watch` + `shadow`)** | 0% | **Core helpers verified (`test_tier3_runtime`); full per-draw/tiled sync remaining** | Full per-draw write-watch + tiled shadow sync | `src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`, `src/kernel/xmemory.cpp` |
 | **3. Indirect Arg Clamping & Console Descriptors** | 0% | **CPU clamp + decoders verified (`test_tier3_runtime`); GPU clamp & heap wiring remaining** | GPU compute clamp + live 32/64B descriptor heap translation | `src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp` |
 | **4. `XboxBvhBuilder` Hardware DXR Execution** | Mangled ABI stubs | **CPU upload + `ID3D12Device5` build/copy/rehydrate; GPU `clamp_ib`/`copy_vb` & live BLAS/TLAS test remaining** | Full `ID3D12Device5` + GPU `clamp_ib`/`copy_vb` | `src/shims/xbox_bvh_builder_shim.cpp` |
