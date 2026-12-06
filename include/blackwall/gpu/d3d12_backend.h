@@ -21,6 +21,7 @@ struct D3D12AdapterInfo {
     uint32_t device_id = 0;
     uint32_t raytracing_tier = 0;  // Matches D3D12_RAYTRACING_TIER (0, 10=1.0, 11=1.1)
     bool supports_device5 = false;
+    bool supports_device13 = false;       // ID3D12Device13: OpenExistingHeapFromAddress1
     bool is_uma = false;                  // D3D12_FEATURE_DATA_ARCHITECTURE.UMA
     uint64_t dedicated_video_memory = 0;  // DXGI_ADAPTER_DESC1.DedicatedVideoMemory
     uint64_t shared_system_memory = 0;    // DXGI_ADAPTER_DESC1.SharedSystemMemory
@@ -63,6 +64,36 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     D3D12AdapterInfo adapter_info_{};
+};
+
+// Rung 3 of ADR 0004: a D3D12 heap opened over memory the runner already owns.
+//
+// No copy: the GPU reads the pages the CPU wrote. The range must be committed
+// and 64 KiB aligned, and on a discrete card the pages stay in system memory,
+// so the GPU reads them over PCIe. Microsoft calls the opened heap a
+// system-memory, cross-adapter, diagnostic-grade heap; this class says nothing
+// else about it and no log line may call it console memory.
+//
+// Every other host reports NotImplemented, which the range policy turns into a
+// visible refusal rather than a silent copy.
+class XMemOpenedHeap {
+public:
+    XMemOpenedHeap();
+    ~XMemOpenedHeap();
+
+    XMemOpenedHeap(const XMemOpenedHeap&) = delete;
+    XMemOpenedHeap& operator=(const XMemOpenedHeap&) = delete;
+
+    // `device` is an ID3D12Device* handed over as void* so d3d12.h stays out of
+    // this header. Opens the heap and keeps it until Reset() or the destructor.
+    Status Open(void* device, void* address, uint64_t size);
+    void Reset();
+    bool IsOpen() const noexcept { return heap_ != nullptr; }
+    const std::string& Detail() const noexcept { return detail_; }
+
+private:
+    void* heap_ = nullptr;
+    std::string detail_;
 };
 
 }  // namespace blackwall

@@ -90,6 +90,8 @@ int main(int argc, char** argv) {
         info.shared_system_memory = adapter.shared_system_memory;
         info.software = adapter.is_warp;
         info.uma = adapter.is_uma;
+        // P1: only a device that exposes ID3D12Device13 can open a subrange.
+        info.has_device13 = adapter.supports_device13;
 
         blackwall::XMemRuntime runtime;
         st = runtime.Initialize(info);
@@ -114,6 +116,99 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << "[xmem] selftest " << summary << "\n";
+
+        // ADR 0004: the rung is chosen per range, not per adapter. Walk one
+        // synthetic range per class through the policy on this adapter and
+        // print what each took, so a refusal is visible in the log instead of
+        // showing up as a silently copied range. Synthetic descriptors only: no
+        // title data is read, written or included.
+        runtime.Policy().SetLogSink([](const std::string& line) {
+            std::cout << "[xmem] " << line << "\n";
+        });
+        {
+            struct RangeRow {
+                blackwall::XMemRangeClass range_class;
+                bool gpu_write_target;
+                bool gpu_writes;
+                blackwall::XMemRangeShape shape;
+                bool texture_row_major;
+                bool protection_change_per_frame;
+            };
+            const RangeRow rows[] = {
+                {blackwall::XMemRangeClass::R1GpuReadOnce, false, false,
+                 blackwall::XMemRangeShape::Buffer, false, false},
+                {blackwall::XMemRangeClass::R2CpuAndGpu, false, true,
+                 blackwall::XMemRangeShape::Buffer, false, false},
+                {blackwall::XMemRangeClass::R3Texture, false, false,
+                 blackwall::XMemRangeShape::Texture, true, false},
+                {blackwall::XMemRangeClass::R4RenderTarget, true, true,
+                 blackwall::XMemRangeShape::Buffer, false, false},
+                {blackwall::XMemRangeClass::R5ProtectionChurn, false, false,
+                 blackwall::XMemRangeShape::Buffer, false, true},
+                {blackwall::XMemRangeClass::R6Other, false, false,
+                 blackwall::XMemRangeShape::Buffer, false, false},
+            };
+            uint64_t index = 0;
+            for (const RangeRow& row : rows) {
+                blackwall::XMemRangeDescriptor range{};
+                range.base = 0x0000015000000000ull + index * blackwall::kXMemClusterBytes;
+                range.size = blackwall::kXMemClusterBytes;
+                range.allocation_base = range.base;
+                range.allocation_size = range.size;
+                range.range_class = row.range_class;
+                range.shape = row.shape;
+                range.texture_row_major = row.texture_row_major;
+                range.committed = true;
+                range.one_protection = true;
+                range.cross_adapter_flag = true;
+                range.gpu_write_target = row.gpu_write_target;
+                range.gpu_writes = row.gpu_writes;
+                range.protection_changes_last_frame = row.protection_change_per_frame ? 1 : 0;
+                const blackwall::XMemRangeServed served = runtime.Policy().Apply(range);
+                std::cout << "[xmem] range class=" << blackwall::XMemRangeClassName(served.range_class)
+                          << " rung=" << blackwall::XMemRungName(served.rung)
+                          << " gpu_reads_identity=" << (served.gpu_can_read_identity_pages ? "yes" : "no")
+                          << " copied=" << served.bytes_copied << " reason=\"" << served.reason << "\"\n";
+                ++index;
+            }
+            runtime.Metrics().EndFrame();
+            const blackwall::XMemMetricsSnapshot policy_snapshot = runtime.Metrics().Snapshot(
+                runtime.Allocator().MappedPageCount(), runtime.Store().UsedPageCount());
+            uint64_t by_rung[4] = {};
+            for (size_t rung = 0; rung < 4; ++rung) {
+                for (size_t cls = 0; cls < static_cast<size_t>(blackwall::XMemRangeClass::Count); ++cls) {
+                    by_rung[rung] += policy_snapshot.ranges_by_rung[rung][cls];
+                }
+            }
+            std::cout << "[xmem] range-policy rung1=" << by_rung[0] << " rung2=" << by_rung[1]
+                      << " rung3=" << by_rung[2] << " refused=" << policy_snapshot.refused_ranges
+                      << " refused_distinct=" << policy_snapshot.refused_distinct_ranges
+                      << " bytes_copied_frame=" << policy_snapshot.bytes_copied_frame << "\n";
+        }
+
+        // Rung 3's mechanism on this adapter, over the runner's own identity
+        // pages rather than a probe region: the answer is either an open heap
+        // or a refusal with the HRESULT, and both are printed.
+        {
+            void* rung3_range = nullptr;
+            if (runtime.Allocator()
+                    .Reserve(nullptr, blackwall::kXMemClusterBytes,
+                             blackwall::XMemPageSize::Page2MB, &rung3_range)
+                    .ok()) {
+                if (runtime.Allocator()
+                        .Commit(rung3_range, blackwall::kXMemClusterBytes,
+                                blackwall::XMemPageSize::Page2MB)
+                        .ok()) {
+                    blackwall::XMemOpenedHeap opened;
+                    const blackwall::Status open_st = opened.Open(
+                        backend.NativeDevice(), rung3_range, blackwall::kXMemClusterBytes);
+                    std::cout << "[xmem] rung3-open " << (open_st.ok() ? "ok" : "refused")
+                              << " detail=\"" << opened.Detail() << "\"\n";
+                    opened.Reset();
+                }
+                runtime.Allocator().Release(rung3_range, blackwall::kXMemClusterBytes);
+            }
+        }
 
         if (probe_existing_heaps) {
             blackwall::XMemExistingHeapProbeReport report;

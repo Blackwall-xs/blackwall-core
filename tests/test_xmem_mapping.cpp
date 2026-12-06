@@ -1018,6 +1018,382 @@ void TestHeapPlanSelection() {
     SX_REQUIRE(std::string(plan.name) == "unknown-staged");
 }
 
+// ---------------------------------------------------------------------------
+// ADR 0004 - the per-range rung policy
+// ---------------------------------------------------------------------------
+
+XMemAdapterMemoryInfo DiscreteAdapterInfo() {
+    XMemAdapterMemoryInfo info{};
+    info.description = "synthetic discrete card";
+    info.dedicated_video_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    info.has_device13 = true;
+    return info;
+}
+
+XMemAdapterMemoryInfo IntegratedAdapterInfo() {
+    XMemAdapterMemoryInfo info{};
+    info.description = "synthetic integrated adapter";
+    info.dedicated_video_memory = 128ull * 1024ull * 1024ull;
+    info.shared_system_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    info.uma = true;
+    info.has_device13 = true;
+    return info;
+}
+
+// A range that satisfies every clause of CanOpenExistingHeap: one whole
+// allocation, committed, one protection, cross-adapter, not written by the GPU.
+XMemRangeDescriptor OpenableRange(uint64_t base, uint64_t size, XMemRangeClass range_class) {
+    XMemRangeDescriptor range{};
+    range.base = base;
+    range.size = size;
+    range.allocation_base = base;
+    range.allocation_size = size;
+    range.range_class = range_class;
+    range.shape = XMemRangeShape::Buffer;
+    range.committed = true;
+    range.one_protection = true;
+    range.cross_adapter_flag = true;
+    return range;
+}
+
+bool HasReason(const std::string& reason, const char* needle) {
+    return reason.find(needle) != std::string::npos;
+}
+
+void TestRungTableOnDiscreteAdapter() {
+    const XMemAdapterMemoryInfo adapter = DiscreteAdapterInfo();
+    XMemRangeDescriptor range{};
+    std::string reason;
+
+    // R1, GPU read once: rung 3 when the predicate holds, rung 2 otherwise.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R1GpuReadOnce);
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::OpenedHeap);
+    SX_REQUIRE(HasReason(reason, "rung3"));
+    range.cross_adapter_flag = false;  // P6 fails
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+    SX_REQUIRE(HasReason(reason, "P6-cross-adapter-flag"));
+
+    // R2, CPU and GPU both touch: rung 3 when the predicate holds, and never a
+    // copy when it does not. P7 as accepted refuses a range the GPU writes, so a
+    // real R2 range is refused rather than copied behind a class that needs C2.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::OpenedHeap);
+    range.gpu_writes = true;
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::Refused);
+    SX_REQUIRE(HasReason(reason, "r2-needs-c2"));
+    SX_REQUIRE(HasReason(reason, "P7-not-a-gpu-write-target"));
+
+    // R3, texture: rung 2 until the M1 arm measures the ROW_MAJOR sample, then 3.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R3Texture);
+    range.shape = XMemRangeShape::Texture;
+    range.texture_row_major = true;
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+    SX_REQUIRE(HasReason(reason, "awaits-m1-arm"));
+    SX_REQUIRE(CanOpenExistingHeap(range, adapter, reason));
+    XMemRungPolicyOptions promoted{};
+    promoted.promote_row_major_texture_to_opened_heap = true;
+    SX_REQUIRE(SelectXMemRung(range, adapter, promoted, reason) == XMemRung::OpenedHeap);
+    range.texture_row_major = false;  // P5 fails
+    SX_REQUIRE(SelectXMemRung(range, adapter, promoted, reason) == XMemRung::StagingCopy);
+    SX_REQUIRE(HasReason(reason, "P5-shape"));
+
+    // R4, render target and depth: always the default heap with the copy.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R4RenderTarget);
+    range.gpu_write_target = true;
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+    SX_REQUIRE(HasReason(reason, "write-target-needs-vram"));
+
+    // R5, protection or commit changes: per frame is a copy, a run inside the
+    // budget can open, and over the budget is a copy again.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R5ProtectionChurn);
+    range.protection_changes_last_frame = 1;
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+    SX_REQUIRE(HasReason(reason, "protection-change-per-frame"));
+    range.protection_changes_last_frame = 0;
+    range.run_seconds = 10;
+    range.protection_changes_total = 5;
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::OpenedHeap);
+    range.protection_changes_total = 11;  // one change per second of runtime
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+    SX_REQUIRE(HasReason(reason, "over-protection-budget"));
+
+    // R6, everything else: refused, and the refusal names the failed clause.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R6Other);
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::Refused);
+    SX_REQUIRE(HasReason(reason, "r6-unclassified"));
+
+    // Rung 1 exists only on an integrated adapter, never on this one.
+    const XMemRangeClass classes[] = {
+        XMemRangeClass::R1GpuReadOnce, XMemRangeClass::R2CpuAndGpu, XMemRangeClass::R3Texture,
+        XMemRangeClass::R4RenderTarget, XMemRangeClass::R5ProtectionChurn, XMemRangeClass::R6Other,
+    };
+    for (XMemRangeClass range_class : classes) {
+        XMemRangeDescriptor each = OpenableRange(0x0000016000000000ull, kXMemClusterBytes, range_class);
+        SX_REQUIRE(SelectXMemRung(each, adapter, reason) != XMemRung::CustomUmaHeap);
+    }
+}
+
+void TestRungTableOnIntegratedAdapter() {
+    const XMemAdapterMemoryInfo adapter = IntegratedAdapterInfo();
+    std::string reason;
+
+    // Rung 3 is served by rung 1 on a UMA adapter: the identity pages are
+    // already GPU-visible and the custom heap costs nothing to open.
+    XMemRangeDescriptor range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes,
+                                              XMemRangeClass::R1GpuReadOnce);
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::CustomUmaHeap);
+    SX_REQUIRE(HasReason(reason, "rung1"));
+
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::CustomUmaHeap);
+    range.gpu_writes = true;  // C2 is still broken by the copy, so never rung 2
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::Refused);
+
+    // The rows whose table rung is 2 keep rung 2 here.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R4RenderTarget);
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R3Texture);
+    range.shape = XMemRangeShape::Texture;
+    range.texture_row_major = true;
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+
+    // R5 inside the budget is copy-free on rung 1.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R5ProtectionChurn);
+    range.run_seconds = 4;
+    range.protection_changes_total = 2;
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::CustomUmaHeap);
+
+    // R6 is refused whatever the adapter is.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R6Other);
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::Refused);
+
+    // And no range on this adapter takes rung 3: rung 1 replaces it.
+    const XMemRangeClass classes[] = {
+        XMemRangeClass::R1GpuReadOnce, XMemRangeClass::R2CpuAndGpu, XMemRangeClass::R3Texture,
+        XMemRangeClass::R4RenderTarget, XMemRangeClass::R5ProtectionChurn, XMemRangeClass::R6Other,
+    };
+    for (XMemRangeClass range_class : classes) {
+        XMemRangeDescriptor each = OpenableRange(0x0000016000000000ull, kXMemClusterBytes, range_class);
+        SX_REQUIRE(SelectXMemRung(each, adapter, reason) != XMemRung::OpenedHeap);
+    }
+}
+
+void TestPredicateClauses() {
+    const XMemAdapterMemoryInfo adapter = DiscreteAdapterInfo();
+    const XMemRangeDescriptor openable =
+        OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R1GpuReadOnce);
+    std::string clause;
+    SX_REQUIRE(CanOpenExistingHeap(openable, adapter, clause));
+    SX_REQUIRE(clause.empty());
+
+    // P1: a subrange without ID3D12Device13 has no entry point at all.
+    XMemAdapterMemoryInfo no_device13 = adapter;
+    no_device13.has_device13 = false;
+    XMemRangeDescriptor subrange = openable;
+    subrange.base += kXMemClusterBytes;
+    subrange.size = kXMemPageBytes;
+    SX_REQUIRE(!CanOpenExistingHeap(subrange, no_device13, clause));
+    SX_REQUIRE(clause == "P1-interface");
+    // A whole allocation does not need the interface.
+    SX_REQUIRE(CanOpenExistingHeap(openable, no_device13, clause));
+
+    // P2: alignment and ownership. A 64 KiB aligned subrange inside one
+    // allocation is P2's second shape when the interface exists.
+    XMemRangeDescriptor unaligned = openable;
+    unaligned.base += 1;
+    SX_REQUIRE(!CanOpenExistingHeap(unaligned, adapter, clause));
+    SX_REQUIRE(clause == "P2-own-allocation");
+    subrange.base = openable.allocation_base + 2ull * 1024ull * 1024ull;
+    subrange.size = 4ull * 1024ull * 1024ull;
+    subrange.allocation_size = 16ull * 1024ull * 1024ull;
+    SX_REQUIRE(CanOpenExistingHeap(subrange, adapter, clause));
+    subrange.base = openable.allocation_base + subrange.allocation_size;  // past the end
+    SX_REQUIRE(!CanOpenExistingHeap(subrange, adapter, clause));
+    SX_REQUIRE(clause == "P2-own-allocation");
+
+    // P3 to P8, one at a time.
+    XMemRangeDescriptor broken = openable;
+    broken.committed = false;
+    SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
+    SX_REQUIRE(clause == "P3-committed");
+
+    broken = openable;
+    broken.one_protection = false;
+    SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
+    SX_REQUIRE(clause == "P4-one-protection");
+    broken = openable;
+    broken.protection_changes_last_frame = 1;
+    SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
+    SX_REQUIRE(clause == "P4-one-protection");
+
+    broken = openable;
+    broken.shape = XMemRangeShape::Texture;
+    broken.texture_row_major = false;
+    SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
+    SX_REQUIRE(clause == "P5-shape");
+    broken.texture_row_major = true;
+    SX_REQUIRE(CanOpenExistingHeap(broken, adapter, clause));
+
+    broken = openable;
+    broken.cross_adapter_flag = false;
+    SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
+    SX_REQUIRE(clause == "P6-cross-adapter-flag");
+
+    broken = openable;
+    broken.gpu_write_target = true;
+    SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
+    SX_REQUIRE(clause == "P7-not-a-gpu-write-target");
+    broken = openable;
+    broken.gpu_writes = true;
+    SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
+    SX_REQUIRE(clause == "P7-not-a-gpu-write-target");
+
+    broken = openable;
+    broken.size = 5ull * 1024ull * 1024ull * 1024ull;
+    broken.allocation_size = broken.size;
+    SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
+    SX_REQUIRE(clause == "P8-ceiling");
+    XMemRungPolicyOptions raised{};
+    raised.existing_heap_ceiling_bytes = 6ull * 1024ull * 1024ull * 1024ull;
+    SX_REQUIRE(CanOpenExistingHeap(broken, adapter, raised, clause));
+}
+
+void TestRefusalIsVisible() {
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    std::vector<std::string> lines;
+    policy.SetLogSink([&lines](const std::string& line) { lines.push_back(line); });
+
+    const XMemRangeDescriptor refused =
+        OpenableRange(0x0000017000000000ull, kXMemClusterBytes, XMemRangeClass::R6Other);
+    XMemRangeServed served = policy.Apply(refused);
+    SX_REQUIRE(served.rung == XMemRung::Refused);
+    SX_REQUIRE(!served.gpu_can_read_identity_pages);
+    SX_REQUIRE(served.bytes_copied == 0);
+    SX_REQUIRE(served.reason.find("r6") != std::string::npos);
+
+    // The same range again: counted, not logged again.
+    policy.Apply(refused);
+    SX_REQUIRE(lines.size() == 1);
+    SX_REQUIRE(lines[0].find("range refused") != std::string::npos);
+    SX_REQUIRE(lines[0].find("R6-other") != std::string::npos);
+    SX_REQUIRE(lines[0].find("base=0x0000017000000000") != std::string::npos);
+
+    // A different range of the same class is a different line.
+    XMemRangeDescriptor second = refused;
+    second.base += kXMemClusterBytes;
+    second.allocation_base = second.base;
+    policy.Apply(second);
+    SX_REQUIRE(lines.size() == 2);
+
+    const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.ranges_by_rung[3][static_cast<size_t>(XMemRangeClass::R6Other)] == 3);
+    SX_REQUIRE(snapshot.refused_ranges == 3);
+    SX_REQUIRE(snapshot.refused_distinct_ranges == 2);
+
+    // The log is bounded: past the cap the refusal is counted and one summary
+    // line says the log stopped printing them.
+    XMemMetrics capped_metrics;
+    XMemRangePolicy capped(capped_metrics, DiscreteAdapterInfo());
+    std::vector<std::string> capped_lines;
+    capped.SetLogSink([&capped_lines](const std::string& line) { capped_lines.push_back(line); });
+    for (int i = 0; i < 100; ++i) {
+        XMemRangeDescriptor each = refused;
+        each.base = 0x0000018000000000ull + static_cast<uint64_t>(i) * kXMemClusterBytes;
+        each.allocation_base = each.base;
+        capped.Apply(each);
+    }
+    SX_REQUIRE(capped.RefusalLog().size() == XMemRangePolicy::kMaxRefusalLogLines);
+    SX_REQUIRE(capped.SuppressedRefusalLines() == 100 - XMemRangePolicy::kMaxRefusalLogLines);
+    SX_REQUIRE(capped_lines.size() == XMemRangePolicy::kMaxRefusalLogLines + 1);
+    SX_REQUIRE(capped_lines.back().find("log capped") != std::string::npos);
+    const XMemMetricsSnapshot capped_snapshot = capped_metrics.Snapshot(0, 0);
+    SX_REQUIRE(capped_snapshot.refused_ranges == 100);
+    SX_REQUIRE(capped_snapshot.refused_distinct_ranges == 100);
+}
+
+void TestCopyBytesByClass() {
+    // On a discrete adapter rung 2 really stages, so the copy is twice the range
+    // and it lands in the class that paid for it.
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+
+    XMemRangeDescriptor once = OpenableRange(0x0000015000000000ull, kXMemClusterBytes,
+                                             XMemRangeClass::R1GpuReadOnce);
+    XMemRangeServed served = policy.Apply(once);
+    SX_REQUIRE(served.rung == XMemRung::OpenedHeap);
+    SX_REQUIRE(served.gpu_can_read_identity_pages);
+    SX_REQUIRE(served.bytes_copied == 0);
+
+    XMemRangeDescriptor target = OpenableRange(0x0000015100000000ull, kXMemClusterBytes,
+                                                XMemRangeClass::R4RenderTarget);
+    target.gpu_write_target = true;
+    served = policy.Apply(target);
+    SX_REQUIRE(served.rung == XMemRung::StagingCopy);
+    SX_REQUIRE(!served.gpu_can_read_identity_pages);
+    SX_REQUIRE(served.bytes_copied == 2 * kXMemClusterBytes);
+
+    XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.bytes_copied_frame == 2 * kXMemClusterBytes);
+    SX_REQUIRE(snapshot.bytes_copied_by_class[static_cast<size_t>(XMemRangeClass::R4RenderTarget)] ==
+               2 * kXMemClusterBytes);
+    SX_REQUIRE(snapshot.bytes_copied_by_class[static_cast<size_t>(XMemRangeClass::R1GpuReadOnce)] == 0);
+
+    // The per-frame counter still rolls on the frame boundary while the total
+    // and the per-class figure keep their bytes.
+    metrics.BeginFrame();
+    snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.bytes_copied_frame == 0);
+    SX_REQUIRE(snapshot.bytes_copied_total == 2 * kXMemClusterBytes);
+    SX_REQUIRE(snapshot.bytes_copied_by_class[static_cast<size_t>(XMemRangeClass::R4RenderTarget)] ==
+               2 * kXMemClusterBytes);
+
+    // On an integrated adapter rung 2's heap is already system memory, so the
+    // same row copies nothing and the metric says so.
+    XMemMetrics uma_metrics;
+    XMemRangePolicy uma_policy(uma_metrics, IntegratedAdapterInfo());
+    target = OpenableRange(0x0000015200000000ull, kXMemClusterBytes, XMemRangeClass::R4RenderTarget);
+    target.gpu_write_target = true;
+    served = uma_policy.Apply(target);
+    SX_REQUIRE(served.rung == XMemRung::StagingCopy);
+    SX_REQUIRE(served.bytes_copied == 0);
+    SX_REQUIRE(uma_metrics.Snapshot(0, 0).bytes_copied_total == 0);
+}
+
+void TestRuntimeRangePolicy() {
+    // The runtime owns the policy and rebinds it when the adapter changes, so the
+    // runner never selects a rung against a stale adapter.
+    XMemRuntime runtime(32ull * 1024ull * 1024ull);
+    SX_REQUIRE(runtime.Initialize(DiscreteAdapterInfo()).ok());
+    SX_REQUIRE(runtime.Policy().Adapter().has_device13);
+    SX_REQUIRE(runtime.Policy().HeapPlan().adapter_class == XMemAdapterClass::Discrete);
+
+    XMemRangeDescriptor range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes,
+                                              XMemRangeClass::R1GpuReadOnce);
+    const XMemRangeServed served = runtime.Policy().Apply(range);
+    SX_REQUIRE(served.rung == XMemRung::OpenedHeap);
+    SX_REQUIRE(served.gpu_can_read_identity_pages);
+    const XMemMetricsSnapshot snapshot =
+        runtime.Metrics().Snapshot(runtime.Allocator().MappedPageCount(), runtime.Store().UsedPageCount());
+    SX_REQUIRE(snapshot.ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R1GpuReadOnce)] == 1);
+    SX_REQUIRE(snapshot.refused_ranges == 0);
+
+    SX_REQUIRE(runtime.Initialize(IntegratedAdapterInfo()).ok());
+    SX_REQUIRE(runtime.Policy().HeapPlan().adapter_class == XMemAdapterClass::Integrated);
+    SX_REQUIRE(runtime.Policy().Apply(range).rung == XMemRung::CustomUmaHeap);
+
+    // The names the log lines and the status output carry.
+    SX_REQUIRE(std::string(XMemRungName(XMemRung::CustomUmaHeap)) == "rung1-custom-uma");
+    SX_REQUIRE(std::string(XMemRungName(XMemRung::StagingCopy)) == "rung2-staging-copy");
+    SX_REQUIRE(std::string(XMemRungName(XMemRung::OpenedHeap)) == "rung3-opened-heap");
+    SX_REQUIRE(std::string(XMemRungName(XMemRung::Refused)) == "rung4-refused");
+    SX_REQUIRE(std::string(XMemRangeClassName(XMemRangeClass::R4RenderTarget)) == "R4-render-target");
+    SX_REQUIRE(XMemRungGpuReadsIdentityPages(XMemRung::CustomUmaHeap));
+    SX_REQUIRE(XMemRungGpuReadsIdentityPages(XMemRung::OpenedHeap));
+    SX_REQUIRE(!XMemRungGpuReadsIdentityPages(XMemRung::StagingCopy));
+    SX_REQUIRE(!XMemRungGpuReadsIdentityPages(XMemRung::Refused));
+}
+
 void TestRuntimeSelfTest() {
     XMemAdapterMemoryInfo adapter{};
     adapter.description = "synthetic";
@@ -1122,6 +1498,12 @@ int main(int argc, char** argv) {
         {"destructor-teardown", TestDestructorReturnsOwnedFrames},
         {"metrics-frames", TestMetricsFrames},
         {"heap-plan-selection", TestHeapPlanSelection},
+        {"rung-table-discrete", TestRungTableOnDiscreteAdapter},
+        {"rung-table-integrated", TestRungTableOnIntegratedAdapter},
+        {"predicate-clauses", TestPredicateClauses},
+        {"refusal-is-visible", TestRefusalIsVisible},
+        {"copy-bytes-by-class", TestCopyBytesByClass},
+        {"runtime-range-policy", TestRuntimeRangePolicy},
         {"runtime-selftest", TestRuntimeSelfTest},
         {"runtime-is-opt-in", TestRuntimeIsOptIn},
 #if defined(_WIN32)

@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -85,6 +87,80 @@ struct XMemPageOpStats {
     uint64_t AverageNs() const noexcept { return count == 0 ? 0 : total_ns / count; }
 };
 
+// ---------------------------------------------------------------------------
+// ADR 0004 - the rung a range takes
+// ---------------------------------------------------------------------------
+//
+// N4 first chose one heap plan per adapter class. ADR 0004 turns that around:
+// the adapter class only decides whether rung 1 exists at all, and the rung is
+// chosen per range from the range class and the predicate. These are the four
+// rungs of that decision, in the order the ADR numbers them.
+enum class XMemRung : uint32_t {
+    CustomUmaHeap = 1,  // rung 1: custom UMA heap, the GPU reads the identity pages
+    StagingCopy = 2,    // rung 2: default heap with a staging copy, bytes counted
+    OpenedHeap = 3,     // rung 3: heap opened over the range, no copy
+    Refused = 4,        // rung 4: no rung serves it, the range reads back as zeros
+};
+
+const char* XMemRungName(XMemRung rung) noexcept;
+
+// ADR 0004: the GPU reads the pages the CPU wrote on rungs 1 and 3, and only
+// the copy is what breaks it on 2 and 4. This replaces the one-value-per-adapter
+// field `XMemHeapPlan::gpu_can_read_identity_pages` for a decided range.
+bool XMemRungGpuReadsIdentityPages(XMemRung rung) noexcept;
+
+// The range classes of the ADR 0004 table, in table order.
+enum class XMemRangeClass : uint32_t {
+    R1GpuReadOnce = 0,    // command buffers, constant data, vertex and index data
+    R2CpuAndGpu = 1,      // frame data, world stream: the title reads after a GPU write
+    R3Texture = 2,        // sampled textures
+    R4RenderTarget = 3,   // anything with an RTV, a DSV or a UAV the GPU writes
+    R5ProtectionChurn = 4,  // the title protects, decommits or frees the range
+    R6Other = 5,          // nothing above, or a range the caller cannot classify
+    Count = 6,
+};
+
+const char* XMemRangeClassName(XMemRangeClass range_class) noexcept;
+
+enum class XMemRangeShape : uint32_t {
+    Buffer = 0,
+    Texture = 1,
+};
+
+// The facts ADR 0004's predicate and table read, one field per clause where a
+// clause needs one. Every default is the conservative value, so a caller that
+// leaves a field alone is never granted it by accident: an unclassified range
+// is R6, an uncommitted range is not committable, and a range without the
+// cross-adapter flag cannot be opened.
+struct XMemRangeDescriptor {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    // The whole VirtualAlloc region the range lives in. P2 compares against it;
+    // a caller that does not know it leaves both zero, which makes the range
+    // "not its own allocation" unless it is exactly one whole region.
+    uint64_t allocation_base = 0;
+    uint64_t allocation_size = 0;
+    XMemRangeClass range_class = XMemRangeClass::R6Other;
+    XMemRangeShape shape = XMemRangeShape::Buffer;
+    bool texture_row_major = false;   // P5, only a texture reads it
+    bool committed = false;           // P3: VirtualQuery says MEM_COMMIT
+    bool one_protection = false;      // P4: one PAGE_* value for every page
+    uint64_t protection_changes_last_frame = 0;  // P4 and the R5 per-frame rule
+    uint64_t protection_changes_total = 0;       // R5 budget
+    uint64_t run_seconds = 0;                    // R5 budget denominator
+    bool cross_adapter_flag = false;  // P6: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER
+    bool gpu_write_target = false;    // P7: an RTV, a DSV or a UAV is bound
+    bool gpu_writes = false;          // P7: the GPU writes the range at all
+};
+
+// P8 as accepted: the probe did not cross 4 GiB, so neither does the predicate.
+// Raising it needs the `--large` rows to run and a new ADR.
+inline constexpr uint64_t kXMemExistingHeapCeilingBytes = 4ull * 1024ull * 1024ull * 1024ull;
+
+// ADR 0004 fixes the protection-change budget at one change per range per
+// second of runtime. The number is a starting point, not a measurement.
+inline constexpr uint32_t kXMemProtectionChangeBudgetPerSecond = 1;
+
 struct XMemMetricsSnapshot {
     XMemPageOpStats ops[static_cast<size_t>(XMemPageOp::Count)]{};
     uint64_t page_ops = 0;
@@ -95,6 +171,12 @@ struct XMemMetricsSnapshot {
     uint64_t frames = 0;
     uint64_t mapped_pages = 0;
     uint64_t used_pfns = 0;
+    // ADR 0004's addition to the counters: what each range class took and what
+    // it cost. Indexed by [static_cast<size_t>(rung) - 1][class].
+    uint64_t ranges_by_rung[4][static_cast<size_t>(XMemRangeClass::Count)]{};
+    uint64_t bytes_copied_by_class[static_cast<size_t>(XMemRangeClass::Count)]{};
+    uint64_t refused_ranges = 0;           // rung 4 decisions, every apply
+    uint64_t refused_distinct_ranges = 0;  // the ones that got a log line
 };
 
 // Thread-safe page operation metrics. A frame boundary rolls the per-frame
@@ -103,6 +185,14 @@ class XMemMetrics {
 public:
     void Record(XMemPageOp op, uint64_t elapsed_ns);
     void RecordCopiedBytes(uint64_t bytes);
+    // Records one range decision: which rung it took and, for rung 2, which
+    // class paid for the copy. A refusal increments refused_ranges.
+    void RecordRungServed(XMemRung rung, XMemRangeClass range_class);
+    // Records that a refused range earned a line in the refusal log. The ADR
+    // separates this from refused_ranges so a title that touches one range ten
+    // thousand times shows one line and ten thousand refusals.
+    void RecordDistinctRefusedRange();
+    void RecordCopiedBytesForClass(XMemRangeClass range_class, uint64_t bytes);
     void BeginFrame();
     void EndFrame();
     XMemMetricsSnapshot Snapshot(uint64_t mapped_pages, uint64_t used_pfns) const;
@@ -114,6 +204,10 @@ private:
     uint64_t bytes_copied_total_ = 0;
     uint64_t bytes_copied_frame_ = 0;
     uint64_t frames_ = 0;
+    uint64_t ranges_by_rung_[4][static_cast<size_t>(XMemRangeClass::Count)]{};
+    uint64_t bytes_copied_by_class_[static_cast<size_t>(XMemRangeClass::Count)]{};
+    uint64_t refused_ranges_ = 0;
+    uint64_t refused_distinct_ranges_ = 0;
 };
 
 // Backing store for physical page frames. PFNs are 64 KiB frames grouped in
@@ -358,6 +452,11 @@ struct XMemAdapterMemoryInfo {
     uint64_t shared_system_memory = 0;
     bool software = false;
     bool uma = false;
+    // P1 of ADR 0004: whether the device offers ID3D12Device13, which is what
+    // OpenExistingHeapFromAddress1 needs for a subrange. A DXGI-only query
+    // cannot see it, so it stays false until a caller that holds a device says
+    // otherwise. A missing interface never implies it is there.
+    bool has_device13 = false;
 };
 
 enum class XMemAdapterClass : uint32_t {
@@ -394,6 +493,137 @@ XMemHeapPlan SelectXMemHeapPlan(const XMemAdapterMemoryInfo& info) noexcept;
 XMemAdapterMemoryInfo QueryXMemAdapterMemoryInfo();
 const char* XMemAdapterClassName(XMemAdapterClass adapter_class) noexcept;
 
+// ---------------------------------------------------------------------------
+// ADR 0004 - the per-range policy
+// ---------------------------------------------------------------------------
+
+// The two numbers and the one promotion the ADR leaves open to a caller. The
+// defaults are the accepted values; changing one without the measurement the
+// ADR names is a promotion on no evidence.
+struct XMemRungPolicyOptions {
+    uint32_t protection_change_budget_per_second = kXMemProtectionChangeBudgetPerSecond;
+    uint64_t existing_heap_ceiling_bytes = kXMemExistingHeapCeilingBytes;
+    // The ADR keeps R3 on rung 2 for every texture, row-major or not, until
+    // M1's `r3-rowmajor-sample` arm shows that sampling a ROW_MAJOR texture
+    // through an opened heap does not cost more. Flipping this is that arm's
+    // result, nothing else.
+    bool promote_row_major_texture_to_opened_heap = false;
+};
+
+// P1 to P8 of ADR 0004, checked in order. Returns true when all eight hold;
+// otherwise false with out_failed_clause set to the clause that failed, by the
+// name the ADR uses (`"P6-cross-adapter-flag"`), which is what reaches the
+// rung 4 log line. The caller's ceiling and the caller's budget are the
+// accepted ones; SelectXMemRung is where an option overrides them.
+bool CanOpenExistingHeap(const XMemRangeDescriptor& range,
+                         const XMemAdapterMemoryInfo& adapter,
+                         std::string& out_failed_clause) noexcept;
+bool CanOpenExistingHeap(const XMemRangeDescriptor& range,
+                         const XMemAdapterMemoryInfo& adapter,
+                         const XMemRungPolicyOptions& options,
+                         std::string& out_failed_clause) noexcept;
+
+// The ADR 0004 decision for one range.
+//
+// The adapter class is a filter and nothing more: rung 1 is available on an
+// integrated adapter and not at all on any other. On an integrated adapter the
+// table's rung 3 is served by rung 1 instead, because the identity pages are
+// already GPU-visible there and the custom UMA heap costs nothing to open; the
+// two rungs keep the same conditions, so the substitution changes the cost and
+// not the contract. Every other row keeps the rung the table gives it, and a
+// row whose fallback is rung 4 refuses the range instead of copying it.
+//
+// out_reason always says why, in a form a log line can carry: the clause that
+// failed for a refusal, and the rule that chose the rung otherwise.
+XMemRung SelectXMemRung(const XMemRangeDescriptor& range,
+                        const XMemAdapterMemoryInfo& adapter,
+                        std::string& out_reason) noexcept;
+XMemRung SelectXMemRung(const XMemRangeDescriptor& range,
+                        const XMemAdapterMemoryInfo& adapter,
+                        const XMemRungPolicyOptions& options,
+                        std::string& out_reason) noexcept;
+
+// One decided range, with the cost the rung owes.
+struct XMemRangeServed {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    XMemRangeClass range_class = XMemRangeClass::R6Other;
+    XMemRung rung = XMemRung::Refused;
+    bool gpu_can_read_identity_pages = false;
+    // Bytes the rung copies for this range: twice the range on rung 2, where
+    // the adapter plan really stages, and zero on every other rung. Rung 4
+    // copies nothing because it serves nothing.
+    uint64_t bytes_copied = 0;
+    std::string reason;
+};
+
+// Where a refusal line goes. The runner passes something that writes to its log;
+// a test passes something that collects. An unset sink records the decision and
+// writes nowhere, so a library user never gets output they did not ask for.
+using XMemLogSink = std::function<void(const std::string&)>;
+
+// Applies ADR 0004 range by range and keeps the counters the ADR asks for.
+//
+// This class makes the decision and records what it cost; it makes no platform
+// call. Creating the heap a rung names, or recording the copy rung 2 owes, is
+// the caller's work, and it is the caller that turns a rung 2 decision into the
+// bytes counted here.
+//
+// A refused range is logged once per distinct (base, size, class) and once per
+// class, never once per use, and the log is bounded: past
+// `kMaxRefusalLogLines` distinct refusals the class writes one summary line and
+// counts the rest, because a log that hides its own length is not a log anyone
+// reads.
+class XMemRangePolicy {
+public:
+    static constexpr size_t kMaxRefusalLogLines = 64;
+
+    explicit XMemRangePolicy(XMemMetrics& metrics,
+                             const XMemAdapterMemoryInfo& adapter = {},
+                             XMemRungPolicyOptions options = {});
+
+    // Rebinds the adapter (and its heap plan) after construction. The counters
+    // in the metrics block are not cleared: they belong to the run.
+    void Configure(const XMemAdapterMemoryInfo& adapter,
+                   XMemRungPolicyOptions options = {});
+
+    void SetLogSink(XMemLogSink sink);
+
+    XMemRangeServed Apply(const XMemRangeDescriptor& range);
+
+    const XMemAdapterMemoryInfo& Adapter() const noexcept { return adapter_; }
+    const XMemHeapPlan& HeapPlan() const noexcept { return plan_; }
+    const XMemRungPolicyOptions& Options() const noexcept { return options_; }
+    const std::vector<std::string>& RefusalLog() const noexcept { return refusal_log_; }
+    // Distinct refusals that were counted but had no line of their own.
+    size_t SuppressedRefusalLines() const noexcept { return suppressed_refusals_; }
+
+private:
+    struct RefusalKey {
+        uint64_t base = 0;
+        uint64_t size = 0;
+        uint32_t range_class = 0;
+
+        bool operator<(const RefusalKey& other) const noexcept {
+            if (base != other.base) return base < other.base;
+            if (size != other.size) return size < other.size;
+            return range_class < other.range_class;
+        }
+    };
+
+    void Log(std::string line) const;
+
+    XMemMetrics& metrics_;
+    XMemAdapterMemoryInfo adapter_{};
+    XMemHeapPlan plan_{};
+    XMemRungPolicyOptions options_{};
+    XMemLogSink log_sink_;
+    std::set<RefusalKey> refused_keys_;
+    std::vector<std::string> refusal_log_;
+    size_t suppressed_refusals_ = 0;
+    bool wrote_summary_ = false;
+};
+
 // Owns one page store, one allocator, one metrics block and the heap plan.
 // The runner constructs one per process and uses it for the guest memory
 // contract; tests construct their own.
@@ -409,6 +639,8 @@ public:
     XMemMetrics& Metrics() noexcept { return metrics_; }
     const XMemAdapterMemoryInfo& Adapter() const noexcept { return adapter_; }
     const XMemHeapPlan& HeapPlan() const noexcept { return heap_plan_; }
+    XMemRangePolicy& Policy() noexcept { return policy_; }
+    const XMemRangePolicy& Policy() const noexcept { return policy_; }
 
     // Exercises reserve, commit, identity read/write, scatter map, unmap and
     // metrics in the current process. Returns a one-line summary for the
@@ -419,6 +651,7 @@ private:
     XMemPhysicalPageStore store_;
     XMemMetrics metrics_;
     XMemVirtualAllocator allocator_;
+    XMemRangePolicy policy_;
     XMemAdapterMemoryInfo adapter_{};
     XMemHeapPlan heap_plan_{};
     bool initialized_ = false;

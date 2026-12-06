@@ -270,6 +270,12 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
         adapter_info_.supports_device5 = true;
     }
 
+    ID3D12Device13* device13 = nullptr;
+    if (SUCCEEDED(impl_->device->QueryInterface(IID_PPV_ARGS(&device13))) && device13) {
+        adapter_info_.supports_device13 = true;
+        device13->Release();
+    }
+
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
     if (SUCCEEDED(impl_->device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)))) {
         adapter_info_.raytracing_tier = static_cast<uint32_t>(opts5.RaytracingTier);
@@ -597,6 +603,68 @@ Status D3D12Backend::ValidateXMemHeapPlan(const XMemHeapPlan& plan, uint64_t siz
     return Status::Ok();
 }
 
+// ---------------------------------------------------------------------------
+// Rung 3 - a heap opened over memory the runner already owns
+// ---------------------------------------------------------------------------
+
+XMemOpenedHeap::XMemOpenedHeap() = default;
+XMemOpenedHeap::~XMemOpenedHeap() { Reset(); }
+
+void XMemOpenedHeap::Reset() {
+    if (heap_) {
+        static_cast<ID3D12Heap*>(heap_)->Release();
+        heap_ = nullptr;
+    }
+}
+
+Status XMemOpenedHeap::Open(void* device, void* address, uint64_t size) {
+    detail_.clear();
+    if (!device) {
+        return Status::Error(StatusCode::InvalidArgument, "XMemOpenedHeap::Open needs a D3D12 device");
+    }
+    if (!address || size == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "XMemOpenedHeap::Open needs an address and a size");
+    }
+    if (reinterpret_cast<uintptr_t>(address) % kXMemPageBytes != 0 ||
+        size % kXMemPageBytes != 0) {
+        detail_ = "range is not 64 KiB aligned at both ends";
+        return Status::Error(StatusCode::InvalidArgument, detail_);
+    }
+
+    Reset();
+    ID3D12Device3* device3 = nullptr;
+    if (FAILED(static_cast<ID3D12Device*>(device)->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
+        detail_ = "ID3D12Device3 is not on this device";
+        return Status::Error(StatusCode::NotImplemented,
+                             "OpenExistingHeapFromAddress needs ID3D12Device3: " + detail_);
+    }
+
+    ID3D12Heap* heap = nullptr;
+    const HRESULT hr = device3->OpenExistingHeapFromAddress(address, IID_PPV_ARGS(&heap));
+    device3->Release();
+    if (FAILED(hr) || !heap) {
+        char buffer[128] = {};
+        std::snprintf(buffer, sizeof(buffer),
+                      "OpenExistingHeapFromAddress refused size=%llu hr=0x%08lX",
+                      static_cast<unsigned long long>(size), static_cast<unsigned long>(hr));
+        detail_ = buffer;
+        return Status::Error(StatusCode::DeviceError, detail_);
+    }
+
+    heap_ = heap;
+    const D3D12_HEAP_DESC desc = heap->GetDesc();
+    char buffer[192] = {};
+    std::snprintf(buffer, sizeof(buffer), "heap opened size=%llu type=%u cpu=%u pool=%u flags=0x%x",
+                  static_cast<unsigned long long>(desc.SizeInBytes),
+                  static_cast<unsigned>(desc.Properties.Type),
+                  static_cast<unsigned>(desc.Properties.CPUPageProperty),
+                  static_cast<unsigned>(desc.Properties.MemoryPoolPreference),
+                  static_cast<unsigned>(desc.Flags));
+    detail_ = buffer;
+    return Status::Ok();
+}
+
 #else
 
 struct D3D12Backend::Impl {};
@@ -612,6 +680,14 @@ Status D3D12Backend::RenderTestTriangle(uint32_t, uint32_t, FrameBufferRgba8&) {
 }
 Status D3D12Backend::ValidateXMemHeapPlan(const XMemHeapPlan&, uint64_t, std::string&) {
     return Status::Error(StatusCode::NotImplemented, "D3D12Backend requires Windows");
+}
+
+XMemOpenedHeap::XMemOpenedHeap() = default;
+XMemOpenedHeap::~XMemOpenedHeap() = default;
+void XMemOpenedHeap::Reset() { heap_ = nullptr; }
+Status XMemOpenedHeap::Open(void*, void*, uint64_t) {
+    detail_ = "OpenExistingHeapFromAddress requires Windows";
+    return Status::Error(StatusCode::NotImplemented, detail_);
 }
 
 #endif

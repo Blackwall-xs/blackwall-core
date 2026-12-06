@@ -4,8 +4,8 @@ The runner-side implementation of the memory design studied in `E5` and
 proved in `V2`: the console has one page table for CPU and GPU memory, and a
 title's game virtual address must not be translated by the host.
 
-This page documents the mapping engine, the per-adapter D3D12 heap plan and
-the runner-side selftest.
+This page documents the mapping engine, the per-adapter D3D12 heap plan, the
+per-range rung policy accepted as ADR 0004, and the runner-side selftest.
 
 The code lives in `include/blackwall/kernel/xmem_mapping.h` and
 `src/kernel/xmem_mapping.cpp`. Tests live in `tests/test_xmem_mapping.cpp`.
@@ -49,6 +49,9 @@ No title binary, asset, offset or capture is used by either.
 - **Metrics.** Per-operation count, total and maximum nanoseconds for reserve,
   commit, decommit, release, map, unmap and scatter. Copied bytes are recorded
   in total and per frame; `BeginFrame`/`EndFrame` roll the per-frame counter.
+  ADR 0004 adds per range class: `ranges_by_rung[rung][class]`,
+  `bytes_copied_by_class[class]`, `refused_ranges` for every refusal and
+  `refused_distinct_ranges` for the ones that got a log line.
 - **Per-adapter-class D3D12 heap plan.** The adapter is classified integrated,
   discrete, software or unknown, and the plan selects a real heap type:
 
@@ -73,6 +76,67 @@ No title binary, asset, offset or capture is used by either.
   than only against a table. `D3D12AdapterInfo` now carries the DXGI memory
   sizes and the D3D12 `UMA` capability that the classification reads.
 
+## Per-range rung policy (ADR 0004)
+
+The heap plan above is one per adapter, and on its own it is the wrong
+question: a command buffer the GPU reads once and a render target the GPU
+writes every frame want different rungs on the same discrete card. ADR 0004
+(in `blackwall-plan-tasks`, `docs/adr/0004-xmem-range-policy.md`) therefore
+chooses the rung per range, and the adapter class becomes a filter that only
+decides whether rung 1 exists at all.
+
+The four rungs: 1 custom UMA heap with no copy, 2 default heap with a staging
+copy, 3 heap opened over the range with no copy, 4 refused with a log line and
+a range that reads back as zeros. `SelectXMemRung` is the decision and
+`XMemRangePolicy::Apply` is where a run gets it.
+
+| Range class | Rung on this host | Why |
+| :--- | :--- | :--- |
+| R1, GPU read once | 3 when `CanOpenExistingHeap` holds, else 2 | the copy is only paid when the open is unavailable |
+| R2, CPU and GPU both touch | 3 when the predicate holds, otherwise **4, never 2** | the copy breaks C2 by design, so it would produce a wrong frame, not a slow one |
+| R3, texture | 2, including a `ROW_MAJOR` one, until M1's `r3-rowmajor-sample` arm runs | the promotion is level C and `XMemRungPolicyOptions::promote_row_major_texture_to_opened_heap` is that arm's result |
+| R4, render target and depth | 2 | an opened heap is system memory and cannot hold VRAM; no measurement promotes it |
+| R5, protection or commit changes | 2 when the change is per frame or over budget; otherwise 3, then 2 | the budget is `kXMemProtectionChangeBudgetPerSecond`, one change per range per second of runtime |
+| R6, everything else | 4 | nothing serves it, and a refusal that shows up in the log is better than a silent zero |
+
+**The adapter filter.** Rung 1 is available on an integrated adapter and not
+at all on any other. On an integrated adapter a range whose table rung is 3
+takes rung 1 instead: the identity pages are already GPU-visible there, the
+conditions are the same ones, and the custom heap costs nothing to open, so
+the substitution changes the cost and not the contract. Rows whose table rung
+is 2 stay on rung 2, and because the plan reports `needs_staging_copy=false`
+on a UMA adapter they copy zero bytes there.
+
+**The predicate** is `CanOpenExistingHeap`, clauses P1 to P8 in ADR order, and
+it returns the failed clause by name (`P6-cross-adapter-flag`), which is what
+the rung 4 line carries. P1 needs `XMemAdapterMemoryInfo::has_device13` or a
+whole allocation; `D3D12Backend::Initialize` now queries `ID3D12Device13` for
+`D3D12AdapterInfo::supports_device13`, and the runner copies it into the
+adapter info. P8's ceiling is `kXMemExistingHeapCeilingBytes` (4 GiB), the
+value the probe did not cross.
+
+**A refusal is visible.** `XMemRangePolicy` writes one line per distinct
+`(base, size, class)` and once per class, never once per use, and the log is
+capped at `kMaxRefusalLogLines` with one summary line past it; the counters
+keep counting. A runner that never sets a log sink records the decision and
+writes nowhere, so a library user gets no output they did not ask for.
+
+**A refusal can be served by rung 3 for real.** `XMemOpenedHeap` opens a heap
+over a committed, 64 KiB aligned range with
+`ID3D12Device3::OpenExistingHeapFromAddress`. `blackwall xmem-selftest` runs
+it over the engine's own identity range, not over a probe region, and prints
+`ok` with the heap description or `refused` with the HRESULT. On the RX 6750
+XT and on WARP it opened a `type=4 cpu=3 pool=1` heap over the identity range,
+which is the rung 3 mechanism working in the runner rather than only in the
+probe.
+
+**Known conflict in the accepted ADR.** P7 refuses a range with
+`gpu_writes` set, and R2 is by definition a range the GPU writes, so a real R2
+range is refused today instead of opened. That is what the ADR's "never 2"
+rule asks for, and it is recorded here rather than papered over: R2 and P7
+need an amendment, and the `r2-rung3-faults` arm of M1 is the measurement that
+would decide it. No R2 range is copied silently in the meantime.
+
 ## Runner integration
 
 The engine is a switch that is off. `Emulator` builds an `XMemRuntime` only
@@ -83,7 +147,7 @@ exactly as before. When it is on, `BootPackage` classifies the host adapter,
 selects the heap plan and logs it:
 
 ```
-[Blackwall][xmem] mode=exact-host-va adapter=... class=discrete heap=discrete-staged staging=yes
+[Blackwall][xmem] mode=exact-host-va adapter=... class=discrete heap=discrete-staged staging=yes rungs=per-range-adr0004
 ```
 
 `Emulator::XMem()` returns `nullptr` while the switch is off.
@@ -92,7 +156,13 @@ selects the heap plan and logs it:
 is the only other entry point: adapter classification, a real D3D12 heap
 created with the selected plan, a 2 MiB identity range with read-back, and a
 two-page scatter round-trip. It prints the mapping mode, heap plan,
-page-operation counts, average page-op cost and copied bytes.
+page-operation counts, average page-op cost and copied bytes. It then walks
+one synthetic range per class through `SelectXMemRung` on this adapter, prints
+the rung, whether the GPU reads the identity pages and the copied bytes for
+each, prints a `range-policy` summary with the rung counts and the refusal
+counters, and attempts the rung 3 open over its own identity range. Refusal
+lines are written to the same output, so a run shows the refused ranges rather
+than only their absence.
 
 ## Existing-heaps probe
 
@@ -221,3 +291,12 @@ fails with `OutOfMemory`.
   change current title behaviour.
 - Per-frame copied bytes are rolled by the caller. There is no frame boundary
   hook in the current guest loop.
+- The per-range policy decides and counts; it does not yet serve a title's
+  ranges. No guest allocation is routed through `XMemRangePolicy`, so a rung 3
+  decision still means "this range may be served by an opened heap" rather than
+  a heap the runner opened and placed a resource on. Wiring placed resources
+  over the opened heap is the next step, and it needs a resource description to
+  feed P5 and P6.
+- R2 is refused under the accepted ADR because P7 and the R2 row disagree; see
+  the conflict note above. R3 stays level C on rung 2 until M1's
+  `r3-rowmajor-sample` arm runs.
