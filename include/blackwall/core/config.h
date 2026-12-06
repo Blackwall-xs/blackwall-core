@@ -37,8 +37,9 @@ struct EmulatorConfig {
     // headroom fraction are defined once, in blackwall/gpu/shader_heap.h; this
     // field only carries the values this run applies, and the switch and the
     // limit are published from it, so a caller that changes the ceiling does not
-    // define a second one. The floor and the headroom fraction are read by the
-    // runner only: they do not cross to the shim, which takes the header's.
+    // define a second one. Only the limit crosses to the shim: the floor and the
+    // headroom fraction are not published, and the shim applies the header's
+    // values for both.
     gpu::ShaderHeapCeiling shader_heap;
     std::string shim_directory;
     // E1 import routing, off by default (PeMapOptions::import_routing).
