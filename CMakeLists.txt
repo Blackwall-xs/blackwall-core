@@ -37,6 +37,25 @@ function(blackwall_enable_warnings target)
     endif()
 endfunction()
 
+# The same policy for a single source of a target that is not warning-clean as a
+# whole. `blackwall_core` deliberately stays without these flags (see above), so
+# a source that is clean opts in on its own instead of pulling the rest of the
+# library with it. Works for a source listed by more than one target.
+function(blackwall_enable_warnings_for_source source)
+    if(MSVC)
+        set(warning_options /W4 /permissive-)
+        if(BLACKWALL_WARNINGS_AS_ERRORS)
+            list(APPEND warning_options /WX)
+        endif()
+    else()
+        set(warning_options -Wall -Wextra)
+        if(BLACKWALL_WARNINGS_AS_ERRORS)
+            list(APPEND warning_options -Werror)
+        endif()
+    endif()
+    set_source_files_properties(${source} PROPERTIES COMPILE_OPTIONS "${warning_options}")
+endfunction()
+
 enable_testing()
 
 # Core emulator static library
@@ -52,6 +71,7 @@ add_library(blackwall_core STATIC
     src/loader/xvd_container.cpp
     src/loader/console_insn.cpp
     src/kernel/xmemory.cpp
+    src/kernel/xmem_mapping.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/d3d12_backend.cpp
@@ -396,6 +416,31 @@ if(WIN32)
 endif()
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
+blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
+# The N4 mapping engine and its test are warning-clean at the policy levels, and
+# are pinned to them here. blackwall_core keeps the flags off for the rest of the
+# tree on purpose; see the Warnings section at the top of this file.
+blackwall_enable_warnings(test_xmem_mapping)
+blackwall_enable_warnings_for_source(src/kernel/xmem_mapping.cpp)
+if(NOT WIN32)
+    # The runner target is Windows-only, but the mapping engine and its tests
+    # are portable. Build them standalone on other hosts, so the non-Windows
+    # reservation path and the copy fallback are compiled and exercised in CI.
+    # The target is excluded from the default build and built by name.
+    find_package(Threads REQUIRED)
+    add_executable(test_xmem_mapping_host EXCLUDE_FROM_ALL
+        tests/test_xmem_mapping.cpp
+        src/kernel/xmem_mapping.cpp
+        src/core/status.cpp
+    )
+    target_include_directories(test_xmem_mapping_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_link_libraries(test_xmem_mapping_host PRIVATE Threads::Threads)
+    blackwall_enable_warnings(test_xmem_mapping_host)
+    add_test(NAME test_xmem_mapping_host COMMAND test_xmem_mapping_host)
+endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
 blackwall_add_test(test_query_api_impl tests/test_query_api_impl.cpp)

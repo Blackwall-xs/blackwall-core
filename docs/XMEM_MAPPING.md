@@ -1,0 +1,142 @@
+# XMem memory mapping (N4)
+
+The runner-side implementation of the memory design studied in `E5` and
+proved in `V2`: the console has one page table for CPU and GPU memory, and a
+title's game virtual address must not be translated by the host.
+
+This page documents the mapping engine. The per-adapter D3D12 heap plan
+arrives in the next stage, and the `blackwall xmem-selftest` command that
+exercises the engine end to end arrives after that.
+
+The code lives in `include/blackwall/kernel/xmem_mapping.h` and
+`src/kernel/xmem_mapping.cpp`. Tests live in `tests/test_xmem_mapping.cpp`.
+No title binary, asset, offset or capture is used by either.
+
+## What it does
+
+- **Virtual allocator.** Reserve, commit, decommit and release with 64 KiB and
+  2 MiB page sizes. A reservation made at a hint is placed exactly at that
+  address or refused: the hint must already be aligned to the page size, an
+  unaligned hint is rejected, and the address is never rounded up or shifted.
+  A reservation without a hint comes from a high identity arena and is aligned
+  to its own page size, so a `Page2MB` reservation can always be committed at
+  `Page2MB`. `Commit` does not cross reservation boundaries and neither does
+  `Unmap` or `Decommit`: a range that leaves the reservation it started in is
+  refused and changes nothing.
+- **Physical page frames.** PFNs are 64 KiB frame indices grouped in 2 MiB
+  clusters (32 frames). A request for a full cluster (32 pages) is placed in one
+  contiguous, cluster-aligned 2 MiB cluster when a whole one is free, and falls
+  back to individual frames taken from partially used clusters when none is: in
+  that fallback the frames are neither contiguous nor cluster aligned.
+  Backing is a pagefile section created on first use, so a 13 GiB logical pool
+  costs only the clusters a title touches. PFN 0 is the invalid frame; every
+  other frame, including the rest of cluster 0, is allocatable, so the free
+  count the store reports is exactly what `AllocatePages` can hand out.
+- **Identity mapping.** The address returned to the title is the host address.
+  On Windows the page store is mapped at that exact address with
+  `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`. On Linux, where that API set is
+  missing, the allocator still reserves at the same address, with
+  `MAP_FIXED_NOREPLACE` so the reservation cannot be relocated, and copies page
+  contents between the store and private committed pages on map and unmap,
+  counting the copies. `MAP_FIXED_NOREPLACE` is a Linux-only flag: where a POSIX
+  host does not define it the reservation request is advisory only, so the
+  engine refuses to return a relocated address and reports the reservation as
+  failed instead. Windows and Linux are the supported hosts.
+- **Map, scatter and unmap.** PFNs are mapped one per 64 KiB page. Scatter
+  accepts a different PFN per address. A PFN may be bound at most once: a
+  frame that is already bound at another address is refused, so one address
+  can never free a frame another address still uses. Unmap preserves the
+  reservation so the range can be mapped again.
+- **Metrics.** Per-operation count, total and maximum nanoseconds for reserve,
+  commit, decommit, release, map, unmap and scatter. Copied bytes are recorded
+  in total and per frame; `BeginFrame`/`EndFrame` roll the per-frame counter.
+
+## Runner integration
+
+None in this stage: no runner code constructs the engine yet, so nothing in it
+runs during `blackwall boot`. The tests construct their own store, allocator
+and metrics block.
+
+## Frame ownership
+
+`Commit` allocates frames from the page store and the allocator owns them: they
+return to the store when the binding goes away through `Unmap`, `Decommit` or
+`Release`. `Map` and `MapScatter` bind caller-supplied frames, and those stay
+the caller's to free. `Decommit` and `Unmap` reject a range that leaves the
+reservation it started in, exactly like `Commit`. `Release` always drops the
+whole reservation that contains the address, whatever its `size` argument says;
+the address is looked up by containment, so any address inside the reservation
+selects it, not only its base.
+
+**Invariant.** A physical frame is in one of three states: bound to an
+address, free in the store, or retained after a platform unbind failed, which
+means allocated, owned by nobody and never reissued. Two properties hold
+everywhere:
+
+1. a frame is never bound to an address and free in the store at the same time;
+2. a frame is never free in the store while a platform view of it is still
+   mapped at a live address.
+
+The third state is reachable, deliberately, on the rollback path of a failed
+multi-page bind and in a teardown: the frame is already allocated and no address
+can be told to drop its view, so handing the frame back would let a second
+address alias it. A bounded leak is taken over giving one 64 KiB frame to two
+addresses.
+
+The invariant holds on the failing paths too. When a multi-page `Map`,
+`MapScatter` or `Commit` fails part way, the pages it already bound are rolled
+back and the frames that returned to the store are freed once, in a single batch:
+
+- a page whose unbind succeeds gives its frame back to the store for `Commit`,
+  and leaves it with its owner for `Map` and `MapScatter`;
+- a frame that was never bound goes back to the store;
+- a page whose unbind **fails** loses its binding, so a failed call never leaves
+  an address reporting a mapped page, and its frame is deliberately **not**
+  returned to the store: it stays allocated and is never reissued, because the
+  store must not give an address's page contents to a second address.
+
+`Release` makes the same decision while dropping the whole reservation: a page
+whose unbind fails loses its binding and keeps its frame allocated. The frame is
+retained, never handed back to the store, on every platform. What the address
+space does depends on the path. On an exact-host Windows reservation the release
+of that address fails as well, so the placeholder and its reservation are not
+released and the address range leaks with the frame. On a non-exact Windows
+region the region release succeeds, and on Linux the `munmap` succeeds: both
+reclaim the address space and leave only the frame allocated. Either way it is a
+bounded leak, taken over a frame that two addresses would alias.
+
+The decision is a pure function, `blackwall::detail::FramesToFree`. It takes a
+list of per-frame outcomes - whether the allocator owns the frame, whether it was
+bound, and whether its unbind succeeded - and returns the frames to free. It
+calls no platform function, so every combination is covered by a unit test even
+though the platform failures themselves cannot be forced from a test. Every path
+that drops a binding builds that list and uses the same function: the rollback of
+a failed `Commit`, `Unmap`, `Decommit`, `Release` and the destructor. The function
+also decides that a PFN appears in the batch at most once, and decides it
+conservatively: an occurrence that says "keep allocated" keeps the PFN out of the
+batch for every occurrence of it. That is required, not cosmetic, because the
+store rejects a whole batch that repeats a frame and the never-bound frames would
+be lost with it.
+
+A 2 MiB page needs one whole free 2 MiB cluster. Unlike the store's 64 KiB
+`AllocatePages`, there is no fallback to fragmented frames for `Commit` with
+`Page2MB`: if the free frames exist but no whole cluster is free, the commit
+fails with `OutOfMemory`.
+
+## Limits
+
+- Not a title run. Nothing here proves AAA title memory behaviour.
+- 2 MiB pages are allocated and tracked as clusters, but the platform view is
+  still mapped in 64 KiB placeholders. There is no single 2 MiB view yet.
+- A PFN is bound at most once, so a title cannot map one frame at two game
+  addresses in this stage. Adding reference-counted aliases would need the
+  frame to return to the store only when the last alias is unbound.
+- The copy fallback copies through the store on map and unmap, so it has
+  snapshot semantics per view rather than the shared memory of the exact
+  Windows path. One PFN cannot be mapped twice, so there is no second view to
+  keep in sync.
+- The existing `xgameruntime` / `xmem.dll` shim page table remains in place.
+  Routing guest XMem calls through this engine is a later stage and would
+  change current title behaviour.
+- Per-frame copied bytes are rolled by the caller. There is no frame boundary
+  hook in the current guest loop.

@@ -10,6 +10,7 @@ Central index for Blackwall's technical documentation (`Blackwall-6/blackwall-co
 | [PROVENANCE.md](PROVENANCE.md) | Everyone, before touching inherited code | Where the tree came from, the ScarlettX base, what the authorisation covers and does not, and what a contributor may not copy |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Core & shim developers | Repository layout, PE64/IAT/Zen 2 VEH execution flow, all 18 DLL shims, 14 `QueryApiImpl` tables, D3D12.X, DXR, shaders, audio, and Vulkan bridge |
 | [ROADMAP.md](ROADMAP.md) | Contributors & maintainers | Completed Tier 1 & Tier 2 milestones, Tier 3 progress, and honest remaining AAA gaps |
+| [XMEM_MAPPING.md](XMEM_MAPPING.md) | Core & memory developers | N4 XMem mapping engine: 64 KiB PFNs, 2 MiB clusters, identity game VA = host VA, and page-op metrics |
 | [TIER3_PROGRESS.md](TIER3_PROGRESS.md) | Contributors & AI agents | Living Tier 3 checklist, opcode/module parity counts, and next-step handoff |
 | [HANDOFF.md](HANDOFF.md) | Maintainers & AI agents | Current branch/CI status, exact MSVC + Ninja build commands, recent commit history, and active work queue |
 | [D3D12X_TRANSLATION.md](D3D12X_TRANSLATION.md) | D3D12.X layer developers | The console-to-PC call mapping: device, queues, present, descriptors and resources |
