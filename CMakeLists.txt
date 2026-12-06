@@ -510,8 +510,11 @@ blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 # D4: the GPU-side geometry sanitization lives in a header the shim builds with
 # the rest of the builder, and the test builds it too so it can drive the same
-# dispatches against a live device.
+# dispatches against a live device. The shim's own source is compiled in as
+# well, so the test can call `BwXboxBvhBuildSingle`, the entry that decides
+# which form a geometry needs, instead of only the header's passes.
 blackwall_add_test(test_dxr_gpu_sanitize tests/test_dxr_gpu_sanitize.cpp)
+target_sources(test_dxr_gpu_sanitize PRIVATE src/shims/xbox_bvh_builder_shim.cpp)
 target_include_directories(test_dxr_gpu_sanitize PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
 )

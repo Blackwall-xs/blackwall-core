@@ -36,7 +36,9 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -82,11 +84,25 @@ enum class Program : uint32_t {
     kCopyVertices = 2,
 };
 
-// The registers of the one root signature both programs share: four root
-// constants (`b0`: the element count, the pass's limit or words per vertex,
-// the byte the geometry starts at, and how many dwords of a vertex are its
-// position), one root SRV (`t0`) and one root UAV (`u0`).
-inline constexpr uint32_t kRootConstantCount = 4;
+// The registers of the one root signature both programs share: six root
+// constants (`b0`, two whole constant rows: the element count, the pass's
+// limit or words per vertex, the byte the geometry starts at, how many dwords
+// of a vertex are its position, the element this dispatch starts at, and a
+// pad), one root SRV (`t0`) and one root UAV (`u0`). The element a dispatch
+// starts at is what lets a pass larger than one dispatch may cover be split
+// across several.
+inline constexpr uint32_t kRootConstantCount = 6;
+// The index of the constant row that holds the first four of them, and of the
+// one that holds the dispatch's starting element. `dx.types.CBufRet.i32` is
+// four dwords wide, so a program loads the row it needs.
+inline constexpr uint32_t kRootConstantRow0 = 0;
+inline constexpr uint32_t kRootConstantRow1 = 1;
+
+// The largest magnitude a position component may have: everything past it in
+// magnitude is not a position, and is zeroed by both sanitizers. It is the bit
+// pattern of `3.0e38f`, which is also the largest finite float the console's
+// own `copy_vb` keeps, so the CPU pass and the GPU program agree exactly.
+inline constexpr uint32_t kLargestPositionBits = 0x7F61B1E6u;  // 3.0e38f
 
 namespace detail {
 
@@ -149,13 +165,20 @@ inline bool BuildProgramDxbc(Program program, std::vector<uint8_t>* out_dxbc, st
                                {mod.I32(57), mod.I8(0), mod.I32(0), mod.I32(0), mod.Bool(false)});
     const V cbv = mod.EmitCall(entry, create_handle_fn,
                                {mod.I32(57), mod.I8(2), mod.I32(0), mod.I32(0), mod.Bool(false)});
-    const V thread = mod.EmitCall(entry, thread_id_fn, {mod.I32(93), mod.I32(0)});
-    // The pass's two counts, as the one constant row the root signature holds.
-    const V params = mod.EmitCall(entry, cbuf_load_fn, {mod.I32(59), cbv, mod.I32(0)});
+    const V thread_id = mod.EmitCall(entry, thread_id_fn, {mod.I32(93), mod.I32(0)});
+    // The pass's counts, as the two constant rows the root signature holds.
+    const V params = mod.EmitCall(entry, cbuf_load_fn, {mod.I32(59), cbv, mod.I32(kRootConstantRow0)});
     const V count = mod.EmitExtract(entry, params, 0);
     const V extra = mod.EmitExtract(entry, params, 1);
     const V source_base = mod.EmitExtract(entry, params, 2);
     const V position_words = mod.EmitExtract(entry, params, 3);
+    // The second row holds the element this dispatch starts at: the thread's
+    // element is its place in the dispatch plus that base, so a pass over more
+    // elements than one dispatch may cover runs as several dispatches over the
+    // same buffers.
+    const V params2 = mod.EmitCall(entry, cbuf_load_fn, {mod.I32(59), cbv, mod.I32(kRootConstantRow1)});
+    const V thread_base = mod.EmitExtract(entry, params2, 0);
+    const V thread = mod.EmitBin(entry, Bin::Add, thread_id, thread_base);
     const V in_range = mod.EmitCmp(entry, dxil::pred::kUltI, thread, count);
     mod.Terminate(entry, dxil::Term::CondBr(in_range, body, exit));
 
@@ -193,15 +216,19 @@ inline bool BuildProgramDxbc(Program program, std::vector<uint8_t>* out_dxbc, st
     V written{};
     if (program == Program::kCopyVertices) {
         // A vertex copy: one thread per dword of the vertex, so the whole
-        // stride moves. The first three dwords of a vertex are its position in
-        // floats, and one that is a NaN or an infinity is zeroed here.
+        // stride moves. The first `position_words` dwords of a vertex are its
+        // position in floats, and one that is not a position is zeroed here.
         const V component = mod.EmitBin(body, Bin::URem, thread, extra);
         const V in_position = mod.EmitCmp(body, dxil::pred::kUltI, component, position_words);
-        // A NaN or an infinity is not a position: the magnitude of either is at
-        // least the infinity's own bit pattern.
+        // A NaN, an infinity, or a finite magnitude past kLargestPositionBits is
+        // not a position. Comparing the magnitude as an integer works because a
+        // float's bit pattern orders the same way its value does, and every NaN
+        // and every infinity is past that threshold. The CPU pass uses the same
+        // threshold, so the two sanitizers scrub exactly the same components.
         const V magnitude = mod.EmitBin(body, Bin::And, value, mod.I32(0x7FFFFFFFu));
-        const V not_finite = mod.EmitCmp(body, dxil::pred::kUgeI, magnitude, mod.I32(0x7F800000u));
-        const V scrub = mod.EmitBin(body, Bin::And, in_position, not_finite);
+        const V not_a_position =
+            mod.EmitCmp(body, dxil::pred::kUgtI, magnitude, mod.I32(kLargestPositionBits));
+        const V scrub = mod.EmitBin(body, Bin::And, in_position, not_a_position);
         written = mod.EmitSelect(body, scrub, mod.I32(0), value);
     } else {
         // The clamp: an index past the last vertex would make the hardware
@@ -307,8 +334,57 @@ struct Pipelines {
 };
 
 // The byte size a dispatch of `elements` threads needs, rounded to the
-// four-byte alignment every raw access here uses.
+// four-byte alignment every raw access here uses. The count is taken in 64
+// bits, so an element count near the top of the range cannot wrap.
 inline uint64_t BufferBytesFor(uint64_t elements) { return (elements * 4ull + 3ull) & ~3ull; }
+
+// D3D12 accepts at most this many thread groups in one dimension of one
+// dispatch. A pass over more elements than that is split across dispatches
+// rather than recorded as a dispatch the runtime would reject.
+inline constexpr uint32_t kMaxThreadGroupsPerDispatch = 65535u;
+// The threads one group of every program here runs (`numthreads(64, 1, 1)`).
+inline constexpr uint32_t kThreadsPerGroup = 64u;
+
+// How one pass's elements are covered: one dispatch when they fit, several
+// when they do not. `threads_per_dispatch` is how far the next dispatch's
+// starting element moves.
+struct DispatchPlan {
+    uint32_t dispatches = 0;
+    uint32_t thread_groups = 0;         // groups in one full dispatch
+    uint32_t threads_per_dispatch = 0;  // elements one full dispatch covers
+};
+
+inline DispatchPlan PlanDispatches(uint32_t elements) {
+    DispatchPlan plan{};
+    if (elements == 0) return plan;
+    const uint64_t groups =
+        (static_cast<uint64_t>(elements) + kThreadsPerGroup - 1u) / kThreadsPerGroup;
+    const uint64_t limit = kMaxThreadGroupsPerDispatch;
+    plan.dispatches = static_cast<uint32_t>((groups + limit - 1u) / limit);
+    plan.thread_groups = static_cast<uint32_t>((std::min)(groups, limit));
+    plan.threads_per_dispatch = plan.thread_groups * kThreadsPerGroup;
+    return plan;
+}
+
+// An HRESULT as the text a trace can carry: the code and the system's own
+// description of it, so a failure is not just `false`.
+inline std::string HResultText(long hr) {
+    char code[16] = {};
+    std::snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(hr));
+    std::string text = code;
+    LPSTR buffer = nullptr;
+    const DWORD length = FormatMessageA(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, static_cast<DWORD>(hr), MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        reinterpret_cast<LPSTR>(&buffer), 0, nullptr);
+    if (length != 0 && buffer != nullptr) {
+        text += ": ";
+        text += std::string(buffer, length);
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    }
+    if (buffer != nullptr) LocalFree(buffer);
+    return text;
+}
 
 }  // namespace detail
 
@@ -320,8 +396,10 @@ inline uint64_t BufferBytesFor(uint64_t elements) { return (elements * 4ull + 3u
 // `vertex_count` is the number of vertices the geometry indexes. An indexed
 // geometry that the CPU cannot read gives the builder no way to learn it by
 // looking at the largest index, so the count recorded here is the one the
-// clamp holds the indices to; a geometry recorded without it is copied, and
-// its indices are left as they are.
+// clamp holds the indices to. An indexed geometry recorded without it is
+// refused rather than served: a clamp to nothing would rewrite every index
+// into a degenerate list, and freeing the indices from the clamp would build a
+// structure over the title's unsanitized ones.
 struct GeometryEntry {
     ID3D12Resource* resource = nullptr;
     uint64_t offset = 0;        // where the geometry starts in the resource
@@ -388,9 +466,71 @@ inline GeometryRegistry& Geometry() {
     return registry;
 }
 
+// The device the GPU side of the builder runs on, when the process already has
+// one it must reuse. The shim asks the title's own device through
+// `d3d12_xs.dll` and opens one of its own when it cannot; a process that drives
+// the builder itself (tests/test_dxr_gpu_sanitize.cpp) sets the device its own
+// resources live on here, because a resource of one device cannot be read by a
+// command list of another. Never owned: whatever set it keeps the reference.
+inline ID3D12Device5*& HostDeviceOverride() {
+    static ID3D12Device5* device = nullptr;
+    return device;
+}
+
+// How the last geometry a builder was handed was served, and why it was not
+// when it was not. The console's builder ABI answers with a status and nothing
+// else, so this is where the reason a geometry was refused goes: the shim
+// traces it, and a process that drives the builder itself reads it back.
+struct GeometryReport {
+    uint32_t index_format = 0;   // the DXGI_FORMAT the build was handed
+    uint32_t vertex_count = 0;   // the vertices its indices were clamped to
+    uint32_t gpu_passes = 0;     // dispatches that served it, when any did
+    bool served = false;         // the geometry was sanitized and built
+    std::string error;           // why it was not, when it was not
+};
+
+namespace detail {
+
+struct GeometryReportSlot {
+    std::mutex mutex;
+    GeometryReport report;
+};
+
+inline GeometryReportSlot& LastGeometrySlot() {
+    static GeometryReportSlot slot;
+    return slot;
+}
+
+}  // namespace detail
+
+// Records what one geometry decision did. An empty `error` is a served
+// geometry.
+inline void RecordGeometry(uint32_t index_format, uint32_t vertex_count, uint32_t gpu_passes,
+                           const std::string& error) {
+    detail::GeometryReportSlot& slot = detail::LastGeometrySlot();
+    std::lock_guard<std::mutex> lock(slot.mutex);
+    slot.report.index_format = index_format;
+    slot.report.vertex_count = vertex_count;
+    slot.report.gpu_passes = gpu_passes;
+    slot.report.served = error.empty();
+    slot.report.error = error;
+}
+
+// The last geometry decision, copied so the caller does not hold the lock.
+inline GeometryReport LastGeometry() {
+    detail::GeometryReportSlot& slot = detail::LastGeometrySlot();
+    std::lock_guard<std::mutex> lock(slot.mutex);
+    return slot.report;
+}
+
 // The GPU passes of the console builder's geometry sanitization. One of these
 // per device: the root signature and the three pipeline states are created
-// once, and every geometry of that device reuses them.
+// once for the device that made them, and every geometry of that device reuses
+// them. D3D12 objects belong to the device that created them, so a second
+// device needs a second one of these (the shim's `SanitizerFor` keeps exactly
+// one per device), and `Prepare` takes the class's lock so two threads of one
+// title can ask the same device for its pipelines at once without building
+// them twice.
 class Sanitizer {
 public:
     explicit Sanitizer(ID3D12Device5* device) : device_(device) {}
@@ -398,32 +538,47 @@ public:
     Sanitizer(const Sanitizer&) = delete;
     Sanitizer& operator=(const Sanitizer&) = delete;
 
-    void Reset() { pipelines_.reset(); }
+    void Reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pipelines_.reset();
+    }
 
-    bool prepared() const { return pipelines_ != nullptr && pipelines_->root != nullptr; }
+    bool prepared() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pipelines_ != nullptr && pipelines_->root != nullptr;
+    }
 
-    // Whether the system dxil.dll was there to judge the containers.
+    // Whether the system dxil.dll was there to judge the containers, and
+    // whether it accepted them. Meaningful once `Prepare` has returned true.
     bool validation_available() const { return validation_available_; }
-    // Whether dxil.dll accepted both containers (false when it was absent).
     bool validation_passed() const { return validation_passed_; }
     const std::string& validation_error() const { return validation_error_; }
+
+    // Why the last `Prepare` or dispatch failed: the HRESULT and the system's
+    // own description of it, the dxil.dll rejection, or the geometry that
+    // could not be served. The builder's ABI has nowhere to return this, so
+    // the shim traces it from here.
+    std::string last_error() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return last_error_;
+    }
 
     // True when the device can dispatch the programs: every device can run a
     // compute shader, so this is a statement about the pipelines being built.
     bool supported() const { return device_ != nullptr; }
 
     // Builds the two programs, validates them, and creates the root signature
-    // and the pipeline states. Idempotent; a failure is reported in `error`.
+    // and the pipeline states. Idempotent, and safe to call from more than one
+    // thread: the first caller builds them, the others wait and take its
+    // result. A failure is reported in `error` and in `last_error()`.
     bool Prepare(std::string* error) {
-        if (prepared()) return true;
-        if (device_ == nullptr) {
-            if (error) *error = "no device";
-            return false;
-        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pipelines_ != nullptr && pipelines_->root != nullptr) return true;
+        if (device_ == nullptr) return FailLocked(error, "no device");
 
-        // One root signature for both programs: two root constants, one root
-        // SRV and one root UAV. Root descriptors name whole buffers, which is
-        // all a raw access needs, and they keep the dispatches free of a
+        // One root signature for both programs: two root constant rows, one
+        // root SRV and one root UAV. Root descriptors name whole buffers, which
+        // is all a raw access needs, and they keep the dispatches free of a
         // descriptor heap.
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -453,27 +608,25 @@ public:
         const HRESULT hr = D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0,
                                                        &signature, &sig_error);
         if (FAILED(hr) || signature == nullptr) {
-            if (error) {
-                *error = "D3D12SerializeRootSignature failed";
-                if (sig_error) {
-                    *error += ": ";
-                    *error += static_cast<const char*>(sig_error->GetBufferPointer());
-                }
+            std::string text = "D3D12SerializeRootSignature failed: ";
+            text += detail::HResultText(static_cast<long>(hr));
+            if (sig_error != nullptr) {
+                text += ": ";
+                text += static_cast<const char*>(sig_error->GetBufferPointer());
+                sig_error->Release();
             }
-            if (sig_error) sig_error->Release();
-            return false;
+            return FailLocked(error, text);
         }
         auto pipelines = std::make_unique<detail::Pipelines>();
-        const HRESULT root_hr =
-            device_->CreateRootSignature(0, signature->GetBufferPointer(),
-                                         signature->GetBufferSize(),
-                                         __uuidof(ID3D12RootSignature),
-                                         reinterpret_cast<void**>(&pipelines->root));
+        const HRESULT root_hr = device_->CreateRootSignature(
+            0, signature->GetBufferPointer(), signature->GetBufferSize(),
+            __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&pipelines->root));
         signature->Release();
-        if (sig_error) sig_error->Release();
+        if (sig_error != nullptr) sig_error->Release();
         if (FAILED(root_hr) || pipelines->root == nullptr) {
-            if (error) *error = "CreateRootSignature failed";
-            return false;
+            return FailLocked(error,
+                              "CreateRootSignature failed: " +
+                                  detail::HResultText(static_cast<long>(root_hr)));
         }
 
         // The two programs, each validated by dxil.dll when it is installed
@@ -486,8 +639,7 @@ public:
             std::vector<uint8_t> dxbc;
             std::string build_error;
             if (!detail::BuildProgramDxbc(program, &dxbc, &build_error)) {
-                if (error) *error = build_error;
-                return false;
+                return FailLocked(error, build_error);
             }
             const dxil::DxilValidationResult validation = dxil::ValidateDxbcContainer(dxbc);
             if (validation.available) {
@@ -495,13 +647,10 @@ public:
                 if (!validation.passed) {
                     validation_passed_ = false;
                     validation_error_ = validation.error;
-                    if (error) {
-                        *error = "dxil.dll rejected the ";
-                        *error += (k == 0u ? "clamp_ib (u16)" : k == 1u ? "clamp_ib (u32)"
-                                                       : "copy_vb");
-                        *error += " program: " + validation.error;
-                    }
-                    return false;
+                    std::string text = "dxil.dll rejected the ";
+                    text += (k == 0u ? "clamp_ib (u16)" : k == 1u ? "clamp_ib (u32)" : "copy_vb");
+                    text += " program: " + validation.error;
+                    return FailLocked(error, text);
                 }
                 validation_passed_ = true;
             }
@@ -514,8 +663,9 @@ public:
                 &pso_desc, __uuidof(ID3D12PipelineState),
                 reinterpret_cast<void**>(&pipelines->programs[k]));
             if (FAILED(pso_hr) || pipelines->programs[k] == nullptr) {
-                if (error) *error = "CreateComputePipelineState failed for the sanitize program";
-                return false;
+                std::string text = "CreateComputePipelineState failed for the sanitize program: ";
+                text += detail::HResultText(static_cast<long>(pso_hr));
+                return FailLocked(error, text);
             }
         }
 
@@ -526,12 +676,23 @@ public:
     // The console's `clamp_ib`, on the GPU. Reads `index_count` indices of
     // `width` bytes from `source` and writes them to a DEFAULT-heap buffer of
     // the caller's ownership, each clamped to `vertex_count - 1`, as four-byte
-    // indices. `source` must be in NON_PIXEL_SHADER_RESOURCE on entry and is
-    // left in that state; the returned buffer is in NON_PIXEL_SHADER_RESOURCE,
-    // which is what a structure build reads its geometry from.
+    // indices: the width the pass writes is the one the structure build then
+    // reads, whatever the source held.
+    //
+    // `source_state` is the state the caller found the source resource in. It
+    // is read as a shader resource and put back in that state afterwards, and a
+    // source the caller already has in NON_PIXEL_SHADER_RESOURCE is not
+    // transitioned at all. The builder only knows the resource's address, so it
+    // cannot verify the state itself: the caller states it. The returned buffer
+    // is left in NON_PIXEL_SHADER_RESOURCE, which is a state a structure build
+    // may read its geometry from.
+    //
+    // `vertex_count` must be known. A geometry whose count nobody recorded is
+    // refused rather than clamped to a vertex that is not there.
     BufferView ClampIndices(ID3D12GraphicsCommandList4* list, const BufferView& source,
                             IndexWidth width, uint32_t index_count, uint32_t vertex_count,
-                            PassStats* stats, std::string* error) {
+                            PassStats* stats, std::string* error,
+                            D3D12_RESOURCE_STATES source_state = D3D12_RESOURCE_STATE_COMMON) {
         BufferView out{};
         if (stats) *stats = PassStats{};
         if (width == IndexWidth::kNone || index_count == 0) {
@@ -540,29 +701,45 @@ public:
             if (stats) stats->executed = true;
             return out;
         }
-        if (width == IndexWidth::kU16 && (source.offset % 4ull) != 0ull) {
-            // The two-byte program reads the dword that holds two indices, so
-            // the index buffer it reads has to start dword aligned.
-            if (error) *error = "the two-byte index buffer is not dword aligned";
+        if (vertex_count == 0) {
+            // Clamping to `vertex_count - 1` with no count recorded would write
+            // zero for every index: a degenerate triangle list over the title's
+            // own, still unsanitized, vertex buffer. Refuse instead, which is
+            // what the CPU path does with the same input.
+            Fail(error, "the geometry's vertex count is unknown");
+            return out;
+        }
+        // The two-byte program reads the dword that holds two indices, so an
+        // odd count reads its last index out of the dword it starts in. A
+        // source that ends inside that dword is refused rather than read past
+        // the end of the geometry (and possibly past the end of its resource).
+        const uint64_t needed =
+            (width == IndexWidth::kU16)
+                ? ((static_cast<uint64_t>(index_count) * 2ull + 3ull) & ~3ull)
+                : static_cast<uint64_t>(index_count) * 4ull;
+        if (needed > source.size) {
+            Fail(error, "the index buffer ends before the last index's dword");
             return out;
         }
         const Program program =
             (width == IndexWidth::kU16) ? Program::kClampU16 : Program::kClampU32;
-        const uint32_t limit = vertex_count ? vertex_count - 1u : 0u;
+        const uint32_t limit = vertex_count - 1u;
         return Dispatch(list, program, source, detail::BufferBytesFor(index_count), index_count,
-                        limit, index_count, 0u, stats, error);
+                        limit, index_count, 0u, source_state, stats, error);
     }
 
     // The console's `copy_vb`, on the GPU. `stride` is the vertex stride in
     // bytes; the first `position_words` dwords of every vertex are its
-    // position in floats, and one that is not finite is zeroed. A vertex
-    // format whose position is not three floats (`2` for a two-component one)
-    // says how many dwords to look at, and `0` moves the vertex untouched.
-    // The source must be in NON_PIXEL_SHADER_RESOURCE; the copy comes back in
-    // that state.
+    // position in floats, and one whose magnitude is past
+    // `kLargestPositionBits` is zeroed. A vertex format whose position is not
+    // three floats (`2` for a two-component one) says how many dwords to look
+    // at, and `0` moves the vertex untouched. The state contract is the one
+    // `ClampIndices` documents, and the copy comes back in
+    // NON_PIXEL_SHADER_RESOURCE.
     BufferView CopyVertices(ID3D12GraphicsCommandList4* list, const BufferView& source,
                             uint32_t stride, uint32_t vertex_count, uint32_t position_words,
-                            PassStats* stats, std::string* error) {
+                            PassStats* stats, std::string* error,
+                            D3D12_RESOURCE_STATES source_state = D3D12_RESOURCE_STATE_COMMON) {
         BufferView out{};
         if (stats) *stats = PassStats{};
         if (stride == 0 || vertex_count == 0) {
@@ -572,36 +749,77 @@ public:
         if ((stride % 4u) != 0u) {
             // The access granularity of the program is a dword, and a vertex
             // stride D3D12 accepts is a multiple of four anyway.
-            if (error) *error = "the vertex stride is not a multiple of four";
+            Fail(error, "the vertex stride is not a multiple of four");
             return out;
         }
         if (position_words > 4u) {
-            if (error) *error = "a vertex cannot carry more than four position dwords";
+            Fail(error, "a vertex cannot carry more than four position dwords");
             return out;
         }
         const uint64_t words = static_cast<uint64_t>(vertex_count) * (stride / 4u);
+        if (words > 0xFFFFFFFFull) {
+            // One pass addresses its elements with a dword, so a copy longer
+            // than that is split by the caller or refused here.
+            Fail(error, "the vertex copy is longer than one pass can address");
+            return out;
+        }
+        if (words * 4ull > source.size) {
+            Fail(error, "the vertex buffer is shorter than the copy of it");
+            return out;
+        }
         return Dispatch(list, Program::kCopyVertices, source, detail::BufferBytesFor(words),
                         static_cast<uint32_t>(words), stride / 4u, static_cast<uint32_t>(words),
-                        position_words, stats, error);
+                        position_words, source_state, stats, error);
     }
 
 private:
-    // Records one dispatch: the source transition, the dispatch into a fresh
-    // DEFAULT-heap buffer, the UAV barrier behind it, and the transition to
-    // the state a structure build reads the geometry in.
+    // Records a failure and answers false; the caller already holds the lock.
+    bool FailLocked(std::string* error, const std::string& text) {
+        last_error_ = text;
+        if (error) *error = text;
+        return false;
+    }
+
+    // The same, taking the lock: a dispatch reports its failures through here.
+    bool Fail(std::string* error, const std::string& text) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return FailLocked(error, text);
+    }
+
+    // Records one pass: the source transition, the dispatches into a fresh
+    // DEFAULT-heap buffer, the UAV barrier behind them, and the transition to
+    // the state a structure build reads the geometry in. A pass over more
+    // elements than one dispatch may cover runs as several dispatches.
     BufferView Dispatch(ID3D12GraphicsCommandList4* list, Program program,
                         const BufferView& source, uint64_t bytes, uint32_t elements,
                         uint32_t extra, uint32_t reported_elements, uint32_t position_words,
-                        PassStats* stats, std::string* error) {
+                        D3D12_RESOURCE_STATES source_state, PassStats* stats,
+                        std::string* error) {
         BufferView out{};
         if (list == nullptr || !source.valid()) {
-            if (error) *error = "no command list or no source buffer";
+            Fail(error, "no command list or no source buffer");
+            return out;
+        }
+        if ((source.offset % 4ull) != 0ull) {
+            // Every access here is a dword access from the geometry's base.
+            Fail(error, "the geometry does not start dword aligned");
             return out;
         }
         if (source.offset > 0xFFFFFFFFull) {
             // The base is a root constant, and a geometry further into its
             // resource than a dword can address is not one this pass covers.
-            if (error) *error = "the geometry starts past the addressable range";
+            Fail(error, "the geometry starts past the addressable range");
+            return out;
+        }
+        if (elements == 0) {
+            // A pass over no element has nothing to sanitize and no buffer to
+            // write; it is not a failure.
+            if (stats) stats->executed = true;
+            return out;
+        }
+        const detail::DispatchPlan plan = detail::PlanDispatches(elements);
+        if (plan.dispatches == 0u || plan.thread_groups == 0u) {
+            Fail(error, "no dispatch covers the elements");
             return out;
         }
         if (!Prepare(error)) {
@@ -612,24 +830,58 @@ private:
         if (destination == nullptr) {
             return out;
         }
+        ID3D12RootSignature* root = nullptr;
+        ID3D12PipelineState* program_state = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (pipelines_ == nullptr) {
+                FailLocked(error, "the pipelines are not prepared");
+                destination->Release();
+                return out;
+            }
+            root = pipelines_->root;
+            program_state = pipelines_->programs[static_cast<uint32_t>(program)];
+        }
 
-        const uint32_t groups = (elements + 63u) / 64u;
-        D3D12_RESOURCE_BARRIER to_srv{};
-        to_srv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        to_srv.Transition.pResource = source.resource;
-        to_srv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        to_srv.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-        to_srv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        list->ResourceBarrier(1, &to_srv);
+        // The source is read as a shader resource. A source the caller already
+        // has in that state needs no barrier at all, and one in any other state
+        // is transitioned from the state the caller named and put back in it
+        // afterwards, so a title that keeps using the buffer is not left with a
+        // resource in a state it did not record.
+        const bool move_source = source_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if (move_source) {
+            D3D12_RESOURCE_BARRIER to_srv{};
+            to_srv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_srv.Transition.pResource = source.resource;
+            to_srv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_srv.Transition.StateBefore = source_state;
+            to_srv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            list->ResourceBarrier(1, &to_srv);
+        }
 
-        list->SetComputeRootSignature(pipelines_->root);
-        list->SetPipelineState(pipelines_->programs[static_cast<uint32_t>(program)]);
-        const uint32_t constants[kRootConstantCount] = {
-            elements, extra, static_cast<uint32_t>(source.offset), position_words};
-        list->SetComputeRoot32BitConstants(0, kRootConstantCount, constants, 0);
+        list->SetComputeRootSignature(root);
+        list->SetPipelineState(program_state);
         list->SetComputeRootShaderResourceView(1, source.resource->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(2, destination->GetGPUVirtualAddress());
-        list->Dispatch(groups, 1, 1);
+        // No dispatch asks for more thread groups than D3D12 accepts in one
+        // dimension, whatever the geometry's size, and each one starts where the
+        // one before it stopped. A thread whose element is past the end of the
+        // geometry writes nothing, which is what keeps the last dispatch's tail
+        // harmless. The dispatches write disjoint dwords and none of them reads
+        // the destination, so no barrier is needed between them.
+        for (uint32_t d = 0; d < plan.dispatches; ++d) {
+            const uint32_t base = d * plan.threads_per_dispatch;
+            const uint32_t remaining = elements - base;
+            uint32_t groups =
+                (remaining + detail::kThreadsPerGroup - 1u) / detail::kThreadsPerGroup;
+            if (groups > detail::kMaxThreadGroupsPerDispatch) {
+                groups = detail::kMaxThreadGroupsPerDispatch;
+            }
+            const uint32_t constants[kRootConstantCount] = {
+                elements, extra, static_cast<uint32_t>(source.offset), position_words, base, 0u};
+            list->SetComputeRoot32BitConstants(0, kRootConstantCount, constants, 0);
+            list->Dispatch(groups, 1u, 1u);
+        }
 
         // The dispatch's writes are visible to whatever reads the buffer next.
         D3D12_RESOURCE_BARRIER uav{};
@@ -647,20 +899,22 @@ private:
 
         // The source goes back to where it was found, so a title that keeps
         // using it is not left with a resource in a state it did not record.
-        D3D12_RESOURCE_BARRIER back{};
-        back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        back.Transition.pResource = source.resource;
-        back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        back.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        back.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-        list->ResourceBarrier(1, &back);
+        if (move_source) {
+            D3D12_RESOURCE_BARRIER back{};
+            back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            back.Transition.pResource = source.resource;
+            back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            back.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            back.Transition.StateAfter = source_state;
+            list->ResourceBarrier(1, &back);
+        }
 
         out.resource = destination;
         out.size = bytes;
         if (stats) {
             stats->executed = true;
-            stats->dispatches = 1;
-            stats->thread_groups = groups;
+            stats->dispatches = plan.dispatches;
+            stats->thread_groups = plan.thread_groups;
             stats->elements = reported_elements;
         }
         return out;
@@ -685,14 +939,18 @@ private:
             &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
             __uuidof(ID3D12Resource), reinterpret_cast<void**>(&out));
         if (FAILED(hr) || out == nullptr) {
-            if (error) *error = "CreateCommittedResource failed for the sanitized geometry";
+            if (out != nullptr) out->Release();
+            Fail(error, "CreateCommittedResource failed for the sanitized geometry: " +
+                            detail::HResultText(static_cast<long>(hr)));
             return nullptr;
         }
         return out;
     }
 
     ID3D12Device5* device_ = nullptr;
+    mutable std::mutex mutex_;
     std::unique_ptr<detail::Pipelines> pipelines_;
+    std::string last_error_;
     bool validation_available_ = false;
     bool validation_passed_ = false;
     std::string validation_error_;
