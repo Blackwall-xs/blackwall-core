@@ -16,6 +16,9 @@ struct EmulatorConfig {
     int32_t fps_cap = -1;  // --fcap: frames per second, 0 = no cap, -1 = the title's own rate
     bool in_process = false;
     bool force_relocate = false;
+    // N4 mapping engine switch (--xmem-mapping). Off by default: with the
+    // switch off the runner does not build the engine and nothing in it runs.
+    bool enable_xmem_mapping = false;
     uint32_t render_width = 320;
     uint32_t render_height = 240;
     uint32_t max_frames = 0;  // 0 = unlimited / controlled by guest
