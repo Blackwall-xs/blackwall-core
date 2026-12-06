@@ -7,6 +7,7 @@
 #include <string>
 
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/shader_heap.h"
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/gpu/rt_bvh.h"
@@ -21,8 +22,11 @@ void PrintUsage() {
               << "Usage:\n"
               << "  blackwall --version\n"
               << "  blackwall inspect <package_dir>\n"
-              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--import-routing] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--shader-heap-ceiling] [--import-routing] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
               << "    --xmem-mapping turns on the N4 XMem mapping engine (off by default).\n"
+              << "    --shader-heap-ceiling puts the N7 ceiling in front of every graphics pipeline\n"
+              << "      compile (off by default): a compile that would cross it is refused as\n"
+              << "      shader-heap-exhausted with the limit, built, free and peak bytes.\n"
               << "    --import-routing classifies every import into the E1 routing buckets (off by default);\n"
               << "    --report writes the route and stub report of an --import-routing in-process run.\n"
               << "  blackwall diag\n"
@@ -195,6 +199,8 @@ int main(int argc, char** argv) {
                 cfg.force_relocate = true;
             } else if (arg == "--xmem-mapping") {
                 cfg.enable_xmem_mapping = true;
+            } else if (arg == "--shader-heap-ceiling") {
+                cfg.enable_shader_heap_ceiling = true;
             } else if (arg == "--frames" && i + 1 < argc) {
                 char* end = nullptr;
                 const unsigned long frames = std::strtoul(argv[++i], &end, 10);
@@ -216,6 +222,13 @@ int main(int argc, char** argv) {
                 PrintUsage();
                 return 1;
             }
+        }
+        // N7: the shim is a DLL with its own copy of the core library, so the
+        // switch is published in the process environment before the package is
+        // opened: the shim is armed for the run's whole life rather than from
+        // its first pipeline onward.
+        if (cfg.enable_shader_heap_ceiling) {
+            blackwall::gpu::PublishShaderHeapCeilingSwitch();
         }
         blackwall::Emulator emu(cfg);
         auto st = emu.BootPackage(argv[2]);

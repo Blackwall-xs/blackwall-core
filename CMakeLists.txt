@@ -88,6 +88,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
     src/gpu/shader_ir.cpp
+    src/gpu/shader_heap.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
     src/io/bcpack_rans.cpp
@@ -467,6 +468,11 @@ set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "BLACKWALL_R
 blackwall_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
 target_link_libraries(test_d3d12_xs_abi PRIVATE d3d12_xs XboxBvhBuilder)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
+# The N7 shader-heap ceiling and its test are warning-clean at the policy levels
+# and are pinned to them here, as the N4 pair above is.
+blackwall_add_test(test_shader_heap tests/test_shader_heap.cpp)
+blackwall_enable_warnings(test_shader_heap)
+blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)

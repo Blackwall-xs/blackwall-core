@@ -1,0 +1,374 @@
+// N7 - shader-heap ceiling test. A synthetic allocator stands in for the driver,
+// so the ceiling is proven without a device and without any title data.
+#include "sx_check.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "blackwall/core/config.h"
+#include "blackwall/gpu/shader_heap.h"
+
+using namespace blackwall;
+using namespace blackwall::gpu;
+
+namespace {
+
+constexpr std::uint64_t kMib = 1024ull * 1024ull;
+constexpr std::uint64_t kKib = 1024ull;
+
+// The synthetic allocator: it behaves like a driver's shader heap that always
+// has room, so the ceiling is the only thing that can refuse. Every call is
+// counted, which is how the test proves a refused compile never reaches it.
+class SyntheticShaderHeap {
+public:
+    explicit SyntheticShaderHeap(std::uint64_t capacity_bytes) : capacity_bytes_(capacity_bytes) {}
+
+    Status Build(std::uint64_t bytecode_bytes) {
+        ++calls_;
+        if (used_bytes_ + bytecode_bytes > capacity_bytes_) {
+            ++failures_;
+            return Status::Error(StatusCode::DeviceError, "synthetic shader heap is full");
+        }
+        used_bytes_ += bytecode_bytes;
+        peak_bytes_ = used_bytes_ > peak_bytes_ ? used_bytes_ : peak_bytes_;
+        return Status::Ok();
+    }
+
+    std::uint64_t calls() const noexcept { return calls_; }
+    std::uint64_t used_bytes() const noexcept { return used_bytes_; }
+    std::uint64_t peak_bytes() const noexcept { return peak_bytes_; }
+    void Free(std::uint64_t bytecode_bytes) {
+        used_bytes_ = bytecode_bytes < used_bytes_ ? used_bytes_ - bytecode_bytes : 0;
+    }
+
+private:
+    std::uint64_t capacity_bytes_ = 0;
+    std::uint64_t used_bytes_ = 0;
+    std::uint64_t peak_bytes_ = 0;
+    std::uint64_t calls_ = 0;
+    std::uint64_t failures_ = 0;
+};
+
+// A compile through the ceiling, with the synthetic allocator behind it.
+Status CompileThroughHeap(ShaderHeap& heap, SyntheticShaderHeap& driver, std::uint64_t bytes) {
+    return CompileShader(heap, bytes, [&driver](std::uint64_t size) { return driver.Build(size); });
+}
+
+// One ceiling for the refusal run: the configured limit and the floor are left
+// at their defaults, so the arithmetic in the test is the arithmetic a run of
+// the runner would use.
+ShaderHeapCeiling RunCeiling() {
+    ShaderHeapCeiling ceiling;
+    ceiling.limit_bytes = 32 * kMib;
+    return ceiling;
+}
+
+void DefaultsLiveInOnePlace() {
+    // The defaults the runner starts from, asserted here as literal numbers so a
+    // change to any of the three is a change to this test. The object is not
+    // const on purpose: a comparison of two literals is a constant expression,
+    // and this test builds under the warnings policy.
+    ShaderHeapCeiling ceiling;
+    SX_REQUIRE(ceiling.limit_bytes == 64 * kMib);
+    SX_REQUIRE(ceiling.floor_bytes == 8 * kMib);
+    SX_REQUIRE(ceiling.headroom_fraction == 0.125);
+
+    // The named constants and the default member values are the same number.
+    SX_REQUIRE(ceiling.limit_bytes == kDefaultShaderHeapLimitBytes);
+    SX_REQUIRE(ceiling.floor_bytes == kDefaultShaderHeapFloorBytes);
+    SX_REQUIRE(ceiling.headroom_fraction == kDefaultShaderHeapHeadroomFraction);
+
+    // Nothing built yet: the ceiling is the configured limit and no more.
+    SX_REQUIRE(ceiling.EffectiveLimit(0) == 64 * kMib);
+    // The floor holds when a configuration names less than it.
+    ShaderHeapCeiling tiny;
+    tiny.limit_bytes = 1 * kMib;
+    SX_REQUIRE(tiny.EffectiveLimit(0) == 8 * kMib);
+    // The headroom is a slice of the largest shader built so far.
+    SX_REQUIRE(ceiling.EffectiveLimit(16 * kMib) == 64 * kMib + 2 * kMib);
+
+    // The runner's own configuration carries this ceiling and not a second one.
+    const EmulatorConfig config;
+    SX_REQUIRE(config.shader_heap.limit_bytes == kDefaultShaderHeapLimitBytes);
+    SX_REQUIRE(config.shader_heap.floor_bytes == kDefaultShaderHeapFloorBytes);
+    SX_REQUIRE(config.shader_heap.headroom_fraction == kDefaultShaderHeapHeadroomFraction);
+}
+
+// The run the Outcome records: six programs, then one that does not fit.
+void RefusalBeforeTheDriver() {
+    ShaderHeap heap(RunCeiling());
+    SyntheticShaderHeap driver(1024 * kMib);
+
+    const std::vector<std::uint64_t> sizes = {2 * kMib, 3 * kMib, 5 * kMib,
+                                              8 * kMib, 6 * kMib, 9 * kMib};
+    for (std::uint64_t bytes : sizes) {
+        const Status status = CompileThroughHeap(heap, driver, bytes);
+        SX_REQUIRE(status.ok());
+    }
+    SX_REQUIRE(driver.calls() == sizes.size());
+
+    // 9 MiB was the largest program, so the ceiling is 32 MiB + 1.125 MiB.
+    const std::uint64_t expected_limit = 32 * kMib + (9 * kMib) / 8;
+    SX_REQUIRE(heap.effective_limit() == expected_limit);
+
+    const std::uint64_t in_use = 33 * kMib;
+    const std::uint64_t calls_before = driver.calls();
+    const std::uint64_t used_before = driver.used_bytes();
+
+    const Status refused = CompileThroughHeap(heap, driver, 1 * kMib);
+
+    // The refusal is named, and it carries the four numbers.
+    SX_REQUIRE(!refused.ok());
+    SX_REQUIRE(refused.code == StatusCode::ShaderError);
+    const std::string& line = refused.message;
+    SX_REQUIRE(line.find(kShaderHeapRefusalName) == 0);
+    SX_REQUIRE(line.find("limit_bytes=" + std::to_string(expected_limit)) != std::string::npos);
+    SX_REQUIRE(line.find("built_bytes=" + std::to_string(in_use)) != std::string::npos);
+    SX_REQUIRE(line.find("free_bytes=" + std::to_string(expected_limit - in_use)) !=
+               std::string::npos);
+    SX_REQUIRE(line.find("peak_bytes=" + std::to_string(in_use)) != std::string::npos);
+
+    // The refused compile started nothing: the driver was not reached, and the
+    // bytes it holds did not move.
+    SX_REQUIRE(driver.calls() == calls_before);
+    SX_REQUIRE(driver.used_bytes() == used_before);
+
+    // One log line per refusal.
+    const std::vector<std::string> log = heap.RefusalLog();
+    SX_REQUIRE(log.size() == 1);
+    SX_REQUIRE(log.front() == line);
+
+    // The shaders already built stay valid, and the refusal is not sticky: a
+    // compile the ceiling has room for still goes through.
+    SX_REQUIRE(driver.used_bytes() == in_use);
+    SX_REQUIRE(CompileThroughHeap(heap, driver, 128 * kKib).ok());
+    SX_REQUIRE(driver.calls() == calls_before + 1);
+
+    // And the next one does not fit, refused again, one more line, driver still
+    // not reached for it.
+    const std::uint64_t calls_now = driver.calls();
+    SX_REQUIRE(!CompileThroughHeap(heap, driver, 1 * kMib).ok());
+    SX_REQUIRE(driver.calls() == calls_now);
+    SX_REQUIRE(heap.RefusalLog().size() == 2);
+
+    const ShaderHeapCounters counters = heap.Counters();
+    SX_REQUIRE(counters.shaders_built == sizes.size() + 1);
+    SX_REQUIRE(counters.bytes_built == in_use + 128 * kKib);
+    SX_REQUIRE(counters.bytes_freed == 0);
+    SX_REQUIRE(counters.bytes_in_use == counters.bytes_built);
+    SX_REQUIRE(counters.peak_bytes == in_use + 128 * kKib);
+    SX_REQUIRE(counters.refusals == 2);
+
+    std::cout << "[test_shader_heap] refused: " << line << "\n";
+    std::cout << "[test_shader_heap] counters: shaders=" << counters.shaders_built
+              << " built=" << counters.bytes_built << " freed=" << counters.bytes_freed
+              << " peak=" << counters.peak_bytes << " refusals=" << counters.refusals << "\n";
+    std::cout << "[test_shader_heap] driver: calls=" << driver.calls()
+              << " used=" << driver.used_bytes() << " peak=" << driver.peak_bytes() << "\n";
+    std::cout << "[test_shader_heap] headroom left at refusal="
+              << (expected_limit - in_use) << " bytes\n";
+}
+
+// A single program larger than the whole ceiling is refused with nothing built,
+// which is the shape a configuration mistake takes.
+void OneProgramLargerThanTheCeiling() {
+    ShaderHeap heap(RunCeiling());
+    SyntheticShaderHeap driver(1024 * kMib);
+
+    const Status refused = CompileThroughHeap(heap, driver, 40 * kMib);
+    SX_REQUIRE(!refused.ok());
+    SX_REQUIRE(driver.calls() == 0);
+    SX_REQUIRE(driver.used_bytes() == 0);
+    SX_REQUIRE(refused.message.find("built_bytes=0") != std::string::npos);
+    SX_REQUIRE(refused.message.find("free_bytes=" + std::to_string(32 * kMib)) !=
+               std::string::npos);
+    SX_REQUIRE(refused.message.find("peak_bytes=0") != std::string::npos);
+    SX_REQUIRE(heap.Counters().refusals == 1);
+    SX_REQUIRE(heap.RefusalLog().size() == 1);
+}
+
+// Bytes handed back come off the budget, so a title that frees a pipeline can
+// build another one.
+void ReleaseGivesRoomBack() {
+    ShaderHeap heap(RunCeiling());
+    SyntheticShaderHeap driver(1024 * kMib);
+
+    for (int i = 0; i < 6; ++i) {
+        SX_REQUIRE(CompileThroughHeap(heap, driver, 5 * kMib).ok());
+    }
+    SX_REQUIRE(!CompileThroughHeap(heap, driver, 4 * kMib).ok());
+
+    heap.Release(5 * kMib);
+    driver.Free(5 * kMib);
+
+    SX_REQUIRE(CompileThroughHeap(heap, driver, 4 * kMib).ok());
+    const ShaderHeapCounters counters = heap.Counters();
+    SX_REQUIRE(counters.bytes_freed == 5 * kMib);
+    SX_REQUIRE(counters.bytes_in_use == counters.bytes_built - counters.bytes_freed);
+    SX_REQUIRE(counters.peak_bytes == 30 * kMib);
+}
+
+// A driver that fails built nothing, so the reservation goes back and the
+// failure is reported as the driver's own.
+void DriverFailureIsRefunded() {
+    ShaderHeap heap(RunCeiling());
+    SyntheticShaderHeap small(4 * kMib);
+
+    SX_REQUIRE(CompileThroughHeap(heap, small, 2 * kMib).ok());
+    const Status failed = CompileThroughHeap(heap, small, 8 * kMib);
+    SX_REQUIRE(!failed.ok());
+    SX_REQUIRE(failed.code == StatusCode::DeviceError);
+    SX_REQUIRE(failed.message.find(kShaderHeapRefusalName) == std::string::npos);
+
+    const ShaderHeapCounters counters = heap.Counters();
+    SX_REQUIRE(counters.bytes_in_use == 2 * kMib);
+    SX_REQUIRE(counters.refusals == 0);
+    SX_REQUIRE(heap.RefusalLog().empty());
+}
+
+// The counters roll per frame; the all-time counters do not.
+void FrameRoll() {
+    ShaderHeap heap(RunCeiling());
+    SyntheticShaderHeap driver(1024 * kMib);
+
+    SX_REQUIRE(CompileThroughHeap(heap, driver, 2 * kMib).ok());
+    SX_REQUIRE(CompileThroughHeap(heap, driver, 3 * kMib).ok());
+    const ShaderHeapCounters first = heap.EndFrame();
+    SX_REQUIRE(first.shaders_built == 2);
+    SX_REQUIRE(first.bytes_built == 5 * kMib);
+    SX_REQUIRE(first.bytes_freed == 0);
+    SX_REQUIRE(first.peak_bytes == 5 * kMib);
+    SX_REQUIRE(first.bytes_in_use == 5 * kMib);
+    SX_REQUIRE(first.refusals == 0);
+
+    heap.Release(2 * kMib);
+    for (int i = 0; i < 6; ++i) {
+        SX_REQUIRE(CompileThroughHeap(heap, driver, 2 * kMib).ok());
+    }
+    SX_REQUIRE(!CompileThroughHeap(heap, driver, 20 * kMib).ok());
+
+    const ShaderHeapCounters second = heap.EndFrame();
+    SX_REQUIRE(second.shaders_built == 6);
+    SX_REQUIRE(second.bytes_built == 12 * kMib);
+    SX_REQUIRE(second.bytes_freed == 2 * kMib);
+    SX_REQUIRE(second.refusals == 1);
+    SX_REQUIRE(second.bytes_in_use == 15 * kMib);
+
+    const ShaderHeapCounters third = heap.EndFrame();
+    SX_REQUIRE(third.shaders_built == 0);
+    SX_REQUIRE(third.bytes_built == 0);
+    SX_REQUIRE(third.bytes_freed == 0);
+    SX_REQUIRE(third.refusals == 0);
+    SX_REQUIRE(third.bytes_in_use == 15 * kMib);
+
+    const ShaderHeapCounters all = heap.Counters();
+    SX_REQUIRE(all.shaders_built == 8);
+    SX_REQUIRE(all.bytes_built == 17 * kMib);
+    SX_REQUIRE(all.bytes_freed == 2 * kMib);
+    SX_REQUIRE(all.refusals == 1);
+}
+
+// The switch, and the only default it has: off. Nothing arms the ceiling by
+// accident, in the runner's configuration or in the environment the shim reads.
+void TheSwitchIsOffByDefault() {
+    SX_REQUIRE(!kShaderHeapCeilingEnabledByDefault);
+
+    // The runner's own configuration carries that same default, not a second one.
+    const EmulatorConfig config;
+    SX_REQUIRE(!config.enable_shader_heap_ceiling);
+    SX_REQUIRE(config.enable_shader_heap_ceiling == kShaderHeapCeilingEnabledByDefault);
+
+    // An unset or empty variable, and every value that is not "1", leave the
+    // ceiling off: a stray value is not an error and does not arm anything.
+    SX_REQUIRE(!ShaderHeapCeilingSwitchIsOn(nullptr));
+    SX_REQUIRE(!ShaderHeapCeilingSwitchIsOn(""));
+    SX_REQUIRE(!ShaderHeapCeilingSwitchIsOn("0"));
+    SX_REQUIRE(!ShaderHeapCeilingSwitchIsOn("off"));
+    SX_REQUIRE(!ShaderHeapCeilingSwitchIsOn("false"));
+    // Only "1" arms it, which is the spelling the runner publishes.
+    SX_REQUIRE(ShaderHeapCeilingSwitchIsOn("1"));
+
+    std::cout << "[test_shader_heap] switch: default="
+              << (kShaderHeapCeilingEnabledByDefault ? "on" : "off") << " (header) default="
+              << (EmulatorConfig{}.enable_shader_heap_ceiling ? "on" : "off") << " (config)"
+              << " env=\"\"->" << (ShaderHeapCeilingSwitchIsOn("") ? "on" : "off")
+              << " env=\"1\"->" << (ShaderHeapCeilingSwitchIsOn("1") ? "on" : "off") << "\n";
+}
+
+// What the runner publishes is what the shim reads. The switch crosses the module
+// boundary as a value in the environment, so the publication and the reading are
+// checked against each other here rather than assumed to agree.
+void PublishedSwitchIsTheOneTheShimReads() {
+    const std::string name(kShaderHeapCeilingEnvVar);
+    PublishShaderHeapCeilingSwitch();
+
+    const char* published = std::getenv(name.c_str());
+    SX_REQUIRE(published != nullptr);
+    SX_REQUIRE(ShaderHeapCeilingSwitchIsOn(published));
+    SX_REQUIRE(std::string(published) == "1");
+
+    // The switch is a run-long decision, so a second publication changes nothing.
+    PublishShaderHeapCeilingSwitch();
+    const char* again = std::getenv(name.c_str());
+    SX_REQUIRE(again != nullptr && std::string(again) == "1");
+
+    std::cout << "[test_shader_heap] published " << name << "=" << published
+              << ", read back as " << (ShaderHeapCeilingSwitchIsOn(again) ? "on" : "off") << "\n";
+
+    // Leave nothing behind for anything else in this process.
+#if defined(_WIN32)
+    _putenv_s(name.c_str(), "");
+#else
+    unsetenv(name.c_str());
+#endif
+    const char* cleared = std::getenv(name.c_str());
+    SX_REQUIRE(cleared == nullptr || cleared[0] == '\0');
+}
+
+// The shape the shim gives one graphics pipeline: the bytes of the stages it
+// names are held for as long as the pipeline exists, and given back when its last
+// reference goes. A title that rebuilds a pipeline gets its room back.
+void GraphicsPipelineBytesAreHeldThenGivenBack() {
+    ShaderHeap heap(RunCeiling());
+    SyntheticShaderHeap driver(1024 * kMib);
+
+    const std::uint64_t vertex = 512 * kKib;
+    const std::uint64_t pixel = 768 * kKib;
+    const std::uint64_t pipeline_bytes = vertex + pixel;
+
+    SX_REQUIRE(CompileThroughHeap(heap, driver, pipeline_bytes).ok());
+    SX_REQUIRE(heap.Counters().bytes_in_use == pipeline_bytes);
+    SX_REQUIRE(driver.used_bytes() == pipeline_bytes);
+
+    // Rebuilt four times over: without the bytes coming back this would cross the
+    // ceiling, and with them back it never does.
+    for (int i = 0; i < 4; ++i) {
+        heap.Release(pipeline_bytes);
+        driver.Free(pipeline_bytes);
+        SX_REQUIRE(heap.Counters().bytes_in_use == 0);
+        SX_REQUIRE(CompileThroughHeap(heap, driver, pipeline_bytes).ok());
+    }
+    SX_REQUIRE(heap.Counters().refusals == 0);
+    SX_REQUIRE(heap.Counters().shaders_built == 5);
+    SX_REQUIRE(heap.Counters().bytes_freed == 4 * pipeline_bytes);
+    SX_REQUIRE(heap.Counters().peak_bytes == pipeline_bytes);
+}
+
+}  // namespace
+
+int main() {
+    DefaultsLiveInOnePlace();
+    RefusalBeforeTheDriver();
+    OneProgramLargerThanTheCeiling();
+    ReleaseGivesRoomBack();
+    DriverFailureIsRefunded();
+    FrameRoll();
+    TheSwitchIsOffByDefault();
+    PublishedSwitchIsTheOneTheShimReads();
+    GraphicsPipelineBytesAreHeldThenGivenBack();
+    std::cout << "[test_shader_heap] all checks passed\n";
+    return 0;
+}
