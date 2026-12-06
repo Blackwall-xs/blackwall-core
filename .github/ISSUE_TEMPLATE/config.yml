@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Planning & Study Tasks (Blackwall-private)
-    url: https://github.com/Blackwall-6/Blackwall-private/issues
-    about: Use Blackwall-private for Stage 1 studies (E1-E6), ADRs, and planning tasks.
+  - name: Planning & Study Tasks (blackwall-plan-tasks)
+    url: https://github.com/Blackwall-6/blackwall-plan-tasks/issues
+    about: Use blackwall-plan-tasks for Stage 1 studies (E1-E6), ADRs, and planning tasks.
