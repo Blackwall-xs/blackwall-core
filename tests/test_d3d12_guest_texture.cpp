@@ -1,4 +1,5 @@
 // Real-title proxy path: a texture filled through the address returned by
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ID3D12Resource::GetGPUVirtualAddress. A title copies cooked texel data in
 // console layout straight to that address; the data must reach the host
 // texture, and later writes must be picked up again. Everything goes through

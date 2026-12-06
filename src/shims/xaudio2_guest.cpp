@@ -1,4 +1,5 @@
 // Guest-facing XAudio2 2.9 objects for real titles.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // A title gets objects owned by this module, never a host COM pointer. Each
 // object forwards to the host's XAudio2 2.9 engine or voice. Voices handed

@@ -1,3 +1,6 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -5,12 +8,15 @@
 #include "blackwall/gpu/d3d12_backend.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/runtime/emulator.h"
+#include "blackwall/version.hpp"
 
 namespace {
 
 void PrintUsage() {
-    std::cout << "Blackwall - Xbox Series X|S (Scarlett) HLE Emulator\n"
+    std::cout << blackwall::kVersionBanner << "\n"
+              << "Blackwall - Xbox Series X|S (Scarlett) HLE Emulator\n"
               << "Usage:\n"
+              << "  blackwall --version\n"
               << "  blackwall inspect <package_dir>\n"
               << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--import-routing] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
               << "    --import-routing classifies every import into the E1 routing buckets (off by default);\n"
@@ -27,6 +33,10 @@ int main(int argc, char** argv) {
     }
 
     const std::string cmd = argv[1];
+    if (cmd == "--version" || cmd == "-v" || cmd == "version") {
+        std::cout << blackwall::kVersionBanner << "\n";
+        return 0;
+    }
     if (cmd == "diag") {
         blackwall::D3D12Backend backend;
         auto st = backend.Initialize(true, false);
