@@ -11,11 +11,14 @@
 #include <thread>
 #include <vector>
 
+#include "blackwall/core/config.h"
 #include "blackwall/kernel/xmem_mapping.h"
-#include "blackwall/runtime/emulator.h"
 
 #if defined(_WIN32)
 #include "blackwall/gpu/d3d12_backend.h"
+// The runner itself is Windows-only (src/runtime/emulator.cpp is not part of the
+// standalone host build), so the opt-in assertions below compile only there.
+#include "blackwall/runtime/emulator.h"
 #endif
 
 namespace {
@@ -1033,10 +1036,14 @@ void TestRuntimeSelfTest() {
 }
 
 void TestRuntimeIsOptIn() {
-    // Class B switch: the runner holds no XMem runtime unless the
-    // switch is on, so nothing in it runs during a normal boot.
+    // Class B switch: off by default on every host, so a normal boot never
+    // builds the engine.
     EmulatorConfig config{};
     SX_REQUIRE(!config.enable_xmem_mapping);
+
+#if defined(_WIN32)
+    // The runner holds no XMem runtime unless the switch is on, so nothing in
+    // it runs during a normal boot.
     Emulator emulator(config);
     SX_REQUIRE(emulator.XMem() == nullptr);
 
@@ -1044,6 +1051,7 @@ void TestRuntimeIsOptIn() {
     switched_on.enable_xmem_mapping = true;
     Emulator opted_in(switched_on);
     SX_REQUIRE(opted_in.XMem() == nullptr);  // still only created by BootPackage
+#endif
 }
 
 #if defined(_WIN32)
