@@ -253,6 +253,7 @@ struct VkBufferCopy {
 
 using PFN_vkVoidFunction = void(VKAPI_PTR*)(void);
 using PFN_vkGetInstanceProcAddr = PFN_vkVoidFunction(VKAPI_PTR*)(VkInstance, const char*);
+using PFN_vkEnumerateInstanceVersion = VkResult(VKAPI_PTR*)(uint32_t*);
 using PFN_vkCreateInstance = VkResult(VKAPI_PTR*)(const VkInstanceCreateInfo*, const void*, VkInstance*);
 using PFN_vkDestroyInstance = void(VKAPI_PTR*)(VkInstance, const void*);
 using PFN_vkEnumeratePhysicalDevices = VkResult(VKAPI_PTR*)(VkInstance, uint32_t*, VkPhysicalDevice*);
@@ -313,6 +314,18 @@ constexpr uint32_t VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45;
 constexpr uint32_t VK_STRUCTURE_TYPE_SURFACE_KHR_CREATE_INFO = 1000009000u;
 constexpr uint32_t VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR = 1000001000u;
 constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_INFO_KHR = 1000001001u;
+constexpr uint32_t VK_STRUCTURE_TYPE_RENDERING_INFO = 1000044000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO = 1000044001u;
+
+constexpr uint32_t VK_LOAD_OP_LOAD = 0;
+constexpr uint32_t VK_LOAD_OP_CLEAR = 1;
+constexpr uint32_t VK_STORE_OP_STORE = 0;
+constexpr uint32_t VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR = 0x00000002u;
+constexpr uint32_t VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR = 0x00000004u;
+constexpr uint32_t VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR = 0x00000008u;
+constexpr uint32_t VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 0x00000010u;
+constexpr uint32_t VK_SURFACE_EXTENT_SENTINEL = 0xFFFFFFFFu;
+constexpr uint32_t VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT = 0x00000400u;
 
 constexpr uint32_t VK_IMAGE_ASPECT_COLOR_BIT = 0x00000001u;
 constexpr uint32_t VK_IMAGE_ASPECT_DEPTH_BIT = 0x00000002u;
@@ -617,6 +630,16 @@ struct VkPipelineMultisampleStateCreateInfo {
     VkBool32 alphaToOneEnable = 0;
 };
 
+struct VkStencilOpState {
+    uint32_t failOp = 0;
+    uint32_t passOp = 0;
+    uint32_t depthFailOp = 0;
+    uint32_t compareOp = 0;
+    uint32_t compareMask = 0;
+    uint32_t writeMask = 0;
+    uint32_t reference = 0;
+};
+
 struct VkPipelineDepthStencilStateCreateInfo {
     uint32_t sType = 0;
     const void* pNext = nullptr;
@@ -625,18 +648,11 @@ struct VkPipelineDepthStencilStateCreateInfo {
     VkBool32 depthWriteEnable = 0;
     uint32_t depthCompareOp = 0;
     VkBool32 depthBoundsTestEnable = 0;
+    VkBool32 stencilTestEnable = 0;
+    VkStencilOpState front{};
+    VkStencilOpState back{};
     float depthBoundsMin = 0.0f;
     float depthBoundsMax = 0.0f;
-    VkBool32 stencilTestEnable = 0;
-    uint32_t frontFaceMask = 0;
-    uint32_t backFaceMask = 0;
-    uint32_t depthFailOp = 0;
-    uint32_t passOp = 0;
-    uint32_t stencilFailOp = 0;
-    uint32_t compareOp = 0;
-    uint32_t reference = 0;
-    uint32_t writeMask = 0;
-    uint32_t compareMask = 0;
 };
 
 struct VkPipelineColorBlendAttachmentState {
@@ -654,8 +670,11 @@ struct VkPipelineColorBlendStateCreateInfo {
     uint32_t sType = 0;
     const void* pNext = nullptr;
     VkFlags flags = 0;
+    VkBool32 logicOpEnable = 0;
+    uint32_t logicOp = 0;
     uint32_t attachmentCount = 0;
     const VkPipelineColorBlendAttachmentState* pAttachments = nullptr;
+    float blendConstants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct VkPipelineDynamicStateCreateInfo {
@@ -683,6 +702,10 @@ struct VkGraphicsPipelineCreateInfo {
     VkPipelineLayout layout = nullptr;
     VkRenderPass renderPass = nullptr;
     uint32_t subpass = 0;
+    // Unused without VK_PIPELINE_CREATE_DERIVATIVE_BIT, and read by the
+    // driver all the same.
+    VkPipeline basePipelineHandle = nullptr;
+    int32_t basePipelineIndex = 0;
 };
 
 struct VkComputePipelineCreateInfo {
@@ -774,6 +797,88 @@ struct VkPresentInfoKHR {
     VkResult* pResults = nullptr;
 };
 
+// The clear value of a render pass attachment (the console's clear colour
+// or its depth value).
+struct VkClearValue {
+    union {
+        float color[4];
+        struct {
+            float depth;
+            uint32_t stencil;
+        } depth_stencil;
+    } value{};
+};
+
+// One attachment of a render pass.
+struct VkRenderingAttachmentInfo {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkImageView imageView = nullptr;
+    uint32_t imageLayout = 0;
+    uint32_t resolveMode = 0;
+    VkImageView resolveImageView = nullptr;
+    uint32_t resolveImageLayout = 0;
+    uint32_t loadOp = 0;
+    uint32_t storeOp = 0;
+    VkClearValue clearValue{};
+};
+
+// The render area of a render pass.
+struct VkRenderingInfo {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    uint32_t flags = 0;
+    VkRect2D renderArea{};
+    uint32_t layerCount = 1;
+    uint32_t viewMask = 0;
+    uint32_t colorAttachmentCount = 0;
+    const VkRenderingAttachmentInfo* pColorAttachments = nullptr;
+    const VkRenderingAttachmentInfo* pDepthAttachment = nullptr;
+    const VkRenderingAttachmentInfo* pStencilAttachment = nullptr;
+};
+
+struct VkImageSubresourceLayers {
+    uint32_t aspectMask = 0;
+    uint32_t mipLevel = 0;
+    uint32_t baseArrayLayer = 0;
+    uint32_t layerCount = 1;
+};
+
+struct VkOffset3D {
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t z = 0;
+};
+
+struct VkExtent3D {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t depth = 1;
+};
+
+struct VkBufferImageCopy {
+    VkDeviceSize bufferOffset = 0;
+    uint32_t bufferRowLength = 0;
+    uint32_t bufferImageHeight = 0;
+    VkImageSubresourceLayers imageSubresource{};
+    VkOffset3D imageOffset{};
+    VkExtent3D imageExtent{};
+};
+
+// The surface capabilities a swap chain is created inside of.
+struct VkSurfaceCapabilitiesKHR {
+    uint32_t minImageCount = 0;
+    uint32_t maxImageCount = 0;
+    uint32_t currentExtent[2] = {0, 0};
+    uint32_t minImageExtent[2] = {0, 0};
+    uint32_t maxImageExtent[2] = {0, 0};
+    uint32_t maxImageArrayLayers = 1;
+    uint32_t supportedTransforms = 0;
+    uint32_t currentTransform = 0;
+    uint32_t supportedCompositeAlpha = 0;
+    uint32_t supportedUsageFlags = 0;
+};
+
 using PFN_vkGetDeviceProcAddr = PFN_vkVoidFunction(VKAPI_PTR*)(VkDevice, const char*);
 using PFN_vkCreateImage = VkResult(VKAPI_PTR*)(VkDevice, const VkImageCreateInfo*, const void*, VkImage*);
 using PFN_vkDestroyImage = void(VKAPI_PTR*)(VkDevice, VkImage, const void*);
@@ -819,6 +924,16 @@ using PFN_vkDestroySwapchainKHR = void(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, con
 using PFN_vkGetSwapchainImagesKHR = VkResult(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, uint32_t*, VkImage*);
 using PFN_vkAcquireNextImageKHR = VkResult(VKAPI_PTR*)(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*);
 using PFN_vkQueuePresentKHR = VkResult(VKAPI_PTR*)(VkQueue, const VkPresentInfoKHR*);
+using PFN_vkCmdBeginRendering = void(VKAPI_PTR*)(VkCommandBuffer, const VkRenderingInfo*);
+using PFN_vkCmdEndRendering = void(VKAPI_PTR*)(VkCommandBuffer);
+using PFN_vkCmdCopyImageToBuffer = void(VKAPI_PTR*)(VkCommandBuffer, VkImage, uint32_t,
+                                                   VkBuffer, uint32_t, const VkBufferImageCopy*);
+using PFN_vkGetPhysicalDeviceSurfaceSupportKHR = VkResult(VKAPI_PTR*)(VkPhysicalDevice, uint32_t,
+                                                                    VkSurfaceKHR, VkBool32*);
+using PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR =
+    VkResult(VKAPI_PTR*)(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*);
+using PFN_vkGetPhysicalDeviceSurfaceFormatsKHR =
+    VkResult(VKAPI_PTR*)(VkPhysicalDevice, VkSurfaceKHR, uint32_t*, VkSurfaceFormatKHR*);
 
 }  // namespace
 
@@ -902,6 +1017,12 @@ struct VulkanBackend::Impl {
     PFN_vkGetSwapchainImagesKHR get_swapchain_images = nullptr;
     PFN_vkAcquireNextImageKHR acquire_next_image = nullptr;
     PFN_vkQueuePresentKHR queue_present = nullptr;
+    PFN_vkCmdBeginRendering cmd_begin_rendering = nullptr;
+    PFN_vkCmdEndRendering cmd_end_rendering = nullptr;
+    PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR get_surface_support = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR get_surface_capabilities = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR get_surface_formats = nullptr;
 };
 
 
@@ -979,13 +1100,28 @@ Status VulkanBackend::Initialize() {
         return Status::Error(StatusCode::DeviceError, "vkCreateInstance missing");
     }
 
+    uint32_t loader_version = (1u << 22) | (1u << 12);
+    auto enum_instance_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        impl_->get_instance_proc(nullptr, "vkEnumerateInstanceVersion"));
+    if (enum_instance_version) {
+        uint32_t reported = 0;
+        if (enum_instance_version(&reported) == VK_SUCCESS && reported != 0) {
+            loader_version = reported;
+        }
+    }
+    // The newest core version the loader knows, up to 1.3: dynamic rendering
+    // and the sync2 features the render passes use are core from there, and an
+    // extension is only a fallback on an older loader.
+    const uint32_t kRequestedVersion =
+        loader_version >= ((1u << 22) | (3u << 12)) ? ((1u << 22) | (3u << 12)) : loader_version;
+
     VkApplicationInfo app_info{};
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app_info.pApplicationName = "Blackwall";
     app_info.applicationVersion = 1;
     app_info.pEngineName = "Blackwall";
     app_info.engineVersion = 1;
-    app_info.apiVersion = (1u << 22) | (1u << 12);  // Vulkan 1.1
+    app_info.apiVersion = kRequestedVersion;
 
     using PFN_vkEnumerateInstanceExtensionProperties =
         VkResult(VKAPI_PTR*)(const char*, uint32_t*, VkExtensionProperties*);
@@ -1112,6 +1248,8 @@ Status VulkanBackend::Initialize() {
     adapter_info_.device_type = props.deviceType;
 
     bool has_swapchain_ext = false;
+    bool has_create_renderpass2_ext = false;
+    bool has_depth_stencil_resolve_ext = false;
     if (enum_exts) {
         uint32_t ext_count = 0;
         if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -1128,6 +1266,10 @@ Status VulkanBackend::Initialize() {
                     adapter_info_.supports_dynamic_rendering = true;
                 } else if (std::strcmp(ext.extensionName, "VK_KHR_swapchain") == 0) {
                     has_swapchain_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_create_renderpass2") == 0) {
+                    has_create_renderpass2_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_KHR_depth_stencil_resolve") == 0) {
+                    has_depth_stencil_resolve_ext = true;
                 }
             }
         }
@@ -1148,6 +1290,12 @@ Status VulkanBackend::Initialize() {
             load("vkDestroySurfaceKHR"));
         impl_->get_present_modes = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
             load("vkGetPhysicalDeviceSurfacePresentModesKHR"));
+        impl_->get_surface_support = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
+            load("vkGetPhysicalDeviceSurfaceSupportKHR"));
+        impl_->get_surface_capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+            load("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+        impl_->get_surface_formats = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(
+            load("vkGetPhysicalDeviceSurfaceFormatsKHR"));
     }
 
     uint32_t qf_count = 0;
@@ -1197,6 +1345,18 @@ Status VulkanBackend::Initialize() {
     VkPhysicalDeviceDynamicRenderingFeatures dyn_rendering{};
     dyn_rendering.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
     dyn_rendering.dynamicRendering = 1u;
+
+    // VK_KHR_dynamic_rendering is an extension of Vulkan 1.1 that builds on
+    // the render pass 2 and the depth stencil resolve extensions, so they are
+    // enabled with it when the instance is older than 1.2.
+    if (adapter_info_.supports_dynamic_rendering) {
+        if (has_create_renderpass2_ext) {
+            enabled_dev_exts.push_back("VK_KHR_create_renderpass2");
+        }
+        if (has_depth_stencil_resolve_ext) {
+            enabled_dev_exts.push_back("VK_KHR_depth_stencil_resolve");
+        }
+    }
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1315,6 +1475,22 @@ Status VulkanBackend::Initialize() {
             load_device("vkAcquireNextImageKHR"));
         impl_->queue_present =
             reinterpret_cast<PFN_vkQueuePresentKHR>(load_device("vkQueuePresentKHR"));
+        impl_->cmd_copy_image_to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
+            load_device("vkCmdCopyImageToBuffer"));
+        // Dynamic rendering is core in Vulkan 1.3 and an extension before it:
+        // the extension name is preferred, the core one is the fallback.
+        impl_->cmd_begin_rendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
+            load_device("vkCmdBeginRenderingKHR"));
+        if (!impl_->cmd_begin_rendering) {
+            impl_->cmd_begin_rendering =
+                reinterpret_cast<PFN_vkCmdBeginRendering>(load_device("vkCmdBeginRendering"));
+        }
+        impl_->cmd_end_rendering = reinterpret_cast<PFN_vkCmdEndRendering>(
+            load_device("vkCmdEndRenderingKHR"));
+        if (!impl_->cmd_end_rendering) {
+            impl_->cmd_end_rendering =
+                reinterpret_cast<PFN_vkCmdEndRendering>(load_device("vkCmdEndRendering"));
+        }
     }
 
     return Status::Ok();
@@ -2268,6 +2444,22 @@ Status VulkanBackend::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc,
     // The viewport and the scissor (the console's viewport array).
     std::vector<VkViewport> viewports(desc.viewport_count ? desc.viewport_count : 1u);
     std::vector<VkRect2D> scissors(desc.viewport_count ? desc.viewport_count : 1u);
+    // The viewport and the scissor are dynamic here, but the static state the
+    // pipeline is created with still has to name an area the device accepts.
+    for (VkViewport& viewport : viewports) {
+        viewport.x = 0.0f;
+        viewport.y = 0.0f;
+        viewport.width = 1.0f;
+        viewport.height = 1.0f;
+        viewport.minDepth = 0.0f;
+        viewport.maxDepth = 1.0f;
+    }
+    for (VkRect2D& scissor : scissors) {
+        scissor.x = 0;
+        scissor.y = 0;
+        scissor.width = 1u;
+        scissor.height = 1u;
+    }
     VkPipelineViewportStateCreateInfo viewport_state{};
     viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     viewport_state.viewportCount = static_cast<uint32_t>(viewports.size());
@@ -2555,14 +2747,49 @@ void VulkanBackend::CmdTransitionBuffer(CommandList& list, const Buffer& buffer,
                               nullptr);
 }
 
+namespace {
+
+// A render target's writes are ordered against the colour attachment stage.
+// The console's resource states do not name that stage (its Render Target
+// state is not part of the shared translation table), so the layouts the
+// barrier moves between decide it here.
+void RefineColorAttachmentBarrier(uint32_t old_layout, uint32_t new_layout,
+                                  gpu::vk::Barrier& barrier) {
+    constexpr uint32_t kColorAttachmentWrite = 0x00000100u;
+    constexpr uint32_t kColorAttachmentRead = 0x00000080u;
+    if (new_layout == gpu::vk::kImageLayoutColorAttachmentOptimal) {
+        barrier.dst_stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        barrier.dst_access |= kColorAttachmentWrite;
+    }
+    if (old_layout == gpu::vk::kImageLayoutColorAttachmentOptimal) {
+        barrier.src_stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        barrier.src_access |= kColorAttachmentWrite | kColorAttachmentRead;
+    }
+}
+
+}  // namespace
+
 void VulkanBackend::CmdTransitionImage(CommandList& list, const Image& image,
                                        gpu::vk::ResourceState before,
                                        gpu::vk::ResourceState after, bool depth) {
+    CmdTransitionImageLayout(list, image, before, after, depth, false);
+}
+
+void VulkanBackend::CmdTransitionImageLayout(CommandList& list, const Image& image,
+                                             gpu::vk::ResourceState before,
+                                             gpu::vk::ResourceState after, bool depth,
+                                             bool discard_contents) {
     Impl& impl = *impl_;
     if (!impl.cmd_pipeline_barrier || !list.handle_ || !image.NativeHandle()) {
         return;
     }
-    const gpu::vk::Barrier barrier = gpu::vk::TranslateTransition(before, after, depth, true);
+    gpu::vk::Barrier barrier = gpu::vk::TranslateTransition(before, after, depth, true);
+    // A texture's first use discards whatever its memory held, so the barrier
+    // starts from the undefined layout in that case.
+    if (discard_contents) {
+        barrier.old_layout = gpu::vk::kImageLayoutUndefined;
+    }
+    RefineColorAttachmentBarrier(barrier.old_layout, barrier.new_layout, barrier);
     VkImageMemoryBarrier memory_barrier{};
     memory_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     memory_barrier.srcAccessMask = barrier.src_access;
@@ -2582,6 +2809,70 @@ void VulkanBackend::CmdTransitionImage(CommandList& list, const Image& image,
     impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), barrier.src_stage,
                               barrier.dst_stage, 0u, 0u, nullptr, 0u, nullptr, 1u,
                               &memory_barrier);
+}
+
+void VulkanBackend::CmdTransitionSwapchainImage(CommandList& list, const Swapchain& chain,
+                                                uint32_t index,
+                                                gpu::vk::ResourceState before,
+                                                gpu::vk::ResourceState after,
+                                                bool discard_contents) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_pipeline_barrier || !list.handle_ || index >= chain.images_.size()) {
+        return;
+    }
+    const VkImage image = static_cast<VkImage>(chain.images_[index]);
+    if (!image) {
+        return;
+    }
+    gpu::vk::Barrier barrier = gpu::vk::TranslateTransition(before, after, false, true);
+    if (discard_contents) {
+        barrier.old_layout = gpu::vk::kImageLayoutUndefined;
+    }
+    RefineColorAttachmentBarrier(barrier.old_layout, barrier.new_layout, barrier);
+    VkImageMemoryBarrier memory_barrier{};
+    memory_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    memory_barrier.srcAccessMask = barrier.src_access;
+    memory_barrier.dstAccessMask = barrier.dst_access;
+    memory_barrier.oldLayout = barrier.old_layout;
+    memory_barrier.newLayout = barrier.new_layout;
+    memory_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    memory_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    memory_barrier.image = image;
+    memory_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    memory_barrier.subresourceRange.baseMipLevel = 0;
+    memory_barrier.subresourceRange.levelCount = 1;
+    memory_barrier.subresourceRange.baseArrayLayer = 0;
+    memory_barrier.subresourceRange.layerCount = 1;
+    impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), barrier.src_stage,
+                              barrier.dst_stage, 0u, 0u, nullptr, 0u, nullptr, 1u,
+                              &memory_barrier);
+}
+
+void VulkanBackend::CmdCopyImageToBuffer(CommandList& list, const Image& image,
+                                         const Buffer& destination,
+                                         gpu::vk::ResourceState state) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_copy_image_to_buffer || !list.handle_ || !image.NativeHandle() ||
+        !destination.NativeHandle()) {
+        return;
+    }
+    VkBufferImageCopy region{};
+    region.bufferOffset = 0;
+    // A row length and an image height of zero mean the texels are written
+    // tightly packed, one row after the other.
+    region.bufferRowLength = 0;
+    region.bufferImageHeight = 0;
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel = 0;
+    region.imageSubresource.baseArrayLayer = 0;
+    region.imageSubresource.layerCount = 1;
+    region.imageOffset = VkOffset3D{0, 0, 0};
+    region.imageExtent = VkExtent3D{image.Width(), image.Height(), 1};
+    impl.cmd_copy_image_to_buffer(static_cast<VkCommandBuffer>(list.handle_),
+                                  static_cast<VkImage>(image.NativeHandle()),
+                                  gpu::vk::TranslateImageLayout(state, false),
+                                  static_cast<VkBuffer>(destination.NativeHandle()), 1u,
+                                  &region);
 }
 
 void VulkanBackend::CmdBindPipeline(CommandList& list, const Pipeline& pipeline) {
@@ -2711,6 +3002,66 @@ void VulkanBackend::CmdCopyBuffer(CommandList& list, const Buffer& source,
                          static_cast<VkBuffer>(destination.NativeHandle()), 1, &region);
 }
 
+// --- The render passes -------------------------------------------------------
+
+void VulkanBackend::CmdBeginRendering(CommandList& list, const RenderingDesc& desc) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_begin_rendering || !list.handle_ || desc.color_count == 0 ||
+        desc.width == 0 || desc.height == 0) {
+        return;
+    }
+    VkRenderingAttachmentInfo attachments[4]{};
+    uint32_t attachment_count = 0;
+    for (uint32_t i = 0; i < desc.color_count && i < 4u; ++i) {
+        const ColorAttachment& color = desc.colors[i];
+        if (!color.view) {
+            continue;
+        }
+        VkRenderingAttachmentInfo& attachment = attachments[attachment_count++];
+        attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        attachment.imageView = static_cast<VkImageView>(color.view);
+        attachment.imageLayout = color.layout;
+        attachment.resolveImageLayout = gpu::vk::kImageLayoutUndefined;
+        attachment.loadOp = color.clear ? VK_LOAD_OP_CLEAR : VK_LOAD_OP_LOAD;
+        attachment.storeOp = VK_STORE_OP_STORE;
+        for (int channel = 0; channel < 4; ++channel) {
+            attachment.clearValue.value.color[channel] = color.clear_color[channel];
+        }
+    }
+    if (attachment_count == 0) {
+        return;
+    }
+    VkRenderingAttachmentInfo depth_attachment{};
+    const bool has_depth =
+        desc.depth_view != nullptr && desc.depth_format != gpu::vk::kFormatUndefined;
+    if (has_depth) {
+        depth_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        depth_attachment.imageView = static_cast<VkImageView>(desc.depth_view);
+        depth_attachment.imageLayout = desc.depth_layout;
+        depth_attachment.loadOp = desc.depth_clear ? VK_LOAD_OP_CLEAR : VK_LOAD_OP_LOAD;
+        depth_attachment.storeOp = VK_STORE_OP_STORE;
+        depth_attachment.clearValue.value.depth_stencil.depth = desc.depth_clear_value;
+        depth_attachment.clearValue.value.depth_stencil.stencil = 0;
+    }
+    VkRenderingInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    info.renderArea = VkRect2D{0, 0, desc.width, desc.height};
+    info.layerCount = 1;
+    info.viewMask = 0;
+    info.colorAttachmentCount = attachment_count;
+    info.pColorAttachments = attachments;
+    info.pDepthAttachment = has_depth ? &depth_attachment : nullptr;
+    impl.cmd_begin_rendering(static_cast<VkCommandBuffer>(list.handle_), &info);
+}
+
+void VulkanBackend::CmdEndRendering(CommandList& list) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_end_rendering || !list.handle_) {
+        return;
+    }
+    impl.cmd_end_rendering(static_cast<VkCommandBuffer>(list.handle_));
+}
+
 // --- The swap chain ----------------------------------------------------------
 
 VulkanBackend::Swapchain::Swapchain(Swapchain&& other) noexcept
@@ -2753,6 +3104,15 @@ VulkanBackend::Swapchain::~Swapchain() {
         return;
     }
     Impl& impl = *owner_->impl_;
+    if (impl.device && impl.destroy_semaphore) {
+        if (render_finished_) {
+            impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(render_finished_),
+                                   nullptr);
+        }
+        if (semaphore_) {
+            impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(semaphore_), nullptr);
+        }
+    }
     for (void* view : views_) {
         if (impl.device && impl.destroy_image_view && view) {
             impl.destroy_image_view(impl.device, static_cast<VkImageView>(view), nullptr);
@@ -2764,6 +3124,13 @@ VulkanBackend::Swapchain::~Swapchain() {
     if (impl.instance && impl.destroy_surface && surface_) {
         impl.destroy_surface(impl.instance, static_cast<VkSurfaceKHR>(surface_), nullptr);
     }
+}
+
+void* VulkanBackend::Swapchain::NativeImage(uint32_t index) const {
+    if (index >= images_.size()) {
+        return nullptr;
+    }
+    return images_[index];
 }
 
 void* VulkanBackend::Swapchain::ImageView(uint32_t index) const {
@@ -2825,19 +3192,113 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
         }
     }
 
-    const uint32_t image_count = gpu::vk::TranslateSwapchainImageCount(desc.buffer_count);
+    // The graphics queue has to be the one the surface is presented from.
+    if (impl.get_surface_support) {
+        VkBool32 supported = 0;
+        if (impl.get_surface_support(impl.physical_device, impl.queue_family, surface, &supported) ==
+                VK_SUCCESS &&
+            !supported) {
+            if (impl.destroy_surface) {
+                impl.destroy_surface(impl.instance, surface, nullptr);
+            }
+            return Status::Error(StatusCode::DeviceError,
+                                 "the Vulkan graphics queue cannot present to the window");
+        }
+    }
+
+    // The surface's own limits: the extent it wants, the number of images it
+    // allows and the usage and composite alpha it supports.
+    uint32_t extent_width = desc.width;
+    uint32_t extent_height = desc.height;
+    uint32_t image_count = gpu::vk::TranslateSwapchainImageCount(desc.buffer_count);
+    uint32_t composite_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    uint32_t image_usage = gpu::vk::TranslateSwapchainUsage(image_count, desc.srgb);
+    if (impl.get_surface_capabilities) {
+        VkSurfaceCapabilitiesKHR capabilities{};
+        if (impl.get_surface_capabilities(impl.physical_device, surface, &capabilities) ==
+            VK_SUCCESS) {
+            if (capabilities.currentExtent[0] != VK_SURFACE_EXTENT_SENTINEL) {
+                extent_width = capabilities.currentExtent[0];
+                extent_height = capabilities.currentExtent[1];
+            } else {
+                const uint32_t min_width = capabilities.minImageExtent[0];
+                const uint32_t min_height = capabilities.minImageExtent[1];
+                const uint32_t max_width = capabilities.maxImageExtent[0];
+                const uint32_t max_height = capabilities.maxImageExtent[1];
+                extent_width = std::max(min_width, std::min(extent_width, max_width));
+                extent_height = std::max(min_height, std::min(extent_height, max_height));
+            }
+            if (capabilities.maxImageCount > 0) {
+                image_count = std::min(image_count, capabilities.maxImageCount);
+            }
+            image_count = std::max(image_count, capabilities.minImageCount);
+            if ((capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0) {
+                if ((capabilities.supportedCompositeAlpha &
+                     VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0) {
+                    composite_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+                } else if ((capabilities.supportedCompositeAlpha &
+                            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0) {
+                    composite_alpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+                } else if ((capabilities.supportedCompositeAlpha &
+                            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0) {
+                    composite_alpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+                }
+            }
+            if (capabilities.supportedUsageFlags != 0) {
+                image_usage &= capabilities.supportedUsageFlags;
+            }
+        }
+    }
+    // A swap chain image is always a colour attachment; when the surface
+    // cannot take the transfer usage the console's copy paths are dropped.
+    image_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+    if (extent_width == 0u || extent_height == 0u) {
+        if (impl.destroy_surface) {
+            impl.destroy_surface(impl.instance, surface, nullptr);
+        }
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the swap chain has no render area (the window is minimised)");
+    }
+
+    // The console's format when the surface lists it, otherwise the first one
+    // the surface supports.
+    uint32_t surface_format = desc.format;
+    if (impl.get_surface_formats) {
+        uint32_t format_count = 0;
+        if (impl.get_surface_formats(impl.physical_device, surface, &format_count, nullptr) ==
+                VK_SUCCESS &&
+            format_count > 0) {
+            std::vector<VkSurfaceFormatKHR> formats(format_count);
+            impl.get_surface_formats(impl.physical_device, surface, &format_count, formats.data());
+            bool found = false;
+            for (const VkSurfaceFormatKHR& candidate : formats) {
+                // An undefined format means any format is accepted as it is
+                // presented.
+                if (candidate.format == desc.format || candidate.format == gpu::vk::kFormatUndefined) {
+                    surface_format = desc.format;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                surface_format = formats[0].format;
+            }
+        }
+    }
+
     VkSwapchainCreateInfoKHR scci{};
     scci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     scci.surface = surface;
     scci.minImageCount = image_count;
-    scci.imageFormat = desc.format;
+    scci.imageFormat = surface_format;
     scci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    scci.imageExtent = {desc.width, desc.height};
+    scci.imageExtent = {extent_width, extent_height};
     scci.imageArrayLayers = 1;
-    scci.imageUsage = gpu::vk::TranslateSwapchainUsage(image_count, desc.srgb);
+    scci.imageUsage = image_usage;
     scci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     scci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    scci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    scci.compositeAlpha = composite_alpha;
     scci.presentMode = present_mode;
     scci.clipped = 1;
     VkSwapchainKHR swapchain = nullptr;
@@ -2865,7 +3326,7 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
         vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vci.image = image;
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vci.format = desc.format;
+        vci.format = surface_format;
         vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         vci.subresourceRange.levelCount = 1;
         vci.subresourceRange.layerCount = 1;
@@ -2883,9 +3344,9 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
         out.images_.push_back(image);
     }
     out.views_ = std::move(views);
-    out.width_ = desc.width;
-    out.height_ = desc.height;
-    out.format_ = desc.format;
+    out.width_ = extent_width;
+    out.height_ = extent_height;
+    out.format_ = surface_format;
     out.owner_ = this;
     return Status::Ok();
 }
@@ -2897,6 +3358,12 @@ Status VulkanBackend::AcquireNextImage(Swapchain& chain, uint32_t* out_index) {
     }
     if (!out_index) {
         return Status::Error(StatusCode::InvalidArgument, "no index to write");
+    }
+    // An acquire from a previous frame that was never presented would leak its
+    // semaphore; the image it took has been recycled by the driver anyway.
+    if (chain.semaphore_ && impl.destroy_semaphore) {
+        impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(chain.semaphore_), nullptr);
+        chain.semaphore_ = nullptr;
     }
     VkSemaphoreCreateInfo sci{};
     sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -2920,6 +3387,63 @@ Status VulkanBackend::AcquireNextImage(Swapchain& chain, uint32_t* out_index) {
     return Status::Ok();
 }
 
+Status VulkanBackend::SubmitAndWaitForSwapchain(CommandList& list, Swapchain& chain) {
+    Impl& impl = *impl_;
+    if (!impl.queue_submit || !impl.wait_for_fences || !impl.create_fence || !list.handle_) {
+        return Status::Error(StatusCode::DeviceError, "the command list was not recorded");
+    }
+    if (!chain.semaphore_) {
+        return Status::Error(StatusCode::DeviceError, "the swap chain has no acquired image");
+    }
+    if (!impl.create_semaphore || !impl.destroy_semaphore) {
+        return Status::Error(StatusCode::DeviceError, "Missing Vulkan semaphore functions");
+    }
+    VkSemaphoreCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkSemaphore rendered = nullptr;
+    if (impl.create_semaphore(impl.device, &sci, nullptr, &rendered) != VK_SUCCESS || !rendered) {
+        return Status::Error(StatusCode::DeviceError, "vkCreateSemaphore failed");
+    }
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = nullptr;
+    if (impl.create_fence(impl.device, &fci, nullptr, &fence) != VK_SUCCESS || !fence) {
+        impl.destroy_semaphore(impl.device, rendered, nullptr);
+        return Status::Error(StatusCode::DeviceError, "vkCreateFence failed");
+    }
+    const VkSemaphore acquired = static_cast<VkSemaphore>(chain.semaphore_);
+    const VkFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.waitSemaphoreCount = 1;
+    si.pWaitSemaphores = &acquired;
+    si.pWaitDstStageMask = &wait_stage;
+    si.commandBufferCount = 1;
+    const VkCommandBuffer cmd = static_cast<VkCommandBuffer>(list.handle_);
+    si.pCommandBuffers = &cmd;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &rendered;
+    VkResult vr = impl.queue_submit(impl.queue, 1, &si, fence);
+    if (vr == VK_SUCCESS) {
+        vr = impl.wait_for_fences(impl.device, 1, &fence, 1u, 5000000000ull);
+    }
+    impl.destroy_fence(impl.device, fence, nullptr);
+    // The acquire semaphore has been waited on and the render finished
+    // semaphore is what the next present waits for.
+    impl.destroy_semaphore(impl.device, acquired, nullptr);
+    chain.semaphore_ = nullptr;
+    if (vr != VK_SUCCESS) {
+        impl.destroy_semaphore(impl.device, rendered, nullptr);
+        return Status::Error(StatusCode::DeviceError, "the Vulkan submit failed");
+    }
+    if (chain.render_finished_) {
+        impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(chain.render_finished_),
+                               nullptr);
+    }
+    chain.render_finished_ = rendered;
+    return Status::Ok();
+}
+
 Status VulkanBackend::Present(Swapchain& chain, uint32_t image_index) {
     Impl& impl = *impl_;
     if (!impl.queue_present || !chain.NativeHandle()) {
@@ -2927,19 +3451,20 @@ Status VulkanBackend::Present(Swapchain& chain, uint32_t image_index) {
     }
     VkPresentInfoKHR present{};
     present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    const VkSemaphore semaphore = static_cast<VkSemaphore>(chain.semaphore_);
-    if (chain.semaphore_) {
+    const VkSemaphore rendered = static_cast<VkSemaphore>(chain.render_finished_);
+    if (chain.render_finished_) {
         present.waitSemaphoreCount = 1;
-        present.pWaitSemaphores = &semaphore;
+        present.pWaitSemaphores = &rendered;
     }
     present.swapchainCount = 1;
     const VkSwapchainKHR swapchain = static_cast<VkSwapchainKHR>(chain.NativeHandle());
     present.pSwapchains = &swapchain;
     present.pImageIndices = &image_index;
     const VkResult vr = impl.queue_present(impl.queue, &present);
-    if (chain.semaphore_ && impl.destroy_semaphore) {
-        impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(chain.semaphore_), nullptr);
-        chain.semaphore_ = nullptr;
+    if (chain.render_finished_ && impl.destroy_semaphore) {
+        impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(chain.render_finished_),
+                               nullptr);
+        chain.render_finished_ = nullptr;
     }
     return vr == VK_SUCCESS ? Status::Ok()
                             : Status::Error(StatusCode::DeviceError, "vkQueuePresentKHR failed");
