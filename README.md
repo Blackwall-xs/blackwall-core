@@ -196,6 +196,13 @@ version lives in one place, `project(Blackwall VERSION x.y.z ...)` in
 treat warnings as errors, which is what CI does; the scaffolding targets
 compile clean at `/W4` (MSVC) and `-Wall -Wextra` (GCC/Clang).
 
+`./build/blackwall_bench` is the M1 measurement harness: it runs the synthetic
+frame loop once per adapter the host offers and prints the per-title report of
+frame time, page-op cost, bytes copied per frame and the integrated-against-
+discrete comparison (`--json PATH` stores the same numbers). It takes no title
+and no game data; the measured quantities, the arms and the honest limits are
+in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ## Repository gates
 
 ```bash
