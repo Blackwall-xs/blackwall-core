@@ -221,38 +221,80 @@ std::vector<uint8_t> IrreducibleLoopCode() {
 
 /// A nested divergent region the way a compiler writes one: a `saveexec` opens
 /// the outer if, the inner if saves that mask again, and each region puts the
-/// mask it found back before the next test.
+/// mask it found back before a test that reads it.  `restore_dst` says where the
+/// restore puts that mask: the execution mask itself, or a copy of it in another
+/// scalar register, which leaves the inner mask in place.  Both spellings have
+/// the same instructions, so the only thing that can tell them apart is the
+/// mask the test after the restore reads.
 ///
-///   s_and_saveexec_b32 s10, s0     ; EXEC &= s0
+///   s_and_saveexec_b32 s10, s0     ; s10 = the mask found, EXEC &= s0
 ///   s_cbranch_execz outer_join
 ///   v_cmpx_lt_f32 exec, v1, v2     ; EXEC &= (v1 < v2)
 ///   s_cbranch_execz inner_join
 ///   v0 = 1                         ; the inner then-block
-/// inner_join: s_mov_b32 exec_lo, s10   ; the outer mask is back
-///   s_cbranch_vccz vccz_path
+/// inner_join: s_mov_b32 <restore_dst>, s10   ; the outer mask is back
+///   s_cbranch_execz outer_resumed   ; follows that mask
 ///   v0 = 2
-/// vccz_path: s_mov_b32 exec_lo, s10
-/// outer_join: exp mrt0, v0
-std::vector<uint8_t> DivergentNestedCode(bool with_restore) {
+/// outer_resumed: s_mov_b32 <restore_dst>, s10
+///   s_cbranch_vccz vccz_path
+///   v0 = 3
+/// vccz_path: outer_join: exp mrt0, v0
+std::vector<uint8_t> DivergentNestedCode(uint32_t restore_dst) {
     Asm a;
-    a.sop1(kSop1AndSaveexecB32, 10u, 0u);       // EXEC &= s0, s10 = the mask found
+    a.sop1(kSop1AndSaveexecB32, 10u, 0u);       // s10 = the mask found, EXEC &= s0
     const Asm::Branch outer = a.sopp(kSoppCbranchExecz);
     // v_cmpx_lt_f32 exec, v1, v2 (VOPC op 0x011 writes EXEC)
     a.word((0x3Eu << 25) | (0x011u << 17) | (2u << 9) | (256u + 1u));
     const Asm::Branch inner = a.sopp(kSoppCbranchExecz);
     a.vop1(kVop1MovB32, 0u, Inline(1));          // v0 = 1
     const size_t inner_join = a.pc();
-    if (with_restore) a.sop1(kSop1MovB32, 126u, 10u);  // EXEC = the mask found
-    const Asm::Branch vcc = a.sopp(kSoppCbranchVccz);
+    a.sop1(kSop1MovB32, restore_dst, 10u);       // put the mask found back
+    const Asm::Branch resumed = a.sopp(kSoppCbranchExecz);
     a.vop1(kVop1MovB32, 0u, Inline(2));          // v0 = 2
-    const size_t vcc_path = a.pc();
-    if (with_restore) a.sop1(kSop1MovB32, 126u, 10u);
+    const size_t outer_resumed = a.pc();
+    a.sop1(kSop1MovB32, restore_dst, 10u);
+    const Asm::Branch vcc = a.sopp(kSoppCbranchVccz);
+    a.vop1(kVop1MovB32, 0u, Inline(3));          // v0 = 3
     const size_t outer_join = a.pc();
     a.export_mrt0(0u, 0u);
     a.stop();
     a.bind(outer, outer_join);
     a.bind(inner, inner_join);
-    a.bind(vcc, vcc_path);
+    a.bind(resumed, outer_resumed);
+    a.bind(vcc, outer_join);
+    return a.code;
+}
+
+/// A save form whose destination is put back and then tested, with the mask the
+/// wave already carried narrowed before the save so that it is neither the
+/// operand the save combines with nor a constant:
+///
+///   s0 += 1; s1 += 2               ; two values the save can be confused over
+///   s_mov_b32 exec_lo, s1          ; EXEC = s1 before the save
+///   s_and_saveexec_b32 s10, s0     ; s10 = s1, EXEC = s1 & s0
+///   s_cbranch_execz join
+///   v0 = 1
+/// join: s_mov_b32 exec_lo, <restore_src>   ; s10, s1 or s0
+///   s_cbranch_execz after
+///   v0 = 2
+/// after: exp mrt0, v0
+std::vector<uint8_t> SaveExecMaskCode(uint32_t restore_src) {
+    Asm a;
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 = s0 + 1
+    a.sop2(kSop2AddI32, 1u, 1u, Inline(2));   // s1 = s1 + 2
+    a.sop1(kSop1MovB32, 126u, 1u);            // EXEC = s1
+    a.sop1(kSop1AndSaveexecB32, 10u, 0u);     // s10 = s1, EXEC = s1 & s0
+    const Asm::Branch join = a.sopp(kSoppCbranchExecz);
+    a.vop1(kVop1MovB32, 0u, Inline(1));       // v0 = 1
+    const size_t join_at = a.pc();
+    a.sop1(kSop1MovB32, 126u, restore_src);   // EXEC = the register named
+    const Asm::Branch after = a.sopp(kSoppCbranchExecz);
+    a.vop1(kVop1MovB32, 0u, Inline(2));       // v0 = 2
+    const size_t after_at = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(join, join_at);
+    a.bind(after, after_at);
     return a.code;
 }
 
@@ -448,22 +490,47 @@ int main() {
     }
 
     // 7. A nested divergent region lowers with the execution mask flowing
-    //    through it: the inner compare narrows the mask the outer save left,
-    //    and the restore puts the outer one back before the next test.
+    //    through it, and the restore is what the code after it reads.  The two
+    //    programs compared here have the same instructions and differ only in
+    //    whether the restored mask goes back into EXEC or into a copy of it in
+    //    another scalar register, so a lowering that kept one mask for the whole
+    //    program would emit the same bytes for both.
     {
-        const std::vector<uint8_t> nested = DivergentNestedCode(true);
-        SX_CHECK(LiftValidates(nested, "nested divergent region"));
-        std::vector<uint8_t> with_restore;
-        SX_CHECK(LiftRdna2ToDxil(PixelProgram(nested), with_restore).ok());
+        const std::vector<uint8_t> to_exec = DivergentNestedCode(126u);   // EXEC
+        const std::vector<uint8_t> to_other = DivergentNestedCode(11u);   // s11
+        SX_CHECK(to_exec.size() == to_other.size());
+        SX_CHECK(LiftValidates(to_exec, "nested divergent region, restored to EXEC"));
+        SX_CHECK(LiftValidates(to_other, "nested divergent region, restored to an SGPR"));
+        std::vector<uint8_t> restored_to_exec;
+        std::vector<uint8_t> restored_to_unrelated_sgpr;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(to_exec), restored_to_exec).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(to_other), restored_to_unrelated_sgpr).ok());
+        SX_CHECK(restored_to_exec != restored_to_unrelated_sgpr);
+    }
 
-        // Dropping the restores changes the mask the later branch tests, so it
-        // has to change the module: a lowering that kept one mask for the whole
-        // program would emit the same bytes either way.
-        const std::vector<uint8_t> flat = DivergentNestedCode(false);
-        SX_CHECK(LiftValidates(flat, "divergent region without a restore"));
-        std::vector<uint8_t> without_restore;
-        SX_CHECK(LiftRdna2ToDxil(PixelProgram(flat), without_restore).ok());
-        SX_CHECK(with_restore != without_restore);
+    // 7b. The save form's destination holds the mask the instruction found, not
+    //     the operand it combined it with: restoring the saved copy and
+    //     restoring the mask the wave already carried lower to the same module,
+    //     and restoring the source operand does not.  A lowering that stored the
+    //     operand in the destination would have the first two differ and the
+    //     last one match.
+    {
+        const std::vector<uint8_t> from_saved = SaveExecMaskCode(10u);   // the save's dst
+        const std::vector<uint8_t> from_pre = SaveExecMaskCode(1u);      // EXEC before it
+        const std::vector<uint8_t> from_source = SaveExecMaskCode(0u);   // the operand
+        SX_CHECK(from_saved.size() == from_pre.size());
+        SX_CHECK(from_saved.size() == from_source.size());
+        SX_CHECK(LiftValidates(from_saved, "save form restored from its destination"));
+        SX_CHECK(LiftValidates(from_pre, "save form restored from the mask it found"));
+        SX_CHECK(LiftValidates(from_source, "save form restored from its source operand"));
+        std::vector<uint8_t> saved;
+        std::vector<uint8_t> pre;
+        std::vector<uint8_t> source;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_saved), saved).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_pre), pre).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_source), source).ok());
+        SX_CHECK(saved == pre);
+        SX_CHECK(saved != source);
     }
 
     // 8. The simple loop with its `continue` lowers and validates too, so the

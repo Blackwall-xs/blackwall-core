@@ -1718,6 +1718,36 @@ Status LiftRdna2ToDxil(
         }
         return any.value_or(mod.Bool(true));
     };
+    // The execution mask as the instruction found it, before a save form
+    // changes it: the dwords a `saveexec` puts in its destination, which is
+    // what a restore (`s_mov_b64 exec, sdst`) puts back.
+    auto read_exec_dwords = [&](const IrInst& inst) {
+        std::array<dxil::V, 2> out{mod.I32(0xFFFFFFFFu), mod.I32(0xFFFFFFFFu)};
+        for (uint8_t k = 0; k < mask_dwords; ++k) {
+            const Reg reg = Reg::S(static_cast<uint8_t>(kOperandExec + k));
+            for (const auto& [read_reg, read_value] : inst.reads) {
+                if (read_reg != reg) continue;
+                out[k] = get_val(read_value, i32_t);
+                break;
+            }
+        }
+        return out;
+    };
+    // Stores those dwords in the scalar destination a save form keeps them in:
+    // as many as the destination names, so a `_b64` form takes both halves of
+    // the mask and a `_b32` form the low one.
+    auto assign_saved_exec = [&](const IrInst& inst, const Operand& dst,
+                                 const std::array<dxil::V, 2>& exec) {
+        if (dst.kind != Operand::Kind::Scalar || dst.code == kOperandNull) return;
+        for (uint32_t k = 0; k < dst.dwords && k < 2u; ++k) {
+            const Reg reg = Reg::S(static_cast<uint8_t>(dst.code + k));
+            for (const auto& [write_reg, write_value] : inst.writes) {
+                if (write_reg != reg) continue;
+                val_map[write_value] = exec[k];
+                break;
+            }
+        }
+    };
 
     // --- Batch 1F: LDS float minimum and maximum ---------------------------
 
@@ -2806,9 +2836,13 @@ Status LiftRdna2ToDxil(
                     // The form saves the mask it found into its destination and
                     // leaves the narrowed mask in EXEC, so a branch after it
                     // tests that narrowed mask and a restore puts the outer one
-                    // back.
+                    // back.  The saved copy is the mask as it stood before this
+                    // instruction, so it is read before the combine overwrites
+                    // EXEC: the destination holds that mask, not the source
+                    // operand the combine used.
+                    const std::array<dxil::V, 2> saved_exec = read_exec_dwords(inst);
                     const dxil::V mask = read_op(cur, inst, sop->src[0]);
-                    assign_first_write(inst, mask);
+                    if (sop->dst.has_value()) assign_saved_exec(inst, *sop->dst, saved_exec);
                     const dxil::V active =
                         write_exec_mask(cur, inst, mask, save_mask_form(name));
                     assign_scc_write(inst, active);
