@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
 **Updated:** 2026-12-09  
-**Base Branch:** `main` (`5011b06`, merge of PR `#57`)  
-**Current Overall Progress:** **66.1%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **41/41** CTest targets passing (`100%`, measured 2026-12-09 on `5011b06` merged with `n/d3d12-descriptor-heap-wire`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
+**Base Branch:** `main` (`e6f7c47`, merge of PR `#58`)  
+**Current Overall Progress:** **68.6%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
+**Test Baseline:** **42/42** CTest targets passing (`100%`, measured 2026-12-09 on `e6f7c47` merged with `n/rdna2-cfg-structure`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
@@ -27,11 +27,14 @@
 > coherence coverage. **C1** (console descriptor heap wiring on
 > `n/d3d12-descriptor-heap-wire`, issue `#17`) added the
 > `test_d3d12_console_descriptor` target, lifting the baseline from `40/40` to
-> `41/41` and Phase C from `15%` to `45%`. The opcode counts quoted per stage
+> `41/41` and Phase C from `15%` to `45%`. **B3** (control-flow structuring on
+> `n/rdna2-cfg-structure`, issue `#13`) added the `test_rdna2_cfg` target,
+> taking the baseline from `41/41` to `42/42` and Phase B from `73%` to `83%`.
+> The opcode counts quoted per stage
 > are the figure recorded at that stage; the batch-by-batch list in
 > [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) is the live tracker.
 
-This file is the **single source of truth** for driving Blackwall from its current foundation (`66.1%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`–`#26`) following the protocol below.
+This file is the **single source of truth** for driving Blackwall from its current foundation (`68.6%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`–`#26`) following the protocol below.
 
 ---
 
@@ -40,11 +43,11 @@ This file is the **single source of truth** for driving Blackwall from its curre
 | Phase | Weight | Current Completion | Weighted Contribution | Primary Scope |
 | :--- | :---: | :---: | :---: | :--- |
 | **Phase A — Non-GPU Runtime & Tier 1/2 Foundation** | **35%** | **100%** | **35.0%** | PE loader, 18 DLL shims, GDK (`XUser`/`XGameSave`/`XAsync`), `XMem`, `DirectStorage`/`GDeflate`/`BCPack`, `XAudio2`/`XMA2`, `GameInput`, 75 HLE hooks, Zen 2 self-patching |
-| **Phase B — RDNA2 → DXIL Shader Lifter Parity** | **25%** | **73%** | **18.3%** | 243 of the 468 GFX10 opcodes the tracker counts (Batches 1A–1G, PRs `#5`–`#10`, `#12`: SMEM, `v_interp_*`, `createHandleFromBinding`, RayQuery, `v_cmpx_*`, `v_dot*`, mesh, `_f64`, `scratch_*` spill) |
+| **Phase B — RDNA2 → DXIL Shader Lifter Parity** | **25%** | **83%** | **20.8%** | 243 of the 468 GFX10 opcodes the tracker counts (Batches 1A–1G, PRs `#5`–`#10`, `#12`: SMEM, `v_interp_*`, `createHandleFromBinding`, RayQuery, `v_cmpx_*`, `v_dot*`, mesh, `_f64`, `scratch_*` spill), and the control-flow structuring of stage B3 (dominators, natural loops and their nesting, execution-mask data flow) |
 | **Phase C — Live `D3D12.X` Descriptor Heaps & Bindless** | **15%** | **45%** | **6.8%** | Raw 32/64B descriptor & sampler decoders (`coherence.cpp`), live descriptor-heap translation, bindless root signatures, PSO cache |
 | **Phase D — Full Unified-Memory Coherence & GPU Safety** | **15%** | **20%** | **3.0%** | `WriteWatch`/`ShadowBuffers` helpers, per-draw dirty sync, tiled textures, GPU indirect clamping, DXR GPU geometry sanitization |
 | **Phase E — Cross-Platform Vulkan & AAA Title Bring-Up** | **10%** | **30%** | **3.0%** | `VulkanBackend` ABI/resources/descriptors/barriers, live PSO/swapchain test, `Bink 2.2` bitstream, TDR hardening & real-title bring-up |
-| **Total AAA Title Readiness** | **100%** | — | **66.1%** | `sum(Weight * Phase Completion)` |
+| **Total AAA Title Readiness** | **100%** | — | **68.6%** | `sum(Weight * Phase Completion)` |
 
 > **Formula:** When you finish a PR stage, mark its checkbox `[x]`, update its phase's completion percentage and weighted contribution above, recalculate **Total AAA Title Readiness**, and commit those doc updates in the same PR.
 
@@ -57,11 +60,11 @@ This file is the **single source of truth** for driving Blackwall from its curre
 - [x] **A2 — Console Memory, Storage, Audio & Input:** `XMemAllocatePhysicalPages`/aliasing, `GDeflate`, `BCPack` multi-lane rANS (BC1–BC7), `XMA2` MDCT decoder, `XAudio2`, `GameInput`.
 - [x] **A3 — Host HLE & Zen 2 Self-Patching:** 75 Win32/CRT/Net/Registry/RPC hooks (`src/runtime/hle_api.cpp`), `cmpxchg16b` inline patching (`CLWB`, `MONITORX`/`MWAITX`, 12-byte `CLZERO`).
 
-### Phase B — RDNA2 → DXIL Shader Lifter Parity (25% weight — 73% complete)
+### Phase B — RDNA2 → DXIL Shader Lifter Parity (25% weight — 83% complete)
 - [x] **B0 — Batches 1A–1F + PRs #5–#9 (`main` `aa16ad1`):** **284 lowered instruction forms (243 of the 468 GFX10 opcodes)**, SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery (`allocateRayQuery`/`Proceed`/`StateScalar`), `v_cmpx_*` exec mask, `v_dot*`/SAD/permute, mesh `ms_6_5`, `dxil::BitcodeModule::Optimize()`.
 - [x] **B1 — 64-bit Float Forms (`n/rdna2-f64-forms`, PR #10 merged):** `_f64` arithmetic, conversions, and comparisons + `dxil.dll` validation (`test_shader_pipeline` test 26). *(10% of Phase B)*
 - [x] **B2 — Register Spill & Reload (`n/rdna2-scratch-spill`, PR #12 merged):** Lowered 20 `scratch_*` / `s_scratch_*` opcodes to UAV spill arena register 1 (`test_shader_pipeline` test 27) + SM 6.2 bump + rawBufferStore fixes. *(8% of Phase B)*
-- [ ] **B3 — Full CFG Structuring ([Issue #13](https://github.com/Blackwall-6/blackwall-core/issues/13), `n/rdna2-cfg-structure`):** Arbitrary control-flow structuring for nested loops, early breaks/continues, and divergent `exec` branches. *(~10% of Phase B)*
+- [x] **B3 — Full CFG Structuring ([Issue #13](https://github.com/Blackwall-6/blackwall-core/issues/13), `n/rdna2-cfg-structure`, PR #59):** `src/gpu/rdna2_cfg.cpp` structures the graph before anything is lowered — dominators, natural loops with every latch that returns to the header, the body, the blocks a loop leaves from, the preheader and the nesting — and refuses a graph the lowering cannot follow (a loop entered from more than one block, an indirect `s_setpc_b64` branch) with a stated reason. The lifter emits in that order, and the execution mask is carried as data flow through nested `saveexec`/restore regions, `v_cmpx_*` narrowing and the `vcc` branches instead of one mask per program (`test_rdna2_cfg`, `dxil.dll`-validated). *(~10% of Phase B)*
 - [ ] **B4 — Wave64 Emulation & Cross-Lane ([Issue #14](https://github.com/Blackwall-6/blackwall-core/issues/14), `n/rdna2-wave64-permlane`):** Wave64-on-Wave32 emulation, `v_permlane16_b32` / `v_permlanex16_b32`, and DPP modifiers. *(~7% of Phase B)*
 - [ ] **B5 — 64-bit Integer Vector & Opcode Tail ([Issue #15](https://github.com/Blackwall-6/blackwall-core/issues/15), `n/rdna2-i64-and-tail`):** `_i64`/`_u64` vector arithmetic/compares, remaining ISA opcodes (~190 gaps, `v_div_*`, `_d16` scratch). *(~6% of Phase B)*
 - [ ] **B6 — Full DXIL Optimizer & Mesh PSV0 Parity ([Issue #16](https://github.com/Blackwall-6/blackwall-core/issues/16), `n/rdna2-dxil-opt-full`):** Expand `dxil::BitcodeModule::Optimize()` and complete mesh primitive-output / PSV0 parity. *(~4% of Phase B)*

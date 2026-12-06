@@ -84,6 +84,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_isa.cpp
     src/gpu/rdna2_native.cpp
     src/gpu/rdna2_ir.cpp
+    src/gpu/rdna2_cfg.cpp
     src/gpu/dxil_bitcode.cpp
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
@@ -522,6 +523,7 @@ target_link_libraries(test_gameinput PRIVATE GameInput)
 
 blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
+blackwall_add_test(test_rdna2_cfg tests/test_rdna2_cfg.cpp)
 
 blackwall_add_test(test_middleware_net tests/test_middleware_net.cpp)
 target_link_libraries(test_middleware_net PRIVATE

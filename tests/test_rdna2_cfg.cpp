@@ -1,0 +1,545 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Control-flow structuring (Stage B3): the dominator, the natural loops and the
+// nesting the lifter emits from, the refusal a graph it cannot follow earns, and
+// the DXIL module a nested loop and a nested divergent region lower to.
+
+#include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/rdna2_cfg.h"
+#include "blackwall/gpu/rdna2_ir.h"
+#include "blackwall/gpu/rdna2_lifter.h"
+#include "blackwall/gpu/rdna2_native.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#define SX_CHECK(cond)                                                     \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::cerr << "[test_rdna2_cfg] FAILED: " #cond " at line "     \
+                      << __LINE__ << "\n";                                 \
+            return 1;                                                      \
+        }                                                                  \
+    } while (0)
+
+namespace {
+
+// GFX10 encodings the programs below are written in.
+constexpr uint32_t kSoppEndpgm = 0x001;
+constexpr uint32_t kSoppBranch = 0x002;
+constexpr uint32_t kSoppCbranchScc0 = 0x004;
+constexpr uint32_t kSoppCbranchScc1 = 0x005;
+constexpr uint32_t kSoppCbranchVccz = 0x006;
+constexpr uint32_t kSoppCbranchVccnz = 0x007;
+constexpr uint32_t kSoppCbranchExecz = 0x008;
+constexpr uint32_t kSoppCbranchExecnz = 0x009;
+constexpr uint32_t kSop1MovB32 = 0x003;
+constexpr uint32_t kSop1AndSaveexecB32 = 0x03C;
+constexpr uint32_t kSop1SetpcB64 = 0x020;
+constexpr uint32_t kSopcCmpEqU32 = 0x006;
+constexpr uint32_t kSopcCmpLtU32 = 0x00A;
+constexpr uint32_t kSop2AddI32 = 0x002;
+constexpr uint32_t kSop2AndB32 = 0x00E;
+constexpr uint32_t kVop1MovB32 = 0x001;
+// An inline constant: 128 + n is the integer n, so 128 is zero and 193 is -1.
+constexpr uint32_t Inline(uint32_t n) { return 128u + n; }
+
+/// A small assembler for the instructions these programs are made of.
+struct Asm {
+    std::vector<uint8_t> code;
+
+    size_t pc() const { return code.size(); }
+
+    void word(uint32_t w) {
+        for (int i = 0; i < 4; ++i) code.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+    }
+
+    void sop1(uint32_t op, uint32_t sdst, uint32_t ssrc0) {
+        word((0x17Du << 23) | (sdst << 16) | (op << 8) | ssrc0);
+    }
+    void sopc(uint32_t op, uint32_t ssrc0, uint32_t ssrc1) {
+        word((0x17Eu << 23) | (op << 16) | (ssrc1 << 8) | ssrc0);
+    }
+    void sop2(uint32_t op, uint32_t sdst, uint32_t ssrc0, uint32_t ssrc1) {
+        word((0x2u << 30) | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0);
+    }
+    void vop1(uint32_t op, uint32_t vdst, uint32_t src0) {
+        word((0x3Fu << 25) | (vdst << 17) | (op << 9) | src0);
+    }
+
+    /// A SOPP instruction that carries an immediate rather than a target.
+    void sopp_imm(uint32_t op, uint32_t simm) {
+        word((0x17Fu << 23) | (op << 16) | (simm & 0xFFFFu));
+    }
+    /// The end of the program.
+    void stop() { sopp_imm(kSoppEndpgm, 0u); }
+
+    /// A branch or a jump, whose target is filled in once it is known.
+    struct Branch {
+        size_t at = 0;
+        uint32_t op = 0;
+    };
+    Branch sopp(uint32_t op) {
+        Branch branch{pc(), op};
+        word(0);
+        return branch;
+    }
+    void bind(const Branch& branch, size_t target) {
+        const int64_t delta =
+            (static_cast<int64_t>(target) - static_cast<int64_t>(branch.at) - 4) / 4;
+        const uint32_t w = (0x17Fu << 23) | (branch.op << 16) |
+                           (static_cast<uint32_t>(delta) & 0xFFFFu);
+        for (int i = 0; i < 4; ++i) {
+            code[branch.at + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((w >> (i * 8)) & 0xFFu);
+        }
+    }
+
+    /// `exp mrt0, src0, src1, off, off done vm`, which every program below ends
+    /// its work with so that the value it computed is not dead.
+    void export_mrt0(uint32_t src0, uint32_t src1) {
+        word((0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x3u);
+        word((src1 << 8) | src0);
+    }
+};
+
+blackwall::rdna2::NativeProgram PixelProgram(const std::vector<uint8_t>& code) {
+    blackwall::rdna2::NativeProgram program{};
+    program.stage = blackwall::rdna2::HwStage::Ps;
+    program.threads = {1u, 1u, 1u};
+    program.wave64 = false;
+    program.vgprs = 16;
+    program.sgprs = 32;
+    program.code = code;
+    return program;
+}
+
+bool Contains(const std::string& haystack, const char* needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+/// A counting loop with a `continue` in it: the body skips the work on odd
+/// counters and jumps straight to the latch.
+///
+///   s0 = 0; s1 = 8
+/// header: scc = (s0 < s1); if (!scc) goto exit
+///   s2 = s0 & 1; scc = (s2 == 0); if (scc) goto latch
+///   v0 = s0
+/// latch: s0 += 1; goto header
+/// exit:  exp mrt0, v0
+std::vector<uint8_t> ContinueLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));   // s0 = 0
+    a.sop1(kSop1MovB32, 1u, Inline(8));   // s1 = 8
+    const size_t header = a.pc();
+    a.sopc(kSopcCmpLtU32, 0u, 1u);        // scc = s0 < s1
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.sop2(kSop2AndB32, 2u, 0u, Inline(1));  // s2 = s0 & 1
+    a.sopc(kSopcCmpEqU32, 2u, Inline(0));    // scc = s2 == 0
+    const Asm::Branch skip = a.sopp(kSoppCbranchScc1);
+    a.vop1(kVop1MovB32, 0u, 0u);             // v0 = s0
+    const size_t latch = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));  // s0 += 1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);                   // exp mrt0, v0, v0
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(skip, latch);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// Two loops one inside the other, with the inner one leaving early on its own
+/// condition as well as on the loop's:
+///
+///   s0 = 0 (i); s2 = 4; s3 = 3
+/// outer: scc = (s0 < s2); if (!scc) goto done
+///   s1 = 0 (j)
+/// inner: scc = (s1 < s3); if (!scc) goto next
+///   s4 += s1
+///   scc = (s1 == 2); if (scc) goto next        ; the inner loop's early break
+///   s1 += 1; goto inner
+/// next: s0 += 1; goto outer
+/// done: exp mrt0, s4
+std::vector<uint8_t> NestedLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));   // i = 0
+    a.sop1(kSop1MovB32, 2u, Inline(4));   // 4
+    a.sop1(kSop1MovB32, 3u, Inline(3));   // 3
+    const size_t outer = a.pc();
+    a.sopc(kSopcCmpLtU32, 0u, 2u);
+    const Asm::Branch leave_outer = a.sopp(kSoppCbranchScc0);
+    a.sop1(kSop1MovB32, 1u, Inline(0));   // j = 0
+    const size_t inner = a.pc();
+    a.sopc(kSopcCmpLtU32, 1u, 3u);
+    const Asm::Branch leave_inner = a.sopp(kSoppCbranchScc0);
+    a.sop2(kSop2AddI32, 4u, 4u, 1u);      // total += j
+    a.sopc(kSopcCmpEqU32, 1u, Inline(2)); // j == 2
+    const Asm::Branch break_inner = a.sopp(kSoppCbranchScc1);
+    a.sop2(kSop2AddI32, 1u, 1u, Inline(1));  // j += 1
+    const Asm::Branch repeat_inner = a.sopp(kSoppBranch);
+    const size_t next = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));  // i += 1
+    const Asm::Branch repeat_outer = a.sopp(kSoppBranch);
+    const size_t done = a.pc();
+    a.vop1(kVop1MovB32, 0u, 4u);             // v0 = total
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave_outer, done);
+    a.bind(leave_inner, next);
+    a.bind(break_inner, next);
+    a.bind(repeat_inner, inner);
+    a.bind(repeat_outer, outer);
+    return a.code;
+}
+
+/// A cycle with two entries: the branch above it can jump into either block of
+/// the cycle, so no single block of it is reached first.  No dominance-based
+/// loop describes this, so the structuring has to refuse it.
+std::vector<uint8_t> IrreducibleLoopCode() {
+    Asm a;
+    a.sopc(kSopcCmpLtU32, 0u, 2u);
+    const Asm::Branch into_second = a.sopp(kSoppCbranchScc1);
+    const size_t first_block = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));
+    const Asm::Branch to_second = a.sopp(kSoppBranch);
+    const size_t second_block = a.pc();
+    a.sop2(kSop2AddI32, 1u, 1u, Inline(1));
+    const Asm::Branch to_first = a.sopp(kSoppBranch);
+    a.stop();
+    a.bind(into_second, second_block);
+    a.bind(to_second, second_block);
+    a.bind(to_first, first_block);
+    return a.code;
+}
+
+/// A nested divergent region the way a compiler writes one: a `saveexec` opens
+/// the outer if, the inner if saves that mask again, and each region puts the
+/// mask it found back before a test that reads it.  `restore_dst` says where the
+/// restore puts that mask: the execution mask itself, or a copy of it in another
+/// scalar register, which leaves the inner mask in place.  Both spellings have
+/// the same instructions, so the only thing that can tell them apart is the
+/// mask the test after the restore reads.
+///
+///   s_and_saveexec_b32 s10, s0     ; s10 = the mask found, EXEC &= s0
+///   s_cbranch_execz outer_join
+///   v_cmpx_lt_f32 exec, v1, v2     ; EXEC &= (v1 < v2)
+///   s_cbranch_execz inner_join
+///   v0 = 1                         ; the inner then-block
+/// inner_join: s_mov_b32 <restore_dst>, s10   ; the outer mask is back
+///   s_cbranch_execz outer_resumed   ; follows that mask
+///   v0 = 2
+/// outer_resumed: s_mov_b32 <restore_dst>, s10
+///   s_cbranch_vccz vccz_path
+///   v0 = 3
+/// vccz_path: outer_join: exp mrt0, v0
+std::vector<uint8_t> DivergentNestedCode(uint32_t restore_dst) {
+    Asm a;
+    a.sop1(kSop1AndSaveexecB32, 10u, 0u);       // s10 = the mask found, EXEC &= s0
+    const Asm::Branch outer = a.sopp(kSoppCbranchExecz);
+    // v_cmpx_lt_f32 exec, v1, v2 (VOPC op 0x011 writes EXEC)
+    a.word((0x3Eu << 25) | (0x011u << 17) | (2u << 9) | (256u + 1u));
+    const Asm::Branch inner = a.sopp(kSoppCbranchExecz);
+    a.vop1(kVop1MovB32, 0u, Inline(1));          // v0 = 1
+    const size_t inner_join = a.pc();
+    a.sop1(kSop1MovB32, restore_dst, 10u);       // put the mask found back
+    const Asm::Branch resumed = a.sopp(kSoppCbranchExecz);
+    a.vop1(kVop1MovB32, 0u, Inline(2));          // v0 = 2
+    const size_t outer_resumed = a.pc();
+    a.sop1(kSop1MovB32, restore_dst, 10u);
+    const Asm::Branch vcc = a.sopp(kSoppCbranchVccz);
+    a.vop1(kVop1MovB32, 0u, Inline(3));          // v0 = 3
+    const size_t outer_join = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(outer, outer_join);
+    a.bind(inner, inner_join);
+    a.bind(resumed, outer_resumed);
+    a.bind(vcc, outer_join);
+    return a.code;
+}
+
+/// A save form whose destination is put back and then tested, with the mask the
+/// wave already carried narrowed before the save so that it is neither the
+/// operand the save combines with nor a constant:
+///
+///   s0 += 1; s1 += 2               ; two values the save can be confused over
+///   s_mov_b32 exec_lo, s1          ; EXEC = s1 before the save
+///   s_and_saveexec_b32 s10, s0     ; s10 = s1, EXEC = s1 & s0
+///   s_cbranch_execz join
+///   v0 = 1
+/// join: s_mov_b32 exec_lo, <restore_src>   ; s10, s1 or s0
+///   s_cbranch_execz after
+///   v0 = 2
+/// after: exp mrt0, v0
+std::vector<uint8_t> SaveExecMaskCode(uint32_t restore_src) {
+    Asm a;
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 = s0 + 1
+    a.sop2(kSop2AddI32, 1u, 1u, Inline(2));   // s1 = s1 + 2
+    a.sop1(kSop1MovB32, 126u, 1u);            // EXEC = s1
+    a.sop1(kSop1AndSaveexecB32, 10u, 0u);     // s10 = s1, EXEC = s1 & s0
+    const Asm::Branch join = a.sopp(kSoppCbranchExecz);
+    a.vop1(kVop1MovB32, 0u, Inline(1));       // v0 = 1
+    const size_t join_at = a.pc();
+    a.sop1(kSop1MovB32, 126u, restore_src);   // EXEC = the register named
+    const Asm::Branch after = a.sopp(kSoppCbranchExecz);
+    a.vop1(kVop1MovB32, 0u, Inline(2));       // v0 = 2
+    const size_t after_at = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(join, join_at);
+    a.bind(after, after_at);
+    return a.code;
+}
+
+/// Builds the SSA form of a program, printing why when it cannot.
+bool BuildsIr(const std::vector<uint8_t>& code, blackwall::rdna2::IrProgram& ir) {
+    const blackwall::Status st =
+        blackwall::rdna2::BuildSsaIr(code.data(), code.size(), false, 16, ir);
+    if (!st.ok()) {
+        std::cerr << "[test_rdna2_cfg] IR build failed: " << st.message << "\n";
+        for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+            uint32_t w = 0;
+            std::memcpy(&w, code.data() + i, 4);
+            char text[32];
+            std::snprintf(text, sizeof(text), " %08x", w);
+            std::cerr << "  @" << i << text << "\n";
+        }
+    }
+    return st.ok();
+}
+
+/// How many lowered modules the system dxil.dll was asked about.
+size_t validated_modules = 0;
+
+bool LiftValidates(const std::vector<uint8_t>& code, const char* what) {
+    std::vector<uint8_t> dxbc;
+    const blackwall::Status st =
+        blackwall::rdna2::LiftRdna2ToDxil(PixelProgram(code), dxbc);
+    if (!st.ok()) {
+        std::cerr << "[test_rdna2_cfg] " << what << " did not lower: " << st.message << "\n";
+        return false;
+    }
+    if (dxbc.size() < 64u) {
+        std::cerr << "[test_rdna2_cfg] " << what << " lowered to " << dxbc.size()
+                  << " bytes\n";
+        return false;
+    }
+    const blackwall::dxil::DxilValidationResult vr =
+        blackwall::dxil::ValidateDxbcContainer(dxbc);
+    if (vr.available) ++validated_modules;
+    if (vr.available && !vr.passed) {
+        std::cerr << "[test_rdna2_cfg] " << what << " DXIL validation error: " << vr.error
+                  << "\n";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    using namespace blackwall::rdna2;
+
+    // 1. A diamond: one branch, two arms and one merge.  There is no loop, the
+    //    merge is dominated by the entry, and nothing carries a depth.
+    {
+        Asm a;
+        a.sopc(kSopcCmpEqU32, 0u, 1u);
+        const Asm::Branch to_else = a.sopp(kSoppCbranchScc1);
+        a.vop1(kVop1MovB32, 0u, Inline(1));
+        const Asm::Branch to_merge = a.sopp(kSoppBranch);
+        const size_t else_arm = a.pc();
+        a.vop1(kVop1MovB32, 0u, Inline(2));
+        const size_t merge = a.pc();
+        a.export_mrt0(0u, 0u);
+        a.stop();
+        a.bind(to_else, else_arm);
+        a.bind(to_merge, merge);
+
+        IrProgram ir;
+        SX_CHECK(BuildsIr(a.code, ir));
+        ControlFlow flow;
+        SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+        SX_CHECK(ir.blocks.size() == 4u);
+        SX_CHECK(flow.loops.empty());
+        SX_CHECK(flow.order.size() == ir.blocks.size());
+        SX_CHECK(flow.order[0] == 0u);
+        SX_CHECK(flow.dominator[0] == 0u);
+        // Every arm is dominated by the entry, and the merge by the entry too.
+        for (size_t b = 1; b < ir.blocks.size(); ++b) SX_CHECK(flow.dominator[b] == 0u);
+        for (size_t d : flow.depth) SX_CHECK(d == 0u);
+        // Each block appears once, and after the block that dominates it.
+        std::vector<size_t> seen(ir.blocks.size(), 0);
+        for (size_t b : flow.order) ++seen[b];
+        for (size_t s : seen) SX_CHECK(s == 1u);
+    }
+
+    // 2. A loop with a `continue`: one natural loop, the block that branches
+    //    back as its latch, the block before the header as its preheader, and
+    //    the header itself as the block it leaves from.
+    {
+        const std::vector<uint8_t> code = ContinueLoopCode();
+        IrProgram ir;
+        SX_CHECK(BuildsIr(code, ir));
+        ControlFlow flow;
+        SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+        SX_CHECK(flow.loops.size() == 1u);
+        const LoopRegion& loop = flow.loops[0];
+        SX_CHECK(loop.depth == 1u);
+        SX_CHECK(loop.parent == kNoBlock);
+        SX_CHECK(loop.blocks.size() == 4u);
+        SX_CHECK(loop.latches.size() == 1u);
+        SX_CHECK(loop.preheader != kNoBlock);
+        SX_CHECK(loop.Contains(loop.header));
+        SX_CHECK(loop.Contains(loop.latches[0]));
+        SX_CHECK(!loop.Contains(loop.preheader));
+        SX_CHECK(std::find(loop.exits.begin(), loop.exits.end(), loop.header) != loop.exits.end());
+        SX_CHECK(flow.depth[loop.header] == 1u);
+        SX_CHECK(flow.depth[loop.preheader] == 0u);
+        SX_CHECK(flow.InnermostLoop(loop.header) == &flow.loops[0]);
+        SX_CHECK(flow.InnermostLoop(loop.preheader) == nullptr);
+    }
+
+    // 3. Two loops, one inside the other, with the inner one breaking out early.
+    //    The outer loop's body covers the whole inner loop, the inner loop's
+    //    parent is the outer one, and both of the inner loop's leaving blocks
+    //    are named.
+    {
+        const std::vector<uint8_t> code = NestedLoopCode();
+        IrProgram ir;
+        SX_CHECK(BuildsIr(code, ir));
+        ControlFlow flow;
+        SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+        SX_CHECK(flow.loops.size() == 2u);
+        const LoopRegion* outer = nullptr;
+        const LoopRegion* inner = nullptr;
+        for (const auto& loop : flow.loops) {
+            if (loop.depth == 2u) {
+                inner = &loop;
+            } else {
+                outer = &loop;
+            }
+        }
+        SX_CHECK(outer != nullptr && inner != nullptr);
+        SX_CHECK(flow.Nests(*inner, *outer));
+        SX_CHECK(!flow.Nests(*outer, *inner));
+        SX_CHECK(inner->parent != kNoBlock);
+        SX_CHECK(inner->blocks.size() < outer->blocks.size());
+        // The inner loop leaves on its own condition and through its early
+        // break, so two of its blocks hand control outside it.
+        SX_CHECK(inner->exits.size() == 2u);
+        for (size_t e : inner->exits) SX_CHECK(inner->Contains(e));
+        SX_CHECK(outer->exits.size() == 1u);
+        SX_CHECK(flow.depth[inner->header] == 2u);
+        SX_CHECK(flow.depth[outer->header] == 1u);
+        SX_CHECK(flow.InnermostLoop(inner->header) == inner);
+        SX_CHECK(flow.InnermostLoop(outer->header) == outer);
+    }
+
+    // 4. A loop with two entries cannot be structured, and the refusal says so
+    //    instead of leaving a module behind that the validator would reject.
+    {
+        const std::vector<uint8_t> code = IrreducibleLoopCode();
+        IrProgram ir;
+        SX_CHECK(BuildsIr(code, ir));
+        ControlFlow flow;
+        const blackwall::Status st = AnalyzeControlFlow(ir, flow);
+        SX_CHECK(!st.ok());
+        SX_CHECK(st.code == blackwall::StatusCode::UnsupportedFormat);
+        SX_CHECK(Contains(st.message, "irreducible"));
+        // The lifting refuses at the same point and hands the reason back.
+        std::vector<uint8_t> dxbc;
+        const blackwall::Status lift = LiftRdna2ToDxil(PixelProgram(code), dxbc);
+        SX_CHECK(!lift.ok());
+        SX_CHECK(Contains(lift.message, "irreducible"));
+        SX_CHECK(dxbc.empty());
+    }
+
+    // 5. A program that leaves through `s_setpc_b64` is not followed, and the
+    //    refusal names the branch rather than returning a module that silently
+    //    stops there.
+    {
+        Asm a;
+        a.sop1(kSop1SetpcB64, 0u, 0u);
+        IrProgram ir;
+        SX_CHECK(BuildsIr(a.code, ir));
+        ControlFlow flow;
+        const blackwall::Status st = AnalyzeControlFlow(ir, flow);
+        SX_CHECK(!st.ok());
+        SX_CHECK(st.code == blackwall::StatusCode::UnsupportedFormat);
+        SX_CHECK(Contains(st.message, "indirect"));
+    }
+
+    // 6. The nested loop with its early break lowers to DXIL the validator
+    //    accepts, and the same program always lowers to the same bytes.
+    {
+        const std::vector<uint8_t> code = NestedLoopCode();
+        SX_CHECK(LiftValidates(code, "nested loop"));
+        std::vector<uint8_t> first;
+        std::vector<uint8_t> second;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(code), first).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(code), second).ok());
+        SX_CHECK(first == second);
+    }
+
+    // 7. A nested divergent region lowers with the execution mask flowing
+    //    through it, and the restore is what the code after it reads.  The two
+    //    programs compared here have the same instructions and differ only in
+    //    whether the restored mask goes back into EXEC or into a copy of it in
+    //    another scalar register, so a lowering that kept one mask for the whole
+    //    program would emit the same bytes for both.
+    {
+        const std::vector<uint8_t> to_exec = DivergentNestedCode(126u);   // EXEC
+        const std::vector<uint8_t> to_other = DivergentNestedCode(11u);   // s11
+        SX_CHECK(to_exec.size() == to_other.size());
+        SX_CHECK(LiftValidates(to_exec, "nested divergent region, restored to EXEC"));
+        SX_CHECK(LiftValidates(to_other, "nested divergent region, restored to an SGPR"));
+        std::vector<uint8_t> restored_to_exec;
+        std::vector<uint8_t> restored_to_unrelated_sgpr;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(to_exec), restored_to_exec).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(to_other), restored_to_unrelated_sgpr).ok());
+        SX_CHECK(restored_to_exec != restored_to_unrelated_sgpr);
+    }
+
+    // 7b. The save form's destination holds the mask the instruction found, not
+    //     the operand it combined it with: restoring the saved copy and
+    //     restoring the mask the wave already carried lower to the same module,
+    //     and restoring the source operand does not.  A lowering that stored the
+    //     operand in the destination would have the first two differ and the
+    //     last one match.
+    {
+        const std::vector<uint8_t> from_saved = SaveExecMaskCode(10u);   // the save's dst
+        const std::vector<uint8_t> from_pre = SaveExecMaskCode(1u);      // EXEC before it
+        const std::vector<uint8_t> from_source = SaveExecMaskCode(0u);   // the operand
+        SX_CHECK(from_saved.size() == from_pre.size());
+        SX_CHECK(from_saved.size() == from_source.size());
+        SX_CHECK(LiftValidates(from_saved, "save form restored from its destination"));
+        SX_CHECK(LiftValidates(from_pre, "save form restored from the mask it found"));
+        SX_CHECK(LiftValidates(from_source, "save form restored from its source operand"));
+        std::vector<uint8_t> saved;
+        std::vector<uint8_t> pre;
+        std::vector<uint8_t> source;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_saved), saved).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_pre), pre).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_source), source).ok());
+        SX_CHECK(saved == pre);
+        SX_CHECK(saved != source);
+    }
+
+    // 8. The simple loop with its `continue` lowers and validates too, so the
+    //    back edge and the branch over the body both survive the structuring.
+    {
+        SX_CHECK(LiftValidates(ContinueLoopCode(), "loop with a continue"));
+    }
+
+    std::cout << "[PASS] test_rdna2_cfg (CFG structuring, nested loops, exec-mask nesting; "
+              << validated_modules << " modules checked by dxil.dll)\n";
+    return 0;
+}
