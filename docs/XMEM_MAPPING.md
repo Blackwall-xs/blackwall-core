@@ -68,9 +68,20 @@ whole reservation that contains the address, whatever its `size` argument says;
 the address is looked up by containment, so any address inside the reservation
 selects it, not only its base.
 
-**Invariant.** A physical frame is in exactly one of two states: bound to an
-address, or free in the store. Never both, never neither, and never free in the
-store while a platform view of it is still mapped at a live address.
+**Invariant.** A physical frame is in one of three states: bound to an
+address, free in the store, or retained after a platform unbind failed, which
+means allocated, owned by nobody and never reissued. Two properties hold
+everywhere:
+
+1. a frame is never bound to an address and free in the store at the same time;
+2. a frame is never free in the store while a platform view of it is still
+   mapped at a live address.
+
+The third state is reachable, deliberately, on the rollback path of a failed
+multi-page bind and in a teardown: the frame is already allocated and no address
+can be told to drop its view, so handing the frame back would let a second
+address alias it. A bounded leak is taken over giving one 64 KiB frame to two
+addresses.
 
 The invariant holds on the failing paths too. When a multi-page `Map`,
 `MapScatter` or `Commit` fails part way, the pages it already bound are rolled
@@ -85,9 +96,13 @@ back and the frames that returned to the store are freed once, in a single batch
   store must not give an address's page contents to a second address.
 
 `Release` makes the same decision while dropping the whole reservation: a page
-whose unbind fails loses its binding and keeps its frame allocated, and the
-platform release of that address fails with it. Both are bounded leaks, taken
-over a frame that two addresses would alias.
+whose unbind fails loses its binding and keeps its frame allocated. The frame is
+retained, never handed back to the store, on both platforms. What the address
+space does is platform dependent: on Windows the placeholder and its reservation
+are released together with the failed page view, so the address range leaks with
+the frame, while on Linux the `munmap` succeeds, the address space is reclaimed,
+and only the frame stays allocated. Either way it is a bounded leak, taken over a
+frame that two addresses would alias.
 
 The decision is a pure function, `blackwall::detail::FramesToFree`. It takes a
 list of per-frame outcomes - whether the allocator owns the frame, whether it was
@@ -95,7 +110,11 @@ bound, and whether its unbind succeeded - and returns the frames to free. It
 calls no platform function, so every combination is covered by a unit test even
 though the platform failures themselves cannot be forced from a test. The
 rollback of a failed `Commit` and the teardown in `Release` both build that list
-and use the same function.
+and use the same function. The function also decides that a PFN appears in the
+batch at most once, and decides it conservatively: an occurrence that says "keep
+allocated" keeps the PFN out of the batch for every occurrence of it. That is
+required, not cosmetic, because the store rejects a whole batch that repeats a
+frame and the never-bound frames would be lost with it.
 
 A 2 MiB page needs one whole free 2 MiB cluster. Unlike the store's 64 KiB
 `AllocatePages`, there is no fallback to fragmented frames for `Commit` with
