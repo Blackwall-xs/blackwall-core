@@ -172,6 +172,39 @@ void XMemMetrics::RecordCopiedBytes(uint64_t bytes) {
     bytes_copied_frame_ += bytes;
 }
 
+void XMemMetrics::RecordRungServed(XMemRung rung, XMemRangeClass range_class) {
+    const size_t rung_index = static_cast<size_t>(rung);
+    const size_t class_index = static_cast<size_t>(range_class);
+    if (rung_index < 1 || rung_index > 4 ||
+        class_index >= static_cast<size_t>(XMemRangeClass::Count)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++ranges_by_rung_[rung_index - 1][class_index];
+    if (rung == XMemRung::Refused) {
+        ++refused_ranges_;
+    }
+}
+
+void XMemMetrics::RecordDistinctRefusedRange() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++refused_distinct_ranges_;
+}
+
+void XMemMetrics::RecordCopiedBytesForClass(XMemRangeClass range_class, uint64_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    const size_t class_index = static_cast<size_t>(range_class);
+    if (class_index >= static_cast<size_t>(XMemRangeClass::Count)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    bytes_copied_by_class_[class_index] += bytes;
+    bytes_copied_total_ += bytes;
+    bytes_copied_frame_ += bytes;
+}
+
 void XMemMetrics::BeginFrame() {
     std::lock_guard<std::mutex> lock(mutex_);
     bytes_copied_frame_ = 0;
@@ -202,6 +235,16 @@ XMemMetricsSnapshot XMemMetrics::Snapshot(uint64_t mapped_pages, uint64_t used_p
     out.frames = frames_;
     out.mapped_pages = mapped_pages;
     out.used_pfns = used_pfns;
+    for (size_t rung = 0; rung < 4; ++rung) {
+        for (size_t cls = 0; cls < static_cast<size_t>(XMemRangeClass::Count); ++cls) {
+            out.ranges_by_rung[rung][cls] = ranges_by_rung_[rung][cls];
+        }
+    }
+    for (size_t cls = 0; cls < static_cast<size_t>(XMemRangeClass::Count); ++cls) {
+        out.bytes_copied_by_class[cls] = bytes_copied_by_class_[cls];
+    }
+    out.refused_ranges = refused_ranges_;
+    out.refused_distinct_ranges = refused_distinct_ranges_;
     return out;
 }
 
@@ -213,6 +256,16 @@ void XMemMetrics::Reset() {
     bytes_copied_total_ = 0;
     bytes_copied_frame_ = 0;
     frames_ = 0;
+    for (auto& rung : ranges_by_rung_) {
+        for (auto& count : rung) {
+            count = 0;
+        }
+    }
+    for (auto& bytes : bytes_copied_by_class_) {
+        bytes = 0;
+    }
+    refused_ranges_ = 0;
+    refused_distinct_ranges_ = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,15 +1490,336 @@ XMemAdapterMemoryInfo QueryXMemAdapterMemoryInfo() {
 }
 
 // ---------------------------------------------------------------------------
+// ADR 0004 - the per-range rung policy
+// ---------------------------------------------------------------------------
+
+const char* XMemRungName(XMemRung rung) noexcept {
+    switch (rung) {
+        case XMemRung::CustomUmaHeap: return "rung1-custom-uma";
+        case XMemRung::StagingCopy: return "rung2-staging-copy";
+        case XMemRung::OpenedHeap: return "rung3-opened-heap";
+        case XMemRung::Refused: return "rung4-refused";
+    }
+    return "unknown";
+}
+
+bool XMemRungGpuReadsIdentityPages(XMemRung rung) noexcept {
+    return rung == XMemRung::CustomUmaHeap || rung == XMemRung::OpenedHeap;
+}
+
+const char* XMemRangeClassName(XMemRangeClass range_class) noexcept {
+    switch (range_class) {
+        case XMemRangeClass::R1GpuReadOnce: return "R1-gpu-read-once";
+        case XMemRangeClass::R2CpuAndGpu: return "R2-cpu-and-gpu";
+        case XMemRangeClass::R3Texture: return "R3-texture";
+        case XMemRangeClass::R4RenderTarget: return "R4-render-target";
+        case XMemRangeClass::R5ProtectionChurn: return "R5-protection-churn";
+        case XMemRangeClass::R6Other: return "R6-other";
+        default: return "unknown";
+    }
+}
+
+namespace {
+
+// P2's two shapes: the range is one whole allocation of its own, or it lies
+// inside one allocation the caller owns.
+bool RangeIsWholeAllocation(const XMemRangeDescriptor& range) noexcept {
+    return range.size != 0 && range.base == range.allocation_base &&
+           range.size == range.allocation_size;
+}
+
+bool RangeInsideAllocation(const XMemRangeDescriptor& range) noexcept {
+    if (range.size == 0 || range.allocation_size == 0) {
+        return false;
+    }
+    if (range.base < range.allocation_base) {
+        return false;
+    }
+    const uint64_t offset = range.base - range.allocation_base;
+    return offset <= range.allocation_size && range.size <= range.allocation_size - offset;
+}
+
+}  // namespace
+
+bool CanOpenExistingHeap(const XMemRangeDescriptor& range,
+                         const XMemAdapterMemoryInfo& adapter,
+                         std::string& out_failed_clause) noexcept {
+    return CanOpenExistingHeap(range, adapter, XMemRungPolicyOptions{}, out_failed_clause);
+}
+
+bool CanOpenExistingHeap(const XMemRangeDescriptor& range,
+                         const XMemAdapterMemoryInfo& adapter,
+                         const XMemRungPolicyOptions& options,
+                         std::string& out_failed_clause) noexcept {
+    out_failed_clause.clear();
+    const bool whole_allocation = RangeIsWholeAllocation(range);
+
+    // P1. The subrange entry point needs ID3D12Device13; the whole-region entry
+    // point does not, so a whole allocation does not depend on the interface.
+    if (!adapter.has_device13 && !whole_allocation) {
+        out_failed_clause = "P1-interface";
+        return false;
+    }
+
+    // P2. Alignment is part of this clause, not a separate one: the granularity
+    // is the 64 KiB the allocator reserves in, never a constant the caller
+    // assumes.
+    const bool aligned = range.size != 0 && (range.base % kXMemPageBytes) == 0 &&
+                         (range.size % kXMemPageBytes) == 0;
+    if (!aligned || !(whole_allocation ||
+                      (adapter.has_device13 && RangeInsideAllocation(range)))) {
+        out_failed_clause = "P2-own-allocation";
+        return false;
+    }
+
+    // P3. Committed for the whole range; a SEC_RESERVE section is refused by the
+    // platform and SEC_COMMIT is what the probe measured.
+    if (!range.committed) {
+        out_failed_clause = "P3-committed";
+        return false;
+    }
+
+    // P4. One PAGE_* value for every page, and no protection change in the
+    // frame being served.
+    if (!range.one_protection || range.protection_changes_last_frame != 0) {
+        out_failed_clause = "P4-one-protection";
+        return false;
+    }
+
+    // P5. A buffer, or a texture with a ROW_MAJOR layout; the default layout is
+    // refused by the platform.
+    if (!(range.shape == XMemRangeShape::Buffer ||
+          (range.shape == XMemRangeShape::Texture && range.texture_row_major))) {
+        out_failed_clause = "P5-shape";
+        return false;
+    }
+
+    // P6. D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, without which the placed
+    // resource is refused with E_INVALIDARG.
+    if (!range.cross_adapter_flag) {
+        out_failed_clause = "P6-cross-adapter-flag";
+        return false;
+    }
+
+    // P7. No RTV, DSV or UAV binding.
+    //
+    // ADR 0004 as amended: the clause reads the binding and not `gpu_writes`.
+    // As accepted it refused every range the GPU writes, and R2 is by definition
+    // such a range, so no R2 range could ever reach the R2 row of the table and
+    // the row could not be served at all. The binding is the fact the placed
+    // resource is refused on, so it is the only half of P7 that keeps its
+    // refusal; what an R2 range that cannot open takes is the R2 row's business
+    // and is the staging copy, not a refusal.
+    if (range.gpu_write_target) {
+        out_failed_clause = "P7-not-a-gpu-write-target";
+        return false;
+    }
+
+    // P8. The ceiling the probe did not cross.
+    if (range.size > options.existing_heap_ceiling_bytes) {
+        out_failed_clause = "P8-ceiling";
+        return false;
+    }
+
+    return true;
+}
+
+XMemRung SelectXMemRung(const XMemRangeDescriptor& range,
+                        const XMemAdapterMemoryInfo& adapter,
+                        std::string& out_reason) noexcept {
+    return SelectXMemRung(range, adapter, XMemRungPolicyOptions{}, out_reason);
+}
+
+XMemRung SelectXMemRung(const XMemRangeDescriptor& range,
+                        const XMemAdapterMemoryInfo& adapter,
+                        const XMemRungPolicyOptions& options,
+                        std::string& out_reason) noexcept {
+    out_reason.clear();
+
+    // The adapter class is a first filter and nothing more: it decides whether
+    // rung 1 exists on this host, never which rung a range takes on its own.
+    const bool rung1_available = ClassifyXMemAdapter(adapter) == XMemAdapterClass::Integrated;
+
+    std::string failed_clause;
+    const bool can_open = CanOpenExistingHeap(range, adapter, options, failed_clause);
+
+    // Rung 3 on an integrated adapter is served by rung 1. The identity pages
+    // are already GPU-visible there, so the copy-free rung exists and costs
+    // nothing to open; the conditions are the same ones, so this changes the
+    // cost and not the contract.
+    const auto copy_free_rung = [rung1_available](std::string& reason) {
+        if (rung1_available) {
+            reason = "rung1:uma-adapter";
+            return XMemRung::CustomUmaHeap;
+        }
+        reason = "rung3:can-open-existing-heap";
+        return XMemRung::OpenedHeap;
+    };
+
+    switch (range.range_class) {
+        case XMemRangeClass::R1GpuReadOnce:
+            if (can_open) {
+                return copy_free_rung(out_reason);
+            }
+            out_reason = "rung2:r1-fallback-copy(" + failed_clause + ")";
+            return XMemRung::StagingCopy;
+
+        case XMemRangeClass::R2CpuAndGpu:
+            if (can_open) {
+                return copy_free_rung(out_reason);
+            }
+            // ADR 0004 as amended: the copy-free rung when the predicate holds,
+            // the staging copy when it does not, never rung 4. As accepted this
+            // row refused the range instead, on the argument that a copy breaks
+            // C2 and a wrong frame is worse than none; the amendment weighs it
+            // the other way, because a range served a frame late is a bug a
+            // title reports and a range left unserved is one it cannot report.
+            // The copy is counted, so `bytes_copied_frame` still shows the cost,
+            // and M1's `r2-rung3-faults` arm is what would move the row again.
+            out_reason = "rung2:r2-fallback-copy(" + failed_clause + ")";
+            return XMemRung::StagingCopy;
+
+        case XMemRangeClass::R3Texture:
+            if (options.promote_row_major_texture_to_opened_heap && can_open &&
+                range.shape == XMemRangeShape::Texture && range.texture_row_major) {
+                return copy_free_rung(out_reason);
+            }
+            if (options.promote_row_major_texture_to_opened_heap && !can_open) {
+                out_reason = "rung2:r3-fallback-copy(" + failed_clause + ")";
+            } else {
+                // Level C until M1's `r3-rowmajor-sample` arm runs.
+                out_reason = "rung2:r3-texture-awaits-m1-arm";
+            }
+            return XMemRung::StagingCopy;
+
+        case XMemRangeClass::R4RenderTarget:
+            // The opened heap is system memory and cannot hold VRAM, so no
+            // measurement promotes this row.
+            out_reason = "rung2:r4-write-target-needs-vram";
+            return XMemRung::StagingCopy;
+
+        case XMemRangeClass::R5ProtectionChurn: {
+            if (range.protection_changes_last_frame > 0) {
+                out_reason = "rung2:r5-protection-change-per-frame";
+                return XMemRung::StagingCopy;
+            }
+            uint64_t allowed = range.run_seconds * options.protection_change_budget_per_second;
+            if (allowed == 0) {
+                allowed = options.protection_change_budget_per_second;
+            }
+            if (range.protection_changes_total > allowed) {
+                out_reason = "rung2:r5-over-protection-budget";
+                return XMemRung::StagingCopy;
+            }
+            if (can_open) {
+                return copy_free_rung(out_reason);
+            }
+            // R5's fallback is the copy, not a refusal: the class does not need
+            // C2, so a staging round trip is slow rather than wrong.
+            out_reason = "rung2:r5-fallback-copy(" + failed_clause + ")";
+            return XMemRung::StagingCopy;
+        }
+
+        case XMemRangeClass::R6Other:
+        default:
+            out_reason = can_open ? std::string("rung4:r6-unclassified")
+                                  : "rung4:r6-refused(" + failed_clause + ")";
+            return XMemRung::Refused;
+    }
+}
+
+XMemRangePolicy::XMemRangePolicy(XMemMetrics& metrics, const XMemAdapterMemoryInfo& adapter,
+                                 XMemRungPolicyOptions options)
+    : metrics_(metrics) {
+    Configure(adapter, options);
+}
+
+void XMemRangePolicy::Configure(const XMemAdapterMemoryInfo& adapter, XMemRungPolicyOptions options) {
+    adapter_ = adapter;
+    plan_ = SelectXMemHeapPlan(adapter_);
+    options_ = options;
+}
+
+void XMemRangePolicy::SetLogSink(XMemLogSink sink) { log_sink_ = std::move(sink); }
+
+void XMemRangePolicy::Log(std::string line) const {
+    if (log_sink_) {
+        log_sink_(line);
+    }
+}
+
+XMemRangeServed XMemRangePolicy::Apply(const XMemRangeDescriptor& range) {
+    XMemRangeServed served;
+    served.base = range.base;
+    served.size = range.size;
+    served.range_class = range.range_class;
+    served.rung = SelectXMemRung(range, adapter_, options_, served.reason);
+    served.gpu_can_read_identity_pages = XMemRungGpuReadsIdentityPages(served.rung);
+
+    if (served.rung == XMemRung::StagingCopy && plan_.needs_staging_copy) {
+        // Up into the default heap and back where the title reads what the GPU
+        // wrote: twice the range, which is the cost the ADR's rung 2 row names.
+        const uint64_t limit = std::numeric_limits<uint64_t>::max() / 2;
+        served.bytes_copied = range.size > limit ? std::numeric_limits<uint64_t>::max()
+                                                 : range.size * 2;
+        if (served.bytes_copied != 0) {
+            metrics_.RecordCopiedBytesForClass(range.range_class, served.bytes_copied);
+        }
+    }
+
+    metrics_.RecordRungServed(served.rung, range.range_class);
+
+    if (served.rung != XMemRung::Refused) {
+        return served;
+    }
+
+    // One line per distinct range and class, never one per use.
+    RefusalKey key{};
+    key.base = range.base;
+    key.size = range.size;
+    key.range_class = static_cast<uint32_t>(range.range_class);
+    if (!refused_keys_.insert(key).second) {
+        return served;
+    }
+    metrics_.RecordDistinctRefusedRange();
+
+    char head[192] = {};
+    std::snprintf(head, sizeof(head), "range refused: class=%s base=0x%016llx size=%llu",
+                  XMemRangeClassName(range.range_class),
+                  static_cast<unsigned long long>(range.base),
+                  static_cast<unsigned long long>(range.size));
+    const std::string line = std::string(head) + " reason=" + served.reason;
+
+    if (refusal_log_.size() < kMaxRefusalLogLines) {
+        refusal_log_.push_back(line);
+        Log(line);
+        return served;
+    }
+
+    // Past the cap the log says so once and the counters keep counting. A title
+    // that touches ten thousand refused ranges must not fill the log with them.
+    ++suppressed_refusals_;
+    if (!wrote_summary_) {
+        wrote_summary_ = true;
+        Log("range refused: log capped at " + std::to_string(kMaxRefusalLogLines) +
+            " distinct ranges; further refusals are counted, not printed");
+    }
+    return served;
+}
+
+// ---------------------------------------------------------------------------
 // Runtime
 // ---------------------------------------------------------------------------
 
 XMemRuntime::XMemRuntime(uint64_t store_capacity_bytes)
-    : store_(store_capacity_bytes), allocator_(store_, metrics_) {}
+    : store_(store_capacity_bytes), allocator_(store_, metrics_), policy_(metrics_) {}
 
 Status XMemRuntime::Initialize(const XMemAdapterMemoryInfo& adapter) {
     adapter_ = adapter;
     heap_plan_ = SelectXMemHeapPlan(adapter_);
+    // ADR 0004: the plan is still chosen here, once per adapter; the rung is
+    // chosen per range, when a range is committed.
+    policy_.Configure(adapter_, XMemRungPolicyOptions{});
     initialized_ = true;
     return Status::Ok();
 }
