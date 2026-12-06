@@ -90,6 +90,17 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr uint32_t kMaxBinkDimension = 7680u;
 constexpr uint32_t kMaxBinkBlocksPerAxis = 1024u;
 
+// Every frame payload on disk starts with a four byte tag. A frame range that
+// is narrower than the tag cannot describe a payload, so it is refused before
+// anything is copied into a payload buffer sized from that range.
+constexpr size_t kBinkFrameTagBytes = 4u;
+// Allocation ceilings for stream driven buffers. A crafted header can name any
+// size it likes, so every dimension, block count and payload length below is
+// checked against one of these before a buffer is created.
+constexpr uint64_t kMaxBinkFramePayloadBytes = 64ull * 1024ull * 1024ull;
+constexpr size_t kMaxBinkPlaneSamples = 1ull << 26;  // 64 MiB of 8-bit samples
+constexpr size_t kMaxBinkFrameBufferBytes = 256ull * 1024ull * 1024ull;
+
 // LSB-first bit reader. Every read is bounds checked, so a truncated frame
 // stops the block loop instead of walking off the buffer.
 class BitReader {
@@ -276,22 +287,43 @@ struct PlaneGrid {
     std::vector<uint8_t> samples;
 };
 
+// Largest block-grid extent, in pixels, that a plane of `dimension` pixels may
+// legitimately carry once `levels` Haar doublings are undone. Rounding up to a
+// whole 8x8 block plus one spare block for the last partial block keeps real
+// encoders working, while refusing grids that only inflate the allocation:
+// without this a tiny frame could ask for a 1024x1024 block grid (8192x8192
+// pixels) and two wavelet levels on top of it (32768x32768 pixels).
+uint32_t MaxPlaneGridExtent(uint32_t dimension, uint32_t levels) {
+    uint32_t needed = std::max<uint32_t>(dimension, 1u);
+    for (uint32_t i = 0; i < levels; ++i) needed = (needed + 1u) / 2u;
+    const uint32_t blocks = (needed + 7u) / 8u + 1u;
+    return std::min<uint32_t>(blocks, kMaxBinkBlocksPerAxis) * 8u;
+}
+
 // One quantized block grid: DC as a fixed-width signed value, AC coefficients
-// as a zero-run length plus a Huffman-coded magnitude and a sign.
-bool DecodeBlockGrid(BitReader& br, PlaneGrid& grid) {
+// as a zero-run length plus a Huffman-coded magnitude and a sign. `max_width`
+// and `max_height` are the largest grid the calling plane can use, so the
+// transmitted block counts can never size a buffer beyond that plane.
+bool DecodeBlockGrid(BitReader& br, uint32_t max_width, uint32_t max_height, PlaneGrid& grid) {
     uint32_t blocks_x = 0;
     uint32_t blocks_y = 0;
     if (!br.ReadBits(16, blocks_x) || !br.ReadBits(16, blocks_y)) return false;
     if (blocks_x == 0 || blocks_y == 0) return false;
     if (blocks_x > kMaxBinkBlocksPerAxis || blocks_y > kMaxBinkBlocksPerAxis) return false;
 
+    const uint32_t grid_width = blocks_x * 8u;
+    const uint32_t grid_height = blocks_y * 8u;
+    if (grid_width > max_width || grid_height > max_height) return false;
+    const size_t grid_samples = static_cast<size_t>(grid_width) * grid_height;
+    if (grid_samples > kMaxBinkPlaneSamples) return false;
+
     uint32_t quant_scale = 0;
     if (!br.ReadBits(7, quant_scale)) return false;
     if (quant_scale == 0) quant_scale = 1;
 
-    grid.width = blocks_x * 8u;
-    grid.height = blocks_y * 8u;
-    grid.samples.assign(static_cast<size_t>(grid.width) * grid.height, 0);
+    grid.width = grid_width;
+    grid.height = grid_height;
+    grid.samples.assign(grid_samples, 0);
 
     float coeffs[64];
     float pixels[64];
@@ -373,8 +405,9 @@ void HaarReconstructLevel(
     }
 }
 
-// Decodes one plane: a base block grid plus up to two Haar levels on top.
-bool DecodePlane(BitReader& br, PlaneGrid& plane) {
+// Decodes one plane of `plane_w` x `plane_h` pixels: a base block grid plus up
+// to two Haar levels on top.
+bool DecodePlane(BitReader& br, uint32_t plane_w, uint32_t plane_h, PlaneGrid& plane) {
     uint32_t levels = 0;
     if (!br.ReadBits(2, levels)) return false;
     if (levels > 2u) return false;
@@ -389,7 +422,10 @@ bool DecodePlane(BitReader& br, PlaneGrid& plane) {
     }
 
     PlaneGrid current;
-    if (!DecodeBlockGrid(br, current)) return false;
+    if (!DecodeBlockGrid(br, MaxPlaneGridExtent(plane_w, levels), MaxPlaneGridExtent(plane_h, levels),
+                         current)) {
+        return false;
+    }
 
     for (uint32_t level = 0; level < levels; ++level) {
         uint32_t has_details = 0;
@@ -398,9 +434,9 @@ bool DecodePlane(BitReader& br, PlaneGrid& plane) {
         if (has_details) {
             details.resize(3);
             for (auto& d : details) {
-                d.width = current.width;
-                d.height = current.height;
-                if (!DecodeBlockGrid(br, d)) return false;
+                // A detail band must match the low band exactly, so it is
+                // bounded by the grid just decoded instead of by the frame.
+                if (!DecodeBlockGrid(br, current.width, current.height, d)) return false;
                 if (d.width != current.width || d.height != current.height) return false;
             }
         }
@@ -462,13 +498,13 @@ bool DecodeBink2BitstreamFrame(
     PlaneGrid cb;
     PlaneGrid cr;
     PlaneGrid alpha;
-    if (!DecodePlane(br, luma) || !DecodePlane(br, cb) || !DecodePlane(br, cr)) {
-        error = "Bink 2 bitstream plane is truncated";
+    if (!DecodePlane(br, w, h, luma) || !DecodePlane(br, cw, ch, cb) || !DecodePlane(br, cw, ch, cr)) {
+        error = "Bink 2 bitstream plane is malformed or truncated";
         return false;
     }
     const bool has_alpha = (flags & 1u) != 0u;
-    if (has_alpha && !DecodePlane(br, alpha)) {
-        error = "Bink 2 bitstream alpha plane is truncated";
+    if (has_alpha && !DecodePlane(br, w, h, alpha)) {
+        error = "Bink 2 bitstream alpha plane is malformed or truncated";
         return false;
     }
     if (!br.ok()) {
@@ -521,6 +557,18 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
         return FrameResult::kCorrupt;
     }
 
+    // Every payload starts with the four byte tag read below, so a frame range
+    // narrower than the tag cannot describe one. A crafted offset table can
+    // announce a two byte gap between two adjacent entries while the file
+    // still holds a real tag at the start offset; rejecting the range here is
+    // what keeps the tag copy inside the payload allocation.
+    const uint64_t frame_bytes = frame_end - raw_off;
+    if (frame_bytes < kBinkFrameTagBytes) {
+        s.pub.ReadError = 1u;
+        g_last_error = "Bink 2 frame payload is truncated";
+        return FrameResult::kCorrupt;
+    }
+
     std::ifstream file(s.path, std::ios::binary);
     if (!file.is_open()) return FrameResult::kNoFileData;
     file.seekg(static_cast<std::streamoff>(raw_off));
@@ -534,22 +582,37 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
 
     const uint32_t w = s.pub.Width;
     const uint32_t h = s.pub.Height;
-    const size_t y_bytes = static_cast<size_t>(w) * h;
-    const size_t c_bytes = static_cast<size_t>((w + 1u) / 2u) * ((h + 1u) / 2u);
+    const uint64_t y_bytes64 = static_cast<uint64_t>(w) * h;
+    const uint64_t c_bytes64 = static_cast<uint64_t>((w + 1u) / 2u) * ((h + 1u) / 2u);
+    // The widest legacy layout is the `Y42A` triple plus alpha (2 luma + 2
+    // chroma copies); `RGBA` needs four bytes per pixel. Both are checked
+    // against a fixed ceiling so no header can drive an unbounded allocation.
+    if (y_bytes64 * 2ull + c_bytes64 * 2ull > kMaxBinkFrameBufferBytes ||
+        y_bytes64 * 4ull > kMaxBinkFrameBufferBytes) {
+        s.pub.ReadError = 1u;
+        g_last_error = "Bink 2 frame dimensions are implausibly large";
+        return FrameResult::kCorrupt;
+    }
+    const size_t y_bytes = static_cast<size_t>(y_bytes64);
+    const size_t c_bytes = static_cast<size_t>(c_bytes64);
 
     if (std::memcmp(tag, "B2BS", 4) == 0) {
-        const uint64_t payload_bytes = frame_end - raw_off;
-        if (payload_bytes > 64ull * 1024ull * 1024ull) {
+        if (frame_bytes > kMaxBinkFramePayloadBytes) {
             s.pub.ReadError = 1u;
             g_last_error = "Bink 2 bitstream frame payload is implausibly large";
             return FrameResult::kCorrupt;
         }
-        std::vector<uint8_t> payload(static_cast<size_t>(payload_bytes));
-        std::memcpy(payload.data(), tag, 4);
-        file.read(reinterpret_cast<char*>(payload.data() + 4),
-                  static_cast<std::streamsize>(payload.size() - 4u));
-        if (static_cast<size_t>(file.gcount()) != payload.size() - 4u) {
-            payload.resize(4u + static_cast<size_t>(file.gcount()));
+        const size_t payload_size = static_cast<size_t>(frame_bytes);
+        std::vector<uint8_t> payload(payload_size);
+        std::memcpy(payload.data(), tag, kBinkFrameTagBytes);
+        // `frame_bytes >= kBinkFrameTagBytes` was established above, so the
+        // body length can never wrap. Only the bytes actually read are kept.
+        const size_t body_bytes = payload_size - kBinkFrameTagBytes;
+        file.read(reinterpret_cast<char*>(payload.data() + kBinkFrameTagBytes),
+                  static_cast<std::streamsize>(body_bytes));
+        const size_t read_bytes = static_cast<size_t>(file.gcount());
+        if (read_bytes != body_bytes) {
+            payload.resize(kBinkFrameTagBytes + read_bytes);
         }
         std::string error;
         if (!DecodeBink2BitstreamFrame(payload, w, h, s.frame_rgba, error)) {

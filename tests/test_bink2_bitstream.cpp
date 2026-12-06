@@ -238,6 +238,13 @@ void PutLe32(std::vector<uint8_t>& buf, size_t off, uint32_t value) {
     buf[off + 3] = static_cast<uint8_t>((value >> 24) & 0xFFu);
 }
 
+uint32_t GetLe32(const std::vector<uint8_t>& buf, size_t off) {
+    return static_cast<uint32_t>(buf[off + 0]) |
+           (static_cast<uint32_t>(buf[off + 1]) << 8) |
+           (static_cast<uint32_t>(buf[off + 2]) << 16) |
+           (static_cast<uint32_t>(buf[off + 3]) << 24);
+}
+
 struct ContainerSpec {
     uint32_t width = 32;
     uint32_t height = 32;
@@ -290,6 +297,36 @@ std::vector<uint8_t> BuildContainer(const ContainerSpec& spec) {
 void WriteFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+// Writes a one-frame container whose first plane declares `blocks` blocks per
+// axis, then checks that the decoder refuses it before allocating anything for
+// that grid. The frame is deliberately cut off after the block counts so a
+// decoder that accepted the header would walk off the payload.
+int ExpectRefusedGrid(const std::filesystem::path& path, uint32_t width, uint32_t height,
+                      uint32_t levels, uint32_t blocks) {
+    BitWriter bw;
+    bw.PutBits(2, levels);
+    bw.PutBit(1);  // plane present
+    bw.PutBits(16, blocks);
+    bw.PutBits(16, blocks);
+    bw.PutBits(7, 8);
+    std::vector<uint8_t> payload{'B', '2', 'B', 'S', 1u, 0u, 0u, 0u};
+    payload.insert(payload.end(), bw.bytes().begin(), bw.bytes().end());
+
+    ContainerSpec container;
+    container.width = width;
+    container.height = height;
+    container.frames = {payload};
+    WriteFile(path, BuildContainer(container));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), -1);
+    SX_CHECK_EQ(bnk->ReadError, 1u);
+    SX_CHECK(std::string(BinkGetError()).find("malformed") != std::string::npos);
+    BinkClose(bnk);
+    return 0;
 }
 
 // A horizontally graded luma block plane: the left half is dark and the right
@@ -642,6 +679,96 @@ int main() {
         SX_CHECK_EQ(BinkDoFrame(bnk), 0);
         SX_CHECK_EQ(BINKCOPYALL, 0x80000000u);
         BinkClose(bnk);
+    }
+
+    // 10. Regression: a frame whose offset range is only two bytes wide is
+    // refused before the four byte tag is copied into the payload buffer. This
+    // is the AddressSanitizer heap overflow case: the file really holds `B2BS`
+    // at the start offset, but the next table entry caps the range at 2 bytes,
+    // so a 2 byte allocation would receive a 4 byte tag.
+    {
+        g_ctx.flip = false;
+        g_ctx.chroma_scale = 10;
+        g_ctx.detail_scale = 0;
+        FrameSpec spec;
+        spec.y.base = {2, 2, 8, &MakeLuma};
+        spec.cb.base = {2, 2, 8, &MakeCb};
+        spec.cr.base = {2, 2, 8, &MakeCr};
+
+        ContainerSpec container;
+        container.width = 32;
+        container.height = 32;
+        container.frames = {BuildBitstreamFrame(spec), BuildBitstreamFrame(spec)};
+        std::vector<uint8_t> bytes = BuildContainer(container);
+
+        const uint32_t off0 = GetLe32(bytes, 44);
+        const uint32_t off1 = GetLe32(bytes, 48);
+        SX_CHECK(off1 > off0);
+        // Entry 2 is the end of frame 1: place it two bytes past the frame's
+        // own start so the derived payload range is exactly 2 bytes.
+        PutLe32(bytes, 52, (off1 & ~1u) + 2u);
+        SX_CHECK_EQ((GetLe32(bytes, 52) & ~1u) - (off1 & ~1u), 2u);
+        WriteFile(corrupt_path, bytes);
+
+        BINK* bnk = BinkOpen(corrupt_path.string().c_str(), 0);
+        SX_CHECK(bnk != nullptr);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);  // frame 0 has a valid range
+        std::vector<uint8_t> before(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(bnk, before.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+
+        BinkNextFrame(bnk);
+        SX_CHECK_EQ(bnk->FrameNum, 2u);
+        SX_CHECK_EQ(BinkDoFrame(bnk), -1);
+        SX_CHECK_EQ(bnk->ReadError, 1u);
+        SX_CHECK(std::string(BinkGetError()).find("truncated") != std::string::npos);
+
+        // The previous picture survives the rejection untouched, so the bad
+        // offset range corrupted neither the heap nor the frame buffer.
+        std::vector<uint8_t> after(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(bnk, after.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+        SX_CHECK(after == before);
+        BinkClose(bnk);
+
+        std::error_code ec10;
+        fs::remove(corrupt_path, ec10);
+    }
+
+    // 11. A crafted header cannot inflate the decoder allocation: the block
+    // grid is bounded by the plane it feeds, so these are refused before any
+    // pixel, plane or coefficient buffer is created.
+    {
+        // 1024 blocks per axis is 8192x8192 pixels on a 32x32 frame, and two
+        // Haar levels would make it 32768x32768.
+        SX_CHECK_EQ(ExpectRefusedGrid(corrupt_path, 32, 32, 2, 1024), 0);
+        SX_CHECK_EQ(ExpectRefusedGrid(corrupt_path, 32, 32, 0, 1024), 0);
+        // The same grid is refused on a legitimate 7680x7680 frame, whose own
+        // budget is 961 blocks per axis.
+        SX_CHECK_EQ(ExpectRefusedGrid(corrupt_path, 7680, 7680, 0, 1024), 0);
+
+        // A grid that only pads the frame up to whole blocks still decodes, so
+        // the new bound rejects amplification and not ordinary block padding.
+        g_ctx.flip = false;
+        g_ctx.chroma_scale = 10;
+        g_ctx.detail_scale = 0;
+        FrameSpec spec;
+        spec.y.base = {4, 4, 8, &MakeLuma};  // 32x32 luma pixels from 4x4 blocks
+        spec.cb.base = {2, 2, 8, &MakeCb};
+        spec.cr.base = {2, 2, 8, &MakeCr};
+        ContainerSpec container;
+        container.width = 32;
+        container.height = 32;
+        container.frames = {BuildBitstreamFrame(spec)};
+        WriteFile(corrupt_path, BuildContainer(container));
+
+        BINK* bnk = BinkOpen(corrupt_path.string().c_str(), 0);
+        SX_CHECK(bnk != nullptr);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+        SX_CHECK_EQ(bnk->ReadError, 0u);
+        SX_CHECK(BinkGetError()[0] == '\0');
+        BinkClose(bnk);
+
+        std::error_code ec11;
+        fs::remove(corrupt_path, ec11);
     }
 
     std::error_code ec;
