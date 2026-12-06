@@ -35,8 +35,10 @@ struct EmulatorConfig {
     bool enable_shader_heap_ceiling = gpu::kShaderHeapCeilingEnabledByDefault;
     // N7 shader-heap ceiling. The setting, its default, its floor and its
     // headroom fraction are defined once, in blackwall/gpu/shader_heap.h; this
-    // field only carries the values the runner runs with, so a caller that
-    // changes the ceiling does not define a second one.
+    // field only carries the values this run applies, and the switch and the
+    // limit are published from it, so a caller that changes the ceiling does not
+    // define a second one. The floor and the headroom fraction are read by the
+    // runner only: they do not cross to the shim, which takes the header's.
     gpu::ShaderHeapCeiling shader_heap;
     std::string shim_directory;
     // E1 import routing, off by default (PeMapOptions::import_routing).

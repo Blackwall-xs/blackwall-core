@@ -224,11 +224,11 @@ int main(int argc, char** argv) {
             }
         }
         // N7: the shim is a DLL with its own copy of the core library, so the
-        // switch is published in the process environment before the package is
-        // opened: the shim is armed for the run's whole life rather than from
-        // its first pipeline onward.
+        // switch and the limit are published in the process environment before the
+        // package is opened: the shim is armed for the run's whole life, at the
+        // limit this run configured rather than at a second default.
         if (cfg.enable_shader_heap_ceiling) {
-            blackwall::gpu::PublishShaderHeapCeilingSwitch();
+            blackwall::gpu::PublishShaderHeapCeilingSwitch(cfg.shader_heap);
         }
         blackwall::Emulator emu(cfg);
         auto st = emu.BootPackage(argv[2]);

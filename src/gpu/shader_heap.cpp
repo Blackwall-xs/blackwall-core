@@ -47,12 +47,36 @@ std::string RefusalLine(const ShaderHeapAdmission& admission) {
 
 bool ShaderHeapCeilingSwitchIsOn(const char* value) { return value != nullptr && value[0] == '1'; }
 
-void PublishShaderHeapCeilingSwitch() {
+std::uint64_t ShaderHeapLimitFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') {
+        return kDefaultShaderHeapLimitBytes;
+    }
+    // Plain digits only: a limit is a count of bytes, so a sign, a space or a
+    // suffix is not a limit and is treated the same way an absent one is.
+    std::uint64_t limit = 0;
+    for (const char* digit = value; *digit != '\0'; ++digit) {
+        if (*digit < '0' || *digit > '9') {
+            return kDefaultShaderHeapLimitBytes;
+        }
+        const auto value_of_digit = static_cast<std::uint64_t>(*digit - '0');
+        if (limit > (std::numeric_limits<std::uint64_t>::max() - value_of_digit) / 10) {
+            return kDefaultShaderHeapLimitBytes;
+        }
+        limit = limit * 10 + value_of_digit;
+    }
+    return limit == 0 ? kDefaultShaderHeapLimitBytes : limit;
+}
+
+void PublishShaderHeapCeilingSwitch(const ShaderHeapCeiling& ceiling) {
     const std::string name(kShaderHeapCeilingEnvVar);
+    const std::string limit_name(kShaderHeapLimitEnvVar);
+    const std::string limit(std::to_string(ceiling.limit_bytes));
 #if defined(_WIN32)
     _putenv_s(name.c_str(), "1");
+    _putenv_s(limit_name.c_str(), limit.c_str());
 #else
     setenv(name.c_str(), "1", 1);
+    setenv(limit_name.c_str(), limit.c_str(), 1);
 #endif
 }
 

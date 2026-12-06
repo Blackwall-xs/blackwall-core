@@ -62,6 +62,12 @@ inline constexpr bool kShaderHeapCeilingEnabledByDefault = false;
 // unset variable, leaves it off.
 inline constexpr std::string_view kShaderHeapCeilingEnvVar = "BLACKWALL_SHADER_HEAP_CEILING";
 
+// The limit, in bytes, published beside the switch. A run that configures a limit
+// other than the default has to say so across the module boundary too, or the
+// shim would apply the default and call it the configured one. The floor and the
+// headroom fraction stay at the values in this header and do not cross yet.
+inline constexpr std::string_view kShaderHeapLimitEnvVar = "BLACKWALL_SHADER_HEAP_LIMIT_BYTES";
+
 // The environment spelling of the switch, as a value a test can pin.
 //
 // `value` is what the environment holds, or nullptr when it is unset. Only "1"
@@ -69,12 +75,10 @@ inline constexpr std::string_view kShaderHeapCeilingEnvVar = "BLACKWALL_SHADER_H
 // read too; a value that is not "1" is not an error and stays off.
 bool ShaderHeapCeilingSwitchIsOn(const char* value);
 
-// Writes the switch into this process's environment, where a module that cannot
-// see the runner's configuration reads it. The runner calls this once, from
-// `--shader-heap-ceiling`, before the package is opened and before any shim is
-// loaded; nothing else writes it. It exists here rather than in the runner so
-// that the value published and the value read are one pair a test can check.
-void PublishShaderHeapCeilingSwitch();
+// The limit a published value names. A value that is absent, empty, not a plain
+// decimal number or zero is not a limit and leaves the header default in place,
+// because a ceiling of no bytes would refuse every compile.
+std::uint64_t ShaderHeapLimitFromValue(const char* value);
 
 // The ceiling's defaults, in the one place the ceiling is defined.
 //
@@ -107,6 +111,14 @@ struct ShaderHeapCeiling {
     // max(floor, limit + headroom * largest shader built so far).
     std::uint64_t EffectiveLimit(std::uint64_t largest_shader_bytes) const noexcept;
 };
+
+// Writes the switch and the limit into this process's environment, where a module
+// that cannot see the runner's configuration reads them. The runner calls this
+// once, from `--shader-heap-ceiling`, before the package is opened and before any
+// shim is loaded; nothing else writes either variable. It exists here rather than
+// in the runner so that the values published and the values read are one pair a
+// test can check.
+void PublishShaderHeapCeilingSwitch(const ShaderHeapCeiling& ceiling);
 
 // The counters, both all-time and per frame. Bytes are gross: `bytes_built`
 // never goes down, `bytes_freed` counts every byte handed back (a shader
@@ -185,9 +197,11 @@ private:
 // a test keeps a synthetic allocator.
 using ShaderDriverCompile = std::function<Status(std::uint64_t bytecode_bytes)>;
 
-// The compile entry point. Every shader the runner asks the driver to build
-// goes through here, so there is one place the ceiling is checked and one place
-// a refusal is turned into a `Status`.
+// The compile entry point. Both graphics pipeline entry points of the runner's
+// D3D12 shim go through here - `CreateGraphicsPipelineState` on the device proxy
+// and the exported `D3D12XboxCreateGraphicsPipelineState` on a cache miss - so
+// there is one place the ceiling is checked and one place a refusal becomes a
+// `Status`. Compute pipeline creation is not wired to the ceiling yet.
 //
 // A refusal returns StatusCode::ShaderError whose message is the refusal line,
 // and `compile` is not called at all: a refused compile starts nothing.

@@ -273,10 +273,16 @@ bool ShaderHeapCeilingArmed() {
 }
 
 // The ceiling this module's pipelines are measured against: one budget for the
-// process, at the defaults the header defines, built on first use so a run with
-// the switch off never constructs it.
+// process, at the limit the runner published and the header's floor and headroom,
+// built on first use so a run with the switch off never constructs it.
 blackwall::gpu::ShaderHeap& ShimShaderHeap() {
-    static blackwall::gpu::ShaderHeap heap;
+    static blackwall::gpu::ShaderHeap heap([]() {
+        blackwall::gpu::ShaderHeapCeiling ceiling;
+        const std::string limit_name(blackwall::gpu::kShaderHeapLimitEnvVar);
+        ceiling.limit_bytes =
+            blackwall::gpu::ShaderHeapLimitFromValue(std::getenv(limit_name.c_str()));
+        return ceiling;
+    }());
     return heap;
 }
 
@@ -5817,10 +5823,37 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
         pso_desc.SampleDesc.Count = desc->SampleCount ? desc->SampleCount : 1u;
 
-        HRESULT hr = native_dev->CreateGraphicsPipelineState(
-            &pso_desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&entry->native));
-        if (FAILED(hr) || !entry->native) {
-            return static_cast<int32_t>(hr);
+        HRESULT hr = E_FAIL;
+        const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
+            hr = native_dev->CreateGraphicsPipelineState(
+                &pso_desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&entry->native));
+            if (FAILED(hr) || !entry->native) {
+                return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                "CreateGraphicsPipelineState failed");
+            }
+            return blackwall::Status::Ok();
+        };
+        // N7: the second graphics pipeline entry point goes through the same
+        // ceiling, so a cache miss that would cross it is refused before the
+        // driver is asked. A cache hit above adds no bytes and is not measured,
+        // and the pipeline this builds is cached for the device's life, so in this
+        // path the bytes are held rather than handed back.
+        if (ShaderHeapCeilingArmed()) {
+            const std::uint64_t shader_bytes =
+                static_cast<std::uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
+            const blackwall::Status compiled =
+                blackwall::gpu::CompileShader(ShimShaderHeap(), shader_bytes, build);
+            if (!compiled.ok()) {
+                std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
+                return compiled.code == blackwall::StatusCode::ShaderError
+                           ? static_cast<int32_t>(E_OUTOFMEMORY)
+                           : static_cast<int32_t>(hr);
+            }
+        } else {
+            const blackwall::Status built = build(0);
+            if (!built.ok()) {
+                return static_cast<int32_t>(hr);
+            }
         }
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;

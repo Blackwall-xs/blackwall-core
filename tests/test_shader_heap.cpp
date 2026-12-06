@@ -317,34 +317,60 @@ std::string ReadEnvironment(const std::string& name) {
 #endif
 }
 
-// What the runner publishes is what the shim reads. The switch crosses the module
-// boundary as a value in the environment, so the publication and the reading are
-// checked against each other here rather than assumed to agree.
+// What the runner publishes is what the shim reads. The switch and the limit cross
+// the module boundary as values in the environment, so the publication and the
+// reading are checked against each other here rather than assumed to agree - and
+// the limit checked here is not the default, so a publication that ignored it
+// would fail rather than pass by coincidence.
 void PublishedSwitchIsTheOneTheShimReads() {
     const std::string name(kShaderHeapCeilingEnvVar);
-    PublishShaderHeapCeilingSwitch();
+    const std::string limit_name(kShaderHeapLimitEnvVar);
+
+    ShaderHeapCeiling configured;
+    configured.limit_bytes = 48 * kMib;
+    PublishShaderHeapCeilingSwitch(configured);
 
     const std::string published = ReadEnvironment(name);
     SX_REQUIRE(!published.empty());
     SX_REQUIRE(ShaderHeapCeilingSwitchIsOn(published.c_str()));
     SX_REQUIRE(published == "1");
 
-    // The switch is a run-long decision, so a second publication changes nothing.
-    PublishShaderHeapCeilingSwitch();
-    const std::string again = ReadEnvironment(name);
-    SX_REQUIRE(again == "1");
+    const std::string published_limit = ReadEnvironment(limit_name);
+    SX_REQUIRE(published_limit == "50331648");
+    SX_REQUIRE(ShaderHeapLimitFromValue(published_limit.c_str()) == 48 * kMib);
+    SX_REQUIRE(ShaderHeapLimitFromValue(published_limit.c_str()) == configured.limit_bytes);
 
-    std::cout << "[test_shader_heap] published " << name << "=" << published
-              << ", read back as " << (ShaderHeapCeilingSwitchIsOn(again.c_str()) ? "on" : "off")
-              << "\n";
+    // The switch is a run-long decision, so a second publication changes nothing.
+    PublishShaderHeapCeilingSwitch(configured);
+    SX_REQUIRE(ReadEnvironment(name) == "1");
+    SX_REQUIRE(ReadEnvironment(limit_name) == "50331648");
+
+    // A limit that is not a limit leaves the header default in place: a ceiling of
+    // no bytes would refuse every compile, which is a configuration mistake and
+    // not an exhaustion.
+    SX_REQUIRE(ShaderHeapLimitFromValue(nullptr) == kDefaultShaderHeapLimitBytes);
+    SX_REQUIRE(ShaderHeapLimitFromValue("") == kDefaultShaderHeapLimitBytes);
+    SX_REQUIRE(ShaderHeapLimitFromValue("0") == kDefaultShaderHeapLimitBytes);
+    SX_REQUIRE(ShaderHeapLimitFromValue("-1") == kDefaultShaderHeapLimitBytes);
+    SX_REQUIRE(ShaderHeapLimitFromValue(" 64") == kDefaultShaderHeapLimitBytes);
+    SX_REQUIRE(ShaderHeapLimitFromValue("64MiB") == kDefaultShaderHeapLimitBytes);
+    SX_REQUIRE(ShaderHeapLimitFromValue("67108864") == 64 * kMib);
+
+    std::cout << "[test_shader_heap] published " << name << "=" << published << ", "
+              << limit_name << "=" << published_limit << " (read back as "
+              << ShaderHeapLimitFromValue(ReadEnvironment(limit_name).c_str()) << " bytes)\n";
 
     // Leave nothing behind for anything else in this process.
 #if defined(_WIN32)
     _putenv_s(name.c_str(), "");
+    _putenv_s(limit_name.c_str(), "");
 #else
     unsetenv(name.c_str());
+    unsetenv(limit_name.c_str());
 #endif
     SX_REQUIRE(!ShaderHeapCeilingSwitchIsOn(ReadEnvironment(name).c_str()));
+    SX_REQUIRE(ShaderHeapLimitFromValue(ReadEnvironment(limit_name).c_str()) ==
+               kDefaultShaderHeapLimitBytes);
 }
 
 // The shape the shim gives one graphics pipeline: the bytes of the stages it
