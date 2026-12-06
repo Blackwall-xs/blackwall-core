@@ -13,12 +13,14 @@ add_library(blackwall_core STATIC
     src/loader/game_config.cpp
     src/loader/pe_loader.cpp
     src/loader/pe_mapper.cpp
+    src/loader/import_router.cpp
     src/loader/guest_modules.cpp
     src/loader/stub_thunk.cpp
     src/loader/package_vfs.cpp
     src/loader/xvd_container.cpp
     src/loader/console_insn.cpp
     src/kernel/xmemory.cpp
+    src/kernel/xmem_mapping.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/d3d12_backend.cpp
@@ -317,8 +319,10 @@ function(blackwall_add_test name src)
 endfunction()
 
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
+blackwall_add_test(test_version tests/test_version.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
 add_dependencies(test_pe_loader hello_scarlett rt_showcase)
+blackwall_add_test(test_import_router tests/test_import_router.cpp)
 
 if(WIN32)
     blackwall_add_test(test_inproc_loader tests/test_inproc_loader.cpp)
@@ -327,6 +331,7 @@ if(WIN32)
 endif()
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
+blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
 blackwall_add_test(test_query_api_impl tests/test_query_api_impl.cpp)

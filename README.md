@@ -78,6 +78,12 @@ Testing against legally obtained, unencrypted commercial Xbox Series X|S (`Scarl
 
 See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-6/Blackwall-private`.
 
+## Language
+
+Blackwall's core is C++20 by default (ADR 0001, `C++ core language`), adapted
+from the ScarlettX base. Any per-component language exception requires a
+measurement (see ADR 0001).
+
 ## Building & Running Tests
 
 Requirements on Windows (x86-64):
