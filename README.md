@@ -110,31 +110,31 @@ GitHub account a maintainer has invited.
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `79.8%` (386 of 484 tracked shim and API items across Tier 1–3 milestones) · **Exports:** `370` · **Tests:** `40/40` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `80.6%` (390 of 484 tracked shim and API items across Tier 1–3 milestones) · **Exports:** `374` · **Tests:** `40/40` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, offline XBL3.0 tokens/signatures, privileges, UI/deferrals |
 | **PE64 Loader, Auto-Stubs & Zen 2 VEH** | `Core` | `7 of 7` | `100%` | PE32+ mapping, DIR64/HIGHLOW relocs, guest TLS, named/ordinal IAT, API-sets, x64 auto-stubs, Zen 2 VEH handling for the instructions Intel CPUs lack (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ) |
 | **XTaskQueue & XAsync** | `xgameruntime` | `23 of 24` | `96%` | 15 XTaskQueue + 8 XAsync exports (manual/threadpool/delayed/monitors/cancel) |
+| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `60 of 64` | `94%` | 59 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; exercised by the synthetic packages only, so many AAA Xbox slots remain |
 | **Input (GameInput)** | `Input` | `15 of 16` | `94%` | 15 exports; virtual Xbox Series controller & keyboard, reading history (Current/Next/Previous), state injection, XInput controller & rumble forwarding |
 | **XMem, Physical Pages & Threading** | `xgameruntime` | `26 of 28` | `93%` | 26 exports (xgameruntime + xmem.dll); hooks, MEM_GRAPHICS, 64 KB/4 MB physical-virtual aliasing, 64 KiB physical page table & scatter map, VirtualQuery, WorkingSet, TransferMemory |
 | **XSystem, Lifecycle & QueryApiImpl** | `xgameruntime` | `22 of 24` | `92%` | 22 exports (incl. InitializeApiImplEx2 & app-state notifications) + 14 QueryApiImpl runtime areas (XAsync, XNetworking, XGame, XSystem, XUser, XGameSave, XPackage, XStore, XGameUI, XPersistentLocalStorage, XDisplay, XSpeech) |
 | **XGameSave (persistent)** | `xgameruntime` | `27 of 30` | `90%` | 27 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
 | **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `43 of 48` | `90%` | 43 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough & silent fallback, 2048-byte XMA2 MDCT decoder (effect-chain passthrough not yet wired) |
-| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `56 of 64` | `88%` | 55 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; exercised by the synthetic packages only, so many AAA Xbox slots remain |
 | **Networking (HTTP / XCurl — Offline)** | `Networking` | `38 of 44` | `86%` | 19 libHttpClient.GDK + 19 XCurl exports; deterministic offline mock registry, async callbacks, headers (live TLS/HTTP sockets not yet wired) |
 | **DirectStorage & XVD** | `Storage` | `24 of 28` | `86%` | 23 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), basic BCPack & SXCR (full rANS BCPack & streaming page-fault tracking remain) |
 | **DXR / XboxBvhBuilder** | `Graphics` | `20 of 24` | `83%` | 8 C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query + software BVH fallback (GPU rehydration/batched builds remain) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `22 of 36` | `61%` | 12 Bink2Scarlett + 10 FidelityFX exports; KB2 Y420/Y42A/YRLE->RGBA8 & CPU+GPU D3D12 compute FSR EASU+RCAS (full Bink 2.2 DCT/wavelet & FSR 2/3 temporal remain) |
-| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `12 of 24` | `50%` | Stages 1–5B + Batches 1A–1G: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), **243 of the 468 GFX10 opcodes the tracker counts** (batch list in `docs/TIER3_PROGRESS.md`) |
+| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `12 of 24` | `50%` | Stages 1–5B + Batches 1A–1G: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 243 of the 468 GFX10 opcodes the tracker counts (batch list in `docs/TIER3_PROGRESS.md`) |
 | **Retail XVC/XVD Crypto** | `Storage` | `4 of 12` | `33%` | AES-128-CBC 4 KB page decryption (SetContentKey) & SHA-256 verification for caller-supplied CIKs (retail key/license acquisition is intentionally out of scope) |
 | **Live Xbox Services (XSAPI / WinRT)** | `Platform` | `6 of 20` | `30%` | 21 offline shim exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); no live Xbox Live auth, matchmaking, or full WinRT activation factories |
 | **Vulkan / Cross-Platform Backend** | `Graphics` | `6 of 20` | `30%` | Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, VkDevice/queue/buffer round-trip, d3d12_xs dispatch bridge (full D3D12.X->Vulkan raster/compute/swapchain renderer not yet wired) |
 
 > **Tier 3 In Progress:** Full RDNA2 opcode coverage (243 of the 468 GFX10 opcodes the tracker counts; the remaining batch list is in `docs/TIER3_PROGRESS.md`), end-to-end Vulkan raster/compute rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA `d3d12_xs` slots. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.
 
-_This section is maintained by hand until `tools/generate_status.py` is rewritten to stop emitting the older coverage claims. The numbers count shim and API items covered by the test suite, and the test count is the last `ctest` run of a Release build tree._
+_Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; the coverage counts shim and API items, and the test numbers are read from that tree's last `ctest` run._
 <!-- BLACKWALL_STATUS_END -->
 
 ## Architecture Overview
