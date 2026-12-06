@@ -95,6 +95,7 @@ add_library(blackwall_core STATIC
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
+    src/runtime/readiness_gate.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -420,6 +421,12 @@ endif()
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
+
+# N6 readiness gate: the synthetic pipeline test drives the gate on its own
+# clock, so boot-to-ready is measured without a title and without sleeping.
+blackwall_add_test(test_readiness_gate tests/test_readiness_gate.cpp)
+blackwall_enable_warnings(test_readiness_gate)
+blackwall_enable_warnings_for_source(src/runtime/readiness_gate.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
 # tree on purpose; see the Warnings section at the top of this file.

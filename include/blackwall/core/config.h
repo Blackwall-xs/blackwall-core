@@ -23,6 +23,10 @@ struct EmulatorConfig {
     // N4 mapping engine switch (--xmem-mapping). Off by default: with the
     // switch off the runner does not build the engine and nothing in it runs.
     bool enable_xmem_mapping = false;
+    // N6 pipeline readiness gate switch (--readiness-gate). Off by default
+    // until the state machine is stable: with the switch off no gate is built,
+    // input is never held or refused, and nothing is logged.
+    bool enable_readiness_gate = false;
     uint32_t render_width = 320;
     uint32_t render_height = 240;
     uint32_t max_frames = 0;  // 0 = unlimited / controlled by guest

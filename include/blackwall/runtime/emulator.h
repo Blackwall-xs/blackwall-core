@@ -12,6 +12,7 @@
 #include "blackwall/loader/game_config.h"
 #include "blackwall/loader/package_vfs.h"
 #include "blackwall/loader/pe_loader.h"
+#include "blackwall/runtime/readiness_gate.h"
 
 namespace blackwall {
 
@@ -33,10 +34,23 @@ public:
     // exists in the process.
     const XMemRuntime* XMem() const noexcept { return xmem_.get(); }
 
+    // N6: the pipeline readiness gate, only built when
+    // EmulatorConfig::enable_readiness_gate is set (--readiness-gate). V4 reads
+    // the state and the counters from here; there is no second copy of either.
+    // Null while the switch is off.
+    const ReadinessGate* Readiness() const noexcept { return readiness_.get(); }
+
+    // The same gate for the code that builds the pipeline (N3/V1): it drives
+    // cold -> compiling -> ready, or faulted with the subsystem that failed.
+    // Input is offered through this gate and nowhere else. Null while the
+    // switch is off.
+    ReadinessGate* Readiness() noexcept { return readiness_.get(); }
+
 private:
     EmulatorConfig config_;
     DllRedirectionTable redirects_;
     std::unique_ptr<XMemRuntime> xmem_;
+    std::unique_ptr<ReadinessGate> readiness_;
 };
 
 }  // namespace blackwall
