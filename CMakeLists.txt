@@ -72,6 +72,7 @@ add_library(blackwall_core STATIC
     src/loader/console_insn.cpp
     src/kernel/xmemory.cpp
     src/kernel/xmem_mapping.cpp
+    src/kernel/xmem_existing_heaps.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/d3d12_backend.cpp
@@ -417,6 +418,7 @@ endif()
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
+blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
 # tree on purpose; see the Warnings section at the top of this file.
