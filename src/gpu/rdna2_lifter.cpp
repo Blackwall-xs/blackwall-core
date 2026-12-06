@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
 
 namespace blackwall::rdna2 {
@@ -216,6 +217,13 @@ Status LiftRdna2ToDxil(
         program.wave64,
         program.vgprs,
         ir);
+    if (!st.ok()) return st;
+
+    // The structuring comes before any lowering: it names the order the blocks
+    // are emitted in and refuses a graph the lowering could not follow, so a
+    // caller sees a stated reason instead of a module the validator rejects.
+    ControlFlow control_flow;
+    st = AnalyzeControlFlow(ir, control_flow);
     if (!st.ok()) return st;
 
     dxil::BitcodeModule mod;
@@ -807,8 +815,6 @@ Status LiftRdna2ToDxil(
         regs.push_back(reg);
         return static_cast<uint32_t>(regs.size() - 1u);
     };
-    dxil::V exec_pred = mod.Bool(true);
-
     std::vector<size_t> dxil_blocks;
     dxil_blocks.reserve(ir.blocks.size());
     for (size_t i = 0; i < ir.blocks.size(); ++i) {
@@ -820,7 +826,13 @@ Status LiftRdna2ToDxil(
         if (reg.kind == Reg::Kind::Scc) {
             val_map[ssa_val] = mod.Bool(false);
         } else {
-            val_map[ssa_val] = mod.I32(0);
+            // A wave starts with every lane of it enabled, so the execution
+            // mask's own dwords start set rather than clear: the compare or
+            // save form that opens an if region narrows them.
+            const bool exec_dword =
+                reg.kind == Reg::Kind::S &&
+                (reg.index == kOperandExec || reg.index == kOperandExec + 1u);
+            val_map[ssa_val] = mod.I32(exec_dword ? 0xFFFFFFFFu : 0u);
         }
     }
 
@@ -1612,6 +1624,99 @@ Status LiftRdna2ToDxil(
                 val_map[sv] = cond_i1;
             }
         }
+    };
+
+    // --- Execution-mask data flow ------------------------------------------
+
+    // How a `saveexec` form combines the mask it found with the mask it was
+    // given: the ISA's `s_<and|or|xor>[_n1|_n2|n]_saveexec_b32/64` family,
+    // where `n1` complements the source, `n2` complements the saved mask and a
+    // leading `n` complements the result.
+    struct SaveMaskForm {
+        dxil::Bin op = dxil::Bin::And;
+        bool not_source = false;
+        bool not_saved = false;
+        bool not_result = false;
+    };
+    auto save_mask_form = [](std::string_view name) -> SaveMaskForm {
+        static constexpr struct {
+            const char* stem;
+            SaveMaskForm form;
+        } kForms[] = {
+            {"and", {dxil::Bin::And, false, false, false}},
+            {"andn1", {dxil::Bin::And, true, false, false}},
+            {"andn2", {dxil::Bin::And, false, true, false}},
+            {"or", {dxil::Bin::Or, false, false, false}},
+            {"orn1", {dxil::Bin::Or, true, false, false}},
+            {"orn2", {dxil::Bin::Or, false, true, false}},
+            {"xor", {dxil::Bin::Xor, false, false, false}},
+            {"nand", {dxil::Bin::And, false, false, true}},
+            {"nor", {dxil::Bin::Or, false, false, true}},
+            {"xnor", {dxil::Bin::Xor, false, false, true}},
+        };
+        const size_t end = name.find("saveexec");
+        if (end == std::string_view::npos || end < 3u) return SaveMaskForm{};
+        const std::string_view stem = name.substr(2, end - 3u);
+        for (const auto& form : kForms) {
+            if (stem == form.stem) return form.form;
+        }
+        return SaveMaskForm{};
+    };
+
+    auto not_bits = [&](size_t b, dxil::V v) -> dxil::V {
+        return mod.EmitBin(b, dxil::Bin::Xor, v, mod.I32(0xFFFFFFFFu));
+    };
+
+    // A mask register's dwords as one predicate: true while a bit of them is
+    // set, i.e. while a lane is active somewhere in the wave.  The value is the
+    // one the instruction reads, so the mask a branch tests is the one that
+    // reaches it — through a saved copy, a restore and a loop's back edge
+    // alike — rather than one mask kept for the whole program.
+    auto mask_active = [&](size_t b, const IrInst& inst, uint8_t first, uint8_t dwords)
+        -> std::optional<dxil::V> {
+        std::optional<dxil::V> any;
+        for (uint8_t k = 0; k < dwords; ++k) {
+            const Reg reg = Reg::S(static_cast<uint8_t>(first + k));
+            for (const auto& [read_reg, read_value] : inst.reads) {
+                if (read_reg != reg) continue;
+                const dxil::V set =
+                    mod.EmitCmp(b, dxil::pred::kNe, get_val(read_value, i32_t), mod.I32(0));
+                any = any.has_value() ? mod.EmitBin(b, dxil::Bin::Or, *any, set) : set;
+                break;
+            }
+        }
+        return any;
+    };
+    const uint8_t mask_dwords = program.wave64 ? 2u : 1u;
+    // Whether any lane of the wave is enabled where `inst` stands.
+    auto exec_active = [&](size_t b, const IrInst& inst) -> dxil::V {
+        return mask_active(b, inst, kOperandExec, mask_dwords).value_or(mod.Bool(true));
+    };
+    // Narrows the execution mask `mask` into the mask dwords the instruction
+    // writes, and answers whether a lane is left enabled — what the branch a
+    // compiler puts after a save form tests.  A mask a compare writes is the
+    // same all-ones or zero word its scalar form would put in a register.
+    auto write_exec_mask = [&](size_t b, const IrInst& inst, dxil::V mask,
+                               const SaveMaskForm& form) -> dxil::V {
+        std::optional<dxil::V> any;
+        for (const auto& [reg, value] : inst.writes) {
+            if (reg.kind != Reg::Kind::S) continue;
+            if (reg.index != kOperandExec && reg.index != kOperandExec + 1u) continue;
+            dxil::V saved = mod.I32(0xFFFFFFFFu);  // no recorded read: every lane was on
+            for (const auto& [read_reg, read_value] : inst.reads) {
+                if (read_reg != reg) continue;
+                saved = get_val(read_value, i32_t);
+                break;
+            }
+            const dxil::V left = form.not_saved ? not_bits(b, saved) : saved;
+            const dxil::V right = form.not_source ? not_bits(b, mask) : mask;
+            dxil::V next = mod.EmitBin(b, form.op, left, right);
+            if (form.not_result) next = not_bits(b, next);
+            val_map[value] = next;
+            const dxil::V set = mod.EmitCmp(b, dxil::pred::kNe, next, mod.I32(0));
+            any = any.has_value() ? mod.EmitBin(b, dxil::Bin::Or, *any, set) : set;
+        }
+        return any.value_or(mod.Bool(true));
     };
 
     // --- Batch 1F: LDS float minimum and maximum ---------------------------
@@ -2412,7 +2517,10 @@ Status LiftRdna2ToDxil(
         return mod.EmitBin(e, dxil::Bin::Add, base, lane);
     };
 
-    for (size_t b = 0; b < ir.blocks.size(); ++b) {
+    // Every block once, in the structuring's order: a block follows the blocks
+    // that dominate it, so each one is lowered after the values its
+    // predecessors leave behind.
+    for (size_t b : control_flow.order) {
         const size_t db = dxil_blocks[b];
         cur = db;
         const auto& block = ir.blocks[b];
@@ -2695,11 +2803,15 @@ Status LiftRdna2ToDxil(
                     const dxil::V low = mod.EmitCmp(cur, dxil::pred::kNe, a, mod.I32(0));
                     assign_first_write(inst, mod.EmitSelect(cur, low, fa, hi));
                 } else if (name.find("saveexec") != std::string_view::npos && !sop->src.empty()) {
+                    // The form saves the mask it found into its destination and
+                    // leaves the narrowed mask in EXEC, so a branch after it
+                    // tests that narrowed mask and a restore puts the outer one
+                    // back.
                     const dxil::V mask = read_op(cur, inst, sop->src[0]);
-                    const dxil::V nonzero = mod.EmitCmp(cur, dxil::pred::kNe, mask, mod.I32(0));
-                    exec_pred = mod.EmitBin(cur, dxil::Bin::And, exec_pred, nonzero);
                     assign_first_write(inst, mask);
-                    assign_scc_write(inst, exec_pred);
+                    const dxil::V active =
+                        write_exec_mask(cur, inst, mask, save_mask_form(name));
+                    assign_scc_write(inst, active);
                 } else {
                     for (const auto& [r, sv] : inst.writes) {
                         val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
@@ -3716,23 +3828,23 @@ Status LiftRdna2ToDxil(
                         // A 64-bit compare writes a register pair, so both of its
                         // dwords take the mask.
                         if (name.rfind("v_cmpx_", 0) == 0) {
-                            exec_pred = mod.EmitBin(cur, dxil::Bin::And, exec_pred, cond);
-                        }
-                        for (const auto& [r, sv] : inst.writes) {
-                            val_map[sv] = mask;
+                            write_exec_mask(cur, inst, mask, SaveMaskForm{});
+                        } else {
+                            for (const auto& [r, sv] : inst.writes) {
+                                val_map[sv] = mask;
+                            }
                         }
                     } else if (name.rfind("v_cmpx_", 0) == 0) {
                         // `v_cmpx_*` writes the execution mask: the lanes the
                         // compare passes keep running, and the branch on
-                        // `exec` that follows sees that.  `EXEC`'s dwords take
-                        // the same all-ones-or-zero mask `v_cmp` puts in a
-                        // scalar register.
-                        exec_pred = mod.EmitBin(cur, dxil::Bin::And, exec_pred, cond);
+                        // `exec` that follows sees that.  The compare narrows
+                        // the mask that reaches it, so an if inside an if
+                        // keeps the outer lanes.
+                        write_exec_mask(cur, inst, mask, SaveMaskForm{});
+                    } else {
                         for (const auto& [r, sv] : inst.writes) {
                             val_map[sv] = mask;
                         }
-                    } else {
-                        assign_first_write(inst, mask);
                     }
                 } else if (name == "v_readfirstlane_b32" && !valu->src.empty()) {
                     assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), read_op(cur, inst, valu->src[0])}));
@@ -3981,8 +4093,15 @@ Status LiftRdna2ToDxil(
                 const std::string_view nm =
                     last.machine.name ? std::string_view(last.machine.name) : std::string_view{};
                 if (nm == "s_cbranch_execz" || nm == "s_cbranch_execnz") {
-                    cond = exec_pred;
+                    cond = exec_active(cur, last);
                     invert = (nm == "s_cbranch_execz");
+                } else if (nm == "s_cbranch_vccz" || nm == "s_cbranch_vccnz") {
+                    // `vcc` holds a compare's outcome across the wave: a lane
+                    // of it set means the compare held somewhere, and a zero
+                    // pair means it held nowhere.
+                    cond = mask_active(cur, last, kOperandVcc, mask_dwords)
+                               .value_or(mod.Bool(false));
+                    invert = (nm == "s_cbranch_vccz");
                 } else {
                     if (nm == "s_cbranch_scc0") invert = true;
                     for (const auto& [r, sv] : last.reads) {

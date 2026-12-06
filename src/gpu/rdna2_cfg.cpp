@@ -1,0 +1,387 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "blackwall/gpu/rdna2_cfg.h"
+
+#include <algorithm>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace blackwall::rdna2 {
+
+namespace {
+
+/// The blocks `block` can go on to, in the order its exit names them.
+void AppendSuccessors(const IrBlock& block, std::vector<size_t>& out_successors) {
+    switch (block.exit.kind) {
+        case Exit::Kind::Jump:
+            out_successors.push_back(block.exit.taken);
+            break;
+        case Exit::Kind::Branch:
+            out_successors.push_back(block.exit.taken);
+            out_successors.push_back(block.exit.not_taken);
+            break;
+        case Exit::Kind::End:
+        case Exit::Kind::Indirect:
+            break;
+    }
+}
+
+std::vector<std::vector<size_t>> BuildPredecessors(const std::vector<IrBlock>& blocks) {
+    std::vector<std::vector<size_t>> preds(blocks.size());
+    std::vector<size_t> successors;
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        successors.clear();
+        AppendSuccessors(blocks[b], successors);
+        for (size_t s : successors) {
+            if (s < blocks.size()) preds[s].push_back(b);
+        }
+    }
+    // A block that branches to the same successor twice names it once, and the
+    // list is sorted so a later pass walks it in the same order every run.
+    for (auto& list : preds) {
+        std::sort(list.begin(), list.end());
+        list.erase(std::unique(list.begin(), list.end()), list.end());
+    }
+    return preds;
+}
+
+/// Reverse postorder from the entry block: each block after every block that
+/// dominates it.  A block nothing reaches is not in the result.
+std::vector<size_t> ReversePostorder(const std::vector<IrBlock>& blocks) {
+    std::vector<size_t> postorder;
+    if (blocks.empty()) return postorder;
+    postorder.reserve(blocks.size());
+
+    // 0 not visited, 1 on the stack, 2 finished.
+    std::vector<uint8_t> state(blocks.size(), 0);
+    struct Frame {
+        size_t block;
+        size_t next_successor;
+    };
+    std::vector<Frame> stack;
+    std::vector<size_t> successors;
+    state[0] = 1;
+    stack.push_back({0, 0});
+    while (!stack.empty()) {
+        const size_t block = stack.back().block;
+        successors.clear();
+        AppendSuccessors(blocks[block], successors);
+        bool descended = false;
+        while (stack.back().next_successor < successors.size()) {
+            const size_t s = successors[stack.back().next_successor++];
+            if (s >= blocks.size() || state[s] != 0) continue;
+            state[s] = 1;
+            stack.push_back({s, 0});
+            descended = true;
+            break;
+        }
+        if (descended) continue;
+        postorder.push_back(block);
+        state[block] = 2;
+        stack.pop_back();
+    }
+    std::reverse(postorder.begin(), postorder.end());
+    return postorder;
+}
+
+/// Whether `a` dominates `b` on the dominator tree `dominator` describes.
+bool Dominates(const std::vector<size_t>& dominator, size_t a, size_t b) {
+    size_t block = b;
+    for (size_t step = 0; step <= dominator.size(); ++step) {
+        if (block == a) return true;
+        if (block == kNoBlock) return false;
+        const size_t next = dominator[block];
+        if (next == block) return false;  // reached the root without meeting `a`
+        block = next;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool LoopRegion::Contains(size_t block) const {
+    return std::binary_search(blocks.begin(), blocks.end(), block);
+}
+
+const LoopRegion* ControlFlow::InnermostLoop(size_t block) const {
+    const LoopRegion* innermost = nullptr;
+    for (const auto& loop : loops) {
+        if (!loop.Contains(block)) continue;
+        if (innermost == nullptr || loop.depth > innermost->depth) innermost = &loop;
+    }
+    return innermost;
+}
+
+bool ControlFlow::Nests(const LoopRegion& inner, const LoopRegion& outer) const {
+    return &inner != &outer && outer.Contains(inner.header);
+}
+
+Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flow) {
+    out_control_flow = ControlFlow{};
+    const std::vector<IrBlock>& blocks = program.blocks;
+    out_control_flow.dominator.assign(blocks.size(), kNoBlock);
+    out_control_flow.depth.assign(blocks.size(), 0);
+    if (blocks.empty()) {
+        return Status::Error(StatusCode::ShaderError, "Shader program has no basic blocks");
+    }
+
+    // A branch to a block the program does not have cannot be lowered, and an
+    // indirect branch leaves the graph the structuring knows.
+    std::vector<size_t> successors;
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        if (blocks[b].exit.kind == Exit::Kind::Indirect) {
+            return Status::Error(
+                StatusCode::UnsupportedFormat,
+                "Shader block " + std::to_string(blocks[b].offset) +
+                    " leaves through an indirect branch (s_setpc_b64), which the lifter "
+                    "does not follow");
+        }
+        successors.clear();
+        AppendSuccessors(blocks[b], successors);
+        for (size_t s : successors) {
+            if (s >= blocks.size()) {
+                return Status::Error(StatusCode::ShaderError,
+                                     "Shader block " + std::to_string(b) +
+                                         " branches to a block the program does not have");
+            }
+        }
+    }
+
+    const std::vector<size_t> reachable_order = ReversePostorder(blocks);
+    std::vector<size_t> index(blocks.size(), kNoBlock);
+    for (size_t i = 0; i < reachable_order.size(); ++i) index[reachable_order[i]] = i;
+    // Reverse postorder, with any block nothing reaches kept at the end so
+    // that every block of the program has a place in the emission order.
+    out_control_flow.order = reachable_order;
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        if (index[b] == kNoBlock) out_control_flow.order.push_back(b);
+    }
+
+    const std::vector<std::vector<size_t>> preds = BuildPredecessors(blocks);
+
+    // Immediate dominators: the Cooper/Harvey/Kennedy walk over the reverse
+    // postorder, which settles in a pass or two on a shader's graph.
+    std::vector<size_t>& dominator = out_control_flow.dominator;
+    const size_t entry = reachable_order.empty() ? kNoBlock : reachable_order[0];
+    if (entry == kNoBlock) return Status::Ok();
+    dominator[entry] = entry;
+    auto intersect = [&](size_t a, size_t b) {
+        while (a != b) {
+            while (a != kNoBlock && index[a] > index[b]) a = dominator[a];
+            while (b != kNoBlock && index[b] > index[a]) b = dominator[b];
+            if (a == kNoBlock || b == kNoBlock) return kNoBlock;
+        }
+        return a;
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t b : reachable_order) {
+            if (b == entry) continue;
+            size_t candidate = kNoBlock;
+            for (size_t p : preds[b]) {
+                // An unreachable predecessor carries no path, and a
+                // predecessor whose own dominator is not settled yet cannot
+                // take part in the intersection.
+                if (index[p] == kNoBlock || dominator[p] == kNoBlock) continue;
+                candidate = (candidate == kNoBlock) ? p : intersect(candidate, p);
+            }
+            if (candidate != kNoBlock && dominator[b] != candidate) {
+                dominator[b] = candidate;
+                changed = true;
+            }
+        }
+    }
+
+    // Reducibility, by Tarjan's characterisation: every strongly connected
+    // component of a reducible flow graph has exactly one entry — one block
+    // that the program's entry, or a block outside the component, jumps into.
+    // A component with two entries is a loop reached two ways, which the
+    // dominance-based natural loops below cannot describe faithfully.
+    std::vector<size_t> scc_of(blocks.size(), kNoBlock);
+    size_t scc_count = 0;
+    {
+        std::vector<size_t> number(blocks.size(), kNoBlock);
+        std::vector<size_t> low(blocks.size(), 0);
+        std::vector<uint8_t> on_stack(blocks.size(), 0);
+        std::vector<size_t> component_stack;
+        struct Frame {
+            size_t block;
+            size_t next_successor;
+        };
+        std::vector<Frame> frames;
+        std::vector<size_t> succ;
+        size_t next_number = 0;
+        for (size_t root = 0; root < blocks.size(); ++root) {
+            if (number[root] != kNoBlock) continue;
+            number[root] = low[root] = next_number++;
+            component_stack.push_back(root);
+            on_stack[root] = 1;
+            frames.push_back({root, 0});
+            while (!frames.empty()) {
+                const size_t block = frames.back().block;
+                succ.clear();
+                AppendSuccessors(blocks[block], succ);
+                if (frames.back().next_successor < succ.size()) {
+                    const size_t next = succ[frames.back().next_successor++];
+                    if (number[next] == kNoBlock) {
+                        number[next] = low[next] = next_number++;
+                        component_stack.push_back(next);
+                        on_stack[next] = 1;
+                        frames.push_back({next, 0});
+                    } else if (on_stack[next] != 0) {
+                        low[block] = std::min(low[block], number[next]);
+                    }
+                    continue;
+                }
+                if (low[block] == number[block]) {
+                    for (;;) {
+                        const size_t member = component_stack.back();
+                        component_stack.pop_back();
+                        on_stack[member] = 0;
+                        scc_of[member] = scc_count;
+                        if (member == block) break;
+                    }
+                    ++scc_count;
+                }
+                frames.pop_back();
+                if (!frames.empty()) {
+                    low[frames.back().block] = std::min(low[frames.back().block], low[block]);
+                }
+            }
+        }
+    }
+    {
+        std::vector<size_t> entries(scc_count, 0);
+        std::vector<size_t> first_entry(scc_count, kNoBlock);
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            bool is_entry = (b == entry);
+            for (size_t p : preds[b]) {
+                if (scc_of[p] != scc_of[b]) is_entry = true;
+            }
+            if (!is_entry) continue;
+            const size_t component = scc_of[b];
+            ++entries[component];
+            if (first_entry[component] == kNoBlock) first_entry[component] = b;
+        }
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            if (entries[scc_of[b]] < 2u) continue;
+            const size_t first = first_entry[scc_of[b]];
+            return Status::Error(
+                StatusCode::UnsupportedFormat,
+                "Shader control flow is irreducible: the loop that holds block " +
+                    std::to_string(first) + " (offset " +
+                    std::to_string(blocks[first].offset) +
+                    ") is entered from more than one block");
+        }
+    }
+
+    // Natural loops: one body per header, covering every latch that returns to
+    // it.  The body is everything the latches reach over predecessors without
+    // passing the header.
+    std::vector<size_t> headers;
+    std::vector<std::vector<size_t>> header_latches;
+    for (size_t b : reachable_order) {
+        std::vector<size_t> succ;
+        AppendSuccessors(blocks[b], succ);
+        std::sort(succ.begin(), succ.end());
+        succ.erase(std::unique(succ.begin(), succ.end()), succ.end());
+        for (size_t s : succ) {
+            if (s != b && !Dominates(dominator, s, b)) continue;  // a forward edge, not a back edge
+            auto it = std::find(headers.begin(), headers.end(), s);
+            if (it == headers.end()) {
+                headers.push_back(s);
+                header_latches.push_back({b});
+            } else {
+                header_latches[static_cast<size_t>(it - headers.begin())].push_back(b);
+            }
+        }
+    }
+
+    std::vector<bool> in_body(blocks.size(), false);
+    for (size_t h = 0; h < headers.size(); ++h) {
+        LoopRegion loop;
+        loop.header = headers[h];
+        loop.latches = header_latches[h];
+        std::sort(loop.latches.begin(), loop.latches.end());
+
+        in_body.assign(blocks.size(), false);
+        in_body[loop.header] = true;
+        loop.blocks.push_back(loop.header);
+        std::vector<size_t> work = loop.latches;
+        while (!work.empty()) {
+            const size_t block = work.back();
+            work.pop_back();
+            if (in_body[block]) continue;
+            in_body[block] = true;
+            loop.blocks.push_back(block);
+            for (size_t p : preds[block]) {
+                if (!in_body[p]) work.push_back(p);
+            }
+        }
+        std::sort(loop.blocks.begin(), loop.blocks.end());
+
+        for (size_t block : loop.blocks) {
+            std::vector<size_t> succ;
+            AppendSuccessors(blocks[block], succ);
+            for (size_t s : succ) {
+                if (in_body[s]) continue;
+                if (std::find(loop.exits.begin(), loop.exits.end(), block) == loop.exits.end()) {
+                    loop.exits.push_back(block);
+                }
+            }
+        }
+        std::sort(loop.exits.begin(), loop.exits.end());
+
+        std::vector<size_t> outside;
+        for (size_t p : preds[loop.header]) {
+            if (!in_body[p]) outside.push_back(p);
+        }
+        if (outside.size() == 1u) loop.preheader = outside[0];
+
+        out_control_flow.loops.push_back(std::move(loop));
+    }
+
+    // The loops by header, the way the emission order meets them.
+    std::sort(out_control_flow.loops.begin(), out_control_flow.loops.end(),
+              [&](const LoopRegion& a, const LoopRegion& b) {
+                  return index[a.header] < index[b.header];
+              });
+
+    // Nesting: a loop's parent is the smallest loop that holds its header.
+    // Visiting the loops body-largest first fills in every parent's depth
+    // before its children need it.
+    std::vector<size_t> by_size(out_control_flow.loops.size());
+    std::iota(by_size.begin(), by_size.end(), 0u);
+    std::stable_sort(by_size.begin(), by_size.end(), [&](size_t a, size_t b) {
+        return out_control_flow.loops[a].blocks.size() > out_control_flow.loops[b].blocks.size();
+    });
+    for (size_t i : by_size) {
+        LoopRegion& loop = out_control_flow.loops[i];
+        size_t parent = kNoBlock;
+        size_t parent_size = 0;
+        for (size_t j = 0; j < out_control_flow.loops.size(); ++j) {
+            if (j == i) continue;
+            const LoopRegion& candidate = out_control_flow.loops[j];
+            if (!candidate.Contains(loop.header)) continue;
+            if (parent != kNoBlock && candidate.blocks.size() >= parent_size) continue;
+            parent = j;
+            parent_size = candidate.blocks.size();
+        }
+        loop.parent = parent;
+        loop.depth = (parent == kNoBlock) ? 1u : out_control_flow.loops[parent].depth + 1u;
+    }
+
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        size_t depth = 0;
+        for (const auto& loop : out_control_flow.loops) {
+            if (loop.Contains(b)) ++depth;
+        }
+        out_control_flow.depth[b] = depth;
+    }
+    return Status::Ok();
+}
+
+}  // namespace blackwall::rdna2
