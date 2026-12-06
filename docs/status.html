@@ -109,10 +109,10 @@
 </head>
 <body>
 <main class="status">
-  <h2>Status: 79.8%</h2>
+  <h2>Status: 80.6%</h2>
   <div class="badges">
-    <span class="badge"><span class="k">functions</span><span class="v-fn">386/484</span></span>
-    <span class="badge"><span class="k">exports</span><span class="v-exports">370</span></span>
+    <span class="badge"><span class="k">functions</span><span class="v-fn">390/484</span></span>
+    <span class="badge"><span class="k">exports</span><span class="v-exports">374</span></span>
     <span class="badge"><span class="k">tests</span><span class="v-tests">40/40 passing</span></span>
     <span class="badge"><span class="k">target</span><span class="v-target">Xbox Series X|S (Gen9)</span></span>
   </div>
@@ -125,7 +125,7 @@
   <div class="list" id="list"></div>
   <div class="callout">
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1z" fill="none" stroke="#d29922" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6v3.5M8 11.6v.4" stroke="#d29922" stroke-width="1.5" stroke-linecap="round"/></svg>
-    <span><strong>Tier 3 In Progress:</strong> Full RDNA2 opcode lowering (34/~470), Vulkan raster/compute rendering, full BCPack rANS / Bink 2.2 bitstreams, and broader AAA d3d12_xs slots. Offline HLE shims do not imply arbitrary retail compatibility.</span>
+    <span><strong>Tier 3 In Progress:</strong> Full RDNA2 opcode coverage (243 of the 468 GFX10 opcodes the tracker counts), end-to-end Vulkan raster/compute rendering, full BCPack rANS &amp; Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA d3d12_xs slots. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.</span>
   </div>
 </main>
 <script>
@@ -140,7 +140,7 @@
     ['Net', 'Networking (HTTP / XCurl — Offline)', 38, 44],
     ['Audio', 'Audio (XAudio2 / AcpHal / xapu / chad)', 43, 48],
     ['DStor', 'DirectStorage & XVD', 24, 28],
-    ['d3d12', 'd3d12_xs → PC D3D12 & xg_xs', 56, 64],
+    ['d3d12', 'd3d12_xs → PC D3D12 & xg_xs', 60, 64],
     ['DXR', 'DXR / XboxBvhBuilder', 20, 24],
     ['Midw', 'Middleware (Bink2 / FSR)', 22, 36],
     ['XS2', 'RDNA2 XS2 → DXIL Shader Lifter', 12, 24],

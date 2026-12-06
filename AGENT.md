@@ -31,7 +31,7 @@ Always initialize Visual Studio 18 x64 (`vcvars64.bat`) and use single-config **
 cmd /c '"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" --build build && "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe" --test-dir build --output-on-failure'
 ```
 
-After adding exports, tests, or Tier 3 milestones, regenerate `docs/status.svg`, `docs/status_concept_destruction.svg`, `docs/status.html`, and `README.md`:
+After adding exports, tests, or Tier 3 milestones, regenerate `docs/status.svg`, `docs/status.html`, and `README.md`:
 
 ```bat
 python tools/generate_status.py --build-dir build

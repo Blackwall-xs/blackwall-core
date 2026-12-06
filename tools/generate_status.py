@@ -18,6 +18,7 @@ import html
 import math
 import pathlib
 import re
+import textwrap
 from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -42,6 +43,29 @@ BADGE_FN = "#a371f7"
 BADGE_EXPORTS = "#007ec6"
 BADGE_TESTS = "#3b8a1f"
 BADGE_TARGET = "#6e40c9"
+
+# Single source of truth for the Tier 3 callout. The SVG, the HTML dashboard and the
+# README status block all render this one string, so the opcode figure and the ADR 0003
+# synthetic-only wording cannot drift between the three published artifacts again.
+# The opcode figure is the tracker's figure of record in docs/TIER3_PROGRESS.md; change
+# it here only, then re-run this script to regenerate the three artifacts.
+TIER3_OPCODES_TRACKED = 243
+TIER3_OPCODES_TOTAL = 468
+TIER3_OPCODE_FIGURE = f"{TIER3_OPCODES_TRACKED} of {TIER3_OPCODES_TOTAL}"
+TIER3_OPCODE_FIGURE_LONG = (
+    f"{TIER3_OPCODES_TRACKED} of the {TIER3_OPCODES_TOTAL} GFX10 opcodes the tracker counts"
+)
+TIER3_CALLOUT_LEAD = "Tier 3 In Progress:"
+TIER3_CALLOUT_BODY = (
+    f"Full RDNA2 opcode coverage ({TIER3_OPCODE_FIGURE_LONG}), end-to-end Vulkan raster/compute "
+    "rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader "
+    "AAA d3d12_xs slots. Offline shims and synthetic tests do not imply that a commercial retail "
+    "title runs; nothing runs end to end yet."
+)
+TIER3_CALLOUT_TEXT = f"{TIER3_CALLOUT_LEAD} {TIER3_CALLOUT_BODY}"
+# Characters per SVG callout line: the SVG is 900px wide with 36px padding and 13px text
+# averages ~6.7px per character, so 100 characters stay inside the inner width.
+TIER3_CALLOUT_SVG_WRAP = 100
 
 
 @dataclass
@@ -127,15 +151,6 @@ def tests_markdown(test_count: int, results: tuple[int, list[str]] | None) -> st
     if failed:
         text += " (failing: " + ", ".join(f"`{name}`" for name in failed) + ")"
     return text
-
-
-MAIN_MENU_FPS_CAPTION = "Uncapped (`--fcap 0`): 1082 avg / 1189 max / 264 min FPS"
-IN_GAME_FPS_CAPTION = "Uncapped (`--fcap 0`): 188 avg / 247 max / 91 min FPS"
-
-SCREENSHOTS = [
-    ("docs/image_00_01.png", "Main menu", "Concept Destruction main menu running in Blackwall", MAIN_MENU_FPS_CAPTION),
-    ("docs/image_00_02.png", "In game", "Concept Destruction gameplay running in Blackwall", IN_GAME_FPS_CAPTION),
-]
 
 
 def count_def_exports(def_path: pathlib.Path) -> int:
@@ -270,7 +285,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=max(7, loader_features),
             notes=(
                 "PE32+ mapping, DIR64/HIGHLOW relocs, guest TLS, named/ordinal IAT, API-sets, "
-                "x64 auto-stubs, Zen 2 VEH emulator (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ)"
+                "x64 auto-stubs, Zen 2 VEH handling for the instructions Intel CPUs lack "
+                "(CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ)"
             ),
         ),
         Subsystem(
@@ -375,7 +391,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=max(64, d3d_cnt + shader_ir_ready),
             notes=(
                 f"{d3d_cnt} exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC "
-                "parser; real-title verified on Concept Destruction & Unicorn Overlord (many AAA Xbox slots remain)"
+                "parser; exercised by the synthetic packages only, so many AAA Xbox slots remain"
             ),
         ),
         Subsystem(
@@ -407,8 +423,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=12,
             target=24,
             notes=(
-                "Stages 1–5B + Batch 1A–1D: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, "
-                "PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 153 lowered opcodes (~332 remain for AAA)"
+                "Stages 1–5B + Batches 1A–1G: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, "
+                "PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), "
+                f"{TIER3_OPCODE_FIGURE_LONG} (batch list in `docs/TIER3_PROGRESS.md`)"
             ),
         ),
         Subsystem(
@@ -429,7 +446,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=6,
             target=20,
             notes=(
-                f"{xsapi_cnt} offline HLE exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); "
+                f"{xsapi_cnt} offline shim exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); "
                 "no live Xbox Live auth, matchmaking, or full WinRT activation factories"
             ),
         ),
@@ -449,76 +466,6 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     return subsystems, total_exports, test_count
 
 
-def collect_concept_destruction_metrics() -> list[Subsystem]:
-    """Verified real-title bring-up progress for Concept Destruction (Scarlett Gen9 Unity IL2CPP)."""
-    return [
-        Subsystem(
-            name="PE64 Mapping & Imports",
-            short_name="PE64",
-            category="Loader",
-            implemented=4,
-            target=4,
-            notes="Manifest parsed, PE64 mapped (405 imports), static Xbox DLLs resolved, G:\\ package mount",
-        ),
-        Subsystem(
-            name="xgameruntime & QueryApiImpl",
-            short_name="XGR",
-            category="Runtime",
-            implemented=6,
-            target=6,
-            notes="Every QueryApiImpl table the title requests resolves (task queues, XNetworking, XGame, XSystem, XUser, XGameSave), including XUserGetTokenAndSignatureAsync",
-        ),
-        Subsystem(
-            name="d3d12_xs Device & Resources",
-            short_name="Dev",
-            category="Graphics",
-            implemented=7,
-            target=8,
-            notes="Device, queues, fences, descriptor heaps, root sigs, PSOs, 1080p RTs, CreateHeap/CreatePlacedResource, guest texture memory; one device slot unresolved",
-        ),
-        Subsystem(
-            name="xg_xs & AcpHal Shims",
-            short_name="XG/APU",
-            category="Platform",
-            implemented=3,
-            target=4,
-            notes="Console texture layout (4KB_S addressing) checked against the console xg_xs.dll, AcpHal shape-context allocation; rest of AcpHal unverified",
-        ),
-        Subsystem(
-            name="d3d12_xs CmdList & Uploads",
-            short_name="CmdL",
-            category="Graphics",
-            implemented=8,
-            target=10,
-            notes="Command lists run through gameplay with no Close failure or device removal; slot 83 is CopyTextureRegionX, slot 67 is FlushPipelineX",
-        ),
-        Subsystem(
-            name="Presentation & First Frame",
-            short_name="Pres",
-            category="Graphics",
-            implemented=5,
-            target=5,
-            notes="PresentX window on its own thread, real 1920x1080 frames; on a hardware GPU about 105 fps at 2,400 draws per frame; Alt+Enter toggles borderless fullscreen; frames are paced to the title's interval, or to --fcap N",
-        ),
-        Subsystem(
-            name="Audio & Input (Runtime)",
-            short_name="Aud/In",
-            category="Media",
-            implemented=4,
-            target=4,
-            notes="Guest-facing XAudio2 objects forwarding to the host XAudio2 2.9, sound audible in play; GameInput polling verified for A, B, D-pad, left stick, right trigger, and with a real Xbox controller; rumble reaches the controller",
-        ),
-        Subsystem(
-            name="In-Game & Playable",
-            short_name="Game",
-            category="Gameplay",
-            implemented=5,
-            target=5,
-            notes="Logos, intro cutscene, menus, events with driving and collisions through to the results screen, at full speed on a hardware GPU, with keyboard or an Xbox controller; a championship in progress continues after a restart",
-        ),
-    ]
-
-
 def _badge_width(text: str) -> int:
     # Approximate Verdana 11px width + 12px horizontal padding
     return max(26, int(round(len(text) * 6.4)) + 14)
@@ -528,9 +475,7 @@ def render_svg(
     subsystems: list[Subsystem],
     badges: list[tuple[str, str, str, bool]],
     heading_prefix: str = "Status",
-    callout_lead: str = "Not started:",
-    callout_line1: str = "Retail XVC/XVD crypto and live XSAPI/WinRT services; full KernelX, BCPack/Bink2/GPU FSR, Vulkan,",
-    callout_line2: str = "and the Vulkan backend are in progress. Synthetic offline shims do not imply retail compatibility.",
+    callout_text: str = TIER3_CALLOUT_TEXT,
 ) -> str:
     W = 900
     PAD_X = 36
@@ -591,8 +536,11 @@ def render_svg(
     ROW_H = 30
     list_h = list_rows_per_col * ROW_H
 
-    has_callout = bool(callout_line1)
-    callout_h = 44 if has_callout else 0
+    # Wrap the shared callout text instead of hardcoding line breaks, so this render and
+    # render_html/render_markdown_status cannot publish different wording.
+    callout_lines = textwrap.wrap(callout_text, width=TIER3_CALLOUT_SVG_WRAP) if callout_text else []
+    has_callout = bool(callout_lines)
+    callout_h = (17 * len(callout_lines) + 10) if has_callout else 0
     y_callout = y_list + list_h + (16 if has_callout else 0)
     H = (y_callout + callout_h if has_callout else y_list + list_h) + PAD_Y
 
@@ -731,22 +679,40 @@ def render_svg(
             f"</g>"
         )
         tx = ix + 26
-        lines.append(
-            f'  <text class="callout-txt" x="{tx}" y="{y_callout + 19}">'
-            f'<tspan class="callout-lead">{html.escape(callout_lead)}</tspan> '
-            f'{html.escape(callout_line1)}</text>'
-        )
-        if callout_line2:
-            lines.append(
-                f'  <text class="callout-txt" x="{tx}" y="{y_callout + 36}">'
-                f'{html.escape(callout_line2)}</text>'
-            )
+        for i, line in enumerate(callout_lines):
+            y_line = y_callout + 19 + 17 * i
+            if i == 0 and line.startswith(TIER3_CALLOUT_LEAD):
+                rest = line[len(TIER3_CALLOUT_LEAD):].lstrip()
+                lines.append(
+                    f'  <text class="callout-txt" x="{tx}" y="{y_line}">'
+                    f'<tspan class="callout-lead">{html.escape(TIER3_CALLOUT_LEAD)}</tspan> '
+                    f'{html.escape(rest)}</text>'
+                )
+            else:
+                lines.append(
+                    f'  <text class="callout-txt" x="{tx}" y="{y_line}">{html.escape(line)}</text>'
+                )
 
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
 
-def render_html(subsystems: list[Subsystem], total_exports: int, tests_text: str, tests_ok: bool) -> str:
+def render_html(
+    subsystems: list[Subsystem],
+    total_exports: int,
+    tests_text: str,
+    tests_ok: bool,
+    callout_text: str = TIER3_CALLOUT_TEXT,
+) -> str:
+    # Same shared callout string as render_svg and render_markdown_status.
+    callout_body = callout_text
+    if callout_body.startswith(TIER3_CALLOUT_LEAD):
+        callout_body = callout_body[len(TIER3_CALLOUT_LEAD):].strip()
+    callout_span = (
+        f"<strong>{html.escape(TIER3_CALLOUT_LEAD)}</strong> {html.escape(callout_body)}"
+        if callout_body
+        else ""
+    )
     total_impl = sum(s.implemented for s in subsystems)
     total_target = sum(s.target for s in subsystems)
     overall_pct = (total_impl / total_target * 100.0) if total_target else 0.0
@@ -885,7 +851,7 @@ def render_html(subsystems: list[Subsystem], total_exports: int, tests_text: str
   <div class="list" id="list"></div>
   <div class="callout">
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1z" fill="none" stroke="{WARN}" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6v3.5M8 11.6v.4" stroke="{WARN}" stroke-width="1.5" stroke-linecap="round"/></svg>
-    <span><strong>Tier 3 In Progress:</strong> Full RDNA2 opcode lowering (34/~470), Vulkan raster/compute rendering, full BCPack rANS / Bink 2.2 bitstreams, and broader AAA d3d12_xs slots. Offline HLE shims do not imply arbitrary retail compatibility.</span>
+    <span>{callout_span}</span>
   </div>
 </main>
 <script>
@@ -925,17 +891,12 @@ def render_html(subsystems: list[Subsystem], total_exports: int, tests_text: str
 
 def render_markdown_status(
     subsystems: list[Subsystem],
-    cd_subsystems: list[Subsystem],
     total_exports: int,
     tests_md: str,
 ) -> str:
     total_impl = sum(s.implemented for s in subsystems)
     total_target = sum(s.target for s in subsystems)
     overall_pct = (total_impl / total_target * 100.0) if total_target else 0.0
-
-    cd_impl = sum(s.implemented for s in cd_subsystems)
-    cd_target = sum(s.target for s in cd_subsystems)
-    cd_pct = (cd_impl / cd_target * 100.0) if cd_target else 0.0
 
     sorted_subs = sorted(subsystems, key=lambda s: (-s.ratio, -s.implemented, s.name.lower()))
     rows = [
@@ -944,22 +905,12 @@ def render_markdown_status(
         "",
         "![Blackwall Status](docs/status.svg)",
         "",
-        "![Status of the game Concept Destruction](docs/status_concept_destruction.svg)",
+        "Blackwall is a runner under construction. The table below counts shims, exports and API items that exist "
+        "and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 "
+        "packages built from source in this repository are the only thing CI or a unit test executes.",
         "",
-    ]
-    shots = [shot for shot in SCREENSHOTS if (ROOT / shot[0]).exists()]
-    if shots:
-        rows += [
-            "| " + " | ".join(title for _, title, _, _ in shots) + " |",
-            "|" + " :---: |" * len(shots),
-            "| " + " | ".join(f"![{alt}]({path})" for path, _, alt, _ in shots) + " |",
-        ]
-        if any(caption for _, _, _, caption in shots):
-            rows.append("| " + " | ".join(caption for _, _, _, caption in shots) + " |")
-        rows.append("")
-    rows += [
-        f"**Emulator Coverage:** `{overall_pct:.1f}%` ({total_impl} of {total_target} tracked items across real-title & Tier 1–3 milestones) · "
-        f"**Concept Destruction:** `{cd_pct:.1f}%` ({cd_impl} of {cd_target} bring-up milestones) · "
+        f"**Coverage:** `{overall_pct:.1f}%` ({total_impl} of {total_target} tracked shim and API items across "
+        f"Tier 1–3 milestones) · "
         f"**Exports:** `{total_exports}` · "
         f"**Tests:** {tests_md} · "
         "**Target:** `Xbox Series X|S (Gen9)`",
@@ -972,15 +923,11 @@ def render_markdown_status(
             f"| **{s.name}** | `{s.category}` | `{s.implemented} of {s.target}` | `{round(s.pct)}%` | {s.notes} |"
         )
     rows.append("")
-    rows.append(
-        "> **Tier 3 In Progress:** Full RDNA2 opcode coverage (34/~470 opcodes lowered), end-to-end Vulkan raster/compute rendering, "
-        "full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA `d3d12_xs` slots. "
-        "Offline HLE shims and synthetic tests do not imply arbitrary commercial retail title compatibility."
-    )
+    rows.append(f"> **{TIER3_CALLOUT_LEAD}** {TIER3_CALLOUT_BODY}")
     rows.append("")
     rows.append(
         "_Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; "
-        "the test numbers are read from that tree's last `ctest` run._"
+        "the coverage counts shim and API items, and the test numbers are read from that tree's last `ctest` run._"
     )
     rows.append("<!-- BLACKWALL_STATUS_END -->")
     return "\n".join(rows)
@@ -997,7 +944,6 @@ def main() -> None:
     args = parser.parse_args()
 
     subsystems, total_exports, test_count = collect_metrics()
-    cd_subsystems = collect_concept_destruction_metrics()
     test_results = read_ctest_results(args.build_dir)
     tests_text = tests_label(test_count, test_results)
     tests_ok = test_results is not None and not test_results[1]
@@ -1014,40 +960,21 @@ def main() -> None:
         subsystems,
         badges=main_badges,
         heading_prefix="Status",
-        callout_lead="Tier 3 In Progress:",
-        callout_line1="RDNA2 opcodes (34/~470), Vulkan raster/compute rendering, BCPack rANS & Bink 2.2 bitstreams,",
-        callout_line2="and broader AAA d3d12_xs slots. Offline HLE shims do not imply arbitrary retail title compatibility.",
+        callout_text=TIER3_CALLOUT_TEXT,
     )
 
-    cd_impl = sum(s.implemented for s in cd_subsystems)
-    cd_target = sum(s.target for s in cd_subsystems)
-    cd_badges = [
-        ("milestones", f"{cd_impl}/{cd_target}", BADGE_FN, True),
-        ("phase", "In-game", BADGE_EXPORTS, False),
-        ("state", "Playable on GPU, with sound", BADGE_TARGET, False),
-        ("target", "Concept Destruction (Gen9)", BADGE_TESTS, False),
-    ]
-    cd_svg = render_svg(
-        cd_subsystems,
-        badges=cd_badges,
-        heading_prefix="Status of the game Concept Destruction",
-        callout_lead="Verified:",
-        callout_line1="Concept Destruction and Unicorn Overlord run in-game on a hardware GPU with audio, input, rumble,",
-        callout_line2="and persistent saves; remaining 4 milestones track edge-case device and command-list slots.",
+    html_doc = render_html(
+        subsystems, total_exports, tests_text, tests_ok, callout_text=TIER3_CALLOUT_TEXT
     )
-
-    html_doc = render_html(subsystems, total_exports, tests_text, tests_ok)
 
     out_svg = ROOT / "docs/status.svg"
-    out_cd_svg = ROOT / "docs/status_concept_destruction.svg"
     out_html = ROOT / "docs/status.html"
     out_svg.parent.mkdir(parents=True, exist_ok=True)
     out_svg.write_text(svg, encoding="utf-8")
-    out_cd_svg.write_text(cd_svg, encoding="utf-8")
     out_html.write_text(html_doc, encoding="utf-8")
 
     md_block = render_markdown_status(
-        subsystems, cd_subsystems, total_exports, tests_markdown(test_count, test_results)
+        subsystems, total_exports, tests_markdown(test_count, test_results)
     )
     readme_path = ROOT / "README.md"
     readme = readme_path.read_text(encoding="utf-8")
@@ -1067,7 +994,7 @@ def main() -> None:
 
     readme_path.write_text(new_readme, encoding="utf-8")
     print(
-        f"[generate_status] Wrote {out_svg.relative_to(ROOT)}, {out_cd_svg.relative_to(ROOT)}, "
+        f"[generate_status] Wrote {out_svg.relative_to(ROOT)}, "
         f"{out_html.relative_to(ROOT)}, and updated README.md (exports={total_exports}, tests: {tests_text})"
     )
 

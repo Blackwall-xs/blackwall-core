@@ -50,4 +50,4 @@ Technical overview of the Blackwall C++20/CMake Xbox Series X|S (Scarlett / Gen9
 ## 6. Verification & Status Generation
 
 * **Build & Tests**: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure` (**40/40** CTest targets reported on Windows, measured 2026-12-06). The tree registers **39** unit/integration targets: the 38 `blackwall_add_test` targets plus `test_xmem_mapping_host`, the registration that runs on non-Windows hosts only. Two boot smoke tests registered with `add_test` take the Windows count from 38 to the 40 that `ctest` prints.
-* **Status Dashboard**: `python tools/generate_status.py --build-dir build` inspects ABI headers, `.def` files, `CMakeLists.txt`, and `LastTest.log` to regenerate `docs/status.svg`, `docs/status_concept_destruction.svg`, `docs/status.html`, and the `README.md` status block.
+* **Status Dashboard**: `python tools/generate_status.py --build-dir build` inspects ABI headers, `.def` files, `CMakeLists.txt`, and `LastTest.log` to regenerate `docs/status.svg`, `docs/status.html`, and the `README.md` status block.
