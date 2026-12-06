@@ -44,6 +44,27 @@ struct QueuedAudioBuffer {
     void* context = nullptr;
 };
 
+struct EffectSlot {
+    uint32_t type = 0;
+    bool enabled = true;
+    uint32_t output_channels = 0;
+    std::vector<uint8_t> params;  // one of the BLACKWALL_FX_*_PARAMETERS blobs
+
+    // Reverb state.
+    std::vector<float> delay;
+    size_t delay_pos = 0;
+    std::vector<float> damp;
+
+    // Equalizer state: two one-pole splits, per channel.
+    std::vector<float> eq_low;
+    std::vector<float> eq_high;
+
+    // Volume meter readings.
+    float meter_peak = 0.0f;
+    double meter_sum_sq = 0.0;
+    uint64_t meter_frames = 0;
+};
+
 struct VoiceObject {
     uint64_t engine_handle = 0;
     VoiceKind kind = VoiceKind::kSource;
@@ -57,6 +78,20 @@ struct VoiceObject {
     std::vector<float> output_matrix;
     std::deque<QueuedAudioBuffer> queue;
     uint64_t samples_played = 0;
+    double playhead = 0.0;  // source samples consumed, in source-sample units
+
+    // Where this voice's output goes. Empty means the mastering voice.
+    std::vector<XAUDIO2_SEND_DESCRIPTOR> sends;
+
+    // Effect chain applied after the voice's own volume.
+    std::vector<EffectSlot> effects;
+
+    // Input filter. XAudio2 leaves it disabled until a title enables it.
+    XAUDIO2_FILTER_PARAMETERS filter{BLACKWALL_FILTER_LOWPASS, 1000.0f, 1.0f};
+    bool filter_enabled = false;
+    std::vector<float> filter_state;  // two one-pole states per channel
+
+    uint32_t channels() const { return format.Channels == 0 ? 2u : format.Channels; }
 };
 
 struct EngineObject {
@@ -134,6 +169,181 @@ int32_t DecodeXma2Internal(
     }
     out_channels = ch;
     return kS_OK;
+}
+
+// ---- deterministic DSP -------------------------------------------------------
+
+constexpr float kPi = 3.14159265358979323846f;
+
+float OnePoleAlpha(float cutoff_hz, uint32_t sample_rate) {
+    if (sample_rate == 0) return 0.0f;
+    const float nyquist = static_cast<float>(sample_rate) * 0.5f;
+    const float fc = std::clamp(cutoff_hz, 1.0f, nyquist * 0.999f);
+    return std::exp(-2.0f * kPi * fc / static_cast<float>(sample_rate));
+}
+
+// The filter is two cascaded one-pole low-passes at the cutoff. Their
+// difference is a band around it, which complements to a notch, and a single
+// pass complements to a high-pass. Nothing here needs an allocated biquad.
+void ApplyVoiceFilter(VoiceObject& v, float* buf, uint32_t frames, uint32_t channels, uint32_t sample_rate) {
+    if (!v.filter_enabled) return;
+    if (v.filter.Type > BLACKWALL_FILTER_NOTCH) return;
+    const float q_inv = std::clamp(v.filter.OneOverQ, 0.001f, 1000.0f);
+    const float spread = std::clamp(q_inv * 0.25f, 0.01f, 0.4f);
+    const float base = std::clamp(v.filter.Frequency, 1.0f, static_cast<float>(sample_rate) * 0.499f);
+    const float a1 = OnePoleAlpha(base * (1.0f - spread), sample_rate);
+    const float a2 = OnePoleAlpha(base * (1.0f + spread), sample_rate);
+
+    if (v.filter_state.size() != static_cast<size_t>(channels) * 2u) {
+        v.filter_state.assign(static_cast<size_t>(channels) * 2u, 0.0f);
+    }
+    for (uint32_t f = 0; f < frames; ++f) {
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+            const size_t idx = static_cast<size_t>(f) * channels + ch;
+            const float x = buf[idx];
+            float& s1 = v.filter_state[static_cast<size_t>(ch) * 2u + 0u];
+            float& s2 = v.filter_state[static_cast<size_t>(ch) * 2u + 1u];
+            s1 = a1 * s1 + (1.0f - a1) * x;
+            s2 = a2 * s2 + (1.0f - a2) * x;
+            const float band = s1 - s2;
+            switch (v.filter.Type) {
+                case BLACKWALL_FILTER_LOWPASS: buf[idx] = s2; break;
+                case BLACKWALL_FILTER_HIGHPASS: buf[idx] = x - s2; break;
+                case BLACKWALL_FILTER_BANDPASS: buf[idx] = band; break;
+                default: buf[idx] = x - band; break;  // notch
+            }
+        }
+    }
+}
+
+template <typename T>
+bool EffectParamsMatch(const EffectSlot& fx) {
+    return fx.params.size() == sizeof(T);
+}
+
+float DbToLinear(float db) { return std::pow(10.0f, db / 20.0f); }
+
+// Applies one effect to an interleaved float buffer in place. A volume meter
+// only observes; the reverb and the equalizer alter the signal.
+void ApplyEffectSlot(EffectSlot& fx, float* buf, uint32_t frames, uint32_t channels, uint32_t sample_rate) {
+    if (!fx.enabled || channels == 0 || frames == 0) return;
+
+    if (fx.type == BLACKWALL_FX_VOLUME_METER) {
+        float peak = fx.meter_peak;
+        const size_t total = static_cast<size_t>(frames) * channels;
+        for (size_t i = 0; i < total; ++i) {
+            const float a = std::fabs(buf[i]);
+            if (a > peak) peak = a;
+            fx.meter_sum_sq += static_cast<double>(a) * static_cast<double>(a);
+        }
+        fx.meter_peak = peak;
+        fx.meter_frames += total;
+        return;
+    }
+
+    if (fx.type == BLACKWALL_FX_REVERB) {
+        BLACKWALL_FX_REVERB_PARAMETERS p{};
+        if (!EffectParamsMatch<BLACKWALL_FX_REVERB_PARAMETERS>(fx)) return;
+        std::memcpy(&p, fx.params.data(), sizeof(p));
+
+        const float wet = std::clamp(p.WetDryMix, 0.0f, 100.0f) / 100.0f;
+        const float decay = std::clamp(p.DecayTime, 0.001f, 4.0f);
+        const float room = std::clamp(p.RoomSize, 0.0f, 100.0f) / 100.0f;
+        const float damp = std::clamp(p.Damping, 0.0f, 1.0f);
+        const size_t delay_samples = std::max<size_t>(1u, static_cast<size_t>(decay * 0.125f * sample_rate));
+        const size_t needed = delay_samples * channels;
+        if (fx.delay.size() != needed) {
+            fx.delay.assign(needed, 0.0f);
+            fx.delay_pos = 0;
+            fx.damp.assign(channels, 0.0f);
+        }
+        const float feedback = std::clamp(0.25f + room * 0.6f, 0.0f, 0.9f);
+
+        for (uint32_t f = 0; f < frames; ++f) {
+            fx.delay_pos = (fx.delay_pos + 1u) % delay_samples;
+            for (uint32_t ch = 0; ch < channels; ++ch) {
+                const size_t d = fx.delay_pos * channels + ch;
+                const size_t idx = static_cast<size_t>(f) * channels + ch;
+                const float dry = buf[idx];
+                const float wet_sample = fx.delay[d];
+                fx.damp[ch] = damp * fx.damp[ch] + (1.0f - damp) * wet_sample;
+                fx.delay[d] = std::clamp(dry + fx.damp[ch] * feedback, -4.0f, 4.0f);
+                buf[idx] = std::clamp(dry * (1.0f - wet) + wet_sample * wet, -1.0f, 1.0f);
+            }
+        }
+        return;
+    }
+
+    if (fx.type == BLACKWALL_FX_EQUALIZER) {
+        BLACKWALL_FX_EQUALIZER_PARAMETERS p{};
+        if (!EffectParamsMatch<BLACKWALL_FX_EQUALIZER_PARAMETERS>(fx)) return;
+        std::memcpy(&p, fx.params.data(), sizeof(p));
+
+        if (fx.eq_low.size() != channels) {
+            fx.eq_low.assign(channels, 0.0f);
+            fx.eq_high.assign(channels, 0.0f);
+        }
+        const float low_gain = DbToLinear(std::clamp(p.BandGainDb[0], -24.0f, 24.0f));
+        const float mid_gain = DbToLinear(std::clamp(p.BandGainDb[1], -24.0f, 24.0f));
+        const float high_gain = DbToLinear(std::clamp(p.BandGainDb[2], -24.0f, 24.0f));
+        const float a_low = OnePoleAlpha(250.0f, sample_rate);
+        const float a_high = OnePoleAlpha(4000.0f, sample_rate);
+
+        for (uint32_t f = 0; f < frames; ++f) {
+            for (uint32_t ch = 0; ch < channels; ++ch) {
+                const size_t idx = static_cast<size_t>(f) * channels + ch;
+                const float x = buf[idx];
+                float& low = fx.eq_low[ch];
+                float& high = fx.eq_high[ch];
+                low = a_low * low + (1.0f - a_low) * x;
+                high = a_high * high + (1.0f - a_high) * x;
+                const float low_band = low;
+                const float high_band = x - high;
+                const float mid_band = x - low_band - high_band;
+                buf[idx] = std::clamp(low_band * low_gain + mid_band * mid_gain + high_band * high_gain, -1.0f, 1.0f);
+            }
+        }
+        return;
+    }
+}
+
+void ApplyEffectChain(VoiceObject& v, float* buf, uint32_t frames, uint32_t channels, uint32_t sample_rate) {
+    for (auto& fx : v.effects) {
+        ApplyEffectSlot(fx, buf, frames, channels, sample_rate);
+    }
+}
+
+// Folds `src` into an interleaved `dst` buffer, mapping channels the way a
+// voice's output matrix does when none was set: mono replicates, a wider
+// source is taken modulo the destination, and a narrower one repeats.
+void MixInto(float* dst, uint32_t dst_ch, const float* src, uint32_t src_ch, uint32_t frames) {
+    if (dst_ch == 0 || src_ch == 0) return;
+    for (uint32_t f = 0; f < frames; ++f) {
+        for (uint32_t dc = 0; dc < dst_ch; ++dc) {
+            const uint32_t sc = (src_ch == 1u) ? 0u : (dc % src_ch);
+            dst[static_cast<size_t>(f) * dst_ch + dc] += src[static_cast<size_t>(f) * src_ch + sc];
+        }
+    }
+}
+
+// Same, but through the voice's configured output matrix when it matches.
+void MixIntoWithMatrix(float* dst, uint32_t dst_ch, const float* src, uint32_t src_ch, uint32_t frames,
+                       const VoiceObject& v) {
+    const bool use_matrix = v.matrix_src_ch == src_ch && v.matrix_dst_ch == dst_ch &&
+                            v.output_matrix.size() == static_cast<size_t>(src_ch) * dst_ch;
+    if (!use_matrix) {
+        MixInto(dst, dst_ch, src, src_ch, frames);
+        return;
+    }
+    for (uint32_t f = 0; f < frames; ++f) {
+        for (uint32_t dc = 0; dc < dst_ch; ++dc) {
+            float sum = 0.0f;
+            for (uint32_t sc = 0; sc < src_ch; ++sc) {
+                sum += src[static_cast<size_t>(f) * src_ch + sc] * v.output_matrix[static_cast<size_t>(dc) * src_ch + sc];
+            }
+            dst[static_cast<size_t>(f) * dst_ch + dc] += sum;
+        }
+    }
 }
 
 }  // namespace
@@ -305,6 +515,18 @@ int32_t XAudio2DestroyVoice(uint64_t voice) {
             eit->second->mastering_voice = 0;
         }
     }
+    // Drop sends that pointed at this voice so a later render cannot route
+    // into a handle that no longer exists.
+    for (auto& entry : State().voices) {
+        if (entry.first == voice) continue;
+        auto& sends = entry.second->sends;
+        if (sends.empty()) continue;
+        sends.erase(std::remove_if(sends.begin(), sends.end(),
+                                   [voice](const XAUDIO2_SEND_DESCRIPTOR& s) {
+                                       return s.OutputVoice == voice;
+                                   }),
+                    sends.end());
+    }
     State().voices.erase(vit);
     return kS_OK;
 }
@@ -441,6 +663,299 @@ int32_t XAudio2VoiceSetOutputMatrix(
     return kS_OK;
 }
 
+namespace {
+
+// True when `target` is reachable from `from` by following send lists. Used to
+// refuse a send list that would route a voice back into itself.
+bool SendPathExists(uint64_t from, uint64_t target) {
+    std::vector<uint64_t> pending;
+    auto start = State().voices.find(from);
+    if (start == State().voices.end()) return false;
+    for (const auto& send : start->second->sends) {
+        if (send.OutputVoice != 0) pending.push_back(send.OutputVoice);
+    }
+    std::vector<uint64_t> seen;
+    while (!pending.empty()) {
+        const uint64_t cur = pending.back();
+        pending.pop_back();
+        if (cur == target) return true;
+        if (std::find(seen.begin(), seen.end(), cur) != seen.end()) continue;
+        seen.push_back(cur);
+        auto it = State().voices.find(cur);
+        if (it == State().voices.end()) continue;
+        for (const auto& send : it->second->sends) {
+            if (send.OutputVoice != 0) pending.push_back(send.OutputVoice);
+        }
+    }
+    return false;
+}
+
+size_t EffectParamBytes(uint32_t type) {
+    switch (type) {
+        case BLACKWALL_FX_VOLUME_METER: return sizeof(BLACKWALL_FX_VOLUME_METER_PARAMETERS);
+        case BLACKWALL_FX_REVERB: return sizeof(BLACKWALL_FX_REVERB_PARAMETERS);
+        case BLACKWALL_FX_EQUALIZER: return sizeof(BLACKWALL_FX_EQUALIZER_PARAMETERS);
+        default: return 0;
+    }
+}
+
+void DefaultEffectParams(EffectSlot& fx) {
+    fx.params.assign(EffectParamBytes(fx.type), 0);
+    if (fx.type == BLACKWALL_FX_REVERB) {
+        BLACKWALL_FX_REVERB_PARAMETERS p{};
+        p.WetDryMix = 30.0f;
+        p.RoomSize = 50.0f;
+        p.Damping = 0.5f;
+        p.DecayTime = 0.5f;
+        std::memcpy(fx.params.data(), &p, sizeof(p));
+    } else if (fx.type == BLACKWALL_FX_EQUALIZER) {
+        BLACKWALL_FX_EQUALIZER_PARAMETERS p{};
+        p.BandCount = BLACKWALL_FX_EQ_BANDS;
+        std::memcpy(fx.params.data(), &p, sizeof(p));
+    }
+}
+
+}  // namespace
+
+int32_t XAudio2VoiceSetOutputVoices(uint64_t voice, const XAUDIO2_VOICE_SENDS* sends) {
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    auto& v = *vit->second;
+
+    // A null send list restores the default: straight to the mastering voice.
+    if (!sends) {
+        v.sends.clear();
+        return kS_OK;
+    }
+    if (sends->SendCount != 0 && !sends->pSends) return kE_INVALIDARG;
+    if (sends->SendCount > 32u) return kE_INVALIDARG;
+
+    std::vector<XAUDIO2_SEND_DESCRIPTOR> next;
+    next.reserve(sends->SendCount);
+    for (uint32_t i = 0; i < sends->SendCount; ++i) {
+        const uint64_t dest = sends->pSends[i].OutputVoice;
+        if (dest == 0) {
+            next.push_back({sends->pSends[i].Flags, 0});
+            continue;
+        }
+        auto dit = State().voices.find(dest);
+        if (dit == State().voices.end()) return kE_INVALIDARG;
+        if (dit->second->engine_handle != v.engine_handle) return kE_INVALIDARG;
+        // XAudio2 routes a source voice into a submix or the mastering voice,
+        // and a submix into another submix or the mastering voice. Nothing is
+        // routed into a source voice.
+        if (dit->second->kind == VoiceKind::kSource) return kE_INVALIDARG;
+        if (dest == voice) return kE_INVALIDARG;
+        next.push_back({sends->pSends[i].Flags, dest});
+    }
+
+    const auto previous = v.sends;
+    v.sends = std::move(next);
+    if (SendPathExists(voice, voice)) {
+        v.sends = previous;  // the new list would close a routing cycle
+        return kE_INVALIDARG;
+    }
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceGetOutputVoices(
+    uint64_t voice,
+    XAUDIO2_SEND_DESCRIPTOR* out_sends,
+    uint32_t capacity,
+    uint32_t* out_count) {
+    if (!out_count) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    const auto& sends = vit->second->sends;
+    *out_count = static_cast<uint32_t>(sends.size());
+    if (sends.empty() || !out_sends) return kS_OK;
+    if (capacity < sends.size()) return kE_INVALIDARG;
+    for (size_t i = 0; i < sends.size(); ++i) out_sends[i] = sends[i];
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceSetEffectChain(uint64_t voice, const XAUDIO2_EFFECT_CHAIN* chain) {
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    auto& v = *vit->second;
+
+    if (!chain || chain->EffectCount == 0) {
+        v.effects.clear();
+        return kS_OK;
+    }
+    if (!chain->pEffectDescriptors) return kE_INVALIDARG;
+    if (chain->EffectCount > BLACKWALL_MAX_EFFECTS_PER_CHAIN) return kE_INVALIDARG;
+
+    std::vector<EffectSlot> next;
+    next.reserve(chain->EffectCount);
+    for (uint32_t i = 0; i < chain->EffectCount; ++i) {
+        const auto& desc = chain->pEffectDescriptors[i];
+        if (EffectParamBytes(desc.EffectType) == 0) return kE_NOTIMPL;
+        if (desc.OutputChannels != 0 && desc.OutputChannels != v.channels()) return kE_INVALIDARG;
+        EffectSlot slot;
+        slot.type = desc.EffectType;
+        slot.enabled = desc.InitialState != 0;
+        slot.output_channels = desc.OutputChannels;
+        DefaultEffectParams(slot);
+        next.push_back(std::move(slot));
+    }
+    v.effects = std::move(next);
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceGetEffectChain(
+    uint64_t voice,
+    XAUDIO2_EFFECT_DESCRIPTOR* out_effects,
+    uint32_t capacity,
+    uint32_t* out_count) {
+    if (!out_count) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    const auto& effects = vit->second->effects;
+    *out_count = static_cast<uint32_t>(effects.size());
+    if (effects.empty() || !out_effects) return kS_OK;
+    if (capacity < effects.size()) return kE_INVALIDARG;
+    for (size_t i = 0; i < effects.size(); ++i) {
+        out_effects[i].EffectType = effects[i].type;
+        out_effects[i].InitialState = effects[i].enabled ? 1u : 0u;
+        out_effects[i].OutputChannels = effects[i].output_channels;
+    }
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceEnableEffect(uint64_t voice, uint32_t effect_index, uint32_t /*operation_set*/) {
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    auto& effects = vit->second->effects;
+    if (effect_index >= effects.size()) return kE_INVALIDARG;
+    effects[effect_index].enabled = true;
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceDisableEffect(uint64_t voice, uint32_t effect_index, uint32_t /*operation_set*/) {
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    auto& effects = vit->second->effects;
+    if (effect_index >= effects.size()) return kE_INVALIDARG;
+    effects[effect_index].enabled = false;
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceGetEffectState(uint64_t voice, uint32_t effect_index, int32_t* out_enabled) {
+    if (!out_enabled) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    const auto& effects = vit->second->effects;
+    if (effect_index >= effects.size()) return kE_INVALIDARG;
+    *out_enabled = effects[effect_index].enabled ? 1 : 0;
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceSetEffectParameters(
+    uint64_t voice,
+    uint32_t effect_index,
+    const void* params,
+    uint32_t params_bytes,
+    uint32_t /*operation_set*/) {
+    if (!params) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    auto& effects = vit->second->effects;
+    if (effect_index >= effects.size()) return kE_INVALIDARG;
+    auto& fx = effects[effect_index];
+    const size_t want = EffectParamBytes(fx.type);
+    if (want == 0 || params_bytes != want) return kE_INVALIDARG;
+
+    if (fx.type == BLACKWALL_FX_EQUALIZER) {
+        BLACKWALL_FX_EQUALIZER_PARAMETERS p{};
+        std::memcpy(&p, params, sizeof(p));
+        if (p.BandCount == 0 || p.BandCount > BLACKWALL_FX_EQ_BANDS) return kE_INVALIDARG;
+    }
+    fx.params.assign(want, 0);
+    std::memcpy(fx.params.data(), params, want);
+
+    // A new reverb shape restarts the delay line at the new length.
+    if (fx.type == BLACKWALL_FX_REVERB) {
+        fx.delay.clear();
+        fx.damp.clear();
+        fx.delay_pos = 0;
+    }
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceGetEffectParameters(
+    uint64_t voice,
+    uint32_t effect_index,
+    void* params,
+    uint32_t params_bytes) {
+    if (!params) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    auto& effects = vit->second->effects;
+    if (effect_index >= effects.size()) return kE_INVALIDARG;
+    auto& fx = effects[effect_index];
+    const size_t want = EffectParamBytes(fx.type);
+    if (want == 0 || params_bytes != want) return kE_INVALIDARG;
+
+    if (fx.type == BLACKWALL_FX_VOLUME_METER) {
+        BLACKWALL_FX_VOLUME_METER_PARAMETERS p{};
+        p.Peak = fx.meter_peak;
+        p.Rms = fx.meter_frames == 0
+                    ? 0.0f
+                    : static_cast<float>(std::sqrt(fx.meter_sum_sq / static_cast<double>(fx.meter_frames)));
+        std::memcpy(params, &p, sizeof(p));
+        return kS_OK;
+    }
+    std::memcpy(params, fx.params.data(), want);
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceSetFilterParameters(
+    uint64_t voice,
+    const XAUDIO2_FILTER_PARAMETERS* params,
+    uint32_t /*operation_set*/) {
+    if (!params) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    auto& v = *vit->second;
+    if (params->Type > BLACKWALL_FILTER_NOTCH) return kE_INVALIDARG;
+    if (!(params->Frequency > 0.0f)) return kE_INVALIDARG;
+    if (!(params->OneOverQ > 0.0f)) return kE_INVALIDARG;
+    v.filter = *params;
+    v.filter_enabled = true;
+    v.filter_state.clear();
+    return kS_OK;
+}
+
+int32_t XAudio2VoiceGetFilterParameters(uint64_t voice, XAUDIO2_FILTER_PARAMETERS* params) {
+    if (!params) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    *params = vit->second->filter;
+    return kS_OK;
+}
+
+int32_t XAudio2SourceVoiceSetSampleRate(uint64_t voice, uint32_t sample_rate) {
+    if (sample_rate == 0) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    auto vit = State().voices.find(voice);
+    if (vit == State().voices.end()) return kE_HANDLE;
+    if (vit->second->kind != VoiceKind::kSource) return kE_INVALIDARG;
+    vit->second->format.SampleRate = sample_rate;
+    return kS_OK;
+}
+
 int32_t XAudio2RenderAudioFrames(
     uint64_t engine,
     uint32_t frame_count,
@@ -453,69 +968,189 @@ int32_t XAudio2RenderAudioFrames(
     auto& eng = *eit->second;
 
     const uint32_t dst_ch = eng.master_channels;
+    const uint32_t sample_rate = eng.master_sample_rate;
     const uint32_t needed_samples = frame_count * dst_ch;
     if (out_sample_capacity < needed_samples) return kE_INVALIDARG;
 
     std::fill_n(out_interleaved_pcm, needed_samples, 0.0f);
     if (!eng.running) return kS_OK;
 
-    float master_gain = 1.0f;
-    if (eng.mastering_voice != 0) {
-        auto mit = State().voices.find(eng.mastering_voice);
-        if (mit != State().voices.end()) master_gain = mit->second->volume;
-    }
-
+    // One interleaved bus per voice, at that voice's own channel count. A
+    // source fills its bus from its queue; a submix accumulates its senders
+    // into its bus and is then processed and forwarded. Every bus is created
+    // up front so a later lookup can never rehash the map under a live
+    // reference.
+    std::unordered_map<uint64_t, std::vector<float>> bus;
+    bus.reserve(eng.voice_handles.size() + 1u);
     for (uint64_t vh : eng.voice_handles) {
         auto vit = State().voices.find(vh);
         if (vit == State().voices.end()) continue;
-        auto& v = *vit->second;
-        if (v.kind != VoiceKind::kSource || !v.playing || v.queue.empty()) continue;
+        bus.emplace(vh, std::vector<float>(static_cast<size_t>(frame_count) * vit->second->channels(), 0.0f));
+    }
+    auto bus_for = [&](uint64_t handle, uint32_t channels) -> std::vector<float>& {
+        auto it = bus.find(handle);
+        if (it != bus.end()) return it->second;
+        // A destination that is not one of this engine's voices still needs
+        // somewhere to land; it is dropped by the send-list validation.
+        return bus.emplace(handle, std::vector<float>(static_cast<size_t>(frame_count) * channels, 0.0f))
+            .first->second;
+    };
 
-        const double step =
-            (static_cast<double>(v.format.SampleRate) / static_cast<double>(eng.master_sample_rate)) *
-            static_cast<double>(v.frequency_ratio);
+    std::vector<uint64_t> sources;
+    std::vector<uint64_t> submixes;
+    for (uint64_t vh : eng.voice_handles) {
+        auto vit = State().voices.find(vh);
+        if (vit == State().voices.end()) continue;
+        if (vit->second->kind == VoiceKind::kSource) {
+            sources.push_back(vh);
+        } else if (vit->second->kind == VoiceKind::kSubmix) {
+            submixes.push_back(vh);
+        }
+    }
+
+    // Where a voice's output goes: its own send list, or the mastering voice.
+    auto destinations_of = [&](const VoiceObject& v, std::vector<uint64_t>& out) {
+        out.clear();
+        if (v.sends.empty()) {
+            out.push_back(eng.mastering_voice);
+            return;
+        }
+        for (const auto& send : v.sends) {
+            out.push_back(send.OutputVoice == 0 ? eng.mastering_voice : send.OutputVoice);
+        }
+    };
+    std::vector<uint64_t> destinations;
+
+    // Stage 1: pull each source voice's queued audio into its own bus.
+    for (uint64_t vh : sources) {
+        auto& v = *State().voices[vh];
+        const uint32_t src_ch = v.channels();
+        auto& buf = bus_for(vh, src_ch);
+        if (!v.playing || v.queue.empty()) continue;
+
+        const double step = (static_cast<double>(v.format.SampleRate) / static_cast<double>(sample_rate)) *
+                            static_cast<double>(v.frequency_ratio);
 
         for (uint32_t f = 0; f < frame_count; ++f) {
             if (v.queue.empty()) break;
-            auto& buf = v.queue.front();
-            const uint32_t idx0 = static_cast<uint32_t>(buf.read_pos);
-            const uint32_t idx1 = std::min(idx0 + 1u, buf.frame_count - 1u);
-            const float frac = static_cast<float>(buf.read_pos - static_cast<double>(idx0));
-            const uint32_t src_ch = buf.channels;
+            auto& qb = v.queue.front();
+            const uint32_t idx0 = static_cast<uint32_t>(qb.read_pos);
+            const uint32_t idx1 = std::min(idx0 + 1u, qb.frame_count - 1u);
+            const float frac = static_cast<float>(qb.read_pos - static_cast<double>(idx0));
+            const uint32_t qch = qb.channels;
 
-            float src_sample[8] = {};
-            for (uint32_t sc = 0; sc < src_ch && sc < 8; ++sc) {
-                const float s0 = buf.samples[idx0 * src_ch + sc];
-                const float s1 = buf.samples[idx1 * src_ch + sc];
-                src_sample[sc] = (s0 + (s1 - s0) * frac) * v.volume;
+            for (uint32_t sc = 0; sc < src_ch; ++sc) {
+                const uint32_t qc = (qch == 0) ? 0u : (sc % qch);
+                const float s0 = qb.samples[static_cast<size_t>(idx0) * qch + qc];
+                const float s1 = qb.samples[static_cast<size_t>(idx1) * qch + qc];
+                buf[static_cast<size_t>(f) * src_ch + sc] = s0 + (s1 - s0) * frac;
             }
 
-            if (v.matrix_src_ch == src_ch && v.matrix_dst_ch == dst_ch &&
-                v.output_matrix.size() == src_ch * dst_ch) {
-                for (uint32_t dc = 0; dc < dst_ch; ++dc) {
-                    float sum = 0.0f;
-                    for (uint32_t sc = 0; sc < src_ch; ++sc) {
-                        sum += src_sample[sc] * v.output_matrix[dc * src_ch + sc];
-                    }
-                    out_interleaved_pcm[f * dst_ch + dc] += sum;
-                }
-            } else {
-                for (uint32_t dc = 0; dc < dst_ch; ++dc) {
-                    const uint32_t sc = (src_ch == 1) ? 0u : (dc % src_ch);
-                    out_interleaved_pcm[f * dst_ch + dc] += src_sample[sc];
-                }
-            }
-
-            buf.read_pos += step;
-            v.samples_played++;
-            if (buf.read_pos >= static_cast<double>(buf.frame_count)) {
+            qb.read_pos += step;
+            v.playhead += step;
+            v.samples_played = static_cast<uint64_t>(v.playhead);
+            if (qb.read_pos >= static_cast<double>(qb.frame_count)) {
                 v.queue.pop_front();
             }
+        }
+
+        // Voice processing order: filter, then volume, then the effect chain.
+        ApplyVoiceFilter(v, buf.data(), frame_count, src_ch, sample_rate);
+        for (auto& s : buf) s *= v.volume;
+        ApplyEffectChain(v, buf.data(), frame_count, src_ch, sample_rate);
+    }
+
+    // Stage 2: forward each source voice to its destinations.
+    auto forward = [&](VoiceObject& v, uint64_t self) {
+        const uint32_t src_ch = v.channels();
+        const auto& buf = bus_for(self, src_ch);
+        destinations_of(v, destinations);
+        for (uint64_t dest : destinations) {
+            if (dest == eng.mastering_voice || dest == 0) {
+                MixIntoWithMatrix(out_interleaved_pcm, dst_ch, buf.data(), src_ch, frame_count, v);
+                continue;
+            }
+            auto dit = State().voices.find(dest);
+            if (dit == State().voices.end()) continue;
+            auto& dbuf = bus_for(dest, dit->second->channels());
+            MixIntoWithMatrix(dbuf.data(), dit->second->channels(), buf.data(), src_ch, frame_count, v);
+        }    };
+
+    for (uint64_t vh : sources) {
+        auto& v = *State().voices[vh];
+        if (!v.playing) continue;
+        forward(v, vh);
+    }
+
+    // Stage 3: submixes, in an order where every submix has already received
+    // everything its senders produce. A routing cycle is refused when the send
+    // list is set, so this always settles.
+    std::vector<uint64_t> order;
+    {
+        std::unordered_map<uint64_t, uint32_t> pending;  // unprocessed senders per submix
+        std::unordered_map<uint64_t, bool> emitted;
+        for (uint64_t vh : submixes) {
+            pending[vh] = 0;
+            emitted[vh] = false;
+        }
+        for (uint64_t sb : submixes) {
+            auto& v = *State().voices[sb];
+            for (const auto& send : v.sends) {
+                const uint64_t dest = send.OutputVoice;
+                if (dest == sb) continue;
+                if (pending.find(dest) != pending.end()) ++pending[dest];
+            }
+        }
+        bool progressed = true;
+        while (progressed) {
+            progressed = false;
+            for (uint64_t vh : submixes) {
+                if (emitted[vh] || pending[vh] != 0) continue;
+                order.push_back(vh);
+                emitted[vh] = true;
+                progressed = true;
+                auto& v = *State().voices[vh];
+                for (const auto& send : v.sends) {
+                    const uint64_t dest = send.OutputVoice;
+                    auto pit = pending.find(dest);
+                    if (pit == pending.end() || emitted[dest]) continue;
+                    if (pit->second > 0) --pit->second;
+                }
+            }
+        }
+        // Anything left is part of a cycle the send validation failed to catch;
+        // it is still processed once so its state is not silently dropped.
+        for (uint64_t vh : submixes) {
+            if (!emitted[vh]) order.push_back(vh);
+        }
+    }
+
+    for (uint64_t vh : order) {
+        auto& v = *State().voices[vh];
+        const uint32_t ch = v.channels();
+        auto& buf = bus_for(vh, ch);
+        if (v.playing) {
+            ApplyVoiceFilter(v, buf.data(), frame_count, ch, sample_rate);
+            for (auto& s : buf) s *= v.volume;
+            ApplyEffectChain(v, buf.data(), frame_count, ch, sample_rate);
+            forward(v, vh);
+        }
+        std::fill(buf.begin(), buf.end(), 0.0f);
+    }
+
+    // Stage 4: the mastering voice finishes the mix.
+    if (eng.mastering_voice != 0) {
+        auto mit = State().voices.find(eng.mastering_voice);
+        if (mit != State().voices.end()) {
+            auto& mv = *mit->second;
+            ApplyVoiceFilter(mv, out_interleaved_pcm, frame_count, dst_ch, sample_rate);
+            for (uint32_t i = 0; i < needed_samples; ++i) out_interleaved_pcm[i] *= mv.volume;
+            ApplyEffectChain(mv, out_interleaved_pcm, frame_count, dst_ch, sample_rate);
         }
     }
 
     for (uint32_t i = 0; i < needed_samples; ++i) {
-        out_interleaved_pcm[i] = std::clamp(out_interleaved_pcm[i] * master_gain, -1.0f, 1.0f);
+        out_interleaved_pcm[i] = std::clamp(out_interleaved_pcm[i], -1.0f, 1.0f);
     }
     eng.total_frames_mixed += frame_count;
     return kS_OK;
