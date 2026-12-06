@@ -62,7 +62,10 @@ void PrintUsage() {
         "                             r1-rung2-vs-rung3, r2-rung3-faults, r3-rowmajor-sample\n"
         "  --duration-s SEC           run each rung for this many seconds instead of --frames\n"
         "  --present-divisor N        one present per N rendered frames (default 1)\n"
-        "  --present-delay-ms MS      delay added before each present (default 0)\n");
+        "  --present-delay-ms MS      delay added before each present (default 0)\n"
+        "  --present-swapchain        present through a DXGI swap chain on a hidden window\n"
+        "                             (default off: a present is the frame's own queue submit\n"
+        "                             and fence wait, and present_path says queue-submit)\n");
 }
 
 bool ParseCount(const char* text, uint64_t& out) {

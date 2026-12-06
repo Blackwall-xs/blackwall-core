@@ -254,6 +254,7 @@ void WriteGpuWorkload(JsonWriter& writer, const GpuWorkloadReport& report) {
     writer.Field("gpu_ms", report.gpu_ms);
     writer.Field("present_path", report.present_path);
     writer.Field("fallback", report.fallback);
+    writer.Field("verification", report.verification);
     writer.CloseObject();
 }
 

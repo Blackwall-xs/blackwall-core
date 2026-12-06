@@ -320,9 +320,12 @@ Each `gpu` object:
 | `gpu_ms` | number | The run's frames' total queue time, submission to fence retirement |
 | `present_path` | string | `swapchain` when the presents went through `IDXGISwapChain::Present`, `queue-submit` when the frame's own submit and fence wait stood in for it |
 | `fallback` | string | Why the preferred path was not taken, from the device's own refusal. Empty when it was |
+| `verification` | string | Why the CPU's check of a frame's readback disagreed with what the path should have written, from the first such frame. Empty when every frame verified: a mismatch is not a refusal, so it is reported apart from `fallback` and `verified_frames` counts it |
 
 An `executed` of `false` means the frame loop ran without a D3D12 device: the
-rest of the block is then a zero and no number in it is a GPU reading.
+rest of the block is then a zero and no number in it is a GPU reading. A
+`verified_frames` below `frames` with a `verification` string is the other case:
+the paths ran, and one of them wrote bytes the CPU did not expect.
 
 Each `arm_results[]` entry:
 
@@ -444,6 +447,7 @@ build/blackwall_bench --arm r1-rung2-vs-rung3 --duration-s 60 --json r1.json
 | `--duration-s SEC` | 0 | Run each rung for this many seconds instead of `--frames` |
 | `--present-divisor N` | 1 | One present per N rendered frames, so dropped presents can be measured |
 | `--present-delay-ms MS` | 0 | Delay added before each present, so paced presents can be measured |
+| `--present-swapchain` | off | Present through a DXGI swap chain on a hidden window; a host that cannot present keeps the frame's own submit and fence wait, and `present_path` says `queue-submit` |
 
 Adapters are enumerated through DXGI. The class comes from
 `ClassifyXMemAdapter`, with the UMA capability and `ID3D12Device13` from a
@@ -459,11 +463,19 @@ because an ADR 0004 arm compares two rungs on one host.
   page store and the rung policy, not a game's frame. It takes reserve, commit,
   unmap and release; page map and scatter costs are exercised by
   `test_xmem_mapping`, not by this workload.
-- **No GPU frame was submitted.** The staging copy is the real memcpy a staging
-  copy costs, moved through the page store; it is not a GPU upload, and copied
-  bytes are not GPU bandwidth. No swap chain was created either: the presented
-  counter times the present calls the harness issues, not a real present to a
-  display.
+- **No present reached a display in a default run.** Every arm frame and every
+  ladder rung records a command list, submits it and waits on its fence, and a
+  ladder rung's internal render, upscale and output readback are real D3D12 work
+  (section 1.3). What the presented counter cannot prove by itself is a present
+  to a display: it times the presents the harness issues, and those go through a
+  real `IDXGISwapChain::Present` on a hidden window only when the run asks for
+  `--present-swapchain` on a host that can present. Without it `present_path`
+  reads `queue-submit` and a present is the frame's own submit and fence wait,
+  which is the default because a session with no display would otherwise lose its
+  GPU numbers to a refused present.
+- **The copied bytes are the harness's own, not a title's.** `copies` counts the
+  page store's memcpy of the range and `gpu.bytes_copied` counts the D3D12 copy
+  commands a path issued; neither is a game's upload or sampling traffic.
 - **The three ADR 0004 arms have no 60 s result yet** (section 3), so R1, R2,
   R3 and R5 keep the evidence level ADR 0004 gives them. The arms run, but a
   smoke run is not the measurement.

@@ -6,9 +6,10 @@
 // The header says what each kind of frame does. This is how: one device, one
 // DIRECT queue, one command list per frame, one fence value waited on per frame,
 // and a CPU check of what the frame produced. A frame that cannot retire on its
-// fence reports `executed` false, and a path the adapter refuses (an opened heap
-// on a software rasterizer, a swap chain in a session with no display) is
-// reported in `fallback` with the reason instead of being silently replaced.
+// fence reports `executed` false, a path the adapter refuses (an opened heap on a
+// software rasterizer, a swap chain in a session with no display) is reported in
+// `fallback` with the reason instead of being silently replaced, and a readback
+// the CPU's check disagrees with is reported in `verification`.
 
 #include "gpu_workload.h"
 
@@ -308,6 +309,7 @@ struct GpuBenchWorkload::Impl {
     std::string adapter_description;
     std::string path;
     std::string fallback;
+    std::string verification;
     std::string present_path = "queue-submit";
     bool warp = false;
     bool prefer_warp = false;
@@ -1489,8 +1491,12 @@ Status GpuBenchWorkload::Impl::ExecuteFrame(uint64_t frame_index, GpuFrameResult
             break;
     }
     out.verified = verified.ok();
-    if (!verified.ok() && fallback.empty()) {
-        fallback = verified.message;
+    // A readback that disagrees with what the path should have written is not a
+    // fallback: the path ran and produced the wrong bytes. It is recorded apart
+    // from `fallback`, because that string is the adapter's refusal to take the
+    // preferred path and the two failures have different fixes.
+    if (!verified.ok() && verification.empty()) {
+        verification = verified.message;
     }
     ++executed_frames;
     return Status::Ok();
@@ -1990,6 +1996,10 @@ const std::string& GpuBenchWorkload::Path() const noexcept { return impl_->path;
 
 const std::string& GpuBenchWorkload::Fallback() const noexcept { return impl_->fallback; }
 
+const std::string& GpuBenchWorkload::Verification() const noexcept {
+    return impl_->verification;
+}
+
 const std::string& GpuBenchWorkload::PresentPath() const noexcept { return impl_->present_path; }
 
 Status GpuBenchWorkload::ExecuteFrame(uint64_t frame_index, GpuFrameResult& out) {
@@ -2046,6 +2056,11 @@ const std::string& GpuBenchWorkload::Path() const noexcept {
 }
 
 const std::string& GpuBenchWorkload::Fallback() const noexcept {
+    static const std::string empty;
+    return empty;
+}
+
+const std::string& GpuBenchWorkload::Verification() const noexcept {
     static const std::string empty;
     return empty;
 }

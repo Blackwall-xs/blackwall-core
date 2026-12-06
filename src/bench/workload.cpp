@@ -360,7 +360,10 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
     uint64_t coalesced = 0;
     uint64_t paced = 0;
     uint64_t frames_since_present = 0;
-    uint64_t last_present_end_ns = 0;
+    // The first present's interval is measured from the start of the recorded
+    // loop, so a run with a single present still has one interval to report
+    // instead of an empty sample set and a zero rate.
+    uint64_t last_present_end_ns = loop_start_ns;
     uint64_t recorded_frames = 0;
     XMemMetricsSnapshot snapshot{};
     std::string last_rung;
@@ -405,10 +408,11 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
                 ++paced;
             }
             const uint64_t present_end_ns = NowNs();
-            if (presents > 0) {
-                present_ms.push_back(static_cast<double>(present_end_ns - last_present_end_ns) /
-                                     1'000'000.0);
-            }
+            // Every present contributes its interval, the first one included:
+            // N presents are N intervals, so `presented.frames` is the count of
+            // presents rather than one fewer.
+            present_ms.push_back(static_cast<double>(present_end_ns - last_present_end_ns) /
+                                 1'000'000.0);
             last_present_end_ns = present_end_ns;
             ++presents;
             if (frames_since_present > 1) {
@@ -429,6 +433,7 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
     if (spec.gpu_kind != detail::GpuFrameKind::None) {
         gpu_report.present_path = gpu.PresentPath();
         gpu_report.fallback = gpu_ready ? gpu.Fallback() : gpu_unavailable;
+        gpu_report.verification = gpu_ready ? gpu.Verification() : std::string();
     }
 
     out.rung = last_rung;

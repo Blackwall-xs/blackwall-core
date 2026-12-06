@@ -138,6 +138,10 @@ public:
     // Why the preferred path was not taken: an opened heap the adapter refused,
     // a swap chain a session without a display refused. Empty when neither.
     const std::string& Fallback() const noexcept;
+    // Why the CPU's check of a frame's readback disagreed with what the path
+    // should have written. Empty when every frame verified. This is not a
+    // refusal: the path ran and produced the wrong bytes.
+    const std::string& Verification() const noexcept;
     // `swapchain` when every present went through IDXGISwapChain::Present,
     // `queue-submit` when the frame's own submit and fence wait stands in for it.
     const std::string& PresentPath() const noexcept;

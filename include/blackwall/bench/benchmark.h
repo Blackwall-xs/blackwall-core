@@ -429,6 +429,11 @@ struct GpuWorkloadReport {
     // Why the preferred path was not taken, from the device's own refusal. Empty
     // when it was.
     std::string fallback;
+    // Why the CPU's check of a frame's readback disagreed with what the path
+    // should have written, from the first such frame. Empty when every frame
+    // verified. A mismatch is not a fallback: the path ran and produced the
+    // wrong bytes, which `verified_frames` counts and this says why.
+    std::string verification;
 };
 
 // One rung of the ladder: the same workload at one internal render resolution,
