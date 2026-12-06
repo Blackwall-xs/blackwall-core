@@ -1601,14 +1601,16 @@ bool CanOpenExistingHeap(const XMemRangeDescriptor& range,
         return false;
     }
 
-    // P7. No RTV, DSV or UAV binding, and the GPU does not write the range.
+    // P7. No RTV, DSV or UAV binding.
     //
-    // This clause as accepted refuses every R2 range that reports gpu_writes,
-    // because R2 is by definition a range the GPU writes. R2 therefore takes
-    // rung 4 rather than the copy, which is what the ADR's "never 2" rule asks
-    // for; the conflict is recorded in docs/XMEM_MAPPING.md and in the N4
-    // outcome instead of being papered over here.
-    if (range.gpu_write_target || range.gpu_writes) {
+    // ADR 0004 as amended: the clause reads the binding and not `gpu_writes`.
+    // As accepted it refused every range the GPU writes, and R2 is by definition
+    // such a range, so no R2 range could ever reach the R2 row of the table and
+    // the row could not be served at all. The binding is the fact the placed
+    // resource is refused on, so it is the only half of P7 that keeps its
+    // refusal; what an R2 range that cannot open takes is the R2 row's business
+    // and is the staging copy, not a refusal.
+    if (range.gpu_write_target) {
         out_failed_clause = "P7-not-a-gpu-write-target";
         return false;
     }
@@ -1666,10 +1668,16 @@ XMemRung SelectXMemRung(const XMemRangeDescriptor& range,
             if (can_open) {
                 return copy_free_rung(out_reason);
             }
-            // No silent rung 2 for a class that needs C2: the copy breaks it by
-            // design, which produces a wrong frame rather than a slow one.
-            out_reason = "rung4:r2-needs-c2(" + failed_clause + ")";
-            return XMemRung::Refused;
+            // ADR 0004 as amended: the copy-free rung when the predicate holds,
+            // the staging copy when it does not, never rung 4. As accepted this
+            // row refused the range instead, on the argument that a copy breaks
+            // C2 and a wrong frame is worse than none; the amendment weighs it
+            // the other way, because a range served a frame late is a bug a
+            // title reports and a range left unserved is one it cannot report.
+            // The copy is counted, so `bytes_copied_frame` still shows the cost,
+            // and M1's `r2-rung3-faults` arm is what would move the row again.
+            out_reason = "rung2:r2-fallback-copy(" + failed_clause + ")";
+            return XMemRung::StagingCopy;
 
         case XMemRangeClass::R3Texture:
             if (options.promote_row_major_texture_to_opened_heap && can_open &&

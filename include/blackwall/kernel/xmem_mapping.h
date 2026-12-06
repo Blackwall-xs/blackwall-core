@@ -150,7 +150,11 @@ struct XMemRangeDescriptor {
     uint64_t run_seconds = 0;                    // R5 budget denominator
     bool cross_adapter_flag = false;  // P6: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER
     bool gpu_write_target = false;    // P7: an RTV, a DSV or a UAV is bound
-    bool gpu_writes = false;          // P7: the GPU writes the range at all
+    // P7 as accepted also refused a range the GPU writes. The amended clause
+    // does not read this field: R2 is by definition a range the GPU writes, so
+    // reading it here refused every R2 range before the R2 row could decide.
+    // The field stays because a caller still describes its range with it.
+    bool gpu_writes = false;          // P7 as accepted: the GPU writes the range at all
 };
 
 // P8 as accepted: the probe did not cross 4 GiB, so neither does the predicate.
@@ -530,8 +534,12 @@ bool CanOpenExistingHeap(const XMemRangeDescriptor& range,
 // table's rung 3 is served by rung 1 instead, because the identity pages are
 // already GPU-visible there and the custom UMA heap costs nothing to open; the
 // two rungs keep the same conditions, so the substitution changes the cost and
-// not the contract. Every other row keeps the rung the table gives it, and a
-// row whose fallback is rung 4 refuses the range instead of copying it.
+// not the contract. Every other row keeps the rung the table gives it, and only
+// R6, whose row has no fallback, is refused instead of copied.
+//
+// R2 is the row the ADR amendment moved: the copy-free rung when the predicate
+// holds, and the staging copy on every host where it does not. It is never
+// refused for want of the opened heap.
 //
 // out_reason always says why, in a form a log line can carry: the clause that
 // failed for a refusal, and the rule that chose the rung otherwise.

@@ -1073,14 +1073,24 @@ void TestRungTableOnDiscreteAdapter() {
     SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
     SX_REQUIRE(HasReason(reason, "P6-cross-adapter-flag"));
 
-    // R2, CPU and GPU both touch: rung 3 when the predicate holds, and never a
-    // copy when it does not. P7 as accepted refuses a range the GPU writes, so a
-    // real R2 range is refused rather than copied behind a class that needs C2.
+    // R2, CPU and GPU both touch: rung 3 when the predicate holds, and the
+    // staging copy when it does not. P7 as amended reads only the binding, so a
+    // real R2 range keeps its gpu_writes and still opens on rung 3.
     range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
-    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::OpenedHeap);
     range.gpu_writes = true;
-    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::Refused);
-    SX_REQUIRE(HasReason(reason, "r2-needs-c2"));
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::OpenedHeap);
+    SX_REQUIRE(HasReason(reason, "rung3"));
+    range.cross_adapter_flag = false;  // P6 fails, so rung 2 serves it
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+    SX_REQUIRE(HasReason(reason, "r2-fallback-copy"));
+    SX_REQUIRE(HasReason(reason, "P6-cross-adapter-flag"));
+    // A bound RTV, DSV or UAV is still P7, and R2 falls back to the copy, never
+    // to a refusal.
+    range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    range.gpu_writes = true;
+    range.gpu_write_target = true;
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+    SX_REQUIRE(HasReason(reason, "r2-fallback-copy"));
     SX_REQUIRE(HasReason(reason, "P7-not-a-gpu-write-target"));
 
     // R3, texture: rung 2 until the M1 arm measures the ROW_MAJOR sample, then 3.
@@ -1146,8 +1156,13 @@ void TestRungTableOnIntegratedAdapter() {
 
     range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
     SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::CustomUmaHeap);
-    range.gpu_writes = true;  // C2 is still broken by the copy, so never rung 2
-    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::Refused);
+    // A GPU-written R2 range opens on rung 1 here as well, and a range the
+    // adapter cannot open takes the copy rather than a refusal.
+    range.gpu_writes = true;  // P7 as amended does not refuse this
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::CustomUmaHeap);
+    range.cross_adapter_flag = false;  // P6 fails
+    SX_REQUIRE(SelectXMemRung(range, adapter, reason) == XMemRung::StagingCopy);
+    SX_REQUIRE(HasReason(reason, "r2-fallback-copy"));
 
     // The rows whose table rung is 2 keep rung 2 here.
     range = OpenableRange(0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R4RenderTarget);
@@ -1243,8 +1258,13 @@ void TestPredicateClauses() {
     broken.gpu_write_target = true;
     SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
     SX_REQUIRE(clause == "P7-not-a-gpu-write-target");
+    // P7 as amended reads the binding and not `gpu_writes`: an R2 range that
+    // reports the GPU writing it is not refused by the predicate any more.
     broken = openable;
     broken.gpu_writes = true;
+    SX_REQUIRE(CanOpenExistingHeap(broken, adapter, clause));
+    SX_REQUIRE(clause.empty());
+    broken.gpu_write_target = true;
     SX_REQUIRE(!CanOpenExistingHeap(broken, adapter, clause));
     SX_REQUIRE(clause == "P7-not-a-gpu-write-target");
 

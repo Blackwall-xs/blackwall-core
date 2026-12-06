@@ -93,7 +93,7 @@ a range that reads back as zeros. `SelectXMemRung` is the decision and
 | Range class | Rung on this host | Why |
 | :--- | :--- | :--- |
 | R1, GPU read once | 3 when `CanOpenExistingHeap` holds, else 2 | the copy is only paid when the open is unavailable |
-| R2, CPU and GPU both touch | 3 when the predicate holds, otherwise **4, never 2** | the copy breaks C2 by design, so it would produce a wrong frame, not a slow one |
+| R2, CPU and GPU both touch | 3 when the predicate holds, otherwise 2 | a range served a frame late is a bug the title reports; a range left unserved at rung 4 is one it cannot, and the copy is counted either way |
 | R3, texture | 2, including a `ROW_MAJOR` one, until M1's `r3-rowmajor-sample` arm runs | the promotion is level C and `XMemRungPolicyOptions::promote_row_major_texture_to_opened_heap` is that arm's result |
 | R4, render target and depth | 2 | an opened heap is system memory and cannot hold VRAM; no measurement promotes it |
 | R5, protection or commit changes | 2 when the change is per frame or over budget; otherwise 3, then 2 | the budget is `kXMemProtectionChangeBudgetPerSecond`, one change per range per second of runtime |
@@ -130,12 +130,17 @@ XT and on WARP it opened a `type=4 cpu=3 pool=1` heap over the identity range,
 which is the rung 3 mechanism working in the runner rather than only in the
 probe.
 
-**Known conflict in the accepted ADR.** P7 refuses a range with
-`gpu_writes` set, and R2 is by definition a range the GPU writes, so a real R2
-range is refused today instead of opened. That is what the ADR's "never 2"
-rule asks for, and it is recorded here rather than papered over: R2 and P7
-need an amendment, and the `r2-rung3-faults` arm of M1 is the measurement that
-would decide it. No R2 range is copied silently in the meantime.
+**Amendment to P7 (R2 is servable).** P7 as accepted refused a range with
+`gpu_writes` set, and R2 is by definition a range the GPU writes, so no R2
+range could reach the R2 row and the row could not be served at all. P7 as
+amended reads the binding and nothing else: an RTV, a DSV or a UAV refuses,
+`gpu_writes` does not. An R2 range therefore takes rung 3 when
+`CanOpenExistingHeap` holds (rung 1 on an integrated adapter, where the
+identity pages are already GPU-visible) and the staging copy when it does not,
+and the bytes of that copy are counted per class. R2 never takes rung 4 for
+want of the opened heap. The C2 cost of the copy is real: the title reads the
+previous frame's bytes, and M1's `r2-rung3-faults` arm is the measurement that
+would move this row again.
 
 ## Runner integration
 
@@ -297,6 +302,7 @@ fails with `OutOfMemory`.
   a heap the runner opened and placed a resource on. Wiring placed resources
   over the opened heap is the next step, and it needs a resource description to
   feed P5 and P6.
-- R2 is refused under the accepted ADR because P7 and the R2 row disagree; see
-  the conflict note above. R3 stays level C on rung 2 until M1's
-  `r3-rowmajor-sample` arm runs.
+- R2 takes rung 2 where `CanOpenExistingHeap` fails, per the amended P7 above;
+  that copy breaks C2, so a title that reads a range the GPU wrote in the same
+  frame reads the previous frame's bytes until something fences it. R3 stays
+  level C on rung 2 until M1's `r3-rowmajor-sample` arm runs.
