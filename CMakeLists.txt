@@ -530,6 +530,8 @@ target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_rdna2_cfg tests/test_rdna2_cfg.cpp)
 blackwall_add_test(test_rdna2_wave64_dpp tests/test_rdna2_wave64_dpp.cpp)
 blackwall_enable_warnings(test_rdna2_wave64_dpp)
+blackwall_add_test(test_rdna2_i64_tail tests/test_rdna2_i64_tail.cpp)
+blackwall_enable_warnings(test_rdna2_i64_tail)
 
 blackwall_add_test(test_middleware_net tests/test_middleware_net.cpp)
 target_link_libraries(test_middleware_net PRIVATE

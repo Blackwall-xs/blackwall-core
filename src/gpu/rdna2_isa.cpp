@@ -5,6 +5,7 @@
 #include "rdna2_opcodes.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <string_view>
@@ -886,6 +887,223 @@ uint32_t GuestLaneIndex(uint32_t host_lane, uint32_t half) {
 
 uint32_t HostLaneOf(uint32_t guest_lane) {
     return guest_lane & (kWave64HalfLanes - 1u);
+}
+
+// --- Stage B5: 64-bit integer, division and `_d16` reference rules --------
+
+uint64_t JoinU64(uint32_t lo, uint32_t hi) {
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
+}
+
+void SplitU64(uint64_t value, uint32_t& lo, uint32_t& hi) {
+    lo = static_cast<uint32_t>(value & 0xFFFFFFFFull);
+    hi = static_cast<uint32_t>(value >> 32u);
+}
+
+std::optional<I64Compare> I64CompareOf(std::string_view name) {
+    // Only the 64-bit integer predicates answer: the 32-bit ones, the float
+    // ones and every other instruction have no 64-bit predicate to name.
+    const bool signed_form = name.ends_with("_i64");
+    const bool unsigned_form = name.ends_with("_u64");
+    if (!signed_form && !unsigned_form) return std::nullopt;
+    if (name.find("v_cmp_") != 0 && name.find("v_cmpx_") != 0) return std::nullopt;
+    if (name.find("_lt_") != std::string_view::npos) return I64Compare::kLt;
+    if (name.find("_eq_") != std::string_view::npos) return I64Compare::kEq;
+    if (name.find("_le_") != std::string_view::npos) return I64Compare::kLe;
+    if (name.find("_gt_") != std::string_view::npos) return I64Compare::kGt;
+    if (name.find("_ne_") != std::string_view::npos) return I64Compare::kNe;
+    if (name.find("_ge_") != std::string_view::npos) return I64Compare::kGe;
+    if (name.find("_f_") != std::string_view::npos) return I64Compare::kFalse;
+    if (name.find("_t_") != std::string_view::npos) return I64Compare::kTrue;
+    return std::nullopt;
+}
+
+bool I64CompareIsSigned(std::string_view name) {
+    return name.ends_with("_i64");
+}
+
+bool CompareI64(uint64_t a, uint64_t b, I64Compare pred, bool is_signed) {
+    if (pred == I64Compare::kFalse) return false;
+    if (pred == I64Compare::kTrue) return true;
+    if (is_signed) {
+        const int64_t sa = static_cast<int64_t>(a);
+        const int64_t sb = static_cast<int64_t>(b);
+        switch (pred) {
+            case I64Compare::kLt: return sa < sb;
+            case I64Compare::kEq: return sa == sb;
+            case I64Compare::kLe: return sa <= sb;
+            case I64Compare::kGt: return sa > sb;
+            case I64Compare::kNe: return sa != sb;
+            case I64Compare::kGe: return sa >= sb;
+            default: break;
+        }
+        return false;
+    }
+    switch (pred) {
+        case I64Compare::kLt: return a < b;
+        case I64Compare::kEq: return a == b;
+        case I64Compare::kLe: return a <= b;
+        case I64Compare::kGt: return a > b;
+        case I64Compare::kNe: return a != b;
+        case I64Compare::kGe: return a >= b;
+        default: break;
+    }
+    return false;
+}
+
+uint64_t ShiftI64(uint64_t value, uint32_t amount, I64Shift kind) {
+    // The console reads the shift count modulo the width, so 64 names bit 0.
+    const uint32_t n = amount & 63u;
+    switch (kind) {
+        case I64Shift::kShl: return value << n;
+        case I64Shift::kLshr: return value >> n;
+        case I64Shift::kAshr:
+            return static_cast<uint64_t>(static_cast<int64_t>(value) >> n);
+    }
+    return value;
+}
+
+uint64_t MadI64(uint32_t a, uint32_t b, uint64_t addend, bool is_signed, bool& carry_out) {
+    uint64_t product = 0;
+    if (is_signed) {
+        product = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)) *
+                                        static_cast<int64_t>(static_cast<int32_t>(b)));
+    } else {
+        product = static_cast<uint64_t>(a) * static_cast<uint64_t>(b);
+    }
+    const uint64_t sum = product + addend;
+    carry_out = sum < product;
+    return sum;
+}
+
+namespace {
+
+// The bits of the exponent field of a float as the wide integer the reference
+// rules read, and the field the two ends of a format's range sit at.  The
+// emitted code reads the same field with a shift and a mask.
+int ExponentFieldF64(double x) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return static_cast<int>((bits >> 52u) & 0x7FFu);
+}
+
+int ExponentFieldF32(float x) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return static_cast<int>((bits >> 23u) & 0xFFu);
+}
+
+}  // namespace
+
+ScaledQuotient DivScaleF64(double numerator, double denominator, double special) {
+    ScaledQuotient out{};
+    const double q = numerator / denominator;
+    // The sequence's purpose is to keep the quotient's exponent inside the
+    // format's normal range so the refinement steps keep their precision.  A
+    // third source that is not zero asks for that path; so does a quotient that
+    // would otherwise be too small or too large to hold.
+    const int field = ExponentFieldF64(q);
+    const bool tiny = q != 0.0 && field < 2;
+    const bool huge = field > 0x7FE;
+    const bool want_scale = special != 0.0 || tiny || huge;
+    if (!want_scale) {
+        out.value = q;
+        out.scaled = false;
+        return out;
+    }
+    // A quotient that underflowed is pulled up and one that overflowed is
+    // pulled down; the step that finishes the sequence reads the exponent back
+    // off, so either way the value it produced is what the pair names.
+    out.value = huge ? q * std::ldexp(1.0, -64) : q * std::ldexp(1.0, 64);
+    out.scaled = true;
+    return out;
+}
+
+ScaledQuotient DivScaleF32(float numerator, float denominator, float special) {
+    ScaledQuotient out{};
+    // The same rule over the single-precision range: a quotient below 2^-126 or
+    // at 2^128 and above is the one the scale step has to pull into range.
+    const double q = static_cast<double>(numerator) / static_cast<double>(denominator);
+    const double magnitude = std::fabs(q);
+    const bool tiny = magnitude != 0.0 && magnitude < std::ldexp(1.0, -126);
+    const bool huge = magnitude >= std::ldexp(1.0, 128);
+    const bool want_scale = special != 0.0f || tiny || huge;
+    if (!want_scale) {
+        out.value = static_cast<double>(static_cast<float>(q));
+        out.scaled = false;
+        return out;
+    }
+    const double pulled = huge ? q * std::ldexp(1.0, -64) : q * std::ldexp(1.0, 64);
+    out.value = static_cast<double>(static_cast<float>(pulled));
+    out.scaled = true;
+    return out;
+}
+
+double DivFmasF64(double a, double b, double c, bool undo_scale) {
+    const double product = a * b + c;
+    return undo_scale ? product * std::ldexp(1.0, -64) : product;
+}
+
+float DivFmasF32(float a, float b, float c, bool undo_scale) {
+    return static_cast<float>(DivFmasF64(a, b, c, undo_scale));
+}
+
+double DivFixupF64(double quotient, double denominator, double numerator) {
+    // Where either operand is zero, subnormal, infinite or not a number the IEEE
+    // division is the answer, exactly as the hardware's own special-case path
+    // gives it.
+    const int den_field = ExponentFieldF64(denominator);
+    const int num_field = ExponentFieldF64(numerator);
+    if (den_field == 0 || den_field == 0x7FF || num_field == 0 || num_field == 0x7FF) {
+        return numerator / denominator;
+    }
+    // Otherwise the result keeps the mantissa the previous steps refined and
+    // takes the exponent the numerator's less the denominator's less the
+    // quotient's own, which is the scale the first step applied: over doubles
+    // the bias cancels out of the three fields.
+    int quotient_exp = 0;
+    std::frexp(quotient, &quotient_exp);
+    int num_exp = 0;
+    int den_exp = 0;
+    std::frexp(numerator, &num_exp);
+    std::frexp(denominator, &den_exp);
+    const int shift = num_exp - den_exp - quotient_exp + 1;
+    const double scaled = std::ldexp(std::fabs(quotient), shift);
+    const bool negative = std::signbit(numerator) != std::signbit(denominator);
+    return negative ? -scaled : scaled;
+}
+
+float DivFixupF32(float quotient, float denominator, float numerator) {
+    // The single-precision form reads the same exponents off its own fields, so
+    // a quotient the scale step pulled into range comes back out of it.
+    const int den_field = ExponentFieldF32(denominator);
+    const int num_field = ExponentFieldF32(numerator);
+    if (den_field == 0 || den_field == 0xFF || num_field == 0 || num_field == 0xFF) {
+        return numerator / denominator;
+    }
+    int quotient_exp = 0;
+    int num_exp = 0;
+    int den_exp = 0;
+    std::frexp(quotient, &quotient_exp);
+    std::frexp(numerator, &num_exp);
+    std::frexp(denominator, &den_exp);
+    const int shift = num_exp - den_exp - quotient_exp + 1;
+    const double scaled = std::ldexp(static_cast<double>(std::fabs(quotient)), shift);
+    const bool negative = std::signbit(numerator) != std::signbit(denominator);
+    return static_cast<float>(negative ? -scaled : scaled);
+}
+
+uint32_t D16MergeHalf(uint32_t old_dword, uint32_t value, bool high) {
+    const uint32_t bits = value & 0xFFFFu;
+    const uint32_t placed = high ? (bits << 16u) : bits;
+    const uint32_t keep = high ? 0x0000FFFFu : 0xFFFF0000u;
+    return (old_dword & keep) | placed;
+}
+
+uint32_t D16StoreBits(uint32_t source, uint32_t bytes, bool high) {
+    const uint32_t shifted = high ? (source >> 16u) : source;
+    const uint32_t width = (1u << (8u * bytes)) - 1u;
+    return shifted & width;
 }
 
 DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {

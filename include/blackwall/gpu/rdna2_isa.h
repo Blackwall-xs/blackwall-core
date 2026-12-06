@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -201,6 +202,83 @@ uint32_t GuestLaneIndex(uint32_t host_lane, uint32_t half);
 // The host wave's own view of a guest lane: the low five bits, which is the
 // lane the host wave holding that guest lane can address.
 uint32_t HostLaneOf(uint32_t guest_lane);
+
+// --- Stage B5: 64-bit integer, division and `_d16` reference rules --------
+//
+// A 64-bit value is a register pair, the low dword first.  These are the rules
+// the lowering emits over register values it only knows at run time, written
+// once over plain integers and floats so they can be checked against
+// hand-computed answers.  The lowering in `src/gpu/rdna2_lifter.cpp` is the same
+// arithmetic over DXIL values, so the two have to be changed together.
+
+uint64_t JoinU64(uint32_t lo, uint32_t hi);
+void SplitU64(uint64_t value, uint32_t& lo, uint32_t& hi);
+
+// The predicate `v_cmp_*_i64` and `v_cmp_*_u64` name, in the order the VOPC
+// encoding numbers them (the always-false and always-true forms included).
+enum class I64Compare : uint8_t {
+    kFalse = 0,
+    kLt = 1,
+    kEq = 2,
+    kLe = 3,
+    kGt = 4,
+    kNe = 5,
+    kGe = 6,
+    kTrue = 7,
+};
+
+// The predicate a `v_cmp_*_i64`/`v_cmp_*_u64`/`v_cmpx_*_i64`/`v_cmpx_*_u64`
+// name carries, or nothing when the name is not one of them.
+std::optional<I64Compare> I64CompareOf(std::string_view name);
+
+// Whether the compare orders its operands as signed.  `_i64` is signed and
+// `_u64` unsigned, which is the whole difference between the two families: the
+// same two pairs answer `-1 < 1` one way and `-1 > 1` the other.
+bool I64CompareIsSigned(std::string_view name);
+
+bool CompareI64(uint64_t a, uint64_t b, I64Compare pred, bool is_signed);
+
+// The three 64-bit shifts: `v_lshlrev_b64` shifts left, `v_lshrrev_b64` shifts
+// the bits in from the right and `v_ashrrev_i64` copies the sign bit.
+enum class I64Shift : uint8_t { kShl = 0, kLshr = 1, kAshr = 2 };
+
+uint64_t ShiftI64(uint64_t value, uint32_t amount, I64Shift kind);
+
+// `v_mad_u64_u32` (`is_signed` off) and `v_mad_i64_i32` (on): a 32 x 32-bit
+// product widened to 64 bits and added to the 64-bit accumulator the form's
+// third source names.  `carry_out` is whether that addition wrapped.
+uint64_t MadI64(uint32_t a, uint32_t b, uint64_t addend, bool is_signed, bool& carry_out);
+
+// The division sequence.  `v_div_scale_*` is handed the numerator, the
+// denominator and the numerator again as its third source: a non-zero fourth
+// value asks for the special path, and either way the quotient is returned with
+// an exponent inside the format's normal range, `scaled` saying whether it had
+// to be pulled there.  `v_div_fmas_*` multiplies the two sources and adds the
+// third, undoing a scale of 2^64 when the form's clamp bit carries the scale
+// the first step applied.  `v_div_fixup_*` takes the refined quotient, the
+// denominator and the numerator, gives the result the numerator's less the
+// denominator's exponent, and applies the quotient's sign - an IEEE result
+// where one of the two is zero, infinite or not a number.
+struct ScaledQuotient {
+    double value = 0.0;
+    bool scaled = false;
+};
+
+ScaledQuotient DivScaleF32(float numerator, float denominator, float special);
+ScaledQuotient DivScaleF64(double numerator, double denominator, double special);
+float DivFmasF32(float a, float b, float c, bool undo_scale);
+double DivFmasF64(double a, double b, double c, bool undo_scale);
+float DivFixupF32(float quotient, float denominator, float numerator);
+double DivFixupF64(double quotient, double denominator, double numerator);
+
+// The `_d16` forms: a 16-bit access that writes one half of a dword and keeps
+// the half it does not write.  `high` is the `_d16_hi` suffix.
+uint32_t D16MergeHalf(uint32_t old_dword, uint32_t value, bool high);
+
+// The bits a `store_*_d16_hi` form takes from its source register: the high
+// half of the dword, truncated to the store's width (`bytes` is 1 or 2).  A
+// store without the suffix takes the low half, which is the plain form.
+uint32_t D16StoreBits(uint32_t source, uint32_t bytes, bool high);
 
 struct SopFields {
     std::optional<Operand> dst;
