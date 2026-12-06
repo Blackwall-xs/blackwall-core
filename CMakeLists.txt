@@ -102,7 +102,10 @@ add_library(blackwall_core STATIC
     src/bench/adapter_compare.cpp
     src/bench/title_json.cpp
     src/bench/title_text.cpp
+    src/bench/process_memory.cpp
+    src/bench/cache.cpp
     src/bench/workload.cpp
+    src/bench/gpu_workload.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -133,6 +136,7 @@ if(WIN32)
             d3dcompiler
             ole32
             uuid
+            psapi
         )
     else()
         target_link_libraries(blackwall_core PUBLIC
@@ -283,7 +287,10 @@ blackwall_enable_warnings_for_source(src/bench/memory_cost.cpp)
 blackwall_enable_warnings_for_source(src/bench/adapter_compare.cpp)
 blackwall_enable_warnings_for_source(src/bench/title_json.cpp)
 blackwall_enable_warnings_for_source(src/bench/title_text.cpp)
+blackwall_enable_warnings_for_source(src/bench/process_memory.cpp)
+blackwall_enable_warnings_for_source(src/bench/cache.cpp)
 blackwall_enable_warnings_for_source(src/bench/workload.cpp)
+blackwall_enable_warnings_for_source(src/bench/gpu_workload.cpp)
 
 # ---------------------------------------------------------------------------
 # Synthetic Scarlett GDK Test Games (compile as real x86-64 PEs linking HLE DLLs)
@@ -549,6 +556,8 @@ blackwall_add_test(test_bench_report tests/test_bench_report.cpp)
 blackwall_enable_warnings(test_bench_report)
 blackwall_add_test(test_bench_workload tests/test_bench_workload.cpp)
 blackwall_enable_warnings(test_bench_workload)
+blackwall_add_test(test_bench_extended tests/test_bench_extended.cpp)
+blackwall_enable_warnings(test_bench_extended)
 
 blackwall_add_test(test_scarlett_arena_e2e tests/test_scarlett_arena_e2e.cpp)
 target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
