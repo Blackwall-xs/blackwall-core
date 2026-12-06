@@ -185,6 +185,131 @@ void WriteCopies(JsonWriter& writer, const CopyTrafficReport& report) {
     writer.CloseObject();
 }
 
+void WriteResolution(JsonWriter& writer, const char* name, const Resolution& resolution) {
+    writer.Name(name);
+    writer.OpenObject();
+    writer.Field("width", static_cast<uint64_t>(resolution.width));
+    writer.Field("height", static_cast<uint64_t>(resolution.height));
+    writer.CloseObject();
+}
+
+// The rendered and presented counters are written under flat keys with a
+// prefix, because a reader comparing two reports looks up `rendered_fps` and
+// `presented_fps` as two quantities and never as one object read twice.
+void WriteFramerate(JsonWriter& writer, const char* prefix, const FramerateReport& report) {
+    const std::string head = std::string(prefix) + "_";
+    writer.Field((head + "frames").c_str(), report.frames);
+    writer.Field((head + "fps").c_str(), report.fps);
+    writer.Field((head + "frame_ms_mean").c_str(), report.frame_ms_mean);
+    writer.Field((head + "frame_ms_p99").c_str(), report.frame_ms_p99);
+    writer.Field((head + "one_percent_low_fps").c_str(), report.one_percent_low_fps);
+    writer.Field((head + "dropped_presents").c_str(), report.dropped_presents);
+    writer.Field((head + "coalesced_presents").c_str(), report.coalesced_presents);
+    writer.Field((head + "paced_presents").c_str(), report.paced_presents);
+}
+
+void WriteProcessMemory(JsonWriter& writer, const ProcessMemoryReport& report) {
+    writer.Name("memory");
+    writer.OpenObject();
+    writer.Field("measured", report.measured);
+    writer.Field("samples", report.samples);
+    writer.Field("rss_bytes", report.rss_bytes);
+    writer.Field("peak_rss_bytes", report.peak_rss_bytes);
+    writer.Field("commit_bytes", report.commit_bytes);
+    writer.Field("peak_commit_bytes", report.peak_commit_bytes);
+    writer.Field("observed_peak_rss_bytes", report.observed_peak_rss_bytes);
+    writer.Field("observed_peak_commit_bytes", report.observed_peak_commit_bytes);
+    writer.Field("page_faults", report.page_faults);
+    writer.CloseObject();
+}
+
+void WriteCache(JsonWriter& writer, const CacheStats& stats) {
+    writer.Name("cache");
+    writer.OpenObject();
+    writer.Field("hits", stats.hits);
+    writer.Field("misses", stats.misses);
+    writer.Field("entries", stats.entries);
+    writer.CloseObject();
+}
+
+void WriteGpuWorkload(JsonWriter& writer, const GpuWorkloadReport& report) {
+    writer.Name("gpu");
+    writer.OpenObject();
+    writer.Field("path", report.path);
+    writer.Field("adapter", report.adapter);
+    writer.Field("warp", report.warp);
+    writer.Field("executed", report.executed);
+    writer.Field("frames", report.frames);
+    writer.Field("verified_frames", report.verified_frames);
+    writer.Field("draws", report.draws);
+    writer.Field("pixels_rendered", report.pixels_rendered);
+    writer.Field("pixels_upscaled", report.pixels_upscaled);
+    writer.Field("bytes_copied", report.bytes_copied);
+    writer.Field("readback_bytes", report.readback_bytes);
+    writer.Field("fence_high_water", report.fence_high_water);
+    writer.Field("checksum", report.checksum);
+    writer.Field("dirty_pages", report.dirty_pages);
+    writer.Field("watched_pages", report.watched_pages);
+    writer.Field("watch_verified", report.watch_verified);
+    writer.Field("gpu_ms", report.gpu_ms);
+    writer.Field("present_path", report.present_path);
+    writer.Field("fallback", report.fallback);
+    writer.Field("verification", report.verification);
+    writer.CloseObject();
+}
+
+void WriteLadderRung(JsonWriter& writer, const ResolutionRungMeasurement& rung) {
+    writer.OpenObject();
+    WriteResolution(writer, "internal", rung.internal);
+    WriteResolution(writer, "output", rung.output);
+    writer.Field("pages_per_frame", rung.pages_per_frame);
+    writer.Field("cache_mode", rung.cache_mode);
+    WriteFrameTime(writer, rung.frame_time);
+    WritePageOps(writer, rung.page_ops);
+    WriteCopies(writer, rung.copies);
+    WriteFramerate(writer, "rendered", rung.rendered);
+    WriteFramerate(writer, "presented", rung.presented);
+    WriteProcessMemory(writer, rung.memory);
+    WriteCache(writer, rung.cache);
+    WriteGpuWorkload(writer, rung.gpu);
+    writer.CloseObject();
+}
+
+void WriteArmRung(JsonWriter& writer, const ArmRungMeasurement& rung) {
+    writer.OpenObject();
+    writer.Field("rung", rung.rung);
+    writer.Field("range_class", rung.range_class);
+    writer.Field("shape", rung.shape);
+    writer.Field("texture_row_major", rung.texture_row_major);
+    writer.Field("range_bytes", rung.range_bytes);
+    writer.Field("duration_seconds", rung.duration_seconds);
+    writer.Field("draw_count", rung.draw_count);
+    WriteFrameTime(writer, rung.frame_time);
+    WritePageOps(writer, rung.page_ops);
+    WriteCopies(writer, rung.copies);
+    WriteFramerate(writer, "rendered", rung.rendered);
+    WriteFramerate(writer, "presented", rung.presented);
+    WriteProcessMemory(writer, rung.memory);
+    WriteCache(writer, rung.cache);
+    WriteGpuWorkload(writer, rung.gpu);
+    writer.CloseObject();
+}
+
+void WriteArm(JsonWriter& writer, const ArmMeasurement& arm) {
+    writer.OpenObject();
+    writer.Field("arm", arm.name);
+    writer.Field("hypothesis", arm.hypothesis);
+    writer.Field("duration_seconds", arm.duration_seconds);
+    writer.Field("note", arm.note);
+    writer.Name("rungs");
+    writer.OpenArray();
+    for (const ArmRungMeasurement& rung : arm.rungs) {
+        WriteArmRung(writer, rung);
+    }
+    writer.CloseArray();
+    writer.CloseObject();
+}
+
 void WriteAdapter(JsonWriter& writer, const AdapterMeasurement& adapter) {
     writer.OpenObject();
     writer.Field("description", adapter.description);
@@ -194,9 +319,21 @@ void WriteAdapter(JsonWriter& writer, const AdapterMeasurement& adapter) {
     writer.Field("dedicated_video_memory", adapter.dedicated_video_memory);
     writer.Field("shared_system_memory", adapter.shared_system_memory);
     writer.Field("r2_rung", adapter.r2_rung);
+    WriteResolution(writer, "output_resolution", adapter.output_resolution);
+    writer.Field("cache_mode", adapter.cache_mode);
+    WriteCache(writer, adapter.cache);
     WriteFrameTime(writer, adapter.frame_time);
+    WriteFramerate(writer, "rendered", adapter.rendered);
+    WriteFramerate(writer, "presented", adapter.presented);
     WritePageOps(writer, adapter.page_ops);
     WriteCopies(writer, adapter.copies);
+    WriteProcessMemory(writer, adapter.memory);
+    writer.Name("rungs");
+    writer.OpenArray();
+    for (const ResolutionRungMeasurement& rung : adapter.rungs) {
+        WriteLadderRung(writer, rung);
+    }
+    writer.CloseArray();
     writer.CloseObject();
 }
 
@@ -246,6 +383,12 @@ Status WriteTitleJson(const TitleMeasurement& measurement, std::string& out) {
     writer.OpenArray();
     for (const AdapterMeasurement& adapter : measurement.adapters) {
         WriteAdapter(writer, adapter);
+    }
+    writer.CloseArray();
+    writer.Name("arm_results");
+    writer.OpenArray();
+    for (const ArmMeasurement& arm : measurement.arm_results) {
+        WriteArm(writer, arm);
     }
     writer.CloseArray();
     WriteComparison(writer, measurement.Compare());
