@@ -89,3 +89,21 @@ jobs:
 
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
+
+  # The mapping engine is the one part of the runner that has to work where the
+  # exact-host-VA APIs are missing, so its tests are built and run on a
+  # non-Windows host as well. The runner target itself is Windows-only, so this
+  # job configures the project and builds the standalone engine test target.
+  xmem-mapping-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build the mapping engine tests
+        run: cmake --build build --target test_xmem_mapping_host
+
+      - name: Run the mapping engine tests
+        run: ctest --test-dir build -R test_xmem_mapping_host --output-on-failure

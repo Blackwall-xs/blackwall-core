@@ -16,20 +16,26 @@ No title binary, asset, offset or capture is used by either.
 
 - **Virtual allocator.** Reserve, commit, decommit and release with 64 KiB and
   2 MiB page sizes. A reservation made at a hint is placed exactly at that
-  address or refused. A reservation without a hint comes from a high identity
-  arena.
+  address or refused: the hint must already be aligned to the page size, an
+  unaligned hint is rejected, and the address is never rounded up or shifted.
+  A reservation without a hint comes from a high identity arena.
 - **Physical page frames.** PFNs are 64 KiB frame indices grouped in 2 MiB
   clusters (32 frames). A full-cluster request is contiguous and aligned.
-  Backing is a pagefile section created on first use, so a 13.5 GiB logical
-  pool costs only the clusters a title touches.
+  Backing is a pagefile section created on first use, so a 13 GiB logical pool
+  costs only the clusters a title touches. PFN 0 is the invalid frame; every
+  other frame, including the rest of cluster 0, is allocatable, so the free
+  count the store reports is exactly what `AllocatePages` can hand out.
 - **Identity mapping.** The address returned to the title is the host address.
   On Windows the page store is mapped at that exact address with
   `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`. Where that API set is missing the
-  allocator still reserves at the same address but copies page contents
-  between the store and private committed pages, and counts the copies.
+  allocator still reserves at the same address, with `MAP_FIXED_NOREPLACE` so
+  the reservation cannot be relocated, and copies page contents between the
+  store and private committed pages on map and unmap, counting the copies.
 - **Map, scatter and unmap.** PFNs are mapped one per 64 KiB page. Scatter
-  accepts a different PFN per address. Unmap preserves the reservation so the
-  range can be mapped again.
+  accepts a different PFN per address. A PFN may be bound at most once: a
+  frame that is already bound at another address is refused, so one address
+  can never free a frame another address still uses. Unmap preserves the
+  reservation so the range can be mapped again.
 - **Metrics.** Per-operation count, total and maximum nanoseconds for reserve,
   commit, decommit, release, map, unmap and scatter. Copied bytes are recorded
   in total and per frame; `BeginFrame`/`EndFrame` roll the per-frame counter.
@@ -40,14 +46,27 @@ None in this stage: no runner code constructs the engine yet, so nothing in it
 runs during `blackwall boot`. The tests construct their own store, allocator
 and metrics block.
 
+## Frame ownership
+
+`Commit` allocates frames from the page store and the allocator owns them: they
+return to the store when the binding goes away through `Unmap`, `Decommit` or
+`Release`. `Map` and `MapScatter` bind caller-supplied frames, and those stay
+the caller's to free. `Decommit` rejects a range that leaves the reservation it
+started in, exactly like `Commit`. `Release` always drops the whole reservation
+that contains the address, whatever its `size` argument says.
+
 ## Limits
 
 - Not a title run. Nothing here proves AAA title memory behaviour.
 - 2 MiB pages are allocated and tracked as clusters, but the platform view is
   still mapped in 64 KiB placeholders. There is no single 2 MiB view yet.
-- The copy fallback has snapshot semantics per view: two virtual aliases of one
-  PFN sync on unmap and remap, not live. The exact Windows path is shared
-  memory and has no copy.
+- A PFN is bound at most once, so a title cannot map one frame at two game
+  addresses in this stage. Adding reference-counted aliases would need the
+  frame to return to the store only when the last alias is unbound.
+- The copy fallback copies through the store on map and unmap, so it has
+  snapshot semantics per view rather than the shared memory of the exact
+  Windows path. One PFN cannot be mapped twice, so there is no second view to
+  keep in sync.
 - The existing `xgameruntime` / `xmem.dll` shim page table remains in place.
   Routing guest XMem calls through this engine is a later stage and would
   change current title behaviour.
