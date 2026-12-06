@@ -102,7 +102,10 @@ add_library(blackwall_core STATIC
     src/bench/adapter_compare.cpp
     src/bench/title_json.cpp
     src/bench/title_text.cpp
+    src/bench/process_memory.cpp
+    src/bench/cache.cpp
     src/bench/workload.cpp
+    src/bench/gpu_workload.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -133,6 +136,7 @@ if(WIN32)
             d3dcompiler
             ole32
             uuid
+            psapi
         )
     else()
         target_link_libraries(blackwall_core PUBLIC
@@ -283,7 +287,10 @@ blackwall_enable_warnings_for_source(src/bench/memory_cost.cpp)
 blackwall_enable_warnings_for_source(src/bench/adapter_compare.cpp)
 blackwall_enable_warnings_for_source(src/bench/title_json.cpp)
 blackwall_enable_warnings_for_source(src/bench/title_text.cpp)
+blackwall_enable_warnings_for_source(src/bench/process_memory.cpp)
+blackwall_enable_warnings_for_source(src/bench/cache.cpp)
 blackwall_enable_warnings_for_source(src/bench/workload.cpp)
+blackwall_enable_warnings_for_source(src/bench/gpu_workload.cpp)
 
 # ---------------------------------------------------------------------------
 # Synthetic Scarlett GDK Test Games (compile as real x86-64 PEs linking HLE DLLs)
@@ -508,6 +515,16 @@ blackwall_enable_warnings(test_shader_heap)
 blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
+# D4: the GPU-side geometry sanitization lives in a header the shim builds with
+# the rest of the builder, and the test builds it too so it can drive the same
+# dispatches against a live device. The shim's own source is compiled in as
+# well, so the test can call `BwXboxBvhBuildSingle`, the entry that decides
+# which form a geometry needs, instead of only the header's passes.
+blackwall_add_test(test_dxr_gpu_sanitize tests/test_dxr_gpu_sanitize.cpp)
+target_sources(test_dxr_gpu_sanitize PRIVATE src/shims/xbox_bvh_builder_shim.cpp)
+target_include_directories(test_dxr_gpu_sanitize PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
+)
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
 target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
@@ -551,6 +568,8 @@ blackwall_add_test(test_bench_report tests/test_bench_report.cpp)
 blackwall_enable_warnings(test_bench_report)
 blackwall_add_test(test_bench_workload tests/test_bench_workload.cpp)
 blackwall_enable_warnings(test_bench_workload)
+blackwall_add_test(test_bench_extended tests/test_bench_extended.cpp)
+blackwall_enable_warnings(test_bench_extended)
 
 blackwall_add_test(test_scarlett_arena_e2e tests/test_scarlett_arena_e2e.cpp)
 target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "blackwall/gpu/rt_bvh.h"
+#include "xbox_bvh_builder_gpu.h"
 
 #if defined(_WIN32)
 #  include <d3d12.h>
@@ -266,8 +267,13 @@ int32_t XboxBvhDestroy(uint64_t handle) {
 //
 // The batched and the single builds, the rehydration of a structure the
 // title's own passes wrote, the copies between the guest's memory and the
-// host's structures, and the CPU `clamp_ib` / `copy_vb` passes are here; the
-// GPU-side forms of the two passes are `D4` in `docs/AAA_READINESS.md`.
+// host's structures, and the CPU `clamp_ib` / `copy_vb` passes are here.
+//
+// The two passes have a GPU form as well (`xbox_bvh_builder_gpu.h`, stage D4
+// in `docs/AAA_READINESS.md`): a geometry the title keeps in a heap the CPU
+// cannot read, which the host may not map, is clamped and scrubbed by compute
+// dispatches into DEFAULT-heap copies instead. The shim decides which form a
+// geometry needs by asking whether its bytes can be read here at all.
 // ===========================================================================
 
 namespace {
@@ -345,6 +351,13 @@ struct GeometryUpload {
     ID3D12Resource* index = nullptr;
     uint64_t vertex_size = 0;
     uint64_t index_size = 0;
+    // The width of the indices in `index`, which is not always the width the
+    // title described: the GPU clamp writes four-byte indices for a two-byte
+    // source, and the build has to read the buffer in that width.
+    DXGI_FORMAT index_format = DXGI_FORMAT_UNKNOWN;
+    // How many compute dispatches served the geometry, when the GPU form was
+    // the one that served it.
+    uint32_t gpu_passes = 0;
 
     ~GeometryUpload() {
         if (vertex) vertex->Release();
@@ -373,6 +386,12 @@ public:
         if (device) {
             // The reference the shim's query gave us; the context keeps it.
             device_ = device;
+            own_device_ = false;
+        } else if (auto* pinned = blackwall::bvh::gpu::HostDeviceOverride()) {
+            // A process that drives the builder itself pinned the device its own
+            // resources live on: a resource of one device cannot be read by a
+            // command list of another, so the pinned device wins over one of our own.
+            device_ = pinned;
             own_device_ = false;
         } else {
             // The title's own device is the proxy of the D3D12 shim, which is
@@ -494,6 +513,13 @@ uint32_t VertexBytes(DXGI_FORMAT format) {
     }
 }
 
+// The bits of a float, for the magnitude comparison the sanitizers share.
+uint32_t Bits(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
 // Whether the bytes at `addr` may be read.
 bool Readable(uint64_t addr, uint64_t len) {
     if (addr == 0 || len == 0) {
@@ -540,10 +566,65 @@ ID3D12Resource* MakeBuffer(ID3D12Device5* device, uint64_t bytes, D3D12_HEAP_TYP
     return out;
 }
 
+// The GPU passes of the console builder's sanitization live in their own
+// header; the alias keeps the calls below short.
+namespace bvh_gpu = blackwall::bvh::gpu;
+
+// A failure of the GPU side, in the debugger's trace. The console's builder
+// ABI answers with a status and nothing else, so the reason a dispatch could
+// not be recorded (an HRESULT, a dxil.dll rejection, a geometry no pass can
+// serve) has nowhere else to go than here.
+void Trace(const char* what, const std::string& why) {
+    std::string line = "[XboxBvhBuilder] ";
+    line += what;
+    line += ": ";
+    line += why;
+    line += "\n";
+    OutputDebugStringA(line.c_str());
+}
+
+// The pipelines those passes dispatch, built once for each device the
+// structures are built on and reused by every geometry of it. The cache is
+// keyed by the device and guarded, because a title may build on more than one
+// device and from more than one thread: the root signature, the pipeline
+// states and the resources a dispatch commits all belong to the device that
+// made them, so a second device must never see the first one's. Intentionally
+// leaked like the context above, because releasing D3D12 objects from a DLL's
+// detach deadlocks on the Windows loader lock.
+bvh_gpu::Sanitizer* SanitizerFor(ID3D12Device5* device) {
+    static std::mutex mutex;
+    static std::unordered_map<ID3D12Device5*, bvh_gpu::Sanitizer*> sanitizers;
+    if (device == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = sanitizers.find(device);
+    if (it != sanitizers.end()) {
+        return it->second;
+    }
+    auto* made = new bvh_gpu::Sanitizer(device);
+    sanitizers.emplace(device, made);
+    return made;
+}
+
+// What the sanitization needs to know about a geometry's buffer besides the
+// address: whether the title keeps it where only the GPU can read it, and the
+// resource's view of it when it does.
+bool ResolveGeometry(uint64_t address, uint64_t bytes, bvh_gpu::GeometryEntry* out) {
+    return bvh_gpu::Geometry().Find(address, bytes, out);
+}
+
 // The index buffer of the geometry, with every index clamped to the vertex
 // count (the console's `clamp_ib`): an index past the end would make the
 // hardware read past the vertex buffer.
+//
+// A geometry the CPU can read is clamped here. One the title keeps on the GPU
+// is not read by the host at all: the clamp is a dispatch that writes the
+// clamped indices into a DEFAULT-heap buffer of its own
+// (`bvh_gpu::Sanitizer`), always as four-byte indices, so what the caller gets
+// back is described by `out->index_format` and not by the width of the source.
 bool ClampIndices(ID3D12Device5* device,
+                  ID3D12GraphicsCommandList4* list,
                   const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& tris,
                   uint32_t vertex_count,
                   GeometryUpload* out) {
@@ -556,7 +637,35 @@ bool ClampIndices(ID3D12Device5* device,
     const uint64_t bytes = static_cast<uint64_t>(tris.IndexCount) * index_bytes;
     const uint64_t source = tris.IndexBuffer;
     if (!Readable(source, bytes)) {
-        return false;
+        bvh_gpu::GeometryEntry entry;
+        if (list == nullptr || !ResolveGeometry(source, bytes, &entry)) {
+            Trace("clamp_ib", "the index buffer is not readable and no resource is recorded for "
+                               "its address");
+            return false;
+        }
+        bvh_gpu::Sanitizer* sanitizer = SanitizerFor(device);
+        if (sanitizer == nullptr) {
+            Trace("clamp_ib", "no device to dispatch on");
+            return false;
+        }
+        bvh_gpu::PassStats stats;
+        std::string why;
+        const bvh_gpu::BufferView result = sanitizer->ClampIndices(
+            list, entry.view(),
+            index_bytes == 2u ? bvh_gpu::IndexWidth::kU16 : bvh_gpu::IndexWidth::kU32,
+            tris.IndexCount, vertex_count, &stats, &why);
+        if (!result.valid() || !stats.executed) {
+            Trace("clamp_ib", why.empty() ? sanitizer->last_error() : why);
+            return false;
+        }
+        out->index = result.resource;
+        out->index_size = result.size;
+        out->gpu_passes += stats.dispatches;
+        // The dispatch writes one dword per index, whatever the source held, so
+        // the build has to be told to read the widened buffer as four-byte
+        // indices instead of the two-byte ones the title described.
+        out->index_format = DXGI_FORMAT_R32_UINT;
+        return true;
     }
     std::vector<uint8_t> copy(static_cast<size_t>(bytes));
     std::memcpy(copy.data(), reinterpret_cast<const void*>(source), static_cast<size_t>(bytes));
@@ -588,13 +697,20 @@ bool ClampIndices(ID3D12Device5* device,
     std::memcpy(mapped, copy.data(), static_cast<size_t>(bytes));
     out->index->Unmap(0, nullptr);
     out->index_size = bytes;
+    // The CPU clamp keeps the width the title described.
+    out->index_format = format;
     return true;
 }
 
 // The vertex buffer of the geometry, with the NaNs and the infinities of the
 // positions scrubbed out (the console's `copy_vb`): the hardware rejects a
 // structure whose positions are not finite.
+//
+// As with the indices, a geometry the CPU can read is scrubbed here and one
+// the title keeps on the GPU is scrubbed by a dispatch into a DEFAULT-heap
+// copy of its own, with nothing mapped on the CPU side.
 bool CopyVertices(ID3D12Device5* device,
+                  ID3D12GraphicsCommandList4* list,
                   const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& tris,
                   uint32_t vertex_count,
                   GeometryUpload* out) {
@@ -605,13 +721,37 @@ bool CopyVertices(ID3D12Device5* device,
     }
     const uint64_t bytes = static_cast<uint64_t>(vertex_count) * stride;
     const uint64_t source = tris.VertexBuffer.StartAddress;
+    // Only the float formats carry a position the hardware reads as one.
+    const uint32_t position_bytes = VertexBytes(format);
     if (!Readable(source, bytes)) {
-        return false;
+        bvh_gpu::GeometryEntry entry;
+        if (list == nullptr || !ResolveGeometry(source, bytes, &entry)) {
+            Trace("copy_vb", "the vertex buffer is not readable and no resource is recorded for "
+                              "its address");
+            return false;
+        }
+        bvh_gpu::Sanitizer* sanitizer = SanitizerFor(device);
+        if (sanitizer == nullptr) {
+            Trace("copy_vb", "no device to dispatch on");
+            return false;
+        }
+        const uint32_t position_words =
+            (position_bytes == 12u || position_bytes == 8u) ? position_bytes / 4u : 0u;
+        bvh_gpu::PassStats stats;
+        std::string why;
+        const bvh_gpu::BufferView result = sanitizer->CopyVertices(
+            list, entry.view(), stride, vertex_count, position_words, &stats, &why);
+        if (!result.valid() || !stats.executed) {
+            Trace("copy_vb", why.empty() ? sanitizer->last_error() : why);
+            return false;
+        }
+        out->vertex = result.resource;
+        out->vertex_size = result.size;
+        out->gpu_passes += stats.dispatches;
+        return true;
     }
     std::vector<uint8_t> copy(static_cast<size_t>(bytes));
     std::memcpy(copy.data(), reinterpret_cast<const void*>(source), static_cast<size_t>(bytes));
-    // Only the float formats carry a position the hardware reads as one.
-    const uint32_t position_bytes = VertexBytes(format);
     if (position_bytes == 12u || position_bytes == 8u) {
         const uint32_t components = position_bytes / 4u;
         float* values = reinterpret_cast<float*>(copy.data());
@@ -619,8 +759,12 @@ bool CopyVertices(ID3D12Device5* device,
             float* position = values + static_cast<size_t>(v) * (stride / 4u);
             for (uint32_t c = 0; c < components; ++c) {
                 const float value = position[c];
-                // A NaN or an infinity is not a position.
-                if (!(value == value) || value > 3.0e38f || value < -3.0e38f) {
+                // A NaN, an infinity, or a finite magnitude past the console's
+                // largest position is not a position. The GPU program uses the
+                // same `bvh_gpu::kLargestPositionBits` threshold, so both
+                // sanitizers scrub exactly the same components.
+                const uint32_t magnitude = Bits(value) & 0x7FFFFFFFu;
+                if (magnitude > bvh_gpu::kLargestPositionBits) {
                     position[c] = 0.0f;
                 }
             }
@@ -742,31 +886,61 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
                     (tris.IndexFormat == DXGI_FORMAT_R32_UINT) ? 4u : 2u;
                 const uint64_t bytes = static_cast<uint64_t>(tris.IndexCount) * index_bytes;
                 if (!Readable(tris.IndexBuffer, bytes)) {
-                    return false;
-                }
-                uint32_t largest = 0;
-                for (uint32_t k = 0; k < tris.IndexCount; ++k) {
-                    uint32_t value = 0;
-                    if (index_bytes == 4u) {
-                        value = reinterpret_cast<const uint32_t*>(
-                            reinterpret_cast<const void*>(tris.IndexBuffer))[k];
-                    } else {
-                        value = reinterpret_cast<const uint16_t*>(
-                            reinterpret_cast<const void*>(tris.IndexBuffer))[k];
+                    // An index buffer the host cannot read is one the title
+                    // keeps on the GPU, so the largest index cannot be found
+                    // here. The vertex count the geometry was recorded with is
+                    // what the clamp holds its indices to. A geometry recorded
+                    // without one is refused: clamping to a vertex count nobody
+                    // recorded would rewrite every index into a degenerate
+                    // list, and leaving the indices alone would build a
+                    // structure over the title's unsanitized ones.
+                    bvh_gpu::GeometryEntry entry;
+                    if (!ResolveGeometry(tris.IndexBuffer, bytes, &entry)) {
+                        const std::string why =
+                            "the index buffer of a GPU-resident geometry is not recorded";
+                        Trace("build", why);
+                        bvh_gpu::RecordGeometry(0u, 0u, 0u, why);
+                        return false;
                     }
-                    if (value > largest) {
-                        largest = value;
+                    if (entry.vertex_count == 0u) {
+                        const std::string why =
+                            "the GPU-resident geometry's vertex count is unknown, so its indices "
+                            "cannot be clamped";
+                        Trace("build", why);
+                        bvh_gpu::RecordGeometry(0u, 0u, 0u, why);
+                        return false;
                     }
+                    count_vertices = entry.vertex_count;
+                } else {
+                    uint32_t largest = 0;
+                    for (uint32_t k = 0; k < tris.IndexCount; ++k) {
+                        uint32_t value = 0;
+                        if (index_bytes == 4u) {
+                            value = reinterpret_cast<const uint32_t*>(
+                                reinterpret_cast<const void*>(tris.IndexBuffer))[k];
+                        } else {
+                            value = reinterpret_cast<const uint16_t*>(
+                                reinterpret_cast<const void*>(tris.IndexBuffer))[k];
+                        }
+                        if (value > largest) {
+                            largest = value;
+                        }
+                    }
+                    // The host's geometry description carries no base vertex
+                    // location, so the clamped buffer holds the indices as
+                    // they are.
+                    count_vertices = largest + 1u;
                 }
-                // The host's geometry description carries no base vertex
-                // location, so the clamped buffer holds the indices as they
-                // are.
-                count_vertices = largest + 1u;
             }
-            if (!CopyVertices(device, tris, count_vertices, &upload)) {
+            // The geometry is copied and clamped on the command list the build
+            // is recorded on, so a geometry the CPU cannot read is served by
+            // the dispatches and a geometry it can read by the passes here.
+            if (!CopyVertices(device, ctx.list(), tris, count_vertices, &upload)) {
+                bvh_gpu::RecordGeometry(0u, count_vertices, upload.gpu_passes, "copy_vb failed");
                 return false;
             }
-            if (!ClampIndices(device, tris, count_vertices, &upload)) {
+            if (!ClampIndices(device, ctx.list(), tris, count_vertices, &upload)) {
+                bvh_gpu::RecordGeometry(0u, count_vertices, upload.gpu_passes, "clamp_ib failed");
                 return false;
             }
             if (upload.vertex) {
@@ -774,8 +948,16 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
             }
             if (upload.index) {
                 tris.IndexBuffer = upload.index->GetGPUVirtualAddress();
+                // The buffer the clamp wrote is not always the width the title
+                // described: a two-byte source comes back as four-byte indices,
+                // and the build reads the structure from that width.
+                if (upload.index_format != DXGI_FORMAT_UNKNOWN) {
+                    tris.IndexFormat = upload.index_format;
+                }
             }
             geometry.Triangles = tris;
+            bvh_gpu::RecordGeometry(static_cast<uint32_t>(tris.IndexFormat), count_vertices,
+                                    upload.gpu_passes, std::string());
         }
         inputs.NumDescs = static_cast<UINT>(geometries.size());
         inputs.pGeometryDescs = geometries.data();
