@@ -33,13 +33,21 @@
 // instead of returning a relocated one. Windows and Linux are the supported
 // hosts.
 //
-// Frame ownership invariant, held on every path including the failing ones:
-// a physical frame is in exactly one of two states, bound to an address or free
-// in the store. Never both, never neither, and never free in the store while a
-// platform view of it is still mapped at a live address. A teardown that cannot
-// unbind a page therefore keeps that page's frame allocated instead of handing
-// it back: a bounded leak is taken over giving one 64 KiB frame to two
-// addresses.
+// Frame ownership invariant, held on every path including the failing ones.
+// A physical frame is in one of three states: bound to an address, free in the
+// store, or retained after a platform unbind failed, which means allocated,
+// owned by nobody and never reissued. Two properties hold everywhere:
+//
+//   1. a frame is never bound to an address and free in the store at the same
+//      time;
+//   2. a frame is never free in the store while a platform view of it is still
+//      mapped at a live address.
+//
+// The third state is reachable, deliberately, on the rollback path of a failed
+// multi-page bind and in a teardown: the frame is already allocated and no
+// address can be told to drop its view, so handing the frame back would let a
+// second address alias it. A bounded leak is taken over giving one 64 KiB frame
+// to two addresses.
 
 namespace blackwall {
 
@@ -196,6 +204,13 @@ struct XMemFrameOutcome {
 // still be mapped at a live address and the store must not give it to a second
 // address. A frame the allocator does not own is never freed here.
 //
+// "Each at most once" is enforced by this function and is not a property of the
+// callers. The store rejects a whole batch that repeats a frame, atomically, so
+// one duplicate would lose every frame in the batch, the never-bound ones
+// included. The rule is decided over the whole list: a PFN is returned if and
+// only if every occurrence of it may be freed, so one occurrence that says "keep
+// allocated" keeps the PFN out of the batch for every occurrence of it.
+//
 // This is the whole decision, so the rollback of a failed multi-page bind and the
 // teardown of a reservation share one implementation and one test.
 std::vector<XMemPfn> FramesToFree(const std::vector<XMemFrameOutcome>& outcomes);
@@ -300,6 +315,12 @@ private:
     // to a caller: a view of it may still be mapped at the address, so it stays
     // allocated and is never reissued.
     void ForgetBinding(uintptr_t address);
+    // Drops one page's platform view without touching the binding records, and
+    // reports whether the platform accepted it. The destructor uses it to learn
+    // whether a frame may still be mapped before it returns that frame to the
+    // store, and the frames and the reservations are torn down in that order so
+    // the invariant holds for the whole teardown.
+    bool DropPageView(uintptr_t address, bool exact_view) noexcept;
     // Rolls one already-bound page of a failed multi-page bind back: unbinds it
     // and records its frame's fate in *outcome when given, or drops the binding
     // when the unbind fails. The binding is always dropped, so a failed call
