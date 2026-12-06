@@ -17,7 +17,11 @@ No title binary, asset, offset or capture is used by either.
   2 MiB page sizes. A reservation made at a hint is placed exactly at that
   address or refused: the hint must already be aligned to the page size, an
   unaligned hint is rejected, and the address is never rounded up or shifted.
-  A reservation without a hint comes from a high identity arena.
+  A reservation without a hint comes from a high identity arena and is aligned
+  to its own page size, so a `Page2MB` reservation can always be committed at
+  `Page2MB`. `Commit` does not cross reservation boundaries and neither does
+  `Unmap` or `Decommit`: a range that leaves the reservation it started in is
+  refused and changes nothing.
 - **Physical page frames.** PFNs are 64 KiB frame indices grouped in 2 MiB
   clusters (32 frames). A full-cluster request is contiguous and aligned.
   Backing is a pagefile section created on first use, so a 13 GiB logical pool
@@ -26,10 +30,14 @@ No title binary, asset, offset or capture is used by either.
   count the store reports is exactly what `AllocatePages` can hand out.
 - **Identity mapping.** The address returned to the title is the host address.
   On Windows the page store is mapped at that exact address with
-  `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`. Where that API set is missing the
-  allocator still reserves at the same address, with `MAP_FIXED_NOREPLACE` so
-  the reservation cannot be relocated, and copies page contents between the
-  store and private committed pages on map and unmap, counting the copies.
+  `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`. On Linux, where that API set is
+  missing, the allocator still reserves at the same address, with
+  `MAP_FIXED_NOREPLACE` so the reservation cannot be relocated, and copies page
+  contents between the store and private committed pages on map and unmap,
+  counting the copies. `MAP_FIXED_NOREPLACE` is a Linux-only flag: where a POSIX
+  host does not define it the reservation request is advisory only, so the
+  engine refuses to return a relocated address and reports the reservation as
+  failed instead. Windows and Linux are the supported hosts.
 - **Map, scatter and unmap.** PFNs are mapped one per 64 KiB page. Scatter
   accepts a different PFN per address. A PFN may be bound at most once: a
   frame that is already bound at another address is refused, so one address
@@ -120,9 +128,26 @@ a commit, not the code being wrong.
 `Commit` allocates frames from the page store and the allocator owns them: they
 return to the store when the binding goes away through `Unmap`, `Decommit` or
 `Release`. `Map` and `MapScatter` bind caller-supplied frames, and those stay
-the caller's to free. `Decommit` rejects a range that leaves the reservation it
-started in, exactly like `Commit`. `Release` always drops the whole reservation
-that contains the address, whatever its `size` argument says.
+the caller's to free. `Decommit` and `Unmap` reject a range that leaves the
+reservation it started in, exactly like `Commit`. `Release` always drops the
+whole reservation that contains the address, whatever its `size` argument says;
+the address is looked up by containment, so any address inside the reservation
+selects it, not only its base.
+
+A frame is never both bound to an address and free in the store. When a
+multi-page `Map`, `MapScatter` or `Commit` fails part way, the pages it already
+bound are rolled back: a page whose unbind succeeds gives its frame back to the
+store (for `Commit`) or back to its owner (for `Map`), and a page whose unbind
+fails still loses its binding, so a failed call never leaves an address
+reporting a mapped page. The frame of such a page is deliberately not returned
+to the store; it stays allocated and is never handed out again, because the
+store must not give an address's page contents to a second address. That is a
+bounded leak, taken over either a stale binding or a frame handed out twice.
+
+A 2 MiB page needs one whole free 2 MiB cluster. Unlike the store's 64 KiB
+`AllocatePages`, there is no fallback to fragmented frames for `Commit` with
+`Page2MB`: if the free frames exist but no whole cluster is free, the commit
+fails with `OutOfMemory`.
 
 ## Limits
 
