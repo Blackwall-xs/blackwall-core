@@ -57,6 +57,12 @@ enum {
     BINKCOPYALL = 0x80000000u
 };
 
+// BinkOpen open flags this shim honours.
+enum {
+    BINKPRELOADALL = 0x00000001,
+    BINKLOOP = 0x00000010
+};
+
 BLACKWALL_BINK2_API BINK* BinkOpen(const char* name, uint32_t flags);
 BLACKWALL_BINK2_API void BinkClose(BINK* bnk);
 BLACKWALL_BINK2_API int32_t BinkDoFrame(BINK* bnk);
@@ -76,6 +82,13 @@ BLACKWALL_BINK2_API void BinkSetSoundOnOff(BINK* bnk, int32_t onoff);
 BLACKWALL_BINK2_API void BinkSetVolume(BINK* bnk, uint32_t track_id, int32_t volume);
 BLACKWALL_BINK2_API void BinkGetSummary(BINK* bnk, BINKSUMMARY* sum);
 BLACKWALL_BINK2_API const char* BinkGetError(void);
+
+// Presentation timing of one frame, derived from the container's frame rate
+// and its divisor. Integer microseconds, so a caller can pace playback.
+BLACKWALL_BINK2_API int64_t BinkGetFrameDurationMicros(BINK* bnk);
+// Non-zero when the stream was opened with BINKLOOP and wraps to frame 1
+// instead of stopping after the last frame.
+BLACKWALL_BINK2_API int32_t BinkIsLooping(BINK* bnk);
 
 #ifdef __cplusplus
 }
