@@ -10,7 +10,7 @@
 
 ## 1. Where Things Stand Right Now
 
-- **Tier 1 & Tier 2:** Complete and verified on `main` (`29/29` CTest targets passing, `370` tracked exports).
+- **Tier 1 & Tier 2:** Complete and verified on `main` (`31/31` CTest targets passing on 2026-12-05, `370` tracked exports).
   - **18 DLL Shims:** `xgameruntime`, `xmem`, `d3d12_xs`, `xg_xs`, `XboxBvhBuilder` (8 C + 12 MSVC-mangled C++ ABI exports), `dstorage`, `dstorage_xs`, `xcrdapi`, `AcpHal`, `xapu`, `chad`, `xaudio2_9`, `GameInput`, `Bink2Scarlett`, `amd_fidelityfx_loader_xbox`, `amd_fidelityfx_upscaler_xbox`, `libHttpClient.GDK`, `XCurl`.
   - **GDK Runtime:** `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications, **14** `QueryApiImpl` COM tables, persistent `XGameSave`, offline `XUser`/`Xbl*` XSAPI/`XWinRT*`.
   - **Console Memory & CPU:** `XMemAllocatePhysicalPages`/`Free`/`Map`/`Scatter` (`CreateFileMappingW` + `MEM_RESERVE_PLACEHOLDER`/`MapViewOfFile3`), `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `UnifiedMemoryManager` (64 KB/4 MB aliasing), and Zen 2 CPU VEH + `cmpxchg16b` self-patching (`src/loader/console_insn.cpp`).
@@ -44,9 +44,9 @@ python tools/generate_status.py --build-dir build
 1. **Read the AAA tracker & rules first:** [docs/AAA_READINESS.md](docs/AAA_READINESS.md) (weighted 0% → 100% roadmap + issue links `#13`–`#26`), [CONTRIBUTING.md](CONTRIBUTING.md), and [docs/TIER3_PROGRESS.md](docs/TIER3_PROGRESS.md).
 2. **Claim an unassigned `ready` GitHub issue before coding:**
    ```bat
-   gh issue list -R Blackwall-6/Blackwall --label ready --state open
-   gh pr list -R Blackwall-6/Blackwall --state open
-   gh issue edit <number> -R Blackwall-6/Blackwall --add-assignee <you> --remove-label ready --add-label in-progress
+   gh issue list -R Blackwall-6/blackwall-core --label ready --state open
+   gh pr list -R Blackwall-6/blackwall-core --state open
+   gh issue edit <number> -R Blackwall-6/blackwall-core --add-assignee <you> --remove-label ready --add-label in-progress
    ```
    Never push to `main` and never push to someone else's branch.
 3. **Pick the next ready stage in `docs/AAA_READINESS.md`:**
