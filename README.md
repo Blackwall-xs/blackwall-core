@@ -132,7 +132,7 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **Live Xbox Services (XSAPI / WinRT)** | `Platform` | `6 of 20` | `30%` | 21 offline shim exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); no live Xbox Live auth, matchmaking, or full WinRT activation factories |
 | **Vulkan / Cross-Platform Backend** | `Graphics` | `6 of 20` | `30%` | Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, VkDevice/queue/buffer round-trip, d3d12_xs dispatch bridge (full D3D12.X->Vulkan raster/compute/swapchain renderer not yet wired) |
 
-> **Tier 3 In Progress:** Full RDNA2 opcode coverage (243 of the 468 GFX10 opcodes the tracker counts; the remaining batch list is in `docs/TIER3_PROGRESS.md`), end-to-end Vulkan raster/compute rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA `d3d12_xs` slots. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.
+> **Tier 3 In Progress:** Full RDNA2 opcode coverage (243 of the 468 GFX10 opcodes the tracker counts), end-to-end Vulkan raster/compute rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA d3d12_xs slots. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.
 
 _Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; the coverage counts shim and API items, and the test numbers are read from that tree's last `ctest` run._
 <!-- BLACKWALL_STATUS_END -->

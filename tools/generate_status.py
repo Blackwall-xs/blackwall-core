@@ -18,6 +18,7 @@ import html
 import math
 import pathlib
 import re
+import textwrap
 from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -42,6 +43,29 @@ BADGE_FN = "#a371f7"
 BADGE_EXPORTS = "#007ec6"
 BADGE_TESTS = "#3b8a1f"
 BADGE_TARGET = "#6e40c9"
+
+# Single source of truth for the Tier 3 callout. The SVG, the HTML dashboard and the
+# README status block all render this one string, so the opcode figure and the ADR 0003
+# synthetic-only wording cannot drift between the three published artifacts again.
+# The opcode figure is the tracker's figure of record in docs/TIER3_PROGRESS.md; change
+# it here only, then re-run this script to regenerate the three artifacts.
+TIER3_OPCODES_TRACKED = 243
+TIER3_OPCODES_TOTAL = 468
+TIER3_OPCODE_FIGURE = f"{TIER3_OPCODES_TRACKED} of {TIER3_OPCODES_TOTAL}"
+TIER3_OPCODE_FIGURE_LONG = (
+    f"{TIER3_OPCODES_TRACKED} of the {TIER3_OPCODES_TOTAL} GFX10 opcodes the tracker counts"
+)
+TIER3_CALLOUT_LEAD = "Tier 3 In Progress:"
+TIER3_CALLOUT_BODY = (
+    f"Full RDNA2 opcode coverage ({TIER3_OPCODE_FIGURE_LONG}), end-to-end Vulkan raster/compute "
+    "rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader "
+    "AAA d3d12_xs slots. Offline shims and synthetic tests do not imply that a commercial retail "
+    "title runs; nothing runs end to end yet."
+)
+TIER3_CALLOUT_TEXT = f"{TIER3_CALLOUT_LEAD} {TIER3_CALLOUT_BODY}"
+# Characters per SVG callout line: the SVG is 900px wide with 36px padding and 13px text
+# averages ~6.7px per character, so 100 characters stay inside the inner width.
+TIER3_CALLOUT_SVG_WRAP = 100
 
 
 @dataclass
@@ -400,8 +424,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=24,
             notes=(
                 "Stages 1–5B + Batches 1A–1G: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, "
-                "PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 243 of the 468 GFX10 opcodes the "
-                "tracker counts (batch list in `docs/TIER3_PROGRESS.md`)"
+                "PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), "
+                f"{TIER3_OPCODE_FIGURE_LONG} (batch list in `docs/TIER3_PROGRESS.md`)"
             ),
         ),
         Subsystem(
@@ -451,9 +475,7 @@ def render_svg(
     subsystems: list[Subsystem],
     badges: list[tuple[str, str, str, bool]],
     heading_prefix: str = "Status",
-    callout_lead: str = "Not started:",
-    callout_line1: str = "Retail XVC/XVD crypto and live XSAPI/WinRT services; full KernelX, BCPack/Bink2/GPU FSR, Vulkan,",
-    callout_line2: str = "and the Vulkan backend are in progress. Synthetic offline shims do not imply retail compatibility.",
+    callout_text: str = TIER3_CALLOUT_TEXT,
 ) -> str:
     W = 900
     PAD_X = 36
@@ -514,8 +536,11 @@ def render_svg(
     ROW_H = 30
     list_h = list_rows_per_col * ROW_H
 
-    has_callout = bool(callout_line1)
-    callout_h = 44 if has_callout else 0
+    # Wrap the shared callout text instead of hardcoding line breaks, so this render and
+    # render_html/render_markdown_status cannot publish different wording.
+    callout_lines = textwrap.wrap(callout_text, width=TIER3_CALLOUT_SVG_WRAP) if callout_text else []
+    has_callout = bool(callout_lines)
+    callout_h = (17 * len(callout_lines) + 10) if has_callout else 0
     y_callout = y_list + list_h + (16 if has_callout else 0)
     H = (y_callout + callout_h if has_callout else y_list + list_h) + PAD_Y
 
@@ -654,22 +679,40 @@ def render_svg(
             f"</g>"
         )
         tx = ix + 26
-        lines.append(
-            f'  <text class="callout-txt" x="{tx}" y="{y_callout + 19}">'
-            f'<tspan class="callout-lead">{html.escape(callout_lead)}</tspan> '
-            f'{html.escape(callout_line1)}</text>'
-        )
-        if callout_line2:
-            lines.append(
-                f'  <text class="callout-txt" x="{tx}" y="{y_callout + 36}">'
-                f'{html.escape(callout_line2)}</text>'
-            )
+        for i, line in enumerate(callout_lines):
+            y_line = y_callout + 19 + 17 * i
+            if i == 0 and line.startswith(TIER3_CALLOUT_LEAD):
+                rest = line[len(TIER3_CALLOUT_LEAD):].lstrip()
+                lines.append(
+                    f'  <text class="callout-txt" x="{tx}" y="{y_line}">'
+                    f'<tspan class="callout-lead">{html.escape(TIER3_CALLOUT_LEAD)}</tspan> '
+                    f'{html.escape(rest)}</text>'
+                )
+            else:
+                lines.append(
+                    f'  <text class="callout-txt" x="{tx}" y="{y_line}">{html.escape(line)}</text>'
+                )
 
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
 
-def render_html(subsystems: list[Subsystem], total_exports: int, tests_text: str, tests_ok: bool) -> str:
+def render_html(
+    subsystems: list[Subsystem],
+    total_exports: int,
+    tests_text: str,
+    tests_ok: bool,
+    callout_text: str = TIER3_CALLOUT_TEXT,
+) -> str:
+    # Same shared callout string as render_svg and render_markdown_status.
+    callout_body = callout_text
+    if callout_body.startswith(TIER3_CALLOUT_LEAD):
+        callout_body = callout_body[len(TIER3_CALLOUT_LEAD):].strip()
+    callout_span = (
+        f"<strong>{html.escape(TIER3_CALLOUT_LEAD)}</strong> {html.escape(callout_body)}"
+        if callout_body
+        else ""
+    )
     total_impl = sum(s.implemented for s in subsystems)
     total_target = sum(s.target for s in subsystems)
     overall_pct = (total_impl / total_target * 100.0) if total_target else 0.0
@@ -808,7 +851,7 @@ def render_html(subsystems: list[Subsystem], total_exports: int, tests_text: str
   <div class="list" id="list"></div>
   <div class="callout">
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1z" fill="none" stroke="{WARN}" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6v3.5M8 11.6v.4" stroke="{WARN}" stroke-width="1.5" stroke-linecap="round"/></svg>
-    <span><strong>Tier 3 In Progress:</strong> Full RDNA2 opcode lowering (34/~470), Vulkan raster/compute rendering, full BCPack rANS / Bink 2.2 bitstreams, and broader AAA d3d12_xs slots. Offline HLE shims do not imply arbitrary retail compatibility.</span>
+    <span>{callout_span}</span>
   </div>
 </main>
 <script>
@@ -880,12 +923,7 @@ def render_markdown_status(
             f"| **{s.name}** | `{s.category}` | `{s.implemented} of {s.target}` | `{round(s.pct)}%` | {s.notes} |"
         )
     rows.append("")
-    rows.append(
-        "> **Tier 3 In Progress:** Full RDNA2 opcode coverage (243 of the 468 GFX10 opcodes the tracker counts; the "
-        "remaining batch list is in `docs/TIER3_PROGRESS.md`), end-to-end Vulkan raster/compute rendering, "
-        "full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA `d3d12_xs` slots. "
-        "Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet."
-    )
+    rows.append(f"> **{TIER3_CALLOUT_LEAD}** {TIER3_CALLOUT_BODY}")
     rows.append("")
     rows.append(
         "_Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; "
@@ -922,12 +960,12 @@ def main() -> None:
         subsystems,
         badges=main_badges,
         heading_prefix="Status",
-        callout_lead="Tier 3 In Progress:",
-        callout_line1="RDNA2 opcodes (243 of 468), Vulkan raster/compute rendering, BCPack rANS & Bink 2.2 bitstreams,",
-        callout_line2="and broader AAA d3d12_xs slots. Offline shims do not imply that a retail title runs.",
+        callout_text=TIER3_CALLOUT_TEXT,
     )
 
-    html_doc = render_html(subsystems, total_exports, tests_text, tests_ok)
+    html_doc = render_html(
+        subsystems, total_exports, tests_text, tests_ok, callout_text=TIER3_CALLOUT_TEXT
+    )
 
     out_svg = ROOT / "docs/status.svg"
     out_html = ROOT / "docs/status.html"
