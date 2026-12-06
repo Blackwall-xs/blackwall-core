@@ -188,6 +188,7 @@ void TestResolutionLadder() {
     SX_REQUIRE(measured.output_resolution == (Resolution{1280, 720}));
 
     uint64_t previous_pages = 0;
+    bool any_executed = false;
     for (const auto& rung : measured.rungs) {
         SX_REQUIRE(rung.pages_per_frame > previous_pages);
         previous_pages = rung.pages_per_frame;
@@ -196,6 +197,46 @@ void TestResolutionLadder() {
         SX_REQUIRE(rung.output == (Resolution{1280, 720}));
         SX_REQUIRE(rung.rendered.frames == 4);
         SX_REQUIRE(rung.cache_mode == "warm");
+        any_executed = any_executed || rung.gpu.executed;
+    }
+
+    // Each rung is a real D3D12 render: an internal target of that rung's own
+    // resolution, a pass into it, an upscale onto the one fixed output target,
+    // and a fence value the frame retired on. A host with no D3D12 device
+    // reports `executed` false and has no GPU numbers to check.
+    if (any_executed) {
+        uint64_t previous_pixels = 0;
+        std::vector<uint64_t> checksums;
+        for (const auto& rung : measured.rungs) {
+            SX_REQUIRE(rung.gpu.executed);
+            SX_REQUIRE(rung.gpu.frames == rung.frame_time.frames);
+            SX_REQUIRE(rung.gpu.verified_frames == rung.gpu.frames);
+            SX_REQUIRE(rung.gpu.fence_high_water > 0);
+            SX_REQUIRE(!rung.gpu.present_path.empty());
+            SX_REQUIRE(!rung.gpu.adapter.empty());
+            // One internal pass and one upscale pass per frame.
+            SX_REQUIRE(rung.gpu.draws == 2 * rung.gpu.frames);
+            // The internal pass wrote the rung's own resolution and the upscale
+            // wrote the one fixed output resolution.
+            SX_REQUIRE(rung.gpu.pixels_rendered ==
+                       static_cast<uint64_t>(rung.internal.width) * rung.internal.height *
+                           rung.gpu.frames);
+            SX_REQUIRE(rung.gpu.pixels_upscaled ==
+                       static_cast<uint64_t>(rung.output.width) * rung.output.height *
+                           rung.gpu.frames);
+            // A different internal target is a different amount of GPU work.
+            SX_REQUIRE(rung.gpu.pixels_rendered > previous_pixels);
+            previous_pixels = rung.gpu.pixels_rendered;
+            SX_REQUIRE(rung.gpu.checksum != 0);
+            checksums.push_back(rung.gpu.checksum);
+        }
+        // Two rungs of different resolutions cannot have rendered the same
+        // pixels, so their readbacks differ.
+        for (size_t left = 0; left < checksums.size(); ++left) {
+            for (size_t right = left + 1; right < checksums.size(); ++right) {
+                SX_REQUIRE(checksums[left] != checksums[right]);
+            }
+        }
     }
     // The last rung stands in for the adapter row when no rung matches the
     // output resolution.
@@ -306,6 +347,39 @@ void RunOneArm(Arm which) {
     // The staging rung copies twice the range; the opened heap copies nothing.
     SX_REQUIRE(arm.rungs[0].copies.bytes_per_frame_mean == 2 * options.arm_range_bytes);
     SX_REQUIRE(arm.rungs[1].copies.bytes_per_frame_mean == 0);
+
+    // Both sides executed their own D3D12 path, and the two paths are not the
+    // same work twice: rung 2 moves the whole range through the GPU, rung 3
+    // moves only what it reads back.
+    if (arm.rungs[0].gpu.executed || arm.rungs[1].gpu.executed) {
+        for (const auto& rung : arm.rungs) {
+            SX_REQUIRE(rung.gpu.executed);
+            SX_REQUIRE(rung.gpu.frames >= 1);
+            SX_REQUIRE(rung.gpu.fence_high_water > 0);
+            SX_REQUIRE(rung.gpu.draws >= 1);
+            SX_REQUIRE(rung.gpu.checksum != 0);
+            SX_REQUIRE(rung.gpu.dirty_pages <= rung.gpu.watched_pages);
+            // A watched region whose watch never worked would report zero dirty
+            // pages for a reason that has nothing to do with the GPU.
+            if (rung.gpu.watched_pages > 0) {
+                SX_REQUIRE(rung.gpu.watch_verified);
+            }
+        }
+        SX_REQUIRE(arm.rungs[0].gpu.path != arm.rungs[1].gpu.path);
+        // Both sides moved the same bytes through the GPU, so a readback of one
+        // is a readback of the other: the two paths preserve the range.
+        if (arm.rungs[0].gpu.verified_frames == arm.rungs[0].gpu.frames &&
+            arm.rungs[1].gpu.verified_frames == arm.rungs[1].gpu.frames) {
+            SX_REQUIRE(arm.rungs[0].gpu.checksum == arm.rungs[1].gpu.checksum);
+        }
+        if (arm.rungs[1].gpu.fallback.empty()) {
+            // Per frame, because a duration-limited run does not give both sides
+            // the same number of frames.
+            const uint64_t rung2_bytes = arm.rungs[0].gpu.bytes_copied / arm.rungs[0].gpu.frames;
+            const uint64_t rung3_bytes = arm.rungs[1].gpu.bytes_copied / arm.rungs[1].gpu.frames;
+            SX_REQUIRE(rung3_bytes < rung2_bytes);
+        }
+    }
 }
 
 void TestAllArms() {
@@ -342,6 +416,17 @@ void TestJsonAndTextCoverM2() {
     rung.rendered.fps = 200.0;
     rung.presented.fps = 190.0;
     rung.memory.peak_rss_bytes = 1024;
+    rung.gpu.path = "resolution-ladder-internal-upscale";
+    rung.gpu.adapter = "synthetic discrete adapter";
+    rung.gpu.executed = true;
+    rung.gpu.frames = 4;
+    rung.gpu.verified_frames = 4;
+    rung.gpu.draws = 8;
+    rung.gpu.pixels_rendered = 921600;
+    rung.gpu.pixels_upscaled = 8294400;
+    rung.gpu.fence_high_water = 5;
+    rung.gpu.checksum = 1234567;
+    rung.gpu.present_path = "queue-submit";
     adapter.rungs = {rung};
     measurement.adapters = {adapter};
 
@@ -356,6 +441,15 @@ void TestJsonAndTextCoverM2() {
     arm_rung.shape = "buffer";
     arm_rung.range_bytes = 4096;
     arm_rung.draw_count = 7;
+    arm_rung.gpu.path = "rung3-gpu-write-in-place";
+    arm_rung.gpu.executed = true;
+    arm_rung.gpu.frames = 3;
+    arm_rung.gpu.verified_frames = 3;
+    arm_rung.gpu.draws = 3;
+    arm_rung.gpu.fence_high_water = 4;
+    arm_rung.gpu.checksum = 7654321;
+    arm_rung.gpu.dirty_pages = 12;
+    arm_rung.gpu.watched_pages = 64;
     arm.rungs = {arm_rung};
     measurement.arm_results = {arm};
 
@@ -378,16 +472,30 @@ void TestJsonAndTextCoverM2() {
     SX_REQUIRE(Contains(json, "\"arm_results\": ["));
     SX_REQUIRE(Contains(json, "\"hypothesis\""));
     SX_REQUIRE(Contains(json, "\"range_class\": \"R2-cpu-and-gpu\""));
+    SX_REQUIRE(Contains(json, "\"gpu\": {"));
+    SX_REQUIRE(Contains(json, "\"path\": \"resolution-ladder-internal-upscale\""));
+    SX_REQUIRE(Contains(json, "\"path\": \"rung3-gpu-write-in-place\""));
+    SX_REQUIRE(Contains(json, "\"verified_frames\": 3"));
+    SX_REQUIRE(Contains(json, "\"pixels_rendered\": 921600"));
+    SX_REQUIRE(Contains(json, "\"pixels_upscaled\": 8294400"));
+    SX_REQUIRE(Contains(json, "\"fence_high_water\": 5"));
+    SX_REQUIRE(Contains(json, "\"checksum\": 7654321"));
+    SX_REQUIRE(Contains(json, "\"dirty_pages\": 12"));
+    SX_REQUIRE(Contains(json, "\"present_path\": \"queue-submit\""));
 
     std::string text;
+
     SX_REQUIRE(WriteTitleText(measurement, text).ok());
     SX_REQUIRE(Contains(text, "rendered vs presented fps"));
     SX_REQUIRE(Contains(text, "process memory"));
     SX_REQUIRE(Contains(text, "resolution ladder (internal -> output)"));
+    SX_REQUIRE(Contains(text, "resolution ladder D3D12 work"));
+    SX_REQUIRE(Contains(text, "resolution-ladder-internal-upscale"));
     SX_REQUIRE(Contains(text, "ADR 0004 arms"));
     SX_REQUIRE(Contains(text, "arm: r2-rung3-faults"));
     SX_REQUIRE(Contains(text, "1280x720"));
     SX_REQUIRE(Contains(text, "rung3-opened-heap"));
+    SX_REQUIRE(Contains(text, "rung3-gpu-write-in-place"));
 }
 
 }  // namespace

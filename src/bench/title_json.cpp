@@ -232,6 +232,31 @@ void WriteCache(JsonWriter& writer, const CacheStats& stats) {
     writer.CloseObject();
 }
 
+void WriteGpuWorkload(JsonWriter& writer, const GpuWorkloadReport& report) {
+    writer.Name("gpu");
+    writer.OpenObject();
+    writer.Field("path", report.path);
+    writer.Field("adapter", report.adapter);
+    writer.Field("warp", report.warp);
+    writer.Field("executed", report.executed);
+    writer.Field("frames", report.frames);
+    writer.Field("verified_frames", report.verified_frames);
+    writer.Field("draws", report.draws);
+    writer.Field("pixels_rendered", report.pixels_rendered);
+    writer.Field("pixels_upscaled", report.pixels_upscaled);
+    writer.Field("bytes_copied", report.bytes_copied);
+    writer.Field("readback_bytes", report.readback_bytes);
+    writer.Field("fence_high_water", report.fence_high_water);
+    writer.Field("checksum", report.checksum);
+    writer.Field("dirty_pages", report.dirty_pages);
+    writer.Field("watched_pages", report.watched_pages);
+    writer.Field("watch_verified", report.watch_verified);
+    writer.Field("gpu_ms", report.gpu_ms);
+    writer.Field("present_path", report.present_path);
+    writer.Field("fallback", report.fallback);
+    writer.CloseObject();
+}
+
 void WriteLadderRung(JsonWriter& writer, const ResolutionRungMeasurement& rung) {
     writer.OpenObject();
     WriteResolution(writer, "internal", rung.internal);
@@ -245,6 +270,7 @@ void WriteLadderRung(JsonWriter& writer, const ResolutionRungMeasurement& rung) 
     WriteFramerate(writer, "presented", rung.presented);
     WriteProcessMemory(writer, rung.memory);
     WriteCache(writer, rung.cache);
+    WriteGpuWorkload(writer, rung.gpu);
     writer.CloseObject();
 }
 
@@ -264,6 +290,7 @@ void WriteArmRung(JsonWriter& writer, const ArmRungMeasurement& rung) {
     WriteFramerate(writer, "presented", rung.presented);
     WriteProcessMemory(writer, rung.memory);
     WriteCache(writer, rung.cache);
+    WriteGpuWorkload(writer, rung.gpu);
     writer.CloseObject();
 }
 

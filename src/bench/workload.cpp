@@ -6,19 +6,21 @@
 // run on.
 //
 // The workload is a frame loop over N4's own memory machinery: one range is
-// reserved, committed, written and released per frame through the allocator,
-// and ADR 0004's policy decides the rung the range takes. A staging copy is
-// paid only where that rung names one, so an integrated host that reads the
-// identity pages in place really copies nothing and a host on the staging rung
-// really moves the bytes it counts. That is what makes the integrated-against-
-// discrete comparison a measurement instead of an assumption.
+// reserved, committed and released per frame through the allocator, ADR 0004's
+// policy decides the rung the range takes, and the frame's D3D12 work runs over
+// it. A staging copy is paid only where that rung names one, so an integrated
+// host that reads the identity pages in place really copies nothing and a host
+// on the staging rung really moves the bytes it counts. That is what makes the
+// integrated-against-discrete comparison a measurement instead of an assumption.
 //
 // M2 adds the four things a third-party performance claim is compared against:
 // the two throughput counters (rendered frames and presented frames are timed
 // by two recorders), this process's own peak RSS and peak commit, a ladder of
 // internal render resolutions presented onto one output resolution, and cold
 // against warm starts of the harness's translation cache. It also runs the three
-// ADR 0004 arms M1 named and left unrun.
+// ADR 0004 arms M1 named and left unrun, each side of each arm as its own D3D12
+// path (see `gpu_workload.h`), and the ladder as a real internal target rendered
+// per rung and upscaled onto one fixed output target.
 //
 // Nothing here reads game data. Every address is the harness's own and the only
 // contents moved are a scratch pattern.
@@ -46,6 +48,8 @@
 #endif
 
 #include "blackwall/bench/benchmark.h"
+
+#include "gpu_workload.h"
 
 namespace blackwall::bench {
 namespace {
@@ -195,10 +199,17 @@ Status PayStagingCopy(XMemRuntime& runtime, const XMemRangeServed& served,
     return Status::Ok();
 }
 
-// One frame: the title's own page operations and, where the rung owes it, the
-// staging copy.
+// One frame: the title's own page operations, the D3D12 pass this run's kind
+// names, and, where the rung owes it, the staging copy.
+//
+// The frame no longer writes the range with `std::memset`: what fills the range
+// is the D3D12 work, and the CPU's own bytes reach it through an upload heap or
+// through pages the GPU reads in place. The allocator's reserve, commit and
+// release stay, because the page-op cost is what N4 measures.
 Status RunOneFrame(XMemRuntime& runtime, const XMemRangeServed& served,
-                   std::vector<uint8_t>& scratch) {
+                   std::vector<uint8_t>& scratch, detail::GpuBenchWorkload* gpu,
+                   uint64_t frame_index, detail::GpuFrameResult& gpu_frame) {
+    gpu_frame = detail::GpuFrameResult{};
     const size_t range_bytes = scratch.size();
     void* va = nullptr;
     Status status = runtime.Allocator().Reserve(nullptr, range_bytes, XMemPageSize::Page64KB, &va);
@@ -206,11 +217,12 @@ Status RunOneFrame(XMemRuntime& runtime, const XMemRangeServed& served,
         return status;
     }
     status = runtime.Allocator().Commit(va, range_bytes, XMemPageSize::Page64KB);
+    if (status.ok() && gpu != nullptr) {
+        // The frame's own work: the command list this run's kind records, its
+        // fence value, and the CPU's check of what it produced.
+        status = gpu->ExecuteFrame(frame_index, gpu_frame);
+    }
     if (status.ok()) {
-        // The frame's own write and read back of the range it committed.
-        std::memset(va, 0x5A, range_bytes);
-        volatile uint8_t sink = static_cast<volatile uint8_t*>(va)[0];
-        (void)sink;
         status = PayStagingCopy(runtime, served, scratch);
     }
     if (status.ok()) {
@@ -229,6 +241,7 @@ struct RunResult {
     FramerateReport rendered;
     FramerateReport presented;
     ProcessMemoryReport memory;
+    GpuWorkloadReport gpu;
     CacheStats cache;
     uint64_t draw_count = 0;
     double duration_seconds = 0.0;
@@ -241,6 +254,12 @@ struct RunSpec {
     double duration_seconds = 0.0;
     CacheMode cache_mode = CacheMode::Warm;
     XMemRungPolicyOptions policy_options{};
+    // The D3D12 work every frame of this run executes, and the two resolutions
+    // the ladder's internal target and its one output target have.
+    detail::GpuFrameKind gpu_kind = detail::GpuFrameKind::None;
+    Resolution internal_resolution{};
+    Resolution output_resolution{};
+    bool present_swapchain = false;
 };
 
 // Replaces the runtime's policy options for one run and puts the accepted ones
@@ -281,12 +300,37 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
     TranslationCache cache;
     CacheStats warmup_stats{};
 
+    // The D3D12 machine under this run. A device that cannot be created leaves
+    // the frame loop running with no GPU work, which the report says rather
+    // than implying a GPU reading it never took.
+    detail::GpuBenchWorkload gpu;
+    GpuWorkloadReport gpu_report{};
+    bool gpu_ready = false;
+    std::string gpu_unavailable;
+    if (spec.gpu_kind != detail::GpuFrameKind::None) {
+        gpu_report.path = detail::GpuFrameKindName(spec.gpu_kind);
+        const Status started =
+            gpu.Initialize(spec.gpu_kind, range_bytes, spec.internal_resolution,
+                           spec.output_resolution, spec.present_swapchain,
+                           runtime.Adapter().software);
+        gpu_ready = started.ok();
+        if (!gpu_ready) {
+            gpu_unavailable = started.message;
+        }
+        gpu_report.adapter = gpu.AdapterDescription();
+        gpu_report.warp = gpu.IsWarp();
+        gpu_report.present_path = gpu.PresentPath();
+        gpu_report.fallback = gpu_ready ? gpu.Fallback() : gpu_unavailable;
+    }
+
     // Warm-up frames are measured nowhere: they warm the cache and pay the
     // first-touch faults, so neither shows up as a recorded frame's cost.
     for (uint64_t index = 0; index < options.warmup_frames; ++index) {
         const XMemRangeServed served =
             ResolveRange(runtime.Policy(), cache, spec.range, warmup_stats);
-        const Status warmed = RunOneFrame(runtime, served, scratch);
+        detail::GpuFrameResult gpu_frame{};
+        const Status warmed = RunOneFrame(runtime, served, scratch,
+                                          gpu_ready ? &gpu : nullptr, index, gpu_frame);
         if (!warmed.ok()) {
             return warmed;
         }
@@ -330,9 +374,12 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
         const uint64_t start_ns = NowNs();
         runtime.Metrics().BeginFrame();
         const XMemRangeServed served = ResolveRange(runtime.Policy(), cache, spec.range, stats);
-        const Status status = RunOneFrame(runtime, served, scratch);
+        detail::GpuFrameResult gpu_frame{};
+        const Status status = RunOneFrame(runtime, served, scratch, gpu_ready ? &gpu : nullptr,
+                                          index, gpu_frame);
         const uint64_t frame_end_ns = NowNs();
         runtime.Metrics().EndFrame();
+        detail::AccumulateGpuFrame(gpu_report, gpu_frame);
         snapshot = runtime.Metrics().Snapshot(runtime.Allocator().MappedPageCount(),
                                              runtime.Store().UsedPageCount());
         if (!status.ok()) {
@@ -377,6 +424,13 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
     // The last reading is the one that sees the final frame's peak.
     memory.Sample();
 
+    // A present failure or a verification failure that happened during the run
+    // is part of what the run's GPU block says.
+    if (spec.gpu_kind != detail::GpuFrameKind::None) {
+        gpu_report.present_path = gpu.PresentPath();
+        gpu_report.fallback = gpu_ready ? gpu.Fallback() : gpu_unavailable;
+    }
+
     out.rung = last_rung;
     out.draw_count = recorded_frames;
     out.duration_seconds = static_cast<double>(NowNs() - loop_start_ns) / 1'000'000'000.0;
@@ -394,6 +448,7 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
     stats.entries = cache.Size();
     out.cache = stats;
     out.copies = copies.Report();
+    out.gpu = gpu_report;
     return Status::Ok();
 }
 
@@ -436,6 +491,7 @@ void FillRungFromResult(const RunResult& result, ArmRungMeasurement& out) {
     out.presented = result.presented;
     out.memory = result.memory;
     out.cache = result.cache;
+    out.gpu = result.gpu;
 }
 
 // One ladder rung's worth of report fields, from the frame loop that produced it.
@@ -453,6 +509,27 @@ void FillLadderRung(const RunResult& result, const Resolution& internal, const R
     out.presented = result.presented;
     out.memory = result.memory;
     out.cache = result.cache;
+    out.gpu = result.gpu;
+}
+
+// The D3D12 path one side of an arm runs. Side 0 is always the rung 2 path and
+// side 1 the rung 3 path, so two sides that report the same kind measured the
+// same GPU work twice.
+detail::GpuFrameKind ArmGpuKind(Arm arm, bool opened_heap) {
+    switch (arm) {
+        case Arm::R1Rung2VsRung3:
+            return opened_heap ? detail::GpuFrameKind::R1OpenedHeapRead
+                               : detail::GpuFrameKind::R1StagedUploadCopy;
+        case Arm::R2Rung3Faults:
+            return opened_heap ? detail::GpuFrameKind::R2GpuWriteInPlace
+                               : detail::GpuFrameKind::R2GpuWriteReadback;
+        case Arm::R3RowmajorSample:
+            return opened_heap ? detail::GpuFrameKind::R3RowMajorTexture
+                               : detail::GpuFrameKind::R3StagedTexture;
+        case Arm::FrameLoop:
+        default:
+            return detail::GpuFrameKind::None;
+    }
 }
 
 }  // namespace
@@ -583,6 +660,12 @@ Status RunResolutionLadder(XMemRuntime& runtime, const BenchOptions& options,
         spec.range = SampleRange(pages * kXMemPageBytes, options.sample_cross_adapter);
         spec.duration_seconds = options.duration_seconds;
         spec.cache_mode = options.cache_mode;
+        // The rung renders into an internal target of its own resolution and is
+        // upscaled onto the one fixed output target, then presented.
+        spec.gpu_kind = detail::GpuFrameKind::RenderInternalUpscale;
+        spec.internal_resolution = ladder[index];
+        spec.output_resolution = options.output_resolution;
+        spec.present_swapchain = options.present_swapchain;
 
         RunResult result;
         const Status ran = RunFrameLoop(runtime, options, spec, result);
@@ -634,7 +717,8 @@ Status RunArm(XMemRuntime& runtime, const BenchOptions& options, ArmMeasurement&
 
     // Side 0 is the rung 2 baseline (the predicate's cross-adapter clause is
     // false); side 1 is the rung 3 candidate (the clause holds, and for R3 the
-    // promotion the ADR gates behind this arm is granted).
+    // promotion the ADR gates behind this arm is granted). Each side runs its own
+    // D3D12 path, so the arm compares two GPU paths and not one path twice.
     for (int side = 0; side < 2; ++side) {
         const bool opened_heap = side == 1;
         RunSpec spec{};
@@ -642,6 +726,9 @@ Status RunArm(XMemRuntime& runtime, const BenchOptions& options, ArmMeasurement&
                                range_spec.texture_row_major, opened_heap, range_spec.gpu_writes);
         spec.duration_seconds = options.duration_seconds;
         spec.cache_mode = options.cache_mode;
+        spec.gpu_kind = ArmGpuKind(options.arm, opened_heap);
+        spec.internal_resolution = options.output_resolution;
+        spec.output_resolution = options.output_resolution;
         if (range_spec.promote_row_major_texture && opened_heap) {
             spec.policy_options.promote_row_major_texture_to_opened_heap = true;
         }
@@ -661,8 +748,15 @@ Status RunArm(XMemRuntime& runtime, const BenchOptions& options, ArmMeasurement&
     }
 
     out.note =
-        "The same range ran on rung 2 and on rung 3. Two rung names that match mean the adapter "
-        "could not open the heap, so the arm measured the same path twice and not a comparison.";
+        "Each side is the same range on rung 2 (a staged copy) and on rung 3 (a heap opened "
+        "over the harness's pages), each executed as its own D3D12 path: see the `gpu` block of "
+        "each rung. Two rung names that match mean the adapter could not open the heap, so the "
+        "arm measured the same memory path twice and not a comparison.";
+    for (const ArmRungMeasurement& rung : out.rungs) {
+        if (!rung.gpu.fallback.empty()) {
+            out.note += " " + rung.rung + ": " + rung.gpu.fallback + ".";
+        }
+    }
     return Status::Ok();
 }
 

@@ -235,6 +235,32 @@ std::string RenderLadder(const std::vector<AdapterMeasurement>& adapters) {
     return any ? table.Render() : std::string();
 }
 
+// What the GPU executed for each rung: the path, the bytes the readback carried
+// and the fence value it retired at, so a rung whose internal target was never
+// created is visible as one with no GPU frames.
+std::string RenderLadderGpu(const std::vector<AdapterMeasurement>& adapters) {
+    Table table({false, false, true, true, true, true, true, true, false, false});
+    table.AddRow({"internal", "gpu_path", "gpu_frames", "draws", "px_rendered", "px_upscaled",
+                  "fence", "checksum", "present", "adapter"});
+    bool any = false;
+    for (const AdapterMeasurement& adapter : adapters) {
+        for (const ResolutionRungMeasurement& rung : adapter.rungs) {
+            const std::string internal = std::to_string(rung.internal.width) + "x" +
+                                         std::to_string(rung.internal.height);
+            const std::string fence = std::to_string(rung.gpu.fence_high_water);
+            const std::string checksum = std::to_string(rung.gpu.checksum);
+            table.AddRow({internal,
+                          rung.gpu.executed ? rung.gpu.path : std::string("not-executed"),
+                          std::to_string(rung.gpu.frames), std::to_string(rung.gpu.draws),
+                          std::to_string(rung.gpu.pixels_rendered),
+                          std::to_string(rung.gpu.pixels_upscaled), fence, checksum,
+                          rung.gpu.present_path, rung.gpu.warp ? "warp" : "hardware"});
+            any = true;
+        }
+    }
+    return any ? table.Render() : std::string();
+}
+
 std::string RenderArms(const std::vector<ArmMeasurement>& arms) {
     std::string body;
     for (size_t index = 0; index < arms.size(); ++index) {
@@ -247,10 +273,11 @@ std::string RenderArms(const std::vector<ArmMeasurement>& arms) {
         if (!arm.hypothesis.empty()) {
             body += "hypothesis: " + arm.hypothesis + "\n";
         }
-        Table table({false, false, false, true, true, true, true, true, true, true, true, true, true});
+        Table table({false, false, false, true, true, true, true, true, true, true, true, true,
+                     true, false, true, true});
         table.AddRow({"rung", "range_class", "shape", "range_mib", "seconds", "draws",
                       "mean_ms", "p99_ms", "rendered_fps", "presented_fps", "copies_mib",
-                      "page_faults", "peak_commit_mib"});
+                      "page_faults", "peak_commit_mib", "gpu_path", "checksum", "dirty_pages"});
         for (const ArmRungMeasurement& rung : arm.rungs) {
             const std::string range_mib = detail::FormatFixed(
                 static_cast<double>(rung.range_bytes) / kBytesPerMebibyte, 0);
@@ -266,7 +293,10 @@ std::string RenderArms(const std::vector<ArmMeasurement>& arms) {
                           detail::FormatFixed(rung.rendered.fps, 1),
                           detail::FormatFixed(rung.presented.fps, 1), copies_mib,
                           std::to_string(rung.memory.page_faults),
-                          Mebibytes(rung.memory.peak_commit_bytes)});
+                          Mebibytes(rung.memory.peak_commit_bytes),
+                          rung.gpu.executed ? rung.gpu.path : std::string("not-executed"),
+                          std::to_string(rung.gpu.checksum),
+                          std::to_string(rung.gpu.dirty_pages)});
         }
         body += table.Render();
         if (!arm.note.empty()) {
@@ -343,6 +373,7 @@ Status WriteTitleText(const TitleMeasurement& measurement, std::string& out) {
     report += Section("page ops by kind (us)", RenderPageOpsByKind(measurement.adapters));
     report += Section("bytes copied per frame", RenderCopies(measurement.adapters));
     report += Section("resolution ladder (internal -> output)", RenderLadder(measurement.adapters));
+    report += Section("resolution ladder D3D12 work", RenderLadderGpu(measurement.adapters));
     report += Section("ADR 0004 arms", RenderArms(measurement.arm_results));
     report += Section("integrated vs discrete", RenderComparison(comparison));
     report += Section("notes", RenderNotes(measurement.notes));

@@ -208,6 +208,8 @@ bool ParseArguments(int argc, char** argv, CliOptions& options, bool& ok_to_run)
             if (!ParseCount(argv[++index], options.bench.present_divisor)) return false;
         } else if (flag == "--present-delay-ms" && has_value) {
             if (!ParseSeconds(argv[++index], options.bench.present_delay_ms)) return false;
+        } else if (flag == "--present-swapchain") {
+            options.bench.present_swapchain = true;
         } else {
             std::fprintf(stderr, "blackwall_bench: unknown or incomplete argument: %s\n",
                          flag.c_str());
@@ -255,8 +257,8 @@ std::vector<std::string> DefaultNotes(const std::vector<blackwall::XMemAdapterMe
                                       const blackwall::bench::BenchOptions& options) {
     std::vector<std::string> notes;
     notes.push_back(
-        "Synthetic workload: the frame loop and the N4 page store were measured; no title ran and "
-        "no GPU frame was submitted.");
+        "Synthetic workload: the frame loop, the N4 page store and the D3D12 command lists the "
+        "run recorded were measured; no title ran and no title data is in the report.");
     notes.push_back(
         "A staging copy is paid only where ADR 0004's rung names one, so copied bytes differ "
         "between a host that reads the identity pages in place and one that copies.");
@@ -269,15 +271,23 @@ std::vector<std::string> DefaultNotes(const std::vector<blackwall::XMemAdapterMe
     notes.push_back(
         "A ladder rung's range is one 64-bit RGBA target of its internal resolution, rounded up "
         "to whole 64 KiB pages and clamped to the harness's ceiling; the output resolution is "
-        "one for every rung.");
+        "one for every rung, and each rung renders into an ID3D12Resource of its own size before "
+        "it is upscaled onto that one output target.");
     notes.push_back(
         std::string("Cache mode: ") + blackwall::bench::CacheModeName(options.cache_mode) +
         " - a cold run clears the translation cache before its recorded frames, a warm one "
         "keeps what its warm-up produced.");
     notes.push_back(
-        "The ADR 0004 arms run the same range on rung 2 and rung 3 and compare the two. A rung "
-        "the adapter cannot open falls back to rung 2, so two matching rung names mean the arm "
-        "measured the same path twice.");
+        "The ADR 0004 arms run the same range on rung 2 and rung 3 and compare the two, each "
+        "side as its own D3D12 path. A rung the adapter cannot open falls back to rung 2, so two "
+        "matching rung names mean the arm measured the same path twice; a path the adapter "
+        "refused is named in that rung's gpu.fallback.");
+    notes.push_back(
+        std::string("Presents: ") +
+        (options.present_swapchain
+             ? std::string("the ladder presents through a DXGI swap chain on a hidden window.")
+             : std::string("no swap chain was requested, so a present is the frame's own queue "
+                           "submit and fence wait and present_path says queue-submit.")));
     if (adapters.empty()) {
         notes.push_back("No adapter was observable through DXGI on this host.");
     }

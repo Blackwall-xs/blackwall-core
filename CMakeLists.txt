@@ -105,6 +105,7 @@ add_library(blackwall_core STATIC
     src/bench/process_memory.cpp
     src/bench/cache.cpp
     src/bench/workload.cpp
+    src/bench/gpu_workload.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -289,6 +290,7 @@ blackwall_enable_warnings_for_source(src/bench/title_text.cpp)
 blackwall_enable_warnings_for_source(src/bench/process_memory.cpp)
 blackwall_enable_warnings_for_source(src/bench/cache.cpp)
 blackwall_enable_warnings_for_source(src/bench/workload.cpp)
+blackwall_enable_warnings_for_source(src/bench/gpu_workload.cpp)
 
 # ---------------------------------------------------------------------------
 # Synthetic Scarlett GDK Test Games (compile as real x86-64 PEs linking HLE DLLs)

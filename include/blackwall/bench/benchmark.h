@@ -377,6 +377,60 @@ private:
 XMemRangeServed ResolveRange(XMemRangePolicy& policy, TranslationCache& cache,
                              const XMemRangeDescriptor& range, CacheStats& stats);
 
+// What the GPU executed for one rung of a ladder or one side of an arm.
+//
+// The measurements above describe the frame loop; this describes the D3D12 work
+// inside it, which is what separates one arm's rung 2 side from its rung 3 side
+// and one ladder rung from the next. A report whose `executed` is false says the
+// frame loop ran without a device, and no number in the block is a GPU reading.
+struct GpuWorkloadReport {
+    // The path the rung ran, e.g. `rung3-opened-heap-read`. Two sides of one arm
+    // that report the same path measured the same path twice.
+    std::string path;
+    // The adapter the device was created on, from its DXGI description.
+    std::string adapter;
+    // Whether that adapter is WARP rather than hardware.
+    bool warp = false;
+    // Whether any frame's command list retired on its fence.
+    bool executed = false;
+    // Frames that retired on a fence value, and how many of those the CPU
+    // checked against what it expected from the same frame.
+    uint64_t frames = 0;
+    uint64_t verified_frames = 0;
+    // Draw and dispatch calls the run's command lists recorded.
+    uint64_t draws = 0;
+    // Pixels the internal render passes wrote, summed over the run's frames.
+    uint64_t pixels_rendered = 0;
+    // Pixels the upscale passes wrote onto the one fixed output target.
+    uint64_t pixels_upscaled = 0;
+    // Bytes the GPU's own copy commands moved.
+    uint64_t bytes_copied = 0;
+    // Bytes the CPU read back and checked.
+    uint64_t readback_bytes = 0;
+    // The highest fence value a frame completed at.
+    uint64_t fence_high_water = 0;
+    // The FNV-1a checksum of the last frame's readback. Two paths that moved the
+    // same bytes report the same checksum, which is what makes the comparison
+    // between an arm's two sides a comparison of the same content.
+    uint64_t checksum = 0;
+    // The most pages the write watch saw dirty in one frame, and the pages of
+    // the watched region the range covers.
+    uint64_t dirty_pages = 0;
+    uint64_t watched_pages = 0;
+    // Whether the host's write watch reported a CPU write to the same region.
+    // Without it a reported zero for `dirty_pages` would read as a GPU result
+    // when it is only a watch that never worked.
+    bool watch_verified = false;
+    // The time the run's frames occupied the queue, submission to retirement.
+    double gpu_ms = 0.0;
+    // `swapchain` when every present went through IDXGISwapChain::Present,
+    // `queue-submit` when the frame's own submit and fence wait stood in for it.
+    std::string present_path;
+    // Why the preferred path was not taken, from the device's own refusal. Empty
+    // when it was.
+    std::string fallback;
+};
+
 // One rung of the ladder: the same workload at one internal render resolution,
 // presented onto the one output resolution.
 struct ResolutionRungMeasurement {
@@ -386,6 +440,9 @@ struct ResolutionRungMeasurement {
     // resolution's one 64-bit RGBA target and clamped to kMaxBenchPages.
     uint64_t pages_per_frame = 0;
     std::string cache_mode;
+    // The D3D12 internal target this rung rendered into, the one output target
+    // it upscaled onto and what the presents cost.
+    GpuWorkloadReport gpu;
     FrameTimeReport frame_time;
     PageOpCostReport page_ops;
     CopyTrafficReport copies;
@@ -464,6 +521,9 @@ struct ArmRungMeasurement {
     bool texture_row_major = false;
     uint64_t range_bytes = 0;
     double duration_seconds = 0.0;
+    // The D3D12 work this side ran, which is what distinguishes it from the
+    // other side of the same arm.
+    GpuWorkloadReport gpu;
     // Rendered frames the run completed, which the ADR calls the draw count.
     uint64_t draw_count = 0;
     FrameTimeReport frame_time;
@@ -596,6 +656,12 @@ struct BenchOptions {
     // Milliseconds added before each present. Non-zero paces presents, which is
     // the other way the two counters disagree.
     double present_delay_ms = 0.0;
+
+    // Whether a ladder rung asks for a DXGI swap chain and presents through it.
+    // Off by default because a session with no display refuses one, and a host
+    // that cannot present must not have its GPU numbers broken by the attempt:
+    // the report's `present_path` says which path the presents took.
+    bool present_swapchain = false;
 
     // Bytes the range of an ADR 0004 arm covers. The ADR names 64 MiB; a test
     // sets it smaller so the arm runs inside the test's own second.
