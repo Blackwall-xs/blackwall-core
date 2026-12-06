@@ -298,6 +298,25 @@ void TheSwitchIsOffByDefault() {
               << " env=\"1\"->" << (ShaderHeapCeilingSwitchIsOn("1") ? "on" : "off") << "\n";
 }
 
+// Reads one environment variable. The MSVC spelling is used on Windows because
+// this test target is pinned to /W4 and CI builds it with /WX, where the portable
+// `getenv` is a deprecation warning.
+std::string ReadEnvironment(const std::string& name) {
+#if defined(_WIN32)
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, name.c_str()) != 0 || value == nullptr) {
+        return {};
+    }
+    std::string result(value);
+    std::free(value);
+    return result;
+#else
+    const char* value = std::getenv(name.c_str());
+    return value != nullptr ? std::string(value) : std::string();
+#endif
+}
+
 // What the runner publishes is what the shim reads. The switch crosses the module
 // boundary as a value in the environment, so the publication and the reading are
 // checked against each other here rather than assumed to agree.
@@ -305,18 +324,19 @@ void PublishedSwitchIsTheOneTheShimReads() {
     const std::string name(kShaderHeapCeilingEnvVar);
     PublishShaderHeapCeilingSwitch();
 
-    const char* published = std::getenv(name.c_str());
-    SX_REQUIRE(published != nullptr);
-    SX_REQUIRE(ShaderHeapCeilingSwitchIsOn(published));
-    SX_REQUIRE(std::string(published) == "1");
+    const std::string published = ReadEnvironment(name);
+    SX_REQUIRE(!published.empty());
+    SX_REQUIRE(ShaderHeapCeilingSwitchIsOn(published.c_str()));
+    SX_REQUIRE(published == "1");
 
     // The switch is a run-long decision, so a second publication changes nothing.
     PublishShaderHeapCeilingSwitch();
-    const char* again = std::getenv(name.c_str());
-    SX_REQUIRE(again != nullptr && std::string(again) == "1");
+    const std::string again = ReadEnvironment(name);
+    SX_REQUIRE(again == "1");
 
     std::cout << "[test_shader_heap] published " << name << "=" << published
-              << ", read back as " << (ShaderHeapCeilingSwitchIsOn(again) ? "on" : "off") << "\n";
+              << ", read back as " << (ShaderHeapCeilingSwitchIsOn(again.c_str()) ? "on" : "off")
+              << "\n";
 
     // Leave nothing behind for anything else in this process.
 #if defined(_WIN32)
@@ -324,8 +344,7 @@ void PublishedSwitchIsTheOneTheShimReads() {
 #else
     unsetenv(name.c_str());
 #endif
-    const char* cleared = std::getenv(name.c_str());
-    SX_REQUIRE(cleared == nullptr || cleared[0] == '\0');
+    SX_REQUIRE(!ShaderHeapCeilingSwitchIsOn(ReadEnvironment(name).c_str()));
 }
 
 // The shape the shim gives one graphics pipeline: the bytes of the stages it
