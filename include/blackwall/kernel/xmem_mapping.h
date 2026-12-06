@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "blackwall/core/status.h"
@@ -13,8 +14,9 @@
 // The console treats game memory as GPU memory: one virtual address space,
 // 64 KiB physical page frames, 2 MiB clusters, and a page table that maps
 // PFNs into that same address space. This module implements the mapping
-// design from the E5 study: game VA == host VA (identity) and a
-// section-backed page store.
+// design from the E5 study: game VA == host VA (identity), a
+// section-backed page store, and a D3D12 heap plan chosen from the
+// adapter class.
 //
 // The virtual allocator never translates an address. A title that receives
 // 0x0000010000000000 as game VA reads and writes 0x0000010000000000 on the
@@ -340,5 +342,56 @@ private:
     std::map<XMemPfn, uintptr_t> pfn_owners_;
     uintptr_t next_va_ = 0x0000010000000000ull;
 };
+
+// Host adapter information used to choose the D3D12 heap class. The memory
+// sizes and the software flag come from DXGI on Windows; a test can supply
+// synthetic values.
+//
+// `uma` is the D3D12_FEATURE_DATA_ARCHITECTURE.UMA capability, and that query
+// is the only authoritative source for it: it needs a D3D12 device, so the
+// DXGI-only QueryXMemAdapterMemoryInfo cannot observe it and leaves `uma`
+// false. Callers that hold a device copy D3D12AdapterInfo::is_uma into this
+// field. A missing `uma` never implies UMA.
+struct XMemAdapterMemoryInfo {
+    std::string description;
+    uint64_t dedicated_video_memory = 0;
+    uint64_t shared_system_memory = 0;
+    bool software = false;
+    bool uma = false;
+};
+
+enum class XMemAdapterClass : uint32_t {
+    Unknown = 0,
+    Integrated,
+    Discrete,
+    Software,
+};
+
+enum class XMemHeapKind : uint32_t {
+    Default = 0,   // D3D12_HEAP_TYPE_DEFAULT
+    CustomUma = 1, // D3D12_HEAP_TYPE_CUSTOM, WRITE_BACK, L0
+    Upload = 2,    // D3D12_HEAP_TYPE_UPLOAD for staging copies
+};
+
+// Heap selection for one adapter class. On an integrated (UMA) adapter the
+// identity pages are already visible to the GPU, so no copy is needed. On a
+// discrete adapter the game pages live in system memory and a staging copy
+// into a default heap must be recorded. Software adapters take the staged
+// path with default heaps. An adapter whose class cannot be determined takes
+// the same conservative staged path, so every field describes the heap that
+// ValidateXMemHeapPlan actually creates for that kind.
+struct XMemHeapPlan {
+    XMemAdapterClass adapter_class = XMemAdapterClass::Unknown;
+    XMemHeapKind kind = XMemHeapKind::Default;
+    bool needs_staging_copy = true;
+    bool gpu_can_read_identity_pages = false;
+    uint64_t cluster_bytes = kXMemClusterBytes;
+    const char* name = "default-staged";
+};
+
+XMemAdapterClass ClassifyXMemAdapter(const XMemAdapterMemoryInfo& info) noexcept;
+XMemHeapPlan SelectXMemHeapPlan(const XMemAdapterMemoryInfo& info) noexcept;
+XMemAdapterMemoryInfo QueryXMemAdapterMemoryInfo();
+const char* XMemAdapterClassName(XMemAdapterClass adapter_class) noexcept;
 
 }  // namespace blackwall

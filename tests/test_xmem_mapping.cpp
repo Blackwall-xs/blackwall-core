@@ -1,4 +1,4 @@
-// N4 - XMem mapping engine tests. Synthetic addresses and pages only; no game data.
+// N4 - XMem mapping engine and heap-plan tests. Synthetic values only; no game data.
 #include "sx_check.h"
 
 #include <algorithm>
@@ -12,6 +12,10 @@
 #include <vector>
 
 #include "blackwall/kernel/xmem_mapping.h"
+
+#if defined(_WIN32)
+#include "blackwall/gpu/d3d12_backend.h"
+#endif
 
 namespace {
 
@@ -942,6 +946,116 @@ void TestMetricsFrames() {
     SX_REQUIRE(cleared.bytes_copied_total == 0);
 }
 
+void TestHeapPlanSelection() {
+    // UMA is the only signal that makes an adapter integrated, and it comes
+    // from the D3D12 architecture query.
+    XMemAdapterMemoryInfo integrated{};
+    integrated.description = "synthetic iGPU";
+    integrated.dedicated_video_memory = 128ull * 1024ull * 1024ull;
+    integrated.shared_system_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    integrated.uma = true;
+    XMemHeapPlan plan = SelectXMemHeapPlan(integrated);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Integrated);
+    SX_REQUIRE(plan.kind == XMemHeapKind::CustomUma);
+    SX_REQUIRE(plan.gpu_can_read_identity_pages);
+    SX_REQUIRE(!plan.needs_staging_copy);
+    SX_REQUIRE(std::string(plan.name) == "uma-identity");
+
+    XMemAdapterMemoryInfo discrete{};
+    discrete.description = "synthetic dGPU";
+    discrete.dedicated_video_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    discrete.shared_system_memory = 16ull * 1024ull * 1024ull * 1024ull;
+    plan = SelectXMemHeapPlan(discrete);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Discrete);
+    SX_REQUIRE(plan.kind == XMemHeapKind::Default);
+    SX_REQUIRE(!plan.gpu_can_read_identity_pages);
+    SX_REQUIRE(plan.needs_staging_copy);
+    SX_REQUIRE(std::string(plan.name) == "discrete-staged");
+
+    // A discrete card on a big-RAM host: system memory is eight times the
+    // VRAM here, and that ratio must not turn the card into an integrated one.
+    XMemAdapterMemoryInfo discrete_big_ram{};
+    discrete_big_ram.description = "synthetic dGPU on a 64 GiB host";
+    discrete_big_ram.dedicated_video_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    discrete_big_ram.shared_system_memory = 64ull * 1024ull * 1024ull * 1024ull;
+    plan = SelectXMemHeapPlan(discrete_big_ram);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Discrete);
+    SX_REQUIRE(plan.kind == XMemHeapKind::Default);
+    SX_REQUIRE(!plan.gpu_can_read_identity_pages);
+    SX_REQUIRE(plan.needs_staging_copy);
+
+    // A small-VRAM card is discrete as well: little video memory is not UMA.
+    XMemAdapterMemoryInfo discrete_small_vram{};
+    discrete_small_vram.description = "synthetic small-VRAM dGPU";
+    discrete_small_vram.dedicated_video_memory = 256ull * 1024ull * 1024ull;
+    discrete_small_vram.shared_system_memory = 32ull * 1024ull * 1024ull * 1024ull;
+    plan = SelectXMemHeapPlan(discrete_small_vram);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Discrete);
+    SX_REQUIRE(!plan.gpu_can_read_identity_pages);
+
+    XMemAdapterMemoryInfo software{};
+    software.software = true;
+    plan = SelectXMemHeapPlan(software);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Software);
+    SX_REQUIRE(plan.kind == XMemHeapKind::Default);
+    SX_REQUIRE(plan.needs_staging_copy);
+    SX_REQUIRE(!plan.gpu_can_read_identity_pages);
+
+    // Nothing observed at all: the class is unknown, and the plan is the
+    // conservative staged one rather than an optimistic UMA guess.
+    XMemAdapterMemoryInfo unknown{};
+    unknown.description = "synthetic unclassified adapter";
+    SX_REQUIRE(ClassifyXMemAdapter(unknown) == XMemAdapterClass::Unknown);
+    plan = SelectXMemHeapPlan(unknown);
+    SX_REQUIRE(plan.adapter_class == XMemAdapterClass::Unknown);
+    SX_REQUIRE(plan.kind == XMemHeapKind::Default);
+    SX_REQUIRE(plan.needs_staging_copy);
+    SX_REQUIRE(!plan.gpu_can_read_identity_pages);
+    SX_REQUIRE(std::string(plan.name) == "unknown-staged");
+}
+
+#if defined(_WIN32)
+void TestD3D12HeapPlanOnAdapter() {
+    D3D12Backend backend;
+    const Status init = backend.Initialize(true, false);
+    SX_REQUIRE(init.ok());
+
+    const auto& d3d = backend.AdapterInfo();
+    XMemAdapterMemoryInfo info{};
+    info.description = d3d.description;
+    info.dedicated_video_memory = d3d.dedicated_video_memory;
+    info.shared_system_memory = d3d.shared_system_memory;
+    info.software = d3d.is_warp;
+    // The device path carries the D3D12 UMA capability; the DXGI-only helper
+    // does not, and must not invent it.
+    info.uma = d3d.is_uma;
+    const XMemAdapterMemoryInfo dxgi_only = QueryXMemAdapterMemoryInfo();
+    SX_REQUIRE(!dxgi_only.uma);
+
+    const XMemHeapPlan plan = SelectXMemHeapPlan(info);
+    std::string detail;
+    const Status st = backend.ValidateXMemHeapPlan(plan, kXMemClusterBytes, detail);
+    SX_REQUIRE(st.ok());
+    SX_REQUIRE(detail.find("heap=" + std::string(plan.name)) != std::string::npos);
+    // The plan must describe the heap that is really created, so the printed
+    // D3D12 properties are checked against the selected kind.
+    switch (plan.kind) {
+        case XMemHeapKind::CustomUma:
+            // D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0
+            SX_REQUIRE(detail.find("type=4 cpu=3 pool=1") != std::string::npos);
+            break;
+        case XMemHeapKind::Upload:
+            SX_REQUIRE(detail.find("type=2 ") != std::string::npos);
+            break;
+        case XMemHeapKind::Default:
+        default:
+            // D3D12_HEAP_TYPE_DEFAULT
+            SX_REQUIRE(detail.find("type=1 ") != std::string::npos);
+            break;
+    }
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -967,6 +1081,10 @@ int main(int argc, char** argv) {
         {"reservation-modes", TestReservationModesAndCopyFallback},
         {"destructor-teardown", TestDestructorReturnsOwnedFrames},
         {"metrics-frames", TestMetricsFrames},
+        {"heap-plan-selection", TestHeapPlanSelection},
+#if defined(_WIN32)
+        {"d3d12-heap-plan-on-adapter", TestD3D12HeapPlanOnAdapter},
+#endif
     };
     if (argc > 1) {
         // Run one test by name, so a single regression can be checked alone.
