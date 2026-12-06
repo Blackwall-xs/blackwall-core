@@ -1436,4 +1436,130 @@ XMemAdapterMemoryInfo QueryXMemAdapterMemoryInfo() {
     return info;
 }
 
+// ---------------------------------------------------------------------------
+// Runtime
+// ---------------------------------------------------------------------------
+
+XMemRuntime::XMemRuntime(uint64_t store_capacity_bytes)
+    : store_(store_capacity_bytes), allocator_(store_, metrics_) {}
+
+Status XMemRuntime::Initialize(const XMemAdapterMemoryInfo& adapter) {
+    adapter_ = adapter;
+    heap_plan_ = SelectXMemHeapPlan(adapter_);
+    initialized_ = true;
+    return Status::Ok();
+}
+
+Status XMemRuntime::RunSelfTest(std::string& out_summary) {
+    out_summary.clear();
+    if (!initialized_) {
+        return Status::Error(StatusCode::InvalidArgument, "XMemRuntime is not initialized");
+    }
+
+    // Synthetic addresses only. No title data is read, written or included.
+    void* base = nullptr;
+    Status st = allocator_.Reserve(reinterpret_cast<void*>(0x0000010000000000ull),
+                                   static_cast<size_t>(kXMemClusterBytes),
+                                   XMemPageSize::Page2MB, &base);
+    if (!st.ok()) {
+        // A fixed hint may already be taken in the process; identity does not
+        // depend on the hint, only on the address being the host address.
+        st = allocator_.Reserve(nullptr, static_cast<size_t>(kXMemClusterBytes),
+                                XMemPageSize::Page2MB, &base);
+        if (!st.ok()) {
+            return st;
+        }
+    }
+    const auto base_value = reinterpret_cast<uintptr_t>(base);
+    if (base_value % kXMemClusterBytes != 0) {
+        allocator_.Release(base, kXMemClusterBytes);
+        return Status::Error(StatusCode::InvalidArgument, "Reserved address is not 2 MB aligned");
+    }
+
+    st = allocator_.Commit(base, static_cast<size_t>(kXMemClusterBytes), XMemPageSize::Page2MB);
+    if (!st.ok()) {
+        allocator_.Release(base, kXMemClusterBytes);
+        return st;
+    }
+    auto* bytes = static_cast<uint8_t*>(base);
+    bytes[0] = 0x5A;
+    bytes[static_cast<size_t>(kXMemClusterBytes) - 1] = 0xA5;
+    if (bytes[0] != 0x5A || bytes[static_cast<size_t>(kXMemClusterBytes) - 1] != 0xA5) {
+        allocator_.Release(base, kXMemClusterBytes);
+        return Status::Error(StatusCode::DeviceError, "Identity mapping did not read back its own write");
+    }
+
+    // Scatter map: two pages, two addresses, one shared page store.
+    void* scatter_base = nullptr;
+    st = allocator_.Reserve(nullptr, static_cast<size_t>(2 * kXMemPageBytes),
+                            XMemPageSize::Page64KB, &scatter_base);
+    if (!st.ok()) {
+        allocator_.Release(base, kXMemClusterBytes);
+        return st;
+    }
+    std::vector<XMemPfn> pfns;
+    st = store_.AllocatePages(2, pfns);
+    if (!st.ok()) {
+        allocator_.Release(scatter_base, 2 * kXMemPageBytes);
+        allocator_.Release(base, kXMemClusterBytes);
+        return st;
+    }
+    auto* scatter = static_cast<uint8_t*>(scatter_base);
+    std::vector<std::pair<void*, XMemPfn>> entries{
+        {scatter, pfns[0]},
+        {scatter + kXMemPageBytes, pfns[1]},
+    };
+    st = allocator_.MapScatter(entries);
+    if (!st.ok()) {
+        store_.FreePages(pfns);
+        allocator_.Release(scatter_base, 2 * kXMemPageBytes);
+        allocator_.Release(base, kXMemClusterBytes);
+        return st;
+    }
+    scatter[0] = 0x11;
+    scatter[kXMemPageBytes] = 0x22;
+    st = allocator_.Unmap(scatter, 2 * kXMemPageBytes);
+    if (!st.ok()) {
+        store_.FreePages(pfns);
+        allocator_.Release(scatter_base, 2 * kXMemPageBytes);
+        allocator_.Release(base, kXMemClusterBytes);
+        return st;
+    }
+    st = allocator_.Map(scatter, pfns);
+    if (!st.ok()) {
+        store_.FreePages(pfns);
+        allocator_.Release(scatter_base, 2 * kXMemPageBytes);
+        allocator_.Release(base, kXMemClusterBytes);
+        return st;
+    }
+    const bool scatter_ok = scatter[0] == 0x11 && scatter[kXMemPageBytes] == 0x22;
+    allocator_.Unmap(scatter, 2 * kXMemPageBytes);
+    store_.FreePages(pfns);
+    allocator_.Release(scatter_base, 2 * kXMemPageBytes);
+    allocator_.Release(base, kXMemClusterBytes);
+    if (!scatter_ok) {
+        return Status::Error(StatusCode::DeviceError, "Scatter-mapped pages lost their contents");
+    }
+
+    metrics_.BeginFrame();
+    metrics_.EndFrame();
+    const XMemMetricsSnapshot snapshot =
+        metrics_.Snapshot(allocator_.MappedPageCount(), store_.UsedPageCount());
+
+    char buffer[512] = {};
+    std::snprintf(buffer, sizeof(buffer),
+                  "mode=%s adapter=%s heap=%s staging=%s page_ops=%llu avg_ns=%llu bytes_copied=%llu bytes_copied_frame=%llu",
+                  XMemVirtualAllocator::MappingModeName(), XMemAdapterClassName(heap_plan_.adapter_class),
+                  heap_plan_.name,
+                  heap_plan_.needs_staging_copy ? "yes" : "no",
+                  static_cast<unsigned long long>(snapshot.page_ops),
+                  static_cast<unsigned long long>(snapshot.page_ops == 0
+                                                      ? 0
+                                                      : snapshot.page_op_total_ns / snapshot.page_ops),
+                  static_cast<unsigned long long>(snapshot.bytes_copied_total),
+                  static_cast<unsigned long long>(snapshot.bytes_copied_frame));
+    out_summary = buffer;
+    return Status::Ok();
+}
+
 }  // namespace blackwall

@@ -394,4 +394,34 @@ XMemHeapPlan SelectXMemHeapPlan(const XMemAdapterMemoryInfo& info) noexcept;
 XMemAdapterMemoryInfo QueryXMemAdapterMemoryInfo();
 const char* XMemAdapterClassName(XMemAdapterClass adapter_class) noexcept;
 
+// Owns one page store, one allocator, one metrics block and the heap plan.
+// The runner constructs one per process and uses it for the guest memory
+// contract; tests construct their own.
+class XMemRuntime {
+public:
+    explicit XMemRuntime(uint64_t store_capacity_bytes = 13ull * 1024ull * 1024ull * 1024ull);
+
+    Status Initialize(const XMemAdapterMemoryInfo& adapter);
+    bool IsInitialized() const noexcept { return initialized_; }
+
+    XMemPhysicalPageStore& Store() noexcept { return store_; }
+    XMemVirtualAllocator& Allocator() noexcept { return allocator_; }
+    XMemMetrics& Metrics() noexcept { return metrics_; }
+    const XMemAdapterMemoryInfo& Adapter() const noexcept { return adapter_; }
+    const XMemHeapPlan& HeapPlan() const noexcept { return heap_plan_; }
+
+    // Exercises reserve, commit, identity read/write, scatter map, unmap and
+    // metrics in the current process. Returns a one-line summary for the
+    // runner log. Never touches game data.
+    Status RunSelfTest(std::string& out_summary);
+
+private:
+    XMemPhysicalPageStore store_;
+    XMemMetrics metrics_;
+    XMemVirtualAllocator allocator_;
+    XMemAdapterMemoryInfo adapter_{};
+    XMemHeapPlan heap_plan_{};
+    bool initialized_ = false;
+};
+
 }  // namespace blackwall
