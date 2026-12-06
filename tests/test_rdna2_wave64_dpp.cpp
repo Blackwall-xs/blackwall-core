@@ -12,8 +12,10 @@
 // shuffle is there when the control permutes, absent when it is the identity,
 // the wave ballot is there where an inactive source lane decides the result,
 // and a form an emulated wave cannot serve is refused with a stated reason
-// rather than lowered wrongly.  Every program that lifts goes through the real
-// `dxil.dll` validator.
+// rather than lowered wrongly.  The modifier's reach is checked as well: it
+// rewrites the instruction's first source and leaves a second source that names
+// the same register reading the thread's own lane.  Every program that lifts
+// goes through the real `dxil.dll` validator.
 
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_ir.h"
@@ -39,6 +41,9 @@
 
 namespace {
 
+using blackwall::rdna2::DecodedFields;
+using blackwall::rdna2::DecodeFields;
+using blackwall::rdna2::DecodeProgram;
 using blackwall::rdna2::Dpp16Lane;
 using blackwall::rdna2::Dpp16LaneMap;
 using blackwall::rdna2::Dpp8Lane;
@@ -46,7 +51,11 @@ using blackwall::rdna2::Dpp8LaneMap;
 using blackwall::rdna2::DppLane;
 using blackwall::rdna2::DppLaneMap;
 using blackwall::rdna2::DppLanes;
+using blackwall::rdna2::DppPermutesOperand;
 using blackwall::rdna2::DppRow;
+using blackwall::rdna2::Instruction;
+using blackwall::rdna2::Operand;
+using blackwall::rdna2::ValuFields;
 
 // The wave size a container's PSV0 chunk declares, which is the one the module
 // was lifted for: a container without the chunk, or without a wave size in it,
@@ -88,6 +97,11 @@ void PushWord(std::vector<uint8_t>& buf, uint32_t v) {
     for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
 }
 
+// `s_endpgm`, the end of a program's own code.
+void PushEndpgm(std::vector<uint8_t>& code) {
+    PushWord(code, (0x17Fu << 23) | (1u << 16));
+}
+
 // A compute program that runs `code` with one whole 64-lane wave per group.
 void MakeWave64Compute(const std::vector<uint8_t>& code, blackwall::rdna2::NativeProgram& prog) {
     prog = blackwall::rdna2::NativeProgram{};
@@ -97,7 +111,7 @@ void MakeWave64Compute(const std::vector<uint8_t>& code, blackwall::rdna2::Nativ
     prog.vgprs = 8;
     prog.sgprs = 8;
     prog.code = code;
-    PushWord(prog.code, (0x17Fu << 23) | (1u << 16));  // s_endpgm
+    PushEndpgm(prog.code);
 }
 
 // `v_mov_b32 vdst, vsrc` as VOP1.
@@ -113,6 +127,20 @@ void PushMovDpp(std::vector<uint8_t>& code, uint8_t vdst, uint8_t vsrc, uint16_t
                          (static_cast<uint32_t>(bank_mask) << 24) |
                          (bound_ctrl ? (1u << 19) : 0u) | (fi ? (1u << 18) : 0u) |
                          (static_cast<uint32_t>(ctrl) << 8) | vsrc;
+    PushWord(code, ext);
+}
+
+// A two-source VOP2 form with a DPP16 control, `v_<op>_dpp vdst, vsrc0, vsrc1`:
+// the second source keeps its own lane whatever the control says.
+void PushVop2Dpp(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vdst, uint8_t vsrc0,
+                 uint8_t vsrc1, uint16_t ctrl, uint8_t row_mask, uint8_t bank_mask,
+                 bool bound_ctrl, bool fi) {
+    PushWord(code, (opcode << 25) | (static_cast<uint32_t>(vdst) << 17) |
+                       (static_cast<uint32_t>(vsrc1) << 9) | 0xFAu);
+    const uint32_t ext = (static_cast<uint32_t>(row_mask) << 28) |
+                         (static_cast<uint32_t>(bank_mask) << 24) |
+                         (bound_ctrl ? (1u << 19) : 0u) | (fi ? (1u << 18) : 0u) |
+                         (static_cast<uint32_t>(ctrl) << 8) | vsrc0;
     PushWord(code, ext);
 }
 
@@ -258,8 +286,8 @@ int main() {
         SX_CHECK(Dpp16Lane(row_ror, *ror, 33u, 64).source == 47u);
     }
 
-    // 4. The mirrors, and the two controls gfx10 added in place of the wave
-    //    shifts: a row share and a row exchange mask.
+    // 4. The mirrors, which are the last controls the RDNA2 `dpp_ctrl` set has
+    //    beyond the shifts, the rotates and the quad permutes.
     {
         const DppRow mirror{0x140u, 0xF, 0xF, false, false};
         const std::optional<DppLaneMap> m = Dpp16LaneMap(mirror.ctrl);
@@ -274,26 +302,13 @@ int main() {
         SX_CHECK(Dpp16Lane(half, *h, 7u, 64).source == 0u);
         SX_CHECK(Dpp16Lane(half, *h, 8u, 64).source == 15u);
         SX_CHECK(Dpp16Lane(half, *h, 15u, 64).source == 8u);
-
-        const DppRow share{0x155u, 0xF, 0xF, false, false};  // row_share:5
-        const std::optional<DppLaneMap> s = Dpp16LaneMap(share.ctrl);
-        SX_CHECK(s.has_value());
-        for (uint32_t lane = 16; lane < 32; ++lane) {
-            SX_CHECK(Dpp16Lane(share, *s, lane, 64).source == 21u);
-        }
-        SX_CHECK(Dpp16Lane(share, *s, 0u, 64).source == 5u);
-
-        const DppRow xmask{0x161u, 0xF, 0xF, false, false};  // row_xmask:1
-        const std::optional<DppLaneMap> x = Dpp16LaneMap(xmask.ctrl);
-        SX_CHECK(x.has_value());
-        SX_CHECK(Dpp16Lane(xmask, *x, 2u, 64).source == 3u);
-        SX_CHECK(Dpp16Lane(xmask, *x, 16u, 64).source == 17u);
-        SX_CHECK(Dpp16Lane(xmask, *x, 63u, 64).source == 62u);
     }
 
-    // 5. The controls RDNA2 does not have.  A wave shift, a row broadcast and the
-    //    unused codes have no lane map at all, which is what a lowering refuses
-    //    on instead of reading the wrong lane.
+    // 5. The controls RDNA2 does not have.  A wave shift, a row broadcast, the
+    //    two row controls of the gfx11 `dpp16_ctrl` set (`row_share` at `0x150`
+    //    and `row_xmask` at `0x160`) and the unused codes have no lane map at
+    //    all, which is what a lowering refuses on instead of reading the wrong
+    //    lane.
     {
         SX_CHECK(!Dpp16LaneMap(0x130u).has_value());  // wave_shl:1
         SX_CHECK(!Dpp16LaneMap(0x134u).has_value());  // wave_rol:1
@@ -303,6 +318,11 @@ int main() {
         SX_CHECK(!Dpp16LaneMap(0x143u).has_value());  // row_bcast:31
         SX_CHECK(!Dpp16LaneMap(0x100u).has_value());  // row_shl:0 is not a control
         SX_CHECK(!Dpp16LaneMap(0x144u).has_value());  // unused
+        // gfx11 only: RDNA2 has neither, so neither gets a table.
+        SX_CHECK(!Dpp16LaneMap(0x150u).has_value());  // row_share:0
+        SX_CHECK(!Dpp16LaneMap(0x155u).has_value());  // row_share:5
+        SX_CHECK(!Dpp16LaneMap(0x160u).has_value());  // row_xmask:0
+        SX_CHECK(!Dpp16LaneMap(0x161u).has_value());  // row_xmask:1
     }
 
     // 6. The row and bank masks decide which destination lanes are written, and
@@ -400,6 +420,7 @@ int main() {
         MakeWave64Compute(plain_code, plain);
         std::vector<uint8_t> plain_dxbc;
         SX_CHECK(LiftRdna2ToDxil(plain, plain_dxbc).ok());
+        SX_CHECK(Validates(plain_dxbc, "a plain move"));
         // The identity control asks the source lane for its own value, so the
         // module is the plain move: no lane read, no ballot, no selection.
         SX_CHECK(identity_dxbc.size() <= plain_dxbc.size() + 32u);
@@ -518,6 +539,7 @@ int main() {
         MakeWave64Compute(readlane_code, native);
         std::vector<uint8_t> native_dxbc;
         SX_CHECK(LiftRdna2ToDxil(native, native_dxbc).ok());
+        SX_CHECK(Validates(native_dxbc, "a lane read of a whole 64-lane wave"));
 
         std::vector<uint8_t> emulated_dxbc;
         LiftOptions options{};
@@ -543,9 +565,106 @@ int main() {
         wave32.threads = {64u, 1u, 1u};
         std::vector<uint8_t> same_dxbc;
         SX_CHECK(LiftRdna2ToDxil(wave32, same_dxbc, options).ok());
+        SX_CHECK(Validates(same_dxbc, "a wave32 program asked for 32-lane host waves"));
         std::vector<uint8_t> plain_dxbc;
         SX_CHECK(LiftRdna2ToDxil(wave32, plain_dxbc).ok());
+        SX_CHECK(Validates(plain_dxbc, "a wave32 program on its own wave size"));
         SX_CHECK(same_dxbc.size() == plain_dxbc.size());
+    }
+
+    // 15. A DPP modifier rewrites the instruction's first source and nothing
+    //     else.  `v_sub_f32 v2, v0, v0` names one register twice, and the read
+    //     of `src1` has to stay the thread's own lane: answering it with the
+    //     permuted value would compute `perm(v0) - perm(v0)`, which folds the
+    //     whole instruction to zero, and the same mistake turns
+    //     `v_mul_f32 v2, v0, v0` into `perm(v0) * perm(v0)`.
+    {
+        std::vector<uint8_t> sub_code;
+        PushVop2Dpp(sub_code, 0x004u, 2u, 0u, 0u, QuadPerm(1, 2, 3, 0), 0xF, 0xF, false, false);
+        PushEndpgm(sub_code);
+        std::vector<Instruction> decoded;
+        SX_CHECK(DecodeProgram(sub_code.data(), sub_code.size(), decoded).ok());
+        SX_CHECK(!decoded.empty());
+        const DecodedFields fields = DecodeFields(decoded[0], 64);
+        const auto* valu = std::get_if<ValuFields>(&fields);
+        SX_CHECK(valu != nullptr && valu->src.size() >= 2u);
+        // The instruction really is the alias the check is about: both sources
+        // name VGPR 0, so the two reads cannot be told apart by register.
+        SX_CHECK(valu->src[0].kind == Operand::Kind::Vector && valu->src[0].code == 0u);
+        SX_CHECK(valu->src[1].kind == Operand::Kind::Vector && valu->src[1].code == 0u);
+        SX_CHECK(DppPermutesOperand(fields, valu->src[0]));
+        // The negative control: `src1` is not the modifier's operand even though
+        // it names the same register as `src0`.
+        SX_CHECK(!DppPermutesOperand(fields, valu->src[1]));
+        // A destination that is also the first source is the same read, so it
+        // must not take the permuted value either.
+        SX_CHECK(valu->dst.has_value() && valu->dst->code == 2u);
+        SX_CHECK(!DppPermutesOperand(fields, *valu->dst));
+
+        // Both forms lift and validate.  Under the mistake the subtract would
+        // read `perm(v0) - perm(v0)` and fold to zero and the multiply would
+        // read `perm(v0) * perm(v0)`; neither shows up as a different module
+        // shape, so the lane model check above is what separates them from the
+        // ISA's `perm(v0) - v0`.
+        const uint16_t two_source[] = {0x004u, 0x008u};  // v_sub_f32, v_mul_f32
+        for (const uint16_t opcode : two_source) {
+            std::vector<uint8_t> code;
+            PushVop2Dpp(code, opcode, 2u, 0u, 0u, QuadPerm(1, 2, 3, 0), 0xF, 0xF, false, false);
+            NativeProgram program{};
+            MakeWave64Compute(code, program);
+            std::vector<uint8_t> dxbc;
+            SX_CHECK(LiftRdna2ToDxil(program, dxbc).ok());
+            SX_CHECK(Validates(dxbc, opcode == 0x004u ? "a two-source DPP subtract"
+                                                      : "a two-source DPP multiply"));
+        }
+    }
+
+    // 16. `bound_ctrl` and `fi` are two rules, not one.  `bound_ctrl` says what a
+    //     source lane outside the control's reach becomes (a zero, where clear it
+    //     stays the destination's own value); `fi` says whether an inactive
+    //     source lane is fetched at all.  Each one adds the work it asks for: the
+    //     ballot of the activity test where `fi` is clear, and the zero select
+    //     where `bound_ctrl` is set, so an inactive in-range lane cannot pick the
+    //     zero up.
+    {
+        auto lift_shift = [](bool bound_ctrl, bool fi, std::vector<uint8_t>& dxbc) -> bool {
+            std::vector<uint8_t> code;
+            PushMovDpp(code, 1u, 0u, 0x101u, 0xF, 0xF, bound_ctrl, fi);  // row_shl:1
+            NativeProgram program{};
+            MakeWave64Compute(code, program);
+            return LiftRdna2ToDxil(program, dxbc).ok();
+        };
+        std::vector<uint8_t> bounded;    // bound_ctrl, no fi
+        std::vector<uint8_t> unbounded;  // neither
+        std::vector<uint8_t> fetch;      // fi, no bound_ctrl
+        std::vector<uint8_t> both;       // both
+        SX_CHECK(lift_shift(true, false, bounded));
+        SX_CHECK(lift_shift(false, false, unbounded));
+        SX_CHECK(lift_shift(false, true, fetch));
+        SX_CHECK(lift_shift(true, true, both));
+        SX_CHECK(Validates(bounded, "a DPP shift with bound control alone"));
+        SX_CHECK(Validates(unbounded, "a DPP shift with neither control"));
+        SX_CHECK(Validates(fetch, "a DPP shift that fetches inactive lanes"));
+        SX_CHECK(Validates(both, "a DPP shift with both controls"));
+        // `fi` clear asks the wave which of its lanes are active.
+        SX_CHECK(unbounded.size() > fetch.size());
+        SX_CHECK(bounded.size() > both.size());
+        // `bound_ctrl` set asks for the separate zero of an out-of-range source.
+        SX_CHECK(bounded.size() > unbounded.size());
+        SX_CHECK(both.size() > fetch.size());
+
+        // The gfx11 row controls are refused the same way a wave shift is.
+        const uint16_t gfx11_only[] = {0x150u, 0x155u, 0x160u, 0x161u};
+        for (const uint16_t ctrl : gfx11_only) {
+            std::vector<uint8_t> code;
+            PushMovDpp(code, 1u, 0u, ctrl, 0xF, 0xF, false, false);
+            NativeProgram program{};
+            MakeWave64Compute(code, program);
+            std::vector<uint8_t> dxbc;
+            const blackwall::Status st = LiftRdna2ToDxil(program, dxbc);
+            SX_CHECK(!st.ok());
+            SX_CHECK(st.message.find("DPP control") != std::string::npos);
+        }
     }
 
     std::cout << "[test_rdna2_wave64_dpp] all checks passed\n";

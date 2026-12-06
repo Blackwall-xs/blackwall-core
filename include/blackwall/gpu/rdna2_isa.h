@@ -182,6 +182,12 @@ bool Dpp8IsIdentity(const DppLanes& dpp, uint8_t wave_size);
 // its high dword, so the pair the instruction names as {src2, src1} is the
 // 64-bit value this takes.  The x16 form reads the other row of the same
 // 32-lane half, never the other half.
+//
+// This is the reference statement of the ISA rule, computed over lane numbers
+// the tests already know.  The lowering emits the same rule over the lane
+// numbers it only knows at run time (the `v_permlane16_b32` branch in
+// `src/gpu/rdna2_lifter.cpp`), so the two are the same arithmetic written twice
+// and have to be changed together.
 uint32_t PermLaneSource(uint64_t selectors, uint32_t lane, bool cross);
 
 // A wave64 program run on 32-lane host waves is two host waves per guest wave:
@@ -306,5 +312,16 @@ using DecodedFields = std::variant<
 
 // Decodes operand fields for a decoded GFX10/RDNA2 instruction.
 DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size = 64);
+
+// Whether `op`, a source operand of the instruction whose fields are `fields`,
+// is the one a DPP modifier rewrites.  The modifier permutes the instruction's
+// first source and nothing else, so a second source that names the same VGPR -
+// `v_mul_f32 v2, v0, v0` or `v_sub_f32 v2, v0, v0` under a DPP control, or a
+// form whose destination is also its first source - still reads the thread's
+// own lane.  The answer is decided by the operand's position, not by its
+// register number: matching on the operands' fields instead would answer yes
+// for every one of those reads and compute `perm(v0) * perm(v0)` where the ISA
+// asks for `perm(v0) * v0`.
+bool DppPermutesOperand(const DecodedFields& fields, const Operand& op);
 
 }  // namespace blackwall::rdna2

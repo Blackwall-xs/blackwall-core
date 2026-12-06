@@ -727,10 +727,10 @@ ValuFields DecodeValuFields(const Instruction& inst, std::string_view name, uint
 // --- Cross-lane lane model ------------------------------------------------
 //
 // What a lane-selecting form reads, kept apart from anything that emits code so
-// the same table drives both the lowering and the tests.  The controls and the
-// lane arithmetic are the ones the RDNA2 ISA reference guide describes for the
-// VALU lane modifiers; the wave64 emulation split is the lifter's own model of
-// running a 64-lane program on 32-lane host waves.
+// the tests can check the same description the lowering reads.  The controls
+// and the lane arithmetic are the ones the RDNA2 ISA reference guide describes
+// for the VALU lane modifiers; the wave64 emulation split is the lifter's own
+// model of running a 64-lane program on 32-lane host waves.
 
 uint32_t WaveLaneMask(uint8_t wave_size) {
     return (wave_size == kWave32Lanes) ? (kWave32Lanes - 1u) : (kWave64Lanes - 1u);
@@ -748,7 +748,7 @@ std::optional<DppLaneMap> Dpp16LaneMap(uint16_t ctrl) {
         }
         return map;
     }
-    // Row shifts and rotates, then the mirrors, then the controls gfx10 added.
+    // Row shifts and rotates, then the mirrors.
     const uint16_t kind = static_cast<uint16_t>(ctrl & 0xFFF0u);
     const uint16_t arg = static_cast<uint16_t>(ctrl & 0x000Fu);
     switch (kind) {
@@ -784,19 +784,19 @@ std::optional<DppLaneMap> Dpp16LaneMap(uint16_t ctrl) {
             }
             return map;
         }
-        case 0x150u:  // row_share: the lane of the row whose value every lane reads
-        case 0x160u: {  // row_xmask: the lane whose index within the row is (index XOR arg)
-            map.group = 16;  // MUTATION: leave the offset at zero
-            for (uint8_t pos = 0; pos < 16; ++pos) {
-                map.offset[pos] = (kind == 0x150u) ? static_cast<uint8_t>(arg)
-                                                   : static_cast<uint8_t>(pos ^ arg);
-                map.in_bounds[pos] = true;
-            }
-            return map;
+        case 0x150u:  // row_share
+        case 0x160u: {  // row_xmask
+            // Both belong to the gfx11 (RDNA3) `dpp16_ctrl` set: LLVM lists them
+            // only for gfx11 and later, and Mesa guards its use of them behind
+            // `gfx_level >= GFX11`.  The gfx10 (RDNA2) set that this lifter
+            // covers does not define them, so they are refused like the wave
+            // shifts and the row broadcasts rather than lowered as if they were
+            // controls the console has.
+            return std::nullopt;
         }
         default:
-            // The wave-wide shifts, the row broadcasts and the unused codes are
-            // not controls RDNA2 has.
+            // The wave-wide shifts, the row broadcasts, the gfx11 row controls
+            // and the unused codes are not controls RDNA2 has.
             return std::nullopt;
     }
 }
@@ -858,6 +858,16 @@ bool Dpp8IsIdentity(const DppLanes& dpp, uint8_t wave_size) {
         if (!sel.written || !sel.in_bounds || sel.source != lane) return false;
     }
     return true;
+}
+
+bool DppPermutesOperand(const DecodedFields& fields, const Operand& op) {
+    const auto* valu = std::get_if<ValuFields>(&fields);
+    if (valu == nullptr || valu->src.empty()) return false;
+    // The operand's place in the instruction is what decides this, so the
+    // comparison is against the first source itself.  Comparing the two
+    // operands' fields instead would also match a second source that names the
+    // same register, which the ISA reads as the thread's own lane.
+    return &valu->src[0] == &op;
 }
 
 uint32_t PermLaneSource(uint64_t selectors, uint32_t lane, bool cross) {

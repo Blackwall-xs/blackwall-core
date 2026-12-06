@@ -908,17 +908,21 @@ Status LiftRdna2ToDxil(
 
     // The lane-permuted value a DPP modifier puts in the instruction's first
     // source, once the instruction under lowering has one.  The modifier names
-    // a source lane instead of the lane's own value, so every read of that
-    // operand answers with the permuted value.
+    // a source lane instead of the lane's own value, and it does so for source
+    // 0 alone: `src1` (and `src2`, if a VOP3 form ever carried a DPP modifier)
+    // always reads the thread's own lane, even when it names the same VGPR as
+    // `src0`, so `v_mul_f32 v2, v0, v0` under a DPP control is
+    // `perm(v0) * own(v0)` and not `perm(v0) * perm(v0)`.
     struct DppOverride {
-        std::optional<Operand> op;
         dxil::V value{};
     };
     std::optional<DppOverride> dpp_override;
 
     auto read_op = [&](size_t b, const IrInst& inst, const Operand& op) -> dxil::V {
-        if (dpp_override.has_value() && dpp_override->op.has_value() &&
-            dpp_override->op->kind == op.kind && dpp_override->op->code == op.code) {
+        // Only the operand the modifier actually rewrites, which is the first
+        // source and nothing else: which read this is decides it, not which
+        // register the two operands happen to name.
+        if (dpp_override.has_value() && DppPermutesOperand(inst.fields, op)) {
             return dpp_override->value;
         }
         if (op.kind == Operand::Kind::Literal) {
@@ -1857,18 +1861,36 @@ Status LiftRdna2ToDxil(
     // What a lane modifier writes into the instruction's destination: the
     // source lane's value where the control reaches it and the lane is active
     // (always, when `fi` asks for an inactive lane to be fetched), a zero where
-    // `bound_ctrl` asks for one and the destination's own value everywhere else.
+    // `bound_ctrl` asks for one and the destination's own value everywhere
+    // else.
+    //
+    // The two ways a fetch can find nothing are separate rules of the ISA and
+    // are kept apart here.  `bound_ctrl` speaks only about a source lane the
+    // control does not reach - one past the end of a row a shift moved it
+    // beyond - and asks for a zero there.  A source lane the control does reach
+    // but that is not active is the `fi` bit's business alone: with `fi` clear
+    // the destination keeps its own value whatever `bound_ctrl` says.
     auto permuted_value = [&](size_t b, dxil::V value, dxil::V src, dxil::V written,
                               dxil::V in_bounds, bool fi, bool bound_ctrl, dxil::V own) -> dxil::V {
-        const dxil::V usable =
-            fi ? in_bounds : mod.EmitBin(b, dxil::Bin::And, in_bounds, lane_is_active(b, src));
+        // A lane the control reaches, and that is active when the fetch is not
+        // allowed to look at an inactive one.
+        const dxil::V reachable =
+            fi ? in_bounds
+               : mod.EmitBin(b, dxil::Bin::And, in_bounds, lane_is_active(b, src));
         // The shuffle is only defined for a lane of the wave, so an index the
         // control does not reach reads lane zero and its result is discarded.
-        const dxil::V read_at = mod.EmitSelect(b, usable, src, mod.I32(0u));
+        const dxil::V read_at = mod.EmitSelect(b, reachable, src, mod.I32(0u));
         const dxil::V fetched =
             mod.EmitCall(b, ensure_wave_read_at(), {mod.I32(117u), value, read_at});
-        const dxil::V miss = bound_ctrl ? mod.I32(0u) : own;
-        const dxil::V picked = mod.EmitSelect(b, usable, fetched, miss);
+        // The destination's own value, except for a source lane outside the
+        // control's reach under `bound_ctrl`, which is a zero.
+        dxil::V miss = own;
+        if (bound_ctrl) {
+            const dxil::V out_of_bounds =
+                mod.EmitBin(b, dxil::Bin::Xor, in_bounds, mod.Bool(true));
+            miss = mod.EmitSelect(b, out_of_bounds, mod.I32(0u), own);
+        }
+        const dxil::V picked = mod.EmitSelect(b, reachable, fetched, miss);
         if (written == mod.Bool(true)) return picked;
         return mod.EmitSelect(b, written, picked, own);
     };
@@ -1920,7 +1942,8 @@ Status LiftRdna2ToDxil(
             if (!table.has_value()) {
                 return Status::Error(
                     StatusCode::UnsupportedFormat,
-                    "a DPP control RDNA2 does not define (a wave shift or a row broadcast)");
+                    "a DPP control RDNA2 does not define (a wave shift, a row broadcast, "
+                    "or a gfx11-only row_share/row_xmask)");
             }
             if (Dpp16IsIdentity(*row, guest_wave)) return Status::Ok();
             if (emulate_wave64) {
@@ -1980,9 +2003,8 @@ Status LiftRdna2ToDxil(
         }
         const dxil::V value = read_op(b, inst, v.src[0]);
         const dxil::V own = read_op(b, inst, *v.dst);
-        dpp_override = DppOverride{v.src[0],
-                                   permuted_value(b, value, src, written, in_bounds, fi,
-                                                  bound_ctrl, own)};
+        dpp_override = DppOverride{permuted_value(b, value, src, written, in_bounds, fi,
+                                                 bound_ctrl, own)};
         return Status::Ok();
     };
 
@@ -3908,6 +3930,9 @@ Status LiftRdna2ToDxil(
                     // The two selector sources as one 64-bit selector: a 4-bit
                     // lane number per lane of the row, the low half of the pair
                     // naming the first eight lanes and the high half the rest.
+                    // This is `PermLaneSource` in `rdna2_isa.cpp` over lane
+                    // numbers only known at run time, so the two have to be
+                    // changed together.
                     const bool cross = name == "v_permlanex16_b32";
                     const dxil::V lo = read_op(cur, inst, valu->src[1]);
                     const dxil::V hi = read_op(cur, inst, valu->src[2]);
@@ -3938,9 +3963,14 @@ Status LiftRdna2ToDxil(
                     // from.
                     const bool fi = (valu->opsel & 1u) != 0u;
                     const bool bound_ctrl = ((valu->opsel >> 1) & 1u) != 0u;
+                    // Reads of the permuted source and of the destination the
+                    // value falls back to, taken before either is handed on: the
+                    // two calls emit IR, so their order in an argument list
+                    // would not be the order they are written in.
+                    const dxil::V source = read_op(cur, inst, valu->src[0]);
+                    const dxil::V own = read_op(cur, inst, *valu->dst);
                     assign_first_write(inst, permuted_value(
-                        cur, read_op(cur, inst, valu->src[0]), src, mod.Bool(true),
-                        mod.Bool(true), fi, bound_ctrl, read_op(cur, inst, *valu->dst)));
+                        cur, source, src, mod.Bool(true), mod.Bool(true), fi, bound_ctrl, own));
                 } else if (name == "v_add_nc_u32" && valu->src.size() >= 2) {
                     assign_first_write(inst, mod.EmitBin(
                         cur, dxil::Bin::Add, read_op(cur, inst, valu->src[0]), read_op(cur, inst, valu->src[1])));
