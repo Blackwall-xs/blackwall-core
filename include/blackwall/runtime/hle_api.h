@@ -1,3 +1,6 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 
 // The guest API emulation (HLE): the host functions a console title expects

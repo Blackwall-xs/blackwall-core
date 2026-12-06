@@ -1,6 +1,15 @@
 stages:
+  - gates
   - build
   - test
+
+gates:
+  stage: gates
+  image: python:3.12-slim
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends git
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - python3 tools/check_gates.py
 
 .build_windows:
   stage: build

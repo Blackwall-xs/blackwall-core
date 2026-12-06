@@ -1,4 +1,5 @@
 // Real-title proxy path: where CopyTextureRegionX sits in the command-list
+// SPDX-License-Identifier: GPL-3.0-or-later
 // table. A title uploads its textures with it (CopyTextureRegion's arguments
 // plus copy flags), and the slot depends on the SDK the title was built
 // with: 83, or 85 from D3D12XboxCreateDevice version 0x20004 on, where two

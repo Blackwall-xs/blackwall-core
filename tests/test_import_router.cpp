@@ -1,4 +1,5 @@
 // Import routing (E1 classification rule) and the post-run report writer.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Pure logic: no PE image, no guest execution, no game data.
 
 #include <cstdint>

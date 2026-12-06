@@ -1,4 +1,5 @@
 // Exercises the XTaskQueue / XAsync / XAsyncProvider slots of ApiImpl {073B7DCB}
+// SPDX-License-Identifier: GPL-3.0-or-later
 // the way a guest does: through the raw vtable, with the integer values of the
 // public GDK headers written out literally (never the repo's own enum names).
 

@@ -1,3 +1,6 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 
 // The translation of the console's D3D12.X state into Vulkan.

@@ -166,6 +166,10 @@ An empty template is sent back.
 - Write commit messages in English: concise summary on line 1, rationale in the
   body.
 - AI-authored commits carry a `Co-Authored-By:` trailer.
+- Every source file carries an `SPDX-License-Identifier: GPL-3.0-or-later`
+  line. C/C++ files use `// SPDX-License-Identifier: GPL-3.0-or-later`, Python
+  and module-definition files use `#`/`;`, and XML manifests use an XML
+  comment. New files must carry it from their first commit.
 - Keep all changes scoped strictly to the files needed for the PR to minimize
   conflicts with teammates.
 

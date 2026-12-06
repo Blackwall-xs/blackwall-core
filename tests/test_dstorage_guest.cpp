@@ -1,4 +1,5 @@
 // Drives the guest-facing DirectStorage objects the way a title does: one
+// SPDX-License-Identifier: GPL-3.0-or-later
 // imported function, then raw vtable slots and SDK-layout structures.
 #include <cstdint>
 #include <cstring>

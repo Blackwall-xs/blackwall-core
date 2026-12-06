@@ -1,3 +1,6 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 
 // BCPack: the console's lossless packing of BC1-BC7 block streams, as the

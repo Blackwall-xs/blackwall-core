@@ -1,4 +1,5 @@
 // Blackwall — xgameruntime QueryApiImpl tables that only forward to flat APIs.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 #include <string>
