@@ -78,6 +78,17 @@ const uint32_t kComputeSpirv[] = {
 
 // kVertexSpirv: emits an oversized triangle covering the whole clip area from
 // the vertex index alone, so the pipeline needs no vertex buffer.
+//
+// The arithmetic is fixed and short enough to check by hand. With
+//   a = vertexIndex << 1,  x = float((a & 2) * 2 - 1)
+//   b = vertexIndex,       y = float((b & 2) * 2 - 1)
+// the three vertices come out at (-1,-1), (3,-1) and (-1,3) in clip space:
+// one triangle that covers the whole viewport with room to spare. The two
+// masking steps are OpBitwiseAnd (opcode 199, 0x000500C7). They were emitted as
+// OpBitwiseOr (opcode 197, 0x000500C5) at first, which puts every vertex at
+// x >= 3 and y >= 3, entirely outside the clip volume, so the pipeline created
+// and the draw executed and not one fragment was ever generated. A shader that
+// renders nothing still passes every check that only looks at call results.
 const uint32_t kVertexSpirv[] = {
     0x07230203u, 0x00010000u, 0x00000000u, 0x0000001Cu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0003000Eu, 0x00000000u, 0x00000001u, 0x0007000Fu, 0x00000000u,
@@ -94,8 +105,8 @@ const uint32_t kVertexSpirv[] = {
     0x00000003u, 0x0004003Bu, 0x00000007u, 0x0000000Eu, 0x00000001u, 0x00050036u,
     0x00000001u, 0x0000000Fu, 0x00000000u, 0x00000002u, 0x000200F8u, 0x00000010u,
     0x0004003Du, 0x00000003u, 0x00000011u, 0x0000000Eu, 0x000500C4u, 0x00000003u,
-    0x00000012u, 0x00000011u, 0x00000008u, 0x000500C5u, 0x00000003u, 0x00000013u,
-    0x00000012u, 0x00000009u, 0x000500C5u, 0x00000003u, 0x00000014u, 0x00000011u,
+    0x00000012u, 0x00000011u, 0x00000008u, 0x000500C7u, 0x00000003u, 0x00000013u,
+    0x00000012u, 0x00000009u, 0x000500C7u, 0x00000003u, 0x00000014u, 0x00000011u,
     0x00000009u, 0x00040070u, 0x00000004u, 0x00000015u, 0x00000013u, 0x00040070u,
     0x00000004u, 0x00000016u, 0x00000014u, 0x00050085u, 0x00000004u, 0x00000017u,
     0x00000015u, 0x0000000Cu, 0x00050083u, 0x00000004u, 0x00000018u, 0x00000017u,
@@ -123,9 +134,14 @@ const uint32_t kFragmentSpirv[] = {
 
 // --- The Vulkan constants the test names -------------------------------------
 
-constexpr uint32_t kBufferUsageStorage = 0x00000020u;
-constexpr uint32_t kImageUsageColorAttachment = 0x00000020u;
+constexpr uint32_t kBufferUsageStorage = 0x00000020u;  // VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+// VkImageUsageFlagBits, at the values the specification gives them. A colour
+// attachment bit and a depth-stencil attachment bit are one bit apart, and
+// swapping them silently makes both images unusable as the attachments they are
+// created for, so each one is named after the bit it is.
 constexpr uint32_t kImageUsageTransferSrc = 0x00000001u;
+constexpr uint32_t kImageUsageColorAttachment = 0x00000010u;          // COLOR_ATTACHMENT_BIT
+constexpr uint32_t kImageUsageDepthStencilAttachment = 0x00000020u;   // DEPTH_STENCIL_ATTACHMENT_BIT
 constexpr uint32_t kFormatR8G8B8A8Unorm = 37u;
 constexpr uint32_t kDescriptorTypeStorageBuffer = 7u;
 constexpr uint32_t kShaderStageCompute = 0x00000020u;
@@ -205,8 +221,8 @@ void RunComputeStage(blackwall::VulkanBackend& vk) {
     const blackwall::Status pipeline_status =
         vk.CreateComputePipeline(pipeline_desc, set_layout, pipeline);
     if (!pipeline_status.ok()) {
-        std::cout << "[SKIP] compute pipeline: " << pipeline_status.message << "\n";
-        return;
+        std::cout << "[FAIL] compute pipeline: " << pipeline_status.message << "\n";
+        SX_REQUIRE(false);
     }
     SX_REQUIRE(pipeline.IsCompute());
     SX_REQUIRE(pipeline.NativeHandle() != nullptr);
@@ -251,46 +267,12 @@ void RunComputeStage(blackwall::VulkanBackend& vk) {
 
 // --- The graphics stage ------------------------------------------------------
 
-// Some Vulkan ICDs abort inside vkCreateGraphicsPipelines instead of returning
-// a status code (the AMDVLK build shipped with AMD driver 26.11.2 faults there
-// on RDNA2, for any graphics pipeline, whatever the shaders or the state). A
-// test that dies with the driver hides every result after it, so on Windows the
-// call runs under the exception handler and a fault is reported as a skip.
-int g_pipeline_ok = 0;
-char g_pipeline_message[256] = {0};
-
-// The call itself sits in an ordinary function: a function with __try in it
-// cannot also need object unwinding, and both the status and its message are
-// objects.
-int CallCreateGraphicsPipeline(void* backend, const void* desc, const void* layout,
-                               void* pipeline) {
-    auto* vk = static_cast<blackwall::VulkanBackend*>(backend);
-    const auto* pipeline_desc =
-        static_cast<const blackwall::VulkanBackend::GraphicsPipelineDesc*>(desc);
-    const auto* set_layout =
-        static_cast<const blackwall::VulkanBackend::DescriptorSetLayout*>(layout);
-    auto* out = static_cast<blackwall::VulkanBackend::Pipeline*>(pipeline);
-    const blackwall::Status status = vk->CreateGraphicsPipeline(*pipeline_desc, *set_layout, *out);
-    g_pipeline_ok = status.ok() ? 1 : 0;
-    std::snprintf(g_pipeline_message, sizeof(g_pipeline_message), "%s", status.message.c_str());
-    return 1;
-}
-
-// Returns false when the driver faulted inside the call instead of returning.
-bool TryCreateGraphicsPipeline(blackwall::VulkanBackend& vk,
-                               const blackwall::VulkanBackend::GraphicsPipelineDesc& desc,
-                               const blackwall::VulkanBackend::DescriptorSetLayout& layout,
-                               blackwall::VulkanBackend::Pipeline& pipeline) {
-#if defined(_WIN32)
-    __try {
-        return CallCreateGraphicsPipeline(&vk, &desc, &layout, &pipeline) != 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-#else
-    return CallCreateGraphicsPipeline(&vk, &desc, &layout, &pipeline) != 0;
-#endif
-}
+// The graphics pipeline is created through the backend's own path, the same one
+// a title uses. A driver fault inside vkCreateGraphicsPipelines is deliberately
+// not caught here: this repository used to run the call under an exception
+// handler and report a fault as a skip, which turned a struct defect on this
+// side of the call into a green run that drew nothing. If a driver ever does
+// fault, the test dies with the driver and the crash is the result.
 
 // A real draw: an offscreen RGBA8 target cleared to blue, a scissored draw of
 // the SPIR-V triangle in green, then a readback of the texels. The left half of
@@ -315,7 +297,7 @@ void RunGraphicsStage(blackwall::VulkanBackend& vk) {
     depth_desc.width = kWidth;
     depth_desc.height = kHeight;
     depth_desc.format = 126u;  // VK_FORMAT_D32_SFLOAT
-    depth_desc.usage = 0x00000010u | 0x00000001u;  // DEPTH_STENCIL_ATTACHMENT | TRANSFER_SRC
+    depth_desc.usage = kImageUsageDepthStencilAttachment;
     depth_desc.depth_stencil = true;
     blackwall::VulkanBackend::Image depth_target;
     SX_REQUIRE(vk.CreateImage(depth_desc, depth_target).ok());
@@ -348,14 +330,11 @@ void RunGraphicsStage(blackwall::VulkanBackend& vk) {
     pipeline_desc.dynamic_viewport = true;
     pipeline_desc.color_format = kFormatR8G8B8A8Unorm;
     blackwall::VulkanBackend::Pipeline pipeline;
-    if (!TryCreateGraphicsPipeline(vk, pipeline_desc, set_layout, pipeline)) {
-        std::cout << "[SKIP] graphics pipeline: the Vulkan ICD faulted inside "
-                     "vkCreateGraphicsPipelines\n";
-        return;
-    }
-    if (g_pipeline_ok == 0) {
-        std::cout << "[SKIP] graphics pipeline: " << g_pipeline_message << "\n";
-        return;
+    const blackwall::Status graphics_status =
+        vk.CreateGraphicsPipeline(pipeline_desc, set_layout, pipeline);
+    if (!graphics_status.ok()) {
+        std::cout << "[FAIL] graphics pipeline: " << graphics_status.message << "\n";
+        SX_REQUIRE(false);
     }
     SX_REQUIRE(!pipeline.IsCompute());
     SX_REQUIRE(pipeline.NativeHandle() != nullptr);

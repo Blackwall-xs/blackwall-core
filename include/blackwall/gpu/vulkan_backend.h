@@ -420,6 +420,10 @@ public:
         void* semaphore_ = nullptr;
         // The semaphore the submit signals and the present waits on.
         void* render_finished_ = nullptr;
+        // The render finished semaphore of the previous present. The
+        // presentation engine may hold it when vkQueuePresentKHR returns, so
+        // it is kept one present longer instead of being destroyed in use.
+        void* retired_semaphore_ = nullptr;
         VulkanBackend* owner_ = nullptr;
     };
 

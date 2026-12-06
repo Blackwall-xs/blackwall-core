@@ -4,6 +4,7 @@
 #include "blackwall/gpu/vulkan_backend.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <vector>
 
@@ -361,6 +362,26 @@ constexpr uint32_t VK_QUEUE_FAMILY_IGNORED = 0xFFFFFFFFu;
 constexpr uint32_t VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001u;
 constexpr uint64_t VK_WHOLE_SIZE = 0xFFFFFFFFFFFFFFFFull;
 
+// The image aspect mask of a texture, from its format. A depth format without
+// a stencil component (D16_UNORM, D32_SFLOAT) must only be given the depth
+// aspect: naming a stencil aspect the format does not have makes the view and
+// the barriers that use it invalid, and a render pass that names such a depth
+// attachment on a stencil-less format is rejected, so nothing it draws lands.
+constexpr uint32_t AspectMaskForFormat(uint32_t format, bool depth_stencil) {
+    if (!depth_stencil) {
+        return VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+    switch (format) {
+        case gpu::vk::kFormatD24UnormS8Uint:
+        case gpu::vk::kFormatD32S8Float:
+            return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        default:
+            // D16_UNORM, D32_SFLOAT and every other depth format the console
+            // uses pack depth alone.
+            return VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+}
+
 struct VkImage_T;
 struct VkImageView_T;
 struct VkSampler_T;
@@ -423,6 +444,17 @@ struct VkImageCreateInfo {
     uint32_t initialLayout = 0;
 };
 
+// The component swizzle of a view. Identity (all VK_COMPONENT_SWIZZLE_IDENTITY,
+// zero) is what every view here uses, but the member has to be present: it is
+// 16 bytes the ICD steps over before it reads the subresource range, so leaving
+// it out makes the view's aspect mask and mip levels come from the wrong place.
+struct VkComponentMapping {
+    uint32_t r = 0;
+    uint32_t g = 0;
+    uint32_t b = 0;
+    uint32_t a = 0;
+};
+
 struct VkImageViewCreateInfo {
     uint32_t sType = 0;
     const void* pNext = nullptr;
@@ -430,6 +462,7 @@ struct VkImageViewCreateInfo {
     VkImage image = nullptr;
     uint32_t viewType = 0;
     uint32_t format = 0;
+    VkComponentMapping components{};
     VkImageSubresourceRange subresourceRange{};
 };
 
@@ -693,6 +726,13 @@ struct VkGraphicsPipelineCreateInfo {
     const VkPipelineShaderStageCreateInfo* pStages = nullptr;
     const VkPipelineVertexInputStateCreateInfo* pVertexInputState = nullptr;
     const VkPipelineInputAssemblyStateCreateInfo* pInputAssemblyState = nullptr;
+    // The specification has pTessellationState between the input assembly and
+    // the viewport of every graphics pipeline since Vulkan 1.0, whether or not
+    // the pipeline has a tessellation stage. Leaving it out moves every member
+    // from pViewportState on down by 8 bytes, so the ICD reads `layout` (a live
+    // VkPipelineLayout) as `pDynamicState` and dereferences it. It has to be
+    // here, at offset 48 on a 64-bit build, even when it stays null.
+    const void* pTessellationState = nullptr;
     const VkPipelineViewportStateCreateInfo* pViewportState = nullptr;
     const VkPipelineRasterizationStateCreateInfo* pRasterizationState = nullptr;
     const VkPipelineMultisampleStateCreateInfo* pMultisampleState = nullptr;
@@ -714,11 +754,17 @@ struct VkComputePipelineCreateInfo {
     VkFlags flags = 0;
     VkPipelineShaderStageCreateInfo stage{};
     VkPipelineLayout layout = nullptr;
+    // Unused without VK_PIPELINE_CREATE_DERIVATIVE_BIT, and read by the driver
+    // all the same: leaving them out makes the call read past the object.
+    VkPipeline basePipelineHandle = nullptr;
+    int32_t basePipelineIndex = 0;
 };
 
 struct VkMemoryBarrier {
-    uint32_t srcAccessMask = 0;
-    uint32_t dstAccessMask = 0;
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkFlags srcAccessMask = 0;
+    VkFlags dstAccessMask = 0;
 };
 
 struct VkBufferMemoryBarrier {
@@ -878,6 +924,90 @@ struct VkSurfaceCapabilitiesKHR {
     uint32_t supportedCompositeAlpha = 0;
     uint32_t supportedUsageFlags = 0;
 };
+
+// --- ABI guards ---
+//
+// These structures are passed straight to the ICD, which reads them with the
+// official layout. A member that is missing, out of order or of the wrong size
+// does not fail at compile time: it shifts everything after it and the driver
+// reads a pointer that is not a pointer. The offsets below are the values the
+// Vulkan specification layout produces on a 64-bit build, checked against the
+// official headers, so the next edit that moves a member breaks the build here
+// instead of faulting inside the driver.
+#if defined(_WIN64) || defined(__LP64__) || defined(__x86_64__)
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pStages) == 24, "ABI: pStages");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pVertexInputState) == 32,
+              "ABI: pVertexInputState");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pInputAssemblyState) == 40,
+              "ABI: pInputAssemblyState");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pTessellationState) == 48,
+              "ABI: pTessellationState is required between the input assembly and the "
+              "viewport state, even when the pipeline has no tessellation stage");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pViewportState) == 56,
+              "ABI: pViewportState");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pRasterizationState) == 64,
+              "ABI: pRasterizationState");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pMultisampleState) == 72,
+              "ABI: pMultisampleState");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pDepthStencilState) == 80,
+              "ABI: pDepthStencilState");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pColorBlendState) == 88,
+              "ABI: pColorBlendState");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, pDynamicState) == 96,
+              "ABI: pDynamicState");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, layout) == 104, "ABI: layout");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, renderPass) == 112, "ABI: renderPass");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, subpass) == 120, "ABI: subpass");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, basePipelineHandle) == 128,
+              "ABI: basePipelineHandle");
+static_assert(offsetof(VkGraphicsPipelineCreateInfo, basePipelineIndex) == 136,
+              "ABI: basePipelineIndex");
+static_assert(sizeof(VkGraphicsPipelineCreateInfo) == 144, "ABI: VkGraphicsPipelineCreateInfo");
+
+static_assert(offsetof(VkComputePipelineCreateInfo, layout) == 72, "ABI: compute layout");
+static_assert(offsetof(VkComputePipelineCreateInfo, basePipelineHandle) == 80,
+              "ABI: compute basePipelineHandle");
+static_assert(sizeof(VkComputePipelineCreateInfo) == 96, "ABI: VkComputePipelineCreateInfo");
+
+static_assert(offsetof(VkImageCreateInfo, initialLayout) == 80, "ABI: initialLayout");
+static_assert(sizeof(VkImageCreateInfo) == 88, "ABI: VkImageCreateInfo");
+static_assert(offsetof(VkImageViewCreateInfo, subresourceRange) == 56, "ABI: image view range");
+static_assert(sizeof(VkImageViewCreateInfo) == 80, "ABI: VkImageViewCreateInfo");
+static_assert(sizeof(VkSamplerCreateInfo) == 80, "ABI: VkSamplerCreateInfo");
+static_assert(offsetof(VkShaderModuleCreateInfo, pCode) == 32, "ABI: shader pCode");
+static_assert(offsetof(VkPipelineShaderStageCreateInfo, pSpecializationInfo) == 40,
+              "ABI: pSpecializationInfo");
+static_assert(sizeof(VkPipelineShaderStageCreateInfo) == 48, "ABI: shader stage");
+static_assert(sizeof(VkPipelineVertexInputStateCreateInfo) == 48, "ABI: vertex input state");
+static_assert(sizeof(VkPipelineViewportStateCreateInfo) == 48, "ABI: viewport state");
+static_assert(offsetof(VkPipelineRasterizationStateCreateInfo, lineWidth) == 56,
+              "ABI: rasterization lineWidth");
+static_assert(sizeof(VkPipelineRasterizationStateCreateInfo) == 64, "ABI: rasterization state");
+static_assert(sizeof(VkPipelineMultisampleStateCreateInfo) == 48, "ABI: multisample state");
+static_assert(offsetof(VkPipelineDepthStencilStateCreateInfo, depthBoundsMax) == 100,
+              "ABI: depth bounds");
+static_assert(sizeof(VkPipelineDepthStencilStateCreateInfo) == 104, "ABI: depth stencil state");
+static_assert(sizeof(VkPipelineColorBlendAttachmentState) == 32, "ABI: blend attachment");
+static_assert(offsetof(VkPipelineColorBlendStateCreateInfo, blendConstants) == 40,
+              "ABI: blend constants");
+static_assert(sizeof(VkPipelineColorBlendStateCreateInfo) == 56, "ABI: color blend state");
+static_assert(sizeof(VkPipelineDynamicStateCreateInfo) == 32, "ABI: dynamic state");
+static_assert(sizeof(VkPipelineLayoutCreateInfo) == 48, "ABI: pipeline layout");
+static_assert(sizeof(VkWriteDescriptorSet) == 64, "ABI: write descriptor set");
+static_assert(sizeof(VkBufferCreateInfo) == 56, "ABI: VkBufferCreateInfo");
+static_assert(sizeof(VkMemoryBarrier) == 24, "ABI: VkMemoryBarrier");
+static_assert(sizeof(VkImageMemoryBarrier) == 72, "ABI: VkImageMemoryBarrier");
+static_assert(sizeof(VkBufferImageCopy) == 56, "ABI: VkBufferImageCopy");
+static_assert(sizeof(VkRenderingAttachmentInfo) == 72, "ABI: VkRenderingAttachmentInfo");
+static_assert(sizeof(VkRenderingInfo) == 72, "ABI: VkRenderingInfo");
+static_assert(offsetof(VkPipelineRenderingCreateInfo, stencilAttachmentFormat) == 36,
+              "ABI: stencil attachment format");
+static_assert(sizeof(VkPipelineRenderingCreateInfo) == 40, "ABI: VkPipelineRenderingCreateInfo");
+static_assert(offsetof(VkSwapchainCreateInfoKHR, oldSwapchain) == 96, "ABI: oldSwapchain");
+static_assert(sizeof(VkSwapchainCreateInfoKHR) == 104, "ABI: VkSwapchainCreateInfoKHR");
+static_assert(sizeof(VkPresentInfoKHR) == 64, "ABI: VkPresentInfoKHR");
+static_assert(sizeof(VkSurfaceCapabilitiesKHR) == 52, "ABI: VkSurfaceCapabilitiesKHR");
+#endif
 
 using PFN_vkGetDeviceProcAddr = PFN_vkVoidFunction(VKAPI_PTR*)(VkDevice, const char*);
 using PFN_vkCreateImage = VkResult(VKAPI_PTR*)(VkDevice, const VkImageCreateInfo*, const void*, VkImage*);
@@ -1993,9 +2123,7 @@ Status VulkanBackend::CreateImage(const ImageDesc& desc, Image& out) {
     vci.image = image;
     vci.viewType = desc.cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
     vci.format = desc.format;
-    vci.subresourceRange.aspectMask = desc.depth_stencil
-                                          ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                                          : VK_IMAGE_ASPECT_COLOR_BIT;
+    vci.subresourceRange.aspectMask = AspectMaskForFormat(desc.format, desc.depth_stencil);
     vci.subresourceRange.baseMipLevel = 0;
     vci.subresourceRange.levelCount = 1;
     vci.subresourceRange.baseArrayLayer = 0;
@@ -2799,9 +2927,7 @@ void VulkanBackend::CmdTransitionImageLayout(CommandList& list, const Image& ima
     memory_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     memory_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     memory_barrier.image = static_cast<VkImage>(image.NativeHandle());
-    memory_barrier.subresourceRange.aspectMask =
-        depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-              : VK_IMAGE_ASPECT_COLOR_BIT;
+    memory_barrier.subresourceRange.aspectMask = AspectMaskForFormat(image.Format(), depth);
     memory_barrier.subresourceRange.baseMipLevel = 0;
     memory_barrier.subresourceRange.levelCount = 1;
     memory_barrier.subresourceRange.baseArrayLayer = 0;
@@ -3072,11 +3198,17 @@ VulkanBackend::Swapchain::Swapchain(Swapchain&& other) noexcept
       width_(other.width_),
       height_(other.height_),
       format_(other.format_),
+      semaphore_(other.semaphore_),
+      render_finished_(other.render_finished_),
+      retired_semaphore_(other.retired_semaphore_),
       owner_(other.owner_) {
     other.handle_ = nullptr;
     other.surface_ = nullptr;
     other.images_.clear();
     other.views_.clear();
+    other.semaphore_ = nullptr;
+    other.render_finished_ = nullptr;
+    other.retired_semaphore_ = nullptr;
     other.owner_ = nullptr;
 }
 
@@ -3089,11 +3221,17 @@ VulkanBackend::Swapchain& VulkanBackend::Swapchain::operator=(Swapchain&& other)
         width_ = other.width_;
         height_ = other.height_;
         format_ = other.format_;
+        semaphore_ = other.semaphore_;
+        render_finished_ = other.render_finished_;
+        retired_semaphore_ = other.retired_semaphore_;
         owner_ = other.owner_;
         other.handle_ = nullptr;
         other.surface_ = nullptr;
         other.images_.clear();
         other.views_.clear();
+        other.semaphore_ = nullptr;
+        other.render_finished_ = nullptr;
+        other.retired_semaphore_ = nullptr;
         other.owner_ = nullptr;
     }
     return *this;
@@ -3111,6 +3249,10 @@ VulkanBackend::Swapchain::~Swapchain() {
         }
         if (semaphore_) {
             impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(semaphore_), nullptr);
+        }
+        if (retired_semaphore_) {
+            impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(retired_semaphore_),
+                                   nullptr);
         }
     }
     for (void* view : views_) {
@@ -3249,9 +3391,17 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
             }
         }
     }
-    // A swap chain image is always a colour attachment; when the surface
-    // cannot take the transfer usage the console's copy paths are dropped.
-    image_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    // A swap chain image is always presented from a colour attachment. The
+    // requested usage is masked against what the surface supports, so the mask
+    // can drop the bit; forcing it back in would ask the driver for a usage the
+    // surface has already said it cannot take. Say so instead.
+    if ((image_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
+        if (impl.destroy_surface) {
+            impl.destroy_surface(impl.instance, surface, nullptr);
+        }
+        return Status::Error(StatusCode::DeviceError,
+                             "the surface does not support colour attachment usage");
+    }
 
     if (extent_width == 0u || extent_height == 0u) {
         if (impl.destroy_surface) {
@@ -3461,9 +3611,16 @@ Status VulkanBackend::Present(Swapchain& chain, uint32_t image_index) {
     present.pSwapchains = &swapchain;
     present.pImageIndices = &image_index;
     const VkResult vr = impl.queue_present(impl.queue, &present);
+    // The presentation engine may still be waiting on the render finished
+    // semaphore when vkQueuePresentKHR returns, so destroying it here would be
+    // a destroy-in-use. It is retired instead and destroyed one present later,
+    // which is the lifetime a ring of N frames in flight would give it.
     if (chain.render_finished_ && impl.destroy_semaphore) {
-        impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(chain.render_finished_),
-                               nullptr);
+        if (chain.retired_semaphore_) {
+            impl.destroy_semaphore(impl.device, static_cast<VkSemaphore>(chain.retired_semaphore_),
+                                   nullptr);
+        }
+        chain.retired_semaphore_ = chain.render_finished_;
         chain.render_finished_ = nullptr;
     }
     return vr == VK_SUCCESS ? Status::Ok()
