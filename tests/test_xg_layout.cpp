@@ -1,4 +1,5 @@
 // Xbox texture memory layout: struct ABI, swizzled addressing and the xg_xs
+// SPDX-License-Identifier: GPL-3.0-or-later
 // texture computer. Expected numbers are the console library's answers for
 // the same inputs.
 #include "blackwall/gpu/xg_layout.h"

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -137,6 +138,21 @@ void TestDuplicateFreeIsRejected() {
     SX_REQUIRE(store.UsedPageCount() == 1);
 }
 
+// Waits for a flag with a wall-clock bound. A test that hangs is worse than a
+// test that fails, so running out of time fails the test loudly instead of
+// blocking forever.
+void WaitForFlag(const std::atomic<bool>& flag, const char* what) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!flag.load()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::fprintf(stderr, "concurrent-copy: timed out waiting for %s\n", what);
+            std::fflush(stderr);
+            SX_REQUIRE(false);
+        }
+        std::this_thread::yield();
+    }
+}
+
 // Defect: a copy must not read a cluster backing store that another thread is
 // releasing.
 //
@@ -148,6 +164,13 @@ void TestDuplicateFreeIsRejected() {
 // only thing involved and a released section handle is not dereferenced by the
 // copy, so the test cannot fail there even with the lock removed; the unsafe
 // read was the non-Windows `clusters_[cluster].section` pointer.
+//
+// The progress assertions at the end therefore do not depend on the scheduler:
+// the reader announces that it is running before the publisher publishes
+// anything, and the first published frame is a handshake that waits, with a
+// time bound, until the reader has copied out of it while the cluster is still
+// allocated. The remaining iterations stay free-running, so the concurrent
+// release pressure this test is for is unchanged.
 void TestConcurrentCopyAndClusterRelease() {
     XMemPhysicalPageStore store(2ull * kXMemClusterBytes);
     std::mutex shared_mutex;
@@ -155,10 +178,17 @@ void TestConcurrentCopyAndClusterRelease() {
     std::atomic<int> copies{0};
     std::atomic<int> attempts{0};
     std::atomic<bool> finished{false};
+    std::atomic<bool> reader_ready{false};
+    std::atomic<bool> consumed{false};
 
     std::thread reader([&] {
         uint8_t buffer[256];
         FillPattern(buffer, sizeof(buffer), 0x11);
+        // The publisher waits for this before it publishes anything, so the
+        // reader is known to be running and to have reached the top of its
+        // loop. Without it the reader could be scheduled only after every
+        // frame had already been published and taken back.
+        reader_ready.store(true);
         while (!finished.load()) {
             XMemPfn pfn = kXMemInvalidPfn;
             {
@@ -178,8 +208,13 @@ void TestConcurrentCopyAndClusterRelease() {
             }
             uint8_t read_back[256] = {};
             store.CopyPageFromStore(pfn, read_back, sizeof(read_back));
+            // Reported after the copy attempt, never before: the publisher must
+            // not free the cluster between the signal and the copy.
+            consumed.store(true);
         }
     });
+
+    WaitForFlag(reader_ready, "the reader thread to start");
 
     for (int i = 0; i < 2000; ++i) {
         std::vector<XMemPfn> cluster;
@@ -190,7 +225,14 @@ void TestConcurrentCopyAndClusterRelease() {
             std::lock_guard<std::mutex> lock(shared_mutex);
             shared = cluster.front();
         }
-        std::this_thread::yield();
+        if (i == 0) {
+            // The first published frame is a handshake: the cluster is only
+            // freed once the reader has copied out of it, so the overlap this
+            // test exists for has happened instead of merely being possible.
+            WaitForFlag(consumed, "the reader to copy out of the first published frame");
+        } else {
+            std::this_thread::yield();
+        }
         {
             std::lock_guard<std::mutex> lock(shared_mutex);
             shared = kXMemInvalidPfn;
@@ -203,9 +245,10 @@ void TestConcurrentCopyAndClusterRelease() {
     // The two clusters are 64 pages; PFN 0 stays reserved.
     SX_REQUIRE(store.UsedPageCount() == 1);
     SX_REQUIRE(store.FreePageCount() == 63);
-    // Progress: the reader took work from the shared frame and at least one
-    // copy of a live frame succeeded, so the loop above cannot pass by doing
-    // nothing at all.
+    // Progress, guaranteed by the handshake above rather than only observed: the
+    // reader took work from a live shared frame, and at least one copy of a live
+    // frame succeeded while the publisher still held the cluster. An assertion
+    // that can fail for a real reason: break the handshake and this goes red.
     SX_REQUIRE(attempts.load() > 0);
     SX_REQUIRE(copies.load() > 0);
 }
@@ -564,14 +607,19 @@ void TestReleaseByInteriorAddress() {
 }
 
 // Defect: a failed Map left the pages it had already bound in place, so the
-// address reported mapped pages for a call that failed, and a failed Commit
-// returned to the store frames that were still bound.
+// address reported mapped pages for a call that failed.
 //
 // The rollback is reached here through Map, where a bind can be made to fail on
-// demand (the second frame is already bound elsewhere). The rollback is the same
-// code for Map, MapScatter and Commit. The branch where the unbind itself fails
-// is not reachable without a fault-injection hook, which is not added to the
-// production code; that branch is covered by inspection only.
+// demand (the second frame is already bound elsewhere). Map and MapScatter roll
+// their bound pages back through the same RollbackBinding that Commit uses, but
+// their frames are caller-owned, so this call exercises the unbind half of the
+// decision and frees nothing. The frame-ownership half that Commit adds on top
+// is where a frame could be handed back while an address still holds it, and it
+// is covered separately by TestFramesToFree, which drives
+// blackwall::detail::FramesToFree over every combination of bound and
+// unbind-failed frames. The platform failures that half turns on cannot be forced
+// from a test without a fault-injection hook, which the production code does not
+// have and does not get.
 void TestFailedMapRollsBackBindings() {
     XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
     XMemMetrics metrics;
@@ -617,6 +665,100 @@ void TestFailedMapRollsBackBindings() {
     SX_REQUIRE(allocator.Release(base, 2 * kXMemPageBytes).ok());
     SX_REQUIRE(allocator.Release(other, kXMemPageBytes).ok());
     SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// The frame-ownership decision of a failed bind and of a teardown, driven
+// directly with synthetic inputs.
+//
+// The combination that matters most - a bound frame whose unbind fails - cannot
+// be produced through the platform from a test, and a fault-injection hook in the
+// production code is not an option. So the decision is a pure function and it is
+// checked against explicitly constructed expected lists:
+//
+//   a bound frame whose unbind succeeded is freed exactly once;
+//   a bound frame whose unbind FAILED is not freed at all;
+//   a frame that was never bound is freed exactly once;
+//   a caller-owned frame is never freed here;
+//   no frame is freed twice.
+void TestFramesToFree() {
+    const auto outcome = [](XMemPfn pfn, bool owned, bool bound, bool unbound) {
+        detail::XMemFrameOutcome o;
+        o.pfn = pfn;
+        o.owned = owned;
+        o.bound = bound;
+        o.unbound = unbound;
+        return o;
+    };
+
+    // Every single-frame combination, each written out by hand.
+    SX_REQUIRE(detail::FramesToFree({outcome(11, true, false, false)}) == (std::vector<XMemPfn>{11}));
+    SX_REQUIRE(detail::FramesToFree({outcome(11, true, true, true)}) == (std::vector<XMemPfn>{11}));
+    SX_REQUIRE(detail::FramesToFree({outcome(11, true, true, false)}).empty());
+    SX_REQUIRE(detail::FramesToFree({outcome(11, true, false, true)}) == (std::vector<XMemPfn>{11}));
+    SX_REQUIRE(detail::FramesToFree({outcome(11, false, true, true)}).empty());
+    SX_REQUIRE(detail::FramesToFree({outcome(11, false, false, false)}).empty());
+    SX_REQUIRE(detail::FramesToFree({outcome(kXMemInvalidPfn, true, true, true)}).empty());
+    SX_REQUIRE(detail::FramesToFree({}).empty());
+
+    // The shape a failed multi-page Commit produces: the leading frames were
+    // bound and rolled back, and the rest were never bound. Frames 11 and 14 come
+    // back; 12 and 13 keep their frames allocated because their unbind failed.
+    const std::vector<XMemPfn> commit_rollback = detail::FramesToFree({
+        outcome(11, true, true, true),
+        outcome(12, true, true, false),
+        outcome(13, true, true, false),
+        outcome(14, true, false, false),
+    });
+    SX_REQUIRE(commit_rollback == (std::vector<XMemPfn>{11, 14}));
+
+    // The shape Release produces for allocator-owned frames: every frame is
+    // bound, and one unbind failed. That frame must not go back to the store.
+    const std::vector<XMemPfn> release_teardown = detail::FramesToFree({
+        outcome(21, true, true, true),
+        outcome(22, true, true, false),
+        outcome(23, true, true, true),
+    });
+    SX_REQUIRE(release_teardown == (std::vector<XMemPfn>{21, 23}));
+
+    // The shape Map produces: caller-owned frames are never freed here, whatever
+    // the unbind did.
+    SX_REQUIRE(detail::FramesToFree({outcome(31, false, true, true), outcome(32, false, true, false)}).empty());
+
+    // Exhaustive over three allocator-owned frames, every combination of bound
+    // and unbound, compared against a list built from the rule stated above.
+    int cases = 0;
+    for (int c0 = 0; c0 < 4; ++c0) {
+        for (int c1 = 0; c1 < 4; ++c1) {
+            for (int c2 = 0; c2 < 4; ++c2) {
+                const int combo[3] = {c0, c1, c2};
+                const XMemPfn pfns[3] = {41, 42, 43};
+                std::vector<detail::XMemFrameOutcome> inputs;
+                std::vector<XMemPfn> expected;
+                for (int i = 0; i < 3; ++i) {
+                    const bool bound = (combo[i] & 1) != 0;
+                    const bool unbound = (combo[i] & 2) != 0;
+                    inputs.push_back(outcome(pfns[i], true, bound, unbound));
+                    if (!bound || unbound) {
+                        expected.push_back(pfns[i]);
+                    }
+                }
+                const std::vector<XMemPfn> actual = detail::FramesToFree(inputs);
+                SX_REQUIRE(actual.size() == expected.size());
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    SX_REQUIRE(actual[i] == expected[i]);
+                }
+                // Stated on its own as well: no frame appears twice in the batch,
+                // because FreePages rejects a whole batch that repeats a frame.
+                for (size_t i = 0; i < actual.size(); ++i) {
+                    for (size_t j = i + 1; j < actual.size(); ++j) {
+                        SX_REQUIRE(actual[i] != actual[j]);
+                    }
+                }
+                ++cases;
+            }
+        }
+    }
+    SX_REQUIRE(cases == 64);
 }
 
 // Defect: a hint-less 2 MiB reservation was only 64 KiB aligned, so Commit with
@@ -866,6 +1008,7 @@ int main(int argc, char** argv) {
         {"unmap-bounds", TestUnmapStaysInsideReservation},
         {"release-interior-address", TestReleaseByInteriorAddress},
         {"failed-map-rollback", TestFailedMapRollsBackBindings},
+        {"frames-to-free", TestFramesToFree},
         {"hintless-2mb-reservation", TestHintless2MBReservationIsCommittable},
         {"reservation-modes", TestReservationModesAndCopyFallback},
         {"metrics-frames", TestMetricsFrames},

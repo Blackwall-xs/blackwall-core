@@ -1,4 +1,5 @@
 // Host-process services the in-process loader provides for mapped guest
+// SPDX-License-Identifier: GPL-3.0-or-later
 // images: implicit TLS, module queries and the package drive mapping.
 #include <atomic>
 #include <cstdint>

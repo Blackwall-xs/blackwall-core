@@ -1,4 +1,5 @@
 // Real-title proxy path: the output window of ID3D12CommandQueue::PresentX.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The window must not be able to stop the thread that presents: while the
 // window sits in a modal loop (here its system menu), PresentX still returns.
 #include "blackwall/gpu/d3d12_xs_abi.h"

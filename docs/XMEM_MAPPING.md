@@ -24,7 +24,10 @@ No title binary, asset, offset or capture is used by either.
   `Unmap` or `Decommit`: a range that leaves the reservation it started in is
   refused and changes nothing.
 - **Physical page frames.** PFNs are 64 KiB frame indices grouped in 2 MiB
-  clusters (32 frames). A full-cluster request is contiguous and aligned.
+  clusters (32 frames). A request for a full cluster (32 pages) is placed in one
+  contiguous, cluster-aligned 2 MiB cluster when a whole one is free, and falls
+  back to individual frames taken from partially used clusters when none is: in
+  that fallback the frames are neither contiguous nor cluster aligned.
   Backing is a pagefile section created on first use, so a 13 GiB logical pool
   costs only the clusters a title touches. PFN 0 is the invalid frame; every
   other frame, including the rest of cluster 0, is allocatable, so the free
@@ -89,15 +92,34 @@ whole reservation that contains the address, whatever its `size` argument says;
 the address is looked up by containment, so any address inside the reservation
 selects it, not only its base.
 
-A frame is never both bound to an address and free in the store. When a
-multi-page `Map`, `MapScatter` or `Commit` fails part way, the pages it already
-bound are rolled back: a page whose unbind succeeds gives its frame back to the
-store (for `Commit`) or back to its owner (for `Map`), and a page whose unbind
-fails still loses its binding, so a failed call never leaves an address
-reporting a mapped page. The frame of such a page is deliberately not returned
-to the store; it stays allocated and is never handed out again, because the
-store must not give an address's page contents to a second address. That is a
-bounded leak, taken over either a stale binding or a frame handed out twice.
+**Invariant.** A physical frame is in exactly one of two states: bound to an
+address, or free in the store. Never both, never neither, and never free in the
+store while a platform view of it is still mapped at a live address.
+
+The invariant holds on the failing paths too. When a multi-page `Map`,
+`MapScatter` or `Commit` fails part way, the pages it already bound are rolled
+back and the frames that returned to the store are freed once, in a single batch:
+
+- a page whose unbind succeeds gives its frame back to the store for `Commit`,
+  and leaves it with its owner for `Map` and `MapScatter`;
+- a frame that was never bound goes back to the store;
+- a page whose unbind **fails** loses its binding, so a failed call never leaves
+  an address reporting a mapped page, and its frame is deliberately **not**
+  returned to the store: it stays allocated and is never reissued, because the
+  store must not give an address's page contents to a second address.
+
+`Release` makes the same decision while dropping the whole reservation: a page
+whose unbind fails loses its binding and keeps its frame allocated, and the
+platform release of that address fails with it. Both are bounded leaks, taken
+over a frame that two addresses would alias.
+
+The decision is a pure function, `blackwall::detail::FramesToFree`. It takes a
+list of per-frame outcomes - whether the allocator owns the frame, whether it was
+bound, and whether its unbind succeeded - and returns the frames to free. It
+calls no platform function, so every combination is covered by a unit test even
+though the platform failures themselves cannot be forced from a test. The
+rollback of a failed `Commit` and the teardown in `Release` both build that list
+and use the same function.
 
 A 2 MiB page needs one whole free 2 MiB cluster. Unlike the store's 64 KiB
 `AllocatePages`, there is no fallback to fragmented frames for `Commit` with
