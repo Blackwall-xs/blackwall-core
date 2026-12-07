@@ -83,6 +83,9 @@ add_library(blackwall_core STATIC
     src/gpu/coherence.cpp
     src/gpu/vulkan_backend.cpp
     src/gpu/vulkan_translate.cpp
+    src/gpu/vulkan_bridge.cpp
+    src/gpu/frame_capture.cpp
+    src/gpu/frame_replay.cpp
     src/gpu/rt_bvh.cpp
     src/gpu/rdna2_isa.cpp
     src/gpu/rdna2_native.cpp
@@ -339,6 +342,26 @@ blackwall_enable_warnings_for_source(src/bench/process_memory.cpp)
 blackwall_enable_warnings_for_source(src/bench/cache.cpp)
 blackwall_enable_warnings_for_source(src/bench/workload.cpp)
 blackwall_enable_warnings_for_source(src/bench/gpu_workload.cpp)
+
+# ---------------------------------------------------------------------------
+# The COM-boundary frame recorder and the offline replayer.
+#
+# `blackwall_frame_capture` records a frame's D3D12.X calls and resource
+# snapshots at the COM boundary and replays a capture offline: the framebuffer
+# hash, the per-command cost, one texel's history and a shader hot-swap A/B
+# comparison. It needs no device, no title and no game data, so a capture kept
+# in a test is enough to keep a regression.
+#
+# The three sources join `blackwall_core`; the bridge, the recorder and the
+# replayer are warning-clean at the policy levels above and are pinned to them
+# here, because the rest of the library is not.
+# ---------------------------------------------------------------------------
+add_executable(blackwall_frame_capture src/bench/frame_replay_main.cpp)
+target_link_libraries(blackwall_frame_capture PRIVATE blackwall_core)
+blackwall_enable_warnings(blackwall_frame_capture)
+blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
+blackwall_enable_warnings_for_source(src/gpu/frame_capture.cpp)
+blackwall_enable_warnings_for_source(src/gpu/frame_replay.cpp)
 
 # ---------------------------------------------------------------------------
 # Synthetic Scarlett GDK Test Games (compile as real x86-64 PEs linking HLE DLLs)
@@ -644,6 +667,13 @@ target_include_directories(test_dxr_gpu_sanitize PRIVATE
 )
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
 target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
+# The command bridge: the whole-list translation of a recorded frame (pure,
+# always runs) and the same translated list on the host's own device (skipped
+# when the host has no Vulkan).
+blackwall_add_test(test_vulkan_bridge tests/test_vulkan_bridge.cpp)
+blackwall_enable_warnings(test_vulkan_bridge)
+blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
+blackwall_enable_warnings(test_frame_capture)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 blackwall_add_test(test_xaudio2 tests/test_xaudio2.cpp)

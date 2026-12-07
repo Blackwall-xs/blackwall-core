@@ -66,21 +66,33 @@ constexpr uint32_t kShaderStageComputeBit = 0x00000020u;
 constexpr uint32_t kShaderStageAllGraphics = 0x0000001Fu;
 
 // VkPipelineStageFlagBits.
+//
+// These are the specification's values, in the specification's order. They
+// were once written one bit low from the vertex stage down (the draw-indirect
+// and vertex-input bits were left out of the sequence), which put a barrier's
+// vertex, fragment and early/late-test scopes on their neighbours; every value
+// here is now the published one, and `kPipelineStageAllGraphicsBit` is the
+// union the specification gives it, so a scope check by mask keeps working.
 constexpr uint32_t kPipelineStageTopOfPipeBit = 0x00000001u;
-constexpr uint32_t kPipelineStageVertexShaderBit = 0x00000004u;
-constexpr uint32_t kPipelineStageTessellationControlShaderBit = 0x00000008u;
-constexpr uint32_t kPipelineStageTessellationEvaluationShaderBit = 0x00000010u;
-constexpr uint32_t kPipelineStageGeometryShaderBit = 0x00000020u;
-constexpr uint32_t kPipelineStageFragmentShaderBit = 0x00000040u;
-constexpr uint32_t kPipelineStageEarlyFragmentTestsBit = 0x00000080u;
-constexpr uint32_t kPipelineStageLateFragmentTestsBit = 0x00000100u;
+constexpr uint32_t kPipelineStageDrawIndirectBit = 0x00000002u;
+constexpr uint32_t kPipelineStageVertexInputBit = 0x00000004u;
+constexpr uint32_t kPipelineStageVertexShaderBit = 0x00000008u;
+constexpr uint32_t kPipelineStageTessellationControlShaderBit = 0x00000010u;
+constexpr uint32_t kPipelineStageTessellationEvaluationShaderBit = 0x00000020u;
+constexpr uint32_t kPipelineStageGeometryShaderBit = 0x00000040u;
+constexpr uint32_t kPipelineStageFragmentShaderBit = 0x00000080u;
+constexpr uint32_t kPipelineStageEarlyFragmentTestsBit = 0x00000100u;
+constexpr uint32_t kPipelineStageLateFragmentTestsBit = 0x00000200u;
+constexpr uint32_t kPipelineStageColorAttachmentOutputBit = 0x00000400u;
 constexpr uint32_t kPipelineStageComputeShaderBit = 0x00000800u;
-constexpr uint32_t kPipelineStageDrawIndirectBit = 0x00000400u;
 constexpr uint32_t kPipelineStageTransferBit = 0x00001000u;
 constexpr uint32_t kPipelineStageBottomOfPipeBit = 0x00002000u;
 constexpr uint32_t kPipelineStageHostBit = 0x00004000u;
-constexpr uint32_t kPipelineStageAllCommandsBit = 0x00010000u;
 constexpr uint32_t kPipelineStageAllGraphicsBit = 0x00008000u;
+constexpr uint32_t kPipelineStageAllCommandsBit = 0x00010000u;
+// VK_EXT_mesh_shader adds the two task/mesh stages past the core list.
+constexpr uint32_t kPipelineStageTaskShaderBitExt = 0x00000040u;
+constexpr uint32_t kPipelineStageMeshShaderBitExt = 0x00000080u;
 
 // VkAccessFlagBits.
 constexpr uint32_t kAccessIndirectCommandReadBit = 0x00000001u;
