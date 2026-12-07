@@ -133,18 +133,20 @@ uint64_t YOffset(const MipView& v, uint32_t y) {
            AxisOffset(*v.eq, 'y', y % v.block_h);
 }
 
-template <typename Fn>
-bool ForEachElement(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice, Fn&& fn) {
-    MipView v;
-    if (!ViewMip(layout, mip, slice, &v)) return false;
-    const uint32_t w = v.ml->WidthElements;
-    const uint32_t h = v.ml->HeightElements;
-    std::vector<uint64_t> xoff(w);
-    for (uint32_t x = 0; x < w; ++x) xoff[x] = XOffset(v, x);
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint64_t row = v.base + YOffset(v, y);
-        for (uint32_t x = 0; x < w; ++x) fn(x, y, row + xoff[x]);
-    }
+// The byte range one row of a subresource touches, in whole 4 KB blocks. A row's
+// elements are spread across every block the row crosses and land inside those
+// blocks wherever the swizzle puts them, so the block is the finest unit a byte
+// range can be resolved to without walking the row's texels one by one. The range
+// is exactly the blocks the row crosses: erring inward would lose a write, and
+// erring outward by a whole block would make a write to one block look like a
+// write to the next one.
+bool RowByteSpan(const MipView& v, uint32_t y, uint64_t* begin, uint64_t* end) {
+    if (!begin || !end || y >= v.ml->HeightElements || v.ml->WidthElements == 0) return false;
+    const uint32_t yy = y + v.origin_y;
+    const uint64_t block_row = static_cast<uint64_t>(yy / v.block_h) * v.pitch_blocks * kBlockBytes;
+    const uint64_t blocks_wide = (v.ml->WidthElements + v.block_w - 1) / v.block_w;
+    *begin = v.base + block_row;
+    *end = *begin + blocks_wide * kBlockBytes;
     return true;
 }
 
@@ -221,23 +223,202 @@ bool SubresourceRange(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t s
 bool CopyIntoSubresource(const XG_RESOURCE_LAYOUT& layout, void* resource_base, uint32_t mip,
                          uint32_t slice, const void* src, uint32_t src_row_pitch) {
     if (!resource_base || !src) return false;
-    const uint32_t bpe = layout.Plane[0].BytesPerElement;
-    auto* dst_bytes = static_cast<uint8_t*>(resource_base);
-    const auto* src_bytes = static_cast<const uint8_t*>(src);
-    return ForEachElement(layout, mip, slice, [&](uint32_t x, uint32_t y, uint64_t off) {
-        std::memcpy(dst_bytes + off, src_bytes + static_cast<uint64_t>(y) * src_row_pitch + x * bpe, bpe);
-    });
+    MipView v;
+    if (!ViewMip(layout, mip, slice, &v)) return false;
+    return CopyRowsIntoSubresource(layout, resource_base, mip, slice, 0, v.ml->HeightElements, src,
+                                   src_row_pitch);
 }
 
 bool CopyFromSubresource(const XG_RESOURCE_LAYOUT& layout, const void* resource_base, uint32_t mip,
                          uint32_t slice, void* dst, uint32_t dst_row_pitch) {
     if (!resource_base || !dst) return false;
+    MipView v;
+    if (!ViewMip(layout, mip, slice, &v)) return false;
+    return CopyRowsFromSubresource(layout, resource_base, mip, slice, 0, v.ml->HeightElements, dst,
+                                   dst_row_pitch);
+}
+
+uint64_t BlockBytes() { return kBlockBytes; }
+
+bool CopyRowsIntoSubresource(const XG_RESOURCE_LAYOUT& layout, void* resource_base, uint32_t mip,
+                             uint32_t slice, uint32_t first_row, uint32_t row_count,
+                             const void* src, uint32_t src_row_pitch) {
+    // A box with no rows in it copies nothing, which is not an error: the caller
+    // asked for the part of the subresource a clean range touches.
+    if (row_count == 0) return true;
+    if (!resource_base || !src) return false;
+    MipView v;
+    if (!ViewMip(layout, mip, slice, &v)) return false;
+    const uint32_t h = v.ml->HeightElements;
+    if (first_row >= h) return false;
+    const uint32_t rows = std::min<uint32_t>(row_count, h - first_row);
+    const uint32_t w = v.ml->WidthElements;
+    const uint32_t bpe = layout.Plane[0].BytesPerElement;
+    auto* dst = static_cast<uint8_t*>(resource_base);
+    const auto* src_bytes = static_cast<const uint8_t*>(src);
+    std::vector<uint64_t> xoff(w);
+    for (uint32_t x = 0; x < w; ++x) xoff[x] = XOffset(v, x);
+    for (uint32_t i = 0; i < rows; ++i) {
+        const uint64_t row = v.base + YOffset(v, first_row + i);
+        const uint8_t* srow =
+            src_bytes + static_cast<uint64_t>(first_row + i) * src_row_pitch;
+        for (uint32_t x = 0; x < w; ++x) {
+            std::memcpy(dst + row + xoff[x], srow + static_cast<uint64_t>(x) * bpe, bpe);
+        }
+    }
+    return true;
+}
+
+bool CopyRowsFromSubresource(const XG_RESOURCE_LAYOUT& layout, const void* resource_base,
+                             uint32_t mip, uint32_t slice, uint32_t first_row,
+                             uint32_t row_count, void* dst, uint32_t dst_row_pitch) {
+    if (row_count == 0) return true;
+    if (!resource_base || !dst) return false;
+    MipView v;
+    if (!ViewMip(layout, mip, slice, &v)) return false;
+    const uint32_t h = v.ml->HeightElements;
+    if (first_row >= h) return false;
+    const uint32_t rows = std::min<uint32_t>(row_count, h - first_row);
+    const uint32_t w = v.ml->WidthElements;
     const uint32_t bpe = layout.Plane[0].BytesPerElement;
     const auto* src_bytes = static_cast<const uint8_t*>(resource_base);
-    auto* dst_bytes = static_cast<uint8_t*>(dst);
-    return ForEachElement(layout, mip, slice, [&](uint32_t x, uint32_t y, uint64_t off) {
-        std::memcpy(dst_bytes + static_cast<uint64_t>(y) * dst_row_pitch + x * bpe, src_bytes + off, bpe);
-    });
+    auto* out = static_cast<uint8_t*>(dst);
+    std::vector<uint64_t> xoff(w);
+    for (uint32_t x = 0; x < w; ++x) xoff[x] = XOffset(v, x);
+    for (uint32_t i = 0; i < rows; ++i) {
+        const uint64_t row = v.base + YOffset(v, first_row + i);
+        uint8_t* drow = out + static_cast<uint64_t>(first_row + i) * dst_row_pitch;
+        for (uint32_t x = 0; x < w; ++x) {
+            std::memcpy(drow + static_cast<uint64_t>(x) * bpe, src_bytes + row + xoff[x], bpe);
+        }
+    }
+    return true;
+}
+
+bool DirtySubresources(const XG_RESOURCE_LAYOUT& layout, uint32_t mip_levels,
+                       uint32_t array_size, uint64_t offset, uint64_t size,
+                       std::vector<DirtySubresource>& out) {
+    out.clear();
+    if (size == 0) return true;
+    if (!IsAddressable(layout) || layout.SizeBytes == 0) return false;
+    if (offset >= layout.SizeBytes) return true;  // names no byte of the layout
+    const uint64_t end = (offset + size < offset || offset + size > layout.SizeBytes)
+                             ? layout.SizeBytes
+                             : offset + size;
+    const uint32_t mips = std::min<uint32_t>(mip_levels == 0 ? layout.MipLevels : mip_levels,
+                                             layout.MipLevels);
+    const uint32_t slices = std::max<uint32_t>(1, array_size == 0 ? 1 : array_size);
+    for (uint32_t mip = 0; mip < mips; ++mip) {
+        for (uint32_t slice = 0; slice < slices; ++slice) {
+            uint64_t sr_offset = 0, sr_size = 0;
+            if (!SubresourceRange(layout, mip, slice, &sr_offset, &sr_size) || sr_size == 0) continue;
+            const uint64_t sr_end = sr_offset + sr_size;
+            if (sr_end <= offset || end <= sr_offset) continue;
+            MipView v;
+            if (!ViewMip(layout, mip, slice, &v)) continue;
+            DirtySubresource d;
+            d.mip = mip;
+            d.slice = slice;
+            // The rows of the subresource the range reaches. A range that lands
+            // in a subresource's padding rather than in one of its rows is
+            // answered with the whole subresource: it is a box this layout
+            // cannot name, and copying too much there is what keeps the write.
+            const uint32_t h = v.ml->HeightElements;
+            bool any_row = false;
+            uint32_t first_row = 0;
+            for (uint32_t y = 0; y < h; ++y) {
+                uint64_t rb = 0, re = 0;
+                if (!RowByteSpan(v, y, &rb, &re)) continue;
+                if (re <= offset || end <= rb) continue;
+                if (!any_row) {
+                    first_row = y;
+                    any_row = true;
+                }
+                d.row_count = y - first_row + 1;
+            }
+            if (!any_row) {
+                first_row = 0;
+                d.row_count = h;
+            }
+            d.first_row = first_row;
+            if (d.row_count == 0) d.row_count = h;
+            // The 4 KB blocks of the subresource the range reaches.
+            const uint64_t tiles = std::max<uint64_t>(1, sr_size / kBlockBytes);
+            const uint64_t local_begin = offset > sr_offset ? offset - sr_offset : 0;
+            const uint64_t local_end = end < sr_end ? end - sr_offset : sr_size;
+            uint64_t first_tile = local_begin / kBlockBytes;
+            if (first_tile >= tiles) first_tile = tiles - 1;
+            const uint64_t last_tile = (local_end + kBlockBytes - 1) / kBlockBytes;
+            uint64_t tile_count = last_tile > first_tile ? last_tile - first_tile : 1;
+            if (first_tile + tile_count > tiles) tile_count = tiles - first_tile;
+            d.first_tile = first_tile;
+            d.tile_count = tile_count;
+            out.push_back(d);
+        }
+    }
+    return true;
+}
+
+bool SubresourceTiles(const XG_RESOURCE_LAYOUT& layout, uint32_t mip_levels,
+                      uint32_t array_size, std::vector<uint32_t>& out) {
+    out.clear();
+    if (!IsAddressable(layout) || layout.SizeBytes == 0) return false;
+    const uint32_t mips = std::min<uint32_t>(mip_levels == 0 ? layout.MipLevels : mip_levels,
+                                             layout.MipLevels);
+    const uint32_t slices = std::max<uint32_t>(1, array_size == 0 ? 1 : array_size);
+    for (uint32_t mip = 0; mip < mips; ++mip) {
+        for (uint32_t slice = 0; slice < slices; ++slice) {
+            uint64_t sr_offset = 0, sr_size = 0;
+            if (!SubresourceRange(layout, mip, slice, &sr_offset, &sr_size) || sr_size == 0) {
+                out.clear();
+                return false;
+            }
+            out.push_back(static_cast<uint32_t>(std::max<uint64_t>(1, sr_size / kBlockBytes)));
+        }
+    }
+    return !out.empty();
+}
+
+bool ResolveTileRegion(const SubresourceTiling* subresource_tiling, uint32_t subresource_count,
+                       const TileCoordinate& start, const TileRegionSize& size, TileRegion* out) {
+    if (!out || !subresource_tiling || subresource_count == 0) return false;
+    out->first_tile = 0;
+    out->tile_count = 0;
+    if (start.subresource >= subresource_count) return false;
+    // Only the first depth slice is addressed: the tile order of a Volume texture
+    // is not the two-dimensional order this answers in.
+    if (start.z != 0) return false;
+    if (size.use_box) {
+        if (size.width == 0 || size.height == 0 || size.depth == 0) return false;
+        if (size.depth != 1) return false;
+    } else if (size.num_tiles == 0) {
+        return false;
+    }
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < subresource_count; ++i) total += subresource_tiling[i].tiles;
+    if (total == 0 || total > 0xFFFFFFFFull) return false;
+    const SubresourceTiling& sub = subresource_tiling[start.subresource];
+    if (sub.tiles == 0 || sub.tiles_wide == 0 || sub.tiles_high == 0) return false;
+    if (start.x >= sub.tiles_wide || start.y >= sub.tiles_high) return false;
+    const uint32_t first = start.y * sub.tiles_wide + start.x;
+    if (first >= sub.tiles) return false;
+    uint32_t count = 0;
+    if (size.use_box) {
+        if (size.width > sub.tiles_wide - start.x || size.height > sub.tiles_high - start.y) {
+            return false;
+        }
+        if (size.height != 0 && size.width > 0xFFFFFFFFu / size.height) return false;
+        count = size.width * size.height;
+    } else {
+        count = size.num_tiles;
+    }
+    if (count == 0 || count > sub.tiles - first) return false;
+    uint64_t first_tile = first;
+    for (uint32_t i = 0; i < start.subresource; ++i) first_tile += subresource_tiling[i].tiles;
+    if (first_tile + count > total) return false;
+    out->first_tile = static_cast<uint32_t>(first_tile);
+    out->tile_count = count;
+    return true;
 }
 
 void ComputeTexture2DLayout(const XG_TEXTURE2D_DESC& desc, XG_RESOURCE_LAYOUT* out_ptr) {

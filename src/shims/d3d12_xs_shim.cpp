@@ -877,6 +877,17 @@ struct XboxD3D12HeapProxy {
     std::atomic<uint32_t> ref_count{1};
 #if defined(_WIN32)
     D3D12_HEAP_DESC desc{};
+    // The host heap this one becomes when a title uses it as a tile pool. A
+    // heap of a title's is normally only a description the placed resources are
+    // asked for, so the host heap is made on the first tile mapping and not
+    // when the title creates the heap.
+    ID3D12Heap* pc_heap = nullptr;
+    // The tiles of 64 KiB the pool holds, which is what a mapping's heap range
+    // is held to.
+    uint32_t tile_count = 0;
+    // The device that made this heap, referenced for as long as the heap lives
+    // so the host heap can be made even if the title dropped its own reference.
+    void* owner_device = nullptr;
 #endif
 };
 const ProxyGuid kIidID3D12Heap = {0x6b3b2502u, 0x6e51u, 0x45b3u, {0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3}};
@@ -901,7 +912,17 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapAddRef(void* self, uintptr_t, uintptr_t, uin
 intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12HeapProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (rem == 0) delete obj;
+    if (rem == 0) {
+#if defined(_WIN32)
+        if (obj->pc_heap) obj->pc_heap->Release();
+        // The reference taken in ProxyCreateHeap, through the proxy's own
+        // vtable because the device is the title's object and not a host one.
+        if (obj->owner_device) {
+            (*static_cast<const ComVtableFn* const*>(obj->owner_device))[2](obj->owner_device, 0, 0, 0);
+        }
+#endif
+        delete obj;
+    }
     return static_cast<intptr_t>(rem);
 }
 template <int Slot>
@@ -920,6 +941,7 @@ const auto kXboxHeapProxyVtbl = MakeHeapVtable(std::make_index_sequence<13>{});
 
 struct GuestTextureMemory;
 struct GuestBufferShadow;
+struct GuestTiledResource;
 struct XboxD3D12ResourceProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
@@ -932,6 +954,10 @@ struct XboxD3D12ResourceProxy {
     // The CPU's copy of a buffer resource's bytes, for a buffer both sides
     // touch (see AttachBufferShadow). Null for every other resource.
     GuestBufferShadow* buffer_shadow = nullptr;
+    // The tile mapping of a reserved resource (see AttachTiledResource). Null for
+    // a resource whose tiles are all backed, which is every resource that is not
+    // reserved.
+    GuestTiledResource* tiled = nullptr;
 #endif
     void* device = nullptr;  // the XboxD3D12DeviceProxy that created it, referenced
 };
@@ -953,6 +979,25 @@ std::mutex g_guest_textures_mutex;
 std::vector<XboxD3D12ResourceProxy*> g_guest_textures;
 std::atomic<uint64_t> g_upload_textures{0};
 std::atomic<uint64_t> g_upload_bytes{0};
+// What the detile path carried, so a run can tell a write that was uploaded from
+// one that was not, and a subresource box from a whole subresource.
+std::atomic<uint64_t> g_texture_batches{0};
+std::atomic<uint64_t> g_texture_subresources{0};
+std::atomic<uint64_t> g_texture_rows{0};
+std::atomic<uint64_t> g_texture_tiles{0};
+std::atomic<uint64_t> g_texture_partial_subresources{0};
+std::atomic<uint64_t> g_texture_readbacks{0};
+std::atomic<uint64_t> g_texture_readback_subresources{0};
+std::atomic<uint64_t> g_guest_texture_bytes{0};
+
+// The console detiles a texture's memory into the host's texture before a
+// submission reads it. Turning that off leaves the host texture holding whatever
+// it held before, which is what a run uses to show the copy is what makes the
+// detiled bytes reach a shader.
+bool TextureDetilingEnabled() {
+    const char* v = std::getenv("BLACKWALL_TEXTURE_DETILE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
 
 // The host's copies of the guest's memory, keyed by the guest's address.
 blackwall::gpu::ShadowBuffers g_shadows;
@@ -991,6 +1036,11 @@ void* EnsureGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
         (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))) {
         return nullptr;
     }
+    // A reserved resource has no memory of its own to hand out, and its tiles
+    // are backed by a pool rather than by a copy of the console's layout.
+    if (obj->tiled) {
+        return nullptr;
+    }
     XG_TEXTURE2D_DESC xd{};
     xd.Width = static_cast<uint32_t>(d.Width);
     xd.Height = d.Height;
@@ -1022,6 +1072,8 @@ void* EnsureGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
     }
     obj->guest_memory = mem.release();
     g_guest_textures.push_back(obj);
+    g_guest_texture_bytes.fetch_add(static_cast<uint64_t>(obj->guest_memory->size),
+                                   std::memory_order_relaxed);
     return obj->guest_memory->base;
 }
 
@@ -1030,95 +1082,19 @@ void ReleaseGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
     if (!obj->guest_memory) return;
     g_guest_textures.erase(std::remove(g_guest_textures.begin(), g_guest_textures.end(), obj),
                            g_guest_textures.end());
+    g_guest_texture_bytes.fetch_sub(static_cast<uint64_t>(obj->guest_memory->size),
+                                   std::memory_order_relaxed);
     delete obj->guest_memory;
     obj->guest_memory = nullptr;
 }
 
-// Converts the given subresources of a texture's guest memory to rows and
-// copies them into the host texture. Blocks until the copy has run so the
-// temporaries can be released.
-void UploadGuestTexture(ID3D12CommandQueue* queue, XboxD3D12ResourceProxy* tex, const std::vector<UINT>& dirty) {
-    ID3D12Device* device = nullptr;
-    if (FAILED(tex->pc_res->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
-    const D3D12_RESOURCE_DESC d = tex->pc_res->GetDesc();
-    const UINT subresources = static_cast<UINT>(d.MipLevels) * d.DepthOrArraySize;
-    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fps(subresources);
-    UINT64 total = 0;
-    device->GetCopyableFootprints(&d, 0, subresources, 0, fps.data(), nullptr, nullptr, &total);
-
-    D3D12_HEAP_PROPERTIES hp = {};
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC bd = {};
-    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bd.Width = total;
-    bd.Height = 1;
-    bd.DepthOrArraySize = 1;
-    bd.MipLevels = 1;
-    bd.SampleDesc.Count = 1;
-    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    ID3D12Resource* upload = nullptr;
-    ID3D12CommandAllocator* alloc = nullptr;
-    ID3D12GraphicsCommandList* list = nullptr;
-    ID3D12Fence* fence = nullptr;
-    void* mapped = nullptr;
-    const bool ready =
-        total != 0 &&
-        SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                                  nullptr, IID_PPV_ARGS(&upload))) &&
-        SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) &&
-        SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list))) &&
-        SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
-        SUCCEEDED(upload->Map(0, nullptr, &mapped));
-    if (ready) {
-        const GuestTextureMemory& mem = *tex->guest_memory;
-        for (const UINT s : dirty) {
-            blackwall::gpu::xg::CopyFromSubresource(mem.layout, mem.base, s % d.MipLevels, s / d.MipLevels,
-                                                    static_cast<uint8_t*>(mapped) + fps[s].Offset,
-                                                    fps[s].Footprint.RowPitch);
-        }
-        upload->Unmap(0, nullptr);
-        // The state recorded by the title's latest barrier; these textures are
-        // created ready for sampling and are not transitioned by the title.
-        const auto state = static_cast<D3D12_RESOURCE_STATES>(tex->tracked_state.load(std::memory_order_relaxed));
-        D3D12_RESOURCE_BARRIER b = {};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = tex->pc_res;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = state;
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        if (state != D3D12_RESOURCE_STATE_COPY_DEST) list->ResourceBarrier(1, &b);
-        for (const UINT s : dirty) {
-            D3D12_TEXTURE_COPY_LOCATION dst = {};
-            dst.pResource = tex->pc_res;
-            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dst.SubresourceIndex = s;
-            D3D12_TEXTURE_COPY_LOCATION src = {};
-            src.pResource = upload;
-            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            src.PlacedFootprint = fps[s];
-            list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        }
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        if (state != D3D12_RESOURCE_STATE_COPY_DEST) list->ResourceBarrier(1, &b);
-        if (SUCCEEDED(list->Close())) {
-            ID3D12CommandList* lists[] = {list};
-            queue->ExecuteCommandLists(1, lists);
-            // The temporaries below must outlive the copy: block until it has
-            // run (a null event makes SetEventOnCompletion wait; a removed
-            // device completes its fences).
-            if (SUCCEEDED(queue->Signal(fence, 1))) fence->SetEventOnCompletion(1, nullptr);
-        }
-    }
-    if (fence) fence->Release();
-    if (list) list->Release();
-    if (alloc) alloc->Release();
-    if (upload) upload->Release();
-    device->Release();
-}
-
 struct GuestTextureUpload {
     XboxD3D12ResourceProxy* tex = nullptr;
-    std::vector<UINT> dirty;
+    // The subresources the title wrote, with the box of rows and the 4 KB tiles
+    // the write reached inside each (see `xg::DirtySubresources`). A subresource
+    // nothing was written to is not here at all, and a subresource written only
+    // at its end is copied as the rows that were written.
+    std::vector<blackwall::gpu::xg::DirtySubresource> dirty;
     D3D12_RESOURCE_DESC desc{};
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fps;
     uint64_t offset = 0;
@@ -1150,6 +1126,22 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
     }
     g_upload_bytes.fetch_add(total, std::memory_order_relaxed);
     g_upload_textures.fetch_add(uploads.size(), std::memory_order_relaxed);
+    g_texture_batches.fetch_add(1, std::memory_order_relaxed);
+    for (const GuestTextureUpload& u : uploads) {
+        uint32_t subresource_rows = 0;
+        uint32_t whole_subresource_rows = 0;
+        for (const auto& d : u.dirty) {
+            g_texture_subresources.fetch_add(1, std::memory_order_relaxed);
+            g_texture_rows.fetch_add(d.row_count, std::memory_order_relaxed);
+            g_texture_tiles.fetch_add(d.tile_count, std::memory_order_relaxed);
+            subresource_rows += d.row_count;
+            whole_subresource_rows +=
+                u.tex->guest_memory->layout.Plane[0].MipLayout[d.mip].HeightElements;
+        }
+        if (subresource_rows < whole_subresource_rows) {
+            g_texture_partial_subresources.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -1181,9 +1173,13 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
     if (ready) {
         for (const GuestTextureUpload& u : uploads) {
             const GuestTextureMemory& mem = *u.tex->guest_memory;
-            for (const UINT s : u.dirty) {
-                blackwall::gpu::xg::CopyFromSubresource(
-                    mem.layout, mem.base, s % u.desc.MipLevels, s / u.desc.MipLevels,
+            for (const auto& d : u.dirty) {
+                const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
+                // Only the rows the title wrote are converted: the staging
+                // rows beyond them are never copied to the host texture, so
+                // what they hold does not matter.
+                blackwall::gpu::xg::CopyRowsFromSubresource(
+                    mem.layout, mem.base, d.mip, d.slice, d.first_row, d.row_count,
                     static_cast<uint8_t*>(mapped) + u.offset + u.fps[s].Offset,
                     u.fps[s].Footprint.RowPitch);
             }
@@ -1200,7 +1196,8 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
             b.Transition.StateBefore = state;
             b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
             if (state != D3D12_RESOURCE_STATE_COPY_DEST) list->ResourceBarrier(1, &b);
-            for (const UINT s : u.dirty) {
+            for (const auto& d : u.dirty) {
+                const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
                 D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = u.fps[s];
                 fp.Offset += u.offset;
                 D3D12_TEXTURE_COPY_LOCATION dst = {};
@@ -1211,7 +1208,19 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                 src.pResource = upload;
                 src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                 src.PlacedFootprint = fp;
-                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                // The box names the rows of the subresource the title wrote, so
+                // a write to the end of a slice cannot overwrite the rows above
+                // it with the console memory's older bytes.
+                const uint32_t width =
+                    u.tex->guest_memory->layout.Plane[0].MipLayout[d.mip].WidthElements;
+                D3D12_BOX box = {};
+                box.left = 0;
+                box.top = d.first_row;
+                box.front = 0;
+                box.right = width;
+                box.bottom = d.first_row + d.row_count;
+                box.back = 1;
+                list->CopyTextureRegion(&dst, 0, d.first_row, 0, &src, &box);
             }
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
             if (state != D3D12_RESOURCE_STATE_COPY_DEST) list->ResourceBarrier(1, &b);
@@ -1235,9 +1244,13 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
 void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     std::lock_guard<std::mutex> lock(g_guest_textures_mutex);
     if (g_guest_textures.empty() || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    // A run turns the detile off to show that it is the copy, and not the host
+    // texture's own creation, that puts the console's bytes in front of a
+    // shader. The watch is still read, so the pages are not reported twice.
+    const bool detile = TextureDetilingEnabled();
     std::vector<GuestTextureUpload> uploads;
     std::vector<blackwall::gpu::DirtyRange> ranges;
-    std::vector<UINT> dirty;
+    std::vector<blackwall::gpu::xg::DirtySubresource> dirty;
     for (XboxD3D12ResourceProxy* tex : g_guest_textures) {
         GuestTextureMemory& mem = *tex->guest_memory;
         if (!mem.watch) {
@@ -1248,27 +1261,51 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
         if (!mem.watch->TakeDirtyRanges(ranges).ok() || ranges.empty()) {
             continue;
         }
-        // Only the subresources the title wrote to: the others may hold data
-        // that arrived through command-list copies.
+        if (!detile) {
+            continue;
+        }
+        // Only the subresources, and inside them only the rows, the title wrote
+        // to: the bytes the range does not reach may hold data that arrived
+        // through command-list copies, so copying them would put the console
+        // memory's older bytes over the host texture's newer ones.
         const D3D12_RESOURCE_DESC d = tex->pc_res->GetDesc();
         dirty.clear();
-        for (UINT s = 0; s < static_cast<UINT>(d.MipLevels) * d.DepthOrArraySize; ++s) {
-            uint64_t offset = 0, size = 0;
-            if (!blackwall::gpu::xg::SubresourceRange(mem.layout, s % d.MipLevels, s / d.MipLevels, &offset, &size)) {
-                continue;
+        for (const blackwall::gpu::DirtyRange& range : ranges) {
+            if (!blackwall::gpu::xg::DirtySubresources(mem.layout, d.MipLevels, d.DepthOrArraySize,
+                                                      range.offset, range.size, dirty)) {
+                dirty.clear();
+                break;
             }
-            const uint64_t first = offset;
-            const uint64_t last = offset + size;
-            const bool written = std::any_of(
-                ranges.begin(), ranges.end(), [&](const blackwall::gpu::DirtyRange& range) {
-                    return range.offset < last && first < range.offset + range.size;
-                });
-            if (written) dirty.push_back(s);
         }
         if (dirty.empty()) continue;
+        // Two ranges of the same texture can name the same subresource; the
+        // copy is planned per subresource, so the wider row box wins.
+        std::sort(dirty.begin(), dirty.end(), [](const auto& a, const auto& b) {
+            return a.mip != b.mip ? a.mip < b.mip : a.slice < b.slice;
+        });
+        std::vector<blackwall::gpu::xg::DirtySubresource> merged;
+        merged.reserve(dirty.size());
+        for (const auto& entry : dirty) {
+            if (!merged.empty() && merged.back().mip == entry.mip && merged.back().slice == entry.slice) {
+                auto& last = merged.back();
+                const uint32_t last_end = last.first_row + last.row_count;
+                const uint32_t this_end = entry.first_row + entry.row_count;
+                const uint32_t new_first = std::min(last.first_row, entry.first_row);
+                const uint32_t new_end = std::max(last_end, this_end);
+                const uint64_t tile_first = std::min(last.first_tile, entry.first_tile);
+                const uint64_t tile_end =
+                    std::max(last.first_tile + last.tile_count, entry.first_tile + entry.tile_count);
+                last.first_row = new_first;
+                last.row_count = new_end - new_first;
+                last.first_tile = tile_first;
+                last.tile_count = tile_end - tile_first;
+                continue;
+            }
+            merged.push_back(entry);
+        }
         GuestTextureUpload u;
         u.tex = tex;
-        u.dirty = dirty;
+        u.dirty = std::move(merged);
         uploads.push_back(std::move(u));
     }
     UploadGuestTextureBatch(queue, uploads);
@@ -1278,6 +1315,155 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     }
 }
 #endif
+
+#if defined(_WIN32)
+// ---------------------------------------------------------------------------
+// Reserved (sparsely backed) resources and their tile mappings (D2)
+// ---------------------------------------------------------------------------
+// A reserved resource is created with no memory behind it: the title maps its
+// tiles onto tiles of a tile pool, and a tile nothing is mapped to reads as
+// zeroes and refuses a write. The host keeps that mapping for the resource, so
+// what the runner keeps is the bookkeeping that says which tile of a resource is
+// backed and by which tile of the pool. That is what turns a range naming a tile
+// the pool does not have into a refusal here, next to the title's call, instead
+// of a device-removed error a frame later.
+
+std::atomic<uint64_t> g_tile_mappings{0};
+std::atomic<uint64_t> g_tile_mapping_refusals{0};
+std::atomic<uint64_t> g_tiles_mapped{0};
+std::atomic<uint64_t> g_tiles_unmapped{0};
+std::atomic<uint64_t> g_tile_copies{0};
+std::atomic<uint64_t> g_tile_copy_refusals{0};
+std::mutex g_tiled_mutex;
+size_t g_tiled_resources = 0;
+
+struct GuestTiledResource {
+    // The tiles of each subresource, in the shape the device reports for them.
+    std::vector<blackwall::gpu::xg::SubresourceTiling> tiling;
+    // One entry per tile of the resource, in the resource's own tile order: zero
+    // for a tile nothing is backed by, otherwise the pool tile plus one, so that
+    // a pool tile of zero is still a mapped tile.
+    std::vector<uint32_t> mapping;
+    uint32_t mapped = 0;
+};
+
+// What one region of a mapping call does to the tiles it names.
+enum class TileAction : uint32_t {
+    kMap = 0,    // each tile is backed by the next tile of the pool
+    kUnmap = 1,  // the tiles are backed by nothing
+    kKeep = 2,   // the tiles keep the mapping they have
+};
+
+struct TileMappedRegion {
+    blackwall::gpu::xg::TileRegion region;
+    TileAction action = TileAction::kMap;
+    uint64_t pool_tile = 0;  // the first pool tile, for `kMap`
+    uint32_t step = 1;       // 1 for a run of pool tiles, 0 for one reused tile
+};
+
+// The host's tiling of a resource, read from the device that owns it. A tile is
+// the device's own unit, so the mapping a title declares is a statement about
+// these tiles and not about the console layout's 4 KB blocks.
+bool ReadResourceTiling(ID3D12Resource* res,
+                        std::vector<blackwall::gpu::xg::SubresourceTiling>& out) {
+    out.clear();
+    if (!res) return false;
+    ID3D12Device* device = nullptr;
+    if (FAILED(res->GetDevice(IID_PPV_ARGS(&device))) || !device) return false;
+    const D3D12_RESOURCE_DESC d = res->GetDesc();
+    UINT subresources = static_cast<UINT>(d.MipLevels) * d.DepthOrArraySize;
+    if (subresources == 0) {
+        device->Release();
+        return false;
+    }
+    UINT total_tiles = 0;
+    D3D12_PACKED_MIP_INFO packed = {};
+    std::vector<D3D12_SUBRESOURCE_TILING> tilings(subresources);
+    device->GetResourceTiling(res, &total_tiles, &packed, nullptr, &subresources, 0, tilings.data());
+    device->Release();
+    if (subresources == 0) return false;
+    out.resize(subresources);
+    for (UINT i = 0; i < subresources; ++i) {
+        out[i].tiles_wide = std::max<uint32_t>(1, tilings[i].WidthInTiles);
+        out[i].tiles_high = std::max<uint32_t>(1, tilings[i].HeightInTiles);
+        // A subresource in the packed mip tail reports no tile of its own, which
+        // is what makes a region naming it a refusal rather than a guess.
+        out[i].tiles = tilings[i].WidthInTiles * tilings[i].HeightInTiles *
+                       std::max<uint32_t>(1, tilings[i].DepthInTiles);
+    }
+    return true;
+}
+
+void ReleaseTiledResource(XboxD3D12ResourceProxy* obj) {
+    if (!obj || !obj->tiled) return;
+    std::lock_guard<std::mutex> lock(g_tiled_mutex);
+    delete obj->tiled;
+    obj->tiled = nullptr;
+    if (g_tiled_resources != 0) --g_tiled_resources;
+}
+
+// Registers a reserved resource's tile mapping when the title creates it. A
+// resource whose tiling the device does not report is left untracked: the host
+// still refuses a bad mapping, the runner just cannot say so first.
+void AttachTiledResource(XboxD3D12ResourceProxy* obj) {
+    if (!obj || !obj->pc_res) return;
+    auto info = std::make_unique<GuestTiledResource>();
+    if (!ReadResourceTiling(obj->pc_res, info->tiling)) return;
+    uint64_t total = 0;
+    for (const auto& t : info->tiling) total += t.tiles;
+    if (total == 0 || total > 0xFFFFFFFFull) return;
+    info->mapping.assign(static_cast<size_t>(total), 0);
+    std::lock_guard<std::mutex> lock(g_tiled_mutex);
+    obj->tiled = info.release();
+    ++g_tiled_resources;
+}
+
+// Applies a mapping call's regions to the resource's bookkeeping, so the tiles a
+// title backed are the tiles this runner believes are backed. Nothing is changed
+// unless every region is inside the resource, so a refused plan leaves the
+// mapping exactly as it was.
+bool ApplyTileMapping(GuestTiledResource* tiled,
+                      const std::vector<TileMappedRegion>& regions) {
+    if (!tiled) return false;
+    for (const auto& entry : regions) {
+        const auto& region = entry.region;
+        if (static_cast<uint64_t>(region.first_tile) + region.tile_count >
+            tiled->mapping.size()) {
+            return false;
+        }
+        if (entry.action == TileAction::kMap && entry.step != 0 && region.tile_count > 1) {
+            const uint64_t last = entry.pool_tile + static_cast<uint64_t>(entry.step) * (region.tile_count - 1);
+            if (last + 1 > 0xFFFFFFFFull) return false;
+        }
+    }
+    for (const auto& entry : regions) {
+        const auto& region = entry.region;
+        for (uint32_t t = 0; t < region.tile_count; ++t) {
+            uint32_t& slot = tiled->mapping[region.first_tile + t];
+            uint32_t next = 0;
+            if (entry.action == TileAction::kMap) {
+                const uint64_t pool = entry.pool_tile + static_cast<uint64_t>(entry.step) * t;
+                next = static_cast<uint32_t>(pool + 1);
+            } else if (entry.action == TileAction::kKeep) {
+                continue;
+            }
+            // The counters describe what each applied mapping declared, so a
+            // title that maps the same tile twice counts twice: the bookkeeping
+            // says what the mapping is now, and the counters say what was asked
+            // for.
+            if (next != 0) {
+                if (slot == 0) ++tiled->mapped;
+                g_tiles_mapped.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                if (slot != 0 && tiled->mapped != 0) --tiled->mapped;
+                g_tiles_unmapped.fetch_add(1, std::memory_order_relaxed);
+            }
+            slot = next;
+        }
+    }
+    return true;
+}
+#endif  // _WIN32
 
 #if defined(_WIN32)
 // ---------------------------------------------------------------------------
@@ -1707,6 +1893,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
 #if defined(_WIN32)
         ReleaseBufferShadow(obj);
         ReleaseGuestTextureMemory(obj);
+        ReleaseTiledResource(obj);
         if (obj->pc_res) obj->pc_res->Release();
 #endif
         if (obj->device) (*static_cast<const ComVtableFn* const*>(obj->device))[2](obj->device, 0, 0, 0);
@@ -2839,6 +3026,62 @@ template <size_t... Is>
 constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeCmdListVtable(std::index_sequence<Is...>) {
     return {&CmdListQueryInterface, &CmdListAddRef, &CmdListRelease, &CmdListTracedSlot<static_cast<int>(Is + 3)>...};
 }
+// ID3D12GraphicsCommandList::CopyTiles. The tiles the region names are copied
+// from a buffer that has to hold a 64 KiB tile for each of them, so a region and
+// a buffer offset that do not fit together are refused rather than handed to the
+// driver, which reports them far from the title code that asked.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTiles(
+    void* self, uintptr_t pTiledResource, uintptr_t pStart, uintptr_t pSize, uintptr_t pBuffer,
+    uintptr_t buffer_offset, uintptr_t flags) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* tiled_res = reinterpret_cast<XboxD3D12ResourceProxy*>(pTiledResource);
+    auto* buffer = reinterpret_cast<XboxD3D12ResourceProxy*>(pBuffer);
+    if (!obj || !obj->pc_list || !tiled_res || !tiled_res->pc_res || !buffer || !buffer->pc_res) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    const auto* start = reinterpret_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(pStart);
+    const auto* size = reinterpret_cast<const D3D12_TILE_REGION_SIZE*>(pSize);
+    if (!start || !size) return static_cast<intptr_t>(E_INVALIDARG);
+    if (tiled_res->tiled) {
+        blackwall::gpu::xg::TileCoordinate coordinate;
+        coordinate.x = start->X;
+        coordinate.y = start->Y;
+        coordinate.z = start->Z;
+        coordinate.subresource = start->Subresource;
+        blackwall::gpu::xg::TileRegionSize region;
+        region.use_box = size->UseBox != 0;
+        region.num_tiles = size->NumTiles;
+        region.width = size->Width;
+        region.height = size->Height;
+        region.depth = size->Depth;
+        blackwall::gpu::xg::TileRegion resolved;
+        if (!blackwall::gpu::xg::ResolveTileRegion(tiled_res->tiled->tiling.data(),
+                                                   static_cast<uint32_t>(
+                                                       tiled_res->tiled->tiling.size()),
+                                                   coordinate, region, &resolved)) {
+            g_tile_copy_refusals.fetch_add(1, std::memory_order_relaxed);
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        // A tile is the device's own 64 KiB of the buffer the copy reads.
+        const uint64_t bytes = static_cast<uint64_t>(resolved.tile_count) * 65536ull;
+        const uint64_t offset = static_cast<uint64_t>(buffer_offset);
+        const uint64_t buffer_bytes = buffer->pc_res->GetDesc().Width;
+        if (offset > buffer_bytes || bytes > buffer_bytes - offset) {
+            g_tile_copy_refusals.fetch_add(1, std::memory_order_relaxed);
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+    }
+    obj->pc_list->CopyTiles(
+        tiled_res->pc_res, start, size, buffer->pc_res, static_cast<UINT64>(buffer_offset),
+        static_cast<D3D12_TILE_COPY_FLAGS>(flags));
+    g_tile_copies.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
 std::array<ComVtableFn, 96> BuildCmdListVtable() {
     auto vtbl = MakeCmdListVtable(std::make_index_sequence<93>{});
     vtbl[6] = &CmdListSetName;
@@ -2856,6 +3099,9 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     // with it.
     vtbl[83] = reinterpret_cast<ComVtableFn>(&CmdListCopyTextureRegion);
     vtbl[17] = &CmdListCopyResource;
+    // The console's list carries the host's own order a fixed distance on, so
+    // CopyTiles, six slots past CopyResource, sits at 18.
+    vtbl[18] = reinterpret_cast<ComVtableFn>(&CmdListCopyTiles);
     vtbl[20] = &CmdListIASetPrimitiveTopology;
     vtbl[21] = &CmdListRSSetViewports;
     vtbl[22] = &CmdListRSSetScissorRects;
@@ -3672,9 +3918,221 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     return 0;
 }
 
+#if defined(_WIN32)
+// The host heap a title's heap becomes when it is used as a tile pool, made on
+// the first mapping rather than when the title created a heap it may never map.
+// Defined below the device proxy, whose host device the pool is created on.
+ID3D12Heap* EnsureTilePoolHeap(XboxD3D12HeapProxy* heap);
+#endif
+
+// ID3D12CommandQueue::UpdateTileMappings. The regions and ranges are the title's
+// own; what this adds is the check that each names tiles the resource has and
+// tiles the pool holds, and the bookkeeping of which tiles are backed.
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyUpdateTileMappings(
+    void* self, uintptr_t pResource, uintptr_t numRegions, uintptr_t pStartCoords,
+    uintptr_t pRegionSizes, uintptr_t pHeap, uintptr_t numRanges, uintptr_t pRangeFlags,
+    uintptr_t pHeapRangeStartOffsets, uintptr_t pRangeTileCounts, uintptr_t flags) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    auto* res = reinterpret_cast<XboxD3D12ResourceProxy*>(pResource);
+    auto* heap = reinterpret_cast<XboxD3D12HeapProxy*>(pHeap);
+    if (!obj || !obj->pc_queue || !res || !res->pc_res) return static_cast<intptr_t>(E_INVALIDARG);
+    const UINT regions = static_cast<UINT>(numRegions);
+    const UINT ranges = static_cast<UINT>(numRanges);
+    const auto* starts = reinterpret_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(pStartCoords);
+    const auto* sizes = reinterpret_cast<const D3D12_TILE_REGION_SIZE*>(pRegionSizes);
+    const auto* range_flags = reinterpret_cast<const D3D12_TILE_RANGE_FLAGS*>(pRangeFlags);
+    const auto* range_starts = reinterpret_cast<const UINT*>(pHeapRangeStartOffsets);
+    const auto* range_counts = reinterpret_cast<const UINT*>(pRangeTileCounts);
+    if (regions != 0 && (!starts || !sizes)) return static_cast<intptr_t>(E_INVALIDARG);
+    if (ranges != 0 && !range_counts) return static_cast<intptr_t>(E_INVALIDARG);
+
+    // The plan is built from the title's own numbers and refused whole: a range
+    // this code cannot follow would leave the bookkeeping saying one thing and
+    // the host another.
+    bool tracked = res->tiled != nullptr;
+    // A region or a range the resource or the pool cannot serve is refused whole
+    // and never reaches the host. A resource the runner does not track is
+    // forwarded as the title stated it, and the host answers for it.
+    bool invalid = false;
+    std::vector<TileMappedRegion> plan;
+    uint64_t region_tiles = 0;
+    for (UINT i = 0; tracked && i < regions; ++i) {
+        blackwall::gpu::xg::TileCoordinate start;
+        start.x = starts[i].X;
+        start.y = starts[i].Y;
+        start.z = starts[i].Z;
+        start.subresource = starts[i].Subresource;
+        blackwall::gpu::xg::TileRegionSize size;
+        size.use_box = sizes[i].UseBox != 0;
+        size.num_tiles = sizes[i].NumTiles;
+        size.width = sizes[i].Width;
+        size.height = sizes[i].Height;
+        size.depth = sizes[i].Depth;
+        TileMappedRegion entry;
+        if (!blackwall::gpu::xg::ResolveTileRegion(res->tiled->tiling.data(),
+                                                   static_cast<uint32_t>(res->tiled->tiling.size()),
+                                                   start, size, &entry.region)) {
+            invalid = true;
+            tracked = false;
+            break;
+        }
+        plan.push_back(entry);
+        region_tiles += entry.region.tile_count;
+    }
+
+    // The ranges back the regions in order, so the pool tile of a range is where
+    // the previous one stopped unless the title named a pool tile itself.
+    uint64_t range_tiles = 0;
+    uint64_t pool_cursor = 0;
+    const uint64_t pool_tiles = heap ? heap->tile_count : 0;
+    for (UINT i = 0; tracked && i < ranges; ++i) {
+        const UINT count = range_counts[i];
+        if (count == 0) continue;
+        const auto f = range_flags ? range_flags[i] : D3D12_TILE_RANGE_FLAG_NONE;
+        if (f & D3D12_TILE_RANGE_FLAG_NULL) {
+            // Backed by nothing: the tiles read as zeroes and refuse a write.
+        } else if (f & D3D12_TILE_RANGE_FLAG_SKIP) {
+            // Left exactly as they are.
+        } else {
+            const uint64_t first = range_starts ? range_starts[i] : pool_cursor;
+            const bool reuse = (f & D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE) != 0;
+            if (first >= pool_tiles || first + (reuse ? 1 : count) > pool_tiles) {
+                invalid = true;
+                tracked = false;
+                break;
+            }
+            pool_cursor = first + count;
+        }
+        range_tiles += count;
+    }
+    if (tracked && ranges == 0) {
+        // No range unmaps everything the regions name.
+        for (auto& entry : plan) entry.action = TileAction::kUnmap;
+    } else if (tracked) {
+        if (range_tiles != region_tiles) {
+            // The ranges have to back exactly the tiles the regions name.
+            invalid = true;
+            tracked = false;
+        } else {
+            // Walk the regions and the ranges together.
+            size_t region = 0;
+            uint64_t used = 0;
+            pool_cursor = 0;
+            for (UINT i = 0; i < ranges; ++i) {
+                const UINT count = range_counts[i];
+                if (count == 0) continue;
+                const auto f = range_flags ? range_flags[i] : D3D12_TILE_RANGE_FLAG_NONE;
+                const bool reuse = (f & D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE) != 0;
+                const uint64_t first = range_starts ? range_starts[i] : pool_cursor;
+                pool_cursor = first + count;
+                uint64_t left = count;
+                while (left > 0 && region < plan.size()) {
+                    auto& entry = plan[region];
+                    const uint64_t remaining =
+                        entry.region.tile_count > used ? entry.region.tile_count - used : 0;
+                    const uint64_t take = std::min<uint64_t>(left, remaining);
+                    TileAction action = TileAction::kMap;
+                    if (f & D3D12_TILE_RANGE_FLAG_NULL) action = TileAction::kUnmap;
+                    if (f & D3D12_TILE_RANGE_FLAG_SKIP) action = TileAction::kKeep;
+                    if (used == 0) {
+                        entry.action = action;
+                        entry.pool_tile = first + (reuse ? 0 : (count - left));
+                        entry.step = reuse ? 0 : 1;
+                    } else if (entry.action != action) {
+                        // A range that splits a region and disagrees with the
+                        // half already planned is not followed.
+                        invalid = true;
+                        tracked = false;
+                        break;
+                    }
+                    used += take;
+                    left -= take;
+                    if (used == entry.region.tile_count) {
+                        ++region;
+                        used = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    if (invalid) {
+        g_tile_mapping_refusals.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] Queue::UpdateTileMappings refused: the region or "
+                         "the range names a tile the resource or the pool does not have\n";
+        }
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+
+    ID3D12Heap* host_heap = EnsureTilePoolHeap(heap);
+    // A mapping with no heap is the title taking a region's backing away, which
+    // the host accepts with a null heap.
+    const bool host_call = ranges == 0 || host_heap != nullptr;
+    if (host_call) {
+        std::vector<D3D12_TILED_RESOURCE_COORDINATE> host_starts(regions);
+        std::vector<D3D12_TILE_REGION_SIZE> host_sizes(regions);
+        for (UINT i = 0; i < regions; ++i) {
+            host_starts[i] = starts[i];
+            host_sizes[i] = sizes[i];
+        }
+        obj->pc_queue->UpdateTileMappings(
+            res->pc_res, regions, host_starts.empty() ? nullptr : host_starts.data(),
+            host_sizes.empty() ? nullptr : host_sizes.data(), ranges == 0 ? nullptr : host_heap,
+            ranges, range_flags, range_starts, range_counts,
+            static_cast<D3D12_TILE_MAPPING_FLAGS>(flags));
+        g_tile_mappings.fetch_add(1, std::memory_order_relaxed);
+        if (tracked && res->tiled) {
+            std::lock_guard<std::mutex> lock(g_tiled_mutex);
+            if (!ApplyTileMapping(res->tiled, plan)) {
+                g_tile_mapping_refusals.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    } else {
+        g_tile_mapping_refusals.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] Queue::UpdateTileMappings(res=" << res << ", regions="
+                  << regions << ", ranges=" << ranges << ", tiles=" << region_tiles
+                  << ", tracked=" << (tracked ? 1 : 0) << ")\n";
+    }
+    return 0;
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12CommandQueue::CopyTileMappings. Both ends are ranges of tiles, so the
+// pair is forwarded once the two resources are the host's own.
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyCopyTileMappings(
+    void* self, uintptr_t pDstResource, uintptr_t pDstStart, uintptr_t pSrcResource,
+    uintptr_t pSrcStart, uintptr_t pSrcSize, uintptr_t flags) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    auto* dst = reinterpret_cast<XboxD3D12ResourceProxy*>(pDstResource);
+    auto* src = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrcResource);
+    if (!obj || !obj->pc_queue || !dst || !dst->pc_res || !src || !src->pc_res) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    obj->pc_queue->CopyTileMappings(
+        dst->pc_res, reinterpret_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(pDstStart),
+        src->pc_res, reinterpret_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(pSrcStart),
+        reinterpret_cast<const D3D12_TILE_REGION_SIZE*>(pSrcSize),
+        static_cast<D3D12_TILE_MAPPING_FLAGS>(flags));
+    return 0;
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
 std::array<ComVtableFn, 64> BuildQueueProxyVtable() {
     auto vtbl = MakeQueueProxyVtable(std::make_index_sequence<61>{});
     vtbl[6] = &QueueProxySetName;
+    // The console's queue names the two tile methods ahead of the submission, as
+    // the host's table does: they sit three slots past the host's own index.
+    vtbl[8] = reinterpret_cast<ComVtableFn>(&QueueProxyUpdateTileMappings);
+    vtbl[9] = reinterpret_cast<ComVtableFn>(&QueueProxyCopyTileMappings);
     vtbl[10] = &QueueProxyExecuteCommandLists;
     vtbl[11] = &QueueProxyNoop;  // SetMarker
     vtbl[12] = &QueueProxyNoop;  // BeginEvent
@@ -3696,6 +4154,8 @@ const auto kXboxCommandQueueProxyVtbl = BuildQueueProxyVtable();
 std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
     auto vtbl = MakeQueueProxyVtable(std::make_index_sequence<61>{});
     vtbl[6] = &QueueProxySetName;
+    vtbl[8] = reinterpret_cast<ComVtableFn>(&QueueProxyUpdateTileMappings);
+    vtbl[9] = reinterpret_cast<ComVtableFn>(&QueueProxyCopyTileMappings);
     vtbl[10] = &QueueProxyExecuteCommandLists;
     vtbl[16] = &QueueProxySignal;    // +0x80, observed at 0x1404f6166
     vtbl[32] = &QueueProxyPresentX;  // +0x100, observed at 0x1404f60d3
@@ -3713,6 +4173,30 @@ struct XboxD3D12DeviceProxy {
     IDXGIAdapter1* pc_adapter = nullptr;
 #endif
 };
+
+#if defined(_WIN32)
+ID3D12Heap* EnsureTilePoolHeap(XboxD3D12HeapProxy* heap) {
+    if (!heap) return nullptr;
+    if (heap->pc_heap) return heap->pc_heap;
+    auto* owner = static_cast<XboxD3D12DeviceProxy*>(heap->owner_device);
+    if (!owner || !owner->pc_device) return nullptr;
+    // A tile pool is a heap of buffers, which is what the host takes a mapping
+    // from.
+    D3D12_HEAP_DESC desc = heap->desc;
+    desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    if (desc.Properties.Type == D3D12_HEAP_TYPE_CUSTOM) {
+        desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        desc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        desc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    }
+    ID3D12Heap* host_heap = nullptr;
+    if (FAILED(owner->pc_device->CreateHeap(&desc, IID_PPV_ARGS(&host_heap))) || !host_heap) {
+        return nullptr;
+    }
+    heap->pc_heap = host_heap;
+    return host_heap;
+}
+#endif
 
 struct XboxDXGIDeviceProxy {
     const ComVtableFn* lpVtbl;
@@ -4498,6 +4982,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
     if (!proxy) return static_cast<intptr_t>(E_OUTOFMEMORY);
     proxy->lpVtbl = kXboxHeapProxyVtbl.data();
     proxy->desc = *reinterpret_cast<const D3D12_HEAP_DESC*>(pDesc);
+    // A tile pool is 64 KiB tiles of a heap, so the count of tiles the pool holds
+    // is what a mapping's heap range is checked against.
+    proxy->tile_count = static_cast<uint32_t>(
+        std::min<uint64_t>(proxy->desc.SizeInBytes / 65536ull, 0xFFFFFFFFull));
+    proxy->owner_device = obj;
+    obj->ref_count.fetch_add(1, std::memory_order_relaxed);
     if (TraceEnabled()) {
         const auto& d = proxy->desc;
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateHeap(size=0x" << std::hex << d.SizeInBytes
@@ -4971,16 +5461,37 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
     *out = nullptr;
     D3D12_RESOURCE_DESC desc = *reinterpret_cast<const D3D12_RESOURCE_DESC*>(pDesc);
     desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<uint32_t>(desc.Flags) & 0x3Fu);
+    // A reserved texture's contents arrive through tile copies, so the host takes
+    // it with the 64 KB swizzle undefined; the console's own layout has no host
+    // equivalent to hand it. A buffer keeps the row-major layout it was given.
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        desc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    }
     ID3D12Resource* pc_res = nullptr;
     const HRESULT hr = obj->pc_device->CreateReservedResource(
         &desc, static_cast<D3D12_RESOURCE_STATES>(initialState),
         reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
         IID_PPV_ARGS(&pc_res));
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateReservedResource(w="
+                  << desc.Width << ", h=" << desc.Height << ", mips=" << desc.MipLevels
+                  << ", fmt=" << static_cast<uint32_t>(desc.Format)
+                  << ", flags=0x" << std::hex << static_cast<uint32_t>(desc.Flags)
+                  << ", state=0x" << static_cast<uint32_t>(initialState) << ") -> 0x"
+                  << static_cast<uint32_t>(hr) << std::dec << "\n";
+    }
     if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
-    auto* proxy = new XboxD3D12SimpleObjectProxy();
-    proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
-    proxy->pc_obj = pc_res;
-    proxy->kind = "Resource";
+    // A reserved resource is the title's own object, with a tile mapping that is
+    // tracked, so the tiles it backs are known before the host is asked to map
+    // one it does not have.
+    auto* proxy = new XboxD3D12ResourceProxy();
+    proxy->lpVtbl = kXboxResourceProxyVtbl.data();
+    proxy->device = obj;
+    obj->ref_count.fetch_add(1, std::memory_order_relaxed);
+    proxy->pc_res = pc_res;
+    proxy->tracked_state.store(static_cast<uint32_t>(initialState), std::memory_order_relaxed);
+    proxy->guest_format = desc.Format;
+    AttachTiledResource(proxy);
     *out = proxy;
     return 0;
 #else
@@ -6357,6 +6868,214 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
     out_stats->ReadBacks = g_shadow_readbacks.load(std::memory_order_relaxed);
     out_stats->ReadBackBytes = g_shadow_readback_bytes.load(std::memory_order_relaxed);
     return 0;
+}
+
+int32_t D3D12XboxAdvanceFrameBoundary(void) {
+#if defined(_WIN32)
+    g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return 0;
+}
+
+int32_t D3D12XboxGetTiledTextureStats(D3D12XBOX_TILED_TEXTURE_STATS* out_stats) {
+    if (!out_stats) {
+        return -1;
+    }
+    std::memset(out_stats, 0, sizeof(*out_stats));
+#if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lock(g_guest_textures_mutex);
+        out_stats->GuestTextures = static_cast<uint64_t>(g_guest_textures.size());
+    }
+    out_stats->GuestTextureBytes = g_guest_texture_bytes.load(std::memory_order_relaxed);
+    out_stats->TextureUploads = g_texture_batches.load(std::memory_order_relaxed);
+    out_stats->UploadedTextures = g_upload_textures.load(std::memory_order_relaxed);
+    out_stats->UploadedSubresources = g_texture_subresources.load(std::memory_order_relaxed);
+    out_stats->UploadedRows = g_texture_rows.load(std::memory_order_relaxed);
+    out_stats->UploadedTiles = g_texture_tiles.load(std::memory_order_relaxed);
+    out_stats->UploadedBytes = g_upload_bytes.load(std::memory_order_relaxed);
+    out_stats->PartialSubresources = g_texture_partial_subresources.load(std::memory_order_relaxed);
+    out_stats->TextureReadBacks = g_texture_readbacks.load(std::memory_order_relaxed);
+    out_stats->ReadBackSubresources = g_texture_readback_subresources.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_tiled_mutex);
+        out_stats->ReservedResources = static_cast<uint64_t>(g_tiled_resources);
+    }
+    out_stats->TileMappings = g_tile_mappings.load(std::memory_order_relaxed);
+    out_stats->TileMappingRefusals = g_tile_mapping_refusals.load(std::memory_order_relaxed);
+    out_stats->TilesMapped = g_tiles_mapped.load(std::memory_order_relaxed);
+    out_stats->TilesUnmapped = g_tiles_unmapped.load(std::memory_order_relaxed);
+    out_stats->TileCopies = g_tile_copies.load(std::memory_order_relaxed);
+    out_stats->TileCopyRefusals = g_tile_copy_refusals.load(std::memory_order_relaxed);
+#endif
+    return 0;
+}
+
+int32_t D3D12XboxReadBackTexture(uint64_t guest_va, uint32_t mip, uint32_t slice, void* out_rows,
+                                 uint32_t row_pitch) {
+#if defined(_WIN32)
+    if (guest_va == 0 || !out_rows) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_guest_textures_mutex);
+    XboxD3D12ResourceProxy* tex = nullptr;
+    for (XboxD3D12ResourceProxy* candidate : g_guest_textures) {
+        if (!candidate || !candidate->guest_memory) continue;
+        if (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(candidate->guest_memory->base)) ==
+            guest_va) {
+            tex = candidate;
+            break;
+        }
+    }
+    if (!tex) {
+        // No copy of the console's layout is kept for this texture, so there is
+        // nowhere to retile into and nothing that could be handed out.
+        return -1;
+    }
+    ID3D12Device* device = nullptr;
+    if (FAILED(tex->pc_res->GetDevice(IID_PPV_ARGS(&device))) || !device) {
+        return -1;
+    }
+    GuestTextureMemory& mem = *tex->guest_memory;
+    const D3D12_RESOURCE_DESC d = tex->pc_res->GetDesc();
+    if (mip >= d.MipLevels || slice >= d.DepthOrArraySize) {
+        device->Release();
+        return -1;
+    }
+    const UINT subresource = mip + slice * d.MipLevels;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+    UINT num_rows = 0;
+    UINT64 row_bytes = 0;
+    UINT64 total = 0;
+    device->GetCopyableFootprints(&d, subresource, 1, 0, &fp, &num_rows, &row_bytes, &total);
+    const uint32_t rows = std::min<uint32_t>(num_rows, mem.layout.Plane[0].MipLayout[mip].HeightElements);
+    if (total == 0 || rows == 0) {
+        device->Release();
+        return -1;
+    }
+
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = total;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* readback = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    const bool ready =
+        SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                  IID_PPV_ARGS(&readback))) &&
+        SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                IID_PPV_ARGS(&alloc))) &&
+        SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr,
+                                           IID_PPV_ARGS(&list))) &&
+        SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] ReadBackTexture(va=0x" << std::hex << guest_va
+                  << std::dec << ", mip=" << mip << ", slice=" << slice << ", rows=" << rows
+                  << ", bytes=" << total << ", ready=" << (ready ? 1 : 0) << ")\n";
+    }
+    bool mapped_ok = false;
+    if (ready) {
+        // The state the title's own barrier recorded, so the texture is not
+        // transitioned from a state it is not in.
+        const auto state =
+            static_cast<D3D12_RESOURCE_STATES>(tex->tracked_state.load(std::memory_order_relaxed));
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = tex->pc_res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = state;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        const bool transition = state != D3D12_RESOURCE_STATE_COPY_SOURCE;
+        if (transition) list->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst = {};
+        dst.pResource = readback;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION src = {};
+        src.pResource = tex->pc_res;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = subresource;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        if (transition) {
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            list->ResourceBarrier(1, &b);
+        }
+        if (SUCCEEDED(list->Close())) {
+            // The list is a DIRECT one (a copy queue takes no barrier, and the
+            // texture has to be transitioned), so it runs on a DIRECT queue of
+            // its own, which keeps the copy off the queue the title submits on.
+            ID3D12CommandQueue* queue = nullptr;
+            D3D12_COMMAND_QUEUE_DESC qd = {};
+            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            if (SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) && queue) {
+                ID3D12CommandList* lists[] = {list};
+                queue->ExecuteCommandLists(1, lists);
+                if (SUCCEEDED(queue->Signal(fence, 1))) {
+                    // A null event makes the wait return when the value is
+                    // reached, and a removed device completes its fences.
+                    fence->SetEventOnCompletion(1, nullptr);
+                }
+                void* mapped = nullptr;
+                const D3D12_RANGE read_range{0, static_cast<SIZE_T>(total)};
+                const HRESULT map_hr = readback->Map(0, &read_range, &mapped);
+                mapped_ok = SUCCEEDED(map_hr) && mapped != nullptr;
+                if (TraceEnabled()) {
+                    std::cerr << "[Blackwall][d3d12_xs] ReadBackTexture map=0x" << std::hex
+                              << static_cast<uint32_t>(map_hr) << std::dec << "\n";
+                }
+                if (mapped_ok) {
+                    // The host's rows are retiled into the console's layout, in
+                    // the same copy of the memory the title writes into, so that
+                    // a CPU read through that address sees what the GPU wrote.
+                    blackwall::gpu::xg::CopyRowsIntoSubresource(
+                        mem.layout, mem.base, mip, slice, 0, rows,
+                        static_cast<const uint8_t*>(mapped) + fp.Offset,
+                        fp.Footprint.RowPitch);
+                    const D3D12_RANGE no_write{0, 0};
+                    readback->Unmap(0, &no_write);
+                    // Both sides hold the same bytes now, so the pages the watch
+                    // still reports are not a write the GPU is missing.
+                    std::vector<blackwall::gpu::DirtyRange> stale;
+                    mem.watch->TakeDirtyRanges(stale);
+                    g_texture_readbacks.fetch_add(1, std::memory_order_relaxed);
+                    g_texture_readback_subresources.fetch_add(1, std::memory_order_relaxed);
+                }
+                queue->Release();
+            }
+        }
+    }
+    if (fence) fence->Release();
+    if (list) list->Release();
+    if (alloc) alloc->Release();
+    if (readback) readback->Release();
+    device->Release();
+    if (!ready || !mapped_ok) {
+        return -1;
+    }
+    // The rows are handed out in the console's own order, which is the order a
+    // CPU read of the same bytes would see.
+    return blackwall::gpu::xg::CopyRowsFromSubresource(mem.layout, mem.base, mip, slice, 0, rows,
+                                                      out_rows, row_pitch)
+               ? 0
+               : -1;
+#else
+    (void)guest_va;
+    (void)mip;
+    (void)slice;
+    (void)out_rows;
+    (void)row_pitch;
+    return -1;
+#endif
 }
 
 int32_t D3D12XboxClampIndirectArguments(uint32_t kind,
