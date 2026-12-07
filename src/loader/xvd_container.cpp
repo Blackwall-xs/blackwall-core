@@ -284,6 +284,38 @@ Status XvdContainer::ReadUserData(
     return Status::Ok();
 }
 
+Status XvdContainer::ReadUserDataStreamed(
+    uint64_t offset,
+    uint64_t size,
+    std::vector<uint8_t>& out_data) const {
+    if (!header_.valid) {
+        return Status::Error(StatusCode::InvalidArgument, "XVD container is not open");
+    }
+    if (offset > header_.user_data_length || size > header_.user_data_length - offset) {
+        return Status::Error(StatusCode::InvalidArgument, "XVD read out of user-data bounds");
+    }
+
+    out_data.resize(static_cast<size_t>(size));
+    if (size == 0) {
+        return Status::Ok();
+    }
+
+    // The reader the tracker faults pages through: one page of the user-data
+    // region, decrypted when the image is, and short at the end of it so the
+    // read-ahead there knows to stop.
+    const io::StreamingPageFaultTracker::PageReader reader =
+        [this](uint64_t page_offset, uint64_t page_size, std::vector<uint8_t>& out) -> Status {
+        if (page_offset >= header_.user_data_length) {
+            out.clear();
+            return Status::Ok();
+        }
+        const uint64_t length = std::min<uint64_t>(page_size, header_.user_data_length - page_offset);
+        return ReadUserData(page_offset, length, out);
+    };
+
+    return streaming_pages_.Read(reader, offset, size, &out_data, nullptr);
+}
+
 std::vector<uint8_t> XvdContainer::BuildSyntheticXvd(
     const std::vector<uint8_t>& user_data,
     uint32_t content_type,

@@ -575,10 +575,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             short_name="DStor",
             category="Storage",
             implemented=ds_cnt + (1 if (ROOT / "src/loader/xvd_container.cpp").exists() else 0),
-            target=max(28, ds_cnt + 1),
+            target=max(ds_cnt + 1, 28),
             notes=(
                 f"{ds_cnt} DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), "
-                "multi-lane rANS BCPack (BC1-BC7) & SXCR (no byte-exact real BCPack stream is checked in yet)"
+                "full rANS BCPack with byte-exact BC1-BC7 vectors, demand-paged streaming page-fault tracking "
+                "(SXCR and GDeflate framing remain the shim's own, not the console's)"
             ),
         ),
         Subsystem(

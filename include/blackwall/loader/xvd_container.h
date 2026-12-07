@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/io/streaming_pagefault.h"
 
 namespace blackwall {
 
@@ -59,6 +60,16 @@ public:
     // Reads bytes from the user-data region of the XVD (decrypting if CIK is set).
     Status ReadUserData(uint64_t offset, uint64_t size, std::vector<uint8_t>& out_data) const;
 
+    // Reads the same region the way a streaming title does: the 4 KiB pages a
+    // range touches are faulted in on demand, kept resident inside the
+    // tracker's budget and counted.  Pages that are still resident are served
+    // without touching the image again.
+    Status ReadUserDataStreamed(uint64_t offset, uint64_t size, std::vector<uint8_t>& out_data) const;
+
+    // The demand-paged view of this container, and its counters.
+    const io::StreamingPageFaultTracker& StreamingPages() const { return streaming_pages_; }
+    io::StreamingPageFaultTracker& StreamingPages() { return streaming_pages_; }
+
     // Builds an unencrypted synthetic XVD image in memory for autonomous testing.
     static std::vector<uint8_t> BuildSyntheticXvd(
         const std::vector<uint8_t>& user_data,
@@ -82,6 +93,11 @@ private:
     bool has_content_key_ = false;
     std::array<uint8_t, 16> content_key_{};
     XvdHeaderInfo header_{};
+    // The resident page set of the demand-paged read path.  Mutable so the
+    // streaming read can stay const like the plain one: the pages it brings
+    // in and the counters it moves are the container's own cache, not part of
+    // the image it parses.
+    mutable io::StreamingPageFaultTracker streaming_pages_{};
 };
 
 }  // namespace blackwall
