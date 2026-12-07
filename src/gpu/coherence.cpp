@@ -592,4 +592,186 @@ Status ClampIndirectArguments(
     return Status::Ok();
 }
 
+// ---------------------------------------------------------------------------
+// The clamping of the indirect arguments the GPU writes
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The bytes one argument of a signature takes at its place in the record,
+// before the variable-width `kConstant` argument is counted. Zero is a kind the
+// signature cannot name, which `PlanIndirectClamp` refuses.
+uint32_t FixedArgumentBytes(IndirectArgument type) {
+    switch (type) {
+        case IndirectArgument::kDraw: return 16u;
+        case IndirectArgument::kDrawIndexed: return 20u;
+        case IndirectArgument::kDispatch: return 12u;
+        case IndirectArgument::kDispatchMesh: return 12u;
+        case IndirectArgument::kVertexBufferView: return 16u;
+        case IndirectArgument::kIndexBufferView: return 4u;
+        case IndirectArgument::kConstantBufferView: return 8u;
+        case IndirectArgument::kShaderResourceView: return 8u;
+        case IndirectArgument::kUnorderedAccessView: return 8u;
+        case IndirectArgument::kConstant: return 0u;
+    }
+    return 0u;
+}
+
+}  // namespace
+
+Status PlanIndirectClamp(
+    uint32_t kind,
+    uint32_t stride,
+    uint32_t commands,
+    const IndirectArgumentDesc* descs,
+    size_t desc_count,
+    const IndirectClampLimits& limits,
+    IndirectClampPlan& out) {
+    out = IndirectClampPlan{};
+    if (kind > 2u) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "An indirect command is a draw, a dispatch or a mesh dispatch");
+    }
+    if (stride == 0 || (stride % 4u) != 0u) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "An argument record is a whole number of dwords");
+    }
+    if (commands == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A clamping pass needs at least one command");
+    }
+    if (!descs || desc_count == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A command signature names its arguments");
+    }
+    // The bytes the record set occupies. The product is taken in 64 bits so a
+    // count near the top of the range cannot wrap it, and the caller compares it
+    // with the buffer it named.
+    const uint64_t argument_bytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(commands);
+    if (argument_bytes / stride != commands) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "The argument records do not fit a 64-bit size");
+    }
+
+    IndirectClampPlan plan;
+    plan.kind = kind;
+    plan.stride = stride;
+    plan.commands = commands;
+    plan.argument_bytes = argument_bytes;
+
+    // The walk over the signature's arguments, in the signature's own order, so
+    // every count sits where the title put it and nothing else is touched.
+    uint64_t cursor = 0;
+    bool saw_command = false;
+    for (size_t i = 0; i < desc_count; ++i) {
+        const IndirectArgumentDesc& desc = descs[i];
+        uint64_t bytes = 0;
+        if (desc.type == IndirectArgument::kConstant) {
+            if (desc.constant_dwords == 0) {
+                return Status::Error(StatusCode::InvalidArgument,
+                                     "A constant argument carries at least one dword");
+            }
+            bytes = static_cast<uint64_t>(desc.constant_dwords) * 4ull;
+        } else {
+            bytes = FixedArgumentBytes(desc.type);
+            if (bytes == 0) {
+                return Status::Error(StatusCode::InvalidArgument,
+                                     "A command signature names a known argument kind");
+            }
+        }
+        if (cursor + bytes > stride) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "A signature's arguments run past the stride of its record");
+        }
+        const uint32_t at = static_cast<uint32_t>(cursor / 4ull);
+
+        // The words of this argument that are counts, and what each of those is
+        // held to. A bound of zero is no bound, so the word is left alone.
+        const auto add_site = [&](uint32_t offset_dwords, uint32_t limit) -> Status {
+            if (limit == 0) {
+                // No bound: the word is one the title's shader owns entirely.
+                return Status::Ok();
+            }
+            if (plan.site_count >= kIndirectClampSiteCount) {
+                return Status::Error(
+                    StatusCode::InvalidArgument,
+                    "A record holds more clamped words than one pass serves");
+            }
+            plan.sites[plan.site_count].offset_dwords = offset_dwords;
+            plan.sites[plan.site_count].limit = limit;
+            ++plan.site_count;
+            return Status::Ok();
+        };
+        switch (desc.type) {
+            case IndirectArgument::kDraw:
+                if (kind != 0u) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "A draw record stands in a dispatch signature");
+                }
+                saw_command = true;
+                if (auto st = add_site(at + 0u, limits.max_vertex_count); !st.ok()) return st;
+                if (auto st = add_site(at + 1u, limits.max_instance_count); !st.ok()) return st;
+                break;
+            case IndirectArgument::kDrawIndexed:
+                if (kind != 0u) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "An indexed draw stands in a dispatch signature");
+                }
+                saw_command = true;
+                if (auto st = add_site(at + 0u, limits.max_index_count); !st.ok()) return st;
+                if (auto st = add_site(at + 1u, limits.max_instance_count); !st.ok()) return st;
+                break;
+            case IndirectArgument::kDispatch:
+            case IndirectArgument::kDispatchMesh:
+                if (kind == 0u) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "A dispatch record stands in a draw signature");
+                }
+                if ((desc.type == IndirectArgument::kDispatchMesh) != (kind == 2u)) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "A mesh signature and its record disagree");
+                }
+                saw_command = true;
+                for (uint32_t k = 0; k < 3u; ++k) {
+                    if (auto st = add_site(at + k, limits.max_group_count); !st.ok()) return st;
+                }
+                break;
+            default:
+                // A buffer view, a descriptor or a block of constants: no count
+                // of the record's own, so nothing here is bounded.
+                break;
+        }
+        cursor += bytes;
+    }
+    if (!saw_command) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A command signature runs a draw or a dispatch");
+    }
+    out = plan;
+    return Status::Ok();
+}
+
+Status PlanIndirectCountClamp(uint32_t max_count, IndirectCountClampPlan& out) {
+    out = IndirectCountClampPlan{};
+    if (max_count == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A call that may run no command needs no count clamp");
+    }
+    out.limit = max_count;
+    out.clamps = true;
+    return Status::Ok();
+}
+
+IndirectClampDispatches PlanIndirectClampDispatches(uint32_t records) {
+    IndirectClampDispatches plan{};
+    if (records == 0) return plan;
+    constexpr uint64_t kGroup = kIndirectClampThreadsPerGroup;
+    constexpr uint64_t kLimit = kIndirectClampMaxGroups;
+    const uint64_t groups = (static_cast<uint64_t>(records) + kGroup - 1ull) / kGroup;
+    plan.dispatches = static_cast<uint32_t>((groups + kLimit - 1ull) / kLimit);
+    plan.thread_groups = static_cast<uint32_t>((std::min)(groups, kLimit));
+    plan.records_per_dispatch = plan.thread_groups * kIndirectClampThreadsPerGroup;
+    return plan;
+}
+
 }  // namespace blackwall::gpu

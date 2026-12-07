@@ -485,6 +485,35 @@ BLACKWALL_D3D12_API int32_t D3D12XboxClampIndirectArguments(
     const uint64_t* buffer_sizes,
     uint32_t buffer_count);
 
+// The clamping of an indirect call's arguments, as the runner carried it out.
+//
+// A record set the CPU can read is bounded where it lies, before the host reads
+// it. A record set a compute shader wrote lives in a heap the CPU cannot map, so
+// the bounds are applied by a dispatch of the runner's own: the set is copied
+// into a DEFAULT-heap scratch, the dispatch rewrites the words that are counts,
+// and the clamped copy is what `ExecuteIndirect` is given. The counters say which
+// of the two paths a run took, so a pass that silently never ran cannot look like
+// one that did.
+typedef struct D3D12XBOX_INDIRECT_CLAMP_STATS {
+    // Calls whose arguments were bounded where they lay, by the CPU.
+    uint64_t CpuClamped;
+    // Calls whose arguments were bounded by a dispatch, and the dispatches and
+    // command records those passes carried.
+    uint64_t GpuClamped;
+    uint64_t GpuDispatches;
+    uint64_t GpuRecords;
+    // Calls whose count buffer was bounded by a dispatch.
+    uint64_t CountClamped;
+    // Calls forwarded unbounded: a record set the runner could not bound at all.
+    uint64_t Forwarded;
+    // Passes that were attempted and could not be recorded, with the reason on
+    // the runner's trace.
+    uint64_t GpuFailures;
+} D3D12XBOX_INDIRECT_CLAMP_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetIndirectClampStats(
+    D3D12XBOX_INDIRECT_CLAMP_STATS* out_stats);
+
 // ---------------------------------------------------------------------------
 // Milestone 6: Shader Inspection, Root Signatures, Descriptor Heaps & PSOs
 // ---------------------------------------------------------------------------
