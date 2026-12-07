@@ -168,8 +168,22 @@ void TestBarrierScopes() {
                blackwall::gpu::vk::kPipelineStageTransferBit);
     SX_REQUIRE((blackwall::gpu::bridge::TranslateBarrierSync(BarrierSync::kPixelShading) &
                 blackwall::gpu::vk::kPipelineStageFragmentShaderBit) != 0u);
-    SX_REQUIRE((blackwall::gpu::bridge::TranslateBarrierSync(BarrierSync::kMeshShading) &
-                blackwall::gpu::vk::kPipelineStageMeshShaderBitExt) != 0u);
+    // The mesh scope is the extension's two pipeline stages, checked against
+    // the values the specification publishes rather than through the header's
+    // names alone: the two names used to hold the shader-stage values (0x40 and
+    // 0x80), and a runtime check that read the constant back could not see it.
+    static_assert(blackwall::gpu::vk::kPipelineStageTaskShaderBitExt == 0x00080000u,
+                  "the task stage is VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT");
+    static_assert(blackwall::gpu::vk::kPipelineStageMeshShaderBitExt == 0x00100000u,
+                  "the mesh stage is VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT");
+    const uint32_t mesh_scope =
+        blackwall::gpu::bridge::TranslateBarrierSync(BarrierSync::kMeshShading);
+    SX_REQUIRE((mesh_scope & 0x00080000u) != 0u);  // VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT
+    SX_REQUIRE((mesh_scope & 0x00100000u) != 0u);  // VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT
+    // And it is not the geometry or the fragment stage, which is where the
+    // shader-stage values landed it.
+    SX_REQUIRE((mesh_scope & 0x00000040u) == 0u);
+    SX_REQUIRE((mesh_scope & 0x00000080u) == 0u);
 
     // The access masks, with the one console access that means "no access" the
     // only one that is allowed to be empty.

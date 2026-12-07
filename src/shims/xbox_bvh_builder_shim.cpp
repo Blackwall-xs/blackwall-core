@@ -801,8 +801,18 @@ D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS HostBuildFlags(uint32_t flag
     return static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS>(f);
 }
 
-// Builds one structure of the title's.
-bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
+// Records one structure of the title's on the context's command list. It does
+// not submit: a batch of builds shares one submission, and the single entries
+// submit right behind the one structure they recorded.
+//
+// The buffers the recorded commands read (the uploaded geometry of a geometry
+// the CPU could read, the instances of a top level) are pushed onto `keep_alive`
+// instead of being released here: a command list that has not been submitted yet
+// still reads them, and releasing one before the queue is done with it is what
+// makes the device remove itself. The caller releases them once the submission
+// it made has completed.
+bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
+               std::vector<ID3D12Resource*>* keep_alive) {
     ID3D12Device5* device = ctx.device();
     if (!device) {
         return false;
@@ -945,6 +955,8 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
             }
             if (upload.vertex) {
                 tris.VertexBuffer.StartAddress = upload.vertex->GetGPUVirtualAddress();
+                keep_alive->push_back(upload.vertex);
+                upload.vertex = nullptr;
             }
             if (upload.index) {
                 tris.IndexBuffer = upload.index->GetGPUVirtualAddress();
@@ -954,6 +966,8 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
                 if (upload.index_format != DXGI_FORMAT_UNKNOWN) {
                     tris.IndexFormat = upload.index_format;
                 }
+                keep_alive->push_back(upload.index);
+                upload.index = nullptr;
             }
             geometry.Triangles = tris;
             bvh_gpu::RecordGeometry(static_cast<uint32_t>(tris.IndexFormat), count_vertices,
@@ -1004,13 +1018,264 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     barrier.UAV.pResource = host.result;
     ctx.list()->ResourceBarrier(1, &barrier);
-
-    const bool ok = ctx.Submit();
-    host.built = ok;
     if (instance_buffer) {
-        instance_buffer->Release();
+        keep_alive->push_back(instance_buffer);
+    }
+    return true;
+}
+
+// Records and submits one structure of the title's.
+bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
+    std::vector<ID3D12Resource*> keep_alive;
+    if (!RecordOne(ctx, desc, rehydrate, &keep_alive)) {
+        return false;
+    }
+    const auto it = ctx.structures().find(desc.dest_va);
+    const bool ok = ctx.Submit();
+    if (it != ctx.structures().end()) {
+        it->second.built = ok;
+    }
+    // The queue is done with the buffers the recording read.
+    for (ID3D12Resource* resource : keep_alive) {
+        resource->Release();
     }
     return ok;
+}
+
+// Records a whole batch of structures and submits them once.
+//
+// The console's builder hands a title's whole batch to one command list before
+// it is submitted to the queue, and that is what a batched build is: the
+// geometry dispatches of every structure and the structure builds themselves
+// all land on one list, and the queue sees a single submission. A per-structure
+// submission (`BuildOne`) is kept for the single entry points, where there is
+// only one structure to record.
+//
+// A structure that cannot be recorded (geometry the CPU cannot read and no
+// resource recorded for it, an instance list by pointer, a size the device
+// reports as zero) is skipped and does not fail the rest of the batch, which is
+// what the console's builder does with a batch that holds one bad entry.
+bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, bool rehydrate) {
+    if (descs == nullptr || count == 0) {
+        return false;
+    }
+    std::vector<uint64_t> recorded;
+    std::vector<ID3D12Resource*> keep_alive;
+    recorded.reserve(count);
+    keep_alive.reserve(static_cast<size_t>(count) * 4u);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (RecordOne(ctx, descs[i], rehydrate, &keep_alive)) {
+            recorded.push_back(descs[i].dest_va);
+        }
+    }
+    if (recorded.empty()) {
+        for (ID3D12Resource* resource : keep_alive) {
+            resource->Release();
+        }
+        return false;
+    }
+    const bool ok = ctx.Submit();
+    for (const uint64_t va : recorded) {
+        const auto it = ctx.structures().find(va);
+        if (it != ctx.structures().end()) {
+            it->second.built = ok;
+        }
+    }
+    for (ID3D12Resource* resource : keep_alive) {
+        resource->Release();
+    }
+    return ok;
+}
+
+// Reads `bytes` of a DEFAULT-heap buffer that holds UAV work back to the host.
+std::vector<uint8_t> ReadBack(DxrContext& ctx, ID3D12Resource* source, uint64_t bytes);
+
+// The bytes a serialized structure takes, as the device reports it through the
+// SERIALIZATION postbuild info. A structure that was not built has no size.
+bool SerializedSize(DxrContext& ctx, ID3D12Resource* result, uint64_t* out_size) {
+    ID3D12Device5* device = ctx.device();
+    if (device == nullptr || result == nullptr || out_size == nullptr) {
+        return false;
+    }
+    const uint64_t info_bytes =
+        sizeof(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION_DESC);
+    ID3D12Resource* info = MakeBuffer(device, (info_bytes + 255ull) & ~255ull,
+                                       D3D12_HEAP_TYPE_DEFAULT,
+                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (info == nullptr) {
+        return false;
+    }
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC desc{};
+    desc.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION;
+    desc.DestBuffer = info->GetGPUVirtualAddress();
+    const UINT64 structure = result->GetGPUVirtualAddress();
+    ctx.list()->EmitRaytracingAccelerationStructurePostbuildInfo(&desc, 1, &structure);
+    const bool submitted = ctx.Submit();
+    std::vector<uint8_t> bytes;
+    uint64_t size = 0;
+    if (submitted) {
+        // The info was written as a UAV, so it is transitioned to a copy source
+        // before it is read back.
+        bytes = ReadBack(ctx, info, info_bytes);
+        if (bytes.size() >= sizeof(size)) {
+            std::memcpy(&size, bytes.data(), sizeof(size));
+        }
+    }
+    info->Release();
+    if (size == 0) {
+        return false;
+    }
+    *out_size = size;
+    return true;
+}
+
+// Reads `bytes` of a DEFAULT-heap buffer back to the host. The buffer is left in
+// COPY_SOURCE, which is the state a readback leaves it in.
+std::vector<uint8_t> ReadBack(DxrContext& ctx, ID3D12Resource* source, uint64_t bytes) {
+    std::vector<uint8_t> out;
+    ID3D12Device5* device = ctx.device();
+    if (device == nullptr || source == nullptr || bytes == 0) {
+        return out;
+    }
+    ID3D12Resource* readback =
+        MakeBuffer(device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_FLAG_NONE);
+    if (readback == nullptr) {
+        return out;
+    }
+    D3D12_RESOURCE_BARRIER to_source{};
+    to_source.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_source.Transition.pResource = source;
+    to_source.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_source.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    to_source.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    ctx.list()->ResourceBarrier(1, &to_source);
+    ctx.list()->CopyBufferRegion(readback, 0, source, 0, bytes);
+    if (ctx.Submit()) {
+        void* mapped = nullptr;
+        const D3D12_RANGE read_range{0, static_cast<SIZE_T>(bytes)};
+        if (SUCCEEDED(readback->Map(0, &read_range, &mapped)) && mapped != nullptr) {
+            const auto* first = static_cast<const uint8_t*>(mapped);
+            out.assign(first, first + bytes);
+            const D3D12_RANGE written{0, 0};
+            readback->Unmap(0, &written);
+        }
+    }
+    readback->Release();
+    return out;
+}
+
+// Serializes a built structure into the caller's memory. The bytes are the
+// console's serialized structure, which is what `SerializeRaytracingAccelerationStructureX`
+// writes and `RehydrateRaytracingAccelerationStructureFromBlobX` reads back: the
+// round trip a title takes over a save, and the one a rehydration is.
+bool SerializeStructure(DxrContext& ctx, uint64_t guest_va, void* blob, uint64_t blob_size,
+                        uint64_t* out_size) {
+    ID3D12Device5* device = ctx.device();
+    if (device == nullptr || out_size == nullptr) {
+        return false;
+    }
+    const auto it = ctx.structures().find(guest_va);
+    if (it == ctx.structures().end() || it->second.result == nullptr || !it->second.built) {
+        return false;
+    }
+    uint64_t serialized_bytes = 0;
+    if (!SerializedSize(ctx, it->second.result, &serialized_bytes)) {
+        return false;
+    }
+    *out_size = serialized_bytes;
+    if (blob == nullptr || blob_size < serialized_bytes) {
+        // The size alone is an answer: a caller asks for it before it has a
+        // buffer big enough to hold the bytes.
+        return true;
+    }
+    // The serialized form is written as a UAV, into a buffer of the size the
+    // structure itself takes.
+    ID3D12Resource* serial = MakeBuffer(device, it->second.result_size, D3D12_HEAP_TYPE_DEFAULT,
+                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (serial == nullptr) {
+        return false;
+    }
+    ctx.list()->CopyRaytracingAccelerationStructure(
+        serial->GetGPUVirtualAddress(), it->second.result->GetGPUVirtualAddress(),
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE);
+    D3D12_RESOURCE_BARRIER uav{};
+    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav.UAV.pResource = serial;
+    ctx.list()->ResourceBarrier(1, &uav);
+    const std::vector<uint8_t> bytes = ReadBack(ctx, serial, serialized_bytes);
+    serial->Release();
+    if (bytes.size() != serialized_bytes) {
+        return false;
+    }
+    std::memcpy(blob, bytes.data(), static_cast<size_t>(serialized_bytes));
+    return true;
+}
+
+// Rehydrates a structure from serialized bytes, which are uploaded and turned
+// back into a structure with the device's own DESERIALIZE copy: the structure
+// the bytes were written from answers again, without the geometry being built a
+// second time.
+bool RehydrateFromBlob(DxrContext& ctx, uint64_t guest_va, const void* blob, uint64_t blob_size,
+                       uint64_t result_bytes) {
+    ID3D12Device5* device = ctx.device();
+    if (device == nullptr || blob == nullptr || blob_size == 0 || result_bytes == 0) {
+        return false;
+    }
+    ID3D12Resource* upload = MakeBuffer(device, blob_size, D3D12_HEAP_TYPE_UPLOAD,
+                                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                                        D3D12_RESOURCE_FLAG_NONE);
+    if (upload == nullptr) {
+        return false;
+    }
+    void* mapped = nullptr;
+    const D3D12_RANGE read_range{0, static_cast<SIZE_T>(blob_size)};
+    if (FAILED(upload->Map(0, &read_range, &mapped)) || mapped == nullptr) {
+        upload->Release();
+        return false;
+    }
+    std::memcpy(mapped, blob, static_cast<size_t>(blob_size));
+    const D3D12_RANGE not_written{0, 0};
+    upload->Unmap(0, &not_written);
+
+    HostAs& host = ctx.structures()[guest_va];
+    host.guest_va = guest_va;
+    const uint64_t size = (result_bytes + 255ull) & ~255ull;
+    if (host.result == nullptr || host.result_size < size) {
+        if (host.result) host.result->Release();
+        host.result = MakeBuffer(device, size, D3D12_HEAP_TYPE_DEFAULT,
+                                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        host.result_size = size;
+    }
+    if (host.result == nullptr) {
+        upload->Release();
+        return false;
+    }
+    ctx.list()->CopyRaytracingAccelerationStructure(
+        host.result->GetGPUVirtualAddress(), upload->GetGPUVirtualAddress(),
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE);
+    D3D12_RESOURCE_BARRIER uav{};
+    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav.UAV.pResource = host.result;
+    ctx.list()->ResourceBarrier(1, &uav);
+    const bool ok = ctx.Submit();
+    host.built = ok;
+    upload->Release();
+    return ok;
+}
+
+// Drops a structure the builder kept for the title: the resources go with it,
+// which is what the console's builder does when a title frees an address.
+bool DiscardStructure(DxrContext& ctx, uint64_t guest_va) {
+    const auto it = ctx.structures().find(guest_va);
+    if (it == ctx.structures().end()) {
+        return false;
+    }
+    ctx.structures().erase(it);
+    return true;
 }
 
 // The prebuild answer of the console's inputs.
@@ -1161,6 +1426,11 @@ void BwXboxBvhBuildBatched2X(
         return;
     }
     const auto* list = reinterpret_cast<const XbBatchedBuildDesc2*>(descs);
+    // The batch is recorded on one command list and submitted once, so a title
+    // that hands its whole frame's batch over pays for one submission and not
+    // one per structure.
+    std::vector<XbBuildDesc> batch;
+    batch.reserve(num_descs);
     for (uint32_t i = 0; i < num_descs; ++i) {
         const XbBatchedBuildDesc2& entry = list[i];
         // A top level of instances by pointer is not built: the remap
@@ -1169,13 +1439,117 @@ void BwXboxBvhBuildBatched2X(
         if (entry.desc.inputs.kind == 0 && entry.desc.inputs.descs_layout != 0) {
             continue;
         }
-        BuildOne(Ctx(), entry.desc, false);
+        batch.push_back(entry.desc);
     }
+    if (batch.empty()) {
+        return;
+    }
+    BuildBatched(Ctx(), batch.data(), static_cast<uint32_t>(batch.size()), false);
 #else
     (void)self;
     (void)num_descs;
     (void)descs;
 #endif
+}
+
+void BwXboxBvhBuildBatchedX(
+    XboxBvhObject* self,
+    void* /*cmd_list*/,
+    uint32_t num_descs,
+    const void* descs) {
+#if defined(_WIN32)
+    if (!self || !descs || num_descs == 0) {
+        return;
+    }
+    if (!Ctx().Ensure(self->device)) {
+        return;
+    }
+    // The descriptors are the host's own (a `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`
+    // has the console's layout), and the whole batch is one submission.
+    BuildBatched(Ctx(), reinterpret_cast<const XbBuildDesc*>(descs), num_descs, false);
+#else
+    (void)self;
+    (void)num_descs;
+    (void)descs;
+#endif
+}
+
+int32_t BwXboxBvhSerializeX(
+    XboxBvhObject* self,
+    uint64_t structure_va,
+    void* blob,
+    uint64_t blob_size,
+    uint64_t* out_size) {
+    if (structure_va == 0 || !out_size) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+    *out_size = 0;
+#if defined(_WIN32)
+    if (!self) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+    if (!Ctx().Ensure(self->device)) {
+        return static_cast<int32_t>(0x80004005u);  // E_FAIL
+    }
+    // A null buffer, or one smaller than the structure serializes to, asks for
+    // the size and writes nothing.
+    if (!SerializeStructure(Ctx(), structure_va, blob, blob_size, out_size)) {
+        return static_cast<int32_t>(0x80004005u);  // E_FAIL
+    }
+#else
+    (void)self;
+    (void)blob;
+    (void)blob_size;
+#endif
+    return 0;  // S_OK
+}
+
+int32_t BwXboxBvhRehydrateFromBlobX(
+    XboxBvhObject* self,
+    uint64_t dest_va,
+    const void* blob,
+    uint64_t blob_size,
+    uint64_t result_bytes) {
+    if (dest_va == 0 || blob == nullptr || blob_size == 0 || result_bytes == 0) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+#if defined(_WIN32)
+    if (!self) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+    if (!Ctx().Ensure(self->device)) {
+        return static_cast<int32_t>(0x80004005u);  // E_FAIL
+    }
+    if (!RehydrateFromBlob(Ctx(), dest_va, blob, blob_size, result_bytes)) {
+        return static_cast<int32_t>(0x80004005u);  // E_FAIL
+    }
+#else
+    (void)self;
+#endif
+    return 0;  // S_OK
+}
+
+int32_t BwXboxBvhDiscardX(
+    XboxBvhObject* self,
+    uint64_t structure_va) {
+    if (structure_va == 0) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+#if defined(_WIN32)
+    if (!self) {
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+    if (!Ctx().Ensure(self->device)) {
+        return static_cast<int32_t>(0x80004005u);  // E_FAIL
+    }
+    if (!DiscardStructure(Ctx(), structure_va)) {
+        // The address names no structure this builder kept.
+        return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    }
+#else
+    (void)self;
+#endif
+    return 0;  // S_OK
 }
 
 void BwXboxBvhCopyAs(
@@ -1233,9 +1607,9 @@ int32_t BwXboxBvhRehydrateBatched2X(
         return static_cast<int32_t>(0x80004005u);  // E_FAIL
     }
     const auto* list = reinterpret_cast<const XbBuildDesc*>(descs);
-    for (uint32_t i = 0; i < num_descs; ++i) {
-        BuildOne(Ctx(), list[i], true);
-    }
+    // One submission for the whole batch of rehydrations, as for a batch of
+    // builds.
+    BuildBatched(Ctx(), list, num_descs, true);
 #else
     (void)num_descs;
     (void)descs;
