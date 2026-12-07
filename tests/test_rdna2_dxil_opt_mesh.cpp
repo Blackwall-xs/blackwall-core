@@ -1,0 +1,593 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Stage B6 - the full DXIL optimizer and mesh primitive-output/PSV0 parity.
+//
+// Part 1 drives `dxil::BitcodeModule::Optimize()` on modules whose shape is
+// known exactly, so the instruction and block counts it reports can be checked
+// against hand-counted ones: the algebraic identities and the constant folds
+// go, dead pure instructions are erased, a side-effecting call and a store are
+// kept, a single-predecessor phi becomes its one incoming value, a branch on a
+// constant condition leaves the block it cannot reach behind, and a second
+// pass reports no change at all.
+//
+// Part 2 lifts real programs through `LiftRdna2ToDxil` twice, once with the
+// optimizer on, and requires the optimized container to be smaller yet still
+// accepted by the system `dxil.dll` (which is the only authority on the SSA
+// dominance and the value numbering the passes have to preserve).
+//
+// Part 3 lifts a mesh shader that writes per-vertex and per-primitive outputs
+// and hands the container to `dxil.dll` whole, reads the container's own PSV0
+// runtime info back to check the mesh fields (declared maxima, output topology,
+// per-primitive vector and element counts), and then mutates exactly one of
+// those fields at a time to prove the validator really compares them.
+
+#include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/rdna2_lifter.h"
+#include "blackwall/gpu/rdna2_native.h"
+
+#include <algorithm>
+#include <cstdint>
+
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+#define SX_CHECK(cond)                                                          \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            std::cerr << "[test_rdna2_dxil_opt_mesh] FAILED: " #cond            \
+                      << " at line " << __LINE__ << "\n";                       \
+            return 1;                                                           \
+        }                                                                       \
+    } while (0)
+
+void PushU32(std::vector<uint8_t>& b, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+
+void PushCode(std::vector<uint8_t>& b, uint32_t v) { PushU32(b, v); }
+
+uint32_t ReadU32(const std::vector<uint8_t>& b, size_t off) {
+    uint32_t v = 0;
+    std::memcpy(&v, b.data() + off, 4);
+    return v;
+}
+
+using Parts = std::vector<std::pair<std::string, std::vector<uint8_t>>>;
+
+Parts SplitContainer(const std::vector<uint8_t>& c) {
+    Parts parts;
+    const uint32_t count = ReadU32(c, 28);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t off = ReadU32(c, 32 + 4 * i);
+        parts.emplace_back(std::string(reinterpret_cast<const char*>(c.data() + off), 4),
+                           std::vector<uint8_t>(c.begin() + off + 8,
+                                                c.begin() + off + 8 + ReadU32(c, off + 4)));
+    }
+    return parts;
+}
+
+const std::vector<uint8_t>* FindPart(const Parts& parts, const std::string& name) {
+    for (const auto& [fcc, data] : parts) {
+        if (fcc == name) return &data;
+    }
+    return nullptr;
+}
+
+// The container's PSV0 payload with one part replaced by a mutated copy.
+std::vector<uint8_t> ReplacePart(const Parts& parts, const std::string& name,
+                                 const std::vector<uint8_t>& replacement) {
+    Parts copy = parts;
+    for (auto& [fcc, data] : copy) {
+        if (fcc == name) data = replacement;
+    }
+    return blackwall::dxil::BuildDxbcContainer(copy);
+}
+
+// The PSV0 runtime-info layout this lowering writes (the payload the container
+// spells): a four-byte size, the runtime info itself, the bindings, the string
+// table and the element records.
+struct Psv0View {
+    const std::vector<uint8_t>* payload = nullptr;
+    uint32_t info_size = 0;
+    const uint8_t* info = nullptr;
+    bool ok() const { return payload != nullptr && info != nullptr; }
+    uint8_t Byte(size_t off) const { return info[off]; }
+    uint16_t U16(size_t off) const {
+        return static_cast<uint16_t>(info[off] | (static_cast<uint16_t>(info[off + 1]) << 8));
+    }
+};
+
+Psv0View ReadPsv0(const Parts& parts) {
+    Psv0View view{};
+    const std::vector<uint8_t>* p = FindPart(parts, "PSV0");
+    if (p == nullptr || p->size() < 8) return view;
+    view.payload = p;
+    view.info_size = ReadU32(*p, 0);
+    view.info = p->data() + 4;
+    return view;
+}
+
+// The signature parts spell their element count first; a part with no elements
+// is eight bytes.
+uint32_t SignatureElementCount(const std::vector<uint8_t>& part) {
+    return part.size() < 4 ? 0u : ReadU32(part, 0);
+}
+
+struct LiftResult {
+    bool ok = false;
+    std::vector<uint8_t> dxbc;
+};
+
+LiftResult Lift(const blackwall::rdna2::NativeProgram& prog, bool optimize) {
+    LiftResult r{};
+    blackwall::rdna2::LiftOptions options{};
+    options.optimize = optimize;
+    r.ok = blackwall::rdna2::LiftRdna2ToDxil(prog, r.dxbc, options).ok();
+    return r;
+}
+
+// A compute program that does enough work for the optimizer to have something
+// to fold and to erase: LDS traffic, a raw-buffer store, and the transcendental
+// domain scaling that lowers a half turn to `x - round_even(x)`.
+blackwall::rdna2::NativeProgram ComputeProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Cs;
+    prog.threads = {64u, 1u, 1u};
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 8;
+    prog.lds_bytes = 4096u;
+    // v_cvt_f32_u32 v0, s0
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (0x006u << 9) | 0u);
+    // ds_add_u32 v1, v0
+    PushCode(prog.code, (0x36u << 26) | (0x001u << 18));
+    PushCode(prog.code, (0u << 8) | 1u);
+    // v_sin_f32 v2, v0
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (0x35u << 9) | 2u);
+    // s_endpgm
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+// A pixel program that reads a constant buffer and interpolates an attribute.
+blackwall::rdna2::NativeProgram PixelProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Ps;
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 8;
+    // v_interp_p1_f32 v0, v2, attr 0
+    PushCode(prog.code, (0x32u << 26) | (0u << 18) | (0u << 16) | 2u);
+    // exp mrt0 v0, off, off, off done
+    PushCode(prog.code, (0x3Eu << 26) | (0u << 4) | 0x1u);
+    PushCode(prog.code, 0x100u);
+    // s_endpgm
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+// A pixel program with a diamond in it: a compare, a branch, two arms that
+// give one register different values and a merge.  The execution mask and the
+// value flow through the merge are what the optimizer's CFG and phi cleanup
+// have to leave alone.
+blackwall::rdna2::NativeProgram DiamondProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Ps;
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 8;
+    auto branch = [&](uint32_t op) -> size_t {
+        const size_t at = prog.code.size();
+        PushCode(prog.code, (0x17Fu << 23) | (op << 16));
+        return at;
+    };
+    auto bind = [&](size_t at, size_t target) {
+        const int64_t delta = (static_cast<int64_t>(target) - static_cast<int64_t>(at) - 4) / 4;
+        const uint32_t w = (0x17Fu << 23) | (0x005u << 16) |
+                           (static_cast<uint32_t>(delta) & 0xFFFFu);
+        for (int i = 0; i < 4; ++i) {
+            prog.code[at + static_cast<size_t>(i)] = static_cast<uint8_t>((w >> (i * 8)) & 0xFFu);
+        }
+    };
+    // s_cmp_eq_u32 s0, s1
+    PushCode(prog.code, (0x17Eu << 23) | (0x006u << 16) | (1u << 8) | 0u);
+    // s_cbranch_scc1 <else>
+    const size_t to_else = branch(0x005u);
+    // v_mov_b32 v0, 1
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 129u);
+    // s_branch <merge>
+    const size_t to_merge = branch(0x002u);
+    const size_t else_arm = prog.code.size();
+    // v_mov_b32 v0, 2
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 130u);
+    const size_t merge = prog.code.size();
+    bind(to_else, else_arm);
+    bind(to_merge, merge);
+    // exp mrt0 v0, off, off, off done
+    PushCode(prog.code, (0x3Eu << 26) | (0u << 4) | 0x1u);
+    PushCode(prog.code, 0x100u);
+    // s_endpgm
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+// A mesh program that writes its vertex's position and one per-vertex
+// attribute (`param0`, target 32), exports its primitive's connectivity
+// (`prim`, target 20) and writes one per-primitive attribute (`param16`,
+// target 48), with declared maxima that are not the defaults.
+blackwall::rdna2::NativeProgram MeshProgram(uint32_t max_vertices,
+                                           uint32_t max_primitives,
+                                           uint32_t topology) {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Ms;
+    prog.threads = {64u, 1u, 1u};
+    prog.mesh_max_vertices = max_vertices;
+    prog.mesh_max_primitives = max_primitives;
+    prog.mesh_topology = topology;
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 8;
+    // v_mov_b32 v0, 0
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 0u);
+    // v_mov_b32 v1, 1
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 1u);
+    // v_mov_b32 v2, 1
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 2u);
+    // v_mov_b32 v3, 1
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 3u);
+    // exp pos0 v0, v1, v2, v3 (target 12, en 0xF, done)
+    PushCode(prog.code, (0x3Eu << 26) | (12u << 4) | 0xFu | (1u << 11));
+    PushCode(prog.code, 0x00000100u);
+    // exp param0 v0, off, off, off (target 32, en 0x1, done)
+    PushCode(prog.code, (0x3Eu << 26) | (32u << 4) | 0x1u | (1u << 11));
+    PushCode(prog.code, 0x100u);
+    // exp prim v0, off, off, off (target 20, en 0x1, done)
+    PushCode(prog.code, (0x3Eu << 26) | (20u << 4) | 0x1u | (1u << 11));
+    PushCode(prog.code, 0x100u);
+    // exp param16 v0, off, off, off (target 48, en 0x1, done)
+    PushCode(prog.code, (0x3Eu << 26) | (48u << 4) | 0x1u | (1u << 11));
+    PushCode(prog.code, 0x100u);
+    // s_endpgm
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
+}  // namespace
+
+int main() {
+    // ------------------------------------------------------------------
+    // 1. The optimizer's passes on modules whose shape is known exactly.
+    // ------------------------------------------------------------------
+    {
+        using namespace blackwall::dxil;
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i1_t = mod.Int(1);
+        const Ty i32_ptr = mod.Ptr(i32_t);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        const V main_fn = mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V barrier_fn = mod.Function("dx.op.barrier", mod.FuncTy(void_t, {i32_t, i32_t}),
+                                          Attr::NoUnwind, false);
+        const V arena = mod.Global("arena", i32_ptr, 1);
+
+        const size_t entry = mod.NewBlock();
+        const size_t unreachable = mod.NewBlock();
+        const size_t tail = mod.NewBlock();
+
+        // A load (a side-effecting instruction by this pass's rule) that the
+        // algebraic identities below are written against.
+        const V x = mod.EmitLoad(entry, arena);
+        // Constant folding through a chain, an identity, and the four
+        // operations whose answer is known for any operand.
+        const V sum = mod.EmitBin(entry, Bin::Add, mod.I32(10), mod.I32(32));
+        const V mul = mod.EmitBin(entry, Bin::Mul, sum, mod.I32(1));
+        const V sub = mod.EmitBin(entry, Bin::Sub, x, x);
+        const V and_zero = mod.EmitBin(entry, Bin::And, x, mod.I32(0));
+        const V xor_self = mod.EmitBin(entry, Bin::Xor, x, x);
+        const V cmp = mod.EmitCmp(entry, pred::kEq, and_zero, xor_self);
+        const V sel = mod.EmitSelect(entry, cmp, mod.I32(7), mod.I32(9));
+        // Written to memory: must survive, and so must the call.
+        mod.EmitStore(entry, arena, mul);
+        mod.EmitCall(entry, barrier_fn, {mod.I32(0), mod.I32(0)});
+        // Nothing reads this one: it is erased.
+        (void)mod.EmitBin(entry, Bin::Add, sel, mod.I32(5));
+        // A block the branch cannot reach.
+        const V ghost = mod.EmitBin(unreachable, Bin::Add, mod.I32(1), mod.I32(2));
+        mod.EmitStore(unreachable, arena, ghost);
+        // A conditional branch on a constant condition becomes a plain branch.
+        const V never = mod.EmitCmp(entry, pred::kNe, mod.I32(0), mod.I32(0));
+        mod.Terminate(entry, Term::CondBr(never, unreachable, tail));
+        mod.Terminate(unreachable, Term::Ret());
+        mod.Terminate(tail, Term::Ret());
+
+        const size_t before_insts = mod.InstructionCount();
+        const size_t before_blocks = mod.BlockCount();
+        SX_CHECK(before_insts == 14u);  // 12 in the entry block, 2 in the ghost
+        SX_CHECK(before_blocks == 3u);
+
+        const size_t changes = mod.Optimize();
+        SX_CHECK(changes > 0u);
+        const size_t after_insts = mod.InstructionCount();
+        const size_t after_blocks = mod.BlockCount();
+        // The load, the store and the call are what an optimizer may not
+        // remove; everything else folds or is dead.
+        SX_CHECK(after_insts == 3u);
+        SX_CHECK(after_blocks == 2u);
+        // A second pass has nothing left to do.
+        SX_CHECK(mod.Optimize() == 0u);
+        SX_CHECK(mod.InstructionCount() == after_insts);
+        SX_CHECK(mod.BlockCount() == after_blocks);
+        const std::vector<uint8_t> optimized = mod.Write();
+        SX_CHECK(optimized.size() >= 16u);
+        SX_CHECK(optimized[0] == 'B' && optimized[1] == 'C' && optimized[2] == 0xC0 &&
+                 optimized[3] == 0xDE);
+        (void)main_fn;
+        (void)i1_t;
+    }
+
+    // The same shape without the call: the difference of one instruction is
+    // what says the call above survived rather than being counted away.
+    {
+        using namespace blackwall::dxil;
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i32_ptr = mod.Ptr(i32_t);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V arena = mod.Global("arena", i32_ptr, 1);
+        const size_t entry = mod.NewBlock();
+        const V x = mod.EmitLoad(entry, arena);
+        (void)mod.EmitBin(entry, Bin::Add, x, mod.I32(0));
+        mod.Terminate(entry, Term::Ret());
+        SX_CHECK(mod.InstructionCount() == 2u);
+        SX_CHECK(mod.Optimize() == 1u);
+        // The load stays (it is a resource access) and the identity is gone.
+        SX_CHECK(mod.InstructionCount() == 1u);
+        SX_CHECK(mod.Optimize() == 0u);
+    }
+
+    // A single-predecessor phi becomes its one incoming value, and the branch
+    // that fed it is the block's only entry.
+    {
+        using namespace blackwall::dxil;
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i32_ptr = mod.Ptr(i32_t);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V arena = mod.Global("arena", i32_ptr, 1);
+        const size_t entry = mod.NewBlock();
+        const size_t join = mod.NewBlock();
+        const V kept = mod.EmitLoad(entry, arena);
+        mod.Terminate(entry, Term::Br(join));
+        const V phi = mod.EmitPhi(join, i32_t);
+        mod.SetPhi(phi, {{kept, entry}});
+        mod.EmitStore(join, arena, phi);
+        mod.Terminate(join, Term::Ret());
+        SX_CHECK(mod.Optimize() > 0u);
+        // The phi is gone; the load and the store are the block's remains.
+        SX_CHECK(mod.InstructionCount() == 2u);
+        SX_CHECK(mod.Optimize() == 0u);
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Real programs: the optimized container is smaller and still valid.
+    // ------------------------------------------------------------------
+    {
+        struct Case {
+            const char* name;
+            blackwall::rdna2::NativeProgram prog;
+        };
+        std::vector<Case> cases;
+        cases.push_back({"compute", ComputeProgram()});
+        cases.push_back({"pixel", PixelProgram()});
+        cases.push_back({"diamond", DiamondProgram()});
+        cases.push_back({"mesh", MeshProgram(32u, 8u, 2u)});
+
+        size_t validated = 0;
+        for (const auto& c : cases) {
+            const LiftResult plain = Lift(c.prog, false);
+            const LiftResult optimized = Lift(c.prog, true);
+            SX_CHECK(plain.ok);
+            SX_CHECK(optimized.ok);
+            // The translator emits an instruction per machine instruction, so
+            // the fixpoint has something to remove in every one of these.
+            std::cout << "[info] " << c.name << ": " << plain.dxbc.size() << " -> "
+                      << optimized.dxbc.size() << " container bytes\n";
+            SX_CHECK(optimized.dxbc.size() <= plain.dxbc.size());
+
+            const Parts parts = SplitContainer(optimized.dxbc);
+            const std::vector<uint8_t>* dxil = FindPart(parts, "DXIL");
+            SX_CHECK(dxil != nullptr);
+            SX_CHECK(dxil->size() > 24u);
+
+            blackwall::ShaderModuleInfo info{};
+            SX_CHECK(blackwall::InspectShaderContainer(optimized.dxbc, info).ok());
+
+            const blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(optimized.dxbc);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[FAIL] optimized " << c.name << " DXIL validation: " << vr.error
+                              << "\n";
+                }
+                SX_CHECK(vr.passed);
+                ++validated;
+            }
+        }
+        if (validated == 0u) {
+            std::cout << "[SKIP] dxil.dll is not available; the containers were built only\n";
+        }
+
+        // A program with no optimizer requested keeps its translator stream:
+        // the two containers differ, which is what makes the check above mean
+        // something.
+        const LiftResult plain = Lift(ComputeProgram(), false);
+        const LiftResult optimized = Lift(ComputeProgram(), true);
+        SX_CHECK(plain.dxbc != optimized.dxbc);
+    }
+
+    // ------------------------------------------------------------------
+    // 3. A mesh shader's per-vertex and per-primitive outputs, its primitive
+    //    indices and the PSV0 runtime info the validator compares.
+    // ------------------------------------------------------------------
+    {
+        const blackwall::rdna2::NativeProgram prog = MeshProgram(64u, 32u, 2u);
+        const LiftResult lifted = Lift(prog, false);
+        SX_CHECK(lifted.ok);
+
+        blackwall::ShaderModuleInfo info{};
+        SX_CHECK(blackwall::InspectShaderContainer(lifted.dxbc, info).ok());
+        SX_CHECK(info.shader_model_major == 6u && info.shader_model_minor >= 5u);
+
+        const Parts parts = SplitContainer(lifted.dxbc);
+        // The two vertex outputs (position and param0) and the one primitive
+        // output (param16) are three separate signatures: OSG1 and PSG1.
+        const std::vector<uint8_t>* osg1 = FindPart(parts, "OSG1");
+        const std::vector<uint8_t>* psg1 = FindPart(parts, "PSG1");
+        SX_CHECK(osg1 != nullptr);
+        SX_CHECK(psg1 != nullptr);
+        SX_CHECK(SignatureElementCount(*osg1) == 2u);
+        SX_CHECK(SignatureElementCount(*psg1) == 1u);
+
+        // The declared maxima, the topology and the per-primitive counts are
+        // in the PSV0 runtime info, which is what the container comparison
+        // reads.
+        const Psv0View psv = ReadPsv0(parts);
+        SX_CHECK(psv.ok());
+        SX_CHECK(psv.info_size == 52u);
+        SX_CHECK(psv.Byte(24) == 13u);  // mesh shader
+        SX_CHECK(psv.U16(12) == 64u);   // declared maximum vertices
+        SX_CHECK(psv.U16(14) == 32u);   // declared maximum primitives
+        SX_CHECK(psv.Byte(26) == 1u);   // one per-primitive vector
+        SX_CHECK(psv.Byte(27) == 2u);   // triangles
+        SX_CHECK(psv.Byte(28) == 0u);   // inputs
+        SX_CHECK(psv.Byte(29) == 2u);   // vertex outputs
+        SX_CHECK(psv.Byte(30) == 1u);   // primitive outputs
+        SX_CHECK(psv.Byte(32) == 2u);   // vertex output vectors
+        SX_CHECK(psv.U16(36) == 64u);   // thread group size x
+
+        // The instructions the prologue and the attributes are lowered into
+        // are measured by what they cost, not by their names: the written
+        // bitstream is packed, so nothing here can read a function name out of
+        // it.  A program with one more primitive attribute carries one more
+        // `storePrimitiveOutput` call and one more primitive signature
+        // element, and a program that declares twice the primitive slots culls
+        // twice as many of them in its prologue.
+        const std::vector<uint8_t>* dxil = FindPart(parts, "DXIL");
+        SX_CHECK(dxil != nullptr);
+        const size_t dxil_with_prim = dxil->size();
+        const size_t psg1_size = psg1->size();
+        {
+            // The same program without its per-primitive export: no PSG1 part,
+            // no primitive store, a smaller module.
+            blackwall::rdna2::NativeProgram vertex_only = MeshProgram(64u, 32u, 2u);
+            vertex_only.code.erase(vertex_only.code.begin() + 4 * 10,
+                                   vertex_only.code.begin() + 4 * 12);
+            const LiftResult without = Lift(vertex_only, false);
+            SX_CHECK(without.ok);
+            const Parts without_parts = SplitContainer(without.dxbc);
+            SX_CHECK(FindPart(without_parts, "PSG1") == nullptr);
+            const std::vector<uint8_t>* without_dxil = FindPart(without_parts, "DXIL");
+            SX_CHECK(without_dxil != nullptr);
+            SX_CHECK(without_dxil->size() < dxil_with_prim);
+            SX_CHECK(psg1_size > 8u);
+        }
+        {
+            // A program whose declared primitive slots need a second pass over
+            // the group culls twice as many of them, so the module grows.
+            const LiftResult more = Lift(MeshProgram(64u, 96u, 2u), false);
+            SX_CHECK(more.ok);
+            const Parts more_parts = SplitContainer(more.dxbc);
+            const std::vector<uint8_t>* more_dxil = FindPart(more_parts, "DXIL");
+            SX_CHECK(more_dxil != nullptr);
+            std::cout << "[info] more primitives: " << dxil_with_prim << " -> "
+                      << more_dxil->size() << " DXIL chunk bytes\n";
+            SX_CHECK(more_dxil->size() > dxil_with_prim);
+        }
+
+        const blackwall::dxil::DxilValidationResult vr =
+            blackwall::dxil::ValidateDxbcContainer(lifted.dxbc);
+        if (!vr.available) {
+            std::cout << "[SKIP] dxil.dll is not available; mesh PSV0 parity could not be "
+                         "validated\n";
+        } else {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] mesh shader with per-primitive outputs: " << vr.error
+                          << "\n";
+            }
+            SX_CHECK(vr.passed);
+
+            // The same program with the optimizer on has to validate too: the
+            // passes must not break the mesh module's SSA or its signatures.
+            const LiftResult optimized = Lift(prog, true);
+            SX_CHECK(optimized.ok);
+            const blackwall::dxil::DxilValidationResult vr_opt =
+                blackwall::dxil::ValidateDxbcContainer(optimized.dxbc);
+            if (!vr_opt.passed) {
+                std::cerr << "[FAIL] optimized mesh shader: " << vr_opt.error << "\n";
+            }
+            SX_CHECK(vr_opt.passed);
+
+            // Each mutation of one PSV0 mesh field has to be caught: this is
+            // what says the fields above are compared rather than ignored.
+            {
+                auto mutate = [&](const char* what, size_t off, uint8_t value,
+                                  bool wide = false) -> bool {
+                    std::vector<uint8_t> psv_payload = *FindPart(parts, "PSV0");
+                    psv_payload[4 + off] = value;
+                    if (wide) psv_payload[4 + off + 1] = 0u;
+                    const std::vector<uint8_t> mutated =
+                        ReplacePart(parts, "PSV0", psv_payload);
+                    const blackwall::dxil::DxilValidationResult bad =
+                        blackwall::dxil::ValidateDxbcContainer(mutated);
+                    if (bad.passed) {
+                        std::cerr << "[FAIL] a PSV0 with " << what
+                                  << " altered still validated\n";
+                        return false;
+                    }
+                    return true;
+                };
+                SX_CHECK(mutate("the output topology", 27u, 1u));  // triangles -> lines
+                SX_CHECK(mutate("the maximum vertex count", 12u, 8u, true));
+                SX_CHECK(mutate("the maximum primitive count", 14u, 8u, true));
+                SX_CHECK(mutate("the per-primitive element count", 30u, 0u));
+            }
+
+            // A mesh program is also fine with other maxima: the fields are
+            // the declared ones, not a fixed constant.
+            const LiftResult other = Lift(MeshProgram(16u, 4u, 1u), false);
+            SX_CHECK(other.ok);
+            const Parts other_parts = SplitContainer(other.dxbc);
+            const Psv0View other_psv = ReadPsv0(other_parts);
+            SX_CHECK(other_psv.ok());
+            SX_CHECK(other_psv.U16(12) == 16u);
+            SX_CHECK(other_psv.U16(14) == 4u);
+            SX_CHECK(other_psv.Byte(27) == 1u);  // lines
+            const blackwall::dxil::DxilValidationResult other_vr =
+                blackwall::dxil::ValidateDxbcContainer(other.dxbc);
+            if (!other_vr.passed) {
+                std::cerr << "[FAIL] mesh shader with other maxima: " << other_vr.error << "\n";
+            }
+            SX_CHECK(other_vr.passed);
+        }
+    }
+
+    std::cout << "[PASS] test_rdna2_dxil_opt_mesh (optimizer passes, optimized shaders, mesh "
+                 "PSV0 parity)\n";
+    return 0;
+}

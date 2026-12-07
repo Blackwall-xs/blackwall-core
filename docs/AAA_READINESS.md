@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
-**Updated:** 2026-12-06  
-**Base Branch:** `main` (`1c382a8`, merge of PR `#65` (C2) on top of PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#61` (CORE-E2) and the earlier merges)  
-**Current Overall Progress:** **83.4%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **49/49** CTest targets passing (`100%`, measured 2026-12-06 on `1c382a8` merged with `n/rdna2-i64-and-tail`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
+**Updated:** 2026-12-07  
+**Base Branch:** `main` (`83a7aba`, merge of PR `#67` (B5) on top of PR `#65` (C2), PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#61` (CORE-E2) and the earlier merges)  
+**Current Overall Progress:** **84.6%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
+**Test Baseline:** **50/50** CTest targets passing (`100%`, measured 2026-12-07 on `83a7aba` merged with `n/rdna2-dxil-opt-full`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
@@ -57,12 +57,15 @@
 > them pass. **B5** (the 64-bit integer vector family, the division sequence, the
 > 16-bit-packed `_d16` accesses and the opcode tail on `n/rdna2-i64-and-tail`,
 > issue `#15`) added the `test_rdna2_i64_tail` target, taking the baseline from
-> `48/48` to `49/49` and Phase B from `90%` to `95%`.
+> `48/48` to `49/49` and Phase B from `90%` to `95%`. **B6** (the full DXIL
+> optimizer and mesh primitive-output/PSV0 parity on `n/rdna2-dxil-opt-full`,
+> issue `#16`) added the `test_rdna2_dxil_opt_mesh` target, taking the baseline
+> from `49/49` to `50/50` and Phase B from `95%` to `100%`.
 > The opcode counts quoted per stage
 > are the figure recorded at that stage; the batch-by-batch list in
 > [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) is the live tracker.
 
-This file is the **single source of truth** for driving Blackwall from its current foundation (`83.4%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`-`#26`) following the protocol below.
+This file is the **single source of truth** for driving Blackwall from its current foundation (`84.6%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`-`#26`) following the protocol below.
 
 ---
 
@@ -71,16 +74,16 @@ This file is the **single source of truth** for driving Blackwall from its curre
 | Phase | Weight | Current Completion | Weighted Contribution | Primary Scope |
 | :--- | :---: | :---: | :---: | :--- |
 | **Phase A - Non-GPU Runtime & Tier 1/2 Foundation** | **35%** | **100%** | **35.0%** | PE loader, 18 DLL shims, GDK (`XUser`/`XGameSave`/`XAsync`), `XMem`, `DirectStorage`/`GDeflate`/`BCPack`, `XAudio2`/`XMA2`, `GameInput`, 75 HLE hooks, Zen 2 self-patching |
-| **Phase B - RDNA2 to DXIL Shader Lifter Parity** | **25%** | **95%** | **23.8%** | 294 of the 468 GFX10 opcodes the tracker counts (Batches 1A-1G, PRs `#5`-`#10`, `#12`: SMEM, `v_interp_*`, `createHandleFromBinding`, RayQuery, `v_cmpx_*`, `v_dot*`, mesh, `_f64`, `scratch_*` spill), the control-flow structuring of stage B3 (dominators, natural loops and their nesting, execution-mask data flow), the cross-lane work of stage B4 (the DPP16/DPP8 controls, `v_permlane16_b32`/`v_permlanex16_b32`, wave64-on-wave32 emulation) and the 64-bit integer vector family, division sequence, `_d16` accesses and opcode tail of stage B5 |
+| **Phase B - RDNA2 to DXIL Shader Lifter Parity** | **25%** | **100%** | **25.0%** | 294 of the 468 GFX10 opcodes the tracker counts (Batches 1A-1G, PRs `#5`-`#10`, `#12`: SMEM, `v_interp_*`, `createHandleFromBinding`, RayQuery, `v_cmpx_*`, `v_dot*`, mesh, `_f64`, `scratch_*` spill), the control-flow structuring of stage B3 (dominators, natural loops and their nesting, execution-mask data flow), the cross-lane work of stage B4 (the DPP16/DPP8 controls, `v_permlane16_b32`/`v_permlanex16_b32`, wave64-on-wave32 emulation) and the 64-bit integer vector family, division sequence, `_d16` accesses and opcode tail of stage B5 |
 | **Phase C - Live `D3D12.X` Descriptor Heaps & Bindless** | **15%** | **85%** | **12.8%** | Raw 32/64B descriptor & sampler decoders (`coherence.cpp`), live descriptor-heap translation, bindless descriptor tables and root signature remapping, PSO cache |
 | **Phase D - Full Unified-Memory Coherence & GPU Safety** | **15%** | **35%** | **5.3%** | `WriteWatch`/`ShadowBuffers` helpers, per-draw dirty sync, tiled textures, GPU indirect clamping, DXR GPU geometry sanitization |
 | **Phase E - Cross-Platform Vulkan & AAA Title Bring-Up** | **10%** | **65%** | **6.5%** | `VulkanBackend` ABI/resources/descriptors/barriers, live PSO/swapchain test, `Bink 2.2` bitstream, TDR hardening & real-title bring-up |
-| **Total AAA Title Readiness** | **100%** | - | **83.4%** | `sum(Weight * Phase Completion)` |
+| **Total AAA Title Readiness** | **100%** | - | **84.6%** | `sum(Weight * Phase Completion)` |
 
 > **Rounding:** each contribution is the phase weight times the phase completion,
 > rounded half up to one decimal, and the total is the sum of that column, so it
-> adds up exactly: `35.0 + 23.8 + 12.8 + 5.3 + 6.5 = 83.4` (the unrounded weighted
-> sum is `83.25`).
+> adds up exactly: `35.0 + 25.0 + 12.8 + 5.3 + 6.5 = 84.6` (the unrounded weighted
+> sum is `84.45`).
 
 > **Formula:** When you finish a PR stage, mark its checkbox `[x]`, update its phase's completion percentage and weighted contribution above, recalculate **Total AAA Title Readiness**, and commit those doc updates in the same PR.
 
@@ -93,14 +96,14 @@ This file is the **single source of truth** for driving Blackwall from its curre
 - [x] **A2 — Console Memory, Storage, Audio & Input:** `XMemAllocatePhysicalPages`/aliasing, `GDeflate`, `BCPack` multi-lane rANS (BC1–BC7), `XMA2` MDCT decoder, `XAudio2`, `GameInput`.
 - [x] **A3 — Host HLE & Zen 2 Self-Patching:** 75 Win32/CRT/Net/Registry/RPC hooks (`src/runtime/hle_api.cpp`), `cmpxchg16b` inline patching (`CLWB`, `MONITORX`/`MWAITX`, 12-byte `CLZERO`).
 
-### Phase B — RDNA2 → DXIL Shader Lifter Parity (25% weight — 95% complete)
+### Phase B — RDNA2 → DXIL Shader Lifter Parity (25% weight — 100% complete)
 - [x] **B0 — Batches 1A–1F + PRs #5–#9 (`main` `aa16ad1`):** **284 lowered instruction forms (243 of the 468 GFX10 opcodes)**, SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery (`allocateRayQuery`/`Proceed`/`StateScalar`), `v_cmpx_*` exec mask, `v_dot*`/SAD/permute, mesh `ms_6_5`, `dxil::BitcodeModule::Optimize()`.
 - [x] **B1 — 64-bit Float Forms (`n/rdna2-f64-forms`, PR #10 merged):** `_f64` arithmetic, conversions, and comparisons + `dxil.dll` validation (`test_shader_pipeline` test 26). *(10% of Phase B)*
 - [x] **B2 — Register Spill & Reload (`n/rdna2-scratch-spill`, PR #12 merged):** Lowered 20 `scratch_*` / `s_scratch_*` opcodes to UAV spill arena register 1 (`test_shader_pipeline` test 27) + SM 6.2 bump + rawBufferStore fixes. *(8% of Phase B)*
 - [x] **B3 — Full CFG Structuring ([Issue #13](https://github.com/Blackwall-6/blackwall-core/issues/13), `n/rdna2-cfg-structure`, PR #59):** `src/gpu/rdna2_cfg.cpp` structures the graph before anything is lowered — dominators, natural loops with every latch that returns to the header, the body, the blocks a loop leaves from, the preheader and the nesting — and refuses a graph the lowering cannot follow (a loop entered from more than one block, an indirect `s_setpc_b64` branch) with a stated reason. The lifter emits in that order, and the execution mask is carried as data flow through nested `saveexec`/restore regions, `v_cmpx_*` narrowing and the `vcc` branches instead of one mask per program (`test_rdna2_cfg`, `dxil.dll`-validated). *(~10% of Phase B)*
 - [x] **B4 — Wave64 Emulation & Cross-Lane ([Issue #14](https://github.com/Blackwall-6/blackwall-core/issues/14), `n/rdna2-wave64-permlane`):** the lane model lives in `src/gpu/rdna2_isa.cpp` - one table per DPP16 control of the RDNA2 `dpp_ctrl` set (`quad_perm`, `row_shl`/`row_shr`/`row_ror`, `row_mirror`, `row_half_mirror`), the three-bit selectors of DPP8, and `v_permlane16_b32`/`v_permlanex16_b32` - and the lifter turns it into `dx.op.waveReadLaneAt` with the ISA's row and bank masks, its `bound_ctrl` zero for a source lane outside the control's reach, its `fi` fetch of an inactive lane and the destination's own value everywhere else. A DPP modifier rewrites the instruction's first source and nothing else, so a second source that names the same VGPR still reads the thread's own lane. A wave64 program runs on 32-lane host waves by taking its guest lane from the thread's half of its group, keeping the 64-lane masks as data, and refusing with a stated reason the lane-addressed forms two host waves cannot serve, as it refuses the DPP controls RDNA2 does not have, including the gfx11-only `row_share` (`0x150`) and `row_xmask` (`0x160`) (`test_rdna2_wave64_dpp`, `dxil.dll`-validated). *(~7% of Phase B)*
 - [x] **B5 — 64-bit Integer Vector & Opcode Tail ([Issue #15](https://github.com/Blackwall-6/blackwall-core/issues/15), `n/rdna2-i64-and-tail`):** 51 instruction forms the fallback used to zero (243 -> 294) and 38 the lowering got wrong (32 64-bit compares that read only the low dword, 6 carry forms that dropped the carry). The 64-bit integer vector family is `v_lshlrev_b64`/`v_lshrrev_b64`/`v_ashrrev_i64` over the register pair, the whole 32-form `v_cmp_*_i64`/`_u64` and `v_cmpx_*_i64`/`_u64` set ordered signed or unsigned over both dwords, `v_add_co_u32`/`v_add_co_ci_u32`/`v_sub_co_u32`/`v_sub_co_ci_u32`/`v_subrev_co_u32`/`v_subrev_co_ci_u32` writing the carry they leave into VCC or the form's own scalar destination, and `v_mad_u64_u32`/`v_mad_i64_i32`. The division sequence is `v_div_scale_f32`/`_f64` (the quotient pulled into the format's normal range, the carry reporting that it was), `v_div_fmas_f32`/`_f64` (multiply and add, the clamp bit taking the 2^64 scale back off) and `v_div_fixup_f32`/`_f64` (the operands' exponents and sign restored, the IEEE division where an operand is zero, subnormal, infinite or not a number). The 24 `_d16` forms of the scratch, global and buffer spaces write one half of a dword and keep the other, and a `_d16_hi` store takes the source's high half. The tail adds `s_not_b32`, `s_ff0_i32_b32`, `s_flbit_i32_b32`, `s_absdiff_i32`, `s_pack_ll/lh/hh_b32_b16`, `s_bitset0_b64`/`s_bitset1_b64`, `s_bfm_b64`, `s_cmp_eq_u64`/`s_cmp_lg_u64`, `v_pack_b32_f16`, `v_mul_lo_i32`, `v_add_nc_i32` and `v_sub_nc_i32`. The rules live as reference statements over plain integers and floats in `src/gpu/rdna2_isa.cpp` (`CompareI64`, `ShiftI64`, `MadI64`, `AbsDiffI32`, `FlbitI32B32`, `Ff0I32B32`, `BitScanLoweringOf`, `DivScale*`, `DivFmas*`, `DivFixup*`, `D16MergeHalf`, `D16StoreBits`) and the lowering is the same arithmetic over DXIL values, which `test_rdna2_i64_tail` checks on both sides, `dxil.dll`-validated. *(~5% of Phase B)*
-- [ ] **B6 — Full DXIL Optimizer & Mesh PSV0 Parity ([Issue #16](https://github.com/Blackwall-6/blackwall-core/issues/16), `n/rdna2-dxil-opt-full`):** Expand `dxil::BitcodeModule::Optimize()` and complete mesh primitive-output / PSV0 parity. *(~4% of Phase B)*
+- [x] **B6 — Full DXIL Optimizer & Mesh PSV0 Parity ([Issue #16](https://github.com/Blackwall-6/blackwall-core/issues/16), `n/rdna2-dxil-opt-full`):** `dxil::BitcodeModule::Optimize()` is a fixpoint over four families of rewrite: CFG cleanup (blocks no path from the entry reaches are dropped and the phi incoming edges that named them go with them), folding (constant folding, the integer identities, the compares whose operands are equal, the selects whose arms or condition decide them and the conditional branches on a constant condition), phi cleanup (a phi with one predecessor or one distinct incoming value becomes that value) and dead-code elimination (pure instructions with no use are erased while stores, atomics, compare-exchanges, loads, every call - barriers, wave operations, resource reads, stage outputs - and terminators stay). `LiftOptions::optimize` runs it before a module is written and `InstructionCount()`/`BlockCount()` report what it removed. A mesh program's per-primitive outputs are now a signature of their own: `dx.op.storePrimitiveOutput.f32` for the parameter exports in targets 48..63, the container's `PSG1` part, the third slot of the entry's signature metadata, the third count of `dx.viewIdState`, and the PSV0 runtime info the validator compares (the declared maxima at bytes 12..16, the per-primitive vector count at byte 26, the output topology at byte 27 and the per-primitive element count at byte 30) - so a mesh container with per-vertex and per-primitive outputs validates with `dxil.dll` whole, which it did not before. The `buffer_store_dwordx2`/`x3`/`x4` store mask is one component per dword, which removes an out-of-range byte count and the dword overlap the old per-count mask wrote (`test_rdna2_dxil_opt_mesh`, `dxil.dll`-validated). *(~5% of Phase B)*
 
 ### Phase C — Live `D3D12.X` Descriptor Heaps & Bindless Translation (15% weight — 85% complete)
 - [x] **C0 — Console Descriptor & Sampler Decoders (`coherence.cpp`):** `DecodeConsoleDescriptor` (32/64B) and `DecodeConsoleSampler` verified in `test_tier3_runtime`. *(15% of Phase C)*
