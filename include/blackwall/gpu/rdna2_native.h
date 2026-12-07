@@ -60,6 +60,33 @@ struct NativeProgram {
     uint32_t mesh_max_vertices = 128;
     uint32_t mesh_max_primitives = 128;
     uint32_t mesh_topology = 2;
+    // A hull program's control point counts and tessellation state (Tier 3,
+    // issue #96).  The console's stage record does not spell these out in a form
+    // this translation reads yet, so they are the lowering's declaration in the
+    // same way the mesh maxima above are: three control points in and three out,
+    // a triangle tessellator producing clockwise triangle patches with
+    // fractional-odd partitioning.  A caller that knows better states it here.
+    uint32_t hs_input_control_points = 3;
+    uint32_t hs_output_control_points = 3;
+    uint32_t hs_tessellator_domain = 2;            // D3D_TESSELLATOR_DOMAIN_TRI
+    uint32_t hs_tessellator_partitioning = 3;      // fractional-odd
+    uint32_t hs_tessellator_output_primitive = 3;  // triangle_cw
+    float hs_max_tess_factor = 64.0f;
+    // The factors the patch constant function writes: the domain's edge factors
+    // in order and then its inside factors.  A hull program whose factors are
+    // computed from its own control points is not read yet (see
+    // docs/TIER3_PROGRESS.md), so the patch the lowering emits carries these.
+    std::array<float, 4> patch_constant_factors = {2.0f, 2.0f, 2.0f, 2.0f};
+    // A domain program's input control point count and tessellator domain, which
+    // has to agree with the hull program that feeds it.
+    uint32_t ds_input_control_points = 3;
+    uint32_t ds_tessellator_domain = 2;
+    // A geometry program's declared state: the primitive it is given, the most
+    // vertices one invocation may emit, the topology and the stream mask.
+    uint32_t gs_input_primitive = 3;       // D3D_PRIMITIVE_TRIANGLE
+    uint32_t gs_max_vertex_count = 3;
+    uint32_t gs_output_topology = 5;       // D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+    uint32_t gs_output_stream_mask = 1;
     std::vector<uint8_t> code;
     std::vector<RootLayoutEntry> layout;
     std::vector<UsedResourceEntry> used;

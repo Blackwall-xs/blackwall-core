@@ -151,6 +151,16 @@ public:
     size_t NewBlock();
     Ty TypeOf(V v) const;
 
+    /// Declares the basic blocks `func`'s body is made of, in the order the
+    /// writer emits them: the first one is the function's entry block.  A
+    /// caller that never calls this keeps the single-function layout the
+    /// translator has always written, where every block belongs to the first
+    /// function that has a body.  A hull program needs a second body (its patch
+    /// constant function), which is what this is for; the blocks of one
+    /// function must not be mixed with another's, because a body's edges only
+    /// reach its own blocks.
+    void FunctionBody(V func, std::vector<size_t> blocks);
+
     V EmitBin(size_t block, Bin op, V a, V b);
     V EmitCast(size_t block, Cast op, V v, Ty to);
     V EmitCmp(size_t block, uint8_t p, V a, V b);
@@ -274,6 +284,9 @@ private:
     bool IsVoid(Ty t) const;
     V PushInst(size_t block, InstDef inst);
     std::vector<bool> ComputeLive() const;
+    /// The block lists the writer emits, one per function that has a body: the
+    /// declared ones, or every block under the first body function.
+    std::vector<std::pair<uint32_t, std::vector<size_t>>> FunctionBodies() const;
 
     std::vector<TypeDef> types_;
     std::vector<ConstDef> consts_;
@@ -287,6 +300,9 @@ private:
     // Blocks the optimization pass found no path to, indexed like `blocks_`.
     std::vector<uint8_t> dropped_;
     std::vector<std::pair<std::string, std::vector<Md>>> named_mds_;
+    // The blocks of each function that has a body, as declared by
+    // `FunctionBody`.  Empty means "one function, every block".
+    std::vector<std::pair<uint32_t, std::vector<size_t>>> func_bodies_;
 };
 
 // Wraps LLVM 3.7 bitcode into a standard 24-byte DXIL program header chunk payload.
@@ -307,6 +323,20 @@ struct SigElement {
     uint8_t col = 0;
     uint8_t cols = 4;
     uint8_t usage = 0xF;
+    // The rows the element covers.  Above one, the element is a group: the
+    // module's metadata states one element for it and the container's signature
+    // part holds one entry per row (the tessellation factors are the case).
+    uint8_t rows = 1;
+    // A system value that spans more than one semantic index carries the whole
+    // list: `SV_TessFactor` of a triangle patch is indices {0, 1, 2} in three
+    // rows, which is the shape dxc writes for it.  Empty means the single
+    // `index` above.
+    std::vector<uint32_t> indices;
+    // The container's own system-value number, where the stage decides it: the
+    // tessellation factors are named per tessellator domain
+    // (`FINAL_TRI_EDGE_TESSFACTOR`, `FINAL_QUAD_INSIDE_TESSFACTOR`, ...) while
+    // the module's metadata only says `TessFactor`.
+    std::optional<uint32_t> sysvalue;
 };
 
 struct PsvBinding {
@@ -332,6 +362,24 @@ struct PsvInfo {
     uint32_t mesh_max_vertices = 0;
     uint32_t mesh_max_primitives = 0;
     uint32_t mesh_topology = 0;
+    // A hull program's control point counts and tessellation state (stage 3),
+    // and a domain program's input control point count and tessellator domain
+    // (stage 4).  `patch_constants` is the third signature of both - the patch
+    // constant signature - which takes the container's PSG1 part.
+    uint32_t hs_input_control_points = 0;
+    uint32_t hs_output_control_points = 0;
+    uint32_t hs_tessellator_domain = 0;
+    uint32_t hs_tessellator_output_primitive = 0;
+    uint32_t ds_input_control_points = 0;
+    uint32_t ds_tessellator_domain = 0;
+    std::vector<SigElement> patch_constants;
+    // A geometry program's state (stage 2): the input primitive, the output
+    // topology, which streams are active and the declared vertex maximum.
+    uint32_t gs_input_primitive = 0;
+    uint32_t gs_max_vertex_count = 0;
+    uint32_t gs_output_topology = 0;
+    uint32_t gs_output_stream_mask = 0;
+    bool output_position_present = false;
 };
 
 // Builds an ISG1/OSG1 signature chunk payload.
