@@ -10,16 +10,17 @@
 
 ## 1. Where Things Stand Right Now
 
-- **Tier 1 & Tier 2:** Complete and verified on `main` (`40/40` CTest targets passing on 2026-12-08, `370` tracked exports).
+- **Tier 1 & Tier 2:** Complete and verified on `main` (`64/64` CTest targets passing on 2026-12-07, `426` tracked exports).
   - **18 DLL Shims:** `xgameruntime`, `xmem`, `d3d12_xs`, `xg_xs`, `XboxBvhBuilder` (8 C + 12 MSVC-mangled C++ ABI exports), `dstorage`, `dstorage_xs`, `xcrdapi`, `AcpHal`, `xapu`, `chad`, `xaudio2_9`, `GameInput`, `Bink2Scarlett`, `amd_fidelityfx_loader_xbox`, `amd_fidelityfx_upscaler_xbox`, `libHttpClient.GDK`, `XCurl`.
-  - **GDK Runtime:** `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications, **14** `QueryApiImpl` COM tables, persistent `XGameSave`, offline `XUser`/`Xbl*` XSAPI/`XWinRT*`.
+  - **GDK Runtime:** `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications, **14** `QueryApiImpl` COM tables, persistent `XGameSave`, offline `XUser`/`Xbl*` XSAPI (profile, presence, achievements, statistics, multiplayer session state) and `XWinRT*` HSTRING plus offline activation factories (20 built-in classes).
   - **Console Memory & CPU:** `XMemAllocatePhysicalPages`/`Free`/`Map`/`Scatter` (`CreateFileMappingW` + `MEM_RESERVE_PLACEHOLDER`/`MapViewOfFile3`), `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `UnifiedMemoryManager` (64 KB/4 MB aliasing), and Zen 2 CPU VEH + `cmpxchg16b` self-patching (`src/loader/console_insn.cpp`).
-- **Overall AAA Title Readiness: 61.6% (see [docs/AAA_READINESS.md](docs/AAA_READINESS.md)):**
-  - **RDNA2 `XS2` → DXIL Lifter (Phase B — 73%):** **300+** lowered opcodes including SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, mesh `ms_6_5`, `dxil::BitcodeModule::Optimize()`, 64-bit float `_f64` forms (PR `#10`), and 20 `scratch_*` / `s_scratch_*` spill opcodes (PR `#12`). **Next open issues:** `#13` (`B3` CFG structuring), `#14` (`B4` Wave64 / `v_permlane`), `#15` (`B5` `_i64`/`_u64` & opcode tail), `#16` (`B6` DXIL opt & mesh PSV0).
-  - **GPU Memory Coherence & Descriptors (`coherence.cpp`, `d3d12_xs_shim.cpp`):** Core `WriteWatch` / `ShadowBuffers` / `DecodeConsoleDescriptor` / `DecodeConsoleSampler` / CPU `ExecuteIndirect` clamping verified in `test_tier3_runtime`. **Major gaps left:** live console descriptor-heap / bindless root-signature translation, GPU compute-shader indirect clamping for `DEFAULT`-heap buffers, and full per-draw/tiled texture coherence.
-  - **`XboxBvhBuilder` Hardware DXR (`xbox_bvh_builder_shim.cpp`):** `ID3D12Device5` scaffolding verified (`test_tier12_parity`); GPU `clamp_ib`/`copy_vb` and live BLAS/TLAS execution test remain.
-  - **`BCPack`, Win32/CRT/Net/Reg HLE, Zen 2:** Verified on `main` (`test_tier3_runtime`, `test_tier12_parity`).
-  - **`VulkanBackend` (`vulkan_backend.cpp`):** Core ABI/extension bugs fixed and live buffer/descriptor/barrier submission verified (`test_tier3_runtime`, `test_vulkan_backend`); live SPIR-V PSO + Win32 swapchain test remains.
+- **Overall AAA Title Readiness: 100.0% (see [docs/AAA_READINESS.md](docs/AAA_READINESS.md))** — scaffolding and synthetic-test coverage, not a title run:
+  - **RDNA2 `XS2` → DXIL Lifter (Phase B — 100% of its stages):** **294 of the 468 GFX10 opcodes the tracker counts**, including SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, mesh `ms_6_5`, `dxil::BitcodeModule::Optimize()`, 64-bit float `_f64` forms, the `scratch_*` spill opcodes, the `_i64`/`_u64` tail with the division sequence, control-flow structuring, DPP/Wave64 lanes and SM 6.6 waterfall heaps. **Next open stage:** the `_f64` rounding/root forms, `v_cmp_class_*_f64`, `v_ldexp_*`, the matrix/`qsad` families and the `flat_*` space (`Batch 1G` remainder, tracker `docs/TIER3_PROGRESS.md`).
+  - **GPU Memory Coherence & Descriptors (`coherence.cpp`, `d3d12_xs_shim.cpp`):** `WriteWatch`/`ShadowBuffers` with per-draw and tiled sync, console descriptor/sampler heap translation, the bindless root-signature path, CPU and GPU `ExecuteIndirect` clamping, the lifted DXIL and pipeline-library disk caches (`test_d3d12_*`).
+  - **`XboxBvhBuilder` Hardware DXR (`xbox_bvh_builder_shim.cpp`):** `ID3D12Device5` build/copy/rehydrate, GPU `clamp_ib`/`copy_vb` and a live BLAS/TLAS walk (`test_dxr_gpu_sanitize`).
+  - **`BCPack`, Win32/CRT/Net/Reg HLE, Zen 2:** Verified on `main` (`test_tier3_runtime`, `test_tier12_parity`, `test_dstorage_guest`).
+  - **`VulkanBackend` (`vulkan_backend.cpp`):** Live buffer/descriptor/barrier submission, SPIR-V graphics and compute pipelines drawn and read back, and a Win32 swapchain acquired and presented (`test_vulkan_backend`); the runner itself still presents through D3D12 on Windows.
+  - **Out of scope (ADR 0003):** retail XVC/XVD key and licence acquisition, and live Xbox Live sign-in/matchmaking/WinRT activation. They are labelled in the status dashboard and excluded from its coverage denominator.
 
 ---
 
@@ -31,10 +32,11 @@ Always initialize Visual Studio 18 x64 (`vcvars64.bat`) and use single-config **
 cmd /c '"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" --build build && "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe" --test-dir build --output-on-failure'
 ```
 
-After adding exports, tests, or Tier 3 milestones, regenerate `docs/status.svg`, `docs/status.html`, and `README.md`:
+After adding exports, tests, or Tier 3 milestones, update the figures of record in `docs/TIER3_PROGRESS.md` and then regenerate `docs/status.svg`, `docs/status.html`, and `README.md`:
 
 ```bat
-python tools/generate_status.py --build-dir build
+python tools/generate_status.py
+python tools/check_gates.py
 ```
 
 ---
@@ -50,8 +52,7 @@ python tools/generate_status.py --build-dir build
    ```
    Never push to `main` and never push to someone else's branch.
 3. **Pick the next ready stage in `docs/AAA_READINESS.md`:**
-   - **Next Shader Stages (Phase B):** `#13` (`B3` `n/rdna2-cfg-structure`), `#14` (`B4` `n/rdna2-wave64-permlane`), `#15` (`B5` `n/rdna2-i64-and-tail`), `#16` (`B6` `n/rdna2-dxil-opt-full`).
-   - **Next GPU Runtime Stages (Phases C & D):** `#17` (`C1` `n/d3d12-descriptor-heap-wire`), `#18` (`C2` `n/d3d12-bindless-root-sig`), `#20` (`D1` `n/d3d12-shadow-draw-sync`), `#22` (`D3` `n/d3d12-gpu-indirect-clamp`).
+   - **Next Shader Stage (`Batch 1G` remainder):** the `_f64` rounding and root forms, `v_cmp_class_*_f64`, `v_ldexp_*`/`v_trig_preop_f64`, the matrix/`qsad` families and the `flat_*` address space. Every other stage `A1`–`A3`, `B1`–`B6`, `C1`–`C3`, `D1`–`D4`, `CORE-E1`–`CORE-E3`, `F1`, `F3` and `F4` is landed.
 4. **Branch, Verify & Open a Small PR (~400 LOC):**
    - Branch from `origin/main` with the stage's `n/` name, add unit tests in `tests/`, and verify **100% CTest pass** (`dxil.dll` validation for shader changes).
    - Update checkboxes and percentages in [docs/AAA_READINESS.md](docs/AAA_READINESS.md) (plus [docs/TIER3_PROGRESS.md](docs/TIER3_PROGRESS.md) if applicable) in the same PR.

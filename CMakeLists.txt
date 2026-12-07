@@ -81,8 +81,13 @@ add_library(blackwall_core STATIC
     src/gpu/d3d12_core_probe.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/coherence.cpp
+    src/gpu/async_submit.cpp
+    src/gpu/dirty_diff.cpp
     src/gpu/vulkan_backend.cpp
     src/gpu/vulkan_translate.cpp
+    src/gpu/vulkan_bridge.cpp
+    src/gpu/frame_capture.cpp
+    src/gpu/frame_replay.cpp
     src/gpu/rt_bvh.cpp
     src/gpu/rdna2_isa.cpp
     src/gpu/rdna2_native.cpp
@@ -180,12 +185,15 @@ set_target_properties(AcpHal PROPERTIES PREFIX "" OUTPUT_NAME "AcpHal")
 target_link_libraries(AcpHal PRIVATE blackwall_core)
 target_compile_definitions(AcpHal PRIVATE BLACKWALL_BUILDING_ACPHAL=1)
 
-add_library(xapu SHARED src/shims/xapu_shim.cpp)
+add_library(xapu SHARED
+    src/shims/xapu_shim.cpp
+    src/shims/opus_packet.cpp
+    src/shims/xma2_decoder.cpp)
 set_target_properties(xapu PROPERTIES PREFIX "" OUTPUT_NAME "xapu")
 target_link_libraries(xapu PRIVATE blackwall_core)
 target_compile_definitions(xapu PRIVATE BLACKWALL_BUILDING_XAPU=1)
 
-add_library(chad SHARED src/shims/chad_shim.cpp)
+add_library(chad SHARED src/shims/chad_shim.cpp src/shims/chad_convolver.cpp)
 set_target_properties(chad PROPERTIES PREFIX "" OUTPUT_NAME "chad")
 target_link_libraries(chad PRIVATE blackwall_core)
 target_compile_definitions(chad PRIVATE BLACKWALL_BUILDING_CHAD=1)
@@ -193,7 +201,8 @@ target_compile_definitions(chad PRIVATE BLACKWALL_BUILDING_CHAD=1)
 add_library(xgameruntime SHARED
     src/shims/xgameruntime_shim.cpp
     src/shims/xgr_api_tables.cpp
-    src/shims/xgr_task_queue.cpp)
+    src/shims/xgr_task_queue.cpp
+    src/shims/xwinrt_activation.cpp)
 set_target_properties(xgameruntime PROPERTIES PREFIX "" OUTPUT_NAME "xgameruntime")
 target_link_libraries(xgameruntime PRIVATE blackwall_core)
 target_compile_definitions(xgameruntime PRIVATE BLACKWALL_BUILDING_XGAMERUNTIME=1)
@@ -225,10 +234,15 @@ set_target_properties(xaudio2_9 PROPERTIES PREFIX "" OUTPUT_NAME "xaudio2_9")
 target_link_libraries(xaudio2_9 PRIVATE blackwall_core)
 target_compile_definitions(xaudio2_9 PRIVATE BLACKWALL_BUILDING_XAUDIO2=1)
 
-add_library(GameInput SHARED src/shims/gameinput_shim.cpp)
+add_library(GameInput SHARED src/shims/gameinput_shim.cpp src/shims/gameinput_hid.cpp)
 set_target_properties(GameInput PROPERTIES PREFIX "" OUTPUT_NAME "GameInput")
 target_link_libraries(GameInput PRIVATE blackwall_core)
 target_compile_definitions(GameInput PRIVATE BLACKWALL_BUILDING_GAMEINPUT=1)
+if(WIN32)
+    # Raw HID gamepads are enumerated through SetupAPI and their reports read
+    # through the HID class driver.
+    target_link_libraries(GameInput PRIVATE setupapi hid)
+endif()
 
 add_library(Bink2Scarlett SHARED src/shims/bink2_scarlett_shim.cpp)
 set_target_properties(Bink2Scarlett PROPERTIES PREFIX "" OUTPUT_NAME "Bink2Scarlett")
@@ -247,12 +261,12 @@ target_compile_definitions(amd_fidelityfx_loader_xbox PRIVATE BLACKWALL_BUILDING
 
 add_library(libHttpClient_GDK SHARED src/shims/libhttpclient_shim.cpp)
 set_target_properties(libHttpClient_GDK PROPERTIES PREFIX "" OUTPUT_NAME "libHttpClient.GDK")
-target_link_libraries(libHttpClient_GDK PRIVATE blackwall_core xgameruntime)
+target_link_libraries(libHttpClient_GDK PRIVATE blackwall_core xgameruntime $<$<PLATFORM_ID:Windows>:winhttp>)
 target_compile_definitions(libHttpClient_GDK PRIVATE BLACKWALL_BUILDING_LIBHTTPCLIENT=1)
 
 add_library(XCurl SHARED src/shims/xcurl_shim.cpp)
 set_target_properties(XCurl PROPERTIES PREFIX "" OUTPUT_NAME "XCurl")
-target_link_libraries(XCurl PRIVATE blackwall_core)
+target_link_libraries(XCurl PRIVATE blackwall_core $<$<PLATFORM_ID:Windows>:winhttp>)
 target_compile_definitions(XCurl PRIVATE BLACKWALL_BUILDING_XCURL=1)
 
 # ---------------------------------------------------------------------------
@@ -339,6 +353,26 @@ blackwall_enable_warnings_for_source(src/bench/process_memory.cpp)
 blackwall_enable_warnings_for_source(src/bench/cache.cpp)
 blackwall_enable_warnings_for_source(src/bench/workload.cpp)
 blackwall_enable_warnings_for_source(src/bench/gpu_workload.cpp)
+
+# ---------------------------------------------------------------------------
+# The COM-boundary frame recorder and the offline replayer.
+#
+# `blackwall_frame_capture` records a frame's D3D12.X calls and resource
+# snapshots at the COM boundary and replays a capture offline: the framebuffer
+# hash, the per-command cost, one texel's history and a shader hot-swap A/B
+# comparison. It needs no device, no title and no game data, so a capture kept
+# in a test is enough to keep a regression.
+#
+# The three sources join `blackwall_core`; the bridge, the recorder and the
+# replayer are warning-clean at the policy levels above and are pinned to them
+# here, because the rest of the library is not.
+# ---------------------------------------------------------------------------
+add_executable(blackwall_frame_capture src/bench/frame_replay_main.cpp)
+target_link_libraries(blackwall_frame_capture PRIVATE blackwall_core)
+blackwall_enable_warnings(blackwall_frame_capture)
+blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
+blackwall_enable_warnings_for_source(src/gpu/frame_capture.cpp)
+blackwall_enable_warnings_for_source(src/gpu/frame_replay.cpp)
 
 # ---------------------------------------------------------------------------
 # Synthetic Scarlett GDK Test Games (compile as real x86-64 PEs linking HLE DLLs)
@@ -544,6 +578,10 @@ if(NOT WIN32)
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
+blackwall_add_test(test_xwinrt_activation tests/test_xwinrt_activation.cpp)
+target_link_libraries(test_xwinrt_activation PRIVATE xgameruntime)
+blackwall_add_test(test_xbl_offline tests/test_xbl_offline.cpp)
+target_link_libraries(test_xbl_offline PRIVATE xgameruntime)
 blackwall_add_test(test_query_api_impl tests/test_query_api_impl.cpp)
 target_link_libraries(test_query_api_impl PRIVATE xgameruntime)
 blackwall_add_test(test_xtaskqueue_xasync tests/test_xtaskqueue_xasync.cpp)
@@ -588,6 +626,13 @@ target_link_libraries(test_d3d12_spill_arena PRIVATE d3d12_xs)
 # mappings.
 blackwall_add_test(test_d3d12_tiled_texture_sync tests/test_d3d12_tiled_texture_sync.cpp)
 target_link_libraries(test_d3d12_tiled_texture_sync PRIVATE d3d12_xs)
+# F10: asynchronous submission, the GPU-side dirty-page diff and the automatic
+# UAV writeback. The first half runs a background submission queue and checks the
+# jobs run in the order they were handed over and that a caller's ticket only
+# completes once its job has; the second half plans the diff pass and runs it on a
+# live device, so a buffer written through a compute dispatch reports exactly the
+# pages that changed; the third half drives the writeback tracker's elision.
+blackwall_add_test(test_d3d12_async_submit tests/test_d3d12_async_submit.cpp)
 # D3: the GPU compute clamping of indirect arguments. The unit half builds the
 # plan of a pass from a command signature's own arguments and refuses every
 # record shape a clamp would get wrong; the live half drives the clamping program
@@ -646,6 +691,13 @@ target_include_directories(test_dxr_gpu_sanitize PRIVATE
 )
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
 target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
+# The command bridge: the whole-list translation of a recorded frame (pure,
+# always runs) and the same translated list on the host's own device (skipped
+# when the host has no Vulkan).
+blackwall_add_test(test_vulkan_bridge tests/test_vulkan_bridge.cpp)
+blackwall_enable_warnings(test_vulkan_bridge)
+blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
+blackwall_enable_warnings(test_frame_capture)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 blackwall_add_test(test_xaudio2 tests/test_xaudio2.cpp)
@@ -660,6 +712,14 @@ blackwall_add_test(test_dstorage_guest tests/test_dstorage_guest.cpp)
 target_link_libraries(test_dstorage_guest PRIVATE xcrdapi)
 blackwall_add_test(test_gameinput tests/test_gameinput.cpp)
 target_link_libraries(test_gameinput PRIVATE GameInput)
+blackwall_add_test(test_gameinput_hid tests/test_gameinput_hid.cpp)
+target_link_libraries(test_gameinput_hid PRIVATE GameInput)
+blackwall_add_test(test_xapu_opus tests/test_xapu_opus.cpp)
+target_link_libraries(test_xapu_opus PRIVATE xapu)
+blackwall_add_test(test_chad_convolve tests/test_chad_convolve.cpp)
+target_link_libraries(test_chad_convolve PRIVATE chad)
+blackwall_add_test(test_acphal_heap tests/test_acphal_heap.cpp)
+target_link_libraries(test_acphal_heap PRIVATE AcpHal)
 
 blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
@@ -668,10 +728,14 @@ blackwall_add_test(test_rdna2_waterfall tests/test_rdna2_waterfall.cpp)
 blackwall_enable_warnings(test_rdna2_waterfall)
 blackwall_add_test(test_rdna2_wave64_dpp tests/test_rdna2_wave64_dpp.cpp)
 blackwall_enable_warnings(test_rdna2_wave64_dpp)
+blackwall_add_test(test_rdna2_paired_wave64 tests/test_rdna2_paired_wave64.cpp)
+blackwall_enable_warnings(test_rdna2_paired_wave64)
 blackwall_add_test(test_rdna2_i64_tail tests/test_rdna2_i64_tail.cpp)
 blackwall_enable_warnings(test_rdna2_i64_tail)
 blackwall_add_test(test_rdna2_dxil_opt_mesh tests/test_rdna2_dxil_opt_mesh.cpp)
 blackwall_enable_warnings(test_rdna2_dxil_opt_mesh)
+blackwall_add_test(test_rdna2_as_mesh_flat tests/test_rdna2_as_mesh_flat.cpp)
+blackwall_enable_warnings(test_rdna2_as_mesh_flat)
 blackwall_add_test(test_rdna2_stages tests/test_rdna2_stages.cpp)
 blackwall_enable_warnings(test_rdna2_stages)
 
@@ -683,6 +747,7 @@ target_link_libraries(test_middleware_net PRIVATE
     libHttpClient_GDK
     XCurl
     xgameruntime
+    $<$<PLATFORM_ID:Windows>:ws2_32>
 )
 
 blackwall_add_test(test_bench_frame_time tests/test_bench_frame_time.cpp)

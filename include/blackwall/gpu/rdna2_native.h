@@ -21,6 +21,9 @@ enum class HwStage : uint8_t {
     Ps = 5,
     Ms = 6,
     Cs = 7,
+    // The amplification stage (stage F6): the group-wide program that dispatches
+    // mesh work and hands it a payload.  DXIL knows it as `as_6_5`.
+    As = 8,
 };
 
 struct RootLayoutEntry {
@@ -87,6 +90,24 @@ struct NativeProgram {
     uint32_t gs_max_vertex_count = 3;
     uint32_t gs_output_topology = 5;       // D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
     uint32_t gs_output_stream_mask = 1;
+    // Where a mesh program's per-primitive export targets begin (stage F6).
+    // The console's mesh container does not declare the split, so the lowering
+    // states it: an export target at or above this one is an attribute of the
+    // lane's primitive (the container's PSG1 part), one below it an attribute
+    // of the lane's vertex.  48 is `param16`, which leaves `param0..15` to the
+    // vertex.
+    uint32_t mesh_prim_param_base = 48;
+    // An amplification program's dispatch (stage F6): the group counts it asks
+    // for and the byte size of the payload it hands the mesh programs.  The
+    // count triple is in groups, as `DispatchMesh` takes it; the payload size
+    // is a whole number of dwords, which is what a DXIL amplification program
+    // may carry.
+    std::array<uint32_t, 3> as_dispatch = {1, 1, 1};
+    uint32_t as_payload_bytes = 0;
+    // The scalar register the payload starts at.  The console hands an
+    // amplification program its input payload in its user data, so the dwords
+    // the dispatch passes are the scalar registers from this one up.
+    uint8_t as_payload_sgpr = 0;
     std::vector<uint8_t> code;
     std::vector<RootLayoutEntry> layout;
     std::vector<UsedResourceEntry> used;

@@ -405,6 +405,18 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     // copy.
     uint64_t ReadBacks;
     uint64_t ReadBackBytes;
+    // F10: the writebacks decided by what a command list bound where a shader may
+    // write. `WritebackBytes` is what those writebacks actually copied back,
+    // `WritebackRanges` the copy commands they recorded, and `ElidedWritebacks`/
+    // `ElidedBytes` the writebacks a resource nothing was bound to did not need.
+    uint64_t WritebackBytes;
+    uint64_t WritebackRanges;
+    uint64_t ElidedWritebacks;
+    uint64_t ElidedBytes;
+    // The passes that found a shadow's dirty pages on the GPU, and the bytes they
+    // proved changed (which is what the writeback then copied).
+    uint64_t GpuDiffPasses;
+    uint64_t GpuDiffBytes;
 } D3D12XBOX_SHADOW_SYNC_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(
@@ -1289,5 +1301,34 @@ BLACKWALL_BVH_API int32_t XboxBvhDispatchRays(
     const char* optional_ppm_path,
     uint64_t* out_frame_hash);
 BLACKWALL_BVH_API int32_t XboxBvhDestroy(uint64_t handle);
+
+// ---------------------------------------------------------------------------
+// The remaining DXR surface of XboxBvhBuilder.dll (mangled C++ ABI, 16 exports)
+// ---------------------------------------------------------------------------
+//
+// The console's builder ABI also carries the batched commands and the
+// serialized form of a structure, which a title uses when it builds a frame's
+// whole batch on one command list or saves a structure and rehydrates it on a
+// later run. They are C++ member functions of `XboxBvhBuilder` and are exported
+// by their MSVC-mangled names in `src/shims/xbox_bvh_builder.def`; the four below
+// complete the 24-item DXR / XboxBvhBuilder surface this tree tracks:
+//
+//   ?BuildRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z
+//     (void) (ID3D12GraphicsCommandList4* list, uint32_t num_descs,
+//             const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* descs)
+//     Records the whole batch on one command list and submits it once.
+//   ?SerializeRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJ_KPEAX_KPEA_K@Z
+//     (int32_t) (uint64_t structure_va, void* blob, uint64_t blob_size,
+//                uint64_t* out_size)
+//     Writes the structure's serialized bytes to the caller's memory; a null or
+//     too small buffer answers the size and writes nothing.
+//   ?RehydrateRaytracingAccelerationStructureFromBlobX@XboxBvhBuilder@@QEAAJ_KPEBX_K_K@Z
+//     (int32_t) (uint64_t dest_va, const void* blob, uint64_t blob_size,
+//                uint64_t result_bytes)
+//     Uploads serialized bytes and turns them back into a structure with the
+//     device's DESERIALIZE copy.
+//   ?DiscardRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJ_K@Z
+//     (int32_t) (uint64_t structure_va)
+//     Drops a structure the builder kept for the title, with its resources.
 
 }  // extern "C"

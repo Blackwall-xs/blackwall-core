@@ -170,6 +170,13 @@ public:
     V EmitPhi(size_t block, Ty ty);
     void SetPhi(V phi, std::vector<std::pair<V, size_t>> incoming);
     V EmitElement(size_t block, V ptr, V index);
+    /// A pointer to the field of a named struct a pointer names: the GEP an
+    /// aggregate's member is reached through, `getelementptr ptr, 0, index`.
+    V EmitField(size_t block, V ptr, uint32_t index);
+    /// A stack slot for `allocated`, whose pointer its uses name.  Allocated in
+    /// the block it is emitted into, which is the entry block of a module that
+    /// wants a static alloca, as `dx.op.dispatchMesh`'s payload is.
+    V EmitAlloca(size_t block, Ty allocated);
     V EmitLoad(size_t block, V ptr);
     void EmitStore(size_t block, V ptr, V val);
     V EmitAtomic(size_t block, Rmw op, V ptr, V val);
@@ -253,7 +260,8 @@ private:
 
     struct InstDef {
         enum class Kind : uint8_t {
-            Bin, Cast, Cmp, Select, Extract, Call, Phi, Gep, Load, Store, AtomicRmw, CmpXchg
+            Bin, Cast, Cmp, Select, Extract, Call, Phi, Gep, Load, Store, AtomicRmw, CmpXchg,
+            Alloca
         };
         Ty ty{};
         Kind kind = Kind::Bin;
@@ -358,6 +366,9 @@ struct PsvInfo {
     std::array<uint32_t, 3> threads = {0, 0, 0};
     std::optional<uint32_t> wave_size;
     std::string entry_name;
+    // An amplification program's payload size in bytes (stage 14), which its
+    // runtime info's stage union starts with.
+    uint32_t payload_bytes = 0;
     // A mesh program's declared maxima and output topology (stage 13).
     uint32_t mesh_max_vertices = 0;
     uint32_t mesh_max_primitives = 0;

@@ -40,6 +40,7 @@ uint16_t DxbcProgramTypeForStage(HwStage stage) {
         case HwStage::Es: return 4;  // the export shader of a tessellated draw is the domain shader
         case HwStage::Cs: return 5;
         case HwStage::Ms: return 13;
+        case HwStage::As: return 14;
         case HwStage::Ls: return 1;
     }
     return 5;
@@ -54,6 +55,7 @@ const char* ShaderModelTag(HwStage stage) {
         case HwStage::Es: return "ds";
         case HwStage::Cs: return "cs";
         case HwStage::Ms: return "ms";
+        case HwStage::As: return "as";
         case HwStage::Ls: return "vs";
     }
     return "cs";
@@ -125,6 +127,7 @@ uint8_t PsvStageForHwStage(HwStage stage) {
         case HwStage::Es: return 4;
         case HwStage::Cs: return 5;
         case HwStage::Ms: return 13;
+        case HwStage::As: return 14;
     }
     return 5;
 }
@@ -254,6 +257,10 @@ uint8_t AbsDiffI32Predicate() {
     return dxil::pred::kSgt;
 }
 
+uint32_t LiftLdsDwords(uint32_t lds_bytes) {
+    return std::max<uint32_t>(1u, (lds_bytes + 3u) / 4u);
+}
+
 Status LiftRdna2ToDxil(
     const NativeProgram& program,
     std::vector<uint8_t>& out_dxbc) {
@@ -280,9 +287,14 @@ Status LiftRdna2ToDxil(
     // thread's half follows from its place in its group and its guest lane is
     // its host lane plus 32 for the upper half.  That needs a group holding
     // whole 64-lane waves and a stage whose threads have a group-wide index.
+    //
+    // Stage F5 adds the paired mapping to the same wave size: one host wave per
+    // guest wave, each thread executing the two guest lanes 32 apart, so a
+    // cross-half read has both halves' values in the thread it runs in.
     const uint8_t guest_wave = program.wave64 ? 64u : 32u;
     uint8_t host_wave = guest_wave;
     bool emulate_wave64 = false;
+    bool paired_wave64 = false;
     if (options.host_wave_size != 0 && options.host_wave_size != guest_wave) {
         if (options.host_wave_size != 32u || !program.wave64) {
             return Status::Error(
@@ -302,8 +314,49 @@ Status LiftRdna2ToDxil(
                 StatusCode::UnsupportedFormat,
                 "a thread group that does not hold whole 64-lane waves cannot place both halves");
         }
+        if (options.wave64_pairing == Wave64Pairing::kPaired) {
+            // A paired thread runs two guest lanes of the same guest wave, so
+            // the group has to be one row of whole 32-thread host waves: the
+            // flat thread index is what pairs the lanes, and a second or third
+            // dimension would break the arithmetic that recovers the guest's
+            // flat id from the host's.
+            if (program.stage != HwStage::Cs) {
+                return Status::Error(
+                    StatusCode::UnsupportedFormat,
+                    "a paired wave64 program is a compute program: no other stage pairs whole waves");
+            }
+            if (program.threads[1] != 1u || program.threads[2] != 1u ||
+                program.threads[0] % kWave32Lanes != 0u) {
+                return Status::Error(
+                    StatusCode::UnsupportedFormat,
+                    "a paired wave64 program needs one row of whole 32-thread host waves in its group");
+            }
+            paired_wave64 = true;
+        }
         emulate_wave64 = true;
         host_wave = 32u;
+    }
+
+    // The thread group the emitted module declares, which is also the group a
+    // caller has to dispatch.  A paired thread runs two guest lanes of one
+    // guest wave, so the host's group holds one thread per pair; every other
+    // mapping dispatches the guest's own group.
+    std::array<uint32_t, 3> host_threads = program.threads;
+    if (paired_wave64) host_threads[0] = program.threads[0] / 2u;
+
+    // An amplification program's payload is a whole number of dwords: a size
+    // the console's container could not have declared is refused here rather
+    // than emitted as a module a validator would reject.
+    if (program.stage == HwStage::As) {
+        if (program.as_payload_bytes % 4u != 0u) {
+            return Status::Error(
+                StatusCode::UnsupportedFormat,
+                "an amplification payload is a whole number of dwords");
+        }
+        if (program.as_payload_bytes > 4096u) {
+            return Status::Error(StatusCode::UnsupportedFormat,
+                                 "an amplification payload past 4096 bytes has no lowering");
+        }
     }
 
     IrProgram ir;
@@ -415,6 +468,22 @@ Status LiftRdna2ToDxil(
         mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t, i32_t});
     const dxil::Ty store_primitive_out_ty =
         mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t, i32_t});
+    // The amplification stage (stage F6) is a group-wide program that
+    // dispatches mesh work with a payload instead of writing an output of its
+    // own: it has no signature, and the two things it names are the dispatch
+    // counts and the payload size of the console's container.
+    //
+    // DXIL's `dx.op.dispatchMesh` takes a pointer to a struct of the payload's
+    // dwords (the name of the intrinsic carries that type, which is why it is
+    // one named struct), and the entry properties declare the byte size the
+    // validator compares it against.
+    const bool is_amplification = program.stage == HwStage::As;
+    const uint32_t as_payload_dwords = is_amplification ? program.as_payload_bytes / 4u : 0u;
+    const dxil::Ty as_payload_ty =
+        mod.NamedStruct("Payload", std::vector<dxil::Ty>(as_payload_dwords, i32_t));
+    const dxil::Ty dispatch_mesh_ty =
+        mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i32_t, mod.Ptr(as_payload_ty)});
+    dxil::V as_payload_ptr{};
     const dxil::Ty barrier_ty = mod.FuncTy(void_t, {i32_t, i32_t});
     const dxil::Ty wave_lane_idx_ty = mod.FuncTy(i32_t, {i32_t});
     const dxil::Ty wave_read_first_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
@@ -505,6 +574,7 @@ Status LiftRdna2ToDxil(
     bool use_flat_thread = false;
     bool use_set_counts = false;
     bool use_emit_indices = false;
+    bool use_dispatch_mesh = false;
     bool use_store_vertex_out = false;
     bool use_store_primitive_out = false;
     bool use_barrier = false;
@@ -557,6 +627,7 @@ Status LiftRdna2ToDxil(
     dxil::V flat_thread_fn{};
     dxil::V set_counts_fn{};
     dxil::V emit_indices_fn{};
+    dxil::V dispatch_mesh_fn{};
     dxil::V store_vertex_out_fn{};
     dxil::V store_primitive_out_fn{};
     // Issue #96: the output control point a hull invocation writes, and the
@@ -779,6 +850,14 @@ Status LiftRdna2ToDxil(
         }
         return emit_indices_fn;
     };
+    auto ensure_dispatch_mesh = [&]() -> dxil::V {
+        if (!use_dispatch_mesh) {
+            use_dispatch_mesh = true;
+            dispatch_mesh_fn = mod.Function(
+                "dx.op.dispatchMesh.struct.Payload", dispatch_mesh_ty, dxil::Attr::NoUnwind, false);
+        }
+        return dispatch_mesh_fn;
+    };
     auto ensure_store_vertex_out = [&]() -> dxil::V {
         if (!use_store_vertex_out) {
             use_store_vertex_out = true;
@@ -950,7 +1029,11 @@ Status LiftRdna2ToDxil(
         }
         return calc_lod_fn;
     };
-    const uint32_t lds_dwords = std::max<uint32_t>(1024u, (program.lds_bytes + 3u) / 4u);
+    // The LDS the program declares, as the dwords the lowering's array holds
+    // and every access is bounded by (stage F5).  An access past the declared
+    // size is clamped to the array's first dword instead of indexing memory the
+    // program never asked for.
+    const uint32_t lds_dwords = LiftLdsDwords(program.lds_bytes);
     auto ensure_lds = [&]() -> dxil::V {
         if (!use_lds) {
             use_lds = true;
@@ -983,8 +1066,16 @@ Status LiftRdna2ToDxil(
     // convention of this lowering, not something the console's own container
     // declares yet (see the B6 handoff note in `docs/TIER3_PROGRESS.md`).
     const bool is_mesh = program.stage == HwStage::Ms;
-    constexpr uint32_t kMeshPrimParamBase = 48u;
     constexpr uint32_t kMeshPrimExportTarget = 20u;
+    // A `prim` export names up to four primitives' connectivity words, one per
+    // enabled column, which is what the export instruction carries.
+    constexpr uint32_t kMeshPrimExportColumns = 4u;
+    // Where this program's per-primitive export targets begin.  The console's
+    // container does not declare the split, so the program does (`param16` by
+    // default, which leaves the first sixteen parameter targets to the
+    // vertex).
+    const uint32_t mesh_prim_param_base =
+        std::min<uint32_t>(program.mesh_prim_param_base, 64u);
     // Shader model 6.6 (dx.version 1.6) refuses the legacy `dx.op.createHandle`,
     // so the module such a program becomes names each resource with
     // `dx.op.createHandleFromBinding` (and states what the handle is with
@@ -1032,31 +1123,63 @@ Status LiftRdna2ToDxil(
         dxil_blocks.push_back(mod.NewBlock());
     }
 
-    std::unordered_map<Value, dxil::V> val_map;
-    for (const auto& [reg, ssa_val] : ir.inputs) {
-        if (reg.kind == Reg::Kind::Scc) {
-            val_map[ssa_val] = mod.Bool(false);
-        } else {
-            // A wave starts with every lane of it enabled, so the execution
-            // mask's own dwords start set rather than clear: the compare or
-            // save form that opens an if region narrows them.
-            const bool exec_dword =
-                reg.kind == Reg::Kind::S &&
-                (reg.index == kOperandExec || reg.index == kOperandExec + 1u);
-            val_map[ssa_val] = mod.I32(exec_dword ? 0xFFFFFFFFu : 0u);
+    // The values the lowering has produced, keyed by the SSA value and by the
+    // half of a paired wave they belong to.  A program on its own wave size or
+    // on the split mapping has one half, so this is the plain map it always
+    // was; a paired one keeps half 0's value apart from half 1's, which is what
+    // lets the same instruction lowered twice write two registers and lets a
+    // cross-half read name either of them.
+    struct WaveValues {
+        std::unordered_map<uint64_t, dxil::V> store;
+        uint8_t half = 0;
+
+        uint64_t Key(Value v) const {
+            return (static_cast<uint64_t>(v) << 1u) | static_cast<uint64_t>(half);
+        }
+        dxil::V& operator[](Value v) { return store[Key(v)]; }
+        std::unordered_map<uint64_t, dxil::V>::iterator find(Value v) {
+            return store.find(Key(v));
+        }
+        std::unordered_map<uint64_t, dxil::V>::iterator end() { return store.end(); }
+    };
+    // How many guest lanes one host thread runs: one everywhere but the paired
+    // Wave64-on-Wave32 mapping, which runs the two lanes 32 apart.
+    const uint32_t halves = paired_wave64 ? kPairedHalves : 1u;
+
+    WaveValues val_map;
+    for (uint32_t half = 0; half < halves; ++half) {
+        val_map.half = static_cast<uint8_t>(half);
+        for (const auto& [reg, ssa_val] : ir.inputs) {
+            if (reg.kind == Reg::Kind::Scc) {
+                val_map[ssa_val] = mod.Bool(false);
+            } else {
+                // A wave starts with every lane of it enabled, so the execution
+                // mask's own dwords start set rather than clear: the compare or
+                // save form that opens an if region narrows them.
+                const bool exec_dword =
+                    reg.kind == Reg::Kind::S &&
+                    (reg.index == kOperandExec || reg.index == kOperandExec + 1u);
+                val_map[ssa_val] = mod.I32(exec_dword ? 0xFFFFFFFFu : 0u);
+            }
         }
     }
+    val_map.half = 0;
 
     // Pre-create DXIL Phis for all IR Phis
-    std::vector<std::vector<dxil::V>> block_phis(ir.blocks.size());
+    std::vector<std::vector<std::vector<dxil::V>>> block_phis(ir.blocks.size());
     for (size_t b = 0; b < ir.blocks.size(); ++b) {
-        for (const auto& phi : ir.blocks[b].phis) {
-            const dxil::Ty pty = (phi.reg.kind == Reg::Kind::Scc) ? i1_t : i32_t;
-            const dxil::V dphi = mod.EmitPhi(dxil_blocks[b], pty);
-            val_map[phi.value] = dphi;
-            block_phis[b].push_back(dphi);
+        block_phis[b].resize(halves);
+        for (uint32_t half = 0; half < halves; ++half) {
+            val_map.half = static_cast<uint8_t>(half);
+            for (const auto& phi : ir.blocks[b].phis) {
+                const dxil::Ty pty = (phi.reg.kind == Reg::Kind::Scc) ? i1_t : i32_t;
+                const dxil::V dphi = mod.EmitPhi(dxil_blocks[b], pty);
+                val_map[phi.value] = dphi;
+                block_phis[b][half].push_back(dphi);
+            }
         }
     }
+    val_map.half = 0;
 
     auto get_val = [&](Value v, dxil::Ty expected_ty) -> dxil::V {
         auto it = val_map.find(v);
@@ -2102,13 +2225,25 @@ Status LiftRdna2ToDxil(
     auto host_lane_at = [&](size_t b) -> dxil::V {
         return mod.EmitCall(b, ensure_wave_lane_idx(), {mod.I32(111u)});
     };
+    // The half of a paired wave the lowering is emitting for: a constant of the
+    // emission, because the two halves are lowered one after the other into the
+    // same block and the lane arithmetic only differs by 32.
+    auto current_half = [&]() -> uint32_t { return val_map.half; };
     // The guest wave's lane number of the same invocation.  A wave32 host wave
     // in front of a wave64 program holds one half of the guest wave, and the
     // half is where the thread sits in its group, so the guest lane is the host
-    // lane plus 32 when that bit is set.
+    // lane plus 32 when that bit is set.  The paired mapping knows the half it
+    // is lowering instead of deriving it from the group, and its guest lane is
+    // the host lane plus the half it runs.
     auto guest_lane_at = [&](size_t b) -> dxil::V {
         const dxil::V lane = host_lane_at(b);
         if (!emulate_wave64) return lane;
+        if (paired_wave64) {
+            // The host lane is the guest lane's low five bits, and the half
+            // being lowered is the bit above them.
+            return mod.EmitBin(b, dxil::Bin::Add, lane,
+                               mod.I32(current_half() * kWave64HalfLanes));
+        }
         const dxil::V flat = mod.EmitCall(b, ensure_flat_thread(), {mod.I32(96u)});
         const dxil::V half = mod.EmitBin(b, dxil::Bin::And,
                                         mod.EmitBin(b, dxil::Bin::LShr, flat, mod.I32(5u)),
@@ -2132,6 +2267,63 @@ Status LiftRdna2ToDxil(
         const dxil::V shifted = mod.EmitBin(b, dxil::Bin::LShr, word, bit);
         return mod.EmitCmp(b, dxil::pred::kNe,
                            mod.EmitBin(b, dxil::Bin::And, shifted, mod.I32(1u)), mod.I32(0u));
+    };
+
+    // The value an operand has in the other half of a paired wave.  Reading it
+    // emits nothing - it is a lookup in the map the other half filled - so a
+    // cross-half form can name both halves' copies in one expression.  In every
+    // other mapping the two halves are the same map and this is the value the
+    // thread already had.
+    auto read_op_in_half = [&](size_t b, const IrInst& inst, const Operand& op,
+                              uint32_t half) -> dxil::V {
+        const uint8_t saved = val_map.half;
+        val_map.half = static_cast<uint8_t>(half & 1u);
+        const dxil::V v = read_op(b, inst, op);
+        val_map.half = saved;
+        return v;
+    };
+    // Whether a lane of the 64-lane guest wave satisfies a condition, over both
+    // halves: what a branch condition and a mask test ask.  The two halves are
+    // one wave, so a test that any lane matches is the two halves' tests or'ed
+    // - a branch taken for the upper half alone would otherwise be taken for
+    // the lower one too on the hardware, and never here.
+    auto any_half = [&](size_t b, const auto& make) -> dxil::V {
+        std::optional<dxil::V> out;
+        for (uint32_t half = 0; half < halves; ++half) {
+            val_map.half = static_cast<uint8_t>(half);
+            const dxil::V v = make();
+            out = out.has_value() ? mod.EmitBin(b, dxil::Bin::Or, *out, v) : v;
+        }
+        val_map.half = 0;
+        return *out;
+    };
+    // The value of guest lane `guest_lane` of a register in the paired mapping:
+    // a paired thread holds both halves' copies, so the read is one lane read of
+    // each copy and the bit that names which half the lane is in.  DXIL's own
+    // lane read stays inside the host wave, which is one half here.
+    auto cross_half_value = [&](size_t b, dxil::V guest_lane, dxil::V lo, dxil::V hi) -> dxil::V {
+        const dxil::V lane =
+            mod.EmitBin(b, dxil::Bin::And, guest_lane, mod.I32(kWave64HalfLanes - 1u));
+        const dxil::V upper = mod.EmitCmp(b, dxil::pred::kNe,
+                                          mod.EmitBin(b, dxil::Bin::And, guest_lane,
+                                                      mod.I32(kWave64HalfLanes)),
+                                          mod.I32(0u));
+        const dxil::V from_lo =
+            mod.EmitCall(b, ensure_wave_read_at(), {mod.I32(117u), lo, lane});
+        const dxil::V from_hi =
+            mod.EmitCall(b, ensure_wave_read_at(), {mod.I32(117u), hi, lane});
+        return mod.EmitSelect(b, upper, from_hi, from_lo);
+    };
+    // The value of the first active lane of a 64-lane wave, which is the low
+    // half's first active lane whenever the low half still runs a lane.  The
+    // paired thread does hold the upper half's copy, but whether that half has
+    // a lane left is the guest's `exec` data, which the lowering does not track
+    // as a live mask here; a whole-wave section (`s_or_saveexec -1`) enables
+    // every lane of both halves before it reads, which is the case this stage
+    // answers exactly.  The comment on `PairedFirstActiveHalf` in `rdna2_isa.h`
+    // states the same rule over lane numbers.
+    auto first_active_value = [&](size_t b, dxil::V lo) -> dxil::V {
+        return mod.EmitCall(b, ensure_wave_read_first(), {mod.I32(118u), lo});
     };
 
     // What a lane modifier writes into the instruction's destination: the
@@ -2222,11 +2414,13 @@ Status LiftRdna2ToDxil(
                     "or a gfx11-only row_share/row_xmask)");
             }
             if (Dpp16IsIdentity(*row, guest_wave)) return Status::Ok();
-            if (emulate_wave64) {
-                // The row mask names the guest wave's four rows.  In the
+            if (emulate_wave64 && !paired_wave64) {
+                // The row mask names the guest wave's four rows.  In the split
                 // emulation the upper two are the other host wave's rows, so a
                 // mask that treats the halves differently would need a half the
-                // destination lane does not know at compile time.
+                // destination lane does not know at compile time.  A paired
+                // thread holds both halves, so its own lane number decides the
+                // row and the mask is applied as written.
                 if ((row->row_mask & 0x3u) != ((row->row_mask >> 2) & 0x3u)) {
                     return Status::Error(
                         StatusCode::UnsupportedFormat,
@@ -3069,6 +3263,37 @@ Status LiftRdna2ToDxil(
         return false;
     };
 
+    // An amplification program's dispatch (stage F6): the group asks for the
+    // counts the console's container declares and hands the mesh stages the
+    // payload it was given.  An amplification program dispatches once, at the
+    // exit it reaches, so the call sits beside the return of every block that
+    // ends the program.
+    auto as_payload_dword = [&](uint32_t k) -> dxil::V {
+        const uint32_t reg = static_cast<uint32_t>(program.as_payload_sgpr) + k;
+        for (const auto& [r, sv] : ir.inputs) {
+            if (r.kind == Reg::Kind::S && r.index == reg) return get_val(sv, i32_t);
+        }
+        return mod.I32(0);
+    };
+    auto emit_dispatch_mesh = [&](size_t b) {
+        std::vector<dxil::V> args = {mod.I32(173), mod.I32(program.as_dispatch[0]),
+                                     mod.I32(program.as_dispatch[1]),
+                                     mod.I32(program.as_dispatch[2])};
+        if (as_payload_dwords > 0u) {
+            // The payload the program was handed: the dwords of the user data
+            // from the base scalar register up, copied into the slot DXIL's
+            // intrinsic names.  Group shared memory is not something an
+            // amplification stage has, which is why the payload does not come
+            // from an LDS block.
+            for (uint32_t k = 0; k < as_payload_dwords; ++k) {
+                mod.EmitStore(b, mod.EmitField(b, as_payload_ptr, k),
+                              as_payload_dword(k));
+            }
+            args.push_back(as_payload_ptr);
+        }
+        mod.EmitCall(b, ensure_dispatch_mesh(), args);
+    };
+
     // A mesh program's flat thread id inside its group: the group's first
     // lane (which the host reports per wave) rounded down, plus the lane.
     auto mesh_thread = [&]() -> dxil::V {
@@ -3092,6 +3317,11 @@ Status LiftRdna2ToDxil(
         // F4: a block of a collapsed waterfall loop takes its descriptors out
         // of a heap, per lane, instead of out of a binding.
         ring = binding_handles ? waterfall.LoopOfBlock(b) : nullptr;
+        if (is_amplification && as_payload_dwords > 0u && b == 0u) {
+            // A static slot in the entry block, which is where DXIL's validator
+            // wants an alloca.
+            as_payload_ptr = mod.EmitAlloca(cur, as_payload_ty);
+        }
         if (is_mesh && b == 0u) {
             // The mesh prologue: the declared maxima as the group's counts,
             // then every primitive slot of the count culled.  A mesh lane
@@ -3112,7 +3342,15 @@ Status LiftRdna2ToDxil(
                              {mod.I32(169), index, mod.I32(0), mod.I32(0), mod.I32(0)});
             }
         }
-        for (const auto& inst : block.insts) {
+        // The guest lanes one host thread runs, one after the other.  A
+        // program on its own wave size, or on the split mapping, has one of
+        // them; the paired mapping has the two halves of a 64-lane guest wave,
+        // and each instruction is lowered once for each, so both halves' values
+        // are live at every point and a cross-half read can name either.
+        for (uint32_t half = 0; half < halves; ++half) {
+            val_map.half = static_cast<uint8_t>(half);
+            cur = db;
+            for (const auto& inst : block.insts) {
             const std::string_view name =
                 inst.machine.name ? std::string_view(inst.machine.name) : std::string_view{};
 
@@ -4217,13 +4455,148 @@ Status LiftRdna2ToDxil(
                     }
                 }
             } else if (const auto* flat = std::get_if<FlatFields>(&inst.fields)) {
-                // The global memory access: the address is the scalar
-                // address, the vector address and the constant offset.  The
-                // console's pointers are 32 bits wide, so the low half of
-                // the address is the byte offset of the access.
-                if (name.starts_with("global_")) {
-                    const bool is_atomic = name.starts_with("global_atomic_");
-                    const bool is_store = name.find("_store_") != std::string_view::npos;
+                // A memory access of the global, the scratch or the flat
+                // family: the address is the scalar address, the vector
+                // address and the constant offset.  The console's pointers are
+                // 32 bits wide, so the low half of the address is the byte
+                // offset of the access.
+                //
+                // The `flat_*` family (stage F6) names the same address
+                // spaces behind one 64-bit address, and the instruction's
+                // `lds` bit is what routes it: set, the access is the group's
+                // shared memory and the address is a byte offset into it;
+                // clear, it is the global memory buffer the root signature's
+                // register 0 names, exactly as a `global_*` access is.  The
+                // aperture decides the space and the address the offset within
+                // it.
+                const bool flat_space = name.starts_with("flat_");
+                const bool is_atomic = name.find("_atomic_") != std::string_view::npos;
+                const bool is_store = name.find("_store_") != std::string_view::npos;
+                const bool d16 = name.find("d16") != std::string_view::npos;
+                const bool is_short = name.find("short") != std::string_view::npos;
+                const bool is_sbyte = name.find("_sbyte") != std::string_view::npos;
+                const bool high = name.find("_d16_hi") != std::string_view::npos;
+                uint32_t width_count = 1u;
+                if (name.find("dwordx2") != std::string_view::npos) width_count = 2u;
+                else if (name.find("dwordx3") != std::string_view::npos) width_count = 3u;
+                else if (name.find("dwordx4") != std::string_view::npos) width_count = 4u;
+                if (flat_space && flat->lds) {
+                    // The group's shared memory, addressed the way the `ds_*`
+                    // forms address it: the dword the byte offset names, kept
+                    // inside the block the program declares.
+                    dxil::V byte_at = mod.I32(static_cast<uint32_t>(flat->offset));
+                    if (flat->addr.has_value()) {
+                        byte_at = mod.EmitBin(cur, dxil::Bin::Add, byte_at,
+                                              read_op(cur, inst, *flat->addr));
+                    }
+                    auto lds_dword_at = [&](const dxil::V& at) -> dxil::V {
+                        const dxil::V dw = mod.EmitBin(cur, dxil::Bin::LShr, at, mod.I32(2u));
+                        const dxil::V in_range = mod.EmitCmp(
+                            cur, dxil::pred::kUltI, dw, mod.I32(lds_dwords));
+                        return mod.EmitElement(
+                            cur, ensure_lds(),
+                            mod.EmitSelect(cur, in_range, dw, mod.I32(0u)));
+                    };
+                    // The byte, short or half the access narrows to, in bits.
+                    const uint32_t narrow_bits = is_short ? 16u : 8u;
+                    const dxil::V narrow_sh = mod.EmitBin(
+                        cur, dxil::Bin::Shl,
+                        mod.EmitBin(cur, dxil::Bin::And, byte_at, mod.I32(3u)),
+                        mod.I32(3u));
+                    if (is_atomic) {
+                        const std::string_view op = name.substr(name.find("_atomic_") + 8u);
+                        uint32_t code = 0u;
+                        if (op.starts_with("cmpswap")) {
+                            const dxil::V comparand = read_vgpr_at(cur, inst, *flat->data, 0u);
+                            const dxil::V value = read_vgpr_at(cur, inst, *flat->data, 1u);
+                            write_results(inst, {mod.EmitCmpXchg(cur, lds_dword_at(byte_at),
+                                                                 comparand, value)});
+                        } else if (AtomicBinOpCode(op, code)) {
+                            // The same eight forms `ds_*` offers, on the dword
+                            // the flat address names.
+                            static constexpr dxil::Rmw kLdsRmw[9] = {
+                                dxil::Rmw::Add, dxil::Rmw::And, dxil::Rmw::Or,
+                                dxil::Rmw::Xor, dxil::Rmw::Min, dxil::Rmw::Max,
+                                dxil::Rmw::UMin, dxil::Rmw::UMax, dxil::Rmw::Xchg,
+                            };
+                            dxil::V value = read_vgpr_at(cur, inst, *flat->data, 0u);
+                            if (op == "sub" || op == "csub") {
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(0u), value);
+                            } else if (op == "inc") {
+                                value = mod.EmitBin(cur, dxil::Bin::Add, value, mod.I32(1u));
+                            } else if (op == "dec") {
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, value, mod.I32(1u));
+                            }
+                            write_results(inst, {mod.EmitAtomic(cur, kLdsRmw[code],
+                                                                lds_dword_at(byte_at), value)});
+                        }
+                    } else if (is_store) {
+                        const dxil::V src = flat->data.has_value()
+                                                ? read_vgpr_at(cur, inst, *flat->data, 0u)
+                                                : mod.I32(0u);
+                        if (d16 || name.find("_byte") != std::string_view::npos ||
+                            name.find("_short") != std::string_view::npos) {
+                            // One byte or one short of the dword the address
+                            // names, merged into the place it lands in.
+                            const dxil::V field = d16 ? d16_store_value(src, is_short, high) : src;
+                            const dxil::V mask = mod.EmitBin(
+                                cur, dxil::Bin::Shl, mod.I32((1u << narrow_bits) - 1u), narrow_sh);
+                            const dxil::V hole = mod.EmitBin(
+                                cur, dxil::Bin::Xor, mask, mod.I32(UINT32_MAX));
+                            const dxil::V ptr = lds_dword_at(byte_at);
+                            const dxil::V kept = mod.EmitBin(
+                                cur, dxil::Bin::And, mod.EmitLoad(cur, ptr), hole);
+                            const dxil::V moved = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, field,
+                                            mod.I32((1u << narrow_bits) - 1u)),
+                                narrow_sh);
+                            mod.EmitStore(cur, ptr, mod.EmitBin(cur, dxil::Bin::Or, kept, moved));
+                        } else {
+                            for (uint32_t k = 0; k < width_count; ++k) {
+                                const dxil::V at = (k == 0u)
+                                    ? byte_at
+                                    : mod.EmitBin(cur, dxil::Bin::Add, byte_at, mod.I32(4u * k));
+                                mod.EmitStore(cur, lds_dword_at(at),
+                                              read_vgpr_at(cur, inst, *flat->data, k));
+                            }
+                        }
+                    } else if (flat->dst.has_value()) {
+                        if (d16 || name.find("_ubyte") != std::string_view::npos ||
+                            name.find("_sbyte") != std::string_view::npos ||
+                            name.find("_ushort") != std::string_view::npos ||
+                            name.find("_sshort") != std::string_view::npos) {
+                            // One byte or one short out of the dword the address
+                            // names, widened or merged into the half the suffix
+                            // asks for.
+                            dxil::V field = mod.EmitBin(
+                                cur, dxil::Bin::LShr, mod.EmitLoad(cur, lds_dword_at(byte_at)),
+                                narrow_sh);
+                            if (is_sbyte) {
+                                const dxil::V k = mod.I32(24u);
+                                field = mod.EmitBin(cur, dxil::Bin::AShr,
+                                                    mod.EmitBin(cur, dxil::Bin::Shl, field, k), k);
+                            } else {
+                                field = mod.EmitBin(cur, dxil::Bin::And, field,
+                                                    mod.I32((1u << narrow_bits) - 1u));
+                            }
+                            if (d16) {
+                                const dxil::V old = read_op(cur, inst, *flat->dst);
+                                field = d16_merge(old, field, high);
+                            }
+                            write_results(inst, {field});
+                        } else {
+                            std::vector<dxil::V> vals;
+                            for (uint32_t k = 0; k < width_count; ++k) {
+                                const dxil::V at = (k == 0u)
+                                    ? byte_at
+                                    : mod.EmitBin(cur, dxil::Bin::Add, byte_at, mod.I32(4u * k));
+                                vals.push_back(mod.EmitLoad(cur, lds_dword_at(at)));
+                            }
+                            write_results(inst, vals);
+                        }
+                    }
+                } else if (name.starts_with("global_") || flat_space) {
                     // The global memory is one raw buffer of the root
                     // signature (a UAV for a store or an atomic, an SRV for
                     // a load); the register it sits at is the console's
@@ -4244,8 +4617,9 @@ Status LiftRdna2ToDxil(
                         return at;
                     };
                     if (is_atomic) {
-                        const std::string_view op =
-                            name.substr(std::string_view("global_atomic_").size());
+                        // The opcode of an atomic form, which both spellings
+                        // name after their own `_atomic_` prefix.
+                        const std::string_view op = name.substr(name.find("_atomic_") + 8u);
                         uint32_t code = 0u;
                         const bool cmpswap = op.starts_with("cmpswap");
                         if (cmpswap) {
@@ -4806,10 +5180,18 @@ Status LiftRdna2ToDxil(
                         // is the lane's own — no cross-lane read is left to do,
                         // and a wave64 program needs none either.
                         assign_first_write(inst, get_val(ring->lane_index, i32_t));
-                    } else if (emulate_wave64) {
+                    } else if (emulate_wave64 && !paired_wave64) {
                         return Status::Error(
                             StatusCode::UnsupportedFormat,
                             "a wave64 program reads the first active lane of both 32-lane halves (v_readfirstlane_b32)");
+                    } else if (paired_wave64) {
+                        // The guest wave's lane 0 is the low half's lane 0, so
+                        // the value is the low half's first active lane.  A
+                        // paired thread holds that copy whatever half it is
+                        // lowering, which is what makes the two halves agree on
+                        // one scalar.
+                        assign_first_write(inst, first_active_value(
+                            cur, read_op_in_half(cur, inst, valu->src[0], 0u)));
                     } else {
                         assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), read_op(cur, inst, valu->src[0])}));
                     }
@@ -4817,40 +5199,86 @@ Status LiftRdna2ToDxil(
                     // The lane a scalar is read from is masked to the wave's own
                     // width, so a select past the last lane names a lane of the
                     // wave again.
-                    if (emulate_wave64) {
+                    if (emulate_wave64 && !paired_wave64) {
                         return Status::Error(
                             StatusCode::UnsupportedFormat,
                             "a wave64 program reads a lane of the other 32-lane half (v_readlane_b32)");
                     }
-                    const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
-                                                   read_op(cur, inst, valu->src[1]),
-                                                   mod.I32(guest_lane_mask));
-                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, valu->src[0]), at}));
+                    if (paired_wave64) {
+                        // A paired thread holds both halves' copies, so the lane
+                        // is read from the copy the lane's half bit names.  Both
+                        // halves compute the same scalar and write it into their
+                        // own copy of the destination.
+                        const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
+                                                       read_op(cur, inst, valu->src[1]),
+                                                       mod.I32(guest_lane_mask));
+                        assign_first_write(inst, cross_half_value(
+                            cur, at, read_op_in_half(cur, inst, valu->src[0], 0u),
+                            read_op_in_half(cur, inst, valu->src[0], 1u)));
+                    } else {
+                        const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
+                                                       read_op(cur, inst, valu->src[1]),
+                                                       mod.I32(guest_lane_mask));
+                        assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, valu->src[0]), at}));
+                    }
                 } else if (name == "v_writelane_b32" && valu->src.size() >= 2 && valu->dst.has_value()) {
                     // Each host wave writes its own copy of the register, so the
                     // guest lane number is what decides whether this invocation is
-                    // the one the scalar is written into.
+                    // the one the scalar is written into.  A paired thread's two
+                    // halves hold two copies, and only the half the lane belongs
+                    // to takes the write.
                     const dxil::V lane = guest_lane_at(cur);
                     const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
                                                    read_op(cur, inst, valu->src[1]),
                                                    mod.I32(guest_lane_mask));
-                    const dxil::V eq = mod.EmitCmp(cur, dxil::pred::kEq, lane, at);
+                    dxil::V eq = mod.EmitCmp(cur, dxil::pred::kEq, lane, at);
+                    if (paired_wave64) {
+                        const dxil::V own_half = mod.EmitCmp(
+                            cur, dxil::pred::kEq,
+                            mod.EmitBin(cur, dxil::Bin::And,
+                                        mod.EmitBin(cur, dxil::Bin::LShr, at, mod.I32(5u)),
+                                        mod.I32(1u)),
+                            mod.I32(current_half()));
+                        eq = mod.EmitBin(cur, dxil::Bin::And, eq, own_half);
+                    }
                     const dxil::V old_v = read_op(cur, inst, *valu->dst);
                     assign_first_write(inst, mod.EmitSelect(cur, eq, read_op(cur, inst, valu->src[0]), old_v));
                 } else if ((name == "v_mbcnt_lo_u32_b32" || name == "v_mbcnt_hi_u32_b32") && valu->src.size() >= 2) {
                     // The count runs over the guest wave's lanes, which is what
                     // makes the high form count the upper 32 lanes even when the
-                    // host wave running it holds only the low ones.
-                    const dxil::V lane = guest_lane_at(cur);
-                    dxil::V below = lane;
-                    if (name == "v_mbcnt_hi_u32_b32") {
-                        const dxil::V t = mod.EmitBin(cur, dxil::Bin::Sub, lane, mod.I32(32u));
-                        below = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUltI, lane, mod.I32(32u)), mod.I32(0), t);
+                    // host wave running it holds only the low ones.  A paired
+                    // thread's lane sits in one half, so the mask over its own
+                    // copy of the source is the half's own: the low form counts
+                    // every bit of the low half's copy from a lane of the upper
+                    // one, and the high form counts none from a lane of the low
+                    // one.
+                    const bool upper = name == "v_mbcnt_hi_u32_b32";
+                    dxil::V m{};
+                    if (paired_wave64) {
+                        const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, host_lane_at(cur),
+                                                       mod.I32(31u));
+                        const dxil::V below =
+                            mod.EmitBin(cur, dxil::Bin::Sub,
+                                        mod.EmitBin(cur, dxil::Bin::Shl, mod.I32(1u), sh),
+                                        mod.I32(1u));
+                        if (upper) {
+                            m = (current_half() == 0u) ? mod.I32(0u) : below;
+                        } else {
+                            m = (current_half() == 0u) ? below : mod.I32(UINT32_MAX);
+                        }
+                    } else {
+                        const dxil::V lane = guest_lane_at(cur);
+                        dxil::V below = lane;
+                        if (upper) {
+                            const dxil::V t = mod.EmitBin(cur, dxil::Bin::Sub, lane, mod.I32(32u));
+                            below = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUltI, lane, mod.I32(32u)), mod.I32(0), t);
+                        }
+                        const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, below, mod.I32(31u));
+                        const dxil::V raw_m = mod.EmitBin(cur, dxil::Bin::Sub, mod.EmitBin(cur, dxil::Bin::Shl, mod.I32(1u), sh), mod.I32(1u));
+                        m = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUgeI, below, mod.I32(32u)), mod.I32(UINT32_MAX), raw_m);
                     }
-                    const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, below, mod.I32(31u));
-                    const dxil::V raw_m = mod.EmitBin(cur, dxil::Bin::Sub, mod.EmitBin(cur, dxil::Bin::Shl, mod.I32(1u), sh), mod.I32(1u));
-                    const dxil::V m = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUgeI, below, mod.I32(32u)), mod.I32(UINT32_MAX), raw_m);
-                    const dxil::V masked = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, valu->src[0]), m);
+                    const dxil::V masked =
+                        mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, valu->src[0]), m);
                     const dxil::V cnt = mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(31u), masked});
                     assign_first_write(inst, mod.EmitBin(cur, dxil::Bin::Add, cnt, read_op(cur, inst, valu->src[1])));
                 } else if ((name == "v_ffbl_b32" || name == "v_ffbh_u32" || name == "v_ffbh_i32" || name == "v_bcnt_u32_b32") && !valu->src.empty()) {
@@ -5099,6 +5527,15 @@ Status LiftRdna2ToDxil(
                 }
                 dpp_override.reset();
             } else if (const auto* ds = std::get_if<DsFields>(&inst.fields)) {
+                if (is_amplification && name != "ds_nop") {
+                    // An amplification stage has no group shared memory: the
+                    // payload it hands the mesh stages is its only data, and a
+                    // module that declared an LDS block would be refused (the
+                    // validator derives 0 bytes of it for this stage).
+                    return Status::Error(
+                        StatusCode::UnsupportedFormat,
+                        "an amplification program reaches group shared memory");
+                }
                 const uint32_t ds_off = static_cast<uint32_t>(ds->offset0) | (static_cast<uint32_t>(ds->offset1) << 8);
                 auto read_vgpr_n = [&](const Operand& base, uint32_t k) -> dxil::V {
                     if (base.kind != Operand::Kind::Vector) return read_op(cur, inst, base);
@@ -5120,8 +5557,10 @@ Status LiftRdna2ToDxil(
                 } else if (name == "ds_swizzle_b32" && ds->addr.has_value()) {
                     // A swizzle names another lane of the wave, so it reads
                     // across the halves of an emulated wave as easily as a
-                    // lane-addressed read does.
-                    if (emulate_wave64) {
+                    // lane-addressed read does.  The control itself never
+                    // crosses a half - its patterns are 32 lanes wide - so a
+                    // paired thread serves it from the half's own copy.
+                    if (emulate_wave64 && !paired_wave64) {
                         return Status::Error(
                             StatusCode::UnsupportedFormat,
                             "a wave64 program swizzles a lane of the other 32-lane half (ds_swizzle_b32)");
@@ -5146,15 +5585,24 @@ Status LiftRdna2ToDxil(
                     assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), x, mod.EmitBin(cur, dxil::Bin::And, src_lane, mod.I32(guest_lane_mask))}));
                 } else if ((name == "ds_bpermute_b32" || name == "ds_permute_b32") && ds->addr.has_value() && !ds->data.empty()) {
                     // The byte address's lane field is as wide as the wave, so a
-                    // 64-lane program may name a lane past 31.
-                    if (emulate_wave64) {
+                    // 64-lane program may name a lane past 31.  A paired thread
+                    // holds both halves' copies of the data register, so it
+                    // selects the copy the lane's half bit names instead of
+                    // refusing the cross-half read.
+                    if (emulate_wave64 && !paired_wave64) {
                         return Status::Error(
                             StatusCode::UnsupportedFormat,
                             "a wave64 program permutes a lane of the other 32-lane half (ds_bpermute_b32)");
                     }
                     const dxil::V at = mod.EmitBin(cur, dxil::Bin::Add, read_op(cur, inst, *ds->addr), mod.I32(ds_off));
                     const dxil::V src_lane = mod.EmitBin(cur, dxil::Bin::And, mod.EmitBin(cur, dxil::Bin::LShr, at, mod.I32(2u)), mod.I32(guest_lane_mask));
-                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, ds->data[0]), src_lane}));
+                    if (paired_wave64) {
+                        assign_first_write(inst, cross_half_value(
+                            cur, src_lane, read_op_in_half(cur, inst, ds->data[0], 0u),
+                            read_op_in_half(cur, inst, ds->data[0], 1u)));
+                    } else {
+                        assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, ds->data[0]), src_lane}));
+                    }
                 } else if (name == "ds_read_u8" || name == "ds_read_i8" || name == "ds_read_u16" || name == "ds_read_i16") {
                     const uint32_t bits = (name.find("16") != std::string_view::npos) ? 16u : 8u;
                     const dxil::V a = ds->addr.has_value() ? read_op(cur, inst, *ds->addr) : mod.I32(0);
@@ -5259,7 +5707,7 @@ Status LiftRdna2ToDxil(
                 // signature the export belongs to, not by its register row.
                 const bool mesh_connectivity = is_mesh && exp->target == kMeshPrimExportTarget;
                 const bool mesh_prim_attr =
-                    is_mesh && exp->target >= kMeshPrimParamBase && exp->target < 64u;
+                    is_mesh && exp->target >= mesh_prim_param_base && exp->target < 64u;
                 const dxil::V thread = is_mesh ? mesh_thread() : dxil::V{};
                 uint32_t mesh_id = 0;
                 if (is_mesh && !mesh_connectivity) {
@@ -5277,6 +5725,39 @@ Status LiftRdna2ToDxil(
                         // vertex must not share a row.
                         mesh_id = static_cast<uint32_t>(ids.size());
                         ids.emplace_back(exp->target, mesh_id);
+                    }
+                }
+                if (mesh_connectivity) {
+                    // The `prim` export is the primitive's connectivity: each
+                    // enabled column is one primitive's index word, packed as
+                    // its vertices' indices one byte each from the low byte up
+                    // (three of them for a triangle, the first two for a line
+                    // and the first for a point).  The lane writes column `k`
+                    // at primitive slot `thread + k * group`, so a column whose
+                    // slot is past the declared maximum has no slot in the ring
+                    // and is dropped.
+                    const uint32_t group_threads =
+                        std::max<uint32_t>(1u, static_cast<uint32_t>(program.threads[0]) *
+                                                   static_cast<uint32_t>(program.threads[1]) *
+                                                   static_cast<uint32_t>(program.threads[2]));
+                    for (uint32_t col = 0; col < kMeshPrimExportColumns; ++col) {
+                        if (!exp->src[col].has_value()) continue;
+                        const uint32_t base = col * group_threads;
+                        if (base >= program.mesh_max_primitives) continue;
+                        const dxil::V word = read_op(cur, inst, *exp->src[col]);
+                        const dxil::V index0 = mod.EmitBin(cur, dxil::Bin::And, word, mod.I32(0xFFu));
+                        const dxil::V index1 = mod.EmitBin(
+                            cur, dxil::Bin::And,
+                            mod.EmitBin(cur, dxil::Bin::LShr, word, mod.I32(8u)), mod.I32(0xFFu));
+                        const dxil::V index2 = mod.EmitBin(
+                            cur, dxil::Bin::And,
+                            mod.EmitBin(cur, dxil::Bin::LShr, word, mod.I32(16u)), mod.I32(0xFFu));
+                        dxil::V slot = thread;
+                        if (base != 0u) {
+                            slot = mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(base));
+                        }
+                        mod.EmitCall(cur, ensure_emit_indices(),
+                                     {mod.I32(169), slot, index0, index1, index2});
                     }
                 }
                 // The primitive's connectivity export names no signature at all
@@ -5396,7 +5877,20 @@ Status LiftRdna2ToDxil(
                     val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
                 }
             }
+            }  // the instruction loop of this half's pass
+            // A lowering that ended the block to build a loop of its own (the
+            // LDS compare-exchange loops) leaves the other half of a paired
+            // wave with no block of this one to be emitted into, so a paired
+            // program that reaches one is refused rather than lowered with half
+            // of its state missing.
+            if (halves > 1u && cur != db) {
+                return Status::Error(
+                    StatusCode::UnsupportedFormat,
+                    "a paired wave64 program reaches a form whose lowering builds a loop of "
+                    "its own (an LDS compare-exchange loop), which the two halves cannot share");
+            }
         }
+        val_map.half = 0;
 
         if (block.exit.kind == Exit::Kind::Jump) {
             mod.Terminate(cur, dxil::Term::Br(dxil_blocks[block.exit.taken]));
@@ -5416,23 +5910,31 @@ Status LiftRdna2ToDxil(
                 const std::string_view nm =
                     last.machine.name ? std::string_view(last.machine.name) : std::string_view{};
                 if (nm == "s_cbranch_execz" || nm == "s_cbranch_execnz") {
-                    cond = exec_active(cur, last);
+                    // A branch tests the whole 64-lane wave, both halves of a
+                    // paired one included: a lane left enabled in either half
+                    // is a lane left enabled.
+                    cond = any_half(cur, [&]() { return exec_active(cur, last); });
                     invert = (nm == "s_cbranch_execz");
                 } else if (nm == "s_cbranch_vccz" || nm == "s_cbranch_vccnz") {
                     // `vcc` holds a compare's outcome across the wave: a lane
                     // of it set means the compare held somewhere, and a zero
                     // pair means it held nowhere.
-                    cond = mask_active(cur, last, kOperandVcc, mask_dwords)
-                               .value_or(mod.Bool(false));
+                    cond = any_half(cur, [&]() {
+                        return mask_active(cur, last, kOperandVcc, mask_dwords)
+                            .value_or(mod.Bool(false));
+                    });
                     invert = (nm == "s_cbranch_vccz");
                 } else {
                     if (nm == "s_cbranch_scc0") invert = true;
-                    for (const auto& [r, sv] : last.reads) {
-                        if (r.kind == Reg::Kind::Scc) {
-                            cond = get_val(sv, i1_t);
-                            break;
+                    // The scalar bit is one value for the wave, so a paired
+                    // wave takes the branch when either half's copy of it is
+                    // set.
+                    cond = any_half(cur, [&]() {
+                        for (const auto& [r, sv] : last.reads) {
+                            if (r.kind == Reg::Kind::Scc) return get_val(sv, i1_t);
                         }
-                    }
+                        return mod.Bool(false);
+                    });
                 }
                 if (invert) {
                     cond = mod.EmitBin(cur, dxil::Bin::Xor, cond, mod.Bool(true));
@@ -5445,6 +5947,8 @@ Status LiftRdna2ToDxil(
                     dxil_blocks[block.exit.taken],
                     dxil_blocks[block.exit.not_taken]));
         } else {
+            // An amplification program dispatches before it returns.
+            if (is_amplification) emit_dispatch_mesh(cur);
             mod.Terminate(cur, dxil::Term::Ret());
         }
         block_end[b] = cur;
@@ -5453,17 +5957,21 @@ Status LiftRdna2ToDxil(
     // Wire up Phi incoming values now that all blocks are lowered
     for (size_t b = 0; b < ir.blocks.size(); ++b) {
         const auto& block = ir.blocks[b];
-        for (size_t pi = 0; pi < block.phis.size(); ++pi) {
-            const auto& phi = block.phis[pi];
-            const dxil::Ty pty = (phi.reg.kind == Reg::Kind::Scc) ? i1_t : i32_t;
-            std::vector<std::pair<dxil::V, size_t>> inc;
-            inc.reserve(phi.args.size());
-            for (size_t k = 0; k < phi.args.size(); ++k) {
-                inc.emplace_back(get_val(phi.args[k], pty), block_end[block.preds[k]]);
+        for (uint32_t half = 0; half < halves; ++half) {
+            val_map.half = static_cast<uint8_t>(half);
+            for (size_t pi = 0; pi < block.phis.size(); ++pi) {
+                const auto& phi = block.phis[pi];
+                const dxil::Ty pty = (phi.reg.kind == Reg::Kind::Scc) ? i1_t : i32_t;
+                std::vector<std::pair<dxil::V, size_t>> inc;
+                inc.reserve(phi.args.size());
+                for (size_t k = 0; k < phi.args.size(); ++k) {
+                    inc.emplace_back(get_val(phi.args[k], pty), block_end[block.preds[k]]);
+                }
+                mod.SetPhi(block_phis[b][half][pi], std::move(inc));
             }
-            mod.SetPhi(block_phis[b][pi], std::move(inc));
         }
     }
+    val_map.half = 0;
 
     // ---- Issue #96: the patch constant signature of a tessellated program ----
     // A hull program and the domain program that consumes its patches both carry
@@ -5543,7 +6051,7 @@ Status LiftRdna2ToDxil(
     const uint32_t raw_buffer_minor = (use_raw_buf_load || use_raw_buf_store) ? 2u : 0u;
     const uint32_t sm_minor =
         binding_handles ? 6u
-                        : std::max<uint32_t>((use_ray_query || is_mesh) ? 5u : 0u,
+                        : std::max<uint32_t>((use_ray_query || is_mesh || is_amplification) ? 5u : 0u,
                                              raw_buffer_minor);
     const dxil::Md ver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(sm_minor))});
     mod.NamedMd("dx.version", {ver});
@@ -5725,7 +6233,7 @@ Status LiftRdna2ToDxil(
         return mod.MdNode(std::move(list));
     };
 
-    const bool is_graphics = (program.stage != HwStage::Cs);
+    const bool is_graphics = (program.stage != HwStage::Cs) && !is_amplification;
     const auto ins_md = build_sig_md(inputs);
     const auto outs_md = build_sig_md(outputs);
     // The third signature slot is the program's third signature: a mesh
@@ -5777,9 +6285,9 @@ Status LiftRdna2ToDxil(
         // Tag 4: thread group size [x, y, z]
         prop_entries.push_back(md_i32(4));
         prop_entries.push_back(mod.MdNode({
-            md_i32(program.threads[0]),
-            md_i32(program.threads[1]),
-            md_i32(program.threads[2]),
+            md_i32(host_threads[0]),
+            md_i32(host_threads[1]),
+            md_i32(host_threads[2]),
         }));
         // Tag 11: wave size (only for compute shaders per DXIL spec)
         prop_entries.push_back(md_i32(11));
@@ -5833,6 +6341,16 @@ Status LiftRdna2ToDxil(
             md_i32(program.mesh_max_primitives),
             md_i32(program.mesh_topology),
             md_i32(0),
+        }));
+    }
+    if (is_amplification) {
+        // Tag 10: the amplification stage's payload size in bytes, which the
+        // validator compares against the one `dx.op.dispatchMesh` passes.
+        prop_entries.push_back(md_i32(10));
+        prop_entries.push_back(mod.MdNode({
+            mod.MdNode({md_i32(program.threads[0]), md_i32(program.threads[1]),
+                        md_i32(program.threads[2])}),
+            md_i32(program.as_payload_bytes),
         }));
     }
     std::optional<dxil::Md> props_md = std::nullopt;
@@ -5974,7 +6492,7 @@ Status LiftRdna2ToDxil(
     psv_info.entry_name = "main";
     // Only set threads and wave_size in PSV0 for compute shaders to match DXIL entry properties.
     if (program.stage == HwStage::Cs) {
-        psv_info.threads = program.threads;
+        psv_info.threads = host_threads;
         psv_info.wave_size = host_wave;
     }
     if (is_mesh) {
@@ -5982,6 +6500,12 @@ Status LiftRdna2ToDxil(
         psv_info.mesh_max_vertices = program.mesh_max_vertices;
         psv_info.mesh_max_primitives = program.mesh_max_primitives;
         psv_info.mesh_topology = program.mesh_topology;
+    }
+    if (is_amplification) {
+        // The amplification stage's own runtime info: its payload size, its
+        // group size and no signature of any kind.
+        psv_info.threads = program.threads;
+        psv_info.payload_bytes = program.as_payload_bytes;
     }
     // Issue #96: a tessellation or geometry program states its own state in the
     // runtime info, in the first sixteen bytes `PSVRuntimeInfo0`'s union calls
@@ -6066,8 +6590,13 @@ void RecordLiftInBook(const LiftKey& key, uint64_t lifted_bytes) {
 
 // The container ABI a lift emits for.  It is part of the key's option digest, so
 // a change to what a lift writes retires every entry this build would no longer
-// produce instead of reading one it would not have written.
-constexpr uint64_t kLifterAbiVersion = 3;
+// produce instead of reading one it would not have written.  A change in the
+// lowering that makes a module this build would not have
+// produced before - a different instruction for the same input, not just a
+// different shape of the same one - bumps this, so a cache entry written by the
+// older build is refused rather than served as if it were this build's answer;
+// stage F5's paired mapping and its LDS bound are such a change.
+constexpr uint64_t kLifterAbiVersion = 4;
 
 // "BWLIFTL1": eight bytes, so a file of another format is refused by its first
 // eight bytes alone.
@@ -6112,6 +6641,7 @@ uint64_t DigestOptions(const NativeProgram& program, const LiftOptions& options)
     h = Fold(h, program.gs_output_topology);
     h = Fold(h, program.gs_output_stream_mask);
     h = Fold(h, options.host_wave_size);
+    h = Fold(h, static_cast<uint64_t>(options.wave64_pairing));
     h = Fold(h, options.optimize ? 1u : 0u);
     return h;
 }

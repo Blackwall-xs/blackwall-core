@@ -17,13 +17,37 @@ namespace blackwall::rdna2 {
 
 // How much of a program's own wave the DXIL may keep.  A console program that
 // runs 64 lanes per wave and a PC GPU that runs 32 need the lifter to say which
-// of the two it is emitting for.
+// of the two it is emitting for, and by which mapping the 64 lanes fit in 32.
+//
+// The two mappings differ in how many guest lanes one host thread executes, and
+// so in which cross-lane forms the lowering can serve exactly.
+//
+// `kSplit` is stage B4's emulation: guest lanes 0-31 are one host wave and
+// 32-63 the other.  A form that reads across the halves has no host wave that
+// holds both of its operands, so it is refused with a stated reason.
+//
+// `kPaired` is stage F5's: one host wave of 32 threads covers a whole 64-lane
+// guest wave and each thread executes guest lane `n` and lane `n + 32`, so both
+// halves' values are live in the thread and a cross-half read is a selection
+// between them.  It needs a compute program whose thread group is a whole
+// number of 32-thread host waves and whose x dimension is the whole group, and
+// the caller dispatches half the guest's threads per group (see
+// `PairedHostThread` in `rdna2_isa.h`).
+enum class Wave64Pairing : uint8_t {
+    kSplit = 0,
+    kPaired = 1,
+};
+
 struct LiftOptions {
     // The wave size the DXIL will run on: 0 follows the program, 32 asks for
     // 32-lane host waves. A 64-lane program on 32-lane waves is emulated as two
     // host waves per guest wave, which the lowering refuses where it cannot be
     // exact instead of guessing.
     uint8_t host_wave_size = 0;
+    // Which of the two emulations a 64-lane program on 32-lane host waves uses.
+    // It changes nothing unless `host_wave_size` is 32 and the program is a
+    // 64-lane one.
+    Wave64Pairing wave64_pairing = Wave64Pairing::kSplit;
     // Run the module's optimization fixpoint (constant folding, the integer
     // identities, phi and branch simplification, dead-code elimination and
     // unreachable-block removal) before the module is written.  Off by
@@ -66,6 +90,13 @@ Status LiftRdna2ToDxil(
 // the unsigned one the two readings agree only while both operands share a
 // sign, which is the defect the form was reviewed for.
 uint8_t AbsDiffI32Predicate();
+
+// The number of dwords of local memory the lowering declares for a program that
+// asks for `lds_bytes` of it, and the bound every `ds_*` access is clamped
+// against (stage F5).  A program that declares none still needs one dword, so an
+// access of a program that writes LDS anyway has an array to land in; a byte
+// count that is not a whole number of dwords is rounded up.
+uint32_t LiftLdsDwords(uint32_t lds_bytes);
 
 // ---------------------------------------------------------------------------
 // Lifted DXIL disk cache (stage C3)
