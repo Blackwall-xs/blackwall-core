@@ -24,11 +24,14 @@
 #include <utility>
 #include <vector>
 
+#include "blackwall/gpu/async_submit.h"
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/dirty_diff.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/present_pacing.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -180,6 +183,12 @@ struct RootSignatureEntry {
     D3D12XBOX_ROOT_SIGNATURE_DESC desc{};
     int32_t constants_param_idx = -1;
     int32_t uav0_param_idx = -1;
+    // Issue #96: the host parameter that carries the spill arena, or -1 when this
+    // signature has none.  It is the parameter after the UAVs the console's
+    // signature names, and it is only added when the console names at most one
+    // UAV - the lift's arena is register 1, so a signature that already reaches
+    // register 1 has no room for it and the arena is not bound.
+    int32_t spill_param_idx = -1;
     // The digest of the serialized host signature the entry was built from. It is
     // what a pipeline library entry is named by (stage C3), so two runs that
     // build the same signature reach the same library entry while nothing about
@@ -225,6 +234,9 @@ struct DescriptorHeapEntry {
 struct PipelineStateEntry {
     bool is_compute = false;
     bool is_raytracing = false;
+    // Issue #96: the shader this state was built from spills registers, so the
+    // dispatch that runs it needs the spill arena bound at UAV register 1.
+    bool uses_spill_arena = false;
     uint64_t root_sig_handle = 0;
     uint32_t rtv_format = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM
     uint64_t pso_key = 0;
@@ -474,6 +486,41 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
 }
 #endif  // defined(_WIN32)
 
+// Issue #96: the per-draw spill arena the RDNA2 lifter's `scratch_*` accesses
+// read and write.  A lift gives those accesses a UAV of their own, at register 1
+// of the UAV class, and prints nothing else about it: the runtime has to
+// allocate the buffer and bind it at that register, which this switch arms.  It
+// is a class B change, so it is off unless the run asks for it, and every run
+// that leaves it off binds exactly what it bound before.
+bool SpillArenaEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_SPILL_ARENA");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+// The bytes one spill arena holds.  The console's scratch space is per thread and
+// small, and the arena is shared by every thread of a dispatch, so 1 MiB covers a
+// full group of 1024 threads with a page each; a run that spills more states it
+// with `BLACKWALL_SPILL_ARENA_BYTES`.
+uint64_t SpillArenaBytes() {
+    static const uint64_t bytes = []() -> uint64_t {
+        const char* v = std::getenv("BLACKWALL_SPILL_ARENA_BYTES");
+        if (v != nullptr && v[0] != 0) {
+            const long long parsed = std::atoll(v);
+            if (parsed >= 4096) return static_cast<uint64_t>(parsed);
+        }
+        return 1ull << 20;
+    }();
+    return bytes;
+}
+
+// How many dispatches had the arena bound for them, and how many ran a shader
+// that spills with no arena to bind it to.
+std::atomic<uint64_t> g_spill_arena_bound{0};
+std::atomic<uint64_t> g_spill_arena_unbound{0};
+
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
     std::unique_ptr<blackwall::VulkanBackend> vk_backend;
@@ -527,6 +574,42 @@ struct D3D12XsDeviceState {
     std::vector<ResourceRange> resource_ranges;
 #if defined(_WIN32)
     std::unordered_map<uint64_t, ID3D12PipelineState*> pso_cache;
+    // Issue #96: the buffer the lifted `scratch_*` accesses read and write.  One
+    // per device, made under the lock on the first dispatch that needs it and
+    // kept in UNORDERED_ACCESS, because a spill's bytes belong to the draw that
+    // wrote them and not to the buffer.
+    ID3D12Resource* spill_arena = nullptr;
+    uint64_t spill_arena_bytes = 0;
+
+    // The arena, made if it is not there yet.  Called with the device lock held.
+    bool EnsureSpillArena(ID3D12Device* native_dev) {
+        if (spill_arena) return true;
+        if (!native_dev) return false;
+        const uint64_t bytes = SpillArenaBytes();
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = bytes;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        ID3D12Resource* made = nullptr;
+        if (FAILED(native_dev->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&made))) ||
+            !made) {
+            return false;
+        }
+        spill_arena = made;
+        spill_arena_bytes = bytes;
+        return true;
+    }
+
     // Defined below the pipeline library object, which its release needs the
     // whole of.
     ~D3D12XsDeviceState();
@@ -559,6 +642,287 @@ bool PreferWarpFromEnv(bool fallback) {
     return v[0] != '0';
 }
 
+// ---------------------------------------------------------------------------
+// F21: the frame schedule behind PresentX
+//
+// The runner has one present target, so it has one schedule. `SetFrameIntervalX`
+// states the interval the title wants, and `PresentX` (or `WaitFrameEventX`)
+// holds each frame to its slot: the display's own vblank when the swap chain's
+// output answers `IDXGIOutput::WaitForVBlank`, the runner's high-resolution timer
+// when it does not. The schedule and its telemetry are the `PresentPacer` of
+// src/gpu/present_pacing.cpp, which a test drives with an injected clock and no
+// device; what lives here is the host clock, the host timer, the output and the
+// counters the ABI hands out.
+// ---------------------------------------------------------------------------
+struct PresentPacingState {
+    std::mutex mutex;
+    blackwall::gpu::PresentPacer pacer;
+    // Which half of a frame the schedule is in: `WaitFrameEventX` takes the slot
+    // and `PresentX` closes it, so a title that waits for the frame origin and
+    // then presents is paced once, not twice.
+    bool slot_open = false;
+    // What the title asked for, and whether it asked at all.
+    uint32_t title_interval_us = 0;
+    uint32_t title_period = 1;
+    bool title_stated = false;
+    // What the pacer was last configured with, so a title that restates the same
+    // interval every frame does not restart the counters.
+    bool applied = false;
+    uint32_t applied_interval_us = 0;
+    uint32_t applied_period = 0;
+    uint32_t applied_refresh_hz = 0;
+    bool applied_hardware_vblank = false;
+#if defined(_WIN32)
+    // The output the swap chain presents to. Every output ever attached is kept
+    // alive for the life of the process: a vblank wait can be in flight on the
+    // presenting thread while another thread re-attaches, and the count of
+    // outputs a run makes is the count of swap chains a title makes.
+    std::atomic<IDXGIOutput*> output{nullptr};
+    uint32_t refresh_hz = 0;
+#endif
+};
+
+PresentPacingState& PresentPacing() {
+    static PresentPacingState state;
+    return state;
+}
+
+// `--fcap N` (the `BLACKWALL_FCAP` the runner publishes) states a frame rate to
+// hold instead of the title's own: a positive N is that rate, `0` turns pacing
+// off, and the runner's default `-1` leaves the title's interval alone.
+constexpr int64_t kFcapUnstated = -1;
+int64_t FcapIntervalUs() {
+    static const int64_t value = []() -> int64_t {
+        const char* v = std::getenv("BLACKWALL_FCAP");
+        if (!v || v[0] == '\0') return kFcapUnstated;
+        char* end = nullptr;
+        const long hz = std::strtol(v, &end, 10);
+        if (end == v || hz < 0) return kFcapUnstated;
+        if (hz == 0) return 0;
+        return 1000000 / static_cast<int64_t>(hz);
+    }();
+    return value;
+}
+
+// Hardware VSync is what holds a frame by default, which is what the console's
+// output does when nothing asks otherwise. `BLACKWALL_PRESENT_VSYNC=0` holds the
+// frame on the timer instead, which is what a run with no display, or one that
+// wants frame times independent of the desktop's compositor, asks for. The switch
+// is read when a schedule is configured rather than once per process, so a run
+// can compare the two clocks without being restarted.
+bool PresentVsyncEnabled() {
+    const char* v = std::getenv("BLACKWALL_PRESENT_VSYNC");
+    return !(v && v[0] == '0');
+}
+
+#if defined(_WIN32)
+// The present schedule's clock: the same high-resolution counter the frame
+// statistics use, in microseconds.
+int64_t PresentPacingClockUs() {
+    static const int64_t freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    if (freq <= 0) return 0;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return (now.QuadPart * 1000000) / freq;
+}
+
+// The runner's own wait: a high-resolution waitable timer, so a frame is held to
+// its slot to the millisecond instead of to the host's 15.6 ms tick.
+void PresentPacingTimerWait(int64_t deadline_us) {
+    static const HANDLE timer = [] {
+        HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
+        return t ? t : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }();
+    const int64_t remaining = deadline_us - PresentPacingClockUs();
+    if (remaining <= 0) return;
+    if (timer) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -(remaining * 10);  // 100 ns units, relative
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+    Sleep(static_cast<DWORD>((remaining + 999) / 1000));
+}
+
+bool PresentPacingVblankWait() {
+    IDXGIOutput* output = PresentPacing().output.load(std::memory_order_acquire);
+    if (!output) return false;
+    return SUCCEEDED(output->WaitForVBlank());
+}
+#endif
+
+// Applies what the title (or `--fcap`) asked for to the pacer. The caller holds
+// the state's mutex. The pacer is reconfigured only when a number it was
+// configured with changes, because configuring it clears the counters a run
+// reports.
+void PresentPacingApplyLocked(PresentPacingState& state) {
+    int64_t interval_us = state.title_stated ? static_cast<int64_t>(state.title_interval_us) : 0;
+    const int64_t fcap = FcapIntervalUs();
+    if (fcap != kFcapUnstated) interval_us = fcap;
+    if (interval_us < 0) interval_us = 0;
+    if (interval_us > 1000000) interval_us = 0;
+
+#if defined(_WIN32)
+    const bool hardware_vblank = PresentVsyncEnabled() && state.output.load(std::memory_order_acquire) != nullptr;
+#else
+    const bool hardware_vblank = false;
+#endif
+    const uint32_t period = state.title_period == 0 ? 1u : state.title_period;
+
+    const uint32_t refresh_hz =
+#if defined(_WIN32)
+        state.refresh_hz;
+#else
+        0u;
+#endif
+    if (state.applied && state.applied_interval_us == static_cast<uint32_t>(interval_us) &&
+        state.applied_period == period && state.applied_refresh_hz == refresh_hz &&
+        state.applied_hardware_vblank == hardware_vblank) {
+        return;
+    }
+
+    if (!state.applied) {
+        // Installed once: the clock, the timer and the vblank wait outlive every
+        // configuration, because a reconfiguration is a change of numbers, not of
+        // the host they are measured on.
+#if defined(_WIN32)
+        state.pacer.SetClock(&PresentPacingClockUs);
+        state.pacer.SetTimerWait(&PresentPacingTimerWait);
+        state.pacer.SetVblankWait(&PresentPacingVblankWait);
+#endif
+    }
+    blackwall::gpu::PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(interval_us);
+    config.max_latency_intervals = period;
+    config.refresh_hz = refresh_hz;
+    config.hardware_vblank = hardware_vblank;
+    state.pacer.Configure(config);
+    state.applied = true;
+    state.applied_interval_us = config.interval_us;
+    state.applied_period = period;
+    state.applied_refresh_hz = refresh_hz;
+    state.applied_hardware_vblank = hardware_vblank;
+}
+
+void PresentPacingSetInterval(uint32_t interval_us, uint32_t period) {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] pacing interval set to " << interval_us
+                  << " us (period " << period << ", fcap " << FcapIntervalUs() << ")"
+                  << "\n";
+    }
+    state.title_interval_us = interval_us <= 1000000 ? interval_us : 0;
+    state.title_period = period == 0 ? 1u : period;
+    state.title_stated = true;
+    PresentPacingApplyLocked(state);
+}
+
+#if defined(_WIN32)
+// Names the output the swap chain presents to, which is what makes hardware VSync
+// possible at all: an output that answers `IDXGIOutput::WaitForVBlank` is the
+// display's own clock, and its refresh rate is the interval a title that never
+// called `SetFrameIntervalX` is held to.
+void PresentPacingAttachSwapChain(IDXGISwapChain* swap_chain) {
+    if (!swap_chain) return;
+    // The chain's own output first: that is the display the frame lands on. A
+    // window on a desktop DXGI cannot place (a session with no attached monitor,
+    // which is what a CI run and a remote desktop both are) answers no containing
+    // output, and the adapter's first output is the next best statement of which
+    // display's vblank the frame is held to.
+    IDXGIOutput* output = nullptr;
+    if (FAILED(swap_chain->GetContainingOutput(&output)) || !output) {
+        output = nullptr;
+        IDXGIFactory1* factory = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) &&
+            factory) {
+            IDXGIAdapter1* adapter = nullptr;
+            if (SUCCEEDED(factory->EnumAdapters1(0, &adapter)) && adapter) {
+                if (FAILED(adapter->EnumOutputs(0, &output))) output = nullptr;
+                adapter->Release();
+            }
+            factory->Release();
+        }
+    }
+    if (!output) {
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] the host names no output, so frames are held by the "
+                         "runner's timer\n";
+        }
+        return;
+    }
+
+    uint32_t refresh_hz = 0;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(swap_chain->GetDesc(&desc)) && desc.BufferDesc.RefreshRate.Numerator != 0 &&
+        desc.BufferDesc.RefreshRate.Denominator != 0) {
+        refresh_hz = desc.BufferDesc.RefreshRate.Numerator / desc.BufferDesc.RefreshRate.Denominator;
+    }
+    if (refresh_hz == 0) {
+        // A flip-model swap chain leaves the desc's rate at 0/1: the output's own
+        // closest mode is the display's rate.
+        DXGI_MODE_DESC closest{};
+        if (SUCCEEDED(output->FindClosestMatchingMode(&desc.BufferDesc, &closest, nullptr)) &&
+            closest.RefreshRate.Numerator != 0 && closest.RefreshRate.Denominator != 0) {
+            refresh_hz = closest.RefreshRate.Numerator / closest.RefreshRate.Denominator;
+        }
+    }
+
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.output.load(std::memory_order_acquire) != output) {
+        // The output is kept alive for the process, as the pacer may be waiting on
+        // it on the presenting thread (see the state's comment).
+        output->AddRef();
+        state.output.store(output, std::memory_order_release);
+    }
+    state.refresh_hz = refresh_hz;
+    PresentPacingApplyLocked(state);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] present output attached (refresh=" << refresh_hz
+                  << " Hz, hardware VSync " << (state.applied_hardware_vblank ? "on" : "off") << ")\n";
+    }
+}
+#endif
+
+// Waits for the frame origin: one slot per call, because a title that asks for
+// two frame origins in a row is asking for two frames. Blocks for as long as the
+// schedule says, which is why no other lock is held across it.
+void PresentPacingWaitFrameOrigin() {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.applied) PresentPacingApplyLocked(state);
+    state.pacer.BeginFrame();
+    state.slot_open = true;
+}
+
+// Takes the present's slot, unless the frame already has one: a title that waited
+// for the frame origin took it there, and its present closes that one instead of
+// waiting for a second.
+void PresentPacingPresentBegin() {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.applied) PresentPacingApplyLocked(state);
+    if (state.slot_open) return;
+    state.pacer.BeginFrame();
+    state.slot_open = true;
+}
+
+// Closes the frame's slot and records the frame against it.
+void PresentPacingEndFrame(bool presented) {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.slot_open) return;
+    state.pacer.EndFrame(presented);
+    state.slot_open = false;
+}
+
 // The console-to-PC translation layer is a class B change: off unless a run
 // asks for it (docs/D3D12X_TRANSLATION.md, section 8). With the switch off,
 // every call site that consults it computes exactly what it computed before.
@@ -575,6 +939,7 @@ bool D3d12xTranslateEnabled() {
 // the bottom-of-pipe writes and waits). Class B as well: with the switch off
 // each of those slots is the `E_NOTIMPL` stub it was before, and no pipeline
 // state keeps the description a derived state would be rebuilt from.
+
 bool ExtendedSlotsEnabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("BLACKWALL_D3D12X_EXTENDED_SLOTS");
@@ -1436,6 +1801,10 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
         }
         active_library = nullptr;
     }
+    if (spill_arena) {
+        spill_arena->Release();
+        spill_arena = nullptr;
+    }
     for (auto& kv : pso_cache) {
         if (kv.second) kv.second->Release();
     }
@@ -2208,6 +2577,48 @@ struct GuestTextureUpload {
     uint64_t size = 0;
 };
 
+// F10: the buffers a texture pre-upload is still reading. The copies run on the
+// queue in the order the title submitted them, so nothing has to wait for them;
+// what does have to wait is the staging buffer's own release, because freeing
+// memory a command list is still reading is what the host refuses. They are kept
+// here and released on the first call that finds their fence signalled.
+struct PendingTextureUpload {
+    ID3D12Resource* upload = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+};
+std::mutex g_pending_uploads_mutex;
+std::vector<PendingTextureUpload> g_pending_uploads;
+std::atomic<uint64_t> g_uploads_deferred{0};
+
+// Releases every deferred batch whose copies have run. A batch whose fence has not
+// been reached stays where it is: the GPU is still reading its staging buffer.
+void ReleaseCompletedTextureUploads() {
+    std::vector<PendingTextureUpload> done;
+    {
+        std::lock_guard<std::mutex> lock(g_pending_uploads_mutex);
+        if (g_pending_uploads.empty()) {
+            return;
+        }
+        std::vector<PendingTextureUpload> waiting;
+        for (const PendingTextureUpload& entry : g_pending_uploads) {
+            if (entry.fence && entry.fence->GetCompletedValue() >= 1) {
+                done.push_back(entry);
+            } else {
+                waiting.push_back(entry);
+            }
+        }
+        g_pending_uploads = std::move(waiting);
+    }
+    for (const PendingTextureUpload& entry : done) {
+        if (entry.fence) entry.fence->Release();
+        if (entry.list) entry.list->Release();
+        if (entry.alloc) entry.alloc->Release();
+        if (entry.upload) entry.upload->Release();
+    }
+}
+
 // Uploads all dirty textures in one command list and one fence wait. The
 // per-texture version used to allocate, submit and block once per texture,
 // which turned a handful of streamed textures into a long CPU stall.
@@ -2276,6 +2687,10 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                                             IID_PPV_ARGS(&list))) &&
         SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
         SUCCEEDED(upload->Map(0, nullptr, &mapped));
+
+    // Whatever the last batches left behind is released before this one allocates
+    // more, so a streamed frame's staging buffers do not pile up.
+    ReleaseCompletedTextureUploads();
 
     if (ready) {
         for (const GuestTextureUpload& u : uploads) {
@@ -2346,7 +2761,25 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
         if (SUCCEEDED(list->Close())) {
             ID3D12CommandList* lists[] = {list};
             queue->ExecuteCommandLists(1, lists);
-            if (SUCCEEDED(queue->Signal(fence, 1))) fence->SetEventOnCompletion(1, nullptr);
+            if (SUCCEEDED(queue->Signal(fence, 1))) {
+                if (blackwall::gpu::AsyncSubmitEnabled()) {
+                    // F10: the copies are on the queue ahead of the title's own
+                    // submission, which is all the ordering they need, so the title
+                    // thread does not wait for the GPU to finish them. The staging
+                    // buffer is released by the next batch that finds the fence
+                    // signalled.
+                    std::lock_guard<std::mutex> lock(g_pending_uploads_mutex);
+                    g_pending_uploads.push_back(PendingTextureUpload{upload, alloc, list, fence});
+                    g_uploads_deferred.fetch_add(1, std::memory_order_relaxed);
+                    upload = nullptr;
+                    alloc = nullptr;
+                    list = nullptr;
+                    fence = nullptr;
+                } else {
+                    // A null event makes the wait return when the value is reached.
+                    fence->SetEventOnCompletion(1, nullptr);
+                }
+            }
         }
     }
 
@@ -2638,6 +3071,54 @@ bool BufferShadowsEnabled() {
     return enabled;
 }
 
+// F10: whether a writeback is decided by what the command lists bound where a
+// shader may write, instead of copying the whole resource back every time. A run
+// turns it off to compare the two paths; `BLACKWALL_UAV_WRITEBACK=0` does that.
+bool UavWritebackEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_UAV_WRITEBACK");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
+// F10: whether the pages a shadow's resource changed are found by a compute pass
+// instead of by copying the whole resource back. It needs a shadow of a size a
+// dispatch is worth running for (see `blackwall::gpu::kDirtyDiffMinBytes`), and is
+// off unless a run asks for it with `BLACKWALL_GPU_DIFF=1`.
+bool GpuDirtyDiffEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_GPU_DIFF");
+        if (!v || v[0] == '\0') {
+            return false;
+        }
+        return !(v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
+// The resources the command lists bound where a shader may write, and what the
+// writebacks that asked about them did. The tracker is the console's own memory
+// model: a buffer nothing was pointed at cannot hold a GPU write the CPU is
+// missing, so its writeback is elided.
+blackwall::gpu::UavWriteTracker g_uav_writes;
+std::atomic<uint64_t> g_writeback_bytes{0};
+std::atomic<uint64_t> g_writeback_ranges{0};
+std::atomic<uint64_t> g_writeback_elided{0};
+std::atomic<uint64_t> g_writeback_elided_bytes{0};
+std::atomic<uint64_t> g_gpu_diff_passes{0};
+std::atomic<uint64_t> g_gpu_diff_bytes{0};
+// The microseconds a writeback spent on the title's thread, so a run can read its
+// cost with the writeback elided and with the diff pass doing the comparison, from
+// the same `[STATS]` line that already carries the texture flush.
+std::atomic<uint64_t> g_writeback_us{0};
+// The descriptor tables the title has bound since the run started. A table names
+// the resources a shader writes through it only inside a heap the runner holds a
+// mirror of, so a run that has bound one is not one the elision can be trusted
+// for: every shadow is then written back whole.
+std::atomic<uint64_t> g_uav_tables_bound{0};
+
+
 struct GuestBufferShadow {
     // The CPU's copy of the resource's bytes, watched page by page.
     blackwall::gpu::WriteWatch watch;
@@ -2661,6 +3142,11 @@ struct GuestBufferShadow {
     UINT64 readback_value = 0;
     // The readback list has been closed once, so it can be reset.
     bool readback_recorded = false;
+    // F10: the pass that finds the pages a shader changed, built on the first
+    // writeback that needs it and kept for the life of the shadow. Its snapshot is
+    // the resource's bytes as of the last pass, so a pass reports exactly the
+    // pages that changed after it.
+    std::unique_ptr<blackwall::gpu::GpuPageDiffer> differ;
 };
 
 // Registers the CPU's copy of a buffer the title just created, when the buffer
@@ -2712,6 +3198,8 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     shadow->size = size;
     obj->buffer_shadow = shadow.release();
     g_buffer_shadows[va] = obj;
+    // F10: a fresh shadow has nothing a shader wrote before it existed.
+    g_uav_writes.Forget(va);
     g_shadow_bytes.fetch_add(size, std::memory_order_relaxed);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] shadow of buffer va=0x" << std::hex << va << std::dec
@@ -2731,6 +3219,9 @@ void ReleaseBufferShadow(XboxD3D12ResourceProxy* obj) {
         return;
     }
     g_buffer_shadows.erase(shadow->guest_va);
+    // F10: the bindings reported for the resource go with it, so a buffer created
+    // at the same address later does not inherit a writeback nobody asked for.
+    g_uav_writes.Forget(shadow->guest_va);
     if (shadow->upload) shadow->upload->Release();
     if (shadow->upload_fence) shadow->upload_fence->Release();
     if (shadow->readback) shadow->readback->Release();
@@ -2740,6 +3231,29 @@ void ReleaseBufferShadow(XboxD3D12ResourceProxy* obj) {
     if (shadow->readback_fence) shadow->readback_fence->Release();
     g_shadow_bytes.fetch_sub(shadow->size, std::memory_order_relaxed);
     delete shadow;
+}
+
+// F10: `va` is an address a command list is about to bind where a shader may
+// write, and a shadow holds the buffer it falls in. A root descriptor names an
+// address and no size, so the binding says only that the bytes may have changed:
+// the writeback copies the resource back whole, and the diff pass is what narrows
+// it to the pages that actually changed.
+void NoteUavBindingAddress(uint64_t va) {
+    if (!UavWritebackEnabled() || va == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+    for (const auto& entry : g_buffer_shadows) {
+        XboxD3D12ResourceProxy* owner = entry.second;
+        GuestBufferShadow* shadow = owner ? owner->buffer_shadow : nullptr;
+        if (!shadow) {
+            continue;
+        }
+        if (va >= shadow->guest_va && va < shadow->guest_va + shadow->size) {
+            g_uav_writes.NoteBinding(shadow->guest_va);
+            return;
+        }
+    }
 }
 
 // Copies `ranges` of the shadow's CPU copy into the staging buffer a command
@@ -4017,7 +4531,8 @@ void MaybePrintStats(uint64_t frame) {
     static uint64_t last_frame = 0;
     static uint64_t last_draw = 0, last_dispatch = 0, last_pso = 0, last_grs = 0,
                     last_gdt = 0, last_copy = 0, last_submit = 0, last_flush = 0,
-                    last_flush_us = 0, last_bytes = 0;
+                    last_flush_us = 0, last_bytes = 0, last_wb_us = 0, last_wb_bytes = 0,
+                    last_elided = 0, last_diff = 0;
     LARGE_INTEGER now{}, freq{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
@@ -4037,19 +4552,31 @@ void MaybePrintStats(uint64_t frame) {
         const uint64_t flush = g_flush_count.load();
         const uint64_t flush_us = g_flush_us.load();
         const uint64_t bytes = g_upload_bytes.load();
+        // F10: what the writebacks cost the title's thread, how many bytes they
+        // copied, how many of them the writeback elided and how many the GPU diff
+        // decided.
+        const uint64_t wb_us = g_writeback_us.load();
+        const uint64_t wb_bytes = g_writeback_bytes.load();
+        const uint64_t elided = g_writeback_elided.load();
+        const uint64_t diff = g_gpu_diff_passes.load();
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
-                     "flush_ms/f=%.2f uploadMB/f=%.2f\n",
+                     "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
+                     "elided/f=%.2f diff/f=%.2f\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
                      (flush - last_flush) / f, (flush_us - last_flush_us) / 1000.0 / f,
-                     (bytes - last_bytes) / 1048576.0 / f);
+                     (bytes - last_bytes) / 1048576.0 / f,
+                     (wb_us - last_wb_us) / 1000.0 / f,
+                     (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
+                     (diff - last_diff) / f);
         std::fflush(stderr);
         last_draw = draw; last_dispatch = dispatch; last_pso = pso; last_grs = grs;
         last_gdt = gdt; last_copy = copy; last_submit = submit; last_flush = flush;
         last_flush_us = flush_us; last_bytes = bytes;
+        last_wb_us = wb_us; last_wb_bytes = wb_bytes; last_elided = elided; last_diff = diff;
         last_frame = frame;
         last_time = now;
         return;
@@ -4066,6 +4593,10 @@ void MaybePrintStats(uint64_t frame) {
     last_flush = g_flush_count.load();
     last_flush_us = g_flush_us.load();
     last_bytes = g_upload_bytes.load();
+    last_wb_us = g_writeback_us.load();
+    last_wb_bytes = g_writeback_bytes.load();
+    last_elided = g_writeback_elided.load();
+    last_diff = g_gpu_diff_passes.load();
 }
 
 #if defined(_WIN32)
@@ -4483,6 +5014,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
     if (obj->pc_list) {
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/true);
+        // F10: a table names the resources a shader writes only inside a heap the
+        // runner mirrors, so a run that binds one is not one the writeback elision
+        // can be trusted for: every shadow then comes back whole.
+        if (UavWritebackEnabled()) {
+            g_uav_tables_bound.fetch_add(1, std::memory_order_relaxed);
+        }
         obj->pc_list->SetComputeRootDescriptorTable(static_cast<UINT>(rootParamIdx), h);
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(rootParamIdx));
         arg.kind = 1;
@@ -4504,6 +5041,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
     if (obj->pc_list) {
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/false);
+        // F10: see the compute table above.
+        if (UavWritebackEnabled()) {
+            g_uav_tables_bound.fetch_add(1, std::memory_order_relaxed);
+        }
         obj->pc_list->SetGraphicsRootDescriptorTable(static_cast<UINT>(rootParamIdx), h);
     }
 #endif
@@ -4605,6 +5146,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t i
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
+        // F10: the buffer this root descriptor names may be written by the shader,
+        // so the shadow it belongs to has a writeback waiting.
+        NoteUavBindingAddress(static_cast<uint64_t>(loc));
         obj->pc_list->SetComputeRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx));
         arg.kind = 4;
@@ -4617,6 +5161,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // F10: a render target a shader may write through a UAV is a write the
+    // writeback has to see, the same as a compute one.
+    NoteUavBindingAddress(static_cast<uint64_t>(loc));
     if (obj->pc_list) obj->pc_list->SetGraphicsRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
 #endif
     return 0;
@@ -5844,6 +6391,11 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
     sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&obj->swapchain));
     sc1->Release();
 
+    // F21: the chain's own output is the display's clock. Naming it here is what
+    // makes hardware VSync possible: until an output answers WaitForVBlank, a
+    // frame is held by the runner's timer instead.
+    PresentPacingAttachSwapChain(static_cast<IDXGISwapChain*>(obj->swapchain));
+
     obj->pc_device->CreateCommandAllocator(
         D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
         reinterpret_cast<void**>(&obj->present_alloc));
@@ -5866,6 +6418,14 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     static std::atomic<uint64_t> present_count{0};
     const uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+    // F21: the frame's slot. A title that waited for the frame origin through
+    // WaitFrameEventX already took it there; a title that presents straight from
+    // its own loop takes it here, before the copy is recorded, so the latency the
+    // telemetry reports is the work between the slot and the flip.
+    PresentPacingPresentBegin();
+    // A present that had no swap chain to present to (a headless run) is still a
+    // frame the runner took; one the host refused is not.
+    bool presented = true;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     // The console plane block begins with the frame token, then the resource
@@ -5994,6 +6554,10 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                     obj->pc_queue->ExecuteCommandLists(1, lists);
                     const HRESULT present_hr = obj->swapchain->Present(0, 0);
                     if (present_hr != S_OK) {
+                        // A present the output did not take is counted as a frame
+                        // the host refused, which is what separates a run with a
+                        // lost window from one that is simply slow.
+                        presented = false;
                         // The game keeps running when the output is lost, so say so.
                         static std::atomic<uint64_t> not_ok{0};
                         const uint64_t k = not_ok.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -6039,6 +6603,7 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                   << ", setRT=" << g_om_set_rt_count.load(std::memory_order_relaxed)
                   << ") -> S_OK\n";
     }
+    PresentPacingEndFrame(presented);
     MaybePrintStats(n);
     return 0;
 }
@@ -6411,7 +6976,6 @@ struct XboxD3D12DeviceProxy {
     // twice.
     std::mutex indirect_clamp_mutex;
     std::unique_ptr<blackwall::indirect::gpu::Clamper> indirect_clamper;
-
     blackwall::indirect::gpu::Clamper* IndirectClamper() {
         if (!pc_device) return nullptr;
         std::lock_guard<std::mutex> lock(indirect_clamp_mutex);
@@ -7846,8 +8410,11 @@ std::atomic<uint32_t> g_frame_interval_us{0};
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetFrameIntervalX(
     void* /*self*/, uintptr_t pOutput, uintptr_t intervalUs, uintptr_t period) {
     // The period is the allowed latency in intervals, not a rate divisor.
-    g_frame_interval_us.store(intervalUs <= 1000000 ? static_cast<uint32_t>(intervalUs) : 0,
-                              std::memory_order_relaxed);
+    const uint32_t interval_us = intervalUs <= 1000000 ? static_cast<uint32_t>(intervalUs) : 0;
+    g_frame_interval_us.store(interval_us, std::memory_order_relaxed);
+    // F21: the interval is the frame schedule, whether the display's vblank or the
+    // runner's timer ends up holding the frame.
+    PresentPacingSetInterval(interval_us, static_cast<uint32_t>(period));
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::SetFrameIntervalX(out=0x" << std::hex << pOutput
                   << ", interval_us=" << std::dec << intervalUs << ", period=" << period << ") -> S_OK\n";
@@ -7869,47 +8436,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyScheduleFrameEventX(
 //   WaitFrameEventX(eventType=0, timeoutMs=INFINITE, pEvent=NULL, flags=0, pToken=&out_u64)
 std::atomic<uint64_t> g_frame_pipeline_token{1};
 
-// Blocks until the next frame origin, one interval after the previous one.
-void WaitForFrameOrigin() {
-#if defined(_WIN32)
-    // --fcap: a frame rate to hold instead of the title's, 0 for no cap.
-    static const long fcap = [] {
-        const char* v = std::getenv("BLACKWALL_FCAP");
-        return v && v[0] != '\0' ? std::strtol(v, nullptr, 10) : -1L;
-    }();
-    const uint32_t interval_us = fcap > 0 ? static_cast<uint32_t>(1000000 / fcap)
-                                          : g_frame_interval_us.load(std::memory_order_relaxed);
-    if (fcap == 0 || interval_us == 0) return;
-
-    static std::mutex mu;
-    static int64_t next = 0;
-    static const int64_t freq = [] {
-        LARGE_INTEGER f{};
-        QueryPerformanceFrequency(&f);
-        return f.QuadPart;
-    }();
-    static const HANDLE timer = [] {
-        HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
-        return t ? t : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
-    }();
-
-    std::lock_guard<std::mutex> lock(mu);
-    const int64_t interval = freq * interval_us / 1000000;
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    if (now.QuadPart > next + interval) next = now.QuadPart;  // fell behind, start over
-    if (now.QuadPart < next) {
-        LARGE_INTEGER due{};
-        due.QuadPart = -((next - now.QuadPart) * 10000000 / freq);
-        if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-            WaitForSingleObject(timer, INFINITE);
-        } else {
-            Sleep(static_cast<DWORD>((next - now.QuadPart) * 1000 / freq));
-        }
-    }
-    next += interval;
-#endif
-}
+// Blocks until this frame's slot: one interval after the frame before it, held by
+// the display's vblank when the swap chain's output answers one and by the
+// runner's timer when it does not. The slot is the presenting thread's, so
+// PresentX closes it rather than taking a second one.
+void WaitForFrameOrigin() { PresentPacingWaitFrameOrigin(); }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyMakeResident(
     void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*a3*/) {
@@ -8716,6 +9247,9 @@ int32_t D3D12XboxSetFrameIntervalX(uint64_t device_handle, uint32_t interval, ui
     }
     it->second->frame_interval = interval;
     it->second->frame_interval_flags = flags;
+    // F21: the interval is the schedule PresentX holds each frame to, whichever
+    // clock ends up holding it. Frame statistics and the pacing share it.
+    PresentPacingSetInterval(interval, 1u);
     return 0;
 }
 
@@ -8805,20 +9339,30 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     if (!params) {
         return -1;
     }
+    // F21: the slot is taken before the device table's lock, because holding that
+    // lock across a vblank wait would stop every other call on every device. A
+    // title that waited for the frame origin already took it.
+    PresentPacingPresentBegin();
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device_handle);
     if (it == g_devices.end()) {
+        PresentPacingEndFrame(false);
         return -2;
     }
     auto& dev = *it->second;
     if (dev.suspended) {
+        PresentPacingEndFrame(false);
         return -4;
     }
 
 #if defined(_WIN32)
     if (params->CommandQueue) {
         auto* queue = static_cast<ID3D12CommandQueue*>(params->CommandQueue);
-        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (native_dev) {
             ID3D12Fence* fence = nullptr;
             if (SUCCEEDED(native_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
@@ -8846,6 +9390,40 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     dev.last_present_time = now;
     dev.last_presented_token = params->Token;
     dev.presented_frame_count++;
+    PresentPacingEndFrame(true);
+    return 0;
+}
+
+// F21: the numbers the present schedule reports. One schedule serves the process,
+// because the console has one present target, so the call takes no device the way
+// the per-device frame statistics do.
+int32_t D3D12XboxGetPresentPacingStats(D3D12XBOX_PRESENT_PACING_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const blackwall::gpu::PacingTelemetry telemetry = state.pacer.Snapshot();
+    out_stats->FramesPresented = telemetry.frames_presented;
+    out_stats->FramesRefused = telemetry.frames_refused;
+    out_stats->VblankWaits = telemetry.vblank_waits;
+    out_stats->VblankFailures = telemetry.vblank_failures;
+    out_stats->SoftwareWaits = telemetry.software_waits;
+    out_stats->MissedFrames = telemetry.missed_frames;
+    out_stats->LateFrames = telemetry.late_frames;
+    out_stats->LastPresentLatencyUs = telemetry.present_latency_us_last;
+    out_stats->MaxPresentLatencyUs = telemetry.present_latency_us_max;
+    out_stats->AveragePresentLatencyUs = blackwall::gpu::AveragePresentLatencyUs(telemetry);
+    out_stats->PacingBudgetUs = telemetry.pacing_budget_us;
+    out_stats->RefreshHz = telemetry.refresh_hz;
+    out_stats->HardwareVblank = telemetry.hardware_vblank ? 1u : 0u;
+    out_stats->PacingHeldBy = static_cast<uint32_t>(telemetry.last_path);
+    return 0;
+}
+
+int32_t D3D12XboxResetPresentPacingStats(void) {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.pacer.Reset();
     return 0;
 }
 
@@ -9344,6 +9922,119 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
                             .ok() &&
                         !pending.empty() && StageShadowRanges(shadow, device, pending) != nullptr;
 
+    // F10: what comes back is what a shader may have written, and not the whole
+    // resource. A buffer nothing was bound to where a shader may write holds no
+    // GPU write the CPU is missing, so the copy back is elided and the CPU's own
+    // copy is what the title reads. A buffer that was bound comes back over the
+    // bytes the bindings named, and over the range that was asked for, which is
+    // the range the caller is about to read.
+    std::vector<blackwall::gpu::ShadowUploadRange> writebacks;
+    if (UavWritebackEnabled() && g_uav_tables_bound.load(std::memory_order_relaxed) == 0) {
+        blackwall::gpu::WritebackPlan plan = g_uav_writes.PlanWriteback(
+            guest_va, shadow->size, kShadowCoalesceBytes, kMaxShadowRangesPerSubmit);
+        if (!plan.writes_back()) {
+            g_writeback_elided.fetch_add(1, std::memory_order_relaxed);
+            g_writeback_elided_bytes.fetch_add(shadow->size, std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] writeback of va=0x" << std::hex << guest_va
+                          << std::dec << " elided: no shader was bound to it\n";
+            }
+            // Both sides hold the same bytes: the bytes the CPU wrote are the
+            // bytes the GPU was given, and nothing the GPU wrote is waiting.
+            std::vector<blackwall::gpu::DirtyRange> swept;
+            shadow->watch.TakeDirtyRanges(swept);
+            return 0;
+        }
+        if (plan.decision == blackwall::gpu::WritebackDecision::kFullResource &&
+            GpuDirtyDiffEnabled() && shadow->size >= blackwall::gpu::kDirtyDiffMinBytes) {
+            // The bindings named no range, so what a shader changed is found by
+            // comparing the resource with the snapshot the pass keeps. A failure
+            // leaves the plan as it was, which copies the whole resource back: the
+            // pass makes the writeback smaller, never wrong.
+            blackwall::gpu::DirtyDiffPlan diff_plan;
+            if (blackwall::gpu::PlanDirtyDiff(shadow->size,
+                                              blackwall::gpu::kDirtyDiffPageBytes,
+                                              blackwall::gpu::kDirtyDiffMinBytes,
+                                              blackwall::gpu::kDirtyDiffMaxReportPages,
+                                              diff_plan)
+                    .ok() &&
+                diff_plan.use_gpu) {
+                if (!shadow->differ) {
+                    shadow->differ = std::make_unique<blackwall::gpu::GpuPageDiffer>();
+                    if (!shadow->differ->Initialize(device, shadow->size,
+                                                    blackwall::gpu::kDirtyDiffPageBytes)
+                             .ok() ||
+                        !shadow->differ
+                             ->SnapshotFrom(shadow->readback_queue, shadow->watch.base(),
+                                            shadow->size)
+                             .ok()) {
+                        shadow->differ.reset();
+                    }
+                }
+                std::vector<blackwall::gpu::DirtyRange> changed;
+                if (shadow->differ &&
+                    shadow->differ
+                        ->Diff(shadow->readback_queue, shadow->owner->pc_res,
+                               static_cast<D3D12_RESOURCE_STATES>(
+                                   shadow->owner->tracked_state.load(std::memory_order_relaxed)),
+                               changed)
+                        .ok() &&
+                    !changed.empty()) {
+                    g_gpu_diff_passes.fetch_add(1, std::memory_order_relaxed);
+                    uint64_t changed_bytes = 0;
+                    for (const auto& range : changed) {
+                        changed_bytes += range.size;
+                        blackwall::gpu::DirtyRange tracked{range.offset, range.size};
+                        g_uav_writes.NoteRanges(guest_va, {tracked});
+                    }
+                    g_gpu_diff_bytes.fetch_add(changed_bytes, std::memory_order_relaxed);
+                    plan = g_uav_writes.PlanWriteback(guest_va, shadow->size,
+                                                      kShadowCoalesceBytes,
+                                                      kMaxShadowRangesPerSubmit);
+                }
+            }
+        }
+        if (plan.writes_back()) {
+            writebacks = plan.ranges;
+        }
+    }
+    if (writebacks.empty()) {
+        writebacks.push_back(wanted);
+    } else {
+        // The range the caller asked for is read below, so it is part of what comes
+        // back however narrow the tracked ranges were.
+        writebacks.push_back(wanted);
+    }
+    // In order, without overlaps: a page named by both a tracked range and the
+    // asked range is copied once.
+    std::sort(writebacks.begin(), writebacks.end(),
+              [](const blackwall::gpu::ShadowUploadRange& a,
+                 const blackwall::gpu::ShadowUploadRange& b) { return a.offset < b.offset; });
+    {
+        std::vector<blackwall::gpu::ShadowUploadRange> merged;
+        for (const auto& range : writebacks) {
+            if (range.size == 0 || range.offset >= shadow->size) {
+                continue;
+            }
+            blackwall::gpu::ShadowUploadRange clipped = range;
+            if (clipped.size > shadow->size - clipped.offset) {
+                clipped.size = shadow->size - clipped.offset;
+            }
+            if (!merged.empty() && clipped.offset <= merged.back().offset + merged.back().size) {
+                const uint64_t end = clipped.offset + clipped.size;
+                if (end > merged.back().offset + merged.back().size) {
+                    merged.back().size = end - merged.back().offset;
+                }
+                continue;
+            }
+            merged.push_back(clipped);
+        }
+        writebacks = std::move(merged);
+    }
+    if (writebacks.empty()) {
+        return -1;
+    }
+
     ID3D12GraphicsCommandList* list = shadow->readback_list;
     // A list is only reset once it has been closed: a fresh one is still
     // recording, and the debug layer refuses a reset of that.
@@ -9377,12 +10068,18 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     if (b.Transition.StateBefore != b.Transition.StateAfter) {
         list->ResourceBarrier(1, &b);
     }
-    // The asked range lands at offset 0 of the readback buffer, which is the
-    // offset the Map below reads from: `wanted.offset` indexes the GPU resource
-    // and the CPU's copy, never the readback buffer, so a nonzero read of a
-    // reused readback buffer cannot hand back bytes nothing wrote.
-    list->CopyBufferRegion(shadow->readback, 0, shadow->owner->pc_res, wanted.offset,
-                           wanted.size);
+    // Each range lands at its own offset in the readback buffer, which is the same
+    // offset it holds in the resource and in the CPU's copy, so a range named twice
+    // cannot hand back bytes nothing wrote.
+    uint64_t readback_end = 0;
+    for (const auto& range : writebacks) {
+        list->CopyBufferRegion(shadow->readback, range.offset, shadow->owner->pc_res,
+                               range.offset, range.size);
+        const uint64_t end = range.offset + range.size;
+        if (end > readback_end) {
+            readback_end = end;
+        }
+    }
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.Transition.StateAfter = recorded;
     if (b.Transition.StateBefore != b.Transition.StateAfter) {
@@ -9410,20 +10107,30 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     fence->SetEventOnCompletion(value, nullptr);
 
     void* mapped = nullptr;
-    const D3D12_RANGE read_range{0, static_cast<SIZE_T>(wanted.size)};
+    const D3D12_RANGE read_range{0, static_cast<SIZE_T>(readback_end)};
     if (FAILED(readback->Map(0, &read_range, &mapped)) || !mapped) {
         return -3;
     }
-    std::memcpy(static_cast<uint8_t*>(shadow->watch.base()) + wanted.offset, mapped,
-                static_cast<size_t>(wanted.size));
+    uint64_t written_back = 0;
+    for (const auto& range : writebacks) {
+        std::memcpy(static_cast<uint8_t*>(shadow->watch.base()) + range.offset,
+                    static_cast<const uint8_t*>(mapped) + range.offset,
+                    static_cast<size_t>(range.size));
+        written_back += range.size;
+    }
     const D3D12_RANGE no_write{0, 0};
     readback->Unmap(0, &no_write);
     // Both sides hold the same bytes now, so the pages the watch still holds are
     // not a write the GPU is missing.
     std::vector<blackwall::gpu::DirtyRange> stale;
     shadow->watch.TakeDirtyRanges(stale);
+    // The bindings this writeback answered are spent: the next one starts from
+    // nothing again.
+    g_uav_writes.Consume(guest_va);
     g_shadow_readbacks.fetch_add(1, std::memory_order_relaxed);
-    g_shadow_readback_bytes.fetch_add(wanted.size, std::memory_order_relaxed);
+    g_shadow_readback_bytes.fetch_add(written_back, std::memory_order_relaxed);
+    g_writeback_bytes.fetch_add(written_back, std::memory_order_relaxed);
+    g_writeback_ranges.fetch_add(writebacks.size(), std::memory_order_relaxed);
     // The readback path stages through the same upload path, so its bytes are
     // counted there too; only the copies the readbacks make are left out.
     g_shadow_upload_bytes.fetch_add(staged_bytes, std::memory_order_relaxed);
@@ -9440,8 +10147,24 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
 
 int32_t D3D12XboxReadBackShadow(uint64_t guest_va, uint64_t offset, uint64_t size, void* dst) {
     // A buffer the runner shadows answers with what the GPU wrote into it, so
-    // the copy back runs before the bytes are handed out.
+    // the copy back runs before the bytes are handed out. What that costs the
+    // title's thread is measured here, which is the number a run compares with the
+    // writeback elided and with the diff pass doing the comparison.
+#if defined(_WIN32)
+    LARGE_INTEGER wb_freq{}, wb_start{};
+    QueryPerformanceFrequency(&wb_freq);
+    QueryPerformanceCounter(&wb_start);
+#endif
     const int32_t synced = SyncBufferShadowFromGpu(guest_va, offset, size);
+#if defined(_WIN32)
+    LARGE_INTEGER wb_end{};
+    QueryPerformanceCounter(&wb_end);
+    if (wb_freq.QuadPart > 0) {
+        g_writeback_us.fetch_add(static_cast<uint64_t>((wb_end.QuadPart - wb_start.QuadPart) *
+                                                       1000000ll / wb_freq.QuadPart),
+                                 std::memory_order_relaxed);
+    }
+#endif
     if (synced == 0) {
         std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
         auto it = g_buffer_shadows.find(guest_va);
@@ -9481,6 +10204,12 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
     out_stats->RefusedBuffers = g_shadow_refusals.load(std::memory_order_relaxed);
     out_stats->ReadBacks = g_shadow_readbacks.load(std::memory_order_relaxed);
     out_stats->ReadBackBytes = g_shadow_readback_bytes.load(std::memory_order_relaxed);
+    out_stats->WritebackBytes = g_writeback_bytes.load(std::memory_order_relaxed);
+    out_stats->WritebackRanges = g_writeback_ranges.load(std::memory_order_relaxed);
+    out_stats->ElidedWritebacks = g_writeback_elided.load(std::memory_order_relaxed);
+    out_stats->ElidedBytes = g_writeback_elided_bytes.load(std::memory_order_relaxed);
+    out_stats->GpuDiffPasses = g_gpu_diff_passes.load(std::memory_order_relaxed);
+    out_stats->GpuDiffBytes = g_gpu_diff_bytes.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -9709,6 +10438,24 @@ int32_t D3D12XboxClampIndirectArguments(uint32_t kind,
     return st.ok() ? 0 : -1;
 }
 
+int32_t D3D12XboxGetSpillArenaStats(D3D12XBOX_SPILL_ARENA_STATS* out_stats) {
+    if (!out_stats) return -1;
+    out_stats->Bound = g_spill_arena_bound.load(std::memory_order_relaxed);
+    out_stats->Unbound = g_spill_arena_unbound.load(std::memory_order_relaxed);
+    uint64_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const auto& kv : g_devices) {
+            if (kv.second && kv.second->spill_arena_bytes != 0) {
+                bytes = kv.second->spill_arena_bytes;
+                break;
+            }
+        }
+    }
+    out_stats->ArenaBytes = bytes;
+    return 0;
+}
+
 int32_t D3D12XboxGetIndirectClampStats(D3D12XBOX_INDIRECT_CLAMP_STATS* out_stats) {
     if (!out_stats) return -1;
     out_stats->CpuClamped = g_indirect_clamped.load(std::memory_order_relaxed);
@@ -9771,6 +10518,10 @@ int32_t D3D12XboxCreateRootSignature(
     entry->desc = *desc;
 
 #if defined(_WIN32)
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev) {
         return -3;
@@ -9809,6 +10560,19 @@ int32_t D3D12XboxCreateRootSignature(
         D3D12_ROOT_PARAMETER p{};
         p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         p.Descriptor.ShaderRegister = i;
+        p.Descriptor.RegisterSpace = 0;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(p);
+    }
+    // Issue #96: the spill arena, as a root UAV of its own at register 1.  The
+    // lift gives the lifted `scratch_*` accesses that register, so a signature
+    // that stops below it has no parameter for them; one that already reaches
+    // register 1 is the title's own UAV and nothing is added.
+    if (SpillArenaEnabled() && desc->NumUavs <= 1u) {
+        entry->spill_param_idx = static_cast<int32_t>(params.size());
+        D3D12_ROOT_PARAMETER p{};
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        p.Descriptor.ShaderRegister = 1u;
         p.Descriptor.RegisterSpace = 0;
         p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params.push_back(p);
@@ -10144,6 +10908,10 @@ int32_t D3D12XboxCreateBindlessRootSignature(
     auto entry = std::make_unique<RootSignatureEntry>();
 
 #if defined(_WIN32)
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev) {
         return -3;
@@ -10515,6 +11283,9 @@ static uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
                 }
                 break;
             case D3D12XBOX_ROOT_PARAMETER_KIND_UAV:
+                // F10: the same binding through the console's own root signature
+                // description, which a title can build without the host's slots.
+                NoteUavBindingAddress(b.gpu_address);
                 if (compute) {
                     cmd->SetComputeRootUnorderedAccessView(slot, b.gpu_address);
                 } else {
@@ -10727,7 +11498,11 @@ int32_t D3D12XboxCreateDescriptorHeap(
 
 #if defined(_WIN32)
     if (!dev.use_vulkan && dev.backend) {
-        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (!native_dev) {
             return -3;
         }
@@ -11001,6 +11776,10 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
         // a later stage, and a silent success here would hide that.
         return -3;
     }
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev) {
         return -3;
@@ -11348,6 +12127,10 @@ int32_t D3D12XboxWriteConsoleSampler(
     }
     d.MinLOD = decoded.min_lod;
     d.MaxLOD = decoded.max_lod;
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev) {
         return -3;
@@ -11409,6 +12192,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     entry->root_sig_handle = desc->RootSignatureHandle;
     entry->rtv_format = rtv_fmt;
     entry->pso_key = pso_key;
+    entry->uses_spill_arena = vs_tr.uses_spill_arena || ps_tr.uses_spill_arena;
 
 #if defined(_WIN32)
     auto cache_it = dev.pso_cache.find(pso_key);
@@ -11417,7 +12201,11 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         entry->native = cache_it->second;
         entry->native->AddRef();
     } else {
-        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (!native_dev || !rs_it->second->native) {
             return -3;
         }
@@ -11577,6 +12365,15 @@ int32_t D3D12XboxCreateComputePipelineState(
     entry->is_compute = true;
     entry->root_sig_handle = desc->RootSignatureHandle;
     entry->pso_key = pso_key;
+    entry->uses_spill_arena = cs_tr.uses_spill_arena;
+    // Issue #96: the arena of a spill-using device is made when the state that
+    // reads it is made, so the buffer a dispatch writes is never created in the
+    // middle of a submission.
+    if (entry->uses_spill_arena) {
+        if (auto* arena_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice())) {
+            dev.EnsureSpillArena(arena_dev);
+        }
+    }
 
 #if defined(_WIN32)
     auto cache_it = dev.pso_cache.find(pso_key);
@@ -11585,7 +12382,11 @@ int32_t D3D12XboxCreateComputePipelineState(
         entry->native = cache_it->second;
         entry->native->AddRef();
     } else {
-        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (!native_dev || !rs_it->second->native) {
             return -3;
         }
@@ -11672,6 +12473,10 @@ int32_t D3D12XboxDispatchCompute(
     }
 
 #if defined(_WIN32)
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev || !pso_it->second->native || !rs_it->second->native) {
         return -3;
@@ -11689,6 +12494,20 @@ int32_t D3D12XboxDispatchCompute(
     if (pre_submit_reason != S_OK) {
         dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
+    }
+
+    // Issue #96: the arena is made before this dispatch records anything, so a
+    // resource the submission reads is never created under the open list.
+    const bool wants_arena = pso_it->second->uses_spill_arena &&
+                             rs_it->second->spill_param_idx >= 0;
+    const bool have_arena = wants_arena && dev.EnsureSpillArena(native_dev);
+    // A state that spills has to have somewhere to spill. Its own accesses name
+    // UAV register 1, so a submission that leaves that register unbound is a
+    // fault on the GPU rather than a failing call: the dispatch is refused
+    // instead, and counted, so the title hears about it.
+    if (pso_it->second->uses_spill_arena && !have_arena) {
+        g_spill_arena_unbound.fetch_add(1, std::memory_order_relaxed);
+        return -5;
     }
 
     D3D12_COMMAND_QUEUE_DESC qd{};
@@ -11766,6 +12585,16 @@ int32_t D3D12XboxDispatchCompute(
     if (rs_it->second->uav0_param_idx >= 0) {
         cmd->SetComputeRootUnorderedAccessView(
             static_cast<UINT>(rs_it->second->uav0_param_idx), uav_buf->GetGPUVirtualAddress());
+    }
+    // Issue #96: a program that spills registers reads and writes the arena at
+    // UAV register 1, so it is bound right before the dispatch that needs it -
+    // and a program that spills with nowhere to put its spills is counted rather
+    // than run against a register that was never bound.
+    if (pso_it->second->uses_spill_arena) {
+        cmd->SetComputeRootUnorderedAccessView(
+            static_cast<UINT>(rs_it->second->spill_param_idx),
+            dev.spill_arena->GetGPUVirtualAddress());
+        g_spill_arena_bound.fetch_add(1, std::memory_order_relaxed);
     }
     cmd->Dispatch(group_x, group_y, group_z);
 
@@ -11847,6 +12676,10 @@ int32_t D3D12XboxRenderWithPipelineState(
     }
 
 #if defined(_WIN32)
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev || !pso_it->second->native || !rs_it->second->native) {
         return -3;

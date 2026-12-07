@@ -220,6 +220,70 @@ size_t BitcodeModule::NewBlock() {
     return blocks_.size() - 1u;
 }
 
+void BitcodeModule::FunctionBody(V func, std::vector<size_t> blocks) {
+    for (auto& [id, list] : func_bodies_) {
+        if (id == func.id) {
+            list = std::move(blocks);
+            return;
+        }
+    }
+    func_bodies_.emplace_back(func.id, std::move(blocks));
+}
+
+std::vector<std::pair<uint32_t, std::vector<size_t>>> BitcodeModule::FunctionBodies() const {
+    if (func_bodies_.empty()) {
+        // No caller declared a body: everything belongs to the first function
+        // that has one, which is the single-entry layout the translator has
+        // always written.
+        std::vector<std::pair<uint32_t, std::vector<size_t>>> bodies;
+        uint32_t first = 0;
+        for (size_t i = 0; i < funcs_.size(); ++i) {
+            if (funcs_[i].body) {
+                first = static_cast<uint32_t>(i);
+                break;
+            }
+        }
+        std::vector<size_t> all;
+        all.reserve(blocks_.size());
+        for (size_t b = 0; b < blocks_.size(); ++b) all.push_back(b);
+        bodies.emplace_back(first, std::move(all));
+        return bodies;
+    }
+    // A caller that declared one body keeps the blocks it did not place: they
+    // are the program's own body, which belongs to the first function with a
+    // body that the caller did not name (a hull program declares only its patch
+    // constant function's, and its entry keeps everything else).
+    auto bodies = func_bodies_;
+    std::vector<uint8_t> covered(blocks_.size(), 0u);
+    for (const auto& [func, members] : bodies) {
+        (void)func;
+        for (size_t b : members) {
+            if (b < covered.size()) covered[b] = 1u;
+        }
+    }
+    std::vector<size_t> leftover;
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (covered[b] == 0u) leftover.push_back(b);
+    }
+    if (!leftover.empty()) {
+        bool placed = false;
+        for (size_t i = 0; i < funcs_.size() && !placed; ++i) {
+            if (!funcs_[i].body) continue;
+            bool declared = false;
+            for (const auto& [func, members] : bodies) {
+                (void)members;
+                if (func == static_cast<uint32_t>(i)) declared = true;
+            }
+            if (declared) continue;
+            bodies.emplace_back(static_cast<uint32_t>(i), std::move(leftover));
+            placed = true;
+        }
+        if (!placed) bodies.front().second.insert(bodies.front().second.end(),
+                                                 leftover.begin(), leftover.end());
+    }
+    return bodies;
+}
+
 Ty BitcodeModule::TypeOf(V v) const {
     switch (v.kind) {
         case V::Kind::Global: return globals_[v.id].ptr;
@@ -757,8 +821,19 @@ size_t BitcodeModule::Optimize() {
     auto reachable_blocks = [&]() -> std::vector<uint8_t> {
         std::vector<uint8_t> seen(blocks_.size(), 0u);
         if (blocks_.empty()) return seen;
-        std::vector<size_t> work = {0};
-        seen[0] = 1u;
+        // Every function body is a root of its own: a hull program's patch
+        // constant function is not reachable from the entry function, and
+        // dropping it would delete the body the container's entry names.
+        std::vector<size_t> work;
+        for (const auto& [func, members] : FunctionBodies()) {
+            (void)func;
+            for (size_t b : members) {
+                if (seen[b] != 0u) continue;
+                seen[b] = 1u;
+                work.push_back(b);
+                break;
+            }
+        }
         while (!work.empty()) {
             const size_t b = work.back();
             work.pop_back();
@@ -1151,60 +1226,101 @@ std::vector<uint8_t> BitcodeModule::Write() const {
         std::reverse(post.begin(), post.end());
     }
 
-    std::vector<uint64_t> pos(blocks_.size(), UINT64_MAX);
-    for (size_t i = 0; i < post.size(); ++i) pos[post[i]] = i;
-
     std::vector<std::vector<size_t>> preds(blocks_.size());
     for (size_t b : post) {
         for (size_t s : succs(b)) preds[s].push_back(b);
     }
 
-    std::vector<std::optional<std::pair<size_t, size_t>>> fold(blocks_.size());
-    for (size_t b : post) {
-        const auto& blk = blocks_[b];
-        bool all_phis_dead = true;
-        for (uint32_t pi : blk.phis) {
-            if (live[pi]) {
-                all_phis_dead = false;
-                break;
+    // One plan per function that has a body.  The blocks of one body only ever
+    // branch to blocks of the same body, so the ordering, the folds and the
+    // block indices below are all per body: a hull program's patch constant
+    // function is emitted as its own block list, after the entry function's.
+    struct BodyPlan {
+        uint32_t func = 0;
+        std::vector<size_t> layout;
+        std::vector<std::optional<std::pair<size_t, size_t>>> fold;
+        std::vector<uint64_t> pos;
+    };
+    std::vector<BodyPlan> plans;
+    for (const auto& [func, members] : FunctionBodies()) {
+        BodyPlan plan;
+        plan.func = func;
+        plan.fold.assign(blocks_.size(), std::nullopt);
+        plan.pos.assign(blocks_.size(), UINT64_MAX);
+        if (members.empty()) continue;
+        // The post-order of this body alone, from its entry block.
+        std::vector<size_t> body_post;
+        {
+            std::vector<bool> seen(blocks_.size(), false);
+            std::vector<std::pair<size_t, size_t>> st = {{members.front(), 0}};
+            seen[members.front()] = true;
+            while (!st.empty()) {
+                auto& top = st.back();
+                auto s = succs(top.first);
+                if (top.second < s.size()) {
+                    const size_t nxt = s[top.second++];
+                    if (!seen[nxt]) {
+                        seen[nxt] = true;
+                        st.emplace_back(nxt, 0);
+                    }
+                } else {
+                    body_post.push_back(top.first);
+                    st.pop_back();
+                }
+            }
+            std::reverse(body_post.begin(), body_post.end());
+        }
+        for (size_t i = 0; i < body_post.size(); ++i) plan.pos[body_post[i]] = i;
+        for (size_t b : body_post) {
+            const auto& blk = blocks_[b];
+            bool all_phis_dead = true;
+            for (uint32_t pi : blk.phis) {
+                if (live[pi]) {
+                    all_phis_dead = false;
+                    break;
+                }
+            }
+            if (blk.term.has_value() && blk.term->kind == Term::Kind::Br &&
+                all_phis_dead && blk.body.empty() && preds[b].size() == 1u) {
+                const size_t h = blk.term->target;
+                const size_t p = preds[b][0];
+                auto ps = succs(p);
+                if (plan.pos[h] < plan.pos[b] && std::find(ps.begin(), ps.end(), h) == ps.end()) {
+                    plan.fold[b] = std::make_pair(p, h);
+                }
             }
         }
-        if (blk.term.has_value() && blk.term->kind == Term::Kind::Br &&
-            all_phis_dead && blk.body.empty() && preds[b].size() == 1u) {
-            const size_t h = blk.term->target;
-            const size_t p = preds[b][0];
-            auto ps = succs(p);
-            if (pos[h] < pos[b] && std::find(ps.begin(), ps.end(), h) == ps.end()) {
-                fold[b] = std::make_pair(p, h);
-            }
+        plan.layout.reserve(body_post.size());
+        for (size_t b : body_post) {
+            if (!plan.fold[b].has_value()) plan.layout.push_back(b);
         }
+        std::fill(plan.pos.begin(), plan.pos.end(), UINT64_MAX);
+        for (size_t i = 0; i < plan.layout.size(); ++i) plan.pos[plan.layout[i]] = i;
+        plans.push_back(std::move(plan));
     }
-
-    std::vector<size_t> layout;
-    layout.reserve(post.size());
-    for (size_t b : post) {
-        if (!fold[b].has_value()) layout.push_back(b);
-    }
-    std::fill(pos.begin(), pos.end(), UINT64_MAX);
-    for (size_t i = 0; i < layout.size(); ++i) pos[layout[i]] = i;
-
-    auto target = [&](size_t t) -> uint64_t {
-        return fold[t].has_value() ? pos[fold[t]->second] : pos[t];
-    };
-    auto from = [&](size_t b) -> uint64_t {
-        return fold[b].has_value() ? pos[fold[b]->first] : pos[b];
-    };
 
     const uint32_t base = funcs_base + static_cast<uint32_t>(consts_.size());
+    // The function blocks have to be written in the order the functions are
+    // declared in the module, because that is the order a reader pairs them
+    // with: a body written under a later function's index would be attached to
+    // whichever bodyless declaration comes next.
+    std::sort(plans.begin(), plans.end(), [](const BodyPlan& a, const BodyPlan& b) {
+        return a.func < b.func;
+    });
     std::vector<uint32_t> ids(insts_.size(), UINT32_MAX);
-    uint32_t next_id = base;
-    for (size_t bi : layout) {
-        const auto& blk = blocks_[bi];
-        for (uint32_t pi : blk.phis) {
-            if (live[pi] && !IsVoid(insts_[pi].ty)) ids[pi] = next_id++;
-        }
-        for (uint32_t ii : blk.body) {
-            if (!IsVoid(insts_[ii].ty)) ids[ii] = next_id++;
+    for (const auto& plan : plans) {
+        // A function body's own values start where the module's do: the reader
+        // trims its value list back to the module's size after every body, so
+        // two bodies number their instructions from the same base.
+        uint32_t next_id = base;
+        for (size_t bi : plan.layout) {
+            const auto& blk = blocks_[bi];
+            for (uint32_t pi : blk.phis) {
+                if (live[pi] && !IsVoid(insts_[pi].ty)) ids[pi] = next_id++;
+            }
+            for (uint32_t ii : blk.body) {
+                if (!IsVoid(insts_[ii].ty)) ids[ii] = next_id++;
+            }
         }
     }
 
@@ -1273,10 +1389,20 @@ std::vector<uint8_t> BitcodeModule::Write() const {
     }
     w.Exit();
 
-    if (!layout.empty()) {
+    for (const auto& plan : plans) {
+        if (plan.layout.empty()) continue;
+        uint32_t inst_id = base;
+        const auto& layout = plan.layout;
+        const auto& fold = plan.fold;
+        const auto& pos = plan.pos;
+        auto target = [&](size_t t) -> uint64_t {
+            return fold[t].has_value() ? pos[fold[t]->second] : pos[t];
+        };
+        auto from = [&](size_t b) -> uint64_t {
+            return fold[b].has_value() ? pos[fold[b]->first] : pos[b];
+        };
         w.Enter(kFunctionBlock, 4);
         w.Record(1, {layout.size()});
-        uint32_t inst_id = base;
         // The bitcode type id of the module's own i32, which an alloca's
         // element count is written against.
         uint64_t i32_ty_id = 0;
@@ -1613,12 +1739,33 @@ std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements,
         out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
         out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
     };
-    push_u32(static_cast<uint32_t>(elements.size()));
+    // One entry per row: an element whose `rows` is above one is a group - a
+    // tessellation factor block is one element in the module's metadata and one
+    // entry per factor in the host's signature table, each in a register of its
+    // own and each naming its own semantic index.
+    struct Entry {
+        size_t element = 0;
+        uint32_t row = 0;
+        uint32_t index = 0;
+    };
+    std::vector<Entry> entries;
+    for (size_t i = 0; i < elements.size(); ++i) {
+        const auto& e = elements[i];
+        const uint32_t rows = e.rows == 0u ? 1u : static_cast<uint32_t>(e.rows);
+        for (uint32_t r = 0; r < rows; ++r) {
+            Entry en;
+            en.element = i;
+            en.row = e.row.value_or(0u) + r;
+            en.index = e.indices.empty()
+                           ? e.index
+                           : e.indices[std::min<size_t>(r, e.indices.size() - 1u)];
+            entries.push_back(en);
+        }
+    }
+    push_u32(static_cast<uint32_t>(entries.size()));
     push_u32(8u);
-
-    std::vector<uint32_t> offsets;
-    offsets.reserve(elements.size());
-    uint32_t next = 8u + 32u * static_cast<uint32_t>(elements.size());
+    std::vector<uint32_t> offsets(elements.size(), 0u);
+    uint32_t next = 8u + 32u * static_cast<uint32_t>(entries.size());
     std::vector<const std::string*> names;
     for (size_t i = 0; i < elements.size(); ++i) {
         // Elements with the same semantic name share one name string.
@@ -1630,36 +1777,35 @@ std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements,
             }
         }
         if (shared.has_value()) {
-            offsets.push_back(offsets[*shared]);
+            offsets[i] = offsets[*shared];
         } else {
-            offsets.push_back(next);
+            offsets[i] = next;
             next += static_cast<uint32_t>(elements[i].name.size()) + 1u;
             names.push_back(&elements[i].name);
         }
     }
 
-    std::vector<size_t> order(elements.size());
-    for (size_t i = 0; i < elements.size(); ++i) order[i] = i;
+    std::vector<size_t> order(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        const uint32_t ra = elements[a].row.value_or(UINT32_MAX);
-        const uint32_t rb = elements[b].row.value_or(UINT32_MAX);
-        if (ra != rb) return ra < rb;
-        return offsets[a] < offsets[b];
+        if (entries[a].row != entries[b].row) return entries[a].row < entries[b].row;
+        return offsets[entries[a].element] < offsets[entries[b].element];
     });
 
     for (size_t idx : order) {
-        const auto& e = elements[idx];
+        const Entry& en = entries[idx];
+        const auto& e = elements[en.element];
         const uint8_t used = static_cast<uint8_t>(e.usage << e.col);
         // The read/write mask as the container spells it: the components an
         // input is read in and the ones an output does not write.
         const uint8_t rw = is_input ? used : static_cast<uint8_t>((~used) & 0x0Fu);
         const uint8_t mask = static_cast<uint8_t>(((1u << e.cols) - 1u) << e.col);
         push_u32(0u);
-        push_u32(offsets[idx]);
-        push_u32(e.index);
-        push_u32(SigSystemValue(e.kind));
+        push_u32(offsets[en.element]);
+        push_u32(en.index);
+        push_u32(e.sysvalue.value_or(SigSystemValue(e.kind)));
         push_u32(SigComponentType(e.comp));
-        push_u32(e.row.value_or(UINT32_MAX));
+        push_u32(en.row);
         out.push_back(mask);
         out.push_back(rw);
         out.push_back(0u);
@@ -1712,6 +1858,9 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     // A mesh program's per-primitive outputs are its own signature (the
     // container's PSG1 part) and have their own vector count.
     const uint32_t prim_vectors = count_vectors(p.prim_outputs);
+    // A hull or domain program's patch constant signature is the same third
+    // signature as a mesh program's primitive one.
+    const uint32_t pc_vectors = count_vectors(p.patch_constants);
 
     std::vector<uint8_t> out;
     auto push_u32 = [&](uint32_t v) {
@@ -1763,6 +1912,34 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
         info[26] = static_cast<uint8_t>(prim_vectors);
         info[27] = static_cast<uint8_t>(p.mesh_topology);
     }
+    // The four tessellation and geometry stages carry their own state in the
+    // same first sixteen bytes, as `PSVRuntimeInfo0`'s union spells it
+    // (`HSInfo`, `DSInfo`, `GSInfo`).
+    auto put_u32 = [&](size_t off, uint32_t v) {
+        info[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        info[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        info[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        info[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+    if (p.stage == 3u) {
+        put_u32(0u, p.hs_input_control_points);
+        put_u32(4u, p.hs_output_control_points);
+        put_u32(8u, p.hs_tessellator_domain);
+        put_u32(12u, p.hs_tessellator_output_primitive);
+        info[26] = static_cast<uint8_t>(pc_vectors);
+    } else if (p.stage == 4u) {
+        put_u32(0u, p.ds_input_control_points);
+        info[4] = p.output_position_present ? 1u : 0u;
+        put_u32(8u, p.ds_tessellator_domain);
+        info[26] = static_cast<uint8_t>(pc_vectors);
+    } else if (p.stage == 2u) {
+        put_u32(0u, p.gs_input_primitive);
+        put_u32(4u, p.gs_output_topology);
+        put_u32(8u, p.gs_output_stream_mask);
+        info[12] = p.output_position_present ? 1u : 0u;
+        info[26] = static_cast<uint8_t>(p.gs_max_vertex_count & 0xFFu);
+        info[27] = static_cast<uint8_t>((p.gs_max_vertex_count >> 8) & 0xFFu);
+    }
     const uint32_t wmin = p.wave_size.value_or(0u);
     const uint32_t wmax = p.wave_size.value_or(UINT32_MAX);
     std::memcpy(&info[16], &wmin, 4);
@@ -1770,7 +1947,8 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     info[24] = p.stage;
     info[28] = static_cast<uint8_t>(p.inputs.size());
     info[29] = static_cast<uint8_t>(p.outputs.size());
-    info[30] = static_cast<uint8_t>(p.prim_outputs.size());
+    info[30] = static_cast<uint8_t>(p.patch_constants.empty() ? p.prim_outputs.size()
+                                                             : p.patch_constants.size());
     info[31] = static_cast<uint8_t>(in_vectors);
     info[32] = static_cast<uint8_t>(out_vectors);
     for (size_t k = 0; k < 3; ++k) {
@@ -1798,6 +1976,7 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     struct ElemRec {
         uint32_t name_off;
         uint32_t index_idx;
+        uint8_t rows;
         uint8_t start;
         uint8_t cols;
         const SigElement* elem;
@@ -1810,24 +1989,46 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
             strings.insert(strings.end(), e.name.begin(), e.name.end());
             strings.push_back(0u);
         }
+        // The semantic index table holds one entry per row of the element
+        // ("count == Rows"), so a group of factors is written as a run.
+        const uint32_t rows = e.rows == 0u ? 1u : static_cast<uint32_t>(e.rows);
+        std::vector<uint32_t> want;
+        want.reserve(rows);
+        for (uint32_t r = 0; r < rows; ++r) {
+            want.push_back(e.indices.empty()
+                               ? e.index
+                               : e.indices[std::min<size_t>(r, e.indices.size() - 1u)]);
+        }
         uint32_t idx_pos = UINT32_MAX;
-        for (size_t i = 0; i < indices.size(); ++i) {
-            if (indices[i] == e.index) {
+        for (size_t i = 0; i + rows <= indices.size(); ++i) {
+            bool same = true;
+            for (uint32_t r = 0; r < rows; ++r) {
+                if (indices[i + r] != want[r]) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
                 idx_pos = static_cast<uint32_t>(i);
                 break;
             }
         }
         if (idx_pos == UINT32_MAX) {
             idx_pos = static_cast<uint32_t>(indices.size());
-            indices.push_back(e.index);
+            for (uint32_t v : want) indices.push_back(v);
         }
         const uint8_t start = e.row.has_value() ? static_cast<uint8_t>(*e.row) : 0u;
         const uint8_t alloc = e.row.has_value() ? static_cast<uint8_t>(0x40u | (e.col << 4)) : 0u;
-        elems.push_back({name_off, idx_pos, start, static_cast<uint8_t>(e.cols | alloc), &e});
+        elems.push_back({name_off, idx_pos, static_cast<uint8_t>(rows), start,
+                         static_cast<uint8_t>(e.cols | alloc), &e});
     };
     for (const auto& e : p.inputs) add_elem(e);
     for (const auto& e : p.outputs) add_elem(e);
-    for (const auto& e : p.prim_outputs) add_elem(e);
+    // The third signature table is the patch constant one for a tessellated
+    // program and the per-primitive one for a mesh program.
+    for (const auto& e : (p.patch_constants.empty() ? p.prim_outputs : p.patch_constants)) {
+        add_elem(e);
+    }
 
     while ((strings.size() % 4u) != 0u) strings.push_back(0u);
     push_u32(static_cast<uint32_t>(strings.size()));
@@ -1839,7 +2040,7 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
         for (const auto& er : elems) {
             push_u32(er.name_off);
             push_u32(er.index_idx);
-            out.push_back(1u);
+            out.push_back(er.rows);
             out.push_back(er.start);
             out.push_back(er.cols);
             out.push_back(er.elem->kind);
@@ -1873,6 +2074,29 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
                 push_u32(mask);
             }
         }
+    }
+
+    // A tessellated program states two more dependency tables, in this order: a
+    // hull program's inputs against its patch constants, and a domain program's
+    // patch constants against its outputs.  Each is as wide as the vectors on
+    // both sides say, and a table of zero width is not written at all.
+    //
+    // The tables are empty of set bits because nothing the lowering emits reads
+    // a control point or a patch constant yet (`dx.op.loadInput` only serves the
+    // pixel stage's interpolations), so no output of these programs is derived
+    // from one.  That is what the module's own `dx.viewIdState` says too, which
+    // is what dxil.dll compares this against.
+    auto push_empty_table = [&](uint32_t lhs_vectors, uint32_t rhs_vectors) {
+        const uint32_t per = (rhs_vectors * 4u + 31u) / 32u;
+        for (uint32_t i = 0; i < lhs_vectors * 4u; ++i) {
+            for (uint32_t k = 0; k < per; ++k) push_u32(0u);
+        }
+    };
+    if (p.stage == 3u && in_vectors > 0 && pc_vectors > 0) {
+        push_empty_table(in_vectors, pc_vectors);
+    }
+    if (p.stage == 4u && pc_vectors > 0 && out_vectors > 0) {
+        push_empty_table(pc_vectors, out_vectors);
     }
 
     return out;
