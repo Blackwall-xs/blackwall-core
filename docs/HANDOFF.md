@@ -9,19 +9,19 @@ Updated: 2026-12-09
 >
 > **Nothing here is a claim that a title runs.** No commercial title boots,
 > draws and stays playable on this runner today and no build is published —
-> ADR 0003 in `Blackwall-6/blackwall-plan-tasks`. The shims below are exercised
+> ADR 0003 in `Blackwall-xs/blackwall-plan-tasks`. The shims below are exercised
 > by the synthetic packages built from source in this tree.
 
 Current repository state, build/test commands, completed milestones, and the active AAA readiness work queue (`61.6%` overall) so any contributor or AI agent can resume immediately via PRs.
 
 ## 1. Repositories & CI
 
-* **Core repo (`Blackwall-6/blackwall-core`)**:
+* **Core repo (`Blackwall-xs/blackwall-core`)**:
   * `main`: `c69bbf6` (PRs to `#56` merged; **40/40** CTest targets passing on a Release MSVC x64 + Ninja build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`). `#10` (`n/rdna2-f64-forms`) and `#12` (`n/rdna2-scratch-spill`) are merged.
   * AAA Roadmap & Operating Protocol: [AAA_READINESS.md](AAA_READINESS.md) (`61.6%` weighted readiness across Phases A–E) + [CONTRIBUTING.md](../CONTRIBUTING.md) (`n/`, `v/`, `fix/`, `docs/` PR-only workflow).
   * CI workflow: `.github/workflows/ci.yml` (`pr-hygiene` PR template & personal-path check + `windows-latest` MSVC/Ninja full CTest).
   * Local gates: `python tools/check_gates.py` (`G1` hygiene, `G2` docs links, `G3` script syntax). There is no PowerShell gate script in this tree.
-* **Planning repo (`Blackwall-6/blackwall-plan-tasks`)**:
+* **Planning repo (`Blackwall-xs/blackwall-plan-tasks`)**:
   * `ADR 0001` (`C++` core language), `ADR 0003` (native runner, no published build, access by invitation), `ADR 0004` (XMem range policy), Stage 0 `G1`–`G3` gates, and study tasks `E1`–`E6` (`#10`–`#15`). Core tasks `N1`–`N7` and `M1` are done.
 
 ## 2. Build & Test Commands (Windows MSVC + Ninja)

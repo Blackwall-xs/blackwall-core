@@ -12,7 +12,7 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published (ADR 0003 in
-> `Blackwall-6/blackwall-plan-tasks`). The CTest baseline on `main`
+> `Blackwall-xs/blackwall-plan-tasks`). The CTest baseline on `main`
 > (`aeeaa58`, merge of PR `#68`, with `n/rdna2-dxil-opt-full`) is **51/51**.
 
 ---
