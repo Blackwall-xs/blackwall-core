@@ -97,6 +97,7 @@ add_library(blackwall_core STATIC
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
     src/runtime/readiness_gate.cpp
+    src/runtime/tdr_diagnostics.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -544,6 +545,8 @@ target_include_directories(test_d3d12_gpu_indirect_clamp PRIVATE
 # each leaving a working empty library.
 blackwall_add_test(test_d3d12_pipeline_library tests/test_d3d12_pipeline_library.cpp)
 target_link_libraries(test_d3d12_pipeline_library PRIVATE d3d12_xs)
+blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
+target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # The N7 shader-heap ceiling and its test are warning-clean at the policy levels
 # and are pinned to them here, as the N4 pair above is.
