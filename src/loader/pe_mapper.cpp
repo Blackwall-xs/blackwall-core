@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -31,6 +32,127 @@ struct LoaderState {
     PRUNTIME_FUNCTION function_table = nullptr;
     uint8_t* registered_base = nullptr;
 };
+
+// True when [rva, rva + size) lies inside the committed image. Both terms are
+// widened to 64 bits so a crafted RVA/size pair cannot wrap the sum. The image
+// is one VirtualAlloc of exactly SizeOfImage bytes, so the first byte past it is
+// not part of the object and must never be read.
+bool PeRangeInImage(uint64_t rva, uint64_t size, size_t image_size) {
+    return rva <= image_size && size <= static_cast<uint64_t>(image_size) - rva;
+}
+
+// True when the PE string at `rva` is NUL-terminated before the end of the
+// image. Bounding where a name starts is not enough: a name that starts inside
+// the image and only ends past it is still an out-of-image read.
+bool PeStringInImage(const uint8_t* image, size_t image_size, uint64_t rva) {
+    if (!image || !PeRangeInImage(rva, 1, image_size)) {
+        return false;
+    }
+    return std::memchr(image + rva, 0, image_size - static_cast<size_t>(rva)) != nullptr;
+}
+
+// Copies the NUL-terminated PE string at `rva`; false when it leaves the image.
+bool PeStringAt(const uint8_t* image, size_t image_size, uint64_t rva, std::string* out) {
+    if (!PeStringInImage(image, image_size, rva)) {
+        return false;
+    }
+    out->assign(reinterpret_cast<const char*>(image + rva));
+    return true;
+}
+
+// Walks the export directory and confirms that the directory, its three
+// address/name/ordinal arrays and every exported name stay inside the image.
+// Returns a message for the first range that leaves it, else nullptr.
+const char* CheckExportDirectory(const uint8_t* image, size_t image_size, uint64_t dir_rva,
+                                 uint64_t dir_size) {
+    if (!PeRangeInImage(dir_rva, sizeof(IMAGE_EXPORT_DIRECTORY), image_size) ||
+        (dir_size != 0 && !PeRangeInImage(dir_rva, dir_size, image_size))) {
+        return "Export directory exceeds PE image size";
+    }
+    const auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(image + dir_rva);
+    if (exp->NumberOfFunctions != 0 &&
+        !PeRangeInImage(exp->AddressOfFunctions,
+                        static_cast<uint64_t>(exp->NumberOfFunctions) * sizeof(uint32_t),
+                        image_size)) {
+        return "Export address table is out of bounds";
+    }
+    if (exp->NumberOfNames != 0 &&
+        !PeRangeInImage(exp->AddressOfNames,
+                        static_cast<uint64_t>(exp->NumberOfNames) * sizeof(uint32_t),
+                        image_size)) {
+        return "Export name table is out of bounds";
+    }
+    if (exp->NumberOfNames != 0 &&
+        !PeRangeInImage(exp->AddressOfNameOrdinals,
+                        static_cast<uint64_t>(exp->NumberOfNames) * sizeof(uint16_t),
+                        image_size)) {
+        return "Export ordinal table is out of bounds";
+    }
+    const auto* names = reinterpret_cast<const uint32_t*>(image + exp->AddressOfNames);
+    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+        if (!PeStringInImage(image, image_size, names[i])) {
+            return "Export name is out of bounds";
+        }
+    }
+    return nullptr;
+}
+
+// Checks every PE directory the mapper dereferences or hands to the host loader
+// before that happens. AddressOfCallBacks is a VA, so it is converted back to an
+// RVA and the callback array is walked slot by slot inside the image; an array
+// without a terminating null slot is rejected instead of followed. Returns a
+// message for the first directory that leaves the image, else nullptr.
+const char* CheckPeDirectories(const uint8_t* image, size_t image_size, uint64_t image_base,
+                               const IMAGE_NT_HEADERS64* nt) {
+    const DWORD dir_count = nt->OptionalHeader.NumberOfRvaAndSizes;
+    const auto& dirs = nt->OptionalHeader.DataDirectory;
+
+    if (dir_count > IMAGE_DIRECTORY_ENTRY_TLS &&
+        dirs[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0) {
+        const uint64_t tls_rva = dirs[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+        if (!PeRangeInImage(tls_rva, sizeof(IMAGE_TLS_DIRECTORY64), image_size)) {
+            return "TLS directory exceeds PE image size";
+        }
+        const auto* tls = reinterpret_cast<const IMAGE_TLS_DIRECTORY64*>(image + tls_rva);
+        if (tls->AddressOfCallBacks != 0) {
+            if (tls->AddressOfCallBacks < image_base) {
+                return "TLS callbacks exceed PE image size";
+            }
+            const uint64_t callbacks_rva = tls->AddressOfCallBacks - image_base;
+            for (uint64_t slot = 0;; ++slot) {
+                const uint64_t slot_rva = callbacks_rva + slot * sizeof(uint64_t);
+                if (!PeRangeInImage(slot_rva, sizeof(uint64_t), image_size)) {
+                    return "TLS callbacks exceed PE image size";
+                }
+                if (*reinterpret_cast<const uint64_t*>(image + slot_rva) == 0) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (dir_count > IMAGE_DIRECTORY_ENTRY_EXCEPTION &&
+        dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress != 0) {
+        const uint64_t rva = dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+        const uint64_t size = dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+        if (!PeRangeInImage(rva, size, image_size)) {
+            return "Exception directory exceeds PE image size";
+        }
+        if (size % sizeof(RUNTIME_FUNCTION) != 0) {
+            return "Exception directory is not a whole number of runtime functions";
+        }
+    }
+
+    if (dir_count > IMAGE_DIRECTORY_ENTRY_EXPORT &&
+        dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress != 0) {
+        if (const char* why = CheckExportDirectory(
+                image, image_size, dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress,
+                dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].Size)) {
+            return why;
+        }
+    }
+    return nullptr;
+}
 #endif
 
 std::string ToLowerAscii(std::string s) {
@@ -774,10 +896,42 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
         const auto& imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
         if (imp_dir.VirtualAddress != 0) {
+            // An import directory is the one part of the image the mapper both
+            // follows into host calls and writes through, so every step is
+            // checked against the image that was actually committed. A
+            // directory, descriptor, name or IAT slot that leaves it is a wild
+            // read at best and, for the IAT slots, a write into whatever host
+            // allocation happens to follow the image.
+            if (imp_dir.VirtualAddress >= size_of_image_ ||
+                static_cast<size_t>(imp_dir.VirtualAddress) + imp_dir.Size > size_of_image_) {
+                Unmap();
+                return Status::Error(StatusCode::ParseError,
+                                     "Import directory exceeds PE image size");
+            }
             const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(
                 mapped_base_ + imp_dir.VirtualAddress);
-            for (; desc->Name != 0; ++desc) {
-                const std::string guest_dll(reinterpret_cast<const char*>(mapped_base_ + desc->Name));
+            for (;; ++desc) {
+                if (reinterpret_cast<const uint8_t*>(desc + 1) >
+                    mapped_base_ + size_of_image_) {
+                    Unmap();
+                    return Status::Error(StatusCode::ParseError,
+                                         "Import descriptor table is out of bounds");
+                }
+                if (desc->Name == 0) {
+                    break;
+                }
+                if (desc->Name >= size_of_image_) {
+                    Unmap();
+                    return Status::Error(StatusCode::ParseError,
+                                         "Import descriptor name is out of bounds");
+                }
+                std::string guest_dll;
+                if (!PeStringAt(mapped_base_, size_of_image_, desc->Name, &guest_dll)) {
+                    Unmap();
+                    return Status::Error(
+                        StatusCode::ParseError,
+                        "Import descriptor name is not terminated inside the image");
+                }
                 std::string target_dll;
                 bool is_hle = false;
                 if (!redirects.Resolve(guest_dll, target_dll, is_hle)) {
@@ -785,22 +939,52 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                     is_hle = false;
                 }
 
+                if (desc->FirstThunk >= size_of_image_ ||
+                    (desc->OriginalFirstThunk != 0 &&
+                     desc->OriginalFirstThunk >= size_of_image_)) {
+                    Unmap();
+                    return Status::Error(StatusCode::ParseError,
+                                         "Import thunk table is out of bounds");
+                }
                 const auto* orig_thunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(
                     mapped_base_ +
                     (desc->OriginalFirstThunk != 0 ? desc->OriginalFirstThunk : desc->FirstThunk));
                 auto* iat_thunk =
                     reinterpret_cast<IMAGE_THUNK_DATA64*>(mapped_base_ + desc->FirstThunk);
 
-                for (; orig_thunk->u1.AddressOfData != 0; ++orig_thunk, ++iat_thunk) {
+                for (;;) {
+                    if (reinterpret_cast<const uint8_t*>(orig_thunk + 1) >
+                            mapped_base_ + size_of_image_ ||
+                        reinterpret_cast<const uint8_t*>(iat_thunk + 1) >
+                            mapped_base_ + size_of_image_) {
+                        Unmap();
+                        return Status::Error(StatusCode::ParseError,
+                                             "Import thunk table is out of bounds");
+                    }
+                    if (orig_thunk->u1.AddressOfData == 0) {
+                        break;
+                    }
                     const bool by_ordinal = IMAGE_SNAP_BY_ORDINAL64(orig_thunk->u1.Ordinal) != 0;
                     uint16_t ordinal = 0;
                     std::string sym_name;
                     if (by_ordinal) {
                         ordinal = static_cast<uint16_t>(IMAGE_ORDINAL64(orig_thunk->u1.Ordinal));
                     } else {
-                        const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
-                            mapped_base_ + orig_thunk->u1.AddressOfData);
-                        sym_name = reinterpret_cast<const char*>(ibn->Name);
+                        if (!PeRangeInImage(orig_thunk->u1.AddressOfData,
+                                            sizeof(IMAGE_IMPORT_BY_NAME), size_of_image_)) {
+                            Unmap();
+                            return Status::Error(StatusCode::ParseError,
+                                                 "Import name is out of bounds");
+                        }
+                        if (!PeStringAt(mapped_base_, size_of_image_,
+                                        orig_thunk->u1.AddressOfData +
+                                            offsetof(IMAGE_IMPORT_BY_NAME, Name),
+                                        &sym_name)) {
+                            Unmap();
+                            return Status::Error(
+                                StatusCode::ParseError,
+                                "Import name is not terminated inside the image");
+                        }
                     }
 
                     Status st = resolve_thunk(guest_dll, target_dll, is_hle, sym_name, by_ordinal,
@@ -809,6 +993,8 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                         Unmap();
                         return st;
                     }
+                    ++orig_thunk;
+                    ++iat_thunk;
                 }
             }
         }
@@ -851,7 +1037,13 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                                      "Delay-load descriptor field is out of bounds");
             }
 
-            const std::string guest_dll(reinterpret_cast<const char*>(mapped_base_ + name_rva));
+            std::string guest_dll;
+            if (!PeStringAt(mapped_base_, size_of_image_, name_rva, &guest_dll)) {
+                Unmap();
+                return Status::Error(
+                    StatusCode::ParseError,
+                    "Delay-load descriptor name is not terminated inside the image");
+            }
             std::string target_dll;
             bool is_hle = false;
             if (!redirects.Resolve(guest_dll, target_dll, is_hle)) {
@@ -886,9 +1078,21 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                 if (by_ordinal) {
                     ordinal = static_cast<uint16_t>(IMAGE_ORDINAL64(orig_thunk->u1.Ordinal));
                 } else {
-                    const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
-                        mapped_base_ + orig_thunk->u1.AddressOfData);
-                    sym_name = reinterpret_cast<const char*>(ibn->Name);
+                    if (!PeRangeInImage(orig_thunk->u1.AddressOfData,
+                                        sizeof(IMAGE_IMPORT_BY_NAME), size_of_image_)) {
+                        Unmap();
+                        return Status::Error(StatusCode::ParseError,
+                                             "Delay-load import name is out of bounds");
+                    }
+                    if (!PeStringAt(mapped_base_, size_of_image_,
+                                    orig_thunk->u1.AddressOfData +
+                                        offsetof(IMAGE_IMPORT_BY_NAME, Name),
+                                    &sym_name)) {
+                        Unmap();
+                        return Status::Error(
+                            StatusCode::ParseError,
+                            "Delay-load import name is not terminated inside the image");
+                    }
                 }
                 Status st = resolve_thunk(guest_dll, target_dll, is_hle, sym_name, by_ordinal,
                                           ordinal, iat_thunk, true);
@@ -904,8 +1108,15 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     }
 
     // 4.5 Host-process registrations: implicit TLS (while the index variable is
-    //     still writable), unwind tables, and the guest module registry.
+    //     still writable), unwind tables, and the guest module registry. Every
+    //     directory that is dereferenced here or handed to the host loader is
+    //     bounded against the committed image first, so a directory RVA that
+    //     points past SizeOfImage is a ParseError instead of a wild read.
     {
+        if (const char* why = CheckPeDirectories(mapped_base_, size_of_image_, MappedBase(), nt)) {
+            Unmap();
+            return Status::Error(StatusCode::ParseError, why);
+        }
         auto* state = new LoaderState();
         loader_state_ = state;
         const auto& dirs = nt->OptionalHeader.DataDirectory;
@@ -955,7 +1166,8 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     // before executing guest TLS callbacks or entry point.
     console_insn::InstallVectoredHandler();
 
-    // 6. Execute TLS callbacks if present.
+    // 6. Execute TLS callbacks if present. The callback array was walked and
+    //    bound inside the image in step 4.5, so this walk is bounded too.
     if (options.run_tls_callbacks &&
         nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS) {
         const auto& tls_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
@@ -1008,6 +1220,12 @@ void* MappedPeImage::GetExportAddress(const std::string& export_name) const {
     if (!mapped_base_ || export_dir_rva_ == 0) {
         return nullptr;
     }
+    // The directory was checked when the image was mapped; it is rechecked here
+    // so a name lookup can never read a table or a name outside the image.
+    if (CheckExportDirectory(mapped_base_, size_of_image_, export_dir_rva_, export_dir_size_) !=
+        nullptr) {
+        return nullptr;
+    }
     const auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(mapped_base_ + export_dir_rva_);
     const auto* names = reinterpret_cast<const uint32_t*>(mapped_base_ + exp->AddressOfNames);
     const auto* ordinals =
@@ -1015,11 +1233,18 @@ void* MappedPeImage::GetExportAddress(const std::string& export_name) const {
     const auto* funcs = reinterpret_cast<const uint32_t*>(mapped_base_ + exp->AddressOfFunctions);
 
     for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+        if (!PeStringInImage(mapped_base_, size_of_image_, names[i])) {
+            return nullptr;
+        }
         const char* name = reinterpret_cast<const char*>(mapped_base_ + names[i]);
         if (export_name == name) {
             const uint16_t ord_idx = ordinals[i];
             if (ord_idx < exp->NumberOfFunctions) {
-                return mapped_base_ + funcs[ord_idx];
+                const uint32_t func_rva = funcs[ord_idx];
+                if (!PeRangeInImage(func_rva, 1, size_of_image_)) {
+                    return nullptr;
+                }
+                return mapped_base_ + func_rva;
             }
         }
     }
@@ -1034,6 +1259,10 @@ void* MappedPeImage::GetExportAddress(uint16_t ordinal) const {
     if (!mapped_base_ || export_dir_rva_ == 0) {
         return nullptr;
     }
+    if (CheckExportDirectory(mapped_base_, size_of_image_, export_dir_rva_, export_dir_size_) !=
+        nullptr) {
+        return nullptr;
+    }
     const auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(mapped_base_ + export_dir_rva_);
     if (ordinal < exp->Base) {
         return nullptr;
@@ -1043,7 +1272,11 @@ void* MappedPeImage::GetExportAddress(uint16_t ordinal) const {
         return nullptr;
     }
     const auto* funcs = reinterpret_cast<const uint32_t*>(mapped_base_ + exp->AddressOfFunctions);
-    return mapped_base_ + funcs[idx];
+    const uint32_t func_rva = funcs[idx];
+    if (!PeRangeInImage(func_rva, 1, size_of_image_)) {
+        return nullptr;
+    }
+    return mapped_base_ + func_rva;
 #else
     (void)ordinal;
     return nullptr;
