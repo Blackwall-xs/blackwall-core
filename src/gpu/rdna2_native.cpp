@@ -328,9 +328,10 @@ Status ParseFssm(const uint8_t* blob, size_t size, std::vector<NativeProgram>& o
         HwStage stage;
         size_t offset;
     };
-    static constexpr Slot kSlots[8] = {
+    static constexpr Slot kSlots[9] = {
         {HwStage::Ls, 0x08}, {HwStage::Hs, 0x10}, {HwStage::Es, 0x18}, {HwStage::Gs, 0x20},
-        {HwStage::Vs, 0x28}, {HwStage::Ps, 0x30}, {HwStage::Ms, 0x48}, {HwStage::Cs, 0x60},
+        {HwStage::Vs, 0x28}, {HwStage::Ps, 0x30}, {HwStage::Ms, 0x48}, {HwStage::As, 0x50},
+        {HwStage::Cs, 0x60},
     };
     static constexpr uint64_t kAbsent = 0xDEADBEEFDEADBEEFULL;
 
@@ -405,6 +406,17 @@ Status ParseFssm(const uint8_t* blob, size_t size, std::vector<NativeProgram>& o
             prog.threads[0] = ReadU32(e + 0x28);
             prog.threads[1] = ReadU32(e + 0x2C);
             prog.threads[2] = ReadU32(e + 0x30);
+        }
+        // An amplification record carries its group size in the same trailing
+        // block a compute record does, and the payload size one dword after
+        // the third count.  A record that does not reach that far keeps the
+        // single-lane group and the empty payload.
+        if (s.stage == HwStage::As && rec_off + 0x54ull + 0x38ull <= psize) {
+            const uint8_t* e = rec + 0x54;
+            prog.threads[0] = ReadU32(e + 0x28);
+            prog.threads[1] = ReadU32(e + 0x2C);
+            prog.threads[2] = ReadU32(e + 0x30);
+            prog.as_payload_bytes = ReadU32(e + 0x34);
         }
 
         out_programs.push_back(std::move(prog));
