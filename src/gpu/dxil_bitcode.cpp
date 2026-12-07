@@ -341,6 +341,34 @@ V BitcodeModule::EmitElement(size_t block, V ptr, V index) {
     return PushInst(block, std::move(inst));
 }
 
+V BitcodeModule::EmitField(size_t block, V ptr, uint32_t index) {
+    const TypeDef& ptd = types_[TypeOf(ptr).id];
+    assert(ptd.kind == TypeDef::Kind::Ptr);
+    const Ty agg{ptd.a};
+    const TypeDef& atd = types_[agg.id];
+    assert(atd.kind == TypeDef::Kind::Struct);
+    assert(index < atd.elems.size());
+    const Ty res_ptr = Ptr(atd.elems[index], ptd.b);
+    InstDef inst{};
+    inst.ty = res_ptr;
+    inst.kind = InstDef::Kind::Gep;
+    inst.aux_ty = agg;
+    inst.args = {ptr, I32(0), I32(index)};
+    return PushInst(block, std::move(inst));
+}
+
+V BitcodeModule::EmitAlloca(size_t block, Ty allocated) {
+    InstDef inst{};
+    inst.ty = Ptr(allocated, 0);
+    inst.kind = InstDef::Kind::Alloca;
+    inst.aux_ty = allocated;
+    // The array size is one allocation of the type, and the slot is dword
+    // aligned, which is what a payload's members need.
+    inst.args = {I32(1)};
+    inst.u32 = 2u;  // log2(4)
+    return PushInst(block, std::move(inst));
+}
+
 V BitcodeModule::EmitLoad(size_t block, V ptr) {
     const TypeDef& ptd = types_[TypeOf(ptr).id];
     assert(ptd.kind == TypeDef::Kind::Ptr);
@@ -1251,6 +1279,15 @@ std::vector<uint8_t> BitcodeModule::Write() const {
         w.Enter(kFunctionBlock, 4);
         w.Record(1, {layout.size()});
         uint32_t inst_id = base;
+        // The bitcode type id of the module's own i32, which an alloca's
+        // element count is written against.
+        uint64_t i32_ty_id = 0;
+        for (size_t ti = 0; ti < types_.size(); ++ti) {
+            if (types_[ti].kind == TypeDef::Kind::Int && types_[ti].a == 32u) {
+                i32_ty_id = ti;
+                break;
+            }
+        }
         std::vector<uint64_t> r;
         for (size_t bi : layout) {
             const auto& blk = blocks_[bi];
@@ -1302,6 +1339,19 @@ std::vector<uint8_t> BitcodeModule::Write() const {
                         r.push_back(rel(inst.args[0]));
                         for (size_t ai = 1; ai < inst.args.size(); ++ai) r.push_back(rel(inst.args[ai]));
                         w.Record(43, r);
+                        break;
+                    case InstDef::Kind::Alloca:
+                        // FUNC_CODE_INST_ALLOCA: [instty, opty, op, align].  The
+                        // alignment record's low five bits are log2 of the
+                        // alignment and bit 6 says the first field is the
+                        // allocated type rather than the pointer type a slot of
+                        // that type would have, which is what this writer emits.
+                        r.clear();
+                        r.push_back(inst.aux_ty.id);
+                        r.push_back(i32_ty_id);
+                        r.push_back(rel(inst.args[0]));
+                        r.push_back(0x42u);  // explicit allocated type, log2(4)
+                        w.Record(19, r);
                         break;
                     case InstDef::Kind::Load:
                         w.Record(20, {rel(inst.args[0]), inst.ty.id, 3, 0});
@@ -1700,6 +1750,12 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
                 break;
             }
         }
+    }
+    if (p.stage == 14u) {
+        // An amplification program's stage union starts with the payload size,
+        // which the validator compares against the module's own entry
+        // properties and the one `dx.op.dispatchMesh` passes.
+        std::memcpy(&info[0], &p.payload_bytes, 4);
     }
     if (p.stage == 13u) {
         info[12] = static_cast<uint8_t>(p.mesh_max_vertices & 0xFFu);

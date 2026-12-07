@@ -36,6 +36,7 @@ uint16_t DxbcProgramTypeForStage(HwStage stage) {
         case HwStage::Hs: return 3;
         case HwStage::Cs: return 5;
         case HwStage::Ms: return 13;
+        case HwStage::As: return 14;
         case HwStage::Ls: return 1;
     }
     return 5;
@@ -49,6 +50,7 @@ const char* ShaderModelTag(HwStage stage) {
         case HwStage::Hs: return "hs";
         case HwStage::Cs: return "cs";
         case HwStage::Ms: return "ms";
+        case HwStage::As: return "as";
         case HwStage::Ls: return "vs";
     }
     return "cs";
@@ -103,6 +105,7 @@ uint8_t PsvStageForHwStage(HwStage stage) {
         case HwStage::Hs: return 3;
         case HwStage::Cs: return 5;
         case HwStage::Ms: return 13;
+        case HwStage::As: return 14;
     }
     return 5;
 }
@@ -264,6 +267,22 @@ Status LiftRdna2ToDxil(
         host_wave = 32u;
     }
 
+    // An amplification program's payload is a whole number of dwords, and it
+    // sits in the group's shared memory: a size the console's container could
+    // not have declared is refused here rather than emitted as a module a
+    // validator would reject.
+    if (program.stage == HwStage::As) {
+        if (program.as_payload_bytes % 4u != 0u) {
+            return Status::Error(
+                StatusCode::UnsupportedFormat,
+                "an amplification payload is a whole number of dwords");
+        }
+        if (program.as_payload_bytes > 4096u) {
+            return Status::Error(StatusCode::UnsupportedFormat,
+                                 "an amplification payload past 4096 bytes has no lowering");
+        }
+    }
+
     IrProgram ir;
     Status st = BuildSsaIr(
         program.code.data(),
@@ -346,6 +365,17 @@ Status LiftRdna2ToDxil(
         mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t, i32_t});
     const dxil::Ty store_primitive_out_ty =
         mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t, i32_t});
+    // The amplification payload: DXIL's `dx.op.dispatchMesh` takes a pointer to
+    // a struct of the payload's dwords (the name of the intrinsic carries that
+    // type, which is why it is one named struct), and the entry properties
+    // declare the byte size the validator compares it against.
+    const bool is_amplification = program.stage == HwStage::As;
+    const uint32_t as_payload_dwords = is_amplification ? program.as_payload_bytes / 4u : 0u;
+    const dxil::Ty as_payload_ty =
+        mod.NamedStruct("Payload", std::vector<dxil::Ty>(as_payload_dwords, i32_t));
+    const dxil::Ty dispatch_mesh_ty =
+        mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i32_t, mod.Ptr(as_payload_ty)});
+    dxil::V as_payload_ptr{};
     const dxil::Ty barrier_ty = mod.FuncTy(void_t, {i32_t, i32_t});
     const dxil::Ty wave_lane_idx_ty = mod.FuncTy(i32_t, {i32_t});
     const dxil::Ty wave_read_first_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
@@ -431,6 +461,7 @@ Status LiftRdna2ToDxil(
     bool use_flat_thread = false;
     bool use_set_counts = false;
     bool use_emit_indices = false;
+    bool use_dispatch_mesh = false;
     bool use_store_vertex_out = false;
     bool use_store_primitive_out = false;
     bool use_barrier = false;
@@ -480,6 +511,7 @@ Status LiftRdna2ToDxil(
     dxil::V flat_thread_fn{};
     dxil::V set_counts_fn{};
     dxil::V emit_indices_fn{};
+    dxil::V dispatch_mesh_fn{};
     dxil::V store_vertex_out_fn{};
     dxil::V store_primitive_out_fn{};
     dxil::V barrier_fn{};
@@ -666,6 +698,14 @@ Status LiftRdna2ToDxil(
                 "dx.op.emitIndices", emit_indices_ty, dxil::Attr::NoUnwind, false);
         }
         return emit_indices_fn;
+    };
+    auto ensure_dispatch_mesh = [&]() -> dxil::V {
+        if (!use_dispatch_mesh) {
+            use_dispatch_mesh = true;
+            dispatch_mesh_fn = mod.Function(
+                "dx.op.dispatchMesh.struct.Payload", dispatch_mesh_ty, dxil::Attr::NoUnwind, false);
+        }
+        return dispatch_mesh_fn;
     };
     auto ensure_store_vertex_out = [&]() -> dxil::V {
         if (!use_store_vertex_out) {
@@ -871,8 +911,17 @@ Status LiftRdna2ToDxil(
     // convention of this lowering, not something the console's own container
     // declares yet (see the B6 handoff note in `docs/TIER3_PROGRESS.md`).
     const bool is_mesh = program.stage == HwStage::Ms;
-    constexpr uint32_t kMeshPrimParamBase = 48u;
+    // The amplification stage (stage F6): a group-wide program that dispatches
+    // mesh work with a payload instead of writing an output of its own.  It has
+    // no signature, and the two things it names are the dispatch counts and the
+    // payload size of the console's container.
     constexpr uint32_t kMeshPrimExportTarget = 20u;
+    // Where this program's per-primitive export targets begin.  The console's
+    // container does not declare the split, so the program does (`param16` by
+    // default, which leaves the first sixteen parameter targets to the
+    // vertex).
+    const uint32_t mesh_prim_param_base =
+        std::min<uint32_t>(program.mesh_prim_param_base, 64u);
     // Shader model 6.6 (dx.version 1.6) refuses the legacy `dx.op.createHandle`,
     // so the module a compute program becomes names each resource with
     // `dx.op.createHandleFromBinding` instead.  It is the shader model the
@@ -2914,6 +2963,37 @@ Status LiftRdna2ToDxil(
         return false;
     };
 
+    // An amplification program's dispatch (stage F6): the group asks for the
+    // counts the console's container declares and hands the mesh stages the
+    // payload the group left in its shared memory.  An amplification program
+    // dispatches once, at the exit it reaches, so the call sits beside the
+    // return of every block that ends the program.
+    auto as_payload_dword = [&](uint32_t k) -> dxil::V {
+        const uint32_t reg = static_cast<uint32_t>(program.as_payload_sgpr) + k;
+        for (const auto& [r, sv] : ir.inputs) {
+            if (r.kind == Reg::Kind::S && r.index == reg) return get_val(sv, i32_t);
+        }
+        return mod.I32(0);
+    };
+    auto emit_dispatch_mesh = [&](size_t b) {
+        std::vector<dxil::V> args = {mod.I32(173), mod.I32(program.as_dispatch[0]),
+                                     mod.I32(program.as_dispatch[1]),
+                                     mod.I32(program.as_dispatch[2])};
+        if (as_payload_dwords > 0u) {
+            // The payload the program was handed: the dwords of the user data
+            // from the base scalar register up, copied into the slot DXIL's
+            // intrinsic names.  Group shared memory is not something an
+            // amplification stage has, which is why the payload does not come
+            // from an LDS block.
+            for (uint32_t k = 0; k < as_payload_dwords; ++k) {
+                mod.EmitStore(b, mod.EmitField(b, as_payload_ptr, k),
+                              as_payload_dword(k));
+            }
+            args.push_back(as_payload_ptr);
+        }
+        mod.EmitCall(b, ensure_dispatch_mesh(), args);
+    };
+
     // A mesh program's flat thread id inside its group: the group's first
     // lane (which the host reports per wave) rounded down, plus the lane.
     auto mesh_thread = [&]() -> dxil::V {
@@ -2934,6 +3014,11 @@ Status LiftRdna2ToDxil(
         const size_t db = dxil_blocks[b];
         cur = db;
         const auto& block = ir.blocks[b];
+        if (is_amplification && as_payload_dwords > 0u && b == 0u) {
+            // A static slot in the entry block, which is where DXIL's validator
+            // wants an alloca.
+            as_payload_ptr = mod.EmitAlloca(cur, as_payload_ty);
+        }
         if (is_mesh && b == 0u) {
             // The mesh prologue: the declared maxima as the group's counts,
             // then every primitive slot of the count culled.  A mesh lane
@@ -4927,6 +5012,15 @@ Status LiftRdna2ToDxil(
                 }
                 dpp_override.reset();
             } else if (const auto* ds = std::get_if<DsFields>(&inst.fields)) {
+                if (is_amplification && name != "ds_nop") {
+                    // An amplification stage has no group shared memory: the
+                    // payload it hands the mesh stages is its only data, and a
+                    // module that declared an LDS block would be refused (the
+                    // validator derives 0 bytes of it for this stage).
+                    return Status::Error(
+                        StatusCode::UnsupportedFormat,
+                        "an amplification program reaches group shared memory");
+                }
                 const uint32_t ds_off = static_cast<uint32_t>(ds->offset0) | (static_cast<uint32_t>(ds->offset1) << 8);
                 auto read_vgpr_n = [&](const Operand& base, uint32_t k) -> dxil::V {
                     if (base.kind != Operand::Kind::Vector) return read_op(cur, inst, base);
@@ -5087,7 +5181,7 @@ Status LiftRdna2ToDxil(
                 // signature the export belongs to, not by its register row.
                 const bool mesh_connectivity = is_mesh && exp->target == kMeshPrimExportTarget;
                 const bool mesh_prim_attr =
-                    is_mesh && exp->target >= kMeshPrimParamBase && exp->target < 64u;
+                    is_mesh && exp->target >= mesh_prim_param_base && exp->target < 64u;
                 const dxil::V thread = is_mesh ? mesh_thread() : dxil::V{};
                 uint32_t mesh_id = 0;
                 if (is_mesh && !mesh_connectivity) {
@@ -5211,6 +5305,8 @@ Status LiftRdna2ToDxil(
                     dxil_blocks[block.exit.taken],
                     dxil_blocks[block.exit.not_taken]));
         } else {
+            // An amplification program dispatches before it returns.
+            if (is_amplification) emit_dispatch_mesh(cur);
             mod.Terminate(cur, dxil::Term::Ret());
         }
         block_end[b] = cur;
@@ -5241,7 +5337,7 @@ Status LiftRdna2ToDxil(
     const uint32_t raw_buffer_minor = (use_raw_buf_load || use_raw_buf_store) ? 2u : 0u;
     const uint32_t sm_minor =
         binding_handles ? 6u
-                        : std::max<uint32_t>((use_ray_query || is_mesh) ? 5u : 0u,
+                        : std::max<uint32_t>((use_ray_query || is_mesh || is_amplification) ? 5u : 0u,
                                              raw_buffer_minor);
     const dxil::Md ver = mod.MdNode({mod.MdValue(mod.I32(1)), mod.MdValue(mod.I32(sm_minor))});
     mod.NamedMd("dx.version", {ver});
@@ -5415,7 +5511,7 @@ Status LiftRdna2ToDxil(
         return mod.MdNode(std::move(list));
     };
 
-    const bool is_graphics = (program.stage != HwStage::Cs);
+    const bool is_graphics = (program.stage != HwStage::Cs) && !is_amplification;
     const auto ins_md = build_sig_md(inputs);
     const auto outs_md = build_sig_md(outputs);
     // A mesh program's third signature slot is its per-primitive outputs, the
@@ -5476,6 +5572,16 @@ Status LiftRdna2ToDxil(
             md_i32(program.mesh_max_primitives),
             md_i32(program.mesh_topology),
             md_i32(0),
+        }));
+    }
+    if (is_amplification) {
+        // Tag 10: the amplification stage's payload size in bytes, which the
+        // validator compares against the one `dx.op.dispatchMesh` passes.
+        prop_entries.push_back(md_i32(10));
+        prop_entries.push_back(mod.MdNode({
+            mod.MdNode({md_i32(program.threads[0]), md_i32(program.threads[1]),
+                        md_i32(program.threads[2])}),
+            md_i32(program.as_payload_bytes),
         }));
     }
     std::optional<dxil::Md> props_md = std::nullopt;
@@ -5589,6 +5695,12 @@ Status LiftRdna2ToDxil(
         psv_info.mesh_max_vertices = program.mesh_max_vertices;
         psv_info.mesh_max_primitives = program.mesh_max_primitives;
         psv_info.mesh_topology = program.mesh_topology;
+    }
+    if (is_amplification) {
+        // The amplification stage's own runtime info: its payload size, its
+        // group size and no signature of any kind.
+        psv_info.threads = program.threads;
+        psv_info.payload_bytes = program.as_payload_bytes;
     }
     const std::vector<uint8_t> psv0 = dxil::BuildPsv0Part(psv_info);
 
