@@ -848,13 +848,31 @@ Status LiftRdna2ToDxil(
     // Tier 3, Track 1 Batch 1F: a mesh program's counts, its primitive slots
     // and its vertex outputs.  Each export target is one output element, named
     // by its place in the signature.
+    //
+    // Stage B6 adds the primitive's own signature.  A mesh program exports
+    // three kinds of thing through the one `exp` instruction (the export
+    // targets the AMDGPU ISA reference names for GFX10): `prim` (target 20)
+    // is the primitive's connectivity, `pos` (12..16) is the vertex position
+    // and `param0..31` (targets 32..63) are the program's attributes.  The
+    // connectivity export has no DXIL signature: the index ring a DXIL mesh
+    // program writes is the group's `dx.op.emitIndices` slots.  The parameter
+    // block is split so a vertex attribute and a primitive attribute each have
+    // a place: targets 32..47 (`param0..15`) are the lane's vertex attributes
+    // and targets 48..63 (`param16..31`) are its primitive's, which is what
+    // becomes the container's PSG1 part.  The split point is a stated
+    // convention of this lowering, not something the console's own container
+    // declares yet (see the B6 handoff note in `docs/TIER3_PROGRESS.md`).
     const bool is_mesh = program.stage == HwStage::Ms;
+    constexpr uint32_t kMeshPrimParamBase = 48u;
+    constexpr uint32_t kMeshPrimExportTarget = 20u;
     // Shader model 6.6 (dx.version 1.6) refuses the legacy `dx.op.createHandle`,
     // so the module a compute program becomes names each resource with
     // `dx.op.createHandleFromBinding` instead.  It is the shader model the
     // metadata below asks for.
     const bool binding_handles = (program.stage == HwStage::Cs);
     std::vector<std::pair<uint32_t, uint32_t>> mesh_out_ids;
+    std::vector<std::pair<uint32_t, uint32_t>> mesh_prim_ids;
+    std::vector<dxil::SigElement> prim_outputs;
     auto record_binding = [&](uint32_t psv_kind, uint32_t dxil_kind, uint32_t reg) {
         for (const auto& b : bindings) {
             if (b.kind == psv_kind && b.reg == reg) return;
@@ -3547,9 +3565,13 @@ Status LiftRdna2ToDxil(
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;
                         else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                         else if (name.find("dwordx4") != std::string_view::npos) count = 4;
-                        // The mask names the components written: the dwords the
-                        // store has, and no more (the rest are `undef`).
-                        mask = static_cast<uint8_t>((1u << count) - 1u);
+                        // Each dword of a multi-dword store is its own raw
+                        // store instruction of one component: a mask naming
+                        // `count` components on a store that carries one dword
+                        // would write the dwords after it as well, and the
+                        // three- and four-dword masks have no byte count at all
+                        // (stage B6 audit of the note PR #67 left here).
+                        mask = 0x1;
                         for (uint32_t k = 0; k < count; ++k) {
                             vals.push_back(read_vgpr_at(cur, inst, *buf->data, k));
                         }
@@ -4119,6 +4141,11 @@ Status LiftRdna2ToDxil(
                             if (name.find("dwordx2") != std::string_view::npos) count = 2;
                             else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                             else if (name.find("dwordx4") != std::string_view::npos) count = 4;
+                            // The same rule the buffer store follows (stage B6
+                            // audit): each dword of a multi-dword store is its
+                            // own one-component store, not a `count`-component
+                            // mask on a store that carries one dword.
+                            if (count > 1u) mask = 0x1;
                         }
                         for (uint32_t k = 0; k < count; ++k) {
                             const dxil::V at = (k == 0u)
@@ -5046,26 +5073,43 @@ Status LiftRdna2ToDxil(
             } else if (const auto* exp = std::get_if<ExpFields>(&inst.fields)) {
                 uint8_t usage = 0;
                 // A mesh program writes its own vertex (the position and the
-                // attributes of the lane's vertex), not a pixel or a clip
-                // space export; `storeVertexOutput` names the output by its
-                // place in the signature, not by its register row.
+                // attributes of the lane's vertex), its primitive's attributes
+                // and, for `prim`, its primitive's connectivity; `storeVertexOutput`
+                // and `storePrimitiveOutput` name the output by its place in the
+                // signature the export belongs to, not by its register row.
+                const bool mesh_connectivity = is_mesh && exp->target == kMeshPrimExportTarget;
+                const bool mesh_prim_attr =
+                    is_mesh && exp->target >= kMeshPrimParamBase && exp->target < 64u;
                 const dxil::V thread = is_mesh ? mesh_thread() : dxil::V{};
                 uint32_t mesh_id = 0;
-                if (is_mesh) {
-                    for (const auto& [target, id] : mesh_out_ids) {
+                if (is_mesh && !mesh_connectivity) {
+                    auto& ids = mesh_prim_attr ? mesh_prim_ids : mesh_out_ids;
+                    bool found = false;
+                    for (const auto& [target, id] : ids) {
                         if (target == exp->target) {
                             mesh_id = id;
+                            found = true;
                         }
                     }
-                    if (mesh_out_ids.size() == mesh_id) {
-                        mesh_out_ids.emplace_back(exp->target, mesh_id);
+                    if (!found) {
+                        // A new export takes the next row of its own
+                        // signature; the position and the attributes of one
+                        // vertex must not share a row.
+                        mesh_id = static_cast<uint32_t>(ids.size());
+                        ids.emplace_back(exp->target, mesh_id);
                     }
                 }
-                for (uint8_t col = 0; col < 4u; ++col) {
+                for (uint8_t col = 0; col < 4u && !mesh_connectivity; ++col) {
                     if (exp->src[col].has_value()) {
                         usage |= static_cast<uint8_t>(1u << col);
                         const dxil::V fval = read_f32(cur, inst, *exp->src[col]);
-                        if (is_mesh) {
+                        if (is_mesh && mesh_prim_attr) {
+                            // The primitive's attribute row, written for the
+                            // lane's own primitive slot.
+                            mod.EmitCall(cur, ensure_store_primitive_out(),
+                                         {mod.I32(172), mod.I32(mesh_id), mod.I32(0),
+                                          mod.I8(col), fval, thread});
+                        } else if (is_mesh) {
                             mod.EmitCall(cur, ensure_store_vertex_out(),
                                          {mod.I32(171), mod.I32(mesh_id), mod.I32(0),
                                           mod.I8(col), fval, thread});
@@ -5079,20 +5123,39 @@ Status LiftRdna2ToDxil(
                 }
                 if (usage != 0) {
                     const bool is_mrt = exp->target < 8u;
-                    const bool is_pos = (exp->target >= 12u && exp->target <= 15u);
+                    const bool is_pos =
+                        (exp->target >= 12u && exp->target <= (is_mesh ? 16u : 15u));
                     dxil::SigElement se{};
                     se.name = is_mrt ? "SV_Target" : (is_pos ? "SV_Position" : "TEXCOORD");
-                    se.index = is_mrt ? exp->target : (is_pos ? 0u : static_cast<uint32_t>(exp->target));
-                    se.kind = is_mrt ? 16u : (is_pos ? 3u : 0u);
                     se.comp = 9u;
-                    se.interp = 0u;
-                    // A mesh program's outputs are its vertices': each one
-                    // takes a row of its own, named by its place in the list.
+                    if (is_mesh) {
+                        // A mesh program names a parameter by its place in the
+                        // parameter block (`param0..31`), so a vertex attribute
+                        // and a primitive attribute never collide.
+                        se.index = is_mrt ? exp->target
+                                          : (is_pos ? 0u
+                                                    : static_cast<uint32_t>(exp->target) - 32u);
+                        se.kind = is_mrt ? 16u : (is_pos ? 3u : 0u);
+                        // A primitive's attributes are constant over the
+                        // primitive, as the container's PSG1 part says.
+                        se.interp = mesh_prim_attr ? 1u : 0u;
+                    } else {
+                        se.index = is_mrt ? exp->target
+                                          : (is_pos ? 0u : static_cast<uint32_t>(exp->target));
+                        se.kind = is_mrt ? 16u : (is_pos ? 3u : 0u);
+                        se.interp = 0u;
+                    }
+                    // A mesh program's outputs take a row of their own, named
+                    // by their place in the signature they belong to.
                     se.row = is_mesh ? mesh_id : exp->target;
                     se.col = 0u;
                     se.cols = 4u;
                     se.usage = usage;
-                    outputs.push_back(std::move(se));
+                    if (mesh_prim_attr) {
+                        prim_outputs.push_back(std::move(se));
+                    } else {
+                        outputs.push_back(std::move(se));
+                    }
                 }
             } else {
                 for (const auto& [r, sv] : inst.writes) {
@@ -5347,9 +5410,12 @@ Status LiftRdna2ToDxil(
     const bool is_graphics = (program.stage != HwStage::Cs);
     const auto ins_md = build_sig_md(inputs);
     const auto outs_md = build_sig_md(outputs);
+    // A mesh program's third signature slot is its per-primitive outputs, the
+    // same list the container's PSG1 part carries (stage B6).
+    const auto prims_md = build_sig_md(prim_outputs);
     std::optional<dxil::Md> sigs_md = std::nullopt;
     if (is_graphics) {
-        sigs_md = mod.MdNode({ins_md, outs_md, std::nullopt});
+        sigs_md = mod.MdNode({ins_md, outs_md, prims_md});
     }
 
     // ---- Entry properties ----
@@ -5424,9 +5490,9 @@ Status LiftRdna2ToDxil(
         const uint32_t ni = count_scalars(inputs);
         const uint32_t no = count_scalars(outputs);
         std::vector<uint32_t> view_vals = {ni, no};
-        // A mesh program has no inputs: the third count is its primitive
-        // outputs' (none are written as such here).
-        if (is_mesh) view_vals.push_back(0u);
+        // A mesh program's third count is its primitive outputs' scalars, which
+        // the container's PSG1 part and the third signature slot describe.
+        if (is_mesh) view_vals.push_back(count_scalars(prim_outputs));
         // Dependency masks: ni rows Ã— ceil(no/32) words each.
         const uint32_t per = (no > 0) ? ((no + 31u) / 32u) : 0u;
         for (uint32_t i = 0; i < ni; ++i) {
@@ -5458,6 +5524,10 @@ Status LiftRdna2ToDxil(
     const dxil::Md ident = mod.MdNode({mod.MdStr("blackwall")});
     mod.NamedMd("llvm.ident", {ident});
 
+    // The module the translator built carries the instructions one per machine
+    // instruction; a caller that asks for the optimizer runs the fixpoint over
+    // it before it is written (stage B6).
+    if (options.optimize) (void)mod.Optimize();
     const std::vector<uint8_t> bitcode = mod.Write();
     const std::vector<uint8_t> dxil_chunk =
         dxil::WrapDxilProgram(DxbcProgramTypeForStage(program.stage), 6, sm_minor, 0x100u, bitcode);
@@ -5473,6 +5543,9 @@ Status LiftRdna2ToDxil(
     std::memcpy(sfi0.data(), &sfi0_features, sizeof(sfi0_features));
     const std::vector<uint8_t> isg1 = dxil::BuildSignaturePart(inputs, true);
     const std::vector<uint8_t> osg1 = dxil::BuildSignaturePart(outputs, false);
+    // The per-primitive outputs are a signature of their own (PSG1), which is
+    // the part dxil.dll compares a mesh program's primitive attributes against.
+    const std::vector<uint8_t> psg1 = dxil::BuildSignaturePart(prim_outputs, false);
 
     // Sort PSV0 bindings by class order: CBV(2), Sampler(1), SRV(4), UAV(7).
     // This matches the DxilModule internal ordering that the validator expects.
@@ -5495,6 +5568,7 @@ Status LiftRdna2ToDxil(
     psv_info.stage = PsvStageForHwStage(program.stage);
     psv_info.inputs = inputs;
     psv_info.outputs = outputs;
+    psv_info.prim_outputs = prim_outputs;
     psv_info.bindings = sorted_bindings;
     psv_info.entry_name = "main";
     // Only set threads and wave_size in PSV0 for compute shaders to match DXIL entry properties.
@@ -5510,13 +5584,20 @@ Status LiftRdna2ToDxil(
     }
     const std::vector<uint8_t> psv0 = dxil::BuildPsv0Part(psv_info);
 
-    out_dxbc = dxil::BuildDxbcContainer({
+    // A mesh program with per-primitive outputs carries them as a signature
+    // part of their own (PSG1); a program without any has no such part, which
+    // is also what dxil.dll expects of it.
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> container_parts = {
         {"SFI0", sfi0},
         {"ISG1", isg1},
         {"OSG1", osg1},
         {"PSV0", psv0},
         {"DXIL", dxil_chunk},
-    });
+    };
+    if (!prim_outputs.empty()) {
+        container_parts.insert(container_parts.begin() + 3, {"PSG1", psg1});
+    }
+    out_dxbc = dxil::BuildDxbcContainer(container_parts);
     return Status::Ok();
 }
 
