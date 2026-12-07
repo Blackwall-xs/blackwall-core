@@ -677,6 +677,28 @@ void LegConsoleTexture(const Package& package) {
     Call(device, slots::kRelease);
 }
 
+// Whether this host has a Vulkan device the runner can reach at all. The Vulkan
+// leg is only booted where it can be: a host with no Vulkan answers an error from
+// the runner's own buffer round trip, which is a skip and not a failed run.
+bool VulkanIsAvailable() {
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    uint64_t device = 0;
+    if (D3D12XboxCreateSyntheticDevice(&params, &device) != 0 || device == 0) {
+        return false;
+    }
+    const int32_t round_trip = D3D12XboxExecuteVulkanBufferCopy(device, 4096);
+    D3D12XboxDestroyDevice(device);
+    if (round_trip == 0) {
+        std::printf("[gen9] this host answers a Vulkan buffer round trip\n");
+        return true;
+    }
+    std::printf("[gen9] [SKIP] no Vulkan device on this host (the round trip answered 0x%X)\n",
+                static_cast<unsigned>(round_trip));
+    return false;
+}
+
 // The schedule the title was held to, read from the runner once it has run.
 void JudgePacingTelemetry() {
     D3D12XBOX_PRESENT_PACING_STATS stats{};
@@ -751,11 +773,15 @@ int main() {
     JudgeDeterminism(first_child, second_child);
 
     // 5. The same package on the Vulkan backend, when this host has one.
-    std::printf("[gen9] booting the same package on the Vulkan backend\n");
-    const RunReport vulkan = BootTitle(package_dir, xvd_path, vulkan_report,
-                                       package.bundle.size(), false, "vulkan");
-    if (vulkan.loaded) JudgeVulkanRun(vulkan);
-    else std::printf("[gen9] [SKIP] the Vulkan leg did not produce a report\n");
+    if (VulkanIsAvailable()) {
+        std::printf("[gen9] booting the same package on the Vulkan backend\n");
+        const RunReport vulkan = BootTitle(package_dir, xvd_path, vulkan_report,
+                                           package.bundle.size(), false, "vulkan");
+        if (vulkan.loaded) JudgeVulkanRun(vulkan);
+        else std::printf("[gen9] [SKIP] the Vulkan leg did not produce a report\n");
+    } else {
+        std::printf("[gen9] [SKIP] the Vulkan leg is not booted: this host has no Vulkan device\n");
+    }
 
     // 6. The console-layout texture of the package's own blocks.
     LegConsoleTexture(package);
