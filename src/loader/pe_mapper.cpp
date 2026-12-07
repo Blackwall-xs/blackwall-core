@@ -492,6 +492,10 @@ void MappedPeImage::Unmap() {
     resolutions_.clear();
     delay_load_imports_ = 0;
     router_ = ImportRouter{};
+    // The generated stub trampolines are host pages this image made executable;
+    // they and the records that name them go back with it, so no pointer a
+    // guest cached before the unmap can still reach the image that is gone.
+    stubs_.Reset();
 }
 
 ImportRoutingSummary MappedPeImage::RoutingSummary() const noexcept {
@@ -500,6 +504,19 @@ ImportRoutingSummary MappedPeImage::RoutingSummary() const noexcept {
         summary.Count(resolution.bucket);
     }
     return summary;
+}
+
+LoaderResidualState ResidualLoaderState() {
+    LoaderResidualState state;
+    state.guest_modules = guest::RegisteredModuleCount();
+    state.guest_tls_slots = guest::ActiveTlsSlotCount();
+#if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lock(GuestAtExitMutex());
+        state.guest_at_exit_entries = GuestAtExitTable().size();
+    }
+#endif
+    return state;
 }
 
 Status MappedPeImage::MapFile(const std::string& pe_path,

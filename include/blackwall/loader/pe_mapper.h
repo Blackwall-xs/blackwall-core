@@ -139,6 +139,26 @@ private:
     StubThunkTable stubs_;
 };
 
+// Host-process state the loader holds on behalf of the images it has mapped.
+//
+// A mapping is not just the VirtualAlloc it returns: it also registers an
+// unwind table, an implicit TLS slot, a guest module entry and, when the image
+// registers one, a guest atexit entry with the host process. Every one of those
+// outlives the `MapFile` call, so a map that reported success and is then given
+// back has to leave none of them behind - an entry that still names a freed
+// image is how a successful map turns into a later fatal runtime error in the
+// host, which is the shape of the report behind issue #38. These counters make
+// that teardown observable instead of a matter of trust.
+struct LoaderResidualState {
+    size_t guest_modules = 0;            // entries in the guest module registry
+    size_t guest_tls_slots = 0;          // implicit TLS slots held for guest images
+    size_t guest_at_exit_entries = 0;    // isolated guest atexit registrations
+};
+
+// The counts above, read now. All zero means no mapping is currently holding
+// host state.
+LoaderResidualState ResidualLoaderState();
+
 // Resolves common Windows / Xbox Game Core API-set virtual DLL names
 // (api-ms-win-core-*, api-ms-win-crt-*, ext-ms-win-*) to concrete host DLLs.
 std::string ResolveApiSetDll(const std::string& dll_name);
