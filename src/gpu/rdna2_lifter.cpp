@@ -4141,6 +4141,11 @@ Status LiftRdna2ToDxil(
                             if (name.find("dwordx2") != std::string_view::npos) count = 2;
                             else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                             else if (name.find("dwordx4") != std::string_view::npos) count = 4;
+                            // The same rule the buffer store follows (stage B6
+                            // audit): each dword of a multi-dword store is its
+                            // own one-component store, not a `count`-component
+                            // mask on a store that carries one dword.
+                            if (count > 1u) mask = 0x1;
                         }
                         for (uint32_t k = 0; k < count; ++k) {
                             const dxil::V at = (k == 0u)
