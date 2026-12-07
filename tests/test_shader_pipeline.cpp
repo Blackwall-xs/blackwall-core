@@ -1648,8 +1648,8 @@ int main() {
 
         // (b) A pixel shader whose spills are narrow: an unsigned byte and a
         // signed short reload, a byte spill, and one of the console's
-        // 16-bit-packed forms, which stays at the conservative fallback and
-        // must not stop the module from validating.
+        // 16-bit-packed forms, which stage B5 lowered into a store of the
+        // source's high half and which must still validate.
         {
             blackwall::rdna2::NativeProgram prog{};
             prog.stage = blackwall::rdna2::HwStage::Ps;
@@ -1663,7 +1663,7 @@ int main() {
             push_scratch(prog.code, 0x00Bu, 1u, 4u, 0u, 0u, 0x2u);
             // scratch_store_byte v0, v0, s[4:5], 0x1
             push_scratch(prog.code, 0x018u, 0u, 4u, 0u, 0u, 0x1u);
-            // scratch_store_short_d16_hi v0, v0, s[4:5], 0x6 (fallback)
+            // scratch_store_short_d16_hi v0, v0, s[4:5], 0x6
             push_scratch(prog.code, 0x01Bu, 0u, 4u, 0u, 0u, 0x6u);
             // exp mrt0, v0, v1, off, off done vm
             push_u32(prog.code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x3u);
