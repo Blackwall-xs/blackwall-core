@@ -15,12 +15,22 @@
     } while (0)
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
 
 namespace {
 
@@ -354,6 +364,140 @@ int main() {
         curl_easy_cleanup(curl);
         curl_global_cleanup();
     }
+
+#if defined(_WIN32)
+    // 5. Default offline blocking + opt-in host HTTP/TLS loopback verification
+    {
+        _putenv_s("BLACKWALL_NET_HOST_SOCKETS", "");
+
+        // 5a. Default mode blocks unmocked requests (returns deterministic 503 offline fallback)
+        SX_CHECK(HCInitialize(nullptr) == SX_S_OK);
+        HCHttpCallClearMocks();
+        HCCallHandle offline_call = nullptr;
+        SX_CHECK(HCHttpCallCreate(&offline_call) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestSetUrl(offline_call, "GET", "http://127.0.0.1:1/blocked") == SX_S_OK);
+        SX_CHECK(HCHttpCallPerformAsync(offline_call, nullptr) == SX_S_OK);
+        uint32_t offline_status = 0;
+        SX_CHECK(HCHttpCallResponseGetStatusCode(offline_call, &offline_status) == SX_S_OK);
+        SX_CHECK(offline_status == 503);
+        SX_CHECK(HCHttpCallCloseHandle(offline_call) == SX_S_OK);
+        HCCleanup();
+
+        // 5b. Opt-in mode: local loopback HTTP/1.1 test server
+        WSADATA wsa{};
+        SX_CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        SX_CHECK(srv != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        SX_CHECK(bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        int addr_len = sizeof(addr);
+        SX_CHECK(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0);
+        const uint16_t port = ntohs(addr.sin_port);
+        SX_CHECK(listen(srv, 8) == 0);
+
+        std::thread srv_thread([srv]() {
+            for (int i = 0; i < 3; ++i) {
+                SOCKET cli = accept(srv, nullptr, nullptr);
+                if (cli == INVALID_SOCKET) break;
+                char req_buf[1024]{};
+                recv(cli, req_buf, sizeof(req_buf) - 1, 0);
+                const std::string body = "{\"loopback\":true}";
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    "X-Test-Server: Blackwall\r\n"
+                    "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                    "Connection: close\r\n\r\n" + body;
+                send(cli, resp.data(), static_cast<int>(resp.size()), 0);
+                closesocket(cli);
+            }
+        });
+
+        _putenv_s("BLACKWALL_NET_HOST_SOCKETS", "1");
+        const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/ping";
+
+        // libHttpClient.GDK loopback request + header enumeration + cancellation
+        SX_CHECK(HCInitialize(nullptr) == SX_S_OK);
+        HCCallHandle hc = nullptr;
+        SX_CHECK(HCHttpCallCreate(&hc) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestSetUrl(hc, "GET", url.c_str()) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestSetHeader(hc, "X-Client", "Blackwall", 1) == SX_S_OK);
+        bool hc_done = false;
+        XAsyncBlock hc_ab{};
+        hc_ab.context = &hc_done;
+        hc_ab.callback = [](XAsyncBlock* ab) { *static_cast<bool*>(ab->context) = true; };
+        SX_CHECK(HCHttpCallPerformAsync(hc, &hc_ab) == SX_S_OK);
+        SX_CHECK(hc_done);
+        uint32_t hc_status = 0;
+        SX_CHECK(HCHttpCallResponseGetStatusCode(hc, &hc_status) == SX_S_OK);
+        SX_CHECK(hc_status == 200);
+        const char* hc_body = nullptr;
+        SX_CHECK(HCHttpCallResponseGetResponseString(hc, &hc_body) == SX_S_OK);
+        SX_CHECK(hc_body && std::string(hc_body) == "{\"loopback\":true}");
+        const char* srv_hdr = nullptr;
+        SX_CHECK(HCHttpCallResponseGetHeader(hc, "X-Test-Server", &srv_hdr) == SX_S_OK);
+        SX_CHECK(srv_hdr && std::string(srv_hdr) == "Blackwall");
+        uint32_t num_hdrs = 0;
+        SX_CHECK(HCHttpCallResponseGetNumHeaders(hc, &num_hdrs) == SX_S_OK);
+        SX_CHECK(num_hdrs >= 2);
+        const char* h0_name = nullptr;
+        const char* h0_val = nullptr;
+        SX_CHECK(HCHttpCallResponseGetHeaderAtIndex(hc, 0, &h0_name, &h0_val) == SX_S_OK);
+        SX_CHECK(h0_name != nullptr && h0_val != nullptr);
+        SX_CHECK(HCHttpCallCloseHandle(hc) == SX_S_OK);
+
+        // Cancellation test
+        HCCallHandle hc_cancel = nullptr;
+        SX_CHECK(HCHttpCallCreate(&hc_cancel) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestSetUrl(hc_cancel, "GET", url.c_str()) == SX_S_OK);
+        SX_CHECK(HCHttpCallCancelAsync(hc_cancel) == SX_S_OK);
+        SX_CHECK(HCHttpCallPerformAsync(hc_cancel, nullptr) == SX_S_OK);
+        SX_HRESULT net_err = SX_S_OK;
+        uint32_t plat_err = 0;
+        SX_CHECK(HCHttpCallResponseGetNetworkErrorCode(hc_cancel, &net_err, &plat_err) == SX_S_OK);
+        SX_CHECK(net_err != SX_S_OK && plat_err != 0);
+        SX_CHECK(HCHttpCallCloseHandle(hc_cancel) == SX_S_OK);
+        HCCleanup();
+
+        // XCurl loopback request + curl_easy_duphandle + curl_multi_wait + curl_multi_setopt
+        SX_CHECK(curl_global_init(0) == CURLE_OK);
+        xcurl_clear_mocks();
+        CURL* c1 = curl_easy_init();
+        std::string c1_body;
+        SX_CHECK(curl_easy_setopt(c1, CURLOPT_URL, url.c_str()) == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(c1, CURLOPT_WRITEFUNCTION, &CurlWriteToString) == CURLE_OK);
+        SX_CHECK(curl_easy_setopt(c1, CURLOPT_WRITEDATA, &c1_body) == CURLE_OK);
+        SX_CHECK(curl_easy_perform(c1) == CURLE_OK);
+        long c1_code = 0;
+        SX_CHECK(curl_easy_getinfo(c1, CURLINFO_RESPONSE_CODE, &c1_code) == CURLE_OK);
+        SX_CHECK(c1_code == 200 && c1_body == "{\"loopback\":true}");
+
+        CURL* c2 = curl_easy_duphandle(c1);
+        SX_CHECK(c2 != nullptr);
+        std::string c2_body;
+        SX_CHECK(curl_easy_setopt(c2, CURLOPT_WRITEDATA, &c2_body) == CURLE_OK);
+        SX_CHECK(curl_easy_perform(c2) == CURLE_OK);
+        SX_CHECK(c2_body == "{\"loopback\":true}");
+
+        CURLM* cm = curl_multi_init();
+        SX_CHECK(curl_multi_setopt(cm, 0, 1) == CURLM_OK);
+        int w_fds = -1;
+        SX_CHECK(curl_multi_wait(cm, nullptr, 0, 0, &w_fds) == CURLM_OK);
+        SX_CHECK(curl_multi_cleanup(cm) == CURLM_OK);
+
+        curl_easy_cleanup(c2);
+        curl_easy_cleanup(c1);
+        curl_global_cleanup();
+
+        _putenv_s("BLACKWALL_NET_HOST_SOCKETS", "");
+        srv_thread.join();
+        closesocket(srv);
+        WSACleanup();
+    }
+#endif
 
     std::cout << "[PASS] test_middleware_net (Bink2Scarlett, FidelityFX, libHttpClient.GDK, XCurl)\n";
     return 0;
