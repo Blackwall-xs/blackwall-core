@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
 **Updated:** 2026-12-07  
-**Base Branch:** `main` (`ba5f3b9`, merge of PR `#73` (C3) on top of `bee23d9` (D3), PR `#70` (D2), PR `#69` (B6), PR `#68` (D1), PR `#67` (B5), PR `#65` (C2), PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#61` (CORE-E2) and the earlier merges)  
+**Base Branch:** `main` (`1045832`, merge of PR `#107` on top of PR `#106` (F4), PR `#105`, PR `#79` (F1), PR `#81` (F3), PR `#82` (F4), PR `#73` (CORE-E3), PR `#70` (D2), PR `#69` (B6), PR `#68` (D1), PR `#67` (B5), PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#65` (C2), PR `#61` (CORE-E2) and the earlier merges)  
 **Current Overall Progress:** **100.0%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **60/60** CTest tests passing (`100%`, measured 2026-12-07 on `ba5f3b9` with `n/rdna2-waterfall-nonuniform` applied: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
+**Test Baseline:** **64/64** CTest tests passing (`100%`, the `build-and-test` job of `main` `1045832`'s CI run on 2026-12-07: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
@@ -174,7 +174,7 @@ This file is the **single source of truth** for driving Blackwall from its curre
 2. **Branch cleanly from `origin/main`:**
    - Use the exact branch name listed for that stage (`n/<slug>`, `v/<slug>`, `fix/<slug>`, `docs/<slug>`).
    - Keep each PR small and focused (**~400 changed LOC target**). Do not mix unrelated refactoring with new behaviour.
-3. **Strict hygiene (enforced by CI `pr-hygiene`):**
+3. **Strict hygiene (enforced by the `gates` CI job, G1 and G4):**
    - **Never** include proprietary Microsoft/Xbox binaries, retail keys, or commercial game strings/tables/addresses/assets.
    - **Never** include user home-directory absolute paths anywhere in diffs, docs, commit messages, or PR descriptions.
    - Include a `Co-Authored-By:` trailer in AI commits.
@@ -184,5 +184,5 @@ This file is the **single source of truth** for driving Blackwall from its curre
    - Update `docs/AAA_READINESS.md` (check `[x]`, update phase % and total %) in the same PR.
 5. **Open the PR with the full template & issue link:**
    - Fill every section of `.github/pull_request_template.md` (`## PR class`, `## What this change proves`, `## What it does not prove`, `## Local gates`, `## Ran in the game`, `## Verdict`, `## Task`).
-   - Put `Closes #<number>` in `## Task` (enforced by `pr-hygiene` CI; only trivial Class A docs may use `no task`).
+   - Put `Closes #<number>` in `## Task` (the pull-request template requires it; only trivial Class A docs may use `no task`).
    - Request review from the other maintainers (`--reviewer 7lokii,MarcosJava24`).

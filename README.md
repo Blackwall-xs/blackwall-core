@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `85.6%` (451 of 527 tracked shim and API items across Tier 1–3 milestones) · **Exports:** `435` · **Tests:** `72/72` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `78.6%` (741 of 943 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `435` · **Tests:** `64/64` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -22,22 +22,26 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **Networking (HTTP / XCurl — Offline)** | `Networking` | `44 of 44` | `100%` | 22 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, async callbacks, headers (live TLS/HTTP sockets not yet wired) |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, offline XBL3.0 tokens/signatures, privileges, UI/deferrals |
 | **Input (GameInput)** | `Input` | `21 of 21` | `100%` | 21 exports; virtual Xbox Series controller & keyboard, raw HID DualShock 4/DualSense reports (USB & Bluetooth), a configurable keyboard + mouse to gamepad map, reading history (Current/Next/Previous), state injection, XInput controller & rumble forwarding |
+| **Vulkan / Cross-Platform Backend** | `Graphics` | `20 of 20` | `100%` | Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, device/queue/buffer round-trip, descriptor sets and barriers, live SPIR-V graphics & compute pipelines drawn into an offscreen target and read back, and a Win32 swapchain acquired and presented (`test_vulkan_backend`); the runner itself still presents through D3D12 on Windows |
 | **PE64 Loader, Auto-Stubs & Zen 2 VEH** | `Core` | `7 of 7` | `100%` | PE32+ mapping, DIR64/HIGHLOW relocs, guest TLS, named/ordinal IAT, API-sets, x64 auto-stubs, Zen 2 VEH handling for the instructions Intel CPUs lack (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ) |
+| **XVC/XVD Content Decryption** | `Storage` | `4 of 4` | `100%` | 4 of 4 in-scope items: AES-128-CBC 4 KB page decryption, SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification and XVD header parsing; retail key/licence acquisition is out of scope per ADR 0003 and is not part of the denominator |
 | **XTaskQueue & XAsync** | `xgameruntime` | `23 of 24` | `96%` | 15 XTaskQueue + 8 XAsync exports (manual/threadpool/delayed/monitors/cancel) |
 | **XMem, Physical Pages & Threading** | `xgameruntime` | `26 of 28` | `93%` | 26 exports (xgameruntime + xmem.dll); hooks, MEM_GRAPHICS, 64 KB/4 MB physical-virtual aliasing, 64 KiB physical page table & scatter map, VirtualQuery, WorkingSet, TransferMemory |
 | **XSystem, Lifecycle & QueryApiImpl** | `xgameruntime` | `22 of 24` | `92%` | 22 exports (incl. InitializeApiImplEx2 & app-state notifications) + 14 QueryApiImpl runtime areas (XAsync, XNetworking, XGame, XSystem, XUser, XGameSave, XPackage, XStore, XGameUI, XPersistentLocalStorage, XDisplay, XSpeech) |
 | **XGameSave (persistent)** | `xgameruntime` | `27 of 30` | `90%` | 27 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
-| **DirectStorage & XVD** | `Storage` | `24 of 28` | `86%` | 23 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), basic BCPack & SXCR (full rANS BCPack & streaming page-fault tracking remain) |
-| **DXR / XboxBvhBuilder** | `Graphics` | `20 of 24` | `83%` | 8 C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query + software BVH fallback (GPU rehydration/batched builds remain) |
-| **Middleware (Bink2 / FSR)** | `Middleware` | `24 of 36` | `67%` | 14 Bink2Scarlett + 10 FidelityFX exports; KB2 Y420/Y42A/YRLE->RGBA8 & CPU+GPU D3D12 compute FSR EASU+RCAS (full Bink 2.2 DCT/wavelet & FSR 2/3 temporal remain) |
-| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `12 of 24` | `50%` | Stages 1–5B + Batches 1A–1G: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 243 of the 468 GFX10 opcodes the tracker counts (batch list in `docs/TIER3_PROGRESS.md`) |
-| **Retail XVC/XVD Crypto** | `Storage` | `4 of 12` | `33%` | AES-128-CBC 4 KB page decryption (SetContentKey) & SHA-256 verification for caller-supplied CIKs (retail key/license acquisition is intentionally out of scope) |
-| **Live Xbox Services (XSAPI / WinRT)** | `Platform` | `6 of 20` | `30%` | 21 offline shim exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); no live Xbox Live auth, matchmaking, or full WinRT activation factories |
-| **Vulkan / Cross-Platform Backend** | `Graphics` | `6 of 20` | `30%` | Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, VkDevice/queue/buffer round-trip, d3d12_xs dispatch bridge (full D3D12.X->Vulkan raster/compute/swapchain renderer not yet wired) |
+| **DirectStorage & XVD** | `Storage` | `24 of 28` | `86%` | 23 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), multi-lane rANS BCPack (BC1-BC7) & SXCR (no byte-exact real BCPack stream is checked in yet) |
+| **DXR / XboxBvhBuilder** | `Graphics` | `20 of 24` | `83%` | 8 C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query, software BVH fallback, GPU-side clamp_ib/copy_vb sanitization for geometry the CPU cannot read, and a live BLAS/TLAS build-copy-rehydrate walk |
+| **Middleware (Bink2 / FSR)** | `Middleware` | `24 of 36` | `67%` | 14 Bink2Scarlett + 10 FidelityFX exports; KB2 B2BS 8x8 IDCT + Haar wavelet video decoding, CPU+GPU D3D12 compute FSR EASU+RCAS (FSR 2/3 temporal remain) |
+| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `294 of 468` | `63%` | Stages 1-5B + Batches 1A-1G + stages B3-B6 (9 of 10 tracker stages landed): XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1/PSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 294 of the 468 GFX10 opcodes the tracker counts (batch list in `docs/TIER3_PROGRESS.md`) |
 
-> **Tier 3 In Progress:** Full RDNA2 opcode coverage (243 of the 468 GFX10 opcodes the tracker counts), end-to-end Vulkan raster/compute rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA d3d12_xs slots. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.
+> **Out of scope (ADR 0003, not counted in coverage):** retail XVC/XVD key and licence acquisition, and live Xbox Live sign-in, matchmaking and WinRT activation factories. The runner decrypts content for keys the caller already holds and answers XSAPI offline; nothing here acquires a retail key or opens a live service session.
 
-_Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; the coverage counts shim and API items, and the test numbers are read from that tree's last `ctest` run._
+> - **Live Xbox Services (XSAPI / WinRT)** — live Xbox Live sign-in, matchmaking and WinRT activation factories (whole subsystem, not counted)
+> - **XVC/XVD Content Decryption** — retail XVC/XVD key and licence acquisition
+
+> **Tier 3 In Progress:** Full RDNA2 opcode coverage (294 of the 468 GFX10 opcodes the tracker counts), byte-exact BCPack and Bink 2.2 vectors, broader AAA d3d12_xs slots, and the first verified Gen9 title boot-to-frame. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.
+
+_Regenerate with `python tools/generate_status.py` after adding new HLE APIs or subsystems; `python tools/generate_status.py --check` (gate G4) fails when the committed artifacts are not what a fresh render produces. The opcode figure and the CTest baseline are read from [`docs/TIER3_PROGRESS.md`](docs/TIER3_PROGRESS.md); pass `--build-dir <build tree>` to take the test numbers from that tree's last `ctest` run instead._
 <!-- BLACKWALL_STATUS_END -->
 
 ## Access and distribution
@@ -129,13 +133,17 @@ GitHub account a maintainer has invited.
    git config core.hooksPath .githooks
    ```
    `git config --get core.hooksPath` must print `.githooks`.
-6. **Know where the local gates are.** This repository ships **no** gate script —
-   there is no `tools/check-gates.ps1` — so the local gates are the Release
-   configure, build and full `ctest` run above plus the pre-push hook. After you
-   open the pull request, `.github/workflows/ci.yml` adds `pr-hygiene` (every
-   required template section present, `## Task` naming an issue or `no task`, and
-   no personal absolute paths in added lines) and `build-and-test` on
-   `windows-latest` with the same three commands.
+6. **Know where the local gates are.** `python tools/check_gates.py` is the local
+   gate script, and it is the same one CI runs: `G1` hygiene (no personal absolute
+   paths, no forbidden binaries or game assets in the tracked tree), `G2` docs (every
+   relative markdown link resolves), `G3` scripts (every `tools/*.py` parses) and `G4`
+   status (the committed status artifacts are exactly what `python
+   tools/generate_status.py` produces, and every document quotes the opcode figure,
+   CTest baseline and AAA readiness total the Tier 3 tracker carries). After you open
+   the pull request, `.github/workflows/ci.yml` runs `gates` (G1–G4 on
+   `ubuntu-latest`), `build-and-test` (the Release configure, build and full `ctest`
+   run above on `windows-latest`) and `xmem-mapping-linux` (the mapping engine target
+   on `ubuntu-latest`).
 
 ## Architecture Overview
 
@@ -146,8 +154,8 @@ GitHub account a maintainer has invited.
 | **Console Memory (`xmem.dll` / `xgameruntime.dll`)** | `XMemAlloc`/`Free` hooks, `XMemVirtualAlloc`/`Free` (`MEM_GRAPHICS`, 64 KB/2 MB/4 MB pages, Win32 `MEM_RESERVE_PLACEHOLDER`), 64 KiB physical page table (`XMemAllocatePhysicalPages`, `FreePhysicalPages`, `MapPhysicalPages` via `MapViewOfFile3`, `MapPhysicalPagesScatter`), `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `XMemIsToolsMemAvailable`, and `UnifiedMemoryManager` physical-virtual aliasing | **Tier 2 complete + tests** |
 | **Graphics (`d3d12_xs.dll` / `xg_xs.dll`)** | `d3d12_xs.dll` Xbox COM proxy wrappers over PC D3D12 (`--gpu` or `--warp`: device, queues `0x2`/`0x10`, fences, descriptor heaps, allocators, root signatures, PSOs, `CreateHeap`/`CreatePlacedResource`, residency/tiling slots, `FlushPipelineX`, `PresentX` frame pacing, guest texture upload) + `xg_xs.dll` (`XGComputeOptimalSwizzleMode`, `XGSuggestSwizzleMode`, `XGCreateTexture2DComputer`, `XGCreateTextureComputer`, console `4KB_S` swizzle layout) | **Synthetic tests only; AAA slots in progress** |
 | **Ray Tracing (`XboxBvhBuilder.dll` / DXR)** | 8 C exports + all **12** MSVC-mangled `XboxBvhBuilder` C++ ABI exports, `ID3D12Device5` Hardware DXR BLAS/TLAS & `ID3D12StateObject` RTPSO, `D3D12XboxGetShaderIdentifier`, SBT validation, `D3D12XboxDispatchRays`, `D3D12XboxTraceRayInline`, and deterministic software BVH fallback (`rt_bvh.cpp`) | **Tier 2/3 shims + tests** |
-| **Shader Pipeline & Vulkan Bridge** | DXIL/DXBC/`XDAT`/`FSPX`/`XS2` container parser & Xbox-chunk stripper; GFX10/RDNA2 → DXIL lifter (ISA/operand decoder, SSA IR, LLVM 3.7 bitcode, `PSV0`/`ISG1`/`OSG1`, `dx.resources`, `dxil.dll` validation — **243 of the 468 GFX10 opcodes the tracker counts**); dynamic `VulkanBackend` (`vulkan-1`/`libvulkan`, `vkd3d-proton` probe, device/queue/buffer copy, `d3d12_xs` dispatch bridge) | **Tier 3 in progress** |
-| **DirectStorage & XVD (`dstorage_xs.dll` / `dstorage.dll` / `xcrdapi.dll`)** | Async worker queues, file/memory/XVD reads, fence callbacks, status arrays, cancellation, `GDeflate` (`0x04 0xFB` 32-lane DEFLATE), basic `BCPack` & `'SXCR'` codecs, unencrypted `.xvd` parser + `PackageVfs::MountXvd`, and caller-keyed AES-128-CBC / SHA-256 XVD decryption (`SetContentKey`) | **Tier 2 complete + tests** |
+| **Shader Pipeline & Vulkan Bridge** | DXIL/DXBC/`XDAT`/`FSPX`/`XS2` container parser & Xbox-chunk stripper; GFX10/RDNA2 → DXIL lifter (ISA/operand decoder, SSA IR, LLVM 3.7 bitcode, control-flow structuring, `PSV0`/`ISG1`/`OSG1`/`PSG1`, `dx.resources`, `dxil.dll` validation — **294 of the 468 GFX10 opcodes the tracker counts**); dynamic `VulkanBackend` (`vulkan-1`/`libvulkan`, `vkd3d-proton` probe, device/queue/buffer copy, live SPIR-V pipelines and Win32 swapchain present, `d3d12_xs` dispatch bridge) | **Tier 3 in progress** |
+| **DirectStorage & XVD (`dstorage_xs.dll` / `dstorage.dll` / `xcrdapi.dll`)** | Async worker queues, file/memory/XVD reads, fence callbacks, status arrays, cancellation, `GDeflate` (`0x04 0xFB` 32-lane DEFLATE), multi-lane rANS `BCPack` (BC1–BC7) & `'SXCR'` codecs, unencrypted `.xvd` parser + `PackageVfs::MountXvd`, and caller-keyed AES-128-CBC / SHA-256 XVD decryption (`SetContentKey`) | **Tier 2 complete + tests** |
 | **Audio (`xaudio2_9.dll` / `AcpHal.dll` / `xapu.dll` / `chad.dll`)** | Guest-facing `IXAudio2` & voices over host XAudio2 2.9 (or silent headless output), 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoder, `AcpHal.dll` APU/SHAPE memory & context shims, `xapu.dll` command/result queue, and `chad.dll` hardware DSP stream shim | **Synthetic tests (XAudio2); shims (AcpHal/xapu/chad)** |
 | **Input (`GameInput.dll`)** | Ordinal `#1` (`GameInputCreate`), virtual Xbox Series controller & keyboard, reading history (`Current`/`Next`/`Previous`), deterministic input injection, XInput host controller polling & dual-motor rumble forwarding | **Synthetic tests** |
 | **Middleware & Networking (`Bink2Scarlett`, `amd_fidelityfx_*`, `libHttpClient.GDK`, `XCurl`)** | `Bink2Scarlett.dll` (`KB2` frame table + BT.601 `Y420`/`Y42A`/`YRLE` → `RGBA8`), `amd_fidelityfx_loader/upscaler_xbox.dll` (CPU + D3D12 compute FSR EASU/RCAS), and deterministic offline `libHttpClient.GDK.dll` / `XCurl.dll` registries | **Offline/partial shims + tests** |
@@ -160,10 +168,10 @@ GitHub account a maintainer has invited.
 
 ## Current Limitations
 
-* **RDNA2 shader opcode coverage:** The `XS2` → DXIL lifter validates through `dxil.dll` for the 243 of the 468 GFX10 opcodes the tracker counts, but commercial AAA titles compile shaders that need the rest of the table (much of the scalar/vector ALU tail, DPP and Wave64 lane permutations, CFG structuring, and the image/sample variants still open) — that is Tier 3 work, listed batch by batch in `docs/TIER3_PROGRESS.md`.
-* **D3D12.X & Vulkan coverage:** `d3d12_xs` COM proxies cover the vtable slots exercised by the synthetic packages; a commercial title will hit unimplemented Xbox-specific slots. `VulkanBackend` currently bridges device/queue/buffer operations and `vkd3d-proton` probing, not full D3D12.X raster/compute/swapchain rendering.
+* **RDNA2 shader opcode coverage:** The `XS2` → DXIL lifter validates through `dxil.dll` for the 294 of the 468 GFX10 opcodes the tracker counts, but commercial AAA titles compile shaders that need the rest of the table (the `_f64` rounding and root forms, the `v_cmp_class_*_f64` classifiers, `v_ldexp_*`/`v_trig_preop_f64`, the matrix and `qsad` families, and the whole `flat_*` address space) — that is Tier 3 work, listed batch by batch in `docs/TIER3_PROGRESS.md`.
+* **D3D12.X & Vulkan coverage:** `d3d12_xs` COM proxies cover the vtable slots exercised by the synthetic packages; a commercial title will hit unimplemented Xbox-specific slots. `VulkanBackend` runs live graphics and compute SPIR-V pipelines and a Win32 swapchain (`test_vulkan_backend`), but the runner itself still presents through D3D12 on Windows, so that path is the cross-platform bridge rather than the path a title takes here.
 * **Presentation & guest uploads:** Alt+Enter toggles borderless fullscreen (no exclusive fullscreen). `WaitFrameEventX` paces on a timer (`SetFrameIntervalX` or `--fcap N`) rather than hardware VSync. Guest CPU writes to texture addresses are uploaded once per presented frame before the first submit.
-* **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` (full rANS entropy decoder) and `Bink2` (full Bink 2.2 DCT/wavelet bitstream) are partial. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline shim implementations—there is no live Xbox Live connectivity, and retail XVD decryption requires caller-supplied keys (no retail key acquisition).
+* **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` entropy decoding is checked for shape rather than against a byte-exact real stream, and `Bink2` decodes `B2BS` bit-packed frames rather than every shipped variant. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline shim implementations: there is no live Xbox Live connectivity, and retail XVD decryption needs keys the caller already holds (acquiring them is out of scope per ADR 0003).
 * **Child-process boot:** Without `--in-process`, Blackwall sets the shim directory ahead of `System32`, but any DLL placed directly beside the guest executable still takes loader precedence.
 
 See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-xs/blackwall-plan-tasks`.
@@ -211,8 +219,12 @@ python tools/check_gates.py
 
 `G1 (hygiene)` rejects personal absolute paths and forbidden binary/game-asset
 files in the tracked tree, `G2 (docs)` rejects broken relative markdown links,
-and `G3 (scripts)` checks that `tools/*.py` parses. CI runs the same script on
-every push and pull request.
+`G3 (scripts)` checks that `tools/*.py` parses, and `G4 (status)` checks that
+`docs/status.svg`, `docs/status.html` and the status block below are exactly what
+`python tools/generate_status.py` renders, and that every document quotes the same
+opcode figure, CTest baseline and AAA readiness total as `docs/TIER3_PROGRESS.md`
+and `docs/AAA_READINESS.md`. CI runs the same script on every push and pull
+request.
 
 ## Running the Synthetic Test Titles
 
