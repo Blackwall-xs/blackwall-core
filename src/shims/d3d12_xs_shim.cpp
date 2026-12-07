@@ -570,6 +570,19 @@ bool D3d12xTranslateEnabled() {
     return enabled;
 }
 
+// F8: the console's extended device and command-list slots (a derived pipeline
+// state, the inline upload ring, the sample-mask override, rectangle lists and
+// the bottom-of-pipe writes and waits). Class B as well: with the switch off
+// each of those slots is the `E_NOTIMPL` stub it was before, and no pipeline
+// state keeps the description a derived state would be rebuilt from.
+bool ExtendedSlotsEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_D3D12X_EXTENDED_SLOTS");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
 // N7: the shader-heap ceiling in front of the graphics pipeline compile. A class
 // B change, so it is off unless the run asks for it. The runner publishes the
 // switch in the process environment (`--shader-heap-ceiling`), because this DLL
@@ -583,6 +596,112 @@ bool ShaderHeapCeilingArmed() {
     }();
     return armed;
 }
+
+// ---------------------------------------------------------------------------
+// F8: the bottom of the pipe
+// ---------------------------------------------------------------------------
+//
+// `WriteValueImmediate` writes a value into GPU memory and `WaitOnAddress` waits
+// for one, both at the bottom of the pipe. The host has neither command. What it
+// has is a copy from a staging buffer on the queue that submits - which runs
+// after everything the submission carries - and a queue wait on a fence, which
+// runs before it. So a write becomes a staged copy recorded on the submitting
+// queue after the title's lists, and a wait becomes a queue wait on the fence
+// that copy armed. Nothing is split, nothing is stalled on the CPU, and the
+// ordering is the ordering the console gives.
+#if defined(_WIN32)
+struct XboxD3D12ResourceProxy;
+
+// The largest value a bottom-of-pipe write carries, and so the room one staging
+// buffer has to give each write. A write is one 32- or 64-bit word.
+constexpr uint64_t kBottomOfPipeWordBytes = 8;
+// How many words one staging buffer holds before another is made. A title that
+// writes more than this in one submission gets a second buffer rather than a
+// silent drop.
+constexpr uint64_t kBottomOfPipeStagingWords = 4096;
+// How many GPU addresses the runner will hold a bottom-of-pipe target for. A
+// title that hands out more is not a title this stage serves, and the registry
+// says so rather than growing without a bound.
+constexpr size_t kBottomOfPipeRangeLimit = 4096;
+
+// A GPU address the runner handed out, and the resource it names. The entry is
+// made when the title learns the address (GetGPUVirtualAddress) and gone when
+// the resource is released, so a write can never resolve to a resource the title
+// no longer owns.
+struct BottomOfPipeRange {
+    XboxD3D12ResourceProxy* owner = nullptr;
+    uint64_t address = 0;
+    uint64_t size = 0;
+};
+
+std::mutex g_bop_ranges_mutex;
+std::vector<BottomOfPipeRange> g_bop_ranges;
+
+bool ResolveBottomOfPipeAddress(uint64_t address, XboxD3D12ResourceProxy** owner, uint64_t* offset);
+
+// The fences a queued write is ordered behind. A wait recorded on another queue
+// resolves one of these by id, which is why the table exists at all.
+struct BottomOfPipeFenceEntry {
+    uint64_t id = 0;
+    ID3D12Fence* fence = nullptr;
+};
+std::mutex g_bop_fence_mutex;
+std::vector<BottomOfPipeFenceEntry> g_bop_fence_table;
+uint64_t g_bop_next_fence_id = 1;
+// The values the runner has queued a write for, guarded by the same lock.
+d3d12x::BottomOfPipeFences g_bop_fences;
+
+uint64_t PublishBottomOfPipeFence(ID3D12Fence* fence) {
+    std::lock_guard<std::mutex> lock(g_bop_fence_mutex);
+    BottomOfPipeFenceEntry entry;
+    entry.id = g_bop_next_fence_id++;
+    entry.fence = fence;
+    g_bop_fence_table.push_back(entry);
+    return entry.id;
+}
+
+void WithdrawBottomOfPipeFence(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_bop_fence_mutex);
+    for (size_t i = 0; i < g_bop_fence_table.size(); ++i) {
+        if (g_bop_fence_table[i].id == id) {
+            g_bop_fence_table.erase(g_bop_fence_table.begin() + static_cast<std::ptrdiff_t>(i));
+            return;
+        }
+    }
+}
+
+// The host fence behind one id, with a reference held for the caller.
+ID3D12Fence* BottomOfPipeFenceById(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_bop_fence_mutex);
+    for (const auto& entry : g_bop_fence_table) {
+        if (entry.id == id && entry.fence) {
+            entry.fence->AddRef();
+            return entry.fence;
+        }
+    }
+    return nullptr;
+}
+
+// One queue's staging for the writes it applies: the words themselves, the small
+// list that copies them out, and the fence that says when those copies have run.
+// The buffer, allocator and fence are the queue's and live as long as it does.
+struct BottomOfPipeContext {
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Resource* staging = nullptr;
+    void* mapped = nullptr;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fence_id = 0;
+    uint64_t value = 0;
+    bool recorded = false;
+    // The words already handed out of this staging buffer. A value that no
+    // longer fits goes into a second buffer.
+    uint64_t words_used = 0;
+};
+
+void ReleaseBottomOfPipeContext(BottomOfPipeContext* ctx);
+
+#endif  // _WIN32
 
 // The ceiling this module's pipelines are measured against: one budget for the
 // process, at the limit the runner published and the header's floor and headroom,
@@ -1080,6 +1199,39 @@ std::array<ComVtableFn, 16> BuildAllocProxyVtable() {
 const auto kXboxCommandAllocatorProxyVtbl = BuildAllocProxyVtable();
 
 // Generic simple proxy for RootSignature / PipelineState / QueryHeap / CommandSignature
+#if defined(_WIN32)
+// F8: a graphics state kept so that a later call can rebuild it. The host copies
+// a program when a state is created, but a rebuild hands it the bytes again, so
+// the state cannot keep pointers into memory the title owns: each stage's
+// bytecode is copied and the description points at the copies.
+struct KeptGraphicsState {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    std::array<std::vector<uint8_t>, 5> stages;
+
+    void Keep(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& source) {
+        desc = source;
+        // The five program stages a graphics description names.
+        D3D12_SHADER_BYTECODE* targets[5] = {&desc.VS, &desc.PS, &desc.DS, &desc.HS, &desc.GS};
+        for (size_t i = 0; i < 5; ++i) {
+            const D3D12_SHADER_BYTECODE stage = *targets[i];
+            stages[i].clear();
+            if (stage.pShaderBytecode && stage.BytecodeLength != 0) {
+                const auto* bytes = static_cast<const uint8_t*>(stage.pShaderBytecode);
+                stages[i].assign(bytes, bytes + stage.BytecodeLength);
+                targets[i]->pShaderBytecode = stages[i].data();
+                targets[i]->BytecodeLength = stages[i].size();
+            } else {
+                targets[i]->pShaderBytecode = nullptr;
+                targets[i]->BytecodeLength = 0;
+            }
+        }
+    }
+
+    bool has_geometry_shader() const { return desc.GS.BytecodeLength != 0; }
+    bool has_pixel_shader() const { return desc.PS.BytecodeLength != 0; }
+};
+#endif
+
 struct XboxD3D12SimpleObjectProxy {
     const ComVtableFn* lpVtbl;
     // Xbox d3d12_xs inline fast-paths (e.g. SetPipelineState) read header bytes at
@@ -1119,6 +1271,18 @@ struct XboxD3D12SimpleObjectProxy {
     // last reference goes is what lets a title that rebuilds pipelines keep
     // building them.
     std::uint64_t shader_heap_bytes = 0;
+#if defined(_WIN32)
+    // F8: the graphics state this one was built from, kept only while the
+    // extended-slot switch is on. A derived state and a masked variant of this
+    // state are rebuilt from it, because the host has neither call. The pointer
+    // is shared because a rebuild reads it while the title may already be
+    // releasing the state it came from.
+    std::shared_ptr<KeptGraphicsState> graphics_state;
+    // F8: the masked variants of this state, one per mask the title has set
+    // while it was bound. A variant carries the mask in the pipeline state and
+    // is the same state in every other respect.
+    std::vector<std::pair<uint32_t, ID3D12PipelineState*>> mask_variants;
+#endif
 };
 intptr_t BLACKWALL_GDK_CALLBACK SimpleObjQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
@@ -1137,6 +1301,13 @@ intptr_t BLACKWALL_GDK_CALLBACK SimpleObjRelease(void* self, uintptr_t, uintptr_
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
 #if defined(_WIN32)
+        // F8: the masked variants of this state go with it. They are empty for
+        // every object that is not a pipeline state and for every state built
+        // while the extended-slot switch was off.
+        for (auto& variant : obj->mask_variants) {
+            if (variant.second) variant.second->Release();
+        }
+        obj->mask_variants.clear();
         if (obj->pc_obj) obj->pc_obj->Release();
 #endif
         // N7: the pipeline's shader bytes go back to the ceiling with it. This is
@@ -2832,6 +3003,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyAddRef(void* self, uintptr_t, uintptr_t,
     return static_cast<intptr_t>(
         static_cast<XboxD3D12ResourceProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
 }
+#if defined(_WIN32)
+// F8: the GPU addresses the runner has handed out (see the bottom-of-the-pipe
+// block below the command list vtables, where the registry is defined).
+void RecordBottomOfPipeRange(XboxD3D12ResourceProxy* owner);
+void ForgetBottomOfPipeRange(XboxD3D12ResourceProxy* owner);
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
@@ -2840,6 +3018,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
         ReleaseBufferShadow(obj);
         ReleaseGuestTextureMemory(obj);
         ReleaseTiledResource(obj);
+        // F8: the address this resource carried is no longer one the runner can
+        // resolve, so a bottom-of-pipe write to it is refused from here on.
+        ForgetBottomOfPipeRange(obj);
         if (obj->pc_res) obj->pc_res->Release();
 #endif
         if (obj->device) (*static_cast<const ComVtableFn* const*>(obj->device))[2](obj->device, 0, 0, 0);
@@ -2914,7 +3095,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetGPUVirtualAddress(void* self, uintptr
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     if (obj->pc_res) {
         const auto va = obj->pc_res->GetGPUVirtualAddress();
-        if (va != 0) return static_cast<intptr_t>(va);
+        if (va != 0) {
+            // F8: this is where a title learns the address it may later name in
+            // a bottom-of-pipe write, so it is also where the address is
+            // recorded against the resource it belongs to.
+            if (ExtendedSlotsEnabled()) RecordBottomOfPipeRange(obj);
+            return static_cast<intptr_t>(va);
+        }
         // Host textures have no address; hand out guest memory the title can fill.
         return reinterpret_cast<intptr_t>(EnsureGuestTextureMemory(obj));
     }
@@ -3028,6 +3215,20 @@ struct XboxD3D12GraphicsCommandListProxy {
     uint64_t bindless_graphics_rs = 0;
     uint64_t bindless_compute_device = 0;
     uint64_t bindless_compute_rs = 0;
+    // F8: the sample mask the guest set with OMSetSampleMaskX, and whether one
+    // is pending. The host keeps the mask in the pipeline state, so it is bound
+    // with a masked variant of the state the title selects.
+    bool has_pending_sample_mask = false;
+    uint32_t pending_sample_mask = 0;
+    // F8: the console's own list topology, when it is one the host has no
+    // assembler for (a rectangle or quad list). It is kept rather than recorded,
+    // because the host topology depends on the state the draw runs under.
+    bool has_console_topology = false;
+    uint32_t console_topology = 0;
+    // F8: the bottom-of-pipe writes and waits the guest recorded on this list.
+    // They are ordered around the submission the list belongs to, not around
+    // the recording, because a list has no queue of its own.
+    std::vector<d3d12x::BottomOfPipeCommand> bottom_of_pipe;
 #endif
 };
 
@@ -3867,6 +4068,74 @@ void MaybePrintStats(uint64_t frame) {
     last_bytes = g_upload_bytes.load();
 }
 
+#if defined(_WIN32)
+// F8: the console's own primitive topologies. The shared enumeration ends at
+// triangle strip; a rectangle list and a quad list are the console's, and the
+// values here are provisional: they are what this build assumes until a title's
+// own call settles them, which is why nothing else in this file depends on them.
+constexpr uint32_t kConsoleTopologyRectangleList = 16u;
+constexpr uint32_t kConsoleTopologyQuadList = 17u;
+
+// The console's bottom-of-pipe word: the width of the value a write carries or a
+// wait waits for.
+constexpr uint32_t kConsoleWord32 = 0u;
+constexpr uint32_t kConsoleWord64 = 1u;
+constexpr uint32_t kConsoleWordTimestamp = 2u;
+
+std::atomic<uint64_t> g_sample_mask_binds{0};
+std::atomic<uint64_t> g_rect_list_draws{0};
+std::atomic<uint64_t> g_rect_list_refusals{0};
+std::atomic<uint64_t> g_sample_mask_refusals{0};
+
+bool ConsoleTopologyOf(uint32_t value, d3d12x::ConsolePrimitiveTopology* out) {
+    if (value == kConsoleTopologyRectangleList) {
+        *out = d3d12x::ConsolePrimitiveTopology::RectangleList;
+        return true;
+    }
+    if (value == kConsoleTopologyQuadList) {
+        *out = d3d12x::ConsolePrimitiveTopology::QuadList;
+        return true;
+    }
+    return false;
+}
+
+// The state the draw runs under, as the guest selected it, so that the shim can
+// read what the host pipeline state does not say: whether it brings a geometry
+// shader of its own and what its sample count is.
+XboxD3D12SimpleObjectProxy* GuestPipelineStateOf(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (!obj || obj->last_pso_token == 0) return nullptr;
+    auto* pso = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(obj->last_pso_token);
+    if (!pso || !pso->graphics_state) return nullptr;
+    return pso;
+}
+
+// The masked variant of a state, made on first use and kept on the state. A
+// title that toggles between a few masks therefore makes a few pipeline states
+// rather than one per draw, and the host keeps the mask where it has a field for
+// it: in the pipeline state itself.
+ID3D12PipelineState* MaskedVariantOf(XboxD3D12SimpleObjectProxy* pso, uint32_t mask) {
+    for (const auto& variant : pso->mask_variants) {
+        if (variant.first == mask) return variant.second;
+    }
+    if (!pso->graphics_state || !pso->pc_obj) return nullptr;
+    auto* child = static_cast<ID3D12DeviceChild*>(pso->pc_obj);
+    ID3D12Device* device = nullptr;
+    if (FAILED(child->GetDevice(IID_PPV_ARGS(&device))) || !device) return nullptr;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = pso->graphics_state->desc;
+    // The kept description holds the title's root signature object, which the
+    // host cannot be given; the same translation the creation path does applies.
+    desc.pRootSignature = UnwrapRootSignature(desc.pRootSignature);
+    desc.SampleMask = mask;
+    ID3D12PipelineState* variant = nullptr;
+    const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&variant));
+    device->Release();
+    if (FAILED(hr) || !variant) return nullptr;
+    // The description points into `graphics_state`, which the state keeps alive;
+    // the variant holds no description of its own, so nothing else is kept.
+    pso->mask_variants.emplace_back(mask, variant);
+    return variant;
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
     void* self, uintptr_t vCount, uintptr_t iCount, uintptr_t startV, uintptr_t startI) {
     g_draw_instanced_count.fetch_add(1, std::memory_order_relaxed);
@@ -3881,6 +4150,30 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
+        // F8: a rectangle or quad list is issued as the host topology that
+        // assembles the same four vertices, which is a triangle strip. A draw the
+        // substitution cannot serve is dropped and counted rather than recorded
+        // with a topology the state was not written for.
+        if (ExtendedSlotsEnabled() && obj->has_console_topology) {
+            d3d12x::RectListDraw rect_draw;
+            if (ConsoleTopologyOf(obj->console_topology, &rect_draw.topology)) {
+                rect_draw.vertex_count = vCount;
+                rect_draw.instance_count = iCount;
+                if (auto* pso = GuestPipelineStateOf(obj)) {
+                    rect_draw.pipeline_has_geometry_shader = pso->graphics_state->has_geometry_shader();
+                }
+                const d3d12x::RectListPlan plan = d3d12x::PlanRectListDraw(rect_draw);
+                if (plan.action == d3d12x::RectListAction::Refuse) {
+                    g_rect_list_refusals.fetch_add(1, std::memory_order_relaxed);
+                    std::cerr << "[Blackwall][d3d12_xs] rectangle list: " << plan.diagnostic << "\n";
+                    return 0;
+                }
+                if (plan.action == d3d12x::RectListAction::SubstituteStrip) {
+                    obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
         obj->pc_list->DrawInstanced(static_cast<UINT>(vCount), static_cast<UINT>(iCount),
                                     static_cast<UINT>(startV), static_cast<UINT>(startI));
     }
@@ -3921,6 +4214,29 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
+        // F8: an indexed rectangle list names four indices per rectangle, which
+        // is the same substitution an indexed draw of the console's own
+        // topology takes.
+        if (ExtendedSlotsEnabled() && obj->has_console_topology) {
+            d3d12x::RectListDraw rect_draw;
+            if (ConsoleTopologyOf(obj->console_topology, &rect_draw.topology)) {
+                rect_draw.vertex_count = idxCount;
+                rect_draw.instance_count = instCount;
+                if (auto* pso = GuestPipelineStateOf(obj)) {
+                    rect_draw.pipeline_has_geometry_shader = pso->graphics_state->has_geometry_shader();
+                }
+                const d3d12x::RectListPlan plan = d3d12x::PlanRectListDraw(rect_draw);
+                if (plan.action == d3d12x::RectListAction::Refuse) {
+                    g_rect_list_refusals.fetch_add(1, std::memory_order_relaxed);
+                    std::cerr << "[Blackwall][d3d12_xs] rectangle list: " << plan.diagnostic << "\n";
+                    return 0;
+                }
+                if (plan.action == d3d12x::RectListAction::SubstituteStrip) {
+                    obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
         obj->pc_list->DrawIndexedInstanced(static_cast<UINT>(idxCount), static_cast<UINT>(instCount),
                                            static_cast<UINT>(startIdx), static_cast<INT>(baseVertex),
                                            static_cast<UINT>(startInst));
@@ -3968,6 +4284,16 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetPrimitiveTopology(void* self, uintpt
                   << ", self=" << self << ", topo=" << topo << ")\n";
     }
     if (obj->pc_list) {
+        // F8: a rectangle or quad list has no host assembler. The console's value
+        // is kept rather than recorded, because the topology the host is given
+        // depends on the state the draw runs under, which is known at the draw.
+        d3d12x::ConsolePrimitiveTopology console_topology{};
+        if (ExtendedSlotsEnabled() && ConsoleTopologyOf(static_cast<uint32_t>(topo), &console_topology)) {
+            obj->has_console_topology = true;
+            obj->console_topology = static_cast<uint32_t>(topo);
+            return 0;
+        }
+        obj->has_console_topology = false;
         obj->pc_list->IASetPrimitiveTopology(static_cast<D3D12_PRIMITIVE_TOPOLOGY>(topo));
     }
 #endif
@@ -4025,6 +4351,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetStencilRef(void* self, uintptr_t ste
 #endif
     return 0;
 }
+#endif  // _WIN32
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pPso, uintptr_t, uintptr_t) {
     g_set_pso_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
@@ -4039,6 +4367,45 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
         auto* pso = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pPso);
         if (pso->pc_obj) {
             auto* host_pso = reinterpret_cast<ID3D12PipelineState*>(pso->pc_obj);
+            // F8: a sample mask the guest set on this list is carried by a
+            // variant of the state the guest selected, because the host keeps the
+            // output-merger mask in the pipeline state and has no setter for it.
+            if (ExtendedSlotsEnabled() && obj->has_pending_sample_mask && pso->graphics_state) {
+                d3d12x::SampleMaskRequest request;
+                request.mask = obj->pending_sample_mask;
+                const D3D12_GRAPHICS_PIPELINE_STATE_DESC& kept = pso->graphics_state->desc;
+                request.sample_count = kept.SampleDesc.Count == 0 ? 1u : kept.SampleDesc.Count;
+                request.pixel_shader_present = pso->graphics_state->has_pixel_shader();
+                const d3d12x::SampleMaskPlan plan = d3d12x::PlanSampleMaskOverride(request);
+                if (plan.action == d3d12x::SampleMaskAction::BindVariant) {
+                    if (ID3D12PipelineState* variant = MaskedVariantOf(pso, plan.mask)) {
+                        host_pso = variant;
+                        g_sample_mask_binds.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        g_sample_mask_refusals.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else if (plan.action == d3d12x::SampleMaskAction::Drop) {
+                    // Said once per state and mask, because a per-draw flood
+                    // would hide the first sign of a gap.
+                    static std::mutex refused_mutex;
+                    static std::vector<std::pair<uintptr_t, uint32_t>> refused;
+                    bool first = false;
+                    {
+                        std::lock_guard<std::mutex> lock(refused_mutex);
+                        const auto key = std::make_pair(pPso, plan.mask);
+                        if (std::find(refused.begin(), refused.end(), key) == refused.end() &&
+                            refused.size() < 64) {
+                            refused.push_back(key);
+                            first = true;
+                        }
+                    }
+                    if (first) {
+                        g_sample_mask_refusals.fetch_add(1, std::memory_order_relaxed);
+                        std::cerr << "[Blackwall][d3d12_xs] OMSetSampleMaskX: " << plan.diagnostic
+                                  << "\n";
+                    }
+                }
+            }
             obj->pc_list->SetPipelineState(host_pso);
             // Remembered so the GPU indirect clamping pass, which binds a state
             // of its own, can put the title's back before `ExecuteIndirect`.
@@ -4378,6 +4745,89 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListFlushPipelineX(void* self, uintptr_t flag
 #endif
     return 0;
 }
+// F8: OMSetSampleMaskX. The host keeps the output-merger mask in the pipeline
+// state, so the mask a guest sets here is bound with a masked variant of the
+// state at the next SetPipelineState. Nothing is recorded on the host list.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetSampleMaskX(void* self, uintptr_t mask, uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (!obj) return 0;
+    obj->has_pending_sample_mask = true;
+    obj->pending_sample_mask = static_cast<uint32_t>(mask);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::OMSetSampleMaskX(mask=0x" << std::hex
+                  << obj->pending_sample_mask << std::dec << ")\n";
+    }
+#endif
+    return 0;
+}
+
+// F8: WriteValueImmediate. The value is recorded on the list and applied on the
+// queue that submits it, after everything that submission recorded, which is
+// where the console's bottom-of-pipe write runs.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListWriteValueImmediate(
+    void* self, uintptr_t address, uintptr_t value, uintptr_t word) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (!obj || !ExtendedSlotsEnabled()) return static_cast<intptr_t>(E_NOTIMPL);
+    d3d12x::BottomOfPipeCommand command;
+    switch (static_cast<uint32_t>(word)) {
+        case kConsoleWord64:
+            command.op = d3d12x::BottomOfPipeOp::Write64;
+            break;
+        case kConsoleWordTimestamp:
+            command.op = d3d12x::BottomOfPipeOp::Timestamp;
+            break;
+        default:
+            command.op = d3d12x::BottomOfPipeOp::Write32;
+            break;
+    }
+    command.address = address;
+    command.value = value;
+    XboxD3D12ResourceProxy* owner = nullptr;
+    uint64_t offset = 0;
+    command.address_resolves = ResolveBottomOfPipeAddress(address, &owner, &offset);
+    obj->bottom_of_pipe.push_back(command);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::WriteValueImmediate("
+                  << d3d12x::BottomOfPipeOpName(command.op) << ", addr=0x" << std::hex << address
+                  << ", val=0x" << value << std::dec
+                  << ", resolves=" << command.address_resolves << ")\n";
+    }
+    return 0;
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// F8: WaitOnAddress. A wait is ordered on the submitting queue, before the lists
+// it arrived with, and is honoured only for a value a queued write armed.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitOnAddress(
+    void* self, uintptr_t address, uintptr_t value, uintptr_t word) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (!obj || !ExtendedSlotsEnabled()) return static_cast<intptr_t>(E_NOTIMPL);
+    d3d12x::BottomOfPipeCommand command;
+    command.op = static_cast<uint32_t>(word) == kConsoleWord64 ? d3d12x::BottomOfPipeOp::Wait64
+                                                              : d3d12x::BottomOfPipeOp::Wait32;
+    command.address = address;
+    command.value = value;
+    XboxD3D12ResourceProxy* owner = nullptr;
+    uint64_t offset = 0;
+    command.address_resolves = ResolveBottomOfPipeAddress(address, &owner, &offset);
+    obj->bottom_of_pipe.push_back(command);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::WaitOnAddress("
+                  << d3d12x::BottomOfPipeOpName(command.op) << ", addr=0x" << std::hex << address
+                  << ", val=0x" << value << std::dec
+                  << ", resolves=" << command.address_resolves << ")\n";
+    }
+    return 0;
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK CmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     // Stage CORE-E3: an extended command-list slot, counted and answered
@@ -4525,6 +4975,12 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     vtbl[62] = &CmdListNoop;  // BeginEvent
     vtbl[63] = &CmdListNoop;  // EndEvent
     vtbl[67] = &CmdListFlushPipelineX;
+    // F8: the console's own list methods, past the shared prefix. A rectangle
+    // list and a quad list are topologies, not slots, and are handled at
+    // IASetPrimitiveTopology and at the draw.
+    vtbl[84] = &CmdListOMSetSampleMaskX;
+    vtbl[85] = reinterpret_cast<ComVtableFn>(&CmdListWriteValueImmediate);
+    vtbl[86] = reinterpret_cast<ComVtableFn>(&CmdListWaitOnAddress);
     return vtbl;
 }
 const auto kXboxCmdListProxyVtbl = BuildCmdListVtable();
@@ -4556,6 +5012,7 @@ std::array<ComVtableFn, 96> BuildDmaCmdListVtable() {
 }
 const auto kXboxDmaCmdListProxyVtbl = BuildDmaCmdListVtable();
 
+
 struct XboxD3D12CommandQueueProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
@@ -4577,6 +5034,9 @@ struct XboxD3D12CommandQueueProxy {
     // The allocator, list and fence the buffer-shadow copies are recorded into,
     // one set per queue and kept for its life (see ShadowFlushContext).
     ShadowFlushContext* shadow_flush = nullptr;
+    // F8: the staging this queue applies the console's bottom-of-pipe writes
+    // with, made on the first write that reaches this queue.
+    BottomOfPipeContext* bottom_of_pipe = nullptr;
     UINT swap_w = 0;
     UINT swap_h = 0;
     DXGI_FORMAT swap_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -4615,6 +5075,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyRelease(void* self, uintptr_t, uintptr
         if (obj->present_event) CloseHandle(obj->present_event);
         ReleaseShadowFlush(obj->shadow_flush);
         obj->shadow_flush = nullptr;
+        ReleaseBottomOfPipeContext(obj->bottom_of_pipe);
+        obj->bottom_of_pipe = nullptr;
         if (obj->present_fence) obj->present_fence->Release();
         if (obj->present_list) obj->present_list->Release();
         if (obj->present_alloc) obj->present_alloc->Release();
@@ -4637,6 +5099,238 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxySetName(void* self, uintptr_t name_ptr
 #endif
     return 0;
 }
+
+#if defined(_WIN32)
+// ---------------------------------------------------------------------------
+// F8: applying the bottom of the pipe
+// ---------------------------------------------------------------------------
+
+std::atomic<uint64_t> g_bop_write_batches{0};
+std::atomic<uint64_t> g_bop_words_written{0};
+std::atomic<uint64_t> g_bop_waits_ordered{0};
+std::atomic<uint64_t> g_bop_refusals{0};
+
+void RecordBottomOfPipeRange(XboxD3D12ResourceProxy* owner) {
+    if (!owner || !owner->pc_res) return;
+    const uint64_t address = owner->pc_res->GetGPUVirtualAddress();
+    const uint64_t size = owner->pc_res->GetDesc().Width;
+    if (address == 0 || size == 0) return;
+    std::lock_guard<std::mutex> lock(g_bop_ranges_mutex);
+    for (auto& range : g_bop_ranges) {
+        if (range.address == address) {
+            range.owner = owner;
+            range.size = size;
+            return;
+        }
+    }
+    if (g_bop_ranges.size() >= kBottomOfPipeRangeLimit) {
+        // The registry is full, so the address is not recorded and a write to it
+        // is refused rather than resolved against another resource.
+        return;
+    }
+    BottomOfPipeRange range;
+    range.owner = owner;
+    range.address = address;
+    range.size = size;
+    g_bop_ranges.push_back(range);
+}
+
+void ForgetBottomOfPipeRange(XboxD3D12ResourceProxy* owner) {
+    if (!owner) return;
+    // The entry is cleared rather than kept: a resolver that handed back a proxy
+    // the title has released would write into a resource that is gone. The
+    // address stays, so a later resource placed there records itself again.
+    std::lock_guard<std::mutex> lock(g_bop_ranges_mutex);
+    for (auto& range : g_bop_ranges) {
+        if (range.owner == owner) range.owner = nullptr;
+    }
+}
+
+bool ResolveBottomOfPipeAddress(uint64_t address, XboxD3D12ResourceProxy** owner, uint64_t* offset) {
+    std::lock_guard<std::mutex> lock(g_bop_ranges_mutex);
+    for (const auto& range : g_bop_ranges) {
+        if (!range.owner) continue;
+        if (address < range.address) continue;
+        const uint64_t delta = address - range.address;
+        if (delta >= range.size) continue;
+        *owner = range.owner;
+        *offset = delta;
+        return true;
+    }
+    return false;
+}
+
+void ReleaseBottomOfPipeContext(BottomOfPipeContext* ctx) {
+    if (!ctx) return;
+    // A copy the context recorded still runs under its own fence, so the fence
+    // is waited on before the allocator goes.
+    if (ctx->fence && ctx->value != 0 && ctx->fence->GetCompletedValue() < ctx->value) {
+        ctx->fence->SetEventOnCompletion(ctx->value, nullptr);
+    }
+    if (ctx->fence_id != 0) WithdrawBottomOfPipeFence(ctx->fence_id);
+    if (ctx->staging) {
+        if (ctx->mapped) ctx->staging->Unmap(0, nullptr);
+        ctx->staging->Release();
+    }
+    if (ctx->list) ctx->list->Release();
+    if (ctx->alloc) ctx->alloc->Release();
+    if (ctx->fence) ctx->fence->Release();
+    delete ctx;
+}
+
+// Orders the waits a submission carries before the submission itself. A wait is
+// a queue wait on the fence the writing queue armed, so the GPU honours it before
+// the first command of the lists and the CPU never stalls.
+void ApplyBottomOfPipeWaits(XboxD3D12CommandQueueProxy* obj,
+                            const std::vector<d3d12x::BottomOfPipeCommand>& waits) {
+    for (const auto& wait : waits) {
+        d3d12x::BottomOfPipeFence armed;
+        {
+            std::lock_guard<std::mutex> lock(g_bop_fence_mutex);
+            if (!g_bop_fences.Lookup(wait.address, wait.value, &armed)) {
+                g_bop_refusals.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+        }
+        ID3D12Fence* fence = BottomOfPipeFenceById(armed.id);
+        if (!fence) {
+            g_bop_refusals.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        const HRESULT hr = obj->pc_queue->Wait(fence, armed.value);
+        fence->Release();
+        if (SUCCEEDED(hr)) g_bop_waits_ordered.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// Applies the writes a submission carries, after everything that submission
+// recorded. Each value is staged into a mapped upload buffer and copied into the
+// resource its address names, on the queue that submitted, which is the same
+// ordering the console's bottom-of-pipe write has. The queue's fence is signalled
+// after the copies, and that is the fence a later wait on those values waits for.
+void ApplyBottomOfPipeWrites(XboxD3D12CommandQueueProxy* obj,
+                             const std::vector<d3d12x::BottomOfPipeCommand>& writes) {
+    if (writes.empty() || !obj || !obj->pc_queue || !obj->pc_device) return;
+    if (!obj->bottom_of_pipe) obj->bottom_of_pipe = new BottomOfPipeContext();
+    BottomOfPipeContext* ctx = obj->bottom_of_pipe;
+    if (!ctx->alloc) {
+        if (FAILED(obj->pc_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                         IID_PPV_ARGS(&ctx->alloc)))) {
+            return;
+        }
+    }
+    if (!ctx->list) {
+        if (FAILED(obj->pc_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ctx->alloc,
+                                                     nullptr, IID_PPV_ARGS(&ctx->list)))) {
+            return;
+        }
+    }
+    if (!ctx->fence) {
+        if (FAILED(obj->pc_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ctx->fence)))) {
+            return;
+        }
+        ctx->fence_id = PublishBottomOfPipeFence(ctx->fence);
+    }
+    if (!ctx->staging) {
+        D3D12_HEAP_PROPERTIES heap = {};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = kBottomOfPipeWordBytes * kBottomOfPipeStagingWords;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(obj->pc_device->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                IID_PPV_ARGS(&ctx->staging)))) {
+            return;
+        }
+        D3D12_RANGE no_read = {0, 0};
+        if (FAILED(ctx->staging->Map(0, &no_read, &ctx->mapped)) || !ctx->mapped) return;
+    }
+    // The copies of the previous batch have to have run before the list that
+    // recorded them may be reset.
+    if (ctx->value != 0 && ctx->fence->GetCompletedValue() < ctx->value) {
+        ctx->fence->SetEventOnCompletion(ctx->value, nullptr);
+    }
+    if (ctx->recorded) {
+        if (FAILED(ctx->alloc->Reset()) || FAILED(ctx->list->Reset(ctx->alloc, nullptr))) return;
+    }
+    // A word is handed out of the staging buffer in the order the writes were
+    // recorded, and a buffer that has run out is restarted once its copies have
+    // run - which the wait above has already ensured.
+    if (ctx->words_used + writes.size() > kBottomOfPipeStagingWords) ctx->words_used = 0;
+    if (ctx->words_used + writes.size() > kBottomOfPipeStagingWords) return;
+    auto* words = static_cast<uint8_t*>(ctx->mapped) + ctx->words_used * kBottomOfPipeWordBytes;
+    std::vector<d3d12x::BottomOfPipeCommand> applied;
+    applied.reserve(writes.size());
+    for (const auto& write : writes) {
+        XboxD3D12ResourceProxy* owner = nullptr;
+        uint64_t offset = 0;
+        if (!ResolveBottomOfPipeAddress(write.address, &owner, &offset) || !owner || !owner->pc_res) {
+            g_bop_refusals.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (write.op == d3d12x::BottomOfPipeOp::Timestamp) {
+            // A timestamp is the GPU clock at this point of the pipe, which the
+            // console writes into the same memory. The host has no query on a
+            // copy, so the value the write carries is what lands, and the
+            // missing clock is reported rather than filled in.
+            g_bop_refusals.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        const uint64_t bytes = write.op == d3d12x::BottomOfPipeOp::Write32 ? 4u : 8u;
+        std::memcpy(words + ctx->words_used * kBottomOfPipeWordBytes, &write.value, bytes);
+        const auto recorded = static_cast<D3D12_RESOURCE_STATES>(
+            owner->tracked_state.load(std::memory_order_relaxed));
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = owner->pc_res;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = recorded;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        const bool transition = recorded != D3D12_RESOURCE_STATE_COPY_DEST;
+        if (transition) ctx->list->ResourceBarrier(1, &barrier);
+        ctx->list->CopyBufferRegion(
+            owner->pc_res, offset, ctx->staging,
+            ctx->words_used * kBottomOfPipeWordBytes, bytes);
+        if (transition) {
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            ctx->list->ResourceBarrier(1, &barrier);
+        }
+        applied.push_back(write);
+        ctx->words_used += 1;
+    }
+    if (applied.empty()) {
+        ctx->recorded = true;
+        return;
+    }
+    if (FAILED(ctx->list->Close())) return;
+    ctx->recorded = true;
+    ID3D12CommandList* lists[] = {ctx->list};
+    obj->pc_queue->ExecuteCommandLists(1, lists);
+    ctx->value += 1;
+    if (FAILED(obj->pc_queue->Signal(ctx->fence, ctx->value))) {
+        ctx->value -= 1;
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_bop_fence_mutex);
+        for (const auto& write : applied) {
+            g_bop_fences.Arm(write.address, write.value,
+                             d3d12x::BottomOfPipeFence{ctx->fence_id, ctx->value});
+        }
+    }
+    g_bop_write_batches.fetch_add(1, std::memory_order_relaxed);
+    g_bop_words_written.fetch_add(applied.size(), std::memory_order_relaxed);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] bottom of pipe: " << applied.size()
+                  << " value(s) written after the submission (q=" << obj->pc_queue << ")\n";
+    }
+}
+#endif  // _WIN32
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
@@ -4692,6 +5386,31 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->owner_tdr) obj->owner_tdr->RecordSubmit();
     auto** guest_lists = reinterpret_cast<XboxD3D12GraphicsCommandListProxy**>(ppLists);
+    // F8: what the submitted lists recorded for the bottom of the pipe. The
+    // waits are ordered on this queue before the lists run and the writes are
+    // applied after them, which is the ordering the console gives them.
+    std::vector<d3d12x::BottomOfPipeCommand> bottom_waits;
+    std::vector<d3d12x::BottomOfPipeCommand> bottom_writes;
+    if (ExtendedSlotsEnabled()) {
+        for (uintptr_t i = 0; i < num; ++i) {
+            if (!guest_lists[i] || guest_lists[i]->bottom_of_pipe.empty()) continue;
+            d3d12x::BottomOfPipePlan plan;
+            {
+                std::lock_guard<std::mutex> lock(g_bop_fence_mutex);
+                plan = d3d12x::PlanBottomOfPipe(guest_lists[i]->bottom_of_pipe, g_bop_fences);
+            }
+            if (TraceEnabled()) {
+                for (const auto& note : plan.notes) {
+                    std::cerr << "[Blackwall][d3d12_xs] bottom of pipe: " << note << "\n";
+                }
+            }
+            g_bop_refusals.fetch_add(plan.refused, std::memory_order_relaxed);
+            bottom_waits.insert(bottom_waits.end(), plan.waits.begin(), plan.waits.end());
+            bottom_writes.insert(bottom_writes.end(), plan.writes.begin(), plan.writes.end());
+            guest_lists[i]->bottom_of_pipe.clear();
+        }
+        if (!bottom_waits.empty()) ApplyBottomOfPipeWaits(obj, bottom_waits);
+    }
     std::vector<ID3D12CommandList*> pc_lists;
     // As above: the submission's count is the title's, so the reservation is
     // bounded and the vector grows only for the lists that are real.
@@ -4728,6 +5447,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         // copies below run before the lists that read them.
         FlushBufferShadows(obj->pc_queue, obj->shadow_flush);
         obj->pc_queue->ExecuteCommandLists(static_cast<UINT>(pc_lists.size()), pc_lists.data());
+    }
+    if (ExtendedSlotsEnabled() && !bottom_writes.empty()) {
+        ApplyBottomOfPipeWrites(obj, bottom_writes);
     }
 #endif
     return 0;
@@ -5603,6 +6325,72 @@ std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
 
 const auto kXboxCommandQueueProxyVtblV4 = BuildQueueProxyVtableV4();
 
+#if defined(_WIN32)
+// F8: the slabs `AllocateUploadMemory` hands slices out of. A console title
+// allocates from an upload ring it owns and writes the slice from the CPU; the
+// host equivalent is a committed upload heap the runner maps once, and a slice is
+// an offset into it. A slab with no room for a request is left behind and another
+// is made, so an allocation never fails because of the order the title asked in.
+constexpr uint64_t kUploadSlabBytes = 8ull * 1024ull * 1024ull;
+constexpr size_t kUploadSlabLimit = 64;
+
+struct UploadSlab {
+    ID3D12Resource* resource = nullptr;
+    void* mapped = nullptr;
+    uint64_t size = 0;
+    uint64_t used = 0;
+};
+
+struct UploadSlabSet {
+    std::vector<UploadSlab> slabs;
+    std::mutex mutex;
+
+    ~UploadSlabSet() {
+        for (auto& slab : slabs) {
+            if (slab.resource) {
+                if (slab.mapped) slab.resource->Unmap(0, nullptr);
+                slab.resource->Release();
+            }
+        }
+        slabs.clear();
+    }
+
+    bool NewSlab(ID3D12Device* device, uint64_t bytes) {
+        D3D12_HEAP_PROPERTIES heap = {};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = bytes;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        UploadSlab slab;
+        slab.size = bytes;
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&slab.resource)))) {
+            return false;
+        }
+        D3D12_RANGE no_read = {0, 0};
+        if (FAILED(slab.resource->Map(0, &no_read, &slab.mapped)) || !slab.mapped) {
+            slab.resource->Release();
+            return false;
+        }
+        slabs.push_back(slab);
+        return true;
+    }
+};
+
+// The slice a console upload allocation answers with: the bytes the CPU writes
+// and the address the GPU reads them from.
+struct ConsoleUploadSlice {
+    void* cpu = nullptr;
+    uint64_t gpu_address = 0;
+};
+#endif
+
 struct XboxD3D12DeviceProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
@@ -5631,6 +6419,18 @@ struct XboxD3D12DeviceProxy {
             indirect_clamper = std::make_unique<blackwall::indirect::gpu::Clamper>(pc_device);
         }
         return indirect_clamper.get();
+    }
+
+    // F8: the slabs the console's inline upload allocations are served from. Made
+    // on the first allocation and dropped with the device.
+    std::mutex upload_mutex;
+    std::unique_ptr<UploadSlabSet> upload_slabs;
+
+    UploadSlabSet* UploadMemory() {
+        if (!pc_device) return nullptr;
+        std::lock_guard<std::mutex> lock(upload_mutex);
+        if (!upload_slabs) upload_slabs = std::make_unique<UploadSlabSet>();
+        return upload_slabs.get();
     }
 #endif
 };
@@ -6047,6 +6847,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = *reinterpret_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(pDesc);
+    // F8: the description as the title passed it, before the root signature is
+    // translated, because that is the description a derived state has to be
+    // rebuilt from. Kept only while the extended-slot switch is on, so a run
+    // with it off keeps the description of a pipeline state no longer than it
+    // did before.
+    std::shared_ptr<KeptGraphicsState> kept_state;
+    if (ExtendedSlotsEnabled()) {
+        kept_state = std::make_shared<KeptGraphicsState>();
+        kept_state->Keep(desc);
+    }
     if (desc.pRootSignature) {
         desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(
             reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)->pc_obj);
@@ -6114,7 +6924,171 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     // N7: the bytes this pipeline holds against the ceiling. 0 while the switch
     // is off, and 0 as well when the description names no shader stages.
     proxy->shader_heap_bytes = shader_bytes;
+    // F8: what a derived state or a masked variant of this one is rebuilt from.
+    proxy->graphics_state = std::move(kept_state);
     *out = proxy;
+    return 0;
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// F8: CreateDerivedPipelineState. The console builds a state from one already
+// built, replacing the parts the title names. The host has no derived state, so
+// the base's own description - kept when the base was made - is rebuilt with the
+// overrides applied. A call that overrides nothing but the console's depth
+// acceleration hint hands the base object back instead of making a second state
+// that would be identical in every field the host can see.
+//
+// The override block is read by role: what it replaces, whether it is enabled,
+// and the word it carries. The count is the title's, so it is bounded before
+// anything is read through it.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDerivedPipelineState(
+    void* self, uintptr_t pBase, uintptr_t pOverrides, uintptr_t overrideCount, uintptr_t ppPso) {
+#if defined(_WIN32)
+    static constexpr uint32_t kOverrideSampleMask = 1u;
+    struct Override {
+        uint32_t kind;
+        uint32_t enabled;
+        uint64_t value;
+    };
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppPso);
+    if (!obj || !obj->pc_device || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    *out = nullptr;
+    if (!ExtendedSlotsEnabled()) {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 81u);
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    }
+    auto* base = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pBase);
+    Override overrides[64] = {};
+    uintptr_t records = 0;
+    if (pOverrides && overrideCount != 0) {
+        records = std::min<uintptr_t>(overrideCount, 64);
+        std::memcpy(overrides, reinterpret_cast<const void*>(pOverrides), records * sizeof(Override));
+    }
+    uint32_t enabled_overrides = 0;
+    for (uintptr_t i = 0; i < records; ++i) {
+        if (overrides[i].enabled != 0) enabled_overrides += 1;
+    }
+    d3d12x::DerivedPipelineRequest request;
+    request.has_base = base != nullptr;
+    request.base_description_kept = base != nullptr && base->graphics_state != nullptr;
+    request.overridden_states = enabled_overrides;
+    const d3d12x::DerivedPipelinePlan plan = d3d12x::PlanDerivedPipelineState(request);
+    if (plan.depth_acceleration_ignored && TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CreateDerivedPipelineState: the console's depth "
+                     "acceleration hint has no host field and is not applied\n";
+    }
+    if (plan.action == d3d12x::DerivedPipelineAction::Refuse) {
+        std::cerr << "[Blackwall][d3d12_xs] CreateDerivedPipelineState: " << plan.diagnostic << "\n";
+        return static_cast<intptr_t>(request.has_base ? E_NOTIMPL : E_INVALIDARG);
+    }
+    if (plan.action == d3d12x::DerivedPipelineAction::ReuseBase) {
+        // The base object is the state the title asked for.
+        base->ref_count.fetch_add(1, std::memory_order_relaxed);
+        *out = reinterpret_cast<void*>(pBase);
+        return 0;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = base->graphics_state->desc;
+    for (uintptr_t i = 0; i < records; ++i) {
+        if (overrides[i].enabled == 0) continue;
+        if (overrides[i].kind == kOverrideSampleMask) {
+            // The one override the PC pipeline state has a field for.
+            desc.SampleMask = static_cast<UINT>(overrides[i].value);
+            continue;
+        }
+        // A state this build does not know is reported rather than guessed at: a
+        // made-up field would change the state the title asked for.
+        std::cerr << "[Blackwall][d3d12_xs] CreateDerivedPipelineState: override kind "
+                  << overrides[i].kind << " has no host equivalent and is not applied\n";
+    }
+    return ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// F8: CreatePipelineStateX. The console's own creation entry point: its
+// description begins with the shared graphics description, and what follows it is
+// console state (the depth-acceleration hint) that no host pipeline state has a
+// field for. The shared part is what the host is asked to build.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateX(
+    void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
+#if defined(_WIN32)
+    if (!ExtendedSlotsEnabled()) {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 82u);
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    }
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePipelineStateX: the console "
+                     "state after the shared description is not applied\n";
+    }
+    return ProxyCreateGraphicsPipelineState(self, pDesc, riid, ppPso);
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// F8: AllocateUploadMemory. The console hands the title a slice of its upload
+// ring: a CPU pointer and the GPU address of the same bytes. The host side is a
+// committed upload heap the runner maps once per slab, and the slice is an offset
+// into it that is aligned to what the host places views at.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyAllocateUploadMemory(
+    void* self, uintptr_t bytes, uintptr_t alignment, uintptr_t pOut) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto* out = reinterpret_cast<ConsoleUploadSlice*>(pOut);
+    if (!obj || !obj->pc_device || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    out->cpu = nullptr;
+    out->gpu_address = 0;
+    if (!ExtendedSlotsEnabled()) {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 83u);
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    }
+    UploadSlabSet* slabs = obj->UploadMemory();
+    if (!slabs) return static_cast<intptr_t>(E_FAIL);
+    std::lock_guard<std::mutex> lock(slabs->mutex);
+    UploadSlab* current = slabs->slabs.empty() ? nullptr : &slabs->slabs.back();
+    d3d12x::UploadMemoryRequest request;
+    request.bytes = bytes;
+    request.alignment = alignment;
+    request.has_slice = current != nullptr && current->used < current->size;
+    request.remaining_bytes = current ? current->size - current->used : 0;
+    const d3d12x::UploadMemoryPlan plan = d3d12x::PlanUploadMemory(request);
+    if (!plan.ok) {
+        std::cerr << "[Blackwall][d3d12_xs] AllocateUploadMemory: " << plan.diagnostic << "\n";
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    const uint64_t needed =
+        (static_cast<uint64_t>(bytes) + plan.alignment - 1) / plan.alignment * plan.alignment;
+    uint64_t offset = 0;
+    if (current && plan.reuse_slice) {
+        offset = (current->used + plan.alignment - 1) / plan.alignment * plan.alignment;
+        if (offset + needed > current->size) current = nullptr;
+    } else {
+        current = nullptr;
+    }
+    if (!current) {
+        if (slabs->slabs.size() >= kUploadSlabLimit) {
+            std::cerr << "[Blackwall][d3d12_xs] AllocateUploadMemory: the runner has given out "
+                         "every upload slab it keeps\n";
+            return static_cast<intptr_t>(E_OUTOFMEMORY);
+        }
+        if (!slabs->NewSlab(obj->pc_device, std::max<uint64_t>(kUploadSlabBytes, plan.size))) {
+            return static_cast<intptr_t>(E_OUTOFMEMORY);
+        }
+        current = &slabs->slabs.back();
+        offset = 0;
+    }
+    out->cpu = static_cast<uint8_t*>(current->mapped) + offset;
+    out->gpu_address = current->resource->GetGPUVirtualAddress() + offset;
+    current->used = offset + needed;
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] AllocateUploadMemory(bytes=" << bytes
+                  << ", align=" << plan.alignment << ") -> off=" << offset << ", gpu=0x"
+                  << std::hex << out->gpu_address << std::dec << "\n";
+    }
     return 0;
 #else
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
@@ -7190,6 +8164,12 @@ std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     vtbl[78] = &ProxySetFrameIntervalX;                                                // +0x270
     vtbl[79] = &ProxyScheduleFrameEventX;                                              // +0x278
     vtbl[80] = reinterpret_cast<ComVtableFn>(&ProxyWaitFrameEventX);                   // +0x280
+    // F8: the console's own device methods, past the shared prefix. Each answers
+    // `E_NOTIMPL` while the extended-slot switch is off, which is what the stub
+    // they replace answered.
+    vtbl[81] = reinterpret_cast<ComVtableFn>(&ProxyCreateDerivedPipelineState);
+    vtbl[82] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineStateX);
+    vtbl[83] = reinterpret_cast<ComVtableFn>(&ProxyAllocateUploadMemory);
     return vtbl;
 }
 

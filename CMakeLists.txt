@@ -611,6 +611,13 @@ target_link_libraries(test_d3d12_pipeline_library PRIVATE d3d12_xs)
 blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
 target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
+# F8: the console's extended device and command-list slots. The rules are decided
+# in `src/gpu/d3d12x_translate.cpp` and checked without a device in the test
+# above; this one drives the guest COM path with the switch on, so a derived
+# pipeline state, a sample-mask override, a rectangle list and a bottom-of-pipe
+# write and wait are all seen by a real host device.
+blackwall_add_test(test_d3d12x_extended_slots tests/test_d3d12x_extended_slots.cpp)
+target_link_libraries(test_d3d12x_extended_slots PRIVATE d3d12_xs)
 # The N7 shader-heap ceiling and its test are warning-clean at the policy levels
 # and are pinned to them here, as the N4 pair above is.
 blackwall_add_test(test_shader_heap tests/test_shader_heap.cpp)
