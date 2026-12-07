@@ -31,6 +31,7 @@
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/present_pacing.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -639,6 +640,287 @@ bool PreferWarpFromEnv(bool fallback) {
         return fallback;
     }
     return v[0] != '0';
+}
+
+// ---------------------------------------------------------------------------
+// F21: the frame schedule behind PresentX
+//
+// The runner has one present target, so it has one schedule. `SetFrameIntervalX`
+// states the interval the title wants, and `PresentX` (or `WaitFrameEventX`)
+// holds each frame to its slot: the display's own vblank when the swap chain's
+// output answers `IDXGIOutput::WaitForVBlank`, the runner's high-resolution timer
+// when it does not. The schedule and its telemetry are the `PresentPacer` of
+// src/gpu/present_pacing.cpp, which a test drives with an injected clock and no
+// device; what lives here is the host clock, the host timer, the output and the
+// counters the ABI hands out.
+// ---------------------------------------------------------------------------
+struct PresentPacingState {
+    std::mutex mutex;
+    blackwall::gpu::PresentPacer pacer;
+    // Which half of a frame the schedule is in: `WaitFrameEventX` takes the slot
+    // and `PresentX` closes it, so a title that waits for the frame origin and
+    // then presents is paced once, not twice.
+    bool slot_open = false;
+    // What the title asked for, and whether it asked at all.
+    uint32_t title_interval_us = 0;
+    uint32_t title_period = 1;
+    bool title_stated = false;
+    // What the pacer was last configured with, so a title that restates the same
+    // interval every frame does not restart the counters.
+    bool applied = false;
+    uint32_t applied_interval_us = 0;
+    uint32_t applied_period = 0;
+    uint32_t applied_refresh_hz = 0;
+    bool applied_hardware_vblank = false;
+#if defined(_WIN32)
+    // The output the swap chain presents to. Every output ever attached is kept
+    // alive for the life of the process: a vblank wait can be in flight on the
+    // presenting thread while another thread re-attaches, and the count of
+    // outputs a run makes is the count of swap chains a title makes.
+    std::atomic<IDXGIOutput*> output{nullptr};
+    uint32_t refresh_hz = 0;
+#endif
+};
+
+PresentPacingState& PresentPacing() {
+    static PresentPacingState state;
+    return state;
+}
+
+// `--fcap N` (the `BLACKWALL_FCAP` the runner publishes) states a frame rate to
+// hold instead of the title's own: a positive N is that rate, `0` turns pacing
+// off, and the runner's default `-1` leaves the title's interval alone.
+constexpr int64_t kFcapUnstated = -1;
+int64_t FcapIntervalUs() {
+    static const int64_t value = []() -> int64_t {
+        const char* v = std::getenv("BLACKWALL_FCAP");
+        if (!v || v[0] == '\0') return kFcapUnstated;
+        char* end = nullptr;
+        const long hz = std::strtol(v, &end, 10);
+        if (end == v || hz < 0) return kFcapUnstated;
+        if (hz == 0) return 0;
+        return 1000000 / static_cast<int64_t>(hz);
+    }();
+    return value;
+}
+
+// Hardware VSync is what holds a frame by default, which is what the console's
+// output does when nothing asks otherwise. `BLACKWALL_PRESENT_VSYNC=0` holds the
+// frame on the timer instead, which is what a run with no display, or one that
+// wants frame times independent of the desktop's compositor, asks for. The switch
+// is read when a schedule is configured rather than once per process, so a run
+// can compare the two clocks without being restarted.
+bool PresentVsyncEnabled() {
+    const char* v = std::getenv("BLACKWALL_PRESENT_VSYNC");
+    return !(v && v[0] == '0');
+}
+
+#if defined(_WIN32)
+// The present schedule's clock: the same high-resolution counter the frame
+// statistics use, in microseconds.
+int64_t PresentPacingClockUs() {
+    static const int64_t freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    if (freq <= 0) return 0;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return (now.QuadPart * 1000000) / freq;
+}
+
+// The runner's own wait: a high-resolution waitable timer, so a frame is held to
+// its slot to the millisecond instead of to the host's 15.6 ms tick.
+void PresentPacingTimerWait(int64_t deadline_us) {
+    static const HANDLE timer = [] {
+        HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
+        return t ? t : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }();
+    const int64_t remaining = deadline_us - PresentPacingClockUs();
+    if (remaining <= 0) return;
+    if (timer) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -(remaining * 10);  // 100 ns units, relative
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+    Sleep(static_cast<DWORD>((remaining + 999) / 1000));
+}
+
+bool PresentPacingVblankWait() {
+    IDXGIOutput* output = PresentPacing().output.load(std::memory_order_acquire);
+    if (!output) return false;
+    return SUCCEEDED(output->WaitForVBlank());
+}
+#endif
+
+// Applies what the title (or `--fcap`) asked for to the pacer. The caller holds
+// the state's mutex. The pacer is reconfigured only when a number it was
+// configured with changes, because configuring it clears the counters a run
+// reports.
+void PresentPacingApplyLocked(PresentPacingState& state) {
+    int64_t interval_us = state.title_stated ? static_cast<int64_t>(state.title_interval_us) : 0;
+    const int64_t fcap = FcapIntervalUs();
+    if (fcap != kFcapUnstated) interval_us = fcap;
+    if (interval_us < 0) interval_us = 0;
+    if (interval_us > 1000000) interval_us = 0;
+
+#if defined(_WIN32)
+    const bool hardware_vblank = PresentVsyncEnabled() && state.output.load(std::memory_order_acquire) != nullptr;
+#else
+    const bool hardware_vblank = false;
+#endif
+    const uint32_t period = state.title_period == 0 ? 1u : state.title_period;
+
+    const uint32_t refresh_hz =
+#if defined(_WIN32)
+        state.refresh_hz;
+#else
+        0u;
+#endif
+    if (state.applied && state.applied_interval_us == static_cast<uint32_t>(interval_us) &&
+        state.applied_period == period && state.applied_refresh_hz == refresh_hz &&
+        state.applied_hardware_vblank == hardware_vblank) {
+        return;
+    }
+
+    if (!state.applied) {
+        // Installed once: the clock, the timer and the vblank wait outlive every
+        // configuration, because a reconfiguration is a change of numbers, not of
+        // the host they are measured on.
+#if defined(_WIN32)
+        state.pacer.SetClock(&PresentPacingClockUs);
+        state.pacer.SetTimerWait(&PresentPacingTimerWait);
+        state.pacer.SetVblankWait(&PresentPacingVblankWait);
+#endif
+    }
+    blackwall::gpu::PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(interval_us);
+    config.max_latency_intervals = period;
+    config.refresh_hz = refresh_hz;
+    config.hardware_vblank = hardware_vblank;
+    state.pacer.Configure(config);
+    state.applied = true;
+    state.applied_interval_us = config.interval_us;
+    state.applied_period = period;
+    state.applied_refresh_hz = refresh_hz;
+    state.applied_hardware_vblank = hardware_vblank;
+}
+
+void PresentPacingSetInterval(uint32_t interval_us, uint32_t period) {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] pacing interval set to " << interval_us
+                  << " us (period " << period << ", fcap " << FcapIntervalUs() << ")"
+                  << "\n";
+    }
+    state.title_interval_us = interval_us <= 1000000 ? interval_us : 0;
+    state.title_period = period == 0 ? 1u : period;
+    state.title_stated = true;
+    PresentPacingApplyLocked(state);
+}
+
+#if defined(_WIN32)
+// Names the output the swap chain presents to, which is what makes hardware VSync
+// possible at all: an output that answers `IDXGIOutput::WaitForVBlank` is the
+// display's own clock, and its refresh rate is the interval a title that never
+// called `SetFrameIntervalX` is held to.
+void PresentPacingAttachSwapChain(IDXGISwapChain* swap_chain) {
+    if (!swap_chain) return;
+    // The chain's own output first: that is the display the frame lands on. A
+    // window on a desktop DXGI cannot place (a session with no attached monitor,
+    // which is what a CI run and a remote desktop both are) answers no containing
+    // output, and the adapter's first output is the next best statement of which
+    // display's vblank the frame is held to.
+    IDXGIOutput* output = nullptr;
+    if (FAILED(swap_chain->GetContainingOutput(&output)) || !output) {
+        output = nullptr;
+        IDXGIFactory1* factory = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) &&
+            factory) {
+            IDXGIAdapter1* adapter = nullptr;
+            if (SUCCEEDED(factory->EnumAdapters1(0, &adapter)) && adapter) {
+                if (FAILED(adapter->EnumOutputs(0, &output))) output = nullptr;
+                adapter->Release();
+            }
+            factory->Release();
+        }
+    }
+    if (!output) {
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] the host names no output, so frames are held by the "
+                         "runner's timer\n";
+        }
+        return;
+    }
+
+    uint32_t refresh_hz = 0;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(swap_chain->GetDesc(&desc)) && desc.BufferDesc.RefreshRate.Numerator != 0 &&
+        desc.BufferDesc.RefreshRate.Denominator != 0) {
+        refresh_hz = desc.BufferDesc.RefreshRate.Numerator / desc.BufferDesc.RefreshRate.Denominator;
+    }
+    if (refresh_hz == 0) {
+        // A flip-model swap chain leaves the desc's rate at 0/1: the output's own
+        // closest mode is the display's rate.
+        DXGI_MODE_DESC closest{};
+        if (SUCCEEDED(output->FindClosestMatchingMode(&desc.BufferDesc, &closest, nullptr)) &&
+            closest.RefreshRate.Numerator != 0 && closest.RefreshRate.Denominator != 0) {
+            refresh_hz = closest.RefreshRate.Numerator / closest.RefreshRate.Denominator;
+        }
+    }
+
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.output.load(std::memory_order_acquire) != output) {
+        // The output is kept alive for the process, as the pacer may be waiting on
+        // it on the presenting thread (see the state's comment).
+        output->AddRef();
+        state.output.store(output, std::memory_order_release);
+    }
+    state.refresh_hz = refresh_hz;
+    PresentPacingApplyLocked(state);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] present output attached (refresh=" << refresh_hz
+                  << " Hz, hardware VSync " << (state.applied_hardware_vblank ? "on" : "off") << ")\n";
+    }
+}
+#endif
+
+// Waits for the frame origin: one slot per call, because a title that asks for
+// two frame origins in a row is asking for two frames. Blocks for as long as the
+// schedule says, which is why no other lock is held across it.
+void PresentPacingWaitFrameOrigin() {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.applied) PresentPacingApplyLocked(state);
+    state.pacer.BeginFrame();
+    state.slot_open = true;
+}
+
+// Takes the present's slot, unless the frame already has one: a title that waited
+// for the frame origin took it there, and its present closes that one instead of
+// waiting for a second.
+void PresentPacingPresentBegin() {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.applied) PresentPacingApplyLocked(state);
+    if (state.slot_open) return;
+    state.pacer.BeginFrame();
+    state.slot_open = true;
+}
+
+// Closes the frame's slot and records the frame against it.
+void PresentPacingEndFrame(bool presented) {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.slot_open) return;
+    state.pacer.EndFrame(presented);
+    state.slot_open = false;
 }
 
 // The console-to-PC translation layer is a class B change: off unless a run
@@ -6109,6 +6391,11 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
     sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&obj->swapchain));
     sc1->Release();
 
+    // F21: the chain's own output is the display's clock. Naming it here is what
+    // makes hardware VSync possible: until an output answers WaitForVBlank, a
+    // frame is held by the runner's timer instead.
+    PresentPacingAttachSwapChain(static_cast<IDXGISwapChain*>(obj->swapchain));
+
     obj->pc_device->CreateCommandAllocator(
         D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
         reinterpret_cast<void**>(&obj->present_alloc));
@@ -6131,6 +6418,14 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     static std::atomic<uint64_t> present_count{0};
     const uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+    // F21: the frame's slot. A title that waited for the frame origin through
+    // WaitFrameEventX already took it there; a title that presents straight from
+    // its own loop takes it here, before the copy is recorded, so the latency the
+    // telemetry reports is the work between the slot and the flip.
+    PresentPacingPresentBegin();
+    // A present that had no swap chain to present to (a headless run) is still a
+    // frame the runner took; one the host refused is not.
+    bool presented = true;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     // The console plane block begins with the frame token, then the resource
@@ -6259,6 +6554,10 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                     obj->pc_queue->ExecuteCommandLists(1, lists);
                     const HRESULT present_hr = obj->swapchain->Present(0, 0);
                     if (present_hr != S_OK) {
+                        // A present the output did not take is counted as a frame
+                        // the host refused, which is what separates a run with a
+                        // lost window from one that is simply slow.
+                        presented = false;
                         // The game keeps running when the output is lost, so say so.
                         static std::atomic<uint64_t> not_ok{0};
                         const uint64_t k = not_ok.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -6304,6 +6603,7 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                   << ", setRT=" << g_om_set_rt_count.load(std::memory_order_relaxed)
                   << ") -> S_OK\n";
     }
+    PresentPacingEndFrame(presented);
     MaybePrintStats(n);
     return 0;
 }
@@ -8110,8 +8410,11 @@ std::atomic<uint32_t> g_frame_interval_us{0};
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetFrameIntervalX(
     void* /*self*/, uintptr_t pOutput, uintptr_t intervalUs, uintptr_t period) {
     // The period is the allowed latency in intervals, not a rate divisor.
-    g_frame_interval_us.store(intervalUs <= 1000000 ? static_cast<uint32_t>(intervalUs) : 0,
-                              std::memory_order_relaxed);
+    const uint32_t interval_us = intervalUs <= 1000000 ? static_cast<uint32_t>(intervalUs) : 0;
+    g_frame_interval_us.store(interval_us, std::memory_order_relaxed);
+    // F21: the interval is the frame schedule, whether the display's vblank or the
+    // runner's timer ends up holding the frame.
+    PresentPacingSetInterval(interval_us, static_cast<uint32_t>(period));
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::SetFrameIntervalX(out=0x" << std::hex << pOutput
                   << ", interval_us=" << std::dec << intervalUs << ", period=" << period << ") -> S_OK\n";
@@ -8133,47 +8436,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyScheduleFrameEventX(
 //   WaitFrameEventX(eventType=0, timeoutMs=INFINITE, pEvent=NULL, flags=0, pToken=&out_u64)
 std::atomic<uint64_t> g_frame_pipeline_token{1};
 
-// Blocks until the next frame origin, one interval after the previous one.
-void WaitForFrameOrigin() {
-#if defined(_WIN32)
-    // --fcap: a frame rate to hold instead of the title's, 0 for no cap.
-    static const long fcap = [] {
-        const char* v = std::getenv("BLACKWALL_FCAP");
-        return v && v[0] != '\0' ? std::strtol(v, nullptr, 10) : -1L;
-    }();
-    const uint32_t interval_us = fcap > 0 ? static_cast<uint32_t>(1000000 / fcap)
-                                          : g_frame_interval_us.load(std::memory_order_relaxed);
-    if (fcap == 0 || interval_us == 0) return;
-
-    static std::mutex mu;
-    static int64_t next = 0;
-    static const int64_t freq = [] {
-        LARGE_INTEGER f{};
-        QueryPerformanceFrequency(&f);
-        return f.QuadPart;
-    }();
-    static const HANDLE timer = [] {
-        HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
-        return t ? t : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
-    }();
-
-    std::lock_guard<std::mutex> lock(mu);
-    const int64_t interval = freq * interval_us / 1000000;
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    if (now.QuadPart > next + interval) next = now.QuadPart;  // fell behind, start over
-    if (now.QuadPart < next) {
-        LARGE_INTEGER due{};
-        due.QuadPart = -((next - now.QuadPart) * 10000000 / freq);
-        if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-            WaitForSingleObject(timer, INFINITE);
-        } else {
-            Sleep(static_cast<DWORD>((next - now.QuadPart) * 1000 / freq));
-        }
-    }
-    next += interval;
-#endif
-}
+// Blocks until this frame's slot: one interval after the frame before it, held by
+// the display's vblank when the swap chain's output answers one and by the
+// runner's timer when it does not. The slot is the presenting thread's, so
+// PresentX closes it rather than taking a second one.
+void WaitForFrameOrigin() { PresentPacingWaitFrameOrigin(); }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyMakeResident(
     void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*a3*/) {
@@ -8980,6 +9247,9 @@ int32_t D3D12XboxSetFrameIntervalX(uint64_t device_handle, uint32_t interval, ui
     }
     it->second->frame_interval = interval;
     it->second->frame_interval_flags = flags;
+    // F21: the interval is the schedule PresentX holds each frame to, whichever
+    // clock ends up holding it. Frame statistics and the pacing share it.
+    PresentPacingSetInterval(interval, 1u);
     return 0;
 }
 
@@ -9069,20 +9339,30 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     if (!params) {
         return -1;
     }
+    // F21: the slot is taken before the device table's lock, because holding that
+    // lock across a vblank wait would stop every other call on every device. A
+    // title that waited for the frame origin already took it.
+    PresentPacingPresentBegin();
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device_handle);
     if (it == g_devices.end()) {
+        PresentPacingEndFrame(false);
         return -2;
     }
     auto& dev = *it->second;
     if (dev.suspended) {
+        PresentPacingEndFrame(false);
         return -4;
     }
 
 #if defined(_WIN32)
     if (params->CommandQueue) {
         auto* queue = static_cast<ID3D12CommandQueue*>(params->CommandQueue);
-        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (native_dev) {
             ID3D12Fence* fence = nullptr;
             if (SUCCEEDED(native_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
@@ -9110,6 +9390,40 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     dev.last_present_time = now;
     dev.last_presented_token = params->Token;
     dev.presented_frame_count++;
+    PresentPacingEndFrame(true);
+    return 0;
+}
+
+// F21: the numbers the present schedule reports. One schedule serves the process,
+// because the console has one present target, so the call takes no device the way
+// the per-device frame statistics do.
+int32_t D3D12XboxGetPresentPacingStats(D3D12XBOX_PRESENT_PACING_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const blackwall::gpu::PacingTelemetry telemetry = state.pacer.Snapshot();
+    out_stats->FramesPresented = telemetry.frames_presented;
+    out_stats->FramesRefused = telemetry.frames_refused;
+    out_stats->VblankWaits = telemetry.vblank_waits;
+    out_stats->VblankFailures = telemetry.vblank_failures;
+    out_stats->SoftwareWaits = telemetry.software_waits;
+    out_stats->MissedFrames = telemetry.missed_frames;
+    out_stats->LateFrames = telemetry.late_frames;
+    out_stats->LastPresentLatencyUs = telemetry.present_latency_us_last;
+    out_stats->MaxPresentLatencyUs = telemetry.present_latency_us_max;
+    out_stats->AveragePresentLatencyUs = blackwall::gpu::AveragePresentLatencyUs(telemetry);
+    out_stats->PacingBudgetUs = telemetry.pacing_budget_us;
+    out_stats->RefreshHz = telemetry.refresh_hz;
+    out_stats->HardwareVblank = telemetry.hardware_vblank ? 1u : 0u;
+    out_stats->PacingHeldBy = static_cast<uint32_t>(telemetry.last_path);
+    return 0;
+}
+
+int32_t D3D12XboxResetPresentPacingStats(void) {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.pacer.Reset();
     return 0;
 }
 
@@ -10204,6 +10518,10 @@ int32_t D3D12XboxCreateRootSignature(
     entry->desc = *desc;
 
 #if defined(_WIN32)
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev) {
         return -3;
@@ -10590,6 +10908,10 @@ int32_t D3D12XboxCreateBindlessRootSignature(
     auto entry = std::make_unique<RootSignatureEntry>();
 
 #if defined(_WIN32)
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev) {
         return -3;
@@ -11176,7 +11498,11 @@ int32_t D3D12XboxCreateDescriptorHeap(
 
 #if defined(_WIN32)
     if (!dev.use_vulkan && dev.backend) {
-        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (!native_dev) {
             return -3;
         }
@@ -11450,6 +11776,10 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
         // a later stage, and a silent success here would hide that.
         return -3;
     }
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev) {
         return -3;
@@ -11797,6 +12127,10 @@ int32_t D3D12XboxWriteConsoleSampler(
     }
     d.MinLOD = decoded.min_lod;
     d.MaxLOD = decoded.max_lod;
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev) {
         return -3;
@@ -11867,7 +12201,11 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         entry->native = cache_it->second;
         entry->native->AddRef();
     } else {
-        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (!native_dev || !rs_it->second->native) {
             return -3;
         }
@@ -12044,7 +12382,11 @@ int32_t D3D12XboxCreateComputePipelineState(
         entry->native = cache_it->second;
         entry->native->AddRef();
     } else {
-        auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
+        // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (!native_dev || !rs_it->second->native) {
             return -3;
         }
@@ -12131,6 +12473,10 @@ int32_t D3D12XboxDispatchCompute(
     }
 
 #if defined(_WIN32)
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev || !pso_it->second->native || !rs_it->second->native) {
         return -3;
@@ -12330,6 +12676,10 @@ int32_t D3D12XboxRenderWithPipelineState(
     }
 
 #if defined(_WIN32)
+    // A device the Vulkan backend answers has no host D3D12 device behind it, so
+    // the D3D12 objects below cannot be made: the call says which case it is
+    // instead of reaching through a null backend.
+    if (!dev.backend) return -3;
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev || !pso_it->second->native || !rs_it->second->native) {
         return -3;

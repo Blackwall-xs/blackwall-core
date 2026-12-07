@@ -13,11 +13,11 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `79.9%` (754 of 944 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `477` · **Tests:** `64/64` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `79.9%` (756 of 946 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `479` · **Tests:** `64/64` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
-| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `93 of 93` | `100%` | 92 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; exercised by the synthetic packages only, so many AAA Xbox slots remain |
+| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `95 of 95` | `100%` | 94 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; exercised by the synthetic packages only, so many AAA Xbox slots remain |
 | **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `58 of 58` | `100%` | 58 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough & silent fallback, 2048-byte XMA2 MDCT decoder, Opus packet layer, partitioned block-convolution DSP, 32-bit APU device-address heap (Opus spectral bands, effect-chain passthrough not yet wired) |
 | **Networking (HTTP / XCurl — Offline)** | `Networking` | `44 of 44` | `100%` | 22 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, async callbacks, headers (live TLS/HTTP sockets not yet wired) |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, offline XBL3.0 tokens/signatures, privileges, UI/deferrals |
@@ -163,14 +163,14 @@ GitHub account a maintainer has invited.
 ## What runs today
 
 * **Nothing commercial, and nothing end to end.** The runner is not at the point where a retail package boots, draws and stays playable, so this repository carries no frame-rate figure, no capture and no compatibility list for any commercial title. Any such claim elsewhere is ahead of the code.
-* **What the test suite does run:** the synthetic x86-64 PE packages built from source here (`hello_scarlett`, `rt_showcase`, `scarlett_arena`), through the same PE loader, XMem layer, `d3d12_xs` translation and present path, headless on WARP in CI and on a hardware adapter locally. The commands are in [Running the Synthetic Test Titles](#running-the-synthetic-test-titles).
+* **What the test suite does run:** the synthetic x86-64 PE packages built from source here (`hello_scarlett`, `rt_showcase`, `scarlett_arena`, and the `gen9_bringup` title the full-stack harness judges), through the same PE loader, XMem layer, `d3d12_xs` translation and present path, headless on WARP in CI and on a hardware adapter locally. The commands are in [Running the Synthetic Test Titles](#running-the-synthetic-test-titles).
 * **What that proves:** that each layer loads, links and returns the values the tests expect, and that the end-to-end synthetic demo completes. It does not prove that an arbitrary commercial title boots, renders or reaches a playable frame rate.
 
 ## Current Limitations
 
 * **RDNA2 shader opcode coverage:** The `XS2` → DXIL lifter validates through `dxil.dll` for the 294 of the 468 GFX10 opcodes the tracker counts, but commercial AAA titles compile shaders that need the rest of the table (the `_f64` rounding and root forms, the `v_cmp_class_*_f64` classifiers, `v_ldexp_*`/`v_trig_preop_f64`, the matrix and `qsad` families, and the whole `flat_*` address space) — that is Tier 3 work, listed batch by batch in `docs/TIER3_PROGRESS.md`.
 * **D3D12.X & Vulkan coverage:** `d3d12_xs` COM proxies cover the vtable slots exercised by the synthetic packages; a commercial title will hit unimplemented Xbox-specific slots. `VulkanBackend` runs live graphics and compute SPIR-V pipelines and a Win32 swapchain (`test_vulkan_backend`), but the runner itself still presents through D3D12 on Windows, so that path is the cross-platform bridge rather than the path a title takes here.
-* **Presentation & guest uploads:** Alt+Enter toggles borderless fullscreen (no exclusive fullscreen). `WaitFrameEventX` paces on a timer (`SetFrameIntervalX` or `--fcap N`) rather than hardware VSync. Guest CPU writes to texture addresses are uploaded once per presented frame before the first submit.
+* **Presentation & guest uploads:** Alt+Enter toggles borderless fullscreen (no exclusive fullscreen). A present is paced to `SetFrameIntervalX`'s interval by the display's own vblank (`IDXGIOutput::WaitForVBlank`) when the swap chain's output answers one, and by the runner's high-resolution timer when it does not (`BLACKWALL_PRESENT_VSYNC=0` forces the timer; `--fcap N` states a rate ahead of the title's own). `D3D12XboxGetPresentPacingStats` reports the frames presented, the missed and late frames, the waits each clock was handed and the present latency. Guest CPU writes to texture addresses are uploaded once per presented frame before the first submit.
 * **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` entropy decoding is checked for shape rather than against a byte-exact real stream, and `Bink2` decodes `B2BS` bit-packed frames rather than every shipped variant. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline shim implementations: there is no live Xbox Live connectivity, and retail XVD decryption needs keys the caller already holds (acquiring them is out of scope per ADR 0003).
 * **Child-process boot:** Without `--in-process`, Blackwall sets the shim directory ahead of `System32`, but any DLL placed directly beside the guest executable still takes loader precedence.
 
@@ -240,6 +240,12 @@ request.
 
 # Run the full-stack end-to-end synthetic game demo
 ./build/test_scarlett_arena_e2e
+
+# Run the full-stack Gen9 bring-up harness: it builds the package, validates the
+# shipped RDNA2 stage, boots the title in-process and twice as a child process,
+# boots it on the Vulkan backend where the host has one, and round-trips a
+# console-layout texture
+./build/test_gen9_bringup_e2e
 ```
 
 ## Running a Package

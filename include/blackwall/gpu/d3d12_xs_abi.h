@@ -327,6 +327,46 @@ BLACKWALL_D3D12_API int32_t D3D12XboxPresentXParams(
 BLACKWALL_D3D12_API int32_t D3D12XboxGetFrameStatisticsX(
     uint64_t device_handle,
     D3D12XBOX_FRAME_STATISTICS* out_stats);
+
+// ---------------------------------------------------------------------------
+// F21: the present schedule
+// ---------------------------------------------------------------------------
+//
+// A present is paced to a slot one interval after the slot before it. The
+// interval is what the title asked for with `SetFrameIntervalX`, and the clock
+// that holds the frame is the display's own vblank (`IDXGIOutput::WaitForVBlank`
+// on the swap chain's output, which is what hardware VSync is) when that output
+// answers one, and the runner's high-resolution timer when it does not. The
+// schedule never bursts to catch up: a frame that runs long re-bases it.
+//
+// `PacingHeldBy` is the clock that held the last frame, `MissedFrames` counts
+// slots that went by before a present began and `LateFrames` the frames that
+// began in the second half of their own interval, so a run's smoothness is a
+// number rather than an impression. The latency figures are measured from the
+// frame's slot to the present's completion.
+typedef struct D3D12XBOX_PRESENT_PACING_STATS {
+    uint64_t FramesPresented;
+    uint64_t FramesRefused;   // the host refused the present (a lost output)
+    uint64_t VblankWaits;     // frames handed to the output's own vblank
+    uint64_t VblankFailures;  // an output that stopped answering WaitForVBlank
+    uint64_t SoftwareWaits;   // frames the runner's timer held to their slot
+    uint64_t MissedFrames;
+    uint64_t LateFrames;
+    uint64_t LastPresentLatencyUs;
+    uint64_t MaxPresentLatencyUs;
+    uint64_t AveragePresentLatencyUs;
+    uint32_t PacingBudgetUs;  // the interval a frame is held to, 0 when unpaced
+    uint32_t RefreshHz;       // the output's rate, 0 when the host had none
+    uint32_t HardwareVblank;  // 1 while the frame is held by the output
+    uint32_t PacingHeldBy;    // 0 unpaced, 1 the timer, 2 the output's vblank
+} D3D12XBOX_PRESENT_PACING_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetPresentPacingStats(
+    D3D12XBOX_PRESENT_PACING_STATS* out_stats);
+// Clears the counters. The schedule itself is not restarted: the next frame is
+// still measured from the slot the frame before it took.
+BLACKWALL_D3D12_API int32_t D3D12XboxResetPresentPacingStats(void);
+
 BLACKWALL_D3D12_API int32_t D3D12XboxSuspendX(
     uint64_t device_handle,
     uint32_t flags);
