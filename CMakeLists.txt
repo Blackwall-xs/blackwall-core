@@ -93,6 +93,9 @@ add_library(blackwall_core STATIC
     src/gpu/dxil_validator.cpp
     src/gpu/shader_ir.cpp
     src/gpu/shader_heap.cpp
+    src/gpu/descriptor_mirror.cpp
+    src/gpu/pipeline_pool.cpp
+    src/gpu/pipeline_warmup.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
     src/io/bcpack_rans.cpp
@@ -611,7 +614,14 @@ blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # and are pinned to them here, as the N4 pair above is.
 blackwall_add_test(test_shader_heap tests/test_shader_heap.cpp)
 blackwall_enable_warnings(test_shader_heap)
+blackwall_add_test(test_d3d12_descriptor_mirror tests/test_d3d12_descriptor_mirror.cpp)
+blackwall_enable_warnings(test_d3d12_descriptor_mirror)
+blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
+blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
+blackwall_enable_warnings_for_source(src/gpu/descriptor_mirror.cpp)
+blackwall_enable_warnings_for_source(src/gpu/pipeline_pool.cpp)
+blackwall_enable_warnings_for_source(src/gpu/pipeline_warmup.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 # D4: the GPU-side geometry sanitization lives in a header the shim builds with
@@ -699,6 +709,19 @@ add_dependencies(test_scarlett_arena_e2e
 add_test(
     NAME test_boot_hello_scarlett
     COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/hello_scarlett" --headless --warp --frames 2
+)
+# F9: the offline warm-up subcommand. The book is written here so the command has
+# a shard to plan; no shader blob is recorded, which the command reports without
+# failing.
+file(WRITE "${CMAKE_BINARY_DIR}/warmup-book/pipeline-book.jsonl"
+"{\"v\":1,\"key\":\"0000000000000001\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
+"
+"{\"v\":1,\"key\":\"0000000000000002\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
+"
+)
+add_test(
+    NAME test_warm_pipeline_cache
+    COMMAND $<TARGET_FILE:blackwall> warm-pipeline-cache "${CMAKE_BINARY_DIR}/warmup-book" --processes 2 --dry-run
 )
 add_test(
     NAME test_boot_rt_showcase

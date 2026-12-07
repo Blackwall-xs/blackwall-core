@@ -27,6 +27,8 @@
 #include "blackwall/gpu/d3d12_backend.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/descriptor_mirror.h"
+#include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -163,6 +165,9 @@ struct RootParameterBinding {
     uint32_t num_descriptors = 0;
     uint64_t heap_generation = 0;
     uint64_t table_gpu_handle = 0;
+    // F9: true when this table pinned its window of a mirrored heap, so a later
+    // binding of the same parameter has a run to release.
+    bool window_pinned = false;
     uint64_t gpu_address = 0;
     std::vector<uint32_t> constants;
     uint32_t constants_set = 0;
@@ -204,6 +209,11 @@ struct DescriptorHeapEntry {
     // or a staged table). A root table binding remembers it, so a draw or a
     // dispatch can tell that the window it is about to name moved.
     uint64_t write_generation = 0;
+    // F9: the mirror a console heap larger than the host's view limit is served
+    // through. Null on every heap that does not need one, and null on every heap
+    // of a run that did not arm the mirror, which is why every use below is
+    // behind a check.
+    std::unique_ptr<blackwall::gpu::DescriptorMirror> mirror;
 #if defined(_WIN32)
     ID3D12DescriptorHeap* native = nullptr;
     ~DescriptorHeapEntry() {
@@ -586,6 +596,42 @@ blackwall::gpu::ShaderHeap& ShimShaderHeap() {
         return ceiling;
     }());
     return heap;
+}
+
+// F9: the console descriptor heap mirror. A class B change, so it is off unless
+// the run asks for it; with it off no heap is pooled, no slot is tracked and
+// every write is the host write it was before.
+bool DescriptorMirrorArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kDescriptorMirrorEnvVar);
+        return blackwall::gpu::DescriptorMirrorSwitchIsOn(std::getenv(name.c_str()));
+    }();
+    return armed;
+}
+
+// The host's own ceiling on a shader-visible heap, read once. A run that knows
+// the adapter's limit publishes it; a run that does not gets the Tier 3 number
+// the mirror is built around.
+uint32_t ShimHostDescriptorLimit() {
+    static const uint32_t limit = []() {
+        const std::string name(blackwall::gpu::kDescriptorHostLimitEnvVar);
+        const uint32_t published =
+            blackwall::gpu::HostDescriptorLimitFromValue(std::getenv(name.c_str()));
+        return published < blackwall::gpu::kMinHostDescriptorPool
+                   ? blackwall::gpu::kMinHostDescriptorPool
+                   : published;
+    }();
+    return limit;
+}
+
+// Whether a console heap is larger than the host heap it can be given. Only a
+// shader-visible CBV/SRV/UAV or sampler heap is ever named by a root table, so
+// only those two are pooled; a render-target or depth heap keeps its size.
+bool HeapNeedsMirror(const D3D12XBOX_DESCRIPTOR_HEAP_DESC& desc) {
+    if (!DescriptorMirrorArmed()) return false;
+    if (desc.NumDescriptors <= ShimHostDescriptorLimit()) return false;
+    return desc.Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+           desc.Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER;
 }
 
 // The bytes a graphics pipeline state asks the driver for: the stages it names.
@@ -1200,10 +1246,19 @@ struct XboxD3D12PipelineLibraryProxy {
 #endif
 };
 
+// F9: the pipeline journal is written back when the device goes away. The
+// definition is below, beside the pool it belongs to.
+void SavePipelineJournalFor(const std::string& directory);
+
 // The device's own teardown, written here because it drops the library object
 // above and holds the host device reference that object carries.
 #if defined(_WIN32)
 D3D12XsDeviceState::~D3D12XsDeviceState() {
+    // F9: the bad and slow pipeline records outlive the device, so the next run
+    // starts knowing which states are not worth waiting for.
+    if (!pipeline_cache_directory.empty()) {
+        SavePipelineJournalFor(pipeline_cache_directory);
+    }
     if (active_library) {
         if (active_library->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
             delete active_library;
@@ -1289,6 +1344,233 @@ std::string PsoCachePath(const std::string& directory, const std::string& name) 
     }
     if (safe.empty()) safe = "pipeline";
     return (std::filesystem::path(directory) / (safe + ".psocache")).string();
+}
+
+// ---------------------------------------------------------------------------
+// F9: the pipeline worker pool, its journal and its pipeline book
+// ---------------------------------------------------------------------------
+//
+// The heavy driver call that builds a pipeline state is submitted to a pool and
+// waited for once, for at most `BLACKWALL_PIPELINE_WAIT_MS`. A compile the wait
+// does not cover is built on the calling thread instead of being waited for a
+// second time, so the bound is the run's decision and not a title's stall. A
+// state that fails is remembered as bad in a journal beside the pipeline cache,
+// and a state that took longer than the threshold is remembered as slow, so a
+// later run neither waits for a bad state nor is surprised by a slow one.
+
+uint32_t ShimPipelineWaitMs() {
+    static const uint32_t wait_ms = []() {
+        const std::string name(blackwall::gpu::kPipelineWaitEnvVar);
+        return blackwall::gpu::PipelineWaitMsFromValue(std::getenv(name.c_str()));
+    }();
+    return wait_ms;
+}
+
+uint32_t ShimPipelineWorkers() {
+    static const uint32_t workers = []() {
+        const std::string name(blackwall::gpu::kPipelineWorkersEnvVar);
+        return blackwall::gpu::PipelineWorkersFromValue(std::getenv(name.c_str()));
+    }();
+    return workers;
+}
+
+// The pool is armed by a non-zero wait: with none, every compile is the caller's
+// own and the pool is never consulted.
+bool PipelinePoolArmed() { return ShimPipelineWaitMs() > 0; }
+
+blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
+    static blackwall::gpu::PipelineWorkerPool pool(
+        ShimPipelineWorkers(), ShimPipelineWaitMs(),
+        blackwall::gpu::kDefaultSlowPipelineMicros, blackwall::gpu::kDefaultBadPipelineStrikes);
+    return pool;
+}
+
+// The directory a run asked its pipeline book to be written to, or empty.
+std::string ShimPipelineBookDirectory() {
+    static const std::string directory = []() {
+        const std::string name(blackwall::gpu::kPipelineBookEnvVar);
+        return blackwall::gpu::PipelineBookFromValue(std::getenv(name.c_str()));
+    }();
+    return directory;
+}
+
+// Loads the journal a directory holds, once per directory. A run that names no
+// pipeline cache directory has no journal to load and is not an error.
+void LoadPipelineJournalFor(const std::string& directory) {
+    if (directory.empty()) return;
+    static std::mutex mutex;
+    static std::unordered_map<std::string, bool> loaded;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (loaded[directory]) return;
+        loaded[directory] = true;
+    }
+    const auto path = std::filesystem::path(directory) /
+                      std::string(blackwall::gpu::kPipelineJournalFileName);
+    ShimPipelinePool().LoadJournal(path.string());
+}
+
+void SavePipelineJournalFor(const std::string& directory) {
+    if (directory.empty() || !PipelinePoolArmed()) return;
+    const auto path = std::filesystem::path(directory) /
+                      std::string(blackwall::gpu::kPipelineJournalFileName);
+    ShimPipelinePool().SaveJournal(path.string());
+}
+
+#if defined(_WIN32)
+// The description of one graphics state, as a key the pool can track. The same
+// state gives the same key within a session, and two states that share a root
+// signature and both modules are the same state.
+uint64_t GraphicsPipelineKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+    uint64_t h = 1469598103934665603ull;
+    const auto fold_stage = [&h](const D3D12_SHADER_BYTECODE& stage) {
+        h = CacheFold(h, stage.BytecodeLength);
+        if (stage.pShaderBytecode && stage.BytecodeLength != 0) {
+            h = CacheFold(h, CacheDigest(stage.pShaderBytecode, stage.BytecodeLength));
+        }
+    };
+    fold_stage(desc.VS);
+    fold_stage(desc.PS);
+    fold_stage(desc.DS);
+    fold_stage(desc.HS);
+    fold_stage(desc.GS);
+    h = CacheFold(h, desc.NumRenderTargets);
+    for (UINT i = 0; i < desc.NumRenderTargets && i < 8; ++i) {
+        h = CacheFold(h, static_cast<uint64_t>(desc.RTVFormats[i]));
+    }
+    h = CacheFold(h, static_cast<uint64_t>(desc.DSVFormat));
+    h = CacheFold(h, desc.SampleDesc.Count);
+    h = CacheFold(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(desc.pRootSignature)));
+    return h;
+}
+
+// What a background compile reads: its own copy of the description, of both
+// modules and of the root signature, so the caller may return before the worker
+// is done with them. The result is handed over under the state's own lock, and a
+// result nobody took is released with it.
+struct DeferredGraphicsPipeline {
+    std::mutex mutex;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    std::vector<uint8_t> vs;
+    std::vector<uint8_t> ps;
+    ID3D12PipelineState* result = nullptr;
+    HRESULT hr = E_FAIL;
+    ~DeferredGraphicsPipeline() {
+        if (result) {
+            result->Release();
+            result = nullptr;
+        }
+    }
+};
+
+// The pool's answer to one graphics compile: the state it built when the wait
+// covered it, and the calling thread's own compile when it did not. A failed
+// compile leaves `*out` null and returns the driver's error.
+HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
+                                        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                                        uint64_t key, ID3D12PipelineState** out) {
+    if (!native_dev || !out) return E_INVALIDARG;
+    *out = nullptr;
+    const auto stage = [](const D3D12_SHADER_BYTECODE& bytecode) {
+        if (bytecode.pShaderBytecode == nullptr || bytecode.BytecodeLength == 0) {
+            return std::vector<uint8_t>();
+        }
+        const auto* first = static_cast<const uint8_t*>(bytecode.pShaderBytecode);
+        return std::vector<uint8_t>(first, first + bytecode.BytecodeLength);
+    };
+    auto deferred = std::make_shared<DeferredGraphicsPipeline>();
+    deferred->desc = desc;
+    deferred->vs = stage(desc.VS);
+    deferred->ps = stage(desc.PS);
+    deferred->desc.VS = {deferred->vs.data(), deferred->vs.size()};
+    deferred->desc.PS = {deferred->ps.data(), deferred->ps.size()};
+    std::shared_ptr<ID3D12RootSignature> root_ref;
+    if (desc.pRootSignature) {
+        desc.pRootSignature->AddRef();
+        root_ref = std::shared_ptr<ID3D12RootSignature>(
+            desc.pRootSignature,
+            [](ID3D12RootSignature* root) {
+                if (root) root->Release();
+            });
+    }
+    ShimPipelinePool().Submit(key, [native_dev, deferred, root_ref]() -> blackwall::Status {
+        ID3D12PipelineState* built = nullptr;
+        const HRESULT hr = native_dev->CreateGraphicsPipelineState(
+            &deferred->desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&built));
+        {
+            std::lock_guard<std::mutex> lock(deferred->mutex);
+            deferred->hr = hr;
+            deferred->result = built;
+        }
+        if (FAILED(hr) || built == nullptr) {
+            return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                            "background CreateGraphicsPipelineState failed");
+        }
+        return blackwall::Status::Ok();
+    });
+    const blackwall::gpu::PipelineAwaitResult awaited = ShimPipelinePool().Await(key);
+    {
+        std::lock_guard<std::mutex> lock(deferred->mutex);
+        // A ready answer only belongs to this call when this call's compile is
+        // the one that produced it. A key the pool already held answers ready
+        // with nothing here, and that build is not this call's to take.
+        if (awaited.outcome == blackwall::gpu::PipelineWait::kReady &&
+            deferred->result != nullptr) {
+            *out = deferred->result;
+            deferred->result = nullptr;
+            return deferred->hr;
+        }
+    }
+    if (awaited.outcome == blackwall::gpu::PipelineWait::kBad) {
+        return E_FAIL;
+    }
+    // The wait did not cover the compile: build it here rather than wait again.
+    return native_dev->CreateGraphicsPipelineState(
+        &desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(out));
+}
+#endif
+
+// Records one built state in the pipeline book, with the console shader blobs it
+// was built from beside it, so the offline warm-up can translate them without
+// the title. A run that named no book writes nothing.
+void RecordGraphicsPipelineInBook(
+    const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& vs_raw,
+    const std::vector<uint8_t>& ps_raw, const blackwall::ShaderTranslationResult& vs_tr,
+    const blackwall::ShaderTranslationResult& ps_tr, uint32_t rtv_format,
+    uint32_t sample_count, uint64_t root_signature_digest) {
+    if (book_directory.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(book_directory, ec);
+    if (!std::filesystem::is_directory(book_directory, ec)) return;
+    const auto write_blob = [&book_directory](const std::vector<uint8_t>& bytes, uint64_t hash) {
+        const std::string name = blackwall::gpu::PipelineBookShaderBlobName(hash);
+        const auto path = std::filesystem::path(book_directory) / name;
+        std::error_code exists_ec;
+        if (!std::filesystem::exists(path, exists_ec)) {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            if (out) {
+                out.write(reinterpret_cast<const char*>(bytes.data()),
+                          static_cast<std::streamsize>(bytes.size()));
+            }
+        }
+        return name;
+    };
+    blackwall::gpu::PipelineBookEntry entry;
+    entry.key = digest;
+    entry.kind = "graphics";
+    entry.vs_digest = blackwall::HashShaderBytes(vs_raw.data(), vs_raw.size());
+    entry.ps_digest = blackwall::HashShaderBytes(ps_raw.data(), ps_raw.size());
+    entry.root_signature_digest = root_signature_digest;
+    entry.shader_bytes =
+        static_cast<uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
+    entry.rtv_format = rtv_format;
+    entry.sample_count = sample_count;
+    entry.vs_blob = write_blob(vs_raw, entry.vs_digest);
+    entry.ps_blob = write_blob(ps_raw, entry.ps_digest);
+    blackwall::gpu::AppendPipelineBook(
+        (std::filesystem::path(book_directory) /
+         std::string(blackwall::gpu::kPipelineBookFileName)).string(),
+        entry);
 }
 
 // The low 64 bits of the adapter's LUID, which is what a cache file records.
@@ -5771,6 +6053,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     }
     ID3D12PipelineState* pc_pso = nullptr;
     HRESULT hr = E_FAIL;
+    // F9: with a wait configured, the compile goes to the pool and is waited for
+    // once. With no wait, this is the one driver call it was before.
+    if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
+        hr = CompileGraphicsPipelineWithPool(obj->pc_device, desc, GraphicsPipelineKey(desc),
+                                             &pc_pso);
+        if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr != S_OK ? hr : E_FAIL);
+        auto* pooled = new XboxD3D12SimpleObjectProxy();
+        pooled->lpVtbl = kXboxSimpleObjProxyVtbl.data();
+        pooled->pc_obj = pc_pso;
+        pooled->kind = "PipelineState";
+        *out = pooled;
+        return 0;
+    }
     // N7: with the switch off this is one driver call and nothing else, exactly
     // as before. With it on, the ceiling is checked first: CompileShader refuses
     // before the driver is reached, and the refusal is reported to the title as
@@ -8992,6 +9287,22 @@ static bool ResolveHeapGpuStart(const DescriptorHeapEntry& heap, uint64_t& out) 
 #endif
 }
 
+// F9: releases the heap window a table binding pinned. The heap the binding
+// named is looked up again, because a binding can outlive the heap it was made
+// against and a release of a run nobody holds would move a live one.
+static void ReleaseBindingWindow(D3D12XsDeviceState& dev, RootParameterBinding& binding) {
+#if defined(_WIN32)
+    if (!binding.window_pinned) return;
+    binding.window_pinned = false;
+    auto it = dev.descriptor_heaps.find(binding.heap_handle);
+    if (it == dev.descriptor_heaps.end() || !it->second->mirror) return;
+    it->second->mirror->ReleaseWindow(binding.base_descriptor, binding.num_descriptors);
+#else
+    (void)dev;
+    (void)binding;
+#endif
+}
+
 int32_t D3D12XboxSetRootTable(uint64_t device_handle,
                               uint64_t root_sig_handle,
                               uint32_t root_param_index,
@@ -9043,13 +9354,29 @@ int32_t D3D12XboxSetRootTable(uint64_t device_handle,
         return -1;
     }
 
+    // F9: the window is the run a mirrored heap has to place and pin, so the
+    // table names the host run the pool gave it and not its console index. A
+    // window that cannot be placed - the pool has no free run, or a slot of it
+    // is pinned by another table - is refused as a table, not drawn wrong.
+    uint32_t host_base_descriptor = base_descriptor;
+    if (heap.mirror) {
+        RootParameterBinding& previous = rs.bindings[root_param_index];
+        if (previous.bound) ReleaseBindingWindow(dev, previous);
+        if (!heap.mirror->EnsureWindow(base_descriptor, num_descriptors, host_base_descriptor)) {
+            dev.root_binding_stats.TablesRefused += 1;
+            return -1;
+        }
+    }
+
     RootParameterBinding& b = rs.bindings[root_param_index];
     b.bound = true;
     b.heap_handle = heap_handle;
     b.base_descriptor = base_descriptor;
     b.num_descriptors = num_descriptors;
     b.heap_generation = heap.write_generation;
-    b.table_gpu_handle = gpu_start + static_cast<uint64_t>(base_descriptor) * heap.increment;
+    b.window_pinned = heap.mirror != nullptr;
+    b.table_gpu_handle =
+        gpu_start + static_cast<uint64_t>(host_base_descriptor) * heap.increment;
     dev.root_binding_stats.TablesBound += 1;
     return 0;
 }
@@ -9225,8 +9552,19 @@ static uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
                     if (!ResolveHeapGpuStart(heap, gpu_start)) {
                         continue;
                     }
+                    // F9: a mirrored window is wherever the pool placed it, so
+                    // the run it is named by is read back rather than assumed
+                    // to start at the console index.
+                    uint32_t host_base_descriptor = b.base_descriptor;
+                    if (heap.mirror) {
+                        const uint32_t mapped = heap.mirror->HostSlot(b.base_descriptor);
+                        if (mapped == blackwall::gpu::kInvalidDescriptorSlot) {
+                            continue;  // the run is gone; the table cannot be named
+                        }
+                        host_base_descriptor = mapped;
+                    }
                     b.table_gpu_handle =
-                        gpu_start + static_cast<uint64_t>(b.base_descriptor) * heap.increment;
+                        gpu_start + static_cast<uint64_t>(host_base_descriptor) * heap.increment;
                     b.heap_generation = heap.write_generation;
                     b.stale_resyncs += 1u;
                     dev.root_binding_stats.TablesResynced += 1;
@@ -9415,7 +9753,13 @@ int32_t D3D12XboxCreateDescriptorHeap(
         }
         D3D12_DESCRIPTOR_HEAP_DESC hdesc{};
         hdesc.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(desc->Type);
-        hdesc.NumDescriptors = desc->NumDescriptors;
+        // F9: a console heap above the host's own limit is made at the limit and
+        // served through a mirror, so the host is never asked for a heap it
+        // cannot make and the console's slot count stays what the title asked.
+        const bool mirrored = HeapNeedsMirror(*desc);
+        const uint32_t host_descriptors =
+            mirrored ? ShimHostDescriptorLimit() : desc->NumDescriptors;
+        hdesc.NumDescriptors = host_descriptors;
         hdesc.Flags = (desc->ShaderVisible &&
                        (desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
                         desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER))
@@ -9435,6 +9779,10 @@ int32_t D3D12XboxCreateDescriptorHeap(
                                   ? static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(desc->Type)
                                   : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         entry->increment = native_dev->GetDescriptorHandleIncrementSize(inc_type);
+        if (mirrored) {
+            entry->mirror = std::make_unique<blackwall::gpu::DescriptorMirror>(
+                desc->NumDescriptors, host_descriptors);
+        }
     }
 #endif
     if (entry->increment == 0) {
@@ -9615,6 +9963,43 @@ static bool LookupResourceRange(D3D12XsDeviceState& dev,
     return false;
 }
 
+#if defined(_WIN32)
+// F9: the host slots the mirror recycled, cleared before anything new is written
+// into them. A recycled descriptor must not keep a view of a resource that may
+// already be gone, so it is replaced with a null one: a constant-buffer view of
+// no bytes for a view heap, and a point sampler for a sampler heap. The slot the
+// caller is about to write is skipped, because the write that follows replaces
+// it whole.
+static void ClearRecycledDescriptorSlots(ID3D12Device* native_dev,
+                                         DescriptorHeapEntry& heap,
+                                         uint32_t except_slot) {
+    if (!heap.mirror || !heap.native || !native_dev) return;
+    const std::vector<uint32_t> clears = heap.mirror->TakeClears();
+    if (clears.empty()) return;
+    const D3D12_CPU_DESCRIPTOR_HANDLE start = heap.native->GetCPUDescriptorHandleForHeapStart();
+    for (uint32_t host_slot : clears) {
+        if (host_slot == except_slot) continue;
+        D3D12_CPU_DESCRIPTOR_HANDLE handle = start;
+        handle.ptr += static_cast<SIZE_T>(host_slot) * heap.increment;
+        if (heap.desc.Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+            D3D12_SAMPLER_DESC d{};
+            d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+            d.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            d.MaxLOD = 0.0f;
+            native_dev->CreateSampler(&d, handle);
+        } else {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
+            d.BufferLocation = 0;
+            d.SizeInBytes = 0;
+            native_dev->CreateConstantBufferView(&d, handle);
+        }
+    }
+}
+#endif
+
 // Writes one console view into `heap` at `entry`. `inputs` and `plan` are what
 // the caller already held the descriptor to (PlanConsoleView), so a value the
 // host would refuse cannot reach it from here. `resource` is the host resource
@@ -9640,8 +10025,24 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
     if (!native_dev) {
         return -3;
     }
+    // F9: a mirrored heap places the console slot wherever the pool has room
+    // for it, so the slot the view is written at is the mirror's answer and not
+    // the console index. A heap without a mirror keeps the direct index.
+    uint32_t host_entry = entry;
+    if (heap.mirror) {
+        const auto target = heap.mirror->BeginWrite(entry);
+        if (target.host_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+            // The pool had no unpinned slot to recycle: the write is refused
+            // rather than written over a window a binding still names.
+            return -4;
+        }
+        host_entry = target.host_slot;
+        // Whatever the pool recycled is cleared before this slot is written, so
+        // no recycled descriptor keeps a view of a resource that may be gone.
+        ClearRecycledDescriptorSlots(native_dev, heap, host_entry);
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE handle = heap.native->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr += static_cast<SIZE_T>(entry) * heap.increment;
+    handle.ptr += static_cast<SIZE_T>(host_entry) * heap.increment;
     auto* const view_resource = static_cast<ID3D12Resource*>(resource);
 
     switch (decoded.kind) {
@@ -9687,6 +10088,7 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
         default:
             return -1;
     }
+    if (heap.mirror) heap.mirror->CommitWrite(entry);
     heap.write_generation += 1;
     return 0;
 #else
@@ -9942,8 +10344,16 @@ int32_t D3D12XboxWriteConsoleSampler(
     if (dev.use_vulkan || !heap.native) {
         return -3;
     }
+    uint32_t host_entry = descriptor_index;
+    if (heap.mirror) {
+        const auto target = heap.mirror->BeginWrite(descriptor_index);
+        if (target.host_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+            return -4;
+        }
+        host_entry = target.host_slot;
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE handle = heap.native->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr += static_cast<SIZE_T>(descriptor_index) * heap.increment;
+    handle.ptr += static_cast<SIZE_T>(host_entry) * heap.increment;
 
     D3D12_SAMPLER_DESC d{};
     d.Filter = static_cast<D3D12_FILTER>(decoded.filter);
@@ -9962,7 +10372,9 @@ int32_t D3D12XboxWriteConsoleSampler(
     if (!native_dev) {
         return -3;
     }
+    if (heap.mirror) ClearRecycledDescriptorSlots(native_dev, heap, host_entry);
     native_dev->CreateSampler(&d, handle);
+    if (heap.mirror) heap.mirror->CommitWrite(descriptor_index);
     // A sampler table bound from this heap is re-resolved before the next draw.
     heap.write_generation += 1;
     return 0;
@@ -10096,6 +10508,19 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         if (entry->native) {
             // The library answered it: nothing was compiled, so there are no bytes
             // to hold against the ceiling.
+        } else if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
+            // F9: the compile goes to the pool and is waited for once, for at
+            // most the configured time; one the wait did not cover is built here
+            // rather than waited for again. The N7 ceiling is not combined with
+            // this path, because a compile that may be refused has to be the
+            // caller's own.
+            LoadPipelineJournalFor(dev.pipeline_cache_directory);
+            hr = CompileGraphicsPipelineWithPool(native_dev, pso_desc, library_digest,
+                                                 &entry->native);
+            if (FAILED(hr) || !entry->native) {
+                entry->native = nullptr;
+                return static_cast<int32_t>(hr != S_OK ? hr : E_FAIL);
+            }
         } else if (ShaderHeapCeilingArmed()) {
             const std::uint64_t shader_bytes =
                 static_cast<std::uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
@@ -10123,6 +10548,12 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
                 ++dev.library_pso_stores;
             }
         }
+        // F9: the state is recorded in the run's pipeline book, with the console
+        // shader blobs it was built from, so the offline warm-up can translate
+        // them without this title.
+        RecordGraphicsPipelineInBook(ShimPipelineBookDirectory(), library_digest, vs_in, ps_in,
+                                     vs_tr, ps_tr, rtv_fmt, pso_desc.SampleDesc.Count,
+                                     rs_it->second->blob_digest);
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
     }
