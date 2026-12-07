@@ -415,6 +415,18 @@ bool XSystemIsHandleValid(void* handle) {
     return IsRegisteredHandle(handle) || xgr::IsTaskQueueHandle(handle);
 }
 
+void* XSystemGetProcessHandle() {
+#if defined(_WIN32)
+    return static_cast<void*>(GetCurrentProcess());
+#else
+    return nullptr;
+#endif
+}
+
+uint32_t XSystemGetConsoleType() {
+    return XSystemGetDeviceType();
+}
+
 // ===========================================================================
 // XUser.h
 // ===========================================================================
@@ -1163,6 +1175,66 @@ XGameResult XGameSaveEnumerateContainerInfo(
     return XGR_S_OK;
 }
 
+XGameResult XGameSaveEnumerateContainerInfoByName(
+    XGameSaveProviderHandle provider,
+    const char* containerNamePrefix,
+    void* context,
+    XGameSaveContainerInfoCallback* callback) {
+    if (!provider || !callback) {
+        return XGR_E_INVALIDARG;
+    }
+    const std::string prefix = containerNamePrefix ? containerNamePrefix : "";
+    struct FilterCtx {
+        const std::string* prefix;
+        void* user_context;
+        XGameSaveContainerInfoCallback* user_callback;
+    } filter_ctx{&prefix, context, callback};
+    return XGameSaveEnumerateContainerInfo(
+        provider,
+        &filter_ctx,
+        [](const XGameSaveContainerInfo* info, void* ctx) -> bool {
+            auto* f = static_cast<FilterCtx*>(ctx);
+            if (!f->prefix->empty()) {
+                if (!info->name || std::strncmp(info->name, f->prefix->c_str(), f->prefix->size()) != 0) {
+                    return true;
+                }
+            }
+            return f->user_callback(info, f->user_context);
+        });
+}
+
+XGameResult XGameSaveGetContainerInfo(
+    XGameSaveProviderHandle provider,
+    const char* containerName,
+    void* context,
+    XGameSaveContainerInfoCallback* callback) {
+    if (!provider || !containerName || !*containerName || !callback) {
+        return XGR_E_INVALIDARG;
+    }
+    struct ExactCtx {
+        const char* target;
+        void* user_context;
+        XGameSaveContainerInfoCallback* user_callback;
+        bool found = false;
+    } exact_ctx{containerName, context, callback, false};
+    const XGameResult hr = XGameSaveEnumerateContainerInfo(
+        provider,
+        &exact_ctx,
+        [](const XGameSaveContainerInfo* info, void* ctx) -> bool {
+            auto* e = static_cast<ExactCtx*>(ctx);
+            if (info->name && std::strcmp(info->name, e->target) == 0) {
+                e->found = true;
+                e->user_callback(info, e->user_context);
+                return false;
+            }
+            return true;
+        });
+    if (hr != XGR_S_OK) {
+        return hr;
+    }
+    return exact_ctx.found ? XGR_S_OK : XGR_E_GS_CONTAINER_NOT_IN_SYNC;
+}
+
 XGameResult XGameSaveCreateUpdate(
     XGameSaveContainerHandle container,
     const char* displayName,
@@ -1485,6 +1557,34 @@ XGameResult XGameSaveEnumerateBlobInfo(
         }
     }
     return XGR_S_OK;
+}
+
+XGameResult XGameSaveEnumerateBlobInfoByName(
+    XGameSaveContainerHandle container,
+    const char* blobNamePrefix,
+    void* context,
+    XGameSaveBlobInfoCallback* callback) {
+    if (!container || !callback) {
+        return XGR_E_INVALIDARG;
+    }
+    const std::string prefix = blobNamePrefix ? blobNamePrefix : "";
+    struct FilterCtx {
+        const std::string* prefix;
+        void* user_context;
+        XGameSaveBlobInfoCallback* user_callback;
+    } filter_ctx{&prefix, context, callback};
+    return XGameSaveEnumerateBlobInfo(
+        container,
+        &filter_ctx,
+        [](const XGameSaveBlobInfo* info, void* ctx) -> bool {
+            auto* f = static_cast<FilterCtx*>(ctx);
+            if (!f->prefix->empty()) {
+                if (!info->name || std::strncmp(info->name, f->prefix->c_str(), f->prefix->size()) != 0) {
+                    return true;
+                }
+            }
+            return f->user_callback(info, f->user_context);
+        });
 }
 
 // ===========================================================================
@@ -2149,6 +2249,30 @@ int32_t XMemTransferMemory(uint32_t dwKind, size_t dwSize) {
 
 int32_t XMemIsToolsMemAvailable(void) {
     return 0;  // Retail console has no tools memory
+}
+
+int32_t XMemUnmapPhysicalPages(void* lpVirtualAddress, size_t numberOfPages) {
+    (void)numberOfPages;
+    if (!lpVirtualAddress) {
+        return 0;
+    }
+#if defined(_WIN32)
+    return VirtualFree(lpVirtualAddress, 0, MEM_RELEASE) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+size_t XMemGetPageSize(uint64_t dwXMemFlags) {
+    constexpr uint64_t kXMem64KPages = 0x20000000ULL;
+    constexpr uint64_t kXMem4MPages  = 0x40000000ULL;
+    if ((dwXMemFlags & kXMem4MPages) != 0) {
+        return 4u * 1024u * 1024u;
+    }
+    if ((dwXMemFlags & kXMem64KPages) != 0) {
+        return 64u * 1024u;
+    }
+    return 4096u;
 }
 
 uint32_t XThreadGetCurrentThreadId(void) {
