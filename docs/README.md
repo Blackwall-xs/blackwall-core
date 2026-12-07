@@ -1,6 +1,6 @@
 # Blackwall Documentation
 
-Central index for Blackwall's technical documentation (`Blackwall-6/blackwall-core`, GPL-3.0-or-later).
+Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-core`, GPL-3.0-or-later).
 
 | Document | Audience | Contents |
 | :--- | :--- | :--- |
@@ -21,5 +21,5 @@ Central index for Blackwall's technical documentation (`Blackwall-6/blackwall-co
 Repository gates run with `python tools/check_gates.py` (`G1` hygiene, `G2` docs,
 `G3` scripts); CI runs the same script on every push and pull request.
 
-Planning, ADRs, reverse-engineering studies, and private test-title logs live in `Blackwall-6/blackwall-plan-tasks`. The core language decision is ADR 0001
+Planning, ADRs, reverse-engineering studies, and private test-title logs live in `Blackwall-xs/blackwall-plan-tasks`. The core language decision is ADR 0001
 (`docs/adr/0001-cplusplus-core-language.md` there): C++20/CMake, GPL-3.0-or-later.

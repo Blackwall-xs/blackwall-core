@@ -1,6 +1,6 @@
 # Contributing to Blackwall
 
-This repository follows the **Blackwall-6** organization workflow so all
+This repository follows the **Blackwall-xs** organization workflow so all
 maintainers and contributors can work in parallel without breaking `main` or
 creating avoidable merge conflicts.
 
@@ -28,7 +28,7 @@ creating avoidable merge conflicts.
    starts from a claimed GitHub issue (`ready` label, unassigned) — claim it
    first by assigning yourself and switching `ready` -> `in-progress`:
    ```sh
-   gh issue edit <number> --repo Blackwall-6/blackwall-core --add-assignee <you> --remove-label ready --add-label in-progress
+   gh issue edit <number> --repo Blackwall-xs/blackwall-core --add-assignee <you> --remove-label ready --add-label in-progress
    ```
    Every PR must link its issue in `## Task` (`Closes #<number>`, or `no task`
    only for trivial Class A doc fixes).
@@ -62,15 +62,15 @@ referenced:
 
 | Repository | Purpose |
 | :--- | :--- |
-| `Blackwall-6/blackwall-core` | This repository: the runner core, HLE shims, tests and CI. |
-| `Blackwall-6/blackwall-plan-tasks` | Planning, ADRs, reverse-engineering studies and task breakdowns. |
-| `Blackwall-6/blackwall-site` | The public project site. |
+| `Blackwall-xs/blackwall-core` | This repository: the runner core, HLE shims, tests and CI. |
+| `Blackwall-xs/blackwall-plan-tasks` | Planning, ADRs, reverse-engineering studies and task breakdowns. |
+| `Blackwall-xs/blackwall-site` | The public project site. |
 
-`Blackwall-6/blackwall-core` is **private and entered by invitation**: you are
+`Blackwall-xs/blackwall-core` is **private and entered by invitation**: you are
 reading it because a maintainer invited you, so there is no public issue tracker
 and no anonymous contribution path. Anything that is not a code change in this
 repository — a study, an ADR, a planning decision — belongs in
-`Blackwall-6/blackwall-plan-tasks`.
+`Blackwall-xs/blackwall-plan-tasks`.
 
 Work is claimed, never assigned silently: pick an issue in this repository that
 is labelled `ready` and unassigned, assign yourself and move the label to
@@ -136,7 +136,7 @@ read under this rule only. The full statement is in
 
 ## 5. Branch Naming Convention
 
-Follow the Blackwall-6 prefix table:
+Follow the Blackwall-xs prefix table:
 
 | Prefix | Purpose | Example |
 | :--- | :--- | :--- |

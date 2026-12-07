@@ -51,7 +51,7 @@ _Regenerate with `python tools/generate_status.py --build-dir <build tree>` afte
   run is what you build from your own checkout.
 - **Blackwall is a title runner, not an emulator.** The project-level decision
   is recorded in the plan repo as ADR 0003
-  (`Blackwall-6/blackwall-plan-tasks/docs/adr/0003-native-runner-no-published-build.md`).
+  (`Blackwall-xs/blackwall-plan-tasks/docs/adr/0003-native-runner-no-published-build.md`).
 
 ## Requirements
 
@@ -102,9 +102,9 @@ GitHub account a maintainer has invited.
    **Desktop development with C++** workload. That workload provides the x64 MSVC
    compiler and the Windows SDK, and its **C++ CMake tools for Windows** component
    provides the `cmake` and `ninja` that the developer shell uses.
-2. **Clone the repository.** `gh repo clone Blackwall-6/blackwall-core` if the
+2. **Clone the repository.** `gh repo clone Blackwall-xs/blackwall-core` if the
    GitHub CLI is authenticated, otherwise
-   `git clone https://github.com/Blackwall-6/blackwall-core.git`.
+   `git clone https://github.com/Blackwall-xs/blackwall-core.git`.
 3. **Open a shell that already has the compiler.** Either start **x64 Native Tools
    Command Prompt for VS 2022** from the Start menu, or locate `vcvars64.bat` with
    `vswhere` and call it from `cmd` — never hardcode an installation path:
@@ -166,11 +166,11 @@ GitHub account a maintainer has invited.
 * **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` (full rANS entropy decoder) and `Bink2` (full Bink 2.2 DCT/wavelet bitstream) are partial. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline shim implementations—there is no live Xbox Live connectivity, and retail XVD decryption requires caller-supplied keys (no retail key acquisition).
 * **Child-process boot:** Without `--in-process`, Blackwall sets the shim directory ahead of `System32`, but any DLL placed directly beside the guest executable still takes loader precedence.
 
-See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-6/blackwall-plan-tasks`.
+See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-xs/blackwall-plan-tasks`.
 
 **Language and licence.** The core is C++20/CMake under GPL-3.0-or-later, per
 ADR 0001 of the plan repository
-(`docs/adr/0001-cplusplus-core-language.md` in `Blackwall-6/blackwall-plan-tasks`):
+(`docs/adr/0001-cplusplus-core-language.md` in `Blackwall-xs/blackwall-plan-tasks`):
 C++, adapted from ScarlettX, with any per-component exception carrying a
 measurement. [`LICENSE`](LICENSE) holds the GPL-3.0 text, and every source file
 in the tree (`src/`, `include/`, `tests/`, `tools/`) carries an
