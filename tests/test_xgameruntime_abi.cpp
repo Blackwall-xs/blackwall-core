@@ -878,6 +878,69 @@ int main() {
     XWinRTUninitialize();
   }
 
+  // F18 parity tail tests
+  {
+    CHECK(!XTaskQueueIsTerminated(tp_q));
+    XTaskQueueHandle term_q = nullptr;
+    CHECK(XTaskQueueCreate(XTaskQueueDispatchMode_Manual, XTaskQueueDispatchMode_Manual, &term_q) == XGR_S_OK);
+    CHECK(!XTaskQueueIsTerminated(term_q));
+    CHECK(XTaskQueueTerminate(term_q, true, nullptr, nullptr) == XGR_S_OK);
+    CHECK(XTaskQueueIsTerminated(term_q));
+    XTaskQueueCloseHandle(term_q);
+
+    CHECK(XSystemGetProcessHandle() != nullptr);
+    CHECK(XSystemGetConsoleType() == XSystemGetDeviceType());
+
+    CHECK(XMemGetPageSize(0) == 4096u);
+    CHECK(XMemGetPageSize(0x20000000ULL) == 65536u);
+    CHECK(XMemGetPageSize(0x40000000ULL) == 4u * 1024u * 1024u);
+    CHECK(XMemUnmapPhysicalPages(nullptr, 0) == 0);
+
+    XGameSaveProviderHandle gs_p = nullptr;
+    CHECK(XGameSaveInitializeProvider(user, "00000000-0000-0000-0000-000000000000", false, &gs_p) == XGR_S_OK);
+    XGameSaveContainerHandle gs_c = nullptr;
+    CHECK(XGameSaveCreateContainer(gs_p, "f18_tail", &gs_c) == XGR_S_OK);
+    XGameSaveUpdateHandle gs_u = nullptr;
+    CHECK(XGameSaveCreateUpdate(gs_c, "f18_tail", &gs_u) == XGR_S_OK);
+    const uint8_t payload[4] = {1, 2, 3, 4};
+    CHECK(XGameSaveSubmitBlobWrite(gs_u, "alpha_blob", payload, sizeof(payload)) == XGR_S_OK);
+    CHECK(XGameSaveSubmitBlobWrite(gs_u, "beta_blob", payload, sizeof(payload)) == XGR_S_OK);
+    CHECK(XGameSaveSubmitUpdate(gs_u) == XGR_S_OK);
+    XGameSaveCloseUpdate(gs_u);
+
+    int c_hits = 0;
+    CHECK(XGameSaveEnumerateContainerInfoByName(
+              gs_p, "f18_", &c_hits,
+              [](const XGameSaveContainerInfo*, void* ctx) -> bool {
+                ++(*static_cast<int*>(ctx));
+                return true;
+              }) == XGR_S_OK);
+    CHECK(c_hits >= 1);
+
+    int exact_hits = 0;
+    CHECK(XGameSaveGetContainerInfo(
+              gs_p, "f18_tail", &exact_hits,
+              [](const XGameSaveContainerInfo* info, void* ctx) -> bool {
+                if (std::strcmp(info->name, "f18_tail") == 0) {
+                  ++(*static_cast<int*>(ctx));
+                }
+                return true;
+              }) == XGR_S_OK);
+    CHECK(exact_hits == 1);
+
+    int b_hits = 0;
+    CHECK(XGameSaveEnumerateBlobInfoByName(
+              gs_c, "alpha_", &b_hits,
+              [](const XGameSaveBlobInfo*, void* ctx) -> bool {
+                ++(*static_cast<int*>(ctx));
+                return true;
+              }) == XGR_S_OK);
+    CHECK(b_hits == 1);
+
+    XGameSaveCloseContainer(gs_c);
+    XGameSaveCloseProvider(gs_p);
+  }
+
   // Cleanup
   XUserCloseHandle(user);
   XTaskQueueTerminate(tp_q, true, nullptr, nullptr);

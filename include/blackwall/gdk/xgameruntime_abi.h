@@ -136,6 +136,7 @@ BLACKWALL_XGR_API XGameResult XTaskQueueTerminate(
     bool wait,
     void* callbackContext,
     XTaskQueueTerminatedCallback* callback);
+BLACKWALL_XGR_API bool XTaskQueueIsTerminated(XTaskQueueHandle queue);
 // Returns false (and a null handle) when the process queue was set to null.
 // On success the caller owns the returned handle and must close it.
 BLACKWALL_XGR_API bool XTaskQueueGetCurrentProcessTaskQueue(
@@ -265,6 +266,8 @@ BLACKWALL_XGR_API XGameResult XSystemGetXboxLiveSandboxId(
     char* sandboxId,
     size_t* sandboxIdUsed);
 BLACKWALL_XGR_API bool XSystemIsHandleValid(void* handle);
+BLACKWALL_XGR_API void* XSystemGetProcessHandle();
+BLACKWALL_XGR_API uint32_t XSystemGetConsoleType();
 
 // ---------------------------------------------------------------------------
 // XUser.h
@@ -563,6 +566,16 @@ BLACKWALL_XGR_API XGameResult XGameSaveEnumerateContainerInfo(
     XGameSaveProviderHandle provider,
     void* context,
     XGameSaveContainerInfoCallback* callback);
+BLACKWALL_XGR_API XGameResult XGameSaveEnumerateContainerInfoByName(
+    XGameSaveProviderHandle provider,
+    const char* containerNamePrefix,
+    void* context,
+    XGameSaveContainerInfoCallback* callback);
+BLACKWALL_XGR_API XGameResult XGameSaveGetContainerInfo(
+    XGameSaveProviderHandle provider,
+    const char* containerName,
+    void* context,
+    XGameSaveContainerInfoCallback* callback);
 BLACKWALL_XGR_API XGameResult XGameSaveCreateUpdate(
     XGameSaveContainerHandle container,
     const char* displayName,
@@ -600,6 +613,11 @@ BLACKWALL_XGR_API XGameResult XGameSaveReadBlobDataResult(
     uint32_t* countOfBlobs);
 BLACKWALL_XGR_API XGameResult XGameSaveEnumerateBlobInfo(
     XGameSaveContainerHandle container,
+    void* context,
+    XGameSaveBlobInfoCallback* callback);
+BLACKWALL_XGR_API XGameResult XGameSaveEnumerateBlobInfoByName(
+    XGameSaveContainerHandle container,
+    const char* blobNamePrefix,
     void* context,
     XGameSaveBlobInfoCallback* callback);
 
@@ -754,6 +772,8 @@ BLACKWALL_XGR_API int32_t XMemTransferMemory(
     uint32_t dwKind,
     size_t dwSize);
 BLACKWALL_XGR_API int32_t XMemIsToolsMemAvailable(void);
+BLACKWALL_XGR_API int32_t XMemUnmapPhysicalPages(void* lpVirtualAddress, size_t numberOfPages);
+BLACKWALL_XGR_API size_t XMemGetPageSize(uint64_t dwXMemFlags);
 
 BLACKWALL_XGR_API uint32_t XThreadGetCurrentThreadId(void);
 
