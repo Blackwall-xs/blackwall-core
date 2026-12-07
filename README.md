@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `79.4%` (749 of 943 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `443` · **Tests:** `64/64` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `79.9%` (753 of 943 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `476` · **Tests:** `64/64` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -23,6 +23,7 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, offline XBL3.0 tokens/signatures, privileges, UI/deferrals |
 | **XGameSave (persistent)** | `xgameruntime` | `30 of 30` | `100%` | 30 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
 | **XMem, Physical Pages & Threading** | `xgameruntime` | `28 of 28` | `100%` | 28 exports (xgameruntime + xmem.dll); hooks, MEM_GRAPHICS, 64 KB/4 MB physical-virtual aliasing, 64 KiB physical page table & scatter map, VirtualQuery, WorkingSet, TransferMemory |
+| **DXR / XboxBvhBuilder** | `Graphics` | `24 of 24` | `100%` | 8 C + 16 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query, GPU-resident batched builds, serialized BVH rehydration, software BVH fallback, GPU-side clamp_ib/copy_vb sanitization for geometry the CPU cannot read, and a live BLAS/TLAS build-copy-rehydrate walk |
 | **XSystem, Lifecycle & QueryApiImpl** | `xgameruntime` | `24 of 24` | `100%` | 24 exports (incl. InitializeApiImplEx2 & app-state notifications) + 14 QueryApiImpl runtime areas (XAsync, XNetworking, XGame, XSystem, XUser, XGameSave, XPackage, XStore, XGameUI, XPersistentLocalStorage, XDisplay, XSpeech) |
 | **XTaskQueue & XAsync** | `xgameruntime` | `24 of 24` | `100%` | 16 XTaskQueue + 8 XAsync exports (manual/threadpool/delayed/monitors/cancel) |
 | **Input (GameInput)** | `Input` | `21 of 21` | `100%` | 21 exports; virtual Xbox Series controller & keyboard, raw HID DualShock 4/DualSense reports (USB & Bluetooth), a configurable keyboard + mouse to gamepad map, reading history (Current/Next/Previous), state injection, XInput controller & rumble forwarding |
@@ -30,13 +31,12 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **PE64 Loader, Auto-Stubs & Zen 2 VEH** | `Core` | `7 of 7` | `100%` | PE32+ mapping, DIR64/HIGHLOW relocs, guest TLS, named/ordinal IAT, API-sets, x64 auto-stubs, Zen 2 VEH handling for the instructions Intel CPUs lack (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ) |
 | **XVC/XVD Content Decryption** | `Storage` | `4 of 4` | `100%` | 4 of 4 in-scope items: AES-128-CBC 4 KB page decryption, SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification and XVD header parsing; retail key/licence acquisition is out of scope per ADR 0003 and is not part of the denominator |
 | **DirectStorage & XVD** | `Storage` | `24 of 28` | `86%` | 23 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), multi-lane rANS BCPack (BC1-BC7) & SXCR (no byte-exact real BCPack stream is checked in yet) |
-| **DXR / XboxBvhBuilder** | `Graphics` | `20 of 24` | `83%` | 8 C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query, software BVH fallback, GPU-side clamp_ib/copy_vb sanitization for geometry the CPU cannot read, and a live BLAS/TLAS build-copy-rehydrate walk |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `24 of 36` | `67%` | 14 Bink2Scarlett + 10 FidelityFX exports; KB2 B2BS 8x8 IDCT + Haar wavelet video decoding, CPU+GPU D3D12 compute FSR EASU+RCAS (FSR 2/3 temporal remain) |
 | **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `294 of 468` | `63%` | Stages 1-5B + Batches 1A-1G + stages B3-B6 (9 of 10 tracker stages landed): XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1/PSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 294 of the 468 GFX10 opcodes the tracker counts (batch list in `docs/TIER3_PROGRESS.md`) |
 
 > **Out of scope (ADR 0003, not counted in coverage):** retail XVC/XVD key and licence acquisition, and live Xbox Live sign-in, matchmaking and WinRT activation factories. The runner decrypts content for keys the caller already holds and answers XSAPI offline; nothing here acquires a retail key or opens a live service session.
 
-> - **Live Xbox Services (XSAPI / WinRT)** — live Xbox Live sign-in, matchmaking and WinRT activation factories (whole subsystem, not counted)
+> - **Live Xbox Services (XSAPI / WinRT)** — live Xbox Live sign-in and matchmaking (whole subsystem, not counted)
 > - **XVC/XVD Content Decryption** — retail XVC/XVD key and licence acquisition
 
 > **Tier 3 In Progress:** Full RDNA2 opcode coverage (294 of the 468 GFX10 opcodes the tracker counts), byte-exact BCPack and Bink 2.2 vectors, broader AAA d3d12_xs slots, and the first verified Gen9 title boot-to-frame. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.
