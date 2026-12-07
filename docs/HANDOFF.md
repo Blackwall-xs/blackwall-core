@@ -5,8 +5,10 @@ Updated: 2026-12-07
 > **Snapshot, not live state.** The commit, PR numbers and percentages below
 > are what the tree looked like at this update. Check `origin/main`, its CI run
 > and [`../README.md`](../README.md) for the current state before relying on
-> any of them. CTest baseline: **64/64** on `origin/main` `1045832` (the
-> `build-and-test` job of that commit's CI run).
+> any of them. CTest baseline: **83/83** on this branch's merge of `origin/main`
+> `373b591` (Release MSVC + Ninja, `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, measured
+> 2026-12-07); `origin/main` alone reported **64/64** on `1045832` before the
+> stage targets this branch carries landed.
 >
 > **Nothing here is a claim that a title runs.** No commercial title boots,
 > draws and stays playable on this runner today and no build is published —
@@ -64,7 +66,7 @@ python tools/generate_status.py --check   :: gate G4: artifacts must match a fre
   * **RDNA2 `XS2` → DXIL Lifter:** **294** of the **468** GFX10 opcodes the tracker counts, adding SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, `_f64` forms, `scratch_*` spill, mesh `ms_6_5`, the `_i64`/`_u64` tail and division sequence, `dxil::BitcodeModule::Optimize()`, control-flow structuring, DPP/Wave64 lanes and SM 6.6 waterfall heaps.
   * **GPU Coherence & Descriptors (`src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`):** `MEM_WRITE_WATCH` dirty-page tracking (`kMemWriteWatch = 0x00200000`), `ShadowBuffers` with per-draw and tiled sync, CPU `CmdListExecuteIndirect` clamping (slot 60), the GPU compute clamp, and 32/64-byte console descriptor/sampler heap translation.
   * **`XboxBvhBuilder` Hardware DXR (`src/shims/xbox_bvh_builder_shim.cpp`):** Wired `Build*`, `Copy*`, `Rehydrate*`, CPU index clamping, NaN sanitization, TLAS VA remapping to `ID3D12Device5`, GPU-side `clamp_ib`/`copy_vb` for geometry the CPU cannot read, batched builds sharing one submission, and a serialized structure rehydrated from its own bytes.
-  * **`BCPack` Full rANS Decoder (`src/io/bcpack.cpp`, `src/io/bcpack_rans.cpp`, `src/shims/dstorage_shim.cpp`):** Cycle-accurate multi-lane rANS + BC1–BC7 block reconstruction.
+  * **`BCPack` Full rANS Decoder (`src/io/bcpack.cpp`, `src/io/bcpack_rans.cpp`, `src/io/streaming_pagefault.cpp`, `src/shims/dstorage_shim.cpp`):** Cycle-accurate multi-lane rANS + BC1–BC7 block reconstruction, pinned by byte-exact BC1–BC7 vectors generated in `test_bcpack_rans_vectors` and checked through `DStorageDecompressBcPack` / `DStorageDecompressBuffer`; demand-paged XVD streaming with a resident page budget, read-ahead and deterministic page-fault counters (`test_dstorage_streaming_pagefault`), plus the four remaining DirectStorage exports (`DStorageGetConfiguration`, `DStorageGetStats`, `DStorageSetStreamingConfiguration`, `DStorageGetPageFaultStats`).
   * **Host HLE (`src/runtime/hle_api.cpp`):** 75 Win32/CRT VFS, offline Winsock/WinHTTP, OEM Registry (`ConsoleMode`), and RPC UUID hooks.
   * **`VulkanBackend` (`src/gpu/vulkan_backend.cpp`, `src/gpu/vulkan_translate.cpp`):** Fixed ABI structs/extensions/dynamic rendering, live buffer/descriptor/barrier submission, live SPIR-V graphics and compute pipelines read back, and a Win32 swapchain acquired and presented.
   * CTest baseline **64/64** (`test_tier12_parity`, `test_tier3_runtime`, `test_vulkan_backend`, `test_shader_pipeline`, `test_rdna2_*`, `test_d3d12_*`, `test_bench_*`, etc.).

@@ -87,9 +87,44 @@ struct DSTORAGE_ERROR_RECORD {
     char FailedRequestName[64];
 };
 
+// What a factory's queues have moved.
+struct DSTORAGE_STATS {
+    // The source bytes of the requests that completed.
+    uint64_t BytesRead;
+    // The requests that completed, and those that failed.
+    uint64_t RequestsCompleted;
+    uint64_t RequestsFailed;
+    // The queues of the factory that still hold submitted work.
+    uint32_t BusyQueues;
+    uint32_t Reserved;
+};
+
+// The streaming budget of a factory: how many of a stream's 4 KiB pages stay
+// resident and how many pages a fault reads ahead.
+struct DSTORAGE_STREAMING_CONFIG {
+    uint32_t ResidentPages;
+    uint32_t ReadaheadPages;
+    uint32_t Reserved[2];
+};
+
+// The demand-paged counters a factory's XVD-backed streams report.
+struct DSTORAGE_PAGEFAULT_STATS {
+    uint64_t Requests;
+    uint64_t PagesRequested;
+    uint64_t PageFaults;
+    uint64_t ResidentHits;
+    uint64_t ReadaheadPages;
+    uint64_t Evictions;
+    uint64_t BytesFaulted;
+    uint64_t ResidentPages;
+    uint64_t PeakResidentPages;
+};
+
 typedef void (*DSTORAGE_SIGNAL_CALLBACK)(uint64_t value, void* context);
 
 BLACKWALL_DSTORAGE_API int32_t DStorageSetConfiguration(const DSTORAGE_CONFIGURATION* config);
+// Reads back the configuration the shim is running with.
+BLACKWALL_DSTORAGE_API int32_t DStorageGetConfiguration(DSTORAGE_CONFIGURATION* out_config);
 BLACKWALL_DSTORAGE_API int32_t DStorageGetFactory(uint64_t* out_factory);
 BLACKWALL_DSTORAGE_API int32_t DStorageDestroyFactory(uint64_t factory);
 
@@ -103,6 +138,22 @@ BLACKWALL_DSTORAGE_API int32_t DStorageOpenXvdFile(
     uint64_t* out_file);
 BLACKWALL_DSTORAGE_API int32_t DStorageCloseFile(uint64_t file);
 BLACKWALL_DSTORAGE_API int32_t DStorageGetFileSize(uint64_t file, uint64_t* out_size);
+
+// The streaming budget of the XVD-backed streams a factory opens.  A smaller
+// budget evicts the least recently used pages of the streams already open; a
+// read-ahead of zero faults in only the pages a request names.
+BLACKWALL_DSTORAGE_API int32_t DStorageSetStreamingConfiguration(
+    uint64_t factory,
+    const DSTORAGE_STREAMING_CONFIG* config);
+// The demand-paged counters of the factory's XVD-backed streams: the pages the
+// requests named, the ones that had to be read, the ones already resident, the
+// read-ahead and the evictions.  The counters are deterministic for a request
+// sequence.
+BLACKWALL_DSTORAGE_API int32_t DStorageGetPageFaultStats(
+    uint64_t factory,
+    DSTORAGE_PAGEFAULT_STATS* out_stats);
+// What the factory's queues have moved.
+BLACKWALL_DSTORAGE_API int32_t DStorageGetStats(uint64_t factory, DSTORAGE_STATS* out_stats);
 
 BLACKWALL_DSTORAGE_API int32_t DStorageCreateQueue(
     uint64_t factory,

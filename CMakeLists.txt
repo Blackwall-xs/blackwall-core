@@ -106,6 +106,7 @@ add_library(blackwall_core STATIC
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
     src/io/bcpack_rans.cpp
+    src/io/streaming_pagefault.cpp
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
@@ -755,6 +756,16 @@ blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
 blackwall_enable_warnings(test_frame_capture)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
+blackwall_add_test(test_dstorage_streaming_pagefault tests/test_dstorage_streaming_pagefault.cpp)
+target_link_libraries(test_dstorage_streaming_pagefault PRIVATE dstorage)
+# The byte-exact BCPack vectors: the test's clean-room rANS encoder codes the
+# synthetic records against the format's own model tables, so the test builds
+# against src/io.
+blackwall_add_test(test_bcpack_rans_vectors tests/test_bcpack_rans_vectors.cpp)
+target_link_libraries(test_bcpack_rans_vectors PRIVATE dstorage)
+target_include_directories(test_bcpack_rans_vectors PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/io
+)
 blackwall_add_test(test_xaudio2 tests/test_xaudio2.cpp)
 target_link_libraries(test_xaudio2 PRIVATE xaudio2_9)
 blackwall_add_test(test_xaudio2_guest tests/test_xaudio2_guest.cpp)
