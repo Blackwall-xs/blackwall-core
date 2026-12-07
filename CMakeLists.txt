@@ -612,6 +612,12 @@ blackwall_add_test(test_bench_workload tests/test_bench_workload.cpp)
 blackwall_enable_warnings(test_bench_workload)
 blackwall_add_test(test_bench_extended tests/test_bench_extended.cpp)
 blackwall_enable_warnings(test_bench_extended)
+if(WIN32)
+    # The present path under the D3D12 debug layer: it is D3D12, a DXGI swap chain
+    # and a window, so it is Windows-only.
+    blackwall_add_test(test_bench_present_swapchain tests/test_bench_present_swapchain.cpp)
+    blackwall_enable_warnings(test_bench_present_swapchain)
+endif()
 
 blackwall_add_test(test_scarlett_arena_e2e tests/test_scarlett_arena_e2e.cpp)
 target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
