@@ -78,6 +78,7 @@ add_library(blackwall_core STATIC
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/d3d12_backend.cpp
+    src/gpu/d3d12_core_probe.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/coherence.cpp
     src/gpu/vulkan_backend.cpp
@@ -137,6 +138,7 @@ if(WIN32)
             d3d12
             dxgi
             d3dcompiler
+            version
             ole32
             uuid
             psapi
@@ -146,6 +148,7 @@ if(WIN32)
             d3d12
             dxgi
             d3dcompiler_47
+            version
             ole32
             uuid
         )
@@ -251,9 +254,47 @@ target_compile_definitions(XCurl PRIVATE BLACKWALL_BUILDING_XCURL=1)
 # ---------------------------------------------------------------------------
 # Blackwall CLI Emulator Runner
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# D3D12 Agility SDK
+#
+# The loader reads `D3D12SDKVersion` and `D3D12SDKPath` from the application's
+# own image. Point BLACKWALL_AGILITY_SDK_DIR at a directory holding D3D12Core.dll
+# and those two exports are compiled into the runner, with the runtime copied
+# next to the executable under the path the export names. Without a directory
+# nothing is exported and the runner uses the inbox runtime, which the startup
+# capability probe states as "not announced" instead of leaving it implicit.
+# ---------------------------------------------------------------------------
+set(BLACKWALL_AGILITY_SDK_DIR "" CACHE PATH
+    "Directory holding the Agility SDK's D3D12Core.dll; when set, the runner announces it")
+set(BLACKWALL_AGILITY_SDK_VERSION "4" CACHE STRING
+    "D3D12SDKVersion to export when BLACKWALL_AGILITY_SDK_DIR is set")
+
 add_executable(blackwall src/main.cpp)
 target_link_libraries(blackwall PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall)
+if(BLACKWALL_AGILITY_SDK_DIR)
+    if(NOT EXISTS "${BLACKWALL_AGILITY_SDK_DIR}/D3D12Core.dll")
+        message(FATAL_ERROR
+            "BLACKWALL_AGILITY_SDK_DIR is set but ${BLACKWALL_AGILITY_SDK_DIR}/D3D12Core.dll does not exist")
+    endif()
+    target_sources(blackwall PRIVATE src/gpu/d3d12_agility_exports.cpp)
+    target_compile_definitions(blackwall PRIVATE
+        BLACKWALL_AGILITY_SDK
+        BLACKWALL_AGILITY_SDK_VERSION=${BLACKWALL_AGILITY_SDK_VERSION})
+    # The export names the directory `D3D12` beside the executable, so the
+    # runtime it names is copied there: the loader joins the two.
+    add_custom_command(TARGET blackwall POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:blackwall>/D3D12"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${BLACKWALL_AGILITY_SDK_DIR}/D3D12Core.dll"
+            "$<TARGET_FILE_DIR:blackwall>/D3D12/D3D12Core.dll"
+        COMMENT "Copying the announced D3D12Core.dll beside the runner")
+    message(STATUS
+        "Agility SDK announced: version ${BLACKWALL_AGILITY_SDK_VERSION} from ${BLACKWALL_AGILITY_SDK_DIR}")
+else()
+    message(STATUS "Agility SDK: not announced (no BLACKWALL_AGILITY_SDK_DIR); the inbox D3D12Core.dll is used")
+endif()
+
 add_dependencies(blackwall
     d3d12_xs
     xg_xs
@@ -504,6 +545,10 @@ target_link_libraries(test_query_api_impl PRIVATE xgameruntime)
 blackwall_add_test(test_xtaskqueue_xasync tests/test_xtaskqueue_xasync.cpp)
 target_link_libraries(test_xtaskqueue_xasync PRIVATE xgameruntime)
 blackwall_add_test(test_d3d12_warp tests/test_d3d12_warp.cpp)
+blackwall_add_test(test_d3d12_core_probe tests/test_d3d12_core_probe.cpp)
+target_include_directories(test_d3d12_core_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+blackwall_enable_warnings(test_d3d12_core_probe)
+blackwall_enable_warnings_for_source(src/gpu/d3d12_core_probe.cpp)
 blackwall_add_test(test_xg_layout tests/test_xg_layout.cpp)
 target_link_libraries(test_xg_layout PRIVATE xg_xs)
 blackwall_add_test(test_d3d12_guest_texture tests/test_d3d12_guest_texture.cpp)

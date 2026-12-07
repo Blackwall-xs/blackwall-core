@@ -1,0 +1,109 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "blackwall/core/status.h"
+
+// What the host's D3D12 runtime actually is, at the moment a device is made.
+//
+// A Gen9 title's shaders are SM 6.6, its descriptor tables are resource binding
+// tier 3 and its ray tracing is DXR 1.1. The host provides those through
+// D3D12Core.dll, which is either the inbox one the operating system ships or
+// the one the application announces with the Agility SDK's `D3D12SDKVersion`
+// and `D3D12SDKPath` exports. Which one loaded, and whether it actually has the
+// tiers the console needs, is not something a title can be left to discover one
+// failed call at a time: the probe below names the module, its file version, the
+// announced SDK version and every capability the runner asks for, and answers a
+// list of the ones that are missing with the value that was required and the one
+// that was found.
+namespace blackwall {
+
+// The version of an Agility SDK the runner can announce, read back from its own
+// image. Zero when the executable exports neither `D3D12SDKVersion` nor
+// `D3D12SDKPath`, which is the inbox-runtime path.
+struct D3D12AgilityAnnouncement {
+    bool announced = false;
+    uint32_t sdk_version = 0;
+    std::string sdk_path;  // as exported, e.g. ".\\D3D12\\"
+};
+
+// The host's D3D12 runtime and the capabilities this runner asks of it.
+struct D3D12CoreCapabilities {
+    // The D3D12Core.dll that is loaded in the process: its full path and the
+    // four parts of its file version. Empty and zero when none is loaded yet.
+    std::string core_path;
+    std::string core_version;
+    uint16_t version_major = 0;
+    uint16_t version_minor = 0;
+    uint16_t version_build = 0;
+    uint16_t version_revision = 0;
+
+    // What the runner's own executable exports.
+    D3D12AgilityAnnouncement agility;
+
+    // The device's answers, as the D3D12 feature queries state them.
+    uint32_t highest_shader_model = 0;  // D3D12_SHADER_MODEL value: 0x66 is 6.6
+    uint32_t resource_binding_tier = 0; // D3D12_RESOURCE_BINDING_TIER
+    uint32_t raytracing_tier = 0;       // D3D12_RAYTRACING_TIER: 10 is 1.0, 11 is 1.1
+    uint32_t wave_lane_min = 0;
+    uint32_t wave_lane_max = 0;
+
+    // Whether a device answered the questions above. A probe of the module
+    // alone leaves this false and the four capability fields zero.
+    bool device_queried = false;
+};
+
+// What a run needs of the host before a Gen9 title's feature set can be served.
+struct D3D12CoreRequirements {
+    uint32_t shader_model = 0x66;       // SM 6.6
+    uint32_t resource_binding_tier = 3;  // Tier 3
+    uint32_t raytracing_tier = 11;       // DXR 1.1
+    uint32_t wave_lane_min = 32;         // at least one 32-wide wave
+    // An announcement is not required for the inbox runtime to work, so the
+    // default does not demand one; a run that wants the Agility SDK says so.
+    bool require_agility_announcement = false;
+};
+
+// Reads the D3D12Core.dll loaded in this process and the runner's own
+// announcement. The module half needs no device, so it can be read before one
+// is created (which is when the announced path matters).
+Status ProbeD3D12Core(D3D12CoreCapabilities& out);
+
+// Fills the device-dependent half from a live `ID3D12Device*`, handed over as
+// `void*` so d3d12.h stays out of this header. `device` null is refused.
+Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out);
+
+// Both halves in one call: the module first, then the device over it. A device
+// that cannot be asked refuses with the status of the failed query, and the
+// fields it could not fill stay zero rather than being guessed.
+Status ProbeD3D12Capabilities(void* device, D3D12CoreCapabilities& out);
+
+// Every requirement `caps` does not meet, one line each, naming the required
+// value and the value found. An empty list is a host that meets them all.
+std::vector<std::string> MissingD3D12Capabilities(const D3D12CoreCapabilities& caps,
+                                                 const D3D12CoreRequirements& requirements = {});
+
+// The formatted block a log line or a diagnostics dump prints: where the
+// runtime came from, which version it is, the four capabilities and, when there
+// are any, the misses.
+std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
+                                 const D3D12CoreRequirements& requirements = {});
+
+// The names D3D12 uses, spelled as the API declares them ("6.6", "tier 3",
+// "1.1"). An unknown value is stated as "unknown (<value>)".
+std::string ShaderModelName(uint32_t shader_model);
+std::string ResourceBindingTierName(uint32_t tier);
+std::string RaytracingTierName(uint32_t tier);
+
+// The capabilities of the last device this process probed, and whether one has
+// been probed at all. The backend fills it when it creates its device, so a
+// shim or a test can read what the host offered without creating another one.
+const D3D12CoreCapabilities& LastProbedD3D12Capabilities();
+bool HasProbedD3D12Capabilities();
+
+}  // namespace blackwall

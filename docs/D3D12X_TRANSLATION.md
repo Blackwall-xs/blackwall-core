@@ -63,6 +63,33 @@ is called, because the proxy knows which role it was reached as.
 | Queue ring size, graphics and compute scratch sizes | Recorded and never applied. The host owns its ring and its scratch memory, and inventing an equivalent would put a console number into a host allocation |
 | SDK version | Names which role baseline applies; zero means the unversioned baseline, and that is a note |
 
+### The host runtime is named, not assumed
+
+`src/gpu/d3d12_core_probe.cpp` fills `D3D12CoreCapabilities` when the backend
+creates its device: the full path of the loaded `D3D12Core.dll`, the four parts
+of its file version, whether the runner's own image announces an Agility SDK
+runtime (`D3D12SDKVersion`/`D3D12SDKPath`, read back from the executable's
+exports) and the device's answers to the four queries a Gen9 feature set needs -
+`D3D12_FEATURE_SHADER_MODEL` (walked from 6.9 down, because the query answers
+`E_INVALIDARG` for a level the device does not have), `RESOURCE_BINDING_TIER`,
+`RAYTRACING_TIER` and `D3D12_FEATURE_D3D12_OPTIONS1`'s wave lanes.
+`FormatD3D12CoreReport` prints it as one block at startup, and
+`MissingD3D12Capabilities` names every miss with the required value and the one
+found (SM 6.6, binding tier 3, DXR 1.1, a 32-lane wave) instead of the run
+discovering them at the first call that needs one. `D3D12AdapterInfo` carries the
+same shader model, binding tier and wave lanes, and
+`LastProbedD3D12Capabilities()` hands the block to a shim or a test without
+creating a second device.
+
+An Agility SDK runtime is announced with `-DBLACKWALL_AGILITY_SDK_DIR=<dir>`
+(pointing at a directory holding `D3D12Core.dll`), which compiles the two exports
+into the runner (`src/gpu/d3d12_agility_exports.cpp`, version from
+`-DBLACKWALL_AGILITY_SDK_VERSION`) and copies the runtime to `D3D12/` beside the
+executable, the directory the exported path names. Without a directory nothing is
+exported, the inbox runtime is used, and the report states "not announced" rather
+than leaving the fallback implicit. `test_d3d12_core_probe` drives the naming,
+every missing-capability reason, the formatted block and a live WARP probe.
+
 ## 4. Command queue
 
 | Console call | Translation |

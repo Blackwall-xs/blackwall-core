@@ -1,0 +1,308 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "blackwall/gpu/d3d12_core_probe.h"
+
+#include <cstdio>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <d3d12.h>
+#endif
+
+namespace blackwall {
+
+namespace {
+
+D3D12CoreCapabilities g_last_probe;
+bool g_has_probe = false;
+
+#if defined(_WIN32)
+
+// The runner's own announcement, read from its image rather than from a
+// variable in this translation unit: a build that does not export the two
+// symbols has nothing to find, and a build that does is read exactly as the
+// D3D12 loader will read it.
+D3D12AgilityAnnouncement ReadOwnAnnouncement() {
+    D3D12AgilityAnnouncement announcement;
+    HMODULE self = GetModuleHandleW(nullptr);
+    if (!self) {
+        return announcement;
+    }
+    // The exports are `const UINT D3D12SDKVersion` and `const char*
+    // D3D12SDKPath`; the version is read as a pointer to the constant, the path
+    // as a pointer to the pointer.
+    const auto version = reinterpret_cast<const UINT*>(
+        reinterpret_cast<const void*>(GetProcAddress(self, "D3D12SDKVersion")));
+    const auto path = reinterpret_cast<const char* const*>(
+        reinterpret_cast<const void*>(GetProcAddress(self, "D3D12SDKPath")));
+    if (!version || !path) {
+        return announcement;
+    }
+    announcement.announced = true;
+    announcement.sdk_version = static_cast<uint32_t>(*version);
+    if (*path) {
+        announcement.sdk_path = *path;
+    }
+    return announcement;
+}
+
+std::string WideToUtf8(const wchar_t* text) {
+    if (!text || !*text) {
+        return std::string();
+    }
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) {
+        return std::string();
+    }
+    std::string out(static_cast<size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), bytes, nullptr, nullptr);
+    return out;
+}
+
+// The module's file version, from its version resource. A module without one
+// (a dump build) leaves every part zero and the string empty, which the report
+// states rather than inventing a version.
+void ReadModuleVersion(const wchar_t* module_path, D3D12CoreCapabilities& out) {
+    DWORD handle = 0;
+    const DWORD size = GetFileVersionInfoSizeW(module_path, &handle);
+    if (size == 0) {
+        return;
+    }
+    std::vector<uint8_t> buffer(size);
+    if (!GetFileVersionInfoW(module_path, 0, size, buffer.data())) {
+        return;
+    }
+    VS_FIXEDFILEINFO* info = nullptr;
+    UINT info_size = 0;
+    if (!VerQueryValueW(buffer.data(), L"\\", reinterpret_cast<void**>(&info), &info_size) || !info) {
+        return;
+    }
+    out.version_major = static_cast<uint16_t>(HIWORD(info->dwFileVersionMS));
+    out.version_minor = static_cast<uint16_t>(LOWORD(info->dwFileVersionMS));
+    out.version_build = static_cast<uint16_t>(HIWORD(info->dwFileVersionLS));
+    out.version_revision = static_cast<uint16_t>(LOWORD(info->dwFileVersionLS));
+    char text[64] = {};
+    std::snprintf(text, sizeof(text), "%u.%u.%u.%u", out.version_major, out.version_minor,
+                  out.version_build, out.version_revision);
+    out.core_version = text;
+}
+
+#endif  // _WIN32
+
+}  // namespace
+
+Status ProbeD3D12Core(D3D12CoreCapabilities& out) {
+#if defined(_WIN32)
+    // The D3D12 loader loads D3D12Core.dll when the first device is made, so a
+    // probe before that finds no module and says so instead of failing: the
+    // announcement is still readable, and that is what decides which module
+    // will be loaded.
+    out = D3D12CoreCapabilities{};
+    out.agility = ReadOwnAnnouncement();
+    HMODULE core = GetModuleHandleW(L"D3D12Core.dll");
+    if (!core) {
+        return Status::Ok();
+    }
+    wchar_t path[MAX_PATH * 2] = {};
+    constexpr DWORD kPathBytes = static_cast<DWORD>(MAX_PATH * 2);
+    const DWORD written = GetModuleFileNameW(core, path, kPathBytes);
+    if (written == 0 || written >= kPathBytes) {
+        return Status::Error(StatusCode::DeviceError, "The path of the loaded D3D12Core.dll could not be read");
+    }
+    out.core_path = WideToUtf8(path);
+    ReadModuleVersion(path, out);
+    return Status::Ok();
+#else
+    (void)out;
+    return Status::Error(StatusCode::NotImplemented, "D3D12 is a Windows API");
+#endif
+}
+
+Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out) {
+#if defined(_WIN32)
+    if (!device) {
+        return Status::Error(StatusCode::InvalidArgument, "A capability probe needs a device");
+    }
+    auto* d3d_device = static_cast<ID3D12Device*>(device);
+
+    // The shader model is asked for one platform level at a time, newest
+    // first: the query answers E_INVALIDARG for a level the device does not
+    // have, and the newest one it answers is the level its shaders use.
+    // The level is asked for by value: an SDK older than the one a build uses
+    // still understands the query, and a level it does not know is answered
+    // with E_INVALIDARG, which is exactly the "not this one" this walks past.
+    constexpr uint32_t kModels[] = {0x69, 0x68, 0x67, 0x66, 0x65, 0x64,
+                                    0x63, 0x62, 0x61, 0x60, 0x51};
+    for (uint32_t model : kModels) {
+        D3D12_FEATURE_DATA_SHADER_MODEL supported{};
+        supported.HighestShaderModel = static_cast<D3D_SHADER_MODEL>(model);
+        if (SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &supported,
+                                                      sizeof(supported)))) {
+            out.highest_shader_model = static_cast<uint32_t>(supported.HighestShaderModel);
+            break;
+        }
+    }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+    if (SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))) {
+        out.resource_binding_tier = static_cast<uint32_t>(options.ResourceBindingTier);
+    }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
+    if (SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5)))) {
+        out.raytracing_tier = static_cast<uint32_t>(options5.RaytracingTier);
+    }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+    if (SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1)))) {
+        out.wave_lane_min = options1.WaveLaneCountMin;
+        out.wave_lane_max = options1.WaveLaneCountMax;
+    }
+
+    out.device_queried = true;
+    return Status::Ok();
+#else
+    (void)device;
+    (void)out;
+    return Status::Error(StatusCode::NotImplemented, "D3D12 is a Windows API");
+#endif
+}
+
+Status ProbeD3D12Capabilities(void* device, D3D12CoreCapabilities& out) {
+    const Status module = ProbeD3D12Core(out);
+    if (!module.ok()) {
+        return module;
+    }
+    const Status queried = ProbeD3D12Device(device, out);
+    if (queried.ok()) {
+        g_last_probe = out;
+        g_has_probe = true;
+    }
+    return queried;
+}
+
+std::string ShaderModelName(uint32_t shader_model) {
+    if (shader_model == 0) {
+        return "unknown";
+    }
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "%u.%u", (shader_model >> 4) & 0xF, shader_model & 0xF);
+    return text;
+}
+
+std::string ResourceBindingTierName(uint32_t tier) {
+    switch (tier) {
+        case 1: return "tier 1";
+        case 2: return "tier 2";
+        case 3: return "tier 3";
+        default: break;
+    }
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "unknown (%u)", tier);
+    return text;
+}
+
+std::string RaytracingTierName(uint32_t tier) {
+    switch (tier) {
+        case 10: return "1.0";
+        case 11: return "1.1";
+        case 12: return "1.2";
+        default: break;
+    }
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "unknown (%u)", tier);
+    return text;
+}
+
+std::vector<std::string> MissingD3D12Capabilities(const D3D12CoreCapabilities& caps,
+                                                 const D3D12CoreRequirements& requirements) {
+    std::vector<std::string> missing;
+    if (!caps.device_queried) {
+        missing.push_back("no D3D12 device was probed, so no capability could be checked");
+        return missing;
+    }
+    if (caps.highest_shader_model < requirements.shader_model) {
+        missing.push_back("Shader Model " + ShaderModelName(requirements.shader_model) + " is required, the host has " +
+                          ShaderModelName(caps.highest_shader_model));
+    }
+    if (caps.resource_binding_tier < requirements.resource_binding_tier) {
+        missing.push_back("Resource Binding " + ResourceBindingTierName(requirements.resource_binding_tier) +
+                          " is required, the host has " + ResourceBindingTierName(caps.resource_binding_tier));
+    }
+    if (caps.raytracing_tier < requirements.raytracing_tier) {
+        missing.push_back("DXR " + RaytracingTierName(requirements.raytracing_tier) +
+                          " is required, the host has " + RaytracingTierName(caps.raytracing_tier));
+    }
+    if (caps.wave_lane_max < requirements.wave_lane_min ||
+        (caps.wave_lane_max != 0 && caps.wave_lane_min == 0)) {
+        char text[128] = {};
+        std::snprintf(text, sizeof(text), "a wave of at least %u lanes is required, the host has %u..%u",
+                      requirements.wave_lane_min, caps.wave_lane_min, caps.wave_lane_max);
+        missing.push_back(text);
+    }
+    if (requirements.require_agility_announcement && !caps.agility.announced) {
+        missing.push_back("an Agility SDK runtime is required, but the executable exports neither "
+                          "D3D12SDKVersion nor D3D12SDKPath");
+    }
+    return missing;
+}
+
+std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
+                                 const D3D12CoreRequirements& requirements) {
+    std::string report;
+    char line[512] = {};
+
+    report += "D3D12 runtime: ";
+    if (caps.core_path.empty()) {
+        report += "D3D12Core.dll is not loaded (the inbox runtime loads it with the first device)";
+    } else {
+        report += caps.core_path;
+    }
+    report += "\n";
+    if (!caps.core_version.empty()) {
+        std::snprintf(line, sizeof(line), "D3D12Core version: %s\n", caps.core_version.c_str());
+        report += line;
+    }
+    if (caps.agility.announced) {
+        std::snprintf(line, sizeof(line), "Agility SDK: announced version %u, path \"%s\"\n",
+                      caps.agility.sdk_version, caps.agility.sdk_path.c_str());
+        report += line;
+    } else {
+        report += "Agility SDK: not announced (the executable exports no D3D12SDKVersion/D3D12SDKPath)\n";
+    }
+    if (caps.device_queried) {
+        std::snprintf(line, sizeof(line),
+                      "Capabilities: Shader Model %s, Resource Binding %s, DXR %s, wave lanes %u..%u\n",
+                      ShaderModelName(caps.highest_shader_model).c_str(),
+                      ResourceBindingTierName(caps.resource_binding_tier).c_str(),
+                      RaytracingTierName(caps.raytracing_tier).c_str(), caps.wave_lane_min,
+                      caps.wave_lane_max);
+        report += line;
+    } else {
+        report += "Capabilities: not queried (no device)\n";
+    }
+    const std::vector<std::string> missing = MissingD3D12Capabilities(caps, requirements);
+    if (missing.empty()) {
+        report += "Required capabilities: all present\n";
+    } else {
+        report += "Required capabilities missing:\n";
+        for (const std::string& reason : missing) {
+            report += "  - " + reason + "\n";
+        }
+    }
+    return report;
+}
+
+const D3D12CoreCapabilities& LastProbedD3D12Capabilities() {
+    return g_last_probe;
+}
+
+bool HasProbedD3D12Capabilities() {
+    return g_has_probe;
+}
+
+}  // namespace blackwall
