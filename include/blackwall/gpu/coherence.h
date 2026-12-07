@@ -479,4 +479,186 @@ private:
     Stats stats_;
 };
 
+// ---------------------------------------------------------------------------
+// The GPU-side diffing of a shadow's pages (F10)
+// ---------------------------------------------------------------------------
+//
+// A buffer the CPU compares page by page costs the title thread as much time as
+// the buffer is large: reading two copies of 8 MB is 16 MB of memory traffic
+// that a compute pass does instead. The pass runs one thread per page, compares
+// the page in the shadow snapshot with the page in the resource, and appends the
+// index of every page that differs to a report buffer. The CPU then reads the
+// report - a count and the page indices - instead of the bytes.
+//
+// The walk below is the arithmetic of that pass, and the two rules that decide
+// whether it is worth running at all: a buffer under `min_gpu_bytes` is cheaper
+// to compare on the CPU than to hand to a dispatch, and a pass whose report
+// buffer cannot hold one index per page is not run, because a report that
+// overflowed its buffer would name pages the caller never learns about.
+
+// The bytes of one page the pass compares, and the threads one group of it runs.
+// One thread compares one page, so the group size is also how many pages one
+// group of the dispatch covers.
+inline constexpr uint64_t kDirtyDiffPageBytes = 4096;
+inline constexpr uint32_t kDirtyDiffThreadsPerGroup = 64;
+
+// The most groups one dimension of one dispatch may ask for, which is what makes
+// a pass over a very large buffer several dispatches.
+inline constexpr uint32_t kDirtyDiffMaxGroups = 65535;
+
+// The most page indices one report buffer holds: one dword of count, then one
+// dword of index per reported page.
+inline constexpr uint32_t kDirtyDiffMaxReportPages = 16384;
+
+// The size under which the CPU's own comparison is the cheaper of the two. Both
+// sides read the same bytes, so this is where a dispatch's own cost stops being
+// the smaller one.
+inline constexpr uint64_t kDirtyDiffMinBytes = 256 * 1024;
+
+// What one diff pass costs and how much of it there is.
+struct DirtyDiffPlan {
+    uint64_t page_bytes = kDirtyDiffPageBytes;
+    // The pages the buffer is cut into, and the bytes of the last, shorter one.
+    uint64_t pages = 0;
+    uint64_t tail_bytes = 0;
+    uint32_t pages_per_group = kDirtyDiffThreadsPerGroup;
+    // The groups one full dispatch runs, and how many dispatches the buffer takes.
+    uint32_t groups = 0;
+    uint32_t dispatches = 0;
+    // The bytes the pass compares (both copies), and the report buffer it writes
+    // into: one dword of count and one dword per page.
+    uint64_t compare_bytes = 0;
+    uint64_t report_bytes = 0;
+    // Whether the pass is the cheaper of the two ways to find the dirty pages.
+    // False for a buffer a CPU walk reads for less, and false for one whose
+    // report would not fit its buffer.
+    bool use_gpu = false;
+};
+
+// The plan for the diff pass over a shadow of `bytes` bytes.
+Status PlanDirtyDiff(
+    uint64_t bytes,
+    uint64_t page_bytes,
+    uint64_t min_gpu_bytes,
+    uint64_t max_report_pages,
+    DirtyDiffPlan& out);
+
+// ---------------------------------------------------------------------------
+// The automatic writeback of what a shader wrote (F10)
+// ---------------------------------------------------------------------------
+//
+// The console's memory is one, so a title reads a buffer a shader wrote by
+// reading its address: there is no readback call in the tool's way. The host
+// keeps the CPU's copy instead, and a GPU write is only seen once it is copied
+// back - which used to be asked for explicitly, for every buffer, whether or not
+// a shader had ever been pointed at it.
+//
+// This tracker is what makes the copy automatic and selective. A command list
+// reports the resources it binds where a shader may write through them (a root
+// UAV, a UAV in a descriptor table, a copy into the resource), so a writeback
+// asked for at the end of a frame knows:
+//  - a resource nothing was bound to cannot hold a GPU write the CPU is missing,
+//    so its writeback is elided: the CPU's copy is the authority;
+//  - a resource bound through a root descriptor was written somewhere in the
+//    bytes that descriptor covers, so only those bytes are copied back;
+//  - a resource bound through a table, or copied into, has no range the binding
+//    names, so the whole resource comes back.
+//
+// The counters are what a test - and the title's own statistics call - assert
+// on: a buffer bound to no shader must leave `ElidedWritebacks` one higher and
+// `WritebackBytes` untouched.
+
+// What an automatic writeback decided.
+enum class WritebackDecision : uint32_t {
+    // Nothing was bound where a shader could write the resource, so nothing the
+    // CPU is missing was written to it and no copy is made.
+    kElidedGpuOnly = 0,
+    // Bound where a shader may write, over the ranges named below.
+    kTrackedRanges = 1,
+    // Bound where a shader may write, over a range the binding did not name: the
+    // whole resource is copied back.
+    kFullResource = 2,
+};
+
+// What one automatic writeback copies, if anything.
+struct WritebackPlan {
+    WritebackDecision decision = WritebackDecision::kElidedGpuOnly;
+    // The ranges of the resource to copy back, in order and not overlapping.
+    std::vector<ShadowUploadRange> ranges;
+    // The bytes those ranges cover.
+    uint64_t bytes = 0;
+    bool writes_back() const { return decision != WritebackDecision::kElidedGpuOnly; }
+};
+
+// The resources a command list bound where a shader may write, and the ranges
+// those bindings named.
+class UavWriteTracker {
+public:
+    UavWriteTracker() = default;
+    ~UavWriteTracker() = default;
+    UavWriteTracker(const UavWriteTracker&) = delete;
+    UavWriteTracker& operator=(const UavWriteTracker&) = delete;
+
+    // The resource at `guest_va` is bound where a shader may write it. `size` of
+    // zero is the rest of the resource from `offset`; a binding whose range the
+    // caller cannot name (a descriptor table, a copy into the resource) passes
+    // `range_known` false and makes the whole resource come back.
+    void NoteBinding(uint64_t guest_va, uint64_t offset, uint64_t size, bool range_known);
+    // The same, for a binding that names its own range.
+    void NoteBinding(uint64_t guest_va);
+    // The bytes a GPU pass proved to differ (the diff above), which narrow a
+    // writeback to exactly what a shader changed.
+    void NoteRanges(uint64_t guest_va, const std::vector<DirtyRange>& ranges);
+
+    // What a writeback of the resource at `guest_va` copies. Two ranges a
+    // `coalesce_bytes` apart are copied as one, and `max_ranges` bounds the
+    // count the plan comes back with (zero is no bound).
+    WritebackPlan PlanWriteback(uint64_t guest_va,
+                                uint64_t resource_size,
+                                uint64_t coalesce_bytes,
+                                size_t max_ranges);
+
+    // The bindings of the resource have been copied back: the next writeback
+    // starts from nothing again.
+    void Consume(uint64_t guest_va);
+
+    // The resource is gone.
+    void Forget(uint64_t guest_va);
+    void Clear();
+
+    // Whether anything was bound where a shader may write the resource.
+    bool bound(uint64_t guest_va) const;
+
+    // What the tracker decided, for a statistics call or a test.
+    struct Stats {
+        // Bindings reported, and the ones whose range was named by the binding.
+        uint64_t bindings = 0;
+        uint64_t ranged_bindings = 0;
+        // The resources a writeback elided because nothing was bound to them,
+        // and the bytes those writebacks would have copied.
+        uint64_t elided_gpu_only = 0;
+        uint64_t elided_bytes = 0;
+        // The writebacks that copied tracked ranges, and the bytes they planned.
+        uint64_t tracked_writebacks = 0;
+        uint64_t tracked_bytes = 0;
+        // The writebacks that had to copy the whole resource back.
+        uint64_t full_writebacks = 0;
+        uint64_t full_bytes = 0;
+    };
+
+    Stats GetStats() const;
+
+private:
+    struct Entry {
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        bool range_known = true;
+        std::vector<DirtyRange> ranges;
+    };
+
+    mutable std::mutex mutex_;
+    std::unordered_map<uint64_t, Entry> entries_;
+    Stats stats_;
+};
+
 }  // namespace blackwall::gpu

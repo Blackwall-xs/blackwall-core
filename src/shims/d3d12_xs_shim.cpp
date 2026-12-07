@@ -24,7 +24,9 @@
 #include <utility>
 #include <vector>
 
+#include "blackwall/gpu/async_submit.h"
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/dirty_diff.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/descriptor_mirror.h"
@@ -2490,6 +2492,48 @@ struct GuestTextureUpload {
     uint64_t size = 0;
 };
 
+// F10: the buffers a texture pre-upload is still reading. The copies run on the
+// queue in the order the title submitted them, so nothing has to wait for them;
+// what does have to wait is the staging buffer's own release, because freeing
+// memory a command list is still reading is what the host refuses. They are kept
+// here and released on the first call that finds their fence signalled.
+struct PendingTextureUpload {
+    ID3D12Resource* upload = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+};
+std::mutex g_pending_uploads_mutex;
+std::vector<PendingTextureUpload> g_pending_uploads;
+std::atomic<uint64_t> g_uploads_deferred{0};
+
+// Releases every deferred batch whose copies have run. A batch whose fence has not
+// been reached stays where it is: the GPU is still reading its staging buffer.
+void ReleaseCompletedTextureUploads() {
+    std::vector<PendingTextureUpload> done;
+    {
+        std::lock_guard<std::mutex> lock(g_pending_uploads_mutex);
+        if (g_pending_uploads.empty()) {
+            return;
+        }
+        std::vector<PendingTextureUpload> waiting;
+        for (const PendingTextureUpload& entry : g_pending_uploads) {
+            if (entry.fence && entry.fence->GetCompletedValue() >= 1) {
+                done.push_back(entry);
+            } else {
+                waiting.push_back(entry);
+            }
+        }
+        g_pending_uploads = std::move(waiting);
+    }
+    for (const PendingTextureUpload& entry : done) {
+        if (entry.fence) entry.fence->Release();
+        if (entry.list) entry.list->Release();
+        if (entry.alloc) entry.alloc->Release();
+        if (entry.upload) entry.upload->Release();
+    }
+}
+
 // Uploads all dirty textures in one command list and one fence wait. The
 // per-texture version used to allocate, submit and block once per texture,
 // which turned a handful of streamed textures into a long CPU stall.
@@ -2558,6 +2602,10 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                                             IID_PPV_ARGS(&list))) &&
         SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
         SUCCEEDED(upload->Map(0, nullptr, &mapped));
+
+    // Whatever the last batches left behind is released before this one allocates
+    // more, so a streamed frame's staging buffers do not pile up.
+    ReleaseCompletedTextureUploads();
 
     if (ready) {
         for (const GuestTextureUpload& u : uploads) {
@@ -2628,7 +2676,25 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
         if (SUCCEEDED(list->Close())) {
             ID3D12CommandList* lists[] = {list};
             queue->ExecuteCommandLists(1, lists);
-            if (SUCCEEDED(queue->Signal(fence, 1))) fence->SetEventOnCompletion(1, nullptr);
+            if (SUCCEEDED(queue->Signal(fence, 1))) {
+                if (blackwall::gpu::AsyncSubmitEnabled()) {
+                    // F10: the copies are on the queue ahead of the title's own
+                    // submission, which is all the ordering they need, so the title
+                    // thread does not wait for the GPU to finish them. The staging
+                    // buffer is released by the next batch that finds the fence
+                    // signalled.
+                    std::lock_guard<std::mutex> lock(g_pending_uploads_mutex);
+                    g_pending_uploads.push_back(PendingTextureUpload{upload, alloc, list, fence});
+                    g_uploads_deferred.fetch_add(1, std::memory_order_relaxed);
+                    upload = nullptr;
+                    alloc = nullptr;
+                    list = nullptr;
+                    fence = nullptr;
+                } else {
+                    // A null event makes the wait return when the value is reached.
+                    fence->SetEventOnCompletion(1, nullptr);
+                }
+            }
         }
     }
 
@@ -2920,6 +2986,54 @@ bool BufferShadowsEnabled() {
     return enabled;
 }
 
+// F10: whether a writeback is decided by what the command lists bound where a
+// shader may write, instead of copying the whole resource back every time. A run
+// turns it off to compare the two paths; `BLACKWALL_UAV_WRITEBACK=0` does that.
+bool UavWritebackEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_UAV_WRITEBACK");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
+// F10: whether the pages a shadow's resource changed are found by a compute pass
+// instead of by copying the whole resource back. It needs a shadow of a size a
+// dispatch is worth running for (see `blackwall::gpu::kDirtyDiffMinBytes`), and is
+// off unless a run asks for it with `BLACKWALL_GPU_DIFF=1`.
+bool GpuDirtyDiffEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_GPU_DIFF");
+        if (!v || v[0] == '\0') {
+            return false;
+        }
+        return !(v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
+// The resources the command lists bound where a shader may write, and what the
+// writebacks that asked about them did. The tracker is the console's own memory
+// model: a buffer nothing was pointed at cannot hold a GPU write the CPU is
+// missing, so its writeback is elided.
+blackwall::gpu::UavWriteTracker g_uav_writes;
+std::atomic<uint64_t> g_writeback_bytes{0};
+std::atomic<uint64_t> g_writeback_ranges{0};
+std::atomic<uint64_t> g_writeback_elided{0};
+std::atomic<uint64_t> g_writeback_elided_bytes{0};
+std::atomic<uint64_t> g_gpu_diff_passes{0};
+std::atomic<uint64_t> g_gpu_diff_bytes{0};
+// The microseconds a writeback spent on the title's thread, so a run can read its
+// cost with the writeback elided and with the diff pass doing the comparison, from
+// the same `[STATS]` line that already carries the texture flush.
+std::atomic<uint64_t> g_writeback_us{0};
+// The descriptor tables the title has bound since the run started. A table names
+// the resources a shader writes through it only inside a heap the runner holds a
+// mirror of, so a run that has bound one is not one the elision can be trusted
+// for: every shadow is then written back whole.
+std::atomic<uint64_t> g_uav_tables_bound{0};
+
+
 struct GuestBufferShadow {
     // The CPU's copy of the resource's bytes, watched page by page.
     blackwall::gpu::WriteWatch watch;
@@ -2943,6 +3057,11 @@ struct GuestBufferShadow {
     UINT64 readback_value = 0;
     // The readback list has been closed once, so it can be reset.
     bool readback_recorded = false;
+    // F10: the pass that finds the pages a shader changed, built on the first
+    // writeback that needs it and kept for the life of the shadow. Its snapshot is
+    // the resource's bytes as of the last pass, so a pass reports exactly the
+    // pages that changed after it.
+    std::unique_ptr<blackwall::gpu::GpuPageDiffer> differ;
 };
 
 // Registers the CPU's copy of a buffer the title just created, when the buffer
@@ -2994,6 +3113,8 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     shadow->size = size;
     obj->buffer_shadow = shadow.release();
     g_buffer_shadows[va] = obj;
+    // F10: a fresh shadow has nothing a shader wrote before it existed.
+    g_uav_writes.Forget(va);
     g_shadow_bytes.fetch_add(size, std::memory_order_relaxed);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] shadow of buffer va=0x" << std::hex << va << std::dec
@@ -3013,6 +3134,9 @@ void ReleaseBufferShadow(XboxD3D12ResourceProxy* obj) {
         return;
     }
     g_buffer_shadows.erase(shadow->guest_va);
+    // F10: the bindings reported for the resource go with it, so a buffer created
+    // at the same address later does not inherit a writeback nobody asked for.
+    g_uav_writes.Forget(shadow->guest_va);
     if (shadow->upload) shadow->upload->Release();
     if (shadow->upload_fence) shadow->upload_fence->Release();
     if (shadow->readback) shadow->readback->Release();
@@ -3022,6 +3146,29 @@ void ReleaseBufferShadow(XboxD3D12ResourceProxy* obj) {
     if (shadow->readback_fence) shadow->readback_fence->Release();
     g_shadow_bytes.fetch_sub(shadow->size, std::memory_order_relaxed);
     delete shadow;
+}
+
+// F10: `va` is an address a command list is about to bind where a shader may
+// write, and a shadow holds the buffer it falls in. A root descriptor names an
+// address and no size, so the binding says only that the bytes may have changed:
+// the writeback copies the resource back whole, and the diff pass is what narrows
+// it to the pages that actually changed.
+void NoteUavBindingAddress(uint64_t va) {
+    if (!UavWritebackEnabled() || va == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+    for (const auto& entry : g_buffer_shadows) {
+        XboxD3D12ResourceProxy* owner = entry.second;
+        GuestBufferShadow* shadow = owner ? owner->buffer_shadow : nullptr;
+        if (!shadow) {
+            continue;
+        }
+        if (va >= shadow->guest_va && va < shadow->guest_va + shadow->size) {
+            g_uav_writes.NoteBinding(shadow->guest_va);
+            return;
+        }
+    }
 }
 
 // Copies `ranges` of the shadow's CPU copy into the staging buffer a command
@@ -4299,7 +4446,8 @@ void MaybePrintStats(uint64_t frame) {
     static uint64_t last_frame = 0;
     static uint64_t last_draw = 0, last_dispatch = 0, last_pso = 0, last_grs = 0,
                     last_gdt = 0, last_copy = 0, last_submit = 0, last_flush = 0,
-                    last_flush_us = 0, last_bytes = 0;
+                    last_flush_us = 0, last_bytes = 0, last_wb_us = 0, last_wb_bytes = 0,
+                    last_elided = 0, last_diff = 0;
     LARGE_INTEGER now{}, freq{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
@@ -4319,19 +4467,31 @@ void MaybePrintStats(uint64_t frame) {
         const uint64_t flush = g_flush_count.load();
         const uint64_t flush_us = g_flush_us.load();
         const uint64_t bytes = g_upload_bytes.load();
+        // F10: what the writebacks cost the title's thread, how many bytes they
+        // copied, how many of them the writeback elided and how many the GPU diff
+        // decided.
+        const uint64_t wb_us = g_writeback_us.load();
+        const uint64_t wb_bytes = g_writeback_bytes.load();
+        const uint64_t elided = g_writeback_elided.load();
+        const uint64_t diff = g_gpu_diff_passes.load();
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
-                     "flush_ms/f=%.2f uploadMB/f=%.2f\n",
+                     "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
+                     "elided/f=%.2f diff/f=%.2f\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
                      (flush - last_flush) / f, (flush_us - last_flush_us) / 1000.0 / f,
-                     (bytes - last_bytes) / 1048576.0 / f);
+                     (bytes - last_bytes) / 1048576.0 / f,
+                     (wb_us - last_wb_us) / 1000.0 / f,
+                     (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
+                     (diff - last_diff) / f);
         std::fflush(stderr);
         last_draw = draw; last_dispatch = dispatch; last_pso = pso; last_grs = grs;
         last_gdt = gdt; last_copy = copy; last_submit = submit; last_flush = flush;
         last_flush_us = flush_us; last_bytes = bytes;
+        last_wb_us = wb_us; last_wb_bytes = wb_bytes; last_elided = elided; last_diff = diff;
         last_frame = frame;
         last_time = now;
         return;
@@ -4348,6 +4508,10 @@ void MaybePrintStats(uint64_t frame) {
     last_flush = g_flush_count.load();
     last_flush_us = g_flush_us.load();
     last_bytes = g_upload_bytes.load();
+    last_wb_us = g_writeback_us.load();
+    last_wb_bytes = g_writeback_bytes.load();
+    last_elided = g_writeback_elided.load();
+    last_diff = g_gpu_diff_passes.load();
 }
 
 #if defined(_WIN32)
@@ -4765,6 +4929,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
     if (obj->pc_list) {
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/true);
+        // F10: a table names the resources a shader writes only inside a heap the
+        // runner mirrors, so a run that binds one is not one the writeback elision
+        // can be trusted for: every shadow then comes back whole.
+        if (UavWritebackEnabled()) {
+            g_uav_tables_bound.fetch_add(1, std::memory_order_relaxed);
+        }
         obj->pc_list->SetComputeRootDescriptorTable(static_cast<UINT>(rootParamIdx), h);
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(rootParamIdx));
         arg.kind = 1;
@@ -4786,6 +4956,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
     if (obj->pc_list) {
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/false);
+        // F10: see the compute table above.
+        if (UavWritebackEnabled()) {
+            g_uav_tables_bound.fetch_add(1, std::memory_order_relaxed);
+        }
         obj->pc_list->SetGraphicsRootDescriptorTable(static_cast<UINT>(rootParamIdx), h);
     }
 #endif
@@ -4887,6 +5061,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t i
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
+        // F10: the buffer this root descriptor names may be written by the shader,
+        // so the shadow it belongs to has a writeback waiting.
+        NoteUavBindingAddress(static_cast<uint64_t>(loc));
         obj->pc_list->SetComputeRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx));
         arg.kind = 4;
@@ -4899,6 +5076,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // F10: a render target a shader may write through a UAV is a write the
+    // writeback has to see, the same as a compute one.
+    NoteUavBindingAddress(static_cast<uint64_t>(loc));
     if (obj->pc_list) obj->pc_list->SetGraphicsRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
 #endif
     return 0;
@@ -9658,6 +9838,119 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
                             .ok() &&
                         !pending.empty() && StageShadowRanges(shadow, device, pending) != nullptr;
 
+    // F10: what comes back is what a shader may have written, and not the whole
+    // resource. A buffer nothing was bound to where a shader may write holds no
+    // GPU write the CPU is missing, so the copy back is elided and the CPU's own
+    // copy is what the title reads. A buffer that was bound comes back over the
+    // bytes the bindings named, and over the range that was asked for, which is
+    // the range the caller is about to read.
+    std::vector<blackwall::gpu::ShadowUploadRange> writebacks;
+    if (UavWritebackEnabled() && g_uav_tables_bound.load(std::memory_order_relaxed) == 0) {
+        blackwall::gpu::WritebackPlan plan = g_uav_writes.PlanWriteback(
+            guest_va, shadow->size, kShadowCoalesceBytes, kMaxShadowRangesPerSubmit);
+        if (!plan.writes_back()) {
+            g_writeback_elided.fetch_add(1, std::memory_order_relaxed);
+            g_writeback_elided_bytes.fetch_add(shadow->size, std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] writeback of va=0x" << std::hex << guest_va
+                          << std::dec << " elided: no shader was bound to it\n";
+            }
+            // Both sides hold the same bytes: the bytes the CPU wrote are the
+            // bytes the GPU was given, and nothing the GPU wrote is waiting.
+            std::vector<blackwall::gpu::DirtyRange> swept;
+            shadow->watch.TakeDirtyRanges(swept);
+            return 0;
+        }
+        if (plan.decision == blackwall::gpu::WritebackDecision::kFullResource &&
+            GpuDirtyDiffEnabled() && shadow->size >= blackwall::gpu::kDirtyDiffMinBytes) {
+            // The bindings named no range, so what a shader changed is found by
+            // comparing the resource with the snapshot the pass keeps. A failure
+            // leaves the plan as it was, which copies the whole resource back: the
+            // pass makes the writeback smaller, never wrong.
+            blackwall::gpu::DirtyDiffPlan diff_plan;
+            if (blackwall::gpu::PlanDirtyDiff(shadow->size,
+                                              blackwall::gpu::kDirtyDiffPageBytes,
+                                              blackwall::gpu::kDirtyDiffMinBytes,
+                                              blackwall::gpu::kDirtyDiffMaxReportPages,
+                                              diff_plan)
+                    .ok() &&
+                diff_plan.use_gpu) {
+                if (!shadow->differ) {
+                    shadow->differ = std::make_unique<blackwall::gpu::GpuPageDiffer>();
+                    if (!shadow->differ->Initialize(device, shadow->size,
+                                                    blackwall::gpu::kDirtyDiffPageBytes)
+                             .ok() ||
+                        !shadow->differ
+                             ->SnapshotFrom(shadow->readback_queue, shadow->watch.base(),
+                                            shadow->size)
+                             .ok()) {
+                        shadow->differ.reset();
+                    }
+                }
+                std::vector<blackwall::gpu::DirtyRange> changed;
+                if (shadow->differ &&
+                    shadow->differ
+                        ->Diff(shadow->readback_queue, shadow->owner->pc_res,
+                               static_cast<D3D12_RESOURCE_STATES>(
+                                   shadow->owner->tracked_state.load(std::memory_order_relaxed)),
+                               changed)
+                        .ok() &&
+                    !changed.empty()) {
+                    g_gpu_diff_passes.fetch_add(1, std::memory_order_relaxed);
+                    uint64_t changed_bytes = 0;
+                    for (const auto& range : changed) {
+                        changed_bytes += range.size;
+                        blackwall::gpu::DirtyRange tracked{range.offset, range.size};
+                        g_uav_writes.NoteRanges(guest_va, {tracked});
+                    }
+                    g_gpu_diff_bytes.fetch_add(changed_bytes, std::memory_order_relaxed);
+                    plan = g_uav_writes.PlanWriteback(guest_va, shadow->size,
+                                                      kShadowCoalesceBytes,
+                                                      kMaxShadowRangesPerSubmit);
+                }
+            }
+        }
+        if (plan.writes_back()) {
+            writebacks = plan.ranges;
+        }
+    }
+    if (writebacks.empty()) {
+        writebacks.push_back(wanted);
+    } else {
+        // The range the caller asked for is read below, so it is part of what comes
+        // back however narrow the tracked ranges were.
+        writebacks.push_back(wanted);
+    }
+    // In order, without overlaps: a page named by both a tracked range and the
+    // asked range is copied once.
+    std::sort(writebacks.begin(), writebacks.end(),
+              [](const blackwall::gpu::ShadowUploadRange& a,
+                 const blackwall::gpu::ShadowUploadRange& b) { return a.offset < b.offset; });
+    {
+        std::vector<blackwall::gpu::ShadowUploadRange> merged;
+        for (const auto& range : writebacks) {
+            if (range.size == 0 || range.offset >= shadow->size) {
+                continue;
+            }
+            blackwall::gpu::ShadowUploadRange clipped = range;
+            if (clipped.size > shadow->size - clipped.offset) {
+                clipped.size = shadow->size - clipped.offset;
+            }
+            if (!merged.empty() && clipped.offset <= merged.back().offset + merged.back().size) {
+                const uint64_t end = clipped.offset + clipped.size;
+                if (end > merged.back().offset + merged.back().size) {
+                    merged.back().size = end - merged.back().offset;
+                }
+                continue;
+            }
+            merged.push_back(clipped);
+        }
+        writebacks = std::move(merged);
+    }
+    if (writebacks.empty()) {
+        return -1;
+    }
+
     ID3D12GraphicsCommandList* list = shadow->readback_list;
     // A list is only reset once it has been closed: a fresh one is still
     // recording, and the debug layer refuses a reset of that.
@@ -9691,12 +9984,18 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     if (b.Transition.StateBefore != b.Transition.StateAfter) {
         list->ResourceBarrier(1, &b);
     }
-    // The asked range lands at offset 0 of the readback buffer, which is the
-    // offset the Map below reads from: `wanted.offset` indexes the GPU resource
-    // and the CPU's copy, never the readback buffer, so a nonzero read of a
-    // reused readback buffer cannot hand back bytes nothing wrote.
-    list->CopyBufferRegion(shadow->readback, 0, shadow->owner->pc_res, wanted.offset,
-                           wanted.size);
+    // Each range lands at its own offset in the readback buffer, which is the same
+    // offset it holds in the resource and in the CPU's copy, so a range named twice
+    // cannot hand back bytes nothing wrote.
+    uint64_t readback_end = 0;
+    for (const auto& range : writebacks) {
+        list->CopyBufferRegion(shadow->readback, range.offset, shadow->owner->pc_res,
+                               range.offset, range.size);
+        const uint64_t end = range.offset + range.size;
+        if (end > readback_end) {
+            readback_end = end;
+        }
+    }
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.Transition.StateAfter = recorded;
     if (b.Transition.StateBefore != b.Transition.StateAfter) {
@@ -9724,20 +10023,30 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     fence->SetEventOnCompletion(value, nullptr);
 
     void* mapped = nullptr;
-    const D3D12_RANGE read_range{0, static_cast<SIZE_T>(wanted.size)};
+    const D3D12_RANGE read_range{0, static_cast<SIZE_T>(readback_end)};
     if (FAILED(readback->Map(0, &read_range, &mapped)) || !mapped) {
         return -3;
     }
-    std::memcpy(static_cast<uint8_t*>(shadow->watch.base()) + wanted.offset, mapped,
-                static_cast<size_t>(wanted.size));
+    uint64_t written_back = 0;
+    for (const auto& range : writebacks) {
+        std::memcpy(static_cast<uint8_t*>(shadow->watch.base()) + range.offset,
+                    static_cast<const uint8_t*>(mapped) + range.offset,
+                    static_cast<size_t>(range.size));
+        written_back += range.size;
+    }
     const D3D12_RANGE no_write{0, 0};
     readback->Unmap(0, &no_write);
     // Both sides hold the same bytes now, so the pages the watch still holds are
     // not a write the GPU is missing.
     std::vector<blackwall::gpu::DirtyRange> stale;
     shadow->watch.TakeDirtyRanges(stale);
+    // The bindings this writeback answered are spent: the next one starts from
+    // nothing again.
+    g_uav_writes.Consume(guest_va);
     g_shadow_readbacks.fetch_add(1, std::memory_order_relaxed);
-    g_shadow_readback_bytes.fetch_add(wanted.size, std::memory_order_relaxed);
+    g_shadow_readback_bytes.fetch_add(written_back, std::memory_order_relaxed);
+    g_writeback_bytes.fetch_add(written_back, std::memory_order_relaxed);
+    g_writeback_ranges.fetch_add(writebacks.size(), std::memory_order_relaxed);
     // The readback path stages through the same upload path, so its bytes are
     // counted there too; only the copies the readbacks make are left out.
     g_shadow_upload_bytes.fetch_add(staged_bytes, std::memory_order_relaxed);
@@ -9754,8 +10063,24 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
 
 int32_t D3D12XboxReadBackShadow(uint64_t guest_va, uint64_t offset, uint64_t size, void* dst) {
     // A buffer the runner shadows answers with what the GPU wrote into it, so
-    // the copy back runs before the bytes are handed out.
+    // the copy back runs before the bytes are handed out. What that costs the
+    // title's thread is measured here, which is the number a run compares with the
+    // writeback elided and with the diff pass doing the comparison.
+#if defined(_WIN32)
+    LARGE_INTEGER wb_freq{}, wb_start{};
+    QueryPerformanceFrequency(&wb_freq);
+    QueryPerformanceCounter(&wb_start);
+#endif
     const int32_t synced = SyncBufferShadowFromGpu(guest_va, offset, size);
+#if defined(_WIN32)
+    LARGE_INTEGER wb_end{};
+    QueryPerformanceCounter(&wb_end);
+    if (wb_freq.QuadPart > 0) {
+        g_writeback_us.fetch_add(static_cast<uint64_t>((wb_end.QuadPart - wb_start.QuadPart) *
+                                                       1000000ll / wb_freq.QuadPart),
+                                 std::memory_order_relaxed);
+    }
+#endif
     if (synced == 0) {
         std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
         auto it = g_buffer_shadows.find(guest_va);
@@ -9795,6 +10120,12 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
     out_stats->RefusedBuffers = g_shadow_refusals.load(std::memory_order_relaxed);
     out_stats->ReadBacks = g_shadow_readbacks.load(std::memory_order_relaxed);
     out_stats->ReadBackBytes = g_shadow_readback_bytes.load(std::memory_order_relaxed);
+    out_stats->WritebackBytes = g_writeback_bytes.load(std::memory_order_relaxed);
+    out_stats->WritebackRanges = g_writeback_ranges.load(std::memory_order_relaxed);
+    out_stats->ElidedWritebacks = g_writeback_elided.load(std::memory_order_relaxed);
+    out_stats->ElidedBytes = g_writeback_elided_bytes.load(std::memory_order_relaxed);
+    out_stats->GpuDiffPasses = g_gpu_diff_passes.load(std::memory_order_relaxed);
+    out_stats->GpuDiffBytes = g_gpu_diff_bytes.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -10837,6 +11168,9 @@ static uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
                 }
                 break;
             case D3D12XBOX_ROOT_PARAMETER_KIND_UAV:
+                // F10: the same binding through the console's own root signature
+                // description, which a title can build without the host's slots.
+                NoteUavBindingAddress(b.gpu_address);
                 if (compute) {
                     cmd->SetComputeRootUnorderedAccessView(slot, b.gpu_address);
                 } else {

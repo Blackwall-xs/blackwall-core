@@ -445,6 +445,18 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     // copy.
     uint64_t ReadBacks;
     uint64_t ReadBackBytes;
+    // F10: the writebacks decided by what a command list bound where a shader may
+    // write. `WritebackBytes` is what those writebacks actually copied back,
+    // `WritebackRanges` the copy commands they recorded, and `ElidedWritebacks`/
+    // `ElidedBytes` the writebacks a resource nothing was bound to did not need.
+    uint64_t WritebackBytes;
+    uint64_t WritebackRanges;
+    uint64_t ElidedWritebacks;
+    uint64_t ElidedBytes;
+    // The passes that found a shadow's dirty pages on the GPU, and the bytes they
+    // proved changed (which is what the writeback then copied).
+    uint64_t GpuDiffPasses;
+    uint64_t GpuDiffBytes;
 } D3D12XBOX_SHADOW_SYNC_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(
