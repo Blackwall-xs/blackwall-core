@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `84.4%` (445 of 527 tracked shim and API items across Tier 1–3 milestones) · **Exports:** `429` · **Tests:** `63/63` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `85.0%` (448 of 527 tracked shim and API items across Tier 1–3 milestones) · **Exports:** `458` · **Tests:** `72/72` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -31,8 +31,8 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **DXR / XboxBvhBuilder** | `Graphics` | `20 of 24` | `83%` | 8 C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query + software BVH fallback (GPU rehydration/batched builds remain) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `24 of 36` | `67%` | 14 Bink2Scarlett + 10 FidelityFX exports; KB2 Y420/Y42A/YRLE->RGBA8 & CPU+GPU D3D12 compute FSR EASU+RCAS (full Bink 2.2 DCT/wavelet & FSR 2/3 temporal remain) |
 | **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `12 of 24` | `50%` | Stages 1–5B + Batches 1A–1G: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 243 of the 468 GFX10 opcodes the tracker counts (batch list in `docs/TIER3_PROGRESS.md`) |
+| **Live Xbox Services (XSAPI / WinRT)** | `Platform` | `9 of 20` | `45%` | 50 offline shim exports (Xbl* profile/presence/achievements/statistics/multiplayer; XWinRT* HSTRING, activation-factory registry, IInspectable/IActivationFactory dispatch and 20 built-in offline runtime classes); no live Xbox Live auth or matchmaking |
 | **Retail XVC/XVD Crypto** | `Storage` | `4 of 12` | `33%` | AES-128-CBC 4 KB page decryption (SetContentKey) & SHA-256 verification for caller-supplied CIKs (retail key/license acquisition is intentionally out of scope) |
-| **Live Xbox Services (XSAPI / WinRT)** | `Platform` | `6 of 20` | `30%` | 21 offline shim exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); no live Xbox Live auth, matchmaking, or full WinRT activation factories |
 | **Vulkan / Cross-Platform Backend** | `Graphics` | `6 of 20` | `30%` | Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, VkDevice/queue/buffer round-trip, d3d12_xs dispatch bridge (full D3D12.X->Vulkan raster/compute/swapchain renderer not yet wired) |
 
 > **Tier 3 In Progress:** Full RDNA2 opcode coverage (243 of the 468 GFX10 opcodes the tracker counts), end-to-end Vulkan raster/compute rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA d3d12_xs slots. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.
