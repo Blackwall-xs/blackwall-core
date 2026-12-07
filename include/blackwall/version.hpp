@@ -12,7 +12,7 @@
 // silent version drift.
 //
 // The core language decision is ADR 0001 (docs/adr/0001-cplusplus-core-language.md
-// in the plan repository Blackwall-6/blackwall-plan-tasks): C++20, adapted from
+// in the plan repository Blackwall-xs/blackwall-plan-tasks): C++20, adapted from
 // ScarlettX.
 #pragma once
 

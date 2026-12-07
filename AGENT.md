@@ -1,10 +1,10 @@
 # AGENT.md — Blackwall AI Checkpoint & Continuation Guide
 
 **Updated:** 2026-12-05  
-**Repository:** `Blackwall-6/blackwall-core` (GPL-3.0-or-later)  
+**Repository:** `Blackwall-xs/blackwall-core` (GPL-3.0-or-later)  
 **Default Branch:** `main` (branch from `origin/main`; this guide pins no commit)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4). The ScarlettX base authorisation covers that base only, never another project (see `docs/PROVENANCE.md`).  
-**Planning Repo:** `Blackwall-6/blackwall-plan-tasks` (plan, studies `E1`–`E6`, ADRs, `tools/check-gates.ps1`)
+**Planning Repo:** `Blackwall-xs/blackwall-plan-tasks` (plan, studies `E1`–`E6`, ADRs, `tools/check-gates.ps1`)
 
 ---
 
@@ -44,9 +44,9 @@ python tools/generate_status.py --build-dir build
 1. **Read the AAA tracker & rules first:** [docs/AAA_READINESS.md](docs/AAA_READINESS.md) (weighted 0% → 100% roadmap + issue links `#13`–`#26`), [CONTRIBUTING.md](CONTRIBUTING.md), and [docs/TIER3_PROGRESS.md](docs/TIER3_PROGRESS.md).
 2. **Claim an unassigned `ready` GitHub issue before coding:**
    ```bat
-   gh issue list -R Blackwall-6/blackwall-core --label ready --state open
-   gh pr list -R Blackwall-6/blackwall-core --state open
-   gh issue edit <number> -R Blackwall-6/blackwall-core --add-assignee <you> --remove-label ready --add-label in-progress
+   gh issue list -R Blackwall-xs/blackwall-core --label ready --state open
+   gh pr list -R Blackwall-xs/blackwall-core --state open
+   gh issue edit <number> -R Blackwall-xs/blackwall-core --add-assignee <you> --remove-label ready --add-label in-progress
    ```
    Never push to `main` and never push to someone else's branch.
 3. **Pick the next ready stage in `docs/AAA_READINESS.md`:**
