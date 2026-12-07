@@ -585,6 +585,15 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint32_t LiveGraphicsPsos;
     uint32_t LiveComputePsos;
     uint32_t LiveRaytracingPsos;
+    // Stage C3: the pipeline library and the PSO disk cache.  A pipeline the
+    // attached library answered is a `LibraryPsoHits` and one that had to be
+    // compiled and stored is a `LibraryPsoStores`; the last three count the
+    // cache files that were written, read and accepted, and refused.
+    uint64_t LibraryPsoHits;
+    uint64_t LibraryPsoStores;
+    uint64_t LibraryCacheWrites;
+    uint64_t LibraryCacheLoads;
+    uint64_t LibraryCacheFallbacks;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
@@ -1003,6 +1012,103 @@ BLACKWALL_D3D12_API int32_t D3D12XboxRenderWithPipelineState(
 BLACKWALL_D3D12_API int32_t D3D12XboxGetPipelineCacheStats(
     uint64_t device_handle,
     D3D12XBOX_PIPELINE_CACHE_STATS* out_stats);
+
+// ---------------------------------------------------------------------------
+// Stage C3: the pipeline library and the PSO disk cache
+// ---------------------------------------------------------------------------
+//
+// A pipeline library is the driver's own serialized record of the pipeline
+// states a title built.  Loaded again on a later run, a state it holds is handed
+// back instead of being compiled, which is what takes the compile hitch out of a
+// second boot.  The library that is handed out here is a COM object with
+// ID3D12PipelineLibrary's own slot order, so a title calls it as it always does;
+// the calls below are the same object reached by handle, so a harness can drive
+// and observe it without guessing slot numbers.
+
+// What one library holds and what the cache did with it.  `SerializedSize` is
+// the size of the blob `Serialize` writes, `StoredPipelines` the number of states
+// the library was given, and `RebuiltFromScratch` is 1 when a blob was refused
+// and an empty library was made in its place (a blob from another driver version,
+// another adapter, a truncated file or a corrupt one).  The remaining five are
+// the device's own counters, repeated here so one call answers for the library.
+typedef struct D3D12XBOX_PIPELINE_LIBRARY_INFO {
+    uint64_t SerializedSize;
+    uint64_t StoredPipelines;
+    uint32_t RebuiltFromScratch;
+    uint32_t Reserved;
+    uint64_t PsoHits;
+    uint64_t PsoStores;
+    uint64_t CacheWrites;
+    uint64_t CacheLoads;
+    uint64_t CacheFallbacks;
+} D3D12XBOX_PIPELINE_LIBRARY_INFO;
+
+// Makes a library, from a serialized blob when one is given and empty otherwise.
+// A blob whose header, length or checksum does not hold, or one the driver
+// refuses (a version or adapter mismatch), makes an empty library instead of
+// failing: the run keeps building its pipelines and the cache is rebuilt, which
+// is what `RebuiltFromScratch` reports.  `out_info` may be null.  The object is
+// reference counted; release it through its own vtable (slot 2).
+BLACKWALL_D3D12_API int32_t D3D12XboxCreatePipelineLibrary(
+    uint64_t device_handle,
+    const void* library_blob,
+    uint64_t blob_size,
+    void** out_library,
+    D3D12XBOX_PIPELINE_LIBRARY_INFO* out_info);
+
+// Names the library the device looks in before it compiles a pipeline, or clears
+// it (a null library).  This is the warm-up: a state the library holds is
+// returned without a compile, and one it does not hold is compiled and stored.
+BLACKWALL_D3D12_API int32_t D3D12XboxSetActivePipelineLibrary(
+    uint64_t device_handle,
+    void* library);
+BLACKWALL_D3D12_API int32_t D3D12XboxGetActivePipelineLibrary(
+    uint64_t device_handle,
+    void** out_library);
+
+// Drops one reference on a library object, as the object's own Release does. The
+// object is freed when the last one goes.
+BLACKWALL_D3D12_API int32_t D3D12XboxDestroyPipelineLibrary(
+    uint64_t device_handle,
+    void* library);
+
+// The serialized blob of a library, exactly as `Serialize` writes it: the size
+// the blob needs is answered whether or not a buffer is given, and a buffer too
+// small is refused without writing anything.
+BLACKWALL_D3D12_API int32_t D3D12XboxSerializePipelineLibrary(
+    uint64_t device_handle,
+    void* library,
+    void* out_blob,
+    uint64_t buffer_size,
+    uint64_t* out_size);
+
+// Where the PSO cache keeps its files.  An empty directory turns the cache off.
+BLACKWALL_D3D12_API int32_t D3D12XboxSetPipelineCacheDirectory(
+    uint64_t device_handle,
+    const char* directory);
+BLACKWALL_D3D12_API int32_t D3D12XboxGetPipelineCacheDirectory(
+    uint64_t device_handle,
+    char* out_directory,
+    uint32_t buffer_size);
+
+// Writes a library to the cache directory as `<directory>/<name>.psocache`, under
+// a header naming the format, the adapter and the blob's length and checksum.  The
+// file is written to a temporary name first and replaced in one call, so a crash
+// leaves the previous cache file or none, never half of one.
+BLACKWALL_D3D12_API int32_t D3D12XboxSavePipelineCache(
+    uint64_t device_handle,
+    void* library,
+    const char* name,
+    uint64_t* out_bytes_written);
+
+// Reads it back, validating all of that before the blob reaches the driver, and
+// answers a library as D3D12XboxCreatePipelineLibrary does (including a rebuilt
+// one when the file is truncated, corrupt or from another adapter).
+BLACKWALL_D3D12_API int32_t D3D12XboxLoadPipelineCache(
+    uint64_t device_handle,
+    const char* name,
+    void** out_library,
+    D3D12XBOX_PIPELINE_LIBRARY_INFO* out_info);
 
 // xgameruntime.dll exports are declared in blackwall/gdk/xgameruntime_abi.h.
 

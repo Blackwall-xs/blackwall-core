@@ -534,6 +534,16 @@ target_link_libraries(test_d3d12_gpu_indirect_clamp PRIVATE d3d12_xs)
 target_include_directories(test_d3d12_gpu_indirect_clamp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
 )
+# C3: the lifted DXIL disk cache and the D3D12 pipeline library the PSO disk
+# cache is built on. The first half mutates a real cache entry - payload, header,
+# version, truncation and an appended byte - and requires each to be refused and
+# healed, then tampers validly to show a warm read never reaches the translator.
+# The second half drives a live library on WARP and on the discrete adapter: two
+# pipelines stored, the library serialized to a file, a second device reloading it
+# and executing both without a compile, and a corrupt, truncated and bare blob
+# each leaving a working empty library.
+blackwall_add_test(test_d3d12_pipeline_library tests/test_d3d12_pipeline_library.cpp)
+target_link_libraries(test_d3d12_pipeline_library PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # The N7 shader-heap ceiling and its test are warning-clean at the policy levels
 # and are pinned to them here, as the N4 pair above is.

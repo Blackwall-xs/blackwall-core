@@ -5,12 +5,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/rdna2_cfg.h"
@@ -5599,6 +5607,352 @@ Status LiftRdna2ToDxil(
     }
     out_dxbc = dxil::BuildDxbcContainer(container_parts);
     return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// Lifted DXIL disk cache (stage C3)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The container ABI a lift emits for.  It is part of the key's option digest, so
+// a change to what a lift writes retires every entry this build would no longer
+// produce instead of reading one it would not have written.
+constexpr uint64_t kLifterAbiVersion = 3;
+
+// "BWLIFTL1": eight bytes, so a file of another format is refused by its first
+// eight bytes alone.
+constexpr uint8_t kEntryMagic[8] = {'B', 'W', 'L', 'I', 'F', 'T', 'L', '1'};
+
+// Folds one value into a digest.
+uint64_t Fold(uint64_t h, uint64_t value) {
+    h ^= value;
+    h *= kLiftCacheFnvPrime;
+    return h;
+}
+
+// The digest of everything about the program and the options that changes the
+// module a lift emits.  The program's own code is not in here: it is the key's
+// separate `code_digest`, so a program with the same code and different options
+// is a different entry and not a silently wrong hit.
+uint64_t DigestOptions(const NativeProgram& program, const LiftOptions& options) {
+    uint64_t h = kLiftCacheFnvOffsetBasis;
+    h = Fold(h, LiftCache::kFormatVersion);
+    h = Fold(h, kLifterAbiVersion);
+    h = Fold(h, static_cast<uint64_t>(program.stage));
+    h = Fold(h, program.wave64 ? 1u : 0u);
+    h = Fold(h, program.vgprs);
+    h = Fold(h, program.sgprs);
+    h = Fold(h, program.lds_bytes);
+    for (uint32_t threads : program.threads) h = Fold(h, threads);
+    h = Fold(h, program.mesh_max_vertices);
+    h = Fold(h, program.mesh_max_primitives);
+    h = Fold(h, program.mesh_topology);
+    h = Fold(h, options.host_wave_size);
+    h = Fold(h, options.optimize ? 1u : 0u);
+    return h;
+}
+
+// Three folded digests into the one the entry is named by.  The finalizer spreads
+// the result, which is what stops a change in one part from cancelling a change
+// in another the way a plain exclusive-or of the three would.
+uint64_t CombineLiftKey(uint64_t code_digest, uint64_t options_digest, uint64_t contract_digest) {
+    uint64_t h = code_digest;
+    h ^= options_digest + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    h ^= contract_digest + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53ull;
+    h ^= h >> 33;
+    return h;
+}
+
+// The name an entry is stored under: sixteen hex digits and the suffix.
+std::string EntryFileName(uint64_t key) {
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "%016llx%s",
+                  static_cast<unsigned long long>(key), LiftCache::kEntrySuffix);
+    return std::string(text);
+}
+
+bool HasEntrySuffix(const std::string& name) {
+    const size_t suffix = std::strlen(LiftCache::kEntrySuffix);
+    if (name.size() <= suffix) return false;
+    return name.compare(name.size() - suffix, suffix, LiftCache::kEntrySuffix) == 0;
+}
+
+// A replace that a crash cannot leave half done.  The bytes are written to a
+// temporary file in the same directory and the entry is replaced under one call,
+// so a reader sees the old entry or the new one and never a torn one.
+bool ReplaceFileAtomically(const std::string& temp_path, const std::string& final_path) {
+#if defined(_WIN32)
+    const std::filesystem::path temp_fs(temp_path);
+    const std::filesystem::path final_fs(final_path);
+    return MoveFileExW(temp_fs.wstring().c_str(), final_fs.wstring().c_str(),
+                       MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return std::rename(temp_path.c_str(), final_path.c_str()) == 0;
+#endif
+}
+
+// A per-process counter, so two writes of the same entry from two threads cannot
+// pick the same temporary name.
+std::atomic<uint64_t> g_entry_temp_counter{0};
+
+// Writes a whole buffer to a file, and answers whether every byte reached it.
+bool WriteWholeFile(const std::string& path, const void* head, size_t head_bytes,
+                    const void* payload, size_t payload_bytes) {
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    if (!file) return false;
+    bool ok = true;
+    if (head_bytes != 0) ok = ok && std::fwrite(head, 1, head_bytes, file) == head_bytes;
+    if (payload_bytes != 0) ok = ok && std::fwrite(payload, 1, payload_bytes, file) == payload_bytes;
+    if (std::fflush(file) != 0) ok = false;
+    if (std::fclose(file) != 0) ok = false;
+    return ok;
+}
+
+}  // namespace
+
+uint64_t LiftCacheChecksum(const void* data, size_t size) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint64_t h = kLiftCacheFnvOffsetBasis;
+    if (bytes == nullptr) return h;
+    for (size_t i = 0; i < size; ++i) h = Fold(h, bytes[i]);
+    return h;
+}
+
+LiftKey MakeLiftKey(const NativeProgram& program, const LiftOptions& options,
+                    uint64_t contract_digest) {
+    LiftKey key;
+    key.code_digest = program.code.empty()
+                          ? kLiftCacheFnvOffsetBasis
+                          : LiftCacheChecksum(program.code.data(), program.code.size());
+    key.options_digest = DigestOptions(program, options);
+    key.contract_digest = contract_digest;
+    key.combined = CombineLiftKey(key.code_digest, key.options_digest, key.contract_digest);
+    return key;
+}
+
+LiftCache::LiftCache(std::string directory) : directory_(std::move(directory)) {}
+
+void LiftCache::SetDirectory(std::string directory) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    directory_ = std::move(directory);
+}
+
+std::string LiftCache::Directory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return directory_;
+}
+
+std::string LiftCache::EntryPath(const LiftKey& key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (directory_.empty()) return std::string();
+    return (std::filesystem::path(directory_) / EntryFileName(key.combined)).string();
+}
+
+bool LiftCache::ReadEntry(const std::string& path, const LiftKey* expected, LiftKey* out_key,
+                          std::vector<uint8_t>& out_dxbc) {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return false;
+    LiftCacheEntryHeader header{};
+    const size_t head_read = std::fread(&header, 1, sizeof(header), file);
+    if (head_read != sizeof(header)) {
+        std::fclose(file);
+        return false;
+    }
+    // Every word of the header is checked before any of it is believed: the
+    // magic, the format version, the header's own size, and then a checksum over
+    // the header with its checksum field taken as zero.
+    bool ok = std::memcmp(header.magic, kEntryMagic, sizeof(kEntryMagic)) == 0;
+    ok = ok && header.format_version == kFormatVersion;
+    ok = ok && header.header_bytes == sizeof(LiftCacheEntryHeader);
+    if (ok) {
+        LiftCacheEntryHeader checksummed = header;
+        checksummed.header_checksum = 0;
+        ok = LiftCacheChecksum(&checksummed, sizeof(checksummed)) == header.header_checksum;
+    }
+    // A length word past the ceiling is refused before anything is sized from it,
+    // and the file has to hold the header and exactly that many payload bytes: a
+    // truncated file and a file with anything appended are both refused.
+    ok = ok && header.payload_bytes <= kMaxEntryBytes;
+    if (ok) {
+        std::error_code ec;
+        const auto file_bytes = std::filesystem::file_size(path, ec);
+        ok = !ec && static_cast<uint64_t>(file_bytes) ==
+                         static_cast<uint64_t>(sizeof(LiftCacheEntryHeader)) + header.payload_bytes;
+    }
+    if (!ok) {
+        std::fclose(file);
+        return false;
+    }
+    LiftKey key;
+    key.code_digest = header.code_digest;
+    key.options_digest = header.options_digest;
+    key.contract_digest = header.contract_digest;
+    key.combined = header.key;
+    // The key is repeated in the entry, so a file that was written for another
+    // lift is refused even when it is intact.
+    ok = key.combined == CombineLiftKey(key.code_digest, key.options_digest, key.contract_digest);
+    ok = ok && (expected == nullptr || key == *expected);
+    if (!ok) {
+        std::fclose(file);
+        return false;
+    }
+    std::vector<uint8_t> payload(static_cast<size_t>(header.payload_bytes));
+    const size_t got = payload.empty() ? 0 : std::fread(payload.data(), 1, payload.size(), file);
+    std::fclose(file);
+    if (got != payload.size()) return false;
+    if (LiftCacheChecksum(payload.data(), payload.size()) != header.payload_checksum) return false;
+    // A payload that is not a DXBC container is not a module this translator
+    // wrote, whatever its checksums say.
+    if (payload.size() < 32u || std::memcmp(payload.data(), "DXBC", 4) != 0) return false;
+    if (out_key) *out_key = key;
+    out_dxbc = std::move(payload);
+    return true;
+}
+
+bool LiftCache::WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc) {
+    std::string directory;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (directory_.empty()) return false;
+        directory = directory_;
+    }
+    if (dxbc.empty() || dxbc.size() > kMaxEntryBytes) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (!std::filesystem::is_directory(directory, ec)) return false;
+
+    LiftCacheEntryHeader header{};
+    std::memcpy(header.magic, kEntryMagic, sizeof(kEntryMagic));
+    header.format_version = kFormatVersion;
+    header.header_bytes = static_cast<uint32_t>(sizeof(LiftCacheEntryHeader));
+    header.key = key.combined;
+    header.code_digest = key.code_digest;
+    header.options_digest = key.options_digest;
+    header.contract_digest = key.contract_digest;
+    header.payload_bytes = static_cast<uint64_t>(dxbc.size());
+    header.payload_checksum = LiftCacheChecksum(dxbc.data(), dxbc.size());
+    header.header_checksum = 0;
+    header.header_checksum = LiftCacheChecksum(&header, sizeof(header));
+
+    const std::filesystem::path final_path = std::filesystem::path(directory) /
+                                             EntryFileName(key.combined);
+    const std::string temp_path =
+        final_path.string() + ".tmp" +
+        std::to_string(g_entry_temp_counter.fetch_add(1, std::memory_order_relaxed));
+    if (!WriteWholeFile(temp_path, &header, sizeof(header), dxbc.data(), dxbc.size())) {
+        std::filesystem::remove(temp_path, ec);
+        return false;
+    }
+    if (!ReplaceFileAtomically(temp_path, final_path.string())) {
+        std::filesystem::remove(temp_path, ec);
+        return false;
+    }
+    return true;
+}
+
+bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto memory_it = memory_.find(key.combined);
+    if (memory_it != memory_.end()) {
+        out_dxbc = memory_it->second;
+        ++stats_.hits;
+        return true;
+    }
+    if (directory_.empty()) return false;
+    const std::filesystem::path path = std::filesystem::path(directory_) /
+                                       EntryFileName(key.combined);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return false;
+    std::vector<uint8_t> payload;
+    LiftKey read_key;
+    if (!ReadEntry(path.string(), &key, &read_key, payload)) {
+        // A file that is there but does not validate is deleted, not believed: the
+        // next lift of the same program writes a good one in its place.
+        ++stats_.corrupt_rejections;
+        std::filesystem::remove(path, ec);
+        return false;
+    }
+    memory_[key.combined] = payload;
+    out_dxbc = std::move(payload);
+    ++stats_.hits;
+    return true;
+}
+
+Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
+                       std::vector<uint8_t>& out_dxbc, uint64_t contract_digest) {
+    const LiftKey key = MakeLiftKey(program, options, contract_digest);
+    if (Lookup(key, out_dxbc)) return Status::Ok();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++stats_.misses;
+    }
+    std::vector<uint8_t> lifted;
+    Status st = LiftRdna2ToDxil(program, lifted, options);
+    if (!st.ok()) return st;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        memory_[key.combined] = lifted;
+    }
+    if (WriteEntry(key, lifted)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++stats_.writes;
+    }
+    out_dxbc = std::move(lifted);
+    return Status::Ok();
+}
+
+uint32_t LiftCache::WarmUpFromDisk() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (directory_.empty()) return 0;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(directory_, ec)) return 0;
+    uint32_t loaded = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory_, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (!HasEntrySuffix(name)) continue;
+        LiftKey key;
+        std::vector<uint8_t> payload;
+        if (!ReadEntry(entry.path().string(), nullptr, &key, payload)) {
+            ++stats_.corrupt_rejections;
+            std::filesystem::remove(entry.path(), ec);
+            continue;
+        }
+        memory_[key.combined] = std::move(payload);
+        ++loaded;
+    }
+    return loaded;
+}
+
+uint32_t LiftCache::WarmUp(const std::vector<NativeProgram>& programs, const LiftOptions& options,
+                           uint64_t contract_digest) {
+    uint32_t cached = 0;
+    for (const NativeProgram& program : programs) {
+        std::vector<uint8_t> dxbc;
+        if (Lift(program, options, dxbc, contract_digest).ok()) ++cached;
+    }
+    return cached;
+}
+
+LiftCacheStats LiftCache::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+size_t LiftCache::MemoryEntries() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return memory_.size();
+}
+
+void LiftCache::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    memory_.clear();
 }
 
 }  // namespace blackwall::rdna2
