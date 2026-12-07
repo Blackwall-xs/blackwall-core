@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/vulkan_bridge.h"
 #include "blackwall/gpu/vulkan_translate.h"
 
 namespace blackwall {
@@ -247,6 +248,13 @@ public:
                                   const Sampler& sampler);
     Status WriteDescriptorCombined(const DescriptorSet& set, uint32_t binding, uint32_t index,
                                    const Image& image, const Sampler& sampler, uint32_t layout);
+    // Writes `count` slots of one array binding in a single call: the console's
+    // bindless table is a run of descriptors at one binding, and Vulkan's array
+    // write takes the run whole. This raises the binding's declared count from
+    // one to `count`; the set layout has to declare the array shape.
+    Status WriteDescriptorBufferRange(const DescriptorSet& set, uint32_t binding,
+                                      uint32_t first_index, const Buffer& buffer, uint64_t offset,
+                                      uint64_t range, uint32_t descriptor_type, uint32_t count);
 
     // --- The pipelines ---------------------------------------------------------
 
@@ -291,6 +299,11 @@ public:
         // Dynamic-rendering attachment formats (VkFormat; 37 = R8G8B8A8_UNORM).
         uint32_t color_format = 37u;
         uint32_t depth_format = 0u;
+        // The bytes of root 32-bit constants the pipeline's layout declares.
+        // The console keeps them in the root signature; Vulkan has no such
+        // object, so the range is declared on the pipeline layout instead and
+        // the values are recorded with CmdPushConstants.
+        uint32_t push_constant_bytes = 0;
     };
 
     // A Vulkan pipeline (graphics or compute).
@@ -369,6 +382,16 @@ public:
     void CmdDispatch(CommandList& list, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z);
     void CmdCopyBuffer(CommandList& list, const Buffer& source, const Buffer& destination,
                        uint64_t source_offset, uint64_t destination_offset, uint64_t size);
+    // Writes the console's root 32-bit constants into the pipeline layout's
+    // push constant range (the caller passes VkShaderStageFlagBits).
+    void CmdPushConstants(CommandList& list, const Pipeline& pipeline, uint32_t stage_mask,
+                          uint32_t offset, const void* data, uint32_t size);
+    // The console's ExecuteIndirect forms whose arguments live in a buffer.
+    void CmdDispatchIndirect(CommandList& list, const Buffer& arguments, uint64_t offset);
+    void CmdDrawIndirect(CommandList& list, const Buffer& arguments, uint64_t offset,
+                         uint32_t draw_count, uint32_t stride);
+    void CmdDrawIndexedIndirect(CommandList& list, const Buffer& arguments, uint64_t offset,
+                                uint32_t draw_count, uint32_t stride);
 
     // --- The swap chain --------------------------------------------------------
 
@@ -495,6 +518,35 @@ public:
     // a render target).
     void CmdCopyImageToBuffer(CommandList& list, const Image& image, const Buffer& destination,
                               gpu::vk::ResourceState state);
+
+    // --- The translated frame --------------------------------------------------
+    //
+    // `gpu::bridge::TranslateFrame` turns a recorded D3D12.X frame into the
+    // list of Vulkan commands it becomes. The objects those commands name are
+    // handed here by the identifier the capture and the bridge carry, and the
+    // list is recorded in one call.
+
+    // The objects a translated frame names.
+    struct FrameObjects {
+        std::vector<std::pair<uint32_t, const Pipeline*>> pipelines;
+        std::vector<std::pair<uint32_t, const Buffer*>> buffers;
+        // The console's set-0 table and the layout it was allocated from.
+        const DescriptorSet* set = nullptr;
+        const DescriptorSetLayout* layout = nullptr;
+    };
+
+    // Records the command list a translated frame becomes. The list has to
+    // have been begun by the caller, and a frame with a command the device
+    // cannot take is refused as a whole rather than half recorded.
+    Status RecordTranslatedFrame(CommandList& list,
+                                 const gpu::bridge::Translation& translation,
+                                 const FrameObjects& objects);
+
+    // A buffer barrier with the exact stage and access masks a D3D12.X
+    // enhanced barrier translated to (the console does not have the single
+    // resource state the plain transition above is built from).
+    void CmdBarrierBuffer(CommandList& list, const Buffer& buffer, uint32_t src_stage,
+                          uint32_t src_access, uint32_t dst_stage, uint32_t dst_access);
 
     // Whether the swap chain presentation is available (the surface
     // extensions of the host).

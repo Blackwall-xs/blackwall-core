@@ -568,6 +568,13 @@ struct VkWriteDescriptorSet {
     const void* pTexelBufferView = nullptr;
 };
 
+// VkPushConstantRange: a window of push constants and the stages that see it.
+struct VkPushConstantRange {
+    uint32_t stageFlags = 0;
+    uint32_t offset = 0;
+    uint32_t size = 0;
+};
+
 struct VkPipelineLayoutCreateInfo {
     uint32_t sType = 0;
     const void* pNext = nullptr;
@@ -575,7 +582,7 @@ struct VkPipelineLayoutCreateInfo {
     uint32_t setLayoutCount = 0;
     const VkDescriptorSetLayout* pSetLayouts = nullptr;
     uint32_t pushConstantRangeCount = 0;
-    const void* pPushConstantRanges = nullptr;
+    const VkPushConstantRange* pPushConstantRanges = nullptr;
 };
 
 struct VkVertexInputBindingDescription {
@@ -992,6 +999,7 @@ static_assert(offsetof(VkPipelineColorBlendStateCreateInfo, blendConstants) == 4
               "ABI: blend constants");
 static_assert(sizeof(VkPipelineColorBlendStateCreateInfo) == 56, "ABI: color blend state");
 static_assert(sizeof(VkPipelineDynamicStateCreateInfo) == 32, "ABI: dynamic state");
+static_assert(sizeof(VkPushConstantRange) == 12, "ABI: push constant range");
 static_assert(sizeof(VkPipelineLayoutCreateInfo) == 48, "ABI: pipeline layout");
 static_assert(sizeof(VkWriteDescriptorSet) == 64, "ABI: write descriptor set");
 static_assert(sizeof(VkBufferCreateInfo) == 56, "ABI: VkBufferCreateInfo");
@@ -1044,6 +1052,10 @@ using PFN_vkCmdBindIndexBuffer = void(VKAPI_PTR*)(VkCommandBuffer, VkBuffer, VkD
 using PFN_vkCmdDraw = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
 using PFN_vkCmdDrawIndexed = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
 using PFN_vkCmdDispatch = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+using PFN_vkCmdDispatchIndirect = void(VKAPI_PTR*)(VkCommandBuffer, VkBuffer, VkDeviceSize);
+using PFN_vkCmdDrawIndirect = void(VKAPI_PTR*)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+using PFN_vkCmdDrawIndexedIndirect = void(VKAPI_PTR*)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+using PFN_vkCmdPushConstants = void(VKAPI_PTR*)(VkCommandBuffer, VkPipelineLayout, uint32_t, uint32_t, uint32_t, const void*);
 using PFN_vkDestroySurfaceKHR = void(VKAPI_PTR*)(VkInstance, VkSurfaceKHR, const void*);
 using PFN_vkCreateSurfaceKHR = VkResult(VKAPI_PTR*)(VkInstance, const VkSurfaceKHRCreateInfo*, const void*, VkSurfaceKHR*);
 using PFN_vkGetPhysicalDeviceSurfaceSupportKHR = VkResult(VKAPI_PTR*)(VkPhysicalDevice, uint32_t, VkSurfaceKHR, VkBool32*);
@@ -1139,6 +1151,10 @@ struct VulkanBackend::Impl {
     PFN_vkCmdDraw cmd_draw = nullptr;
     PFN_vkCmdDrawIndexed cmd_draw_indexed = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
+    PFN_vkCmdDispatchIndirect cmd_dispatch_indirect = nullptr;
+    PFN_vkCmdDrawIndirect cmd_draw_indirect = nullptr;
+    PFN_vkCmdDrawIndexedIndirect cmd_draw_indexed_indirect = nullptr;
+    PFN_vkCmdPushConstants cmd_push_constants = nullptr;
     PFN_vkCreateSurfaceKHR create_surface = nullptr;
     PFN_vkDestroySurfaceKHR destroy_surface = nullptr;
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR get_present_modes = nullptr;
@@ -1595,6 +1611,14 @@ Status VulkanBackend::Initialize() {
             reinterpret_cast<PFN_vkCmdDrawIndexed>(load_device("vkCmdDrawIndexed"));
         impl_->cmd_dispatch =
             reinterpret_cast<PFN_vkCmdDispatch>(load_device("vkCmdDispatch"));
+        impl_->cmd_dispatch_indirect =
+            reinterpret_cast<PFN_vkCmdDispatchIndirect>(load_device("vkCmdDispatchIndirect"));
+        impl_->cmd_draw_indirect =
+            reinterpret_cast<PFN_vkCmdDrawIndirect>(load_device("vkCmdDrawIndirect"));
+        impl_->cmd_draw_indexed_indirect = reinterpret_cast<PFN_vkCmdDrawIndexedIndirect>(
+            load_device("vkCmdDrawIndexedIndirect"));
+        impl_->cmd_push_constants =
+            reinterpret_cast<PFN_vkCmdPushConstants>(load_device("vkCmdPushConstants"));
         impl_->create_swapchain =
             reinterpret_cast<PFN_vkCreateSwapchainKHR>(load_device("vkCreateSwapchainKHR"));
         impl_->destroy_swapchain =
@@ -2437,6 +2461,40 @@ Status VulkanBackend::WriteDescriptorCombined(const DescriptorSet& set, uint32_t
     return Status::Ok();
 }
 
+Status VulkanBackend::WriteDescriptorBufferRange(const DescriptorSet& set, uint32_t binding,
+                                                 uint32_t first_index, const Buffer& buffer,
+                                                 uint64_t offset, uint64_t range,
+                                                 uint32_t descriptor_type, uint32_t count) {
+    Impl& impl = *impl_;
+    if (!impl.update_descriptor_sets) {
+        return Status::Error(StatusCode::DeviceError, "Missing Vulkan descriptor functions");
+    }
+    if (count == 0 || buffer.NativeHandle() == nullptr) {
+        return Status::Error(StatusCode::InvalidArgument, "a descriptor range needs a buffer");
+    }
+    // One entry per array slot: the console's bindless table is a run of
+    // descriptors, and Vulkan's array write takes the run in one call. The
+    // entries are the same buffer at the same offset, which is the null
+    // descriptor a sparse table leaves behind; a caller that fills the table
+    // writes each slot on its own.
+    std::vector<VkDescriptorBufferInfo> infos(count);
+    for (VkDescriptorBufferInfo& info : infos) {
+        info.buffer = static_cast<VkBuffer>(buffer.NativeHandle());
+        info.offset = offset;
+        info.range = range;
+    }
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = static_cast<VkDescriptorSet>(set.NativeHandle());
+    write.dstBinding = binding;
+    write.dstArrayElement = first_index;
+    write.descriptorCount = count;
+    write.descriptorType = descriptor_type;
+    write.pBufferInfo = infos.data();
+    impl.update_descriptor_sets(impl.device, 1, &write, 0, nullptr);
+    return Status::Ok();
+}
+
 // --- The pipelines -----------------------------------------------------------
 
 VulkanBackend::Pipeline::Pipeline(Pipeline&& other) noexcept
@@ -2503,6 +2561,17 @@ Status VulkanBackend::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc,
     const VkDescriptorSetLayout set_layout =
         static_cast<VkDescriptorSetLayout>(layout.NativeHandle());
     plci.pSetLayouts = &set_layout;
+    // The console's root 32-bit constants become one push constant range visible
+    // to both graphics stages: Vulkan has no per-stage constant bank, and the
+    // console's root signature constants are readable from either.
+    VkPushConstantRange push_range{};
+    if (desc.push_constant_bytes > 0) {
+        push_range.stageFlags = gpu::vk::kShaderStageVertexBit | gpu::vk::kShaderStageFragmentBit;
+        push_range.offset = 0;
+        push_range.size = desc.push_constant_bytes;
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &push_range;
+    }
     VkPipelineLayout pipeline_layout = nullptr;
     if (impl.create_pipeline_layout(impl.device, &plci, nullptr, &pipeline_layout) != VK_SUCCESS ||
         !pipeline_layout) {
@@ -2706,6 +2775,14 @@ Status VulkanBackend::CreateComputePipeline(const GraphicsPipelineDesc& desc,
     const VkDescriptorSetLayout set_layout =
         static_cast<VkDescriptorSetLayout>(layout.NativeHandle());
     plci.pSetLayouts = &set_layout;
+    VkPushConstantRange push_range{};
+    if (desc.push_constant_bytes > 0) {
+        push_range.stageFlags = gpu::vk::kShaderStageComputeBit;
+        push_range.offset = 0;
+        push_range.size = desc.push_constant_bytes;
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &push_range;
+    }
     VkPipelineLayout pipeline_layout = nullptr;
     if (impl.create_pipeline_layout(impl.device, &plci, nullptr, &pipeline_layout) != VK_SUCCESS ||
         !pipeline_layout) {
@@ -2873,6 +2950,160 @@ void VulkanBackend::CmdTransitionBuffer(CommandList& list, const Buffer& buffer,
     impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), barrier.src_stage,
                               barrier.dst_stage, 0u, 0u, nullptr, 1u, &memory_barrier, 0u,
                               nullptr);
+}
+
+void VulkanBackend::CmdBarrierBuffer(CommandList& list, const Buffer& buffer, uint32_t src_stage,
+                                    uint32_t src_access, uint32_t dst_stage, uint32_t dst_access) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_pipeline_barrier || !list.handle_ || !buffer.NativeHandle()) {
+        return;
+    }
+    VkBufferMemoryBarrier memory_barrier{};
+    memory_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    memory_barrier.srcAccessMask = src_access;
+    memory_barrier.dstAccessMask = dst_access;
+    memory_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    memory_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    memory_barrier.buffer = static_cast<VkBuffer>(buffer.NativeHandle());
+    memory_barrier.offset = 0;
+    memory_barrier.size = VK_WHOLE_SIZE;
+    impl.cmd_pipeline_barrier(static_cast<VkCommandBuffer>(list.handle_), src_stage, dst_stage, 0u,
+                              0u, nullptr, 1u, &memory_barrier, 0u, nullptr);
+}
+
+Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
+                                            const gpu::bridge::Translation& translation,
+                                            const FrameObjects& objects) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    if (!list.handle_) {
+        return Status::Error(StatusCode::InvalidArgument, "the command list was not begun");
+    }
+    if (!translation.complete) {
+        std::string note = "the frame names " +
+                           std::to_string(translation.unsupported.size()) +
+                           " commands this device cannot record";
+        if (!translation.unsupported.empty()) note += ": " + translation.unsupported.front();
+        return Status::Error(StatusCode::DeviceError, note);
+    }
+
+    const auto find_pipeline = [&objects](uint32_t id) -> const Pipeline* {
+        for (const auto& entry : objects.pipelines) {
+            if (entry.first == id) return entry.second;
+        }
+        return nullptr;
+    };
+    const auto find_buffer = [&objects](uint32_t id) -> const Buffer* {
+        for (const auto& entry : objects.buffers) {
+            if (entry.first == id) return entry.second;
+        }
+        return nullptr;
+    };
+
+    const Pipeline* bound = nullptr;
+    for (const gpu::bridge::Command& command : translation.commands) {
+        switch (command.op) {
+            case gpu::bridge::Op::kBindPipeline: {
+                bound = find_pipeline(command.pipeline);
+                if (bound == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame binds a pipeline it does not carry");
+                }
+                CmdBindPipeline(list, *bound);
+                break;
+            }
+            case gpu::bridge::Op::kBindDescriptorSet: {
+                if (bound == nullptr || objects.set == nullptr || objects.layout == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame binds a table with no set or layout");
+                }
+                CmdBindDescriptorSets(list, *bound, *objects.layout, *objects.set,
+                                      command.first_binding);
+                break;
+            }
+            case gpu::bridge::Op::kPushConstants: {
+                if (bound == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame sets constants with no pipeline bound");
+                }
+                CmdPushConstants(list, *bound, command.stage_mask, command.constant_offset,
+                                 command.constants.empty() ? nullptr : command.constants.data(),
+                                 static_cast<uint32_t>(command.constants.size()));
+                break;
+            }
+            case gpu::bridge::Op::kPipelineBarrier: {
+                if (command.image) {
+                    return Status::Error(
+                        StatusCode::InvalidArgument,
+                        "an image barrier needs a texture the frame objects do not carry");
+                }
+                const Buffer* buffer = find_buffer(command.resource);
+                if (buffer == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame barriers a buffer it does not carry");
+                }
+                CmdBarrierBuffer(list, *buffer, command.src_stage, command.src_access,
+                                 command.dst_stage, command.dst_access);
+                break;
+            }
+            case gpu::bridge::Op::kDrawIndexed:
+                CmdDrawIndexed(list, command.index_count, command.instance_count,
+                               command.first_index, command.base_vertex, command.first_instance);
+                break;
+            case gpu::bridge::Op::kDispatch:
+                CmdDispatch(list, command.groups[0], command.groups[1], command.groups[2]);
+                break;
+            case gpu::bridge::Op::kDispatchIndirect: {
+                const Buffer* arguments = find_buffer(command.resource);
+                if (arguments == nullptr) {
+                    return Status::Error(
+                        StatusCode::InvalidArgument,
+                        "the frame dispatches indirectly from a buffer it does not carry");
+                }
+                CmdDispatchIndirect(list, *arguments, command.offset);
+                break;
+            }
+            case gpu::bridge::Op::kDrawIndirect: {
+                const Buffer* arguments = find_buffer(command.resource);
+                if (arguments == nullptr) {
+                    return Status::Error(
+                        StatusCode::InvalidArgument,
+                        "the frame draws indirectly from a buffer it does not carry");
+                }
+                CmdDrawIndirect(list, *arguments, command.offset, command.draw_count,
+                                command.stride);
+                break;
+            }
+            case gpu::bridge::Op::kDrawIndexedIndirect: {
+                const Buffer* arguments = find_buffer(command.resource);
+                if (arguments == nullptr) {
+                    return Status::Error(
+                        StatusCode::InvalidArgument,
+                        "the frame draws indirectly from a buffer it does not carry");
+                }
+                CmdDrawIndexedIndirect(list, *arguments, command.offset, command.draw_count,
+                                       command.stride);
+                break;
+            }
+            case gpu::bridge::Op::kDrawMeshTasks:
+                return Status::Error(
+                    StatusCode::DeviceError,
+                    "mesh tasks need VK_EXT_mesh_shader, which this backend does not record");
+            case gpu::bridge::Op::kCopyBuffer: {
+                const Buffer* source = find_buffer(command.resource);
+                const Buffer* destination = find_buffer(command.resource_destination);
+                if (source == nullptr || destination == nullptr) {
+                    return Status::Error(StatusCode::InvalidArgument,
+                                         "the frame copies a buffer it does not carry");
+                }
+                CmdCopyBuffer(list, *source, *destination, command.offset,
+                              command.destination_offset, command.size);
+                break;
+            }
+        }
+    }
+    return Status::Ok();
 }
 
 namespace {
@@ -3109,6 +3340,51 @@ void VulkanBackend::CmdDispatch(CommandList& list, uint32_t groups_x, uint32_t g
         return;
     }
     impl.cmd_dispatch(static_cast<VkCommandBuffer>(list.handle_), groups_x, groups_y, groups_z);
+}
+
+void VulkanBackend::CmdPushConstants(CommandList& list, const Pipeline& pipeline,
+                                    uint32_t stage_mask, uint32_t offset,
+                                    const void* data, uint32_t size) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_push_constants || !list.handle_ || !pipeline.NativeLayout() ||
+        data == nullptr || size == 0) {
+        return;
+    }
+    impl.cmd_push_constants(static_cast<VkCommandBuffer>(list.handle_),
+                            static_cast<VkPipelineLayout>(pipeline.NativeLayout()), stage_mask,
+                            offset, size, data);
+}
+
+void VulkanBackend::CmdDispatchIndirect(CommandList& list, const Buffer& arguments,
+                                       uint64_t offset) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_dispatch_indirect || !list.handle_ || !arguments.NativeHandle()) {
+        return;
+    }
+    impl.cmd_dispatch_indirect(static_cast<VkCommandBuffer>(list.handle_),
+                               static_cast<VkBuffer>(arguments.NativeHandle()), offset);
+}
+
+void VulkanBackend::CmdDrawIndirect(CommandList& list, const Buffer& arguments, uint64_t offset,
+                                   uint32_t draw_count, uint32_t stride) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_draw_indirect || !list.handle_ || !arguments.NativeHandle()) {
+        return;
+    }
+    impl.cmd_draw_indirect(static_cast<VkCommandBuffer>(list.handle_),
+                           static_cast<VkBuffer>(arguments.NativeHandle()), offset, draw_count,
+                           stride);
+}
+
+void VulkanBackend::CmdDrawIndexedIndirect(CommandList& list, const Buffer& arguments,
+                                           uint64_t offset, uint32_t draw_count, uint32_t stride) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_draw_indexed_indirect || !list.handle_ || !arguments.NativeHandle()) {
+        return;
+    }
+    impl.cmd_draw_indexed_indirect(static_cast<VkCommandBuffer>(list.handle_),
+                                   static_cast<VkBuffer>(arguments.NativeHandle()), offset,
+                                   draw_count, stride);
 }
 
 void VulkanBackend::CmdCopyBuffer(CommandList& list, const Buffer& source,
