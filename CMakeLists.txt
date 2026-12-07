@@ -200,7 +200,8 @@ target_compile_definitions(chad PRIVATE BLACKWALL_BUILDING_CHAD=1)
 add_library(xgameruntime SHARED
     src/shims/xgameruntime_shim.cpp
     src/shims/xgr_api_tables.cpp
-    src/shims/xgr_task_queue.cpp)
+    src/shims/xgr_task_queue.cpp
+    src/shims/xwinrt_activation.cpp)
 set_target_properties(xgameruntime PROPERTIES PREFIX "" OUTPUT_NAME "xgameruntime")
 target_link_libraries(xgameruntime PRIVATE blackwall_core)
 target_compile_definitions(xgameruntime PRIVATE BLACKWALL_BUILDING_XGAMERUNTIME=1)
@@ -576,6 +577,10 @@ if(NOT WIN32)
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
+blackwall_add_test(test_xwinrt_activation tests/test_xwinrt_activation.cpp)
+target_link_libraries(test_xwinrt_activation PRIVATE xgameruntime)
+blackwall_add_test(test_xbl_offline tests/test_xbl_offline.cpp)
+target_link_libraries(test_xbl_offline PRIVATE xgameruntime)
 blackwall_add_test(test_query_api_impl tests/test_query_api_impl.cpp)
 target_link_libraries(test_query_api_impl PRIVATE xgameruntime)
 blackwall_add_test(test_xtaskqueue_xasync tests/test_xtaskqueue_xasync.cpp)

@@ -85,7 +85,11 @@ specification's geometry stage), so every barrier the runner recorded for
 `test_vulkan_backend` ordered the wrong stages. The values are now the
 published ones, the two stages the list was missing are there, and
 `kPipelineStageColorAttachmentOutputBit` has its own name instead of sharing a
-value with the draw-indirect bit.
+value with the draw-indirect bit. The same pass left the two mesh stages of
+`VK_EXT_mesh_shader` holding the *shader*-stage values of the same names
+(`0x40` and `0x80`), so a mesh scope ordered the geometry and fragment stages;
+they are `0x00080000` and `0x00100000` now, and `test_vulkan_bridge` checks
+them against those numbers instead of reading the constants back.
 
 ## 3. The capture format
 

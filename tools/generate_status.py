@@ -600,9 +600,10 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=bvh_total_cnt,
             target=max(24, bvh_total_cnt),
             notes=(
-                f"{bvh_c_cnt} C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, "
-                "DispatchRays, inline ray-query, software BVH fallback, GPU-side clamp_ib/copy_vb sanitization "
-                "for geometry the CPU cannot read, and a live BLAS/TLAS build-copy-rehydrate walk"
+                f"{bvh_c_cnt} C + 16 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, "
+                "DispatchRays, inline ray-query, GPU-resident batched builds, serialized BVH rehydration, "
+                "software BVH fallback, GPU-side clamp_ib/copy_vb sanitization for geometry the CPU cannot read, "
+                "and a live BLAS/TLAS build-copy-rehydrate walk"
             ),
         ),
         Subsystem(
@@ -648,11 +649,13 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=xsapi_cnt,
             target=max(1, xsapi_cnt),
             in_scope=False,
-            scope_reason="live Xbox Live sign-in, matchmaking and WinRT activation factories",
+            scope_reason="live Xbox Live sign-in and matchmaking",
             notes=(
-                f"{xsapi_cnt} offline shim exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); "
-                "live Xbox Live auth, matchmaking and full WinRT activation factories are out of scope per "
-                "ADR 0003 and are not counted in the coverage denominator"
+                f"{xsapi_cnt} offline shim exports (Xbl* profile/gamertag/presence/single achievements/"
+                "statistics/multiplayer session state; XWinRT* HSTRING helpers, offline activation-factory "
+                "registry, IInspectable/IActivationFactory dispatch and 20 built-in offline runtime classes); "
+                "live Xbox Live auth, matchmaking and retail WinRT projections are out of scope per ADR 0003 "
+                "and are not counted in the coverage denominator"
             ),
         ),
         Subsystem(
