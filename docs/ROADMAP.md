@@ -6,7 +6,7 @@ Implementation tiers and honest remaining gaps for the C++20/CMake Xbox Series X
 > it lists exist in the tree and the synthetic test suite exercises them. It is
 > not a statement that a commercial title runs: no title boots, draws and stays
 > playable on this runner today, and no build is published (ADR 0003 in
-> `Blackwall-6/blackwall-plan-tasks`, and `README.md` § *What runs today*).
+> `Blackwall-xs/blackwall-plan-tasks`, and `README.md` § *What runs today*).
 > Distinguish the two: inherited base and stub scaffolding, which is what Tier 1
 > and Tier 2 carry, versus verified Blackwall end-to-end title execution, which
 > is zero so far.
