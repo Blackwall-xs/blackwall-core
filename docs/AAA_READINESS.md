@@ -86,7 +86,7 @@ This file is the **single source of truth** for driving Blackwall from its curre
 > **Rounding:** each contribution is the phase weight times the phase completion,
 > rounded half up to one decimal, and the total is the sum of that column, so it
 > adds up exactly: `35.0 + 25.0 + 12.8 + 9.8 + 6.5 = 89.1` (the unrounded weighted
-> sum is `89.05`).
+> sum is `35.0 + 25.0 + 12.75 + 9.75 + 6.5 = 89.0`).
 
 > **Formula:** When you finish a PR stage, mark its checkbox `[x]`, update its phase's completion percentage and weighted contribution above, recalculate **Total AAA Title Readiness**, and commit those doc updates in the same PR.
 
