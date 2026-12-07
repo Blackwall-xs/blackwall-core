@@ -251,6 +251,7 @@ set_target_properties(Bink2Scarlett PROPERTIES PREFIX "" OUTPUT_NAME "Bink2Scarl
 target_link_libraries(Bink2Scarlett PRIVATE blackwall_core)
 target_compile_definitions(Bink2Scarlett PRIVATE BLACKWALL_BUILDING_BINK2=1)
 
+blackwall_enable_warnings_for_source(src/shims/ffx_upscaler_shim.cpp)
 add_library(amd_fidelityfx_upscaler_xbox SHARED src/shims/ffx_upscaler_shim.cpp)
 set_target_properties(amd_fidelityfx_upscaler_xbox PROPERTIES PREFIX "" OUTPUT_NAME "amd_fidelityfx_upscaler_xbox")
 target_link_libraries(amd_fidelityfx_upscaler_xbox PRIVATE blackwall_core)
@@ -803,6 +804,13 @@ blackwall_add_test(test_rdna2_as_mesh_flat tests/test_rdna2_as_mesh_flat.cpp)
 blackwall_enable_warnings(test_rdna2_as_mesh_flat)
 blackwall_add_test(test_rdna2_stages tests/test_rdna2_stages.cpp)
 blackwall_enable_warnings(test_rdna2_stages)
+
+blackwall_add_test(test_ffx_fsr_temporal tests/test_ffx_fsr_temporal.cpp)
+blackwall_enable_warnings(test_ffx_fsr_temporal)
+target_link_libraries(test_ffx_fsr_temporal PRIVATE
+    amd_fidelityfx_loader_xbox
+    amd_fidelityfx_upscaler_xbox
+)
 
 blackwall_add_test(test_middleware_net tests/test_middleware_net.cpp)
 target_link_libraries(test_middleware_net PRIVATE
