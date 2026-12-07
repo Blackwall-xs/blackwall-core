@@ -646,6 +646,16 @@ bool XTaskQueueDispatch(XTaskQueueHandle queue, XTaskQueuePort port, uint32_t ti
     return true;
 }
 
+bool XTaskQueueIsTerminated(XTaskQueueHandle queue) {
+    Engine& e = GetEngine();
+    Lock lk(e.mutex);
+    const std::shared_ptr<QueueCore> core = LookupLocked(e, queue);
+    if (!core) {
+        return true;
+    }
+    return core->state != QueueState::Active;
+}
+
 XGameResult XTaskQueueTerminate(XTaskQueueHandle queue, bool wait, void* callbackContext,
                                 XTaskQueueTerminatedCallback* callback) {
     Engine& e = GetEngine();
