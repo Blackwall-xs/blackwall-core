@@ -5,8 +5,10 @@ Updated: 2026-12-07
 > **Snapshot, not live state.** The commit, PR numbers and percentages below
 > are what the tree looked like at this update. Check `origin/main`, its CI run
 > and [`../README.md`](../README.md) for the current state before relying on
-> any of them. CTest baseline: **64/64** on `origin/main` `1045832` (the
-> `build-and-test` job of that commit's CI run).
+> any of them. CTest baseline: **82/82** on this branch's merge of `origin/main`
+> `ffbbfca` (Release MSVC + Ninja, `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, measured
+> 2026-12-07); `origin/main` alone reported **64/64** on `1045832` before the
+> stage targets this branch carries landed.
 >
 > **Nothing here is a claim that a title runs.** No commercial title boots,
 > draws and stays playable on this runner today and no build is published —
