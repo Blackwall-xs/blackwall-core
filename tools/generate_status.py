@@ -338,7 +338,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=gi_cnt,
             target=max(16, gi_cnt),
             notes=(
-                f"{gi_cnt} exports; virtual Xbox Series controller & keyboard, reading history "
+                f"{gi_cnt} exports; virtual Xbox Series controller & keyboard, raw HID DualShock 4/DualSense "
+                "reports (USB & Bluetooth), a configurable keyboard + mouse to gamepad map, reading history "
                 "(Current/Next/Previous), state injection, XInput controller & rumble forwarding"
             ),
         ),
@@ -369,7 +370,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=max(48, xa_cnt),
             notes=(
                 f"{xa_cnt} exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough & "
-                "silent fallback, 2048-byte XMA2 MDCT decoder (effect-chain passthrough not yet wired)"
+                "silent fallback, 2048-byte XMA2 MDCT decoder, Opus packet layer, partitioned block-convolution "
+                "DSP, 32-bit APU device-address heap (Opus spectral bands, effect-chain passthrough not yet wired)"
             ),
         ),
         Subsystem(

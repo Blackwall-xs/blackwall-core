@@ -176,12 +176,15 @@ set_target_properties(AcpHal PROPERTIES PREFIX "" OUTPUT_NAME "AcpHal")
 target_link_libraries(AcpHal PRIVATE blackwall_core)
 target_compile_definitions(AcpHal PRIVATE BLACKWALL_BUILDING_ACPHAL=1)
 
-add_library(xapu SHARED src/shims/xapu_shim.cpp)
+add_library(xapu SHARED
+    src/shims/xapu_shim.cpp
+    src/shims/opus_packet.cpp
+    src/shims/xma2_decoder.cpp)
 set_target_properties(xapu PROPERTIES PREFIX "" OUTPUT_NAME "xapu")
 target_link_libraries(xapu PRIVATE blackwall_core)
 target_compile_definitions(xapu PRIVATE BLACKWALL_BUILDING_XAPU=1)
 
-add_library(chad SHARED src/shims/chad_shim.cpp)
+add_library(chad SHARED src/shims/chad_shim.cpp src/shims/chad_convolver.cpp)
 set_target_properties(chad PROPERTIES PREFIX "" OUTPUT_NAME "chad")
 target_link_libraries(chad PRIVATE blackwall_core)
 target_compile_definitions(chad PRIVATE BLACKWALL_BUILDING_CHAD=1)
@@ -221,10 +224,15 @@ set_target_properties(xaudio2_9 PROPERTIES PREFIX "" OUTPUT_NAME "xaudio2_9")
 target_link_libraries(xaudio2_9 PRIVATE blackwall_core)
 target_compile_definitions(xaudio2_9 PRIVATE BLACKWALL_BUILDING_XAUDIO2=1)
 
-add_library(GameInput SHARED src/shims/gameinput_shim.cpp)
+add_library(GameInput SHARED src/shims/gameinput_shim.cpp src/shims/gameinput_hid.cpp)
 set_target_properties(GameInput PROPERTIES PREFIX "" OUTPUT_NAME "GameInput")
 target_link_libraries(GameInput PRIVATE blackwall_core)
 target_compile_definitions(GameInput PRIVATE BLACKWALL_BUILDING_GAMEINPUT=1)
+if(WIN32)
+    # Raw HID gamepads are enumerated through SetupAPI and their reports read
+    # through the HID class driver.
+    target_link_libraries(GameInput PRIVATE setupapi hid)
+endif()
 
 add_library(Bink2Scarlett SHARED src/shims/bink2_scarlett_shim.cpp)
 set_target_properties(Bink2Scarlett PROPERTIES PREFIX "" OUTPUT_NAME "Bink2Scarlett")
@@ -640,6 +648,14 @@ blackwall_add_test(test_dstorage_guest tests/test_dstorage_guest.cpp)
 target_link_libraries(test_dstorage_guest PRIVATE xcrdapi)
 blackwall_add_test(test_gameinput tests/test_gameinput.cpp)
 target_link_libraries(test_gameinput PRIVATE GameInput)
+blackwall_add_test(test_gameinput_hid tests/test_gameinput_hid.cpp)
+target_link_libraries(test_gameinput_hid PRIVATE GameInput)
+blackwall_add_test(test_xapu_opus tests/test_xapu_opus.cpp)
+target_link_libraries(test_xapu_opus PRIVATE xapu)
+blackwall_add_test(test_chad_convolve tests/test_chad_convolve.cpp)
+target_link_libraries(test_chad_convolve PRIVATE chad)
+blackwall_add_test(test_acphal_heap tests/test_acphal_heap.cpp)
+target_link_libraries(test_acphal_heap PRIVATE AcpHal)
 
 blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
