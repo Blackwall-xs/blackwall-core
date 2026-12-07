@@ -4,7 +4,10 @@
 #define BLACKWALL_BUILDING_XCURL 1
 #include "blackwall/net/xcurl_abi.h"
 
+#include "net_host_transport.h"
+
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -17,19 +20,28 @@
 #include <unordered_map>
 #include <vector>
 
+namespace net = blackwall::net;
+
 namespace {
 
 struct XCurlEasyHandle {
     std::string url;
     std::string method = "GET";
     std::string user_agent;
+    std::vector<net::HostHeader> headers;
     std::vector<uint8_t> post_data;
     curl_write_callback write_cb = nullptr;
     void* write_data = nullptr;
+    curl_xferinfo_callback xferinfo = nullptr;
+    void* xferinfo_data = nullptr;
+    bool no_progress = true;
+    bool follow_location = false;
+    bool paused = false;
     int64_t timeout_sec = 30;
     int64_t response_code = 0;
     int64_t downloaded_bytes = 0;
     std::string content_type;
+    std::vector<net::HostHeader> response_headers;
 };
 
 struct XCurlMockRule {
@@ -39,8 +51,8 @@ struct XCurlMockRule {
     std::vector<uint8_t> body;
 };
 
-// There is no network behind this shim, so a transfer runs to completion
-// inside curl_multi_perform, exactly as curl_easy_perform does it.
+// There is no network behind this shim by default, so a transfer runs to
+// completion inside curl_multi_perform, exactly as curl_easy_perform does it.
 struct XCurlMultiHandle {
     std::vector<CURL*> attached;
     std::vector<CURL*> pending;
@@ -51,7 +63,7 @@ struct XCurlMultiHandle {
 std::mutex g_mutex;
 std::condition_variable g_multi_wake;
 bool g_global_inited = false;
-std::unordered_map<void*, std::unique_ptr<XCurlEasyHandle>> g_handles;
+std::unordered_map<void*, std::shared_ptr<XCurlEasyHandle>> g_handles;
 std::unordered_map<void*, std::unique_ptr<XCurlMultiHandle>> g_multis;
 std::vector<XCurlMockRule> g_mocks;
 
@@ -62,6 +74,114 @@ void DetachLocked(XCurlMultiHandle& m, CURL* curl) {
     m.done.erase(std::remove_if(m.done.begin(), m.done.end(),
                                 [curl](const CURLMsg& msg) { return msg.easy_handle == curl; }),
                  m.done.end());
+}
+
+// CURLOPT_XFERINFOFUNCTION reporting, polled by the host transport while a
+// request is on the wire. A non-zero return cancels the transfer.
+struct XferState {
+    curl_xferinfo_callback callback = nullptr;
+    void* data = nullptr;
+    int64_t downloaded = 0;
+    int64_t uploaded = 0;
+};
+
+bool XferProgressThunk(void* context) {
+    auto* state = static_cast<XferState*>(context);
+    if (!state->callback) return false;
+    return state->callback(state->data, 0, state->downloaded, 0, state->uploaded) != 0;
+}
+
+std::string LowerCopy(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return text;
+}
+
+// "Location" may be absolute or an absolute path; anything else is not followed.
+std::string ResolveLocation(const std::string& base, const std::string& location) {
+    const std::string lower = LowerCopy(location);
+    if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0) return location;
+    if (location.empty() || location.front() != '/') return std::string();
+    const size_t scheme_end = base.find("://");
+    if (scheme_end == std::string::npos) return std::string();
+    const size_t path_start = base.find_first_of("/?#", scheme_end + 3);
+    const std::string authority =
+        base.substr(0, path_start == std::string::npos ? base.size() : path_start);
+    return authority + location;
+}
+
+bool IsRedirect(long status) {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+}  // namespace
+
+namespace {
+
+// One transfer over the optional host transport. Only reached when the opt-in
+// switch is on and the URL is loopback, so the offline default never gets here.
+CURLcode PerformOverHostSockets(
+    XCurlEasyHandle& handle,
+    std::vector<uint8_t>* body,
+    int64_t* response_code,
+    std::string* content_type,
+    std::vector<net::HostHeader>* response_headers) {
+    std::string url = handle.url;
+    std::string method = handle.method;
+    std::vector<uint8_t> payload = handle.post_data;
+
+    XferState xfer;
+    if (!handle.no_progress) {
+        xfer.callback = handle.xferinfo;
+        xfer.data = handle.xferinfo_data;
+        xfer.uploaded = static_cast<int64_t>(payload.size());
+    }
+
+    net::HostResponse response;
+    for (int hop = 0; hop < 5; ++hop) {
+        net::HostRequest request;
+        request.method = method;
+        request.url = url;
+        request.headers = handle.headers;
+        if (!handle.user_agent.empty()) {
+            request.headers.push_back(net::HostHeader{"User-Agent", handle.user_agent});
+        }
+        request.body = payload;
+        request.timeout_ms = handle.timeout_sec > 0 ? handle.timeout_sec * 1000 : 30000;
+        if (xfer.callback) {
+            request.progress = &XferProgressThunk;
+            request.progress_context = &xfer;
+        }
+        response = net::HostPerform(request);
+        xfer.downloaded = static_cast<int64_t>(response.body.size());
+
+        if (!response.ok) {
+            if (response.timed_out) return CURLE_OPERATION_TIMEDOUT;
+            if (response.cancelled) return CURLE_ABORTED_BY_CALLBACK;
+            return CURLE_COULDNT_CONNECT;
+        }
+        if (!handle.follow_location || !IsRedirect(static_cast<long>(response.status_code))) break;
+        const std::string* location = net::FindHeader(response.headers, "Location");
+        if (!location) break;
+        const std::string next = ResolveLocation(url, *location);
+        if (next.empty()) break;
+        if (response.status_code == 303 || ((response.status_code == 301 || response.status_code == 302) &&
+                                            method == "POST")) {
+            method = "GET";
+            payload.clear();
+            xfer.uploaded = 0;
+        }
+        url = next;
+    }
+
+    if (!response.ok) return CURLE_COULDNT_CONNECT;
+    *body = std::move(response.body);
+    *response_code = static_cast<int64_t>(response.status_code);
+    *response_headers = std::move(response.headers);
+    const std::string* type = net::FindHeader(*response_headers, "Content-Type");
+    *content_type = type ? *type : std::string();
+    return CURLE_OK;
 }
 
 }  // namespace
@@ -85,7 +205,7 @@ void curl_global_cleanup(void) {
 
 CURL* curl_easy_init(void) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto h = std::make_unique<XCurlEasyHandle>();
+    auto h = std::make_shared<XCurlEasyHandle>();
     void* raw = h.get();
     g_handles[raw] = std::move(h);
     return raw;
@@ -105,6 +225,28 @@ void curl_easy_reset(CURL* curl) {
     if (it != g_handles.end()) {
         *it->second = XCurlEasyHandle{};
     }
+}
+
+CURL* curl_easy_duphandle(CURL* curl) {
+    if (!curl) return nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_handles.find(curl);
+    if (it == g_handles.end()) return nullptr;
+    auto copy = std::make_shared<XCurlEasyHandle>(*it->second);
+    copy->response_headers.clear();
+    copy->downloaded_bytes = 0;
+    void* raw = copy.get();
+    g_handles[raw] = std::move(copy);
+    return raw;
+}
+
+CURLcode curl_easy_pause(CURL* curl, int bitmask) {
+    if (!curl) return CURLE_BAD_FUNCTION_ARGUMENT;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_handles.find(curl);
+    if (it == g_handles.end()) return CURLE_BAD_FUNCTION_ARGUMENT;
+    it->second->paused = (bitmask & (CURLPAUSE_RECV | CURLPAUSE_SEND)) != 0;
+    return CURLE_OK;
 }
 
 CURLcode curl_easy_setopt(CURL* curl, CURLoption option, ...) {
@@ -141,14 +283,17 @@ CURLcode curl_easy_setopt(CURL* curl, CURLoption option, ...) {
         case CURLOPT_POSTFIELDS: {
             const char* p = va_arg(args, const char*);
             if (p) {
-                const size_t len = std::strlen(p);
+                const size_t size = std::strlen(p);
                 h.post_data.assign(reinterpret_cast<const uint8_t*>(p),
-                                   reinterpret_cast<const uint8_t*>(p) + len);
+                                   reinterpret_cast<const uint8_t*>(p) + size);
             }
             break;
         }
         case CURLOPT_POSTFIELDSIZE: {
-            (void)va_arg(args, long);
+            const long size = va_arg(args, long);
+            if (size >= 0 && static_cast<size_t>(size) <= h.post_data.size()) {
+                h.post_data.resize(static_cast<size_t>(size));
+            }
             break;
         }
         case CURLOPT_WRITEFUNCTION: {
@@ -159,15 +304,42 @@ CURLcode curl_easy_setopt(CURL* curl, CURLoption option, ...) {
             h.write_data = va_arg(args, void*);
             break;
         }
+        case CURLOPT_XFERINFOFUNCTION: {
+            h.xferinfo = va_arg(args, curl_xferinfo_callback);
+            break;
+        }
+        case CURLOPT_XFERINFODATA: {
+            h.xferinfo_data = va_arg(args, void*);
+            break;
+        }
+        case CURLOPT_NOPROGRESS: {
+            h.no_progress = va_arg(args, long) != 0;
+            break;
+        }
         case CURLOPT_HTTPHEADER: {
-            (void)va_arg(args, curl_slist*);
+            const curl_slist* list = va_arg(args, curl_slist*);
+            h.headers.clear();
+            for (; list; list = list->next) {
+                if (!list->data) continue;
+                const std::string line = list->data;
+                const size_t colon = line.find(':');
+                if (colon == std::string::npos) continue;
+                std::string value = line.substr(colon + 1);
+                while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+                    value.erase(value.begin());
+                }
+                h.headers.push_back(net::HostHeader{line.substr(0, colon), value});
+            }
             break;
         }
         case CURLOPT_TIMEOUT: {
             h.timeout_sec = va_arg(args, long);
             break;
         }
-        case CURLOPT_FOLLOWLOCATION:
+        case CURLOPT_FOLLOWLOCATION: {
+            h.follow_location = va_arg(args, long) != 0;
+            break;
+        }
         case CURLOPT_SSL_VERIFYPEER: {
             (void)va_arg(args, long);
             break;
@@ -181,39 +353,62 @@ CURLcode curl_easy_setopt(CURL* curl, CURLoption option, ...) {
 
 CURLcode curl_easy_perform(CURL* curl) {
     if (!curl) return CURLE_BAD_FUNCTION_ARGUMENT;
-    curl_write_callback cb = nullptr;
-    void* ud = nullptr;
-    std::vector<uint8_t> body;
+    std::shared_ptr<XCurlEasyHandle> handle;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = g_handles.find(curl);
         if (it == g_handles.end()) return CURLE_BAD_FUNCTION_ARGUMENT;
-        auto& h = *it->second;
-        if (h.url.empty()) return CURLE_URL_MALFORMAT;
+        handle = it->second;
+    }
+    if (handle->url.empty()) return CURLE_URL_MALFORMAT;
+    if (handle->paused) return CURLE_OK;
 
+    std::vector<uint8_t> body;
+    int64_t code = 0;
+    std::string content_type;
+    std::vector<net::HostHeader> response_headers;
+
+    if (net::HostSocketsAllowUrl(handle->url)) {
+        const CURLcode rc =
+            PerformOverHostSockets(*handle, &body, &code, &content_type, &response_headers);
+        if (rc != CURLE_OK) return rc;
+    } else {
+        std::lock_guard<std::mutex> lock(g_mutex);
         bool matched = false;
         for (const auto& rule : g_mocks) {
-            if (h.url.rfind(rule.url_prefix, 0) == 0) {
-                h.response_code = rule.response_code;
-                h.content_type = rule.content_type;
+            if (handle->url.rfind(rule.url_prefix, 0) == 0) {
+                code = rule.response_code;
+                content_type = rule.content_type;
                 body = rule.body;
                 matched = true;
                 break;
             }
         }
         if (!matched) {
-            h.response_code = 503;
-            h.content_type = "application/json";
+            code = 503;
+            content_type = "application/json";
             const std::string fallback = "{\"status\":\"offline\",\"emulator\":\"Blackwall-XCurl\"}";
             body.assign(fallback.begin(), fallback.end());
         }
-        h.downloaded_bytes = static_cast<int64_t>(body.size());
-        cb = h.write_cb;
-        ud = h.write_data;
+        response_headers.clear();
+        response_headers.push_back(net::HostHeader{"Content-Type", content_type});
+        response_headers.push_back(net::HostHeader{"X-Blackwall-Offline", "1"});
+    }
+
+    curl_write_callback cb = nullptr;
+    void* write_data = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        handle->response_code = code;
+        handle->content_type = content_type;
+        handle->downloaded_bytes = static_cast<int64_t>(body.size());
+        handle->response_headers = response_headers;
+        cb = handle->write_cb;
+        write_data = handle->write_data;
     }
 
     if (cb && !body.empty()) {
-        const size_t written = cb(reinterpret_cast<char*>(body.data()), 1, body.size(), ud);
+        const size_t written = cb(reinterpret_cast<char*>(body.data()), 1, body.size(), write_data);
         if (written != body.size()) {
             return CURLE_WRITE_ERROR;
         }
@@ -261,9 +456,14 @@ const char* curl_easy_strerror(CURLcode code) {
         case CURLE_UNSUPPORTED_PROTOCOL: return "Unsupported protocol";
         case CURLE_URL_MALFORMAT: return "URL using bad/illegal format";
         case CURLE_COULDNT_CONNECT: return "Couldn't connect to server";
+        case CURLE_PARTIAL_FILE: return "A file given with FILE or FTP couldn't be stored";
         case CURLE_WRITE_ERROR: return "Failed writing received data";
         case CURLE_OPERATION_TIMEDOUT: return "Timeout was reached";
+        case CURLE_SSL_CONNECT_ERROR: return "SSL connect error";
+        case CURLE_ABORTED_BY_CALLBACK: return "Operation was aborted by an application callback";
         case CURLE_BAD_FUNCTION_ARGUMENT: return "Bad function argument";
+        case CURLE_GOT_NOTHING: return "Server returned nothing (no headers, no data)";
+        case CURLE_SSL_CACERT: return "SSL certificate problem";
         default: return "Unknown error";
     }
 }
@@ -313,6 +513,16 @@ CURLMcode curl_multi_cleanup(CURLM* multi) {
     if (g_multis.erase(multi) == 0) return CURLM_BAD_HANDLE;
     g_multi_wake.notify_all();
     return CURLM_OK;
+}
+
+const char* curl_multi_strerror(CURLMcode code) {
+    switch (code) {
+        case CURLM_OK: return "No error";
+        case CURLM_BAD_HANDLE: return "Invalid multi handle";
+        case CURLM_BAD_EASY_HANDLE: return "Invalid easy handle";
+        case CURLM_ADDED_ALREADY: return "The easy handle is already added to a multi handle";
+        default: return "Unknown error";
+    }
 }
 
 CURLMcode curl_multi_add_handle(CURLM* multi, CURL* curl) {
@@ -379,8 +589,8 @@ CURLMsg* curl_multi_info_read(CURLM* multi, int* msgs_in_queue) {
     return &m.current;
 }
 
-// No sockets to wait on: returns once a transfer is waiting for
-// curl_multi_perform, or when the timeout has passed.
+// With no sockets of its own to wait on, this returns once a transfer is
+// waiting for curl_multi_perform, or when the timeout has passed.
 CURLMcode curl_multi_poll(
     CURLM* multi,
     struct curl_waitfd* /*extra_fds*/,

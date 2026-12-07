@@ -351,14 +351,15 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             notes=f"{xgamesave_cnt} exports; disk-backed containers, sync/async blob R/W, async quota & delete",
         ),
         Subsystem(
-            name="Networking (HTTP / XCurl — Offline)",
+            name="Networking (HTTP / XCurl)",
             short_name="Net",
             category="Networking",
             implemented=hc_cnt + curl_cnt,
             target=max(44, hc_cnt + curl_cnt),
             notes=(
                 f"{hc_cnt} libHttpClient.GDK + {curl_cnt} XCurl exports; deterministic offline mock registry, "
-                "async callbacks, headers (live TLS/HTTP sockets not yet wired)"
+                "async callbacks, headers; optional loopback-only host HTTP/TLS sockets (WinHTTP/Schannel) "
+                "behind BLACKWALL_NET_HOST_SOCKETS=1, off by default (live Xbox Live auth stays out of scope)"
             ),
         ),
         Subsystem(

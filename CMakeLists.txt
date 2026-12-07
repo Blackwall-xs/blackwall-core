@@ -245,15 +245,27 @@ set_target_properties(amd_fidelityfx_loader_xbox PROPERTIES PREFIX "" OUTPUT_NAM
 target_link_libraries(amd_fidelityfx_loader_xbox PRIVATE blackwall_core amd_fidelityfx_upscaler_xbox)
 target_compile_definitions(amd_fidelityfx_loader_xbox PRIVATE BLACKWALL_BUILDING_FFX_LOADER=1)
 
-add_library(libHttpClient_GDK SHARED src/shims/libhttpclient_shim.cpp)
+add_library(libHttpClient_GDK SHARED
+    src/shims/libhttpclient_shim.cpp
+    src/shims/net_host_transport.cpp
+)
 set_target_properties(libHttpClient_GDK PROPERTIES PREFIX "" OUTPUT_NAME "libHttpClient.GDK")
 target_link_libraries(libHttpClient_GDK PRIVATE blackwall_core xgameruntime)
 target_compile_definitions(libHttpClient_GDK PRIVATE BLACKWALL_BUILDING_LIBHTTPCLIENT=1)
 
-add_library(XCurl SHARED src/shims/xcurl_shim.cpp)
+add_library(XCurl SHARED
+    src/shims/xcurl_shim.cpp
+    src/shims/net_host_transport.cpp
+)
 set_target_properties(XCurl PROPERTIES PREFIX "" OUTPUT_NAME "XCurl")
 target_link_libraries(XCurl PRIVATE blackwall_core)
 target_compile_definitions(XCurl PRIVATE BLACKWALL_BUILDING_XCURL=1)
+
+# The optional host socket transport is WinHTTP (Schannel underneath for TLS).
+if(WIN32)
+    target_link_libraries(libHttpClient_GDK PRIVATE winhttp)
+    target_link_libraries(XCurl PRIVATE winhttp)
+endif()
 
 # ---------------------------------------------------------------------------
 # Blackwall CLI Emulator Runner
@@ -680,6 +692,18 @@ target_link_libraries(test_middleware_net PRIVATE
     XCurl
     xgameruntime
 )
+
+# The optional host socket transport, against a real loopback HTTP server: it
+# opens sockets for Windows (WinHTTP) only, so the test is Windows-only too.
+if(WIN32)
+    blackwall_add_test(test_net_host_sockets tests/test_net_host_sockets.cpp)
+    target_link_libraries(test_net_host_sockets PRIVATE
+        libHttpClient_GDK
+        XCurl
+        xgameruntime
+        ws2_32
+    )
+endif()
 
 blackwall_add_test(test_bench_frame_time tests/test_bench_frame_time.cpp)
 blackwall_enable_warnings(test_bench_frame_time)

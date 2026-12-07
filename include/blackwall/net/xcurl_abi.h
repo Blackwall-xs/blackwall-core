@@ -31,15 +31,21 @@ typedef struct curl_slist {
 } curl_slist;
 
 typedef size_t (*curl_write_callback)(char* ptr, size_t size, size_t nmemb, void* userdata);
+typedef int (*curl_xferinfo_callback)(void* clientp, int64_t dltotal, int64_t dlnow, int64_t ultotal, int64_t ulnow);
 
 enum {
     CURLE_OK = 0,
     CURLE_UNSUPPORTED_PROTOCOL = 1,
     CURLE_URL_MALFORMAT = 3,
     CURLE_COULDNT_CONNECT = 7,
+    CURLE_PARTIAL_FILE = 18,
     CURLE_WRITE_ERROR = 23,
     CURLE_OPERATION_TIMEDOUT = 28,
-    CURLE_BAD_FUNCTION_ARGUMENT = 43
+    CURLE_SSL_CONNECT_ERROR = 35,
+    CURLE_ABORTED_BY_CALLBACK = 42,
+    CURLE_BAD_FUNCTION_ARGUMENT = 43,
+    CURLE_GOT_NOTHING = 52,
+    CURLE_SSL_CACERT = 60
 };
 
 // Standard libcurl option codes
@@ -52,10 +58,21 @@ enum {
     CURLOPT_CUSTOMREQUEST = 10036,
     CURLOPT_WRITEFUNCTION = 20011,
     CURLOPT_TIMEOUT = 13,
+    CURLOPT_NOPROGRESS = 43,
     CURLOPT_POST = 47,
     CURLOPT_FOLLOWLOCATION = 52,
     CURLOPT_POSTFIELDSIZE = 60,
-    CURLOPT_SSL_VERIFYPEER = 64
+    CURLOPT_SSL_VERIFYPEER = 64,
+    CURLOPT_XFERINFODATA = 10057,
+    CURLOPT_XFERINFOFUNCTION = 20219
+};
+
+// curl_easy_pause() bitmask.
+enum {
+    CURLPAUSE_CONT = 0,
+    CURLPAUSE_RECV = 1,
+    CURLPAUSE_SEND = 4,
+    CURLPAUSE_ALL = 5
 };
 
 // Standard libcurl info codes
@@ -72,6 +89,8 @@ BLACKWALL_XCURL_API void curl_easy_cleanup(CURL* curl);
 BLACKWALL_XCURL_API void curl_easy_reset(CURL* curl);
 BLACKWALL_XCURL_API CURLcode curl_easy_setopt(CURL* curl, CURLoption option, ...);
 BLACKWALL_XCURL_API CURLcode curl_easy_perform(CURL* curl);
+BLACKWALL_XCURL_API CURLcode curl_easy_pause(CURL* curl, int bitmask);
+BLACKWALL_XCURL_API CURL* curl_easy_duphandle(CURL* curl);
 BLACKWALL_XCURL_API CURLcode curl_easy_getinfo(CURL* curl, CURLINFO info, ...);
 BLACKWALL_XCURL_API const char* curl_easy_strerror(CURLcode code);
 BLACKWALL_XCURL_API curl_slist* curl_slist_append(curl_slist* list, const char* string);
@@ -114,6 +133,7 @@ BLACKWALL_XCURL_API CURLMcode curl_multi_poll(
     int timeout_ms,
     int* numfds);
 BLACKWALL_XCURL_API CURLMcode curl_multi_cleanup(CURLM* multi);
+BLACKWALL_XCURL_API const char* curl_multi_strerror(CURLMcode code);
 
 // Deterministic offline mock registration for Blackwall tests & offline play
 BLACKWALL_XCURL_API CURLcode xcurl_register_mock_response(

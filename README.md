@@ -13,12 +13,13 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `84.0%` (436 of 519 tracked shim and API items across Tier 1–3 milestones) · **Exports:** `420` · **Tests:** `59/59` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `85.2%` (442 of 519 tracked shim and API items across Tier 1–3 milestones) · **Exports:** `426` · **Tests:** `65/65` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
 | **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `92 of 92` | `100%` | 91 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; exercised by the synthetic packages only, so many AAA Xbox slots remain |
 | **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `55 of 55` | `100%` | 55 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough & silent fallback, 2048-byte XMA2 MDCT decoder (effect-chain passthrough not yet wired) |
+| **Networking (HTTP / XCurl)** | `Networking` | `44 of 44` | `100%` | 22 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, async callbacks, headers; optional loopback-only host HTTP/TLS sockets (WinHTTP/Schannel) behind BLACKWALL_NET_HOST_SOCKETS=1, off by default (live Xbox Live auth stays out of scope) |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, offline XBL3.0 tokens/signatures, privileges, UI/deferrals |
 | **PE64 Loader, Auto-Stubs & Zen 2 VEH** | `Core` | `7 of 7` | `100%` | PE32+ mapping, DIR64/HIGHLOW relocs, guest TLS, named/ordinal IAT, API-sets, x64 auto-stubs, Zen 2 VEH handling for the instructions Intel CPUs lack (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ) |
 | **XTaskQueue & XAsync** | `xgameruntime` | `23 of 24` | `96%` | 15 XTaskQueue + 8 XAsync exports (manual/threadpool/delayed/monitors/cancel) |
@@ -26,7 +27,6 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **XMem, Physical Pages & Threading** | `xgameruntime` | `26 of 28` | `93%` | 26 exports (xgameruntime + xmem.dll); hooks, MEM_GRAPHICS, 64 KB/4 MB physical-virtual aliasing, 64 KiB physical page table & scatter map, VirtualQuery, WorkingSet, TransferMemory |
 | **XSystem, Lifecycle & QueryApiImpl** | `xgameruntime` | `22 of 24` | `92%` | 22 exports (incl. InitializeApiImplEx2 & app-state notifications) + 14 QueryApiImpl runtime areas (XAsync, XNetworking, XGame, XSystem, XUser, XGameSave, XPackage, XStore, XGameUI, XPersistentLocalStorage, XDisplay, XSpeech) |
 | **XGameSave (persistent)** | `xgameruntime` | `27 of 30` | `90%` | 27 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
-| **Networking (HTTP / XCurl — Offline)** | `Networking` | `38 of 44` | `86%` | 19 libHttpClient.GDK + 19 XCurl exports; deterministic offline mock registry, async callbacks, headers (live TLS/HTTP sockets not yet wired) |
 | **DirectStorage & XVD** | `Storage` | `24 of 28` | `86%` | 23 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), basic BCPack & SXCR (full rANS BCPack & streaming page-fault tracking remain) |
 | **DXR / XboxBvhBuilder** | `Graphics` | `20 of 24` | `83%` | 8 C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, DispatchRays, inline ray-query + software BVH fallback (GPU rehydration/batched builds remain) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `24 of 36` | `67%` | 14 Bink2Scarlett + 10 FidelityFX exports; KB2 Y420/Y42A/YRLE->RGBA8 & CPU+GPU D3D12 compute FSR EASU+RCAS (full Bink 2.2 DCT/wavelet & FSR 2/3 temporal remain) |
@@ -150,7 +150,7 @@ GitHub account a maintainer has invited.
 | **DirectStorage & XVD (`dstorage_xs.dll` / `dstorage.dll` / `xcrdapi.dll`)** | Async worker queues, file/memory/XVD reads, fence callbacks, status arrays, cancellation, `GDeflate` (`0x04 0xFB` 32-lane DEFLATE), basic `BCPack` & `'SXCR'` codecs, unencrypted `.xvd` parser + `PackageVfs::MountXvd`, and caller-keyed AES-128-CBC / SHA-256 XVD decryption (`SetContentKey`) | **Tier 2 complete + tests** |
 | **Audio (`xaudio2_9.dll` / `AcpHal.dll` / `xapu.dll` / `chad.dll`)** | Guest-facing `IXAudio2` & voices over host XAudio2 2.9 (or silent headless output), 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoder, `AcpHal.dll` APU/SHAPE memory & context shims, `xapu.dll` command/result queue, and `chad.dll` hardware DSP stream shim | **Synthetic tests (XAudio2); shims (AcpHal/xapu/chad)** |
 | **Input (`GameInput.dll`)** | Ordinal `#1` (`GameInputCreate`), virtual Xbox Series controller & keyboard, reading history (`Current`/`Next`/`Previous`), deterministic input injection, XInput host controller polling & dual-motor rumble forwarding | **Synthetic tests** |
-| **Middleware & Networking (`Bink2Scarlett`, `amd_fidelityfx_*`, `libHttpClient.GDK`, `XCurl`)** | `Bink2Scarlett.dll` (`KB2` frame table + BT.601 `Y420`/`Y42A`/`YRLE` → `RGBA8`), `amd_fidelityfx_loader/upscaler_xbox.dll` (CPU + D3D12 compute FSR EASU/RCAS), and deterministic offline `libHttpClient.GDK.dll` / `XCurl.dll` registries | **Offline/partial shims + tests** |
+| **Middleware & Networking (`Bink2Scarlett`, `amd_fidelityfx_*`, `libHttpClient.GDK`, `XCurl`)** | `Bink2Scarlett.dll` (`KB2` frame table + BT.601 `Y420`/`Y42A`/`YRLE` → `RGBA8`), `amd_fidelityfx_loader/upscaler_xbox.dll` (CPU + D3D12 compute FSR EASU/RCAS), and `libHttpClient.GDK.dll` / `XCurl.dll` with a deterministic offline registry plus an opt-in loopback-only host HTTP/TLS transport (`BLACKWALL_NET_HOST_SOCKETS=1`) | **Offline default + tests** |
 
 ## What runs today
 

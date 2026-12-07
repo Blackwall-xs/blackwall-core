@@ -29,6 +29,12 @@ typedef XGameResult SX_HRESULT;
 #ifndef SX_E_INVALIDARG
 #define SX_E_INVALIDARG XGR_E_INVALIDARG
 #endif
+#ifndef SX_E_FAIL
+#define SX_E_FAIL XGR_E_FAIL
+#endif
+#ifndef SX_E_ABORT
+#define SX_E_ABORT XGR_E_ABORT
+#endif
 
 typedef struct HC_CALL* HCCallHandle;
 
@@ -52,6 +58,9 @@ BLACKWALL_HC_API SX_HRESULT HCHttpCallRequestSetRequestBodyBytes(
     HCCallHandle call,
     const uint8_t* request_body_bytes,
     uint32_t request_body_size);
+BLACKWALL_HC_API SX_HRESULT HCHttpCallRequestSetRequestBodyString(
+    HCCallHandle call,
+    const char* request_body_string);
 BLACKWALL_HC_API SX_HRESULT HCHttpCallRequestSetTimeout(
     HCCallHandle call,
     uint32_t timeout_in_seconds);
@@ -83,6 +92,14 @@ BLACKWALL_HC_API SX_HRESULT HCHttpCallResponseGetResponseBodyBytes(
 BLACKWALL_HC_API SX_HRESULT HCHttpCallResponseGetHeader(
     HCCallHandle call,
     const char* header_name,
+    const char** header_value);
+BLACKWALL_HC_API SX_HRESULT HCHttpCallResponseGetNumHeaders(
+    HCCallHandle call,
+    uint32_t* num_headers);
+BLACKWALL_HC_API SX_HRESULT HCHttpCallResponseGetHeaderAtIndex(
+    HCCallHandle call,
+    uint32_t header_index,
+    const char** header_name,
     const char** header_value);
 
 // Deterministic offline mock registration for Blackwall tests & offline play
