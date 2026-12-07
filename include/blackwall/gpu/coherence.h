@@ -267,4 +267,133 @@ Status ClampIndirectArguments(
     const uint64_t* buffer_sizes,
     size_t buffer_count);
 
+// ---------------------------------------------------------------------------
+// The clamping of the indirect arguments the GPU writes
+// ---------------------------------------------------------------------------
+//
+// `ClampIndirectArguments` above serves a record set the CPU can read, which is
+// the console's own case: the title keeps its arguments in memory both sides
+// see. A title that has its arguments written by a compute shader keeps them in
+// a heap the CPU cannot map, so the same bounds have to be applied by a pass the
+// GPU runs. What that pass needs is the shape of one record: how long it is,
+// which of its words are counts, and what each of those is bounded by. That is
+// the plan below, built out of the way the command signature names its own
+// arguments, so a record that carries more than one argument (root constants
+// ahead of a draw, say) is a record whose other words are never rewritten.
+
+// The threads one group of the clamping program runs. The record a thread
+// clamps is decided by its place in the dispatch, so this is also the unit a
+// dispatch's coverage is counted in.
+inline constexpr uint32_t kIndirectClampThreadsPerGroup = 64;
+
+// The most thread groups one dimension of one dispatch may ask for, which is
+// what makes a pass over a very large record set several dispatches.
+inline constexpr uint32_t kIndirectClampMaxGroups = 65535;
+
+// The most words of one record a clamping pass rewrites. A record of a draw
+// carries two counts, a mesh dispatch three. A signature that would need more is
+// refused rather than bounded only in part, because a count left unclamped is
+// the count that reads past a buffer.
+inline constexpr uint32_t kIndirectClampSiteCount = 4;
+
+// One word of a record the pass rewrites: where it sits, in dwords from the
+// start of the record, and the largest value it may hold.
+struct IndirectClampSite {
+    uint32_t offset_dwords = 0;
+    uint32_t limit = 0;
+};
+
+// One argument of a command signature, in the order the signature names them.
+// The byte sizes are the fixed ones the host's own argument types take, and a
+// `kConstant` argument takes the number of dwords the title stated.
+enum class IndirectArgument : uint32_t {
+    kDraw = 0,                 // DrawArguments, 16 bytes
+    kDrawIndexed = 1,          // DrawIndexedArguments, 20 bytes
+    kDispatch = 2,             // DispatchArguments, 12 bytes
+    kDispatchMesh = 3,         // DispatchMeshArguments, 12 bytes
+    kVertexBufferView = 4,     // 16 bytes
+    kIndexBufferView = 5,      // 4 bytes
+    kConstant = 6,             // `constant_dwords` dwords
+    kConstantBufferView = 7,   // 8 bytes
+    kShaderResourceView = 8,   // 8 bytes
+    kUnorderedAccessView = 9,  // 8 bytes
+};
+
+// One argument as the signature described it.
+struct IndirectArgumentDesc {
+    IndirectArgument type = IndirectArgument::kConstant;
+    uint32_t constant_dwords = 0;  // the dwords a `kConstant` argument carries
+};
+
+// What a record's counts are bounded by. A bound of zero is no bound, and the
+// count is then left exactly as the title's shader wrote it. `max_group_count`
+// is the host's own ceiling on one dimension of a dispatch, which is what makes
+// an out-of-range dispatch a removal of the device rather than a large draw.
+struct IndirectClampLimits {
+    uint32_t max_vertex_count = 0;
+    uint32_t max_index_count = 0;
+    uint32_t max_instance_count = 0;
+    uint32_t max_group_count = kIndirectClampMaxGroups;
+};
+
+// What one GPU clamping pass has to do.
+struct IndirectClampPlan {
+    uint32_t kind = 0;      // 0 = a draw, 1 = a dispatch, 2 = a mesh dispatch
+    uint32_t stride = 0;    // the bytes of one record
+    uint32_t commands = 0;  // how many records the call may run
+    uint64_t argument_bytes = 0;
+    uint32_t site_count = 0;
+    IndirectClampSite sites[kIndirectClampSiteCount] = {};
+};
+
+// The bounds of `commands` records of `stride` bytes, each described by the
+// arguments the signature names, held to `limits`.
+//
+// The walk is over the signature's arguments in order, so the words that are
+// not counts - the root constants a title puts ahead of a draw, the vertex
+// buffer view it names - are never rewritten:
+//  - a `DRAW` bounds its vertex count and its instance count;
+//  - a `DRAW_INDEXED` bounds its index count and its instance count;
+//  - a `DISPATCH` and a `DISPATCH_MESH` bound their three group counts.
+// A record whose kinds disagree with `kind` is refused rather than bounded by a
+// rule written for a different command.
+//
+// The size arithmetic is done in 64 bits, so a `commands` near the top of the
+// range cannot wrap the bytes the record set occupies. A signature whose
+// arguments run past the stride it states is refused: the words after the
+// stride belong to the next record.
+Status PlanIndirectClamp(
+    uint32_t kind,
+    uint32_t stride,
+    uint32_t commands,
+    const IndirectArgumentDesc* descs,
+    size_t desc_count,
+    const IndirectClampLimits& limits,
+    IndirectClampPlan& out);
+
+// The command count a count buffer holds, bounded by the most commands the call
+// may run. A count past `max_count` is a call the host refuses and, on some
+// drivers, one that runs records the title never wrote.
+//
+// The count buffer holds one 32-bit word at the offset the call names, so the
+// plan for it is one site over a record of one dword.
+struct IndirectCountClampPlan {
+    uint32_t limit = 0;
+    bool clamps = false;  // false when the count needs no bound at all
+};
+
+Status PlanIndirectCountClamp(uint32_t max_count, IndirectCountClampPlan& out);
+
+// How many dispatches a clamping pass over `records` records takes. A pass over
+// more records than one dispatch may cover is split, with the second dispatch
+// starting where the first one stopped, rather than recorded as a dispatch the
+// host rejects.
+struct IndirectClampDispatches {
+    uint32_t dispatches = 0;
+    uint32_t thread_groups = 0;         // groups in one full dispatch
+    uint32_t records_per_dispatch = 0;  // records one full dispatch covers
+};
+
+IndirectClampDispatches PlanIndirectClampDispatches(uint32_t records);
+
 }  // namespace blackwall::gpu

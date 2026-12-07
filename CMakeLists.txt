@@ -522,6 +522,18 @@ target_link_libraries(test_d3d12_shadow_draw_sync PRIVATE d3d12_xs)
 # mappings.
 blackwall_add_test(test_d3d12_tiled_texture_sync tests/test_d3d12_tiled_texture_sync.cpp)
 target_link_libraries(test_d3d12_tiled_texture_sync PRIVATE d3d12_xs)
+# D3: the GPU compute clamping of indirect arguments. The unit half builds the
+# plan of a pass from a command signature's own arguments and refuses every
+# record shape a clamp would get wrong; the live half drives the clamping program
+# - validated by dxil.dll - against a record set a compute shader wrote into a
+# heap the CPU cannot map, on WARP and on the discrete adapter. The pass itself
+# is a header the shim builds with the rest of its sources, and the test builds it
+# too so it can drive the same dispatch, so `src/shims` is on its include path.
+blackwall_add_test(test_d3d12_gpu_indirect_clamp tests/test_d3d12_gpu_indirect_clamp.cpp)
+target_link_libraries(test_d3d12_gpu_indirect_clamp PRIVATE d3d12_xs)
+target_include_directories(test_d3d12_gpu_indirect_clamp PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
+)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # The N7 shader-heap ceiling and its test are warning-clean at the policy levels
 # and are pinned to them here, as the N4 pair above is.

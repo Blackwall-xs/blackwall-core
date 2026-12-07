@@ -29,6 +29,11 @@
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/vulkan_backend.h"
 
+// The GPU clamping pass of stage D3: the arguments a title's compute shader
+// writes are bounded by a dispatch of our own, because the CPU cannot map the
+// heap they live in.
+#include "d3d12_indirect_gpu.h"
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <d3d12.h>
@@ -796,6 +801,15 @@ struct XboxD3D12SimpleObjectProxy {
     bool has_indirect = false;
     uint32_t indirect_stride = 0;
     uint32_t indirect_kind = 0;  // 0 = a draw, 1 = a dispatch, 2 = a mesh dispatch
+    // The arguments that make up one record, in the order the signature names
+    // them. The GPU clamping pass walks these to learn which words of a record
+    // are counts, so that a record carrying more than one argument keeps the
+    // words that are not counts exactly as the title wrote them. A signature
+    // naming more than this is forwarded unclamped rather than bounded in part.
+    static constexpr uint32_t kMaxIndirectArgs = 8;
+    uint32_t indirect_arg_count = 0;
+    uint32_t indirect_arg_type[kMaxIndirectArgs] = {};
+    uint32_t indirect_arg_dwords[kMaxIndirectArgs] = {};
     // Set on the root signature object D3D12XboxGetBindlessRootSignatureObject
     // hands out: the handle-based device and the console signature it stands
     // for. A guest command list that is given this object publishes the
@@ -951,6 +965,12 @@ struct XboxD3D12ResourceProxy {
     DXGI_FORMAT guest_format = DXGI_FORMAT_UNKNOWN;
     bool promoted_typeless = false;
     GuestTextureMemory* guest_memory = nullptr;
+    // Whether the CPU can map this resource's memory. A buffer on a DEFAULT heap
+    // is written by command lists alone, and asking the host to map it is an
+    // error the debug layer reports rather than an answer, so the heap type is
+    // recorded here when the resource is created. The indirect argument clamping
+    // reads it to decide whether a record set can be bounded where it lies.
+    bool cpu_mappable = true;
     // The CPU's copy of a buffer resource's bytes, for a buffer both sides
     // touch (see AttachBufferShadow). Null for every other resource.
     GuestBufferShadow* buffer_shadow = nullptr;
@@ -2010,6 +2030,23 @@ std::array<ComVtableFn, 24> BuildResProxyVtable() {
 }
 const auto kXboxResourceProxyVtbl = BuildResProxyVtable();
 
+// One root argument a guest recorded on a command list, kept so that a pass of
+// the runner's own - which binds a root signature and a pipeline state of its
+// own - can be followed by the title's state being put back. D3D12 has no way to
+// read a root argument back, so the value is remembered when it is set.
+struct ComputeRootArgument {
+    uint32_t slot = 0;
+    uint32_t kind = 0;  // 0 = 32-bit constants, 1 = table, 2 = CBV, 3 = SRV, 4 = UAV
+    uint64_t value = 0;
+    // The dwords of a 32-bit-constant argument, grown to the highest offset the
+    // guest wrote. Empty for every other kind.
+    std::vector<uint32_t> constants;
+};
+
+#if defined(_WIN32)
+struct XboxD3D12DeviceProxy;
+#endif
+
 struct XboxD3D12GraphicsCommandListProxy {
     const ComVtableFn* lpVtbl;
     // Xbox d3d12_xs inline command-list fast-paths read/write cached state inside the
@@ -2025,6 +2062,29 @@ struct XboxD3D12GraphicsCommandListProxy {
     ID3D12Resource* scratch_buf = nullptr;
     uint64_t scratch_size = 0;
     std::vector<ID3D12Resource*> retired_scratch;
+    // The scratch the GPU indirect argument clamping pass writes (stage D3). A
+    // record set that only the GPU can write is copied here, its counts are
+    // bounded by a dispatch, and the clamped copy is what `ExecuteIndirect` is
+    // given. A buffer this one replaced is kept rather than freed: a pass
+    // recorded earlier in this list may still be reading it, so it is released
+    // when the list is reset - which the host only allows once its execution has
+    // completed - or when the list itself is released.
+    blackwall::indirect::gpu::Scratch indirect_scratch;
+    std::vector<ID3D12Resource*> retired_indirect_scratch;
+    // The device this list was made from. The indirect clamping pass is per
+    // device - its root signature and pipeline state belong to it - so the list
+    // only borrows it, and holds no reference: whatever made the list keeps the
+    // device in existence for as long as the list is used.
+    void* owner_device_proxy = nullptr;
+    // What the guest last bound for compute: the root signature, the pipeline
+    // state and the root arguments. A clamping pass binds a signature and a
+    // state of its own and then hands the record to `ExecuteIndirect`, which
+    // runs under whatever is bound, so the title's own bindings are put back
+    // from here. References are held, because the guest may release its own
+    // while this list is still recording.
+    ID3D12RootSignature* compute_root_sig = nullptr;
+    ID3D12PipelineState* last_pso = nullptr;
+    std::vector<ComputeRootArgument> compute_root_args;
     // The descriptor tables a guest has published on this list. A console list
     // may set a table before it sets the root signature that owns the slot, and
     // the host forgets the binding when the signature is set, so the draw or the
@@ -2080,6 +2140,98 @@ static void RecordPendingRootTable(XboxD3D12GraphicsCommandListProxy* obj,
 // handle-based device, so there is no device state to keep them in.
 std::atomic<uint64_t> g_guest_tables_republished{0};
 std::atomic<uint64_t> g_guest_tables_dropped{0};
+// Publishes the tables the guest bound, immediately before the draw or the
+// dispatch that reads them. A table the guest set before its root signature is
+// therefore still bound when the shader indexes it.
+// ---------------------------------------------------------------------------
+// The compute state a guest recorded, kept so a pass of the runner's own can be
+// followed by the title's state being put back (stage D3)
+// ---------------------------------------------------------------------------
+//
+// The GPU indirect argument clamping pass binds a root signature and a pipeline
+// state of its own, because the dispatch it records is its own program. The
+// record it then hands to `ExecuteIndirect` runs under whatever is bound at that
+// moment, so the title's own signature, state and root arguments have to be back
+// in place before the call. D3D12 offers no way to read a root argument back, so
+// each one is remembered here as the guest sets it.
+
+static ComputeRootArgument& TrackedRootArgument(XboxD3D12GraphicsCommandListProxy* obj,
+                                                UINT slot) {
+    for (auto& arg : obj->compute_root_args) {
+        if (arg.slot == slot) return arg;
+    }
+    ComputeRootArgument fresh{};
+    fresh.slot = slot;
+    obj->compute_root_args.push_back(std::move(fresh));
+    return obj->compute_root_args.back();
+}
+
+// A 32-bit-constant argument, written at `dest_offset` dwords into the parameter.
+static void TrackRootConstants(XboxD3D12GraphicsCommandListProxy* obj, UINT slot,
+                               UINT dest_offset, const uint32_t* values, UINT count) {
+    if (!values || count == 0) return;
+    // A host root signature holds at most 64 dwords of root constants, so the
+    // record stops there rather than growing with whatever a guest names.
+    if (dest_offset >= D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) return;
+    const UINT room = D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT - dest_offset;
+    if (count > room) count = room;
+    ComputeRootArgument& arg = TrackedRootArgument(obj, slot);
+    arg.kind = 0;
+    arg.value = 0;
+    if (arg.constants.size() < dest_offset + count) {
+        arg.constants.resize(dest_offset + count, 0u);
+    }
+    for (UINT i = 0; i < count; ++i) arg.constants[dest_offset + i] = values[i];
+}
+
+// Puts back what the guest bound for compute, after a pass of the runner's own
+// replaced it. Nothing is done for a list that has no recorded state, which is
+// a list whose guest never bound anything for compute.
+static void RestoreComputeRootState(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (!obj || !obj->pc_list) return;
+    if (obj->compute_root_sig) obj->pc_list->SetComputeRootSignature(obj->compute_root_sig);
+    if (obj->last_pso) obj->pc_list->SetPipelineState(obj->last_pso);
+    for (const ComputeRootArgument& arg : obj->compute_root_args) {
+        switch (arg.kind) {
+            case 0:
+                if (!arg.constants.empty()) {
+                    obj->pc_list->SetComputeRoot32BitConstants(
+                        arg.slot, static_cast<UINT>(arg.constants.size()), arg.constants.data(),
+                        0u);
+                }
+                break;
+            case 1:
+                obj->pc_list->SetComputeRootDescriptorTable(
+                    arg.slot, D3D12_GPU_DESCRIPTOR_HANDLE{arg.value});
+                break;
+            case 2:
+                obj->pc_list->SetComputeRootConstantBufferView(arg.slot, arg.value);
+                break;
+            case 3:
+                obj->pc_list->SetComputeRootShaderResourceView(arg.slot, arg.value);
+                break;
+            case 4:
+                obj->pc_list->SetComputeRootUnorderedAccessView(arg.slot, arg.value);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+// Drops the recorded compute state, releasing the references it held. A list is
+// reset to the state it was created in, which has no signature and no state.
+static void ForgetComputeRootState(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (obj->compute_root_sig) {
+        obj->compute_root_sig->Release();
+        obj->compute_root_sig = nullptr;
+    }
+    if (obj->last_pso) {
+        obj->last_pso->Release();
+        obj->last_pso = nullptr;
+    }
+    obj->compute_root_args.clear();
+}
 
 // Publishes the tables the guest bound, immediately before the draw or the
 // dispatch that reads them. A table the guest set before its root signature is
@@ -2119,6 +2271,11 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRelease(void* self, uintptr_t, uintptr_t,
         for (auto* r : obj->retired_scratch) {
             if (r) r->Release();
         }
+        if (obj->indirect_scratch.resource) obj->indirect_scratch.resource->Release();
+        for (auto* r : obj->retired_indirect_scratch) {
+            if (r) r->Release();
+        }
+        ForgetComputeRootState(obj);
         if (obj->pc_list) obj->pc_list->Release();
 #endif
         delete obj;
@@ -2171,6 +2328,17 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
     obj->bindless_graphics_rs = 0;
     obj->bindless_compute_device = 0;
     obj->bindless_compute_rs = 0;
+    // The list's previous recording has completed: the host only allows a list to
+    // be reset once its execution has finished, so the indirect scratch buffers
+    // an earlier pass replaced cannot still be read. The one in use is kept, as
+    // it is reused by the next recording.
+    for (auto* retired : obj->retired_indirect_scratch) {
+        if (retired) retired->Release();
+    }
+    obj->retired_indirect_scratch.clear();
+    // A reset list is back in the state it was created in: it has no root
+    // signature and no pipeline state, so what was recorded for them goes too.
+    ForgetComputeRootState(obj);
     const HRESULT hr = obj->pc_list->Reset(alloc_proxy->pc_alloc, pc_pso);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::Reset(self=" << self << ", alloc=" << alloc_proxy
@@ -2281,14 +2449,70 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
     return 0;
 }
 // ExecuteIndirect (Tier 3, Track 3): the arguments of an indirect draw or
-// dispatch run through the clamping pass before the host reads them.  The
-// console's arguments are in the title's own memory, which the host sees
-// through an upload-heap buffer, so the records are mapped, bounded by
-// `blackwall::gpu::ClampIndirectArguments` (the counts of a draw, the three
-// groups of a dispatch) and written back in place.  A buffer the CPU cannot
-// see is forwarded as it is: bounding its records needs a clamping pass on
-// the GPU, which is `D3` in `docs/AAA_READINESS.md`.
+// dispatch run through a clamping pass before the host reads them.  Two paths
+// serve it, and which one runs is what the buffer's own heap decides.
+//
+//  * A record set the CPU can read (the console's own case: the title's
+//    arguments are in memory both sides see, which the host holds in an
+//    upload-heap buffer) is bounded where it lies.  The records are mapped,
+//    bounded by `blackwall::gpu::ClampIndirectArguments` - the counts of a draw,
+//    the three groups of a dispatch - and written back in place.
+//  * A record set a compute shader wrote lives in a heap the CPU cannot map.
+//    Mapping it is exactly what the host refuses, so the bounds are applied by
+//    a dispatch of the runner's own (`d3d12_indirect_gpu.h`): the record set is
+//    copied into a DEFAULT-heap scratch, the dispatch rewrites only the words
+//    the plan names, and the clamped copy is what `ExecuteIndirect` is handed.
+//    The title's own buffer is put back in the state it was found in, so a
+//    buffer it keeps using is not left somewhere it did not record.
 std::atomic<uint64_t> g_indirect_clamped{0};
+// The GPU path's own counters: the calls it clamped, the dispatches and records
+// they carried, the count buffers it bounded, the calls it could not bound at
+// all, and the passes that could not be recorded.
+std::atomic<uint64_t> g_indirect_gpu_clamped{0};
+std::atomic<uint64_t> g_indirect_gpu_dispatches{0};
+std::atomic<uint64_t> g_indirect_gpu_records{0};
+std::atomic<uint64_t> g_indirect_count_clamped{0};
+std::atomic<uint64_t> g_indirect_forwarded{0};
+// Calls refused outright, because the arguments they name do not fit the buffers
+// they came from: a count word outside its count buffer is a call the host would
+// refuse at record time anyway, and one the pass would have to read from outside
+// the buffer to bound.
+std::atomic<uint64_t> g_indirect_refused{0};
+std::atomic<uint64_t> g_indirect_gpu_failures{0};
+
+// The command signature's arguments, as the plan of one clamping pass reads
+// them.  A signature naming more arguments than the proxy kept is one the pass
+// does not serve, and the caller forwards it.
+bool IndirectArgumentDescs(
+    const XboxD3D12SimpleObjectProxy* sig,
+    std::vector<blackwall::gpu::IndirectArgumentDesc>& out) {
+    out.clear();
+    if (!sig || sig->indirect_arg_count == 0) return false;
+    out.reserve(sig->indirect_arg_count);
+    for (uint32_t i = 0; i < sig->indirect_arg_count; ++i) {
+        blackwall::gpu::IndirectArgumentDesc desc;
+        desc.type = static_cast<blackwall::gpu::IndirectArgument>(sig->indirect_arg_type[i]);
+        desc.constant_dwords = sig->indirect_arg_dwords[i];
+        out.push_back(desc);
+    }
+    return true;
+}
+
+// The GPU clamping pass of the device a command list was made from. Defined with
+// the device proxy itself, further down the file, because the pass belongs to the
+// device object and not to a table of its own.
+blackwall::indirect::gpu::Clamper* IndirectClamperOf(void* device_proxy);
+
+// True when the heap the resource lives on is one the CPU cannot map: a
+// DEFAULT-heap buffer, whose bytes only a command list writes. A record set
+// there is the one a compute shader filled, and the one whose counts nothing
+// has bounded yet. Asking the host to map it would be an error it reports rather
+// than an answer, so the heap type the resource recorded at creation is what is
+// read here.
+bool IsGpuOnlyBuffer(const XboxD3D12ResourceProxy* resource) {
+    return resource != nullptr && !resource->cpu_mappable;
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
     void* self,
     uintptr_t pCommandSignature,
@@ -2305,54 +2529,178 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
     ID3D12CommandSignature* pc_sig = reinterpret_cast<ID3D12CommandSignature*>(sig->pc_obj);
     ID3D12Resource* pc_args = arg->pc_res;
     ID3D12Resource* pc_counts = nullptr;
+    XboxD3D12ResourceProxy* counts_proxy = nullptr;
     if (pCountBuffer) {
-        pc_counts = reinterpret_cast<XboxD3D12ResourceProxy*>(pCountBuffer)->pc_res;
+        counts_proxy = reinterpret_cast<XboxD3D12ResourceProxy*>(pCountBuffer);
+        pc_counts = counts_proxy->pc_res;
     }
     if (!pc_sig || !pc_args) return 0;
-    const bool clamped = [&]() -> bool {
-        if (!sig->has_indirect || sig->indirect_stride == 0 || maxCount == 0 ||
-            maxCount > 0x10000u) {
-            return false;
+
+    // What the call is handed after the clamping: the title's own buffer by
+    // default, or the runner's clamped copy of it.
+    ID3D12Resource* indirect_args = pc_args;
+    uint64_t indirect_arg_offset = argumentBufferOffset;
+    ID3D12Resource* indirect_counts = pc_counts;
+    uint64_t indirect_count_offset = countBufferOffset;
+    const char* clamp_route = "forwarded";
+
+    const bool describable = sig->has_indirect && sig->indirect_stride != 0 && maxCount != 0 &&
+                             maxCount <= 0x10000u &&
+                             pc_args->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    const uint64_t total_bytes =
+        describable ? static_cast<uint64_t>(maxCount) * sig->indirect_stride : 0ull;
+    const bool fits_buffer = describable && argumentBufferOffset <= pc_args->GetDesc().Width &&
+                             total_bytes <= pc_args->GetDesc().Width - argumentBufferOffset;
+
+    // The count word is one dword read at `countBufferOffset`, so the count buffer
+    // has to hold it whole and on a dword boundary before the pass copies it. The
+    // difference is taken the overflow-safe way round, so an offset past the end of
+    // the buffer is caught as a refusal rather than turned into a copy the debug
+    // layer reports as corruption, which is the failure a layer against device
+    // removal must not add.
+    const bool count_fits =
+        pc_counts == nullptr ||
+        (pc_counts->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+         (countBufferOffset & 3ull) == 0ull && countBufferOffset <= pc_counts->GetDesc().Width &&
+         4ull <= pc_counts->GetDesc().Width - countBufferOffset);
+
+    // A count word the count buffer does not hold is refused rather than recorded.
+    // The pass would have to copy it from outside the buffer to bound it, and the
+    // host refuses the call at record time anyway, which fails the command list's
+    // close - so the call is dropped here, where the reason can be traced, and the
+    // decision is counted.
+    if (!count_fits) {
+        g_indirect_refused.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] CmdList::ExecuteIndirect(self=" << self
+                      << ", count=" << maxCount << ", args+" << argumentBufferOffset
+                      << ", clamp=refused (a " << pc_counts->GetDesc().Width
+                      << "-byte count buffer does not hold the count word at +"
+                      << countBufferOffset << "))\n";
         }
-        const D3D12_RESOURCE_DESC desc = pc_args->GetDesc();
-        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
-        const uint64_t total_bytes =
-            static_cast<uint64_t>(maxCount) * sig->indirect_stride;
-        if (argumentBufferOffset > desc.Width ||
-            total_bytes > desc.Width - argumentBufferOffset) {
-            return false;
-        }
-        // Only a buffer the CPU can see is clamped where it lies; one the GPU
-        // alone fills is forwarded (the console's arguments are in its own
-        // memory, which the title has in an upload heap).
+        return 0;
+    }
+
+    bool clamped = false;
+    if (fits_buffer && !IsGpuOnlyBuffer(arg)) {
+        // The CPU's own copy: the records are bounded where they lie.
         void* mapped = nullptr;
         const D3D12_RANGE read_range{static_cast<SIZE_T>(argumentBufferOffset),
                                      static_cast<SIZE_T>(argumentBufferOffset + total_bytes)};
-        if (FAILED(pc_args->Map(0, &read_range, &mapped)) || !mapped) return false;
-        auto* args = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(mapped) +
-                                                 argumentBufferOffset);
-        uint64_t buffer_sizes[1] = {desc.Width};
-        const blackwall::Status st = blackwall::gpu::ClampIndirectArguments(
-            sig->indirect_kind, sig->indirect_stride, static_cast<uint32_t>(maxCount), args,
-            buffer_sizes, 1);
-        pc_args->Unmap(0, &read_range);
-        if (!st.ok()) return false;
-        g_indirect_clamped.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }();
+        if (SUCCEEDED(pc_args->Map(0, &read_range, &mapped)) && mapped) {
+            auto* args = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(mapped) +
+                                                     argumentBufferOffset);
+            const D3D12_RESOURCE_DESC desc = pc_args->GetDesc();
+            uint64_t buffer_sizes[1] = {desc.Width};
+            const blackwall::Status st = blackwall::gpu::ClampIndirectArguments(
+                sig->indirect_kind, sig->indirect_stride, static_cast<uint32_t>(maxCount), args,
+                buffer_sizes, 1);
+            pc_args->Unmap(0, &read_range);
+            if (st.ok()) {
+                clamped = true;
+                clamp_route = "in place";
+                g_indirect_clamped.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // The GPU path.  A record set the host will not map is the one a compute
+    // shader filled, and the one whose counts nothing has bounded yet.
+    bool gpu_clamped = false;
+    if (!clamped && fits_buffer && IsGpuOnlyBuffer(arg)) {
+        do {
+            std::vector<blackwall::gpu::IndirectArgumentDesc> descs;
+            if (!IndirectArgumentDescs(sig, descs)) break;
+            // The bounds of a draw's counts are the ones the CPU path applies:
+            // the bytes of the record set are the most any read of it could
+            // reach.  A dispatch's groups are held to the host's own ceiling,
+            // which is the limit that turns an out-of-range dispatch into a
+            // removal of the device.
+            blackwall::gpu::IndirectClampLimits limits{};
+            limits.max_vertex_count = static_cast<uint32_t>((std::min)(
+                static_cast<uint64_t>(0xFFFFFFFFu), total_bytes / 4ull));
+            limits.max_index_count = limits.max_vertex_count;
+            limits.max_instance_count = 0u;  // the host has no ceiling of its own
+            limits.max_group_count = blackwall::gpu::kIndirectClampMaxGroups;
+            blackwall::gpu::IndirectClampPlan plan{};
+            const blackwall::Status st = blackwall::gpu::PlanIndirectClamp(
+                sig->indirect_kind, sig->indirect_stride, static_cast<uint32_t>(maxCount),
+                descs.data(), descs.size(), limits, plan);
+            if (!st.ok()) break;
+            if (plan.site_count == 0) break;  // nothing this pass would bound
+
+            blackwall::indirect::gpu::Clamper* clamper = IndirectClamperOf(obj->owner_device_proxy);
+            if (!clamper) break;
+
+            blackwall::indirect::gpu::ClampRequest request;
+            request.arguments = pc_args;
+            request.argument_offset = argumentBufferOffset;
+            request.argument_state = static_cast<D3D12_RESOURCE_STATES>(
+                arg->tracked_state.load(std::memory_order_relaxed));
+            // The count buffer is bounded whenever the call reads one, because
+            // the command count is what decides how many of these records run: a
+            // count of GPU-written commands past `MaxCommandCount` is the same
+            // out-of-range read the arguments themselves would be.
+            if (pc_counts != nullptr) {
+                request.count = pc_counts;
+                request.count_offset = countBufferOffset;
+                request.count_state = static_cast<D3D12_RESOURCE_STATES>(
+                    counts_proxy->tracked_state.load(std::memory_order_relaxed));
+                request.count_limit = static_cast<uint32_t>(maxCount);
+            }
+
+            ID3D12Resource* replaced = nullptr;
+            blackwall::indirect::gpu::PassStats stats{};
+            std::string error;
+            if (!clamper->Clamp(obj->pc_list, request, plan, &obj->indirect_scratch, &replaced,
+                                &stats, &error)) {
+                g_indirect_gpu_failures.fetch_add(1, std::memory_order_relaxed);
+                if (TraceEnabled()) {
+                    std::cerr << "[Blackwall][d3d12_xs] the GPU indirect clamp pass failed: "
+                              << error << "\n";
+                }
+                break;
+            }
+            // A scratch the pass replaced is kept until the list is reset: a
+            // pass recorded earlier may still be reading it.
+            if (replaced) obj->retired_indirect_scratch.push_back(replaced);
+
+            indirect_args = obj->indirect_scratch.resource;
+            indirect_arg_offset = 0;
+            if (pc_counts != nullptr) {
+                indirect_counts = obj->indirect_scratch.resource;
+                indirect_count_offset =
+                    blackwall::indirect::gpu::CountScratchOffset(plan);
+                g_indirect_count_clamped.fetch_add(1, std::memory_order_relaxed);
+            }
+            g_indirect_gpu_clamped.fetch_add(1, std::memory_order_relaxed);
+            g_indirect_gpu_dispatches.fetch_add(stats.dispatches, std::memory_order_relaxed);
+            g_indirect_gpu_records.fetch_add(stats.records, std::memory_order_relaxed);
+            gpu_clamped = true;
+            clamp_route = "on the GPU";
+        } while (false);
+    }
+    if (!clamped && !gpu_clamped) {
+        g_indirect_forwarded.fetch_add(1, std::memory_order_relaxed);
+    }
+
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::ExecuteIndirect(self=" << self
                   << ", count=" << maxCount << ", args+" << argumentBufferOffset
-                  << ", clamp=" << (clamped ? "in place" : "forwarded") << ")\n";
+                  << ", clamp=" << clamp_route << ")\n";
     }
     // Which root signature an indirect record reads is what the command
     // signature says it runs: a dispatch record publishes the compute side, a
-    // draw or a mesh record the graphics side.
+    // draw or a mesh record the graphics side.  The clamping pass above binds a
+    // signature and a pipeline state of its own, so the title's compute state is
+    // put back first, then the title's bindings are published, and the record
+    // reads what the title recorded.
+    if (gpu_clamped) RestoreComputeRootState(obj);
     ApplyGuestRootBindings(obj, sig->has_indirect && sig->indirect_kind == 1u);
     FlushPendingRootTables(obj);
     obj->pc_list->ExecuteIndirect(
-        pc_sig, static_cast<UINT>(maxCount), pc_args, argumentBufferOffset, pc_counts,
-        countBufferOffset);
+        pc_sig, static_cast<UINT>(maxCount), indirect_args, indirect_arg_offset, indirect_counts,
+        indirect_count_offset);
 #else
     (void)self;
     (void)pCommandSignature;
@@ -2718,7 +3066,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
     if (obj->pc_list && pPso) {
         auto* pso = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pPso);
         if (pso->pc_obj) {
-            obj->pc_list->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(pso->pc_obj));
+            auto* host_pso = reinterpret_cast<ID3D12PipelineState*>(pso->pc_obj);
+            obj->pc_list->SetPipelineState(host_pso);
+            // Remembered so the GPU indirect clamping pass, which binds a state
+            // of its own, can put the title's back before `ExecuteIndirect`.
+            host_pso->AddRef();
+            if (obj->last_pso) obj->last_pso->Release();
+            obj->last_pso = host_pso;
         }
     }
 #endif
@@ -2739,6 +3093,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintp
             obj->bindless_compute_rs = 0;
         }
         obj->pc_list->SetComputeRootSignature(pc_rs);
+        // The root arguments of the previous signature do not survive a new
+        // one, so what was recorded for them is dropped here.
+        if (pc_rs) pc_rs->AddRef();
+        if (obj->compute_root_sig) obj->compute_root_sig->Release();
+        obj->compute_root_sig = pc_rs;
+        obj->compute_root_args.clear();
     }
 #endif
     return 0;
@@ -2771,6 +3131,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/true);
         obj->pc_list->SetComputeRootDescriptorTable(static_cast<UINT>(rootParamIdx), h);
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(rootParamIdx));
+        arg.kind = 1;
+        arg.value = static_cast<UINT64>(baseDesc);
+        arg.constants.clear();
     }
 #endif
     return 0;
@@ -2799,6 +3163,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstant(
     if (obj->pc_list) {
         obj->pc_list->SetComputeRoot32BitConstant(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(srcData), static_cast<UINT>(destOffset));
+        const uint32_t value = static_cast<uint32_t>(srcData);
+        TrackRootConstants(obj, static_cast<UINT>(rootParamIdx), static_cast<UINT>(destOffset),
+                           &value, 1u);
     }
 #endif
     return 0;
@@ -2822,6 +3189,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstants(
         obj->pc_list->SetComputeRoot32BitConstants(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(numVals),
             reinterpret_cast<const void*>(pSrcData), static_cast<UINT>(destOffset));
+        TrackRootConstants(obj, static_cast<UINT>(rootParamIdx), static_cast<UINT>(destOffset),
+                           reinterpret_cast<const uint32_t*>(pSrcData),
+                           static_cast<UINT>(numVals));
     }
 #endif
     return 0;
@@ -2841,7 +3211,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (obj->pc_list) obj->pc_list->SetComputeRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+    if (obj->pc_list) {
+        obj->pc_list->SetComputeRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx));
+        arg.kind = 2;
+        arg.value = static_cast<uint64_t>(loc);
+        arg.constants.clear();
+    }
 #endif
     return 0;
 }
@@ -2855,7 +3231,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootCBV(void* self, uintptr_t 
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (obj->pc_list) obj->pc_list->SetComputeRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+    if (obj->pc_list) {
+        obj->pc_list->SetComputeRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx));
+        arg.kind = 3;
+        arg.value = static_cast<uint64_t>(loc);
+        arg.constants.clear();
+    }
 #endif
     return 0;
 }
@@ -2869,7 +3251,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSRV(void* self, uintptr_t 
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (obj->pc_list) obj->pc_list->SetComputeRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+    if (obj->pc_list) {
+        obj->pc_list->SetComputeRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx));
+        arg.kind = 4;
+        arg.value = static_cast<uint64_t>(loc);
+        arg.constants.clear();
+    }
 #endif
     return 0;
 }
@@ -4217,10 +4605,33 @@ struct XboxD3D12DeviceProxy {
 #if defined(_WIN32)
     ID3D12Device* pc_device = nullptr;
     IDXGIAdapter1* pc_adapter = nullptr;
+    // The GPU clamping pass of the indirect arguments (stage D3). Its root
+    // signature and pipeline state belong to this device, so it lives and dies
+    // with the device: a cache keyed by a bare device pointer would answer a new
+    // device that happened to be allocated where a destroyed one stood with
+    // pipelines that belong to the destroyed one. Built on the first call that
+    // needs it, under the lock, so two threads of one title cannot build it
+    // twice.
+    std::mutex indirect_clamp_mutex;
+    std::unique_ptr<blackwall::indirect::gpu::Clamper> indirect_clamper;
+
+    blackwall::indirect::gpu::Clamper* IndirectClamper() {
+        if (!pc_device) return nullptr;
+        std::lock_guard<std::mutex> lock(indirect_clamp_mutex);
+        if (!indirect_clamper) {
+            indirect_clamper = std::make_unique<blackwall::indirect::gpu::Clamper>(pc_device);
+        }
+        return indirect_clamper.get();
+    }
 #endif
 };
 
 #if defined(_WIN32)
+blackwall::indirect::gpu::Clamper* IndirectClamperOf(void* device_proxy) {
+    auto* device = static_cast<XboxD3D12DeviceProxy*>(device_proxy);
+    return device ? device->IndirectClamper() : nullptr;
+}
+
 ID3D12Heap* EnsureTilePoolHeap(XboxD3D12HeapProxy* heap) {
     if (!heap) return nullptr;
     if (heap->pc_heap) return heap->pc_heap;
@@ -4747,6 +5158,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandList(
     proxy->lpVtbl = (obj->sdk_version >= 0x20004u ? kXboxCmdListProxyVtblV4 : kXboxCmdListProxyVtbl).data();
     proxy->pc_list = pc_list;
     proxy->pc_device = obj->pc_device;
+    proxy->owner_device_proxy = obj;
     *out = proxy;
     return 0;
 #else
@@ -5164,6 +5576,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
     obj->ref_count.fetch_add(1, std::memory_order_relaxed);
     proxy->pc_res = pc_res;
     proxy->tracked_state.store(static_cast<uint32_t>(pc_state), std::memory_order_relaxed);
+    proxy->cpu_mappable = hp.Type != D3D12_HEAP_TYPE_DEFAULT;
     proxy->guest_format = orig_fmt;
     proxy->promoted_typeless = promoted_typeless;
     // A buffer both sides touch gets the CPU's copy of its bytes here, so the
@@ -5319,6 +5732,26 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
                 proxy->indirect_kind = 2u;
             }
         }
+        // The arguments themselves, in the order the signature names them, so
+        // that the GPU clamping pass knows where a record's counts sit and what
+        // the words around them are. A signature the proxy cannot keep whole -
+        // more arguments than it has room for, or an argument kind the pass has no
+        // rule for - records no arguments at all, so the command list reads it as
+        // one the GPU pass does not serve and forwards the call exactly as the
+        // title recorded it. The walk is never left half done, which is what keeps
+        // a partial list from being clamped as if it were the whole signature.
+        blackwall::gpu::IndirectArgumentDesc recorded_args
+            [XboxD3D12SimpleObjectProxy::kMaxIndirectArgs]{};
+        uint32_t recorded_count = 0;
+        if (blackwall::indirect::gpu::RecordSignatureArguments(
+                desc->pArgumentDescs, desc->NumArgumentDescs, recorded_args,
+                XboxD3D12SimpleObjectProxy::kMaxIndirectArgs, &recorded_count)) {
+            for (uint32_t i = 0; i < recorded_count; ++i) {
+                proxy->indirect_arg_type[i] = static_cast<uint32_t>(recorded_args[i].type);
+                proxy->indirect_arg_dwords[i] = recorded_args[i].constant_dwords;
+            }
+            proxy->indirect_arg_count = recorded_count;
+        }
         proxy->has_indirect = true;
     }
     *out = proxy;
@@ -5376,6 +5809,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandListX(
                                       : (obj->sdk_version >= 0x20004u ? kXboxCmdListProxyVtblV4 : kXboxCmdListProxyVtbl).data();
     proxy->pc_list = pc_list;
     proxy->pc_device = obj->pc_device;
+    proxy->owner_device_proxy = obj;
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandListX(type="
                   << type_raw << ") -> 0x0 (proxy=" << proxy << ", alloc=" << alloc_proxy << ")\n";
@@ -5537,6 +5971,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
     proxy->pc_res = pc_res;
     proxy->tracked_state.store(static_cast<uint32_t>(initialState), std::memory_order_relaxed);
     proxy->guest_format = desc.Format;
+    // A reserved resource is backed by tiles from a heap the CPU cannot map.
+    proxy->cpu_mappable = false;
     AttachTiledResource(proxy);
     *out = proxy;
     return 0;
@@ -7139,6 +7575,19 @@ int32_t D3D12XboxClampIndirectArguments(uint32_t kind,
     auto st = blackwall::gpu::ClampIndirectArguments(
         kind, stride, count, args, buffer_sizes, buffer_count);
     return st.ok() ? 0 : -1;
+}
+
+int32_t D3D12XboxGetIndirectClampStats(D3D12XBOX_INDIRECT_CLAMP_STATS* out_stats) {
+    if (!out_stats) return -1;
+    out_stats->CpuClamped = g_indirect_clamped.load(std::memory_order_relaxed);
+    out_stats->GpuClamped = g_indirect_gpu_clamped.load(std::memory_order_relaxed);
+    out_stats->GpuDispatches = g_indirect_gpu_dispatches.load(std::memory_order_relaxed);
+    out_stats->GpuRecords = g_indirect_gpu_records.load(std::memory_order_relaxed);
+    out_stats->CountClamped = g_indirect_count_clamped.load(std::memory_order_relaxed);
+    out_stats->Forwarded = g_indirect_forwarded.load(std::memory_order_relaxed);
+    out_stats->Refused = g_indirect_refused.load(std::memory_order_relaxed);
+    out_stats->GpuFailures = g_indirect_gpu_failures.load(std::memory_order_relaxed);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
