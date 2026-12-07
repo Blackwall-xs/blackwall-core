@@ -182,6 +182,12 @@ struct RootSignatureEntry {
     D3D12XBOX_ROOT_SIGNATURE_DESC desc{};
     int32_t constants_param_idx = -1;
     int32_t uav0_param_idx = -1;
+    // Issue #96: the host parameter that carries the spill arena, or -1 when this
+    // signature has none.  It is the parameter after the UAVs the console's
+    // signature names, and it is only added when the console names at most one
+    // UAV - the lift's arena is register 1, so a signature that already reaches
+    // register 1 has no room for it and the arena is not bound.
+    int32_t spill_param_idx = -1;
     // The digest of the serialized host signature the entry was built from. It is
     // what a pipeline library entry is named by (stage C3), so two runs that
     // build the same signature reach the same library entry while nothing about
@@ -227,6 +233,9 @@ struct DescriptorHeapEntry {
 struct PipelineStateEntry {
     bool is_compute = false;
     bool is_raytracing = false;
+    // Issue #96: the shader this state was built from spills registers, so the
+    // dispatch that runs it needs the spill arena bound at UAV register 1.
+    bool uses_spill_arena = false;
     uint64_t root_sig_handle = 0;
     uint32_t rtv_format = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM
     uint64_t pso_key = 0;
@@ -476,6 +485,41 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
 }
 #endif  // defined(_WIN32)
 
+// Issue #96: the per-draw spill arena the RDNA2 lifter's `scratch_*` accesses
+// read and write.  A lift gives those accesses a UAV of their own, at register 1
+// of the UAV class, and prints nothing else about it: the runtime has to
+// allocate the buffer and bind it at that register, which this switch arms.  It
+// is a class B change, so it is off unless the run asks for it, and every run
+// that leaves it off binds exactly what it bound before.
+bool SpillArenaEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_SPILL_ARENA");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+// The bytes one spill arena holds.  The console's scratch space is per thread and
+// small, and the arena is shared by every thread of a dispatch, so 1 MiB covers a
+// full group of 1024 threads with a page each; a run that spills more states it
+// with `BLACKWALL_SPILL_ARENA_BYTES`.
+uint64_t SpillArenaBytes() {
+    static const uint64_t bytes = []() -> uint64_t {
+        const char* v = std::getenv("BLACKWALL_SPILL_ARENA_BYTES");
+        if (v != nullptr && v[0] != 0) {
+            const long long parsed = std::atoll(v);
+            if (parsed >= 4096) return static_cast<uint64_t>(parsed);
+        }
+        return 1ull << 20;
+    }();
+    return bytes;
+}
+
+// How many dispatches had the arena bound for them, and how many ran a shader
+// that spills with no arena to bind it to.
+std::atomic<uint64_t> g_spill_arena_bound{0};
+std::atomic<uint64_t> g_spill_arena_unbound{0};
+
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
     std::unique_ptr<blackwall::VulkanBackend> vk_backend;
@@ -529,6 +573,42 @@ struct D3D12XsDeviceState {
     std::vector<ResourceRange> resource_ranges;
 #if defined(_WIN32)
     std::unordered_map<uint64_t, ID3D12PipelineState*> pso_cache;
+    // Issue #96: the buffer the lifted `scratch_*` accesses read and write.  One
+    // per device, made under the lock on the first dispatch that needs it and
+    // kept in UNORDERED_ACCESS, because a spill's bytes belong to the draw that
+    // wrote them and not to the buffer.
+    ID3D12Resource* spill_arena = nullptr;
+    uint64_t spill_arena_bytes = 0;
+
+    // The arena, made if it is not there yet.  Called with the device lock held.
+    bool EnsureSpillArena(ID3D12Device* native_dev) {
+        if (spill_arena) return true;
+        if (!native_dev) return false;
+        const uint64_t bytes = SpillArenaBytes();
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = bytes;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        ID3D12Resource* made = nullptr;
+        if (FAILED(native_dev->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&made))) ||
+            !made) {
+            return false;
+        }
+        spill_arena = made;
+        spill_arena_bytes = bytes;
+        return true;
+    }
+
     // Defined below the pipeline library object, which its release needs the
     // whole of.
     ~D3D12XsDeviceState();
@@ -577,6 +657,7 @@ bool D3d12xTranslateEnabled() {
 // the bottom-of-pipe writes and waits). Class B as well: with the switch off
 // each of those slots is the `E_NOTIMPL` stub it was before, and no pipeline
 // state keeps the description a derived state would be rebuilt from.
+
 bool ExtendedSlotsEnabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("BLACKWALL_D3D12X_EXTENDED_SLOTS");
@@ -1437,6 +1518,10 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
             delete active_library;
         }
         active_library = nullptr;
+    }
+    if (spill_arena) {
+        spill_arena->Release();
+        spill_arena = nullptr;
     }
     for (auto& kv : pso_cache) {
         if (kv.second) kv.second->Release();
@@ -6591,7 +6676,6 @@ struct XboxD3D12DeviceProxy {
     // twice.
     std::mutex indirect_clamp_mutex;
     std::unique_ptr<blackwall::indirect::gpu::Clamper> indirect_clamper;
-
     blackwall::indirect::gpu::Clamper* IndirectClamper() {
         if (!pc_device) return nullptr;
         std::lock_guard<std::mutex> lock(indirect_clamp_mutex);
@@ -10040,6 +10124,24 @@ int32_t D3D12XboxClampIndirectArguments(uint32_t kind,
     return st.ok() ? 0 : -1;
 }
 
+int32_t D3D12XboxGetSpillArenaStats(D3D12XBOX_SPILL_ARENA_STATS* out_stats) {
+    if (!out_stats) return -1;
+    out_stats->Bound = g_spill_arena_bound.load(std::memory_order_relaxed);
+    out_stats->Unbound = g_spill_arena_unbound.load(std::memory_order_relaxed);
+    uint64_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const auto& kv : g_devices) {
+            if (kv.second && kv.second->spill_arena_bytes != 0) {
+                bytes = kv.second->spill_arena_bytes;
+                break;
+            }
+        }
+    }
+    out_stats->ArenaBytes = bytes;
+    return 0;
+}
+
 int32_t D3D12XboxGetIndirectClampStats(D3D12XBOX_INDIRECT_CLAMP_STATS* out_stats) {
     if (!out_stats) return -1;
     out_stats->CpuClamped = g_indirect_clamped.load(std::memory_order_relaxed);
@@ -10140,6 +10242,19 @@ int32_t D3D12XboxCreateRootSignature(
         D3D12_ROOT_PARAMETER p{};
         p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         p.Descriptor.ShaderRegister = i;
+        p.Descriptor.RegisterSpace = 0;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(p);
+    }
+    // Issue #96: the spill arena, as a root UAV of its own at register 1.  The
+    // lift gives the lifted `scratch_*` accesses that register, so a signature
+    // that stops below it has no parameter for them; one that already reaches
+    // register 1 is the title's own UAV and nothing is added.
+    if (SpillArenaEnabled() && desc->NumUavs <= 1u) {
+        entry->spill_param_idx = static_cast<int32_t>(params.size());
+        D3D12_ROOT_PARAMETER p{};
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        p.Descriptor.ShaderRegister = 1u;
         p.Descriptor.RegisterSpace = 0;
         p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params.push_back(p);
@@ -11743,6 +11858,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     entry->root_sig_handle = desc->RootSignatureHandle;
     entry->rtv_format = rtv_fmt;
     entry->pso_key = pso_key;
+    entry->uses_spill_arena = vs_tr.uses_spill_arena || ps_tr.uses_spill_arena;
 
 #if defined(_WIN32)
     auto cache_it = dev.pso_cache.find(pso_key);
@@ -11911,6 +12027,15 @@ int32_t D3D12XboxCreateComputePipelineState(
     entry->is_compute = true;
     entry->root_sig_handle = desc->RootSignatureHandle;
     entry->pso_key = pso_key;
+    entry->uses_spill_arena = cs_tr.uses_spill_arena;
+    // Issue #96: the arena of a spill-using device is made when the state that
+    // reads it is made, so the buffer a dispatch writes is never created in the
+    // middle of a submission.
+    if (entry->uses_spill_arena) {
+        if (auto* arena_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice())) {
+            dev.EnsureSpillArena(arena_dev);
+        }
+    }
 
 #if defined(_WIN32)
     auto cache_it = dev.pso_cache.find(pso_key);
@@ -12025,6 +12150,20 @@ int32_t D3D12XboxDispatchCompute(
         return static_cast<int32_t>(pre_submit_reason);
     }
 
+    // Issue #96: the arena is made before this dispatch records anything, so a
+    // resource the submission reads is never created under the open list.
+    const bool wants_arena = pso_it->second->uses_spill_arena &&
+                             rs_it->second->spill_param_idx >= 0;
+    const bool have_arena = wants_arena && dev.EnsureSpillArena(native_dev);
+    // A state that spills has to have somewhere to spill. Its own accesses name
+    // UAV register 1, so a submission that leaves that register unbound is a
+    // fault on the GPU rather than a failing call: the dispatch is refused
+    // instead, and counted, so the title hears about it.
+    if (pso_it->second->uses_spill_arena && !have_arena) {
+        g_spill_arena_unbound.fetch_add(1, std::memory_order_relaxed);
+        return -5;
+    }
+
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ID3D12CommandQueue* queue = nullptr;
@@ -12100,6 +12239,16 @@ int32_t D3D12XboxDispatchCompute(
     if (rs_it->second->uav0_param_idx >= 0) {
         cmd->SetComputeRootUnorderedAccessView(
             static_cast<UINT>(rs_it->second->uav0_param_idx), uav_buf->GetGPUVirtualAddress());
+    }
+    // Issue #96: a program that spills registers reads and writes the arena at
+    // UAV register 1, so it is bound right before the dispatch that needs it -
+    // and a program that spills with nowhere to put its spills is counted rather
+    // than run against a register that was never bound.
+    if (pso_it->second->uses_spill_arena) {
+        cmd->SetComputeRootUnorderedAccessView(
+            static_cast<UINT>(rs_it->second->spill_param_idx),
+            dev.spill_arena->GetGPUVirtualAddress());
+        g_spill_arena_bound.fetch_add(1, std::memory_order_relaxed);
     }
     cmd->Dispatch(group_x, group_y, group_z);
 
