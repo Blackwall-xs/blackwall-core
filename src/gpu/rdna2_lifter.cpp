@@ -220,6 +220,10 @@ uint8_t AbsDiffI32Predicate() {
     return dxil::pred::kSgt;
 }
 
+uint32_t LiftLdsDwords(uint32_t lds_bytes) {
+    return std::max<uint32_t>(1u, (lds_bytes + 3u) / 4u);
+}
+
 Status LiftRdna2ToDxil(
     const NativeProgram& program,
     std::vector<uint8_t>& out_dxbc) {
@@ -238,9 +242,14 @@ Status LiftRdna2ToDxil(
     // thread's half follows from its place in its group and its guest lane is
     // its host lane plus 32 for the upper half.  That needs a group holding
     // whole 64-lane waves and a stage whose threads have a group-wide index.
+    //
+    // Stage F5 adds the paired mapping to the same wave size: one host wave per
+    // guest wave, each thread executing the two guest lanes 32 apart, so a
+    // cross-half read has both halves' values in the thread it runs in.
     const uint8_t guest_wave = program.wave64 ? 64u : 32u;
     uint8_t host_wave = guest_wave;
     bool emulate_wave64 = false;
+    bool paired_wave64 = false;
     if (options.host_wave_size != 0 && options.host_wave_size != guest_wave) {
         if (options.host_wave_size != 32u || !program.wave64) {
             return Status::Error(
@@ -260,9 +269,35 @@ Status LiftRdna2ToDxil(
                 StatusCode::UnsupportedFormat,
                 "a thread group that does not hold whole 64-lane waves cannot place both halves");
         }
+        if (options.wave64_pairing == Wave64Pairing::kPaired) {
+            // A paired thread runs two guest lanes of the same guest wave, so
+            // the group has to be one row of whole 32-thread host waves: the
+            // flat thread index is what pairs the lanes, and a second or third
+            // dimension would break the arithmetic that recovers the guest's
+            // flat id from the host's.
+            if (program.stage != HwStage::Cs) {
+                return Status::Error(
+                    StatusCode::UnsupportedFormat,
+                    "a paired wave64 program is a compute program: no other stage pairs whole waves");
+            }
+            if (program.threads[1] != 1u || program.threads[2] != 1u ||
+                program.threads[0] % kWave32Lanes != 0u) {
+                return Status::Error(
+                    StatusCode::UnsupportedFormat,
+                    "a paired wave64 program needs one row of whole 32-thread host waves in its group");
+            }
+            paired_wave64 = true;
+        }
         emulate_wave64 = true;
         host_wave = 32u;
     }
+
+    // The thread group the emitted module declares, which is also the group a
+    // caller has to dispatch.  A paired thread runs two guest lanes of one
+    // guest wave, so the host's group holds one thread per pair; every other
+    // mapping dispatches the guest's own group.
+    std::array<uint32_t, 3> host_threads = program.threads;
+    if (paired_wave64) host_threads[0] = program.threads[0] / 2u;
 
     IrProgram ir;
     Status st = BuildSsaIr(
@@ -838,7 +873,11 @@ Status LiftRdna2ToDxil(
         }
         return calc_lod_fn;
     };
-    const uint32_t lds_dwords = std::max<uint32_t>(1024u, (program.lds_bytes + 3u) / 4u);
+    // The LDS the program declares, as the dwords the lowering's array holds
+    // and every access is bounded by (stage F5).  An access past the declared
+    // size is clamped to the array's first dword instead of indexing memory the
+    // program never asked for.
+    const uint32_t lds_dwords = LiftLdsDwords(program.lds_bytes);
     auto ensure_lds = [&]() -> dxil::V {
         if (!use_lds) {
             use_lds = true;
@@ -906,31 +945,63 @@ Status LiftRdna2ToDxil(
         dxil_blocks.push_back(mod.NewBlock());
     }
 
-    std::unordered_map<Value, dxil::V> val_map;
-    for (const auto& [reg, ssa_val] : ir.inputs) {
-        if (reg.kind == Reg::Kind::Scc) {
-            val_map[ssa_val] = mod.Bool(false);
-        } else {
-            // A wave starts with every lane of it enabled, so the execution
-            // mask's own dwords start set rather than clear: the compare or
-            // save form that opens an if region narrows them.
-            const bool exec_dword =
-                reg.kind == Reg::Kind::S &&
-                (reg.index == kOperandExec || reg.index == kOperandExec + 1u);
-            val_map[ssa_val] = mod.I32(exec_dword ? 0xFFFFFFFFu : 0u);
+    // The values the lowering has produced, keyed by the SSA value and by the
+    // half of a paired wave they belong to.  A program on its own wave size or
+    // on the split mapping has one half, so this is the plain map it always
+    // was; a paired one keeps half 0's value apart from half 1's, which is what
+    // lets the same instruction lowered twice write two registers and lets a
+    // cross-half read name either of them.
+    struct WaveValues {
+        std::unordered_map<uint64_t, dxil::V> store;
+        uint8_t half = 0;
+
+        uint64_t Key(Value v) const {
+            return (static_cast<uint64_t>(v) << 1u) | static_cast<uint64_t>(half);
+        }
+        dxil::V& operator[](Value v) { return store[Key(v)]; }
+        std::unordered_map<uint64_t, dxil::V>::iterator find(Value v) {
+            return store.find(Key(v));
+        }
+        std::unordered_map<uint64_t, dxil::V>::iterator end() { return store.end(); }
+    };
+    // How many guest lanes one host thread runs: one everywhere but the paired
+    // Wave64-on-Wave32 mapping, which runs the two lanes 32 apart.
+    const uint32_t halves = paired_wave64 ? kPairedHalves : 1u;
+
+    WaveValues val_map;
+    for (uint32_t half = 0; half < halves; ++half) {
+        val_map.half = static_cast<uint8_t>(half);
+        for (const auto& [reg, ssa_val] : ir.inputs) {
+            if (reg.kind == Reg::Kind::Scc) {
+                val_map[ssa_val] = mod.Bool(false);
+            } else {
+                // A wave starts with every lane of it enabled, so the execution
+                // mask's own dwords start set rather than clear: the compare or
+                // save form that opens an if region narrows them.
+                const bool exec_dword =
+                    reg.kind == Reg::Kind::S &&
+                    (reg.index == kOperandExec || reg.index == kOperandExec + 1u);
+                val_map[ssa_val] = mod.I32(exec_dword ? 0xFFFFFFFFu : 0u);
+            }
         }
     }
+    val_map.half = 0;
 
     // Pre-create DXIL Phis for all IR Phis
-    std::vector<std::vector<dxil::V>> block_phis(ir.blocks.size());
+    std::vector<std::vector<std::vector<dxil::V>>> block_phis(ir.blocks.size());
     for (size_t b = 0; b < ir.blocks.size(); ++b) {
-        for (const auto& phi : ir.blocks[b].phis) {
-            const dxil::Ty pty = (phi.reg.kind == Reg::Kind::Scc) ? i1_t : i32_t;
-            const dxil::V dphi = mod.EmitPhi(dxil_blocks[b], pty);
-            val_map[phi.value] = dphi;
-            block_phis[b].push_back(dphi);
+        block_phis[b].resize(halves);
+        for (uint32_t half = 0; half < halves; ++half) {
+            val_map.half = static_cast<uint8_t>(half);
+            for (const auto& phi : ir.blocks[b].phis) {
+                const dxil::Ty pty = (phi.reg.kind == Reg::Kind::Scc) ? i1_t : i32_t;
+                const dxil::V dphi = mod.EmitPhi(dxil_blocks[b], pty);
+                val_map[phi.value] = dphi;
+                block_phis[b][half].push_back(dphi);
+            }
         }
     }
+    val_map.half = 0;
 
     auto get_val = [&](Value v, dxil::Ty expected_ty) -> dxil::V {
         auto it = val_map.find(v);
@@ -1947,13 +2018,25 @@ Status LiftRdna2ToDxil(
     auto host_lane_at = [&](size_t b) -> dxil::V {
         return mod.EmitCall(b, ensure_wave_lane_idx(), {mod.I32(111u)});
     };
+    // The half of a paired wave the lowering is emitting for: a constant of the
+    // emission, because the two halves are lowered one after the other into the
+    // same block and the lane arithmetic only differs by 32.
+    auto current_half = [&]() -> uint32_t { return val_map.half; };
     // The guest wave's lane number of the same invocation.  A wave32 host wave
     // in front of a wave64 program holds one half of the guest wave, and the
     // half is where the thread sits in its group, so the guest lane is the host
-    // lane plus 32 when that bit is set.
+    // lane plus 32 when that bit is set.  The paired mapping knows the half it
+    // is lowering instead of deriving it from the group, and its guest lane is
+    // the host lane plus the half it runs.
     auto guest_lane_at = [&](size_t b) -> dxil::V {
         const dxil::V lane = host_lane_at(b);
         if (!emulate_wave64) return lane;
+        if (paired_wave64) {
+            // The host lane is the guest lane's low five bits, and the half
+            // being lowered is the bit above them.
+            return mod.EmitBin(b, dxil::Bin::Add, lane,
+                               mod.I32(current_half() * kWave64HalfLanes));
+        }
         const dxil::V flat = mod.EmitCall(b, ensure_flat_thread(), {mod.I32(96u)});
         const dxil::V half = mod.EmitBin(b, dxil::Bin::And,
                                         mod.EmitBin(b, dxil::Bin::LShr, flat, mod.I32(5u)),
@@ -1977,6 +2060,63 @@ Status LiftRdna2ToDxil(
         const dxil::V shifted = mod.EmitBin(b, dxil::Bin::LShr, word, bit);
         return mod.EmitCmp(b, dxil::pred::kNe,
                            mod.EmitBin(b, dxil::Bin::And, shifted, mod.I32(1u)), mod.I32(0u));
+    };
+
+    // The value an operand has in the other half of a paired wave.  Reading it
+    // emits nothing - it is a lookup in the map the other half filled - so a
+    // cross-half form can name both halves' copies in one expression.  In every
+    // other mapping the two halves are the same map and this is the value the
+    // thread already had.
+    auto read_op_in_half = [&](size_t b, const IrInst& inst, const Operand& op,
+                              uint32_t half) -> dxil::V {
+        const uint8_t saved = val_map.half;
+        val_map.half = static_cast<uint8_t>(half & 1u);
+        const dxil::V v = read_op(b, inst, op);
+        val_map.half = saved;
+        return v;
+    };
+    // Whether a lane of the 64-lane guest wave satisfies a condition, over both
+    // halves: what a branch condition and a mask test ask.  The two halves are
+    // one wave, so a test that any lane matches is the two halves' tests or'ed
+    // - a branch taken for the upper half alone would otherwise be taken for
+    // the lower one too on the hardware, and never here.
+    auto any_half = [&](size_t b, const auto& make) -> dxil::V {
+        std::optional<dxil::V> out;
+        for (uint32_t half = 0; half < halves; ++half) {
+            val_map.half = static_cast<uint8_t>(half);
+            const dxil::V v = make();
+            out = out.has_value() ? mod.EmitBin(b, dxil::Bin::Or, *out, v) : v;
+        }
+        val_map.half = 0;
+        return *out;
+    };
+    // The value of guest lane `guest_lane` of a register in the paired mapping:
+    // a paired thread holds both halves' copies, so the read is one lane read of
+    // each copy and the bit that names which half the lane is in.  DXIL's own
+    // lane read stays inside the host wave, which is one half here.
+    auto cross_half_value = [&](size_t b, dxil::V guest_lane, dxil::V lo, dxil::V hi) -> dxil::V {
+        const dxil::V lane =
+            mod.EmitBin(b, dxil::Bin::And, guest_lane, mod.I32(kWave64HalfLanes - 1u));
+        const dxil::V upper = mod.EmitCmp(b, dxil::pred::kNe,
+                                          mod.EmitBin(b, dxil::Bin::And, guest_lane,
+                                                      mod.I32(kWave64HalfLanes)),
+                                          mod.I32(0u));
+        const dxil::V from_lo =
+            mod.EmitCall(b, ensure_wave_read_at(), {mod.I32(117u), lo, lane});
+        const dxil::V from_hi =
+            mod.EmitCall(b, ensure_wave_read_at(), {mod.I32(117u), hi, lane});
+        return mod.EmitSelect(b, upper, from_hi, from_lo);
+    };
+    // The value of the first active lane of a 64-lane wave, which is the low
+    // half's first active lane whenever the low half still runs a lane.  The
+    // paired thread does hold the upper half's copy, but whether that half has
+    // a lane left is the guest's `exec` data, which the lowering does not track
+    // as a live mask here; a whole-wave section (`s_or_saveexec -1`) enables
+    // every lane of both halves before it reads, which is the case this stage
+    // answers exactly.  The comment on `PairedFirstActiveHalf` in `rdna2_isa.h`
+    // states the same rule over lane numbers.
+    auto first_active_value = [&](size_t b, dxil::V lo) -> dxil::V {
+        return mod.EmitCall(b, ensure_wave_read_first(), {mod.I32(118u), lo});
     };
 
     // What a lane modifier writes into the instruction's destination: the
@@ -2067,11 +2207,13 @@ Status LiftRdna2ToDxil(
                     "or a gfx11-only row_share/row_xmask)");
             }
             if (Dpp16IsIdentity(*row, guest_wave)) return Status::Ok();
-            if (emulate_wave64) {
-                // The row mask names the guest wave's four rows.  In the
+            if (emulate_wave64 && !paired_wave64) {
+                // The row mask names the guest wave's four rows.  In the split
                 // emulation the upper two are the other host wave's rows, so a
                 // mask that treats the halves differently would need a half the
-                // destination lane does not know at compile time.
+                // destination lane does not know at compile time.  A paired
+                // thread holds both halves, so its own lane number decides the
+                // row and the mask is applied as written.
                 if ((row->row_mask & 0x3u) != ((row->row_mask >> 2) & 0x3u)) {
                     return Status::Error(
                         StatusCode::UnsupportedFormat,
@@ -2954,7 +3096,15 @@ Status LiftRdna2ToDxil(
                              {mod.I32(169), index, mod.I32(0), mod.I32(0), mod.I32(0)});
             }
         }
-        for (const auto& inst : block.insts) {
+        // The guest lanes one host thread runs, one after the other.  A
+        // program on its own wave size, or on the split mapping, has one of
+        // them; the paired mapping has the two halves of a 64-lane guest wave,
+        // and each instruction is lowered once for each, so both halves' values
+        // are live at every point and a cross-half read can name either.
+        for (uint32_t half = 0; half < halves; ++half) {
+            val_map.half = static_cast<uint8_t>(half);
+            cur = db;
+            for (const auto& inst : block.insts) {
             const std::string_view name =
                 inst.machine.name ? std::string_view(inst.machine.name) : std::string_view{};
 
@@ -4635,50 +4785,106 @@ Status LiftRdna2ToDxil(
                         }
                     }
                 } else if (name == "v_readfirstlane_b32" && !valu->src.empty()) {
-                    if (emulate_wave64) {
+                    if (emulate_wave64 && !paired_wave64) {
                         return Status::Error(
                             StatusCode::UnsupportedFormat,
                             "a wave64 program reads the first active lane of both 32-lane halves (v_readfirstlane_b32)");
                     }
-                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), read_op(cur, inst, valu->src[0])}));
+                    if (paired_wave64) {
+                        // The guest wave's lane 0 is the low half's lane 0, so
+                        // the value is the low half's first active lane.  A
+                        // paired thread holds that copy whatever half it is
+                        // lowering, which is what makes the two halves agree on
+                        // one scalar.
+                        assign_first_write(inst, first_active_value(
+                            cur, read_op_in_half(cur, inst, valu->src[0], 0u)));
+                    } else {
+                        assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), read_op(cur, inst, valu->src[0])}));
+                    }
                 } else if (name == "v_readlane_b32" && valu->src.size() >= 2) {
                     // The lane a scalar is read from is masked to the wave's own
                     // width, so a select past the last lane names a lane of the
                     // wave again.
-                    if (emulate_wave64) {
+                    if (emulate_wave64 && !paired_wave64) {
                         return Status::Error(
                             StatusCode::UnsupportedFormat,
                             "a wave64 program reads a lane of the other 32-lane half (v_readlane_b32)");
                     }
-                    const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
-                                                   read_op(cur, inst, valu->src[1]),
-                                                   mod.I32(guest_lane_mask));
-                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, valu->src[0]), at}));
+                    if (paired_wave64) {
+                        // A paired thread holds both halves' copies, so the lane
+                        // is read from the copy the lane's half bit names.  Both
+                        // halves compute the same scalar and write it into their
+                        // own copy of the destination.
+                        const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
+                                                       read_op(cur, inst, valu->src[1]),
+                                                       mod.I32(guest_lane_mask));
+                        assign_first_write(inst, cross_half_value(
+                            cur, at, read_op_in_half(cur, inst, valu->src[0], 0u),
+                            read_op_in_half(cur, inst, valu->src[0], 1u)));
+                    } else {
+                        const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
+                                                       read_op(cur, inst, valu->src[1]),
+                                                       mod.I32(guest_lane_mask));
+                        assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, valu->src[0]), at}));
+                    }
                 } else if (name == "v_writelane_b32" && valu->src.size() >= 2 && valu->dst.has_value()) {
                     // Each host wave writes its own copy of the register, so the
                     // guest lane number is what decides whether this invocation is
-                    // the one the scalar is written into.
+                    // the one the scalar is written into.  A paired thread's two
+                    // halves hold two copies, and only the half the lane belongs
+                    // to takes the write.
                     const dxil::V lane = guest_lane_at(cur);
                     const dxil::V at = mod.EmitBin(cur, dxil::Bin::And,
                                                    read_op(cur, inst, valu->src[1]),
                                                    mod.I32(guest_lane_mask));
-                    const dxil::V eq = mod.EmitCmp(cur, dxil::pred::kEq, lane, at);
+                    dxil::V eq = mod.EmitCmp(cur, dxil::pred::kEq, lane, at);
+                    if (paired_wave64) {
+                        const dxil::V own_half = mod.EmitCmp(
+                            cur, dxil::pred::kEq,
+                            mod.EmitBin(cur, dxil::Bin::And,
+                                        mod.EmitBin(cur, dxil::Bin::LShr, at, mod.I32(5u)),
+                                        mod.I32(1u)),
+                            mod.I32(current_half()));
+                        eq = mod.EmitBin(cur, dxil::Bin::And, eq, own_half);
+                    }
                     const dxil::V old_v = read_op(cur, inst, *valu->dst);
                     assign_first_write(inst, mod.EmitSelect(cur, eq, read_op(cur, inst, valu->src[0]), old_v));
                 } else if ((name == "v_mbcnt_lo_u32_b32" || name == "v_mbcnt_hi_u32_b32") && valu->src.size() >= 2) {
                     // The count runs over the guest wave's lanes, which is what
                     // makes the high form count the upper 32 lanes even when the
-                    // host wave running it holds only the low ones.
-                    const dxil::V lane = guest_lane_at(cur);
-                    dxil::V below = lane;
-                    if (name == "v_mbcnt_hi_u32_b32") {
-                        const dxil::V t = mod.EmitBin(cur, dxil::Bin::Sub, lane, mod.I32(32u));
-                        below = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUltI, lane, mod.I32(32u)), mod.I32(0), t);
+                    // host wave running it holds only the low ones.  A paired
+                    // thread's lane sits in one half, so the mask over its own
+                    // copy of the source is the half's own: the low form counts
+                    // every bit of the low half's copy from a lane of the upper
+                    // one, and the high form counts none from a lane of the low
+                    // one.
+                    const bool upper = name == "v_mbcnt_hi_u32_b32";
+                    dxil::V m{};
+                    if (paired_wave64) {
+                        const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, host_lane_at(cur),
+                                                       mod.I32(31u));
+                        const dxil::V below =
+                            mod.EmitBin(cur, dxil::Bin::Sub,
+                                        mod.EmitBin(cur, dxil::Bin::Shl, mod.I32(1u), sh),
+                                        mod.I32(1u));
+                        if (upper) {
+                            m = (current_half() == 0u) ? mod.I32(0u) : below;
+                        } else {
+                            m = (current_half() == 0u) ? below : mod.I32(UINT32_MAX);
+                        }
+                    } else {
+                        const dxil::V lane = guest_lane_at(cur);
+                        dxil::V below = lane;
+                        if (upper) {
+                            const dxil::V t = mod.EmitBin(cur, dxil::Bin::Sub, lane, mod.I32(32u));
+                            below = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUltI, lane, mod.I32(32u)), mod.I32(0), t);
+                        }
+                        const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, below, mod.I32(31u));
+                        const dxil::V raw_m = mod.EmitBin(cur, dxil::Bin::Sub, mod.EmitBin(cur, dxil::Bin::Shl, mod.I32(1u), sh), mod.I32(1u));
+                        m = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUgeI, below, mod.I32(32u)), mod.I32(UINT32_MAX), raw_m);
                     }
-                    const dxil::V sh = mod.EmitBin(cur, dxil::Bin::And, below, mod.I32(31u));
-                    const dxil::V raw_m = mod.EmitBin(cur, dxil::Bin::Sub, mod.EmitBin(cur, dxil::Bin::Shl, mod.I32(1u), sh), mod.I32(1u));
-                    const dxil::V m = mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUgeI, below, mod.I32(32u)), mod.I32(UINT32_MAX), raw_m);
-                    const dxil::V masked = mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, valu->src[0]), m);
+                    const dxil::V masked =
+                        mod.EmitBin(cur, dxil::Bin::And, read_op(cur, inst, valu->src[0]), m);
                     const dxil::V cnt = mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(31u), masked});
                     assign_first_write(inst, mod.EmitBin(cur, dxil::Bin::Add, cnt, read_op(cur, inst, valu->src[1])));
                 } else if ((name == "v_ffbl_b32" || name == "v_ffbh_u32" || name == "v_ffbh_i32" || name == "v_bcnt_u32_b32") && !valu->src.empty()) {
@@ -4948,8 +5154,10 @@ Status LiftRdna2ToDxil(
                 } else if (name == "ds_swizzle_b32" && ds->addr.has_value()) {
                     // A swizzle names another lane of the wave, so it reads
                     // across the halves of an emulated wave as easily as a
-                    // lane-addressed read does.
-                    if (emulate_wave64) {
+                    // lane-addressed read does.  The control itself never
+                    // crosses a half - its patterns are 32 lanes wide - so a
+                    // paired thread serves it from the half's own copy.
+                    if (emulate_wave64 && !paired_wave64) {
                         return Status::Error(
                             StatusCode::UnsupportedFormat,
                             "a wave64 program swizzles a lane of the other 32-lane half (ds_swizzle_b32)");
@@ -4974,15 +5182,24 @@ Status LiftRdna2ToDxil(
                     assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), x, mod.EmitBin(cur, dxil::Bin::And, src_lane, mod.I32(guest_lane_mask))}));
                 } else if ((name == "ds_bpermute_b32" || name == "ds_permute_b32") && ds->addr.has_value() && !ds->data.empty()) {
                     // The byte address's lane field is as wide as the wave, so a
-                    // 64-lane program may name a lane past 31.
-                    if (emulate_wave64) {
+                    // 64-lane program may name a lane past 31.  A paired thread
+                    // holds both halves' copies of the data register, so it
+                    // selects the copy the lane's half bit names instead of
+                    // refusing the cross-half read.
+                    if (emulate_wave64 && !paired_wave64) {
                         return Status::Error(
                             StatusCode::UnsupportedFormat,
                             "a wave64 program permutes a lane of the other 32-lane half (ds_bpermute_b32)");
                     }
                     const dxil::V at = mod.EmitBin(cur, dxil::Bin::Add, read_op(cur, inst, *ds->addr), mod.I32(ds_off));
                     const dxil::V src_lane = mod.EmitBin(cur, dxil::Bin::And, mod.EmitBin(cur, dxil::Bin::LShr, at, mod.I32(2u)), mod.I32(guest_lane_mask));
-                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, ds->data[0]), src_lane}));
+                    if (paired_wave64) {
+                        assign_first_write(inst, cross_half_value(
+                            cur, src_lane, read_op_in_half(cur, inst, ds->data[0], 0u),
+                            read_op_in_half(cur, inst, ds->data[0], 1u)));
+                    } else {
+                        assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_at(), {mod.I32(117u), read_op(cur, inst, ds->data[0]), src_lane}));
+                    }
                 } else if (name == "ds_read_u8" || name == "ds_read_i8" || name == "ds_read_u16" || name == "ds_read_i16") {
                     const uint32_t bits = (name.find("16") != std::string_view::npos) ? 16u : 8u;
                     const dxil::V a = ds->addr.has_value() ? read_op(cur, inst, *ds->addr) : mod.I32(0);
@@ -5170,7 +5387,20 @@ Status LiftRdna2ToDxil(
                     val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
                 }
             }
+            }  // the instruction loop of this half's pass
+            // A lowering that ended the block to build a loop of its own (the
+            // LDS compare-exchange loops) leaves the other half of a paired
+            // wave with no block of this one to be emitted into, so a paired
+            // program that reaches one is refused rather than lowered with half
+            // of its state missing.
+            if (halves > 1u && cur != db) {
+                return Status::Error(
+                    StatusCode::UnsupportedFormat,
+                    "a paired wave64 program reaches a form whose lowering builds a loop of "
+                    "its own (an LDS compare-exchange loop), which the two halves cannot share");
+            }
         }
+        val_map.half = 0;
 
         if (block.exit.kind == Exit::Kind::Jump) {
             mod.Terminate(cur, dxil::Term::Br(dxil_blocks[block.exit.taken]));
@@ -5182,23 +5412,31 @@ Status LiftRdna2ToDxil(
                 const std::string_view nm =
                     last.machine.name ? std::string_view(last.machine.name) : std::string_view{};
                 if (nm == "s_cbranch_execz" || nm == "s_cbranch_execnz") {
-                    cond = exec_active(cur, last);
+                    // A branch tests the whole 64-lane wave, both halves of a
+                    // paired one included: a lane left enabled in either half
+                    // is a lane left enabled.
+                    cond = any_half(cur, [&]() { return exec_active(cur, last); });
                     invert = (nm == "s_cbranch_execz");
                 } else if (nm == "s_cbranch_vccz" || nm == "s_cbranch_vccnz") {
                     // `vcc` holds a compare's outcome across the wave: a lane
                     // of it set means the compare held somewhere, and a zero
                     // pair means it held nowhere.
-                    cond = mask_active(cur, last, kOperandVcc, mask_dwords)
-                               .value_or(mod.Bool(false));
+                    cond = any_half(cur, [&]() {
+                        return mask_active(cur, last, kOperandVcc, mask_dwords)
+                            .value_or(mod.Bool(false));
+                    });
                     invert = (nm == "s_cbranch_vccz");
                 } else {
                     if (nm == "s_cbranch_scc0") invert = true;
-                    for (const auto& [r, sv] : last.reads) {
-                        if (r.kind == Reg::Kind::Scc) {
-                            cond = get_val(sv, i1_t);
-                            break;
+                    // The scalar bit is one value for the wave, so a paired
+                    // wave takes the branch when either half's copy of it is
+                    // set.
+                    cond = any_half(cur, [&]() {
+                        for (const auto& [r, sv] : last.reads) {
+                            if (r.kind == Reg::Kind::Scc) return get_val(sv, i1_t);
                         }
-                    }
+                        return mod.Bool(false);
+                    });
                 }
                 if (invert) {
                     cond = mod.EmitBin(cur, dxil::Bin::Xor, cond, mod.Bool(true));
@@ -5219,17 +5457,21 @@ Status LiftRdna2ToDxil(
     // Wire up Phi incoming values now that all blocks are lowered
     for (size_t b = 0; b < ir.blocks.size(); ++b) {
         const auto& block = ir.blocks[b];
-        for (size_t pi = 0; pi < block.phis.size(); ++pi) {
-            const auto& phi = block.phis[pi];
-            const dxil::Ty pty = (phi.reg.kind == Reg::Kind::Scc) ? i1_t : i32_t;
-            std::vector<std::pair<dxil::V, size_t>> inc;
-            inc.reserve(phi.args.size());
-            for (size_t k = 0; k < phi.args.size(); ++k) {
-                inc.emplace_back(get_val(phi.args[k], pty), block_end[block.preds[k]]);
+        for (uint32_t half = 0; half < halves; ++half) {
+            val_map.half = static_cast<uint8_t>(half);
+            for (size_t pi = 0; pi < block.phis.size(); ++pi) {
+                const auto& phi = block.phis[pi];
+                const dxil::Ty pty = (phi.reg.kind == Reg::Kind::Scc) ? i1_t : i32_t;
+                std::vector<std::pair<dxil::V, size_t>> inc;
+                inc.reserve(phi.args.size());
+                for (size_t k = 0; k < phi.args.size(); ++k) {
+                    inc.emplace_back(get_val(phi.args[k], pty), block_end[block.preds[k]]);
+                }
+                mod.SetPhi(block_phis[b][half][pi], std::move(inc));
             }
-            mod.SetPhi(block_phis[b][pi], std::move(inc));
         }
     }
+    val_map.half = 0;
 
     // ---- DXIL module metadata ----
     // A mesh program and an inline RayQuery ask for shader model 6.5, a
@@ -5457,9 +5699,9 @@ Status LiftRdna2ToDxil(
         // Tag 4: thread group size [x, y, z]
         prop_entries.push_back(md_i32(4));
         prop_entries.push_back(mod.MdNode({
-            md_i32(program.threads[0]),
-            md_i32(program.threads[1]),
-            md_i32(program.threads[2]),
+            md_i32(host_threads[0]),
+            md_i32(host_threads[1]),
+            md_i32(host_threads[2]),
         }));
         // Tag 11: wave size (only for compute shaders per DXIL spec)
         prop_entries.push_back(md_i32(11));
@@ -5581,7 +5823,7 @@ Status LiftRdna2ToDxil(
     psv_info.entry_name = "main";
     // Only set threads and wave_size in PSV0 for compute shaders to match DXIL entry properties.
     if (program.stage == HwStage::Cs) {
-        psv_info.threads = program.threads;
+        psv_info.threads = host_threads;
         psv_info.wave_size = host_wave;
     }
     if (is_mesh) {
@@ -5617,8 +5859,13 @@ namespace {
 
 // The container ABI a lift emits for.  It is part of the key's option digest, so
 // a change to what a lift writes retires every entry this build would no longer
-// produce instead of reading one it would not have written.
-constexpr uint64_t kLifterAbiVersion = 3;
+// produce instead of reading one it would not have written.  A change in the
+// lowering that makes a module this build would not have
+// produced before - a different instruction for the same input, not just a
+// different shape of the same one - bumps this, so a cache entry written by the
+// older build is refused rather than served as if it were this build's answer;
+// stage F5's paired mapping and its LDS bound are such a change.
+constexpr uint64_t kLifterAbiVersion = 4;
 
 // "BWLIFTL1": eight bytes, so a file of another format is refused by its first
 // eight bytes alone.
@@ -5649,6 +5896,7 @@ uint64_t DigestOptions(const NativeProgram& program, const LiftOptions& options)
     h = Fold(h, program.mesh_max_primitives);
     h = Fold(h, program.mesh_topology);
     h = Fold(h, options.host_wave_size);
+    h = Fold(h, static_cast<uint64_t>(options.wave64_pairing));
     h = Fold(h, options.optimize ? 1u : 0u);
     return h;
 }
