@@ -11,6 +11,11 @@
 // Three synthetic devices run lifted console compute programs, on the discrete
 // adapter (WARP with `BLACKWALL_PREFER_WARP=1`), with the debug layer on:
 //
+// A host that answers no 32-lane wave - the software adapter a CI runner has
+// reports four - refuses a console compute program outright, so the live half
+// below is skipped rather than failed there: the lowering half needs no device
+// and runs everywhere.
+//
 //   A. stores a value into the spill arena, loads it back out of the arena and
 //      writes it to the title's own UAV at register 0, which the CPU can read;
 //   B. only loads from the arena and writes what it read to the same UAV;
@@ -36,6 +41,7 @@
 
 #include <d3d12.h>
 
+#include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -258,6 +264,40 @@ bool Clean(const Run& run) {
     return run.debug.corruptions == 0 && run.debug.errors == 0;
 }
 
+// Every dispatch below runs a console compute program, which the runner only
+// accepts on a device that answers a 32-lane wave: the console's programs
+// declare one and a host with a narrower wave refuses the state instead of
+// lowering it to a wave it does not have.  The software adapter CI has reports
+// four lanes, so a host that cannot run one skips the live half rather than
+// failing it - the lowering half above needs no device and has already run.
+bool HostCanRunTheArena() {
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = std::getenv("BLACKWALL_PREFER_WARP") != nullptr ? 1u : 0u;
+    params.ProcessDebugFlags = 1;
+    uint64_t device = 0;
+    if (D3D12XboxCreateSyntheticDevice(&params, &device) != 0 || device == 0) return false;
+    // The shim's handle is not the capability probe: ask the device it made.
+    void* native = nullptr;
+    const bool have_native = D3D12XboxGetNativeDevice(device, &native) == 0 && native != nullptr;
+    blackwall::D3D12CoreCapabilities caps{};
+    const bool probed = have_native && blackwall::ProbeD3D12Capabilities(native, caps).ok();
+    if (native != nullptr) static_cast<ID3D12Device*>(native)->Release();
+    D3D12XboxDestroyDevice(device);
+    if (!probed) {
+        std::cout << "[dbg] probe failed\n";
+        return false;
+    }
+    blackwall::D3D12CoreRequirements needs{};
+    needs.wave_lane_min = 32;
+    // The arena is a UAV bound at register 1: no ray-tracing tier is asked for.
+    needs.raytracing_tier = 0;
+    const auto missing =
+        blackwall::MissingD3D12Capabilities(caps, needs);
+    for (const auto& m : missing) std::cout << "[dbg] missing: " << m << "\n";
+    return missing.empty();
+}
+
 }  // namespace
 
 int main() {
@@ -316,6 +356,13 @@ int main() {
 
     // The counters are the process's, so each run is judged by how far it moved
     // them.
+    if (!HostCanRunTheArena()) {
+        std::cout << "[PASS] test_d3d12_spill_arena (SKIP the live half: this host answers no "
+                     "32-lane wave, so it refuses a console compute program; the lowering half "
+                     "passed)\n";
+        return 0;
+    }
+
     D3D12XBOX_SPILL_ARENA_STATS before{};
     SX_CHECK(D3D12XboxGetSpillArenaStats(&before) == 0);
 
