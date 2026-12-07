@@ -155,14 +155,14 @@ GitHub account a maintainer has invited.
 ## What runs today
 
 * **Nothing commercial, and nothing end to end.** The runner is not at the point where a retail package boots, draws and stays playable, so this repository carries no frame-rate figure, no capture and no compatibility list for any commercial title. Any such claim elsewhere is ahead of the code.
-* **What the test suite does run:** the synthetic x86-64 PE packages built from source here (`hello_scarlett`, `rt_showcase`, `scarlett_arena`), through the same PE loader, XMem layer, `d3d12_xs` translation and present path, headless on WARP in CI and on a hardware adapter locally. The commands are in [Running the Synthetic Test Titles](#running-the-synthetic-test-titles).
+* **What the test suite does run:** the synthetic x86-64 PE packages built from source here (`hello_scarlett`, `rt_showcase`, `scarlett_arena`, and the `gen9_bringup` title the full-stack harness judges), through the same PE loader, XMem layer, `d3d12_xs` translation and present path, headless on WARP in CI and on a hardware adapter locally. The commands are in [Running the Synthetic Test Titles](#running-the-synthetic-test-titles).
 * **What that proves:** that each layer loads, links and returns the values the tests expect, and that the end-to-end synthetic demo completes. It does not prove that an arbitrary commercial title boots, renders or reaches a playable frame rate.
 
 ## Current Limitations
 
 * **RDNA2 shader opcode coverage:** The `XS2` → DXIL lifter validates through `dxil.dll` for the 243 of the 468 GFX10 opcodes the tracker counts, but commercial AAA titles compile shaders that need the rest of the table (much of the scalar/vector ALU tail, DPP and Wave64 lane permutations, CFG structuring, and the image/sample variants still open) — that is Tier 3 work, listed batch by batch in `docs/TIER3_PROGRESS.md`.
 * **D3D12.X & Vulkan coverage:** `d3d12_xs` COM proxies cover the vtable slots exercised by the synthetic packages; a commercial title will hit unimplemented Xbox-specific slots. `VulkanBackend` currently bridges device/queue/buffer operations and `vkd3d-proton` probing, not full D3D12.X raster/compute/swapchain rendering.
-* **Presentation & guest uploads:** Alt+Enter toggles borderless fullscreen (no exclusive fullscreen). `WaitFrameEventX` paces on a timer (`SetFrameIntervalX` or `--fcap N`) rather than hardware VSync. Guest CPU writes to texture addresses are uploaded once per presented frame before the first submit.
+* **Presentation & guest uploads:** Alt+Enter toggles borderless fullscreen (no exclusive fullscreen). A present is paced to `SetFrameIntervalX`'s interval by the display's own vblank (`IDXGIOutput::WaitForVBlank`) when the swap chain's output answers one, and by the runner's high-resolution timer when it does not (`BLACKWALL_PRESENT_VSYNC=0` forces the timer; `--fcap N` states a rate ahead of the title's own). `D3D12XboxGetPresentPacingStats` reports the frames presented, the missed and late frames, the waits each clock was handed and the present latency. Guest CPU writes to texture addresses are uploaded once per presented frame before the first submit.
 * **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` (full rANS entropy decoder) and `Bink2` (full Bink 2.2 DCT/wavelet bitstream) are partial. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline shim implementations—there is no live Xbox Live connectivity, and retail XVD decryption requires caller-supplied keys (no retail key acquisition).
 * **Child-process boot:** Without `--in-process`, Blackwall sets the shim directory ahead of `System32`, but any DLL placed directly beside the guest executable still takes loader precedence.
 
@@ -228,6 +228,12 @@ every push and pull request.
 
 # Run the full-stack end-to-end synthetic game demo
 ./build/test_scarlett_arena_e2e
+
+# Run the full-stack Gen9 bring-up harness: it builds the package, validates the
+# shipped RDNA2 stage, boots the title in-process and twice as a child process,
+# boots it on the Vulkan backend where the host has one, and round-trips a
+# console-layout texture
+./build/test_gen9_bringup_e2e
 ```
 
 ## Running a Package

@@ -97,6 +97,7 @@ add_library(blackwall_core STATIC
     src/gpu/descriptor_mirror.cpp
     src/gpu/pipeline_pool.cpp
     src/gpu/pipeline_warmup.cpp
+    src/gpu/present_pacing.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
     src/io/bcpack_rans.cpp
@@ -468,6 +469,46 @@ add_custom_command(TARGET scarlett_arena POST_BUILD
 )
 
 # ---------------------------------------------------------------------------
+# Synthetic Scarlett Game 5: gen9_bringup (the F21 full-stack Gen9 title)
+#
+# The title links the shim DLLs a console title imports, the same way
+# scarlett_arena does: it is a real x86-64 PE64 whose imports the runner routes
+# to the HLE DLLs. `test_gen9_bringup_e2e` streams its package and judges what it
+# reports.
+# ---------------------------------------------------------------------------
+add_executable(gen9_bringup tests/synthetic_games/gen9_bringup/main.cpp)
+target_link_libraries(gen9_bringup PRIVATE
+    xgameruntime
+    d3d12_xs
+    XboxBvhBuilder
+    dstorage
+    xaudio2_9
+    GameInput
+    xmem
+)
+target_include_directories(gen9_bringup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(MINGW)
+    target_link_options(gen9_bringup PRIVATE -Wl,--dynamicbase)
+endif()
+set_target_properties(gen9_bringup PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/gen9_bringup"
+)
+add_custom_command(TARGET gen9_bringup POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/gen9_bringup/MicrosoftGame.Config"
+        "$<TARGET_FILE_DIR:gen9_bringup>/MicrosoftGame.Config"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:xgameruntime>"
+        "$<TARGET_FILE:d3d12_xs>"
+        "$<TARGET_FILE:XboxBvhBuilder>"
+        "$<TARGET_FILE:dstorage>"
+        "$<TARGET_FILE:xaudio2_9>"
+        "$<TARGET_FILE:GameInput>"
+        "$<TARGET_FILE:xmem>"
+        "$<TARGET_FILE_DIR:gen9_bringup>"
+)
+
+# ---------------------------------------------------------------------------
 # Autonomous Test Suite
 # ---------------------------------------------------------------------------
 function(blackwall_add_test name src)
@@ -567,6 +608,19 @@ set_tests_properties(test_d3d12_present_window PROPERTIES ENVIRONMENT "BLACKWALL
 blackwall_add_test(test_d3d12_frame_pacing tests/test_d3d12_frame_pacing.cpp)
 target_link_libraries(test_d3d12_frame_pacing PRIVATE d3d12_xs)
 set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
+# F21: the present schedule itself, with the clock, the timer and the vblank wait
+# injected, so the whole of it is checked with no device, no window and no sleep.
+# The live half is `test_d3d12_present_pacing` below.
+blackwall_add_test(test_present_pacing tests/test_present_pacing.cpp)
+blackwall_enable_warnings(test_present_pacing)
+blackwall_enable_warnings_for_source(src/gpu/present_pacing.cpp)
+# F21: the same schedule driven through PresentX and WaitFrameEventX on a real
+# swap chain, and the telemetry the ABI hands out about it.
+if(WIN32)
+    blackwall_add_test(test_d3d12_present_pacing tests/test_d3d12_present_pacing.cpp)
+    target_link_libraries(test_d3d12_present_pacing PRIVATE d3d12_xs)
+    set_tests_properties(test_d3d12_present_pacing PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
+endif()
 blackwall_add_test(test_d3d12_xs_abi tests/test_d3d12_xs_abi.cpp)
 target_link_libraries(test_d3d12_xs_abi PRIVATE d3d12_xs XboxBvhBuilder)
 blackwall_add_test(test_d3d12_console_descriptor tests/test_d3d12_console_descriptor.cpp)
@@ -702,6 +756,24 @@ endif()
 
 blackwall_add_test(test_scarlett_arena_e2e tests/test_scarlett_arena_e2e.cpp)
 target_link_libraries(test_scarlett_arena_e2e PRIVATE dstorage)
+
+# F21: the full-stack Gen9 bring-up harness. One test that runs the whole runner:
+# the package it builds (an RDNA2 stage, DXBC stages, console texels and the
+# frame's geometry, packed through BCPack into an XVD), the title booted in a
+# process of its own and again as a child process, the same package on the Vulkan
+# backend, and the console-layout texture leg. It drives the shims through their
+# exported ABI, so it links the DLL targets the title itself imports.
+blackwall_add_test(test_gen9_bringup_e2e tests/test_gen9_bringup_e2e.cpp)
+target_link_libraries(test_gen9_bringup_e2e PRIVATE
+    d3d12_xs
+    dstorage
+    xmem
+    xaudio2_9
+    GameInput
+    XboxBvhBuilder
+    xgameruntime
+)
+add_dependencies(test_gen9_bringup_e2e gen9_bringup)
 
 blackwall_add_test(test_tier12_parity tests/test_tier12_parity.cpp)
 target_link_libraries(test_tier12_parity PRIVATE xgameruntime xg_xs xapu chad)
