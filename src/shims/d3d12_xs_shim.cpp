@@ -1492,14 +1492,49 @@ ID3D12Resource* StageShadowRanges(
     return shadow->upload;
 }
 
+// One queue's allocator, list and fence for the buffer-shadow copies. They are
+// kept for the life of the queue: the copies a submission records are still
+// running when the next submission arrives, so an allocator created per
+// submission would be destroyed with its lists outstanding, which is what the
+// debug layer reports.
+struct ShadowFlushContext {
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    uint64_t value = 0;
+    // The list has been closed once, so it can be reset.
+    bool recorded = false;
+};
+
+// Drops a queue's flush context, waiting for the copies it recorded to finish so
+// the allocator is not destroyed under them.
+void ReleaseShadowFlush(ShadowFlushContext* ctx) {
+    if (!ctx) {
+        return;
+    }
+    // A null event makes the wait return when the value is reached, and a
+    // removed device completes its fences rather than hanging here.
+    if (ctx->fence && ctx->value != 0 && ctx->fence->GetCompletedValue() < ctx->value) {
+        ctx->fence->SetEventOnCompletion(ctx->value, nullptr);
+    }
+    if (ctx->list) ctx->list->Release();
+    if (ctx->alloc) ctx->alloc->Release();
+    if (ctx->fence) ctx->fence->Release();
+    delete ctx;
+}
+
 // Copies the pages the title wrote into each shadowed buffer to the host's
 // resource, on the queue the title is about to submit on, so every copy runs
 // before its command lists. A buffer nothing was written to records no copy at
 // all, which is what keeps an unmodified buffer off the upload path.
-void FlushBufferShadows(ID3D12CommandQueue* queue) {
+void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
     if (!queue || !BufferShadowsEnabled()) {
         return;
     }
+    // D1 copies on the queue the title is about to submit on, and only a DIRECT
+    // queue is one: a title that dispatches on a dedicated COMPUTE queue gets no
+    // copy, so what the CPU wrote does not reach that queue's dispatch. That is
+    // the scope this stage was written to, not a property of the console.
     if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         return;
     }
@@ -1547,15 +1582,41 @@ void FlushBufferShadows(ID3D12CommandQueue* queue) {
     }
     // The watch has already reported (and reset) the pages above, so a failure
     // from here on cannot put them back: it would lose the writes to this
-    // submission. Every step below is a create on the device that just answered,
-    // so the case is a device that has been removed, where the frame is over.
+    // submission. Every step below is a reset or a copy on the device that just
+    // answered, so the case is a device that has been removed, where the frame is
+    // over.
 
-    ID3D12CommandAllocator* alloc = nullptr;
-    ID3D12GraphicsCommandList* list = nullptr;
-    bool ready = SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                         IID_PPV_ARGS(&alloc))) &&
-                 SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc,
-                                                     nullptr, IID_PPV_ARGS(&list)));
+    if (!slot) {
+        slot = new ShadowFlushContext();
+    }
+    ShadowFlushContext* ctx = slot;
+    bool ready = true;
+    if (!ctx->alloc) {
+        ready = SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                        IID_PPV_ARGS(&ctx->alloc)));
+    }
+    if (ready && !ctx->list) {
+        ready = SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                    ctx->alloc, nullptr,
+                                                    IID_PPV_ARGS(&ctx->list)));
+    }
+    if (ready && !ctx->fence) {
+        ready = SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                              IID_PPV_ARGS(&ctx->fence)));
+    }
+    // The copies of the previous submission have to have run before the list
+    // that recorded them may be reset. That submission is normally a frame old,
+    // so the wait costs the frame it is in nothing.
+    if (ready && ctx->value != 0 && ctx->fence->GetCompletedValue() < ctx->value) {
+        ctx->fence->SetEventOnCompletion(ctx->value, nullptr);
+    }
+    // A list is only reset once it has been closed: a fresh one is still
+    // recording, and the debug layer refuses a reset of that.
+    if (ready && ctx->recorded) {
+        ready = SUCCEEDED(ctx->alloc->Reset()) &&
+                SUCCEEDED(ctx->list->Reset(ctx->alloc, nullptr));
+    }
+    ID3D12GraphicsCommandList* list = ctx->list;
     // What the copy commands actually carry, counted as they are recorded so the
     // counters describe the submission and not the plan it was built from.
     uint64_t recorded_bytes = 0;
@@ -1593,8 +1654,15 @@ void FlushBufferShadows(ID3D12CommandQueue* queue) {
     }
 
     if (ready && SUCCEEDED(list->Close())) {
+        ctx->recorded = true;
         ID3D12CommandList* lists[] = {list};
         queue->ExecuteCommandLists(1, lists);
+        // The fence says when the copies have run, which is when the next flush
+        // may reset the list that recorded them.
+        ctx->value += 1;
+        if (FAILED(queue->Signal(ctx->fence, ctx->value))) {
+            ctx->value -= 1;
+        }
         for (Job& job : jobs) {
             GuestBufferShadow* shadow = job.shadow;
             if (!shadow->upload_fence) {
@@ -1616,8 +1684,6 @@ void FlushBufferShadows(ID3D12CommandQueue* queue) {
                       << " buffer(s) copied before submit\n";
         }
     }
-    if (list) list->Release();
-    if (alloc) alloc->Release();
     device->Release();
 }
 #endif  // _WIN32
@@ -2872,6 +2938,9 @@ struct XboxD3D12CommandQueueProxy {
     ID3D12Fence* present_fence = nullptr;
     HANDLE present_event = nullptr;
     uint64_t present_fence_val = 0;
+    // The allocator, list and fence the buffer-shadow copies are recorded into,
+    // one set per queue and kept for its life (see ShadowFlushContext).
+    ShadowFlushContext* shadow_flush = nullptr;
     UINT swap_w = 0;
     UINT swap_h = 0;
     DXGI_FORMAT swap_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -2908,6 +2977,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyRelease(void* self, uintptr_t, uintptr
     if (rem == 0) {
 #if defined(_WIN32)
         if (obj->present_event) CloseHandle(obj->present_event);
+        ReleaseShadowFlush(obj->shadow_flush);
+        obj->shadow_flush = nullptr;
         if (obj->present_fence) obj->present_fence->Release();
         if (obj->present_list) obj->present_list->Release();
         if (obj->present_alloc) obj->present_alloc->Release();
@@ -3012,7 +3083,7 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         // The pages the title wrote into a shadowed buffer since its last
         // submission are copied to the resource here, on this queue, so the
         // copies below run before the lists that read them.
-        FlushBufferShadows(obj->pc_queue);
+        FlushBufferShadows(obj->pc_queue, obj->shadow_flush);
         obj->pc_queue->ExecuteCommandLists(static_cast<UINT>(pc_lists.size()), pc_lists.data());
     }
 #endif
@@ -6167,10 +6238,12 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     if (staged && recorded != D3D12_RESOURCE_STATE_COPY_DEST) {
         list->ResourceBarrier(1, &b);
     }
+    uint64_t staged_bytes = 0;
     if (staged) {
         for (const auto& range : pending) {
             list->CopyBufferRegion(shadow->owner->pc_res, range.offset, shadow->upload,
                                    range.offset, range.size);
+            staged_bytes += range.size;
         }
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         g_shadow_ranges.fetch_add(pending.size(), std::memory_order_relaxed);
@@ -6179,6 +6252,10 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     if (b.Transition.StateBefore != b.Transition.StateAfter) {
         list->ResourceBarrier(1, &b);
     }
+    // The asked range lands at offset 0 of the readback buffer, which is the
+    // offset the Map below reads from: `wanted.offset` indexes the GPU resource
+    // and the CPU's copy, never the readback buffer, so a nonzero read of a
+    // reused readback buffer cannot hand back bytes nothing wrote.
     list->CopyBufferRegion(shadow->readback, 0, shadow->owner->pc_res, wanted.offset,
                            wanted.size);
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -6200,23 +6277,19 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     if (FAILED(queue->Signal(fence, value))) {
         return -3;
     }
-    // Staged bytes went out on this queue too, so one wait covers both.
-    if (staged) {
-        shadow->upload_value += 1;
-        if (shadow->upload_fence) {
-            queue->Signal(shadow->upload_fence, shadow->upload_value);
-        }
-    }
+    // The staging bytes went out on this queue too, but its fence is not
+    // signalled for them: `upload_fence` is the title queue's, and a value from
+    // a second queue would let a later wait return while the title queue is
+    // still reading the same staging bytes. The wait below covers the staging
+    // copy instead, because the copy is recorded ahead of the signal.
     fence->SetEventOnCompletion(value, nullptr);
 
     void* mapped = nullptr;
-    const D3D12_RANGE read_range{static_cast<SIZE_T>(wanted.offset),
-                                 static_cast<SIZE_T>(wanted.offset + wanted.size)};
+    const D3D12_RANGE read_range{0, static_cast<SIZE_T>(wanted.size)};
     if (FAILED(readback->Map(0, &read_range, &mapped)) || !mapped) {
         return -3;
     }
-    std::memcpy(static_cast<uint8_t*>(shadow->watch.base()) + wanted.offset,
-                static_cast<const uint8_t*>(mapped) + wanted.offset,
+    std::memcpy(static_cast<uint8_t*>(shadow->watch.base()) + wanted.offset, mapped,
                 static_cast<size_t>(wanted.size));
     const D3D12_RANGE no_write{0, 0};
     readback->Unmap(0, &no_write);
@@ -6226,6 +6299,9 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     shadow->watch.TakeDirtyRanges(stale);
     g_shadow_readbacks.fetch_add(1, std::memory_order_relaxed);
     g_shadow_readback_bytes.fetch_add(wanted.size, std::memory_order_relaxed);
+    // The readback path stages through the same upload path, so its bytes are
+    // counted there too; only the copies the readbacks make are left out.
+    g_shadow_upload_bytes.fetch_add(staged_bytes, std::memory_order_relaxed);
     return 0;
 #else
     (void)guest_va;

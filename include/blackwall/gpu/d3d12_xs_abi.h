@@ -389,7 +389,9 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     uint64_t ShadowBuffers;
     uint64_t ShadowBytes;
     // Submissions that recorded at least one copy, and the copy commands and
-    // bytes they carried.
+    // bytes they carried.  `UploadBytes` also counts the bytes a readback staged
+    // through the same upload path, so it is the traffic that path carried and
+    // not the bytes of the submissions alone.
     uint64_t Uploads;
     uint64_t UploadRanges;
     uint64_t UploadBytes;

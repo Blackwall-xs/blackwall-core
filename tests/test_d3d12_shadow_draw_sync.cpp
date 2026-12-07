@@ -15,7 +15,10 @@
 // writes a buffer it never touched, with one submission in between: the bytes
 // the CPU wrote reach the GPU before that dispatch runs, the CPU sees the bytes
 // the shader wrote only after it has waited on the queue's fence and asked for
-// them, and a second submission of an untouched buffer records no copy at all.
+// them, a read of a nonzero range on a fresh buffer answers with the bytes the
+// shader wrote at that offset, and a second submission of an untouched buffer
+// records no copy at all. What the debug layer stored is drained and counted, so
+// a transition or a copy the layer refuses fails the run.
 //
 // The dispatched program is SM 5.1 DXBC (compiled here with D3DCompile), so
 // dxil.dll has nothing to check for it. The DXIL half of the criterion is the
@@ -425,7 +428,9 @@ bool CreateLive(Live& live) {
     params.Version = 1;
     params.PreferWarp = 1;
     // The debug layer checks the transitions and the copy bounds this stage
-    // depends on, so it is on: a mistake here is a failed run, not a warning.
+    // depends on. It is on here, and the live half drains what it stored through
+    // ID3D12InfoQueue before it reports, so a mistake is a failed run and not a
+    // warning scrolled past.
     params.ProcessDebugFlags = 1;
     SX_REQUIRE(D3D12XboxCreateSyntheticDevice(&params, &live.handle) == 0);
     SX_REQUIRE(D3D12XboxCreateGuestDevice(live.handle, &live.guest_device) == 0);
@@ -474,6 +479,62 @@ void DestroyLive(Live& live) {
     if (live.handle) D3D12XboxDestroyDevice(live.handle);
 }
 
+// ---------------------------------------------------------------------------
+// The debug layer's own verdict
+// ---------------------------------------------------------------------------
+// The live half creates its host device with the debug layer on. What that layer
+// stores is not printed on its own - its messages go to the debug output - so a
+// wrong barrier or a copy the layer refuses would be scrolled past. Draining
+// ID3D12InfoQueue is what turns those into a failed run.
+struct DebugMessages {
+    // The host has a debug layer to ask. An image without the Graphics Tools
+    // feature cannot enable one, and the run says so instead of passing quietly.
+    bool available = false;
+    uint32_t corruptions = 0;
+    uint32_t errors = 0;
+};
+
+// Counts what the debug layer stored for this device, and prints each one so a
+// failure names the violation. Corruption is the severity that says the run
+// cannot be trusted, and an error is a violation this test does not raise on
+// purpose, so both fail it.
+DebugMessages CountDebugMessages(uint64_t device_handle) {
+    DebugMessages counts;
+    void* native = nullptr;
+    if (D3D12XboxGetNativeDevice(device_handle, &native) != 0 || native == nullptr) {
+        return counts;
+    }
+    auto* device = static_cast<ID3D12Device*>(native);
+    ID3D12InfoQueue* info = nullptr;
+    const bool have_info = SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&info))) && info;
+    device->Release();
+    if (!have_info) {
+        return counts;
+    }
+    counts.available = true;
+    const UINT64 stored = info->GetNumStoredMessages();
+    for (UINT64 i = 0; i < stored; ++i) {
+        SIZE_T length = 0;
+        if (FAILED(info->GetMessage(i, nullptr, &length)) || length == 0) continue;
+        std::vector<char> bytes(length);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+        if (FAILED(info->GetMessage(i, message, &length))) continue;
+        const char* text = message->pDescription ? message->pDescription : "";
+        if (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+            ++counts.corruptions;
+            std::cerr << "[test_d3d12_shadow_draw_sync] debug corruption: " << text << "\n";
+        } else if (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR) {
+            ++counts.errors;
+            std::cerr << "[test_d3d12_shadow_draw_sync] debug error: " << text << "\n";
+        }
+    }
+    // The queue is per device and the run is over, so what was stored is not
+    // asked for twice.
+    info->ClearStoredMessages();
+    info->Release();
+    return counts;
+}
+
 // The live half: a dispatch over a buffer the CPU wrote through its shadow,
 // with the CPU reading the shader's output back afterwards.
 int TestLiveShadowSync() {
@@ -487,9 +548,13 @@ int TestLiveShadowSync() {
     SX_CHECK_EQ(before.ShadowBuffers, uint64_t{2});
     SX_CHECK_EQ(before.ShadowBytes, uint64_t{2} * kBufferBytes);
 
-    // The CPU writes four values into the second page of the input, through the
-    // copy the runner keeps for it.
+    // The CPU writes four distinct values into the second page of the input,
+    // through the copy the runner keeps for it, and one sentinel into the tail
+    // of the output. The sentinel is a write the CPU may make before the
+    // submission, and it is what makes a read clamped to the end of the buffer
+    // checkable: the bytes there are known and are not the shader's.
     const uint32_t written[4] = {1u, 2u, 3u, 4u};
+    const uint32_t kTailSentinel = 0xDEADBEEFu;
     void* mapped = nullptr;
     SX_CHECK_EQ(CallGuest(live.input, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
                           &mapped),
@@ -500,6 +565,17 @@ int TestLiveShadowSync() {
                           uintptr_t{0}),
                 0);
 
+    void* out_mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(live.output, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &out_mapped),
+                0);
+    SX_CHECK(out_mapped != nullptr);
+    std::memcpy(static_cast<uint8_t*>(out_mapped) + (kBufferBytes - 4), &kTailSentinel,
+                sizeof(kTailSentinel));
+    SX_CHECK_EQ(CallGuest(live.output, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+
     // One submission: the pages the CPU wrote are copied to the resource before
     // the dispatch that reads them runs.
     SX_CHECK(BeginDispatch(live, /*reset=*/false));
@@ -507,20 +583,34 @@ int TestLiveShadowSync() {
 
     D3D12XBOX_SHADOW_SYNC_STATS after_first{};
     SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_first), 0);
-    // Exactly one buffer had anything to copy, and only the page that was
-    // written crossed - not the whole 8 KiB resource.
+    // Both buffers had something to copy: the page the CPU wrote in the input,
+    // and the page the sentinel sits in. Two pages, not the whole 8 KiB each.
     SX_CHECK_EQ(after_first.Uploads, uint64_t{1});
-    SX_CHECK_EQ(after_first.UploadBytes, uint64_t{4096});
-    SX_CHECK_EQ(after_first.UploadRanges, uint64_t{1});
-    // The output buffer was never written by the CPU, so it recorded nothing.
-    SX_CHECK(after_first.SkippedBuffers >= uint64_t{1});
+    SX_CHECK_EQ(after_first.UploadBytes, uint64_t{8192});
+    SX_CHECK_EQ(after_first.UploadRanges, uint64_t{2});
 
     // The CPU asks for what the shader wrote. The GPU's writes are not reported
     // by the host's page watch, so the answer comes from the readback copy that
     // this call makes and waits for.
+    //
+    // The first read of this buffer names a nonzero offset, on a fresh readback
+    // buffer and into a poisoned destination: no earlier read at offset 0 can
+    // leave the bytes that answer for it, so the answer has to come from the
+    // copy this call records at the offset that was asked for.
+    uint32_t partial[2] = {0xCDCDCDCDu, 0xCDCDCDCDu};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 8, sizeof(partial), partial), 0);
+    SX_CHECK_EQ(partial[0], written[2] * 3u + 7u);  // 16, the third thread's output
+    SX_CHECK_EQ(partial[1], written[3] * 3u + 7u);  // 19, the fourth thread's output
+
+    // The bytes before the range that was read are untouched by that read: the
+    // copy lands where it was asked for and nowhere else.
+    uint32_t prefix[2] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, sizeof(prefix), prefix), 0);
+    SX_CHECK_EQ(prefix[0], written[0] * 3u + 7u);
+    SX_CHECK_EQ(prefix[1], written[1] * 3u + 7u);
+
     uint32_t readback[4] = {};
     SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, sizeof(readback), readback), 0);
-    SX_CHECK_EQ(after_first.UploadBytes, uint64_t{4096});
     for (uint32_t i = 0; i < 4; ++i) {
         const uint32_t expected = written[i] * 3u + 7u;
         if (readback[i] != expected) {
@@ -531,19 +621,19 @@ int TestLiveShadowSync() {
     }
     D3D12XBOX_SHADOW_SYNC_STATS after_read{};
     SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_read), 0);
-    SX_CHECK_EQ(after_read.ReadBacks, uint64_t{1});
-    SX_CHECK(after_read.ReadBackBytes >= uint64_t{sizeof(readback)});
+    SX_CHECK_EQ(after_read.ReadBacks, uint64_t{3});
+    SX_CHECK(after_read.ReadBackBytes >=
+             uint64_t{sizeof(partial) + sizeof(prefix) + sizeof(readback)});
 
-    // A partial read starts where it is told to, and is clamped to the resource
-    // rather than reading whatever follows it.
-    uint32_t partial[2] = {};
-    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 8, sizeof(partial), partial), 0);
-    SX_CHECK_EQ(partial[0], written[2] * 3u + 7u);
-    SX_CHECK_EQ(partial[1], written[3] * 3u + 7u);
-    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, kBufferBytes - 4, 64, partial), 0);
-    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, kBufferBytes, 4, partial), -1);
+    // A read wider than what is left is clamped to the resource, and the bytes it
+    // answers with are the ones the CPU put at the end: the copy and the read
+    // agree at the last byte too, not only at offset 0.
+    uint32_t tail[2] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, kBufferBytes - 4, 64, tail), 0);
+    SX_CHECK_EQ(tail[0], kTailSentinel);
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, kBufferBytes, 4, tail), -1);
     SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, 0, nullptr), -1);
-    SX_CHECK_EQ(D3D12XboxReadBackShadow(0x1000, 0, 4, partial), -1);
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(0x1000, 0, 4, tail), -1);
 
     // A second submission of buffers the CPU has not touched since copies
     // nothing: the watch reported the writes and nothing was written again.
@@ -598,6 +688,20 @@ int TestLiveShadowSync() {
         CallGuest(visible, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
                   uintptr_t{0});
         CallGuest(visible, kGuestRelease);
+    }
+
+    // What the debug layer stored is the last word on the run: the transitions,
+    // the copy bounds and the Map calls above are its to refuse, and a stored
+    // corruption or error fails the test here instead of scrolling past.
+    const DebugMessages debug = CountDebugMessages(live.handle);
+    if (!debug.available) {
+        std::cout << "[test_d3d12_shadow_draw_sync] no debug layer on this host, nothing "
+                     "drained from ID3D12InfoQueue\n";
+    } else {
+        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
+        SX_CHECK_EQ(debug.errors, uint32_t{0});
+        std::cout << "[test_d3d12_shadow_draw_sync] the debug layer stored no corruption and no "
+                     "error\n";
     }
 
     DestroyLive(live);
