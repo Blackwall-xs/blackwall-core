@@ -103,6 +103,7 @@ int main() {
     SX_REQUIRE(mapped.WasRelocated());
     SX_REQUIRE(mapped.RelocationsApplied() > 0);
 
+
     // Verify resolution kinds.
     bool resolved_hle_ord = false;
     bool resolved_host_xgr = false;
@@ -232,6 +233,47 @@ int main() {
         nt_of(bad_dir)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress =
             nt->OptionalHeader.SizeOfImage;
         SX_REQUIRE(map_bytes(bad_dir).message == "Relocation directory exceeds PE image size");
+
+        // The import tables are followed and written through, so a directory,
+        // descriptor, name or IAT slot that leaves the image must be rejected
+        // instead of followed into host memory.
+        const auto file_offset_of_rva = [](const IMAGE_NT_HEADERS64* nt, DWORD rva) -> size_t {
+            const auto* sec = IMAGE_FIRST_SECTION(nt);
+            for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+                if (rva >= sec->VirtualAddress &&
+                    rva - sec->VirtualAddress < sec->SizeOfRawData) {
+                    return sec->PointerToRawData + (rva - sec->VirtualAddress);
+                }
+            }
+            return 0;
+        };
+        const auto import_descriptor_at = [&](std::vector<char>& pe) -> IMAGE_IMPORT_DESCRIPTOR* {
+            auto* pe_nt = nt_of(pe);
+            const DWORD imp_rva =
+                pe_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            const size_t desc_at = file_offset_of_rva(pe_nt, imp_rva);
+            return desc_at == 0 ? nullptr
+                                : reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(pe.data() + desc_at);
+        };
+
+        auto bad_import_dir = good;
+        nt_of(bad_import_dir)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]
+            .VirtualAddress = nt->OptionalHeader.SizeOfImage;
+        SX_REQUIRE(map_bytes(bad_import_dir).message ==
+                   "Import directory exceeds PE image size");
+
+        auto bad_import_name = good;
+        IMAGE_IMPORT_DESCRIPTOR* name_desc = import_descriptor_at(bad_import_name);
+        SX_REQUIRE(name_desc != nullptr);
+        name_desc->Name = nt->OptionalHeader.SizeOfImage + 0x100;
+        SX_REQUIRE(map_bytes(bad_import_name).message ==
+                   "Import descriptor name is out of bounds");
+
+        auto bad_import_iat = good;
+        IMAGE_IMPORT_DESCRIPTOR* iat_desc = import_descriptor_at(bad_import_iat);
+        SX_REQUIRE(iat_desc != nullptr);
+        iat_desc->FirstThunk = nt->OptionalHeader.SizeOfImage + 0x10000;
+        SX_REQUIRE(map_bytes(bad_import_iat).message == "Import thunk table is out of bounds");
 
         std::filesystem::remove(bad_dll);
     }

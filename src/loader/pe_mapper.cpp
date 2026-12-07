@@ -774,9 +774,35 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
         const auto& imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
         if (imp_dir.VirtualAddress != 0) {
+            // An import directory is the one part of the image the mapper both
+            // follows into host calls and writes through, so every step is
+            // checked against the image that was actually committed. A
+            // directory, descriptor, name or IAT slot that leaves it is a wild
+            // read at best and, for the IAT slots, a write into whatever host
+            // allocation happens to follow the image.
+            if (imp_dir.VirtualAddress >= size_of_image_ ||
+                static_cast<size_t>(imp_dir.VirtualAddress) + imp_dir.Size > size_of_image_) {
+                Unmap();
+                return Status::Error(StatusCode::ParseError,
+                                     "Import directory exceeds PE image size");
+            }
             const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(
                 mapped_base_ + imp_dir.VirtualAddress);
-            for (; desc->Name != 0; ++desc) {
+            for (;; ++desc) {
+                if (reinterpret_cast<const uint8_t*>(desc + 1) >
+                    mapped_base_ + size_of_image_) {
+                    Unmap();
+                    return Status::Error(StatusCode::ParseError,
+                                         "Import descriptor table is out of bounds");
+                }
+                if (desc->Name == 0) {
+                    break;
+                }
+                if (desc->Name >= size_of_image_) {
+                    Unmap();
+                    return Status::Error(StatusCode::ParseError,
+                                         "Import descriptor name is out of bounds");
+                }
                 const std::string guest_dll(reinterpret_cast<const char*>(mapped_base_ + desc->Name));
                 std::string target_dll;
                 bool is_hle = false;
@@ -785,19 +811,44 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                     is_hle = false;
                 }
 
+                if (desc->FirstThunk >= size_of_image_ ||
+                    (desc->OriginalFirstThunk != 0 &&
+                     desc->OriginalFirstThunk >= size_of_image_)) {
+                    Unmap();
+                    return Status::Error(StatusCode::ParseError,
+                                         "Import thunk table is out of bounds");
+                }
                 const auto* orig_thunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(
                     mapped_base_ +
                     (desc->OriginalFirstThunk != 0 ? desc->OriginalFirstThunk : desc->FirstThunk));
                 auto* iat_thunk =
                     reinterpret_cast<IMAGE_THUNK_DATA64*>(mapped_base_ + desc->FirstThunk);
 
-                for (; orig_thunk->u1.AddressOfData != 0; ++orig_thunk, ++iat_thunk) {
+                for (;;) {
+                    if (reinterpret_cast<const uint8_t*>(orig_thunk + 1) >
+                            mapped_base_ + size_of_image_ ||
+                        reinterpret_cast<const uint8_t*>(iat_thunk + 1) >
+                            mapped_base_ + size_of_image_) {
+                        Unmap();
+                        return Status::Error(StatusCode::ParseError,
+                                             "Import thunk table is out of bounds");
+                    }
+                    if (orig_thunk->u1.AddressOfData == 0) {
+                        break;
+                    }
                     const bool by_ordinal = IMAGE_SNAP_BY_ORDINAL64(orig_thunk->u1.Ordinal) != 0;
                     uint16_t ordinal = 0;
                     std::string sym_name;
                     if (by_ordinal) {
                         ordinal = static_cast<uint16_t>(IMAGE_ORDINAL64(orig_thunk->u1.Ordinal));
                     } else {
+                        if (orig_thunk->u1.AddressOfData >= size_of_image_ ||
+                            orig_thunk->u1.AddressOfData + sizeof(IMAGE_IMPORT_BY_NAME) >
+                                size_of_image_) {
+                            Unmap();
+                            return Status::Error(StatusCode::ParseError,
+                                                 "Import name is out of bounds");
+                        }
                         const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
                             mapped_base_ + orig_thunk->u1.AddressOfData);
                         sym_name = reinterpret_cast<const char*>(ibn->Name);
@@ -809,6 +860,8 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                         Unmap();
                         return st;
                     }
+                    ++orig_thunk;
+                    ++iat_thunk;
                 }
             }
         }
@@ -886,6 +939,13 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                 if (by_ordinal) {
                     ordinal = static_cast<uint16_t>(IMAGE_ORDINAL64(orig_thunk->u1.Ordinal));
                 } else {
+                    if (orig_thunk->u1.AddressOfData >= size_of_image_ ||
+                        orig_thunk->u1.AddressOfData + sizeof(IMAGE_IMPORT_BY_NAME) >
+                            size_of_image_) {
+                        Unmap();
+                        return Status::Error(StatusCode::ParseError,
+                                             "Delay-load import name is out of bounds");
+                    }
                     const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
                         mapped_base_ + orig_thunk->u1.AddressOfData);
                     sym_name = reinterpret_cast<const char*>(ibn->Name);
