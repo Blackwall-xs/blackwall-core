@@ -114,7 +114,7 @@ This file is the **single source of truth** for driving Blackwall from its curre
 
 ### Phase A — Non-GPU Runtime & Tier 1/2 Foundation (35% weight — 100% complete)
 - [x] **A1 — PE Loader, Import Router & GDK Runtime:** 18 DLL shims, `InitializeApiImplEx2`, 14 `QueryApiImpl` COM tables, `XUser`, `XGameSave`, `XAsync`/`XTaskQueue` (`40/40` CTest).
-- [x] **A2 — Console Memory, Storage, Audio & Input:** `XMemAllocatePhysicalPages`/aliasing, `GDeflate`, `BCPack` multi-lane rANS (BC1–BC7), `XMA2` MDCT decoder, `XAudio2`, `GameInput`.
+- [x] **A2 — Console Memory, Storage, Audio & Input:** `XMemAllocatePhysicalPages`/aliasing, `GDeflate`, `BCPack` multi-lane rANS (BC1–BC7), `XMA2` MDCT decoder, `XAudio2`, `GameInput` (XInput, raw HID DualShock 4/DualSense reports, configurable keyboard + mouse map), `xapu` Opus packet layer, `chad` block-convolution DSP and the `AcpHal` 32-bit APU heap.
 - [x] **A3 — Host HLE & Zen 2 Self-Patching:** 75 Win32/CRT/Net/Registry/RPC hooks (`src/runtime/hle_api.cpp`), `cmpxchg16b` inline patching (`CLWB`, `MONITORX`/`MWAITX`, 12-byte `CLZERO`).
 
 ### Phase B — RDNA2 → DXIL Shader Lifter Parity (25% weight — 100% complete)
