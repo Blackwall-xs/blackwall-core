@@ -477,11 +477,16 @@ if(NOT WIN32)
     # The runner target is Windows-only, but the mapping engine and its tests
     # are portable. Build them standalone on other hosts, so the non-Windows
     # reservation path and the copy fallback are compiled and exercised in CI.
-    # The target is excluded from the default build and built by name.
+    # The target is excluded from the default build and built by name. The
+    # section backing and the dirty-page watch come with it: both are portable
+    # files whose Windows bodies fall back to a stated NotImplemented, and the
+    # store links against them on every host.
     find_package(Threads REQUIRED)
     add_executable(test_xmem_mapping_host EXCLUDE_FROM_ALL
         tests/test_xmem_mapping.cpp
         src/kernel/xmem_mapping.cpp
+        src/kernel/xmem_sections.cpp
+        src/kernel/xmem_dirty_watch.cpp
         src/core/status.cpp
     )
     target_include_directories(test_xmem_mapping_host PRIVATE

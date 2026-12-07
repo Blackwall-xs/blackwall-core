@@ -19,12 +19,12 @@ namespace blackwall {
 
 namespace {
 
+#if defined(_WIN32)
+
 // The granularity of the host's page protection, which is the granularity the
 // fault reports: the console's 64 KiB frame is sixteen of these, so a caller
 // asks for its own page size and the watch answers per protection page.
 constexpr size_t kWatchPageBytes = 4096;
-
-#if defined(_WIN32)
 
 struct WatchedPage {
     uint64_t token = 0;
