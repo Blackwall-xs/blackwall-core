@@ -34,6 +34,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "blackwall/bench/benchmark.h"
 #include "blackwall/core/status.h"
@@ -103,6 +104,33 @@ struct GpuFrameResult {
     double gpu_ms = 0.0;
 };
 
+// What the device says about itself once a run's frames have gone through it.
+//
+// A frame that retires on its fence is not the same thing as a device that is
+// still there: a present path that removes the device keeps retiring fence
+// values, so the run's own frame counters cannot say whether a picture was ever
+// presented. These are the checks that can. The message counters are the D3D12
+// debug layer's, and they only move on a host that had the layer on before the
+// device was created, which is what the tests do and what a benchmark run does
+// not.
+struct GpuDeviceDiagnostics {
+    // The device's removal reason; S_OK while the device is still there.
+    long device_removed_reason = 0;
+    // Whether this device has an info queue, so a message count means something.
+    bool debug_layer = false;
+    // Messages the layer stored at ERROR and CORRUPTION severity. Counted the
+    // moment this struct is read and added to the totals of every earlier read.
+    uint32_t debug_errors = 0;
+    uint32_t debug_corruptions = 0;
+    // The descriptions of the messages this read drained, so a run that fails on
+    // one says what the layer said instead of only how many there were.
+    std::vector<std::string> messages;
+    // Back buffers the swap chain holds, so a caller can tell a chain that
+    // tracks every buffer of a two-buffer chain from one that only held the
+    // first.
+    uint32_t swap_buffers = 0;
+};
+
 // The D3D12 machine under one run.
 //
 // One object serves one run: it creates the device, the queue, the root
@@ -151,6 +179,11 @@ public:
     // two frames never write the same bytes and two sides of one arm run with
     // the same indices do write the same bytes.
     Status ExecuteFrame(uint64_t frame_index, GpuFrameResult& out);
+
+    // What the device reports about itself now. Reading it drains the debug
+    // layer's stored messages into the counters it returns, so a caller that
+    // reads it once per frame sees every message the frames produced.
+    GpuDeviceDiagnostics Diagnostics();
 
 private:
     struct Impl;

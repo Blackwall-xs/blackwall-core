@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -261,6 +262,74 @@ void SafeRelease(T*& pointer) {
     }
 }
 
+// The window class every swap chain this process presents to is created from.
+//
+// A ladder runs one workload per rung, so the class is wanted and dropped once
+// per rung. The first window that needs it registers it and the last one that
+// stops needing it unregisters it, so a ladder neither leaks a class nor keeps
+// registering a name the process already holds.
+constexpr const char* kBenchWindowClass = "BlackwallBenchHiddenWindow";
+
+struct BenchWindowClass {
+    std::mutex mutex;
+    uint32_t references = 0;
+};
+
+BenchWindowClass& BenchWindowClassState() {
+    static BenchWindowClass state;
+    return state;
+}
+
+bool AcquireBenchWindowClass(HINSTANCE instance) {
+    BenchWindowClass& state = BenchWindowClassState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.references == 0) {
+        WNDCLASSEXA window_class{};
+        window_class.cbSize = sizeof(window_class);
+        window_class.lpfnWndProc = DefWindowProcA;
+        window_class.hInstance = instance;
+        window_class.lpszClassName = kBenchWindowClass;
+        if (RegisterClassExA(&window_class) == 0) {
+            return false;
+        }
+    }
+    ++state.references;
+    return true;
+}
+
+void ReleaseBenchWindowClass() {
+    BenchWindowClass& state = BenchWindowClassState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.references == 0) {
+        return;
+    }
+    --state.references;
+    if (state.references == 0) {
+        // Every window of the class is destroyed before the last reference goes.
+        UnregisterClassA(kBenchWindowClass, GetModuleHandleA(nullptr));
+    }
+}
+
+// How long a frame waits for the session to hand a back buffer back before the
+// chain is dropped and the run's presents become its queue submits.
+constexpr DWORD kPresentWaitMs = 30000;
+
+// How many debug layer messages one diagnostics read hands back. The counts are
+// the totals; the descriptions are the first of them, because a run that stored
+// thousands has thousands of the same mistake.
+constexpr size_t kReportedDebugMessages = 16;
+
+// Whether a copy can move one texture's bytes into another: a copy compares the
+// two descriptions, so the blit onto a back buffer is only recorded when the
+// buffer and the output target agree on every field the copy looks at.
+bool SameCopyShape(const D3D12_RESOURCE_DESC& left, const D3D12_RESOURCE_DESC& right) {
+    return left.Dimension == right.Dimension && left.Width == right.Width &&
+           left.Height == right.Height && left.DepthOrArraySize == right.DepthOrArraySize &&
+           left.MipLevels == right.MipLevels && left.Format == right.Format &&
+           left.SampleDesc.Count == right.SampleDesc.Count &&
+           left.SampleDesc.Quality == right.SampleDesc.Quality;
+}
+
 // A buffer description: raw bytes, one mip, no format.
 D3D12_RESOURCE_DESC RawBufferDesc(uint64_t bytes, D3D12_RESOURCE_FLAGS flags) {
     D3D12_RESOURCE_DESC desc{};
@@ -355,8 +424,11 @@ struct GpuBenchWorkload::Impl {
     // The resource state the range was left in by the frame before.
     D3D12_RESOURCE_STATES range_state = D3D12_RESOURCE_STATE_COPY_DEST;
     D3D12_RESOURCE_STATES results_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    // Set by a frame that recorded the blit onto the swap chain's back buffer.
+    // Set by a frame that recorded the blit onto the swap chain's back buffer,
+    // and by the present that followed it, which is what teardown has to wait
+    // for.
     bool present_frame = false;
+    bool presented_since_drain = false;
 
     // The texture kinds.
     uint32_t texture_width = 0;
@@ -372,10 +444,24 @@ struct GpuBenchWorkload::Impl {
     uint64_t output_readback_bytes = 0;
     D3D12_RESOURCE_STATES internal_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     D3D12_RESOURCE_STATES output_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    IDXGISwapChain1* swap_chain = nullptr;
-    ID3D12Resource* swap_buffer = nullptr;
-    D3D12_RESOURCE_STATES swap_state = D3D12_RESOURCE_STATE_PRESENT;
+    // The swap chain, every back buffer it holds, and the resource state each
+    // one is in. A flip chain hands its buffers out in turn, so the buffer one
+    // frame writes is not the buffer the frame before it wrote: a workload that
+    // held only the first buffer would write the buffer the session is still
+    // presenting.
+    IDXGISwapChain3* swap_chain = nullptr;
+    std::vector<ID3D12Resource*> swap_buffers;
+    std::vector<D3D12_RESOURCE_STATES> swap_buffer_states;
+    // The handle the chain signals when it has a back buffer free again. The
+    // chain owns it, so it is forgotten with the chain and never closed here.
+    HANDLE present_waitable = nullptr;
     HWND window = nullptr;
+    // Whether this object holds the shared window class registration.
+    bool window_class_acquired = false;
+    // The debug layer's own totals, which only a device created after the layer
+    // was enabled reports at all.
+    uint32_t debug_errors = 0;
+    uint32_t debug_corruptions = 0;
 
     ~Impl() { Shutdown(); }
 
@@ -390,6 +476,12 @@ struct GpuBenchWorkload::Impl {
     Status CreateTextureResources();
     Status CreateLadderResources();
     Status CreateSwapChain();
+    // Releases every back buffer and then the chain, in that order, so a ring
+    // buffer cannot outlive the rotation it belongs to.
+    void DropSwapChain();
+    // Waits for the GPU to finish the work the last present queued.
+    void DrainPresent();
+    GpuDeviceDiagnostics ReadDiagnostics();
 
     Status ResetList();
     Status SubmitAndWait(uint64_t& fence_reached);
@@ -416,11 +508,16 @@ struct GpuBenchWorkload::Impl {
 // ---------------------------------------------------------------------------
 
 void GpuBenchWorkload::Impl::Shutdown() {
-    SafeRelease(swap_buffer);
-    SafeRelease(swap_chain);
+    // The presented frames go first: every back buffer, then the chain, and only
+    // then the window the chain presented to.
+    DropSwapChain();
     if (window != nullptr) {
         DestroyWindow(window);
         window = nullptr;
+    }
+    if (window_class_acquired) {
+        ReleaseBenchWindowClass();
+        window_class_acquired = false;
     }
     SafeRelease(internal_target);
     SafeRelease(output_target);
@@ -1210,16 +1307,16 @@ Status GpuBenchWorkload::Impl::CreateSwapChain() {
     }
     // A window is what a swap chain presents to. It is never shown: the present
     // is the pacing, not a picture on a screen.
-    WNDCLASSEXA window_class{};
-    window_class.cbSize = sizeof(window_class);
-    window_class.lpfnWndProc = DefWindowProcA;
-    window_class.hInstance = GetModuleHandleA(nullptr);
-    window_class.lpszClassName = "BlackwallBenchHiddenWindow";
-    RegisterClassExA(&window_class);
+    const HINSTANCE instance = GetModuleHandleA(nullptr);
+    if (!AcquireBenchWindowClass(instance)) {
+        fallback += "no window class could be registered for a swap chain; ";
+        return Status::Ok();
+    }
+    window_class_acquired = true;
 
-    window = CreateWindowExA(0, window_class.lpszClassName, "blackwall bench", WS_POPUP, 0, 0,
+    window = CreateWindowExA(0, kBenchWindowClass, "blackwall bench", WS_POPUP, 0, 0,
                              static_cast<int>(output.width), static_cast<int>(output.height),
-                             nullptr, nullptr, window_class.hInstance, nullptr);
+                             nullptr, nullptr, instance, nullptr);
     if (window == nullptr) {
         fallback += "no window could be created for a swap chain; ";
         return Status::Ok();
@@ -1242,6 +1339,9 @@ Status GpuBenchWorkload::Impl::CreateSwapChain() {
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    // The waitable object is what tells a frame that the session handed a back
+    // buffer back, so no frame writes a buffer that is still being presented.
+    desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     IDXGISwapChain1* chain = nullptr;
     const HRESULT hr =
         factory2->CreateSwapChainForHwnd(queue, window, &desc, nullptr, nullptr, &chain);
@@ -1251,16 +1351,171 @@ Status GpuBenchWorkload::Impl::CreateSwapChain() {
                     std::to_string(static_cast<long>(hr)) + "); ";
         return Status::Ok();
     }
-    swap_chain = chain;
-    if (FAILED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&swap_buffer))) || swap_buffer == nullptr) {
-        // A swap chain whose back buffer cannot be reached is no better than none.
-        SafeRelease(swap_chain);
-        fallback += "the swap chain's back buffer could not be reached; ";
+
+    // The index of the buffer a frame presents, and the waitable object, both
+    // belong to the later interfaces; a chain without them would have to guess
+    // which buffer is free, so it is not taken at all.
+    IDXGISwapChain3* chain3 = nullptr;
+    if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&chain3))) || chain3 == nullptr) {
+        chain->Release();
+        fallback += "the swap chain has no IDXGISwapChain3; ";
         return Status::Ok();
     }
-    swap_state = D3D12_RESOURCE_STATE_PRESENT;
+    chain->Release();
+    swap_chain = chain3;
+
+    // One frame of latency: the handle signals once the frame presented before
+    // this one has been handed back, which is the first moment its buffer may be
+    // written again.
+    const HRESULT latency_hr = swap_chain->SetMaximumFrameLatency(1);
+    present_waitable = swap_chain->GetFrameLatencyWaitableObject();
+    if (FAILED(latency_hr) || present_waitable == nullptr) {
+        fallback += "the swap chain has no frame latency waitable object (hr=" +
+                    std::to_string(static_cast<long>(latency_hr)) + "); ";
+        DropSwapChain();
+        return Status::Ok();
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 created{};
+    if (FAILED(swap_chain->GetDesc1(&created)) || created.BufferCount == 0) {
+        fallback += "the swap chain's own description could not be read; ";
+        DropSwapChain();
+        return Status::Ok();
+    }
+
+    // Every buffer the chain holds, not just the first one: which one a frame
+    // presents is GetCurrentBackBufferIndex()'s to say, and that index walks the
+    // whole set.
+    D3D12_RESOURCE_DESC output_desc{};
+    if (output_target == nullptr) {
+        fallback += "the output target has no description to blit from; ";
+        DropSwapChain();
+        return Status::Ok();
+    }
+    output_desc = output_target->GetDesc();
+    swap_buffers.reserve(created.BufferCount);
+    swap_buffer_states.reserve(created.BufferCount);
+    for (UINT index = 0; index < created.BufferCount; ++index) {
+        ID3D12Resource* buffer = nullptr;
+        if (FAILED(swap_chain->GetBuffer(index, IID_PPV_ARGS(&buffer))) || buffer == nullptr) {
+            fallback += "the swap chain's back buffer " + std::to_string(index) +
+                        " could not be reached; ";
+            DropSwapChain();
+            return Status::Ok();
+        }
+        const D3D12_RESOURCE_DESC buffer_desc = buffer->GetDesc();
+        if (!SameCopyShape(buffer_desc, output_desc)) {
+            // A buffer the output target's bytes cannot be copied into is a chain
+            // this run cannot blit onto. The frames present through their queue
+            // submits instead, and the reason is recorded rather than passed
+            // over.
+            SafeRelease(buffer);
+            fallback += "the swap chain's back buffer does not match the output target; ";
+            DropSwapChain();
+            return Status::Ok();
+        }
+        swap_buffers.push_back(buffer);
+        swap_buffer_states.push_back(D3D12_RESOURCE_STATE_PRESENT);
+    }
     present_path = "swapchain";
     return Status::Ok();
+}
+
+void GpuBenchWorkload::Impl::DrainPresent() {
+    if (!presented_since_drain || queue == nullptr || fence == nullptr || fence_event == nullptr) {
+        return;
+    }
+    presented_since_drain = false;
+    // A removed device neither signals nor completes, and waiting on it would
+    // cost the whole timeout for nothing.
+    if (device != nullptr && device->GetDeviceRemovedReason() != S_OK) {
+        return;
+    }
+    // A frame's fence retires the copy onto its back buffer, but the flip that
+    // presented it is queued after that fence was signalled. A signal of its
+    // own, submitted after the last present, retires once the GPU has finished
+    // the flip, so waiting on it is what makes the release below safe.
+    const uint64_t target = ++fence_value;
+    if (FAILED(queue->Signal(fence, target))) {
+        return;
+    }
+    if (fence->GetCompletedValue() < target) {
+        if (FAILED(fence->SetEventOnCompletion(target, fence_event))) {
+            return;
+        }
+        if (WaitForSingleObject(fence_event, kPresentWaitMs) != WAIT_OBJECT_0) {
+            return;
+        }
+    }
+    // And the presenter's own hand-back, which is what frees the buffers.
+    if (present_waitable != nullptr) {
+        WaitForSingleObject(present_waitable, kPresentWaitMs);
+    }
+}
+
+void GpuBenchWorkload::Impl::DropSwapChain() {
+    // The last frame of a run left a flip in flight, and releasing the chain, the
+    // queue or the device under it is what the debug layer reports as a resource
+    // still in use by the GPU.
+    DrainPresent();
+    // The buffers first: each one holds a reference of its own, and the rotation
+    // they belong to is forgotten with them.
+    for (ID3D12Resource*& buffer : swap_buffers) {
+        SafeRelease(buffer);
+    }
+    swap_buffers.clear();
+    swap_buffer_states.clear();
+    present_frame = false;
+    // The waitable object is the chain's to close, so it is dropped with it.
+    present_waitable = nullptr;
+    SafeRelease(swap_chain);
+}
+
+GpuDeviceDiagnostics GpuBenchWorkload::Impl::ReadDiagnostics() {
+    GpuDeviceDiagnostics report{};
+    report.swap_buffers = static_cast<uint32_t>(swap_buffers.size());
+    if (device == nullptr) {
+        return report;
+    }
+    report.device_removed_reason = static_cast<long>(device->GetDeviceRemovedReason());
+    ID3D12InfoQueue* info = nullptr;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&info))) && info != nullptr) {
+        report.debug_layer = true;
+        const UINT64 stored = info->GetNumStoredMessages();
+        for (UINT64 index = 0; index < stored; ++index) {
+            SIZE_T length = 0;
+            if (FAILED(info->GetMessage(index, nullptr, &length)) || length == 0) {
+                continue;
+            }
+            // A message is the struct followed by its own text, so the buffer is
+            // the size the queue asked for and the struct says where the text
+            // starts.
+            std::vector<uint8_t> bytes(static_cast<size_t>(length));
+            auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+            if (FAILED(info->GetMessage(index, message, &length))) {
+                continue;
+            }
+            if (message->Severity != D3D12_MESSAGE_SEVERITY_CORRUPTION &&
+                message->Severity != D3D12_MESSAGE_SEVERITY_ERROR) {
+                continue;
+            }
+            if (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+                ++debug_corruptions;
+            } else {
+                ++debug_errors;
+            }
+            if (report.messages.size() < kReportedDebugMessages && message->pDescription != nullptr) {
+                report.messages.emplace_back(message->pDescription);
+            }
+        }
+        if (stored > 0) {
+            info->ClearStoredMessages();
+        }
+        info->Release();
+    }
+    report.debug_errors = debug_errors;
+    report.debug_corruptions = debug_corruptions;
+    return report;
 }
 
 Status GpuBenchWorkload::Impl::Initialize(GpuFrameKind frame_kind, uint64_t bytes,
@@ -1284,6 +1539,9 @@ Status GpuBenchWorkload::Impl::Initialize(GpuFrameKind frame_kind, uint64_t byte
     opened_heap = false;
     read_in_place = false;
     present_frame = false;
+    presented_since_drain = false;
+    debug_errors = 0;
+    debug_corruptions = 0;
 
     if (frame_kind == GpuFrameKind::None) {
         return Status::Error(StatusCode::InvalidArgument, "A frame needs a kind of GPU work");
@@ -1407,6 +1665,17 @@ Status GpuBenchWorkload::Impl::ExecuteFrame(uint64_t frame_index, GpuFrameResult
     if (device == nullptr || list == nullptr) {
         return Status::Error(StatusCode::DeviceError,
                              "The GPU workload has no device to submit on");
+    }
+
+    // The frame before this one presented, and the flip model hands that buffer
+    // back only once its present has completed. Waiting here, before anything is
+    // recorded, is what keeps this frame from writing a buffer the session is
+    // still presenting: that write is what removes the device.
+    if (swap_chain != nullptr && present_waitable != nullptr && executed_frames > 0 &&
+        WaitForSingleObject(present_waitable, kPresentWaitMs) != WAIT_OBJECT_0) {
+        fallback += "the swap chain did not hand a back buffer back; ";
+        present_path = "queue-submit";
+        DropSwapChain();
     }
 
     // The pattern a frame writes is a function of how many frames this machine
@@ -1742,15 +2011,23 @@ Status GpuBenchWorkload::Impl::RunLadder(uint32_t seed, GpuFrameResult& out) {
     list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     out.bytes_copied = readback_bytes;
 
-    // The present: the output target is blitted onto the swap chain's back
-    // buffer, which the frame loop then presents after the fence retires.
+    // The present: the output target is blitted onto the back buffer the chain
+    // hands this frame, which the frame loop then presents once the frame's
+    // fence retires.
     if (swap_chain != nullptr) {
-        Transition(output_target, output_state, D3D12_RESOURCE_STATE_COPY_DEST);
-        Transition(swap_buffer, swap_state, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyResource(swap_buffer, output_target);
-        Transition(swap_buffer, swap_state, D3D12_RESOURCE_STATE_PRESENT);
-        present_frame = true;
-        out.bytes_copied += readback_bytes;
+        const UINT index = swap_chain->GetCurrentBackBufferIndex();
+        if (index < swap_buffers.size()) {
+            // The copy reads the output target and writes the back buffer, so the
+            // target is a copy source here and the buffer a copy destination.
+            Transition(output_target, output_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Transition(swap_buffers[index], swap_buffer_states[index],
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(swap_buffers[index], output_target);
+            Transition(swap_buffers[index], swap_buffer_states[index],
+                       D3D12_RESOURCE_STATE_PRESENT);
+            present_frame = true;
+            out.bytes_copied += readback_bytes;
+        }
     }
     return Status::Ok();
 }
@@ -2017,13 +2294,15 @@ Status GpuBenchWorkload::ExecuteFrame(uint64_t frame_index, GpuFrameResult& out)
             impl_->fallback += "Present failed (hr=" +
                                std::to_string(static_cast<long>(presented)) +
                                "); the run's presents are its queue submits; ";
-            impl_->present_frame = false;
-            SafeRelease(impl_->swap_buffer);
-            SafeRelease(impl_->swap_chain);
+            impl_->DropSwapChain();
+        } else {
+            impl_->presented_since_drain = true;
         }
     }
     return status;
 }
+
+GpuDeviceDiagnostics GpuBenchWorkload::Diagnostics() { return impl_->ReadDiagnostics(); }
 #else  // !defined(_WIN32)
 
 // The harness still runs on a host without D3D12; it just cannot execute a
@@ -2069,6 +2348,8 @@ const std::string& GpuBenchWorkload::PresentPath() const noexcept {
     static const std::string empty;
     return empty;
 }
+
+GpuDeviceDiagnostics GpuBenchWorkload::Diagnostics() { return GpuDeviceDiagnostics{}; }
 
 Status GpuBenchWorkload::ExecuteFrame(uint64_t, GpuFrameResult& out) {
     out = GpuFrameResult{};
