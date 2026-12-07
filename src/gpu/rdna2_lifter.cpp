@@ -267,10 +267,9 @@ Status LiftRdna2ToDxil(
         host_wave = 32u;
     }
 
-    // An amplification program's payload is a whole number of dwords, and it
-    // sits in the group's shared memory: a size the console's container could
-    // not have declared is refused here rather than emitted as a module a
-    // validator would reject.
+    // An amplification program's payload is a whole number of dwords: a size
+    // the console's container could not have declared is refused here rather
+    // than emitted as a module a validator would reject.
     if (program.stage == HwStage::As) {
         if (program.as_payload_bytes % 4u != 0u) {
             return Status::Error(
@@ -365,10 +364,15 @@ Status LiftRdna2ToDxil(
         mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t, i32_t});
     const dxil::Ty store_primitive_out_ty =
         mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t, i32_t});
-    // The amplification payload: DXIL's `dx.op.dispatchMesh` takes a pointer to
-    // a struct of the payload's dwords (the name of the intrinsic carries that
-    // type, which is why it is one named struct), and the entry properties
-    // declare the byte size the validator compares it against.
+    // The amplification stage (stage F6) is a group-wide program that
+    // dispatches mesh work with a payload instead of writing an output of its
+    // own: it has no signature, and the two things it names are the dispatch
+    // counts and the payload size of the console's container.
+    //
+    // DXIL's `dx.op.dispatchMesh` takes a pointer to a struct of the payload's
+    // dwords (the name of the intrinsic carries that type, which is why it is
+    // one named struct), and the entry properties declare the byte size the
+    // validator compares it against.
     const bool is_amplification = program.stage == HwStage::As;
     const uint32_t as_payload_dwords = is_amplification ? program.as_payload_bytes / 4u : 0u;
     const dxil::Ty as_payload_ty =
@@ -911,10 +915,6 @@ Status LiftRdna2ToDxil(
     // convention of this lowering, not something the console's own container
     // declares yet (see the B6 handoff note in `docs/TIER3_PROGRESS.md`).
     const bool is_mesh = program.stage == HwStage::Ms;
-    // The amplification stage (stage F6): a group-wide program that dispatches
-    // mesh work with a payload instead of writing an output of its own.  It has
-    // no signature, and the two things it names are the dispatch counts and the
-    // payload size of the console's container.
     constexpr uint32_t kMeshPrimExportTarget = 20u;
     // A `prim` export names up to four primitives' connectivity words, one per
     // enabled column, which is what the export instruction carries.
@@ -2968,9 +2968,9 @@ Status LiftRdna2ToDxil(
 
     // An amplification program's dispatch (stage F6): the group asks for the
     // counts the console's container declares and hands the mesh stages the
-    // payload the group left in its shared memory.  An amplification program
-    // dispatches once, at the exit it reaches, so the call sits beside the
-    // return of every block that ends the program.
+    // payload it was given.  An amplification program dispatches once, at the
+    // exit it reaches, so the call sits beside the return of every block that
+    // ends the program.
     auto as_payload_dword = [&](uint32_t k) -> dxil::V {
         const uint32_t reg = static_cast<uint32_t>(program.as_payload_sgpr) + k;
         for (const auto& [r, sv] : ir.inputs) {

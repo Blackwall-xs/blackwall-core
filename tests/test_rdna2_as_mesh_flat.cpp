@@ -298,6 +298,13 @@ int main() {
         SX_CHECK(wider.dxbc != lifted.dxbc);
         SX_CHECK(Validate(wider.dxbc, "amplification shader with a wider payload", dxil_available));
 
+        // The optimizer has to leave the payload slot and its dispatch alone: an
+        // alloca is not one of the instructions it may erase, and the stores
+        // into it are what the dispatch reads.
+        const LiftResult optimized = Lift(prog, true);
+        SX_CHECK(optimized.ok);
+        SX_CHECK(Validate(optimized.dxbc, "optimized amplification shader", dxil_available));
+
         // A payload that is not a whole number of dwords has no DXIL lowering.
         const LiftResult broken = Lift(AmplificationProgram(6u, 1u, 1u, 1u));
         SX_CHECK(!broken.ok);

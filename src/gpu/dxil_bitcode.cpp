@@ -362,10 +362,8 @@ V BitcodeModule::EmitAlloca(size_t block, Ty allocated) {
     inst.ty = Ptr(allocated, 0);
     inst.kind = InstDef::Kind::Alloca;
     inst.aux_ty = allocated;
-    // The array size is one allocation of the type, and the slot is dword
-    // aligned, which is what a payload's members need.
+    // The array size is one allocation of the type.
     inst.args = {I32(1)};
-    inst.u32 = 2u;  // log2(4)
     return PushInst(block, std::move(inst));
 }
 
