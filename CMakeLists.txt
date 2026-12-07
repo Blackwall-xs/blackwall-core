@@ -81,6 +81,8 @@ add_library(blackwall_core STATIC
     src/gpu/d3d12_core_probe.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/coherence.cpp
+    src/gpu/async_submit.cpp
+    src/gpu/dirty_diff.cpp
     src/gpu/vulkan_backend.cpp
     src/gpu/vulkan_translate.cpp
     src/gpu/vulkan_bridge.cpp
@@ -623,6 +625,13 @@ target_link_libraries(test_d3d12_shadow_draw_sync PRIVATE d3d12_xs)
 # mappings.
 blackwall_add_test(test_d3d12_tiled_texture_sync tests/test_d3d12_tiled_texture_sync.cpp)
 target_link_libraries(test_d3d12_tiled_texture_sync PRIVATE d3d12_xs)
+# F10: asynchronous submission, the GPU-side dirty-page diff and the automatic
+# UAV writeback. The first half runs a background submission queue and checks the
+# jobs run in the order they were handed over and that a caller's ticket only
+# completes once its job has; the second half plans the diff pass and runs it on a
+# live device, so a buffer written through a compute dispatch reports exactly the
+# pages that changed; the third half drives the writeback tracker's elision.
+blackwall_add_test(test_d3d12_async_submit tests/test_d3d12_async_submit.cpp)
 # D3: the GPU compute clamping of indirect arguments. The unit half builds the
 # plan of a pass from a command signature's own arguments and refuses every
 # record shape a clamp would get wrong; the live half drives the clamping program

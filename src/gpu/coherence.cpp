@@ -987,4 +987,181 @@ void XMemShadowSync::OnChange(const XMemChange& change) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The GPU-side diffing of a shadow's pages
+// ---------------------------------------------------------------------------
+
+Status PlanDirtyDiff(
+    uint64_t bytes,
+    uint64_t page_bytes,
+    uint64_t min_gpu_bytes,
+    uint64_t max_report_pages,
+    DirtyDiffPlan& out) {
+    out = DirtyDiffPlan{};
+    if (page_bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A diff pass compares whole pages");
+    }
+    if (page_bytes > (std::numeric_limits<uint32_t>::max)() / 4u) {
+        // A page is one dword per four bytes in the program's own arithmetic, so
+        // a page past this cannot be walked by one thread of the pass.
+        return Status::Error(StatusCode::InvalidArgument, "A page is too large to compare");
+    }
+    out.page_bytes = page_bytes;
+    if (bytes == 0) {
+        // Nothing to compare is not an error: a buffer of no bytes has no dirty
+        // page, and the caller's walk over it finds nothing either.
+        return Status::Ok();
+    }
+    out.pages = (bytes + page_bytes - 1) / page_bytes;
+    out.tail_bytes = bytes - (out.pages - 1) * page_bytes;
+    out.pages_per_group = kDirtyDiffThreadsPerGroup;
+    out.groups = static_cast<uint32_t>((out.pages + out.pages_per_group - 1) / out.pages_per_group);
+    // A dispatch runs one group per page group, so a buffer with more of them than
+    // one dispatch may ask for is covered by several dispatches, the second
+    // starting where the first stopped.
+    out.dispatches = (out.groups + kDirtyDiffMaxGroups - 1) / kDirtyDiffMaxGroups;
+    // Both copies are read once, and the report is one dword of count and one
+    // dword per page.
+    out.compare_bytes = bytes * 2;
+    out.report_bytes = static_cast<uint64_t>(out.pages) * 4u + 4u;
+    const bool fits = out.pages <= max_report_pages;
+    out.use_gpu = fits && out.compare_bytes >= min_gpu_bytes;
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// The automatic writeback of what a shader wrote
+// ---------------------------------------------------------------------------
+
+void UavWriteTracker::NoteBinding(uint64_t guest_va,
+                                 uint64_t offset,
+                                 uint64_t size,
+                                 bool range_known) {
+    if (guest_va == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    Entry& entry = entries_[guest_va];
+    ++stats_.bindings;
+    if (!range_known) {
+        // A binding that names no range says only that the resource may have been
+        // written anywhere, and that outranks every range known so far.
+        entry.range_known = false;
+        return;
+    }
+    // A range of zero bytes is the rest of the resource, which the binding does
+    // not size: the resource's own size is what bounds it, so the range is left
+    // unknown and the writeback copies the whole resource.
+    if (size == 0) {
+        entry.range_known = false;
+        return;
+    }
+    ++stats_.ranged_bindings;
+    entry.ranges.push_back(DirtyRange{offset, size});
+}
+
+void UavWriteTracker::NoteBinding(uint64_t guest_va) {
+    // A root descriptor names an address and no size, so what it covers is the
+    // rest of the resource: the whole of it comes back.
+    NoteBinding(guest_va, 0, 0, false);
+}
+
+void UavWriteTracker::NoteRanges(uint64_t guest_va, const std::vector<DirtyRange>& ranges) {
+    if (guest_va == 0 || ranges.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    Entry& entry = entries_[guest_va];
+    ++stats_.ranged_bindings;
+    entry.ranges.insert(entry.ranges.end(), ranges.begin(), ranges.end());
+}
+
+WritebackPlan UavWriteTracker::PlanWriteback(uint64_t guest_va,
+                                            uint64_t resource_size,
+                                            uint64_t coalesce_bytes,
+                                            size_t max_ranges) {
+    WritebackPlan plan;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(guest_va);
+    if (it == entries_.end() || resource_size == 0) {
+        // Nothing was bound where a shader may write this resource, so the CPU's
+        // copy holds everything the GPU was given: the writeback is elided.
+        plan.decision = WritebackDecision::kElidedGpuOnly;
+        ++stats_.elided_gpu_only;
+        stats_.elided_bytes += resource_size;
+        return plan;
+    }
+    const Entry& entry = it->second;
+    if (!entry.range_known) {
+        plan.decision = WritebackDecision::kFullResource;
+        plan.ranges.push_back(ShadowUploadRange{0, resource_size});
+        plan.bytes = resource_size;
+        ++stats_.full_writebacks;
+        stats_.full_bytes += resource_size;
+        return plan;
+    }
+    if (entry.ranges.empty()) {
+        // Bound, but every binding named a range of no bytes: nothing the CPU is
+        // missing.
+        plan.decision = WritebackDecision::kElidedGpuOnly;
+        ++stats_.elided_gpu_only;
+        stats_.elided_bytes += resource_size;
+        return plan;
+    }
+    std::vector<ShadowUploadRange> ranges;
+    CoalesceDirtyRanges(resource_size, entry.ranges, coalesce_bytes, ranges);
+    if (max_ranges != 0 && ranges.size() > max_ranges) {
+        // The same rule the upload plan is held to: widen the copy rather than
+        // leave a byte out of it.
+        uint64_t gap = coalesce_bytes;
+        while (ranges.size() > max_ranges) {
+            const uint64_t wider =
+                gap == 0 ? 1 : (gap > resource_size / 2 ? resource_size : gap * 2);
+            CoalesceDirtyRanges(resource_size, entry.ranges, wider, ranges);
+            if (wider == gap || wider >= resource_size) {
+                break;
+            }
+            gap = wider;
+        }
+    }
+    if (ranges.empty()) {
+        plan.decision = WritebackDecision::kElidedGpuOnly;
+        ++stats_.elided_gpu_only;
+        stats_.elided_bytes += resource_size;
+        return plan;
+    }
+    plan.decision = WritebackDecision::kTrackedRanges;
+    plan.ranges = std::move(ranges);
+    for (const ShadowUploadRange& range : plan.ranges) {
+        plan.bytes += range.size;
+    }
+    ++stats_.tracked_writebacks;
+    stats_.tracked_bytes += plan.bytes;
+    return plan;
+}
+
+void UavWriteTracker::Consume(uint64_t guest_va) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.erase(guest_va);
+}
+
+void UavWriteTracker::Forget(uint64_t guest_va) {
+    Consume(guest_va);
+}
+
+void UavWriteTracker::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
+}
+
+bool UavWriteTracker::bound(uint64_t guest_va) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entries_.find(guest_va) != entries_.end();
+}
+
+UavWriteTracker::Stats UavWriteTracker::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
 }  // namespace blackwall::gpu
