@@ -88,6 +88,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_native.cpp
     src/gpu/rdna2_ir.cpp
     src/gpu/rdna2_cfg.cpp
+    src/gpu/rdna2_waterfall.cpp
     src/gpu/dxil_bitcode.cpp
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
@@ -650,6 +651,8 @@ blackwall_add_test(test_rdna2_i64_tail tests/test_rdna2_i64_tail.cpp)
 blackwall_enable_warnings(test_rdna2_i64_tail)
 blackwall_add_test(test_rdna2_dxil_opt_mesh tests/test_rdna2_dxil_opt_mesh.cpp)
 blackwall_enable_warnings(test_rdna2_dxil_opt_mesh)
+blackwall_add_test(test_rdna2_waterfall tests/test_rdna2_waterfall.cpp)
+blackwall_enable_warnings(test_rdna2_waterfall)
 
 blackwall_add_test(test_middleware_net tests/test_middleware_net.cpp)
 target_link_libraries(test_middleware_net PRIVATE
