@@ -10,6 +10,8 @@
 //    memory (the console's shadow) and back;
 //  * the shadow buffers themselves: the host's copy of the guest's memory,
 //    keyed by the guest's GPU address;
+//  * the ranges one submission copies from that copy to the host's resource,
+//    and the range one readback copies back, bounded by the resource itself;
 //  * the clamping of the arguments of an indirect draw or dispatch: the
 //    console counts are bounded by the buffers they name, and a count past
 //    the end would have the hardware read past it;
@@ -109,6 +111,55 @@ private:
     std::vector<std::unique_ptr<Entry>> entries_;
     uint32_t next_handle_ = 1;
 };
+
+// A range of a resource, in bytes from its start, that a submission or a
+// readback has to copy.
+struct ShadowUploadRange {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+
+// The bytes one submission copies for one shadowed buffer.
+//
+// The console keeps the CPU's and the GPU's view of a buffer equal, so before a
+// submission runs, the pages the title wrote since the last one are copied into
+// the host's resource. Only those pages are copied: a buffer the title did not
+// write costs no copy at all. Two ranges a few untouched bytes apart are joined,
+// because one copy that spans the gap is cheaper than two commands.
+//
+// Each rule is applied here rather than left to the driver, which reports an
+// out-of-range copy far from the title code that caused it:
+//  - a resource size of zero is refused, and a range that starts at or past the
+//    end of the resource is dropped, because it names no byte of it;
+//  - a range that runs past the end is clamped to it, and one left with no
+//    bytes is dropped;
+//  - the ranges come back in order of offset, with nothing counted twice;
+//  - `coalesce_bytes` is the gap two ranges may have and still be copied as one;
+//  - `max_ranges` bounds how many copies one submission records. When the plan
+//    would need more, the gap it is allowed to cross grows until the count fits,
+//    so every dirty byte is still copied: a larger copy rather than a write the
+//    GPU never sees. Zero means no bound.
+Status PlanShadowUpload(
+    uint64_t resource_size,
+    const std::vector<DirtyRange>& dirty,
+    uint64_t coalesce_bytes,
+    size_t max_ranges,
+    std::vector<ShadowUploadRange>& out);
+
+// The range of a resource one readback copies back into the CPU's copy: the
+// bytes asked for, clamped to the resource. A size of zero is the rest of the
+// resource from `offset`.
+//
+// A readback reads what the GPU wrote, which the host's page watch does not
+// report (a watched page reports the writes of a thread that goes through it,
+// and a GPU write is not one), so the caller asks for the bytes explicitly. The
+// bytes it names must be the resource's own: a start at or past the end is
+// refused rather than clamped to nothing.
+Status PlanShadowReadBack(
+    uint64_t resource_size,
+    uint64_t offset,
+    uint64_t size,
+    ShadowUploadRange& out);
 
 // The kind of a console descriptor.
 enum class ConsoleDescriptorKind : uint32_t {

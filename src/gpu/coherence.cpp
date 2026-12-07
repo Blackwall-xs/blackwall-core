@@ -219,6 +219,112 @@ size_t ShadowBuffers::Count() const {
 }
 
 // ---------------------------------------------------------------------------
+// The ranges one submission or one readback copies
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// One pass over the dirty ranges at one coalescing gap: the ranges that hold no
+// byte of the resource are dropped, the rest are clamped, put in order and
+// joined where the gap between two is at most `gap`.
+void CoalesceDirtyRanges(uint64_t resource_size,
+                         const std::vector<DirtyRange>& dirty,
+                         uint64_t gap,
+                         std::vector<ShadowUploadRange>& out) {
+    out.clear();
+    std::vector<ShadowUploadRange> kept;
+    kept.reserve(dirty.size());
+    for (const DirtyRange& range : dirty) {
+        if (range.size == 0) {
+            continue;
+        }
+        if (range.offset >= resource_size) {
+            continue;
+        }
+        ShadowUploadRange r{range.offset, range.size};
+        if (r.size > resource_size - r.offset) {
+            r.size = resource_size - r.offset;
+        }
+        kept.push_back(r);
+    }
+    std::sort(kept.begin(), kept.end(), [](const ShadowUploadRange& a, const ShadowUploadRange& b) {
+        return a.offset < b.offset;
+    });
+    for (const ShadowUploadRange& r : kept) {
+        if (!out.empty()) {
+            ShadowUploadRange& last = out.back();
+            // The comparison avoids adding to an end that may sit at the top of
+            // the range's own size, which would wrap.
+            const uint64_t last_end = last.offset + last.size;
+            const bool touches = r.offset <= last_end;
+            const bool near_enough = !touches && gap != 0 && (r.offset - last_end) <= gap;
+            if (touches || near_enough) {
+                const uint64_t end = r.offset + r.size;
+                if (end > last_end) {
+                    last.size = end - last.offset;
+                }
+                continue;
+            }
+        }
+        out.push_back(r);
+    }
+}
+
+}  // namespace
+
+Status PlanShadowUpload(
+    uint64_t resource_size,
+    const std::vector<DirtyRange>& dirty,
+    uint64_t coalesce_bytes,
+    size_t max_ranges,
+    std::vector<ShadowUploadRange>& out) {
+    out.clear();
+    if (resource_size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A shadowed resource has a size");
+    }
+    CoalesceDirtyRanges(resource_size, dirty, coalesce_bytes, out);
+    if (max_ranges != 0 && out.size() > max_ranges) {
+        // The gap grows until the plan fits. A range left out of the plan would
+        // be a write the GPU never sees - the watch has already reported it and
+        // reset - so the copy is made wider instead.
+        uint64_t gap = coalesce_bytes;
+        while (out.size() > max_ranges) {
+            const uint64_t wider = gap == 0 ? 1 : (gap > resource_size / 2 ? resource_size : gap * 2);
+            CoalesceDirtyRanges(resource_size, dirty, wider, out);
+            if (wider == gap || wider >= resource_size) {
+                break;
+            }
+            gap = wider;
+        }
+    }
+    return Status::Ok();
+}
+
+Status PlanShadowReadBack(
+    uint64_t resource_size,
+    uint64_t offset,
+    uint64_t size,
+    ShadowUploadRange& out) {
+    out = ShadowUploadRange{};
+    if (resource_size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A shadowed resource has a size");
+    }
+    if (offset >= resource_size) {
+        return Status::Error(StatusCode::InvalidArgument, "The readback starts past the resource");
+    }
+    uint64_t bytes = size == 0 ? resource_size - offset : size;
+    if (bytes > resource_size - offset) {
+        bytes = resource_size - offset;
+    }
+    if (bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "The readback names no byte");
+    }
+    out.offset = offset;
+    out.size = bytes;
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
 // The console's raw descriptors
 // ---------------------------------------------------------------------------
 

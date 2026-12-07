@@ -355,6 +355,11 @@ BLACKWALL_D3D12_API int32_t D3D12XboxDestroyRaytracingAccelerationStructure(
 // into it since the last time they were asked for.  The host's copy is the
 // console's shadow: what the title fills on the CPU and what the GPU reads
 // have to agree, and only the pages that were written need to be copied.
+//
+// A buffer resource the runner shadows gets its copy when the title creates it,
+// and Map hands that copy out. `D3D12XboxReadBackShadow` then reads the GPU's
+// own bytes back into the copy before it answers, because the host's page watch
+// does not report a write the GPU made.
 BLACKWALL_D3D12_API int32_t D3D12XboxAcquireShadow(
     uint64_t guest_va,
     uint64_t size,
@@ -369,6 +374,41 @@ BLACKWALL_D3D12_API int32_t D3D12XboxReadBackShadow(
     uint64_t offset,
     uint64_t size,
     void* dst);
+
+// What the per-submission sync of a buffer's shadow did: the copies it recorded
+// before a submission, the bytes they carried, the shadowed buffers it found
+// clean, and the GPU-to-CPU copies a readback ran. A shadowed buffer is one the
+// runner attached a shadow to when the title created it (a buffer the GPU may
+// write on a heap the CPU cannot map, held to the runner's own ceilings), so the
+// counters say whether that path is carrying the writes it is there for.
+//
+// The copies are process wide: a shadow belongs to the resource a title's own
+// device created, not to a handle-based device.
+typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
+    // The buffers that hold a shadow right now, and the bytes they cover.
+    uint64_t ShadowBuffers;
+    uint64_t ShadowBytes;
+    // Submissions that recorded at least one copy, and the copy commands and
+    // bytes they carried.  `UploadBytes` also counts the bytes a readback staged
+    // through the same upload path, so it is the traffic that path carried and
+    // not the bytes of the submissions alone.
+    uint64_t Uploads;
+    uint64_t UploadRanges;
+    uint64_t UploadBytes;
+    // Shadowed buffers a submission found untouched: nothing was copied for
+    // them, which is what keeps an unmodified buffer off the upload path.
+    uint64_t SkippedBuffers;
+    // Shadows the runner could not hold: a buffer past its per-resource
+    // ceiling, or past the device's total, is left to the title.
+    uint64_t RefusedBuffers;
+    // The GPU-to-CPU readbacks and the bytes they copied back into the CPU's
+    // copy.
+    uint64_t ReadBacks;
+    uint64_t ReadBackBytes;
+} D3D12XBOX_SHADOW_SYNC_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(
+    D3D12XBOX_SHADOW_SYNC_STATS* out_stats);
 
 // The arguments of an indirect draw or dispatch, clamped to what the
 // buffers they name can hold.  `kind`: 0 = a draw, 1 = a dispatch.
