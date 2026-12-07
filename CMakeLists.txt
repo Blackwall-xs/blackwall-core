@@ -72,6 +72,8 @@ add_library(blackwall_core STATIC
     src/loader/console_insn.cpp
     src/kernel/xmemory.cpp
     src/kernel/xmem_mapping.cpp
+    src/kernel/xmem_sections.cpp
+    src/kernel/xmem_dirty_watch.cpp
     src/kernel/xmem_existing_heaps.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
@@ -453,6 +455,8 @@ endif()
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
+blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
+blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
 
 # N6 readiness gate: the synthetic pipeline test drives the gate on its own
 # clock, so boot-to-ready is measured without a title and without sleeping.
@@ -464,6 +468,11 @@ blackwall_enable_warnings_for_source(src/runtime/readiness_gate.cpp)
 # tree on purpose; see the Warnings section at the top of this file.
 blackwall_enable_warnings(test_xmem_mapping)
 blackwall_enable_warnings_for_source(src/kernel/xmem_mapping.cpp)
+blackwall_enable_warnings(test_xmem_filebacked_veh)
+blackwall_enable_warnings(test_xmem_gpu_sync)
+blackwall_enable_warnings_for_source(src/kernel/xmem_sections.cpp)
+blackwall_enable_warnings_for_source(src/kernel/xmem_dirty_watch.cpp)
+blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
 if(NOT WIN32)
     # The runner target is Windows-only, but the mapping engine and its tests
     # are portable. Build them standalone on other hosts, so the non-Windows

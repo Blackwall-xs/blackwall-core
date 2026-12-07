@@ -3,6 +3,8 @@
 
 #include "blackwall/gpu/coherence.h"
 
+#include "blackwall/kernel/xmemory.h"
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -182,7 +184,47 @@ Status ShadowBuffers::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>
     if (!st.ok()) {
         return st;
     }
+    // The shadow's own watch sees a block the host allocated; the pages the
+    // memory layer reported are the ones its read-only watch saw on a view the
+    // host could not watch at all. Both are the title's writes and both are
+    // uploaded, joined where they follow each other.
+    std::vector<DirtyRange> marked;
+    marked.swap(entry->dirty);
+    watched.insert(watched.end(), marked.begin(), marked.end());
+    if (watched.size() > 1) {
+        std::sort(watched.begin(), watched.end(),
+                  [](const DirtyRange& a, const DirtyRange& b) { return a.offset < b.offset; });
+        std::vector<DirtyRange> joined;
+        joined.reserve(watched.size());
+        for (const DirtyRange& range : watched) {
+            if (!joined.empty()) {
+                DirtyRange& last = joined.back();
+                if (range.offset <= last.offset + last.size) {
+                    const uint64_t end = std::max<uint64_t>(last.offset + last.size,
+                                                            range.offset + range.size);
+                    last.size = end - last.offset;
+                    continue;
+                }
+            }
+            joined.push_back(range);
+        }
+        joined.swap(watched);
+    }
     out = watched;
+    return Status::Ok();
+}
+
+Status ShadowBuffers::MarkDirty(uint64_t guest_va, uint64_t offset, uint64_t size) {
+    Entry* entry = Find(guest_va);
+    if (!entry) {
+        return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
+    }
+    if (size == 0 || offset >= entry->size) {
+        // A range that names no byte of the shadow is not a write to it.
+        return Status::Ok();
+    }
+    const uint64_t bytes = std::min<uint64_t>(size, entry->size - offset);
+    entry->dirty.push_back(DirtyRange{offset, bytes});
     return Status::Ok();
 }
 
@@ -772,6 +814,177 @@ IndirectClampDispatches PlanIndirectClampDispatches(uint32_t records) {
     plan.thread_groups = static_cast<uint32_t>((std::min)(groups, kLimit));
     plan.records_per_dispatch = plan.thread_groups * kIndirectClampThreadsPerGroup;
     return plan;
+}
+
+// ---------------------------------------------------------------------------
+// The memory layer's changes, turned into shadows
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The part of a physical region's dirty range that one of its views covers.
+bool OverlapOfView(const uint64_t view_gpu_va, const uint64_t view_phys_offset,
+                   const uint64_t view_size, const uint64_t dirty_offset, const uint64_t dirty_size,
+                   uint64_t& out_gpu_va, uint64_t& out_offset, uint64_t& out_size) {
+    if (dirty_size == 0 || view_size == 0) {
+        return false;
+    }
+    const uint64_t view_end = view_phys_offset + view_size;
+    const uint64_t dirty_end = dirty_offset + dirty_size;
+    const uint64_t start = std::max(dirty_offset, view_phys_offset);
+    const uint64_t end = std::min(dirty_end, view_end);
+    if (start >= end) {
+        return false;
+    }
+    out_gpu_va = view_gpu_va;
+    out_offset = start - view_phys_offset;
+    out_size = end - start;
+    return true;
+}
+
+}  // namespace
+
+XMemShadowSync::XMemShadowSync(ShadowBuffers& shadows) : shadows_(shadows) {}
+
+XMemShadowSync::~XMemShadowSync() {
+    Detach();
+}
+
+Status XMemShadowSync::Attach(UnifiedMemoryManager& memory) {
+    if (memory_ && memory_ != &memory) {
+        Detach();
+    }
+    memory_ = &memory;
+    memory.SetChangeSink([this](const XMemChange& change) { OnChange(change); });
+    return Status::Ok();
+}
+
+void XMemShadowSync::Detach() {
+    if (memory_) {
+        memory_->SetChangeSink(XMemChangeSink());
+        memory_ = nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    views_.clear();
+}
+
+bool XMemShadowSync::attached() const {
+    return memory_ != nullptr;
+}
+
+Status XMemShadowSync::Acquire(uint64_t guest_va, uint64_t size) {
+    return shadows_.Acquire(guest_va, size, nullptr);
+}
+
+Status XMemShadowSync::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>& out) {
+    return shadows_.TakeDirtyRanges(guest_va, out);
+}
+
+XMemShadowSync::Stats XMemShadowSync::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void XMemShadowSync::OnChange(const XMemChange& change) {
+    switch (change.kind) {
+        case XMemChangeKind::Allocate: {
+            if (change.gpu_va != 0 && change.size != 0) {
+                (void)shadows_.Acquire(change.gpu_va, change.size, nullptr);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.allocations;
+            return;
+        }
+        case XMemChangeKind::Free: {
+            const bool had_shadow = change.gpu_va != 0;
+            if (had_shadow) {
+                shadows_.Forget(change.gpu_va);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.frees;
+            if (had_shadow) {
+                ++stats_.shadows_dropped;
+            }
+            return;
+        }
+        case XMemChangeKind::Map: {
+            if (change.gpu_va != 0 && change.size != 0) {
+                (void)shadows_.Acquire(change.gpu_va, change.size, nullptr);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            views_[change.phys_id].push_back(View{change.gpu_va, change.phys_offset, change.size});
+            ++stats_.mappings;
+            return;
+        }
+        case XMemChangeKind::Unmap: {
+            if (change.gpu_va != 0) {
+                shadows_.Forget(change.gpu_va);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = views_.find(change.phys_id);
+            if (it != views_.end()) {
+                auto& list = it->second;
+                list.erase(std::remove_if(list.begin(), list.end(),
+                                          [&](const View& view) { return view.gpu_va == change.gpu_va; }),
+                           list.end());
+                if (list.empty()) {
+                    views_.erase(it);
+                }
+            }
+            ++stats_.unmappings;
+            ++stats_.shadows_dropped;
+            return;
+        }
+        case XMemChangeKind::Dirty: {
+            if (!change.dirty || change.dirty->empty()) {
+                return;
+            }
+            uint64_t bytes = 0;
+            if (change.gpu_va != 0) {
+                // A block the host allocated: its own address is the shadow's.
+                for (const XMemByteRange& range : *change.dirty) {
+                    if (shadows_.MarkDirty(change.gpu_va, range.offset, range.size).ok()) {
+                        bytes += range.size;
+                    }
+                }
+            } else {
+                // A physical region: every view of it covers its own slice of
+                // the dirty frame, and each gets the part of the range it
+                // covers.
+                std::vector<View> views;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    auto it = views_.find(change.phys_id);
+                    if (it != views_.end()) {
+                        views = it->second;
+                    }
+                }
+                for (const View& view : views) {
+                    for (const XMemByteRange& range : *change.dirty) {
+                        uint64_t gpu_va = 0;
+                        uint64_t offset = 0;
+                        uint64_t size = 0;
+                        if (!OverlapOfView(view.gpu_va, view.phys_offset, view.size, range.offset,
+                                           range.size, gpu_va, offset, size)) {
+                            continue;
+                        }
+                        if (shadows_.MarkDirty(gpu_va, offset, size).ok()) {
+                            bytes += size;
+                        }
+                    }
+                }
+            }
+            if (bytes == 0) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.dirty_changes;
+            stats_.dirty_bytes += bytes;
+            return;
+        }
+        case XMemChangeKind::Count:
+            return;
+    }
 }
 
 }  // namespace blackwall::gpu

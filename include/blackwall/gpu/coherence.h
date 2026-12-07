@@ -19,10 +19,18 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "blackwall/core/status.h"
+
+namespace blackwall {
+class UnifiedMemoryManager;
+struct XMemChange;
+}  // namespace blackwall
 
 namespace blackwall::gpu {
 
@@ -89,6 +97,13 @@ public:
 
     // The bytes of the guest's memory that the shadow holds, copied out.
     Status ReadBack(uint64_t guest_va, uint64_t offset, uint64_t size, void* dst);
+
+    // Marks `[offset, offset + size)` of the shadow of the guest's memory at
+    // `guest_va` as written. A caller that watches the pages a title wrote
+    // itself - the memory layer's read-only watch over a section view, which
+    // the host's write watch cannot cover - names them here, and the next
+    // `TakeDirtyRanges` returns them beside its own.
+    Status MarkDirty(uint64_t guest_va, uint64_t offset, uint64_t size);
 
     // The guest's memory is gone.
     void Forget(uint64_t guest_va);
@@ -395,5 +410,73 @@ struct IndirectClampDispatches {
 };
 
 IndirectClampDispatches PlanIndirectClampDispatches(uint32_t records);
+
+// The memory layer's changes, turned into the shadows the GPU reads from.
+//
+// The kernel's `UnifiedMemoryManager` knows what happens to the guest's memory:
+// a block is allocated or freed, a physical region is mapped or unmapped, and -
+// through its read-only page watch - which frames of a physical region the
+// title wrote. The host's `MEM_WRITE_WATCH` cannot see a section view, so a
+// title's write into the memory a shader reads is otherwise invisible until a
+// submission copies the whole buffer. This adapter subscribes to those changes
+// and keeps one shadow per mapped range, marking the shadow dirty with exactly
+// the ranges the memory layer reported, so a submission copies the frames the
+// title wrote and nothing else, and a freed or unmapped range's shadow goes
+// with it.
+class XMemShadowSync {
+public:
+    explicit XMemShadowSync(ShadowBuffers& shadows);
+    ~XMemShadowSync();
+    XMemShadowSync(const XMemShadowSync&) = delete;
+    XMemShadowSync& operator=(const XMemShadowSync&) = delete;
+
+    // Subscribes to `memory`, replacing whatever subscriber it had. The
+    // manager must outlive the subscription or `Detach` must be called first.
+    Status Attach(UnifiedMemoryManager& memory);
+    void Detach();
+    bool attached() const;
+
+    // The shadow of the block or mapping at `guest_va`, made on the first ask.
+    Status Acquire(uint64_t guest_va, uint64_t size);
+
+    // The ranges of the block at `guest_va` the title wrote since the last
+    // call: what the memory layer reported and what the shadow's own watch
+    // saw, joined where they follow each other. A block nothing was written to
+    // has none.
+    Status TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>& out);
+
+    // What the adapter did, for a log or a test. Every counter is a count of
+    // changes the memory layer reported and the adapter acted on.
+    struct Stats {
+        uint64_t allocations = 0;
+        uint64_t frees = 0;
+        uint64_t mappings = 0;
+        uint64_t unmappings = 0;
+        uint64_t dirty_changes = 0;
+        uint64_t dirty_bytes = 0;
+        uint64_t shadows_dropped = 0;
+    };
+
+    Stats GetStats() const;
+
+private:
+    void OnChange(const XMemChange& change);
+
+    // One view of a physical region: where it sits in the guest's address
+    // space and which part of the region it covers.
+    struct View {
+        uint64_t gpu_va = 0;
+        uint64_t phys_offset = 0;
+        uint64_t size = 0;
+    };
+
+    ShadowBuffers& shadows_;
+    UnifiedMemoryManager* memory_ = nullptr;
+    // The views of each physical region, so a dirty frame of the region is
+    // named in every view that covers it.
+    std::unordered_map<uint64_t, std::vector<View>> views_;
+    mutable std::mutex mutex_;
+    Stats stats_;
+};
 
 }  // namespace blackwall::gpu
