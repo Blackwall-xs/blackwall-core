@@ -5,6 +5,7 @@
 #include "sx_check.h"
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -232,6 +233,251 @@ int main() {
         nt_of(bad_dir)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress =
             nt->OptionalHeader.SizeOfImage;
         SX_REQUIRE(map_bytes(bad_dir).message == "Relocation directory exceeds PE image size");
+
+        // The import tables are followed and written through, so a directory,
+        // descriptor, name or IAT slot that leaves the image must be rejected
+        // instead of followed into host memory.
+        const auto file_offset_of_rva = [](const IMAGE_NT_HEADERS64* nt, DWORD rva) -> size_t {
+            const auto* sec = IMAGE_FIRST_SECTION(nt);
+            for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+                if (rva >= sec->VirtualAddress &&
+                    rva - sec->VirtualAddress < sec->SizeOfRawData) {
+                    return sec->PointerToRawData + (rva - sec->VirtualAddress);
+                }
+            }
+            return 0;
+        };
+        const auto import_descriptor_at = [&](std::vector<char>& pe) -> IMAGE_IMPORT_DESCRIPTOR* {
+            auto* pe_nt = nt_of(pe);
+            const DWORD imp_rva =
+                pe_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            const size_t desc_at = file_offset_of_rva(pe_nt, imp_rva);
+            return desc_at == 0 ? nullptr
+                                : reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(pe.data() + desc_at);
+        };
+
+        auto bad_import_dir = good;
+        nt_of(bad_import_dir)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]
+            .VirtualAddress = nt->OptionalHeader.SizeOfImage;
+        SX_REQUIRE(map_bytes(bad_import_dir).message ==
+                   "Import directory exceeds PE image size");
+
+        auto bad_import_name = good;
+        IMAGE_IMPORT_DESCRIPTOR* name_desc = import_descriptor_at(bad_import_name);
+        SX_REQUIRE(name_desc != nullptr);
+        name_desc->Name = nt->OptionalHeader.SizeOfImage + 0x100;
+        SX_REQUIRE(map_bytes(bad_import_name).message ==
+                   "Import descriptor name is out of bounds");
+
+        auto bad_import_iat = good;
+        IMAGE_IMPORT_DESCRIPTOR* iat_desc = import_descriptor_at(bad_import_iat);
+        SX_REQUIRE(iat_desc != nullptr);
+        iat_desc->FirstThunk = nt->OptionalHeader.SizeOfImage + 0x10000;
+        SX_REQUIRE(map_bytes(bad_import_iat).message == "Import thunk table is out of bounds");
+
+        // A name that starts inside the image but has no NUL before
+        // SizeOfImage is still read past the committed allocation, so the
+        // mapper must reject it instead of scanning into host memory. The
+        // added section fills the image tail with a byte that is never zero.
+        const auto add_tail_section = [&](std::vector<char>& pe, char fill) -> DWORD {
+            auto* pe_nt = nt_of(pe);
+            if (pe_nt->FileHeader.NumberOfSections == 0) {
+                return 0;
+            }
+            const auto* last = IMAGE_FIRST_SECTION(pe_nt) + (pe_nt->FileHeader.NumberOfSections - 1);
+            // The mapper copies raw bytes at the stated RVA without requiring
+            // section alignment, so the new section starts where the last one
+            // ends and the rest of the image is filled with `fill`.
+            const DWORD tail = last->VirtualAddress + (std::max)(last->Misc.VirtualSize,
+                                                                   last->SizeOfRawData);
+            if (tail >= pe_nt->OptionalHeader.SizeOfImage) {
+                return 0;
+            }
+            auto* sec = IMAGE_FIRST_SECTION(pe_nt) + pe_nt->FileHeader.NumberOfSections;
+            if (reinterpret_cast<const char*>(sec + 1) >
+                pe.data() + pe_nt->OptionalHeader.SizeOfHeaders) {
+                return 0;
+            }
+            const DWORD size = pe_nt->OptionalHeader.SizeOfImage - tail;
+            IMAGE_SECTION_HEADER added{};
+            std::memcpy(added.Name, ".tail", 6);
+            added.Misc.VirtualSize = size;
+            added.VirtualAddress = tail;
+            added.SizeOfRawData = size;
+            added.PointerToRawData = static_cast<DWORD>(pe.size());
+            added.Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+            *sec = added;
+            ++pe_nt->FileHeader.NumberOfSections;
+            // Appending may reallocate, so the header above is already written.
+            pe.insert(pe.end(), size, fill);
+            return tail;
+        };
+        const auto first_named_thunk = [&](std::vector<char>& pe) -> IMAGE_THUNK_DATA64* {
+            auto* pe_nt = nt_of(pe);
+            IMAGE_IMPORT_DESCRIPTOR* first = import_descriptor_at(pe);
+            if (!first) {
+                return nullptr;
+            }
+            const DWORD thunk_rva =
+                first->OriginalFirstThunk != 0 ? first->OriginalFirstThunk : first->FirstThunk;
+            const size_t thunk_at = file_offset_of_rva(pe_nt, thunk_rva);
+            if (thunk_at == 0) {
+                return nullptr;
+            }
+            auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(pe.data() + thunk_at);
+            while (thunk->u1.AddressOfData != 0 && IMAGE_SNAP_BY_ORDINAL64(thunk->u1.Ordinal)) {
+                ++thunk;
+            }
+            return thunk->u1.AddressOfData == 0 ? nullptr : thunk;
+        };
+
+        // (a) Import descriptor Name with no NUL before SizeOfImage.
+        auto bad_descriptor_name_tail = good;
+        const DWORD descriptor_tail_rva = add_tail_section(bad_descriptor_name_tail, 'A');
+        SX_REQUIRE(descriptor_tail_rva != 0);
+        IMAGE_IMPORT_DESCRIPTOR* tail_desc = import_descriptor_at(bad_descriptor_name_tail);
+        SX_REQUIRE(tail_desc != nullptr);
+        tail_desc->Name = descriptor_tail_rva;
+        SX_REQUIRE(map_bytes(bad_descriptor_name_tail).message ==
+                   "Import descriptor name is not terminated inside the image");
+
+        // (b) IMAGE_IMPORT_BY_NAME::Name with no NUL before SizeOfImage. The
+        //     thunk points at the last four bytes of the image, so Name starts
+        //     two bytes before the end and the scan cannot find a NUL.
+        auto bad_ibn_name_tail = good;
+        const DWORD ibn_tail_rva = add_tail_section(bad_ibn_name_tail, 'A');
+        SX_REQUIRE(ibn_tail_rva != 0);
+        IMAGE_THUNK_DATA64* named_thunk = first_named_thunk(bad_ibn_name_tail);
+        SX_REQUIRE(named_thunk != nullptr);
+        named_thunk->u1.AddressOfData = nt->OptionalHeader.SizeOfImage - 4;
+        SX_REQUIRE(map_bytes(bad_ibn_name_tail).message ==
+                   "Import name is not terminated inside the image");
+
+        // The delay-load descriptor name and its by-name thunk are bounded the
+        // same way. ImgDelayDescr is not in windows.h: attributes, name, module
+        // handle, IAT, INT, bound IAT, unload table, timestamp.
+        struct DelayDescriptor {
+            uint32_t attributes;
+            uint32_t name;
+            uint32_t module_handle;
+            uint32_t import_address_table;
+            uint32_t import_name_table;
+            uint32_t bound_import_address_table;
+            uint32_t unload_information_table;
+            uint32_t timestamp;
+        };
+        const auto delay_descriptor_at = [&](std::vector<char>& pe) -> DelayDescriptor* {
+            auto* pe_nt = nt_of(pe);
+            const DWORD delay_rva =
+                pe_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT]
+                    .VirtualAddress;
+            const size_t delay_at = file_offset_of_rva(pe_nt, delay_rva);
+            return delay_at == 0 ? nullptr
+                                 : reinterpret_cast<DelayDescriptor*>(pe.data() + delay_at);
+        };
+
+        auto bad_delay_name_tail = good;
+        const DWORD delay_tail_rva = add_tail_section(bad_delay_name_tail, 'A');
+        SX_REQUIRE(delay_tail_rva != 0);
+        DelayDescriptor* delay_desc = delay_descriptor_at(bad_delay_name_tail);
+        SX_REQUIRE(delay_desc != nullptr);
+        const auto* delay_nt = nt_of(bad_delay_name_tail);
+        delay_desc->name = (delay_desc->attributes & 1) != 0
+                               ? delay_tail_rva
+                               : static_cast<uint32_t>(delay_nt->OptionalHeader.ImageBase +
+                                                       delay_tail_rva);
+        SX_REQUIRE(map_bytes(bad_delay_name_tail).message ==
+                   "Delay-load descriptor name is not terminated inside the image");
+
+        auto bad_delay_ibn_tail = good;
+        const DWORD delay_ibn_tail_rva = add_tail_section(bad_delay_ibn_tail, 'A');
+        SX_REQUIRE(delay_ibn_tail_rva != 0);
+        DelayDescriptor* delay_ibn_desc = delay_descriptor_at(bad_delay_ibn_tail);
+        SX_REQUIRE(delay_ibn_desc != nullptr);
+        {
+            auto* pe_nt = nt_of(bad_delay_ibn_tail);
+            const uint32_t int_rva = blackwall::DelayLoadFieldToRva(
+                delay_ibn_desc->attributes, delay_ibn_desc->import_name_table,
+                pe_nt->OptionalHeader.ImageBase);
+            const size_t int_at = file_offset_of_rva(pe_nt, int_rva);
+            SX_REQUIRE(int_at != 0);
+            auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(bad_delay_ibn_tail.data() + int_at);
+            while (thunk->u1.AddressOfData != 0 && IMAGE_SNAP_BY_ORDINAL64(thunk->u1.Ordinal)) {
+                ++thunk;
+            }
+            SX_REQUIRE(thunk->u1.AddressOfData != 0);
+            thunk->u1.AddressOfData = pe_nt->OptionalHeader.SizeOfImage - 4;
+        }
+        SX_REQUIRE(map_bytes(bad_delay_ibn_tail).message ==
+                   "Delay-load import name is not terminated inside the image");
+
+        // (c) The directories registered with the host loader and read back by
+        //     GetExportAddress are bounded as well.
+        auto bad_tls_dir = good;
+        nt_of(bad_tls_dir)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress =
+            nt->OptionalHeader.SizeOfImage;
+        SX_REQUIRE(map_bytes(bad_tls_dir).message == "TLS directory exceeds PE image size");
+
+        auto bad_tls_callbacks = good;
+        {
+            auto* pe_nt = nt_of(bad_tls_callbacks);
+            const size_t tls_at = file_offset_of_rva(
+                pe_nt, pe_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS]
+                           .VirtualAddress);
+            SX_REQUIRE(tls_at != 0);
+            auto* tls = reinterpret_cast<IMAGE_TLS_DIRECTORY64*>(bad_tls_callbacks.data() + tls_at);
+            SX_REQUIRE(tls->AddressOfCallBacks != 0);
+            tls->AddressOfCallBacks =
+                pe_nt->OptionalHeader.ImageBase + pe_nt->OptionalHeader.SizeOfImage;
+        }
+        SX_REQUIRE(map_bytes(bad_tls_callbacks).message == "TLS callbacks exceed PE image size");
+
+        auto bad_pdata_dir = good;
+        nt_of(bad_pdata_dir)
+            ->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION]
+            .VirtualAddress = nt->OptionalHeader.SizeOfImage;
+        SX_REQUIRE(map_bytes(bad_pdata_dir).message == "Exception directory exceeds PE image size");
+
+        auto bad_pdata_size = good;
+        nt_of(bad_pdata_size)
+            ->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION]
+            .Size += 2;
+        SX_REQUIRE(map_bytes(bad_pdata_size).message ==
+                   "Exception directory is not a whole number of runtime functions");
+
+        auto bad_export_dir = good;
+        nt_of(bad_export_dir)
+            ->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT]
+            .VirtualAddress = nt->OptionalHeader.SizeOfImage;
+        SX_REQUIRE(map_bytes(bad_export_dir).message == "Export directory exceeds PE image size");
+
+        const auto export_directory_at = [&](std::vector<char>& pe) -> IMAGE_EXPORT_DIRECTORY* {
+            auto* pe_nt = nt_of(pe);
+            const size_t exp_at = file_offset_of_rva(
+                pe_nt, pe_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT]
+                           .VirtualAddress);
+            return exp_at == 0 ? nullptr
+                               : reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(pe.data() + exp_at);
+        };
+
+        auto bad_export_names = good;
+        IMAGE_EXPORT_DIRECTORY* names_exp = export_directory_at(bad_export_names);
+        SX_REQUIRE(names_exp != nullptr);
+        names_exp->AddressOfNames = nt->OptionalHeader.SizeOfImage;
+        SX_REQUIRE(map_bytes(bad_export_names).message == "Export name table is out of bounds");
+
+        auto bad_export_name_tail = good;
+        const DWORD export_tail_rva = add_tail_section(bad_export_name_tail, 'A');
+        SX_REQUIRE(export_tail_rva != 0);
+        {
+            auto* pe_nt = nt_of(bad_export_name_tail);
+            IMAGE_EXPORT_DIRECTORY* exp = export_directory_at(bad_export_name_tail);
+            SX_REQUIRE(exp != nullptr);
+            const size_t names_at = file_offset_of_rva(pe_nt, exp->AddressOfNames);
+            SX_REQUIRE(names_at != 0);
+            reinterpret_cast<DWORD*>(bad_export_name_tail.data() + names_at)[0] = export_tail_rva;
+        }
+        SX_REQUIRE(map_bytes(bad_export_name_tail).message == "Export name is out of bounds");
 
         std::filesystem::remove(bad_dll);
     }
