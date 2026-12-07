@@ -599,9 +599,10 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=bvh_total_cnt,
             target=max(24, bvh_total_cnt),
             notes=(
-                f"{bvh_c_cnt} C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, "
-                "DispatchRays, inline ray-query, software BVH fallback, GPU-side clamp_ib/copy_vb sanitization "
-                "for geometry the CPU cannot read, and a live BLAS/TLAS build-copy-rehydrate walk"
+                f"{bvh_c_cnt} C + 16 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, "
+                "DispatchRays, inline ray-query, GPU-resident batched builds, serialized BVH rehydration, "
+                "software BVH fallback, GPU-side clamp_ib/copy_vb sanitization for geometry the CPU cannot read, "
+                "and a live BLAS/TLAS build-copy-rehydrate walk"
             ),
         ),
         Subsystem(

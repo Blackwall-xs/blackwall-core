@@ -90,9 +90,14 @@ constexpr uint32_t kPipelineStageBottomOfPipeBit = 0x00002000u;
 constexpr uint32_t kPipelineStageHostBit = 0x00004000u;
 constexpr uint32_t kPipelineStageAllGraphicsBit = 0x00008000u;
 constexpr uint32_t kPipelineStageAllCommandsBit = 0x00010000u;
-// VK_EXT_mesh_shader adds the two task/mesh stages past the core list.
-constexpr uint32_t kPipelineStageTaskShaderBitExt = 0x00000040u;
-constexpr uint32_t kPipelineStageMeshShaderBitExt = 0x00000080u;
+// VK_EXT_mesh_shader adds the two task/mesh stages past the core list.  They
+// are 0x00080000 and 0x00100000, not the shader-stage bits that carry the same
+// names (VK_SHADER_STAGE_TASK_BIT_EXT is 0x40 and VK_SHADER_STAGE_MESH_BIT_EXT
+// is 0x80): the two sets are numbered apart.  These two started out as the
+// shader-stage values, so a mesh scope ordered the geometry and fragment stages
+// and the pipeline stages the extension defines were never named at all.
+constexpr uint32_t kPipelineStageTaskShaderBitExt = 0x00080000u;
+constexpr uint32_t kPipelineStageMeshShaderBitExt = 0x00100000u;
 
 // VkAccessFlagBits.
 constexpr uint32_t kAccessIndirectCommandReadBit = 0x00000001u;
