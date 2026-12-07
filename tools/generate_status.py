@@ -443,11 +443,13 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Live Xbox Services (XSAPI / WinRT)",
             short_name="XSAPI",
             category="Platform",
-            implemented=6,
+            implemented=9,
             target=20,
             notes=(
-                f"{xsapi_cnt} offline shim exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); "
-                "no live Xbox Live auth, matchmaking, or full WinRT activation factories"
+                f"{xsapi_cnt} offline shim exports (Xbl* profile/presence/achievements/statistics/"
+                "multiplayer; XWinRT* HSTRING, activation-factory registry, IInspectable/"
+                "IActivationFactory dispatch and 20 built-in offline runtime classes); "
+                "no live Xbox Live auth or matchmaking"
             ),
         ),
         Subsystem(
