@@ -916,6 +916,9 @@ Status LiftRdna2ToDxil(
     // no signature, and the two things it names are the dispatch counts and the
     // payload size of the console's container.
     constexpr uint32_t kMeshPrimExportTarget = 20u;
+    // A `prim` export names up to four primitives' connectivity words, one per
+    // enabled column, which is what the export instruction carries.
+    constexpr uint32_t kMeshPrimExportColumns = 4u;
     // Where this program's per-primitive export targets begin.  The console's
     // container does not declare the split, so the program does (`param16` by
     // default, which leaves the first sixteen parameter targets to the
@@ -5201,6 +5204,39 @@ Status LiftRdna2ToDxil(
                         ids.emplace_back(exp->target, mesh_id);
                     }
                 }
+                if (mesh_connectivity) {
+                    // The `prim` export is the primitive's connectivity: each
+                    // enabled column is one primitive's index word, packed as
+                    // its vertices' indices one byte each from the low byte up
+                    // (three of them for a triangle, the first two for a line
+                    // and the first for a point).  The lane writes column `k`
+                    // at primitive slot `thread + k * group`, so a column whose
+                    // slot is past the declared maximum has no slot in the ring
+                    // and is dropped.
+                    const uint32_t group_threads =
+                        std::max<uint32_t>(1u, static_cast<uint32_t>(program.threads[0]) *
+                                                   static_cast<uint32_t>(program.threads[1]) *
+                                                   static_cast<uint32_t>(program.threads[2]));
+                    for (uint32_t col = 0; col < kMeshPrimExportColumns; ++col) {
+                        if (!exp->src[col].has_value()) continue;
+                        const uint32_t base = col * group_threads;
+                        if (base >= program.mesh_max_primitives) continue;
+                        const dxil::V word = read_op(cur, inst, *exp->src[col]);
+                        const dxil::V index0 = mod.EmitBin(cur, dxil::Bin::And, word, mod.I32(0xFFu));
+                        const dxil::V index1 = mod.EmitBin(
+                            cur, dxil::Bin::And,
+                            mod.EmitBin(cur, dxil::Bin::LShr, word, mod.I32(8u)), mod.I32(0xFFu));
+                        const dxil::V index2 = mod.EmitBin(
+                            cur, dxil::Bin::And,
+                            mod.EmitBin(cur, dxil::Bin::LShr, word, mod.I32(16u)), mod.I32(0xFFu));
+                        dxil::V slot = thread;
+                        if (base != 0u) {
+                            slot = mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(base));
+                        }
+                        mod.EmitCall(cur, ensure_emit_indices(),
+                                     {mod.I32(169), slot, index0, index1, index2});
+                    }
+                }
                 for (uint8_t col = 0; col < 4u && !mesh_connectivity; ++col) {
                     if (exp->src[col].has_value()) {
                         usage |= static_cast<uint8_t>(1u << col);
@@ -5223,7 +5259,7 @@ Status LiftRdna2ToDxil(
                         }
                     }
                 }
-                if (usage != 0) {
+                if (usage != 0 && !mesh_connectivity) {
                     const bool is_mrt = exp->target < 8u;
                     const bool is_pos =
                         (exp->target >= 12u && exp->target <= (is_mesh ? 16u : 15u));

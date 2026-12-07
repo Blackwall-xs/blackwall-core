@@ -149,6 +149,57 @@ blackwall::rdna2::NativeProgram AmplificationProgram(uint32_t payload_bytes,
     return prog;
 }
 
+// ---------------------------------------------------------------------------
+// Part 2 - the mesh `prim` connectivity export
+// ---------------------------------------------------------------------------
+
+// A mesh program that writes its vertex's position, exports the connectivity
+// words of up to `columns` primitives through `prim` (target 20) and writes the
+// attributes `params` names (export targets 32 + param).
+blackwall::rdna2::NativeProgram MeshProgram(uint32_t max_primitives,
+                                           uint32_t columns,
+                                           const std::vector<uint32_t>& params,
+                                           uint32_t prim_param_base,
+                                           bool export_connectivity = true) {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Ms;
+    prog.threads = {32u, 1u, 1u};
+    prog.mesh_max_vertices = 64u;
+    prog.mesh_max_primitives = max_primitives;
+    prog.mesh_topology = 2u;
+    prog.mesh_prim_param_base = prim_param_base;
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 8;
+    // v_mov_b32 v0, lit 0x00020100: the connectivity of vertices 0, 1 and 2.
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (255u << 9) | 0u);
+    PushCode(prog.code, 0x00020100u);
+    // v_mov_b32 v1, 1
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 129u);
+    // v_mov_b32 v2, 1
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 129u);
+    // v_mov_b32 v3, 1
+    PushCode(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 129u);
+    // exp pos0 v0, v1, v2, v3 (target 12, en 0xF, done)
+    PushCode(prog.code, (0x3Eu << 26) | (12u << 4) | 0xFu | (1u << 11));
+    PushCode(prog.code, 0x00000100u);
+    // The attributes, one export each: v0's value is the connectivity word, so
+    // an attribute's own value does not matter.
+    for (uint32_t p : params) {
+        PushCode(prog.code, (0x3Eu << 26) | ((32u + p) << 4) | 0x1u | (1u << 11));
+        PushCode(prog.code, 0x00000100u);
+    }
+    if (export_connectivity) {
+        uint32_t en = 0u;
+        for (uint32_t k = 0; k < columns && k < 4u; ++k) en |= (1u << k);
+        PushCode(prog.code, (0x3Eu << 26) | (20u << 4) | en | (1u << 11));
+        PushCode(prog.code, 0x00000100u);
+    }
+    // s_endpgm
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
 }  // namespace
 
 int main() {
@@ -193,6 +244,73 @@ int main() {
         // A payload that is not a whole number of dwords has no DXIL lowering.
         const LiftResult broken = Lift(AmplificationProgram(6u, 1u, 1u, 1u));
         SX_CHECK(!broken.ok);
+    }
+
+    // ------------------------------------------------------------------
+    // 2. The mesh `prim` connectivity export: the index ring is written from
+    //    the export's words, and the attribute layout is the program's.
+    // ------------------------------------------------------------------
+    {
+        const auto dxil_bytes = [](const LiftResult& r) -> size_t {
+            const Parts parts = SplitContainer(r.dxbc);
+            const std::vector<uint8_t>* dxil = FindPart(parts, "DXIL");
+            return dxil == nullptr ? 0u : dxil->size();
+        };
+        const auto signature_count = [](const LiftResult& r, const char* part) -> uint32_t {
+            const Parts parts = SplitContainer(r.dxbc);
+            const std::vector<uint8_t>* p = FindPart(parts, part);
+            return p == nullptr ? 0u : ReadU32(*p, 0);
+        };
+
+        // One primitive attribute, the layout default (`param16`).
+        const auto base_prog = MeshProgram(64u, 2u, {4u, 16u}, 48u, true);
+        const LiftResult with_ring = Lift(base_prog);
+        SX_CHECK(with_ring.ok);
+        SX_CHECK(Validate(with_ring.dxbc, "mesh shader with decoded prim connectivity",
+                          dxil_available));
+        SX_CHECK(signature_count(with_ring, "OSG1") == 2u);   // position, param4
+        SX_CHECK(signature_count(with_ring, "PSG1") == 1u);   // param16
+
+        // The same program without the `prim` export: one export fewer, and the
+        // connectivity decode's shifts and masks are what the difference comes
+        // from.  The ring is still culled (every declared slot), so the module
+        // keeps its prologue.
+        const LiftResult no_ring = Lift(MeshProgram(64u, 2u, {4u, 16u}, 48u, false));
+        SX_CHECK(no_ring.ok);
+        SX_CHECK(Validate(no_ring.dxbc, "mesh shader without its prim export", dxil_available));
+        std::cout << "[info] mesh connectivity: " << dxil_bytes(no_ring) << " -> "
+                  << dxil_bytes(with_ring) << " DXIL chunk bytes\n";
+        SX_CHECK(dxil_bytes(with_ring) > dxil_bytes(no_ring));
+
+        // Two connectivity columns need two index-ring writes; four columns need
+        // four, so the module grows with the export's width.
+        const LiftResult wide = Lift(MeshProgram(256u, 4u, {4u, 16u}, 48u, true));
+        SX_CHECK(wide.ok);
+        SX_CHECK(Validate(wide.dxbc, "mesh shader with four connectivity columns",
+                          dxil_available));
+        SX_CHECK(dxil_bytes(wide) > dxil_bytes(with_ring));
+
+        // A column whose slot is past the declared maximum has nowhere to go:
+        // the ring is 32 primitives wide with a 32-lane group, so the second
+        // column is dropped and the module matches the one with one column.
+        const LiftResult narrow_ring = Lift(MeshProgram(32u, 2u, {4u, 16u}, 48u, true));
+        const LiftResult one_column = Lift(MeshProgram(32u, 1u, {4u, 16u}, 48u, true));
+        SX_CHECK(narrow_ring.ok && one_column.ok);
+        SX_CHECK(narrow_ring.dxbc == one_column.dxbc);
+
+        // The vertex/primitive attribute split is the program's: with the split
+        // at `param8` the second attribute is the primitive's too.
+        const LiftResult split = Lift(MeshProgram(64u, 2u, {4u, 8u, 16u}, 40u, true));
+        SX_CHECK(split.ok);
+        SX_CHECK(Validate(split.dxbc, "mesh shader with a split at param8", dxil_available));
+        SX_CHECK(signature_count(split, "OSG1") == 2u);   // position, param4
+        SX_CHECK(signature_count(split, "PSG1") == 2u);   // param8, param16
+        const Parts split_parts = SplitContainer(split.dxbc);
+        const Psv0View split_psv = ReadPsv0(split_parts);
+        SX_CHECK(split_psv.ok());
+        SX_CHECK(split_psv.Byte(26) == 2u);   // two per-primitive vectors
+        SX_CHECK(split_psv.Byte(30) == 2u);   // two primitive elements
+        SX_CHECK(split_psv.Byte(29) == 2u);   // two vertex elements
     }
 
     if (!dxil_available) {
