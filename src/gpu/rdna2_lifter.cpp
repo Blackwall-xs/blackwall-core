@@ -37,6 +37,7 @@ uint16_t DxbcProgramTypeForStage(HwStage stage) {
         case HwStage::Vs: return 1;
         case HwStage::Gs: return 2;
         case HwStage::Hs: return 3;
+        case HwStage::Es: return 4;  // the export shader of a tessellated draw is the domain shader
         case HwStage::Cs: return 5;
         case HwStage::Ms: return 13;
         case HwStage::As: return 14;
@@ -51,12 +52,29 @@ const char* ShaderModelTag(HwStage stage) {
         case HwStage::Vs: return "vs";
         case HwStage::Gs: return "gs";
         case HwStage::Hs: return "hs";
+        case HwStage::Es: return "ds";
         case HwStage::Cs: return "cs";
         case HwStage::Ms: return "ms";
         case HwStage::As: return "as";
         case HwStage::Ls: return "vs";
     }
     return "cs";
+}
+
+// The stages this lowering emits at shader model 6.6 (Tier 3, issue #96): a 6.6
+// module names every handle with `dx.op.createHandleFromBinding` and states what
+// the handle is with `dx.op.annotateHandle`, because the legacy
+// `dx.op.createHandle` is refused there.  Compute has always been 6.6; the
+// tessellation and geometry stages are new here, so they join it rather than
+// pinning a second, lower model for the same handle path.
+bool IsSm66Stage(HwStage stage) {
+    switch (stage) {
+        case HwStage::Hs:
+        case HwStage::Es:
+        case HwStage::Gs:
+        case HwStage::Cs: return true;
+        default: return false;
+    }
 }
 
 constexpr float kTwoPi = 6.283185307179586476925286766559f;
@@ -106,11 +124,24 @@ uint8_t PsvStageForHwStage(HwStage stage) {
         case HwStage::Ls: return 1;
         case HwStage::Gs: return 2;
         case HwStage::Hs: return 3;
+        case HwStage::Es: return 4;
         case HwStage::Cs: return 5;
         case HwStage::Ms: return 13;
         case HwStage::As: return 14;
     }
     return 5;
+}
+
+// The container's name for a tessellation factor, which the stage's
+// tessellator domain decides: the module's metadata only says `TessFactor`
+// (kind 25) while the signature part names the domain's own value
+// (`D3D_NAME_FINAL_TRI_EDGE_TESSFACTOR` and friends).
+uint32_t TessFactorSysValue(uint32_t domain, bool inside) {
+    switch (domain) {
+        case 1u: return inside ? 16u : 15u;  // isoline: density (inside), detail (edge)
+        case 3u: return inside ? 12u : 11u;  // quad
+        default: return inside ? 14u : 13u;  // triangle
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +271,14 @@ Status LiftRdna2ToDxil(
     const NativeProgram& program,
     std::vector<uint8_t>& out_dxbc,
     const LiftOptions& options) {
+    return LiftRdna2ToDxil(program, out_dxbc, options, nullptr);
+}
+
+Status LiftRdna2ToDxil(
+    const NativeProgram& program,
+    std::vector<uint8_t>& out_dxbc,
+    const LiftOptions& options,
+    LiftReport* report) {
     out_dxbc.clear();
 
     // The wave the emitted DXIL declares, and whether a 64-lane program is
@@ -355,6 +394,15 @@ Status LiftRdna2ToDxil(
     const dxil::Ty main_ty = mod.FuncTy(void_t, {});
     (void)mod.Ptr(main_ty);
     const dxil::V main_fn = mod.Function("main", main_ty, dxil::Attr::NoUnwind, true);
+
+    // A hull entry names a patch constant function, and a module's function
+    // bodies are written in the order its functions are declared, so this one is
+    // declared here - before the intrinsics the lowering declares lazily - and
+    // its body is filled in once the lowering has run (issue #96).
+    const dxil::V patch_constant_fn =
+        program.stage == HwStage::Hs
+            ? mod.Function("PatchConstants", mod.FuncTy(void_t, {}), dxil::Attr::NoUnwind, true)
+            : dxil::V{};
 
     const dxil::Ty store_out_f32_ty = mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t});
     (void)mod.Ptr(store_out_f32_ty);
@@ -534,6 +582,8 @@ Status LiftRdna2ToDxil(
     bool use_wave_read_first = false;
     bool use_wave_read_at = false;
     bool use_wave_ballot = false;
+    bool use_output_cp_id = false;
+    bool use_store_patch_constant = false;
     bool use_lds = false;
     bool use_int64 = false;
     bool use_doubles = false;
@@ -580,6 +630,10 @@ Status LiftRdna2ToDxil(
     dxil::V dispatch_mesh_fn{};
     dxil::V store_vertex_out_fn{};
     dxil::V store_primitive_out_fn{};
+    // Issue #96: the output control point a hull invocation writes, and the
+    // patch constants its patch constant function writes.
+    dxil::V output_cp_id_fn{};
+    dxil::V store_patch_constant_fn{};
     dxil::V barrier_fn{};
     dxil::V wave_lane_idx_fn{};
     dxil::V wave_read_first_fn{};
@@ -609,6 +663,28 @@ Status LiftRdna2ToDxil(
                 "dx.op.storeOutput.f32", store_out_f32_ty, dxil::Attr::NoUnwind, false);
         }
         return store_out_f32_fn;
+    };
+    // A hull invocation computes one output control point and says which with
+    // this intrinsic, so the control points its exports write are spread over
+    // the output signature's rows instead of all landing in row 0.
+    auto ensure_output_cp_id = [&]() -> dxil::V {
+        if (!use_output_cp_id) {
+            use_output_cp_id = true;
+            output_cp_id_fn = mod.Function("dx.op.outputControlPointID.i32",
+                                           mod.FuncTy(i32_t, {i32_t}), dxil::Attr::ReadOnly,
+                                           false);
+        }
+        return output_cp_id_fn;
+    };
+    // The patch constant function writes the patch's factors through the second
+    // signature of the hull entry (`dx.op.storePatchConstant.f32`).
+    auto ensure_store_patch_constant = [&]() -> dxil::V {
+        if (!use_store_patch_constant) {
+            use_store_patch_constant = true;
+            store_patch_constant_fn = mod.Function(
+                "dx.op.storePatchConstant.f32", store_out_f32_ty, dxil::Attr::NoUnwind, false);
+        }
+        return store_patch_constant_fn;
     };
     auto ensure_cbuf_load = [&]() -> dxil::V {
         if (!use_cbuf_load) {
@@ -1001,10 +1077,24 @@ Status LiftRdna2ToDxil(
     const uint32_t mesh_prim_param_base =
         std::min<uint32_t>(program.mesh_prim_param_base, 64u);
     // Shader model 6.6 (dx.version 1.6) refuses the legacy `dx.op.createHandle`,
-    // so the module a compute program becomes names each resource with
-    // `dx.op.createHandleFromBinding` instead.  It is the shader model the
-    // metadata below asks for.
-    const bool binding_handles = (program.stage == HwStage::Cs);
+    // so the module such a program becomes names each resource with
+    // `dx.op.createHandleFromBinding` (and states what the handle is with
+    // `dx.op.annotateHandle`) instead.  It is the shader model the metadata
+    // below asks for: compute, and the tessellation and geometry stages this
+    // lowering emits at 6.6 (issue #96).
+    const bool binding_handles = IsSm66Stage(program.stage);
+    // Issue #96: the tessellation and geometry stages.  A hull program's
+    // exported control points are its output signature and the parent patch's
+    // constants are a signature of their own (the third slot of the entry, and
+    // the container's PSG1 part); a domain program reads the hull's outputs and
+    // is handed the same patch constants; a geometry program's exported
+    // vertices are its one output signature.
+    const bool is_hull = program.stage == HwStage::Hs;
+    const bool is_domain = program.stage == HwStage::Es;
+    const bool is_geom = program.stage == HwStage::Gs;
+    const bool is_tess_stage = is_hull || is_domain;
+    const uint32_t tess_domain =
+        is_hull ? program.hs_tessellator_domain : program.ds_tessellator_domain;
     std::vector<std::pair<uint32_t, uint32_t>> mesh_out_ids;
     std::vector<std::pair<uint32_t, uint32_t>> mesh_prim_ids;
     std::vector<dxil::SigElement> prim_outputs;
@@ -5670,32 +5760,22 @@ Status LiftRdna2ToDxil(
                                      {mod.I32(169), slot, index0, index1, index2});
                     }
                 }
-                for (uint8_t col = 0; col < 4u && !mesh_connectivity; ++col) {
-                    if (exp->src[col].has_value()) {
-                        usage |= static_cast<uint8_t>(1u << col);
-                        const dxil::V fval = read_f32(cur, inst, *exp->src[col]);
-                        if (is_mesh && mesh_prim_attr) {
-                            // The primitive's attribute row, written for the
-                            // lane's own primitive slot.
-                            mod.EmitCall(cur, ensure_store_primitive_out(),
-                                         {mod.I32(172), mod.I32(mesh_id), mod.I32(0),
-                                          mod.I8(col), fval, thread});
-                        } else if (is_mesh) {
-                            mod.EmitCall(cur, ensure_store_vertex_out(),
-                                         {mod.I32(171), mod.I32(mesh_id), mod.I32(0),
-                                          mod.I8(col), fval, thread});
-                        } else {
-                            mod.EmitCall(
-                                cur,
-                                ensure_store_out_f32(),
-                                {mod.I32(5), mod.I32(exp->target), mod.I32(0), mod.I8(col), fval});
-                        }
-                    }
-                }
-                if (usage != 0 && !mesh_connectivity) {
-                    const bool is_mrt = exp->target < 8u;
-                    const bool is_pos =
-                        (exp->target >= 12u && exp->target <= (is_mesh ? 16u : 15u));
+                // The primitive's connectivity export names no signature at all
+                // (the index ring a mesh program writes is
+                // `dx.op.emitIndices`), so it creates no element and stores
+                // nothing.
+                const bool is_mrt = exp->target < 8u && !(is_hull || is_domain || is_geom);
+                const bool is_pos = (exp->target >= 12u && exp->target <= (is_mesh ? 16u : 15u));
+                // Every other export writes one element of the signature it
+                // belongs to.  `storeOutput` names the output by that element's
+                // place in the signature and not by the console's export target,
+                // which only happens to be the place for a pixel shader's MRTs:
+                // a position export at target 12 is the first element of a
+                // vertex-shaped signature, not its thirteenth.
+                const bool export_target_is_row = !(is_mesh || is_hull || is_domain || is_geom);
+                std::vector<dxil::SigElement>& sig = mesh_prim_attr ? prim_outputs : outputs;
+                uint32_t out_id = 0;
+                if (!mesh_connectivity) {
                     dxil::SigElement se{};
                     se.name = is_mrt ? "SV_Target" : (is_pos ? "SV_Position" : "TEXCOORD");
                     se.comp = 9u;
@@ -5717,16 +5797,80 @@ Status LiftRdna2ToDxil(
                         se.interp = 0u;
                     }
                     // A mesh program's outputs take a row of their own, named
-                    // by their place in the signature they belong to.
-                    se.row = is_mesh ? mesh_id : exp->target;
+                    // by their place in the signature they belong to.  A pixel
+                    // shader's MRTs keep the console's target as their row,
+                    // which is the render target slot; the other stages pack
+                    // their elements from row 0.
+                    se.row = is_mesh ? mesh_id : (export_target_is_row ? exp->target : 0u);
                     se.col = 0u;
                     se.cols = 4u;
-                    se.usage = usage;
-                    if (mesh_prim_attr) {
-                        prim_outputs.push_back(std::move(se));
-                    } else {
-                        outputs.push_back(std::move(se));
+                    bool found = false;
+                    for (size_t i = 0; i < sig.size(); ++i) {
+                        if (sig[i].name == se.name && sig[i].index == se.index &&
+                            sig[i].row == se.row) {
+                            out_id = static_cast<uint32_t>(i);
+                            found = true;
+                            break;
+                        }
                     }
+                    if (!found) {
+                        out_id = static_cast<uint32_t>(sig.size());
+                        if (!export_target_is_row) se.row = out_id;
+                        sig.push_back(std::move(se));
+                    }
+                }
+                for (uint8_t col = 0; col < 4u && !mesh_connectivity; ++col) {
+                    if (exp->src[col].has_value()) {
+                        usage |= static_cast<uint8_t>(1u << col);
+                        const dxil::V fval = read_f32(cur, inst, *exp->src[col]);
+                        if (is_mesh && mesh_prim_attr) {
+                            // The primitive's attribute row, written for the
+                            // lane's own primitive slot.
+                            mod.EmitCall(cur, ensure_store_primitive_out(),
+                                         {mod.I32(172), mod.I32(out_id), mod.I32(0),
+                                          mod.I8(col), fval, thread});
+                        } else if (is_mesh) {
+                            mod.EmitCall(cur, ensure_store_vertex_out(),
+                                         {mod.I32(171), mod.I32(out_id), mod.I32(0),
+                                          mod.I8(col), fval, thread});
+                        } else if (is_hull) {
+                            // A hull invocation owns one output control point,
+                            // and its exports are that point's attributes: the
+                            // row is the point the invocation was given.
+                            const dxil::V cp = mod.EmitCall(cur, ensure_output_cp_id(),
+                                                            {mod.I32(107)});
+                            mod.EmitCall(
+                                cur,
+                                ensure_store_out_f32(),
+                                {mod.I32(5), mod.I32(out_id), cp, mod.I8(col), fval});
+                        } else {
+                            mod.EmitCall(
+                                cur,
+                                ensure_store_out_f32(),
+                                {mod.I32(5), mod.I32(out_id), mod.I32(0), mod.I8(col), fval});
+                        }
+                    }
+                }
+                if (usage != 0) {
+                    // The element covers the components the program writes and
+                    // no more: a signature that declared four of them while the
+                    // export only wrote one is refused ("Not all elements of
+                    // output SV_Position were written"), and a program that
+                    // writes a position's x alone is a program that means it.
+                    sig[out_id].usage = usage;
+                    // A position is a float4 whatever the program writes into
+                    // it; every other element covers the components it writes
+                    // and no more, because a signature that declared four of
+                    // them while the export only wrote one is refused ("Not all
+                    // elements of output ... were written").
+                    uint8_t cols = 4u;
+                    if (!is_pos) {
+                        cols = 1u;
+                        for (uint8_t c = 0; c < 4u; ++c) {
+                            if ((usage & (1u << c)) != 0u) cols = static_cast<uint8_t>(c + 1u);
+                        }
+                    }
+                    sig[out_id].cols = cols;
                 }
             } else {
                 for (const auto& [r, sv] : inst.writes) {
@@ -5829,13 +5973,81 @@ Status LiftRdna2ToDxil(
     }
     val_map.half = 0;
 
+    // ---- Issue #96: the patch constant signature of a tessellated program ----
+    // A hull program and the domain program that consumes its patches both carry
+    // the patch constants as a signature of their own: it is the third slot of
+    // the entry's signature metadata and the container's PSG1 part.  The
+    // module's metadata groups the factors (one element per group, with the rows
+    // the group covers); the container's signature table holds one entry per
+    // row, which `BuildSignaturePart` does when an element's `rows` is above one.
+    std::vector<dxil::SigElement> patch_constants;
+    if (is_tess_stage) {
+        const uint32_t edge_rows = (tess_domain == 1u) ? 2u : ((tess_domain == 3u) ? 4u : 3u);
+        const uint32_t inside_rows = (tess_domain == 3u) ? 2u : 1u;
+        dxil::SigElement edges{};
+        edges.name = "SV_TessFactor";
+        edges.kind = 25u;
+        edges.comp = 9u;
+        edges.interp = 0u;
+        edges.rows = static_cast<uint8_t>(edge_rows);
+        edges.row = 0u;
+        edges.col = 3u;  // the fourth component of its own register, as dxc packs one factor per row
+        edges.cols = 1u;
+        edges.usage = 1u;
+        edges.sysvalue = TessFactorSysValue(tess_domain, false);
+        for (uint32_t i = 0; i < edge_rows; ++i) edges.indices.push_back(i);
+        patch_constants.push_back(std::move(edges));
+        dxil::SigElement inside{};
+        inside.name = "SV_InsideTessFactor";
+        inside.index = 0u;
+        inside.kind = 26u;
+        inside.comp = 9u;
+        inside.interp = 0u;
+        inside.rows = static_cast<uint8_t>(inside_rows);
+        inside.row = edge_rows;
+        inside.col = 0u;
+        inside.cols = 1u;
+        inside.usage = 1u;
+        inside.sysvalue = TessFactorSysValue(tess_domain, true);
+        for (uint32_t i = 0; i < inside_rows; ++i) inside.indices.push_back(i);
+        patch_constants.push_back(std::move(inside));
+    }
+
+    // A hull entry names a patch constant function, and that function is what
+    // writes the patch's factors.  Its body is the factors the program declares
+    // (`patch_constant_factors`) spread over the rows of the two groups above;
+    // see the honest gap in docs/TIER3_PROGRESS.md - a program whose factors are
+    // computed from its own control points is not read yet.
+    if (is_hull) {
+        const size_t pc_block = mod.NewBlock();
+        const uint32_t edge_rows = patch_constants[0].rows;
+        const uint32_t inside_rows = patch_constants[1].rows;
+        const uint32_t total = edge_rows + inside_rows;
+        for (uint32_t i = 0; i < edge_rows; ++i) {
+            const float f = (i < total) ? program.patch_constant_factors[i] : 2.0f;
+            mod.EmitCall(pc_block, ensure_store_patch_constant(),
+                         {mod.I32(106), mod.I32(0), mod.I32(i), mod.I8(0),
+                          mod.F32Bits(F32BitsOf(f))});
+        }
+        for (uint32_t i = 0; i < inside_rows; ++i) {
+            const uint32_t at = edge_rows + i;
+            const float f = (at < total) ? program.patch_constant_factors[at] : 2.0f;
+            mod.EmitCall(pc_block, ensure_store_patch_constant(),
+                         {mod.I32(106), mod.I32(1), mod.I32(i), mod.I8(0),
+                          mod.F32Bits(F32BitsOf(f))});
+        }
+        mod.Terminate(pc_block, dxil::Term::Ret());
+        mod.FunctionBody(patch_constant_fn, {pc_block});
+    }
+
     // ---- DXIL module metadata ----
     // A mesh program and an inline RayQuery ask for shader model 6.5, a
     // compute program for 6.6 (whose wave size and 64-bit support it uses).
     // A raw buffer access (`dx.op.rawBufferLoad`/`rawBufferStore`, which the
     // global-memory and scratch lowerings emit) is a 6.2 opcode, so a graphics
     // program that reaches memory that way is lifted to 6.2 rather than to the
-    // 6.0 a program without one stays at.
+    // 6.0 a program without one stays at.  The tessellation and geometry stages
+    // are the 6.6 stages of issue #96: they name their handles the 6.6 way.
     const uint32_t raw_buffer_minor = (use_raw_buf_load || use_raw_buf_store) ? 2u : 0u;
     const uint32_t sm_minor =
         binding_handles ? 6u
@@ -5991,7 +6203,15 @@ Status LiftRdna2ToDxil(
         std::vector<std::optional<dxil::Md>> list;
         for (size_t i = 0; i < elems.size(); ++i) {
             const auto& e = elems[i];
-            const dxil::Md idx_node = mod.MdNode({md_i32(e.index)});
+            // A group of factors names every index it covers, which is what the
+            // container's signature table expands into its own rows.
+            std::vector<std::optional<dxil::Md>> idx_ops;
+            if (e.indices.empty()) {
+                idx_ops.push_back(md_i32(e.index));
+            } else {
+                for (uint32_t idx : e.indices) idx_ops.push_back(md_i32(idx));
+            }
+            const dxil::Md idx_node = mod.MdNode(std::move(idx_ops));
             std::optional<dxil::Md> usage_md = std::nullopt;
             if (e.usage != 0) {
                 usage_md = mod.MdNode({md_i32(3), md_i32(static_cast<uint32_t>(e.usage))});
@@ -6003,7 +6223,7 @@ Status LiftRdna2ToDxil(
                 md_i8(e.kind),
                 idx_node,
                 md_i8(e.interp),
-                md_i32(1),  // rows
+                md_i32(e.rows),  // rows
                 md_i8(e.cols),
                 md_i32(e.row.value_or(UINT32_MAX)),
                 md_i8(e.row.has_value() ? e.col : 0xFFu),
@@ -6016,12 +6236,14 @@ Status LiftRdna2ToDxil(
     const bool is_graphics = (program.stage != HwStage::Cs) && !is_amplification;
     const auto ins_md = build_sig_md(inputs);
     const auto outs_md = build_sig_md(outputs);
-    // A mesh program's third signature slot is its per-primitive outputs, the
-    // same list the container's PSG1 part carries (stage B6).
-    const auto prims_md = build_sig_md(prim_outputs);
+    // The third signature slot is the program's third signature: a mesh
+    // program's per-primitive outputs (stage B6) or a tessellated program's
+    // patch constants (issue #96), which is the same list the container's PSG1
+    // part carries.
+    const auto third_md = build_sig_md(is_tess_stage ? patch_constants : prim_outputs);
     std::optional<dxil::Md> sigs_md = std::nullopt;
     if (is_graphics) {
-        sigs_md = mod.MdNode({ins_md, outs_md, prims_md});
+        sigs_md = mod.MdNode({ins_md, outs_md, third_md});
     }
 
     // ---- Entry properties ----
@@ -6071,6 +6293,43 @@ Status LiftRdna2ToDxil(
         prop_entries.push_back(md_i32(11));
         prop_entries.push_back(mod.MdNode({md_i32(host_wave)}));
     }
+    if (is_hull) {
+        // Tag 3: hull state - the patch constant function, the control point
+        // counts, the tessellator domain, the partitioning, the output
+        // primitive and the largest factor the program may ask for.
+        prop_entries.push_back(md_i32(3));
+        prop_entries.push_back(mod.MdNode({
+            mod.MdValue(patch_constant_fn),
+            md_i32(program.hs_input_control_points),
+            md_i32(program.hs_output_control_points),
+            md_i32(program.hs_tessellator_domain),
+            md_i32(program.hs_tessellator_partitioning),
+            md_i32(program.hs_tessellator_output_primitive),
+            mod.MdValue(mod.F32Bits(F32BitsOf(program.hs_max_tess_factor))),
+        }));
+    }
+    if (is_domain) {
+        // Tag 2: domain state - the tessellator domain and the number of control
+        // points each patch carries, which has to match the hull program's.
+        prop_entries.push_back(md_i32(2));
+        prop_entries.push_back(mod.MdNode({
+            md_i32(program.ds_tessellator_domain),
+            md_i32(program.ds_input_control_points),
+        }));
+    }
+    if (is_geom) {
+        // Tag 1: geometry state - the primitive the program is given, the most
+        // vertices one invocation may emit, which streams are active, the
+        // topology they are cut into and the instance count.
+        prop_entries.push_back(md_i32(1));
+        prop_entries.push_back(mod.MdNode({
+            md_i32(program.gs_input_primitive),
+            md_i32(program.gs_max_vertex_count),
+            md_i32(program.gs_output_stream_mask),
+            md_i32(program.gs_output_topology),
+            md_i32(1),
+        }));
+    }
     if (is_mesh) {
         // Tag 9: mesh state - the thread-group size, the declared maxima, the
         // output topology and the payload bytes.
@@ -6114,15 +6373,45 @@ Status LiftRdna2ToDxil(
         const uint32_t ni = count_scalars(inputs);
         const uint32_t no = count_scalars(outputs);
         std::vector<uint32_t> view_vals = {ni, no};
-        // A mesh program's third count is its primitive outputs' scalars, which
-        // the container's PSG1 part and the third signature slot describe.
-        if (is_mesh) view_vals.push_back(count_scalars(prim_outputs));
-        // Dependency masks: ni rows Ã— ceil(no/32) words each.
+        // The dependency masks, stream by stream (one stream outside a geometry
+        // program): ni rows of ceil(no/32) words each.
         const uint32_t per = (no > 0) ? ((no + 31u) / 32u) : 0u;
         for (uint32_t i = 0; i < ni; ++i) {
             for (uint32_t k = 0; k < per; ++k) {
                 const uint32_t bits = std::min<uint32_t>(no - 32u * k, 32u);
                 view_vals.push_back(bits == 32u ? UINT32_MAX : ((1u << bits) - 1u));
+            }
+        }
+        // A program with a third signature states it next, in the shape
+        // `ComputeSeriaizedViewIDStateSizeInUInts` gives it: a mesh program and a
+        // hull program index it by their inputs (a hull program's patch
+        // constants are read from its control points), while a domain program
+        // indexes it by its patch constants (they are given to it) against the
+        // outputs.
+        const uint32_t npc = static_cast<uint32_t>(patch_constants.empty()
+                                                       ? prim_outputs.size()
+                                                       : patch_constants.size()) *
+                             4u;
+        if (is_mesh || is_hull || is_domain) view_vals.push_back(npc);
+        if (is_mesh) {
+            const uint32_t per_pc = (npc > 0) ? ((npc + 31u) / 32u) : 0u;
+            for (uint32_t i = 0; i < ni; ++i) {
+                for (uint32_t k = 0; k < per_pc; ++k) {
+                    const uint32_t bits = std::min<uint32_t>(npc - 32u * k, 32u);
+                    view_vals.push_back(bits == 32u ? UINT32_MAX : ((1u << bits) - 1u));
+                }
+            }
+        } else if (is_hull) {
+            // Nothing the lowering emits reads a control point yet, so no patch
+            // constant is derived from one: the same empty table the container's
+            // PSV0 part carries.
+            const uint32_t per_pc = (npc > 0) ? ((npc + 31u) / 32u) : 0u;
+            for (uint32_t i = 0; i < ni; ++i) {
+                for (uint32_t k = 0; k < per_pc; ++k) view_vals.push_back(0u);
+            }
+        } else if (is_domain) {
+            for (uint32_t i = 0; i < npc; ++i) {
+                for (uint32_t k = 0; k < per; ++k) view_vals.push_back(0u);
             }
         }
         const dxil::Ty arr_ty = mod.Array(static_cast<uint32_t>(view_vals.size()), i32_t);
@@ -6169,9 +6458,13 @@ Status LiftRdna2ToDxil(
     std::memcpy(sfi0.data(), &sfi0_features, sizeof(sfi0_features));
     const std::vector<uint8_t> isg1 = dxil::BuildSignaturePart(inputs, true);
     const std::vector<uint8_t> osg1 = dxil::BuildSignaturePart(outputs, false);
-    // The per-primitive outputs are a signature of their own (PSG1), which is
-    // the part dxil.dll compares a mesh program's primitive attributes against.
-    const std::vector<uint8_t> psg1 = dxil::BuildSignaturePart(prim_outputs, false);
+    // The third signature is a signature of its own (PSG1), which is the part
+    // dxil.dll compares a mesh program's primitive attributes - or a tessellated
+    // program's patch constants - against.
+    // A hull program writes the patch constants and a domain program reads them,
+    // which is what decides the read/write mask the part carries.
+    const std::vector<uint8_t> psg1 = dxil::BuildSignaturePart(
+        is_tess_stage ? patch_constants : prim_outputs, is_domain);
 
     // Sort PSV0 bindings by class order: CBV(2), Sampler(1), SRV(4), UAV(7).
     // This matches the DxilModule internal ordering that the validator expects.
@@ -6214,11 +6507,32 @@ Status LiftRdna2ToDxil(
         psv_info.threads = program.threads;
         psv_info.payload_bytes = program.as_payload_bytes;
     }
+    // Issue #96: a tessellation or geometry program states its own state in the
+    // runtime info, in the first sixteen bytes `PSVRuntimeInfo0`'s union calls
+    // `HSInfo`, `DSInfo` and `GSInfo`.  A domain program and a geometry program
+    // also say whether they write the position.
+    psv_info.patch_constants = patch_constants;
+    psv_info.hs_input_control_points = program.hs_input_control_points;
+    psv_info.hs_output_control_points = program.hs_output_control_points;
+    psv_info.hs_tessellator_domain = program.hs_tessellator_domain;
+    psv_info.hs_tessellator_output_primitive = program.hs_tessellator_output_primitive;
+    psv_info.ds_input_control_points = program.ds_input_control_points;
+    psv_info.ds_tessellator_domain = program.ds_tessellator_domain;
+    psv_info.gs_input_primitive = program.gs_input_primitive;
+    psv_info.gs_max_vertex_count = program.gs_max_vertex_count;
+    psv_info.gs_output_topology = program.gs_output_topology;
+    psv_info.gs_output_stream_mask = program.gs_output_stream_mask;
+    for (const auto& e : outputs) {
+        if (e.kind == 3u) {
+            psv_info.output_position_present = true;
+            break;
+        }
+    }
     const std::vector<uint8_t> psv0 = dxil::BuildPsv0Part(psv_info);
 
-    // A mesh program with per-primitive outputs carries them as a signature
-    // part of their own (PSG1); a program without any has no such part, which
-    // is also what dxil.dll expects of it.
+    // A program with a third signature carries it as a signature part of its own
+    // (PSG1); a program without one has no such part, which is also what
+    // dxil.dll expects of it.
     std::vector<std::pair<std::string, std::vector<uint8_t>>> container_parts = {
         {"SFI0", sfi0},
         {"ISG1", isg1},
@@ -6226,10 +6540,22 @@ Status LiftRdna2ToDxil(
         {"PSV0", psv0},
         {"DXIL", dxil_chunk},
     };
-    if (!prim_outputs.empty()) {
+    if (!prim_outputs.empty() || !patch_constants.empty()) {
         container_parts.insert(container_parts.begin() + 3, {"PSG1", psg1});
     }
     out_dxbc = dxil::BuildDxbcContainer(container_parts);
+    if (report != nullptr) {
+        // The spill arena is the UAV at register 1: a module that reached it is a
+        // module whose `scratch_*` accesses have somewhere to go only once the
+        // runtime binds that register.
+        report->uses_spill_arena = false;
+        for (const auto& b : bindings) {
+            if (b.kind == 7u && b.reg == 1u) {
+                report->uses_spill_arena = true;
+                break;
+            }
+        }
+    }
     return Status::Ok();
 }
 
@@ -6300,6 +6626,20 @@ uint64_t DigestOptions(const NativeProgram& program, const LiftOptions& options)
     h = Fold(h, program.mesh_max_vertices);
     h = Fold(h, program.mesh_max_primitives);
     h = Fold(h, program.mesh_topology);
+    // Issue #96: the tessellation and geometry state the lift declares.
+    h = Fold(h, program.hs_input_control_points);
+    h = Fold(h, program.hs_output_control_points);
+    h = Fold(h, program.hs_tessellator_domain);
+    h = Fold(h, program.hs_tessellator_partitioning);
+    h = Fold(h, program.hs_tessellator_output_primitive);
+    h = Fold(h, std::bit_cast<uint32_t>(program.hs_max_tess_factor));
+    for (float f : program.patch_constant_factors) h = Fold(h, std::bit_cast<uint32_t>(f));
+    h = Fold(h, program.ds_input_control_points);
+    h = Fold(h, program.ds_tessellator_domain);
+    h = Fold(h, program.gs_input_primitive);
+    h = Fold(h, program.gs_max_vertex_count);
+    h = Fold(h, program.gs_output_topology);
+    h = Fold(h, program.gs_output_stream_mask);
     h = Fold(h, options.host_wave_size);
     h = Fold(h, static_cast<uint64_t>(options.wave64_pairing));
     h = Fold(h, options.optimize ? 1u : 0u);

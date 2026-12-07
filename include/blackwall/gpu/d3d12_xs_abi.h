@@ -570,6 +570,25 @@ typedef struct D3D12XBOX_INDIRECT_CLAMP_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetIndirectClampStats(
     D3D12XBOX_INDIRECT_CLAMP_STATS* out_stats);
 
+// Issue #96: the per-draw spill arena the RDNA2 lifter's `scratch_*` accesses read
+// and write.  A lift gives them a UAV of their own at register 1 of the UAV
+// class; the runner allocates the buffer and binds it at that register for the
+// dispatches whose pipeline spills.  These counters say which of the two paths a
+// dispatch took, so a run that never bound the arena cannot look like one that
+// did.
+typedef struct D3D12XBOX_SPILL_ARENA_STATS {
+    // Dispatches whose shader spills and whose arena was bound before it ran.
+    uint64_t Bound;
+    // Dispatches whose shader spills with no arena to bind: the switch is off,
+    // the signature already reaches register 1, or the buffer could not be made.
+    uint64_t Unbound;
+    // The bytes the arena of the first device that made one holds.
+    uint64_t ArenaBytes;
+} D3D12XBOX_SPILL_ARENA_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetSpillArenaStats(
+    D3D12XBOX_SPILL_ARENA_STATS* out_stats);
+
 // ---------------------------------------------------------------------------
 // Stage CORE-E3: D3D12.X vtable slot telemetry, TDR diagnostics and the
 // software command-breadcrumb ring

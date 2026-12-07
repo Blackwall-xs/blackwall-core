@@ -26,14 +26,14 @@
     <rect x="36" y="82" width="72" height="20" fill="#555555"/>
     <rect x="108" y="82" width="59" height="20" fill="#a371f7"/>
     <text class="badge-txt" x="72.0" y="96" text-anchor="middle">functions</text>
-    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">755/945</text>
+    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">756/946</text>
   </g>
   <clipPath id="bclip1"><rect x="173" y="82" width="92" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip1)">
     <rect x="173" y="82" width="59" height="20" fill="#555555"/>
     <rect x="232" y="82" width="33" height="20" fill="#007ec6"/>
     <text class="badge-txt" x="202.5" y="96" text-anchor="middle">exports</text>
-    <text class="badge-txt" x="248.5" y="96" text-anchor="middle">478</text>
+    <text class="badge-txt" x="248.5" y="96" text-anchor="middle">479</text>
   </g>
   <clipPath id="bclip2"><rect x="271" y="82" width="143" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip2)">
@@ -415,7 +415,7 @@
   <!-- 4. Two-column subsystem list -->
   <rect x="40.0" y="318.0" width="11" height="11" rx="2" fill="#d2a8ff"/>
   <text class="r-name" x="61.0" y="328">d3d12_xs → PC D3D12 &amp; xg_xs</text>
-  <text class="r-count" x="382.0" y="328" text-anchor="end">94 of 94</text>
+  <text class="r-count" x="382.0" y="328" text-anchor="end">95 of 95</text>
   <text class="r-pct" x="430.0" y="328" text-anchor="end">100%</text>
   <line x1="40.0" y1="339" x2="430.0" y2="339" stroke="#21262d" stroke-width="1"/>
   <rect x="470.0" y="318.0" width="11" height="11" rx="2" fill="#d2a8ff"/>

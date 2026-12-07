@@ -671,6 +671,8 @@ target_link_libraries(test_d3d12_bindless_root_sig PRIVATE d3d12_xs)
 # shadow and the CPU reads the shader's output back.
 blackwall_add_test(test_d3d12_shadow_draw_sync tests/test_d3d12_shadow_draw_sync.cpp)
 target_link_libraries(test_d3d12_shadow_draw_sync PRIVATE d3d12_xs)
+blackwall_add_test(test_d3d12_spill_arena tests/test_d3d12_spill_arena.cpp)
+target_link_libraries(test_d3d12_spill_arena PRIVATE d3d12_xs)
 # D2: placed and tiled texture coherence. The unit half resolves a dirty byte
 # range to subresources, rows and 4 KB blocks and checks the detile/retile round
 # trip; the live half detiles the console's texture memory into a host texture on
@@ -788,6 +790,8 @@ blackwall_add_test(test_rdna2_dxil_opt_mesh tests/test_rdna2_dxil_opt_mesh.cpp)
 blackwall_enable_warnings(test_rdna2_dxil_opt_mesh)
 blackwall_add_test(test_rdna2_as_mesh_flat tests/test_rdna2_as_mesh_flat.cpp)
 blackwall_enable_warnings(test_rdna2_as_mesh_flat)
+blackwall_add_test(test_rdna2_stages tests/test_rdna2_stages.cpp)
+blackwall_enable_warnings(test_rdna2_stages)
 
 blackwall_add_test(test_middleware_net tests/test_middleware_net.cpp)
 target_link_libraries(test_middleware_net PRIVATE

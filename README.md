@@ -13,11 +13,11 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `79.9%` (755 of 945 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `478` · **Tests:** `64/64` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `79.9%` (756 of 946 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `479` · **Tests:** `64/64` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
-| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `94 of 94` | `100%` | 93 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; exercised by the synthetic packages only, so many AAA Xbox slots remain |
+| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `95 of 95` | `100%` | 94 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; exercised by the synthetic packages only, so many AAA Xbox slots remain |
 | **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `58 of 58` | `100%` | 58 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough & silent fallback, 2048-byte XMA2 MDCT decoder, Opus packet layer, partitioned block-convolution DSP, 32-bit APU device-address heap (Opus spectral bands, effect-chain passthrough not yet wired) |
 | **Networking (HTTP / XCurl — Offline)** | `Networking` | `44 of 44` | `100%` | 22 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, async callbacks, headers (live TLS/HTTP sockets not yet wired) |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, offline XBL3.0 tokens/signatures, privileges, UI/deferrals |
@@ -32,7 +32,7 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **XVC/XVD Content Decryption** | `Storage` | `4 of 4` | `100%` | 4 of 4 in-scope items: AES-128-CBC 4 KB page decryption, SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification and XVD header parsing; retail key/licence acquisition is out of scope per ADR 0003 and is not part of the denominator |
 | **DirectStorage & XVD** | `Storage` | `24 of 28` | `86%` | 23 DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), multi-lane rANS BCPack (BC1-BC7) & SXCR (no byte-exact real BCPack stream is checked in yet) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `24 of 36` | `67%` | 14 Bink2Scarlett + 10 FidelityFX exports; KB2 B2BS 8x8 IDCT + Haar wavelet video decoding, CPU+GPU D3D12 compute FSR EASU+RCAS (FSR 2/3 temporal remain) |
-| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `294 of 468` | `63%` | Stages 1-5B + Batches 1A-1G + stages B3-B6 (9 of 10 tracker stages landed): XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1/PSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 294 of the 468 GFX10 opcodes the tracker counts (batch list in `docs/TIER3_PROGRESS.md`) |
+| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `294 of 468` | `63%` | Stages 1-5B + Batches 1A-1G + stages B3-B6 (10 of 11 tracker stages landed): XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, PSV0/ISG1/OSG1/PSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), 294 of the 468 GFX10 opcodes the tracker counts (batch list in `docs/TIER3_PROGRESS.md`) |
 
 > **Out of scope (ADR 0003, not counted in coverage):** retail XVC/XVD key and licence acquisition, and live Xbox Live sign-in, matchmaking and WinRT activation factories. The runner decrypts content for keys the caller already holds and answers XSAPI offline; nothing here acquires a retail key or opens a live service session.
 
