@@ -889,6 +889,59 @@ uint32_t HostLaneOf(uint32_t guest_lane) {
     return guest_lane & (kWave64HalfLanes - 1u);
 }
 
+// --- Stage F5: the paired mapping -----------------------------------------
+
+namespace {
+
+// The number of guest lanes a host wave covers in the paired mapping: one whole
+// 64-lane guest wave.
+constexpr uint32_t kPairedGuestLanesPerWave = kWave64HalfLanes * kPairedHalves;
+
+}  // namespace
+
+uint32_t PairedGuestLane(uint32_t host_lane, uint32_t half) {
+    return host_lane + kWave64HalfLanes * (half & 1u);
+}
+
+uint32_t PairedGuestFlatThread(uint32_t host_flat, uint32_t half) {
+    // A host wave holds one guest wave: the host wave's place in the group
+    // doubles into the guest's flat numbering, and the guest lane is the host
+    // lane it would have been inside that wave.
+    const uint32_t wave = host_flat / kWave32Lanes;
+    const uint32_t lane = host_flat % kWave32Lanes;
+    return wave * kPairedGuestLanesPerWave + lane + kWave64HalfLanes * (half & 1u);
+}
+
+uint32_t PairedHostThread(uint32_t guest_flat) {
+    const uint32_t wave = guest_flat / kPairedGuestLanesPerWave;
+    const uint32_t lane = guest_flat % kPairedGuestLanesPerWave;
+    return wave * kWave32Lanes + (lane & (kWave64HalfLanes - 1u));
+}
+
+uint32_t PairedHalfOfGuestFlat(uint32_t guest_flat) {
+    return (guest_flat / kWave64HalfLanes) & 1u;
+}
+
+uint32_t PairedSourceHalf(uint32_t guest_lane) {
+    return (guest_lane / kWave64HalfLanes) & 1u;
+}
+
+uint32_t PairedSourceLane(uint32_t guest_lane) {
+    return guest_lane & (kWave64HalfLanes - 1u);
+}
+
+uint32_t PairedFirstActiveLane(uint64_t exec_mask) {
+    for (uint32_t lane = 0; lane < kWave64Lanes; ++lane) {
+        if ((exec_mask & (1ull << lane)) != 0ull) return lane;
+    }
+    return kWave64Lanes;
+}
+
+uint32_t PairedFirstActiveHalf(uint64_t exec_mask) {
+    const uint32_t lane = PairedFirstActiveLane(exec_mask);
+    return (lane == kWave64Lanes) ? 0u : PairedSourceHalf(lane);
+}
+
 // --- Stage B5: 64-bit integer, division and `_d16` reference rules --------
 
 uint64_t JoinU64(uint32_t lo, uint32_t hi) {
