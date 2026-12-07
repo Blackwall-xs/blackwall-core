@@ -33,6 +33,7 @@
 #include "blackwall/kernel/xruntime.h"
 #include "xgr_api_tables.h"
 #include "xgr_task_queue.h"
+#include "xwinrt_activation.h"
 
 namespace fs = std::filesystem;
 
@@ -2764,13 +2765,16 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
 
 // ===========================================================================
 // XSAPI (Xbl*) & WinRT (XWinRT*) Offline HLE Services
-// ===========================================================================
+// ===========================================================================struct XblContextObject {` onwards.
+// Written to a side file first so the replacement is one exact operation.
+//
 struct XblContextObject {
     std::atomic<uint32_t> ref_count{1};
     uint64_t xuid = 0;
 };
 
 struct XblAchievementsResultObject {
+    std::atomic<uint32_t> ref_count{1};
     std::vector<XblAchievement> items;
 };
 
@@ -2779,11 +2783,11 @@ struct XblMultiplayerSessionObject {
     std::string scid;
     std::string template_name;
     std::string session_name;
+    uint32_t visibility = 2;        // visible: the offline session is joinable
+    uint32_t join_restriction = 0;  // unknown: the shim does not decide one
+    uint32_t member_count = 0;
+    bool closed = false;
     bool joined = false;
-};
-
-struct XWinRTStringObject {
-    std::string text;
 };
 
 namespace {
@@ -2792,7 +2796,22 @@ std::mutex g_xbl_mutex;
 bool g_xbl_initialized = false;
 std::string g_xbl_scid;
 std::unordered_map<std::string, XblAchievement> g_xbl_achievements;
+std::unordered_set<std::string> g_xbl_tracked_statistics;
+bool g_xbl_presence_active = false;
+std::string g_xbl_presence_text;
 std::atomic<uint32_t> g_winrt_init_depth{0};
+
+// The value an offline statistic reads as. It is a function of the statistic's
+// name only, so it is the same on every run and two different statistics do not
+// collide; nothing is stored or sent anywhere.
+std::string OfflineStatisticValue(const std::string& name) {
+    uint64_t hash = 1469598103934665603ull;  // FNV-1a, 64-bit
+    for (unsigned char c : name) {
+        hash ^= c;
+        hash *= 1099511628211ull;
+    }
+    return std::to_string(hash % 1000000ull);
+}
 
 }  // namespace
 
@@ -2809,6 +2828,25 @@ void XblCleanup(void) {
     std::lock_guard<std::mutex> lock(g_xbl_mutex);
     g_xbl_initialized = false;
     g_xbl_achievements.clear();
+    g_xbl_tracked_statistics.clear();
+    g_xbl_presence_active = false;
+    g_xbl_presence_text.clear();
+}
+
+XGameResult XblGetScid(size_t bufferSize, char* buffer, size_t* bufferUsed) {
+    std::string scid;
+    {
+        std::lock_guard<std::mutex> lock(g_xbl_mutex);
+        scid = g_xbl_scid;
+    }
+    return CopyStringToBuffer(scid, bufferSize, buffer, bufferUsed);
+}
+
+XGameResult XblIsInitialized(bool* isInitialized) {
+    if (!isInitialized) return XGR_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_xbl_mutex);
+    *isInitialized = g_xbl_initialized;
+    return XGR_S_OK;
 }
 
 XGameResult XblContextCreateHandle(XUserHandle user, XblContextHandle* context) {
@@ -2862,6 +2900,83 @@ XGameResult XblProfileGetUserProfileResult(XAsyncBlock* async, XblUserProfile* p
     if (!async || !profile) return XGR_E_INVALIDARG;
     size_t used = 0;
     return CopyAsyncPayloadBytes(async, sizeof(*profile), profile, &used);
+}
+
+XGameResult XblProfileGetGamertagAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t /*xboxUserId*/,
+    XAsyncBlock* async) {
+    if (!xboxLiveContext || !async) return XGR_E_INVALIDARG;
+    return BeginAsyncOperation(async, [](XAsyncState* st) {
+        st->result_payload.assign({'B', 'l', 'a', 'c', 'k', 'w', 'a', 'l', 'l'});
+        CompleteHleAsync(st, XGR_S_OK, st->result_payload.size());
+    });
+}
+
+XGameResult XblProfileGetGamertagResult(
+    XAsyncBlock* async,
+    size_t bufferSize,
+    char* buffer,
+    size_t* bufferUsed) {
+    if (!async || !buffer) return XGR_E_INVALIDARG;
+    const XGameResult hr = XAsyncGetStatus(async, true);
+    if (hr != XGR_S_OK) return hr;
+    auto state = GetAsyncState(async);
+    if (!state) return XGR_E_FAIL;
+    const std::string gamertag(state->result_payload.begin(), state->result_payload.end());
+    const size_t required = gamertag.size() + 1;
+    if (bufferUsed) *bufferUsed = required;
+    if (bufferSize < required) return XGR_E_NOT_SUFFICIENT_BUFFER;
+    std::memcpy(buffer, gamertag.c_str(), required);
+    xgr::ReleaseHleAsyncResult(async);
+    return XGR_S_OK;
+}
+
+XGameResult XblPresenceSetPresenceAsync(
+    XblContextHandle xboxLiveContext,
+    bool isUserActive,
+    const char* customStatus,
+    XAsyncBlock* async) {
+    if (!xboxLiveContext || !async) return XGR_E_INVALIDARG;
+    const std::string status = customStatus ? customStatus : "";
+    return BeginAsyncOperation(async, [isUserActive, status](XAsyncState* st) {
+        {
+            std::lock_guard<std::mutex> lock(g_xbl_mutex);
+            g_xbl_presence_active = isUserActive;
+            g_xbl_presence_text = status;
+        }
+        CompleteHleAsync(st, XGR_S_OK, 0);
+    });
+}
+
+XGameResult XblPresenceGetPresenceAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    XAsyncBlock* async) {
+    if (!xboxLiveContext || !async) return XGR_E_INVALIDARG;
+    const uint64_t xuid = xboxUserId ? xboxUserId : xboxLiveContext->xuid;
+    return BeginAsyncOperation(async, [xuid](XAsyncState* st) {
+        XblPresenceRecord record{};
+        {
+            std::lock_guard<std::mutex> lock(g_xbl_mutex);
+            record.xboxUserId = xuid;
+            // Offline: the signed-in user is always present, and away when the
+            // title last said the user is not active.
+            record.presenceState = g_xbl_presence_active ? XblPresenceState_Online
+                                                         : XblPresenceState_Away;
+            std::snprintf(record.presenceText, sizeof(record.presenceText), "%s",
+                          g_xbl_presence_text.c_str());
+        }
+        st->result_payload.assign(reinterpret_cast<const uint8_t*>(&record),
+                                  reinterpret_cast<const uint8_t*>(&record) + sizeof(record));
+        CompleteHleAsync(st, XGR_S_OK, sizeof(record));
+    });
+}
+
+XGameResult XblPresenceGetPresenceResult(XAsyncBlock* async, XblPresenceRecord* record) {
+    if (!async || !record) return XGR_E_INVALIDARG;
+    size_t used = 0;
+    return CopyAsyncPayloadBytes(async, sizeof(*record), record, &used);
 }
 
 XGameResult XblAchievementsUpdateAchievementAsync(
@@ -2937,8 +3052,102 @@ XGameResult XblAchievementsResultGetAchievements(
     return XGR_S_OK;
 }
 
+XGameResult XblAchievementsResultDuplicateHandle(
+    XblAchievementsResultHandle resultHandle,
+    XblAchievementsResultHandle* duplicatedHandle) {
+    if (!resultHandle || !duplicatedHandle) return XGR_E_INVALIDARG;
+    resultHandle->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *duplicatedHandle = resultHandle;
+    return XGR_S_OK;
+}
+
 void XblAchievementsResultCloseHandle(XblAchievementsResultHandle resultHandle) {
-    delete resultHandle;
+    if (!resultHandle) return;
+    if (resultHandle->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete resultHandle;
+    }
+}
+
+XGameResult XblAchievementsGetAchievementAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t /*xboxUserId*/,
+    const char* achievementId,
+    XAsyncBlock* async) {
+    if (!xboxLiveContext || !achievementId || achievementId[0] == '\0' || !async) {
+        return XGR_E_INVALIDARG;
+    }
+    const std::string ach_id = achievementId;
+    return BeginAsyncOperation(async, [ach_id](XAsyncState* st) {
+        XblAchievement ach{};
+        {
+            std::lock_guard<std::mutex> lock(g_xbl_mutex);
+            const auto it = g_xbl_achievements.find(ach_id);
+            if (it != g_xbl_achievements.end()) {
+                ach = it->second;
+            } else {
+                // An achievement the title has not reported yet reads as not
+                // started rather than as a failure, so a probe of one id does
+                // not abort a boot that asks about the whole set afterwards.
+                std::snprintf(ach.id, sizeof(ach.id), "%s", ach_id.c_str());
+                std::snprintf(ach.name, sizeof(ach.name), "Achievement %s", ach_id.c_str());
+                ach.progressState = 2u;
+                ach.percentComplete = 0u;
+            }
+        }
+        st->result_payload.assign(reinterpret_cast<const uint8_t*>(&ach),
+                                  reinterpret_cast<const uint8_t*>(&ach) + sizeof(ach));
+        CompleteHleAsync(st, XGR_S_OK, sizeof(ach));
+    });
+}
+
+XGameResult XblAchievementsGetAchievementResult(
+    XAsyncBlock* async,
+    XblAchievement* achievement) {
+    if (!async || !achievement) return XGR_E_INVALIDARG;
+    size_t used = 0;
+    return CopyAsyncPayloadBytes(async, sizeof(*achievement), achievement, &used);
+}
+
+XGameResult XblUserStatisticsTrackStatisticsAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t /*xboxUserId*/,
+    const char* const* statisticNames,
+    size_t statisticCount) {
+    if (!xboxLiveContext || !statisticNames) return XGR_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_xbl_mutex);
+    for (size_t i = 0; i < statisticCount; ++i) {
+        if (!statisticNames[i] || statisticNames[i][0] == '\0') return XGR_E_INVALIDARG;
+        g_xbl_tracked_statistics.insert(statisticNames[i]);
+    }
+    return XGR_S_OK;
+}
+
+XGameResult XblUserStatisticsGetSingleUserStatisticAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t /*xboxUserId*/,
+    const char* statisticName,
+    XAsyncBlock* async) {
+    if (!xboxLiveContext || !statisticName || statisticName[0] == '\0' || !async) {
+        return XGR_E_INVALIDARG;
+    }
+    const std::string name = statisticName;
+    return BeginAsyncOperation(async, [name](XAsyncState* st) {
+        XblStatistic stat{};
+        std::snprintf(stat.name, sizeof(stat.name), "%s", name.c_str());
+        const std::string value = OfflineStatisticValue(name);
+        std::snprintf(stat.value, sizeof(stat.value), "%s", value.c_str());
+        st->result_payload.assign(reinterpret_cast<const uint8_t*>(&stat),
+                                  reinterpret_cast<const uint8_t*>(&stat) + sizeof(stat));
+        CompleteHleAsync(st, XGR_S_OK, sizeof(stat));
+    });
+}
+
+XGameResult XblUserStatisticsGetSingleUserStatisticResult(
+    XAsyncBlock* async,
+    XblStatistic* statistic) {
+    if (!async || !statistic) return XGR_E_INVALIDARG;
+    size_t used = 0;
+    return CopyAsyncPayloadBytes(async, sizeof(*statistic), statistic, &used);
 }
 
 XGameResult XblMultiplayerCreateSessionHandle(
@@ -2965,6 +3174,59 @@ XGameResult XblMultiplayerSessionJoin(
     bool /*joinWithActiveStatus*/) {
     if (!handle) return XGR_E_INVALIDARG;
     handle->joined = true;
+    // Offline: the local member is the only member of the session.
+    handle->member_count = 1u;
+    return XGR_S_OK;
+}
+
+XGameResult XblMultiplayerSessionLeave(XblMultiplayerSessionHandle handle) {
+    if (!handle) return XGR_E_INVALIDARG;
+    handle->joined = false;
+    handle->member_count = 0u;
+    return XGR_S_OK;
+}
+
+XGameResult XblMultiplayerSessionSetVisibility(
+    XblMultiplayerSessionHandle handle,
+    uint32_t visibility) {
+    if (!handle) return XGR_E_INVALIDARG;
+    handle->visibility = visibility;
+    return XGR_S_OK;
+}
+
+XGameResult XblMultiplayerSessionSetJoinRestriction(
+    XblMultiplayerSessionHandle handle,
+    uint32_t joinRestriction) {
+    if (!handle) return XGR_E_INVALIDARG;
+    handle->join_restriction = joinRestriction;
+    return XGR_S_OK;
+}
+
+XGameResult XblMultiplayerSessionSetClosed(
+    XblMultiplayerSessionHandle handle,
+    bool closed) {
+    if (!handle) return XGR_E_INVALIDARG;
+    handle->closed = closed;
+    return XGR_S_OK;
+}
+
+XGameResult XblMultiplayerSessionSetMemberCount(
+    XblMultiplayerSessionHandle handle,
+    uint32_t memberCount) {
+    if (!handle) return XGR_E_INVALIDARG;
+    handle->member_count = memberCount;
+    return XGR_S_OK;
+}
+
+XGameResult XblMultiplayerSessionGetState(
+    XblMultiplayerSessionHandle handle,
+    XblMultiplayerSessionState* state) {
+    if (!handle || !state) return XGR_E_INVALIDARG;
+    state->visibility = handle->visibility;
+    state->joinRestriction = handle->join_restriction;
+    state->memberCount = handle->member_count;
+    state->closed = handle->closed;
+    state->joined = handle->joined;
     return XGR_S_OK;
 }
 
@@ -2989,35 +3251,118 @@ XGameResult XWinRTCreateString(
     if (!outString) return XGR_E_POINTER;
     *outString = nullptr;
     if (!sourceString && length > 0) return XGR_E_INVALIDARG;
-    auto* s = new (std::nothrow) XWinRTStringObject();
-    if (!s) return XGR_E_OUTOFMEMORY;
-    if (sourceString && length > 0) {
-        s->text.assign(sourceString, length);
-    }
-    *outString = s;
-    return XGR_S_OK;
+    const std::string text = (sourceString && length > 0) ? std::string(sourceString, length)
+                                                          : std::string();
+    return blackwall::xwinrt::CreateString(text, outString);
+}
+
+XGameResult XWinRTCreateStringReference(
+    const char* sourceString,
+    uint32_t length,
+    XWinRTStringHandle* outString) {
+    // The shim copies: there is no stack HSTRING_HEADER to point into, and a
+    // handle that outlives the caller's buffer is the safer of the two.
+    return XWinRTCreateString(sourceString, length, outString);
 }
 
 void XWinRTDeleteString(XWinRTStringHandle str) {
-    delete str;
+    blackwall::xwinrt::DeleteString(str);
 }
 
 const char* XWinRTGetStringRawBuffer(XWinRTStringHandle str, uint32_t* outLength) {
-    if (!str) {
-        if (outLength) *outLength = 0;
-        return "";
+    const std::string& text = blackwall::xwinrt::TextOf(str);
+    if (outLength) *outLength = static_cast<uint32_t>(text.size());
+    return text.c_str();
+}
+
+XGameResult XWinRTDuplicateString(XWinRTStringHandle str, XWinRTStringHandle* outString) {
+    if (!str) return XGR_E_POINTER;
+    return blackwall::xwinrt::CreateString(str->text, outString);
+}
+
+XGameResult XWinRTCompareStringOrdinal(
+    XWinRTStringHandle left,
+    XWinRTStringHandle right,
+    bool ignoreCase,
+    int32_t* result) {
+    if (!result) return XGR_E_POINTER;
+    *result = 0;
+    const std::string& lhs = blackwall::xwinrt::TextOf(left);
+    const std::string& rhs = blackwall::xwinrt::TextOf(right);
+    const size_t count = std::min(lhs.size(), rhs.size());
+    for (size_t i = 0; i < count; ++i) {
+        unsigned char a = static_cast<unsigned char>(lhs[i]);
+        unsigned char b = static_cast<unsigned char>(rhs[i]);
+        if (ignoreCase) {
+            a = static_cast<unsigned char>(std::tolower(a));
+            b = static_cast<unsigned char>(std::tolower(b));
+        }
+        if (a != b) {
+            *result = (a < b) ? -1 : 1;
+            return XGR_S_OK;
+        }
     }
-    if (outLength) *outLength = static_cast<uint32_t>(str->text.size());
-    return str->text.c_str();
+    if (lhs.size() != rhs.size()) {
+        *result = (lhs.size() < rhs.size()) ? -1 : 1;
+    }
+    return XGR_S_OK;
+}
+
+bool XWinRTStringHasEmbeddedNull(XWinRTStringHandle str) {
+    const std::string& text = blackwall::xwinrt::TextOf(str);
+    return text.find('\0') != std::string::npos;
+}
+
+XGameResult XWinRTRegisterActivationFactory(
+    const XWinRTActivationFactoryRegistration* registration) {
+    if (!registration) return XGR_E_POINTER;
+    return blackwall::xwinrt::RegisterFactory(*registration);
+}
+
+XGameResult XWinRTUnregisterActivationFactory(const char* activatableClassId) {
+    if (!activatableClassId) return XGR_E_POINTER;
+    return blackwall::xwinrt::UnregisterFactory(activatableClassId);
+}
+
+uint32_t XWinRTGetActivationFactoryCount(void) {
+    return blackwall::xwinrt::FactoryCount();
+}
+
+XGameResult XWinRTGetActivationFactoryClassId(
+    uint32_t index,
+    size_t bufferSize,
+    char* buffer,
+    size_t* bufferUsed) {
+    std::string class_id;
+    if (!blackwall::xwinrt::FactoryClassId(index, &class_id)) {
+        if (bufferUsed) *bufferUsed = 0;
+        return XGR_E_NOTFOUND;
+    }
+    return CopyStringToBuffer(class_id, bufferSize, buffer, bufferUsed);
+}
+
+XGameResult XWinRTGetOfflineClassInfo(
+    const XWinRTIInspectable* instance,
+    XWinRTOfflineClassInfo* info) {
+    return blackwall::xwinrt::GetOfflineClassInfo(instance, info);
 }
 
 XGameResult XWinRTGetActivationFactory(
     const char* activatableClassId,
     const void* iid,
     void** outFactory) {
-    if (!activatableClassId || !iid || !outFactory) return XGR_E_INVALIDARG;
-    *outFactory = nullptr;
-    return static_cast<XGameResult>(0x80040111u);  // CLASS_E_CLASSNOTAVAILABLE (offline HLE)
+    if (!activatableClassId || !iid || !outFactory) return XGR_E_POINTER;
+    return blackwall::xwinrt::GetActivationFactory(
+        activatableClassId, static_cast<const XWinRTGuid*>(iid), outFactory);
+}
+
+XGameResult XWinRTRoGetActivationFactory(
+    XWinRTHString activatableClassId,
+    const XWinRTGuid* iid,
+    void** outFactory) {
+    if (!activatableClassId) return XGR_E_POINTER;
+    return blackwall::xwinrt::GetActivationFactory(
+        blackwall::xwinrt::TextOf(activatableClassId), iid, outFactory);
 }
 
 }  // extern "C"
