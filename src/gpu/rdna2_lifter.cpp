@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <optional>
@@ -21,6 +22,7 @@
 #endif
 
 #include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
 
@@ -5615,6 +5617,29 @@ Status LiftRdna2ToDxil(
 
 namespace {
 
+// F9: a lift that had to run is recorded in the run's pipeline book, so the
+// offline warm-up knows which modules a later boot would pay to lift. A run that
+// named no book writes nothing, and nothing about a title's bytes is written
+// anywhere else: the record names the lift, not what it read.
+void RecordLiftInBook(const LiftKey& key, uint64_t lifted_bytes) {
+    const std::string env_name(blackwall::gpu::kPipelineBookEnvVar);
+    const std::string directory =
+        blackwall::gpu::PipelineBookFromValue(std::getenv(env_name.c_str()));
+    if (directory.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (!std::filesystem::is_directory(directory, ec)) return;
+    blackwall::gpu::PipelineBookEntry entry;
+    entry.key = key.combined;
+    entry.kind = "shader";
+    entry.vs_digest = key.code_digest;
+    entry.shader_bytes = lifted_bytes;
+    blackwall::gpu::AppendPipelineBook(
+        (std::filesystem::path(directory) /
+         std::string(blackwall::gpu::kPipelineBookFileName)).string(),
+        entry);
+}
+
 // The container ABI a lift emits for.  It is part of the key's option digest, so
 // a change to what a lift writes retires every entry this build would no longer
 // produce instead of reading one it would not have written.
@@ -5902,6 +5927,7 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.writes;
     }
+    RecordLiftInBook(key, static_cast<uint64_t>(lifted.size()));
     out_dxbc = std::move(lifted);
     return Status::Ok();
 }
