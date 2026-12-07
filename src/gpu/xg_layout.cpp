@@ -240,6 +240,31 @@ bool CopyFromSubresource(const XG_RESOURCE_LAYOUT& layout, const void* resource_
 
 uint64_t BlockBytes() { return kBlockBytes; }
 
+uint32_t ElementTexels(uint32_t dxgi_format) { return IsBlockCompressed(dxgi_format) ? 4u : 1u; }
+
+bool ElementRowsTexelBox(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t first_row,
+                         uint32_t row_count, uint32_t dxgi_format, TexelBox* out) {
+    if (!out || layout.Planes != 1 || mip >= layout.MipLevels || mip >= kMaxMips) return false;
+    const XG_MIPLEVEL_LAYOUT& ml = layout.Plane[0].MipLayout[mip];
+    if (row_count == 0 || first_row >= ml.HeightElements) return false;
+    const uint32_t element_row = std::min<uint32_t>(row_count, ml.HeightElements - first_row);
+    // One element is a 4x4 block of a block-compressed format and one texel of
+    // any other format, so the same arithmetic covers both.
+    const uint32_t texels = ElementTexels(dxgi_format);
+    out->left = 0;
+    out->top = first_row * texels;
+    out->front = 0;
+    out->right = ml.WidthElements * texels;
+    out->bottom = (first_row + element_row) * texels;
+    out->back = 1;
+    // A mip whose width or height is not a multiple of the block size pads its
+    // last block row and column, and the padding is not part of the mip: a copy
+    // box that named it would be copying texels the resource does not have.
+    if (ml.ReservedWidth != 0 && out->right > ml.ReservedWidth) out->right = ml.ReservedWidth;
+    if (ml.ReservedHeight != 0 && out->bottom > ml.ReservedHeight) out->bottom = ml.ReservedHeight;
+    return out->right > out->left && out->bottom > out->top;
+}
+
 bool CopyRowsIntoSubresource(const XG_RESOURCE_LAYOUT& layout, void* resource_base, uint32_t mip,
                              uint32_t slice, uint32_t first_row, uint32_t row_count,
                              const void* src, uint32_t src_row_pitch) {

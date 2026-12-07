@@ -60,6 +60,34 @@ bool CopyRowsFromSubresource(const XG_RESOURCE_LAYOUT& layout, const void* resou
 // the units a tile mapping is counted in.
 uint64_t BlockBytes();
 
+// Texels one element of `dxgi_format` spans across and down: 4 for a
+// block-compressed format, whose elements are 4x4 blocks, and 1 for a format
+// whose elements are texels. A D3D12 copy box is stated in texels while a mip
+// layout counts its rows and columns in elements, so a box built from the layout
+// is scaled by this.
+uint32_t ElementTexels(uint32_t dxgi_format);
+
+// A box of a mip in texels, which is the unit D3D12 states a copy box in and the
+// unit a copy's destination offsets are in.
+struct TexelBox {
+    uint32_t left = 0;
+    uint32_t top = 0;
+    uint32_t front = 0;
+    uint32_t right = 0;
+    uint32_t bottom = 0;
+    uint32_t back = 1;
+};
+
+// The box `[first_row, first_row + row_count)` element rows of `mip` cover, in
+// texels. The rows are the layout's own elements, so for a block-compressed
+// format one row is a row of 4x4 blocks and the box it names is four texel rows
+// tall: a caller that passed an element row straight into a copy box would
+// upload a quarter of the rows the write names. The box stops at the mip's own
+// width and height, which is where the padded block row and column of a mip that
+// is not a multiple of the block size must not reach.
+bool ElementRowsTexelBox(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t first_row,
+                         uint32_t row_count, uint32_t dxgi_format, TexelBox* out);
+
 // One subresource a dirty byte range of a texture's memory touches, and the part
 // of it that lies inside the range.
 //

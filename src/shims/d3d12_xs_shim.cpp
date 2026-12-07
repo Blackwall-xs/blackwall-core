@@ -1210,17 +1210,27 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                 src.PlacedFootprint = fp;
                 // The box names the rows of the subresource the title wrote, so
                 // a write to the end of a slice cannot overwrite the rows above
-                // it with the console memory's older bytes.
-                const uint32_t width =
-                    u.tex->guest_memory->layout.Plane[0].MipLayout[d.mip].WidthElements;
+                // it with the console memory's older bytes. The layout counts a
+                // block-compressed texture in 4x4 blocks while a copy box is in
+                // texels, so the box comes from the layout's own element rows
+                // scaled to the texels they cover; an element row passed
+                // straight through would name a quarter of the rows the write
+                // does and land the copy four rows too high per row.
+                blackwall::gpu::xg::TexelBox texel_box;
+                if (!blackwall::gpu::xg::ElementRowsTexelBox(
+                        u.tex->guest_memory->layout, d.mip, d.first_row, d.row_count,
+                        static_cast<uint32_t>(u.desc.Format), &texel_box)) {
+                    continue;
+                }
                 D3D12_BOX box = {};
-                box.left = 0;
-                box.top = d.first_row;
-                box.front = 0;
-                box.right = width;
-                box.bottom = d.first_row + d.row_count;
-                box.back = 1;
-                list->CopyTextureRegion(&dst, 0, d.first_row, 0, &src, &box);
+                box.left = texel_box.left;
+                box.top = texel_box.top;
+                box.front = texel_box.front;
+                box.right = texel_box.right;
+                box.bottom = texel_box.bottom;
+                box.back = texel_box.back;
+                list->CopyTextureRegion(&dst, texel_box.left, texel_box.top, texel_box.front, &src,
+                                        &box);
             }
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
             if (state != D3D12_RESOURCE_STATE_COPY_DEST) list->ResourceBarrier(1, &b);
@@ -3946,6 +3956,17 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyUpdateTileMappings(
     const auto* range_counts = reinterpret_cast<const UINT*>(pRangeTileCounts);
     if (regions != 0 && (!starts || !sizes)) return static_cast<intptr_t>(E_INVALIDARG);
     if (ranges != 0 && !range_counts) return static_cast<intptr_t>(E_INVALIDARG);
+    if (regions == 0) {
+        // A mapping that names no region has nothing to map, and the host refuses
+        // a region count of zero: the call is answered here so it never reaches a
+        // debug layer that would store the refusal as an error.
+        g_tile_mapping_refusals.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] Queue::UpdateTileMappings refused: no region "
+                         "is named\n";
+        }
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
 
     // The plan is built from the title's own numbers and refused whole: a range
     // this code cannot follow would leave the bookkeeping saying one thing and
@@ -4066,21 +4087,46 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyUpdateTileMappings(
         return static_cast<intptr_t>(E_INVALIDARG);
     }
 
-    ID3D12Heap* host_heap = EnsureTilePoolHeap(heap);
-    // A mapping with no heap is the title taking a region's backing away, which
-    // the host accepts with a null heap.
-    const bool host_call = ranges == 0 || host_heap != nullptr;
+    // A mapping with no ranges is the title taking the backing away from every
+    // tile the regions name. A null heap with NumRanges == 0 is not a shape the
+    // host accepts - its debug layer reports the call as invalid and leaves the
+    // mapping alone - so the same unmap is stated the way the host does take it:
+    // one range of the NULL flag covering the tiles the regions name. Both the
+    // host's mapping and the bookkeeping then say the tiles are unbacked.
+    ID3D12Heap* host_heap = nullptr;
+    UINT host_ranges = ranges;
+    const D3D12_TILE_RANGE_FLAGS* host_flags = range_flags;
+    const UINT* host_starts = range_starts;
+    const UINT* host_counts = range_counts;
+    D3D12_TILE_RANGE_FLAGS unmap_flag = D3D12_TILE_RANGE_FLAG_NULL;
+    UINT unmap_count = 0;
+    bool host_call = true;
+    if (ranges == 0) {
+        // The unbacked tiles are the ones the regions resolve to, so a resource
+        // whose tiles this runner did not resolve cannot be unmapped this way.
+        if (!tracked || region_tiles == 0 || region_tiles > 0xFFFFFFFFull) {
+            host_call = false;
+        } else {
+            unmap_count = static_cast<UINT>(region_tiles);
+            host_ranges = 1;
+            host_flags = &unmap_flag;
+            host_starts = nullptr;
+            host_counts = &unmap_count;
+        }
+    } else {
+        host_heap = EnsureTilePoolHeap(heap);
+        host_call = host_heap != nullptr;
+    }
     if (host_call) {
-        std::vector<D3D12_TILED_RESOURCE_COORDINATE> host_starts(regions);
+        std::vector<D3D12_TILED_RESOURCE_COORDINATE> host_regions(regions);
         std::vector<D3D12_TILE_REGION_SIZE> host_sizes(regions);
         for (UINT i = 0; i < regions; ++i) {
-            host_starts[i] = starts[i];
+            host_regions[i] = starts[i];
             host_sizes[i] = sizes[i];
         }
         obj->pc_queue->UpdateTileMappings(
-            res->pc_res, regions, host_starts.empty() ? nullptr : host_starts.data(),
-            host_sizes.empty() ? nullptr : host_sizes.data(), ranges == 0 ? nullptr : host_heap,
-            ranges, range_flags, range_starts, range_counts,
+            res->pc_res, regions, host_regions.data(), host_sizes.data(), host_heap, host_ranges,
+            host_flags, host_starts, host_counts,
             static_cast<D3D12_TILE_MAPPING_FLAGS>(flags));
         g_tile_mappings.fetch_add(1, std::memory_order_relaxed);
         if (tracked && res->tiled) {
@@ -6948,6 +6994,12 @@ int32_t D3D12XboxReadBackTexture(uint64_t guest_va, uint32_t mip, uint32_t slice
     UINT64 row_bytes = 0;
     UINT64 total = 0;
     device->GetCopyableFootprints(&d, subresource, 1, 0, &fp, &num_rows, &row_bytes, &total);
+    // Both counts are in the layout's own elements, which are 4x4 blocks for a
+    // block-compressed texture and texels otherwise, so the copy below needs no
+    // scaling: the whole subresource is copied with no box and then retiled one
+    // element row at a time. `GuestLayoutMatchesHost` is what makes the host's
+    // block rows and the layout's the same count, so a block-compressed texture
+    // that reaches here is copied in full rather than a quarter of it.
     const uint32_t rows = std::min<uint32_t>(num_rows, mem.layout.Plane[0].MipLayout[mip].HeightElements);
     if (total == 0 || rows == 0) {
         device->Release();

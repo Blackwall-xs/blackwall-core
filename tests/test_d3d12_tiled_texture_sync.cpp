@@ -13,20 +13,30 @@
 // is the arithmetic both directions of the copy are built on. A tile region is
 // resolved against a resource's own tiling, so a region naming a tile the
 // resource does not have is refused instead of becoming a mapping of somebody
-// else's tiles.
+// else's tiles. A block-compressed layout counts its rows and columns in 4x4
+// blocks while a copy box counts texels, so the box a run of element rows covers
+// is checked there too, including the mip whose size is not a multiple of four.
 //
 // The second part is live on a WARP device through the guest COM path a title
-// uses. A 4 KB-swizzled texture is filled in the console's layout, the CPU's
-// writes are detiled into the host texture before a submission, a compute
-// dispatch samples it and its output is read back and checked texel by texel,
-// and the host texture is then read back into the console's layout and checked
-// again. A second dispatch writes the texture as a UAV and the same readback
-// carries those bytes back, which is the direction the host's page watch cannot
-// report. A run with the detile switched off proves the copy is what puts the
-// console's bytes in front of the shader. A reserved resource is created, its
-// tiles mapped from a tile pool, an out-of-range mapping and a tile copy from a
-// buffer that is too small are refused, and what the debug layer stored is
-// drained from ID3D12InfoQueue and asserted empty.
+// uses; `BLACKWALL_PREFER_WARP=0` runs the same half on the discrete adapter.
+// A 4 KB-swizzled texture is filled in the console's layout, the CPU's writes are
+// detiled into the host texture before a submission, a compute dispatch samples
+// it and its output is read back and checked texel by texel, and the host texture
+// is then read back into the console's layout and checked again. A second
+// dispatch writes the texture as a UAV and the same readback carries those bytes
+// back, which is the direction the host's page watch cannot report. A run with
+// the detile switched off proves the copy is what puts the console's bytes in
+// front of the shader. A block-compressed (BC4) texture is detiled and sampled
+// over every one of its texels and then read back byte for byte, which is what
+// the box in texels is there for: in element units the copy would reach one
+// block row in four. A reserved resource is created, its tiles mapped from a tile
+// pool, a second mapping of the same resource and a second reserved resource are
+// driven, a mapping with no ranges unmaps a resource, an out-of-range mapping and
+// a tile copy from a buffer that is too small are refused, a reserved buffer's
+// tile copy is executed, and what the debug layer stored is drained from
+// ID3D12InfoQueue and asserted empty. The one lifetime constraint that reproduces
+// is the release of a heap or a reserved resource that served a mapping, so those
+// are left to the process's exit.
 //
 // The dispatched programs are SM 5.1 DXBC (compiled here with D3DCompile), so
 // dxil.dll has nothing to check for them. The DXIL half of the criterion is the
@@ -79,6 +89,9 @@ namespace {
     } while (0)
 
 constexpr uint32_t kRgba8 = 28;
+// DXGI_FORMAT_BC4_UNORM: the block-compressed format whose whole content is one
+// channel, so a texel's value is the endpoint byte its block carries.
+constexpr uint32_t kBC4Unorm = 80;
 
 XG_TEXTURE2D_DESC Desc(uint32_t w, uint32_t h, uint32_t mips, uint32_t array = 1) {
     XG_TEXTURE2D_DESC d{};
@@ -345,6 +358,96 @@ int TestTileRegions() {
 }
 
 // ---------------------------------------------------------------------------
+// A block-compressed layout counts blocks, a copy box counts texels
+// ---------------------------------------------------------------------------
+int TestBlockCompressedBoxes() {
+    XG_TEXTURE2D_DESC bc_desc = Desc(32, 32, 1);
+    bc_desc.Format = kBC4Unorm;
+    auto bc = std::make_unique<XG_RESOURCE_LAYOUT>();
+    xg::ComputeTexture2DLayout(bc_desc, bc.get());
+    SX_CHECK(xg::IsAddressable(*bc));
+
+    // One element of a block-compressed format is a 4x4 block of texels; one
+    // element of any other format is one texel.
+    SX_CHECK_EQ(xg::ElementTexels(kBC4Unorm), 4u);
+    SX_CHECK_EQ(xg::ElementTexels(kRgba8), 1u);
+
+    const XG_MIPLEVEL_LAYOUT& ml = bc->Plane[0].MipLayout[0];
+    SX_CHECK_EQ(ml.WidthElements, 8u);
+    SX_CHECK_EQ(ml.HeightElements, 8u);
+    SX_CHECK_EQ(ml.ReservedWidth, 32u);
+    SX_CHECK_EQ(ml.ReservedHeight, 32u);
+
+    // The whole subresource: 8 element rows are 32 texel rows, and 8 element
+    // columns are 32 texel columns. This is the box the detile of a full write
+    // carries, and the one a copy box in element units gets wrong by four.
+    xg::TexelBox box;
+    SX_CHECK(xg::ElementRowsTexelBox(*bc, 0, 0, ml.HeightElements, kBC4Unorm, &box));
+    SX_CHECK_EQ(box.left, 0u);
+    SX_CHECK_EQ(box.top, 0u);
+    SX_CHECK_EQ(box.right, 32u);
+    SX_CHECK_EQ(box.bottom, 32u);
+    SX_CHECK_EQ(box.back, 1u);
+
+    // The negative control for the box: the rows the layout counts are not the
+    // rows a copy box names, so an element row statement would cover a quarter of
+    // the texel rows a write to the whole subresource reaches.
+    SX_CHECK_EQ(box.bottom, ml.HeightElements * xg::ElementTexels(kBC4Unorm));
+    SX_CHECK(box.bottom != ml.HeightElements);
+
+    // A run of element rows in the middle of the subresource keeps its place in
+    // texels: element rows 4 and 5 are texel rows 16 to 24.
+    SX_CHECK(xg::ElementRowsTexelBox(*bc, 0, 4, 2, kBC4Unorm, &box));
+    SX_CHECK_EQ(box.top, 16u);
+    SX_CHECK_EQ(box.bottom, 24u);
+    SX_CHECK_EQ(box.right, 32u);
+
+    // A mip that is not a multiple of the block size pads its last block row and
+    // column, and the box stops at the texels the mip has rather than at the
+    // padding: 30x20 texels are 8x5 blocks, and the box is 30x20 texels.
+    XG_TEXTURE2D_DESC odd_desc = Desc(30, 20, 1);
+    odd_desc.Format = kBC4Unorm;
+    auto odd = std::make_unique<XG_RESOURCE_LAYOUT>();
+    xg::ComputeTexture2DLayout(odd_desc, odd.get());
+    const XG_MIPLEVEL_LAYOUT& odd_ml = odd->Plane[0].MipLayout[0];
+    SX_CHECK_EQ(odd_ml.WidthElements, 8u);
+    SX_CHECK_EQ(odd_ml.HeightElements, 5u);
+    SX_CHECK(xg::ElementRowsTexelBox(*odd, 0, 0, odd_ml.HeightElements, kBC4Unorm, &box));
+    SX_CHECK_EQ(box.right, 30u);
+    SX_CHECK_EQ(box.bottom, 20u);
+    SX_CHECK(xg::ElementRowsTexelBox(*odd, 0, 4, 1, kBC4Unorm, &box));
+    SX_CHECK_EQ(box.top, 16u);
+    SX_CHECK_EQ(box.bottom, 20u);
+
+    // A format whose elements are texels keeps the box it always had.
+    auto rgba = std::make_unique<XG_RESOURCE_LAYOUT>();
+    xg::ComputeTexture2DLayout(Desc(32, 64, 1), rgba.get());
+    SX_CHECK(xg::ElementRowsTexelBox(*rgba, 0, 32, 32, kRgba8, &box));
+    SX_CHECK_EQ(box.top, 32u);
+    SX_CHECK_EQ(box.bottom, 64u);
+    SX_CHECK_EQ(box.right, 32u);
+
+    // A box of no rows, and one that starts past the subresource, name nothing.
+    SX_CHECK(!xg::ElementRowsTexelBox(*bc, 0, 0, 0, kBC4Unorm, &box));
+    SX_CHECK(!xg::ElementRowsTexelBox(*bc, 0, ml.HeightElements, 1, kBC4Unorm, &box));
+
+    // The rows themselves are the layout's own elements, so a block-compressed
+    // subresource round-trips through its element rows: 8 rows of 8 blocks of 8
+    // bytes are the whole of a 32x32 BC4 texture.
+    const uint32_t pitch = ml.WidthElements * 8;
+    std::vector<uint8_t> linear(static_cast<size_t>(pitch) * ml.HeightElements);
+    for (size_t i = 0; i < linear.size(); ++i) linear[i] = static_cast<uint8_t>(i * 7 + 1);
+    std::vector<uint8_t> console(static_cast<size_t>(bc->SizeBytes), 0);
+    SX_CHECK(xg::CopyRowsIntoSubresource(*bc, console.data(), 0, 0, 0, ml.HeightElements,
+                                         linear.data(), pitch));
+    std::vector<uint8_t> round_trip(linear.size(), 0);
+    SX_CHECK(xg::CopyRowsFromSubresource(*bc, console.data(), 0, 0, 0, ml.HeightElements,
+                                         round_trip.data(), pitch));
+    SX_CHECK(round_trip == linear);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // The DXIL half of the shader criterion
 // ---------------------------------------------------------------------------
 // The dispatch the live half runs is DXBC, which the driver compiles itself, so
@@ -412,6 +515,7 @@ constexpr int kGuestDevCreateCommittedResource = 27;
 constexpr int kGuestDevCreateHeap = 28;
 constexpr int kGuestDevCreateReservedResource = 30;
 constexpr int kGuestDevCreateFence = 36;
+constexpr int kGuestDevGetDeviceRemovedReason = 37;
 constexpr int kGuestQueueUpdateTileMappings = 8;
 constexpr int kGuestQueueCopyTileMappings = 9;
 constexpr int kQueueExecuteCommandLists = 10;
@@ -510,7 +614,8 @@ void* CreateUploadBuffer(void* guest_device, uint32_t bytes) {
 // address the title fills is the console's own layout, which is what the runner
 // keeps a write-watched copy of.
 void* CreateGuestTexture(void* guest_device, uint32_t width, uint32_t height, uint32_t state,
-                         uint64_t* out_va) {
+                         uint64_t* out_va, uint32_t format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                         uint32_t flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC desc{};
@@ -519,10 +624,10 @@ void* CreateGuestTexture(void* guest_device, uint32_t width, uint32_t height, ui
     desc.Height = height;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = static_cast<DXGI_FORMAT>(format);
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(flags);
     void* resource = nullptr;
     if (CallGuest(guest_device, kGuestDevCreateCommittedResource, &heap,
                   uintptr_t{D3D12_HEAP_FLAG_NONE}, &desc, uintptr_t{state},
@@ -707,7 +812,8 @@ bool ResetList(Live& live) {
 
 // Records one dispatch of `pso` over the texture the table names, then closes the
 // list.
-bool RecordDispatch(Live& live, void* pso, void* heap, uint64_t table_gpu, uint64_t out_va) {
+bool RecordDispatch(Live& live, void* pso, void* heap, uint64_t table_gpu, uint64_t out_va,
+                    uint32_t groups_x = kGroupsX, uint32_t groups_y = kGroupsY) {
     int step = 0;
     auto failed = [&step](const char* what) {
         std::cerr << "[test_d3d12_tiled_texture_sync] recording the dispatch failed at step "
@@ -745,7 +851,7 @@ bool RecordDispatch(Live& live, void* pso, void* heap, uint64_t table_gpu, uint6
         return false;
     }
     ++step;
-    if (CallGuest(live.list, kListDispatch, uintptr_t{kGroupsX}, uintptr_t{kGroupsY},
+    if (CallGuest(live.list, kListDispatch, uintptr_t{groups_x}, uintptr_t{groups_y},
                   uintptr_t{1}) != 0) {
         failed("Dispatch");
         return false;
@@ -1101,21 +1207,218 @@ int TestLiveTextureSync() {
 }
 
 // ---------------------------------------------------------------------------
+// The live half: a block-compressed texture's detile and readback
+// ---------------------------------------------------------------------------
+// The console layout counts a block-compressed texture in 4x4 blocks while a
+// copy box and a copy's destination offsets are in texels, so this is the one
+// upload whose units can disagree. BC4 is the block-compressed format whose whole
+// content is one channel: a block is its two endpoint bytes and 16 three-bit
+// indices, so a block whose indices all name the first endpoint holds that byte in
+// all 16 of its texels. Every texel of all 32 rows is sampled and checked against
+// the block it sits in, which is what a box in element units cannot pass - it
+// would copy one row of blocks in four and leave the other 24 texel rows of the
+// host texture as they were created - and the same subresource is then read back
+// and compared byte for byte with the console's memory.
+constexpr uint32_t kBcTexels = 32;
+constexpr uint32_t kBcBlockBytes = 8;
+constexpr uint32_t kBcGroups = 4;  // 32 texels over 8x8 threads
+constexpr uint32_t kBcOutBytes = kBcTexels * kBcTexels * 4;  // the dispatch writes 32x32 words
+
+uint8_t BcBlockEndpoint(uint32_t block_x, uint32_t block_y) {
+    return static_cast<uint8_t>(8 + (block_y * 8 + block_x) * 3);
+}
+
+// The console memory of a BC4 texture, one element row of blocks at a time.
+bool FillBlockCompressedMemory(uint64_t va, const XG_RESOURCE_LAYOUT& layout,
+                               std::vector<uint8_t>* out_rows) {
+    const XG_MIPLEVEL_LAYOUT& ml = layout.Plane[0].MipLayout[0];
+    const uint32_t pitch = ml.WidthElements * kBcBlockBytes;
+    std::vector<uint8_t>& rows = *out_rows;
+    rows.assign(static_cast<size_t>(pitch) * ml.HeightElements, 0);
+    for (uint32_t by = 0; by < ml.HeightElements; ++by) {
+        for (uint32_t bx = 0; bx < ml.WidthElements; ++bx) {
+            uint8_t* block = rows.data() + static_cast<size_t>(by) * pitch + bx * kBcBlockBytes;
+            block[0] = BcBlockEndpoint(bx, by);
+            block[1] = block[0];
+            // Bytes 2..7 are the index table and stay zero: every one of the 16
+            // texels of the block names the first endpoint.
+        }
+    }
+    return xg::CopyRowsIntoSubresource(layout, reinterpret_cast<void*>(va), 0, 0, 0,
+                                       ml.HeightElements, rows.data(), pitch);
+}
+
+// The sampling program for a BC4 texture: one texel per thread, its value as the
+// byte the console's memory holds for it.
+const char* kBlockSampleSource = R"(
+    Texture2D<float> Src : register(t0);
+    RWByteAddressBuffer Out : register(u0);
+    [numthreads(8, 8, 1)]
+    void main(uint3 tid : SV_DispatchThreadID) {
+        float c = Src.Load(int3(tid.xy, 0));
+        Out.Store((tid.y * 32u + tid.x) * 4u, (uint)(c * 255.0f + 0.5f));
+    }
+)";
+
+int TestLiveBlockCompressed() {
+    Live live;
+    SX_REQUIRE(CreateLive(live));
+    XG_TEXTURE2D_DESC bc_desc = Desc(kBcTexels, kBcTexels, 1);
+    bc_desc.Format = kBC4Unorm;
+    xg::ComputeTexture2DLayout(bc_desc, &live.layout);
+    SX_CHECK(xg::IsAddressable(live.layout));
+    const XG_MIPLEVEL_LAYOUT& ml = live.layout.Plane[0].MipLayout[0];
+    SX_CHECK_EQ(ml.WidthElements, 8u);
+    SX_CHECK_EQ(ml.HeightElements, 8u);
+    SX_CHECK_EQ(ml.ReservedWidth, kBcTexels);
+    SX_CHECK_EQ(ml.ReservedHeight, kBcTexels);
+
+    uint64_t tex_va = 0;
+    void* tex = CreateGuestTexture(live.guest_device, kBcTexels, kBcTexels,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &tex_va,
+                                   kBC4Unorm, /*flags=*/0);
+    SX_REQUIRE(tex != nullptr);
+    SX_CHECK(tex_va != 0);
+    // A block-compressed texture does get console memory: the host's block rows
+    // are the layout's element rows, so the copy into it is a detile and not a
+    // refusal.
+    D3D12XBOX_TILED_TEXTURE_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&before), 0);
+    SX_CHECK_EQ(before.GuestTextures, uint64_t{1});
+
+    void* pso = nullptr;
+    SX_REQUIRE(CreatePipeline(live, kBlockSampleSource, &pso));
+
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = kViewDescriptors;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* view_heap = nullptr;
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateDescriptorHeap, &heap_desc,
+                         static_cast<void*>(nullptr), &view_heap) == 0);
+    SX_REQUIRE(view_heap != nullptr);
+    const uint32_t increment = static_cast<uint32_t>(CallGuest(
+        live.guest_device, kGuestDevGetDescriptorHandleIncrementSize,
+        uintptr_t{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV}, uintptr_t{0}, uintptr_t{0}));
+    SX_CHECK(increment >= 32u);
+    const uint64_t cpu_table =
+        static_cast<uint64_t>(CallGuest(view_heap, 9, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    const uint64_t gpu_table =
+        static_cast<uint64_t>(CallGuest(view_heap, 10, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    SX_CHECK(cpu_table != 0);
+    SX_CHECK(gpu_table != 0);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_BC4_UNORM;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MostDetailedMip = 0;
+    srv.Texture2D.MipLevels = 1;
+    srv.Texture2D.PlaneSlice = 0;
+    srv.Texture2D.ResourceMinLODClamp = 0.0f;
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateShaderResourceView, tex, &srv,
+                         uintptr_t{cpu_table + kSrvIndex * increment}) == 0);
+    // The table's second entry stays a valid view: the dispatch only reads the
+    // texture and writes the output buffer through its root UAV, so the buffer is
+    // what the unused entry names, as a typed buffer view of the same words.
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.NumElements = kOutBytes / 4;
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateUnorderedAccessView, live.output,
+                         static_cast<void*>(nullptr), &uav,
+                         uintptr_t{cpu_table + kUavIndex * increment}) == 0);
+
+    const uint64_t out_va = static_cast<uint64_t>(CallGuest(live.output, kGuestResGetGpuVa,
+                                                            uintptr_t{0}, uintptr_t{0},
+                                                            uintptr_t{0}));
+    SX_REQUIRE(out_va != 0);
+
+    std::vector<uint8_t> console_rows;
+    SX_REQUIRE(FillBlockCompressedMemory(tex_va, live.layout, &console_rows));
+    SX_CHECK_EQ(D3D12XboxAdvanceFrameBoundary(), 0);
+    SX_REQUIRE(RecordDispatch(live, pso, view_heap, gpu_table, out_va, kBcGroups, kBcGroups));
+    SX_REQUIRE(SubmitAndWait(live));
+
+    D3D12XBOX_TILED_TEXTURE_STATS after{};
+    SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&after), 0);
+    SX_CHECK_EQ(after.UploadedSubresources, before.UploadedSubresources + uint64_t{1});
+    SX_CHECK_EQ(after.UploadedRows, before.UploadedRows + uint64_t{ml.HeightElements});
+    SX_CHECK_EQ(after.UploadedTiles, before.UploadedTiles + uint64_t{1});
+
+    // Every texel of the texture, not one block row of it: the 32 texel rows are
+    // the 8 element rows the layout counts, and the copy box has to name them in
+    // texels for the shader to see them.
+    std::vector<uint32_t> sampled(kBcTexels * kBcTexels, 0);
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(out_va, 0, kBcOutBytes, sampled.data()), 0);
+    for (uint32_t y = 0; y < kBcTexels; ++y) {
+        for (uint32_t x = 0; x < kBcTexels; ++x) {
+            const uint32_t expected = BcBlockEndpoint(x / 4, y / 4);
+            const uint32_t got = sampled[static_cast<size_t>(y) * kBcTexels + x];
+            if (got != expected) {
+                std::cerr << "[test_d3d12_tiled_texture_sync] block texel (" << x << "," << y
+                          << ") sampled 0x" << std::hex << got << ", the console's memory "
+                          << "holds 0x" << expected << std::dec << "\n";
+                return 1;
+            }
+        }
+    }
+
+    // The other direction on the same texture: the host's block rows are retiled
+    // into the console's memory, which is the whole subresource and not a quarter
+    // of it.
+    {
+        const uint32_t pitch = ml.WidthElements * kBcBlockBytes;
+        std::vector<uint8_t> rows(static_cast<size_t>(pitch) * ml.HeightElements, 0);
+        SX_CHECK_EQ(D3D12XboxReadBackTexture(tex_va, 0, 0, rows.data(), pitch), 0);
+        SX_CHECK(rows == console_rows);
+        D3D12XBOX_TILED_TEXTURE_STATS after_read{};
+        SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&after_read), 0);
+        SX_CHECK_EQ(after_read.TextureReadBacks, before.TextureReadBacks + uint64_t{1});
+    }
+
+    CallGuest(pso, kGuestRelease);
+    CallGuest(view_heap, kGuestRelease);
+    CallGuest(tex, kGuestRelease);
+
+    const DebugMessages debug = CountDebugMessages(live.handle);
+    if (!debug.available) {
+        std::cout << "[test_d3d12_tiled_texture_sync] no debug layer on this host, nothing "
+                     "drained from ID3D12InfoQueue\n";
+    } else {
+        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
+        SX_CHECK_EQ(debug.errors, uint32_t{0});
+        std::cout << "[test_d3d12_tiled_texture_sync] the block-compressed texture detiled, "
+                     "sampled and read back with no corruption and no error\n";
+    }
+    DestroyLive(live);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // The live half: reserved resources and their tile mappings
 // ---------------------------------------------------------------------------
-// The mappings and the copies are driven on a reserved buffer. A reserved
-// texture's mapping is the same bookkeeping and the same call, but the software
-// adapter the harness runs on stops taking new objects once a reserved texture's
-// tiles are mapped and faults on the tile copy that follows, so a texture's copy
-// is not something this test can submit here. The console's own tiling of a
-// texture is covered above, and the mapping state machine below is the one both
-// kinds of resource go through.
+// The mappings and the copies are driven on reserved buffers. A reserved
+// texture's mapping is the same bookkeeping and the same call, but executing a
+// tile copy into one removes the device (reproduced on WARP and on a discrete
+// Radeon RX 6750 XT), so a texture's tile copy is not something this test can
+// submit; the console's own tiling of a texture is covered above, and the mapping
+// state machine below is the one both kinds of resource go through. A reserved
+// buffer's tile copy does run, and the device's removal reason after the
+// submission is asserted to say so. The two shapes that were reported as faults
+// and are not - a second mapping of one resource and a second reserved resource -
+// are driven here too, and the only lifetime constraint that reproduces is the
+// release of a heap or a resource that served a mapping, so both pools and both
+// resources are left to the process's exit.
 int TestLiveTiledResources() {
     Live live;
     SX_REQUIRE(CreateLive(live));
 
     const uint64_t kTileBytes = 65536;
     const uint32_t kPoolTiles = 4;
+    // One tile past the resource's own, so a second mapping of the same resource
+    // can name a pool tile the first mapping did not.
+    const uint32_t kPoolSpareTiles = 1;
     // The tile source is created before any mapping: a host that refuses new
     // objects after one would otherwise be untestable for the wrong reason.
     // A tile copy reads its source from a buffer, and the copy is the only access
@@ -1128,7 +1431,7 @@ int TestLiveTiledResources() {
 
     D3D12_HEAP_DESC heap_desc{};
     heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap_desc.SizeInBytes = kTileBytes * kPoolTiles;
+    heap_desc.SizeInBytes = kTileBytes * (kPoolTiles + kPoolSpareTiles);
     heap_desc.Alignment = 0;
     heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
     void* pool = nullptr;
@@ -1205,6 +1508,69 @@ int TestLiveTiledResources() {
         SX_CHECK_EQ(refused.TilesMapped, after_map.TilesMapped);
     }
 
+    // A second mapping of the same resource, to a tile of the pool the first
+    // mapping did not use: the resource's tile 0 is backed again from the pool's
+    // spare tile. The host takes a second mapping of one resource, and so does the
+    // bookkeeping.
+    {
+        D3D12_TILE_REGION_SIZE single = size;
+        single.NumTiles = 1;
+        UINT spare_start = kPoolTiles;
+        UINT count = 1;
+        SX_CHECK_EQ(CallGuest(live.queue, kGuestQueueUpdateTileMappings, reserved, uintptr_t{1},
+                              &start, &single, pool, uintptr_t{1}, &range_flags, &spare_start,
+                              &count, uintptr_t{D3D12_TILE_MAPPING_FLAG_NONE}),
+                    0);
+        D3D12XBOX_TILED_TEXTURE_STATS remapped{};
+        SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&remapped), 0);
+        SX_CHECK_EQ(remapped.TileMappings, after_map.TileMappings + uint64_t{1});
+        SX_CHECK_EQ(remapped.TilesMapped, uint64_t{kPoolTiles} + uint64_t{1});
+        // The two refusals above are still the only ones.
+        SX_CHECK_EQ(remapped.TileMappingRefusals, before.TileMappingRefusals + uint64_t{2});
+    }
+
+    // A second reserved resource, created and mapped from a pool of its own.
+    {
+        D3D12_HEAP_DESC second_pool_desc = heap_desc;
+        second_pool_desc.SizeInBytes = kTileBytes;
+        void* second_pool = nullptr;
+        SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateHeap, &second_pool_desc,
+                             uintptr_t{0}, &second_pool) == 0);
+        SX_REQUIRE(second_pool != nullptr);
+        D3D12_RESOURCE_DESC second_desc = res_desc;
+        second_desc.Width = kTileBytes;
+        void* second_reserved = nullptr;
+        SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateReservedResource, &second_desc,
+                             uintptr_t{D3D12_RESOURCE_STATE_COPY_DEST},
+                             static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                             &second_reserved) == 0);
+        SX_REQUIRE(second_reserved != nullptr);
+        D3D12_TILED_RESOURCE_COORDINATE second_start{};
+        D3D12_TILE_REGION_SIZE second_size{};
+        second_size.NumTiles = 1;
+        second_size.Width = 1;
+        second_size.Height = 1;
+        second_size.Depth = 1;
+        UINT second_range_start = 0;
+        UINT second_range_count = 1;
+        SX_CHECK_EQ(CallGuest(live.queue, kGuestQueueUpdateTileMappings, second_reserved,
+                              uintptr_t{1}, &second_start, &second_size, second_pool, uintptr_t{1},
+                              &range_flags, &second_range_start, &second_range_count,
+                              uintptr_t{D3D12_TILE_MAPPING_FLAG_NONE}),
+                    0);
+        D3D12XBOX_TILED_TEXTURE_STATS second{};
+        SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&second), 0);
+        SX_CHECK_EQ(second.ReservedResources, uint64_t{2});
+        SX_CHECK_EQ(second.TilesMapped, uint64_t{kPoolTiles} + uint64_t{2});
+        SX_CHECK_EQ(second.TileMappingRefusals, before.TileMappingRefusals + uint64_t{2});
+        // Both pools and the resources they back are left to the process's exit:
+        // releasing a heap or a reserved resource that served a mapping fail-fasts
+        // inside the debug layer (exception 0x87d, reproduced on WARP and on a
+        // discrete Radeon RX 6750 XT, and with no runner code in the process), so a
+        // release here would be a crash in the driver and not a result. It is the
+        // one lifetime constraint of the shapes this function drives.
+    }
+
     // A tile copy from a buffer that is a tile short is refused; a copy from a
     // buffer that holds the tiles the region names runs and is submitted.
     {
@@ -1218,25 +1584,69 @@ int TestLiveTiledResources() {
         SX_CHECK_EQ(refused.TileCopyRefusals, before.TileCopyRefusals + uint64_t{1});
         CallGuest(short_buffer, kGuestRelease);
     }
-    // The copy that does fit is recorded and accepted. It is not submitted: on the
-    // software adapter this harness runs on, executing a tile copy faults inside
-    // the driver, so what is asserted here is the runner-side translation and the
-    // bounds check and not the driver executing the copy.
-    SX_REQUIRE(!live.recorded || ResetList(live));
-    SX_CHECK_EQ(CallGuest(live.list, kListCopyTiles, reserved, &start, &size, source, uintptr_t{0},
-                          uintptr_t{D3D12_TILE_COPY_FLAG_NONE}),
-                0);
-    SX_REQUIRE(CallGuest(live.list, kListClose) == 0);
-    live.recorded = true;
-    D3D12XBOX_TILED_TEXTURE_STATS copied{};
-    SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&copied), 0);
-    SX_CHECK_EQ(copied.TileCopies, before.TileCopies + uint64_t{1});
-    SX_CHECK_EQ(copied.TilesMapped, uint64_t{kPoolTiles});
+    // The copy that does fit is recorded and submitted. A reserved buffer's tile
+    // copy runs (reproduced clean on WARP and on a discrete Radeon RX 6750 XT), so
+    // what is asserted here is the runner-side translation, the bounds check and
+    // the driver executing the copy: the device's own removal reason after the
+    // submission is what says the copy was taken.
+    {
+        SX_REQUIRE(!live.recorded || ResetList(live));
+        SX_CHECK_EQ(CallGuest(live.list, kListCopyTiles, reserved, &start, &size, source,
+                              uintptr_t{0}, uintptr_t{D3D12_TILE_COPY_FLAG_NONE}),
+                    0);
+        SX_REQUIRE(CallGuest(live.list, kListClose) == 0);
+        live.recorded = true;
+        D3D12XBOX_TILED_TEXTURE_STATS copied{};
+        SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&copied), 0);
+        SX_CHECK_EQ(copied.TileCopies, before.TileCopies + uint64_t{1});
+        SX_REQUIRE(SubmitAndWait(live));
+        SX_CHECK_EQ(CallGuest(live.guest_device, kGuestDevGetDeviceRemovedReason, uintptr_t{0},
+                              uintptr_t{0}, uintptr_t{0}),
+                    intptr_t{0});
+        std::cout << "[test_d3d12_tiled_texture_sync] the reserved buffer's tile copy ran and the "
+                     "device was not removed\n";
+    }
 
-    // The tile pool and the resource it backs are left to the process's exit. The
-    // software adapter this harness runs on faults while releasing a pool that has
-    // served a mapping, so releasing them here would be a crash in the driver and
-    // not a result. Everything the run needed from them has been asserted above.
+    // A mapping with no ranges is the title taking the backing away from every tile
+    // the regions name. The host's debug layer does not take a null heap with no
+    // ranges, so the runner states the same unmap as one range of the NULL flag;
+    // the mapping and the bookkeeping then agree, and the debug layer stores
+    // nothing for the call.
+    {
+        D3D12XBOX_TILED_TEXTURE_STATS before_unmap{};
+        SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&before_unmap), 0);
+        SX_CHECK_EQ(CallGuest(live.queue, kGuestQueueUpdateTileMappings, reserved, uintptr_t{1},
+                              &start, &size, static_cast<void*>(nullptr), uintptr_t{0},
+                              static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                              static_cast<void*>(nullptr),
+                              uintptr_t{D3D12_TILE_MAPPING_FLAG_NONE}),
+                    0);
+        D3D12XBOX_TILED_TEXTURE_STATS unmapped{};
+        SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&unmapped), 0);
+        SX_CHECK_EQ(unmapped.TileMappings, before_unmap.TileMappings + uint64_t{1});
+        SX_CHECK_EQ(unmapped.TilesUnmapped, before_unmap.TilesUnmapped + uint64_t{kPoolTiles});
+        SX_CHECK_EQ(unmapped.TilesMapped, before_unmap.TilesMapped);
+        SX_CHECK_EQ(unmapped.TileMappingRefusals, before_unmap.TileMappingRefusals);
+        const DebugMessages after_unmap = CountDebugMessages(live.handle);
+        if (after_unmap.available) {
+            SX_CHECK_EQ(after_unmap.errors, uint32_t{0});
+            SX_CHECK_EQ(after_unmap.corruptions, uint32_t{0});
+            std::cout << "[test_d3d12_tiled_texture_sync] a mapping with no ranges unmapped the "
+                         "resource with no error from the debug layer\n";
+        }
+        // The resource is backed again, so the host's mapping and the bookkeeping
+        // still move together after an unmap.
+        SX_CHECK_EQ(CallGuest(live.queue, kGuestQueueUpdateTileMappings, reserved, uintptr_t{1},
+                              &start, &size, pool, uintptr_t{1}, &range_flags, &range_start,
+                              &range_count, uintptr_t{D3D12_TILE_MAPPING_FLAG_NONE}),
+                    0);
+        D3D12XBOX_TILED_TEXTURE_STATS rebacked{};
+        SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&rebacked), 0);
+        SX_CHECK_EQ(rebacked.TilesMapped, unmapped.TilesMapped + uint64_t{kPoolTiles});
+        SX_CHECK_EQ(rebacked.TilesUnmapped, unmapped.TilesUnmapped);
+        SX_CHECK_EQ(rebacked.TileMappingRefusals, unmapped.TileMappingRefusals);
+    }
+
     CallGuest(source, kGuestRelease);
 
     const DebugMessages debug = CountDebugMessages(live.handle);
@@ -1262,10 +1672,14 @@ int main() {
     if (result != 0) return result;
     result = TestTileRegions();
     if (result != 0) return result;
+    result = TestBlockCompressedBoxes();
+    if (result != 0) return result;
     result = TestDxilStage();
     if (result != 0) return result;
 #if defined(_WIN32)
     result = TestLiveTextureSync();
+    if (result != 0) return result;
+    result = TestLiveBlockCompressed();
     if (result != 0) return result;
     result = TestLiveTiledResources();
     if (result != 0) return result;
