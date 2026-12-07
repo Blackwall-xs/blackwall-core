@@ -2473,6 +2473,11 @@ std::atomic<uint64_t> g_indirect_gpu_dispatches{0};
 std::atomic<uint64_t> g_indirect_gpu_records{0};
 std::atomic<uint64_t> g_indirect_count_clamped{0};
 std::atomic<uint64_t> g_indirect_forwarded{0};
+// Calls refused outright, because the arguments they name do not fit the buffers
+// they came from: a count word outside its count buffer is a call the host would
+// refuse at record time anyway, and one the pass would have to read from outside
+// the buffer to bound.
+std::atomic<uint64_t> g_indirect_refused{0};
 std::atomic<uint64_t> g_indirect_gpu_failures{0};
 
 // The command signature's arguments, as the plan of one clamping pass reads
@@ -2546,6 +2551,35 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
         describable ? static_cast<uint64_t>(maxCount) * sig->indirect_stride : 0ull;
     const bool fits_buffer = describable && argumentBufferOffset <= pc_args->GetDesc().Width &&
                              total_bytes <= pc_args->GetDesc().Width - argumentBufferOffset;
+
+    // The count word is one dword read at `countBufferOffset`, so the count buffer
+    // has to hold it whole and on a dword boundary before the pass copies it. The
+    // difference is taken the overflow-safe way round, so an offset past the end of
+    // the buffer is caught as a refusal rather than turned into a copy the debug
+    // layer reports as corruption, which is the failure a layer against device
+    // removal must not add.
+    const bool count_fits =
+        pc_counts == nullptr ||
+        (pc_counts->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+         (countBufferOffset & 3ull) == 0ull && countBufferOffset <= pc_counts->GetDesc().Width &&
+         4ull <= pc_counts->GetDesc().Width - countBufferOffset);
+
+    // A count word the count buffer does not hold is refused rather than recorded.
+    // The pass would have to copy it from outside the buffer to bound it, and the
+    // host refuses the call at record time anyway, which fails the command list's
+    // close - so the call is dropped here, where the reason can be traced, and the
+    // decision is counted.
+    if (!count_fits) {
+        g_indirect_refused.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] CmdList::ExecuteIndirect(self=" << self
+                      << ", count=" << maxCount << ", args+" << argumentBufferOffset
+                      << ", clamp=refused (a " << pc_counts->GetDesc().Width
+                      << "-byte count buffer does not hold the count word at +"
+                      << countBufferOffset << "))\n";
+        }
+        return 0;
+    }
 
     bool clamped = false;
     if (fits_buffer && !IsGpuOnlyBuffer(arg)) {
@@ -5700,43 +5734,24 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
         }
         // The arguments themselves, in the order the signature names them, so
         // that the GPU clamping pass knows where a record's counts sit and what
-        // the words around them are. A record that names more arguments than the
-        // proxy keeps is recorded as one the pass cannot bound, which the command
-        // list then forwards.
-        bool recorded = true;
-        for (UINT i = 0; i < desc->NumArgumentDescs; ++i) {
-            if (proxy->indirect_arg_count >= XboxD3D12SimpleObjectProxy::kMaxIndirectArgs) {
-                recorded = false;
-                break;
+        // the words around them are. A signature the proxy cannot keep whole -
+        // more arguments than it has room for, or an argument kind the pass has no
+        // rule for - records no arguments at all, so the command list reads it as
+        // one the GPU pass does not serve and forwards the call exactly as the
+        // title recorded it. The walk is never left half done, which is what keeps
+        // a partial list from being clamped as if it were the whole signature.
+        blackwall::gpu::IndirectArgumentDesc recorded_args
+            [XboxD3D12SimpleObjectProxy::kMaxIndirectArgs]{};
+        uint32_t recorded_count = 0;
+        if (blackwall::indirect::gpu::RecordSignatureArguments(
+                desc->pArgumentDescs, desc->NumArgumentDescs, recorded_args,
+                XboxD3D12SimpleObjectProxy::kMaxIndirectArgs, &recorded_count)) {
+            for (uint32_t i = 0; i < recorded_count; ++i) {
+                proxy->indirect_arg_type[i] = static_cast<uint32_t>(recorded_args[i].type);
+                proxy->indirect_arg_dwords[i] = recorded_args[i].constant_dwords;
             }
-            const D3D12_INDIRECT_ARGUMENT_DESC& arg = desc->pArgumentDescs[i];
-            uint32_t kind = 0u;
-            switch (arg.Type) {
-                case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: kind = 0u; break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: kind = 1u; break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: kind = 2u; break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: kind = 3u; break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: kind = 4u; break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: kind = 5u; break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT: kind = 6u; break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW: kind = 7u; break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW: kind = 8u; break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: kind = 9u; break;
-                default:
-                    // An argument kind the pass has no rule for: the signature is
-                    // forwarded rather than bounded by a rule written for another.
-                    recorded = false;
-                    break;
-            }
-            if (!recorded) break;
-            proxy->indirect_arg_type[proxy->indirect_arg_count] = kind;
-            proxy->indirect_arg_dwords[proxy->indirect_arg_count] =
-                kind == 6u ? arg.Constant.Num32BitValuesToSet : 0u;
-            ++proxy->indirect_arg_count;
+            proxy->indirect_arg_count = recorded_count;
         }
-        // A signature whose arguments could not all be recorded keeps its stride
-        // and kind, and the count stays at zero: the command list reads that as
-        // one the GPU pass does not serve.
         proxy->has_indirect = true;
     }
     *out = proxy;
@@ -7570,6 +7585,7 @@ int32_t D3D12XboxGetIndirectClampStats(D3D12XBOX_INDIRECT_CLAMP_STATS* out_stats
     out_stats->GpuRecords = g_indirect_gpu_records.load(std::memory_order_relaxed);
     out_stats->CountClamped = g_indirect_count_clamped.load(std::memory_order_relaxed);
     out_stats->Forwarded = g_indirect_forwarded.load(std::memory_order_relaxed);
+    out_stats->Refused = g_indirect_refused.load(std::memory_order_relaxed);
     out_stats->GpuFailures = g_indirect_gpu_failures.load(std::memory_order_relaxed);
     return 0;
 }

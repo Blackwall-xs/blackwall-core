@@ -123,6 +123,65 @@ inline uint64_t CountScratchOffset(const blackwall::gpu::IndirectClampPlan& plan
     return plan.argument_bytes;
 }
 
+// The arguments one command signature names, as the pass reads them. A signature
+// naming more arguments than `max_arguments`, or one naming an argument kind this
+// walk has no rule for, is not recorded in part: `out_count` is left at zero, so
+// the command list forwards the call whole rather than bounding the arguments it
+// happened to read before the walk stopped.
+inline bool RecordSignatureArguments(const D3D12_INDIRECT_ARGUMENT_DESC* descs,
+                                     uint32_t count,
+                                     blackwall::gpu::IndirectArgumentDesc* out,
+                                     uint32_t max_arguments,
+                                     uint32_t* out_count) {
+    if (out_count) *out_count = 0;
+    if (descs == nullptr || out == nullptr || max_arguments == 0) return false;
+    if (count > max_arguments) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const D3D12_INDIRECT_ARGUMENT_DESC& arg = descs[i];
+        blackwall::gpu::IndirectArgumentDesc desc{};
+        switch (arg.Type) {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+                desc.type = blackwall::gpu::IndirectArgument::kDraw;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+                desc.type = blackwall::gpu::IndirectArgument::kDrawIndexed;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+                desc.type = blackwall::gpu::IndirectArgument::kDispatch;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
+                desc.type = blackwall::gpu::IndirectArgument::kDispatchMesh;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+                desc.type = blackwall::gpu::IndirectArgument::kVertexBufferView;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
+                desc.type = blackwall::gpu::IndirectArgument::kIndexBufferView;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+                desc.type = blackwall::gpu::IndirectArgument::kConstant;
+                desc.constant_dwords = arg.Constant.Num32BitValuesToSet;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+                desc.type = blackwall::gpu::IndirectArgument::kConstantBufferView;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+                desc.type = blackwall::gpu::IndirectArgument::kShaderResourceView;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+                desc.type = blackwall::gpu::IndirectArgument::kUnorderedAccessView;
+                break;
+            default:
+                // A kind the pass has no rule for: the whole signature is refused
+                // rather than bounded by a rule written for another one.
+                return false;
+        }
+        out[i] = desc;
+    }
+    if (out_count) *out_count = count;
+    return true;
+}
+
 namespace detail {
 
 // The clamp program's DXIL, assembled from the module builder. One thread
@@ -601,6 +660,32 @@ public:
         if (request.count != nullptr && request.count_limit == 0) {
             Fail(error, "a clamped count buffer needs a bound");
             return false;
+        }
+        // The pass copies out of the title's own buffers, so each one has to hold
+        // what is read from it. A record set or a count word that runs past the
+        // end of its buffer is refused here, before a barrier or a copy is
+        // recorded, rather than left for the debug layer to report as a corrupt
+        // copy or the GPU to read out of bounds. The differences are taken the
+        // overflow-safe way round, and the count word is held to a dword boundary
+        // because a copy of it starts where it lies.
+        {
+            const D3D12_RESOURCE_DESC argument_desc = request.arguments->GetDesc();
+            if (argument_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                request.argument_offset > argument_desc.Width ||
+                plan.argument_bytes > argument_desc.Width - request.argument_offset) {
+                Fail(error, "the argument buffer does not hold the record set");
+                return false;
+            }
+            if (request.count != nullptr) {
+                const D3D12_RESOURCE_DESC count_desc = request.count->GetDesc();
+                if (count_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                    (request.count_offset & 3ull) != 0ull ||
+                    request.count_offset > count_desc.Width ||
+                    4ull > count_desc.Width - request.count_offset) {
+                    Fail(error, "the count buffer does not hold the count word");
+                    return false;
+                }
+            }
         }
         // The count word, when there is one, is copied behind the records it
         // belongs to so one scratch holds everything the call needs.

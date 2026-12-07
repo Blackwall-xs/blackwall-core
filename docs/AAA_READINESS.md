@@ -1,7 +1,7 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
 **Updated:** 2026-12-07  
-**Base Branch:** `main` (`63d0f38`, merge of PR `#69` (B6) on top of PR `#68` (D1), PR `#67` (B5), PR `#65` (C2), PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#61` (CORE-E2) and the earlier merges)  
+**Base Branch:** `main` (`c8d6b81`, merge of PR `#70` (D2) on top of PR `#69` (B6), PR `#68` (D1), PR `#67` (B5), PR `#65` (C2), PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#61` (CORE-E2) and the earlier merges)  
 **Current Overall Progress:** **94.3%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
 **Test Baseline:** **53/53** CTest targets passing (`100%`, measured 2026-12-07 on `c8d6b81` with `n/d3d12-gpu-indirect-clamp` applied: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)

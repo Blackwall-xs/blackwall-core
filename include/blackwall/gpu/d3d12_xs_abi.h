@@ -506,6 +506,10 @@ typedef struct D3D12XBOX_INDIRECT_CLAMP_STATS {
     uint64_t CountClamped;
     // Calls forwarded unbounded: a record set the runner could not bound at all.
     uint64_t Forwarded;
+    // Calls refused rather than recorded: a count word that does not fit the
+    // count buffer it was asked for, which the host would refuse at record time
+    // and the clamping pass would have to read from outside the buffer.
+    uint64_t Refused;
     // Passes that were attempted and could not be recorded, with the reason on
     // the runner's trace.
     uint64_t GpuFailures;

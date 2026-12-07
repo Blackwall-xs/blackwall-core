@@ -35,6 +35,18 @@
 // more than one argument: four root constants ahead of an indexed draw. The
 // constants come back exactly as they were written and only the two counts are
 // bounded, which is the multi-argument rule stated in bytes.
+//
+// The rest of the live half is what a frame does with the same pass. Two indirect
+// calls are recorded into one command list, so the scratch the pass reuses per
+// list is exercised exactly as a frame exercises it: the first call's 65535 groups
+// are proved to have run before the second call's record set reached the same
+// bytes. An indirect draw and an indexed indirect draw go through the whole shim
+// path with the graphics state restored behind the pass, and their records ask for
+// 0xFFFFFFFF vertices, so the number of vertex invocations the GPU reports is the
+// clamped bound. Two regressions close the review of this stage: a command
+// signature the proxy cannot record whole is forwarded rather than bounded in
+// part, and a count word that does not fit its count buffer is refused instead of
+// copied from outside it.
 
 #include <cstdint>
 #include <cstdlib>
@@ -364,6 +376,14 @@ constexpr int kListSetPipelineState = 25;
 constexpr int kListSetComputeRootSignature = 33;
 constexpr int kListSetComputeRootSrv = 43;
 constexpr int kListSetComputeRootUav = 45;
+constexpr int kListIASetPrimitiveTopology = 20;
+constexpr int kListRSSetViewports = 21;
+constexpr int kListCopyBufferRegion = 15;
+constexpr int kListResourceBarrier = 26;
+constexpr int kListSetGraphicsRootSignature = 34;
+constexpr int kListSetGraphicsRootUav = 46;
+constexpr int kListIASetIndexBuffer = 47;
+constexpr int kGuestDevCreateGraphicsPipelineState = 10;
 // The guest device this file opens is a `0x20004` SDK device, whose command list
 // carries two methods the older layout does not, so every method from the old
 // slot 59 on sits two slots further along. ExecuteIndirect is one of them.
@@ -395,6 +415,9 @@ struct Live {
     void* consumer_root_sig = nullptr;
     void* consumer_pso = nullptr;
     void* signature = nullptr;
+    // The upload buffers below are released when the device is torn down: a
+    // recorded copy needs its source to outlive the submission that runs it.
+    std::vector<void*> upload_sources;
     bool released_everything = false;
 };
 
@@ -485,6 +508,17 @@ bool CreateDispatchSignature(Live& live) {
            live.signature != nullptr;
 }
 
+// The consumer writes one dword per group, so the number of dwords that were
+// written is the number of groups the dispatch was given. The same program is
+// what the truncated-signature and two-call cases dispatch.
+const char* kConsumerSource = R"(
+    RWByteAddressBuffer Out : register(u0);
+    [numthreads(1, 1, 1)]
+    void main(uint3 tid : SV_DispatchThreadID) {
+        Out.Store(tid.x * 4u, 0x01010101u + tid.x);
+    }
+)";
+
 bool CreateLive(Live& live) {
     D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
     params.Version = 1;
@@ -537,14 +571,8 @@ bool CreateLive(Live& live) {
 
     // The consumer writes one dword per group, so the number of dwords that were
     // written is the number of groups the dispatch was given.
-    const std::string consumer = R"(
-        RWByteAddressBuffer Out : register(u0);
-        [numthreads(1, 1, 1)]
-        void main(uint3 tid : SV_DispatchThreadID) {
-            Out.Store(tid.x * 4u, 0x01010101u + tid.x);
-        }
-    )";
-    SX_REQUIRE(CreateUavPipeline(live, live.consumer_root_sig, consumer, &live.consumer_pso));
+    SX_REQUIRE(CreateUavPipeline(live, live.consumer_root_sig, kConsumerSource,
+                                 &live.consumer_pso));
     SX_REQUIRE(CreateDispatchSignature(live));
     return true;
 }
@@ -571,6 +599,14 @@ bool ResetList(Live& live) {
     }
     return CallGuest(live.list, kListReset, live.allocator, static_cast<void*>(nullptr),
                      uintptr_t{0}) == 0;
+}
+
+// Closes, submits and reopens the list: what every case below does between
+// writing a record set into a buffer and reading what a call did with it.
+bool CloseSubmitReset(Live& live) {
+    if (CallGuest(live.list, kListClose) != 0) return false;
+    if (!SubmitAndWait(live)) return false;
+    return ResetList(live);
 }
 
 // Zeroes a device-local buffer through the CPU's copy of it, so the dwords a
@@ -632,7 +668,31 @@ DebugMessages CountDebugMessages(uint64_t device_handle, const char* who) {
     return counts;
 }
 
+// Drains the debug layer and says what it stored, so every live case reports the
+// same line: a barrier or a copy the layer refuses is a failed run, not a warning
+// scrolled past.
+bool NoDebugMessages(uint64_t handle, const char* adapter) {
+    const DebugMessages debug = CountDebugMessages(handle, adapter);
+    if (!debug.available) {
+        std::cout << "[test_d3d12_gpu_indirect_clamp] " << adapter
+                  << ": no debug layer on this host, nothing drained from ID3D12InfoQueue\n";
+        return true;
+    }
+    if (debug.corruptions != 0 || debug.errors != 0) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] " << adapter << ": the debug layer stored "
+                  << debug.corruptions << " corruption(s) and " << debug.errors << " error(s)\n";
+        return false;
+    }
+    std::cout << "[test_d3d12_gpu_indirect_clamp] " << adapter
+              << ": the debug layer stored no corruption and no error\n";
+    return true;
+}
+
 void DestroyLive(Live& live) {
+    // The upload buffers a case copied its record sets out of are released here,
+    // after every submission that read them has completed.
+    for (void* source : live.upload_sources) CallGuest(source, kGuestRelease);
+    live.upload_sources.clear();
     if (live.fence) CallGuest(live.fence, kGuestRelease);
     if (live.signature) CallGuest(live.signature, kGuestRelease);
     if (live.consumer_pso) CallGuest(live.consumer_pso, kGuestRelease);
@@ -1207,13 +1267,780 @@ int RunMultiArgumentRecord(const char* adapter) {
               << ": a multi-argument record kept its 4 root constants and had only its "
                  "index and instance counts bounded, and the 500-command count became 2\n";
 
-    const DebugMessages debug = CountDebugMessages(handle, adapter);
-    if (debug.available) {
-        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
-        SX_CHECK_EQ(debug.errors, uint32_t{0});
-    }
+    SX_CHECK(NoDebugMessages(handle, adapter));
 
     scratch.resource->Release();
+    counts->Release();
+    args->Release();
+    D3D12XboxDestroyDevice(handle);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Record sets the CPU hands the GPU, in a heap it cannot map
+// ---------------------------------------------------------------------------
+// The cases below write a record set with the CPU's copy of an upload buffer and
+// copy it into a DEFAULT-heap buffer, which the host does not map: from then on
+// the clamping pass is the only thing that reads it.
+void* CreateDeviceLocalBufferIn(void* guest_device, uint32_t bytes,
+                                D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    void* resource = nullptr;
+    if (CallGuest(guest_device, kGuestDevCreateCommittedResource, &heap,
+                  uintptr_t{D3D12_HEAP_FLAG_NONE}, &desc, static_cast<uintptr_t>(state),
+                  static_cast<void*>(nullptr), static_cast<void*>(nullptr), &resource) != 0) {
+        return nullptr;
+    }
+    return resource;
+}
+
+// An upload-heap buffer holding a copy of `bytes` of `data`.
+void* CreateUploadBuffer(Live& live, const void* data, uint32_t bytes) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* resource = nullptr;
+    if (CallGuest(live.guest_device, kGuestDevCreateCommittedResource, &heap,
+                  uintptr_t{D3D12_HEAP_FLAG_NONE}, &desc,
+                  uintptr_t{D3D12_RESOURCE_STATE_GENERIC_READ}, static_cast<void*>(nullptr),
+                  static_cast<void*>(nullptr), &resource) != 0) {
+        return nullptr;
+    }
+    void* mapped = nullptr;
+    if (CallGuest(resource, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr), &mapped) != 0 ||
+        mapped == nullptr) {
+        CallGuest(resource, kGuestRelease);
+        return nullptr;
+    }
+    std::memcpy(mapped, data, bytes);
+    CallGuest(resource, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr), uintptr_t{0});
+    return resource;
+}
+
+// Records the copy of `bytes` of `data` into `destination`, a DEFAULT-heap buffer
+// created in COPY_DEST, and the barrier that leaves it what `ExecuteIndirect`
+// reads a record set from. The copy is the GPU's, because the CPU never maps the
+// destination.
+bool FillIndirectBuffer(Live& live, void* destination, const void* data, uint32_t bytes) {
+    void* source = CreateUploadBuffer(live, data, bytes);
+    if (!source) return false;
+    live.upload_sources.push_back(source);
+    const intptr_t hr = CallGuest(
+        live.list, kListCopyBufferRegion, reinterpret_cast<uintptr_t>(destination), uintptr_t{0},
+        reinterpret_cast<uintptr_t>(source), uintptr_t{0}, uintptr_t{bytes});
+    if (hr != 0) return false;
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = reinterpret_cast<ID3D12Resource*>(destination);
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    return CallGuest(live.list, kListResourceBarrier, uintptr_t{1},
+                     reinterpret_cast<uintptr_t>(&barrier), uintptr_t{0}) == 0;
+}
+
+uint64_t GuestVa(void* resource) {
+    return static_cast<uint64_t>(
+        CallGuest(resource, kGuestResGetGpuVa, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+}
+
+// Reads one dword of a buffer the runner shadows back from the GPU's own copy.
+uint32_t ReadShadowedDword(uint64_t va, uint32_t index) {
+    uint32_t value = 0;
+    if (D3D12XboxReadBackShadow(va, static_cast<uint64_t>(index) * 4u, sizeof(value), &value) != 0) {
+        return 0xDEADBEEFu;
+    }
+    return value;
+}
+
+// ---------------------------------------------------------------------------
+// A root signature of root constants in front of one root UAV
+// ---------------------------------------------------------------------------
+// A command signature that carries constant arguments needs a root signature with
+// matching root constants, and the same signature has to be bound when the call
+// runs, so the consumer program below is built against this one.
+bool CreateConstantUavRootSignature(Live& live, uint32_t constants, void** out) {
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister = 0;
+    params[0].Constants.RegisterSpace = 0;
+    params[0].Constants.Num32BitValues = constants;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[1].Descriptor.ShaderRegister = 0;
+    params[1].Descriptor.RegisterSpace = 0;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.NumParameters = 2;
+    desc.pParameters = params;
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    void* blob = nullptr;
+    void* err = nullptr;
+    if (D3D12XsSerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &err) < 0 ||
+        !blob) {
+        return false;
+    }
+    auto* as_blob = static_cast<ID3DBlob*>(blob);
+    const intptr_t hr = CallGuest(live.guest_device, kGuestDevCreateRootSignature, uintptr_t{0},
+                                  as_blob->GetBufferPointer(), as_blob->GetBufferSize(),
+                                  static_cast<void*>(nullptr), out);
+    as_blob->Release();
+    if (err) static_cast<ID3DBlob*>(err)->Release();
+    return hr == 0 && *out != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// F1: the walk of a command signature's arguments never stops half done
+// ---------------------------------------------------------------------------
+// This is the regression the review asked for, driven where the rule lives: a
+// signature naming more arguments than the proxy keeps, or one naming a kind the
+// walk has no rule for, records no arguments at all. The walk used to keep the
+// part it had read, so the arguments of a longer signature came back as a
+// truncated list that the plan then treated as the whole signature.
+int TestSignatureArgumentWalk() {
+    using blackwall::gpu::IndirectArgument;
+    using blackwall::gpu::IndirectArgumentDesc;
+    IndirectArgumentDesc out[8]{};
+    uint32_t count = 99u;
+
+    // The ordinary shapes come through in order, and a constant carries the dwords
+    // it sets.
+    {
+        D3D12_INDIRECT_ARGUMENT_DESC descs[2]{};
+        descs[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        descs[0].Constant.Num32BitValuesToSet = 4u;
+        descs[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+        SX_CHECK(blackwall::indirect::gpu::RecordSignatureArguments(descs, 2u, out, 8u, &count));
+        SX_CHECK_EQ(count, 2u);
+        SX_CHECK(out[0].type == IndirectArgument::kConstant);
+        SX_CHECK_EQ(out[0].constant_dwords, 4u);
+        SX_CHECK(out[1].type == IndirectArgument::kDrawIndexed);
+        SX_CHECK_EQ(out[1].constant_dwords, 0u);
+    }
+    // Eight arguments is what the proxy keeps, so eight is recorded whole.
+    {
+        D3D12_INDIRECT_ARGUMENT_DESC descs[8]{};
+        for (uint32_t i = 0; i < 7u; ++i) {
+            descs[i].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+            descs[i].Constant.Num32BitValuesToSet = 1u;
+        }
+        descs[7].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        SX_CHECK(blackwall::indirect::gpu::RecordSignatureArguments(descs, 8u, out, 8u, &count));
+        SX_CHECK_EQ(count, 8u);
+        SX_CHECK(out[7].type == IndirectArgument::kDispatch);
+    }
+    // Nine is one more than the proxy keeps, and the walk comes back with nothing
+    // rather than with the eight it read first.
+    {
+        D3D12_INDIRECT_ARGUMENT_DESC descs[9]{};
+        for (uint32_t i = 0; i < 8u; ++i) {
+            descs[i].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+            descs[i].Constant.Num32BitValuesToSet = 1u;
+        }
+        descs[8].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        count = 99u;
+        SX_CHECK(!blackwall::indirect::gpu::RecordSignatureArguments(descs, 9u, out, 8u, &count));
+        SX_CHECK_EQ(count, 0u);
+    }
+    // An argument kind the walk has no rule for refuses the signature the same
+    // way, even when the arguments before it were readable.
+    {
+        D3D12_INDIRECT_ARGUMENT_DESC descs[2]{};
+        descs[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        descs[0].Constant.Num32BitValuesToSet = 1u;
+        descs[1].Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(99);
+        count = 99u;
+        SX_CHECK(!blackwall::indirect::gpu::RecordSignatureArguments(descs, 2u, out, 8u, &count));
+        SX_CHECK_EQ(count, 0u);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// F1, live: a signature longer than the proxy records is forwarded, not bounded
+// in part
+// ---------------------------------------------------------------------------
+// Nine arguments: eight root constants and then the dispatch, which is one more
+// than the eight the proxy keeps. A command signature puts its constants ahead of
+// the command it runs, and the runtime refuses any other order - so no signature
+// D3D12 accepts can have its command argument inside the eight a truncated walk
+// would read. What this case pins is the documented behaviour of such a
+// signature: the call is forwarded exactly as the title recorded it, two groups
+// run, and nothing about it is clamped.
+bool CreateTruncatedSignature(Live& live, void* root_sig, void** out) {
+    D3D12_INDIRECT_ARGUMENT_DESC args[9]{};
+    for (uint32_t i = 0; i < 8u; ++i) {
+        args[i].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        args[i].Constant.RootParameterIndex = 0;
+        args[i].Constant.DestOffsetIn32BitValues = i;
+        args[i].Constant.Num32BitValuesToSet = 1u;
+    }
+    args[8].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC desc{};
+    desc.ByteStride =
+        static_cast<UINT>(sizeof(D3D12_DISPATCH_ARGUMENTS) + 8u * sizeof(uint32_t));
+    desc.NumArgumentDescs = 9;
+    desc.pArgumentDescs = args;
+    return CallGuest(live.guest_device, kGuestDevCreateCommandSignature, &desc, root_sig,
+                     static_cast<void*>(nullptr), out) == 0 &&
+           *out != nullptr;
+}
+
+int RunTruncatedSignatureCase(const char* adapter) {
+    Live live;
+    if (!CreateLive(live)) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] the " << adapter
+                  << " device could not be created\n";
+        return 1;
+    }
+    void* root_sig = nullptr;
+    void* consumer_pso = nullptr;
+    void* truncated = nullptr;
+    if (!CreateConstantUavRootSignature(live, 8u, &root_sig) ||
+        !CreateUavPipeline(live, root_sig, kConsumerSource, &consumer_pso) ||
+        !CreateTruncatedSignature(live, root_sig, &truncated)) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] the " << adapter
+                  << " device would not make a nine-argument command signature\n";
+        DestroyLive(live);
+        return 1;
+    }
+
+    // One 44-byte record: the eight constants the signature names ahead of the
+    // command, then a dispatch of two groups.
+    void* args = CreateDeviceLocalBufferIn(live.guest_device, 64u, D3D12_RESOURCE_STATE_COPY_DEST);
+    void* output = CreateDeviceLocalBuffer(live.guest_device, 4096u);
+    SX_CHECK(args != nullptr);
+    SX_CHECK(output != nullptr);
+    uint32_t record[11] = {};
+    for (uint32_t i = 0; i < 8u; ++i) record[i] = 0xCC000000u + i;
+    record[8] = 2u;
+    record[9] = 1u;
+    record[10] = 1u;
+    SX_CHECK(FillIndirectBuffer(live, args, record, sizeof(record)));
+    SX_CHECK(CloseSubmitReset(live));
+    SX_CHECK(ZeroBuffer(live, output, 4096u));
+    const uint64_t output_va = GuestVa(output);
+    SX_CHECK(output_va != 0);
+
+    D3D12XBOX_INDIRECT_CLAMP_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetIndirectClampStats(&before), 0);
+    SX_CHECK(CallGuest(live.list, kListSetComputeRootSignature, root_sig, uintptr_t{0},
+                       uintptr_t{0}) == 0);
+    SX_CHECK(CallGuest(live.list, kListSetPipelineState, consumer_pso) == 0);
+    SX_CHECK(CallGuest(live.list, kListSetComputeRootUav, uintptr_t{1}, output_va, uintptr_t{0}) ==
+             0);
+    SX_CHECK(CallGuest(live.list, kListExecuteIndirect, reinterpret_cast<uintptr_t>(truncated),
+                       uintptr_t{1}, reinterpret_cast<uintptr_t>(args), uintptr_t{0}, uintptr_t{0},
+                       uintptr_t{0}) == 0);
+    SX_CHECK(CallGuest(live.list, kListClose) == 0);
+    SX_CHECK(SubmitAndWait(live));
+
+    D3D12XBOX_INDIRECT_CLAMP_STATS after{};
+    SX_CHECK_EQ(D3D12XboxGetIndirectClampStats(&after), 0);
+    // The whole point: no part of this signature was used to clamp the call, so
+    // the pass did not run and the call was forwarded.
+    SX_CHECK_EQ(after.GpuClamped, before.GpuClamped);
+    SX_CHECK_EQ(after.CpuClamped, before.CpuClamped);
+    SX_CHECK_EQ(after.GpuFailures, before.GpuFailures);
+    SX_CHECK_EQ(after.Forwarded, before.Forwarded + uint64_t{1});
+    // ... and it ran as the title recorded it: two groups wrote two dwords.
+    SX_CHECK_EQ(ReadShadowedDword(output_va, 0u), 0x01010101u);
+    SX_CHECK_EQ(ReadShadowedDword(output_va, 1u), 0x01010102u);
+    SX_CHECK_EQ(ReadShadowedDword(output_va, 2u), 0u);
+    SX_CHECK(!DeviceRemoved(live.handle));
+    std::cout << "[test_d3d12_gpu_indirect_clamp] " << adapter
+              << ": a nine-argument signature was forwarded whole, two groups of two ran and "
+                 "nothing was clamped from the eight arguments that were read\n";
+
+    SX_CHECK(NoDebugMessages(live.handle, adapter));
+
+    CallGuest(truncated, kGuestRelease);
+    CallGuest(consumer_pso, kGuestRelease);
+    CallGuest(root_sig, kGuestRelease);
+    CallGuest(output, kGuestRelease);
+    CallGuest(args, kGuestRelease);
+    DestroyLive(live);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Two ExecuteIndirect calls in one command list
+// ---------------------------------------------------------------------------
+// The clamping pass keeps one scratch per command list and writes it at offset
+// zero every call, so a second call records its copy over the bytes the first one
+// has not been executed against yet. A command list runs in order and the pass
+// transitions the scratch out of COPY_DEST before the call that reads it, so the
+// first call drains before the second call's copy is written - which this case
+// makes a fact: the first record set asks for 65535 groups and the second for two,
+// and the two outputs are checked apart.
+int RunTwoCallSequence(const char* adapter) {
+    Live live;
+    if (!CreateLive(live)) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] the " << adapter
+                  << " device could not be created\n";
+        return 1;
+    }
+    void* args_a = CreateDeviceLocalBufferIn(live.guest_device, 64u, D3D12_RESOURCE_STATE_COPY_DEST);
+    void* args_b = CreateDeviceLocalBufferIn(live.guest_device, 64u, D3D12_RESOURCE_STATE_COPY_DEST);
+    void* output_a = CreateDeviceLocalBuffer(live.guest_device, kOutputBytes);
+    void* output_b = CreateDeviceLocalBuffer(live.guest_device, 4096u);
+    SX_CHECK(args_a != nullptr);
+    SX_CHECK(args_b != nullptr);
+    SX_CHECK(output_a != nullptr);
+    SX_CHECK(output_b != nullptr);
+    const uint32_t record_a[3] = {kOutOfRangeGroups, 1u, 1u};
+    const uint32_t record_b[3] = {2u, 1u, 1u};
+    SX_CHECK(FillIndirectBuffer(live, args_a, record_a, sizeof(record_a)));
+    SX_CHECK(FillIndirectBuffer(live, args_b, record_b, sizeof(record_b)));
+    SX_CHECK(CloseSubmitReset(live));
+    SX_CHECK(ZeroBuffer(live, output_a, kOutputBytes));
+    SX_CHECK(ZeroBuffer(live, output_b, 4096u));
+    const uint64_t output_a_va = GuestVa(output_a);
+    const uint64_t output_b_va = GuestVa(output_b);
+    SX_CHECK(output_a_va != 0);
+    SX_CHECK(output_b_va != 0);
+
+    D3D12XBOX_INDIRECT_CLAMP_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetIndirectClampStats(&before), 0);
+    // Both calls are recorded into the one list, one after the other, with no
+    // submission between them.
+    SX_CHECK(CallGuest(live.list, kListSetComputeRootSignature, live.consumer_root_sig,
+                       uintptr_t{0}, uintptr_t{0}) == 0);
+    SX_CHECK(CallGuest(live.list, kListSetPipelineState, live.consumer_pso) == 0);
+    SX_CHECK(CallGuest(live.list, kListSetComputeRootUav, uintptr_t{0}, output_a_va, uintptr_t{0}) ==
+             0);
+    SX_CHECK(CallGuest(live.list, kListExecuteIndirect,
+                       reinterpret_cast<uintptr_t>(live.signature), uintptr_t{1},
+                       reinterpret_cast<uintptr_t>(args_a), uintptr_t{0}, uintptr_t{0},
+                       uintptr_t{0}) == 0);
+    SX_CHECK(CallGuest(live.list, kListSetComputeRootUav, uintptr_t{0}, output_b_va, uintptr_t{0}) ==
+             0);
+    SX_CHECK(CallGuest(live.list, kListExecuteIndirect,
+                       reinterpret_cast<uintptr_t>(live.signature), uintptr_t{1},
+                       reinterpret_cast<uintptr_t>(args_b), uintptr_t{0}, uintptr_t{0},
+                       uintptr_t{0}) == 0);
+    SX_CHECK(CallGuest(live.list, kListClose) == 0);
+    SX_CHECK(SubmitAndWait(live));
+
+    D3D12XBOX_INDIRECT_CLAMP_STATS after{};
+    SX_CHECK_EQ(D3D12XboxGetIndirectClampStats(&after), 0);
+    SX_CHECK_EQ(after.GpuFailures, before.GpuFailures);
+    SX_CHECK_EQ(after.GpuClamped, before.GpuClamped + uint64_t{2});
+    // The first call's 65535 groups ran, so the second call's record set did not
+    // reach its arguments before it did.
+    SX_CHECK_EQ(ReadShadowedDword(output_a_va, 0u), 0x01010101u);
+    SX_CHECK_EQ(ReadShadowedDword(output_a_va, kGroupLimit - 2u),
+                0x01010101u + (kGroupLimit - 2u));
+    SX_CHECK_EQ(ReadShadowedDword(output_a_va, kGroupLimit - 1u),
+                0x01010101u + (kGroupLimit - 1u));
+    SX_CHECK_EQ(ReadShadowedDword(output_a_va, kGroupLimit), 0u);
+    // The second call ran its own record set, which asks for two groups.
+    SX_CHECK_EQ(ReadShadowedDword(output_b_va, 0u), 0x01010101u);
+    SX_CHECK_EQ(ReadShadowedDword(output_b_va, 1u), 0x01010102u);
+    SX_CHECK_EQ(ReadShadowedDword(output_b_va, 2u), 0u);
+    SX_CHECK(!DeviceRemoved(live.handle));
+    std::cout << "[test_d3d12_gpu_indirect_clamp] " << adapter
+              << ": two indirect calls in one command list kept their own arguments, "
+              << kGroupLimit << " dwords written for the first and 2 for the second\n";
+
+    SX_CHECK(NoDebugMessages(live.handle, adapter));
+
+    CallGuest(output_b, kGuestRelease);
+    CallGuest(output_a, kGuestRelease);
+    CallGuest(args_b, kGuestRelease);
+    CallGuest(args_a, kGuestRelease);
+    DestroyLive(live);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// A full indirect draw through the shim
+// ---------------------------------------------------------------------------
+// The vertex program counts its own invocations in a UAV, so the number of
+// vertices the clamped record ran is directly readable. The record asks for
+// 0xFFFFFFFF vertices, which no draw may run; the pass holds it to the bytes of
+// the record set, exactly the bound the CPU path applies to a draw.
+const char* kVertexSource = R"(
+    RWByteAddressBuffer Out : register(u0);
+    float4 main(uint id : SV_VertexID) : SV_Position {
+        Out.Store(4u + id * 4u, 0x02020202u + id);
+        uint previous = 0u;
+        Out.InterlockedAdd(0u, 1u, previous);
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+)";
+
+// A graphics pipeline of the vertex program above and no render target: nothing
+// this case reads is a pixel, and a draw with no target is what the record set's
+// bound is measured against.
+bool CreateGraphicsPipeline(Live& live, void* root_sig, void** out) {
+    std::vector<uint8_t> dxbc;
+    const blackwall::Status compiled =
+        blackwall::CompileHlslToDxbc(kVertexSource, "main", "vs_5_1", dxbc);
+    if (!compiled.ok()) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] the vertex program did not compile: "
+                  << compiled.message << "\n";
+        return false;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = static_cast<ID3D12RootSignature*>(root_sig);
+    desc.VS.pShaderBytecode = dxbc.data();
+    desc.VS.BytecodeLength = dxbc.size();
+    desc.PS.pShaderBytecode = nullptr;
+    desc.PS.BytecodeLength = 0;
+    desc.BlendState.AlphaToCoverageEnable = FALSE;
+    desc.BlendState.IndependentBlendEnable = FALSE;
+    desc.SampleMask = 0xFFFFFFFFu;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.FrontCounterClockwise = FALSE;
+    desc.RasterizerState.DepthBias = 0;
+    desc.RasterizerState.DepthBiasClamp = 0.0f;
+    desc.RasterizerState.SlopeScaledDepthBias = 0.0f;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.RasterizerState.MultisampleEnable = FALSE;
+    desc.RasterizerState.AntialiasedLineEnable = FALSE;
+    desc.RasterizerState.ForcedSampleCount = 0;
+    desc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    desc.DepthStencilState.DepthEnable = FALSE;
+    desc.DepthStencilState.StencilEnable = FALSE;
+    desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    desc.NumRenderTargets = 0;
+    desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.NodeMask = 0;
+    desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+    return CallGuest(live.guest_device, kGuestDevCreateGraphicsPipelineState, &desc,
+                     static_cast<void*>(nullptr), out) == 0 &&
+           *out != nullptr;
+}
+
+// A command signature of one draw record, or one indexed draw record.
+bool CreateDrawSignature(Live& live, bool indexed, void** out) {
+    D3D12_INDIRECT_ARGUMENT_DESC arg{};
+    arg.Type = indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+                       : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+    D3D12_COMMAND_SIGNATURE_DESC desc{};
+    desc.ByteStride = indexed ? static_cast<UINT>(sizeof(D3D12_DRAW_INDEXED_ARGUMENTS))
+                              : static_cast<UINT>(sizeof(D3D12_DRAW_ARGUMENTS));
+    desc.NumArgumentDescs = 1;
+    desc.pArgumentDescs = &arg;
+    return CallGuest(live.guest_device, kGuestDevCreateCommandSignature, &desc,
+                     static_cast<void*>(nullptr), static_cast<void*>(nullptr), out) == 0 &&
+           *out != nullptr;
+}
+
+int RunIndirectDrawCase(const char* adapter, bool indexed) {
+    const char* name = indexed ? "indirect DrawIndexed" : "indirect Draw";
+    Live live;
+    if (!CreateLive(live)) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] the " << adapter
+                  << " device could not be created\n";
+        return 1;
+    }
+    void* draw_pso = nullptr;
+    void* draw_signature = nullptr;
+    if (!CreateGraphicsPipeline(live, live.consumer_root_sig, &draw_pso) ||
+        !CreateDrawSignature(live, indexed, &draw_signature)) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] the " << adapter
+                  << " device would not make the graphics state for " << name << "\n";
+        DestroyLive(live);
+        return 1;
+    }
+
+    // The record set: a vertex (or index) count no draw may run, one instance, and
+    // the start locations at zero. The clamp holds the count to the bytes of the
+    // record set, so a 16-byte draw record runs 4 vertices and a 20-byte indexed
+    // draw record runs 5 indices.
+    const uint32_t expected = indexed ? 5u : 4u;
+    void* args = CreateDeviceLocalBufferIn(live.guest_device, 64u, D3D12_RESOURCE_STATE_COPY_DEST);
+    void* output = CreateDeviceLocalBuffer(live.guest_device, 4096u);
+    void* indices = nullptr;
+    SX_CHECK(args != nullptr);
+    SX_CHECK(output != nullptr);
+    if (indexed) {
+        indices = CreateDeviceLocalBufferIn(live.guest_device, 64u,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+        SX_CHECK(indices != nullptr);
+        uint32_t index_data[16] = {};
+        for (uint32_t i = 0; i < 16u; ++i) index_data[i] = i;
+        SX_CHECK(FillIndirectBuffer(live, indices, index_data, sizeof(index_data)));
+        D3D12_RESOURCE_BARRIER to_index{};
+        to_index.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        to_index.Transition.pResource = reinterpret_cast<ID3D12Resource*>(indices);
+        to_index.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        to_index.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        to_index.Transition.StateAfter = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        SX_CHECK(CallGuest(live.list, kListResourceBarrier, uintptr_t{1},
+                           reinterpret_cast<uintptr_t>(&to_index), uintptr_t{0}) == 0);
+    }
+    const uint32_t draw_record[4] = {0xFFFFFFFFu, 1u, 0u, 0u};
+    const uint32_t indexed_record[5] = {0xFFFFFFFFu, 1u, 0u, 0u, 0u};
+    SX_CHECK(FillIndirectBuffer(live, args, indexed ? static_cast<const void*>(indexed_record)
+                                                   : static_cast<const void*>(draw_record),
+                               indexed ? sizeof(indexed_record) : sizeof(draw_record)));
+    SX_CHECK(CloseSubmitReset(live));
+    SX_CHECK(ZeroBuffer(live, output, 4096u));
+    const uint64_t output_va = GuestVa(output);
+    SX_CHECK(output_va != 0);
+
+    D3D12XBOX_INDIRECT_CLAMP_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetIndirectClampStats(&before), 0);
+    SX_CHECK(CallGuest(live.list, kListSetGraphicsRootSignature, live.consumer_root_sig,
+                       uintptr_t{0}, uintptr_t{0}) == 0);
+    SX_CHECK(CallGuest(live.list, kListSetPipelineState, draw_pso) == 0);
+    SX_CHECK(CallGuest(live.list, kListSetGraphicsRootUav, uintptr_t{0}, output_va,
+                       uintptr_t{0}) == 0);
+    D3D12_VIEWPORT viewport{};
+    viewport.Width = 1.0f;
+    viewport.Height = 1.0f;
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+    SX_CHECK(CallGuest(live.list, kListRSSetViewports, uintptr_t{1},
+                       reinterpret_cast<uintptr_t>(&viewport), uintptr_t{0}) == 0);
+    SX_CHECK(CallGuest(live.list, kListIASetPrimitiveTopology,
+                       uintptr_t{D3D_PRIMITIVE_TOPOLOGY_POINTLIST}, uintptr_t{0},
+                       uintptr_t{0}) == 0);
+    if (indexed) {
+        D3D12_INDEX_BUFFER_VIEW view{};
+        view.BufferLocation = GuestVa(indices);
+        view.SizeInBytes = 64u;
+        view.Format = DXGI_FORMAT_R32_UINT;
+        SX_CHECK(view.BufferLocation != 0);
+        SX_CHECK(CallGuest(live.list, kListIASetIndexBuffer,
+                           reinterpret_cast<uintptr_t>(&view), uintptr_t{0}, uintptr_t{0}) == 0);
+    }
+    SX_CHECK(CallGuest(live.list, kListExecuteIndirect,
+                       reinterpret_cast<uintptr_t>(draw_signature), uintptr_t{1},
+                       reinterpret_cast<uintptr_t>(args), uintptr_t{0}, uintptr_t{0},
+                       uintptr_t{0}) == 0);
+    SX_CHECK(CallGuest(live.list, kListClose) == 0);
+    SX_CHECK(SubmitAndWait(live));
+
+    D3D12XBOX_INDIRECT_CLAMP_STATS after{};
+    SX_CHECK_EQ(D3D12XboxGetIndirectClampStats(&after), 0);
+    SX_CHECK_EQ(after.GpuFailures, before.GpuFailures);
+    SX_CHECK_EQ(after.GpuClamped, before.GpuClamped + uint64_t{1});
+    // The vertex program counted its own invocations, so the clamped count is what
+    // the GPU ran and not what the record asked for.
+    SX_CHECK_EQ(ReadShadowedDword(output_va, 0u), expected);
+    for (uint32_t i = 0; i < expected; ++i) {
+        SX_CHECK_EQ(ReadShadowedDword(output_va, 1u + i), 0x02020202u + i);
+    }
+    SX_CHECK_EQ(ReadShadowedDword(output_va, 1u + expected), 0u);
+    SX_CHECK(!DeviceRemoved(live.handle));
+    std::cout << "[test_d3d12_gpu_indirect_clamp] " << adapter << ": " << name
+              << " of a record asking for 0xFFFFFFFF ran " << expected
+              << " of them and wrote nothing past it\n";
+
+    SX_CHECK(NoDebugMessages(live.handle, adapter));
+
+    if (indices) CallGuest(indices, kGuestRelease);
+    CallGuest(draw_signature, kGuestRelease);
+    CallGuest(draw_pso, kGuestRelease);
+    CallGuest(output, kGuestRelease);
+    CallGuest(args, kGuestRelease);
+    DestroyLive(live);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// F2: a count word outside its buffer is not copied, and not clamped from
+// ---------------------------------------------------------------------------
+// `countBufferOffset` is a byte offset into the count buffer, and the pass copies
+// four bytes from it. An offset at or past the end of an 8-byte count buffer used
+// to reach `CopyBufferRegion` unchecked, which is an out-of-bounds GPU read in a
+// layer whose job is to keep the device from being removed. The call is now
+// refused before anything is recorded, because the host refuses it at record time
+// too: forwarding it would fail the command list's close.
+int RunCountWordOutsideBufferCase(const char* adapter) {
+    Live live;
+    if (!CreateLive(live)) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] the " << adapter
+                  << " device could not be created\n";
+        return 1;
+    }
+    void* args = CreateDeviceLocalBufferIn(live.guest_device, 64u, D3D12_RESOURCE_STATE_COPY_DEST);
+    void* counts = CreateDeviceLocalBufferIn(live.guest_device, 8u, D3D12_RESOURCE_STATE_COPY_DEST);
+    void* output = CreateDeviceLocalBuffer(live.guest_device, 4096u);
+    SX_CHECK(args != nullptr);
+    SX_CHECK(counts != nullptr);
+    SX_CHECK(output != nullptr);
+    const uint32_t record[3] = {3u, 1u, 1u};
+    const uint32_t count_word = 1u;
+    SX_CHECK(FillIndirectBuffer(live, args, record, sizeof(record)));
+    SX_CHECK(FillIndirectBuffer(live, counts, &count_word, sizeof(count_word)));
+    SX_CHECK(CloseSubmitReset(live));
+    SX_CHECK(ZeroBuffer(live, output, 4096u));
+    const uint64_t output_va = GuestVa(output);
+    SX_CHECK(output_va != 0);
+
+    D3D12XBOX_INDIRECT_CLAMP_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetIndirectClampStats(&before), 0);
+    SX_CHECK(CallGuest(live.list, kListSetComputeRootSignature, live.consumer_root_sig,
+                       uintptr_t{0}, uintptr_t{0}) == 0);
+    SX_CHECK(CallGuest(live.list, kListSetPipelineState, live.consumer_pso) == 0);
+    SX_CHECK(CallGuest(live.list, kListSetComputeRootUav, uintptr_t{0}, output_va, uintptr_t{0}) ==
+             0);
+    // Eight bytes of count buffer, and the count word asked for at byte eight:
+    // nothing of it is inside the buffer.
+    SX_CHECK(CallGuest(live.list, kListExecuteIndirect,
+                       reinterpret_cast<uintptr_t>(live.signature), uintptr_t{1},
+                       reinterpret_cast<uintptr_t>(args), uintptr_t{0},
+                       reinterpret_cast<uintptr_t>(counts), uintptr_t{8}) == 0);
+    SX_CHECK(CallGuest(live.list, kListClose) == 0);
+    SX_CHECK(SubmitAndWait(live));
+
+    D3D12XBOX_INDIRECT_CLAMP_STATS after{};
+    SX_CHECK_EQ(D3D12XboxGetIndirectClampStats(&after), 0);
+    // The call was refused: no pass was recorded, so no copy of a word outside the
+    // buffer was made, and it was not handed on either, because the host refuses
+    // the call at record time and the close below would fail with it.
+    SX_CHECK_EQ(after.GpuClamped, before.GpuClamped);
+    SX_CHECK_EQ(after.CountClamped, before.CountClamped);
+    SX_CHECK_EQ(after.GpuFailures, before.GpuFailures);
+    SX_CHECK_EQ(after.Forwarded, before.Forwarded);
+    SX_CHECK_EQ(after.Refused, before.Refused + uint64_t{1});
+    SX_CHECK_EQ(ReadShadowedDword(output_va, 0u), 0u);
+    SX_CHECK(!DeviceRemoved(live.handle));
+    std::cout << "[test_d3d12_gpu_indirect_clamp] " << adapter
+              << ": a count word asked for at byte 8 of an 8-byte count buffer was refused, "
+                 "no copy was recorded and the call ran nothing\n";
+
+    SX_CHECK(NoDebugMessages(live.handle, adapter));
+
+    CallGuest(output, kGuestRelease);
+    CallGuest(counts, kGuestRelease);
+    CallGuest(args, kGuestRelease);
+    DestroyLive(live);
+    return 0;
+}
+
+// The same hazard one level down, where the pass itself is driven: a count word
+// outside its buffer, one that is not on a dword boundary, and a record set
+// larger than the argument buffer are all refused before a barrier or a copy is
+// recorded.
+int RunCountWordGuardCase(const char* adapter) {
+    uint64_t handle = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    params.ProcessDebugFlags = 1;
+    if (D3D12XboxCreateSyntheticDevice(&params, &handle) != 0) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] the " << adapter
+                  << " device could not be created\n";
+        return 1;
+    }
+    ID3D12Device* native = NativeDevice(handle);
+    if (!native) {
+        D3D12XboxDestroyDevice(handle);
+        return 1;
+    }
+    Raw raw;
+    if (!raw.Open(native)) {
+        D3D12XboxDestroyDevice(handle);
+        return 1;
+    }
+    ID3D12Resource* args = MakeBuffer(native, 64u, D3D12_HEAP_TYPE_DEFAULT,
+                                      D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    ID3D12Resource* counts = MakeBuffer(native, 8u, D3D12_HEAP_TYPE_DEFAULT,
+                                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    ID3D12Resource* tight = MakeBuffer(native, 16u, D3D12_HEAP_TYPE_DEFAULT,
+                                       D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    SX_CHECK(args != nullptr);
+    SX_CHECK(counts != nullptr);
+    SX_CHECK(tight != nullptr);
+
+    const IndirectArgumentDesc descs[] = {{IndirectArgument::kDispatch, 0u}};
+    IndirectClampLimits limits{};
+    limits.max_group_count = kGroupLimit;
+    IndirectClampPlan plan{};
+    SX_CHECK(PlanIndirectClamp(1u, 12u, 2u, descs, 1u, limits, plan).ok());
+    SX_CHECK_EQ(plan.argument_bytes, 24ull);
+
+    indirect_gpu::Clamper clamper(native);
+    std::string error;
+    if (!clamper.Prepare(&error)) {
+        std::cerr << "[test_d3d12_gpu_indirect_clamp] the " << adapter
+                  << " clamping pipelines did not build: " << error << "\n";
+        args->Release();
+        counts->Release();
+        tight->Release();
+        D3D12XboxDestroyDevice(handle);
+        return 1;
+    }
+
+    indirect_gpu::Scratch scratch;
+    indirect_gpu::PassStats stats{};
+    ID3D12Resource* replaced = nullptr;
+    indirect_gpu::ClampRequest request;
+    request.arguments = args;
+    request.argument_offset = 0;
+    request.argument_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    request.count = counts;
+    request.count_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    request.count_limit = 2u;
+
+    // The word at byte eight of an eight-byte buffer, and one at a byte that is
+    // not a dword boundary: both are refused, and neither leaves a copy behind.
+    for (uint64_t offset : {uint64_t{8}, uint64_t{6}}) {
+        request.count_offset = offset;
+        error.clear();
+        const bool clamped = clamper.Clamp(raw.list, request, plan, &scratch, &replaced, &stats,
+                                           &error);
+        SX_CHECK(!clamped);
+        SX_CHECK(error.find("count buffer") != std::string::npos);
+        SX_CHECK_EQ(stats.executed, false);
+    }
+    // The control, so the guard is known to refuse only what it should: the last
+    // whole word the buffer holds is a place the count word may be.
+    request.count_offset = 4;
+    error.clear();
+    SX_CHECK(clamper.Clamp(raw.list, request, plan, &scratch, &replaced, &stats, &error));
+    SX_CHECK(stats.executed);
+    // A record set that runs past the end of the argument buffer is refused the
+    // same way: sixteen bytes does not hold two twelve-byte records.
+    request.count_offset = 0;
+    request.arguments = tight;
+    error.clear();
+    SX_CHECK(!clamper.Clamp(raw.list, request, plan, &scratch, &replaced, &stats, &error));
+    SX_CHECK(error.find("argument buffer") != std::string::npos);
+    SX_CHECK_EQ(stats.executed, false);
+    SX_CHECK(!DeviceRemoved(handle));
+
+    // Nothing was recorded, so the list closes and submits with no command in it.
+    SX_CHECK(raw.Submit());
+    SX_CHECK(!DeviceRemoved(handle));
+    std::cout << "[test_d3d12_gpu_indirect_clamp] " << adapter
+              << ": the pass refused a count word outside its buffer and an unaligned one, "
+                 "took the last word the buffer holds, and refused a record set larger than "
+                 "its argument buffer\n";
+
+    SX_CHECK(NoDebugMessages(handle, adapter));
+
+    if (scratch.resource) scratch.resource->Release();
+    tight->Release();
     counts->Release();
     args->Release();
     D3D12XboxDestroyDevice(handle);
@@ -1235,6 +2062,10 @@ int main() {
     const char* prefer = std::getenv("BLACKWALL_PREFER_WARP");
     const char* adapter =
         (prefer != nullptr && std::strcmp(prefer, "0") == 0) ? "the discrete adapter" : "WARP";
+    // F1, before any device is opened: the walk of a command signature's
+    // arguments never stops half done.
+    result = TestSignatureArgumentWalk();
+    if (result != 0) return result;
     result = RunMultiArgumentRecord(adapter);
     if (result != 0) return result;
     // Case one: a single record whose group count is past every limit the host
@@ -1263,6 +2094,27 @@ int main() {
     count.written_dwords = 1u;
     count.poison_second_record = true;
     result = RunClampCase(adapter, count);
+    if (result != 0) return result;
+    // Case three: two indirect calls recorded into the same command list, so the
+    // scratch the pass reuses is exercised by a frame-like run and the first
+    // call's arguments are proved to survive the second call's copy.
+    result = RunTwoCallSequence(adapter);
+    if (result != 0) return result;
+    // Case four and five: an indirect draw and an indirect indexed draw through
+    // the whole shim path, with the graphics state restored behind the pass.
+    result = RunIndirectDrawCase(adapter, /*indexed=*/false);
+    if (result != 0) return result;
+    result = RunIndirectDrawCase(adapter, /*indexed=*/true);
+    if (result != 0) return result;
+    // F1: a signature the proxy cannot record whole is forwarded, not bounded in
+    // part.
+    result = RunTruncatedSignatureCase(adapter);
+    if (result != 0) return result;
+    // F2: a count word outside its buffer is refused by the pass, and the same
+    // hazard is refused one level down when the pass is driven directly.
+    result = RunCountWordOutsideBufferCase(adapter);
+    if (result != 0) return result;
+    result = RunCountWordGuardCase(adapter);
     if (result != 0) return result;
 #else
     std::cout << "[test_d3d12_gpu_indirect_clamp] the live half needs D3D12 and Windows\n";
