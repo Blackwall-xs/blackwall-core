@@ -4,6 +4,8 @@
 #define BLACKWALL_BUILDING_FFX_LOADER 1
 #include "blackwall/middleware/ffx_abi.h"
 
+#include "ffx_upscaler_provider.h"
+
 extern "C" {
 
 ffxReturnCode_t ffxCreateContext(
@@ -37,6 +39,19 @@ ffxReturnCode_t ffxDispatch(
     ffxContext* context,
     const ffxApiHeader* desc) {
     return ffxUpscalerDispatch(context, desc);
+}
+
+ffxReturnCode_t ffxSwapDevice(
+    ffxContext* context,
+    const ffxApiHeader* desc) {
+    if (!desc || desc->type != FFX_API_DESC_TYPE_SWAP_DEVICE) {
+        return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
+    }
+    const auto* swap = reinterpret_cast<const ffxCreateBackendDX12Desc*>(desc);
+    if (!swap->device) {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    return ffxUpscalerSwapDevice(context, swap->device);
 }
 
 }  // extern "C"

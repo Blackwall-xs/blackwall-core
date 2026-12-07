@@ -612,7 +612,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=max(36, bink_cnt + ffx_cnt),
             notes=(
                 f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; KB2 B2BS 8x8 IDCT + Haar wavelet "
-                "video decoding, CPU+GPU D3D12 compute FSR EASU+RCAS (FSR 2/3 temporal remain)"
+                "video decoding, CPU+GPU FSR 2/3 temporal history (jitter sequence, motion-vector reprojection, "
+                "depth disocclusion rejection, reactive-mask blending, saturating accumulation) over EASU+RCAS"
             ),
         ),
         Subsystem(
