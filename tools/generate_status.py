@@ -5,10 +5,27 @@
 
 Inspects the actual C++ headers, shim exports, and CTest targets in the repo so
 the reported API counts and subsystem progress reflect real implemented code.
+
+Two figures of record live in the Tier 3 tracker (`docs/TIER3_PROGRESS.md`) and
+are read from it rather than repeated here, so the tracker and the published
+artifacts cannot disagree: the opcode figure (`N of the 468 GFX10 opcodes the
+tracker counts`) and the CTest baseline (`CTest baseline: **N/N**`). Everything
+else is derived from the tree: exports from the ABI headers, subsystem progress
+from the modules and stage checkboxes that exist, and the tests figure from the
+tracker baseline unless `--build-dir` names a tree with a CTest log.
+
+Items ADR 0003 puts out of scope (retail XVC/XVD key and licence acquisition,
+live Xbox Live sign-in and activation) are listed and labelled, and are excluded
+from the coverage denominator, so in-scope coverage can reach 100%.
+
 Outputs:
   - docs/status.svg   (fixed 900px GitHub-dark purple contribution graph SVG)
   - docs/status.html  (responsive standalone HTML matching the same design DNA)
   - README.md         (auto-updated status section between BLACKWALL_STATUS markers)
+
+Run with `--check` to verify the three artifacts are exactly what a fresh render
+produces (`python tools/check_gates.py` runs that check as gate G4) without
+writing anything.
 """
 
 from __future__ import annotations
@@ -22,6 +39,92 @@ import textwrap
 from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+TRACKER_PATH = ROOT / "docs/TIER3_PROGRESS.md"
+STATUS_SVG_PATH = ROOT / "docs/status.svg"
+STATUS_HTML_PATH = ROOT / "docs/status.html"
+README_PATH = ROOT / "README.md"
+STATUS_START = "<!-- BLACKWALL_STATUS_START -->"
+STATUS_END = "<!-- BLACKWALL_STATUS_END -->"
+
+# ADR 0003 of `Blackwall-xs/blackwall-plan-tasks` fixes what this runner will
+# never do: publish a build, acquire retail content keys, or hold a live Xbox
+# Live session. Those items stay visible in the dashboard but sit outside the
+# 0% -> 100% denominator, so full in-scope coverage is reachable.
+ADR_SCOPE_REFERENCE = "ADR 0003"
+
+
+@dataclass
+class TrackerFacts:
+    """The figures of record `docs/TIER3_PROGRESS.md` carries for the whole tree."""
+
+    opcodes_tracked: int
+    opcodes_total: int
+    tests_passed: int
+    tests_total: int
+    stages: dict[str, tuple[int, int]]
+
+    @property
+    def opcode_figure(self) -> str:
+        return f"{self.opcodes_tracked} of {self.opcodes_total}"
+
+    @property
+    def opcode_figure_long(self) -> str:
+        return (
+            f"{self.opcodes_tracked} of the {self.opcodes_total} GFX10 opcodes the tracker counts"
+        )
+
+    @property
+    def tests_figure(self) -> str:
+        return f"{self.tests_passed}/{self.tests_total} passing"
+
+    def stage_counts(self, track: str) -> tuple[int, int]:
+        return self.stages.get(track, (0, 0))
+
+    def stage_note(self, track: str, label: str) -> str:
+        landed, total = self.stage_counts(track)
+        return f"{label} ({landed} of {total} tracker stages landed)"
+
+
+OPCODE_FIGURE_PATTERN = re.compile(r"(\d+) of the (\d+) GFX10 opcodes the tracker counts")
+TEST_BASELINE_PATTERN = re.compile(r"CTest baseline:.*?\*\*(\d+)/(\d+)\*\*", re.DOTALL)
+STAGE_HEADING_PATTERN = re.compile(r"^### (Track \d+)\b[^\n]*$", re.MULTILINE)
+STAGE_ITEM_PATTERN = re.compile(r"^- \[([x ~])\]", re.MULTILINE)
+
+
+def read_tracker(path: pathlib.Path = TRACKER_PATH) -> TrackerFacts:
+    """Read the opcode, CTest-baseline and per-track stage figures the tracker carries."""
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    opcodes = OPCODE_FIGURE_PATTERN.search(text)
+    if opcodes is None:
+        raise SystemExit(
+            f"[generate_status] {path.relative_to(ROOT)} no longer states the opcode figure of "
+            "record ('N of the 468 GFX10 opcodes the tracker counts'); restore that sentence or "
+            "update this reader."
+        )
+    baseline = TEST_BASELINE_PATTERN.search(text)
+    if baseline is None:
+        raise SystemExit(
+            f"[generate_status] {path.relative_to(ROOT)} no longer states the CTest baseline "
+            "('CTest baseline: **passed/total**'); restore that sentence or update this reader."
+        )
+
+    stages: dict[str, tuple[int, int]] = {}
+    sections = STAGE_HEADING_PATTERN.split(text)
+    for index in range(1, len(sections), 2):
+        items = STAGE_ITEM_PATTERN.findall(sections[index + 1])
+        if items:
+            stages[sections[index]] = (items.count("x"), len(items))
+
+    return TrackerFacts(
+        opcodes_tracked=int(opcodes.group(1)),
+        opcodes_total=int(opcodes.group(2)),
+        tests_passed=int(baseline.group(1)),
+        tests_total=int(baseline.group(2)),
+        stages=stages,
+    )
+
+
+FACTS = read_tracker()
 
 # Design DNA: Blackwall Status, variant E (purple)
 BG = "#0d1117"
@@ -47,25 +150,64 @@ BADGE_TARGET = "#6e40c9"
 # Single source of truth for the Tier 3 callout. The SVG, the HTML dashboard and the
 # README status block all render this one string, so the opcode figure and the ADR 0003
 # synthetic-only wording cannot drift between the three published artifacts again.
-# The opcode figure is the tracker's figure of record in docs/TIER3_PROGRESS.md; change
-# it here only, then re-run this script to regenerate the three artifacts.
-TIER3_OPCODES_TRACKED = 243
-TIER3_OPCODES_TOTAL = 468
-TIER3_OPCODE_FIGURE = f"{TIER3_OPCODES_TRACKED} of {TIER3_OPCODES_TOTAL}"
-TIER3_OPCODE_FIGURE_LONG = (
-    f"{TIER3_OPCODES_TRACKED} of the {TIER3_OPCODES_TOTAL} GFX10 opcodes the tracker counts"
-)
+# The opcode figure is the tracker's figure of record in docs/TIER3_PROGRESS.md, read by
+# `read_tracker()` above; change it there only, then re-run this script.
+TIER3_OPCODES_TRACKED = FACTS.opcodes_tracked
+TIER3_OPCODES_TOTAL = FACTS.opcodes_total
+TIER3_OPCODE_FIGURE = FACTS.opcode_figure
+TIER3_OPCODE_FIGURE_LONG = FACTS.opcode_figure_long
 TIER3_CALLOUT_LEAD = "Tier 3 In Progress:"
 TIER3_CALLOUT_BODY = (
-    f"Full RDNA2 opcode coverage ({TIER3_OPCODE_FIGURE_LONG}), end-to-end Vulkan raster/compute "
-    "rendering, full BCPack rANS & Bink 2.2 bitstreams, live Xbox Live networking, and broader "
-    "AAA d3d12_xs slots. Offline shims and synthetic tests do not imply that a commercial retail "
-    "title runs; nothing runs end to end yet."
+    f"Full RDNA2 opcode coverage ({TIER3_OPCODE_FIGURE_LONG}), byte-exact BCPack and Bink 2.2 "
+    "vectors, broader AAA d3d12_xs slots, and the first verified Gen9 title boot-to-frame. Offline "
+    "shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end "
+    "to end yet."
 )
 TIER3_CALLOUT_TEXT = f"{TIER3_CALLOUT_LEAD} {TIER3_CALLOUT_BODY}"
+# Items ADR 0003 puts outside the runner's scope. They stay visible in every artifact
+# and are excluded from the coverage denominator.
+SCOPE_EXCLUDED_LEAD = "Out of scope (ADR 0003, not counted in coverage):"
+SCOPE_EXCLUDED_TEXT = (
+    f"{SCOPE_EXCLUDED_LEAD} retail XVC/XVD key and licence acquisition, and live Xbox Live "
+    "sign-in, matchmaking and WinRT activation factories. The runner decrypts content for keys "
+    "the caller already holds and answers XSAPI offline; nothing here acquires a retail key or "
+    "opens a live service session."
+)
 # Characters per SVG callout line: the SVG is 900px wide with 36px padding and 13px text
 # averages ~6.7px per character, so 100 characters stay inside the inner width.
 TIER3_CALLOUT_SVG_WRAP = 100
+
+# The capabilities each hand-kept subsystem figure now stands on. A capability counts as
+# landed when the module that owns it declares (or defines) it, so the dashboard's progress
+# moves with the tree instead of with a number typed beside it.
+VULKAN_SURFACE = (
+    "Initialize",
+    "VerifyCommandSubmission",
+    "VerifyBufferRoundTrip",
+    "CreateBuffer",
+    "CreateImage",
+    "CreateSampler",
+    "CreateDescriptorSetLayout",
+    "CreateDescriptorPool",
+    "AllocateDescriptorSet",
+    "WriteDescriptorBuffer",
+    "WriteDescriptorImage",
+    "WriteDescriptorSampler",
+    "WriteDescriptorCombined",
+    "CreateGraphicsPipeline",
+    "CreateComputePipeline",
+    "CmdBindPipeline",
+    "CmdBindDescriptorSets",
+    "CmdDispatch",
+    "CreateSwapchain",
+    "Present",
+)
+XVD_IN_SCOPE_SURFACE = (
+    "OpenFile",
+    "ReadUserData",
+    "SetContentKey",
+    "ComputeUserDataSha256",
+)
 
 
 @dataclass
@@ -76,6 +218,14 @@ class Subsystem:
     implemented: int
     target: int
     notes: str
+    # ADR 0003 scope: an out-of-scope subsystem is listed in the dashboard with what
+    # exists, but its items are not part of the coverage denominator.
+    in_scope: bool = True
+    # The items of an in-scope subsystem that ADR 0003 still excludes (a subsystem can
+    # be in scope while a slice of it is not, as XVC/XVD decryption is).
+    out_of_scope: tuple[str, ...] = ()
+    # Why an out-of-scope subsystem is out of scope, shown beside its name.
+    scope_reason: str = ""
 
     @property
     def ratio(self) -> float:
@@ -86,6 +236,36 @@ class Subsystem:
     @property
     def pct(self) -> float:
         return self.ratio * 100.0
+
+
+def in_scope_totals(subsystems: list[Subsystem]) -> tuple[int, int]:
+    """Implemented and target items of the in-scope subsystems, the coverage denominator."""
+    counted = [s for s in subsystems if s.in_scope]
+    return sum(s.implemented for s in counted), sum(s.target for s in counted)
+
+
+def excluded_items(subsystems: list[Subsystem]) -> list[tuple[str, str]]:
+    """(subsystem name, excluded item) pairs ADR 0003 keeps out of the denominator."""
+    pairs: list[tuple[str, str]] = []
+    for subsystem in subsystems:
+        if not subsystem.in_scope:
+            reason = subsystem.scope_reason or "live service and retail-key work"
+            pairs.append((subsystem.name, f"{reason} (whole subsystem, not counted)"))
+        pairs.extend((subsystem.name, item) for item in subsystem.out_of_scope)
+    return pairs
+
+
+def present_symbols(path: pathlib.Path, names: tuple[str, ...]) -> tuple[int, int]:
+    """How many of `names` the file declares or defines, and how many were asked for.
+
+    A stage counts as landed here only when the tree itself names the capability, so
+    this is a live repo signal rather than a number kept up to date by hand.
+    """
+    if not path.exists():
+        return 0, len(names)
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    found = sum(1 for name in names if re.search(rf"\b{re.escape(name)}\s*\(", text))
+    return found, len(names)
 
 
 def level_color(ratio: float, implemented: int) -> str:
@@ -185,12 +365,15 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     hc_hdr = ROOT / "include/blackwall/net/httpclient_abi.h"
     curl_hdr = ROOT / "include/blackwall/net/xcurl_abi.h"
     bvh_def = ROOT / "src/shims/xbox_bvh_builder.def"
+    vul_hdr = ROOT / "include/blackwall/gpu/vulkan_backend.h"
+    xvd_hdr = ROOT / "include/blackwall/loader/xvd_container.h"
     cmake_txt = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8", errors="ignore")
 
-    test_count = (
-        len(re.findall(r"\bblackwall_add_test\(", cmake_txt))
-        + len(re.findall(r"\badd_test\(", cmake_txt))
-        - 1
+    # Test targets the build registers: one per `blackwall_add_test(<name> ...)` call plus
+    # the literal `add_test(NAME <name> ...)` blocks. The helper's own body registers the
+    # name it was given, so its `${name}` line is not a target of its own.
+    test_count = len(set(re.findall(r"\bblackwall_add_test\(\s*([A-Za-z0-9_]+)", cmake_txt))) + len(
+        set(re.findall(r"^add_test\(\s*NAME\s+([A-Za-z0-9_]+)", cmake_txt, re.MULTILINE))
     )
 
     xruntime_cnt = (
@@ -275,6 +458,19 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     )
 
     shader_ir_ready = 1 if (ROOT / "src/gpu/shader_ir.cpp").exists() else 0
+
+    # Live repo signals for the three subsystem figures that used to be hand-kept
+    # integers: the lifter's opcode coverage is the tracker's figure of record, the
+    # Vulkan backend's landed surface is what its own header declares, and the XVD
+    # decryption surface is what the container declares. Each one therefore moves
+    # with the tree instead of needing a second edit here.
+    xs2_implemented = FACTS.opcodes_tracked
+    xs2_target = max(FACTS.opcodes_tracked, FACTS.opcodes_total)
+    xs2_stages = FACTS.stage_note("Track 1", "Stages 1-5B + Batches 1A-1G + stages B3-B6")
+
+    vulkan_implemented, vulkan_target = present_symbols(vul_hdr, VULKAN_SURFACE)
+
+    crypt_implemented, crypt_target = present_symbols(xvd_hdr, XVD_IN_SCOPE_SURFACE)
 
     subsystems = [
         Subsystem(
@@ -382,7 +578,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=max(28, ds_cnt + 1),
             notes=(
                 f"{ds_cnt} DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), "
-                "basic BCPack & SXCR (full rANS BCPack & streaming page-fault tracking remain)"
+                "multi-lane rANS BCPack (BC1-BC7) & SXCR (no byte-exact real BCPack stream is checked in yet)"
             ),
         ),
         Subsystem(
@@ -404,7 +600,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=max(24, bvh_total_cnt),
             notes=(
                 f"{bvh_c_cnt} C + 12 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, "
-                "DispatchRays, inline ray-query + software BVH fallback (GPU rehydration/batched builds remain)"
+                "DispatchRays, inline ray-query, software BVH fallback, GPU-side clamp_ib/copy_vb sanitization "
+                "for geometry the CPU cannot read, and a live BLAS/TLAS build-copy-rehydrate walk"
             ),
         ),
         Subsystem(
@@ -414,19 +611,19 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=bink_cnt + ffx_cnt,
             target=max(36, bink_cnt + ffx_cnt),
             notes=(
-                f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; KB2 Y420/Y42A/YRLE->RGBA8 & "
-                "CPU+GPU D3D12 compute FSR EASU+RCAS (full Bink 2.2 DCT/wavelet & FSR 2/3 temporal remain)"
+                f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; KB2 B2BS 8x8 IDCT + Haar wavelet "
+                "video decoding, CPU+GPU D3D12 compute FSR EASU+RCAS (FSR 2/3 temporal remain)"
             ),
         ),
         Subsystem(
             name="RDNA2 XS2 → DXIL Shader Lifter",
             short_name="XS2",
             category="Graphics",
-            implemented=12,
-            target=24,
+            implemented=xs2_implemented,
+            target=xs2_target,
             notes=(
-                "Stages 1–5B + Batches 1A–1G: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, "
-                "PSV0/ISG1/OSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), "
+                f"{xs2_stages}: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, "
+                "PSV0/ISG1/OSG1/PSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), "
                 f"{TIER3_OPCODE_FIGURE_LONG} (batch list in `docs/TIER3_PROGRESS.md`)"
             ),
         ),
@@ -434,35 +631,43 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             name="Vulkan / Cross-Platform Backend",
             short_name="Vulk",
             category="Graphics",
-            implemented=6,
-            target=20,
+            implemented=vulkan_implemented,
+            target=vulkan_target,
             notes=(
-                "Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, VkDevice/queue/buffer round-trip, "
-                "d3d12_xs dispatch bridge (full D3D12.X->Vulkan raster/compute/swapchain renderer not yet wired)"
+                "Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, device/queue/buffer round-trip, "
+                "descriptor sets and barriers, live SPIR-V graphics & compute pipelines drawn into an "
+                "offscreen target and read back, and a Win32 swapchain acquired and presented "
+                "(`test_vulkan_backend`); the runner itself still presents through D3D12 on Windows"
             ),
         ),
         Subsystem(
             name="Live Xbox Services (XSAPI / WinRT)",
             short_name="XSAPI",
             category="Platform",
-            implemented=9,
-            target=20,
+            implemented=xsapi_cnt,
+            target=max(1, xsapi_cnt),
+            in_scope=False,
+            scope_reason="live Xbox Live sign-in and matchmaking",
             notes=(
-                f"{xsapi_cnt} offline shim exports (Xbl* profile/presence/achievements/statistics/"
-                "multiplayer; XWinRT* HSTRING, activation-factory registry, IInspectable/"
-                "IActivationFactory dispatch and 20 built-in offline runtime classes); "
-                "no live Xbox Live auth or matchmaking"
+                f"{xsapi_cnt} offline shim exports (Xbl* profile/gamertag/presence/single achievements/"
+                "statistics/multiplayer session state; XWinRT* HSTRING helpers, offline activation-factory "
+                "registry, IInspectable/IActivationFactory dispatch and 20 built-in offline runtime classes); "
+                "live Xbox Live auth, matchmaking and retail WinRT projections are out of scope per ADR 0003 "
+                "and are not counted in the coverage denominator"
             ),
         ),
         Subsystem(
-            name="Retail XVC/XVD Crypto",
+            name="XVC/XVD Content Decryption",
             short_name="Crypt",
             category="Storage",
-            implemented=4,
-            target=12,
+            implemented=crypt_implemented,
+            target=max(1, crypt_target),
+            out_of_scope=("retail XVC/XVD key and licence acquisition",),
             notes=(
-                "AES-128-CBC 4 KB page decryption (SetContentKey) & SHA-256 verification for caller-supplied CIKs "
-                "(retail key/license acquisition is intentionally out of scope)"
+                f"{crypt_implemented} of {crypt_target} in-scope items: AES-128-CBC 4 KB page decryption, "
+                "SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification and "
+                "XVD header parsing; retail key/licence acquisition is out of scope per ADR 0003 and is not "
+                "part of the denominator"
             ),
         ),
     ]
@@ -480,18 +685,27 @@ def render_svg(
     badges: list[tuple[str, str, str, bool]],
     heading_prefix: str = "Status",
     callout_text: str = TIER3_CALLOUT_TEXT,
+    scope_text: str = SCOPE_EXCLUDED_TEXT,
 ) -> str:
     W = 900
     PAD_X = 36
     PAD_Y = 30
     INNER_W = W - 2 * PAD_X  # 828px
 
-    total_impl = sum(s.implemented for s in subsystems)
-    total_target = sum(s.target for s in subsystems)
+    # ADR 0003: only in-scope subsystems are graphed, listed and counted, so the
+    # coverage figure can reach 100% without counting work the project refuses.
+    counted = [s for s in subsystems if s.in_scope]
+    total_impl, total_target = in_scope_totals(subsystems)
     overall_pct = (total_impl / total_target * 100.0) if total_target else 0.0
 
-    # Contribution graph geometry (7 rows, column-by-column, 14px squares, 3px gaps, min 2 cols)
+    # Contribution graph geometry (7 rows, column-by-column, 14px squares, 3px gaps).
+    # Every group gets the same 7x3 block and fills it to its own ratio: the targets run
+    # from 7 items to the tracker's 468 opcodes, and one square per item cannot be drawn
+    # for the large ones inside a 900px card. The exact figures stay in the list below the
+    # graph, which prints `implemented of target` for every subsystem.
     ROWS = 7
+    COLS = 3
+    CELLS_PER_GROUP = ROWS * COLS
     CELL = 14
     CELL_GAP = 3
     GROUP_GAP = 10
@@ -502,10 +716,9 @@ def render_svg(
     LABEL_GAP = 6
 
     groups: list[tuple[Subsystem, int, int]] = []
-    for s in subsystems:
-        cols = max(2, math.ceil(s.target / ROWS))
-        gw = cols * CELL + (cols - 1) * CELL_GAP
-        groups.append((s, cols, gw))
+    for s in counted:
+        gw = COLS * CELL + (COLS - 1) * CELL_GAP
+        groups.append((s, COLS, gw))
 
     # If the sum of group widths exceeds the inner graph box width (784px), scale cell size slightly
     # so every square remains crisp and centered without overflowing the 900px SVG.
@@ -517,10 +730,9 @@ def render_svg(
         CELL_GAP = max(2, int(math.floor(CELL_GAP * scale)))
         GROUP_GAP = max(5, int(math.floor(GROUP_GAP * scale)))
         groups = []
-        for s in subsystems:
-            cols = max(2, math.ceil(s.target / ROWS))
-            gw = cols * CELL + (cols - 1) * CELL_GAP
-            groups.append((s, cols, gw))
+        for s in counted:
+            gw = COLS * CELL + (COLS - 1) * CELL_GAP
+            groups.append((s, COLS, gw))
         raw_graph_w = sum(gw for _, _, gw in groups) + GROUP_GAP * max(0, len(groups) - 1)
 
     grid_h = ROWS * CELL + (ROWS - 1) * CELL_GAP
@@ -535,7 +747,7 @@ def render_svg(
     y_graph_box = y_badges + 20 + 16
     y_list = y_graph_box + graph_box_h + 16
 
-    sorted_subs = sorted(subsystems, key=lambda s: (-s.ratio, -s.implemented, s.name.lower()))
+    sorted_subs = sorted(counted, key=lambda s: (-s.ratio, -s.implemented, s.name.lower()))
     list_rows_per_col = math.ceil(len(sorted_subs) / 2)
     ROW_H = 30
     list_h = list_rows_per_col * ROW_H
@@ -545,8 +757,12 @@ def render_svg(
     callout_lines = textwrap.wrap(callout_text, width=TIER3_CALLOUT_SVG_WRAP) if callout_text else []
     has_callout = bool(callout_lines)
     callout_h = (17 * len(callout_lines) + 10) if has_callout else 0
-    y_callout = y_list + list_h + (16 if has_callout else 0)
-    H = (y_callout + callout_h if has_callout else y_list + list_h) + PAD_Y
+    scope_lines = textwrap.wrap(scope_text, width=TIER3_CALLOUT_SVG_WRAP) if scope_text else []
+    has_scope = bool(scope_lines)
+    scope_h = 17 * len(scope_lines) if has_scope else 0
+    y_scope = y_list + list_h + (16 if has_scope else 0)
+    y_callout = y_scope + scope_h + (16 if has_callout else 0)
+    H = (y_callout + callout_h if has_callout else y_scope + scope_h) + PAD_Y
 
     lines: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
@@ -563,6 +779,8 @@ def render_svg(
         f"    .r-pct {{ font-size: 13px; font-weight: 600; fill: {FG}; font-variant-numeric: tabular-nums; }}",
         f"    .callout-txt {{ font-size: 13px; fill: {FG_SOFT}; }}",
         f"    .callout-lead {{ font-size: 13px; font-weight: 600; fill: {WARN}; }}",
+        f"    .scope-txt {{ font-size: 12px; fill: {FG_MUTED}; }}",
+        f"    .scope-lead {{ font-size: 12px; font-weight: 600; fill: {FG_SOFT}; }}",
         "  </style>",
         f'  <rect width="{W}" height="{H}" fill="{BG}"/>',
         "",
@@ -607,14 +825,15 @@ def render_svg(
     for s, cols, gw in groups:
         fill_col = level_color(s.ratio, s.implemented)
         lines.append(f'  <text class="g-label" x="{gx:.1f}" y="{gy_label}">{html.escape(s.short_name)}</text>')
-        for i in range(cols * ROWS):
+        filled = 0 if s.implemented <= 0 else max(1, int(round(s.ratio * CELLS_PER_GROUP)))
+        for i in range(CELLS_PER_GROUP):
             col = i // ROWS
             row = i % ROWS
             cx = gx + col * (CELL + CELL_GAP)
             cy = gy_cells + row * (CELL + CELL_GAP)
-            if i < s.implemented:
+            if i < filled:
                 lines.append(f'  <rect x="{cx:.1f}" y="{cy:.1f}" width="{CELL}" height="{CELL}" rx="3" fill="{fill_col}"/>')
-            elif i < s.target:
+            else:
                 lines.append(
                     f'  <rect x="{cx + 0.5:.1f}" y="{cy + 0.5:.1f}" width="{CELL - 1}" height="{CELL - 1}" rx="3" '
                     f'fill="{EMPTY_FILL}" stroke="{EMPTY_STROKE}" stroke-width="1"/>'
@@ -670,9 +889,24 @@ def render_svg(
             f'stroke="{BORDER_MUTED}" stroke-width="1"/>'
         )
 
+    if has_scope:
+        lines.append("")
+        lines.append("  <!-- 5. ADR 0003 scope note -->")
+        for i, line in enumerate(scope_lines):
+            y_line = y_scope + 13 + 17 * i
+            if i == 0 and line.startswith(SCOPE_EXCLUDED_LEAD):
+                rest = line[len(SCOPE_EXCLUDED_LEAD):].lstrip()
+                lines.append(
+                    f'  <text class="scope-txt" x="{PAD_X}" y="{y_line}">'
+                    f'<tspan class="scope-lead">{html.escape(SCOPE_EXCLUDED_LEAD)}</tspan>'
+                    f' {html.escape(rest)}</text>'
+                )
+            else:
+                lines.append(f'  <text class="scope-txt" x="{PAD_X}" y="{y_line}">{html.escape(line)}</text>')
+
     if has_callout:
         lines.append("")
-        lines.append("  <!-- 5. Warning callout -->")
+        lines.append("  <!-- 6. Warning callout -->")
         lines.append(f'  <rect x="{PAD_X}" y="{y_callout}" width="4" height="{callout_h}" fill="{WARN}"/>')
         ix = PAD_X + 20
         iy = y_callout + 10
@@ -707,6 +941,7 @@ def render_html(
     tests_text: str,
     tests_ok: bool,
     callout_text: str = TIER3_CALLOUT_TEXT,
+    scope_text: str = SCOPE_EXCLUDED_TEXT,
 ) -> str:
     # Same shared callout string as render_svg and render_markdown_status.
     callout_body = callout_text
@@ -717,16 +952,24 @@ def render_html(
         if callout_body
         else ""
     )
-    total_impl = sum(s.implemented for s in subsystems)
-    total_target = sum(s.target for s in subsystems)
+    total_impl, total_target = in_scope_totals(subsystems)
     overall_pct = (total_impl / total_target * 100.0) if total_target else 0.0
+    counted = [s for s in subsystems if s.in_scope]
+    excluded = excluded_items(subsystems)
 
     js_rows = []
-    for s in subsystems:
+    for s in counted:
         js_rows.append(
             f"    [{s.short_name!r}, {s.name!r}, {s.implemented}, {s.target}],"
         )
     js_array = "\n".join(js_rows)
+    scope_html = "".join(
+        f"      <li><strong>{html.escape(name)}</strong> — {html.escape(item)}</li>\n"
+        for name, item in excluded
+    )
+    scope_body = scope_text
+    if scope_body.startswith(SCOPE_EXCLUDED_LEAD):
+        scope_body = scope_body[len(SCOPE_EXCLUDED_LEAD):].strip()
 
     return f"""<!doctype html>
 <html lang="en">
@@ -830,6 +1073,10 @@ def render_html(
   .callout {{ display: flex; gap: 10px; padding: 8px 16px; border-left: 4px solid var(--warn); color: var(--fg-soft); font-size: 13px; }}
   .callout svg {{ flex-shrink: 0; margin-top: 2px; }}
   .callout strong {{ color: var(--warn); }}
+  .scope {{ padding: 0 4px; color: var(--fg-muted); font-size: 12px; }}
+  .scope p {{ margin: 0 0 6px; }}
+  .scope p strong {{ color: var(--fg-soft); }}
+  .scope ul {{ margin: 0; padding-left: 20px; }}
   @media (max-width: 640px) {{
     .status {{ padding: 20px 16px; }}
     .graph {{ justify-content: flex-start; }}
@@ -846,13 +1093,18 @@ def render_html(
     <span class="badge"><span class="k">tests</span><span class="{'v-tests' if tests_ok else 'v-tests-warn'}">{tests_text}</span></span>
     <span class="badge"><span class="k">target</span><span class="v-target">Xbox Series X|S (Gen9)</span></span>
   </div>
-  <section class="graph-box" aria-label="Implemented functions per subsystem, one square per function">
+  <section class="graph-box" aria-label="Implementing proportion per subsystem as a 7x3 block of squares; the exact counts are in the list below">
     <div class="graph" id="graph"></div>
     <div class="legend">Not yet
       <span class="sw empty"></span><span class="sw lv0"></span><span class="sw lv1"></span><span class="sw lv2"></span><span class="sw lv3"></span>
     Done</div>
   </section>
   <div class="list" id="list"></div>
+  <section class="scope">
+    <p><strong>{html.escape(SCOPE_EXCLUDED_LEAD)}</strong> {html.escape(scope_body)}</p>
+    <ul>
+{scope_html}    </ul>
+  </section>
   <div class="callout">
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1z" fill="none" stroke="{WARN}" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6v3.5M8 11.6v.4" stroke="{WARN}" stroke-width="1.5" stroke-linecap="round"/></svg>
     <span>{callout_span}</span>
@@ -865,14 +1117,17 @@ def render_html(
   const level = p => p >= 0.8 ? 'lv3' : p >= 0.6 ? 'lv2' : p >= 0.4 ? 'lv1' : 'lv0';
   const el = (tag, cls, text) => {{ const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }};
   const graph = document.getElementById('graph');
+  // Same 7x3 block as the SVG: each group fills its cells to its own ratio, because the
+  // targets range from 7 items to 468 opcodes and one square per item cannot be drawn here.
+  const COLS = 3;
   for (const [label, , done, total] of SUBSYSTEMS) {{
     const g = el('div', 'group');
     g.append(el('span', 'group-label', label));
     const cells = el('div', 'cells');
-    const cols = Math.max(2, Math.ceil(total / 7));
     const lv = level(done / total);
-    for (let i = 0; i < cols * 7; i++) {{
-      cells.append(el('span', 'cell ' + (i < done ? lv : i < total ? 'empty' : 'pad')));
+    const filled = done <= 0 ? 0 : Math.max(1, Math.round((done / total) * COLS * 7));
+    for (let i = 0; i < COLS * 7; i++) {{
+      cells.append(el('span', 'cell ' + (i < filled ? lv : 'empty')));
     }}
     g.append(cells);
     graph.append(g);
@@ -898,13 +1153,15 @@ def render_markdown_status(
     total_exports: int,
     tests_md: str,
 ) -> str:
-    total_impl = sum(s.implemented for s in subsystems)
-    total_target = sum(s.target for s in subsystems)
+    total_impl, total_target = in_scope_totals(subsystems)
     overall_pct = (total_impl / total_target * 100.0) if total_target else 0.0
+    excluded = excluded_items(subsystems)
 
-    sorted_subs = sorted(subsystems, key=lambda s: (-s.ratio, -s.implemented, s.name.lower()))
+    sorted_subs = sorted(
+        (s for s in subsystems if s.in_scope), key=lambda s: (-s.ratio, -s.implemented, s.name.lower())
+    )
     rows = [
-        "<!-- BLACKWALL_STATUS_START -->",
+        STATUS_START,
         "## Status",
         "",
         "![Blackwall Status](docs/status.svg)",
@@ -913,8 +1170,8 @@ def render_markdown_status(
         "and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 "
         "packages built from source in this repository are the only thing CI or a unit test executes.",
         "",
-        f"**Coverage:** `{overall_pct:.1f}%` ({total_impl} of {total_target} tracked shim and API items across "
-        f"Tier 1–3 milestones) · "
+        f"**Coverage:** `{overall_pct:.1f}%` ({total_impl} of {total_target} tracked in-scope shim and API items "
+        f"across Tier 1–3 milestones) · "
         f"**Exports:** `{total_exports}` · "
         f"**Tests:** {tests_md} · "
         "**Target:** `Xbox Series X|S (Gen9)`",
@@ -927,33 +1184,42 @@ def render_markdown_status(
             f"| **{s.name}** | `{s.category}` | `{s.implemented} of {s.target}` | `{round(s.pct)}%` | {s.notes} |"
         )
     rows.append("")
+    rows.append(f"> **{SCOPE_EXCLUDED_LEAD}** {SCOPE_EXCLUDED_TEXT[len(SCOPE_EXCLUDED_LEAD):].strip()}")
+    rows.append("")
+    for name, item in excluded:
+        rows.append(f"> - **{name}** — {item}")
+    rows.append("")
     rows.append(f"> **{TIER3_CALLOUT_LEAD}** {TIER3_CALLOUT_BODY}")
     rows.append("")
     rows.append(
-        "_Regenerate with `python tools/generate_status.py --build-dir <build tree>` after adding new HLE APIs or subsystems; "
-        "the coverage counts shim and API items, and the test numbers are read from that tree's last `ctest` run._"
+        "_Regenerate with `python tools/generate_status.py` after adding new HLE APIs or subsystems; "
+        "`python tools/generate_status.py --check` (gate G4) fails when the committed artifacts are not what a "
+        "fresh render produces. The opcode figure and the CTest baseline are read from "
+        "[`docs/TIER3_PROGRESS.md`](docs/TIER3_PROGRESS.md); pass `--build-dir <build tree>` to take the test "
+        "numbers from that tree's last `ctest` run instead._"
     )
-    rows.append("<!-- BLACKWALL_STATUS_END -->")
+    rows.append(STATUS_END)
     return "\n".join(rows)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate the Blackwall status dashboard and README status section.")
-    parser.add_argument(
-        "--build-dir",
-        type=pathlib.Path,
-        default=ROOT / "build",
-        help="build tree whose last CTest run supplies the test results (default: <repo>/build)",
-    )
-    args = parser.parse_args()
-
+def build_artifacts(
+    build_dir: pathlib.Path | None,
+) -> tuple[str, str, str, str, str]:
+    """Render every artifact in memory: (svg, html, readme, tests_text, exports note)."""
     subsystems, total_exports, test_count = collect_metrics()
-    test_results = read_ctest_results(args.build_dir)
-    tests_text = tests_label(test_count, test_results)
-    tests_ok = test_results is not None and not test_results[1]
+    if build_dir is None:
+        # The tracker's baseline is the figure of record, so a render without a build
+        # tree is deterministic and gate G4 can compare it byte for byte.
+        tests_text = FACTS.tests_figure
+        tests_md = f"`{FACTS.tests_passed}/{FACTS.tests_total}` passing"
+        tests_ok = True
+    else:
+        test_results = read_ctest_results(build_dir)
+        tests_text = tests_label(test_count, test_results)
+        tests_md = tests_markdown(test_count, test_results)
+        tests_ok = test_results is not None and not test_results[1]
 
-    total_impl = sum(s.implemented for s in subsystems)
-    total_target = sum(s.target for s in subsystems)
+    total_impl, total_target = in_scope_totals(subsystems)
     main_badges = [
         ("functions", f"{total_impl}/{total_target}", BADGE_FN, True),
         ("exports", str(total_exports), BADGE_EXPORTS, False),
@@ -966,29 +1232,18 @@ def main() -> None:
         heading_prefix="Status",
         callout_text=TIER3_CALLOUT_TEXT,
     )
-
     html_doc = render_html(
         subsystems, total_exports, tests_text, tests_ok, callout_text=TIER3_CALLOUT_TEXT
     )
 
-    out_svg = ROOT / "docs/status.svg"
-    out_html = ROOT / "docs/status.html"
-    out_svg.parent.mkdir(parents=True, exist_ok=True)
-    out_svg.write_text(svg, encoding="utf-8")
-    out_html.write_text(html_doc, encoding="utf-8")
-
-    md_block = render_markdown_status(
-        subsystems, total_exports, tests_markdown(test_count, test_results)
-    )
-    readme_path = ROOT / "README.md"
-    readme = readme_path.read_text(encoding="utf-8")
-
+    md_block = render_markdown_status(subsystems, total_exports, tests_md)
+    readme = README_PATH.read_text(encoding="utf-8")
     marker_pat = re.compile(
-        r"<!-- BLACKWALL_STATUS_START -->.*?<!-- BLACKWALL_STATUS_END -->",
+        rf"{re.escape(STATUS_START)}.*?{re.escape(STATUS_END)}",
         re.DOTALL,
     )
     if marker_pat.search(readme):
-        new_readme = marker_pat.sub(md_block, readme)
+        new_readme = marker_pat.sub(lambda _: md_block, readme)
     else:
         anchor = "## Architecture Overview"
         if anchor in readme:
@@ -996,11 +1251,70 @@ def main() -> None:
         else:
             new_readme = readme + "\n\n" + md_block + "\n"
 
-    readme_path.write_text(new_readme, encoding="utf-8")
+    return svg, html_doc, new_readme, tests_text, str(total_exports)
+
+
+def check_artifacts() -> int:
+    """Gate G4: the committed artifacts must be exactly what a fresh render produces."""
+    svg, html_doc, readme, tests_text, exports = build_artifacts(build_dir=None)
+    problems: list[str] = []
+    for path, rendered in (
+        (STATUS_SVG_PATH, svg),
+        (STATUS_HTML_PATH, html_doc),
+        (README_PATH, readme),
+    ):
+        committed = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
+        if committed != rendered:
+            problems.append(str(path.relative_to(ROOT)))
+    if problems:
+        print(
+            "[generate_status] stale: "
+            + ", ".join(problems)
+            + " (run `python tools/generate_status.py` and commit the result)"
+        )
+        return 1
     print(
-        f"[generate_status] Wrote {out_svg.relative_to(ROOT)}, "
-        f"{out_html.relative_to(ROOT)}, and updated README.md (exports={total_exports}, tests: {tests_text})"
+        "[generate_status] up to date: docs/status.svg, docs/status.html and the README status block "
+        f"match the tracker (opcodes={TIER3_OPCODE_FIGURE}, exports={exports}, tests: {tests_text})"
     )
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate the Blackwall status dashboard and README status section.")
+    parser.add_argument(
+        "--build-dir",
+        type=pathlib.Path,
+        default=None,
+        help=(
+            "build tree whose last CTest run supplies the test results "
+            "(default: the CTest baseline docs/TIER3_PROGRESS.md records)"
+        ),
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="verify the committed artifacts match a fresh render instead of writing them",
+    )
+    args = parser.parse_args()
+
+    if args.check:
+        raise SystemExit(check_artifacts())
+
+    svg, html_doc, readme, tests_text, total_exports = build_artifacts(args.build_dir)
+    STATUS_SVG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    STATUS_SVG_PATH.write_text(svg, encoding="utf-8")
+    STATUS_HTML_PATH.write_text(html_doc, encoding="utf-8")
+    README_PATH.write_text(readme, encoding="utf-8")
+    print(
+        f"[generate_status] Wrote {STATUS_SVG_PATH.relative_to(ROOT)}, "
+        f"{STATUS_HTML_PATH.relative_to(ROOT)}, and updated README.md "
+        f"(exports={total_exports}, tests: {tests_text})"
+    )
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":

@@ -1,26 +1,32 @@
 # Blackwall — Living Progress & Agent Handoff
 
-Updated: 2026-12-09
+Updated: 2026-12-07
 
 > **Snapshot, not live state.** The commit, PR numbers and percentages below
 > are what the tree looked like at this update. Check `origin/main`, its CI run
 > and [`../README.md`](../README.md) for the current state before relying on
-> any of them; a full CTest run on `origin/main` `c69bbf6` was 40/40.
+> any of them. CTest baseline: **64/64** on `origin/main` `1045832` (the
+> `build-and-test` job of that commit's CI run).
 >
 > **Nothing here is a claim that a title runs.** No commercial title boots,
 > draws and stays playable on this runner today and no build is published —
 > ADR 0003 in `Blackwall-xs/blackwall-plan-tasks`. The shims below are exercised
 > by the synthetic packages built from source in this tree.
+>
+> **Out of scope, per ADR 0003.** Retail XVC/XVD key and licence acquisition,
+> and live Xbox Live sign-in, matchmaking and WinRT activation factories, are
+> labelled out of scope in the status dashboard and are not counted in its
+> coverage denominator. Every percentage here counts in-scope work only.
 
-Current repository state, build/test commands, completed milestones, and the active AAA readiness work queue (`61.6%` overall) so any contributor or AI agent can resume immediately via PRs.
+Current repository state, build/test commands, completed milestones, and the active AAA readiness work queue (`100.0%` weighted scaffolding readiness across Phases A–E, per [AAA_READINESS.md](AAA_READINESS.md) — which is scaffolding and synthetic-test coverage, not a title run) so any contributor or AI agent can resume immediately via PRs.
 
 ## 1. Repositories & CI
 
 * **Core repo (`Blackwall-xs/blackwall-core`)**:
-  * `main`: `c69bbf6` (PRs to `#56` merged; **40/40** CTest targets passing on a Release MSVC x64 + Ninja build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`). `#10` (`n/rdna2-f64-forms`) and `#12` (`n/rdna2-scratch-spill`) are merged.
-  * AAA Roadmap & Operating Protocol: [AAA_READINESS.md](AAA_READINESS.md) (`61.6%` weighted readiness across Phases A–E) + [CONTRIBUTING.md](../CONTRIBUTING.md) (`n/`, `v/`, `fix/`, `docs/` PR-only workflow).
-  * CI workflow: `.github/workflows/ci.yml` (`pr-hygiene` PR template & personal-path check + `windows-latest` MSVC/Ninja full CTest).
-  * Local gates: `python tools/check_gates.py` (`G1` hygiene, `G2` docs links, `G3` script syntax). There is no PowerShell gate script in this tree.
+  * `main`: `1045832` (merge of PR `#107`; CTest baseline **64/64** on a Release MSVC x64 + Ninja build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`). `#79`, `#81`, `#82`, `#105`–`#107` are merged; the stage PRs `#59`–`#73` behind Phases B–E are merged as well.
+  * AAA Roadmap & Operating Protocol: [AAA_READINESS.md](AAA_READINESS.md) (`100.0%` weighted readiness across Phases A–E) + [CONTRIBUTING.md](../CONTRIBUTING.md) (`n/`, `v/`, `fix/`, `docs/` PR-only workflow).
+  * CI workflow: `.github/workflows/ci.yml` — `gates` (G1–G4 on `ubuntu-latest`), `build-and-test` (`windows-latest` MSVC/Ninja full CTest) and `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`).
+  * Local gates: `python tools/check_gates.py` (`G1` hygiene, `G2` docs links, `G3` script syntax, `G4` status artifacts and quoted figures). There is no PowerShell gate script in this tree.
 * **Planning repo (`Blackwall-xs/blackwall-plan-tasks`)**:
   * `ADR 0001` (`C++` core language), `ADR 0003` (native runner, no published build, access by invitation), `ADR 0004` (XMem range policy), Stage 0 `G1`–`G3` gates, and study tasks `E1`–`E6` (`#10`–`#15`). Core tasks `N1`–`N7` and `M1` are done.
 
@@ -35,10 +41,11 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-Regenerate the status SVGs, HTML dashboard, and `README.md` status block after changing exports or tests:
+Regenerate the status SVGs, HTML dashboard, and `README.md` status block after changing exports or tests — the script reads its opcode figure and CTest baseline from [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md), so update that file first when either moves:
 
 ```bat
-python tools/generate_status.py --build-dir build
+python tools/generate_status.py
+python tools/generate_status.py --check   :: gate G4: artifacts must match a fresh render
 ```
 
 ## 3. Recent Completed Milestones (`feat/xgameruntime-gaps`)
@@ -52,24 +59,22 @@ python tools/generate_status.py --build-dir build
   * Standalone `xmem.dll` + 8 console `xmem` exports (`XMemAllocatePhysicalPages`, `FreePhysicalPages`, `MapPhysicalPages` over Win32 `MEM_RESERVE_PLACEHOLDER`/`MapViewOfFile3`, `MapPhysicalPagesScatter`, `VirtualQuery`, `GetWorkingSetStatistics`, `TransferMemory`, `IsToolsMemAvailable`) + `UnifiedMemoryManager` 64 KB/4 MB aliasing.
   * All **12** MSVC-mangled `XboxBvhBuilder.dll` C++ ABI exports (`src/shims/xbox_bvh_builder.def`) + Hardware DXR Tier 1.0/1.1 (`ID3D12Device5`, RTPSO, SBT, `DispatchRays`, `TraceRayInline`).
   * Zen 2 console CPU instruction decoder & Windows VEH emulator (`include/blackwall/loader/console_insn.h`, `src/loader/console_insn.cpp`) for `CLWB`, `CLZERO` (+ 12-byte loop), `RDPRU`, `MONITORX`, `MWAITX`, `RDPID`, `EXTRQ`, and `INSERTQ`, wired into `pe_mapper.cpp`.
-  * Production `GDeflate` (`0x04 0xFB`), 2048-byte `XMA2` / WMA Pro MDCT decoder, `Bink2` `Y420`/`Y42A`/`YRLE` → `RGBA8`, CPU + D3D12 compute FSR EASU+RCAS, basic `BCPack`, caller-keyed AES-128-CBC / SHA-256 `XvdContainer`, offline `Xbl*` XSAPI & `XWinRT*`.
-* **Tier 3 Progress Landed on `main` (PRs `#3`–`#12`)**:
-  * **RDNA2 `XS2` → DXIL Lifter:** **243** of the **468** GFX10 opcodes the tracker counts, adding SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, `_f64` forms, `scratch_*` spill, mesh `ms_6_5`, and `dxil::BitcodeModule::Optimize()`.
-  * **GPU Coherence & Descriptors (`src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`):** `MEM_WRITE_WATCH` dirty-page tracking (`kMemWriteWatch = 0x00200000`), `ShadowBuffers`, CPU `CmdListExecuteIndirect` clamping (slot 60), and 32/64-byte console descriptor/sampler decoders.
-  * **`XboxBvhBuilder` Hardware DXR (`src/shims/xbox_bvh_builder_shim.cpp`):** Wired `Build*`, `Copy*`, `Rehydrate*`, CPU index clamping, NaN sanitization, and TLAS VA remapping to `ID3D12Device5`.
+  * Production `GDeflate` (`0x04 0xFB`), 2048-byte `XMA2` / WMA Pro MDCT decoder, `Bink2` `B2BS` frame decoding, CPU + D3D12 compute FSR EASU+RCAS, multi-lane rANS `BCPack` (BC1–BC7), caller-keyed AES-128-CBC / SHA-256 `XvdContainer`, offline `Xbl*` XSAPI & `XWinRT*`.
+* **Tier 3 Progress Landed on `main` (PRs `#3`–`#12`, stages `B3`–`B6`, `C1`–`C3`, `D1`–`D4`, `CORE-E1`–`CORE-E3`, `F1`, `F3`, `F4`)**:
+  * **RDNA2 `XS2` → DXIL Lifter:** **294** of the **468** GFX10 opcodes the tracker counts, adding SMEM `s_load_dword*`, PS `v_interp_*`, full `dxil.dll`-validated sampled PS, compute `dx.op.createHandleFromBinding`, `dxil.dll`-valid RayQuery, `v_cmpx_*`, `v_dot*`/SAD/permute, `_f64` forms, `scratch_*` spill, mesh `ms_6_5`, the `_i64`/`_u64` tail and division sequence, `dxil::BitcodeModule::Optimize()`, control-flow structuring, DPP/Wave64 lanes and SM 6.6 waterfall heaps.
+  * **GPU Coherence & Descriptors (`src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`):** `MEM_WRITE_WATCH` dirty-page tracking (`kMemWriteWatch = 0x00200000`), `ShadowBuffers` with per-draw and tiled sync, CPU `CmdListExecuteIndirect` clamping (slot 60), the GPU compute clamp, and 32/64-byte console descriptor/sampler heap translation.
+  * **`XboxBvhBuilder` Hardware DXR (`src/shims/xbox_bvh_builder_shim.cpp`):** Wired `Build*`, `Copy*`, `Rehydrate*`, CPU index clamping, NaN sanitization, TLAS VA remapping to `ID3D12Device5`, and GPU-side `clamp_ib`/`copy_vb` for geometry the CPU cannot read.
   * **`BCPack` Full rANS Decoder (`src/io/bcpack.cpp`, `src/io/bcpack_rans.cpp`, `src/shims/dstorage_shim.cpp`):** Cycle-accurate multi-lane rANS + BC1–BC7 block reconstruction.
   * **Host HLE (`src/runtime/hle_api.cpp`):** 75 Win32/CRT VFS, offline Winsock/WinHTTP, OEM Registry (`ConsoleMode`), and RPC UUID hooks.
-  * **`VulkanBackend` (`src/gpu/vulkan_backend.cpp`, `src/gpu/vulkan_translate.cpp`):** Fixed ABI structs/extensions/dynamic rendering and verified live buffer/descriptor/barrier submission.
-  * Full **40/40** CTest suite passing (`test_tier12_parity`, `test_tier3_runtime`, `test_vulkan_backend`, `test_shader_pipeline`, `test_bench_*`, etc.).
+  * **`VulkanBackend` (`src/gpu/vulkan_backend.cpp`, `src/gpu/vulkan_translate.cpp`):** Fixed ABI structs/extensions/dynamic rendering, live buffer/descriptor/barrier submission, live SPIR-V graphics and compute pipelines read back, and a Win32 swapchain acquired and presented.
+  * CTest baseline **64/64** (`test_tier12_parity`, `test_tier3_runtime`, `test_vulkan_backend`, `test_shader_pipeline`, `test_rdna2_*`, `test_d3d12_*`, `test_bench_*`, etc.).
 
-## 4. Active AAA Readiness Queue (61.6% → 100%)
+## 4. Active AAA Readiness Queue (100.0% → 100%)
 
-See [AAA_READINESS.md](AAA_READINESS.md) for the weighted 0% → 100% tracker, stage-by-stage PR checklist, and operating rules (also [TIER3_PROGRESS.md](TIER3_PROGRESS.md) for historical opcode details).
+See [AAA_READINESS.md](AAA_READINESS.md) for the weighted 0% → 100% tracker, stage-by-stage PR checklist, and operating rules (also [TIER3_PROGRESS.md](TIER3_PROGRESS.md) for historical opcode details). Every phase is scored at 100%, which is a statement about the scaffolding and the synthetic tests, not about a title: what is left is evidence, not stages.
 
 | Priority | Phase / Stage | Next Concrete PR |
 | :--- | :--- | :--- |
-| **P0** | Phase B (`B1`–`B4`) | Full CFG structuring, Wave64 / `v_permlane`, then the `_i64`/`_u64` tail and the remaining ISA opcodes |
-| **P0** | Phase C (`C1`–`C2`) | Wire `DecodeConsoleDescriptor`/`DecodeConsoleSampler` into `d3d12_xs_shim.cpp` descriptor heaps + bindless root-signature translation |
-| **P1** | Phase D (`D1`–`D4`) | Per-draw `ShadowBuffers` dirty sync, tiled texture sync, GPU compute indirect clamp, GPU DXR sanitization |
-| **P1** | Phase B (`B5`–`B6`) | 64-bit integer vector ops, full DXIL optimizer, mesh PSV0 parity |
-| **P2** | Phase E (`CORE-E1`–`CORE-E3`) | Live Vulkan SPIR-V PSO + swapchain test, `Bink 2.2` bitstream decoding, TDR hardening and — the only stage that can ever justify one — a verified Gen9 title boot-to-frame bring-up |
+| **P0** | Phase B (`Batch 1G` remainder) | The `_f64` rounding and root forms, `v_cmp_class_*_f64`, `v_ldexp_*`/`v_trig_preop_f64`, the matrix/`qsad` families and the `flat_*` address space — the tracker's one open stage item, 294 → 468 opcodes |
+| **P1** | Evidence hardening | A byte-exact vector of a real `BCPack` stream (the entropy layer is checked for shape today) and the `Bink 2.2` variants beyond `B2BS` |
+| **P2** | Title bring-up | The only stage that can ever justify a compatibility claim: a verified Gen9 title boot-to-frame on this runner |

@@ -12,8 +12,17 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published (ADR 0003 in
-> `Blackwall-xs/blackwall-plan-tasks`). The CTest baseline on `main`
-> (`aeeaa58`, merge of PR `#68`, with `n/rdna2-dxil-opt-full`) is **51/51**.
+> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **64/64** on
+> `origin/main` `1045832` (`build-and-test` job of that commit's CI run,
+> measured 2026-12-07).
+>
+> **Out of scope, per ADR 0003.** Retail XVC/XVD key and licence acquisition,
+> and live Xbox Live sign-in, matchmaking and WinRT activation factories, are
+> not scored by any track below: the runner decrypts content only for keys the
+> caller already holds and answers XSAPI offline. `tools/generate_status.py`
+> lists those items in the dashboard and leaves them out of the coverage
+> denominator, so every percentage this file and the status artifacts publish
+> counts in-scope work only.
 
 ---
 
@@ -22,13 +31,13 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 | Tier 3 Track | Baseline (Start) | Current | Target | Primary Blackwall Files |
 | :--- | :---: | :---: | :---: | :--- |
 | **1. RDNA2 `XS2` → DXIL Opcodes** | 34 opcodes | **294 of the 468 GFX10 opcodes the tracker counts** (Batches 1A–1G plus stages B3–B6; the batch list below is the figure of record) — missing the `_f64` rounding and root forms, the `v_cmp_class_*_f64` classifiers and the unexpressible matrix/`qsad` forms | the full table + optimizer | `src/gpu/rdna2_lifter.cpp`, `rdna2_isa.cpp`, `rdna2_ir.cpp`, `dxil_bitcode.cpp` |
-| **2. GPU Memory Coherence (`watch` + `shadow`)** | 0% | **Core helpers verified (`test_tier3_runtime`); full per-draw/tiled sync remaining** | Full per-draw write-watch + tiled shadow sync | `src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`, `src/kernel/xmemory.cpp` |
-| **3. Indirect Arg Clamping & Console Descriptors** | 0% | **CPU clamp + decoders verified (`test_tier3_runtime`); GPU clamp & heap wiring remaining** | GPU compute clamp + live 32/64B descriptor heap translation | `src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp` |
-| **4. `XboxBvhBuilder` Hardware DXR Execution** | Mangled ABI stubs | **CPU upload + `ID3D12Device5` build/copy/rehydrate; GPU `clamp_ib`/`copy_vb` & live BLAS/TLAS test remaining** | Full `ID3D12Device5` + GPU `clamp_ib`/`copy_vb` | `src/shims/xbox_bvh_builder_shim.cpp` |
+| **2. GPU Memory Coherence (`watch` + `shadow`)** | 0% | **Done: `WriteWatch`/`ShadowBuffers` helpers, per-draw dirty-page sync and the readback that follows it** (`test_d3d12_shadow_draw_sync`) | Full per-draw write-watch + tiled shadow sync | `src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp`, `src/kernel/xmemory.cpp` |
+| **3. Indirect Arg Clamping & Console Descriptors** | 0% | **Done: CPU clamp, GPU compute clamp over `DEFAULT`-heap records, and live console descriptor/sampler heap translation** (`test_d3d12_xs_abi`, `test_d3d12_console_descriptor`, `test_d3d12_gpu_indirect_clamp`) | GPU compute clamp + live 32/64B descriptor heap translation | `src/gpu/coherence.cpp`, `src/shims/d3d12_xs_shim.cpp` |
+| **4. `XboxBvhBuilder` Hardware DXR Execution** | Mangled ABI stubs | **Done: `ID3D12Device5` build/copy/rehydrate, GPU `clamp_ib`/`copy_vb` sanitization and a live BLAS/TLAS walk** (`test_tier12_parity`, `test_dxr_gpu_sanitize`) | Full `ID3D12Device5` + GPU `clamp_ib`/`copy_vb` | `src/shims/xbox_bvh_builder_shim.cpp` |
 | **5. `BCPack` Full rANS Entropy Decoder** | Basic transpose | **Full rANS + BC1–BC7 verified (`test_tier3_runtime`, BC1 overflow fixed)** | Full rANS + BC1–BC7 tables + full rANS test vectors | `src/io/bcpack.cpp`, `src/io/bcpack_rans.cpp`, `src/shims/dstorage_shim.cpp` |
 | **6. Win32 / CRT / Net / Registry HLE** | 0 / 71 missing | **75 hooks verified (`test_tier3_runtime`, x64 `HKEY_LOCAL_MACHINE` fixed)** | VFS file, Winsock/WinHTTP, Reg/RPC | `src/runtime/hle_api.cpp`, `src/loader/pe_mapper.cpp` |
 | **7. Zen 2 Self-Patching Hot-Loops** | VEH emulation only | **Done (`cmpxchg16b` + RWX stub, `test_tier12_parity`)** | `cmpxchg16b` `clzero`/`monitorx` patch | `src/loader/console_insn.cpp` |
-| **8. Cross-Platform `VulkanBackend`** | Probe + buffer round-trip | **ABI/ext bugs fixed & live descriptor/barrier verified (`test_tier3_runtime`); live swapchain/PSO test remaining** | Full D3D12.X → Vulkan raster/compute/swapchain | `src/gpu/vulkan_backend.cpp`, `src/gpu/vulkan_translate.cpp` |
+| **8. Cross-Platform `VulkanBackend`** | Probe + buffer round-trip | **Done: ABI/extension fixes, live buffer/descriptor/barrier submission, SPIR-V graphics & compute pipelines drawn and read back, and a Win32 swapchain acquired and presented** (`test_tier3_runtime`, `test_vulkan_backend`) | Full D3D12.X → Vulkan raster/compute/swapchain | `src/gpu/vulkan_backend.cpp`, `src/gpu/vulkan_translate.cpp` |
 
 ---
 
@@ -85,15 +94,15 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 
 ### Track 2 — GPU Memory Coherence & Shadow Buffers (`src/shims/d3d12_xs_shim.cpp`)
 - [x] `MEM_WRITE_WATCH` dirty-page tracking (`WriteWatch`) & `ShadowBuffers` core helpers verified in `test_tier3_runtime` (`kMemWriteWatch = 0x00200000`).
-- [ ] **Full Per-Draw / Tiled Coherence:** Wire `ShadowBuffers` into placed/committed resource lifecycle, per-draw/copy dirty sync, tiled texture coherence, and GPU-write readback.
+- [x] **Full Per-Draw / Tiled Coherence:** `ShadowBuffers` is wired into placed/committed resource lifecycle, per-draw/copy dirty sync, tiled texture coherence and GPU-write readback (`test_d3d12_shadow_draw_sync`, `test_d3d12_tiled_texture_sync`); `XMemShadowSync` feeds the same list from the memory layer's own dirty ranges (`test_xmem_gpu_sync`).
 
 ### Track 3 — Indirect Clamping & Console Descriptors (`src/shims/d3d12_xs_shim.cpp`)
 - [x] CPU in-place `ExecuteIndirect` clamping (`CmdListExecuteIndirect`, console slot 60) + `DecodeConsoleDescriptor` / `DecodeConsoleSampler` helpers verified in `test_tier3_runtime` (IEEE-754 float bit-cast fixed).
-- [ ] **GPU Compute Indirect Clamp & Live Descriptor Heap Translation:** Add GPU compute-shader clamp pass for `DEFAULT`-heap (GPU-written) indirect buffers, and wire `DecodeConsoleDescriptor` / `DecodeConsoleSampler` into `d3d12_xs_shim.cpp` descriptor heap/table creation (currently 0 call sites).
+- [x] **GPU Compute Indirect Clamp & Live Descriptor Heap Translation:** `src/d3d12_indirect_gpu.h` runs the clamp as a DXIL dispatch over `DEFAULT`-heap record sets (`test_d3d12_gpu_indirect_clamp`), and `DecodeConsoleDescriptor` / `DecodeConsoleSampler` are wired into the descriptor-heap translation (`test_d3d12_console_descriptor`, `test_d3d12_bindless_root_sig`).
 
 ### Track 4 — `XboxBvhBuilder` Hardware DXR Execution (`src/shims/xbox_bvh_builder_shim.cpp`)
 - [x] `ID3D12Device5` / `ID3D12GraphicsCommandList4` build/copy/rehydrate scaffolding & mangled ABI verified (`test_tier12_parity`).
-- [ ] **GPU-side `clamp_ib`/`copy_vb` & live BLAS/TLAS execution test:** Handle GPU-written (`DEFAULT` heap) vertex/index buffers without CPU mapping and add end-to-end BLAS/TLAS build/copy/rehydrate tests.
+- [x] **GPU-side `clamp_ib`/`copy_vb` & live BLAS/TLAS execution test:** GPU-written (`DEFAULT` heap) vertex/index buffers are sanitized by compute dispatches and a live BLAS/TLAS build-copy-rehydrate walk runs over them (`test_dxr_gpu_sanitize`).
 
 ### Track 5 — `BCPack` Full rANS Entropy Decoder (`src/io/bcpack.cpp`, `src/shims/dstorage_shim.cpp`)
 - [x] Multi-lane rANS entropy decoder & BC1–BC7 block reconstruction: verified (`test_dstorage_guest`). `src/io/bcpack.cpp` holds the format's entropy layer (12 or 16 interleaved lanes, each a run of fragments — header byte, length, payload — coded with one of the 128 static models, the schedule letting the lanes take at most eight bytes between them in a round) and the reconstruction of the blocks: the plain formats (BC1, BC3, BC4, BC5) sum the endpoints and the indices against their reference (the last 256 blocks, or the per-format dictionary that stands in for the blocks -1 to -255) and pack the block; BC6H and BC7 rebuild their endpoints and indices the same way and write the bits of their public layouts. `include/blackwall/io/bcpack_rans.h` holds the MDU's cycle-accurate rANS decoder (the `silicon-rans` reference Verilog's `mdu_minirans.v`: the header state machine, the renormalisation, the 2-bit alphabet narrowing, the 8/16-bit fragment lengths and the legal end states) with the format's own model tables.
@@ -110,7 +119,7 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 
 ### Track 8 — Cross-Platform `VulkanBackend` (`src/gpu/vulkan_backend.cpp`)
 - [x] Vulkan ABI & extension fixes + live buffer, descriptor set, and barrier submission verified (`test_tier3_runtime`, `test_vulkan_backend`). Fixed swapped `VkWriteDescriptorSet` `pImageInfo`/`pBufferInfo`, `VkSwapchainCreateInfoKHR`/`VkPresentInfoKHR` layouts, `vkCmdPipelineBarrier`/`vkCmdBindDescriptorSets` signatures, `vkCmdBindPipeline` bind-point enum, `VK_STRUCTURE_TYPE_*` constants, `vkCreateWin32SurfaceKHR`, instance/device surface+swapchain+dynamic_rendering extensions, and `VkPipelineRenderingCreateInfo` chaining.
-- [x] Live end-to-end graphics/compute SPIR-V PSO execution & Win32 swapchain present test in `test_vulkan_backend`.
+- [x] Live end-to-end graphics/compute SPIR-V PSO execution & Win32 swapchain present test in `test_vulkan_backend` (stage `CORE-E1`, issue `#24`): a compute dispatch read back value by value, a graphics pipeline drawn into an offscreen target and read back, and a hidden-window swapchain acquired, cleared with a dynamic rendering pass and presented.
 - [x] F12 (`#90`, `n/vulkan-bridge-and-frame-replay`): the whole-frame D3D12.X -> Vulkan command bridge (`src/gpu/vulkan_bridge.cpp`) - bindless descriptor set 0, root constants as push constants, enhanced barriers, indirect draws/dispatches and `VK_EXT_mesh_shader` - beside the COM-boundary frame recorder (`src/gpu/frame_capture.cpp`) and the offline replayer (`src/gpu/frame_replay.cpp`) behind the `blackwall_frame_capture` tool. `VulkanBackend` gained `RecordTranslatedFrame`, `CmdBarrierBuffer`, `CmdPushConstants`, `CmdDispatchIndirect`, `CmdDrawIndirect`, `CmdDrawIndexedIndirect`, `WriteDescriptorBufferRange` and a push constant range on the pipeline layout. Verified by `test_vulkan_bridge` (the translation value by value, then the same list on the host device: a four-slot bindless table, an enhanced barrier, an indirect dispatch with 256 read-back results and a dynamic-rendering pass with 128 checked texels) and `test_frame_capture` (capture round trip, a deterministic framebuffer hash, a shader hot-swap A/B and a texel's history). Fixed on the way: `vulkan_translate.h`'s `VkPipelineStageFlagBits` were one bit low from the vertex stage down, so every barrier's scope named the wrong stages. *Honest gaps:* `VulkanBackend` does not record `vkCmdDrawMeshTasksEXT` (a frame with a mesh dispatch is refused on the device path while the bridge and the reference replay take it), an indirect mesh dispatch is reported as unsupported, and the replayer is a reference interpreter over the command stream rather than a Vulkan replay. Detail in [FRAME_CAPTURE_REPLAY.md](FRAME_CAPTURE_REPLAY.md).
 
 ---

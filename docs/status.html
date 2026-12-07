@@ -100,6 +100,10 @@
   .callout { display: flex; gap: 10px; padding: 8px 16px; border-left: 4px solid var(--warn); color: var(--fg-soft); font-size: 13px; }
   .callout svg { flex-shrink: 0; margin-top: 2px; }
   .callout strong { color: var(--warn); }
+  .scope { padding: 0 4px; color: var(--fg-muted); font-size: 12px; }
+  .scope p { margin: 0 0 6px; }
+  .scope p strong { color: var(--fg-soft); }
+  .scope ul { margin: 0; padding-left: 20px; }
   @media (max-width: 640px) {
     .status { padding: 20px 16px; }
     .graph { justify-content: flex-start; }
@@ -109,23 +113,30 @@
 </head>
 <body>
 <main class="status">
-  <h2>Status: 86.1%</h2>
+  <h2>Status: 78.6%</h2>
   <div class="badges">
-    <span class="badge"><span class="k">functions</span><span class="v-fn">454/527</span></span>
+    <span class="badge"><span class="k">functions</span><span class="v-fn">741/943</span></span>
     <span class="badge"><span class="k">exports</span><span class="v-exports">464</span></span>
-    <span class="badge"><span class="k">tests</span><span class="v-tests">74/74 passing</span></span>
+    <span class="badge"><span class="k">tests</span><span class="v-tests">64/64 passing</span></span>
     <span class="badge"><span class="k">target</span><span class="v-target">Xbox Series X|S (Gen9)</span></span>
   </div>
-  <section class="graph-box" aria-label="Implemented functions per subsystem, one square per function">
+  <section class="graph-box" aria-label="Implementing proportion per subsystem as a 7x3 block of squares; the exact counts are in the list below">
     <div class="graph" id="graph"></div>
     <div class="legend">Not yet
       <span class="sw empty"></span><span class="sw lv0"></span><span class="sw lv1"></span><span class="sw lv2"></span><span class="sw lv3"></span>
     Done</div>
   </section>
   <div class="list" id="list"></div>
+  <section class="scope">
+    <p><strong>Out of scope (ADR 0003, not counted in coverage):</strong> retail XVC/XVD key and licence acquisition, and live Xbox Live sign-in, matchmaking and WinRT activation factories. The runner decrypts content for keys the caller already holds and answers XSAPI offline; nothing here acquires a retail key or opens a live service session.</p>
+    <ul>
+      <li><strong>Live Xbox Services (XSAPI / WinRT)</strong> — live Xbox Live sign-in and matchmaking (whole subsystem, not counted)</li>
+      <li><strong>XVC/XVD Content Decryption</strong> — retail XVC/XVD key and licence acquisition</li>
+    </ul>
+  </section>
   <div class="callout">
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1z" fill="none" stroke="#d29922" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6v3.5M8 11.6v.4" stroke="#d29922" stroke-width="1.5" stroke-linecap="round"/></svg>
-    <span><strong>Tier 3 In Progress:</strong> Full RDNA2 opcode coverage (243 of the 468 GFX10 opcodes the tracker counts), end-to-end Vulkan raster/compute rendering, full BCPack rANS &amp; Bink 2.2 bitstreams, live Xbox Live networking, and broader AAA d3d12_xs slots. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.</span>
+    <span><strong>Tier 3 In Progress:</strong> Full RDNA2 opcode coverage (294 of the 468 GFX10 opcodes the tracker counts), byte-exact BCPack and Bink 2.2 vectors, broader AAA d3d12_xs slots, and the first verified Gen9 title boot-to-frame. Offline shims and synthetic tests do not imply that a commercial retail title runs; nothing runs end to end yet.</span>
   </div>
 </main>
 <script>
@@ -143,22 +154,24 @@
     ['d3d12', 'd3d12_xs → PC D3D12 & xg_xs', 92, 92],
     ['DXR', 'DXR / XboxBvhBuilder', 20, 24],
     ['Midw', 'Middleware (Bink2 / FSR)', 24, 36],
-    ['XS2', 'RDNA2 XS2 → DXIL Shader Lifter', 12, 24],
-    ['Vulk', 'Vulkan / Cross-Platform Backend', 6, 20],
-    ['XSAPI', 'Live Xbox Services (XSAPI / WinRT)', 9, 20],
-    ['Crypt', 'Retail XVC/XVD Crypto', 4, 12],
+    ['XS2', 'RDNA2 XS2 → DXIL Shader Lifter', 294, 468],
+    ['Vulk', 'Vulkan / Cross-Platform Backend', 20, 20],
+    ['Crypt', 'XVC/XVD Content Decryption', 4, 4],
   ];
   const level = p => p >= 0.8 ? 'lv3' : p >= 0.6 ? 'lv2' : p >= 0.4 ? 'lv1' : 'lv0';
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const graph = document.getElementById('graph');
+  // Same 7x3 block as the SVG: each group fills its cells to its own ratio, because the
+  // targets range from 7 items to 468 opcodes and one square per item cannot be drawn here.
+  const COLS = 3;
   for (const [label, , done, total] of SUBSYSTEMS) {
     const g = el('div', 'group');
     g.append(el('span', 'group-label', label));
     const cells = el('div', 'cells');
-    const cols = Math.max(2, Math.ceil(total / 7));
     const lv = level(done / total);
-    for (let i = 0; i < cols * 7; i++) {
-      cells.append(el('span', 'cell ' + (i < done ? lv : i < total ? 'empty' : 'pad')));
+    const filled = done <= 0 ? 0 : Math.max(1, Math.round((done / total) * COLS * 7));
+    for (let i = 0; i < COLS * 7; i++) {
+      cells.append(el('span', 'cell ' + (i < filled ? lv : 'empty')));
     }
     g.append(cells);
     graph.append(g);
