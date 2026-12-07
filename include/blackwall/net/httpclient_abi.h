@@ -61,6 +61,7 @@ BLACKWALL_HC_API SX_HRESULT HCHttpCallRequestSetTimeout(
 BLACKWALL_HC_API SX_HRESULT HCHttpCallPerformAsync(
     HCCallHandle call,
     XAsyncBlock* async_block);
+BLACKWALL_HC_API SX_HRESULT HCHttpCallCancelAsync(HCCallHandle call);
 
 BLACKWALL_HC_API SX_HRESULT HCHttpCallResponseGetStatusCode(
     HCCallHandle call,
@@ -83,6 +84,14 @@ BLACKWALL_HC_API SX_HRESULT HCHttpCallResponseGetResponseBodyBytes(
 BLACKWALL_HC_API SX_HRESULT HCHttpCallResponseGetHeader(
     HCCallHandle call,
     const char* header_name,
+    const char** header_value);
+BLACKWALL_HC_API SX_HRESULT HCHttpCallResponseGetNumHeaders(
+    HCCallHandle call,
+    uint32_t* num_headers);
+BLACKWALL_HC_API SX_HRESULT HCHttpCallResponseGetHeaderAtIndex(
+    HCCallHandle call,
+    uint32_t header_index,
+    const char** header_name,
     const char** header_value);
 
 // Deterministic offline mock registration for Blackwall tests & offline play
