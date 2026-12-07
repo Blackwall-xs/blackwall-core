@@ -10,6 +10,10 @@ EXPORTS
     XboxBvhTraceSingleRay
     XboxBvhDispatchRays
     XboxBvhDestroy
+    XboxBvhBuildBlasBatched
+    XboxBvhSerialize
+    XboxBvhRehydrate
+    XboxBvhCopy
     ??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z=BwXboxBvhCtor
     ??1XboxBvhBuilder@@QEAA@XZ=BwXboxBvhDtor
     ?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z=BwXboxBvhSet64BitMortonCodes

@@ -249,6 +249,131 @@ int32_t XboxBvhDestroy(uint64_t handle) {
     return -2;
 }
 
+int32_t XboxBvhBuildBlasBatched(const SCARLETT_BVH_BUILD_DESC* descs,
+                                uint32_t count,
+                                uint64_t* out_blas_handles) {
+    if (!descs || count == 0 || !out_blas_handles) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        int32_t rc = XboxBvhBuildBlas(&descs[i], &out_blas_handles[i]);
+        if (rc != 0) {
+            for (uint32_t j = 0; j < i; ++j) {
+                XboxBvhDestroy(out_blas_handles[j]);
+                out_blas_handles[j] = 0;
+            }
+            return rc;
+        }
+    }
+    return 0;
+}
+
+namespace {
+struct SerializedBvhHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t build_flags;
+    uint32_t triangle_count;
+};
+constexpr uint32_t kSerializedBvhMagic = 0x56425742u;  // 'BWBV'
+constexpr uint32_t kSerializedBvhVersion = 1u;
+}  // namespace
+
+int32_t XboxBvhSerialize(uint64_t handle,
+                         void* out_buffer,
+                         uint64_t buffer_size,
+                         uint64_t* out_written_size) {
+    if (!out_written_size) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_bvh_mutex);
+    auto it = g_blas_map.find(handle);
+    if (it == g_blas_map.end()) {
+        return -2;
+    }
+    const uint64_t tri_bytes =
+        static_cast<uint64_t>(it->second.triangles.size()) * sizeof(blackwall::RtTriangle);
+    const uint64_t total_size = sizeof(SerializedBvhHeader) + tri_bytes;
+    *out_written_size = total_size;
+    if (!out_buffer) {
+        return 0;
+    }
+    if (buffer_size < total_size) {
+        return -3;
+    }
+    SerializedBvhHeader hdr{};
+    hdr.magic = kSerializedBvhMagic;
+    hdr.version = kSerializedBvhVersion;
+    hdr.build_flags = it->second.build_flags;
+    hdr.triangle_count = static_cast<uint32_t>(it->second.triangles.size());
+    auto* dst = static_cast<uint8_t*>(out_buffer);
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    if (tri_bytes > 0) {
+        std::memcpy(dst + sizeof(hdr), it->second.triangles.data(), tri_bytes);
+    }
+    return 0;
+}
+
+int32_t XboxBvhRehydrate(const void* serialized_data,
+                         uint64_t data_size,
+                         uint64_t* out_handle) {
+    if (!serialized_data || data_size < sizeof(SerializedBvhHeader) || !out_handle) {
+        return -1;
+    }
+    SerializedBvhHeader hdr{};
+    std::memcpy(&hdr, serialized_data, sizeof(hdr));
+    if (hdr.magic != kSerializedBvhMagic || hdr.version != kSerializedBvhVersion ||
+        hdr.triangle_count == 0) {
+        return -1;
+    }
+    const uint64_t expected_size =
+        sizeof(SerializedBvhHeader) +
+        static_cast<uint64_t>(hdr.triangle_count) * sizeof(blackwall::RtTriangle);
+    if (data_size < expected_size) {
+        return -1;
+    }
+    BlasEntry entry;
+    entry.build_flags = hdr.build_flags;
+    entry.triangles.resize(hdr.triangle_count);
+    std::memcpy(entry.triangles.data(),
+                static_cast<const uint8_t*>(serialized_data) + sizeof(hdr),
+                static_cast<size_t>(hdr.triangle_count) * sizeof(blackwall::RtTriangle));
+    auto st = entry.bvh.Build(entry.triangles);
+    if (!st.ok()) {
+        return static_cast<int32_t>(st.code);
+    }
+    std::lock_guard<std::mutex> lock(g_bvh_mutex);
+    const uint64_t handle = g_next_bvh_handle++;
+    g_blas_map[handle] = std::move(entry);
+    *out_handle = handle;
+    return 0;
+}
+
+int32_t XboxBvhCopy(uint64_t src_handle, uint32_t mode, uint64_t* out_dest_handle) {
+    if (!out_dest_handle || mode > 1u) {
+        return -1;
+    }
+    BlasEntry copy_entry;
+    {
+        std::lock_guard<std::mutex> lock(g_bvh_mutex);
+        auto it = g_blas_map.find(src_handle);
+        if (it == g_blas_map.end()) {
+            return -2;
+        }
+        copy_entry.build_flags = it->second.build_flags;
+        copy_entry.triangles = it->second.triangles;
+    }
+    auto st = copy_entry.bvh.Build(copy_entry.triangles);
+    if (!st.ok()) {
+        return static_cast<int32_t>(st.code);
+    }
+    std::lock_guard<std::mutex> lock(g_bvh_mutex);
+    const uint64_t handle = g_next_bvh_handle++;
+    g_blas_map[handle] = std::move(copy_entry);
+    *out_dest_handle = handle;
+    return 0;
+}
+
 }  // extern "C"
 
 // ===========================================================================

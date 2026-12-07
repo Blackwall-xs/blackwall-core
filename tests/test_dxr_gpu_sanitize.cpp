@@ -37,6 +37,7 @@
 #include <windows.h>
 
 #include "xbox_bvh_builder_gpu.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
 
 namespace bvh_gpu = blackwall::bvh::gpu;
 
@@ -1149,6 +1150,43 @@ int main() {
     std::printf("[test_dxr_gpu_sanitize] PASSED (dxr=%s, dxil=%s)\n",
                 has_dxr ? "round trip" : "skipped",
                 sanitizer.validation_passed() ? "validated" : "not installed");
+
+    // 5. Verify the 4 new C exports: batched BLAS build, serialize, rehydrate, copy.
+    {
+        const SCARLETT_BVH_TRIANGLE tri_a{{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        const SCARLETT_BVH_TRIANGLE tri_b{{1.0f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f}};
+        SCARLETT_BVH_BUILD_DESC descs[2]{};
+        descs[0].TriangleCount = 1;
+        descs[0].Triangles = &tri_a;
+        descs[1].TriangleCount = 1;
+        descs[1].Triangles = &tri_b;
+
+        uint64_t handles[2]{};
+        SX_REQUIRE(XboxBvhBuildBlasBatched(descs, 2, handles) == 0);
+        SX_REQUIRE(handles[0] != 0 && handles[1] != 0);
+
+        uint64_t serialized_size = 0;
+        SX_REQUIRE(XboxBvhSerialize(handles[0], nullptr, 0, &serialized_size) == 0);
+        SX_REQUIRE(serialized_size > 0);
+
+        std::vector<uint8_t> buf(static_cast<size_t>(serialized_size));
+        uint64_t written = 0;
+        SX_REQUIRE(XboxBvhSerialize(handles[0], buf.data(), buf.size(), &written) == 0);
+        SX_REQUIRE(written == serialized_size);
+
+        uint64_t rehydrated = 0;
+        SX_REQUIRE(XboxBvhRehydrate(buf.data(), buf.size(), &rehydrated) == 0);
+        SX_REQUIRE(rehydrated != 0);
+
+        uint64_t copied = 0;
+        SX_REQUIRE(XboxBvhCopy(rehydrated, 0, &copied) == 0);
+        SX_REQUIRE(copied != 0);
+
+        SX_REQUIRE(XboxBvhDestroy(copied) == 0);
+        SX_REQUIRE(XboxBvhDestroy(rehydrated) == 0);
+        SX_REQUIRE(XboxBvhDestroy(handles[0]) == 0);
+        SX_REQUIRE(XboxBvhDestroy(handles[1]) == 0);
+    }
 }
 
 #else

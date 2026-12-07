@@ -1270,5 +1270,22 @@ BLACKWALL_BVH_API int32_t XboxBvhDispatchRays(
     const char* optional_ppm_path,
     uint64_t* out_frame_hash);
 BLACKWALL_BVH_API int32_t XboxBvhDestroy(uint64_t handle);
+BLACKWALL_BVH_API int32_t XboxBvhBuildBlasBatched(
+    const SCARLETT_BVH_BUILD_DESC* descs,
+    uint32_t count,
+    uint64_t* out_blas_handles);
+BLACKWALL_BVH_API int32_t XboxBvhSerialize(
+    uint64_t handle,
+    void* out_buffer,
+    uint64_t buffer_size,
+    uint64_t* out_written_size);
+BLACKWALL_BVH_API int32_t XboxBvhRehydrate(
+    const void* serialized_data,
+    uint64_t data_size,
+    uint64_t* out_handle);
+BLACKWALL_BVH_API int32_t XboxBvhCopy(
+    uint64_t src_handle,
+    uint32_t mode,
+    uint64_t* out_dest_handle);
 
 }  // extern "C"
