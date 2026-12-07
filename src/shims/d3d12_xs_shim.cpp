@@ -11,12 +11,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include "blackwall/gpu/xg_layout.h"
 #include <sstream>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -171,6 +174,11 @@ struct RootSignatureEntry {
     D3D12XBOX_ROOT_SIGNATURE_DESC desc{};
     int32_t constants_param_idx = -1;
     int32_t uav0_param_idx = -1;
+    // The digest of the serialized host signature the entry was built from. It is
+    // what a pipeline library entry is named by (stage C3), so two runs that
+    // build the same signature reach the same library entry while nothing about
+    // the handle the signature is known by in this session does.
+    uint64_t blob_digest = 0;
     // Set when the signature came from D3D12XboxCreateBindlessRootSignature: the
     // console's own slot order is kept, so `remap[i]` is the host slot of the
     // console's parameter `i`, and `bindings[i]` is what it is bound to.
@@ -222,6 +230,10 @@ struct PipelineStateEntry {
 #endif
 };
 
+// The pipeline library object (stage C3). It is declared here because the device
+// holds one, and defined below beside the cache it stands in front of.
+struct XboxD3D12PipelineLibraryProxy;
+
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
     std::unique_ptr<blackwall::VulkanBackend> vk_backend;
@@ -246,6 +258,17 @@ struct D3D12XsDeviceState {
     std::unordered_map<uint64_t, std::unique_ptr<PipelineStateEntry>> psos;
     uint64_t pso_cache_hits = 0;
     uint64_t pso_cache_misses = 0;
+    // C3: the library the device looks in before it compiles a pipeline, and the
+    // directory its cache files live in. The library is held by one reference of
+    // the device's own, so a caller that drops its handle does not take the
+    // device's warm-up away with it.
+    XboxD3D12PipelineLibraryProxy* active_library = nullptr;
+    std::string pipeline_cache_directory;
+    uint64_t library_pso_hits = 0;
+    uint64_t library_pso_stores = 0;
+    uint64_t library_cache_writes = 0;
+    uint64_t library_cache_loads = 0;
+    uint64_t library_cache_fallbacks = 0;
     // What the bindless binding path did, so a run can report whether a draw or
     // a dispatch really applied a console root signature (stage C2).
     D3D12XBOX_ROOT_BINDING_STATS root_binding_stats{};
@@ -262,15 +285,9 @@ struct D3D12XsDeviceState {
     std::vector<ResourceRange> resource_ranges;
 #if defined(_WIN32)
     std::unordered_map<uint64_t, ID3D12PipelineState*> pso_cache;
-    ~D3D12XsDeviceState() {
-        for (auto& kv : pso_cache) {
-            if (kv.second) kv.second->Release();
-        }
-        pso_cache.clear();
-        psos.clear();
-        descriptor_heaps.clear();
-        root_signatures.clear();
-    }
+    // Defined below the pipeline library object, which its release needs the
+    // whole of.
+    ~D3D12XsDeviceState();
 #endif
 };
 
@@ -880,6 +897,391 @@ std::array<ComVtableFn, 16> BuildSimpleObjVtable() {
     return vtbl;
 }
 const auto kXboxSimpleObjProxyVtbl = BuildSimpleObjVtable();
+
+// ---------------------------------------------------------------------------
+// C3: the pipeline library and the PSO disk cache
+// ---------------------------------------------------------------------------
+//
+// A pipeline library is the driver's serialized record of the pipeline states a
+// title built. Handed back to the driver on a later run, a state the library
+// holds is returned instead of compiled, and the compile hitch that a second
+// boot would otherwise pay for a title's whole pipeline set is not paid.
+//
+// The library here is a COM object carrying ID3D12PipelineLibrary's own slot
+// order, so a title calls it the way it always calls one. Every method forwards
+// to the host's library; what this file adds is the cache behind it: the entry a
+// pipeline is looked up by, the file the library is written to, and the
+// validation that file has to pass before the host is given any of it.
+
+// The eight software bytes of the cache file, so a file of another format is
+// refused by its first eight bytes alone.
+constexpr uint8_t kPsoCacheMagic[8] = {'B', 'W', 'L', 'P', 'S', 'O', 'L', '1'};
+// The cache file's own format version. A file carrying another one is refused
+// rather than parsed.
+constexpr uint32_t kPsoCacheFormatVersion = 1;
+// The largest serialized library one file may carry. A length word past this is
+// refused before anything is sized from it.
+constexpr uint64_t kPsoCacheMaxBlobBytes = 256ull * 1024ull * 1024ull;
+
+// The cache file, in the order it sits on disk: this header, then exactly
+// `blob_bytes` of serialized library. Every field is validated before the blob is
+// passed to D3D12.
+struct PsoCacheFileHeader {
+    uint8_t magic[8];
+    uint32_t format_version;
+    uint32_t header_bytes;
+    // The LUID of the adapter that wrote the blob. The driver refuses a blob
+    // from another adapter itself, but the file is refused here first so the
+    // failure is a clean rebuild instead of an error from the driver.
+    uint64_t adapter_luid;
+    uint64_t blob_bytes;
+    uint64_t blob_checksum;
+    uint64_t header_checksum;
+};
+static_assert(sizeof(PsoCacheFileHeader) == 48, "the PSO cache header is a fixed 48 bytes");
+
+// The COM object. Its vtable is ID3D12PipelineLibrary's slot order, as d3d12.h
+// declares it: three from IUnknown, four more from ID3D12Object, GetDevice from
+// ID3D12DeviceChild, and then StorePipeline, LoadGraphicsPipeline,
+// LoadComputePipeline, GetSerializedSize and Serialize.
+struct XboxD3D12PipelineLibraryProxy {
+    const void* lpVtbl = nullptr;
+    std::atomic<uint32_t> ref_count{1};
+    // How many states the library was given, so a caller can see that a cache it
+    // stored is not empty.
+    std::atomic<uint64_t> stored_pipelines{0};
+    // The serialized blob the library was made from, when it was made from one.
+    // The host keeps the memory it was handed rather than copying it - a
+    // marshalled call into the library reads it again when the library is
+    // serialized - so the bytes have to live exactly as long as the library does.
+    // Handing it a buffer that has gone out of scope is a use-after-free the
+    // first time the cache is written back.
+    std::vector<uint8_t> blob;
+#if defined(_WIN32)
+    ID3D12PipelineLibrary* native = nullptr;
+    // The host device the library was made on, which is what GetDevice answers.
+    ID3D12Device* device = nullptr;
+    ~XboxD3D12PipelineLibraryProxy() {
+        if (native) native->Release();
+        if (device) device->Release();
+    }
+#endif
+};
+
+// The device's own teardown, written here because it drops the library object
+// above and holds the host device reference that object carries.
+#if defined(_WIN32)
+D3D12XsDeviceState::~D3D12XsDeviceState() {
+    if (active_library) {
+        if (active_library->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
+            delete active_library;
+        }
+        active_library = nullptr;
+    }
+    for (auto& kv : pso_cache) {
+        if (kv.second) kv.second->Release();
+    }
+    pso_cache.clear();
+    psos.clear();
+    descriptor_heaps.clear();
+    root_signatures.clear();
+}
+#endif
+
+// A 64-bit digest of a byte range, the checksum the cache files are validated
+// with. The arithmetic is FNV-1a, which is what the lifted-shader cache uses, so
+// one rule covers both caches.
+uint64_t CacheDigest(const void* data, size_t size) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint64_t h = 1469598103934665603ull;
+    if (bytes == nullptr) return h;
+    for (size_t i = 0; i < size; ++i) {
+        h ^= bytes[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+// Folds one value into a digest.
+uint64_t CacheFold(uint64_t h, uint64_t value) {
+    h ^= value;
+    h *= 1099511628211ull;
+    return h;
+}
+
+// The name a pipeline is stored in the library under, as the wide string the
+// D3D12 API takes. It is derived only from what the state is, so a state built
+// by a later run reaches the entry an earlier run stored.
+std::wstring PipelineLibraryName(uint64_t digest) {
+    wchar_t text[32] = {};
+    std::swprintf(text, sizeof(text) / sizeof(text[0]), L"bw-%016llx",
+                  static_cast<unsigned long long>(digest));
+    return std::wstring(text);
+}
+
+// The checksum of a serialized library, with the file header's own checksum field
+// taken as zero so a flipped bit anywhere in the header is caught.
+uint64_t PsoCacheHeaderChecksum(const PsoCacheFileHeader& header) {
+    PsoCacheFileHeader copy = header;
+    copy.header_checksum = 0;
+    return CacheDigest(&copy, sizeof(copy));
+}
+
+// A replace a crash cannot leave half done: the bytes go to a temporary file in
+// the same directory and the entry is replaced under one call, so a reader sees
+// the previous file or the new one and never a torn one.
+bool ReplaceCacheFile(const std::string& temp_path, const std::string& final_path) {
+#if defined(_WIN32)
+    const std::filesystem::path temp_fs(temp_path);
+    const std::filesystem::path final_fs(final_path);
+    return MoveFileExW(temp_fs.wstring().c_str(), final_fs.wstring().c_str(),
+                       MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return std::rename(temp_path.c_str(), final_path.c_str()) == 0;
+#endif
+}
+
+// A per-process counter, so two saves of the same file from two threads cannot
+// pick the same temporary name.
+std::atomic<uint64_t> g_pso_cache_temp_counter{0};
+
+// The path a named cache file lives at. A name is never taken as a path: a
+// separator or a parent directory in it is removed, so a title cannot write the
+// cache outside the directory it was given.
+std::string PsoCachePath(const std::string& directory, const std::string& name) {
+    std::string safe;
+    safe.reserve(name.size());
+    for (char c : name) {
+        if (c == '/' || c == '\\' || c == ':' || c == 0) continue;
+        safe.push_back(c);
+    }
+    if (safe.empty()) safe = "pipeline";
+    return (std::filesystem::path(directory) / (safe + ".psocache")).string();
+}
+
+// The low 64 bits of the adapter's LUID, which is what a cache file records.
+// It is answered from the host device rather than from the console's own LUID so
+// the check compares the adapter the driver would use.
+#if defined(_WIN32)
+uint64_t AdapterLuidDigest(ID3D12Device* device) {
+    if (!device) return 0;
+    const LUID luid = device->GetAdapterLuid();
+    return (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) |
+           static_cast<uint64_t>(luid.LowPart);
+}
+#endif
+
+// The vtable slot type. Four payload words is what the widest method here takes
+// (`LoadGraphicsPipeline`: the name, the description, the interface id and the
+// out pointer), and a method that takes fewer ignores the rest, which is how a
+// COM vtable of one shape serves methods of several.
+using PipelineLibraryFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryQueryInterface(
+    void* self, uintptr_t /*riid*/, uintptr_t ppv, uintptr_t, uintptr_t) {
+    auto** out = reinterpret_cast<void**>(ppv);
+    if (!out) return static_cast<intptr_t>(0x80004003u);  // E_POINTER
+    auto* object = static_cast<XboxD3D12PipelineLibraryProxy*>(self);
+    object->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *out = self;
+    return 0;
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryAddRef(void* self, uintptr_t, uintptr_t, uintptr_t,
+                                                     uintptr_t) {
+    return static_cast<intptr_t>(
+        static_cast<XboxD3D12PipelineLibraryProxy*>(self)->ref_count.fetch_add(
+            1, std::memory_order_relaxed) +
+        1);
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryRelease(void* self, uintptr_t, uintptr_t, uintptr_t,
+                                                      uintptr_t) {
+    auto* object = static_cast<XboxD3D12PipelineLibraryProxy*>(self);
+    const uint32_t remaining =
+        object->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1u;
+    if (remaining == 0u) delete object;
+    return static_cast<intptr_t>(remaining);
+}
+
+// The private-data slots and SetName are the object's, not the library's: they
+// are answered here rather than forwarded, because only SetName has a meaning the
+// host can serve.
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryPrivateData(void*, uintptr_t, uintptr_t, uintptr_t,
+                                                         uintptr_t) {
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));  // E_NOTIMPL
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibrarySetName(void* self, uintptr_t name, uintptr_t,
+                                                      uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* object = static_cast<XboxD3D12PipelineLibraryProxy*>(self);
+    if (object->native && name) {
+        return static_cast<intptr_t>(object->native->SetName(reinterpret_cast<LPCWSTR>(name)));
+    }
+#else
+    (void)self;
+    (void)name;
+#endif
+    return 0;
+}
+
+// GetDevice is the interface query ID3D12DeviceChild declares, not a bare
+// pointer, so it forwards to the host library and lets it answer the interface
+// the caller named.
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryGetDevice(void* self, uintptr_t riid, uintptr_t ppv,
+                                                        uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* object = static_cast<XboxD3D12PipelineLibraryProxy*>(self);
+    if (!object->native || !riid || !ppv) {
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));  // E_INVALIDARG
+    }
+    return static_cast<intptr_t>(object->native->GetDevice(
+        *reinterpret_cast<const IID*>(riid), reinterpret_cast<void**>(ppv)));
+#else
+    (void)self;
+    (void)riid;
+    (void)ppv;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibrarySerialize(void* self, uintptr_t dst, uintptr_t size,
+                                                        uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* object = static_cast<XboxD3D12PipelineLibraryProxy*>(self);
+    if (!object->native) return static_cast<intptr_t>(static_cast<int32_t>(0x80004003u));
+    return static_cast<intptr_t>(object->native->Serialize(reinterpret_cast<void*>(dst),
+                                                          static_cast<SIZE_T>(size)));
+#else
+    (void)self;
+    (void)dst;
+    (void)size;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryGetSerializedSize(void* self, uintptr_t, uintptr_t,
+                                                                uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* object = static_cast<XboxD3D12PipelineLibraryProxy*>(self);
+    if (!object->native) return 0;
+    return static_cast<intptr_t>(object->native->GetSerializedSize());
+#else
+    (void)self;
+    return 0;
+#endif
+}
+
+#if defined(_WIN32)
+// A description a guest hands to the library carries the objects the console
+// APIs handed it: the root signature is the runner's own wrapper, so the host is
+// given the signature behind it instead of the wrapper.
+ID3D12RootSignature* UnwrapRootSignature(ID3D12RootSignature* guest) {
+    if (!guest) return nullptr;
+    auto* object = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(guest);
+    if (object->lpVtbl == kXboxSimpleObjProxyVtbl.data() && object->pc_obj) {
+        return reinterpret_cast<ID3D12RootSignature*>(object->pc_obj);
+    }
+    return guest;
+}
+#endif
+
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryStorePipeline(void* self, uintptr_t name,
+                                                            uintptr_t pipeline, uintptr_t,
+                                                            uintptr_t) {
+#if defined(_WIN32)
+    auto* object = static_cast<XboxD3D12PipelineLibraryProxy*>(self);
+    if (!object->native || !name || !pipeline) {
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));  // E_INVALIDARG
+    }
+    auto* host_pso = reinterpret_cast<ID3D12PipelineState*>(pipeline);
+    // A guest hands the wrapper a device proxy made; the host library takes the
+    // state behind it. Only the object's first word - the vtable pointer every
+    // COM object begins with - is read before the object is known to be ours, so
+    // a host state that is not a wrapper is never read past its own head.
+    auto* wrapper = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(host_pso);
+    if (wrapper->lpVtbl == kXboxSimpleObjProxyVtbl.data() && wrapper->pc_obj) {
+        host_pso = static_cast<ID3D12PipelineState*>(wrapper->pc_obj);
+    }
+    const HRESULT hr = object->native->StorePipeline(reinterpret_cast<LPCWSTR>(name), host_pso);
+    if (SUCCEEDED(hr)) object->stored_pipelines.fetch_add(1, std::memory_order_relaxed);
+    return static_cast<intptr_t>(hr);
+#else
+    (void)self;
+    (void)name;
+    (void)pipeline;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryLoadGraphicsPipeline(void* self, uintptr_t name,
+                                                                  uintptr_t desc, uintptr_t riid,
+                                                                  uintptr_t out) {
+#if defined(_WIN32)
+    auto* object = static_cast<XboxD3D12PipelineLibraryProxy*>(self);
+    auto* description = reinterpret_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(desc);
+    if (!object->native || !name || !description || !riid || !out) {
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC host_desc = *description;
+    host_desc.pRootSignature = UnwrapRootSignature(
+        const_cast<ID3D12RootSignature*>(host_desc.pRootSignature));
+    return static_cast<intptr_t>(object->native->LoadGraphicsPipeline(
+        reinterpret_cast<LPCWSTR>(name), &host_desc, *reinterpret_cast<const IID*>(riid),
+        reinterpret_cast<void**>(out)));
+#else
+    (void)self;
+    (void)name;
+    (void)desc;
+    (void)riid;
+    (void)out;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryLoadComputePipeline(void* self, uintptr_t name,
+                                                                 uintptr_t desc, uintptr_t riid,
+                                                                 uintptr_t out) {
+#if defined(_WIN32)
+    auto* object = static_cast<XboxD3D12PipelineLibraryProxy*>(self);
+    auto* description = reinterpret_cast<const D3D12_COMPUTE_PIPELINE_STATE_DESC*>(desc);
+    if (!object->native || !name || !description || !riid || !out) {
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC host_desc = *description;
+    host_desc.pRootSignature = UnwrapRootSignature(
+        const_cast<ID3D12RootSignature*>(host_desc.pRootSignature));
+    return static_cast<intptr_t>(object->native->LoadComputePipeline(
+        reinterpret_cast<LPCWSTR>(name), &host_desc, *reinterpret_cast<const IID*>(riid),
+        reinterpret_cast<void**>(out)));
+#else
+    (void)self;
+    (void)name;
+    (void)desc;
+    (void)riid;
+    (void)out;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+std::array<PipelineLibraryFn, 13> BuildPipelineLibraryVtable() {
+    std::array<PipelineLibraryFn, 13> vtbl{};
+    for (auto& slot : vtbl) slot = &PipelineLibraryPrivateData;
+    vtbl[0] = &PipelineLibraryQueryInterface;
+    vtbl[1] = &PipelineLibraryAddRef;
+    vtbl[2] = &PipelineLibraryRelease;
+    vtbl[6] = &PipelineLibrarySetName;
+    vtbl[7] = &PipelineLibraryGetDevice;
+    vtbl[8] = &PipelineLibraryStorePipeline;
+    vtbl[9] = &PipelineLibraryLoadGraphicsPipeline;
+    vtbl[10] = &PipelineLibraryLoadComputePipeline;
+    vtbl[11] = &PipelineLibraryGetSerializedSize;
+    vtbl[12] = &PipelineLibrarySerialize;
+    return vtbl;
+}
+
+const std::array<PipelineLibraryFn, 13> kXboxPipelineLibraryVtbl = BuildPipelineLibraryVtable();
 
 // Guest-facing heap. The host has no heap behind it: the proxy records what
 // the title asked for, and a resource placed in it gets its own host memory.
@@ -5923,12 +6325,104 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetAdapterLuid(
 #endif
 }
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
-    void* /*self*/, uintptr_t /*pLibraryBlob*/, uintptr_t /*BlobLength*/, uintptr_t ppLibrary) {
-    if (ppLibrary) {
-        *reinterpret_cast<void**>(ppLibrary) = nullptr;
+// A shared front end for both the device's own CreatePipelineLibrary slot and the
+// handle-based entry point: one place creates the host library, wraps it, and
+// decides when a blob has to be refused. A blob the driver will not take (another
+// driver version, another adapter, a truncated or corrupt file) is replaced by an
+// empty library rather than failing the call, so a title's boot is never stopped
+// by a cache file its driver no longer understands.
+#if defined(_WIN32)
+HRESULT CreateHostPipelineLibrary(ID3D12Device* native_device, std::vector<uint8_t>& blob,
+                                  ID3D12PipelineLibrary** out_library, bool* out_rebuilt) {
+    if (out_rebuilt) *out_rebuilt = false;
+    if (!native_device || !out_library) return E_INVALIDARG;
+    *out_library = nullptr;
+    ID3D12Device1* device1 = nullptr;
+    if (FAILED(native_device->QueryInterface(IID_PPV_ARGS(&device1))) || !device1) {
+        return DXGI_ERROR_UNSUPPORTED;
     }
+    ID3D12PipelineLibrary* library = nullptr;
+    HRESULT hr = device1->CreatePipelineLibrary(
+        blob.empty() ? nullptr : blob.data(), static_cast<SIZE_T>(blob.size()),
+        __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&library));
+    if (FAILED(hr) && !blob.empty()) {
+        // A blob the driver will not take is not fatal: the device rebuilds its
+        // cache from empty and the run carries on. This is the documented
+        // fallback for D3D12_ERROR_DRIVER_VERSION_MISMATCH and
+        // D3D12_ERROR_ADAPTER_NOT_FOUND, and it covers a corrupt file the same way
+        // rather than turning a stale cache into a failed boot.
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] CreatePipelineLibrary(blob=" << blob.size()
+                      << " bytes) -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec
+                      << ", rebuilding an empty library\n";
+        }
+        library = nullptr;
+        // The refused bytes are released with the vector, because the library
+        // this makes holds no pointer to them.
+        blob.clear();
+        blob.shrink_to_fit();
+        hr = device1->CreatePipelineLibrary(nullptr, 0, __uuidof(ID3D12PipelineLibrary),
+                                            reinterpret_cast<void**>(&library));
+        if (SUCCEEDED(hr) && out_rebuilt) *out_rebuilt = true;
+    }
+    device1->Release();
+    if (FAILED(hr) || !library) return hr;
+    *out_library = library;
+    return S_OK;
+}
+
+// Takes the bytes the host library was made from, which have to outlive it.
+XboxD3D12PipelineLibraryProxy* WrapHostPipelineLibrary(ID3D12PipelineLibrary* library,
+                                                       ID3D12Device* native_device,
+                                                       std::vector<uint8_t>&& blob) {
+    if (!library) return nullptr;
+    auto* proxy = new XboxD3D12PipelineLibraryProxy();
+    proxy->lpVtbl = kXboxPipelineLibraryVtbl.data();
+    proxy->native = library;
+    proxy->device = native_device;
+    proxy->blob = std::move(blob);
+    if (native_device) native_device->AddRef();
+    return proxy;
+}
+#endif
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
+    void* self, uintptr_t pLibraryBlob, uintptr_t BlobLength, uintptr_t ppLibrary) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppLibrary);
+    if (!obj || !obj->pc_device || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    *out = nullptr;
+    // An untrusted length is refused before any memory is named by it: a blob of
+    // no bytes means an empty library, a blob with no pointer is refused, and one
+    // past the cache's ceiling never reaches the driver.
+    if (BlobLength != 0 && (!pLibraryBlob || BlobLength > kPsoCacheMaxBlobBytes)) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    // The bytes are copied into the library object's own storage before the host
+    // is given them, because the host keeps the memory rather than copying it.
+    std::vector<uint8_t> blob;
+    if (BlobLength != 0) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(pLibraryBlob);
+        blob.assign(bytes, bytes + BlobLength);
+    }
+    ID3D12PipelineLibrary* library = nullptr;
+    const HRESULT hr = CreateHostPipelineLibrary(obj->pc_device, blob, &library, nullptr);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePipelineLibrary(blob="
+                  << BlobLength << ") -> 0x" << std::hex << static_cast<uint32_t>(hr)
+                  << std::dec << "\n";
+    }
+    if (FAILED(hr) || !library) return static_cast<intptr_t>(hr);
+    *out = WrapHostPipelineLibrary(library, obj->pc_device, std::move(blob));
+    return 0;
+#else
+    (void)self;
+    (void)pLibraryBlob;
+    (void)BlobLength;
+    (void)ppLibrary;
     return static_cast<intptr_t>(static_cast<int32_t>(0x887A0004u));  // DXGI_ERROR_UNSUPPORTED
+#endif
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
@@ -7707,6 +8201,11 @@ int32_t D3D12XboxCreateRootSignature(
         sig_blob->GetBufferSize(),
         __uuidof(ID3D12RootSignature),
         reinterpret_cast<void**>(&entry->native));
+    // The digest of the signature the host was given, which names the pipeline
+    // library entries built against it (stage C3). It follows the serialized
+    // bytes, so it is the same in every run that builds the same signature and
+    // says nothing about the handle this session knows the signature by.
+    entry->blob_digest = CacheDigest(sig_blob->GetBufferPointer(), sig_blob->GetBufferSize());
     sig_blob->Release();
     if (FAILED(hr) || !entry->native) {
         return static_cast<int32_t>(hr);
@@ -8087,6 +8586,9 @@ int32_t D3D12XboxCreateBindlessRootSignature(
         sig_blob->GetBufferSize(),
         __uuidof(ID3D12RootSignature),
         reinterpret_cast<void**>(&entry->native));
+    // The digest of the signature the host was given, which names the pipeline
+    // library entries built against it (stage C3).
+    entry->blob_digest = CacheDigest(sig_blob->GetBufferPointer(), sig_blob->GetBufferSize());
     sig_blob->Release();
     if (FAILED(hr) || !entry->native) {
         return static_cast<int32_t>(hr);
@@ -9160,7 +9662,6 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         entry->native = cache_it->second;
         entry->native->AddRef();
     } else {
-        ++dev.pso_cache_misses;
         auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (!native_dev || !rs_it->second->native) {
             return -3;
@@ -9183,6 +9684,31 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
         pso_desc.SampleDesc.Count = desc->SampleCount ? desc->SampleCount : 1u;
 
+        // C3: the attached library is asked before the driver is asked to compile,
+        // and what it does not hold is compiled and stored. The name follows only
+        // what the state is - both translated modules, the colour format, the
+        // sample count and the serialized root signature - so a state an earlier
+        // run stored is found again, while the handles this session happens to use
+        // play no part in it.
+        uint64_t library_digest = CacheFold(vs_tr.translated_hash, ps_tr.translated_hash);
+        library_digest = CacheFold(library_digest, rtv_fmt);
+        library_digest = CacheFold(library_digest, pso_desc.SampleDesc.Count);
+        library_digest = CacheFold(library_digest, rs_it->second->blob_digest);
+        const std::wstring library_name = PipelineLibraryName(library_digest);
+        if (dev.active_library && dev.active_library->native) {
+            ID3D12PipelineState* from_library = nullptr;
+            const HRESULT loaded = dev.active_library->native->LoadGraphicsPipeline(
+                library_name.c_str(), &pso_desc, __uuidof(ID3D12PipelineState),
+                reinterpret_cast<void**>(&from_library));
+            if (SUCCEEDED(loaded) && from_library) {
+                ++dev.library_pso_hits;
+                entry->native = from_library;
+            }
+        }
+
+        // A miss is a pipeline that had to be compiled, so the count follows what
+        // the library did and not what the in-memory table did.
+        if (!entry->native) ++dev.pso_cache_misses;
         HRESULT hr = E_FAIL;
         const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
             hr = native_dev->CreateGraphicsPipelineState(
@@ -9198,7 +9724,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         // driver is asked. A cache hit above adds no bytes and is not measured,
         // and the pipeline this builds is cached for the device's life, so in this
         // path the bytes are held rather than handed back.
-        if (ShaderHeapCeilingArmed()) {
+        if (entry->native) {
+            // The library answered it: nothing was compiled, so there are no bytes
+            // to hold against the ceiling.
+        } else if (ShaderHeapCeilingArmed()) {
             const std::uint64_t shader_bytes =
                 static_cast<std::uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
             const blackwall::Status compiled =
@@ -9213,6 +9742,13 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
             const blackwall::Status built = build(0);
             if (!built.ok()) {
                 return static_cast<int32_t>(hr);
+            }
+        }
+        // What the library did not hold is stored in it, so the next run finds it.
+        if (dev.active_library && dev.active_library->native) {
+            if (SUCCEEDED(dev.active_library->native->StorePipeline(library_name.c_str(),
+                                                                    entry->native))) {
+                ++dev.library_pso_stores;
             }
         }
         entry->native->AddRef();
@@ -9266,7 +9802,6 @@ int32_t D3D12XboxCreateComputePipelineState(
         entry->native = cache_it->second;
         entry->native->AddRef();
     } else {
-        ++dev.pso_cache_misses;
         auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
         if (!native_dev || !rs_it->second->native) {
             return -3;
@@ -9274,10 +9809,36 @@ int32_t D3D12XboxCreateComputePipelineState(
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
         pso_desc.pRootSignature = rs_it->second->native;
         pso_desc.CS = {cs_tr.pc_bytecode.data(), cs_tr.pc_bytecode.size()};
-        HRESULT hr = native_dev->CreateComputePipelineState(
-            &pso_desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&entry->native));
-        if (FAILED(hr) || !entry->native) {
-            return static_cast<int32_t>(hr);
+        // C3: the attached library is asked first, and what it does not hold is
+        // compiled and stored. The name follows the translated module and the
+        // serialized root signature only, so it is the same in a later run.
+        const uint64_t library_digest =
+            CacheFold(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull),
+                      rs_it->second->blob_digest);
+        const std::wstring library_name = PipelineLibraryName(library_digest);
+        if (dev.active_library && dev.active_library->native) {
+            ID3D12PipelineState* from_library = nullptr;
+            const HRESULT loaded = dev.active_library->native->LoadComputePipeline(
+                library_name.c_str(), &pso_desc, __uuidof(ID3D12PipelineState),
+                reinterpret_cast<void**>(&from_library));
+            if (SUCCEEDED(loaded) && from_library) {
+                ++dev.library_pso_hits;
+                entry->native = from_library;
+            }
+        }
+        if (!entry->native) ++dev.pso_cache_misses;
+        if (!entry->native) {
+            HRESULT hr = native_dev->CreateComputePipelineState(
+                &pso_desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&entry->native));
+            if (FAILED(hr) || !entry->native) {
+                return static_cast<int32_t>(hr);
+            }
+            if (dev.active_library && dev.active_library->native) {
+                if (SUCCEEDED(dev.active_library->native->StorePipeline(library_name.c_str(),
+                                                                       entry->native))) {
+                    ++dev.library_pso_stores;
+                }
+            }
         }
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
@@ -10056,7 +10617,432 @@ int32_t D3D12XboxGetPipelineCacheStats(
             ++out_stats->LiveGraphicsPsos;
         }
     }
+    out_stats->LibraryPsoHits = dev.library_pso_hits;
+    out_stats->LibraryPsoStores = dev.library_pso_stores;
+    out_stats->LibraryCacheWrites = dev.library_cache_writes;
+    out_stats->LibraryCacheLoads = dev.library_cache_loads;
+    out_stats->LibraryCacheFallbacks = dev.library_cache_fallbacks;
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// C3: the pipeline library and the PSO disk cache
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// What one library holds, and what the device did with the cache around it.
+void FillPipelineLibraryInfo(const D3D12XsDeviceState& dev,
+                             const XboxD3D12PipelineLibraryProxy* library,
+                             D3D12XBOX_PIPELINE_LIBRARY_INFO& out_info) {
+    out_info.PsoHits = dev.library_pso_hits;
+    out_info.PsoStores = dev.library_pso_stores;
+    out_info.CacheWrites = dev.library_cache_writes;
+    out_info.CacheLoads = dev.library_cache_loads;
+    out_info.CacheFallbacks = dev.library_cache_fallbacks;
+#if defined(_WIN32)
+    if (library && library->native) {
+        out_info.SerializedSize = static_cast<uint64_t>(library->native->GetSerializedSize());
+        out_info.StoredPipelines = library->stored_pipelines.load(std::memory_order_relaxed);
+    }
+#else
+    (void)library;
+#endif
+}
+
+// Writes a whole buffer under a temporary name and replaces the target with it in
+// one call, so a crash during the write leaves the previous file or none.
+bool WriteFileAtomically(const std::string& final_path, const void* head, size_t head_bytes,
+                         const void* payload, size_t payload_bytes) {
+    const std::string temp_path =
+        final_path + ".tmp" +
+        std::to_string(g_pso_cache_temp_counter.fetch_add(1, std::memory_order_relaxed));
+    std::FILE* file = std::fopen(temp_path.c_str(), "wb");
+    if (!file) return false;
+    bool ok = head_bytes == 0 || std::fwrite(head, 1, head_bytes, file) == head_bytes;
+    if (ok && payload_bytes != 0) {
+        ok = std::fwrite(payload, 1, payload_bytes, file) == payload_bytes;
+    }
+    if (std::fflush(file) != 0) ok = false;
+    if (std::fclose(file) != 0) ok = false;
+    if (!ok || !ReplaceCacheFile(temp_path, final_path)) {
+        std::error_code ec;
+        std::filesystem::remove(temp_path, ec);
+        return false;
+    }
+    return true;
+}
+
+// Reads a cache file and validates all of it before the blob is handed to the
+// driver: the magic, the format version, the header's own size and checksum, the
+// adapter, the length against the ceiling and against the file's real size, and
+// the payload's checksum.
+bool ReadCacheFile(const std::string& path, uint64_t adapter_luid, std::vector<uint8_t>& out_blob) {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return false;
+    PsoCacheFileHeader header{};
+    const size_t head_read = std::fread(&header, 1, sizeof(header), file);
+    bool ok = head_read == sizeof(header);
+    ok = ok && std::memcmp(header.magic, kPsoCacheMagic, sizeof(kPsoCacheMagic)) == 0;
+    ok = ok && header.format_version == kPsoCacheFormatVersion;
+    ok = ok && header.header_bytes == sizeof(PsoCacheFileHeader);
+    ok = ok && header.header_checksum == PsoCacheHeaderChecksum(header);
+    ok = ok && header.adapter_luid == adapter_luid;
+    ok = ok && header.blob_bytes <= kPsoCacheMaxBlobBytes;
+    if (ok) {
+        std::error_code ec;
+        const auto file_bytes = std::filesystem::file_size(path, ec);
+        ok = !ec && static_cast<uint64_t>(file_bytes) ==
+                         static_cast<uint64_t>(sizeof(PsoCacheFileHeader)) + header.blob_bytes;
+    }
+    if (!ok) {
+        std::fclose(file);
+        return false;
+    }
+    std::vector<uint8_t> blob(static_cast<size_t>(header.blob_bytes));
+    const size_t got = blob.empty() ? 0 : std::fread(blob.data(), 1, blob.size(), file);
+    std::fclose(file);
+    if (got != blob.size()) return false;
+    if (CacheDigest(blob.data(), blob.size()) != header.blob_checksum) return false;
+    out_blob = std::move(blob);
+    return true;
+}
+
+// Drops the device's reference on a library, without touching one the caller
+// still holds.
+void ReleaseLibraryReference(XboxD3D12PipelineLibraryProxy* library) {
+    if (!library) return;
+    if (library->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1u) delete library;
+}
+
+}  // namespace
+
+int32_t D3D12XboxCreatePipelineLibrary(
+    uint64_t device_handle,
+    const void* library_blob,
+    uint64_t blob_size,
+    void** out_library,
+    D3D12XBOX_PIPELINE_LIBRARY_INFO* out_info) {
+    if (!out_library) {
+        return -1;
+    }
+    *out_library = nullptr;
+    if (out_info) std::memset(out_info, 0, sizeof(*out_info));
+    if (blob_size != 0 && !library_blob) {
+        return -1;
+    }
+    if (blob_size > kPsoCacheMaxBlobBytes) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+#if defined(_WIN32)
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend ? dev.backend->NativeDevice() : nullptr);
+    if (!native_dev) {
+        return -3;
+    }
+    // The library keeps the bytes it was made from, so they are copied into the
+    // object that owns the library rather than handed over from the caller's
+    // buffer.
+    std::vector<uint8_t> blob;
+    if (blob_size != 0) {
+        const auto* bytes = static_cast<const uint8_t*>(library_blob);
+        blob.assign(bytes, bytes + blob_size);
+    }
+    ID3D12PipelineLibrary* host_library = nullptr;
+    bool rebuilt = false;
+    const HRESULT hr = CreateHostPipelineLibrary(native_dev, blob, &host_library, &rebuilt);
+    if (FAILED(hr) || !host_library) {
+        return static_cast<int32_t>(hr);
+    }
+    auto* proxy = WrapHostPipelineLibrary(host_library, native_dev, std::move(blob));
+    if (!proxy) {
+        host_library->Release();
+        return -3;
+    }
+    if (rebuilt) ++dev.library_cache_fallbacks;
+    if (out_info) {
+        FillPipelineLibraryInfo(dev, proxy, *out_info);
+        out_info->RebuiltFromScratch = rebuilt ? 1u : 0u;
+    }
+    *out_library = proxy;
+    return 0;
+#else
+    (void)dev;
+    (void)library_blob;
+    return static_cast<int32_t>(static_cast<int32_t>(0x887A0004u));  // DXGI_ERROR_UNSUPPORTED
+#endif
+}
+
+int32_t D3D12XboxSetActivePipelineLibrary(
+    uint64_t device_handle,
+    void* library) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    auto* incoming = static_cast<XboxD3D12PipelineLibraryProxy*>(library);
+    if (incoming) {
+        // The vtable is checked before the object is believed, so a pointer that
+        // is not one of ours is refused instead of stored.
+        if (incoming->lpVtbl != kXboxPipelineLibraryVtbl.data()) {
+            return -1;
+        }
+        incoming->ref_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    ReleaseLibraryReference(dev.active_library);
+    dev.active_library = incoming;
+    return 0;
+}
+
+int32_t D3D12XboxGetActivePipelineLibrary(
+    uint64_t device_handle,
+    void** out_library) {
+    if (!out_library) {
+        return -1;
+    }
+    *out_library = nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto* library = it->second->active_library;
+    if (library) library->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *out_library = library;
+    return 0;
+}
+
+int32_t D3D12XboxDestroyPipelineLibrary(
+    uint64_t device_handle,
+    void* library) {
+    if (!library) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto* proxy = static_cast<XboxD3D12PipelineLibraryProxy*>(library);
+    if (proxy->lpVtbl != kXboxPipelineLibraryVtbl.data()) {
+        return -1;
+    }
+    ReleaseLibraryReference(proxy);
+    return 0;
+}
+
+int32_t D3D12XboxSerializePipelineLibrary(
+    uint64_t device_handle,
+    void* library,
+    void* out_blob,
+    uint64_t buffer_size,
+    uint64_t* out_size) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto* proxy = static_cast<XboxD3D12PipelineLibraryProxy*>(library);
+    if (!proxy || proxy->lpVtbl != kXboxPipelineLibraryVtbl.data()) {
+        return -1;
+    }
+#if defined(_WIN32)
+    if (!proxy->native) {
+        return -1;
+    }
+    const SIZE_T needed = proxy->native->GetSerializedSize();
+    if (out_size) *out_size = static_cast<uint64_t>(needed);
+    if (needed == 0 || needed > kPsoCacheMaxBlobBytes) {
+        return needed == 0 ? 0 : -1;
+    }
+    if (!out_blob) {
+        return 0;
+    }
+    if (buffer_size < needed) {
+        return -1;
+    }
+    const HRESULT hr = proxy->native->Serialize(out_blob, needed);
+    return FAILED(hr) ? static_cast<int32_t>(hr) : 0;
+#else
+    (void)out_blob;
+    (void)buffer_size;
+    if (out_size) *out_size = 0;
+    return static_cast<int32_t>(static_cast<int32_t>(0x887A0004u));
+#endif
+}
+
+int32_t D3D12XboxSetPipelineCacheDirectory(
+    uint64_t device_handle,
+    const char* directory) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    it->second->pipeline_cache_directory = directory ? directory : "";
+    return 0;
+}
+
+int32_t D3D12XboxGetPipelineCacheDirectory(
+    uint64_t device_handle,
+    char* out_directory,
+    uint32_t buffer_size) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    const std::string& directory = it->second->pipeline_cache_directory;
+    const uint32_t needed = static_cast<uint32_t>(directory.size()) + 1u;
+    if (out_directory && buffer_size >= needed) {
+        std::memcpy(out_directory, directory.c_str(), needed);
+    }
+    return static_cast<int32_t>(needed);
+}
+
+int32_t D3D12XboxSavePipelineCache(
+    uint64_t device_handle,
+    void* library,
+    const char* name,
+    uint64_t* out_bytes_written) {
+    if (out_bytes_written) *out_bytes_written = 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    auto* proxy = static_cast<XboxD3D12PipelineLibraryProxy*>(library);
+    if (!proxy || proxy->lpVtbl != kXboxPipelineLibraryVtbl.data()) {
+        return -1;
+    }
+    if (dev.pipeline_cache_directory.empty()) {
+        return -3;
+    }
+#if defined(_WIN32)
+    if (!proxy->native) {
+        return -1;
+    }
+    const SIZE_T blob_bytes = proxy->native->GetSerializedSize();
+    if (blob_bytes == 0 || blob_bytes > kPsoCacheMaxBlobBytes) {
+        return -4;
+    }
+    std::vector<uint8_t> blob(static_cast<size_t>(blob_bytes));
+    const HRESULT hr = proxy->native->Serialize(blob.data(), blob.size());
+    if (FAILED(hr)) {
+        return static_cast<int32_t>(hr);
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dev.pipeline_cache_directory, ec);
+    if (!std::filesystem::is_directory(dev.pipeline_cache_directory, ec)) {
+        return -5;
+    }
+    PsoCacheFileHeader header{};
+    std::memcpy(header.magic, kPsoCacheMagic, sizeof(kPsoCacheMagic));
+    header.format_version = kPsoCacheFormatVersion;
+    header.header_bytes = static_cast<uint32_t>(sizeof(PsoCacheFileHeader));
+    header.adapter_luid = AdapterLuidDigest(proxy->device);
+    header.blob_bytes = blob.size();
+    header.blob_checksum = CacheDigest(blob.data(), blob.size());
+    header.header_checksum = 0;
+    header.header_checksum = PsoCacheHeaderChecksum(header);
+    const std::string path = PsoCachePath(dev.pipeline_cache_directory, name ? name : "pipeline");
+    if (!WriteFileAtomically(path, &header, sizeof(header), blob.data(), blob.size())) {
+        return -6;
+    }
+    ++dev.library_cache_writes;
+    if (out_bytes_written) {
+        *out_bytes_written = static_cast<uint64_t>(sizeof(header) + blob.size());
+    }
+    return 0;
+#else
+    (void)name;
+    return static_cast<int32_t>(static_cast<int32_t>(0x887A0004u));
+#endif
+}
+
+int32_t D3D12XboxLoadPipelineCache(
+    uint64_t device_handle,
+    const char* name,
+    void** out_library,
+    D3D12XBOX_PIPELINE_LIBRARY_INFO* out_info) {
+    if (!out_library) {
+        return -1;
+    }
+    *out_library = nullptr;
+    if (out_info) std::memset(out_info, 0, sizeof(*out_info));
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    if (dev.pipeline_cache_directory.empty()) {
+        return -3;
+    }
+#if defined(_WIN32)
+    auto* native_dev = static_cast<ID3D12Device*>(dev.backend ? dev.backend->NativeDevice() : nullptr);
+    if (!native_dev) {
+        return -3;
+    }
+    const std::string path = PsoCachePath(dev.pipeline_cache_directory, name ? name : "pipeline");
+    std::vector<uint8_t> blob;
+    // A file that does not validate is not handed to the driver at all: the run
+    // starts from an empty library and rebuilds the cache, which is what the
+    // fallback counter and RebuiltFromScratch report.
+    const bool read_ok = ReadCacheFile(path, AdapterLuidDigest(native_dev), blob);
+    ID3D12PipelineLibrary* host_library = nullptr;
+    bool rebuilt = false;
+    HRESULT hr = S_OK;
+    if (read_ok && !blob.empty()) {
+        hr = CreateHostPipelineLibrary(native_dev, blob, &host_library, &rebuilt);
+        if (FAILED(hr) || !host_library || rebuilt) {
+            // The driver refused a blob whose header held. The empty library
+            // CreateHostPipelineLibrary made in its place is the answer.
+            ++dev.library_cache_fallbacks;
+            if (!host_library) {
+                std::vector<uint8_t> none;
+                hr = CreateHostPipelineLibrary(native_dev, none, &host_library, nullptr);
+            }
+        }
+    } else {
+        // Either there is no file yet or it does not hold. A missing file is the
+        // ordinary first run and is not a fallback; a file that is there and does
+        // not validate is.
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) ++dev.library_cache_fallbacks;
+        std::vector<uint8_t> none;
+        hr = CreateHostPipelineLibrary(native_dev, none, &host_library, nullptr);
+        rebuilt = true;
+    }
+    if (FAILED(hr) || !host_library) {
+        return static_cast<int32_t>(hr);
+    }
+    // The bytes move into the object that owns the library, so they live exactly
+    // as long as the library does.
+    auto* proxy = WrapHostPipelineLibrary(host_library, native_dev, std::move(blob));
+    if (!proxy) {
+        host_library->Release();
+        return -3;
+    }
+    if (read_ok && !rebuilt) ++dev.library_cache_loads;
+    if (out_info) {
+        FillPipelineLibraryInfo(dev, proxy, *out_info);
+        out_info->RebuiltFromScratch = rebuilt ? 1u : 0u;
+    }
+    *out_library = proxy;
+    return 0;
+#else
+    (void)name;
+    return static_cast<int32_t>(static_cast<int32_t>(0x887A0004u));
+#endif
 }
 
 }  // extern "C"
