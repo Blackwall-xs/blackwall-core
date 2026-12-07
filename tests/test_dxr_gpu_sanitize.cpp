@@ -46,6 +46,16 @@ namespace bvh_gpu = blackwall::bvh::gpu;
 extern "C" void BwXboxBvhBuildSingle(void* self, void* cmd_list, const void* desc,
                                      uint32_t num_postbuild, const void* postbuild);
 
+// The batched build, the serialized round trip and the discard of a structure,
+// all defined in the shim this test builds in.
+extern "C" void BwXboxBvhBuildBatchedX(void* self, void* cmd_list, uint32_t num_descs,
+                                      const void* descs);
+extern "C" int32_t BwXboxBvhSerializeX(void* self, uint64_t structure_va, void* blob,
+                                       uint64_t blob_size, uint64_t* out_size);
+extern "C" int32_t BwXboxBvhRehydrateFromBlobX(void* self, uint64_t dest_va, const void* blob,
+                                               uint64_t blob_size, uint64_t result_bytes);
+extern "C" int32_t BwXboxBvhDiscardX(void* self, uint64_t structure_va);
+
 namespace {
 
 // The command recording the whole test shares: one queue, one allocator and
@@ -956,6 +966,149 @@ void RunShimBuild(Gpu& gpu, const Geometry& geometry) {
     bvh_gpu::HostDeviceOverride() = nullptr;
 }
 
+// The batched commands and the serialized round trip: two bottom-level
+// structures recorded as one batch and submitted once, a top-level structure
+// over them, then a structure serialized into the host's memory, rehydrated
+// from those bytes into a fresh structure, and used by a top level of its own.
+//
+// The geometry is the same DEFAULT-heap two-byte index buffer the single build
+// above uses, so the sanitization of a batched build runs as the GPU form and a
+// whole batch shares one submission.
+void RunBatchedRehydrateRoundTrip(Gpu& gpu, ID3D12Resource* index_buffer,
+                                  ID3D12Resource* vertex_buffer,
+                                  ID3D12Resource* index32_buffer) {
+    bvh_gpu::HostDeviceOverride() = gpu.device;
+
+    D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+    geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geometry.Triangles.IndexFormat = static_cast<DXGI_FORMAT>(kConsoleFormatR16Uint);
+    geometry.Triangles.VertexFormat = static_cast<DXGI_FORMAT>(kConsoleFormatR32G32B32Float);
+    geometry.Triangles.IndexCount = kIndexCount;
+    geometry.Triangles.VertexCount = 0u;
+    geometry.Triangles.IndexBuffer = index_buffer->GetGPUVirtualAddress();
+    geometry.Triangles.VertexBuffer.StartAddress = vertex_buffer->GetGPUVirtualAddress();
+    geometry.Triangles.VertexBuffer.StrideInBytes = kVertexStride;
+
+    // The size a bottom-level structure of this geometry takes, asked of the
+    // device with the buffers in the width the sanitized build hands it. The
+    // answer depends on the triangle count and the flags, not on the addresses,
+    // so it is the size a rehydrated structure has to be given.
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS blas_inputs{};
+    blas_inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    blas_inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    blas_inputs.NumDescs = 1u;
+    D3D12_RAYTRACING_GEOMETRY_DESC host_geometry{geometry};
+    host_geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+    host_geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+    host_geometry.Triangles.IndexBuffer = index32_buffer->GetGPUVirtualAddress();
+    blas_inputs.pGeometryDescs = &host_geometry;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO blas_prebuild{};
+    gpu.device->GetRaytracingAccelerationStructurePrebuildInfo(&blas_inputs, &blas_prebuild);
+    SX_REQUIRE(blas_prebuild.ResultDataMaxSizeInBytes > 0);
+
+    constexpr uint64_t kBlas0 = 0x2A0020000ull;
+    constexpr uint64_t kBlas1 = 0x2A0021000ull;
+    constexpr uint64_t kRehydrated = 0x2A0022000ull;
+    constexpr uint64_t kTlas = 0x2A0023000ull;
+
+    ShimObject self{};
+    self.device = gpu.device;
+
+    // 1. Two bottom-level structures in one batch, recorded on one command list
+    //    and submitted once.
+    std::vector<ShimBuildDesc> batch(2u);
+    for (size_t i = 0; i < batch.size(); ++i) {
+        ShimBuildDesc& build = batch[i];
+        build.dest_va = (i == 0) ? kBlas0 : kBlas1;
+        build.inputs.kind = 1u;  // BOTTOM_LEVEL
+        build.inputs.flags = 0u;
+        build.inputs.num_descs = 1u;
+        build.inputs.descs_layout = 0u;  // ARRAY
+        build.inputs.descs = reinterpret_cast<uint64_t>(&geometry);
+    }
+    BwXboxBvhBuildBatchedX(&self, nullptr, static_cast<uint32_t>(batch.size()), batch.data());
+    SX_REQUIRE(!gpu.removed());
+    const bvh_gpu::GeometryReport batched = bvh_gpu::LastGeometry();
+    SX_REQUIRE(batched.served);
+    SX_REQUIRE(batched.gpu_passes == 2u);
+    SX_REQUIRE(batched.index_format == static_cast<uint32_t>(DXGI_FORMAT_R32_UINT));
+
+    // 2. The serialized form of the first structure. A null buffer answers the
+    //    size and writes nothing, which is how a title sizes its own memory.
+    uint64_t serialized_bytes = 0;
+    SX_REQUIRE(BwXboxBvhSerializeX(&self, kBlas0, nullptr, 0u, &serialized_bytes) == 0);
+    SX_REQUIRE(serialized_bytes > 0u);
+    std::vector<uint8_t> blob(static_cast<size_t>(serialized_bytes), 0u);
+    uint64_t written = 0;
+    SX_REQUIRE(BwXboxBvhSerializeX(&self, kBlas0, blob.data(), blob.size(), &written) == 0);
+    SX_REQUIRE(written == serialized_bytes);
+    SX_REQUIRE(!gpu.removed());
+    // The bytes are the device's own serialized structure and not a zeroed
+    // buffer, so what the rehydration below reads is what was written here.
+    bool any_non_zero = false;
+    for (const uint8_t byte : blob) {
+        if (byte != 0u) {
+            any_non_zero = true;
+            break;
+        }
+    }
+    SX_REQUIRE(any_non_zero);
+
+    // 3. The same bytes rehydrated into a structure of their own.
+    SX_REQUIRE(BwXboxBvhRehydrateFromBlobX(&self, kRehydrated, blob.data(), blob.size(),
+                                           blas_prebuild.ResultDataMaxSizeInBytes) == 0);
+    SX_REQUIRE(!gpu.removed());
+    // A rehydrated structure serializes to the bytes it was rehydrated from, so
+    // it is a structure and not a buffer the device refused to read.
+    uint64_t rehydrated_bytes = 0;
+    SX_REQUIRE(BwXboxBvhSerializeX(&self, kRehydrated, nullptr, 0u, &rehydrated_bytes) == 0);
+    SX_REQUIRE(rehydrated_bytes == serialized_bytes);
+
+    // 4. A top-level structure over the batch and the rehydrated structure, in
+    //    one batched call: the instance addresses are the title's own, which the
+    //    builder remaps to the host's structures.
+    std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances(3u);
+    const uint64_t guest_structures[3] = {kBlas0, kBlas1, kRehydrated};
+    for (size_t i = 0; i < instances.size(); ++i) {
+        D3D12_RAYTRACING_INSTANCE_DESC& instance = instances[i];
+        std::memset(&instance, 0, sizeof(instance));
+        instance.InstanceID = static_cast<UINT>(i);
+        instance.InstanceMask = 0xFFu;
+        instance.AccelerationStructure = guest_structures[i];
+        instance.Transform[0][0] = 1.0f;
+        instance.Transform[1][1] = 1.0f;
+        instance.Transform[2][2] = 1.0f;
+    }
+    ShimBuildDesc tlas{};
+    tlas.dest_va = kTlas;
+    tlas.inputs.kind = 0u;  // TOP_LEVEL
+    tlas.inputs.flags = 0u;
+    tlas.inputs.num_descs = static_cast<uint32_t>(instances.size());
+    tlas.inputs.descs_layout = 0u;
+    tlas.inputs.descs = reinterpret_cast<uint64_t>(instances.data());
+    BwXboxBvhBuildBatchedX(&self, nullptr, 1u, &tlas);
+    SX_REQUIRE(!gpu.removed());
+    uint64_t tlas_bytes = 0;
+    SX_REQUIRE(BwXboxBvhSerializeX(&self, kTlas, nullptr, 0u, &tlas_bytes) == 0);
+    SX_REQUIRE(tlas_bytes > 0u);
+
+    std::printf(
+        "[test_dxr_gpu_sanitize] batched round trip: 2 BLAS + 1 TLAS in two submissions, "
+        "serialized %llu bytes rehydrated\n",
+        static_cast<unsigned long long>(serialized_bytes));
+
+    // 5. Discarding the structures releases them: the first call knows the
+    //    address and the second does not.
+    const uint64_t discarded[4] = {kBlas0, kBlas1, kRehydrated, kTlas};
+    for (const uint64_t va : discarded) {
+        SX_REQUIRE(BwXboxBvhDiscardX(&self, va) == 0);
+        SX_REQUIRE(BwXboxBvhDiscardX(&self, va) != 0);
+    }
+
+    bvh_gpu::HostDeviceOverride() = nullptr;
+}
+
 // One real split pass: a clamp over more elements than one dispatch may cover,
 // so the sanitizer has to record a second dispatch that starts where the first
 // one stopped. The last index is out of bounds and lands on the vertex limit,
@@ -1122,6 +1275,9 @@ int main() {
     //    without it.
     if (has_dxr) {
         RunShimBuild(gpu, geometry);
+        // 4b. The batched commands and the serialized round trip over the same
+        //     DEFAULT-heap geometry.
+        RunBatchedRehydrateRoundTrip(gpu, index16_buffer, vertex_buffer, index32_buffer);
     } else {
         std::printf(
             "[test_dxr_gpu_sanitize] SKIP the shim build: the device reports no DXR\n");

@@ -279,7 +279,7 @@ int main() {
         CHECK(XMemVirtualFree(base, 0u, 0x8000u));
     }
 
-    // 6. Dynamically verify xmem.dll & all 12 MSVC-mangled XboxBvhBuilder.dll exports
+    // 6. Dynamically verify xmem.dll & all 16 MSVC-mangled XboxBvhBuilder.dll exports
 #if defined(_WIN32)
     {
         HMODULE xmem_dll = LoadLibraryA("xmem.dll");
@@ -294,7 +294,7 @@ int main() {
 
         HMODULE bvh_dll = LoadLibraryA("XboxBvhBuilder.dll");
         CHECK(bvh_dll != nullptr);
-        const char* kMangledExports[12] = {
+        const char* kMangledExports[16] = {
             "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z",
             "??1XboxBvhBuilder@@QEAA@XZ",
             "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z",
@@ -307,6 +307,10 @@ int main() {
             "?RehydrateRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJPEAUID3D12Device11@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
             "?ValidateRehydrateAccelerationStructureBuildDesc@XboxBvhBuilder@@QEAAJPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
             "?CpuValidateResultX@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+            "?BuildRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+            "?SerializeRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJ_KPEAX_KPEA_K@Z",
+            "?RehydrateRaytracingAccelerationStructureFromBlobX@XboxBvhBuilder@@QEAAJ_KPEBX_K_K@Z",
+            "?DiscardRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJ_K@Z",
         };
         for (const char* sym : kMangledExports) {
             CHECK(GetProcAddress(bvh_dll, sym) != nullptr);

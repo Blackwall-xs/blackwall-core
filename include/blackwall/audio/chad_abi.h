@@ -45,6 +45,15 @@ typedef struct XDSP_COMMAND {
     uint32_t Reserved;
 } XDSP_COMMAND;
 
+// Command types the DSP accepts. Anything else is treated as XDSP_COMMAND_COPY.
+// XDSP_COMMAND_CONVOLVE runs the stream's input through the instance's impulse
+// response; with no response loaded it degrades to a copy, which is what a title
+// that only plays dry audio sees.
+typedef enum XDSP_COMMAND_TYPE : uint32_t {
+    XDSP_COMMAND_COPY = 0,
+    XDSP_COMMAND_CONVOLVE = 1,
+} XDSP_COMMAND_TYPE;
+
 BLACKWALL_CHAD_API int32_t BLACKWALL_CHAD_CALL XDspConnectWithMaximumStreamLimit(
     void* base,
     uint32_t base_length,
@@ -67,5 +76,25 @@ BLACKWALL_CHAD_API int32_t BLACKWALL_CHAD_CALL XDspSubmitCommand(
     XDSP_STREAM_HANDLE stream,
     const XDSP_COMMAND* command,
     uint32_t* out_ticket);
+
+// Replaces the instance's impulse response. `ir` holds `irFrames * irChannels`
+// interleaved samples; a mono response applies to every stream channel. Passing
+// a null response (or IrFrames == 0) drops back to pass-through. Streams pick the
+// new response up on their next command.
+BLACKWALL_CHAD_API int32_t BLACKWALL_CHAD_CALL XDspSetImpulseResponse(
+    XDSP_HANDLE dsp,
+    const float* ir,
+    uint32_t irFrames,
+    uint32_t irChannels);
+
+// One block-convolve step outside the command queue: exactly `frameCount`
+// interleaved frames are written. A frame count that does not end on a block
+// boundary leaves that many frames silent until the next call completes the
+// block, which is how the queued path behaves too.
+BLACKWALL_CHAD_API int32_t BLACKWALL_CHAD_CALL XDspConvolve(
+    XDSP_STREAM_HANDLE stream,
+    const float* input,
+    float* output,
+    uint32_t frameCount);
 
 }  // extern "C"

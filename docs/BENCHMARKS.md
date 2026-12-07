@@ -491,3 +491,14 @@ because an ADR 0004 arm compares two rungs on one host.
 - **One number per percentile.** Nearest-rank is not interpolated, so p99 of
   twenty frames is the largest of twenty and says less than it looks like it
   says. A run worth quoting uses hundreds of frames.
+
+## 6. The frame capture tool
+
+`blackwall_frame_capture` (issue `#90`) lives beside `blackwall_bench` and is not
+part of the M1/M2 measurement: it records a frame's D3D12.X calls at the COM
+boundary and replays the capture offline, which is the other half of a
+rendering regression — where `blackwall_bench` measures the runner's own frame
+loop, the capture tool says what one frame's command stream did. Its own
+document is [FRAME_CAPTURE_REPLAY.md](FRAME_CAPTURE_REPLAY.md); the per-command
+cost it prints is the wall time of the reference interpreter on this host and
+compares a frame's commands with each other, never with the console.
