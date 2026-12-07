@@ -648,11 +648,13 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=xsapi_cnt,
             target=max(1, xsapi_cnt),
             in_scope=False,
-            scope_reason="live Xbox Live sign-in, matchmaking and WinRT activation factories",
+            scope_reason="live Xbox Live sign-in and matchmaking",
             notes=(
-                f"{xsapi_cnt} offline shim exports (Xbl* profile/achievements/multiplayer & XWinRT* strings); "
-                "live Xbox Live auth, matchmaking and full WinRT activation factories are out of scope per "
-                "ADR 0003 and are not counted in the coverage denominator"
+                f"{xsapi_cnt} offline shim exports (Xbl* profile/gamertag/presence/single achievements/"
+                "statistics/multiplayer session state; XWinRT* HSTRING helpers, offline activation-factory "
+                "registry, IInspectable/IActivationFactory dispatch and 20 built-in offline runtime classes); "
+                "live Xbox Live auth, matchmaking and retail WinRT projections are out of scope per ADR 0003 "
+                "and are not counted in the coverage denominator"
             ),
         ),
         Subsystem(
