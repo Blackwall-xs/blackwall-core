@@ -33,4 +33,12 @@ Status LiftRdna2ToDxil(
     std::vector<uint8_t>& out_dxbc,
     const LiftOptions& options);
 
+// The DXIL predicate the lowering of `s_absdiff_i32` compares its two operands
+// with, as the `icmp` predicate code (38 is `sgt`, 34 `ugt`).  The ISA's
+// instruction is the distance between two signed operands - it answers 2 for
+// (1, -1) and 3 for (-1, 2) - so this has to stay the signed predicate: with
+// the unsigned one the two readings agree only while both operands share a
+// sign, which is the defect the form was reviewed for.
+uint8_t AbsDiffI32Predicate();
+
 }  // namespace blackwall::rdna2

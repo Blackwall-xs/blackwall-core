@@ -19,10 +19,19 @@
 //     shifts over the same operands, and their modules differ;
 //   - `_d16` writes the low half of a dword and `_d16_hi` the high one, keeping
 //     the other, and the two programs differ;
+//   - the `_sbyte_d16` forms sign-extend and the `_ubyte_d16` forms do not, so
+//     in every address space and in both halves the signed program's module has
+//     to differ from the unsigned one's;
+//   - `s_flbit_i32_b32`, `s_ff0_i32_b32` and `s_absdiff_i32` answer the numbers
+//     the ISA gives and not the answers their near misses give: the first scans
+//     the source as it stands and not inverted, and the third orders its two
+//     operands as signed rather than unsigned;
 //   - the division sequence is real arithmetic: `DivScaleF32` of a quotient
-//     outside the single-precision range comes back inside it and says so, and
+//     outside the single-precision range comes back inside it and says so, an
+//     in-range quotient with a non-zero third source comes back unchanged, and
 //     `DivFixupF32` gives the operands' exponents back.
 
+#include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -46,6 +55,11 @@
 
 namespace {
 
+using blackwall::rdna2::AbsDiffI32;
+using blackwall::rdna2::AbsDiffI32Predicate;
+using blackwall::rdna2::BitScan;
+using blackwall::rdna2::BitScanLowering;
+using blackwall::rdna2::BitScanLoweringOf;
 using blackwall::rdna2::CompareI64;
 using blackwall::rdna2::D16MergeHalf;
 using blackwall::rdna2::D16StoreBits;
@@ -56,6 +70,8 @@ using blackwall::rdna2::DivFmasF32;
 using blackwall::rdna2::DivFmasF64;
 using blackwall::rdna2::DivScaleF32;
 using blackwall::rdna2::DivScaleF64;
+using blackwall::rdna2::Ff0I32B32;
+using blackwall::rdna2::FlbitI32B32;
 using blackwall::rdna2::HwStage;
 using blackwall::rdna2::I64Compare;
 using blackwall::rdna2::I64CompareIsSigned;
@@ -371,13 +387,28 @@ int main() {
         SX_CHECK(tiny.scaled);
         SX_CHECK(std::isfinite(tiny.value));
         SX_CHECK(std::fabs(tiny.value) > 1e-30);
-        // An overflowing one is pulled down.
-        const ScaledQuotient huge = DivScaleF32(3.0e38f, 1.0e-1f, 0.0f);
+        // An overflowing one is pulled down: 3e38 is inside the format but its
+        // exponent is at the top of the range the refinement steps can hold.
+        const ScaledQuotient huge = DivScaleF32(3.0e38f, 1.0f, 0.0f);
         SX_CHECK(huge.scaled);
         SX_CHECK(std::isfinite(huge.value));
         SX_CHECK(std::fabs(huge.value) < 3.0e38);
-        // A non-zero third source asks for the special path whatever the value.
-        SX_CHECK(DivScaleF32(6.0f, 3.0f, 1.0f).scaled);
+        // A quotient the division itself overflows to infinity is reported as
+        // it stands: the narrow form divides in single precision, so there is
+        // no finite value left to pull, and the rule says the same thing the
+        // module computes rather than a number computed at wider precision.
+        const ScaledQuotient infinite = DivScaleF32(3.0e38f, 1.0e-1f, 0.0f);
+        SX_CHECK(infinite.scaled);
+        SX_CHECK(std::isinf(infinite.value));
+        // A non-zero third source asks for the special path whatever the value,
+        // and an in-range quotient is still handed back unchanged: the carry
+        // alone reports the path.  This is the case the reference and the
+        // lowering used to disagree on.
+        const ScaledQuotient special = DivScaleF32(6.0f, 3.0f, 1.0f);
+        SX_CHECK(special.scaled);
+        SX_CHECK(std::fabs(special.value - 2.0) < 1e-12);
+        SX_CHECK(DivScaleF64(6.0, 3.0, 1.0).scaled);
+        SX_CHECK(std::fabs(DivScaleF64(6.0, 3.0, 1.0).value - 2.0) < 1e-12);
         // The negative control: the plain case is not the scaled one.
         SX_CHECK(plain.value == plain.value * 1.0);
         SX_CHECK(!plain.scaled);
@@ -765,6 +796,175 @@ int main() {
             }
             SX_CHECK(single_dxbc.size() > baseline_dxbc.size());
         }
+    }
+
+    // 15. The signed `_d16` byte loads sign-extend where the unsigned ones do
+    //     not.  The `_sbyte` form carried over with the zero-extension the
+    //     `_ubyte` form uses is byte for byte that form's module, so the pair of
+    //     programs is the negative control: in each address space, and in both
+    //     halves, the signed module has to come out different.
+    {
+        // `segment` is 1 for the scratch space and 2 for the global one; space 3
+        // is the buffer form, which takes the resource descriptor instead.
+        auto d16_load = [](std::vector<uint8_t>& code, int space, bool sbyte, bool high,
+                           uint8_t vdst) {
+            const uint32_t opcode = (sbyte ? 0x022u : 0x020u) + (high ? 1u : 0u);
+            if (space == 3) {
+                PushMubuf(code, opcode, vdst, 0u, 8u, high ? 2u : 0u);
+                return;
+            }
+            PushFlat(code, static_cast<uint32_t>(space), opcode, vdst,
+                     space == 1 ? 4u : 12u, 0u, 0u, high ? 3u : 1u);
+        };
+
+        // The encodings first: the decoded names say the six forms above are
+        // the ones this check means.
+        {
+            std::vector<uint8_t> scratch_lo;
+            d16_load(scratch_lo, 1, true, false, 0u);
+            SX_CHECK(DecodedName(scratch_lo) == "scratch_load_sbyte_d16");
+            std::vector<uint8_t> scratch_hi;
+            d16_load(scratch_hi, 1, true, true, 0u);
+            SX_CHECK(DecodedName(scratch_hi) == "scratch_load_sbyte_d16_hi");
+            std::vector<uint8_t> global_lo;
+            d16_load(global_lo, 2, true, false, 0u);
+            SX_CHECK(DecodedName(global_lo) == "global_load_sbyte_d16");
+            std::vector<uint8_t> global_hi;
+            d16_load(global_hi, 2, true, true, 0u);
+            SX_CHECK(DecodedName(global_hi) == "global_load_sbyte_d16_hi");
+            std::vector<uint8_t> buffer_lo;
+            d16_load(buffer_lo, 3, true, false, 0u);
+            SX_CHECK(DecodedName(buffer_lo) == "buffer_load_sbyte_d16");
+            std::vector<uint8_t> buffer_hi;
+            d16_load(buffer_hi, 3, true, true, 0u);
+            SX_CHECK(DecodedName(buffer_hi) == "buffer_load_sbyte_d16_hi");
+        }
+
+        for (int space = 1; space <= 3; ++space) {
+            std::vector<uint8_t> signed_code;
+            d16_load(signed_code, space, true, false, 0u);
+            d16_load(signed_code, space, true, true, 1u);
+            PushScratchSink(signed_code, 0u, 0u);
+            PushScratchSink(signed_code, 1u, 4u);
+
+            std::vector<uint8_t> unsigned_code;
+            d16_load(unsigned_code, space, false, false, 0u);
+            d16_load(unsigned_code, space, false, true, 1u);
+            PushScratchSink(unsigned_code, 0u, 0u);
+            PushScratchSink(unsigned_code, 1u, 4u);
+
+            const char* space_name = space == 1 ? "scratch" : (space == 2 ? "global" : "buffer");
+            const std::string what = std::string("the _sbyte_d16 loads of ") + space_name;
+            const std::string other = std::string("the _ubyte_d16 loads of ") + space_name;
+            std::vector<uint8_t> signed_dxbc;
+            std::vector<uint8_t> unsigned_dxbc;
+            SX_CHECK(LiftAndValidate(signed_code, what.c_str(), signed_dxbc));
+            SX_CHECK(LiftAndValidate(unsigned_code, other.c_str(), unsigned_dxbc));
+            SX_CHECK(signed_dxbc != unsigned_dxbc);
+        }
+    }
+
+    // 16. The two bit scans and the absolute difference of the tail.  The
+    //     reference rules give the numbers the ISA gives - `s_flbit_i32_b32` is
+    //     the leading-zero count `v_ffbh_u32` takes, `s_ff0_i32_b32` is the
+    //     trailing-one count over the inverted source, and `s_absdiff_i32` is
+    //     the distance between two signed operands - and the programs that use
+    //     them lift into modules that validate and differ from their
+    //     neighbours'.
+    {
+        // `S_FLBIT_I32_B32`: leading zero bits, -1 when the source is zero.
+        SX_CHECK(FlbitI32B32(0x0000FFFFu).value == 16);
+        SX_CHECK(FlbitI32B32(0x80000000u).value == 0);
+        SX_CHECK(FlbitI32B32(0xFFFFFFFFu).value == 0);
+        SX_CHECK(FlbitI32B32(0x00000001u).value == 31);
+        SX_CHECK(FlbitI32B32(0u).value == -1);
+        SX_CHECK(FlbitI32B32(0x0000FFFFu).found);
+        SX_CHECK(!FlbitI32B32(0u).found);
+        // `S_FF0_I32_B32`: trailing one bits, -1 when every bit is set.
+        SX_CHECK(Ff0I32B32(0xFFFFFFFFu).value == -1);
+        SX_CHECK(!Ff0I32B32(0xFFFFFFFFu).found);
+        SX_CHECK(Ff0I32B32(0xFFFFFFFEu).value == 0);
+        SX_CHECK(Ff0I32B32(0x00000001u).value == 1);
+        SX_CHECK(Ff0I32B32(0x0000FFFFu).value == 16);
+        SX_CHECK(Ff0I32B32(0u).value == 0);
+        SX_CHECK(Ff0I32B32(0u).found);
+        // The two scans are not the same form: over the same sources they
+        // answer differently, which is what a lowering that inverts the wrong
+        // one of them loses.
+        SX_CHECK(FlbitI32B32(1u).value != Ff0I32B32(1u).value);
+        SX_CHECK(FlbitI32B32(0x0000000Fu).value != Ff0I32B32(0x0000000Fu).value);
+        // The signed polarity of `s_absdiff_i32`: the ISA's answers for the two
+        // pairs the unsigned comparison gets wrong, and the unsigned distances
+        // of the same pairs as the negative control.
+        SX_CHECK(AbsDiffI32(1u, 0xFFFFFFFFu) == 2);
+        SX_CHECK(AbsDiffI32(0xFFFFFFFFu, 2u) == 3);
+        SX_CHECK(AbsDiffI32(0xFFFFFFFEu, 0xFFFFFFFFu) == 1);
+        SX_CHECK(AbsDiffI32(7u, 7u) == 0);
+        // The difference wraps like the ALU's does.
+        SX_CHECK(AbsDiffI32(0x80000000u, 0x7FFFFFFFu) == 1);
+        SX_CHECK(static_cast<uint32_t>(AbsDiffI32(1u, 0xFFFFFFFFu)) != 0xFFFFFFFEu);
+        SX_CHECK(static_cast<uint32_t>(AbsDiffI32(0xFFFFFFFFu, 2u)) != 0xFFFFFFFDu);
+
+        // The lowering's own choices, which is where the polarity and the scan
+        // direction are decided: the predicate `s_absdiff_i32` compares with is
+        // the signed one, and the operation `s_flbit_i32_b32` reads is op 33
+        // over the source as it stands, the same pair `v_ffbh_u32` uses.
+        SX_CHECK(AbsDiffI32Predicate() == blackwall::dxil::pred::kSgt);
+        SX_CHECK(AbsDiffI32Predicate() != blackwall::dxil::pred::kUgtI);
+        SX_CHECK(AbsDiffI32Predicate() != blackwall::dxil::pred::kSlt);
+        const BitScanLowering flbit = BitScanLoweringOf("s_flbit_i32_b32").value();
+        SX_CHECK(flbit.op == 33u);
+        SX_CHECK(!flbit.invert);
+        const BitScanLowering ff0 = BitScanLoweringOf("s_ff0_i32_b32").value();
+        SX_CHECK(ff0.op == 32u);
+        SX_CHECK(ff0.invert);
+        // The two families share the table, so `v_ffbh_u32` and `s_flbit_i32_b32`
+        // cannot mean different things, and the `ff0` entry is the only one that
+        // inverts its source.
+        const BitScanLowering ffbh = BitScanLoweringOf("v_ffbh_u32").value();
+        SX_CHECK(ffbh.op == flbit.op);
+        SX_CHECK(ffbh.invert == flbit.invert);
+        SX_CHECK(BitScanLoweringOf("v_ffbl_b32").value().op == ff0.op);
+        SX_CHECK(!BitScanLoweringOf("v_ffbl_b32").value().invert);
+        SX_CHECK(!BitScanLoweringOf("v_ffbh_i32").value().invert);
+        SX_CHECK(BitScanLoweringOf("v_ffbh_i32").value().op == 34u);
+        SX_CHECK(BitScanLoweringOf("v_bcnt_u32_b32").value().op == 31u);
+        // The negative controls: no other instruction has an entry, and the two
+        // scans are not interchangeable forms.
+        SX_CHECK(!BitScanLoweringOf("s_absdiff_i32").has_value());
+        SX_CHECK(!BitScanLoweringOf("s_not_b32").has_value());
+        SX_CHECK(flbit.op != ff0.op || flbit.invert != ff0.invert);
+
+        // The programs, with the sinks that carry the results out.
+        std::vector<uint8_t> flbit_code;
+        PushSop1(flbit_code, 0x015u, 10u, 0u);  // s_flbit_i32_b32 s10, s0
+        PushMov(flbit_code, 6u, 10u);
+        PushScratchSink(flbit_code, 6u, 0u);
+        std::vector<uint8_t> ff0_code;
+        PushSop1(ff0_code, 0x011u, 9u, 0u);  // s_ff0_i32_b32 s9, s0
+        PushMov(ff0_code, 6u, 9u);
+        PushScratchSink(ff0_code, 6u, 0u);
+        std::vector<uint8_t> absdiff_code;
+        PushSop2(absdiff_code, 0x02Cu, 11u, 0u, 1u);  // s_absdiff_i32 s11, s0, s1
+        PushMov(absdiff_code, 6u, 11u);
+        PushScratchSink(absdiff_code, 6u, 0u);
+        // The negative control for the third one: a plain subtraction of the
+        // same two sources, which is the form the absolute difference is not.
+        std::vector<uint8_t> sub_code;
+        PushSop2(sub_code, 0x003u, 11u, 0u, 1u);  // s_sub_i32 s11, s0, s1
+        PushMov(sub_code, 6u, 11u);
+        PushScratchSink(sub_code, 6u, 0u);
+
+        std::vector<uint8_t> flbit_dxbc;
+        std::vector<uint8_t> ff0_dxbc;
+        std::vector<uint8_t> absdiff_dxbc;
+        std::vector<uint8_t> sub_dxbc;
+        SX_CHECK(LiftAndValidate(flbit_code, "s_flbit_i32_b32", flbit_dxbc));
+        SX_CHECK(LiftAndValidate(ff0_code, "s_ff0_i32_b32", ff0_dxbc));
+        SX_CHECK(LiftAndValidate(absdiff_code, "s_absdiff_i32", absdiff_dxbc));
+        SX_CHECK(LiftAndValidate(sub_code, "s_sub_i32", sub_dxbc));
+        SX_CHECK(flbit_dxbc != ff0_dxbc);
+        SX_CHECK(absdiff_dxbc != sub_dxbc);
     }
 
     std::cout << "[PASS] test_rdna2_i64_tail (64-bit integer, division, _d16 and the "

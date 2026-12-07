@@ -249,11 +249,49 @@ uint64_t ShiftI64(uint64_t value, uint32_t amount, I64Shift kind);
 // third source names.  `carry_out` is whether that addition wrapped.
 uint64_t MadI64(uint32_t a, uint32_t b, uint64_t addend, bool is_signed, bool& carry_out);
 
+// `s_absdiff_i32`: `SDST = ABS(SSRC0 - SSRC1)` over the two sources read as
+// signed integers, with the wrapping 32-bit difference the ALU forms, so
+// (1, -1) is 2 and (-1, 2) is 3.  The unsigned reading of the same bits, which
+// is the wrong instruction, answers 0xFFFFFFFE and 0xFFFFFFFD for those pairs.
+int32_t AbsDiffI32(uint32_t a, uint32_t b);
+
+// `s_flbit_i32_b32` and `s_ff0_i32_b32`: the two bit scans of the opcode tail,
+// both reported with an SCC bit.  `FlbitI32B32` counts the leading zero bits of
+// the source and `Ff0I32B32` the trailing one bits; either answers -1, with
+// `found` clear, when there is no such bit, which is the whole of the
+// difference between them and the `_i32` form that masks with the sign bit.
+struct BitScan {
+    int32_t value = -1;
+    bool found = false;
+};
+
+BitScan FlbitI32B32(uint32_t value);
+BitScan Ff0I32B32(uint32_t value);
+
+// How each bit scan is reached through the DXIL `unaryBits` operation, which is
+// the one place the lowering may read it from: `op` is the operation number the
+// call is made with (31 counts the set bits, 32 finds the first set bit from
+// the low end, 33 from the high end, which is the leading-zero count, and 34
+// does the same over the bits that differ from the sign) and `invert` says
+// whether the source is inverted first.  The scans of the two families share
+// the table, so `s_flbit_i32_b32` and `v_ffbh_u32` cannot drift apart: both are
+// op 33 over the source as it stands.  A name with no bit scan gets nothing.
+struct BitScanLowering {
+    uint32_t op = 0;
+    bool invert = false;
+};
+
+std::optional<BitScanLowering> BitScanLoweringOf(std::string_view name);
+
 // The division sequence.  `v_div_scale_*` is handed the numerator, the
 // denominator and the numerator again as its third source: a non-zero fourth
 // value asks for the special path, and either way the quotient is returned with
 // an exponent inside the format's normal range, `scaled` saying whether it had
-// to be pulled there.  `v_div_fmas_*` multiplies the two sources and adds the
+// to be pulled there.  Only an exponent field of 0, 1 or one of the format's
+// top two values is pulled, so a non-zero third source with an in-range
+// quotient sets `scaled` and leaves the value alone, and the `F32` rule runs
+// over single precision throughout - the same division, test and scaling the
+// lifted module emits.  `v_div_fmas_*` multiplies the two sources and adds the
 // third, undoing a scale of 2^64 when the form's clamp bit carries the scale
 // the first step applied.  `v_div_fixup_*` takes the refined quotient, the
 // denominator and the numerator, gives the result the numerator's less the

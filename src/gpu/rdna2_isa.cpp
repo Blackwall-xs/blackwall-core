@@ -976,6 +976,69 @@ uint64_t MadI64(uint32_t a, uint32_t b, uint64_t addend, bool is_signed, bool& c
     return sum;
 }
 
+int32_t AbsDiffI32(uint32_t a, uint32_t b) {
+    // `SDST = ABS(SSRC0 - SSRC1)` over the two sources read as signed
+    // integers, with the wrapping 32-bit difference the ALU forms.  Reading
+    // the same bits as unsigned answers a different number as soon as the two
+    // signs differ: (1, -1) is 2 here and 0xFFFFFFFE there, and (-1, 2) is 3
+    // here and 0xFFFFFFFD there.
+    const int32_t sa = static_cast<int32_t>(a);
+    const int32_t sb = static_cast<int32_t>(b);
+    const uint32_t difference = static_cast<uint32_t>(sa - sb);
+    const int32_t signed_difference = static_cast<int32_t>(difference);
+    return signed_difference < 0 ? static_cast<int32_t>(0u - difference) : signed_difference;
+}
+
+BitScan FlbitI32B32(uint32_t value) {
+    // `S_FLBIT_I32_B32`: the first 1 bit from the MSB, so the number of leading
+    // zero bits, and -1 when the source is zero.  That is the same operation
+    // `V_FFBH_U32` performs, which is why the two lower to the same DXIL bit
+    // count.  `S_FLBIT_I32` (without the `_b32`) is the other form: it counts
+    // the leading bits identical to the sign bit, `value ^ (value >> 31)`.
+    BitScan out{};
+    if (value == 0u) {
+        out.value = -1;
+        out.found = false;
+        return out;
+    }
+    uint32_t skipped = 0;
+    while (((value >> (31u - skipped)) & 1u) == 0u) ++skipped;
+    out.value = static_cast<int32_t>(skipped);
+    out.found = true;
+    return out;
+}
+
+BitScan Ff0I32B32(uint32_t value) {
+    // `S_FF0_I32_B32`: the first 0 bit from the LSB, so the number of trailing
+    // one bits, and -1 when every bit is set.
+    BitScan out{};
+    if (value == 0xFFFFFFFFu) {
+        out.value = -1;
+        out.found = false;
+        return out;
+    }
+    uint32_t skipped = 0;
+    while (((value >> skipped) & 1u) != 0u) ++skipped;
+    out.value = static_cast<int32_t>(skipped);
+    out.found = true;
+    return out;
+}
+
+std::optional<BitScanLowering> BitScanLoweringOf(std::string_view name) {
+    // The scans of both families, in one table so a form cannot be lowered as
+    // one operation here and another a few lines down: the trailing and
+    // leading scans of the scalar and vector families are the same operations
+    // over the same sources, and only `S_FF0_I32_B32` reads an inverted one.
+    if (name == "s_ff1_i32_b32" || name == "v_ffbl_b32") return BitScanLowering{32u, false};
+    if (name == "s_flbit_i32_b32" || name == "v_ffbh_u32") return BitScanLowering{33u, false};
+    if (name == "v_ffbh_i32") return BitScanLowering{34u, false};
+    if (name == "s_bcnt1_i32_b32" || name == "v_bcnt_u32_b32") {
+        return BitScanLowering{31u, false};
+    }
+    if (name == "s_ff0_i32_b32") return BitScanLowering{32u, true};
+    return std::nullopt;
+}
+
 namespace {
 
 // The bits of the exponent field of a float as the wide integer the reference
@@ -999,12 +1062,15 @@ ScaledQuotient DivScaleF64(double numerator, double denominator, double special)
     ScaledQuotient out{};
     const double q = numerator / denominator;
     // The sequence's purpose is to keep the quotient's exponent inside the
-    // format's normal range so the refinement steps keep their precision.  A
-    // third source that is not zero asks for that path; so does a quotient that
-    // would otherwise be too small or too large to hold.
+    // format's normal range so the refinement steps keep their precision, so
+    // the test is the exponent field itself: 0 and 1 are below the normal
+    // range and the format's top two values are the quotient that overflowed
+    // or the quotient that is not a number.  Only those are pulled; a third
+    // source that is not zero enters the special path, which the carry alone
+    // reports while an in-range quotient stays as it stands.
     const int field = ExponentFieldF64(q);
-    const bool tiny = q != 0.0 && field < 2;
-    const bool huge = field > 0x7FE;
+    const bool tiny = field < 2;
+    const bool huge = field > 0x7FD;
     const bool want_scale = special != 0.0 || tiny || huge;
     if (!want_scale) {
         out.value = q;
@@ -1014,27 +1080,32 @@ ScaledQuotient DivScaleF64(double numerator, double denominator, double special)
     // A quotient that underflowed is pulled up and one that overflowed is
     // pulled down; the step that finishes the sequence reads the exponent back
     // off, so either way the value it produced is what the pair names.
-    out.value = huge ? q * std::ldexp(1.0, -64) : q * std::ldexp(1.0, 64);
+    out.value = huge ? q * std::ldexp(1.0, -64)
+                     : (tiny ? q * std::ldexp(1.0, 64) : q);
     out.scaled = true;
     return out;
 }
 
 ScaledQuotient DivScaleF32(float numerator, float denominator, float special) {
     ScaledQuotient out{};
-    // The same rule over the single-precision range: a quotient below 2^-126 or
-    // at 2^128 and above is the one the scale step has to pull into range.
-    const double q = static_cast<double>(numerator) / static_cast<double>(denominator);
-    const double magnitude = std::fabs(q);
-    const bool tiny = magnitude != 0.0 && magnitude < std::ldexp(1.0, -126);
-    const bool huge = magnitude >= std::ldexp(1.0, 128);
+    // The same rule over the single-precision range, and over single-precision
+    // arithmetic: the division, the exponent test and the scaling are the ones
+    // the lifted module emits in `float`, so a quotient that the division
+    // itself overflows to infinity is reported here the way the module
+    // reports it and not as a value computed at wider precision.
+    const float q = numerator / denominator;
+    const int field = ExponentFieldF32(q);
+    const bool tiny = field < 2;
+    const bool huge = field > 0xFDu;
     const bool want_scale = special != 0.0f || tiny || huge;
     if (!want_scale) {
-        out.value = static_cast<double>(static_cast<float>(q));
+        out.value = static_cast<double>(q);
         out.scaled = false;
         return out;
     }
-    const double pulled = huge ? q * std::ldexp(1.0, -64) : q * std::ldexp(1.0, 64);
-    out.value = static_cast<double>(static_cast<float>(pulled));
+    const float pulled = huge ? q * std::ldexp(1.0f, -64)
+                              : (tiny ? q * std::ldexp(1.0f, 64) : q);
+    out.value = static_cast<double>(pulled);
     out.scaled = true;
     return out;
 }
