@@ -1,0 +1,439 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "blackwall/gpu/descriptor_mirror.h"
+
+#include <algorithm>
+#include <cstdlib>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+namespace blackwall::gpu {
+namespace {
+
+constexpr uint32_t kBitsPerWord = 64u;
+
+// The shard a console slot belongs to. A plain multiplicative mix, so a title's
+// descriptors spread over the shards instead of running into one; nothing here
+// is a hash a title can predict or needs to.
+uint32_t ShardIndex(uint32_t slot, uint32_t shard_count) noexcept {
+    uint32_t h = slot * 2654435761u;
+    h ^= h >> 16;
+    return shard_count == 0 ? 0 : h % shard_count;
+}
+
+uint32_t TrailingZeroes(uint64_t value) noexcept {
+#if defined(_MSC_VER)
+    unsigned long index = 0;
+    _BitScanForward64(&index, value);
+    return static_cast<uint32_t>(index);
+#else
+    return static_cast<uint32_t>(__builtin_ctzll(value));
+#endif
+}
+
+}  // namespace
+
+bool DescriptorMirrorSwitchIsOn(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+uint32_t HostDescriptorLimitFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') return kDefaultHostDescriptorLimit;
+    uint64_t parsed = 0;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return kDefaultHostDescriptorLimit;
+        parsed = parsed * 10u + static_cast<uint64_t>(*p - '0');
+        if (parsed > 0xFFFFFFFFull) return kDefaultHostDescriptorLimit;
+    }
+    if (parsed == 0) return kDefaultHostDescriptorLimit;
+    return static_cast<uint32_t>(parsed);
+}
+
+// ---------------------------------------------------------------------------
+// DescriptorDirtyBitset
+// ---------------------------------------------------------------------------
+
+void DescriptorDirtyBitset::Resize(uint32_t slots) {
+    const uint32_t words = (slots + kBitsPerWord - 1u) / kBitsPerWord;
+    auto grown = std::make_unique<std::atomic<uint64_t>[]>(words == 0 ? 1u : words);
+    for (uint32_t i = 0; i < (words == 0 ? 1u : words); ++i) {
+        grown[i].store(0, std::memory_order_relaxed);
+    }
+    // Marks of slots the new size still covers are carried over. A bit past the
+    // new end is never read, because both the mark and the test bounds-check the
+    // slot.
+    const uint32_t carried = words < word_count_ ? words : word_count_;
+    for (uint32_t i = 0; i < carried; ++i) {
+        grown[i].store(words_ ? words_[i].load(std::memory_order_relaxed) : 0,
+                       std::memory_order_relaxed);
+    }
+    words_ = std::move(grown);
+    slots_ = slots;
+    word_count_ = words;
+}
+
+void DescriptorDirtyBitset::Mark(uint32_t slot) noexcept {
+    if (slot >= slots_ || word_count_ == 0) return;
+    const uint32_t word = slot / kBitsPerWord;
+    const uint64_t bit = 1ull << (slot % kBitsPerWord);
+    words_[word].fetch_or(bit, std::memory_order_acq_rel);
+    marks_.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool DescriptorDirtyBitset::IsMarked(uint32_t slot) const noexcept {
+    if (slot >= slots_ || word_count_ == 0) return false;
+    const uint32_t word = slot / kBitsPerWord;
+    const uint64_t bit = 1ull << (slot % kBitsPerWord);
+    return (words_[word].load(std::memory_order_acquire) & bit) != 0;
+}
+
+void DescriptorDirtyBitset::Clear(uint32_t slot) noexcept {
+    if (slot >= slots_ || word_count_ == 0) return;
+    const uint32_t word = slot / kBitsPerWord;
+    const uint64_t bit = 1ull << (slot % kBitsPerWord);
+    words_[word].fetch_and(~bit, std::memory_order_acq_rel);
+}
+
+std::vector<uint32_t> DescriptorDirtyBitset::DrainSlots() {
+    std::vector<uint32_t> slots;
+    for (uint32_t word = 0; word < word_count_; ++word) {
+        uint64_t remaining = words_[word].exchange(0, std::memory_order_acq_rel);
+        while (remaining != 0) {
+            const uint32_t bit = TrailingZeroes(remaining);
+            remaining &= remaining - 1u;
+            const uint32_t slot = word * kBitsPerWord + bit;
+            if (slot < slots_) slots.push_back(slot);
+        }
+    }
+    return slots;
+}
+
+// ---------------------------------------------------------------------------
+// DescriptorMirror
+// ---------------------------------------------------------------------------
+
+DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
+                                   uint32_t shard_count)
+    : console_slots_(console_slots), host_slots_(host_slots) {
+    shard_count_ = shard_count == 0 ? 1u : std::min(shard_count, 4096u);
+
+    mapping_ = std::make_unique<std::atomic<uint32_t>[]>(console_slots_ == 0 ? 1u : console_slots_);
+    for (uint32_t i = 0; i < console_slots_; ++i) {
+        mapping_[i].store(0, std::memory_order_relaxed);
+    }
+    owner_ = std::make_unique<std::atomic<uint32_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
+    pins_ = std::make_unique<std::atomic<uint32_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
+    for (uint32_t i = 0; i < host_slots_; ++i) {
+        owner_[i].store(0, std::memory_order_relaxed);
+        pins_[i].store(0, std::memory_order_relaxed);
+    }
+
+    dirty_.Resize(console_slots_);
+
+    const uint32_t per_shard =
+        (host_slots_ + shard_count_ - 1u) / shard_count_;
+    uint32_t first = 0;
+    for (uint32_t s = 0; s < shard_count_ && first < host_slots_; ++s) {
+        auto shard = std::make_unique<Shard>();
+        shard->first = first;
+        shard->count = std::min(per_shard, host_slots_ - first);
+        shard->used_words = (shard->count + kBitsPerWord - 1u) / kBitsPerWord;
+        shard->used = std::make_unique<std::atomic<uint64_t>[]>(
+            shard->used_words == 0 ? 1u : shard->used_words);
+        for (uint32_t i = 0; i < shard->used_words; ++i) {
+            shard->used[i].store(0, std::memory_order_relaxed);
+        }
+        shard->free_slots = shard->count;
+        first += shard->count;
+        shards_.push_back(std::move(shard));
+    }
+}
+
+DescriptorMirror::Shard& DescriptorMirror::ShardForConsole(uint32_t console_slot) noexcept {
+    const uint32_t index = ShardIndex(console_slot, shard_count_);
+    return *shards_[index < shards_.size() ? index : shards_.size() - 1u];
+}
+
+const DescriptorMirror::Shard& DescriptorMirror::ShardForConsole(
+    uint32_t console_slot) const noexcept {
+    const uint32_t index = ShardIndex(console_slot, shard_count_);
+    return *shards_[index < shards_.size() ? index : shards_.size() - 1u];
+}
+
+bool DescriptorMirror::IsUsed(const Shard& shard, uint32_t index) const noexcept {
+    if (index >= shard.count) return false;
+    return (shard.used[index / kBitsPerWord].load(std::memory_order_relaxed) &
+            (1ull << (index % kBitsPerWord))) != 0;
+}
+
+void DescriptorMirror::SetUsed(Shard& shard, uint32_t index, bool used) noexcept {
+    if (index >= shard.count) return;
+    const uint64_t bit = 1ull << (index % kBitsPerWord);
+    if (used) {
+        shard.used[index / kBitsPerWord].fetch_or(bit, std::memory_order_relaxed);
+    } else {
+        shard.used[index / kBitsPerWord].fetch_and(~bit, std::memory_order_relaxed);
+    }
+}
+
+uint32_t DescriptorMirror::NextShardCursor(const Shard& shard) const noexcept {
+    return shard.count == 0 ? 0 : shard.cursor % shard.count;
+}
+
+void DescriptorMirror::NoteSlotTaken(const Shard& shard, uint32_t host_slot) {
+    (void)shard;
+    (void)host_slot;
+    const uint64_t now = in_use_.fetch_add(1, std::memory_order_relaxed) + 1u;
+    uint64_t peak = peak_in_use_.load(std::memory_order_relaxed);
+    while (now > peak &&
+           !peak_in_use_.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+    }
+}
+
+uint32_t DescriptorMirror::AllocateLocked(Shard& shard, uint32_t console_slot) {
+    if (shard.count == 0) return kInvalidDescriptorSlot;
+    // A free host slot first. The scan starts where the previous one stopped so
+    // a repeated allocation does not walk the same filled prefix every time.
+    const uint32_t start = NextShardCursor(shard);
+    for (uint32_t step = 0; step < shard.count; ++step) {
+        const uint32_t index = (start + step) % shard.count;
+        if (IsUsed(shard, index)) continue;
+        const uint32_t host_slot = shard.first + index;
+        SetUsed(shard, index, true);
+        --shard.free_slots;
+        shard.cursor = index + 1u;
+        owner_[host_slot].store(console_slot + 1u, std::memory_order_release);
+        NoteSlotTaken(shard, host_slot);
+        return host_slot;
+    }
+    // Nothing free: recycle the least recently used unpinned host slot of this
+    // shard. Its console slot loses its mapping and the slot is reported for
+    // clearing, so it never keeps a view of a resource that may go away.
+    for (uint32_t step = 0; step < shard.count; ++step) {
+        const uint32_t index = (start + step) % shard.count;
+        if (!IsUsed(shard, index)) continue;
+        const uint32_t host_slot = shard.first + index;
+        if (pins_[host_slot].load(std::memory_order_acquire) != 0) continue;
+        ReleaseLocked(shard, host_slot, true);
+        SetUsed(shard, index, true);
+        --shard.free_slots;
+        shard.cursor = index + 1u;
+        owner_[host_slot].store(console_slot + 1u, std::memory_order_release);
+        NoteSlotTaken(shard, host_slot);
+        evictions_.fetch_add(1, std::memory_order_relaxed);
+        return host_slot;
+    }
+    exhaustions_.fetch_add(1, std::memory_order_relaxed);
+    return kInvalidDescriptorSlot;
+}
+
+void DescriptorMirror::ReleaseLocked(Shard& shard, uint32_t host_slot, bool clear) {
+    if (host_slot < shard.first || host_slot >= shard.first + shard.count) return;
+    const uint32_t index = host_slot - shard.first;
+    if (!IsUsed(shard, index)) return;
+    const uint32_t owner = owner_[host_slot].exchange(0, std::memory_order_acq_rel);
+    if (owner != 0) {
+        const uint32_t console_slot = owner - 1u;
+        if (console_slot < console_slots_) {
+            uint32_t expected = host_slot + 1u;
+            mapping_[console_slot].compare_exchange_strong(expected, 0,
+                                                           std::memory_order_acq_rel);
+        }
+    }
+    pins_[host_slot].store(0, std::memory_order_release);
+    SetUsed(shard, index, false);
+    ++shard.free_slots;
+    in_use_.fetch_sub(1, std::memory_order_relaxed);
+    if (clear) {
+        std::lock_guard<std::mutex> lock(clear_mutex_);
+        clears_.push_back(host_slot);
+    }
+}
+
+DescriptorMirror::WriteTarget DescriptorMirror::BeginWrite(uint32_t console_slot) {
+    WriteTarget target;
+    if (console_slot >= console_slots_ || shards_.empty()) {
+        exhaustions_.fetch_add(1, std::memory_order_relaxed);
+        return target;
+    }
+    // The lock-free path: a resident slot is answered by one load.
+    const uint32_t resident = mapping_[console_slot].load(std::memory_order_acquire);
+    if (resident != 0) {
+        target.host_slot = resident - 1u;
+        target.resident = true;
+        writes_.fetch_add(1, std::memory_order_relaxed);
+        return target;
+    }
+    Shard& shard = ShardForConsole(console_slot);
+    std::vector<uint32_t> cleared;
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        // Another thread may have given the slot a host slot while this one
+        // waited for the shard.
+        const uint32_t again = mapping_[console_slot].load(std::memory_order_acquire);
+        if (again != 0) {
+            target.host_slot = again - 1u;
+            target.resident = true;
+            writes_.fetch_add(1, std::memory_order_relaxed);
+            return target;
+        }
+        const uint32_t host_slot = AllocateLocked(shard, console_slot);
+        if (host_slot == kInvalidDescriptorSlot) {
+            return target;  // exhaustions_ already counted
+        }
+        mapping_[console_slot].store(host_slot + 1u, std::memory_order_release);
+        target.host_slot = host_slot;
+    }
+    {
+        std::lock_guard<std::mutex> guard(clear_mutex_);
+        target.recycled = !clears_.empty();
+    }
+    writes_.fetch_add(1, std::memory_order_relaxed);
+    return target;
+}
+
+void DescriptorMirror::CommitWrite(uint32_t console_slot) {
+    if (console_slot >= console_slots_) return;
+    if (mapping_[console_slot].load(std::memory_order_acquire) == 0) return;
+    dirty_.Mark(console_slot);
+    marks_.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool DescriptorMirror::EnsureWindow(uint32_t base, uint32_t count, uint32_t& host_base) {
+    host_base = kInvalidDescriptorSlot;
+    if (count == 0 || base >= console_slots_ || count > console_slots_ - base) return false;
+    if (shards_.empty()) return false;
+    Shard& shard = ShardForConsole(base);
+    if (count > shard.count) {
+        windows_refused_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    // Host slots a window slot was resident in are released after the window's
+    // shard lock is dropped, so no second shard lock is ever nested inside the
+    // first one.
+    std::vector<std::pair<uint32_t, uint32_t>> strays;
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        // A window is made resident as a run. Refuse when a slot of it is
+        // pinned by another window: moving a pinned slot would take a
+        // descriptor table out from under the binding that pinned it.
+        for (uint32_t offset = 0; offset < count; ++offset) {
+            const uint32_t mapped = mapping_[base + offset].load(std::memory_order_acquire);
+            if (mapped == 0) continue;
+            if (pins_[mapped - 1u].load(std::memory_order_acquire) != 0) {
+                windows_refused_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+        }
+        // Free anything in the way that nobody has pinned, so the window can be
+        // placed wherever a run exists rather than only where it first did.
+        int32_t free_needed = static_cast<int32_t>(count);
+        for (uint32_t index = 0; index < shard.count; ++index) {
+            if (!IsUsed(shard, index)) --free_needed;
+        }
+        for (uint32_t index = 0; index < shard.count && free_needed > 0; ++index) {
+            if (!IsUsed(shard, index)) continue;
+            const uint32_t host_slot = shard.first + index;
+            if (pins_[host_slot].load(std::memory_order_acquire) != 0) continue;
+            ReleaseLocked(shard, host_slot, true);
+            --free_needed;
+        }
+        if (free_needed > 0) {
+            windows_refused_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        // The first run of `count` free slots in this shard.
+        uint32_t run_start = kInvalidDescriptorSlot;
+        uint32_t run_length = 0;
+        for (uint32_t index = 0; index < shard.count; ++index) {
+            if (IsUsed(shard, index)) {
+                run_length = 0;
+                continue;
+            }
+            if (run_length == 0) run_start = index;
+            ++run_length;
+            if (run_length == count) {
+                run_start = index + 1u - count;
+                break;
+            }
+        }
+        if (run_start == kInvalidDescriptorSlot || run_length < count) {
+            windows_refused_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const uint32_t first_host = shard.first + run_start;
+        for (uint32_t offset = 0; offset < count; ++offset) {
+            const uint32_t console_slot = base + offset;
+            const uint32_t host_slot = first_host + offset;
+            const uint32_t previous =
+                mapping_[console_slot].exchange(host_slot + 1u, std::memory_order_acq_rel);
+            if (previous != 0 && previous - 1u != host_slot) {
+                strays.emplace_back(console_slot, previous - 1u);
+            }
+            const bool was_used = IsUsed(shard, host_slot - shard.first);
+            SetUsed(shard, host_slot - shard.first, true);
+            if (!was_used) --shard.free_slots;
+            owner_[host_slot].store(console_slot + 1u, std::memory_order_release);
+            pins_[host_slot].fetch_add(1, std::memory_order_acq_rel);
+            if (previous != host_slot + 1u) NoteSlotTaken(shard, host_slot);
+        }
+        shard.cursor = run_start + count;
+        windows_pinned_.fetch_add(1, std::memory_order_relaxed);
+        host_base = first_host;
+    }
+    for (const auto& stray : strays) {
+        Shard& stray_shard = ShardForConsole(stray.first);
+        std::lock_guard<std::mutex> lock(stray_shard.mutex);
+        ReleaseLocked(stray_shard, stray.second, true);
+    }
+    return true;
+}
+
+void DescriptorMirror::ReleaseWindow(uint32_t base, uint32_t count) {
+    if (count == 0 || base >= console_slots_ || count > console_slots_ - base) return;
+    for (uint32_t offset = 0; offset < count; ++offset) {
+        const uint32_t mapped = mapping_[base + offset].load(std::memory_order_acquire);
+        if (mapped == 0) continue;
+        uint32_t current = pins_[mapped - 1u].load(std::memory_order_acquire);
+        while (current != 0 &&
+               !pins_[mapped - 1u].compare_exchange_weak(current, current - 1u,
+                                                         std::memory_order_acq_rel)) {
+        }
+    }
+}
+
+uint32_t DescriptorMirror::HostSlot(uint32_t console_slot) const noexcept {
+    if (console_slot >= console_slots_) return kInvalidDescriptorSlot;
+    const uint32_t mapped = mapping_[console_slot].load(std::memory_order_acquire);
+    return mapped == 0 ? kInvalidDescriptorSlot : mapped - 1u;
+}
+
+std::vector<uint32_t> DescriptorMirror::TakeClears() {
+    std::vector<uint32_t> out;
+    {
+        std::lock_guard<std::mutex> lock(clear_mutex_);
+        out.swap(clears_);
+    }
+    clears_reported_.fetch_add(out.size(), std::memory_order_relaxed);
+    return out;
+}
+
+DescriptorMirrorStats DescriptorMirror::Stats() const {
+    DescriptorMirrorStats stats;
+    stats.writes = writes_.load(std::memory_order_relaxed);
+    stats.marks = marks_.load(std::memory_order_relaxed);
+    stats.evictions = evictions_.load(std::memory_order_relaxed);
+    stats.clears = clears_reported_.load(std::memory_order_relaxed);
+    stats.pool_exhaustions = exhaustions_.load(std::memory_order_relaxed);
+    stats.windows_pinned = windows_pinned_.load(std::memory_order_relaxed);
+    stats.windows_refused = windows_refused_.load(std::memory_order_relaxed);
+    stats.peak_host_slots = peak_in_use_.load(std::memory_order_relaxed);
+    stats.host_slots_in_use = in_use_.load(std::memory_order_relaxed);
+    return stats;
+}
+
+}  // namespace blackwall::gpu

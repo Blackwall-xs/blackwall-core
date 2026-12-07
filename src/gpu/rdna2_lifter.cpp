@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <optional>
@@ -21,8 +22,10 @@
 #endif
 
 #include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
+#include "blackwall/gpu/rdna2_waterfall.h"
 
 namespace blackwall::rdna2 {
 
@@ -298,6 +301,16 @@ Status LiftRdna2ToDxil(
     st = AnalyzeControlFlow(ir, control_flow);
     if (!st.ok()) return st;
 
+    // F4: the waterfall loops of the program, recognized on the same control
+    // flow the structuring names and lifted as SM 6.6 non-uniform heap
+    // indexing.  A graphics program keeps its shader model (below 6.6) and its
+    // bindings, so it recognizes nothing.
+    WaterfallReport waterfall;
+    if (program.stage == HwStage::Cs) {
+        st = RecognizeWaterfallLoops(ir, control_flow, waterfall);
+        if (!st.ok()) return st;
+    }
+
     dxil::BitcodeModule mod;
     const dxil::Ty void_t = mod.Void();
     const dxil::Ty i1_t = mod.Int(1);
@@ -316,6 +329,14 @@ Status LiftRdna2ToDxil(
     const dxil::Ty res_ret_i32_ty = mod.NamedStruct("dx.types.ResRet.i32", {i32_t, i32_t, i32_t, i32_t, i32_t});
     const dxil::Ty res_ret_f32_ty = mod.NamedStruct("dx.types.ResRet.f32", {f32_t, f32_t, f32_t, f32_t, i32_t});
     const dxil::Ty create_handle_ty = mod.FuncTy(handle_ty, {i32_t, i8_t, i32_t, i32_t, i1_t});
+    // A descriptor taken straight out of a heap shader model 6.6 lets a shader
+    // index: dx.op.createHandleFromHeap(op, index, samplerHeap,
+    // nonUniformIndex).  `samplerHeap` chooses SamplerDescriptorHeap over
+    // ResourceDescriptorHeap, and `nonUniformIndex` states that the index may
+    // differ from lane to lane — which is what a waterfall loop's peeled index
+    // becomes once the loop is collapsed.
+    const dxil::Ty create_handle_from_heap_ty =
+        mod.FuncTy(handle_ty, {i32_t, i32_t, i1_t, i1_t});
     const dxil::Ty raw_buf_load_ty = mod.FuncTy(res_ret_i32_ty, {i32_t, handle_ty, i32_t, i32_t, i8_t, i32_t});
     const dxil::Ty raw_buf_store_ty = mod.FuncTy(
         void_t, {i32_t, handle_ty, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t, i32_t});
@@ -450,7 +471,12 @@ Status LiftRdna2ToDxil(
     bool use_load_input = false;
     bool use_create_handle = false;
     bool use_create_handle_from_binding = false;
+    bool use_create_handle_from_heap = false;
     bool use_annotate_handle = false;
+    // F4: which of the two descriptor heaps a collapsed waterfall loop
+    // indexes, which the module's flags and the container's SFI0 bits state.
+    bool use_resource_heap = false;
+    bool use_sampler_heap = false;
     bool use_dot4_i8 = false;
     bool use_raw_buf_load = false;
     bool use_raw_buf_store = false;
@@ -496,6 +522,7 @@ Status LiftRdna2ToDxil(
     dxil::V load_input_fn{};
     dxil::V create_handle_fn{};
     dxil::V create_handle_from_binding_fn{};
+    dxil::V create_handle_from_heap_fn{};
     dxil::V annotate_handle_fn{};
     dxil::V dot4_i8_fn{};
     dxil::V raw_buf_load_fn{};
@@ -580,6 +607,15 @@ Status LiftRdna2ToDxil(
                 dxil::Attr::ReadOnly, false);
         }
         return create_handle_from_binding_fn;
+    };
+    auto ensure_create_handle_from_heap = [&]() -> dxil::V {
+        if (!use_create_handle_from_heap) {
+            use_create_handle_from_heap = true;
+            create_handle_from_heap_fn = mod.Function(
+                "dx.op.createHandleFromHeap", create_handle_from_heap_ty,
+                dxil::Attr::ReadOnly, false);
+        }
+        return create_handle_from_heap_fn;
     };
     auto ensure_dot4_i8 = [&]() -> dxil::V {
         if (!use_dot4_i8) {
@@ -1071,30 +1107,12 @@ Status LiftRdna2ToDxil(
         }
     };
 
-    // The handle of the resource at register `slot` of class `kind` (0 SRV,
-    // 1 UAV, 2 CBV, 3 sampler): the range's place in its class list and the
-    // register itself, which `dx.op.createHandle` takes as the index into a
-    // range that starts at that register.
-    auto make_handle = [&](size_t b, uint8_t kind, uint32_t slot) -> dxil::V {
-        const uint32_t id = binding_id(kind, slot);
-        if (!binding_handles) {
-            return mod.EmitCall(
-                b, ensure_create_handle(),
-                {mod.I32(57), mod.I8(kind), mod.I32(id), mod.I32(slot), mod.Bool(false)});
-        }
-        // The range the register belongs to: this lowering gives every
-        // resource a range of its own, one register wide, in space 0.
-        const dxil::V range = mod.Aggregate(
-            res_bind_ty, {mod.I32(slot), mod.I32(1u), mod.I32(0u), mod.I8(kind)});
-        const dxil::V h = mod.EmitCall(
-            b, ensure_create_handle_from_binding(),
-            {mod.I32(217), range, mod.I32(slot), mod.Bool(false)});
-        // A 6.6 module states what the handle is: its resource kind, whether
-        // it is a UAV, and the shape an access may ask of it (a constant
-        // buffer's size, a structured buffer's stride, a typed view's element
-        // type and component count).  An access that needs the properties —
-        // a buffer read or write, a ray traversal — only takes an annotated
-        // handle.
+    // A 6.6 module states what a handle is: its resource kind, whether it is a
+    // UAV, and the shape an access may ask of it (a constant buffer's size, a
+    // structured buffer's stride, a typed view's element type and component
+    // count).  An access that needs the properties — a buffer read or write, a
+    // ray traversal — only takes an annotated handle.
+    auto annotate = [&](size_t b, uint8_t kind, uint32_t slot, dxil::V h) -> dxil::V {
         uint32_t dxil_kind = 0;
         for (const auto& bn : bindings) {
             const uint32_t cls = (bn.kind == 4u) ? 0u
@@ -1115,6 +1133,53 @@ Status LiftRdna2ToDxil(
         }
         const dxil::V props = mod.Aggregate(res_props_ty, {mod.I32(props0), mod.I32(props1)});
         return mod.EmitCall(b, ensure_annotate_handle(), {mod.I32(216), h, props});
+    };
+
+    // The waterfall loop the block being lowered belongs to, or null.  Its
+    // accesses take the lane's own descriptor out of a heap instead of a
+    // uniform binding, and its back edge does not iterate.
+    const WaterfallLoop* ring = nullptr;
+
+    // The handle of the resource at register `slot` of class `kind` (0 SRV,
+    // 1 UAV, 2 CBV, 3 sampler): the range's place in its class list and the
+    // register itself, which `dx.op.createHandle` takes as the index into a
+    // range that starts at that register.
+    auto make_handle = [&](size_t b, uint8_t kind, uint32_t slot) -> dxil::V {
+        // `slot` is the resource's place in its class, which is one quarter of
+        // the register it occupies: a descriptor is four dwords.  The waterfall
+        // pass names the register itself.
+        if (ring != nullptr && ring->References(kind, slot * 4u)) {
+            // A descriptor the waterfall loop's peeled index selected is one
+            // every lane has its own of, so the access indexes the heap itself:
+            // shader model 6.6's `dx.op.createHandleFromHeap` with
+            // `nonUniformIndex` set gives the lane its own descriptor, which is
+            // the single pass the loop's iterations were spelling out.
+            const bool sampler = (kind == 3u);
+            if (sampler) {
+                use_sampler_heap = true;
+            } else {
+                use_resource_heap = true;
+            }
+            const dxil::V index = get_val(ring->lane_index, i32_t);
+            const dxil::V h = mod.EmitCall(b, ensure_create_handle_from_heap(),
+                                           {mod.I32(218), index, mod.Bool(sampler),
+                                            mod.Bool(true)});
+            return annotate(b, kind, slot, h);
+        }
+        const uint32_t id = binding_id(kind, slot);
+        if (!binding_handles) {
+            return mod.EmitCall(
+                b, ensure_create_handle(),
+                {mod.I32(57), mod.I8(kind), mod.I32(id), mod.I32(slot), mod.Bool(false)});
+        }
+        // The range the register belongs to: this lowering gives every
+        // resource a range of its own, one register wide, in space 0.
+        const dxil::V range = mod.Aggregate(
+            res_bind_ty, {mod.I32(slot), mod.I32(1u), mod.I32(0u), mod.I8(kind)});
+        const dxil::V h = mod.EmitCall(
+            b, ensure_create_handle_from_binding(),
+            {mod.I32(217), range, mod.I32(slot), mod.Bool(false)});
+        return annotate(b, kind, slot, h);
     };
 
     // The bits of the float `v`.
@@ -3017,6 +3082,9 @@ Status LiftRdna2ToDxil(
         const size_t db = dxil_blocks[b];
         cur = db;
         const auto& block = ir.blocks[b];
+        // F4: a block of a collapsed waterfall loop takes its descriptors out
+        // of a heap, per lane, instead of out of a binding.
+        ring = binding_handles ? waterfall.LoopOfBlock(b) : nullptr;
         if (is_amplification && as_payload_dwords > 0u && b == 0u) {
             // A static slot in the entry block, which is where DXIL's validator
             // wants an alloca.
@@ -4859,12 +4927,26 @@ Status LiftRdna2ToDxil(
                         }
                     }
                 } else if (name == "v_readfirstlane_b32" && !valu->src.empty()) {
-                    if (emulate_wave64) {
+                    // Whether this is the read that peels the loop's index.
+                    const bool peels =
+                        ring != nullptr &&
+                        std::any_of(inst.writes.begin(), inst.writes.end(),
+                                    [&](const std::pair<Reg, Value>& write) {
+                                        return write.second == ring->first_lane;
+                                    });
+                    if (peels) {
+                        // F4: a collapsed waterfall loop runs its body once with
+                        // every lane on its own descriptor, so the index it peels
+                        // is the lane's own — no cross-lane read is left to do,
+                        // and a wave64 program needs none either.
+                        assign_first_write(inst, get_val(ring->lane_index, i32_t));
+                    } else if (emulate_wave64) {
                         return Status::Error(
                             StatusCode::UnsupportedFormat,
                             "a wave64 program reads the first active lane of both 32-lane halves (v_readfirstlane_b32)");
+                    } else {
+                        assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), read_op(cur, inst, valu->src[0])}));
                     }
-                    assign_first_write(inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), read_op(cur, inst, valu->src[0])}));
                 } else if (name == "v_readlane_b32" && valu->src.size() >= 2) {
                     // The lane a scalar is read from is masked to the wave's own
                     // width, so a select past the last lane names a lane of the
@@ -5440,6 +5522,14 @@ Status LiftRdna2ToDxil(
 
         if (block.exit.kind == Exit::Kind::Jump) {
             mod.Terminate(cur, dxil::Term::Br(dxil_blocks[block.exit.taken]));
+        } else if (ring != nullptr && ring->latch == b) {
+            // F4: a collapsed waterfall loop does its whole job in one pass, so
+            // the `s_cbranch_execnz` that would come back for the next index
+            // never comes back.  The edge stays in the graph — the loop's phis
+            // still have an entry for it — but it is never taken.
+            mod.Terminate(cur, dxil::Term::CondBr(mod.Bool(false),
+                                                 dxil_blocks[block.exit.taken],
+                                                 dxil_blocks[block.exit.not_taken]));
         } else if (block.exit.kind == Exit::Kind::Branch) {
             dxil::V cond = mod.Bool(false);
             bool invert = false;
@@ -5708,6 +5798,14 @@ Status LiftRdna2ToDxil(
     if (use_ray_query) {
         shader_flags |= (1ull << 25);  // RAYTRACING_TIER_1_1
     }
+    // F4: a module that indexes a descriptor heap says which one here, the same
+    // bits dxc sets for `ResourceDescriptorHeap[...]` / `SamplerDescriptorHeap[...]`.
+    if (use_resource_heap) {
+        shader_flags |= (1ull << 30);  // RESOURCE_DESCRIPTOR_HEAP_INDEXING
+    }
+    if (use_sampler_heap) {
+        shader_flags |= (1ull << 31);  // SAMPLER_DESCRIPTOR_HEAP_INDEXING
+    }
     // A module that names a UAV says so here (bit 4, "UAVs"): dxil.dll checks
     // the flags against the resources the module declares.
     for (const auto& b : bindings) {
@@ -5824,6 +5922,8 @@ Status LiftRdna2ToDxil(
         sfi0_features |= 0x1ull | 0x20ull;  // DOUBLES | 11_1_DOUBLE_EXTENSIONS
     }
     if (shader_flags & (1ull << 20)) sfi0_features |= 0x8000ull;     // D3D_SHADER_FEATURE_INT64_OPS
+    if (shader_flags & (1ull << 30)) sfi0_features |= 0x2000000ull;  // RESOURCE_DESCRIPTOR_HEAP_INDEXING
+    if (shader_flags & (1ull << 31)) sfi0_features |= 0x4000000ull;  // SAMPLER_DESCRIPTOR_HEAP_INDEXING
     if (shader_flags & (1ull << 25)) sfi0_features |= 0x100000ull;   // D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1
     std::vector<uint8_t> sfi0(8u, 0u);
     std::memcpy(sfi0.data(), &sfi0_features, sizeof(sfi0_features));
@@ -5898,6 +5998,29 @@ Status LiftRdna2ToDxil(
 // ---------------------------------------------------------------------------
 
 namespace {
+
+// F9: a lift that had to run is recorded in the run's pipeline book, so the
+// offline warm-up knows which modules a later boot would pay to lift. A run that
+// named no book writes nothing, and nothing about a title's bytes is written
+// anywhere else: the record names the lift, not what it read.
+void RecordLiftInBook(const LiftKey& key, uint64_t lifted_bytes) {
+    const std::string env_name(blackwall::gpu::kPipelineBookEnvVar);
+    const std::string directory =
+        blackwall::gpu::PipelineBookFromValue(std::getenv(env_name.c_str()));
+    if (directory.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (!std::filesystem::is_directory(directory, ec)) return;
+    blackwall::gpu::PipelineBookEntry entry;
+    entry.key = key.combined;
+    entry.kind = "shader";
+    entry.vs_digest = key.code_digest;
+    entry.shader_bytes = lifted_bytes;
+    blackwall::gpu::AppendPipelineBook(
+        (std::filesystem::path(directory) /
+         std::string(blackwall::gpu::kPipelineBookFileName)).string(),
+        entry);
+}
 
 // The container ABI a lift emits for.  It is part of the key's option digest, so
 // a change to what a lift writes retires every entry this build would no longer
@@ -6186,6 +6309,7 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.writes;
     }
+    RecordLiftInBook(key, static_cast<uint64_t>(lifted.size()));
     out_dxbc = std::move(lifted);
     return Status::Ok();
 }

@@ -1,0 +1,56 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+// F9 - the offline warm-up of a recorded pipeline book.
+//
+// A run that was asked for a pipeline book leaves one line per state it built
+// beside the console shader blobs the state was built from. `warm-pipeline-cache`
+// reads that book, cuts it into shards so several processes can cover it at
+// once, and translates the shaders of its own shard through the same worker
+// pool a title's pipelines are built through. A bad state is skipped, and the
+// journal the run wrote beside the cache is carried in and written back, so a
+// state that cannot build is not attempted again on every warm-up.
+//
+// What this does not do is build the host pipelines: an ID3D12PipelineLibrary is
+// the live device's object, and this program has no device and no title. The
+// library half of the cache is filled by the run that owns the device (stage
+// C3), which is why the warm-up's job is to make that run's shader work cheap.
+
+#include <cstdint>
+#include <string>
+
+#include "blackwall/gpu/pipeline_pool.h"
+
+namespace blackwall::gpu {
+
+struct WarmupOptions {
+    // Where the book, its shader blobs and its journal live.
+    std::string book_directory;
+    uint32_t workers = kDefaultPipelineWorkers;
+    // The bounded wait a compile gets before it is built on the caller's thread.
+    // Zero is allowed here: the warm-up has no frame to protect.
+    uint32_t wait_ms = kDefaultPipelineWaitMs;
+    // The shard this process covers, of how many.
+    uint32_t shard_index = 0;
+    uint32_t shard_count = 1;
+    // A dry run plans the shard and translates nothing.
+    bool dry_run = false;
+};
+
+struct WarmupSummary {
+    WarmupReport report;
+    // Entries whose blob was not recorded, so there was nothing to translate.
+    uint64_t skipped_no_blob = 0;
+    // The shaders translated, and the bytes they produced.
+    uint64_t shaders_translated = 0;
+    uint64_t translated_bytes = 0;
+};
+
+// Runs one shard of the book in `options.book_directory`. A directory with no
+// book is not an error: the summary reports no entries, which is what a first
+// run before any book was recorded looks like.
+WarmupSummary WarmPipelineBook(const WarmupOptions& options);
+
+}  // namespace blackwall::gpu

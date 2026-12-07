@@ -88,11 +88,15 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_native.cpp
     src/gpu/rdna2_ir.cpp
     src/gpu/rdna2_cfg.cpp
+    src/gpu/rdna2_waterfall.cpp
     src/gpu/dxil_bitcode.cpp
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
     src/gpu/shader_ir.cpp
     src/gpu/shader_heap.cpp
+    src/gpu/descriptor_mirror.cpp
+    src/gpu/pipeline_pool.cpp
+    src/gpu/pipeline_warmup.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
     src/io/bcpack_rans.cpp
@@ -607,11 +611,25 @@ target_link_libraries(test_d3d12_pipeline_library PRIVATE d3d12_xs)
 blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
 target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
+# F8: the console's extended device and command-list slots. The rules are decided
+# in `src/gpu/d3d12x_translate.cpp` and checked without a device in the test
+# above; this one drives the guest COM path with the switch on, so a derived
+# pipeline state, a sample-mask override, a rectangle list and a bottom-of-pipe
+# write and wait are all seen by a real host device.
+blackwall_add_test(test_d3d12x_extended_slots tests/test_d3d12x_extended_slots.cpp)
+target_link_libraries(test_d3d12x_extended_slots PRIVATE d3d12_xs)
 # The N7 shader-heap ceiling and its test are warning-clean at the policy levels
 # and are pinned to them here, as the N4 pair above is.
 blackwall_add_test(test_shader_heap tests/test_shader_heap.cpp)
 blackwall_enable_warnings(test_shader_heap)
+blackwall_add_test(test_d3d12_descriptor_mirror tests/test_d3d12_descriptor_mirror.cpp)
+blackwall_enable_warnings(test_d3d12_descriptor_mirror)
+blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
+blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
+blackwall_enable_warnings_for_source(src/gpu/descriptor_mirror.cpp)
+blackwall_enable_warnings_for_source(src/gpu/pipeline_pool.cpp)
+blackwall_enable_warnings_for_source(src/gpu/pipeline_warmup.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 # D4: the GPU-side geometry sanitization lives in a header the shim builds with
@@ -644,6 +662,8 @@ target_link_libraries(test_gameinput PRIVATE GameInput)
 blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_rdna2_cfg tests/test_rdna2_cfg.cpp)
+blackwall_add_test(test_rdna2_waterfall tests/test_rdna2_waterfall.cpp)
+blackwall_enable_warnings(test_rdna2_waterfall)
 blackwall_add_test(test_rdna2_wave64_dpp tests/test_rdna2_wave64_dpp.cpp)
 blackwall_enable_warnings(test_rdna2_wave64_dpp)
 blackwall_add_test(test_rdna2_i64_tail tests/test_rdna2_i64_tail.cpp)
@@ -701,6 +721,19 @@ add_dependencies(test_scarlett_arena_e2e
 add_test(
     NAME test_boot_hello_scarlett
     COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/hello_scarlett" --headless --warp --frames 2
+)
+# F9: the offline warm-up subcommand. The book is written here so the command has
+# a shard to plan; no shader blob is recorded, which the command reports without
+# failing.
+file(WRITE "${CMAKE_BINARY_DIR}/warmup-book/pipeline-book.jsonl"
+"{\"v\":1,\"key\":\"0000000000000001\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
+"
+"{\"v\":1,\"key\":\"0000000000000002\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
+"
+)
+add_test(
+    NAME test_warm_pipeline_cache
+    COMMAND $<TARGET_FILE:blackwall> warm-pipeline-cache "${CMAKE_BINARY_DIR}/warmup-book" --processes 2 --dry-run
 )
 add_test(
     NAME test_boot_rt_showcase

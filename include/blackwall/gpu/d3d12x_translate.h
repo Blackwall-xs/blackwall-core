@@ -613,4 +613,211 @@ struct BindingLayout {
 
 BindingLayout PlanBindings(const std::vector<DescriptorKind>& bindings);
 
+// ---------------------------------------------------------------------------
+// 7. Extended console slots, rectangle lists and the bottom of the pipe
+// ---------------------------------------------------------------------------
+//
+// The console's device and command list carry methods the PC API has none for:
+// a derived pipeline state, an upload ring the title allocates from, an
+// output-merger sample mask that changes between draws, rectangle primitive
+// lists, and writes and waits on GPU memory at the bottom of the pipe. Each one
+// is a decision here and a D3D12 call in the shim, so every rule below is
+// checkable without an adapter.
+
+// A target has at most 32 samples, so a mask is one 32-bit word.
+constexpr std::uint32_t kMaxRasterizerSamples = 32;
+
+// `OMSetSampleMaskX` with the mask the console's own default already holds.
+constexpr std::uint32_t kFullSampleMask = 0xFFFFFFFFu;
+
+struct SampleMaskRequest {
+    // The mask the title set on the list.
+    std::uint32_t mask = kFullSampleMask;
+    // The sample count of the state the draw runs under.
+    std::uint32_t sample_count = 1;
+    bool pixel_shader_present = true;
+};
+
+// The PC API keeps the output-merger mask in the pipeline state and has no
+// per-draw setter, so an override is honoured with a variant of the pipeline
+// that carries the mask. The variant is the same state in every other respect.
+enum class SampleMaskAction : std::uint8_t {
+    // The state's own mask is already exactly this: nothing is bound.
+    Keep,
+    // A variant of the state carrying `mask` is bound for the draws that follow.
+    BindVariant,
+    // Nothing can carry the mask and the state keeps its own.
+    Drop,
+};
+
+std::string_view SampleMaskActionName(SampleMaskAction action);
+
+struct SampleMaskPlan {
+    SampleMaskAction action = SampleMaskAction::Keep;
+    // The mask the variant carries, with the samples the target does not have
+    // dropped from it.
+    std::uint32_t mask = kFullSampleMask;
+    // The title's mask named a sample this target does not have.
+    bool bits_dropped = false;
+    std::string diagnostic;
+};
+
+SampleMaskPlan PlanSampleMaskOverride(const SampleMaskRequest& request);
+
+// `CreateDerivedPipelineState` and `CreatePipelineStateX`: the console builds a
+// state from one already built, with the parts the title names replaced, and
+// carries a depth-acceleration hint the PC pipeline state has no field for.
+enum class DerivedPipelineAction : std::uint8_t {
+    // Nothing but the hint changed: the base object is handed back.
+    ReuseBase,
+    // The base's description with the overrides applied is built.
+    RebuildFromBase,
+    // The call cannot be honoured and answers with a diagnostic.
+    Refuse,
+};
+
+std::string_view DerivedPipelineActionName(DerivedPipelineAction action);
+
+struct DerivedPipelineRequest {
+    bool has_base = false;
+    // The shim kept the graphics description the base was built from, which is
+    // what a rebuild needs.
+    bool base_description_kept = false;
+    std::uint32_t overridden_states = 0;
+    // The console-only hi-Z request. The PC pipeline state expresses no such
+    // thing, so it is carried, logged and not acted on.
+    bool requests_depth_acceleration = false;
+};
+
+struct DerivedPipelinePlan {
+    DerivedPipelineAction action = DerivedPipelineAction::Refuse;
+    bool depth_acceleration_ignored = false;
+    std::string diagnostic;
+};
+
+DerivedPipelinePlan PlanDerivedPipelineState(const DerivedPipelineRequest& request);
+
+// `AllocateUploadMemory`: a slice of the console's upload ring. The host side is
+// a committed upload heap the runner maps, and the slice is aligned to the
+// placement the host requires.
+constexpr std::uint64_t kUploadMemoryAlignment = 256;
+
+struct UploadMemoryRequest {
+    std::uint64_t bytes = 0;
+    // The alignment the title named, 0 when it named none.
+    std::uint64_t alignment = 0;
+    // What the host slice still holds, when one is open.
+    bool has_slice = false;
+    std::uint64_t remaining_bytes = 0;
+};
+
+struct UploadMemoryPlan {
+    bool ok = false;
+    // The open slice had room, so no host heap is made.
+    bool reuse_slice = false;
+    // The alignment the slice is placed at, never below kUploadMemoryAlignment.
+    std::uint64_t alignment = 0;
+    // The bytes a new host heap has to hold.
+    std::uint64_t size = 0;
+    std::string diagnostic;
+};
+
+UploadMemoryPlan PlanUploadMemory(const UploadMemoryRequest& request);
+
+// The rectangle and quad lists of the console's input assembler. Both name four
+// vertices per primitive, which is one closed quad.
+enum class ConsolePrimitiveTopology : std::uint8_t { TriangleList, RectangleList, QuadList };
+
+std::string_view ConsolePrimitiveTopologyName(ConsolePrimitiveTopology topology);
+
+// The topology the draw is issued with on the host.
+enum class HostTopology : std::uint8_t { TriangleList, TriangleStrip };
+
+struct RectListDraw {
+    ConsolePrimitiveTopology topology = ConsolePrimitiveTopology::TriangleList;
+    // The vertices the draw names, as the title passed them.
+    std::uint64_t vertex_count = 0;
+    std::uint64_t instance_count = 1;
+    // The pipeline the draw runs under brings a geometry shader of its own.
+    bool pipeline_has_geometry_shader = false;
+};
+
+enum class RectListAction : std::uint8_t {
+    // The topology is already the host's: the draw is forwarded unchanged.
+    Forward,
+    // Four vertices per quad assemble the same coverage as a triangle strip, so
+    // the draw is issued with that topology and nothing about the vertex stream
+    // changes. No shader is added.
+    SubstituteStrip,
+    // The draw cannot be expressed and is dropped with a diagnostic.
+    Refuse,
+};
+
+std::string_view RectListActionName(RectListAction action);
+
+struct RectListPlan {
+    RectListAction action = RectListAction::Forward;
+    HostTopology host_topology = HostTopology::TriangleList;
+    std::string diagnostic;
+};
+
+RectListPlan PlanRectListDraw(const RectListDraw& draw);
+
+// `WriteValueImmediate` and `WaitOnAddress`: a GPU memory write and a wait for
+// one, at the bottom of the pipe. The host writes a value with a copy from a
+// staging buffer on the queue that submits, and waits with a queue wait on the
+// fence that copy armed.
+enum class BottomOfPipeOp : std::uint8_t { Write32, Write64, Wait32, Wait64, Timestamp };
+
+std::string_view BottomOfPipeOpName(BottomOfPipeOp op);
+
+struct BottomOfPipeCommand {
+    BottomOfPipeOp op = BottomOfPipeOp::Write32;
+    // The GPU virtual address the title named.
+    std::uint64_t address = 0;
+    // The value written, or the value waited for.
+    std::uint64_t value = 0;
+    // The runner owns the memory the address names.
+    bool address_resolves = true;
+};
+
+// The values the runner has queued a write for, and the host fence that write is
+// ordered behind. A wait is honoured only for a value that was written: a wait
+// on a value nobody writes never completes on the console either, and hanging
+// the title is worse than reporting it.
+// The host fence a queued write is ordered behind, and the value that fence
+// reaches once the write has run.
+struct BottomOfPipeFence {
+    std::uint64_t id = 0;
+    std::uint64_t value = 0;
+};
+
+class BottomOfPipeFences {
+public:
+    void Arm(std::uint64_t address, std::uint64_t value, BottomOfPipeFence fence);
+    bool Lookup(std::uint64_t address, std::uint64_t value, BottomOfPipeFence* fence) const;
+    std::size_t size() const { return armed_.size(); }
+    void Clear() { armed_.clear(); }
+
+private:
+    // address -> value -> the fence the write is ordered behind.
+    std::map<std::uint64_t, std::map<std::uint64_t, BottomOfPipeFence>> armed_;
+};
+
+struct BottomOfPipePlan {
+    // Applied after the submission's own work, in the order they were recorded.
+    std::vector<BottomOfPipeCommand> writes;
+    // Ordered before it, in the order they were recorded.
+    std::vector<BottomOfPipeCommand> waits;
+    std::uint32_t timestamps = 0;
+    // A 32-bit write of a value wider than 32 bits keeps its low word.
+    std::uint32_t truncated = 0;
+    std::uint32_t refused = 0;
+    std::vector<std::string> notes;
+    bool ok() const { return refused == 0; }
+};
+
+BottomOfPipePlan PlanBottomOfPipe(const std::vector<BottomOfPipeCommand>& commands,
+                                  const BottomOfPipeFences& fences);
+
 }  // namespace blackwall::gpu::d3d12x
