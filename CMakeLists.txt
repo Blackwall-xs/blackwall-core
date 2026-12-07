@@ -579,6 +579,8 @@ target_link_libraries(test_d3d12_bindless_root_sig PRIVATE d3d12_xs)
 # shadow and the CPU reads the shader's output back.
 blackwall_add_test(test_d3d12_shadow_draw_sync tests/test_d3d12_shadow_draw_sync.cpp)
 target_link_libraries(test_d3d12_shadow_draw_sync PRIVATE d3d12_xs)
+blackwall_add_test(test_d3d12_spill_arena tests/test_d3d12_spill_arena.cpp)
+target_link_libraries(test_d3d12_spill_arena PRIVATE d3d12_xs)
 # D2: placed and tiled texture coherence. The unit half resolves a dirty byte
 # range to subresources, rows and 4 KB blocks and checks the detile/retile round
 # trip; the live half detiles the console's texture memory into a host texture on

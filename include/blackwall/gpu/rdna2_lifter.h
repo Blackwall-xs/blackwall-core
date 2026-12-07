@@ -32,6 +32,15 @@ struct LiftOptions {
     bool optimize = false;
 };
 
+// What a lift found out about the module it emitted, for a caller that has to
+// wire the module up at run time (Tier 3, issue #96).
+struct LiftReport {
+    // The module names the per-draw spill arena: the UAV at register 1 that the
+    // `scratch_*` lowering reads and writes.  A module that spills nothing names
+    // no UAV there, so a caller binds the arena only where it is read.
+    bool uses_spill_arena = false;
+};
+
 // Lifts a decoded RDNA2/GFX10 NativeProgram into a PC-compatible DXBC/DXIL container.
 Status LiftRdna2ToDxil(
     const NativeProgram& program,
@@ -42,6 +51,13 @@ Status LiftRdna2ToDxil(
     const NativeProgram& program,
     std::vector<uint8_t>& out_dxbc,
     const LiftOptions& options);
+
+// The same, for a caller that wants to know what the module needs at run time.
+Status LiftRdna2ToDxil(
+    const NativeProgram& program,
+    std::vector<uint8_t>& out_dxbc,
+    const LiftOptions& options,
+    LiftReport* report);
 
 // The DXIL predicate the lowering of `s_absdiff_i32` compares its two operands
 // with, as the `icmp` predicate code (38 is `sgt`, 34 `ugt`).  The ISA's

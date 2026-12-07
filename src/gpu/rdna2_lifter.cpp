@@ -264,6 +264,14 @@ Status LiftRdna2ToDxil(
     const NativeProgram& program,
     std::vector<uint8_t>& out_dxbc,
     const LiftOptions& options) {
+    return LiftRdna2ToDxil(program, out_dxbc, options, nullptr);
+}
+
+Status LiftRdna2ToDxil(
+    const NativeProgram& program,
+    std::vector<uint8_t>& out_dxbc,
+    const LiftOptions& options,
+    LiftReport* report) {
     out_dxbc.clear();
 
     // The wave the emitted DXIL declares, and whether a 64-lane program is
@@ -6012,6 +6020,18 @@ Status LiftRdna2ToDxil(
         container_parts.insert(container_parts.begin() + 3, {"PSG1", psg1});
     }
     out_dxbc = dxil::BuildDxbcContainer(container_parts);
+    if (report != nullptr) {
+        // The spill arena is the UAV at register 1: a module that reached it is a
+        // module whose `scratch_*` accesses have somewhere to go only once the
+        // runtime binds that register.
+        report->uses_spill_arena = false;
+        for (const auto& b : bindings) {
+            if (b.kind == 7u && b.reg == 1u) {
+                report->uses_spill_arena = true;
+                break;
+            }
+        }
+    }
     return Status::Ok();
 }
 

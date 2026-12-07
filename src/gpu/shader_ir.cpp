@@ -274,8 +274,11 @@ Status TranslateXboxShaderToPc(
         if (progs.empty()) {
             return Status::Error(StatusCode::ShaderError, "No RDNA2 program found in Scarlett container");
         }
-        st = rdna2::LiftRdna2ToDxil(progs[0], out_result.pc_bytecode);
+        rdna2::LiftReport report{};
+        st = rdna2::LiftRdna2ToDxil(progs[0], out_result.pc_bytecode, rdna2::LiftOptions{},
+                                    &report);
         if (!st.ok()) return st;
+        out_result.uses_spill_arena = report.uses_spill_arena;
         out_result.translated_hash =
             HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
         return Status::Ok();
