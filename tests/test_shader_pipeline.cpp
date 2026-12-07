@@ -1102,20 +1102,15 @@ int main() {
         if (vr.available) {
             // dxil.dll checks the module itself (the mesh state, the counts,
             // the primitive slots and the vertex outputs) and then compares
-            // the container's PSV0 against what it derives from the module.
-            // A mesh program's mesh state is derived from the entry
-            // properties, and dxil.dll's own derivation of the maxima and of
-            // the topology stays empty here, so that one comparison is the
-            // only difference: every function-level check passes.
-            const bool container_psv_only =
-                !vr.passed && vr.error.find("Pipeline State Validation") != std::string::npos;
-            if (!vr.passed && !container_psv_only) {
+            // the container's PSV0, ISG1 and OSG1 against what it derives from
+            // the module.  Since stage B6 the container carries the mesh state
+            // the comparison reads (the declared maxima at bytes 12 and 14 of
+            // the runtime info and the output topology at byte 27), so a mesh
+            // program now validates whole.
+            if (!vr.passed) {
                 std::cerr << "[FAIL] Batch 1F mesh shader DXIL validation error: " << vr.error << "\n";
             }
-            SX_CHECK(vr.passed || container_psv_only);
-            if (container_psv_only) {
-                std::cout << "[SKIP] mesh shader PSV0 comparison (dxil.dll derives no mesh state)\n";
-            }
+            SX_CHECK(vr.passed);
         }
     }
 

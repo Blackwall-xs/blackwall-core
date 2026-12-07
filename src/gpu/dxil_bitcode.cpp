@@ -447,18 +447,40 @@ std::vector<bool> BitcodeModule::ComputeLive() const {
     }
     return live;
 }
-
 // ---------------------------------------------------------------------------
-// The optimization pass (Tier 3, Track 1 Batch 1F)
+// The optimization pass (Tier 3, Track 1 Batch 1F; expanded in stage B6)
 //
 // The translator emits one instruction per lowered machine instruction and
 // never looks back at them: a half turn reduced to `x - 0`, a constant fold
 // that a `v_mov_b32` already knew, an `and` of a half register against
-// `0xFFFF`.  The pass here folds what the module already knows — an
-// instruction whose operands are all constants becomes that constant, and the
-// integer identities drop the operation — and rewrites the uses.  The
-// instructions left without a use are dropped when the module is written
-// (`ComputeLive`).
+// `0xFFFF`, a compare whose outcome is known, a block no branch reaches.  The
+// pass here is a fixpoint over four families of rewrite, in this order:
+//
+//   1. CFG cleanup   - blocks no path from the entry block reaches are
+//                      dropped, and the phi incoming edges that named them go
+//                      with them, so a phi's predecessor list always names the
+//                      blocks that are really there.
+//   2. Folding       - an instruction whose operands are all constants becomes
+//                      that constant; the integer identities drop the
+//                      operation; a select with a constant condition (or two
+//                      equal arms) becomes its arm; a conditional branch on a
+//                      constant condition becomes a plain branch.
+//   3. Phi cleanup   - a phi with one incoming edge, or one whose every
+//                      incoming value is the same value (the loop-carried
+//                      self reference included), becomes that value.
+//   4. DCE           - an instruction with no side effect and no use is
+//                      erased.  Memory writes, atomics, compare-exchanges,
+//                      loads, every call (so barriers, wave operations,
+//                      resource reads and the stage's outputs) and every
+//                      terminator stay, and a phi is only erased once nothing
+//                      reads it.
+//
+// Every substitution is one a use may take without breaking SSA dominance: a
+// fold or an identity replaces an instruction with one of its own operands or
+// with a constant, and a phi is only replaced when its block has a single
+// predecessor (the value then dominates the block) or when the value it is
+// replaced with is the one every predecessor hands it.  `folded_` remembers
+// what was already folded so a second call reports no changes.
 // ---------------------------------------------------------------------------
 
 size_t BitcodeModule::Optimize() {
@@ -472,6 +494,7 @@ size_t BitcodeModule::Optimize() {
         return v;
     };
     auto int_const = [&](V v, uint64_t& out) -> bool {
+        v = resolve(v);
         if (v.kind != V::Kind::Const) return false;
         const ConstDef& c = consts_[v.id];
         if (c.kind != ConstDef::Kind::Int) return false;
@@ -505,9 +528,11 @@ size_t BitcodeModule::Optimize() {
         if (in.kind == InstDef::Kind::Bin) {
             if (rbits == 0u || in.args.size() < 2u) return false;
             const auto op = static_cast<Bin>(in.sub);
+            const V la = resolve(in.args[0]);
+            const V rb = resolve(in.args[1]);
             uint64_t a = 0, b = 0;
-            const bool ca = int_const(resolve(in.args[0]), a);
-            const bool cb = int_const(resolve(in.args[1]), b);
+            const bool ca = int_const(la, a);
+            const bool cb = int_const(rb, b);
             if (ca && cb) {
                 uint64_t r = 0;
                 switch (op) {
@@ -535,11 +560,27 @@ size_t BitcodeModule::Optimize() {
                 out = const_i(r, rbits);
                 return true;
             }
+            // The two operands are the same value: a few operations answer a
+            // constant for every input.
+            if (la == rb && la.kind != V::Kind::Const) {
+                switch (op) {
+                    case Bin::Sub:
+                    case Bin::Xor:
+                        out = const_i(0, rbits);
+                        return true;
+                    case Bin::And:
+                    case Bin::Or:
+                        out = la;
+                        return true;
+                    default:
+                        return false;
+                }
+            }
             // The identities of the integers: one operand a constant the
             // operation cannot change anything with.
             const uint64_t ones = wrap(0ull, rbits) == 0u ? ~0ull : ~wrap(0ull, rbits);
             const bool ac = ca, bc = cb;
-            const V x = ac ? in.args[1] : in.args[0];
+            const V x = ac ? rb : la;
             const uint64_t k = ac ? a : b;
             if (!ac && !bc) return false;
             switch (op) {
@@ -564,15 +605,23 @@ size_t BitcodeModule::Optimize() {
                 case Bin::AShr:
                     // Only a zero *shift amount* (the second operand) at
                     // zero leaves the value as it was.
-                    if (bc && wrap(b, rbits) == 0u) { out = in.args[0]; return true; }
+                    if (bc && wrap(b, rbits) == 0u) { out = la; return true; }
                     return false;
                 default:
                     return false;
             }
         }
         if (in.kind == InstDef::Kind::Cast && in.args.size() == 1u) {
+            const V src = resolve(in.args[0]);
             uint64_t a = 0;
-            if (!int_const(resolve(in.args[0]), a)) return false;
+            if (!int_const(src, a)) {
+                // A cast that does not change its type is the value itself.
+                if (TypeOf(src) == in.ty && static_cast<Cast>(in.sub) != Cast::Bitcast) {
+                    out = src;
+                    return true;
+                }
+                return false;
+            }
             const auto op = static_cast<Cast>(in.sub);
             if (rbits != 0u) {
                 switch (op) {
@@ -583,7 +632,7 @@ size_t BitcodeModule::Optimize() {
                 }
             }
             // A bitcast between an i32 and an f32 constant keeps its bits.
-            const TypeDef& from = types_[consts_[in.args[0].id].ty.id];
+            const TypeDef& from = types_[consts_[src.id].ty.id];
             const TypeDef& to = types_[in.ty.id];
             if (op == Cast::Bitcast && from.kind == TypeDef::Kind::Int &&
                 from.a == 32u && to.kind == TypeDef::Kind::Float) {
@@ -593,82 +642,342 @@ size_t BitcodeModule::Optimize() {
             }
             if (op == Cast::Bitcast && from.kind == TypeDef::Kind::Float &&
                 to.kind == TypeDef::Kind::Int && to.a == 32u) {
-                out = const_i(consts_[in.args[0].id].fv, 32u);
+                out = const_i(consts_[src.id].fv, 32u);
                 return true;
             }
             return false;
         }
         if (in.kind == InstDef::Kind::Cmp && in.args.size() >= 2u) {
-            uint64_t a = 0, b = 0;
-            if (!int_const(resolve(in.args[0]), a) || !int_const(resolve(in.args[1]), b)) {
-                return false;
-            }
-            const uint32_t bits = int_bits(TypeOf(resolve(in.args[0])));
+            const V la = resolve(in.args[0]);
+            const V rb = resolve(in.args[1]);
+            const uint32_t bits = int_bits(TypeOf(la));
             if (bits == 0u) return false;
-            const int64_t sa = sext(a, bits), sb = sext(b, bits);
-            const uint64_t ua = wrap(a, bits), ub = wrap(b, bits);
-            bool r = false;
-            switch (in.sub) {
-                case pred::kFalse: r = false; break;
-                case pred::kTrue: r = true; break;
-                case pred::kEq: r = ua == ub; break;
-                case pred::kNe: r = ua != ub; break;
-                case pred::kUgtI: r = ua > ub; break;
-                case pred::kUgeI: r = ua >= ub; break;
-                case pred::kUltI: r = ua < ub; break;
-                case pred::kUleI: r = ua <= ub; break;
-                case pred::kSgt: r = sa > sb; break;
-                case pred::kSge: r = sa >= sb; break;
-                case pred::kSlt: r = sa < sb; break;
-                case pred::kSle: r = sa <= sb; break;
-                default: return false;
+            uint64_t a = 0, b = 0;
+            if (int_const(la, a) && int_const(rb, b)) {
+                const int64_t sa = sext(a, bits), sb = sext(b, bits);
+                const uint64_t ua = wrap(a, bits), ub = wrap(b, bits);
+                bool r = false;
+                switch (in.sub) {
+                    case pred::kFalse: r = false; break;
+                    case pred::kTrue: r = true; break;
+                    case pred::kEq: r = ua == ub; break;
+                    case pred::kNe: r = ua != ub; break;
+                    case pred::kUgtI: r = ua > ub; break;
+                    case pred::kUgeI: r = ua >= ub; break;
+                    case pred::kUltI: r = ua < ub; break;
+                    case pred::kUleI: r = ua <= ub; break;
+                    case pred::kSgt: r = sa > sb; break;
+                    case pred::kSge: r = sa >= sb; break;
+                    case pred::kSlt: r = sa < sb; break;
+                    case pred::kSle: r = sa <= sb; break;
+                    default: return false;
+                }
+                out = Bool(r);
+                return true;
             }
-            out = Bool(r);
-            return true;
+            // A comparison of a value with itself: the ordered integer
+            // predicates are decided without knowing the value.  The float
+            // ones are not (a NaN operand answers false for every ordered
+            // predicate), so only the integer predicates are folded here.
+            if (la == rb && la.kind != V::Kind::Const) {
+                switch (in.sub) {
+                    case pred::kEq:
+                    case pred::kUgeI:
+                    case pred::kUleI:
+                    case pred::kSge:
+                    case pred::kSle:
+                        out = Bool(true);
+                        return true;
+                    case pred::kNe:
+                    case pred::kUgtI:
+                    case pred::kUltI:
+                    case pred::kSgt:
+                    case pred::kSlt:
+                        out = Bool(false);
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+            return false;
         }
         if (in.kind == InstDef::Kind::Select && in.args.size() >= 3u) {
+            const V t = resolve(in.args[1]);
+            const V f = resolve(in.args[2]);
+            if (t == f) { out = t; return true; }
             uint64_t c = 0;
-            if (!int_const(resolve(in.args[0]), c)) return false;
-            out = (c != 0u) ? resolve(in.args[1]) : resolve(in.args[2]);
+            if (!int_const(in.args[0], c)) return false;
+            out = (c != 0u) ? t : f;
             return true;
         }
         return false;
     };
 
     folded_.resize(insts_.size(), 0u);
-    size_t folded = 0;
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (auto& block : blocks_) {
-            for (uint32_t id : block.body) {
-                if (subst.count(id) != 0u || folded_[id] != 0u) continue;
-                V replacement{};
-                if (fold(insts_[id], replacement)) {
-                    subst[id] = replacement;
-                    folded_[id] = 1u;
-                    ++folded;
-                    changed = true;
+    dropped_.resize(blocks_.size(), 0u);
+
+    auto succs_of = [&](size_t b) -> std::vector<size_t> {
+        if (dropped_[b] != 0u || !blocks_[b].term.has_value()) return {};
+        const auto& t = *blocks_[b].term;
+        std::vector<size_t> s;
+        if (t.kind == Term::Kind::Br) {
+            if (t.target < blocks_.size()) s.push_back(t.target);
+        } else if (t.kind == Term::Kind::CondBr) {
+            if (t.target < blocks_.size()) s.push_back(t.target);
+            if (t.false_target < blocks_.size()) s.push_back(t.false_target);
+        }
+        return s;
+    };
+    auto reachable_blocks = [&]() -> std::vector<uint8_t> {
+        std::vector<uint8_t> seen(blocks_.size(), 0u);
+        if (blocks_.empty()) return seen;
+        std::vector<size_t> work = {0};
+        seen[0] = 1u;
+        while (!work.empty()) {
+            const size_t b = work.back();
+            work.pop_back();
+            for (size_t s : succs_of(b)) {
+                if (seen[s] == 0u) {
+                    seen[s] = 1u;
+                    work.push_back(s);
                 }
             }
         }
-    }
-    if (folded == 0u) return 0u;
+        return seen;
+    };
 
-    // Rewrite every use of a folded value.
-    for (auto& block : blocks_) {
-        for (uint32_t id : block.body) {
-            for (V& a : insts_[id].args) a = resolve(a);
-            for (auto& [v, pred_block] : insts_[id].phi_in) {
-                (void)pred_block;
-                v = resolve(v);
+    size_t changes = 0;
+    for (int round = 0; round < 32; ++round) {
+        bool progress = false;
+
+        // ---- 1. CFG cleanup: the blocks no path from the entry reaches ----
+        const std::vector<uint8_t> reachable = reachable_blocks();
+        for (size_t b = 0; b < blocks_.size(); ++b) {
+            if (reachable[b] != 0u || dropped_[b] != 0u) continue;
+            // A dropped block keeps no instructions and no edges: nothing it
+            // held can be reached, so its contents are dead by definition.
+            BlockDef& blk = blocks_[b];
+            if (!blk.phis.empty() || !blk.body.empty() || blk.term.has_value()) {
+                blk.phis.clear();
+                blk.body.clear();
+                blk.term = Term::Ret();
+                dropped_[b] = 1u;
+                ++changes;
+                progress = true;
             }
         }
-        if (block.term.has_value() && block.term->kind == Term::Kind::CondBr) {
-            block.term->cond = resolve(block.term->cond);
+        // The predecessor list of every reachable block, from the edges that
+        // are really there.
+        std::vector<std::vector<size_t>> preds(blocks_.size());
+        for (size_t b = 0; b < blocks_.size(); ++b) {
+            if (dropped_[b] != 0u) continue;
+            for (size_t s : succs_of(b)) preds[s].push_back(b);
         }
+        // Phi edges that name a block that is no longer there go with it.
+        for (size_t b = 0; b < blocks_.size(); ++b) {
+            if (dropped_[b] != 0u) continue;
+            for (uint32_t pi : blocks_[b].phis) {
+                auto& inc = insts_[pi].phi_in;
+                const size_t before = inc.size();
+                inc.erase(std::remove_if(inc.begin(), inc.end(), [&](const auto& pair) {
+                              return pair.second >= blocks_.size() ||
+                                     dropped_[pair.second] != 0u ||
+                                     reachable[pair.second] == 0u;
+                          }),
+                          inc.end());
+                if (inc.size() != before) {
+                    ++changes;
+                    progress = true;
+                }
+            }
+        }
+
+        // ---- 2. Folding over the instructions that are left ----
+        for (size_t b = 0; b < blocks_.size(); ++b) {
+            if (dropped_[b] != 0u) continue;
+            auto& blk = blocks_[b];
+            for (uint32_t id : blk.body) {
+                if (folded_[id] != 0u) continue;
+                V replacement{};
+                if (fold(insts_[id], replacement)) {
+                    subst[id] = resolve(replacement);
+                    folded_[id] = 1u;
+                    ++changes;
+                    progress = true;
+                }
+            }
+        }
+
+        // ---- 3. Phis that reduce to one value ----
+        for (size_t b = 0; b < blocks_.size(); ++b) {
+            if (dropped_[b] != 0u) continue;
+            for (uint32_t pi : blocks_[b].phis) {
+                if (folded_[pi] != 0u) continue;
+                const auto& inc = insts_[pi].phi_in;
+                V candidate{};
+                bool ok = false;
+                if (inc.size() == 1u) {
+                    candidate = resolve(inc[0].first);
+                    ok = true;
+                } else if (!inc.empty()) {
+                    // The loop-carried self reference (and any other repeated
+                    // value) leaves one distinct incoming value.
+                    V distinct{};
+                    bool two = false;
+                    for (const auto& [v, _] : inc) {
+                        const V r = resolve(v);
+                        if (r == V::Inst(pi)) continue;
+                        if (!ok) {
+                            distinct = r;
+                            ok = true;
+                        } else if (distinct != r) {
+                            two = true;
+                            break;
+                        }
+                    }
+                    if (two) ok = false;
+                    candidate = distinct;
+                }
+                if (ok) {
+                    subst[pi] = candidate;
+                    folded_[pi] = 1u;
+                    ++changes;
+                    progress = true;
+                }
+            }
+        }
+
+        // ---- 4. Branches whose condition is known ----
+        for (size_t b = 0; b < blocks_.size(); ++b) {
+            if (dropped_[b] != 0u) continue;
+            auto& blk = blocks_[b];
+            if (!blk.term.has_value() || blk.term->kind != Term::Kind::CondBr) continue;
+            const V cond = resolve(blk.term->cond);
+            uint64_t c = 0;
+            if (blk.term->target == blk.term->false_target) {
+                blk.term = Term::Br(blk.term->target);
+                ++changes;
+                progress = true;
+            } else if (int_const(cond, c)) {
+                const size_t taken = (c != 0u) ? blk.term->target : blk.term->false_target;
+                blk.term = Term::Br(taken);
+                ++changes;
+                progress = true;
+            } else {
+                blk.term->cond = cond;
+            }
+        }
+
+        // ---- Rewrite every use of a folded value ----
+        if (progress) {
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (dropped_[b] != 0u) continue;
+                auto& blk = blocks_[b];
+                for (uint32_t id : blk.body) {
+                    for (V& a : insts_[id].args) a = resolve(a);
+                    for (auto& [v, pred_block] : insts_[id].phi_in) {
+                        (void)pred_block;
+                        v = resolve(v);
+                    }
+                }
+                for (uint32_t pi : blk.phis) {
+                    for (V& a : insts_[pi].args) a = resolve(a);
+                }
+                if (blk.term.has_value() && blk.term->kind == Term::Kind::CondBr) {
+                    blk.term->cond = resolve(blk.term->cond);
+                }
+            }
+        }
+
+        // ---- 4. Dead code elimination ----
+        // The roots are the instructions whose result can be observed: a store,
+        // an atomic, a compare-exchange, a load and every call (which is where
+        // the barriers, the wave operations, the resource reads and the stage's
+        // outputs live), plus the condition a terminator reads.  Everything
+        // that only feeds other pure instructions is removed.
+        {
+            std::vector<uint8_t> live(insts_.size(), 0u);
+            std::vector<uint32_t> work;
+            auto mark = [&](V v) {
+                if (v.kind != V::Kind::Inst) return;
+                if (live[v.id] != 0u) return;
+                live[v.id] = 1u;
+                work.push_back(v.id);
+            };
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (dropped_[b] != 0u) continue;
+                const auto& blk = blocks_[b];
+                for (uint32_t id : blk.body) {
+                    const auto kind = insts_[id].kind;
+                    if (kind == InstDef::Kind::Store || kind == InstDef::Kind::AtomicRmw ||
+                        kind == InstDef::Kind::CmpXchg || kind == InstDef::Kind::Load ||
+                        kind == InstDef::Kind::Call) {
+                        mark(V::Inst(id));
+                    }
+                }
+                if (blk.term.has_value() && blk.term->kind == Term::Kind::CondBr) {
+                    mark(blk.term->cond);
+                }
+            }
+            while (!work.empty()) {
+                const uint32_t i = work.back();
+                work.pop_back();
+                for (const V& a : insts_[i].args) mark(a);
+                for (const auto& [v, _] : insts_[i].phi_in) mark(v);
+            }
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (dropped_[b] != 0u) continue;
+                auto& blk = blocks_[b];
+                const size_t phis_before = blk.phis.size();
+                blk.phis.erase(std::remove_if(blk.phis.begin(), blk.phis.end(),
+                                              [&](uint32_t pi) { return live[pi] == 0u; }),
+                               blk.phis.end());
+                if (blk.phis.size() != phis_before) {
+                    changes += phis_before - blk.phis.size();
+                    progress = true;
+                }
+                const size_t body_before = blk.body.size();
+                blk.body.erase(std::remove_if(blk.body.begin(), blk.body.end(),
+                                              [&](uint32_t id) {
+                                                  const auto kind = insts_[id].kind;
+                                                  const bool pure =
+                                                      kind == InstDef::Kind::Bin ||
+                                                      kind == InstDef::Kind::Cast ||
+                                                      kind == InstDef::Kind::Cmp ||
+                                                      kind == InstDef::Kind::Select ||
+                                                      kind == InstDef::Kind::Extract ||
+                                                      kind == InstDef::Kind::Gep;
+                                                  return pure && live[id] == 0u;
+                                              }),
+                               blk.body.end());
+                if (blk.body.size() != body_before) {
+                    changes += body_before - blk.body.size();
+                    progress = true;
+                }
+            }
+        }
+
+        if (!progress) break;
     }
-    return folded;
+    return changes;
+}
+
+size_t BitcodeModule::InstructionCount() const {
+    size_t n = 0;
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (b < dropped_.size() && dropped_[b] != 0u) continue;
+        n += blocks_[b].phis.size() + blocks_[b].body.size();
+    }
+    return n;
+}
+
+size_t BitcodeModule::BlockCount() const {
+    size_t n = 0;
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (b < dropped_.size() && dropped_[b] != 0u) continue;
+        ++n;
+    }
+    return n;
 }
 
 std::vector<uint8_t> BitcodeModule::Write() const {
@@ -1352,6 +1661,9 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     };
     const uint32_t in_vectors = count_vectors(p.inputs);
     const uint32_t out_vectors = count_vectors(p.outputs);
+    // A mesh program's per-primitive outputs are its own signature (the
+    // container's PSG1 part) and have their own vector count.
+    const uint32_t prim_vectors = count_vectors(p.prim_outputs);
 
     std::vector<uint8_t> out;
     auto push_u32 = [&](uint32_t v) {
@@ -1371,7 +1683,12 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
 
     // A mesh program's runtime info is the common part only: dxil.dll derives
     // its mesh state from the entry properties, and compares the container's
-    // PSV0 against exactly this size (Tier 3, Track 1 Batch 1F).
+    // PSV0 against exactly this size (Tier 3, Track 1 Batch 1F).  Its mesh
+    // fields live inside the common part: the declared maxima as two 16-bit
+    // counts at bytes 12 and 14, the per-primitive vector count at byte 26,
+    // the output topology at byte 27 and the per-primitive element count at
+    // byte 30.  All of them have to agree with the module's own entry
+    // properties, which is what dxil.dll compares them against (stage B6).
     const uint32_t info_size = p.entry_name.empty() ? 48u : 52u;
     push_u32(info_size);
     std::array<uint8_t, 52> info{};
@@ -1384,6 +1701,14 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
             }
         }
     }
+    if (p.stage == 13u) {
+        info[12] = static_cast<uint8_t>(p.mesh_max_vertices & 0xFFu);
+        info[13] = static_cast<uint8_t>((p.mesh_max_vertices >> 8) & 0xFFu);
+        info[14] = static_cast<uint8_t>(p.mesh_max_primitives & 0xFFu);
+        info[15] = static_cast<uint8_t>((p.mesh_max_primitives >> 8) & 0xFFu);
+        info[26] = static_cast<uint8_t>(prim_vectors);
+        info[27] = static_cast<uint8_t>(p.mesh_topology);
+    }
     const uint32_t wmin = p.wave_size.value_or(0u);
     const uint32_t wmax = p.wave_size.value_or(UINT32_MAX);
     std::memcpy(&info[16], &wmin, 4);
@@ -1391,6 +1716,7 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     info[24] = p.stage;
     info[28] = static_cast<uint8_t>(p.inputs.size());
     info[29] = static_cast<uint8_t>(p.outputs.size());
+    info[30] = static_cast<uint8_t>(p.prim_outputs.size());
     info[31] = static_cast<uint8_t>(in_vectors);
     info[32] = static_cast<uint8_t>(out_vectors);
     for (size_t k = 0; k < 3; ++k) {
@@ -1447,6 +1773,7 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     };
     for (const auto& e : p.inputs) add_elem(e);
     for (const auto& e : p.outputs) add_elem(e);
+    for (const auto& e : p.prim_outputs) add_elem(e);
 
     while ((strings.size() % 4u) != 0u) strings.push_back(0u);
     push_u32(static_cast<uint32_t>(strings.size()));

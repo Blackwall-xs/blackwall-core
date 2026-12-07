@@ -174,12 +174,30 @@ public:
     /// Returns true if a named metadata node with the given name exists.
     bool HasNamedMd(const std::string& name) const;
 
-    /// Folds what the module already knows: an instruction whose operands are
-    /// all constants becomes that constant, and the integer identities
-    /// (`x + 0`, `x * 1`, `x & -1`, ...) drop the operation.  Uses are
-    /// rewritten, and the instructions left dead are dropped when the module
-    /// is written.  Returns how many instructions were folded away.
+    /// Runs the optimization pipeline over the module and returns how many
+    /// changes it made (a change is a folded instruction, a simplified phi or
+    /// branch, a dropped unreachable block or a removed dead instruction).
+    ///
+    /// It is a fixpoint: constant folding, the integer identities, the
+    /// selects whose condition or arms make them constant, the phis that
+    /// reduce to one of their incoming values and the conditional branches on
+    /// a constant all rewrite uses, dead pure instructions are erased, and
+    /// basic blocks no path from the entry block reaches are dropped together
+    /// with the phi incoming edges that named them.  It is sound by design:
+    /// every substitute value dominates the uses it replaces (a phi is only
+    /// simplified when its block has one predecessor or when every incoming
+    /// value is the same one), and nothing that reaches memory, a barrier, a
+    /// wave operation, a resource or an output is ever removed.  A second call
+    /// on a module the first one finished reports 0.
     size_t Optimize();
+
+    /// The instructions the module still holds: the phis and body entries of
+    /// the blocks that have not been dropped.  Diagnostics for the optimizer's
+    /// tests.
+    size_t InstructionCount() const;
+
+    /// The basic blocks the module holds, dropped ones excluded.
+    size_t BlockCount() const;
 
     std::vector<uint8_t> Write() const;
 
@@ -266,6 +284,8 @@ private:
     std::vector<MdDef> mds_;
     // Instruction ids the optimization pass has already folded away.
     std::vector<uint8_t> folded_;
+    // Blocks the optimization pass found no path to, indexed like `blocks_`.
+    std::vector<uint8_t> dropped_;
     std::vector<std::pair<std::string, std::vector<Md>>> named_mds_;
 };
 
@@ -301,6 +321,9 @@ struct PsvInfo {
     bool flag = false;  // VS: writes SV_Position; PS: writes depth
     std::vector<SigElement> inputs;
     std::vector<SigElement> outputs;
+    // A mesh program's per-primitive outputs, which take the container's PSG1
+    // signature and the third slot of the entry's signature metadata.
+    std::vector<SigElement> prim_outputs;
     std::vector<PsvBinding> bindings;
     std::array<uint32_t, 3> threads = {0, 0, 0};
     std::optional<uint32_t> wave_size;
