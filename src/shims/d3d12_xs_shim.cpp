@@ -31,6 +31,7 @@
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/vulkan_backend.h"
+#include "blackwall/runtime/tdr_diagnostics.h"
 
 // The GPU clamping pass of stage D3: the arguments a title's compute shader
 // writes are bounded by a dispatch of our own, because the CPU cannot map the
@@ -234,9 +235,240 @@ struct PipelineStateEntry {
 // holds one, and defined below beside the cache it stands in front of.
 struct XboxD3D12PipelineLibraryProxy;
 
+// ---------------------------------------------------------------------------
+// Stage CORE-E3: vtable slot telemetry and the software command-breadcrumb ring
+// ---------------------------------------------------------------------------
+//
+// A console slot the host has no method for is answered by a safe stub. Every
+// such probe is counted here, per interface and per slot, so a run can report
+// exactly which extended slots a title touched and how often. The counters are
+// process wide: a probe belongs to the interface object it landed on, and a
+// harness asks about all of them at once.
+struct VtableSlotTelemetry {
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> last_sequence{0};
+};
+
+using VtableSlotTelemetryTable =
+    std::array<std::array<VtableSlotTelemetry, D3D12XBOX_VTABLE_SLOT_LIMIT>,
+               D3D12XBOX_VTABLE_INTERFACE_COUNT>;
+
+VtableSlotTelemetryTable g_vtable_slot_telemetry{};
+std::atomic<uint64_t> g_vtable_probe_sequence{1};
+
+// Counts one unimplemented-slot probe. `interface_kind` is a
+// `D3D12XBOX_VTABLE_INTERFACE_KIND` and `slot` the vtable index the call landed
+// on; a value outside the table is dropped rather than written out of bounds.
+void RecordVtableProbe(uint32_t interface_kind, uint32_t slot) {
+    if (interface_kind >= D3D12XBOX_VTABLE_INTERFACE_COUNT ||
+        slot >= D3D12XBOX_VTABLE_SLOT_LIMIT) {
+        return;
+    }
+    const uint64_t sequence = g_vtable_probe_sequence.fetch_add(1, std::memory_order_relaxed);
+    VtableSlotTelemetry& entry = g_vtable_slot_telemetry[interface_kind][slot];
+    entry.calls.fetch_add(1, std::memory_order_relaxed);
+    entry.last_sequence.store(sequence, std::memory_order_relaxed);
+}
+
+// One command the runner recorded, in the shape the ABI hands out. It is kept
+// beside the public struct so the ring can carry the counters a report needs
+// without them leaking into the ABI.
+struct CommandBreadcrumbRecord {
+    uint64_t sequence = 0;
+    uint32_t kind = 0;
+    uint32_t command_list_id = 0;
+    uint64_t pipeline_state_handle = 0;
+    uint64_t root_signature_handle = 0;
+    uint32_t argument_count = 0;
+    uint32_t reserved = 0;
+};
+
+// What a device's TDR diagnostics hold: the removal reason, the DRED capture and
+// the breadcrumb ring. It is one object per device (the handle-based device and
+// the guest COM device each own one) so a second device's removal cannot be
+// mistaken for the first one's.
+struct TdrTracker {
+    mutable std::mutex mutex;
+    std::array<CommandBreadcrumbRecord, D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY> ring{};
+    uint64_t next_sequence = 1;
+    uint64_t recorded = 0;
+    uint64_t ring_write = 0;
+    uint64_t submissions = 0;
+    uint64_t last_submit_sequence = 0;
+    uint32_t next_command_list_id = 1;
+    uint32_t removed = 0;
+    int32_t removed_reason = 0;
+    uint32_t dred_supported = 0;
+    uint32_t dred_auto_breadcrumbs = 0;
+    uint32_t dred_page_fault = 0;
+    uint32_t dred_nodes = 0;
+    int32_t dred_last_completed = -1;
+    uint64_t dred_page_fault_address = 0;
+
+    // The id a command list carries in its breadcrumbs. A list made through the
+    // guest COM path asks for one when it is created; the harness path records
+    // id 0 because its lists never leave the call they are made in.
+    uint32_t NewCommandListId() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return next_command_list_id++;
+    }
+
+    // Appends a command to the ring, keeping the newest
+    // `D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY` entries.
+    void Record(uint32_t kind, uint32_t command_list_id, uint64_t pso, uint64_t root_sig,
+                uint32_t argument_count) {
+        std::lock_guard<std::mutex> lock(mutex);
+        CommandBreadcrumbRecord& slot = ring[ring_write];
+        slot.sequence = next_sequence++;
+        slot.kind = kind;
+        slot.command_list_id = command_list_id;
+        slot.pipeline_state_handle = pso;
+        slot.root_signature_handle = root_sig;
+        slot.argument_count = argument_count;
+        slot.reserved = 0;
+        ring_write = (ring_write + 1) % ring.size();
+        ++recorded;
+    }
+
+    // A submission is the point after which the ring is what a removed device was
+    // last asked to run, so it is counted and its position is kept.
+    uint64_t RecordSubmit() {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++submissions;
+        last_submit_sequence = next_sequence++;
+        return last_submit_sequence;
+    }
+
+    void MarkRemoved(int32_t reason) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (removed == 0) {
+            removed = 1;
+            removed_reason = reason;
+        }
+    }
+
+    // The ring, oldest first, copied out in the ring's own order. The return
+    // value is how many entries the ring holds, which can be more than
+    // `capacity`, so a caller can size its buffer with one call.
+    uint32_t Snapshot(CommandBreadcrumbRecord* out, uint32_t capacity) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        const uint64_t held = recorded < ring.size() ? recorded : ring.size();
+        const uint32_t count = static_cast<uint32_t>(held);
+        if (!out || capacity == 0) return count;
+        const uint32_t copied = capacity < count ? capacity : count;
+        const uint64_t oldest = (ring_write + ring.size() - held) % ring.size();
+        for (uint32_t i = 0; i < copied; ++i) {
+            out[i] = ring[(oldest + i) % ring.size()];
+        }
+        return count;
+    }
+
+    // Clears what a run recorded, keeping the host device and its removal state.
+    void ResetCounters() {
+        std::lock_guard<std::mutex> lock(mutex);
+        ring = {};
+        next_sequence = 1;
+        recorded = 0;
+        ring_write = 0;
+        submissions = 0;
+        last_submit_sequence = 0;
+        dred_nodes = 0;
+        dred_last_completed = -1;
+        dred_page_fault_address = 0;
+    }
+};
+
+// What a device's diagnostics hold when the host offers DRED.
+//
+//
+// The DRED settings object is read by the host at device-creation time, so it has
+// to be set before the device is made: auto-breadcrumbs and page-fault reporting
+// are both forced on there, and every device this runner creates records the
+// diagnostics they produce. `ID3D12DeviceRemovedExtendedData` is then asked for
+// its output only once the device has been removed, because that is when the
+// host fills it in.
+#if defined(_WIN32)
+void EnableDredSettings(uint32_t* out_auto_breadcrumbs, uint32_t* out_page_fault) {
+    if (out_auto_breadcrumbs) *out_auto_breadcrumbs = 0;
+    if (out_page_fault) *out_page_fault = 0;
+    ID3D12DeviceRemovedExtendedDataSettings* settings = nullptr;
+    if (FAILED(CallSystemD3D12GetDebugInterface(
+            __uuidof(ID3D12DeviceRemovedExtendedDataSettings),
+            reinterpret_cast<void**>(&settings))) ||
+        !settings) {
+        return;
+    }
+    settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    if (out_auto_breadcrumbs) *out_auto_breadcrumbs = 1;
+    if (out_page_fault) *out_page_fault = 1;
+    settings->Release();
+}
+
+// Asks the device whether it carries the DRED interface at all, so a report can
+// say that the capture is unavailable rather than that it found nothing.
+void ProbeDredSupport(ID3D12Device* device, TdrTracker& tdr) {
+    if (!device) return;
+    ID3D12DeviceRemovedExtendedData* dred = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData),
+                                      reinterpret_cast<void**>(&dred))) ||
+        !dred) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(tdr.mutex);
+        tdr.dred_supported = 1;
+    }
+    dred->Release();
+}
+
+// Reads DRED's own auto-breadcrumb and page-fault output. It is called after the
+// host reports the device removed, and never before: on a healthy device the
+// output structures are not filled in.
+void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
+    if (!device) return;
+    ID3D12DeviceRemovedExtendedData* dred = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData),
+                                      reinterpret_cast<void**>(&dred))) ||
+        !dred) {
+        return;
+    }
+    uint32_t nodes = 0;
+    int32_t last_completed = -1;
+    uint64_t page_fault_address = 0;
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
+    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs)) &&
+        breadcrumbs.pHeadAutoBreadcrumbNode) {
+        const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode;
+        while (node && nodes < 64) {
+            ++nodes;
+            if (node->pLastBreadcrumbValue && node->BreadcrumbCount > 0) {
+                const uint32_t completed = *node->pLastBreadcrumbValue;
+                if (completed != 0xFFFFFFFFu) {
+                    last_completed = static_cast<int32_t>(completed);
+                }
+            }
+            node = node->pNext;
+        }
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT page_fault{};
+    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault))) {
+        page_fault_address = static_cast<uint64_t>(page_fault.PageFaultVA);
+    }
+    dred->Release();
+    std::lock_guard<std::mutex> lock(tdr.mutex);
+    tdr.dred_supported = 1;
+    tdr.dred_nodes = nodes;
+    tdr.dred_last_completed = last_completed;
+    tdr.dred_page_fault_address = page_fault_address;
+}
+#endif  // defined(_WIN32)
+
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
     std::unique_ptr<blackwall::VulkanBackend> vk_backend;
+    // Stage CORE-E3: this device's removal state and breadcrumb ring.
+    TdrTracker tdr;
     bool use_vulkan = false;
     uint64_t next_frame_token = 1;
     uint64_t last_issued_token = 0;
@@ -2478,6 +2710,15 @@ struct XboxD3D12GraphicsCommandListProxy {
     // only borrows it, and holds no reference: whatever made the list keeps the
     // device in existence for as long as the list is used.
     void* owner_device_proxy = nullptr;
+    // Stage CORE-E3: where this list's breadcrumbs go, and the id it carries in
+    // them. The tracker belongs to the device the list was made from and
+    // outlives it; a list the harness makes outside that path records nothing.
+    TdrTracker* owner_tdr = nullptr;
+    uint32_t command_list_id = 0;
+    // The state and signature the guest last bound, as the values it passed, so a
+    // draw's breadcrumb names them without reading the host objects.
+    uint64_t last_pso_token = 0;
+    uint64_t last_root_signature_token = 0;
     // What the guest last bound for compute: the root signature, the pipeline
     // state and the root arguments. A clamping pass binds a signature and a
     // state of its own and then hands the record to `ExecuteIndirect`, which
@@ -2652,6 +2893,24 @@ static void FlushPendingRootTables(XboxD3D12GraphicsCommandListProxy* obj) {
     }
 }
 #endif
+#if defined(_WIN32)
+// Stage CORE-E3: whether the host device behind a command list or queue has been
+// removed. `GetDeviceRemovedReason()` is safe to call at any point and answers
+// `S_OK` until it has, so it is asked here rather than trusted from a flag that
+// could be stale. A removed device is recorded on the tracker before the caller
+// drops the call, which is what keeps a queued draw or dispatch from reaching a
+// removed device and faulting.
+inline bool DeviceRemovedFor(ID3D12Device* device, TdrTracker* tdr) {
+    if (!device) return true;
+    const HRESULT reason = device->GetDeviceRemovedReason();
+    if (reason != S_OK) {
+        if (tdr) tdr->MarkRemoved(static_cast<int32_t>(reason));
+        return true;
+    }
+    return false;
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
@@ -2926,6 +3185,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (!obj || !obj->pc_list || !pCommandSignature || !pArgumentBuffer) return 0;
+    if (obj->owner_tdr) {
+        obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_EXECUTE_INDIRECT, obj->command_list_id,
+                               obj->last_pso_token, obj->last_root_signature_token,
+                               static_cast<uint32_t>(maxCount));
+    }
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     auto* sig = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pCommandSignature);
     auto* arg = reinterpret_cast<XboxD3D12ResourceProxy*>(pArgumentBuffer);
     ID3D12CommandSignature* pc_sig = reinterpret_cast<ID3D12CommandSignature*>(sig->pc_obj);
@@ -3325,6 +3590,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
     g_draw_instanced_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (obj->owner_tdr) {
+        obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_DRAW_INSTANCED, obj->command_list_id,
+                               obj->last_pso_token, obj->last_root_signature_token,
+                               static_cast<uint32_t>(vCount));
+    }
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
@@ -3340,6 +3611,11 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
     const uint64_t n = g_draw_indexed_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (obj->owner_tdr) {
+        obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_DRAW_INDEXED_INSTANCED, obj->command_list_id,
+                               obj->last_pso_token, obj->last_root_signature_token,
+                               static_cast<uint32_t>(idxCount));
+    }
     if (TraceEnabled() && n <= 5) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::DrawIndexedInstanced(#" << n
                   << ", self=" << self << ", idx=" << idxCount << ", inst=" << instCount
@@ -3373,6 +3649,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr_t y, uintptr_t z) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (obj->owner_tdr) {
+        obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_DISPATCH, obj->command_list_id,
+                               obj->last_pso_token, obj->last_root_signature_token,
+                               static_cast<uint32_t>(x));
+    }
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/true);
         FlushPendingRootTables(obj);
@@ -3465,6 +3747,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
     g_set_pso_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    obj->last_pso_token = static_cast<uint64_t>(pPso);
+    if (obj->owner_tdr) {
+        obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_SET_PIPELINE_STATE, obj->command_list_id,
+                               static_cast<uint64_t>(pPso), obj->last_root_signature_token, 0);
+    }
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->pc_list && pPso) {
         auto* pso = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pPso);
         if (pso->pc_obj) {
@@ -3483,6 +3771,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintptr_t pRs, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    obj->last_root_signature_token = static_cast<uint64_t>(pRs);
+    if (obj->owner_tdr) {
+        obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_SET_COMPUTE_ROOT_SIGNATURE,
+                               obj->command_list_id, obj->last_pso_token,
+                               static_cast<uint64_t>(pRs), 0);
+    }
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->pc_list) {
         ID3D12RootSignature* pc_rs = nullptr;
         if (pRs) {
@@ -3509,6 +3804,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uint
     g_set_grs_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    obj->last_root_signature_token = static_cast<uint64_t>(pRs);
+    if (obj->owner_tdr) {
+        obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_SET_GRAPHICS_ROOT_SIGNATURE,
+                               obj->command_list_id, obj->last_pso_token,
+                               static_cast<uint64_t>(pRs), 0);
+    }
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->pc_list) {
         ID3D12RootSignature* pc_rs = nullptr;
         if (pRs) {
@@ -3796,6 +4098,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListFlushPipelineX(void* self, uintptr_t flag
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK CmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    // Stage CORE-E3: an extended command-list slot, counted and answered
+    // `E_NOTIMPL`.
+    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, static_cast<uint32_t>(Slot));
     if (TraceEnabled()) {
         std::ostringstream line;
         line << "[Blackwall][d3d12_xs] XboxID3D12GraphicsCommandList::vtable[" << Slot
@@ -3972,6 +4277,9 @@ const auto kXboxDmaCmdListProxyVtbl = BuildDmaCmdListVtable();
 struct XboxD3D12CommandQueueProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
+    // Stage CORE-E3: the tracker of the device the queue was made from, so a
+    // submission is recorded where its commands were.
+    TdrTracker* owner_tdr = nullptr;
 #if defined(_WIN32)
     ID3D12CommandQueue* pc_queue = nullptr;
     ID3D12Device* pc_device = nullptr;
@@ -4050,6 +4358,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxySetName(void* self, uintptr_t name_ptr
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    // Stage CORE-E3: an extended queue slot, counted and answered `E_NOTIMPL`.
+    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE, static_cast<uint32_t>(Slot));
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
@@ -4094,6 +4404,11 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         }
     }
     if (!obj->pc_queue || !ppLists || num == 0) return 0;
+    // Stage CORE-E3: a submission that would reach a removed device is dropped
+    // and recorded where the removal is read. The commands it carried stay in the
+    // ring, which is the record of what the device was last asked to run.
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
+    if (obj->owner_tdr) obj->owner_tdr->RecordSubmit();
     auto** guest_lists = reinterpret_cast<XboxD3D12GraphicsCommandListProxy**>(ppLists);
     std::vector<ID3D12CommandList*> pc_lists;
     // As above: the submission's count is the title's, so the reservation is
@@ -4142,6 +4457,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxySignal(void* self, uintptr_t pFence, u
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     if (!obj->pc_queue || !pFence) return static_cast<intptr_t>(E_INVALIDARG);
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) {
+        return static_cast<intptr_t>(static_cast<int32_t>(0x887A0005u));  // DXGI_ERROR_DEVICE_REMOVED
+    }
     auto* f = reinterpret_cast<XboxD3D12FenceProxy*>(pFence);
     if (!f->pc_fence) return static_cast<intptr_t>(E_INVALIDARG);
     return static_cast<intptr_t>(obj->pc_queue->Signal(f->pc_fence, val));
@@ -4154,6 +4472,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyWait(void* self, uintptr_t pFence, uin
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     if (!obj->pc_queue || !pFence) return static_cast<intptr_t>(E_INVALIDARG);
+    if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) {
+        return static_cast<intptr_t>(static_cast<int32_t>(0x887A0005u));  // DXGI_ERROR_DEVICE_REMOVED
+    }
     auto* f = reinterpret_cast<XboxD3D12FenceProxy*>(pFence);
     if (!f->pc_fence) return static_cast<intptr_t>(E_INVALIDARG);
     return static_cast<intptr_t>(obj->pc_queue->Wait(f->pc_fence, val));
@@ -5004,6 +5325,10 @@ struct XboxD3D12DeviceProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
     uint32_t sdk_version = 0;
+    // Stage CORE-E3: this proxy's removal state and breadcrumb ring. A guest COM
+    // device and the handle-based device over the same host device each keep
+    // their own, so one device's removal is never reported as the other's.
+    TdrTracker tdr;
 #if defined(_WIN32)
     ID3D12Device* pc_device = nullptr;
     IDXGIAdapter1* pc_adapter = nullptr;
@@ -5247,6 +5572,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandQueue(void* self, uintptr_t pD
                                                    : kXboxCommandQueueProxyVtbl.data();
     q_proxy->pc_queue = pc_q;
     q_proxy->pc_device = obj->pc_device;
+    q_proxy->owner_tdr = &obj->tdr;
     if (q_proxy->pc_device) q_proxy->pc_device->AddRef();
     *out = q_proxy;
     return 0;
@@ -5363,6 +5689,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySlot69XboxSetting(void* /*self*/, uintptr_t
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK ProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    // Stage CORE-E3: an extended slot the host has no method for. It is counted
+    // before the trace line so the count is right whether or not tracing is on,
+    // and it answers `E_NOTIMPL` rather than forwarding anything to the host.
+    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, static_cast<uint32_t>(Slot));
     if (TraceEnabled()) {
         uintptr_t norm_ret = 0;
 #if defined(_WIN32)
@@ -5561,6 +5891,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandList(
     proxy->pc_list = pc_list;
     proxy->pc_device = obj->pc_device;
     proxy->owner_device_proxy = obj;
+    // Stage CORE-E3: the list records its commands into the device's ring under
+    // an id of its own.
+    proxy->owner_tdr = &obj->tdr;
+    proxy->command_list_id = obj->tdr.NewCommandListId();
     *out = proxy;
     return 0;
 #else
@@ -5838,6 +6172,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
     if (!obj || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
     if (riid && !ProxyGuidEquals(riid, kIidID3D12Heap)) return static_cast<intptr_t>(E_NOINTERFACE);
+    // Stage CORE-E3: a heap that holds no byte can back no resource and can serve
+    // no tile, so it is refused here with the reason a title can act on rather
+    // than left to fail at the first placement or mapping.
+    if (reinterpret_cast<const D3D12_HEAP_DESC*>(pDesc)->SizeInBytes == 0) {
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateHeap(size=0) -> "
+                         "E_INVALIDARG (a heap with no bytes backs nothing)\n";
+        }
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
     auto* proxy = new (std::nothrow) XboxD3D12HeapProxy();
     if (!proxy) return static_cast<intptr_t>(E_OUTOFMEMORY);
     proxy->lpVtbl = kXboxHeapProxyVtbl.data();
@@ -6212,6 +6556,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandListX(
     proxy->pc_list = pc_list;
     proxy->pc_device = obj->pc_device;
     proxy->owner_device_proxy = obj;
+    // Stage CORE-E3: the console's own list entry point records into the same
+    // device ring, under an id of its own.
+    proxy->owner_tdr = &obj->tdr;
+    proxy->command_list_id = obj->tdr.NewCommandListId();
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandListX(type="
                   << type_raw << ") -> 0x0 (proxy=" << proxy << ", alloc=" << alloc_proxy << ")\n";
@@ -6630,6 +6978,14 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         }
     }
 
+    // Stage CORE-E3: DRED is configured before any device is made, because the
+    // host reads the settings object at creation time. Auto-breadcrumbs and page
+    // fault reporting are forced on when the host exposes the settings object;
+    // a host without it leaves the capture unavailable and says so.
+    uint32_t dred_auto_breadcrumbs = 0;
+    uint32_t dred_page_fault = 0;
+    EnableDredSettings(&dred_auto_breadcrumbs, &dred_page_fault);
+
     IDXGIFactory4* factory = nullptr;
     HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory));
     if (FAILED(hr) || !factory) {
@@ -6701,6 +7057,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         proxy->sdk_version = pParameters ? pParameters->Version : 0;
         proxy->pc_device = pc_dev;
         proxy->pc_adapter = adapter;  // transfers ownership
+        proxy->tdr.dred_auto_breadcrumbs = dred_auto_breadcrumbs;
+        proxy->tdr.dred_page_fault = dred_page_fault;
+        ProbeDredSupport(pc_dev, proxy->tdr);
         *ppvDevice = proxy;
         return S_OK;
     }
@@ -6898,6 +7257,9 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
 #endif
 
     auto state = std::make_unique<D3D12XsDeviceState>();
+    // Stage CORE-E3: the DRED settings are read by the host when it makes the
+    // device, so they are set before the backend creates one.
+    EnableDredSettings(&state->tdr.dred_auto_breadcrumbs, &state->tdr.dred_page_fault);
     if (want_vulkan) {
         state->vk_backend = std::make_unique<blackwall::VulkanBackend>();
         auto vst = state->vk_backend->Initialize();
@@ -6911,6 +7273,7 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
         if (!st.ok()) {
             return static_cast<int32_t>(st.code);
         }
+        ProbeDredSupport(static_cast<ID3D12Device*>(state->backend->NativeDevice()), state->tdr);
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -9695,6 +10058,11 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         library_digest = CacheFold(library_digest, pso_desc.SampleDesc.Count);
         library_digest = CacheFold(library_digest, rs_it->second->blob_digest);
         const std::wstring library_name = PipelineLibraryName(library_digest);
+        // Stage CORE-E3 (the PR #73 nit): whether the library answered this state.
+        // A state it already holds is not stored again, because a store of a state
+        // the library just answered neither changes what it holds nor is the miss
+        // the store count is there to describe.
+        bool answered_by_library = false;
         if (dev.active_library && dev.active_library->native) {
             ID3D12PipelineState* from_library = nullptr;
             const HRESULT loaded = dev.active_library->native->LoadGraphicsPipeline(
@@ -9703,6 +10071,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
             if (SUCCEEDED(loaded) && from_library) {
                 ++dev.library_pso_hits;
                 entry->native = from_library;
+                answered_by_library = true;
             }
         }
 
@@ -9745,7 +10114,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
             }
         }
         // What the library did not hold is stored in it, so the next run finds it.
-        if (dev.active_library && dev.active_library->native) {
+        // A state the library answered is not stored again: the hit already says it
+        // holds the state, and storing it a second time would count as a store for
+        // a pipeline that was never compiled.
+        if (!answered_by_library && dev.active_library && dev.active_library->native) {
             if (SUCCEEDED(dev.active_library->native->StorePipeline(library_name.c_str(),
                                                                     entry->native))) {
                 ++dev.library_pso_stores;
@@ -9894,6 +10266,20 @@ int32_t D3D12XboxDispatchCompute(
         return -3;
     }
 
+    // Stage CORE-E3: a device the host has removed is not asked to run anything,
+    // and the reason it gave is what the call answers with. The commands are
+    // recorded before the check so the ring names what the device was last asked
+    // to do even when the answer is a refusal.
+    dev.tdr.Record(D3D12XBOX_COMMAND_KIND_SET_PIPELINE_STATE, 0, pso_handle,
+                   pso_it->second->root_sig_handle, 0);
+    dev.tdr.Record(D3D12XBOX_COMMAND_KIND_DISPATCH, 0, pso_handle,
+                   pso_it->second->root_sig_handle, group_x);
+    const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
+    if (pre_submit_reason != S_OK) {
+        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        return static_cast<int32_t>(pre_submit_reason);
+    }
+
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ID3D12CommandQueue* queue = nullptr;
@@ -9985,6 +10371,7 @@ int32_t D3D12XboxDispatchCompute(
     if (FAILED(hr)) { cleanup(); return static_cast<int32_t>(hr); }
 
     ID3D12CommandList* lists[] = {cmd};
+    dev.tdr.RecordSubmit();
     queue->ExecuteCommandLists(1, lists);
 
     hr = native_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
@@ -9996,6 +10383,13 @@ int32_t D3D12XboxDispatchCompute(
     if (fence->GetCompletedValue() < 1) {
         fence->SetEventOnCompletion(1, ev);
         WaitForSingleObject(ev, 5000);
+    }
+    // Stage CORE-E3: the submission is only read back if the device survived it.
+    const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
+    if (post_submit_reason != S_OK) {
+        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        cleanup();
+        return static_cast<int32_t>(post_submit_reason);
     }
 
     void* mapped = nullptr;
@@ -10045,6 +10439,19 @@ int32_t D3D12XboxRenderWithPipelineState(
     auto* native_dev = static_cast<ID3D12Device*>(dev.backend->NativeDevice());
     if (!native_dev || !pso_it->second->native || !rs_it->second->native) {
         return -3;
+    }
+
+    // Stage CORE-E3: the frame's commands are recorded in the ring, and the same
+    // set is recorded when the device has been removed so the report names what
+    // it was last asked to draw.
+    dev.tdr.Record(D3D12XBOX_COMMAND_KIND_SET_PIPELINE_STATE, 0, pso_handle,
+                   pso_it->second->root_sig_handle, 0);
+    dev.tdr.Record(D3D12XBOX_COMMAND_KIND_DRAW_INSTANCED, 0, pso_handle,
+                   pso_it->second->root_sig_handle, vertex_count);
+    const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
+    if (pre_submit_reason != S_OK) {
+        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        return static_cast<int32_t>(pre_submit_reason);
     }
 
     D3D12_COMMAND_QUEUE_DESC qd{};
@@ -10170,6 +10577,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     hr = cmd->Close();
     if (FAILED(hr)) { cleanup(); return static_cast<int32_t>(hr); }
     ID3D12CommandList* lists[] = {cmd};
+    dev.tdr.RecordSubmit();
     queue->ExecuteCommandLists(1, lists);
 
     hr = native_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
@@ -10180,6 +10588,13 @@ int32_t D3D12XboxRenderWithPipelineState(
     if (fence->GetCompletedValue() < 1) {
         fence->SetEventOnCompletion(1, ev);
         WaitForSingleObject(ev, 5000);
+    }
+    // Stage CORE-E3: the frame is only read back if the device survived it.
+    const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
+    if (post_submit_reason != S_OK) {
+        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        cleanup();
+        return static_cast<int32_t>(post_submit_reason);
     }
 
     void* mapped = nullptr;
@@ -11043,6 +11458,166 @@ int32_t D3D12XboxLoadPipelineCache(
     (void)name;
     return static_cast<int32_t>(static_cast<int32_t>(0x887A0004u));
 #endif
+}
+
+}  // extern "C"
+
+// ---------------------------------------------------------------------------
+// Stage CORE-E3: the vtable slot telemetry and the TDR diagnostics exports
+// ---------------------------------------------------------------------------
+extern "C" {
+
+int32_t D3D12XboxGetVtableSlotTelemetry(D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY* out_entries,
+                                        uint32_t capacity, uint32_t* out_count) {
+    uint32_t total = 0;
+    for (uint32_t kind = 0; kind < D3D12XBOX_VTABLE_INTERFACE_COUNT; ++kind) {
+        for (uint32_t slot = 0; slot < D3D12XBOX_VTABLE_SLOT_LIMIT; ++slot) {
+            const uint64_t calls =
+                g_vtable_slot_telemetry[kind][slot].calls.load(std::memory_order_relaxed);
+            if (calls == 0) continue;
+            if (out_entries && total < capacity) {
+                D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY& entry = out_entries[total];
+                entry.InterfaceKind = kind;
+                entry.Slot = slot;
+                entry.CallCount = calls;
+                entry.LastSequence =
+                    g_vtable_slot_telemetry[kind][slot].last_sequence.load(std::memory_order_relaxed);
+            }
+            ++total;
+        }
+    }
+    if (out_count) *out_count = total;
+    return 0;
+}
+
+int32_t D3D12XboxResetVtableSlotTelemetry(void) {
+    for (uint32_t kind = 0; kind < D3D12XBOX_VTABLE_INTERFACE_COUNT; ++kind) {
+        for (uint32_t slot = 0; slot < D3D12XBOX_VTABLE_SLOT_LIMIT; ++slot) {
+            g_vtable_slot_telemetry[kind][slot].calls.store(0, std::memory_order_relaxed);
+            g_vtable_slot_telemetry[kind][slot].last_sequence.store(0, std::memory_order_relaxed);
+        }
+    }
+    g_vtable_probe_sequence.store(1, std::memory_order_relaxed);
+    return 0;
+}
+
+namespace {
+
+// Copies a tracker's counters into the C-facing diagnostics. The ring is asked
+// for its own snapshot by the caller, so this only fills what is not the ring.
+void FillTdrCounters(TdrTracker& tdr, D3D12XBOX_TDR_DIAGNOSTICS* out) {
+    std::lock_guard<std::mutex> lock(tdr.mutex);
+    out->DredSupported = tdr.dred_supported;
+    out->DredAutoBreadcrumbsEnabled = tdr.dred_auto_breadcrumbs;
+    out->DredPageFaultReportingEnabled = tdr.dred_page_fault;
+    out->DredAutoBreadcrumbNodes = tdr.dred_nodes;
+    out->DredGpuCompletedCommands = tdr.dred_last_completed;
+    out->DredPageFaultAddress = tdr.dred_page_fault_address;
+    out->BreadcrumbsRecorded = tdr.recorded;
+    out->BreadcrumbRingCount = tdr.recorded < tdr.ring.size() ? tdr.recorded : tdr.ring.size();
+    out->Submissions = tdr.submissions;
+    out->LastSubmitSequence = tdr.last_submit_sequence;
+    if (tdr.recorded != 0) {
+        const uint64_t last = (tdr.ring_write + tdr.ring.size() - 1) % tdr.ring.size();
+        const CommandBreadcrumbRecord& record = tdr.ring[last];
+        out->LastCommandSequence = record.sequence;
+        out->LastCommandKind = record.kind;
+        out->LastCommandListId = record.command_list_id;
+        out->LastPipelineStateHandle = record.pipeline_state_handle;
+        out->LastRootSignatureHandle = record.root_signature_handle;
+    }
+}
+
+}  // namespace
+
+int32_t D3D12XboxGetTdrDiagnostics(uint64_t device_handle,
+                                   D3D12XBOX_TDR_DIAGNOSTICS* out_diagnostics) {
+    if (!out_diagnostics) return -1;
+    *out_diagnostics = D3D12XBOX_TDR_DIAGNOSTICS{};
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) return -2;
+    TdrTracker& tdr = it->second->tdr;
+#if defined(_WIN32)
+    ID3D12Device* native_device = nullptr;
+    if (it->second->backend) {
+        native_device = static_cast<ID3D12Device*>(it->second->backend->NativeDevice());
+    }
+    if (native_device) {
+        const int32_t reason = static_cast<int32_t>(native_device->GetDeviceRemovedReason());
+        out_diagnostics->DeviceRemovedReason = reason;
+        out_diagnostics->DeviceRemoved = reason == 0 ? 0u : 1u;
+        if (reason != 0) {
+            // The host's own state is the authority, so the tracker is brought in
+            // line with it before DRED's output is read.
+            tdr.MarkRemoved(reason);
+            CaptureDredOutput(native_device, tdr);
+        }
+    }
+#else
+    {
+        std::lock_guard<std::mutex> tracker_lock(tdr.mutex);
+        if (tdr.removed != 0) {
+            out_diagnostics->DeviceRemoved = 1;
+            out_diagnostics->DeviceRemovedReason = tdr.removed_reason;
+        }
+    }
+#endif
+    FillTdrCounters(tdr, out_diagnostics);
+    return 0;
+}
+
+int32_t D3D12XboxGetCommandBreadcrumbs(uint64_t device_handle,
+                                       D3D12XBOX_COMMAND_BREADCRUMB* out_breadcrumbs,
+                                       uint32_t capacity, uint32_t* out_count) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) return -2;
+    TdrTracker& tdr = it->second->tdr;
+    std::array<CommandBreadcrumbRecord, D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY> records{};
+    const uint32_t count = tdr.Snapshot(records.data(), static_cast<uint32_t>(records.size()));
+    if (out_breadcrumbs && capacity != 0) {
+        const uint32_t copied = capacity < count ? capacity : count;
+        for (uint32_t i = 0; i < copied; ++i) {
+            D3D12XBOX_COMMAND_BREADCRUMB& crumb = out_breadcrumbs[i];
+            crumb.Sequence = records[i].sequence;
+            crumb.Kind = records[i].kind;
+            crumb.CommandListId = records[i].command_list_id;
+            crumb.PipelineStateHandle = records[i].pipeline_state_handle;
+            crumb.RootSignatureHandle = records[i].root_signature_handle;
+            crumb.ArgumentCount = records[i].argument_count;
+            crumb.Reserved = records[i].reserved;
+        }
+    }
+    if (out_count) *out_count = count;
+    return 0;
+}
+
+int32_t D3D12XboxFormatTdrDiagnostics(uint64_t device_handle, char* out_text,
+                                      uint32_t buffer_size) {
+    D3D12XBOX_TDR_DIAGNOSTICS diagnostics{};
+    const int32_t diagnostics_status = D3D12XboxGetTdrDiagnostics(device_handle, &diagnostics);
+    if (diagnostics_status != 0) return diagnostics_status;
+    std::array<D3D12XBOX_COMMAND_BREADCRUMB, D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY> breadcrumbs{};
+    uint32_t breadcrumb_count = 0;
+    D3D12XboxGetCommandBreadcrumbs(device_handle, breadcrumbs.data(),
+                                   static_cast<uint32_t>(breadcrumbs.size()), &breadcrumb_count);
+    const std::string text = blackwall::runtime::FormatTdrSnapshot(
+        diagnostics, breadcrumbs.data(), breadcrumb_count);
+    if (out_text && buffer_size != 0) {
+        const size_t copied = text.size() < buffer_size - 1u ? text.size() : buffer_size - 1u;
+        std::memcpy(out_text, text.data(), copied);
+        out_text[copied] = '\0';
+    }
+    return static_cast<int32_t>(text.size());
+}
+
+int32_t D3D12XboxResetTdrDiagnostics(uint64_t device_handle) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) return -2;
+    it->second->tdr.ResetCounters();
+    return 0;
 }
 
 }  // extern "C"

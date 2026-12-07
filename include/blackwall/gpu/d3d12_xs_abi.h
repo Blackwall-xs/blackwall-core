@@ -519,6 +519,134 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetIndirectClampStats(
     D3D12XBOX_INDIRECT_CLAMP_STATS* out_stats);
 
 // ---------------------------------------------------------------------------
+// Stage CORE-E3: D3D12.X vtable slot telemetry, TDR diagnostics and the
+// software command-breadcrumb ring
+// ---------------------------------------------------------------------------
+//
+// A title calls slots of the console's own vtables that the host has no method
+// for. Those slots are answered with a safe `E_NOTIMPL` stub rather than being
+// forwarded to the host, and each call is counted per interface and per slot, so
+// a run can say exactly which extended slots a title probed and how often. The
+// counters are process wide because a slot probe belongs to the interface
+// object and not to a device.
+
+typedef enum D3D12XBOX_VTABLE_INTERFACE_KIND {
+    D3D12XBOX_VTABLE_INTERFACE_DEVICE = 0,
+    D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE = 1,
+    D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST = 2,
+    D3D12XBOX_VTABLE_INTERFACE_COUNT = 3
+} D3D12XBOX_VTABLE_INTERFACE_KIND;
+
+// The widest vtable any of the three proxies carries (the device's is 128).
+#define D3D12XBOX_VTABLE_SLOT_LIMIT 128u
+
+// One slot that was probed and the number of times it was. `LastSequence` is the
+// probe's position in the process-wide order, which says whether the call came
+// before or after another one.
+typedef struct D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY {
+    uint32_t InterfaceKind;  // D3D12XBOX_VTABLE_INTERFACE_KIND
+    uint32_t Slot;           // the vtable slot index
+    uint64_t CallCount;      // calls that landed on this slot
+    uint64_t LastSequence;   // the last call's place in the probe order
+} D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY;
+
+// Answers the slots that were probed, in interface and slot order. `out_count` is
+// how many entries the whole table holds, whether or not they all fit in
+// `out_entries`. A null `out_entries` asks only for the count.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotTelemetry(
+    D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY* out_entries,
+    uint32_t capacity,
+    uint32_t* out_count);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetVtableSlotTelemetry(void);
+
+// The commands a submission carries, as the software ring records them. A
+// breadcrumb names the command, the command list it was recorded on, the
+// pipeline state and root signature that were bound, and the command's own first
+// argument (a vertex, index or group count), so what the GPU was last asked to do
+// survives a device removal.
+typedef enum D3D12XBOX_COMMAND_KIND {
+    D3D12XBOX_COMMAND_KIND_SET_PIPELINE_STATE = 0,
+    D3D12XBOX_COMMAND_KIND_SET_GRAPHICS_ROOT_SIGNATURE = 1,
+    D3D12XBOX_COMMAND_KIND_SET_COMPUTE_ROOT_SIGNATURE = 2,
+    D3D12XBOX_COMMAND_KIND_DRAW_INSTANCED = 3,
+    D3D12XBOX_COMMAND_KIND_DRAW_INDEXED_INSTANCED = 4,
+    D3D12XBOX_COMMAND_KIND_DISPATCH = 5,
+    D3D12XBOX_COMMAND_KIND_EXECUTE_INDIRECT = 6,
+    D3D12XBOX_COMMAND_KIND_SUBMIT = 7
+} D3D12XBOX_COMMAND_KIND;
+
+// The ring keeps the newest entries; a long frame overwrites its own oldest ones.
+#define D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY 64u
+
+typedef struct D3D12XBOX_COMMAND_BREADCRUMB {
+    uint64_t Sequence;             // the command's place in the device's order
+    uint32_t Kind;                 // D3D12XBOX_COMMAND_KIND
+    uint32_t CommandListId;        // the command list that recorded it, 0 for the harness path
+    uint64_t PipelineStateHandle;  // the state that was bound
+    uint64_t RootSignatureHandle;  // the signature that was bound
+    uint32_t ArgumentCount;        // the command's first count argument
+    uint32_t Reserved;
+} D3D12XBOX_COMMAND_BREADCRUMB;
+
+// What a device's removal diagnostics hold. `DeviceRemovedReason` is the host's
+// own `GetDeviceRemovedReason()`, `DeviceRemoved` is whether it is anything other
+// than `S_OK`. The `Dred*` fields are the auto-breadcrumb and page-fault capture
+// of `ID3D12DeviceRemovedExtendedData`, when the host offers it: the number of
+// breadcrumb nodes it returned, the last command the GPU is recorded as having
+// completed (`-1` when it did not say) and the faulting GPU address (`0` when no
+// page fault was reported).
+typedef struct D3D12XBOX_TDR_DIAGNOSTICS {
+    uint32_t DeviceRemoved;
+    uint32_t Reserved0;
+    int32_t DeviceRemovedReason;
+    uint32_t DredSupported;
+    uint32_t DredAutoBreadcrumbsEnabled;
+    uint32_t DredPageFaultReportingEnabled;
+    uint32_t DredAutoBreadcrumbNodes;
+    int32_t DredGpuCompletedCommands;
+    uint64_t DredPageFaultAddress;
+    uint64_t BreadcrumbsRecorded;
+    uint64_t BreadcrumbRingCount;
+    uint64_t Submissions;
+    uint64_t LastSubmitSequence;
+    uint64_t LastCommandSequence;
+    uint32_t LastCommandKind;
+    uint32_t LastCommandListId;
+    uint64_t LastPipelineStateHandle;
+    uint64_t LastRootSignatureHandle;
+} D3D12XBOX_TDR_DIAGNOSTICS;
+
+// What a device's diagnostics hold right now, captured again on this call: the
+// host's removal reason, DRED's own output when the device is removed, and the
+// last commands the ring recorded. A device that is still healthy answers
+// `DeviceRemoved` 0 with the reason `S_OK`.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetTdrDiagnostics(
+    uint64_t device_handle,
+    D3D12XBOX_TDR_DIAGNOSTICS* out_diagnostics);
+
+// The breadcrumb ring of a device, oldest first. `out_count` is the number of
+// entries the ring holds, whether or not they fit in `out_breadcrumbs`.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetCommandBreadcrumbs(
+    uint64_t device_handle,
+    D3D12XBOX_COMMAND_BREADCRUMB* out_breadcrumbs,
+    uint32_t capacity,
+    uint32_t* out_count);
+
+// The same diagnostics as one readable block, for a log or a crash report. The
+// text is always terminated when `buffer_size` is not zero; the return value is
+// the length the whole block needs, so a caller can size its buffer with one
+// call and read it with the next.
+BLACKWALL_D3D12_API int32_t D3D12XboxFormatTdrDiagnostics(
+    uint64_t device_handle,
+    char* out_text,
+    uint32_t buffer_size);
+
+// Clears the breadcrumb ring and the counters of a device, keeping its host
+// device and its removal reason. A harness uses it to separate one phase's
+// commands from the next one's.
+BLACKWALL_D3D12_API int32_t D3D12XboxResetTdrDiagnostics(uint64_t device_handle);
+
+// ---------------------------------------------------------------------------
 // Milestone 6: Shader Inspection, Root Signatures, Descriptor Heaps & PSOs
 // ---------------------------------------------------------------------------
 typedef struct D3D12XBOX_SHADER_BYTECODE {
