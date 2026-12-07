@@ -6,11 +6,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <mutex>
-#include <unordered_map>
+#include <new>
+#include <vector>
 
 #if defined(_WIN32)
 #include <malloc.h>
@@ -21,16 +24,89 @@ namespace {
 constexpr int32_t kS_OK = 0;
 constexpr int32_t kE_INVALIDARG = static_cast<int32_t>(0x80070057u);
 constexpr int32_t kE_OUTOFMEMORY = static_cast<int32_t>(0x8007000Eu);
-constexpr int32_t kE_POINTER = static_cast<int32_t>(0x80004003u);
+
+// The APU device address space this heap hands out. Address 0 is the null
+// device address: a title uses it to mean "no address", so it is never
+// allocated, and every address below 0x10000 is left alone the way the console
+// leaves the APU's own reserved window alone.
+constexpr uint32_t kDeviceBase = 0x10000000u;
+constexpr uint64_t kDeviceEnd = 0x100000000ull;  // one past the last 32-bit address
+constexpr uint32_t kDefaultHeapBytes = 64u * 1024u * 1024u;
+constexpr uint32_t kMinAlignment = 64u;
+constexpr uint32_t kMaxAlignment = 0x10000u;
 
 bool TraceEnabled() {
     const char* v = std::getenv("BLACKWALL_TRACE");
     return v && v[0] != '\0' && v[0] != '0';
 }
 
+// ---------------------------------------------------------------------------
+// Shape context sets
+//
+// ACP_SHAPE_CONTEXT_COUNTS carries both the requested counts and the buffers
+// the APU wrote them into. The counts and strides below are the ones observed
+// in a Scarlett title's own calls: src 32 B, dma 16 B, xma 64 B, everything
+// else 64 B. The registry keeps the last set so a failed allocation can be
+// torn down instead of leaking, and so a release always frees the set the
+// title actually received.
+// ---------------------------------------------------------------------------
+constexpr size_t kShapeContextStrides[6] = {32u, 64u, 64u, 16u, 64u, 64u};
+constexpr const char* kShapeContextNames[6] = {"src", "eqcomp", "filtvol", "dma", "xma", "pcm"};
+constexpr uint32_t kShapeCountFields[6] = {0u, 1u, 2u, 3u, 4u, 5u};
+
+struct ShapeContextSet {
+    uint32_t counts[6] = {};
+    void* buffers[6] = {};
+    uint64_t generation = 0;
+};
+
+void* ShapeAlloc(uint32_t count, size_t stride) {
+    if (count == 0) return nullptr;
+    const size_t bytes = static_cast<size_t>(count) * stride;
+#if defined(_WIN32)
+    void* p = _aligned_malloc(bytes, 64);
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, 64, bytes) != 0) p = nullptr;
+#endif
+    if (p) std::memset(p, 0, bytes);
+    return p;
+}
+
+void ShapeFree(void*& p) {
+    if (!p) return;
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+    p = nullptr;
+}
+
+struct ShapeRegistry {
+    ShapeContextSet live;
+    uint32_t live_sets = 0;
+    uint64_t next_generation = 1;
+};
+
+// ---------------------------------------------------------------------------
+// APU heap
+//
+// A title sees a 32-bit device address space, not a pointer: ApuAlloc returns a
+// host pointer to write through and a device address the APU commands carry.
+// The two are mapped through this heap, which is a first-fit free list over
+// [kDeviceBase, kDeviceBase + capacity), split and coalesced on every change so
+// a title that allocates and frees frame-sized blocks does not run the address
+// space out.
+// ---------------------------------------------------------------------------
+struct DeviceBlock {
+    uint32_t address = 0;
+    uint32_t size = 0;
+};
+
 struct ApuAllocation {
     void* va = nullptr;
-    uint32_t pa = 0;
+    uint32_t device = 0;
     uint32_t size = 0;
     uint32_t alignment = 0;
     uint32_t flags = 0;
@@ -38,17 +114,87 @@ struct ApuAllocation {
 
 struct ApuState {
     std::mutex mu;
-    uint32_t next_pa = 0x10000000u;
-    uint32_t heap_capacity = 64u * 1024u * 1024u;
-    uint32_t bytes_allocated = 0;
-    ACP_SHAPE_CONTEXT_COUNTS shape_contexts{};
-    std::unordered_map<uintptr_t, ApuAllocation> by_va;
-    std::unordered_map<uint32_t, uintptr_t> by_pa;
+    uint32_t heap_base = kDeviceBase;
+    uint64_t heap_capacity = kDefaultHeapBytes;
+    // Free blocks, ordered by address, always coalesced and never overlapping.
+    std::vector<DeviceBlock> free_blocks;
+    std::map<uint32_t, ApuAllocation> by_device;
+    std::map<uintptr_t, uint32_t> by_va;  // host pointer -> device address
+    uint64_t bytes_allocated = 0;
+    uint64_t peak_bytes_allocated = 0;
+    ShapeRegistry shapes;
+    bool heap_created = false;
+
+    ApuState() { ResetHeap(kDefaultHeapBytes); }
+
+    void ResetHeap(uint32_t capacity) {
+        free_blocks.clear();
+        by_device.clear();
+        by_va.clear();
+        bytes_allocated = 0;
+        heap_base = kDeviceBase;
+        heap_capacity = std::min<uint64_t>(capacity, kDeviceEnd - heap_base);
+        if (heap_capacity > 0) {
+            free_blocks.push_back(DeviceBlock{heap_base, static_cast<uint32_t>(heap_capacity)});
+        }
+    }
 };
 
 ApuState& State() {
     static ApuState s;
     return s;
+}
+
+uint64_t AlignUp(uint64_t value, uint32_t alignment) {
+    return (value + alignment - 1u) & ~static_cast<uint64_t>(alignment - 1u);
+}
+
+// Round a requested alignment to a power of two the host allocator and the
+// device address space can both honour.
+uint32_t NormalizeAlignment(uint32_t requested) {
+    uint32_t align = requested ? requested : kMinAlignment;
+    if (align < kMinAlignment) align = kMinAlignment;
+    if (align > kMaxAlignment) align = kMaxAlignment;
+    uint32_t pow2 = kMinAlignment;
+    while (pow2 < align) pow2 <<= 1;
+    return pow2;
+}
+
+void InsertFreeBlockLocked(ApuState& s, uint32_t address, uint32_t size) {
+    if (size == 0) return;
+    auto it = std::lower_bound(s.free_blocks.begin(), s.free_blocks.end(), address,
+                               [](const DeviceBlock& b, uint32_t a) { return b.address < a; });
+    it = s.free_blocks.insert(it, DeviceBlock{address, size});
+    // Coalesce with the following block, then with the preceding one.
+    size_t index = static_cast<size_t>(it - s.free_blocks.begin());
+    if (index + 1 < s.free_blocks.size()) {
+        DeviceBlock& cur = s.free_blocks[index];
+        DeviceBlock& next = s.free_blocks[index + 1];
+        if (static_cast<uint64_t>(cur.address) + cur.size == next.address) {
+            cur.size += next.size;
+            s.free_blocks.erase(s.free_blocks.begin() + static_cast<ptrdiff_t>(index + 1));
+        }
+    }
+    if (index > 0) {
+        DeviceBlock& prev = s.free_blocks[index - 1];
+        DeviceBlock& cur = s.free_blocks[index];
+        if (static_cast<uint64_t>(prev.address) + prev.size == cur.address) {
+            prev.size += cur.size;
+            s.free_blocks.erase(s.free_blocks.begin() + static_cast<ptrdiff_t>(index));
+        }
+    }
+}
+
+uint64_t FreeBytesLocked(const ApuState& s) {
+    uint64_t total = 0;
+    for (const auto& b : s.free_blocks) total += b.size;
+    return total;
+}
+
+uint32_t LargestFreeBlockLocked(const ApuState& s) {
+    uint32_t largest = 0;
+    for (const auto& b : s.free_blocks) largest = std::max(largest, b.size);
+    return largest;
 }
 
 // IAcpHal vtable layout observed from real Scarlett target disassembly
@@ -145,52 +291,52 @@ extern "C" {
 
 int32_t BLACKWALL_ACP_CALL AcpHalAllocateShapeContexts(ACP_SHAPE_CONTEXT_COUNTS* ctx) {
     if (!ctx) return kE_INVALIDARG;
-    auto alloc_ctx_buf = [](uint32_t count, size_t elem_bytes) -> void* {
-        if (count == 0) return nullptr;
-        const size_t bytes = static_cast<size_t>(count) * elem_bytes;
-#if defined(_WIN32)
-        void* p = _aligned_malloc(bytes, 64);
-#else
-        void* p = nullptr;
-        if (posix_memalign(&p, 64, bytes) != 0) p = nullptr;
-#endif
-        if (p) std::memset(p, 0, bytes);
-        return p;
-    };
-    auto free_ctx_buf = [](void*& p) {
-        if (!p) return;
-#if defined(_WIN32)
-        _aligned_free(p);
-#else
-        std::free(p);
-#endif
-        p = nullptr;
-    };
+    // The requested counts live in the first six words of the structure, in the
+    // same order as the buffers they describe.
+    const uint32_t* counts = &ctx->numSrcContexts;
 
-    std::lock_guard<std::mutex> lk(State().mu);
-    free_ctx_buf(State().shape_contexts.srcContexts);
-    free_ctx_buf(State().shape_contexts.eqCompContexts);
-    free_ctx_buf(State().shape_contexts.filtVolContexts);
-    free_ctx_buf(State().shape_contexts.dmaContexts);
-    free_ctx_buf(State().shape_contexts.xmaContexts);
-    free_ctx_buf(State().shape_contexts.pcmContexts);
+    void* fresh[6] = {};
+    uint64_t fresh_bytes = 0;
+    for (int i = 0; i < 6; ++i) {
+        fresh[i] = ShapeAlloc(counts[kShapeCountFields[i]], kShapeContextStrides[i]);
+        if (counts[kShapeCountFields[i]] != 0 && fresh[i] == nullptr) {
+            for (int j = 0; j < i; ++j) ShapeFree(fresh[j]);
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][AcpHal] AcpHalAllocateShapeContexts(" << kShapeContextNames[i]
+                          << " x" << counts[kShapeCountFields[i]] << ") -> E_OUTOFMEMORY\n";
+            }
+            return kE_OUTOFMEMORY;
+        }
+        fresh_bytes += static_cast<uint64_t>(counts[kShapeCountFields[i]]) * kShapeContextStrides[i];
+    }
 
-    // Observed strides from ConceptDestruction.exe:
-    // +0x00/+0x18: src (32B), +0x0c/+0x30: dma (16B), +0x10/+0x38: xma (64B).
-    ctx->srcContexts = alloc_ctx_buf(ctx->numSrcContexts, 32);
-    ctx->eqCompContexts = alloc_ctx_buf(ctx->numEqCompContexts, 64);
-    ctx->filtVolContexts = alloc_ctx_buf(ctx->numFiltVolContexts, 64);
-    ctx->dmaContexts = alloc_ctx_buf(ctx->numDmaContexts, 16);
-    ctx->xmaContexts = alloc_ctx_buf(ctx->numXmaContexts, 64);
-    ctx->pcmContexts = alloc_ctx_buf(ctx->numPcmContexts, 64);
-    State().shape_contexts = *ctx;
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+    // A second allocation replaces the previous set: the APU owns one set at a
+    // time, and the title would leak the old buffers otherwise.
+    for (int i = 0; i < 6; ++i) ShapeFree(s.shapes.live.buffers[i]);
+    s.shapes.live = ShapeContextSet{};
+    for (int i = 0; i < 6; ++i) {
+        s.shapes.live.counts[i] = counts[kShapeCountFields[i]];
+        s.shapes.live.buffers[i] = fresh[i];
+    }
+    s.shapes.live.generation = s.shapes.next_generation++;
+    s.shapes.live_sets = 1;
+
+    ctx->srcContexts = fresh[0];
+    ctx->eqCompContexts = fresh[1];
+    ctx->filtVolContexts = fresh[2];
+    ctx->dmaContexts = fresh[3];
+    ctx->xmaContexts = fresh[4];
+    ctx->pcmContexts = fresh[5];
 
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][AcpHal] AcpHalAllocateShapeContexts(src=" << ctx->numSrcContexts
                   << ", dma=" << ctx->numDmaContexts
                   << ", xma=" << ctx->numXmaContexts
                   << ", pcm=" << ctx->numPcmContexts
-                  << ") -> src=" << ctx->srcContexts
+                  << ") -> " << fresh_bytes << " bytes, generation " << s.shapes.live.generation
+                  << ", src=" << ctx->srcContexts
                   << " dma=" << ctx->dmaContexts
                   << " xma=" << ctx->xmaContexts << "\n";
     }
@@ -199,7 +345,8 @@ int32_t BLACKWALL_ACP_CALL AcpHalAllocateShapeContexts(ACP_SHAPE_CONTEXT_COUNTS*
 
 int32_t BLACKWALL_ACP_CALL AcpHalCreate(void** acpHal) {
     if (!acpHal) return kE_INVALIDARG;
-    auto* obj = new AcpHalImpl();
+    auto* obj = new (std::nothrow) AcpHalImpl();
+    if (!obj) return kE_OUTOFMEMORY;
     obj->lpVtbl = &kAcpVtbl;
     *acpHal = obj;
     if (TraceEnabled()) {
@@ -209,31 +356,40 @@ int32_t BLACKWALL_ACP_CALL AcpHalCreate(void** acpHal) {
 }
 
 int32_t BLACKWALL_ACP_CALL AcpHalReleaseShapeContexts(void) {
-    auto free_ctx_buf = [](void*& p) {
-        if (!p) return;
-#if defined(_WIN32)
-        _aligned_free(p);
-#else
-        std::free(p);
-#endif
-        p = nullptr;
-    };
-    std::lock_guard<std::mutex> lk(State().mu);
-    free_ctx_buf(State().shape_contexts.srcContexts);
-    free_ctx_buf(State().shape_contexts.eqCompContexts);
-    free_ctx_buf(State().shape_contexts.filtVolContexts);
-    free_ctx_buf(State().shape_contexts.dmaContexts);
-    free_ctx_buf(State().shape_contexts.xmaContexts);
-    free_ctx_buf(State().shape_contexts.pcmContexts);
-    std::memset(&State().shape_contexts, 0, sizeof(State().shape_contexts));
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (int i = 0; i < 6; ++i) ShapeFree(s.shapes.live.buffers[i]);
+    s.shapes.live = ShapeContextSet{};
+    s.shapes.live_sets = 0;
     return kS_OK;
 }
 
 int32_t BLACKWALL_ACP_CALL ApuCreateHeap(uint32_t cachedSizeInBytes, uint32_t nonCachedSizeInBytes) {
-    std::lock_guard<std::mutex> lk(State().mu);
     const uint64_t total = static_cast<uint64_t>(cachedSizeInBytes) + nonCachedSizeInBytes;
-    if (total > 0) {
-        State().heap_capacity = static_cast<uint32_t>(std::min<uint64_t>(total, 0x7FFFFFFFu));
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+    // Re-creating the heap drops whatever the title had mapped: the console
+    // hands the whole device address space back and the title must allocate
+    // again, so the host backing of the live allocations goes too.
+    for (auto& kv : s.by_device) {
+        const ApuAllocation& rec = kv.second;
+#if defined(_WIN32)
+        _aligned_free(rec.va);
+#else
+        std::free(rec.va);
+#endif
+    }
+    s.by_device.clear();
+    s.by_va.clear();
+    s.bytes_allocated = 0;
+    s.peak_bytes_allocated = 0;
+    s.ResetHeap(total > 0 ? static_cast<uint32_t>(std::min<uint64_t>(total, kDeviceEnd - kDeviceBase))
+                          : kDefaultHeapBytes);
+    s.heap_created = true;
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][AcpHal] ApuCreateHeap(cached=" << cachedSizeInBytes
+                  << ", nonCached=" << nonCachedSizeInBytes << ") -> capacity 0x"
+                  << std::hex << s.heap_capacity << std::dec << "\n";
     }
     return kS_OK;
 }
@@ -245,78 +401,124 @@ int32_t BLACKWALL_ACP_CALL ApuAlloc(
     uint32_t alignmentInBytes,
     uint32_t flags) {
     if (!virtualAddress || sizeInBytes == 0) return kE_INVALIDARG;
-    const uint32_t align = std::max<uint32_t>(64u, alignmentInBytes);
-#if defined(_WIN32)
-    void* mem = _aligned_malloc(sizeInBytes, align);
-#else
+    const uint32_t align = NormalizeAlignment(alignmentInBytes);
+
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+
+    if (s.bytes_allocated + sizeInBytes > s.heap_capacity) return kE_OUTOFMEMORY;
+
+    // First fit inside the free list, aligned up to the requested alignment.
+    uint32_t device = 0;
+    size_t chosen = s.free_blocks.size();
+    uint64_t aligned = 0;
+    for (size_t i = 0; i < s.free_blocks.size(); ++i) {
+        const DeviceBlock& block = s.free_blocks[i];
+        const uint64_t block_end = static_cast<uint64_t>(block.address) + block.size;
+        const uint64_t start = AlignUp(block.address, align);
+        if (start + sizeInBytes <= block_end) {
+            chosen = i;
+            aligned = start;
+            device = static_cast<uint32_t>(start);
+            break;
+        }
+    }
+    if (chosen == s.free_blocks.size()) return kE_OUTOFMEMORY;
+
     void* mem = nullptr;
+#if defined(_WIN32)
+    mem = _aligned_malloc(sizeInBytes, align);
+#else
     if (posix_memalign(&mem, align, sizeInBytes) != 0) mem = nullptr;
 #endif
     if (!mem) return kE_OUTOFMEMORY;
     std::memset(mem, 0, sizeInBytes);
 
-    std::lock_guard<std::mutex> lk(State().mu);
-    const uint32_t aligned_pa = (State().next_pa + align - 1u) & ~(align - 1u);
-    State().next_pa = aligned_pa + sizeInBytes;
-    State().bytes_allocated += sizeInBytes;
+    // Carve the allocation out of the free block, keeping both of its ends.
+    DeviceBlock block = s.free_blocks[chosen];
+    const uint64_t block_end = static_cast<uint64_t>(block.address) + block.size;
+    const uint64_t end = aligned + sizeInBytes;
+    s.free_blocks.erase(s.free_blocks.begin() + static_cast<ptrdiff_t>(chosen));
+    if (aligned > block.address) {
+        InsertFreeBlockLocked(s, block.address, static_cast<uint32_t>(aligned - block.address));
+    }
+    if (end < block_end) {
+        InsertFreeBlockLocked(s, static_cast<uint32_t>(end), static_cast<uint32_t>(block_end - end));
+    }
 
     ApuAllocation rec{};
     rec.va = mem;
-    rec.pa = aligned_pa;
+    rec.device = device;
     rec.size = sizeInBytes;
     rec.alignment = align;
     rec.flags = flags;
-    State().by_va[reinterpret_cast<uintptr_t>(mem)] = rec;
-    State().by_pa[aligned_pa] = reinterpret_cast<uintptr_t>(mem);
+    s.by_device[device] = rec;
+    s.by_va[reinterpret_cast<uintptr_t>(mem)] = device;
+    s.bytes_allocated += sizeInBytes;
+    s.peak_bytes_allocated = std::max(s.peak_bytes_allocated, s.bytes_allocated);
 
     *virtualAddress = mem;
-    if (physicalAddress) *physicalAddress = aligned_pa;
+    if (physicalAddress) *physicalAddress = device;
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][AcpHal] ApuAlloc(size=" << sizeInBytes << ", align=" << align
-                  << ") -> va=" << mem << ", pa=0x" << std::hex << aligned_pa << std::dec << "\n";
+                  << ", flags=0x" << std::hex << flags << ") -> va=" << mem << ", device=0x" << device
+                  << std::dec << "\n";
     }
     return kS_OK;
 }
 
 int32_t BLACKWALL_ACP_CALL ApuFree(void* virtualAddress) {
     if (!virtualAddress) return kS_OK;
-    std::lock_guard<std::mutex> lk(State().mu);
-    auto it = State().by_va.find(reinterpret_cast<uintptr_t>(virtualAddress));
-    if (it == State().by_va.end()) {
-        return kE_INVALIDARG;
-    }
-    State().bytes_allocated =
-        State().bytes_allocated >= it->second.size ? (State().bytes_allocated - it->second.size) : 0;
-    State().by_pa.erase(it->second.pa);
-    State().by_va.erase(it);
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.by_va.find(reinterpret_cast<uintptr_t>(virtualAddress));
+    if (it == s.by_va.end()) return kE_INVALIDARG;
+    auto dev = s.by_device.find(it->second);
+    if (dev == s.by_device.end()) return kE_INVALIDARG;
+    const ApuAllocation rec = dev->second;
+    s.by_va.erase(it);
+    s.by_device.erase(dev);
+    s.bytes_allocated = s.bytes_allocated >= rec.size ? s.bytes_allocated - rec.size : 0;
+    InsertFreeBlockLocked(s, rec.device, rec.size);
 #if defined(_WIN32)
-    _aligned_free(virtualAddress);
+    _aligned_free(rec.va);
 #else
-    std::free(virtualAddress);
+    std::free(rec.va);
 #endif
     return kS_OK;
 }
 
 int32_t BLACKWALL_ACP_CALL ApuHeapGetState(APU_HEAP_STATE* apuHeapState, uint32_t /*flags*/) {
     if (!apuHeapState) return kE_INVALIDARG;
-    std::lock_guard<std::mutex> lk(State().mu);
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+    const uint64_t free_bytes = FreeBytesLocked(s);
     std::memset(apuHeapState, 0, sizeof(*apuHeapState));
-    apuHeapState->bytesAllocated = State().bytes_allocated;
-    apuHeapState->bytesFree =
-        State().heap_capacity > State().bytes_allocated ? (State().heap_capacity - State().bytes_allocated) : 0;
-    apuHeapState->maximumBlockSizeAvailable = apuHeapState->bytesFree;
-    apuHeapState->allocationCount = static_cast<uint32_t>(State().by_va.size());
+    apuHeapState->bytesAllocated = static_cast<uint32_t>(
+        std::min<uint64_t>(s.bytes_allocated, 0xFFFFFFFFu));
+    apuHeapState->bytesFree = static_cast<uint32_t>(std::min<uint64_t>(free_bytes, 0xFFFFFFFFu));
+    apuHeapState->maximumBlockSizeAvailable = LargestFreeBlockLocked(s);
+    apuHeapState->allocationCount = static_cast<uint32_t>(s.by_device.size());
+    // Address space that is neither live nor reusable: alignment padding the
+    // heap had to skip and any bytes lost between blocks.
+    const uint64_t lost = s.heap_capacity > s.bytes_allocated + free_bytes
+                              ? s.heap_capacity - s.bytes_allocated - free_bytes
+                              : 0;
+    apuHeapState->bytesLost = static_cast<uint32_t>(std::min<uint64_t>(lost, 0xFFFFFFFFu));
     return kS_OK;
 }
 
 int32_t BLACKWALL_ACP_CALL ApuIsVirtualAddressValid(const void* virtualAddress, uint32_t sizeInBytes) {
     if (!virtualAddress) return 0;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(virtualAddress);
-    std::lock_guard<std::mutex> lk(State().mu);
-    for (const auto& kv : State().by_va) {
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (const auto& kv : s.by_va) {
+        const auto dev = s.by_device.find(kv.second);
+        if (dev == s.by_device.end()) continue;
         const uintptr_t base = kv.first;
-        const uintptr_t end = base + kv.second.size;
-        if (addr >= base && addr + sizeInBytes <= end) {
+        const uint64_t end = static_cast<uint64_t>(base) + dev->second.size;
+        if (static_cast<uint64_t>(addr) >= base && static_cast<uint64_t>(addr) + sizeInBytes <= end) {
             return 1;
         }
     }
@@ -324,12 +526,17 @@ int32_t BLACKWALL_ACP_CALL ApuIsVirtualAddressValid(const void* virtualAddress, 
 }
 
 void* BLACKWALL_ACP_CALL ApuMapApuAddress(uint32_t apuPhysicalAddress) {
-    std::lock_guard<std::mutex> lk(State().mu);
-    for (const auto& kv : State().by_va) {
-        const auto& rec = kv.second;
-        if (apuPhysicalAddress >= rec.pa && apuPhysicalAddress < rec.pa + rec.size) {
-            return static_cast<uint8_t*>(rec.va) + (apuPhysicalAddress - rec.pa);
-        }
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+    // The allocation holding the address is the last one that starts at or
+    // below it; a device address inside it maps to the matching host byte.
+    auto it = s.by_device.upper_bound(apuPhysicalAddress);
+    if (it == s.by_device.begin()) return nullptr;
+    --it;
+    const ApuAllocation& rec = it->second;
+    if (apuPhysicalAddress >= rec.device &&
+        static_cast<uint64_t>(apuPhysicalAddress) < static_cast<uint64_t>(rec.device) + rec.size) {
+        return static_cast<uint8_t*>(rec.va) + (apuPhysicalAddress - rec.device);
     }
     return nullptr;
 }
@@ -337,15 +544,17 @@ void* BLACKWALL_ACP_CALL ApuMapApuAddress(uint32_t apuPhysicalAddress) {
 uint32_t BLACKWALL_ACP_CALL ApuMapVirtualAddress(const void* virtualAddress) {
     if (!virtualAddress) return 0;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(virtualAddress);
-    std::lock_guard<std::mutex> lk(State().mu);
-    for (const auto& kv : State().by_va) {
-        const uintptr_t base = kv.first;
-        const uintptr_t end = base + kv.second.size;
-        if (addr >= base && addr < end) {
-            return kv.second.pa + static_cast<uint32_t>(addr - base);
-        }
-    }
-    return 0;
+    ApuState& s = State();
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.by_va.upper_bound(addr);
+    if (it == s.by_va.begin()) return 0;
+    --it;
+    const auto dev = s.by_device.find(it->second);
+    if (dev == s.by_device.end()) return 0;
+    const ApuAllocation& rec = dev->second;
+    const uint64_t offset = static_cast<uint64_t>(addr) - it->first;
+    if (offset >= rec.size) return 0;
+    return rec.device + static_cast<uint32_t>(offset);
 }
 
 }  // extern "C"
