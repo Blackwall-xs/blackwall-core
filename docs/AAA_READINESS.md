@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
 **Updated:** 2026-12-06  
-**Base Branch:** `main` (`c37ccdc`, merge of PR `#64` (D4) on top of PR `#63` (B4), PR `#61` (CORE-E2) and PR `#60`)  
-**Current Overall Progress:** **76.1%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **47/47** CTest targets passing (`100%`, measured 2026-12-06 on `c37ccdc` merged with `n/vulkan-pso-swapchain-test`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
+**Base Branch:** `main` (`0fbc22c`, merge of PR `#66` (CORE-E1) on top of PR `#64` (D4), PR `#63` (B4), PR `#61` (CORE-E2) and the earlier merges)  
+**Current Overall Progress:** **82.1%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
+**Test Baseline:** **48/48** CTest targets passing (`100%`, measured 2026-12-06 on `0fbc22c` merged with `n/d3d12-bindless-root-sig`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
@@ -30,29 +30,33 @@
 > `41/41` and Phase C from `15%` to `45%`. **B3** (control-flow structuring on
 > `n/rdna2-cfg-structure`, issue `#13`) added the `test_rdna2_cfg` target,
 > taking the baseline from `41/41` to `42/42` and Phase B from `73%` to `83%`.
-> **B4** (wave64 emulation, the DPP controls and the permlane pair on
-> `n/rdna2-wave64-permlane`, issue `#14`) added the `test_rdna2_wave64_dpp`
-> target, taking the baseline from `42/42` to `43/43` and Phase B from `83%` to
-> `90%`. **CORE-E2** (`Bink 2.2` bitstream and `XAudio2` effects on
-> `n/bink2-bitstream`, issue `#25`) added the `test_bink2_bitstream` and
-> `test_xaudio2_effects` targets, taking the baseline from `43/43` to `45/45`
-> and Phase E from `30%` to `50%`. **D4** (GPU-side DXR geometry sanitization on
-> `n/dxr-gpu-sanitize`, issue `#23`) added the `test_dxr_gpu_sanitize` target,
-> taking the baseline from `45/45` to `46/46` and Phase D from `20%` to `35%`.
-> **CORE-E1** (live Vulkan pipelines and the Win32 swap chain on
-> `n/vulkan-pso-swapchain-test`, issue `#24`) extended `test_vulkan_backend`
-> with a live compute dispatch whose results are read back and checked, a
-> Win32 surface and swap chain that is acquired, cleared and presented, and a
-> graphics pipeline drawn into an offscreen target whose texels are read back
-> and checked. It added no new CTest target of its own, so the merged tree
-> registers `47/47` targets and all of them pass, and
-> Phase E moves from `50%` to `65%`. All three stages run and pass on the host
-> ICD with no skip.
+> **C2** (live bindless tables and root signature remapping on
+> `n/d3d12-bindless-root-sig`, issue `#18`) added the
+> `test_d3d12_bindless_root_sig` target, taking the baseline from `42/42` to
+> `43/43` and Phase C from `45%` to `85%`. **B4** (wave64 emulation, the DPP
+> controls and the permlane pair on `n/rdna2-wave64-permlane`, issue `#14`)
+> added the `test_rdna2_wave64_dpp` target, taking the baseline from `43/43` to
+> `44/44` and Phase B from `83%` to `90%`. **CORE-E2** (`Bink 2.2` bitstream and
+> `XAudio2` effects on `n/bink2-bitstream`, issue `#25`) added the
+> `test_bink2_bitstream` and `test_xaudio2_effects` targets, taking the baseline
+> from `44/44` to `46/46` and Phase E from `30%` to `50%`. **D4** (GPU-side DXR
+> geometry sanitization on `n/dxr-gpu-sanitize`, issue `#23`) added the
+> `test_dxr_gpu_sanitize` target, taking the baseline from `46/46` to `47/47`
+> and Phase D from `20%` to `35%`. **CORE-E1** (live Vulkan pipelines and the
+> Win32 swap chain on `n/vulkan-pso-swapchain-test`, issue `#24`) extended
+> `test_vulkan_backend` with a live compute dispatch whose results are read back
+> and checked, a Win32 surface and swap chain that is acquired, cleared and
+> presented, and a graphics pipeline drawn into an offscreen target whose texels
+> are read back and checked. It added no new CTest target of its own, so `main`
+> registers `47/47` targets and all of them pass, and Phase E moves from `50%`
+> to `65%`. All three stages run and pass on the host ICD with no skip. Merging
+> `main` into `n/d3d12-bindless-root-sig` keeps the bindless target alongside
+> those, so the merged tree registers `48/48` targets and all of them pass.
 > The opcode counts quoted per stage
 > are the figure recorded at that stage; the batch-by-batch list in
 > [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) is the live tracker.
 
-This file is the **single source of truth** for driving Blackwall from its current foundation (`76.1%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`-`#26`) following the protocol below.
+This file is the **single source of truth** for driving Blackwall from its current foundation (`82.1%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`-`#26`) following the protocol below.
 
 ---
 
@@ -62,15 +66,15 @@ This file is the **single source of truth** for driving Blackwall from its curre
 | :--- | :---: | :---: | :---: | :--- |
 | **Phase A - Non-GPU Runtime & Tier 1/2 Foundation** | **35%** | **100%** | **35.0%** | PE loader, 18 DLL shims, GDK (`XUser`/`XGameSave`/`XAsync`), `XMem`, `DirectStorage`/`GDeflate`/`BCPack`, `XAudio2`/`XMA2`, `GameInput`, 75 HLE hooks, Zen 2 self-patching |
 | **Phase B - RDNA2 to DXIL Shader Lifter Parity** | **25%** | **90%** | **22.5%** | 243 of the 468 GFX10 opcodes the tracker counts (Batches 1A-1G, PRs `#5`-`#10`, `#12`: SMEM, `v_interp_*`, `createHandleFromBinding`, RayQuery, `v_cmpx_*`, `v_dot*`, mesh, `_f64`, `scratch_*` spill), the control-flow structuring of stage B3 (dominators, natural loops and their nesting, execution-mask data flow), and the cross-lane work of stage B4 (the DPP16/DPP8 controls, `v_permlane16_b32`/`v_permlanex16_b32`, wave64-on-wave32 emulation) |
-| **Phase C - Live `D3D12.X` Descriptor Heaps & Bindless** | **15%** | **45%** | **6.8%** | Raw 32/64B descriptor & sampler decoders (`coherence.cpp`), live descriptor-heap translation, bindless root signatures, PSO cache |
+| **Phase C - Live `D3D12.X` Descriptor Heaps & Bindless** | **15%** | **85%** | **12.8%** | Raw 32/64B descriptor & sampler decoders (`coherence.cpp`), live descriptor-heap translation, bindless descriptor tables and root signature remapping, PSO cache |
 | **Phase D - Full Unified-Memory Coherence & GPU Safety** | **15%** | **35%** | **5.3%** | `WriteWatch`/`ShadowBuffers` helpers, per-draw dirty sync, tiled textures, GPU indirect clamping, DXR GPU geometry sanitization |
 | **Phase E - Cross-Platform Vulkan & AAA Title Bring-Up** | **10%** | **65%** | **6.5%** | `VulkanBackend` ABI/resources/descriptors/barriers, live PSO/swapchain test, `Bink 2.2` bitstream, TDR hardening & real-title bring-up |
-| **Total AAA Title Readiness** | **100%** | - | **76.1%** | `sum(Weight * Phase Completion)` |
+| **Total AAA Title Readiness** | **100%** | - | **82.1%** | `sum(Weight * Phase Completion)` |
 
 > **Rounding:** each contribution is the phase weight times the phase completion,
 > rounded half up to one decimal, and the total is the sum of that column, so it
-> adds up exactly: `35.0 + 22.5 + 6.8 + 5.3 + 6.5 = 76.1` (the unrounded weighted
-> sum is `76.00`).
+> adds up exactly: `35.0 + 22.5 + 12.8 + 5.3 + 6.5 = 82.1` (the unrounded weighted
+> sum is `82.0`).
 
 > **Formula:** When you finish a PR stage, mark its checkbox `[x]`, update its phase's completion percentage and weighted contribution above, recalculate **Total AAA Title Readiness**, and commit those doc updates in the same PR.
 
@@ -92,10 +96,10 @@ This file is the **single source of truth** for driving Blackwall from its curre
 - [ ] **B5 — 64-bit Integer Vector & Opcode Tail ([Issue #15](https://github.com/Blackwall-6/blackwall-core/issues/15), `n/rdna2-i64-and-tail`):** `_i64`/`_u64` vector arithmetic/compares, remaining ISA opcodes (~190 gaps, `v_div_*`, `_d16` scratch). *(~6% of Phase B)*
 - [ ] **B6 — Full DXIL Optimizer & Mesh PSV0 Parity ([Issue #16](https://github.com/Blackwall-6/blackwall-core/issues/16), `n/rdna2-dxil-opt-full`):** Expand `dxil::BitcodeModule::Optimize()` and complete mesh primitive-output / PSV0 parity. *(~4% of Phase B)*
 
-### Phase C — Live `D3D12.X` Descriptor Heaps & Bindless Translation (15% weight — 45% complete)
+### Phase C — Live `D3D12.X` Descriptor Heaps & Bindless Translation (15% weight — 85% complete)
 - [x] **C0 — Console Descriptor & Sampler Decoders (`coherence.cpp`):** `DecodeConsoleDescriptor` (32/64B) and `DecodeConsoleSampler` verified in `test_tier3_runtime`. *(15% of Phase C)*
 - [x] **C1 — Wire Console Descriptor Heap Translation ([Issue #17](https://github.com/Blackwall-6/blackwall-core/issues/17), `n/d3d12-descriptor-heap-wire`):** `DecodeConsoleDescriptor` and `DecodeConsoleSampler` are called by `D3D12XboxWriteConsoleDescriptor` / `D3D12XboxWriteConsoleSampler` in `d3d12_xs_shim.cpp` and write the host view or sampler into a live heap; the element arithmetic and constant-buffer limits are `TranslateConsoleBufferView` / `TranslateConsoleConstantBufferView` in `coherence.cpp`, verified in `test_d3d12_console_descriptor`. *(30% of Phase C)*
-- [ ] **C2 — Live Bindless Tables & Root Signature Remapping ([Issue #18](https://github.com/Blackwall-6/blackwall-core/issues/18), `n/d3d12-bindless-root-sig`):** Translate GPU-written descriptor tables, bindless SRV/UAV/CBV/Sampler heaps, and root parameters before draws/dispatches. *(~40% of Phase C)*
+- [x] **C2 — Live Bindless Tables & Root Signature Remapping ([Issue #18](https://github.com/Blackwall-6/blackwall-core/issues/18), `n/d3d12-bindless-root-sig`):** `D3D12XboxPlanBindlessRootSignature` remaps a console root signature onto the host's, keeping the console's slot order and holding every parameter to the host's 64-DWORD budget, root-constant ceiling and register windows; `D3D12XboxCreateBindlessRootSignature` builds the host signature with a descriptor table per bindless parameter. `D3D12XboxStageConsoleDescriptorTable` decodes a table of 32/64-byte console descriptors into a live heap (resolving each address against `D3D12XboxRegisterResourceRange`, so a table entry is a real view), and `D3D12XboxSetRootTable` / `SetRootConstants` / `SetRootDescriptor` bind the console parameters. The bindings are published immediately before `DrawInstanced`, `DrawIndexedInstanced`, `Dispatch` and `ExecuteIndirect` together with the heaps they resolve from, and a table whose heap was written since it was bound is re-resolved at that point. The same publication runs on a guest COM command list: `D3D12XboxGetBindlessRootSignatureObject` hands out the signature object a title sets, and the list's own draw, dispatch and indirect paths publish it before submitting, while a raw table handle the guest recorded is dropped when the list's descriptor heaps are replaced. An untrusted `NumParameters` is refused before any array is sized from it. Verified live on WARP in `test_d3d12_bindless_root_sig`: a compute shader indexes a 4-entry bindless SRV table through a root constant and the dispatch's UAV readback matches the table entries, across a second heap window and a re-staged table. *(~40% of Phase C)*
 - [ ] **C3 — PSO & Shader Disk Cache / Warm-Up ([Issue #19](https://github.com/Blackwall-6/blackwall-core/issues/19), `n/d3d12-pipeline-library`):** Implement pipeline library serialization and shader translation disk cache. *(~15% of Phase C)*
 
 ### Phase D — Full Unified-Memory Coherence & GPU Safety (15% weight — 35% complete)
