@@ -200,6 +200,63 @@ blackwall::rdna2::NativeProgram MeshProgram(uint32_t max_primitives,
     return prog;
 }
 
+// ---------------------------------------------------------------------------
+// Part 3 - the `flat_*` address space
+// ---------------------------------------------------------------------------
+
+// One FLAT-encoded instruction: `word0` carries the opcode, the segment and the
+// immediate offset, `word1` the vector address, the data or destination
+// register and the destination of a returning atomic.
+uint32_t FlatWord0(uint32_t op, bool lds_aperture, uint32_t offset = 0u,
+                   bool glc = false) {
+    // The FLAT segment (bits 14-15) is 0 for `flat_*`; bit 13 is the `lds`
+    // aperture bit, which is what routes the access to the group's shared
+    // memory instead of the global memory buffer.
+    uint32_t w = (0x37u << 26) | (op << 18) | (offset & 0x7FFu);
+    if (lds_aperture) w |= 1u << 13;
+    if (glc) w |= 1u << 16;
+    return w;
+}
+
+uint32_t FlatWord1(uint32_t addr, uint32_t data, uint32_t vdst) {
+    return (addr & 0xFFu) | ((data & 0xFFu) << 8) | ((vdst & 0xFFu) << 24);
+}
+
+// A compute program that reaches memory through `flat_*` only.  The `lds`
+// aperture bit decides which of the two address spaces each access names.
+blackwall::rdna2::NativeProgram FlatProgram(bool lds_aperture) {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Cs;
+    prog.threads = {64u, 1u, 1u};
+    prog.wave64 = false;
+    prog.vgprs = 16;
+    prog.sgprs = 8;
+    prog.lds_bytes = 4096u;
+    const uint32_t ops[8][3] = {
+        // flat_load_dword v1, v[0:1]
+        {0x0Cu, 0u, 1u},
+        // flat_store_dword v[0:1], v1
+        {0x1Cu, 1u, 0u},
+        // flat_load_ubyte_d16 v2, v[0:1]
+        {0x20u, 0u, 2u},
+        // flat_store_short_d16_hi v[0:1], v2
+        {0x1Bu, 2u, 0u},
+        // flat_load_dwordx2 v[4:5], v[0:1]
+        {0x0Du, 0u, 4u},
+        // flat_store_dwordx2 v[0:1], v[4:5]
+        {0x1Du, 4u, 0u},
+        // flat_atomic_add v3, v[0:1], v1 (glc: the old value comes back)
+        {0x32u, 1u, 3u},
+    };
+    for (const auto& o : ops) {
+        PushCode(prog.code, FlatWord0(o[0], lds_aperture, 0u, o[0] == 0x32u));
+        PushCode(prog.code, FlatWord1(0u, o[1], o[2]));
+    }
+    // s_endpgm
+    PushCode(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
 }  // namespace
 
 int main() {
@@ -311,6 +368,58 @@ int main() {
         SX_CHECK(split_psv.Byte(26) == 2u);   // two per-primitive vectors
         SX_CHECK(split_psv.Byte(30) == 2u);   // two primitive elements
         SX_CHECK(split_psv.Byte(29) == 2u);   // two vertex elements
+    }
+
+    // ------------------------------------------------------------------
+    // 3. The `flat_*` address space: the same instruction routed to the
+    //    global memory buffer or to the group's shared memory.
+    // ------------------------------------------------------------------
+    {
+        const auto binding_count = [](const LiftResult& r) -> uint32_t {
+            const Parts parts = SplitContainer(r.dxbc);
+            const Psv0View psv = ReadPsv0(parts);
+            if (!psv.ok()) return 0u;
+            return ReadU32(*psv.payload, 4u + psv.info_size);
+        };
+        const auto dxil_bytes = [](const LiftResult& r) -> size_t {
+            const Parts parts = SplitContainer(r.dxbc);
+            const std::vector<uint8_t>* dxil = FindPart(parts, "DXIL");
+            return dxil == nullptr ? 0u : dxil->size();
+        };
+
+        const LiftResult global_flat = Lift(FlatProgram(false));
+        SX_CHECK(global_flat.ok);
+        SX_CHECK(Validate(global_flat.dxbc, "compute shader over the flat address space",
+                          dxil_available));
+        // The global memory buffer is one raw SRV (the loads) and one raw UAV
+        // (the store and the atomic) at register 0, exactly as a `global_*`
+        // access names them.
+        SX_CHECK(binding_count(global_flat) == 2u);
+
+        // The same instructions through the shared-memory aperture: no resource
+        // at all, and a module of its own (the addresses are the group's block).
+        const LiftResult lds_flat = Lift(FlatProgram(true));
+        SX_CHECK(lds_flat.ok);
+        SX_CHECK(Validate(lds_flat.dxbc, "compute shader over the flat LDS aperture",
+                          dxil_available));
+        SX_CHECK(binding_count(lds_flat) == 0u);
+        std::cout << "[info] flat: " << dxil_bytes(global_flat) << " global, "
+                  << dxil_bytes(lds_flat) << " LDS DXIL chunk bytes\n";
+        SX_CHECK(global_flat.dxbc != lds_flat.dxbc);
+
+        // An access whose opcode is outside the flat segment's own list is the
+        // reserved-encoding refusal, not a silent zero.
+        {
+            blackwall::rdna2::NativeProgram bad = FlatProgram(false);
+            bad.code[0] = bad.code[0];  // the program itself is fine
+            bad.code.clear();
+            // flat_load_dword with a segment of 3, which the encoding leaves
+            // reserved.
+            PushCode(bad.code, (0x37u << 26) | (3u << 14) | (0x0Cu << 18));
+            PushCode(bad.code, FlatWord1(0u, 0u, 1u));
+            PushCode(bad.code, (0x17Fu << 23) | (1u << 16));
+            SX_CHECK(!Lift(bad).ok);
+        }
     }
 
     if (!dxil_available) {

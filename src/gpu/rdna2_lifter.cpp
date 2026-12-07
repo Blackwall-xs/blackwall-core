@@ -4147,13 +4147,148 @@ Status LiftRdna2ToDxil(
                     }
                 }
             } else if (const auto* flat = std::get_if<FlatFields>(&inst.fields)) {
-                // The global memory access: the address is the scalar
-                // address, the vector address and the constant offset.  The
-                // console's pointers are 32 bits wide, so the low half of
-                // the address is the byte offset of the access.
-                if (name.starts_with("global_")) {
-                    const bool is_atomic = name.starts_with("global_atomic_");
-                    const bool is_store = name.find("_store_") != std::string_view::npos;
+                // A memory access of the global, the scratch or the flat
+                // family: the address is the scalar address, the vector
+                // address and the constant offset.  The console's pointers are
+                // 32 bits wide, so the low half of the address is the byte
+                // offset of the access.
+                //
+                // The `flat_*` family (stage F6) names the same address
+                // spaces behind one 64-bit address, and the instruction's
+                // `lds` bit is what routes it: set, the access is the group's
+                // shared memory and the address is a byte offset into it;
+                // clear, it is the global memory buffer the root signature's
+                // register 0 names, exactly as a `global_*` access is.  The
+                // aperture decides the space and the address the offset within
+                // it.
+                const bool flat_space = name.starts_with("flat_");
+                const bool is_atomic = name.find("_atomic_") != std::string_view::npos;
+                const bool is_store = name.find("_store_") != std::string_view::npos;
+                const bool d16 = name.find("d16") != std::string_view::npos;
+                const bool is_short = name.find("short") != std::string_view::npos;
+                const bool is_sbyte = name.find("_sbyte") != std::string_view::npos;
+                const bool high = name.find("_d16_hi") != std::string_view::npos;
+                uint32_t width_count = 1u;
+                if (name.find("dwordx2") != std::string_view::npos) width_count = 2u;
+                else if (name.find("dwordx3") != std::string_view::npos) width_count = 3u;
+                else if (name.find("dwordx4") != std::string_view::npos) width_count = 4u;
+                if (flat_space && flat->lds) {
+                    // The group's shared memory, addressed the way the `ds_*`
+                    // forms address it: the dword the byte offset names, kept
+                    // inside the block the program declares.
+                    dxil::V byte_at = mod.I32(static_cast<uint32_t>(flat->offset));
+                    if (flat->addr.has_value()) {
+                        byte_at = mod.EmitBin(cur, dxil::Bin::Add, byte_at,
+                                              read_op(cur, inst, *flat->addr));
+                    }
+                    auto lds_dword_at = [&](const dxil::V& at) -> dxil::V {
+                        const dxil::V dw = mod.EmitBin(cur, dxil::Bin::LShr, at, mod.I32(2u));
+                        const dxil::V in_range = mod.EmitCmp(
+                            cur, dxil::pred::kUltI, dw, mod.I32(lds_dwords));
+                        return mod.EmitElement(
+                            cur, ensure_lds(),
+                            mod.EmitSelect(cur, in_range, dw, mod.I32(0u)));
+                    };
+                    // The byte, short or half the access narrows to, in bits.
+                    const uint32_t narrow_bits = is_short ? 16u : 8u;
+                    const dxil::V narrow_sh = mod.EmitBin(
+                        cur, dxil::Bin::Shl,
+                        mod.EmitBin(cur, dxil::Bin::And, byte_at, mod.I32(3u)),
+                        mod.I32(3u));
+                    if (is_atomic) {
+                        const std::string_view op = name.substr(name.find("_atomic_") + 8u);
+                        uint32_t code = 0u;
+                        if (op.starts_with("cmpswap")) {
+                            const dxil::V comparand = read_vgpr_at(cur, inst, *flat->data, 0u);
+                            const dxil::V value = read_vgpr_at(cur, inst, *flat->data, 1u);
+                            write_results(inst, {mod.EmitCmpXchg(cur, lds_dword_at(byte_at),
+                                                                 comparand, value)});
+                        } else if (AtomicBinOpCode(op, code)) {
+                            // The same eight forms `ds_*` offers, on the dword
+                            // the flat address names.
+                            static constexpr dxil::Rmw kLdsRmw[9] = {
+                                dxil::Rmw::Add, dxil::Rmw::And, dxil::Rmw::Or,
+                                dxil::Rmw::Xor, dxil::Rmw::Min, dxil::Rmw::Max,
+                                dxil::Rmw::UMin, dxil::Rmw::UMax, dxil::Rmw::Xchg,
+                            };
+                            dxil::V value = read_vgpr_at(cur, inst, *flat->data, 0u);
+                            if (op == "sub" || op == "csub") {
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(0u), value);
+                            } else if (op == "inc") {
+                                value = mod.EmitBin(cur, dxil::Bin::Add, value, mod.I32(1u));
+                            } else if (op == "dec") {
+                                value = mod.EmitBin(cur, dxil::Bin::Sub, value, mod.I32(1u));
+                            }
+                            write_results(inst, {mod.EmitAtomic(cur, kLdsRmw[code],
+                                                                lds_dword_at(byte_at), value)});
+                        }
+                    } else if (is_store) {
+                        const dxil::V src = flat->data.has_value()
+                                                ? read_vgpr_at(cur, inst, *flat->data, 0u)
+                                                : mod.I32(0u);
+                        if (d16 || name.find("_byte") != std::string_view::npos ||
+                            name.find("_short") != std::string_view::npos) {
+                            // One byte or one short of the dword the address
+                            // names, merged into the place it lands in.
+                            const dxil::V field = d16 ? d16_store_value(src, is_short, high) : src;
+                            const dxil::V mask = mod.EmitBin(
+                                cur, dxil::Bin::Shl, mod.I32((1u << narrow_bits) - 1u), narrow_sh);
+                            const dxil::V hole = mod.EmitBin(
+                                cur, dxil::Bin::Xor, mask, mod.I32(UINT32_MAX));
+                            const dxil::V ptr = lds_dword_at(byte_at);
+                            const dxil::V kept = mod.EmitBin(
+                                cur, dxil::Bin::And, mod.EmitLoad(cur, ptr), hole);
+                            const dxil::V moved = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, field,
+                                            mod.I32((1u << narrow_bits) - 1u)),
+                                narrow_sh);
+                            mod.EmitStore(cur, ptr, mod.EmitBin(cur, dxil::Bin::Or, kept, moved));
+                        } else {
+                            for (uint32_t k = 0; k < width_count; ++k) {
+                                const dxil::V at = (k == 0u)
+                                    ? byte_at
+                                    : mod.EmitBin(cur, dxil::Bin::Add, byte_at, mod.I32(4u * k));
+                                mod.EmitStore(cur, lds_dword_at(at),
+                                              read_vgpr_at(cur, inst, *flat->data, k));
+                            }
+                        }
+                    } else if (flat->dst.has_value()) {
+                        if (d16 || name.find("_ubyte") != std::string_view::npos ||
+                            name.find("_sbyte") != std::string_view::npos ||
+                            name.find("_ushort") != std::string_view::npos ||
+                            name.find("_sshort") != std::string_view::npos) {
+                            // One byte or one short out of the dword the address
+                            // names, widened or merged into the half the suffix
+                            // asks for.
+                            dxil::V field = mod.EmitBin(
+                                cur, dxil::Bin::LShr, mod.EmitLoad(cur, lds_dword_at(byte_at)),
+                                narrow_sh);
+                            if (is_sbyte) {
+                                const dxil::V k = mod.I32(24u);
+                                field = mod.EmitBin(cur, dxil::Bin::AShr,
+                                                    mod.EmitBin(cur, dxil::Bin::Shl, field, k), k);
+                            } else {
+                                field = mod.EmitBin(cur, dxil::Bin::And, field,
+                                                    mod.I32((1u << narrow_bits) - 1u));
+                            }
+                            if (d16) {
+                                const dxil::V old = read_op(cur, inst, *flat->dst);
+                                field = d16_merge(old, field, high);
+                            }
+                            write_results(inst, {field});
+                        } else {
+                            std::vector<dxil::V> vals;
+                            for (uint32_t k = 0; k < width_count; ++k) {
+                                const dxil::V at = (k == 0u)
+                                    ? byte_at
+                                    : mod.EmitBin(cur, dxil::Bin::Add, byte_at, mod.I32(4u * k));
+                                vals.push_back(mod.EmitLoad(cur, lds_dword_at(at)));
+                            }
+                            write_results(inst, vals);
+                        }
+                    }
+                } else if (name.starts_with("global_") || flat_space) {
                     // The global memory is one raw buffer of the root
                     // signature (a UAV for a store or an atomic, an SRV for
                     // a load); the register it sits at is the console's
@@ -4174,8 +4309,9 @@ Status LiftRdna2ToDxil(
                         return at;
                     };
                     if (is_atomic) {
-                        const std::string_view op =
-                            name.substr(std::string_view("global_atomic_").size());
+                        // The opcode of an atomic form, which both spellings
+                        // name after their own `_atomic_` prefix.
+                        const std::string_view op = name.substr(name.find("_atomic_") + 8u);
                         uint32_t code = 0u;
                         const bool cmpswap = op.starts_with("cmpswap");
                         if (cmpswap) {
