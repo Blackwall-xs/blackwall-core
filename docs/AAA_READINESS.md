@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
-**Updated:** 2026-12-06  
-**Base Branch:** `main` (`0fbc22c`, merge of PR `#66` (CORE-E1) on top of PR `#64` (D4), PR `#63` (B4), PR `#61` (CORE-E2) and the earlier merges)  
-**Current Overall Progress:** **82.1%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **48/48** CTest targets passing (`100%`, measured 2026-12-06 on `0fbc22c` merged with `n/d3d12-bindless-root-sig`: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
+**Updated:** 2026-12-08  
+**Base Branch:** `main` (`1c382a8`, merge of PR `#65` (C2) on top of PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#61` (CORE-E2) and the earlier merges)  
+**Current Overall Progress:** **86.6%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
+**Test Baseline:** **49/49** CTest targets passing (`100%`, measured 2026-12-08 on `1c382a8` with `n/d3d12-shadow-draw-sync` merged in: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`)  
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
@@ -52,11 +52,15 @@
 > to `65%`. All three stages run and pass on the host ICD with no skip. Merging
 > `main` into `n/d3d12-bindless-root-sig` keeps the bindless target alongside
 > those, so the merged tree registers `48/48` targets and all of them pass.
+> **D1** (per-draw shadow buffers and `WriteWatch` sync on
+> `n/d3d12-shadow-draw-sync`, issue `#20`) added the
+> `test_d3d12_shadow_draw_sync` target, taking the baseline from `48/48` to
+> `49/49` and Phase D from `35%` to `65%`.
 > The opcode counts quoted per stage
 > are the figure recorded at that stage; the batch-by-batch list in
 > [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) is the live tracker.
 
-This file is the **single source of truth** for driving Blackwall from its current foundation (`82.1%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`-`#26`) following the protocol below.
+This file is the **single source of truth** for driving Blackwall from its current foundation (`86.6%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`-`#26`) following the protocol below.
 
 ---
 
@@ -67,14 +71,14 @@ This file is the **single source of truth** for driving Blackwall from its curre
 | **Phase A - Non-GPU Runtime & Tier 1/2 Foundation** | **35%** | **100%** | **35.0%** | PE loader, 18 DLL shims, GDK (`XUser`/`XGameSave`/`XAsync`), `XMem`, `DirectStorage`/`GDeflate`/`BCPack`, `XAudio2`/`XMA2`, `GameInput`, 75 HLE hooks, Zen 2 self-patching |
 | **Phase B - RDNA2 to DXIL Shader Lifter Parity** | **25%** | **90%** | **22.5%** | 243 of the 468 GFX10 opcodes the tracker counts (Batches 1A-1G, PRs `#5`-`#10`, `#12`: SMEM, `v_interp_*`, `createHandleFromBinding`, RayQuery, `v_cmpx_*`, `v_dot*`, mesh, `_f64`, `scratch_*` spill), the control-flow structuring of stage B3 (dominators, natural loops and their nesting, execution-mask data flow), and the cross-lane work of stage B4 (the DPP16/DPP8 controls, `v_permlane16_b32`/`v_permlanex16_b32`, wave64-on-wave32 emulation) |
 | **Phase C - Live `D3D12.X` Descriptor Heaps & Bindless** | **15%** | **85%** | **12.8%** | Raw 32/64B descriptor & sampler decoders (`coherence.cpp`), live descriptor-heap translation, bindless descriptor tables and root signature remapping, PSO cache |
-| **Phase D - Full Unified-Memory Coherence & GPU Safety** | **15%** | **35%** | **5.3%** | `WriteWatch`/`ShadowBuffers` helpers, per-draw dirty sync, tiled textures, GPU indirect clamping, DXR GPU geometry sanitization |
+| **Phase D - Full Unified-Memory Coherence & GPU Safety** | **15%** | **65%** | **9.8%** | `WriteWatch`/`ShadowBuffers` helpers, the per-submission copy of a buffer's dirty pages and the readback that follows it, tiled textures, GPU indirect clamping, DXR GPU geometry sanitization |
 | **Phase E - Cross-Platform Vulkan & AAA Title Bring-Up** | **10%** | **65%** | **6.5%** | `VulkanBackend` ABI/resources/descriptors/barriers, live PSO/swapchain test, `Bink 2.2` bitstream, TDR hardening & real-title bring-up |
-| **Total AAA Title Readiness** | **100%** | - | **82.1%** | `sum(Weight * Phase Completion)` |
+| **Total AAA Title Readiness** | **100%** | - | **86.6%** | `sum(Weight * Phase Completion)` |
 
 > **Rounding:** each contribution is the phase weight times the phase completion,
 > rounded half up to one decimal, and the total is the sum of that column, so it
-> adds up exactly: `35.0 + 22.5 + 12.8 + 5.3 + 6.5 = 82.1` (the unrounded weighted
-> sum is `82.0`).
+> adds up exactly: `35.0 + 22.5 + 12.8 + 9.8 + 6.5 = 86.6` (the unrounded weighted
+> sum is `86.5`).
 
 > **Formula:** When you finish a PR stage, mark its checkbox `[x]`, update its phase's completion percentage and weighted contribution above, recalculate **Total AAA Title Readiness**, and commit those doc updates in the same PR.
 
@@ -102,9 +106,9 @@ This file is the **single source of truth** for driving Blackwall from its curre
 - [x] **C2 — Live Bindless Tables & Root Signature Remapping ([Issue #18](https://github.com/Blackwall-6/blackwall-core/issues/18), `n/d3d12-bindless-root-sig`):** `D3D12XboxPlanBindlessRootSignature` remaps a console root signature onto the host's, keeping the console's slot order and holding every parameter to the host's 64-DWORD budget, root-constant ceiling and register windows; `D3D12XboxCreateBindlessRootSignature` builds the host signature with a descriptor table per bindless parameter. `D3D12XboxStageConsoleDescriptorTable` decodes a table of 32/64-byte console descriptors into a live heap (resolving each address against `D3D12XboxRegisterResourceRange`, so a table entry is a real view), and `D3D12XboxSetRootTable` / `SetRootConstants` / `SetRootDescriptor` bind the console parameters. The bindings are published immediately before `DrawInstanced`, `DrawIndexedInstanced`, `Dispatch` and `ExecuteIndirect` together with the heaps they resolve from, and a table whose heap was written since it was bound is re-resolved at that point. The same publication runs on a guest COM command list: `D3D12XboxGetBindlessRootSignatureObject` hands out the signature object a title sets, and the list's own draw, dispatch and indirect paths publish it before submitting, while a raw table handle the guest recorded is dropped when the list's descriptor heaps are replaced. An untrusted `NumParameters` is refused before any array is sized from it. Verified live on WARP in `test_d3d12_bindless_root_sig`: a compute shader indexes a 4-entry bindless SRV table through a root constant and the dispatch's UAV readback matches the table entries, across a second heap window and a re-staged table. *(~40% of Phase C)*
 - [ ] **C3 — PSO & Shader Disk Cache / Warm-Up ([Issue #19](https://github.com/Blackwall-6/blackwall-core/issues/19), `n/d3d12-pipeline-library`):** Implement pipeline library serialization and shader translation disk cache. *(~15% of Phase C)*
 
-### Phase D — Full Unified-Memory Coherence & GPU Safety (15% weight — 35% complete)
+### Phase D — Full Unified-Memory Coherence & GPU Safety (15% weight — 65% complete)
 - [x] **D0 — Coherence Building Blocks & CPU Indirect Clamp (`coherence.cpp`, `d3d12_xs_shim.cpp`):** `WriteWatch` (`MEM_WRITE_WATCH = 0x00200000`), `ShadowBuffers`, and CPU `CmdListExecuteIndirect` clamping verified in `test_tier3_runtime` & `test_d3d12_xs_abi`. *(20% of Phase D)*
-- [ ] **D1 — Per-Draw Shadow Sync ([Issue #20](https://github.com/Blackwall-6/blackwall-core/issues/20), `n/d3d12-shadow-draw-sync`):** Hook `ShadowBuffers` + `WriteWatch` into placed/committed resources, `ExecuteCommandLists` dirty upload, and post-signal GPU readback. *(~30% of Phase D)*
+- [x] **D1 — Per-Draw Shadow Sync ([Issue #20](https://github.com/Blackwall-6/blackwall-core/issues/20), `n/d3d12-shadow-draw-sync`):** a buffer on a heap the CPU cannot map that a shader may write gets the CPU's copy of its bytes when the title creates it, in `ProxyCreateCommittedResource`/`ProxyCreatePlacedResource`, and `Map` hands that copy out, so the bytes the title writes are the bytes a shader reads. Before a submission runs, `QueueProxyExecuteCommandLists` copies only the pages the watch reports into the resource through a staging buffer, with the state transitions around them and one fence wait before the staging buffer is reused, then submits the title's own lists, so the copy is ordered before everything that reads it. A buffer the title did not write records no copy at all. The other direction is explicit, because a GPU write is not reported by the host's page watch: `D3D12XboxReadBackShadow` copies the resource's bytes into a readback buffer on a private queue, waits on that queue's fence, and only then answers. The plan of what to copy lives in `PlanShadowUpload`/`PlanShadowReadBack` (`coherence.cpp`): a range that names no byte of the resource is dropped, one that runs past the end is clamped, ranges close enough together are joined, and a plan with too many copies grows its gap instead of dropping a write. A buffer past the runner's own per-resource `8 MiB` or total `64 MiB` ceiling is refused and counted rather than shadowed, and `BLACKWALL_SHADOW_BUFFERS=0` turns the copy off. Verified live on WARP in `test_d3d12_shadow_draw_sync`: a compute dispatch reads an 8 KiB `DEFAULT`-heap buffer the CPU filled through its shadow at offset 4096 and writes a second buffer it never touched; the submission copies exactly one 4096-byte page (not the whole buffer), the CPU reads the shader's `3x + 7` back only through the readback, and a second submission of the same untouched buffers records no copy. *(30% of Phase D)*
 - [ ] **D2 — Placed & Tiled Texture Coherence ([Issue #21](https://github.com/Blackwall-6/blackwall-core/issues/21), `n/d3d12-tiled-texture-sync`):** Subresource dirty-page sync, console-to-PC texture detiling updates, and tiled/reserved resource coherence. *(~20% of Phase D)*
 - [ ] **D3 — GPU Compute Indirect Clamping ([Issue #22](https://github.com/Blackwall-6/blackwall-core/issues/22), `n/d3d12-gpu-indirect-clamp`):** Dispatch a GPU compute clamping pass for `DEFAULT`-heap (GPU-written) indirect argument buffers in `CmdListExecuteIndirect`. *(~15% of Phase D)*
 - [x] **D4 — GPU-Side DXR Sanitization & Live BLAS/TLAS ([Issue #23](https://github.com/Blackwall-6/blackwall-core/issues/23), `n/dxr-gpu-sanitize`):** `clamp_ib` and `copy_vb` run as compute dispatches for a geometry the CPU cannot read (`src/shims/xbox_bvh_builder_gpu.h`): the two programs are assembled as DXIL, accepted by `dxil.dll`, and dispatched into `DEFAULT`-heap buffers behind a clean root signature, pipeline states cached per `ID3D12Device5`, the source/destination transitions and a UAV barrier. A two-byte index buffer is widened to four-byte indices and the build is handed that width, a work item count past one dispatch's 65535-group limit is split across several dispatches, and both sanitizers scrub the same magnitude threshold. `XboxBvhBuilder` picks the GPU form for a geometry it cannot read and refuses one whose vertex count is unknown (`src/shims/xbox_bvh_builder_shim.cpp`). `test_dxr_gpu_sanitize` reads the results back, drives `BwXboxBvhBuildSingle` with a `DEFAULT`-heap `R16_UINT` geometry, and walks a live BLAS build, clone, compaction, serialize/deserialize and TLAS build over them on hardware and WARP DXR, with the D3D12 debug layer on. *(~15% of Phase D)*
