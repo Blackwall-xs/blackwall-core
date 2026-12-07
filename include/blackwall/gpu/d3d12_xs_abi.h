@@ -410,6 +410,71 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(
     D3D12XBOX_SHADOW_SYNC_STATS* out_stats);
 
+// The console's texture memory, detiled into the host's textures before a
+// submission reads them, and retiled back into the console's own layout when the
+// CPU asks a texture for its bytes.
+//
+// A texture the title fills through the address `GetGPUVirtualAddress` hands out
+// is a write-watched copy of the console's memory, so the pages the CPU wrote are
+// known and only the subresources and rows they reach are uploaded.
+// `D3D12XboxReadBackTexture` runs the other direction: it copies the host
+// texture's bytes back into that copy, retiled into the console's layout, because
+// a write the GPU made is not reported by the host's page watch.
+typedef struct D3D12XBOX_TILED_TEXTURE_STATS {
+    // Textures the runner holds console memory for, and the bytes they cover.
+    uint64_t GuestTextures;
+    uint64_t GuestTextureBytes;
+    // Batches that detiled at least one texture, the textures and subresources
+    // those batches carried, the rows and 4 KB tiles they covered, and the bytes
+    // they staged. A subresource the title did not write is never in a batch.
+    uint64_t TextureUploads;
+    uint64_t UploadedTextures;
+    uint64_t UploadedSubresources;
+    uint64_t UploadedRows;
+    uint64_t UploadedTiles;
+    uint64_t UploadedBytes;
+    // Subresources uploaded through a row box rather than whole: the count that
+    // says the dirty range was resolved to rows instead of taken as the whole
+    // subresource.
+    uint64_t PartialSubresources;
+    // The GPU-to-CPU texture readbacks and the subresources they retiled.
+    uint64_t TextureReadBacks;
+    uint64_t ReadBackSubresources;
+    // Reserved resources the runner tracks tile mappings for, the mappings it
+    // applied, and the ones it refused because a range named a tile the pool or
+    // the resource does not have.
+    uint64_t ReservedResources;
+    uint64_t TileMappings;
+    uint64_t TileMappingRefusals;
+    uint64_t TilesMapped;
+    uint64_t TilesUnmapped;
+    // Tile copies recorded from a buffer into a tiled resource, and the ones
+    // refused because the tiles between the two ranges did not line up.
+    uint64_t TileCopies;
+    uint64_t TileCopyRefusals;
+} D3D12XBOX_TILED_TEXTURE_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetTiledTextureStats(
+    D3D12XBOX_TILED_TEXTURE_STATS* out_stats);
+
+// The runner detiles what the CPU wrote into a texture's console memory once per
+// frame, before the frame's first submission. A harness has no presentation and
+// so no frame boundary of its own, so it advances one here and the next
+// submission detiles what it wrote since.
+BLACKWALL_D3D12_API int32_t D3D12XboxAdvanceFrameBoundary(void);
+
+// Copies one subresource of a texture the runner holds console memory for back
+// into that memory, retiled into the console's layout, and hands the rows out in
+// the console's order. `guest_va` is the address `GetGPUVirtualAddress` answered
+// for the texture; a texture the runner holds no memory for is refused rather
+// than answered from the wrong bytes.
+BLACKWALL_D3D12_API int32_t D3D12XboxReadBackTexture(
+    uint64_t guest_va,
+    uint32_t mip,
+    uint32_t slice,
+    void* out_rows,
+    uint32_t row_pitch);
+
 // The arguments of an indirect draw or dispatch, clamped to what the
 // buffers they name can hold.  `kind`: 0 = a draw, 1 = a dispatch.
 BLACKWALL_D3D12_API int32_t D3D12XboxClampIndirectArguments(
