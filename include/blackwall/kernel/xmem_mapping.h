@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/kernel/xmem_sections.h"
 
 // N4 - XMem memory mapping for the runner core.
 //
@@ -219,7 +220,8 @@ private:
 // logical title pool costs only the pages the title touches.
 class XMemPhysicalPageStore {
 public:
-    explicit XMemPhysicalPageStore(uint64_t capacity_bytes = 13ull * 1024ull * 1024ull * 1024ull);
+    explicit XMemPhysicalPageStore(uint64_t capacity_bytes = 13ull * 1024ull * 1024ull * 1024ull,
+                                   XMemSectionOptions options = XMemSectionOptionsFromEnvironment());
     ~XMemPhysicalPageStore();
 
     XMemPhysicalPageStore(const XMemPhysicalPageStore&) = delete;
@@ -262,21 +264,67 @@ public:
     size_t FreePageCount() const;
     size_t ClusterCount() const;
 
+    // ------------------------------------------------------------------
+    // Where the clusters live and which pages were written
+    // ------------------------------------------------------------------
+
+    // The options this store was made with (file-backed sections, the
+    // directory they live in, the read-only dirty-page watch).
+    const XMemSectionOptions& SectionOptions() const noexcept { return options_; }
+
+    // "file-backed" or "pagefile-backed", whichever this store makes.
+    const char* SectionBackingName() const noexcept;
+
+    // The number of clusters whose section is alive and file-backed.
+    size_t FileBackedSectionCount() const;
+
+    // The section file behind a PFN's cluster, empty when the store is
+    // pagefile-backed, the cluster has no section yet, or the PFN is invalid.
+    std::string SectionPath(XMemPfn pfn) const;
+
+    // The host pages of this store's views that the watch holds, and the
+    // writes the handler has answered.
+    size_t WatchedPageCount() const;
+    uint64_t DirtyFaultCount() const;
+
+    // The PFNs whose pages the title wrote through a view since the last call,
+    // ascending and each at most once; the watch is re-armed, so the next call
+    // reports only the writes after this one. Refused when the store was made
+    // without the dirty-page watch.
+    Status TakeDirtyPages(std::vector<XMemPfn>& out_pfns);
+
+    // Stops watching `[address, address + bytes)`, for a view that is about to
+    // go away. Safe to call for an address that was never watched.
+    void ForgetDirtyWatch(void* address, size_t bytes) noexcept;
+
+    // Watches a view of the frame at `address` when the run asked for the
+    // dirty-page watch. `MapPageAtIdentity` watches the view it maps; this is
+    // the same call for a view the allocator mapped itself.
+    Status WatchView(XMemPfn pfn, void* address);
+
 private:
     struct Cluster {
         uint32_t used_mask = 0;  // bit i set: page i of the cluster is allocated
         void* section = nullptr;
+        // The file behind the section when the run asked for file-backed
+        // sections; empty for a pagefile-backed section.
+        std::string section_path;
     };
 
     Status CopyToFromStore(bool to_store, XMemPfn pfn, void* buffer, size_t bytes);
     void* EnsureSectionLocked(size_t cluster);
     void ReleaseSectionLocked(size_t cluster);
+    // Watches a view of one 64 KiB frame, when the run asked for it.
+    void WatchViewLocked(XMemPfn pfn, void* address);
 
     mutable std::mutex mutex_;
     size_t capacity_pages_ = 0;
     size_t cluster_count_ = 0;
     size_t used_pages_ = 0;
     std::vector<Cluster> clusters_;
+    XMemSectionOptions options_;
+    // The token this store's pages are watched under, unique per store.
+    uint64_t watch_token_ = 0;
 };
 
 namespace detail {
