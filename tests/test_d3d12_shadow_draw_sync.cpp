@@ -1,0 +1,728 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Covers stage D1 of docs/AAA_READINESS.md: the per-submission sync of a
+// buffer's shadow, and the explicit GPU-to-CPU readback that follows it.
+//
+// The first part needs no device. The ranges one submission copies are planned
+// from the pages the title wrote: a range that names no byte of the resource is
+// dropped, one that runs past the end is clamped, two ranges close enough
+// together are copied as one, and a plan that would record too many copies grows
+// its gap instead of dropping a write the GPU never sees.
+//
+// The second part is live on a WARP device, through the guest COM path a title
+// uses. A compute dispatch reads a buffer the CPU filled through its shadow and
+// writes a buffer it never touched, with one submission in between: the bytes
+// the CPU wrote reach the GPU before that dispatch runs, the CPU sees the bytes
+// the shader wrote only after it has waited on the queue's fence and asked for
+// them, a read of a nonzero range on a fresh buffer answers with the bytes the
+// shader wrote at that offset, and a second submission of an untouched buffer
+// records no copy at all. What the debug layer stored is drained and counted, so
+// a transition or a copy the layer refuses fails the run.
+//
+// The dispatched program is SM 5.1 DXBC (compiled here with D3DCompile), so
+// dxil.dll has nothing to check for it. The DXIL half of the criterion is the
+// lifter's compute module, validated with dxil.dll in `TestDxilStage` below and,
+// at length, in test_shader_pipeline.
+
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include <d3d12.h>
+
+#include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/rdna2_isa.h"
+#include "blackwall/gpu/rdna2_lifter.h"
+#include "blackwall/gpu/rdna2_native.h"
+#include "blackwall/gpu/shader_ir.h"
+#include "sx_check.h"
+
+namespace {
+
+#define SX_CHECK(cond)                                                          \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            std::cerr << "[test_d3d12_shadow_draw_sync] FAILED: " #cond          \
+                      << " at line " << __LINE__ << "\n";                      \
+            return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
+#define SX_CHECK_EQ(a, b)                                                             \
+    do {                                                                              \
+        const auto _a = (a);                                                          \
+        const auto _b = (b);                                                          \
+        if (!(_a == _b)) {                                                            \
+            std::cerr << "[test_d3d12_shadow_draw_sync] FAILED: " #a " == " #b        \
+                      << " (" << _a << " != " << _b << ") at line " << __LINE__      \
+                      << "\n";                                                        \
+            return 1;                                                                 \
+        }                                                                             \
+    } while (0)
+
+using blackwall::gpu::DirtyRange;
+using blackwall::gpu::PlanShadowReadBack;
+using blackwall::gpu::PlanShadowUpload;
+using blackwall::gpu::ShadowUploadRange;
+
+// True when `offset` lies inside one of the planned ranges.
+bool Planned(const std::vector<ShadowUploadRange>& plan, uint64_t offset) {
+    for (const ShadowUploadRange& range : plan) {
+        if (offset >= range.offset && offset < range.offset + range.size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// The ranges one submission copies
+// ---------------------------------------------------------------------------
+int TestUploadPlan() {
+    std::vector<DirtyRange> dirty;
+    std::vector<ShadowUploadRange> plan;
+
+    // A buffer the title did not write plans nothing, and is not an error.
+    SX_CHECK(PlanShadowUpload(4096, dirty, 4096, 64, plan).ok());
+    SX_CHECK_EQ(plan.size(), size_t{0});
+
+    // A resource with no size cannot be planned against.
+    SX_CHECK(!PlanShadowUpload(0, dirty, 0, 0, plan).ok());
+
+    // A range that starts at or past the end names no byte of the resource, so
+    // it is dropped rather than handed to a copy the driver would refuse.
+    dirty = {DirtyRange{4096, 4096}, DirtyRange{8192, 64}};
+    SX_CHECK(PlanShadowUpload(4096, dirty, 4096, 64, plan).ok());
+    SX_CHECK_EQ(plan.size(), size_t{0});
+
+    // A range that runs past the end is clamped to it; a range left with no
+    // bytes, or one that was empty already, is dropped.
+    dirty = {DirtyRange{3800, 4096}, DirtyRange{1024, 0}};
+    SX_CHECK(PlanShadowUpload(4096, dirty, 0, 64, plan).ok());
+    SX_CHECK_EQ(plan.size(), size_t{1});
+    SX_CHECK_EQ(plan[0].offset, 3800ull);
+    SX_CHECK_EQ(plan[0].size, 296ull);
+
+    // The plan comes back in order whatever order the pages were reported in,
+    // and an overlapping pair is counted once.
+    dirty = {DirtyRange{2048, 2048}, DirtyRange{0, 1024}, DirtyRange{512, 1024}};
+    SX_CHECK(PlanShadowUpload(4096, dirty, 0, 64, plan).ok());
+    SX_CHECK_EQ(plan.size(), size_t{2});
+    SX_CHECK_EQ(plan[0].offset, 0ull);
+    SX_CHECK_EQ(plan[0].size, 1536ull);  // 0..1024 and 512..1536, once
+    SX_CHECK_EQ(plan[1].offset, 2048ull);
+    SX_CHECK_EQ(plan[1].size, 2048ull);
+
+    // Two ranges that touch are one copy; two a byte apart are one copy only
+    // when the plan is allowed to cross the gap.
+    dirty = {DirtyRange{0, 64}, DirtyRange{64, 64}};
+    SX_CHECK(PlanShadowUpload(4096, dirty, 0, 64, plan).ok());
+    SX_CHECK_EQ(plan.size(), size_t{1});
+    SX_CHECK_EQ(plan[0].size, 128ull);
+    dirty = {DirtyRange{0, 64}, DirtyRange{65, 64}};
+    SX_CHECK(PlanShadowUpload(4096, dirty, 0, 64, plan).ok());
+    SX_CHECK_EQ(plan.size(), size_t{2});
+    SX_CHECK(PlanShadowUpload(4096, dirty, 1, 64, plan).ok());
+    SX_CHECK_EQ(plan.size(), size_t{1});
+    SX_CHECK_EQ(plan[0].size, 129ull);
+
+    // A plan that would record more copies than the budget grows its gap rather
+    // than drop a range: every byte the title wrote is still copied, which is
+    // what makes the budget a limit on commands and not on writes.
+    dirty = {DirtyRange{0, 1}, DirtyRange{100, 1}, DirtyRange{200, 1}, DirtyRange{300, 1}};
+    SX_CHECK(PlanShadowUpload(4096, dirty, 0, 2, plan).ok());
+    SX_CHECK(plan.size() <= size_t{2});
+    SX_CHECK(Planned(plan, 0ull));
+    SX_CHECK(Planned(plan, 100ull));
+    SX_CHECK(Planned(plan, 200ull));
+    SX_CHECK(Planned(plan, 300ull));
+    // Without a budget the four stay four.
+    SX_CHECK(PlanShadowUpload(4096, dirty, 0, 0, plan).ok());
+    SX_CHECK_EQ(plan.size(), size_t{4});
+    // The whole resource dirty is one copy, whatever the budget.
+    dirty = {DirtyRange{0, 4096}};
+    SX_CHECK(PlanShadowUpload(4096, dirty, 0, 1, plan).ok());
+    SX_CHECK_EQ(plan.size(), size_t{1});
+    SX_CHECK_EQ(plan[0].size, 4096ull);
+
+    // Every planned range stays inside the resource.
+    dirty = {DirtyRange{0, 1}, DirtyRange{100, 1}, DirtyRange{4000, 4096}};
+    SX_CHECK(PlanShadowUpload(4096, dirty, 0, 1, plan).ok());
+    for (const ShadowUploadRange& range : plan) {
+        SX_CHECK(range.offset + range.size <= 4096ull);
+    }
+    return 0;
+}
+
+int TestReadBackPlan() {
+    ShadowUploadRange range;
+
+    // No size is the rest of the resource from the offset.
+    SX_CHECK(PlanShadowReadBack(4096, 0, 0, range).ok());
+    SX_CHECK_EQ(range.offset, 0ull);
+    SX_CHECK_EQ(range.size, 4096ull);
+    SX_CHECK(PlanShadowReadBack(4096, 4000, 0, range).ok());
+    SX_CHECK_EQ(range.offset, 4000ull);
+    SX_CHECK_EQ(range.size, 96ull);
+
+    // A read that starts at the end reads no byte of the resource, which is
+    // refused rather than answered with nothing.
+    SX_CHECK(!PlanShadowReadBack(4096, 4096, 4, range).ok());
+    SX_CHECK(!PlanShadowReadBack(4096, 8192, 0, range).ok());
+    SX_CHECK(!PlanShadowReadBack(0, 0, 4, range).ok());
+
+    // A read past the end is clamped to it, so a title cannot ask the CPU's
+    // copy for the bytes of whatever follows it.
+    SX_CHECK(PlanShadowReadBack(4096, 4000, 1024, range).ok());
+    SX_CHECK_EQ(range.offset, 4000ull);
+    SX_CHECK_EQ(range.size, 96ull);
+    SX_CHECK(PlanShadowReadBack(4096, 0, 1ull << 32, range).ok());
+    SX_CHECK_EQ(range.size, 4096ull);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The DXIL half of the shader criterion
+// ---------------------------------------------------------------------------
+// The dispatched program below is DXBC, which the driver compiles itself, so
+// dxil.dll never sees it. The lifter's compute module is DXIL, and dxil.dll
+// checks every instruction name and opcode in it, so the stage this test is
+// about (a compute thread that reads and writes a UAV) is validated here.
+int TestDxilStage() {
+    auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    };
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Cs;
+    prog.threads = {8u, 1u, 1u};
+    prog.vgprs = 16;
+    prog.sgprs = 16;
+    push_u32(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);  // v_mov_b32 v0, 1.0f
+    push_u32(prog.code, (0x17Fu << 23) | (1u << 16));                    // s_endpgm
+
+    std::vector<uint8_t> dxil;
+    SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxil).ok());
+    blackwall::ShaderModuleInfo info{};
+    SX_CHECK(blackwall::InspectShaderContainer(dxil, info).ok());
+    SX_CHECK_EQ(info.shader_model_major, 6);
+    const blackwall::dxil::DxilValidationResult vr = blackwall::dxil::ValidateDxbcContainer(dxil);
+    if (!vr.available) {
+        // No dxil.dll on this host: the module is still a compute DXIL stage,
+        // and test_shader_pipeline reports the same absence. Saying so here is
+        // what keeps the claim exact.
+        std::cout << "[test_d3d12_shadow_draw_sync] dxil.dll not found, compute DXIL stage "
+                     "validated by inspection only: "
+                  << vr.error << "\n";
+        return 0;
+    }
+    if (!vr.passed) {
+        std::cerr << "[test_d3d12_shadow_draw_sync] dxil.dll refused the compute stage: "
+                  << vr.error << "\n";
+        return 1;
+    }
+    std::cout << "[test_d3d12_shadow_draw_sync] dxil.dll validated the compute DXIL stage\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The guest COM path a title drives
+// ---------------------------------------------------------------------------
+// One method of a guest proxy, called the way a title calls it.
+template <typename... Args>
+intptr_t CallGuest(void* object, int slot, Args... args) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    using Fn = intptr_t(BLACKWALL_GDK_CALLBACK*)(void*, Args...);
+    return reinterpret_cast<Fn>(vtable[slot])(object, args...);
+}
+
+// The console slots this file drives.
+constexpr int kGuestRelease = 2;
+constexpr int kGuestResMap = 8;
+constexpr int kGuestResUnmap = 9;
+constexpr int kGuestResGetGpuVa = 11;
+constexpr int kGuestDevCreateCommandQueue = 8;
+constexpr int kGuestDevCreateCommandAllocator = 9;
+constexpr int kGuestDevCreateComputePipelineState = 11;
+constexpr int kGuestDevCreateCommandList = 12;
+constexpr int kGuestDevCreateRootSignature = 16;
+constexpr int kGuestDevCreateCommittedResource = 27;
+constexpr int kGuestDevCreateFence = 36;
+constexpr int kQueueExecuteCommandLists = 10;
+constexpr int kQueueSignal = 16;
+constexpr int kFenceGetCompletedValue = 8;
+constexpr int kFenceSetEventOnCompletion = 9;
+constexpr int kAllocReset = 8;
+constexpr int kListClose = 9;
+constexpr int kListReset = 10;
+constexpr int kListDispatch = 14;
+constexpr int kListSetPipelineState = 25;
+constexpr int kListSetComputeRootSignature = 33;
+constexpr int kListSetComputeRootSrv = 43;
+constexpr int kListSetComputeRootUav = 45;
+
+// A compute thread that reads the value the CPU wrote and writes back three
+// times it plus seven. The first page of the input is left alone on purpose, so
+// the copy that carries the write has to be a range and not the whole buffer.
+constexpr uint32_t kInputOffset = 4096;
+constexpr uint32_t kThreads = 8;
+constexpr uint32_t kBufferBytes = 8192;
+
+struct Live {
+    uint64_t handle = 0;
+    void* guest_device = nullptr;
+    void* queue = nullptr;
+    void* allocator = nullptr;
+    void* list = nullptr;
+    void* root_sig = nullptr;
+    void* pso = nullptr;
+    void* input = nullptr;
+    void* output = nullptr;
+    void* fence = nullptr;
+    uint64_t input_va = 0;
+    uint64_t output_va = 0;
+    uint64_t fence_value = 0;
+};
+
+// A buffer the GPU may write, on a heap the CPU cannot map: exactly the case
+// the runner shadows.
+void* CreateDeviceLocalBuffer(void* guest_device, uint32_t bytes) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    void* resource = nullptr;
+    if (CallGuest(guest_device, kGuestDevCreateCommittedResource, &heap, uintptr_t{D3D12_HEAP_FLAG_NONE},
+                  &desc, uintptr_t{D3D12_RESOURCE_STATE_UNORDERED_ACCESS}, static_cast<void*>(nullptr),
+                  static_cast<void*>(nullptr), &resource) != 0) {
+        return nullptr;
+    }
+    return resource;
+}
+
+// The root signature of the dispatch: the input as a root SRV and the output as
+// a root UAV, so the run needs no descriptor heap and no staging descriptor.
+bool CreateRootSignature(Live& live) {
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[0].Descriptor.ShaderRegister = 0;
+    params[0].Descriptor.RegisterSpace = 0;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[1].Descriptor.ShaderRegister = 0;
+    params[1].Descriptor.RegisterSpace = 0;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.NumParameters = 2;
+    desc.pParameters = params;
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    void* blob = nullptr;
+    void* err = nullptr;
+    if (D3D12XsSerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &err) < 0 ||
+        !blob) {
+        return false;
+    }
+    auto* as_blob = static_cast<ID3DBlob*>(blob);
+    const intptr_t hr = CallGuest(live.guest_device, kGuestDevCreateRootSignature, uintptr_t{0},
+                                  as_blob->GetBufferPointer(), as_blob->GetBufferSize(),
+                                  static_cast<void*>(nullptr), &live.root_sig);
+    as_blob->Release();
+    if (err) static_cast<ID3DBlob*>(err)->Release();
+    return hr == 0 && live.root_sig != nullptr;
+}
+
+bool CreatePipeline(Live& live) {
+    const std::string source = R"(
+        ByteAddressBuffer In : register(t0);
+        RWByteAddressBuffer Out : register(u0);
+        [numthreads(8, 1, 1)]
+        void main(uint3 tid : SV_DispatchThreadID) {
+            uint value = In.Load(4096u + tid.x * 4u);
+            Out.Store(tid.x * 4u, value * 3u + 7u);
+        }
+    )";
+    std::vector<uint8_t> dxbc;
+    const blackwall::Status compiled = blackwall::CompileHlslToDxbc(source, "main", "cs_5_1", dxbc);
+    if (!compiled.ok()) {
+        std::cerr << "[test_d3d12_shadow_draw_sync] the compute program did not compile: "
+                  << compiled.message << "\n";
+        return false;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = static_cast<ID3D12RootSignature*>(live.root_sig);
+    desc.CS.pShaderBytecode = dxbc.data();
+    desc.CS.BytecodeLength = dxbc.size();
+    return CallGuest(live.guest_device, kGuestDevCreateComputePipelineState, &desc,
+                     static_cast<void*>(nullptr), &live.pso) == 0 &&
+           live.pso != nullptr;
+}
+
+// Records the dispatch and submits it, so one submission carries the copies of
+// everything the CPU wrote and then the commands that read them.
+bool RecordAndSubmit(Live& live) {
+    void* lists[1] = {live.list};
+    if (CallGuest(live.queue, kQueueExecuteCommandLists, uintptr_t{1}, static_cast<void*>(lists),
+                  uintptr_t{0}) != 0) {
+        return false;
+    }
+    live.fence_value += 1;
+    if (CallGuest(live.queue, kQueueSignal, live.fence, live.fence_value, uintptr_t{0}) != 0) {
+        return false;
+    }
+    // A null event makes the wait return when the value is reached; a removed
+    // device completes its fences instead of hanging here.
+    return CallGuest(live.fence, kFenceSetEventOnCompletion, live.fence_value, uintptr_t{0},
+                     uintptr_t{0}) == 0;
+}
+
+bool BeginDispatch(Live& live, bool reset) {
+    if (reset) {
+        // The allocator is reset before the list that used it, exactly as a
+        // title does between frames.
+        if (CallGuest(live.allocator, kAllocReset, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}) != 0) {
+            return false;
+        }
+        if (CallGuest(live.list, kListReset, live.allocator, static_cast<void*>(nullptr),
+                      uintptr_t{0}) != 0) {
+            return false;
+        }
+    }
+    if (CallGuest(live.list, kListSetComputeRootSignature, live.root_sig, uintptr_t{0},
+                  uintptr_t{0}) != 0) {
+        return false;
+    }
+    if (CallGuest(live.list, kListSetPipelineState, live.pso) != 0) {
+        return false;
+    }
+    if (CallGuest(live.list, kListSetComputeRootSrv, uintptr_t{0}, live.input_va, uintptr_t{0}) !=
+        0) {
+        return false;
+    }
+    if (CallGuest(live.list, kListSetComputeRootUav, uintptr_t{1}, live.output_va, uintptr_t{0}) !=
+        0) {
+        return false;
+    }
+    if (CallGuest(live.list, kListDispatch, uintptr_t{kThreads}, uintptr_t{1}, uintptr_t{1}) != 0) {
+        return false;
+    }
+    return CallGuest(live.list, kListClose) == 0;
+}
+
+bool CreateLive(Live& live) {
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    // The debug layer checks the transitions and the copy bounds this stage
+    // depends on. It is on here, and the live half drains what it stored through
+    // ID3D12InfoQueue before it reports, so a mistake is a failed run and not a
+    // warning scrolled past.
+    params.ProcessDebugFlags = 1;
+    SX_REQUIRE(D3D12XboxCreateSyntheticDevice(&params, &live.handle) == 0);
+    SX_REQUIRE(D3D12XboxCreateGuestDevice(live.handle, &live.guest_device) == 0);
+    SX_REQUIRE(live.guest_device != nullptr);
+
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateCommandQueue, &queue_desc,
+                         static_cast<void*>(nullptr), &live.queue) == 0);
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateCommandAllocator,
+                         uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, static_cast<void*>(nullptr),
+                         &live.allocator) == 0);
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateCommandList, uintptr_t{0},
+                         uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, live.allocator,
+                         static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                         &live.list) == 0);
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateFence, uintptr_t{0},
+                         uintptr_t{D3D12_FENCE_FLAG_NONE}, static_cast<void*>(nullptr),
+                         &live.fence) == 0);
+    SX_REQUIRE(CreateRootSignature(live));
+    SX_REQUIRE(CreatePipeline(live));
+
+    live.input = CreateDeviceLocalBuffer(live.guest_device, kBufferBytes);
+    live.output = CreateDeviceLocalBuffer(live.guest_device, kBufferBytes);
+    SX_REQUIRE(live.input != nullptr);
+    SX_REQUIRE(live.output != nullptr);
+    live.input_va = static_cast<uint64_t>(CallGuest(live.input, kGuestResGetGpuVa, uintptr_t{0},
+                                                    uintptr_t{0}, uintptr_t{0}));
+    live.output_va = static_cast<uint64_t>(CallGuest(live.output, kGuestResGetGpuVa, uintptr_t{0},
+                                                     uintptr_t{0}, uintptr_t{0}));
+    SX_REQUIRE(live.input_va != 0);
+    SX_REQUIRE(live.output_va != 0);
+    return true;
+}
+
+void DestroyLive(Live& live) {
+    if (live.fence) CallGuest(live.fence, kGuestRelease);
+    if (live.pso) CallGuest(live.pso, kGuestRelease);
+    if (live.root_sig) CallGuest(live.root_sig, kGuestRelease);
+    if (live.list) CallGuest(live.list, kGuestRelease);
+    if (live.allocator) CallGuest(live.allocator, kGuestRelease);
+    if (live.queue) CallGuest(live.queue, kGuestRelease);
+    if (live.input) CallGuest(live.input, kGuestRelease);
+    if (live.output) CallGuest(live.output, kGuestRelease);
+    if (live.guest_device) CallGuest(live.guest_device, kGuestRelease);
+    if (live.handle) D3D12XboxDestroyDevice(live.handle);
+}
+
+// ---------------------------------------------------------------------------
+// The debug layer's own verdict
+// ---------------------------------------------------------------------------
+// The live half creates its host device with the debug layer on. What that layer
+// stores is not printed on its own - its messages go to the debug output - so a
+// wrong barrier or a copy the layer refuses would be scrolled past. Draining
+// ID3D12InfoQueue is what turns those into a failed run.
+struct DebugMessages {
+    // The host has a debug layer to ask. An image without the Graphics Tools
+    // feature cannot enable one, and the run says so instead of passing quietly.
+    bool available = false;
+    uint32_t corruptions = 0;
+    uint32_t errors = 0;
+};
+
+// Counts what the debug layer stored for this device, and prints each one so a
+// failure names the violation. Corruption is the severity that says the run
+// cannot be trusted, and an error is a violation this test does not raise on
+// purpose, so both fail it.
+DebugMessages CountDebugMessages(uint64_t device_handle) {
+    DebugMessages counts;
+    void* native = nullptr;
+    if (D3D12XboxGetNativeDevice(device_handle, &native) != 0 || native == nullptr) {
+        return counts;
+    }
+    auto* device = static_cast<ID3D12Device*>(native);
+    ID3D12InfoQueue* info = nullptr;
+    const bool have_info = SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&info))) && info;
+    device->Release();
+    if (!have_info) {
+        return counts;
+    }
+    counts.available = true;
+    const UINT64 stored = info->GetNumStoredMessages();
+    for (UINT64 i = 0; i < stored; ++i) {
+        SIZE_T length = 0;
+        if (FAILED(info->GetMessage(i, nullptr, &length)) || length == 0) continue;
+        std::vector<char> bytes(length);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+        if (FAILED(info->GetMessage(i, message, &length))) continue;
+        const char* text = message->pDescription ? message->pDescription : "";
+        if (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+            ++counts.corruptions;
+            std::cerr << "[test_d3d12_shadow_draw_sync] debug corruption: " << text << "\n";
+        } else if (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR) {
+            ++counts.errors;
+            std::cerr << "[test_d3d12_shadow_draw_sync] debug error: " << text << "\n";
+        }
+    }
+    // The queue is per device and the run is over, so what was stored is not
+    // asked for twice.
+    info->ClearStoredMessages();
+    info->Release();
+    return counts;
+}
+
+// The live half: a dispatch over a buffer the CPU wrote through its shadow,
+// with the CPU reading the shader's output back afterwards.
+int TestLiveShadowSync() {
+    Live live;
+    SX_REQUIRE(CreateLive(live));
+
+    D3D12XBOX_SHADOW_SYNC_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&before), 0);
+    // Both buffers are on a heap the CPU cannot map and a shader may write, so
+    // both hold a shadow: that is the rule this stage hooks.
+    SX_CHECK_EQ(before.ShadowBuffers, uint64_t{2});
+    SX_CHECK_EQ(before.ShadowBytes, uint64_t{2} * kBufferBytes);
+
+    // The CPU writes four distinct values into the second page of the input,
+    // through the copy the runner keeps for it, and one sentinel into the tail
+    // of the output. The sentinel is a write the CPU may make before the
+    // submission, and it is what makes a read clamped to the end of the buffer
+    // checkable: the bytes there are known and are not the shader's.
+    const uint32_t written[4] = {1u, 2u, 3u, 4u};
+    const uint32_t kTailSentinel = 0xDEADBEEFu;
+    void* mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(live.input, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &mapped),
+                0);
+    SX_CHECK(mapped != nullptr);
+    std::memcpy(static_cast<uint8_t*>(mapped) + kInputOffset, written, sizeof(written));
+    SX_CHECK_EQ(CallGuest(live.input, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+
+    void* out_mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(live.output, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &out_mapped),
+                0);
+    SX_CHECK(out_mapped != nullptr);
+    std::memcpy(static_cast<uint8_t*>(out_mapped) + (kBufferBytes - 4), &kTailSentinel,
+                sizeof(kTailSentinel));
+    SX_CHECK_EQ(CallGuest(live.output, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+
+    // One submission: the pages the CPU wrote are copied to the resource before
+    // the dispatch that reads them runs.
+    SX_CHECK(BeginDispatch(live, /*reset=*/false));
+    SX_CHECK(RecordAndSubmit(live));
+
+    D3D12XBOX_SHADOW_SYNC_STATS after_first{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_first), 0);
+    // Both buffers had something to copy: the page the CPU wrote in the input,
+    // and the page the sentinel sits in. Two pages, not the whole 8 KiB each.
+    SX_CHECK_EQ(after_first.Uploads, uint64_t{1});
+    SX_CHECK_EQ(after_first.UploadBytes, uint64_t{8192});
+    SX_CHECK_EQ(after_first.UploadRanges, uint64_t{2});
+
+    // The CPU asks for what the shader wrote. The GPU's writes are not reported
+    // by the host's page watch, so the answer comes from the readback copy that
+    // this call makes and waits for.
+    //
+    // The first read of this buffer names a nonzero offset, on a fresh readback
+    // buffer and into a poisoned destination: no earlier read at offset 0 can
+    // leave the bytes that answer for it, so the answer has to come from the
+    // copy this call records at the offset that was asked for.
+    uint32_t partial[2] = {0xCDCDCDCDu, 0xCDCDCDCDu};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 8, sizeof(partial), partial), 0);
+    SX_CHECK_EQ(partial[0], written[2] * 3u + 7u);  // 16, the third thread's output
+    SX_CHECK_EQ(partial[1], written[3] * 3u + 7u);  // 19, the fourth thread's output
+
+    // The bytes before the range that was read are untouched by that read: the
+    // copy lands where it was asked for and nowhere else.
+    uint32_t prefix[2] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, sizeof(prefix), prefix), 0);
+    SX_CHECK_EQ(prefix[0], written[0] * 3u + 7u);
+    SX_CHECK_EQ(prefix[1], written[1] * 3u + 7u);
+
+    uint32_t readback[4] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, sizeof(readback), readback), 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t expected = written[i] * 3u + 7u;
+        if (readback[i] != expected) {
+            std::cerr << "[test_d3d12_shadow_draw_sync] thread " << i << " expected "
+                      << expected << ", the CPU's copy holds " << readback[i] << "\n";
+            return 1;
+        }
+    }
+    D3D12XBOX_SHADOW_SYNC_STATS after_read{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_read), 0);
+    SX_CHECK_EQ(after_read.ReadBacks, uint64_t{3});
+    SX_CHECK(after_read.ReadBackBytes >=
+             uint64_t{sizeof(partial) + sizeof(prefix) + sizeof(readback)});
+
+    // A read wider than what is left is clamped to the resource, and the bytes it
+    // answers with are the ones the CPU put at the end: the copy and the read
+    // agree at the last byte too, not only at offset 0.
+    uint32_t tail[2] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, kBufferBytes - 4, 64, tail), 0);
+    SX_CHECK_EQ(tail[0], kTailSentinel);
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, kBufferBytes, 4, tail), -1);
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, 0, nullptr), -1);
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(0x1000, 0, 4, tail), -1);
+
+    // A second submission of buffers the CPU has not touched since copies
+    // nothing: the watch reported the writes and nothing was written again.
+    const uint64_t uploads_before = after_read.Uploads;
+    SX_CHECK(BeginDispatch(live, /*reset=*/true));
+    SX_CHECK(RecordAndSubmit(live));
+    D3D12XBOX_SHADOW_SYNC_STATS after_second{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_second), 0);
+    SX_CHECK_EQ(after_second.Uploads, uploads_before);
+    SX_CHECK(after_second.SkippedBuffers >= after_read.SkippedBuffers + uint64_t{2});
+    // The dispatch still wrote: the CPU sees the same values the second run
+    // produced from the bytes the copy left behind.
+    uint32_t again[4] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, sizeof(again), again), 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        SX_CHECK_EQ(again[i], written[i] * 3u + 7u);
+    }
+
+    // A buffer on a heap the CPU can map is its own copy already, so it gets no
+    // shadow and Map still answers with the host's own memory.
+    {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 4096;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        void* visible = nullptr;
+        SX_CHECK_EQ(CallGuest(live.guest_device, kGuestDevCreateCommittedResource, &heap,
+                              uintptr_t{D3D12_HEAP_FLAG_NONE}, &desc,
+                              uintptr_t{D3D12_RESOURCE_STATE_GENERIC_READ},
+                              static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                              &visible),
+                    0);
+        SX_CHECK(visible != nullptr);
+        D3D12XBOX_SHADOW_SYNC_STATS stats{};
+        SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&stats), 0);
+        SX_CHECK_EQ(stats.ShadowBuffers, uint64_t{2});
+        void* visible_mapped = nullptr;
+        SX_CHECK_EQ(CallGuest(visible, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                              &visible_mapped),
+                    0);
+        SX_CHECK(visible_mapped != nullptr);
+        // The host resource's own memory, not a copy of it.
+        static_cast<uint32_t*>(visible_mapped)[0] = 0xABCD1234u;
+        SX_CHECK_EQ(static_cast<const uint32_t*>(visible_mapped)[0], 0xABCD1234u);
+        CallGuest(visible, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                  uintptr_t{0});
+        CallGuest(visible, kGuestRelease);
+    }
+
+    // What the debug layer stored is the last word on the run: the transitions,
+    // the copy bounds and the Map calls above are its to refuse, and a stored
+    // corruption or error fails the test here instead of scrolling past.
+    const DebugMessages debug = CountDebugMessages(live.handle);
+    if (!debug.available) {
+        std::cout << "[test_d3d12_shadow_draw_sync] no debug layer on this host, nothing "
+                     "drained from ID3D12InfoQueue\n";
+    } else {
+        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
+        SX_CHECK_EQ(debug.errors, uint32_t{0});
+        std::cout << "[test_d3d12_shadow_draw_sync] the debug layer stored no corruption and no "
+                     "error\n";
+    }
+
+    DestroyLive(live);
+    return 0;
+}
+
+}  // namespace
+
+int main() {
+    int result = TestUploadPlan();
+    if (result != 0) return result;
+    result = TestReadBackPlan();
+    if (result != 0) return result;
+    result = TestDxilStage();
+    if (result != 0) return result;
+#if defined(_WIN32)
+    result = TestLiveShadowSync();
+    if (result != 0) return result;
+#else
+    std::cout << "[test_d3d12_shadow_draw_sync] the live half needs D3D12 and Windows\n";
+#endif
+    std::cout << "[test_d3d12_shadow_draw_sync] all checks passed\n";
+    return 0;
+}
