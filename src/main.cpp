@@ -5,8 +5,14 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
+
+#if defined(_WIN32)
+#include <process.h>
+#endif
 
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
@@ -33,6 +39,12 @@ void PrintUsage() {
               << "    --import-routing classifies every import into the E1 routing buckets (off by default);\n"
               << "    --report writes the route and stub report of an --import-routing in-process run.\n"
               << "  blackwall diag\n"
+              << "  blackwall warm-pipeline-cache <book_dir> [--workers N] [--wait-ms N]\n"
+              << "         [--shard I/N] [--processes N] [--dry-run]\n"
+              << "    Translates the shaders a recorded pipeline book names, so the next boot\n"
+              << "    finds them cached. --shard covers one shard of the book; --processes N runs\n"
+              << "    N child processes, one per shard; --dry-run plans the shard and compiles\n"
+              << "    nothing. The book is written by a run with BLACKWALL_PIPELINE_BOOK set.\n"
               << "  blackwall xmem-selftest [--gpu] [--existing-heaps] [--large]\n"
               << "    --gpu uses the hardware adapter instead of WARP.\n"
               << "    --existing-heaps runs the D3D12 existing-heap probe over synthetic memory.\n"
@@ -246,6 +258,151 @@ int main(int argc, char** argv) {
             }
         }
         return 0;
+    }
+
+    if (cmd == "warm-pipeline-cache" && argc >= 3) {
+        blackwall::gpu::WarmupOptions options;
+        options.book_directory = argv[2];
+        uint32_t processes = 1;
+        bool shard_given = false;
+        const auto parse_number = [&](int& i, uint32_t& out) -> bool {
+            if (i + 1 >= argc) return false;
+            char* end = nullptr;
+            const unsigned long value = std::strtoul(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || value > 100000ul) return false;
+            out = static_cast<uint32_t>(value);
+            return true;
+        };
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--workers") {
+                if (!parse_number(i, options.workers) || options.workers == 0) {
+                    std::cerr << "[warmup] --workers needs a positive number\n";
+                    return 1;
+                }
+            } else if (arg == "--wait-ms") {
+                if (!parse_number(i, options.wait_ms)) {
+                    std::cerr << "[warmup] --wait-ms needs a number\n";
+                    return 1;
+                }
+            } else if (arg == "--processes") {
+                if (!parse_number(i, processes) || processes == 0) {
+                    std::cerr << "[warmup] --processes needs a positive number\n";
+                    return 1;
+                }
+            } else if (arg == "--shard") {
+                if (i + 1 >= argc) {
+                    std::cerr << "[warmup] --shard needs I/N\n";
+                    return 1;
+                }
+                const std::string spec = argv[++i];
+                const size_t slash = spec.find('/');
+                if (slash == std::string::npos) {
+                    std::cerr << "[warmup] --shard needs I/N, got '" << spec << "'\n";
+                    return 1;
+                }
+                char* end = nullptr;
+                const unsigned long index =
+                    std::strtoul(spec.substr(0, slash).c_str(), &end, 10);
+                if (end == nullptr || *end != '\0') {
+                    std::cerr << "[warmup] --shard index is not a number\n";
+                    return 1;
+                }
+                const unsigned long count = std::strtoul(spec.c_str() + slash + 1, &end, 10);
+                if (end == nullptr || *end != '\0' || count == 0 || index >= count) {
+                    std::cerr << "[warmup] --shard range is not a valid shard of the book\n";
+                    return 1;
+                }
+                options.shard_index = static_cast<uint32_t>(index);
+                options.shard_count = static_cast<uint32_t>(count);
+                shard_given = true;
+            } else if (arg == "--dry-run") {
+                options.dry_run = true;
+            } else {
+                std::cerr << "[warmup] unknown option: " << arg << "\n";
+                PrintUsage();
+                return 1;
+            }
+        }
+        const auto run = [](const blackwall::gpu::WarmupOptions& o) {
+            const blackwall::gpu::WarmupSummary summary = blackwall::gpu::WarmPipelineBook(o);
+            std::cout << "[warmup] dir=" << o.book_directory << " shard=" << o.shard_index << "/"
+                      << o.shard_count << " entries=" << summary.report.entries
+                      << " unique=" << summary.report.unique
+                      << " warmed=" << summary.report.warmed
+                      << " failed=" << summary.report.failed
+                      << " skipped_bad=" << summary.report.skipped_bad
+                      << " no_blob=" << summary.skipped_no_blob
+                      << " shaders=" << summary.shaders_translated
+                      << " bytes=" << summary.translated_bytes
+                      << " slow=" << summary.report.slow
+                      << " elapsed_ms=" << summary.report.elapsed_us / 1000u << "\n";
+            return summary.report.failed == 0 ? 0 : 1;
+        };
+        if (processes <= 1 || shard_given) {
+            return run(options);
+        }
+#if defined(_WIN32)
+        // One child process per shard, all started before any is waited for, so
+        // the shards are translated at the same time.
+        std::vector<std::vector<std::string>> storage;
+        std::vector<std::vector<const char*>> argvs;
+        storage.reserve(processes);
+        argvs.reserve(processes);
+        for (uint32_t p = 0; p < processes; ++p) {
+            std::vector<std::string> args;
+            args.reserve(10);
+            args.push_back("warm-pipeline-cache");
+            args.push_back(options.book_directory);
+            args.push_back("--workers");
+            args.push_back(std::to_string(options.workers));
+            args.push_back("--wait-ms");
+            args.push_back(std::to_string(options.wait_ms));
+            if (options.dry_run) args.push_back("--dry-run");
+            args.push_back("--shard");
+            args.push_back(std::to_string(p) + "/" + std::to_string(processes));
+            storage.push_back(std::move(args));
+        }
+        for (const std::vector<std::string>& args : storage) {
+            std::vector<const char*> argv_child;
+            argv_child.reserve(args.size() + 2);
+            argv_child.push_back(argv[0]);
+            for (const std::string& arg : args) argv_child.push_back(arg.c_str());
+            argv_child.push_back(nullptr);
+            argvs.push_back(std::move(argv_child));
+        }
+        std::vector<intptr_t> children;
+        children.reserve(processes);
+        for (uint32_t p = 0; p < processes; ++p) {
+            const intptr_t child = _spawnv(_P_NOWAIT, argv[0], argvs[p].data());
+            if (child == -1) {
+                std::cerr << "[warmup] could not start shard " << p << "/" << processes << "\n";
+                return 1;
+            }
+            children.push_back(child);
+        }
+        int failures = 0;
+        for (intptr_t child : children) {
+            int status = 0;
+            if (_cwait(&status, child, 0) == -1 || status != 0) ++failures;
+        }
+        if (failures != 0) {
+            std::cerr << "[warmup] " << failures << " of " << processes
+                      << " shards reported a failure\n";
+            return 1;
+        }
+        return 0;
+#else
+        // Without a process API worth using here, the shards are run one after
+        // another in this process; each shard is still the same work.
+        int failures = 0;
+        for (uint32_t p = 0; p < processes; ++p) {
+            options.shard_index = p;
+            options.shard_count = processes;
+            if (run(options) != 0) ++failures;
+        }
+        return failures == 0 ? 0 : 1;
+#endif
     }
 
     if (cmd == "inspect" && argc >= 3) {

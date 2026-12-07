@@ -598,6 +598,302 @@ void TestBindingsPlanEmpty() {
     SX_REQUIRE(!with_rtv.needs_view_heap);
 }
 
+// --- 7. Extended console slots, rectangle lists and the bottom of the pipe ---
+
+void TestSampleMaskOverride() {
+    // The mask the console's own default holds is already what a one-sample
+    // state covers, so nothing is bound.
+    SampleMaskRequest full;
+    full.mask = kFullSampleMask;
+    full.sample_count = 1;
+    SampleMaskPlan plan = PlanSampleMaskOverride(full);
+    SX_REQUIRE(plan.action == SampleMaskAction::Keep);
+    SX_REQUIRE(plan.mask == 1u);
+    SX_REQUIRE(plan.diagnostic.empty());
+
+    // A mask that clears one of four samples is carried by a variant.
+    SampleMaskRequest odd;
+    odd.mask = 0x5u;
+    odd.sample_count = 4;
+    plan = PlanSampleMaskOverride(odd);
+    SX_REQUIRE(plan.action == SampleMaskAction::BindVariant);
+    SX_REQUIRE(plan.mask == 0x5u);
+    SX_REQUIRE(!plan.bits_dropped);
+
+    // Bits above the target's sample count name samples it does not have.
+    SampleMaskRequest wide;
+    wide.mask = 0xFFFFFFFFu;
+    wide.sample_count = 4;
+    plan = PlanSampleMaskOverride(wide);
+    SX_REQUIRE(plan.mask == 0xFu);
+    SX_REQUIRE(plan.bits_dropped);
+    // Every bit the target has is set, so there is still nothing to bind.
+    SX_REQUIRE(plan.action == SampleMaskAction::Keep);
+
+    // Thirty-two samples is the whole word and is covered without a shift.
+    SampleMaskRequest last_sample;
+    last_sample.mask = 0x80000000u;
+    last_sample.sample_count = 32;
+    plan = PlanSampleMaskOverride(last_sample);
+    SX_REQUIRE(plan.mask == 0x80000000u);
+    SX_REQUIRE(plan.action == SampleMaskAction::BindVariant);
+
+    // A state with no pixel shader has no mask to override.
+    SampleMaskRequest no_ps;
+    no_ps.mask = 0u;
+    no_ps.sample_count = 4;
+    no_ps.pixel_shader_present = false;
+    plan = PlanSampleMaskOverride(no_ps);
+    SX_REQUIRE(plan.action == SampleMaskAction::Drop);
+    SX_REQUIRE(plan.diagnostic.find("no pixel shader") != std::string::npos);
+
+    // A sample count outside one to thirty-two is not a state the host made.
+    SampleMaskRequest no_samples;
+    no_samples.sample_count = 0;
+    plan = PlanSampleMaskOverride(no_samples);
+    SX_REQUIRE(plan.action == SampleMaskAction::Drop);
+    SampleMaskRequest too_many;
+    too_many.sample_count = kMaxRasterizerSamples + 1;
+    SX_REQUIRE(PlanSampleMaskOverride(too_many).action == SampleMaskAction::Drop);
+
+    // A mask of zero clears every sample and is a real override.
+    SampleMaskRequest none;
+    none.mask = 0u;
+    none.sample_count = 2;
+    plan = PlanSampleMaskOverride(none);
+    SX_REQUIRE(plan.action == SampleMaskAction::BindVariant);
+    SX_REQUIRE(plan.mask == 0u);
+}
+
+void TestDerivedPipelineState() {
+    DerivedPipelineRequest request;
+    // No base at all.
+    DerivedPipelinePlan plan = PlanDerivedPipelineState(request);
+    SX_REQUIRE(plan.action == DerivedPipelineAction::Refuse);
+    SX_REQUIRE(plan.diagnostic.find("without the base") != std::string::npos);
+
+    // A base and nothing overridden but the console hint: the base is handed
+    // back and the hint is noted rather than acted on.
+    request.has_base = true;
+    request.requests_depth_acceleration = true;
+    plan = PlanDerivedPipelineState(request);
+    SX_REQUIRE(plan.action == DerivedPipelineAction::ReuseBase);
+    SX_REQUIRE(plan.depth_acceleration_ignored);
+
+    // An override needs the description the base was built from.
+    request.overridden_states = 2;
+    plan = PlanDerivedPipelineState(request);
+    SX_REQUIRE(plan.action == DerivedPipelineAction::Refuse);
+    SX_REQUIRE(plan.diagnostic.find("description was not kept") != std::string::npos);
+
+    request.base_description_kept = true;
+    plan = PlanDerivedPipelineState(request);
+    SX_REQUIRE(plan.action == DerivedPipelineAction::RebuildFromBase);
+    SX_REQUIRE(plan.diagnostic.empty());
+    SX_REQUIRE(plan.depth_acceleration_ignored);
+
+    // Without the hint there is nothing to note.
+    request.requests_depth_acceleration = false;
+    SX_REQUIRE(!PlanDerivedPipelineState(request).depth_acceleration_ignored);
+}
+
+void TestUploadMemoryPlanning() {
+    UploadMemoryRequest request;
+    request.bytes = 64;
+    UploadMemoryPlan plan = PlanUploadMemory(request);
+    SX_REQUIRE(plan.ok);
+    SX_REQUIRE(!plan.reuse_slice);
+    // The console's own alignment is raised to the host's placement alignment.
+    SX_REQUIRE(plan.alignment == kUploadMemoryAlignment);
+    SX_REQUIRE(plan.size == kUploadMemoryAlignment);
+
+    // A slice with room is reused and no heap is made.
+    request.has_slice = true;
+    request.remaining_bytes = kUploadMemoryAlignment;
+    plan = PlanUploadMemory(request);
+    SX_REQUIRE(plan.ok);
+    SX_REQUIRE(plan.reuse_slice);
+    SX_REQUIRE(plan.size == 0u);
+
+    // The last byte of the slice is what decides it, not the count of bytes.
+    request.remaining_bytes = kUploadMemoryAlignment - 1u;
+    plan = PlanUploadMemory(request);
+    SX_REQUIRE(plan.ok);
+    SX_REQUIRE(!plan.reuse_slice);
+
+    // A wider title alignment is kept and the size is rounded to it.
+    request = UploadMemoryRequest{};
+    request.bytes = 1000;
+    request.alignment = 1024;
+    plan = PlanUploadMemory(request);
+    SX_REQUIRE(plan.ok);
+    SX_REQUIRE(plan.alignment == 1024u);
+    SX_REQUIRE(plan.size == 1024u);
+
+    // What the host cannot be asked for is refused.
+    SX_REQUIRE(!PlanUploadMemory(UploadMemoryRequest{}).ok);
+    UploadMemoryRequest bad_alignment;
+    bad_alignment.bytes = 16;
+    bad_alignment.alignment = 48;
+    plan = PlanUploadMemory(bad_alignment);
+    SX_REQUIRE(!plan.ok);
+    SX_REQUIRE(plan.diagnostic.find("power of two") != std::string::npos);
+}
+
+void TestRectListDraws() {
+    RectListDraw draw;
+    draw.topology = ConsolePrimitiveTopology::TriangleList;
+    draw.vertex_count = 7;
+    RectListPlan plan = PlanRectListDraw(draw);
+    SX_REQUIRE(plan.action == RectListAction::Forward);
+    SX_REQUIRE(plan.host_topology == HostTopology::TriangleList);
+
+    // Sixteen vertices are four rectangles, and the host assembles them from the
+    // same vertices as strips.
+    draw.topology = ConsolePrimitiveTopology::RectangleList;
+    draw.vertex_count = 16;
+    plan = PlanRectListDraw(draw);
+    SX_REQUIRE(plan.action == RectListAction::SubstituteStrip);
+    SX_REQUIRE(plan.host_topology == HostTopology::TriangleStrip);
+    SX_REQUIRE(plan.diagnostic.empty());
+
+    // A quad list is the same four vertices per primitive.
+    draw.topology = ConsolePrimitiveTopology::QuadList;
+    SX_REQUIRE(PlanRectListDraw(draw).action == RectListAction::SubstituteStrip);
+
+    // Part of a rectangle is not a rectangle.
+    draw.vertex_count = 6;
+    plan = PlanRectListDraw(draw);
+    SX_REQUIRE(plan.action == RectListAction::Refuse);
+    SX_REQUIRE(plan.diagnostic.find("part of a rectangle") != std::string::npos);
+
+    // No rectangles at all.
+    draw.vertex_count = 0;
+    SX_REQUIRE(PlanRectListDraw(draw).action == RectListAction::Refuse);
+
+    // A draw of no instances records nothing and is not a defect.
+    draw.vertex_count = 8;
+    draw.instance_count = 0;
+    plan = PlanRectListDraw(draw);
+    SX_REQUIRE(plan.action == RectListAction::Forward);
+
+    // A state whose own geometry shader owns the primitive cannot take a strip.
+    draw.instance_count = 1;
+    draw.pipeline_has_geometry_shader = true;
+    plan = PlanRectListDraw(draw);
+    SX_REQUIRE(plan.action == RectListAction::Refuse);
+    SX_REQUIRE(plan.diagnostic.find("geometry shader") != std::string::npos);
+}
+
+void TestBottomOfPipeWritesAndWaits() {
+    BottomOfPipeFences fences;
+    BottomOfPipeCommand write;
+    write.op = BottomOfPipeOp::Write64;
+    write.address = 0x1000u;
+    write.value = 0x1122334455667788ull;
+
+    // A write nobody armed is the ordinary case: it is applied after the
+    // submission.
+    BottomOfPipePlan plan = PlanBottomOfPipe({write}, fences);
+    SX_REQUIRE(plan.ok());
+    SX_REQUIRE(plan.writes.size() == 1);
+    SX_REQUIRE(plan.waits.empty());
+
+    // The same value waited for before anything armed it can never complete.
+    BottomOfPipeCommand wait = write;
+    wait.op = BottomOfPipeOp::Wait64;
+    plan = PlanBottomOfPipe({wait}, fences);
+    SX_REQUIRE(!plan.ok());
+    SX_REQUIRE(plan.refused == 1);
+    SX_REQUIRE(plan.notes[0].find("never complete") != std::string::npos);
+
+    // Once the write is queued behind a fence, the wait is honoured and is
+    // ordered before the submission.
+    BottomOfPipeFence armed;
+    armed.id = 7;
+    armed.value = 3;
+    fences.Arm(write.address, write.value, armed);
+    BottomOfPipeFence looked_up;
+    SX_REQUIRE(fences.Lookup(write.address, write.value, &looked_up));
+    SX_REQUIRE(looked_up.id == 7u);
+    SX_REQUIRE(looked_up.value == 3u);
+    plan = PlanBottomOfPipe({wait}, fences);
+    SX_REQUIRE(plan.ok());
+    SX_REQUIRE(plan.waits.size() == 1);
+    SX_REQUIRE(plan.writes.empty());
+
+    // A wait for another value on the same address is another value.
+    BottomOfPipeCommand other_value = wait;
+    other_value.value += 1;
+    SX_REQUIRE(!PlanBottomOfPipe({other_value}, fences).ok());
+
+    // Order is kept: writes are applied in the order they were recorded and
+    // waits are ordered in theirs.
+    BottomOfPipeCommand second = write;
+    second.address = 0x2000u;
+    plan = PlanBottomOfPipe({write, second}, fences);
+    SX_REQUIRE(plan.writes.size() == 2);
+    SX_REQUIRE(plan.writes[0].address == 0x1000u);
+    SX_REQUIRE(plan.writes[1].address == 0x2000u);
+
+    // A 32-bit write of a wider value keeps its low word and says so.
+    BottomOfPipeCommand wide = write;
+    wide.op = BottomOfPipeOp::Write32;
+    plan = PlanBottomOfPipe({wide}, fences);
+    SX_REQUIRE(plan.ok());
+    SX_REQUIRE(plan.truncated == 1);
+    SX_REQUIRE(plan.writes[0].value == 0x55667788ull);
+
+    // A timestamp is a write of the GPU clock and is counted apart.
+    BottomOfPipeCommand timestamp = write;
+    timestamp.op = BottomOfPipeOp::Timestamp;
+    plan = PlanBottomOfPipe({timestamp}, fences);
+    SX_REQUIRE(plan.ok());
+    SX_REQUIRE(plan.timestamps == 1);
+    SX_REQUIRE(plan.writes.size() == 1);
+
+    // The two addresses the host cannot touch are refused rather than guessed.
+    BottomOfPipeCommand unresolved = write;
+    unresolved.address_resolves = false;
+    plan = PlanBottomOfPipe({unresolved}, fences);
+    SX_REQUIRE(!plan.ok());
+    SX_REQUIRE(plan.notes[0].find("does not own") != std::string::npos);
+    BottomOfPipeCommand no_address = write;
+    no_address.address = 0;
+    SX_REQUIRE(!PlanBottomOfPipe({no_address}, fences).ok());
+
+    // Nothing recorded is a plan that does nothing.
+    plan = PlanBottomOfPipe({}, fences);
+    SX_REQUIRE(plan.ok());
+    SX_REQUIRE(plan.writes.empty() && plan.waits.empty());
+}
+
+void TestExtendedSlotNames() {
+    for (const SampleMaskAction action : {SampleMaskAction::Keep, SampleMaskAction::BindVariant,
+                                         SampleMaskAction::Drop}) {
+        SX_REQUIRE(SampleMaskActionName(action) != "Unknown");
+    }
+    for (const DerivedPipelineAction action : {DerivedPipelineAction::ReuseBase,
+                                              DerivedPipelineAction::RebuildFromBase,
+                                              DerivedPipelineAction::Refuse}) {
+        SX_REQUIRE(DerivedPipelineActionName(action) != "Unknown");
+    }
+    for (const RectListAction action :
+         {RectListAction::Forward, RectListAction::SubstituteStrip, RectListAction::Refuse}) {
+        SX_REQUIRE(RectListActionName(action) != "Unknown");
+    }
+    for (const ConsolePrimitiveTopology topology : {ConsolePrimitiveTopology::TriangleList,
+                                                    ConsolePrimitiveTopology::RectangleList,
+                                                    ConsolePrimitiveTopology::QuadList}) {
+        SX_REQUIRE(ConsolePrimitiveTopologyName(topology) != "Unknown");
+    }
+    for (const BottomOfPipeOp op : {BottomOfPipeOp::Write32, BottomOfPipeOp::Write64,
+                                    BottomOfPipeOp::Wait32, BottomOfPipeOp::Wait64,
+                                    BottomOfPipeOp::Timestamp}) {
+        SX_REQUIRE(BottomOfPipeOpName(op) != "Unknown");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -624,6 +920,12 @@ int main() {
     TestShaderIntegrationAcceptsV1Output();
     TestShaderIntegrationRefusesWhatD3D12WouldRefuse();
     TestBindingsPlanEmpty();
+    TestSampleMaskOverride();
+    TestDerivedPipelineState();
+    TestUploadMemoryPlanning();
+    TestRectListDraws();
+    TestBottomOfPipeWritesAndWaits();
+    TestExtendedSlotNames();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;

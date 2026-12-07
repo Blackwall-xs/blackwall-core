@@ -842,4 +842,258 @@ BindingLayout PlanBindings(const std::vector<DescriptorKind>& bindings) {
     return layout;
 }
 
+// ---------------------------------------------------------------------------
+// 7. Extended console slots, rectangle lists and the bottom of the pipe
+// ---------------------------------------------------------------------------
+
+std::string_view SampleMaskActionName(SampleMaskAction action) {
+    switch (action) {
+        case SampleMaskAction::Keep: return "Keep";
+        case SampleMaskAction::BindVariant: return "BindVariant";
+        case SampleMaskAction::Drop: return "Drop";
+    }
+    return "Unknown";
+}
+
+SampleMaskPlan PlanSampleMaskOverride(const SampleMaskRequest& request) {
+    SampleMaskPlan plan;
+    // A target has one to 32 samples, and a count outside that is a state the
+    // host would have refused, so the mask names bits that cannot exist.
+    if (request.sample_count == 0 || request.sample_count > kMaxRasterizerSamples) {
+        plan.action = SampleMaskAction::Drop;
+        plan.diagnostic = "a sample mask for a sample count of " +
+                          std::to_string(request.sample_count) + " cannot be bound";
+        return plan;
+    }
+    const std::uint32_t covered =
+        request.sample_count == kMaxRasterizerSamples
+            ? kFullSampleMask
+            : ((1u << request.sample_count) - 1u);
+    plan.mask = request.mask & covered;
+    // A bit for a sample the target does not have is not a sample the draw can
+    // cover, so it is dropped rather than carried to a state that has no field
+    // for it. The plan says so once, because the title asked for it.
+    if (plan.mask != request.mask) {
+        plan.bits_dropped = true;
+        plan.diagnostic = "the sample mask named samples this target does not have";
+    }
+    if (!request.pixel_shader_present) {
+        plan.action = SampleMaskAction::Drop;
+        plan.diagnostic = "a state with no pixel shader carries no mask to override";
+        return plan;
+    }
+    if (plan.mask == covered) {
+        // The state the draw runs under already covers every sample it has, so
+        // there is nothing to bind and the draw keeps its own mask.
+        plan.action = SampleMaskAction::Keep;
+        plan.diagnostic.clear();
+        return plan;
+    }
+    plan.action = SampleMaskAction::BindVariant;
+    return plan;
+}
+
+std::string_view DerivedPipelineActionName(DerivedPipelineAction action) {
+    switch (action) {
+        case DerivedPipelineAction::ReuseBase: return "ReuseBase";
+        case DerivedPipelineAction::RebuildFromBase: return "RebuildFromBase";
+        case DerivedPipelineAction::Refuse: return "Refuse";
+    }
+    return "Unknown";
+}
+
+DerivedPipelinePlan PlanDerivedPipelineState(const DerivedPipelineRequest& request) {
+    DerivedPipelinePlan plan;
+    // The hint is not part of any PC pipeline state, so it is noted whatever the
+    // rest of the call does. A title that asks for it still gets a state.
+    plan.depth_acceleration_ignored = request.requests_depth_acceleration;
+    if (!request.has_base) {
+        plan.action = DerivedPipelineAction::Refuse;
+        plan.diagnostic = "a derived state without the base it derives from";
+        return plan;
+    }
+    if (request.overridden_states == 0) {
+        // Nothing but the hint differs: the base object is the state the title
+        // asked for, and handing it back keeps the two from splitting.
+        plan.action = DerivedPipelineAction::ReuseBase;
+        return plan;
+    }
+    if (!request.base_description_kept) {
+        plan.action = DerivedPipelineAction::Refuse;
+        plan.diagnostic =
+            "the base state's description was not kept, so there is nothing to rebuild it from";
+        return plan;
+    }
+    plan.action = DerivedPipelineAction::RebuildFromBase;
+    return plan;
+}
+
+UploadMemoryPlan PlanUploadMemory(const UploadMemoryRequest& request) {
+    UploadMemoryPlan plan;
+    if (request.bytes == 0) {
+        plan.diagnostic = "an upload of no bytes has no slice to hand out";
+        return plan;
+    }
+    std::uint64_t alignment = request.alignment != 0 ? request.alignment : kUploadMemoryAlignment;
+    if ((alignment & (alignment - 1)) != 0) {
+        plan.diagnostic = "an upload alignment of " + std::to_string(alignment) +
+                          " is not a power of two";
+        return plan;
+    }
+    // The console's ring alignment is below the host's placement alignment, and
+    // a slice the host would refuse to place is not a slice.
+    if (alignment < kUploadMemoryAlignment) alignment = kUploadMemoryAlignment;
+    plan.alignment = alignment;
+    const std::uint64_t rounded = (request.bytes + alignment - 1) / alignment * alignment;
+    if (rounded < request.bytes) {
+        plan.diagnostic = "the aligned size of the request does not fit in 64 bits";
+        return plan;
+    }
+    if (request.has_slice && rounded <= request.remaining_bytes) {
+        plan.ok = true;
+        plan.reuse_slice = true;
+        return plan;
+    }
+    plan.ok = true;
+    plan.size = rounded;
+    return plan;
+}
+
+std::string_view ConsolePrimitiveTopologyName(ConsolePrimitiveTopology topology) {
+    switch (topology) {
+        case ConsolePrimitiveTopology::TriangleList: return "TriangleList";
+        case ConsolePrimitiveTopology::RectangleList: return "RectangleList";
+        case ConsolePrimitiveTopology::QuadList: return "QuadList";
+    }
+    return "Unknown";
+}
+
+std::string_view RectListActionName(RectListAction action) {
+    switch (action) {
+        case RectListAction::Forward: return "Forward";
+        case RectListAction::SubstituteStrip: return "SubstituteStrip";
+        case RectListAction::Refuse: return "Refuse";
+    }
+    return "Unknown";
+}
+
+RectListPlan PlanRectListDraw(const RectListDraw& draw) {
+    RectListPlan plan;
+    if (draw.topology == ConsolePrimitiveTopology::TriangleList) {
+        plan.action = RectListAction::Forward;
+        return plan;
+    }
+    // A rectangle list and a quad list both name four vertices for one closed
+    // quad. The host assembles the same coverage from those four vertices as a
+    // triangle strip - the two triangles the strip builds are the two triangles
+    // of the quad - so the draw is issued with that topology and no vertex is
+    // read twice, no shader is added and no vertex is renumbered.
+    plan.host_topology = HostTopology::TriangleStrip;
+    if (draw.instance_count == 0) {
+        // A draw of no instances assembles nothing, so there is nothing to
+        // substitute and nothing to refuse.
+        plan.action = RectListAction::Forward;
+        plan.host_topology = HostTopology::TriangleList;
+        return plan;
+    }
+    if (draw.vertex_count == 0) {
+        plan.action = RectListAction::Refuse;
+        plan.diagnostic = "a rectangle list of no rectangles";
+        return plan;
+    }
+    if ((draw.vertex_count % 4) != 0) {
+        plan.action = RectListAction::Refuse;
+        plan.diagnostic = "a rectangle list of " + std::to_string(draw.vertex_count) +
+                          " vertices names part of a rectangle";
+        return plan;
+    }
+    if (draw.pipeline_has_geometry_shader) {
+        // The shader the pipeline brings takes the primitive apart under its own
+        // rule, and a strip hands it a different primitive than the rectangle it
+        // was written for. Emitting something it does not expect is worse than
+        // dropping the draw, so the draw is refused and counted.
+        plan.action = RectListAction::Refuse;
+        plan.diagnostic =
+            "the state's own geometry shader owns the primitive, so the rectangle list is dropped";
+        return plan;
+    }
+    plan.action = RectListAction::SubstituteStrip;
+    return plan;
+}
+
+std::string_view BottomOfPipeOpName(BottomOfPipeOp op) {
+    switch (op) {
+        case BottomOfPipeOp::Write32: return "Write32";
+        case BottomOfPipeOp::Write64: return "Write64";
+        case BottomOfPipeOp::Wait32: return "Wait32";
+        case BottomOfPipeOp::Wait64: return "Wait64";
+        case BottomOfPipeOp::Timestamp: return "Timestamp";
+    }
+    return "Unknown";
+}
+
+void BottomOfPipeFences::Arm(std::uint64_t address, std::uint64_t value, BottomOfPipeFence fence) {
+    armed_[address][value] = fence;
+}
+
+bool BottomOfPipeFences::Lookup(std::uint64_t address,
+                                std::uint64_t value,
+                                BottomOfPipeFence* fence) const {
+    const auto address_it = armed_.find(address);
+    if (address_it == armed_.end()) return false;
+    const auto value_it = address_it->second.find(value);
+    if (value_it == address_it->second.end()) return false;
+    if (fence) *fence = value_it->second;
+    return true;
+}
+
+BottomOfPipePlan PlanBottomOfPipe(const std::vector<BottomOfPipeCommand>& commands,
+                                  const BottomOfPipeFences& fences) {
+    BottomOfPipePlan plan;
+    for (const BottomOfPipeCommand& command : commands) {
+        const bool is_wait = command.op == BottomOfPipeOp::Wait32 || command.op == BottomOfPipeOp::Wait64;
+        if (command.address == 0) {
+            plan.refused += 1;
+            plan.notes.push_back(std::string(BottomOfPipeOpName(command.op)) +
+                                 " on no address is dropped");
+            continue;
+        }
+        if (!command.address_resolves) {
+            // The host can only write or wait on memory it owns, and a guess at
+            // what an unknown address names would corrupt it.
+            plan.refused += 1;
+            plan.notes.push_back(std::string(BottomOfPipeOpName(command.op)) +
+                                 " on an address the runner does not own is dropped");
+            continue;
+        }
+        if (is_wait) {
+            BottomOfPipeFence fence;
+            if (!fences.Lookup(command.address, command.value, &fence)) {
+                plan.refused += 1;
+                plan.notes.push_back(std::string(BottomOfPipeOpName(command.op)) +
+                                     " on a value no write armed would never complete, and is dropped");
+                continue;
+            }
+            plan.waits.push_back(command);
+            continue;
+        }
+        if (command.op == BottomOfPipeOp::Timestamp) {
+            plan.timestamps += 1;
+            plan.writes.push_back(command);
+            continue;
+        }
+        if (command.op == BottomOfPipeOp::Write32 && (command.value >> 32) != 0) {
+            // A 32-bit write of a wider value keeps its low word, which is what
+            // the console's copy does with the bytes it is given.
+            plan.truncated += 1;
+            BottomOfPipeCommand truncated = command;
+            truncated.value &= 0xFFFFFFFFull;
+            plan.writes.push_back(truncated);
+            continue;
+        }
+        plan.writes.push_back(command);
+    }
+    return plan;
+}
+
 }  // namespace blackwall::gpu::d3d12x
