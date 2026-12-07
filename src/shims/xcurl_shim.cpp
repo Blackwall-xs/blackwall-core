@@ -17,6 +17,14 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winhttp.h>
+#endif
+
 namespace {
 
 struct XCurlEasyHandle {
@@ -64,6 +72,165 @@ void DetachLocked(XCurlMultiHandle& m, CURL* curl) {
                  m.done.end());
 }
 
+bool IsHostSocketsEnabled() {
+#if defined(_WIN32)
+    char* val = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&val, &len, "BLACKWALL_NET_HOST_SOCKETS") == 0 && val) {
+        const bool enabled = (std::strcmp(val, "1") == 0);
+        std::free(val);
+        return enabled;
+    }
+    return false;
+#else
+    const char* val = std::getenv("BLACKWALL_NET_HOST_SOCKETS");
+    return val && std::strcmp(val, "1") == 0;
+#endif
+}
+
+#if defined(_WIN32)
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+CURLcode PerformWinHttpEasy(XCurlEasyHandle& h, std::vector<uint8_t>& body) {
+    body.clear();
+    h.response_code = 0;
+    h.content_type.clear();
+
+    const std::wstring wurl = Utf8ToWide(h.url);
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.dwSchemeLength = static_cast<DWORD>(-1);
+    uc.dwHostNameLength = static_cast<DWORD>(-1);
+    uc.dwUrlPathLength = static_cast<DWORD>(-1);
+    uc.dwExtraInfoLength = static_cast<DWORD>(-1);
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+        return CURLE_URL_MALFORMAT;
+    }
+
+    const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+    const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring path = (uc.dwUrlPathLength > 0)
+        ? std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength)
+        : L"/";
+    if (uc.dwExtraInfoLength > 0) {
+        path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    }
+
+    const std::wstring ua = h.user_agent.empty() ? L"Blackwall-XCurl/1.0" : Utf8ToWide(h.user_agent);
+    HINTERNET hSession = WinHttpOpen(
+        ua.c_str(),
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0);
+    if (!hSession) return CURLE_COULDNT_CONNECT;
+
+    const int timeout_ms = static_cast<int>(h.timeout_sec * 1000);
+    WinHttpSetTimeouts(hSession, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        return CURLE_COULDNT_CONNECT;
+    }
+
+    const std::wstring wmethod = Utf8ToWide(h.method);
+    HINTERNET hRequest = WinHttpOpenRequest(
+        hConnect,
+        wmethod.c_str(),
+        path.c_str(),
+        nullptr,
+        WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        is_https ? WINHTTP_FLAG_SECURE : 0);
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return CURLE_COULDNT_CONNECT;
+    }
+
+    const LPVOID post_ptr = h.post_data.empty() ? WINHTTP_NO_REQUEST_DATA : h.post_data.data();
+    const DWORD post_len = static_cast<DWORD>(h.post_data.size());
+    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, post_ptr, post_len, post_len, 0) ||
+        !WinHttpReceiveResponse(hRequest, nullptr)) {
+        const DWORD err = GetLastError();
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return (err == ERROR_WINHTTP_TIMEOUT) ? CURLE_OPERATION_TIMEDOUT : CURLE_COULDNT_CONNECT;
+    }
+
+    DWORD status = 0;
+    DWORD status_sz = sizeof(status);
+    if (WinHttpQueryHeaders(
+            hRequest,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &status,
+            &status_sz,
+            WINHTTP_NO_HEADER_INDEX)) {
+        h.response_code = static_cast<int64_t>(status);
+    }
+
+    DWORD ct_sz = 0;
+    WinHttpQueryHeaders(
+        hRequest,
+        WINHTTP_QUERY_CONTENT_TYPE,
+        WINHTTP_HEADER_NAME_BY_INDEX,
+        nullptr,
+        &ct_sz,
+        WINHTTP_NO_HEADER_INDEX);
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && ct_sz > 0) {
+        std::wstring ct_buf(ct_sz / sizeof(wchar_t), L'\0');
+        if (WinHttpQueryHeaders(
+                hRequest,
+                WINHTTP_QUERY_CONTENT_TYPE,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                ct_buf.data(),
+                &ct_sz,
+                WINHTTP_NO_HEADER_INDEX)) {
+            h.content_type = WideToUtf8(ct_buf);
+            while (!h.content_type.empty() && h.content_type.back() == '\0') {
+                h.content_type.pop_back();
+            }
+        }
+    }
+
+    DWORD avail = 0;
+    while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+        const size_t old_sz = body.size();
+        body.resize(old_sz + avail);
+        DWORD read_bytes = 0;
+        if (!WinHttpReadData(hRequest, body.data() + old_sz, avail, &read_bytes)) {
+            body.resize(old_sz);
+            break;
+        }
+        body.resize(old_sz + read_bytes);
+    }
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return CURLE_OK;
+}
+#endif
+
 }  // namespace
 
 extern "C" {
@@ -88,6 +255,17 @@ CURL* curl_easy_init(void) {
     auto h = std::make_unique<XCurlEasyHandle>();
     void* raw = h.get();
     g_handles[raw] = std::move(h);
+    return raw;
+}
+
+CURL* curl_easy_duphandle(CURL* curl) {
+    if (!curl) return nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_handles.find(curl);
+    if (it == g_handles.end()) return nullptr;
+    auto dup = std::make_unique<XCurlEasyHandle>(*it->second);
+    void* raw = dup.get();
+    g_handles[raw] = std::move(dup);
     return raw;
 }
 
@@ -202,10 +380,20 @@ CURLcode curl_easy_perform(CURL* curl) {
             }
         }
         if (!matched) {
-            h.response_code = 503;
-            h.content_type = "application/json";
-            const std::string fallback = "{\"status\":\"offline\",\"emulator\":\"Blackwall-XCurl\"}";
-            body.assign(fallback.begin(), fallback.end());
+#if defined(_WIN32)
+            if (IsHostSocketsEnabled()) {
+                const CURLcode rc = PerformWinHttpEasy(h, body);
+                if (rc != CURLE_OK) {
+                    return rc;
+                }
+            } else
+#endif
+            {
+                h.response_code = 503;
+                h.content_type = "application/json";
+                const std::string fallback = "{\"status\":\"offline\",\"emulator\":\"Blackwall-XCurl\"}";
+                body.assign(fallback.begin(), fallback.end());
+            }
         }
         h.downloaded_bytes = static_cast<int64_t>(body.size());
         cb = h.write_cb;
@@ -396,6 +584,22 @@ CURLMcode curl_multi_poll(
             return it == g_multis.end() || !it->second->pending.empty();
         });
     }
+    return CURLM_OK;
+}
+
+CURLMcode curl_multi_wait(
+    CURLM* multi,
+    struct curl_waitfd* extra_fds,
+    unsigned int extra_nfds,
+    int timeout_ms,
+    int* numfds) {
+    return curl_multi_poll(multi, extra_fds, extra_nfds, timeout_ms, numfds);
+}
+
+CURLMcode curl_multi_setopt(CURLM* multi, int32_t option, ...) {
+    (void)option;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_multis.find(multi) == g_multis.end()) return CURLM_BAD_HANDLE;
     return CURLM_OK;
 }
 

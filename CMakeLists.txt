@@ -255,12 +255,12 @@ target_compile_definitions(amd_fidelityfx_loader_xbox PRIVATE BLACKWALL_BUILDING
 
 add_library(libHttpClient_GDK SHARED src/shims/libhttpclient_shim.cpp)
 set_target_properties(libHttpClient_GDK PROPERTIES PREFIX "" OUTPUT_NAME "libHttpClient.GDK")
-target_link_libraries(libHttpClient_GDK PRIVATE blackwall_core xgameruntime)
+target_link_libraries(libHttpClient_GDK PRIVATE blackwall_core xgameruntime $<$<PLATFORM_ID:Windows>:winhttp>)
 target_compile_definitions(libHttpClient_GDK PRIVATE BLACKWALL_BUILDING_LIBHTTPCLIENT=1)
 
 add_library(XCurl SHARED src/shims/xcurl_shim.cpp)
 set_target_properties(XCurl PROPERTIES PREFIX "" OUTPUT_NAME "XCurl")
-target_link_libraries(XCurl PRIVATE blackwall_core)
+target_link_libraries(XCurl PRIVATE blackwall_core $<$<PLATFORM_ID:Windows>:winhttp>)
 target_compile_definitions(XCurl PRIVATE BLACKWALL_BUILDING_XCURL=1)
 
 # ---------------------------------------------------------------------------
@@ -699,6 +699,7 @@ target_link_libraries(test_middleware_net PRIVATE
     libHttpClient_GDK
     XCurl
     xgameruntime
+    $<$<PLATFORM_ID:Windows>:ws2_32>
 )
 
 blackwall_add_test(test_bench_frame_time tests/test_bench_frame_time.cpp)
