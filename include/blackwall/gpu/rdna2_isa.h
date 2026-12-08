@@ -345,6 +345,58 @@ double DivFmasF64(double a, double b, double c, bool undo_scale);
 float DivFixupF32(float quotient, float denominator, float numerator);
 double DivFixupF64(double quotient, double denominator, double numerator);
 
+// --- Stage N10: the software `_f64` forms -----------------------------------
+//
+// DXIL's unary maths is declared for half and float only, so the `_f64`
+// rounding, root, classify and `ldexp` forms are lowered in software over their
+// IEEE-754 bits.  These are those rules over plain integers, so they can be
+// checked against hand-computed answers; `src/gpu/rdna2_lifter.cpp` is the same
+// arithmetic over DXIL values, so the two have to be changed together.
+
+// The class a `v_cmp_class_f64` mask bit asks about, numbered the way the ISA
+// numbers the mask: bit 0 names sNaN and bit 9 names +inf.  The f32 form shares
+// the same ten-bit order.
+enum class FpClass : uint8_t {
+    kSnan = 0,
+    kQnan = 1,
+    kNegInf = 2,
+    kNegNormal = 3,
+    kNegDenormal = 4,
+    kNegZero = 5,
+    kPosZero = 6,
+    kPosDenormal = 7,
+    kPosNormal = 8,
+    kPosInf = 9,
+};
+
+// The mask bit `cls` names: one shifted by its ISA position, so sNaN is 0x001
+// and +inf is 0x200.
+uint32_t FpClassBit(FpClass cls);
+
+// The class the IEEE-754 double bit pattern `bits` falls in.  A NaN is sNaN or
+// qNaN by the quiet bit of its mantissa (bit 51), not by its sign: the two NaN
+// classes are not the two signs.
+FpClass FpClassOfF64(uint64_t bits);
+
+// The reference rule for `v_cmp_class_f64`/`v_cmpx_class_f64`: whether the class
+// mask `mask` names the class of `bits`.  A zero mask matches nothing.
+bool ClassMaskMatchesF64(uint64_t bits, uint32_t mask);
+
+// `v_ldexp_f64`: the double `bits` scaled by 2^exponent.  An operand whose
+// exponent field is 0 (a zero or a denormal) or 0x7FF (an infinity or a NaN)
+// comes back as it stands, and a scale that runs off the format's range answers
+// the infinity or the zero it overflows or underflows to.  A denormal result is
+// flushed to zero, which is the approximation the lowering names.
+uint64_t LdexpF64(uint64_t bits, int32_t exponent);
+
+// `v_sqrt_f64` and `v_rsq_f64`: one Newton-Raphson step from the f32 seed, run
+// after the operand is renormalized into single precision's range and the
+// result scaled back, so a magnitude f32 cannot hold is still answered.  One
+// step from a 24-bit seed leaves about 24 ulp of a double, not a correctly
+// rounded result.
+uint64_t SqrtF64Bits(uint64_t bits);
+uint64_t RsqF64Bits(uint64_t bits);
+
 // The `_d16` forms: a 16-bit access that writes one half of a dword and keeps
 // the half it does not write.  `high` is the `_d16_hi` suffix.
 uint32_t D16MergeHalf(uint32_t old_dword, uint32_t value, bool high);

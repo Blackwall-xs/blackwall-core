@@ -25,6 +25,7 @@
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
+#include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_waterfall.h"
 
 namespace blackwall::rdna2 {
@@ -1709,13 +1710,40 @@ Status LiftRdna2ToDxil(
     // A narrow raw store: the mask names exactly the components the store has,
     // and dxil.dll checks the mask against the channels that are defined, so a
     // store of one byte or one short hands over one component per masked byte and
-    // leaves the rest undefined.
+    // leaves the rest undefined.  To be exact we do a read-modify-write: read the
+    // enclosing dword, splice the new bytes into it, and write the whole dword
+    // back so adjacent bytes are preserved.
     auto store_raw_narrow = [&](size_t b, const dxil::V& h, const dxil::V& off,
                                 const dxil::V& val, uint32_t bytes, uint32_t align) {
-        const dxil::V undef = mod.Undef(i32_t);
-        mod.EmitCall(b, ensure_raw_buf_store(),
-                     {mod.I32(140), h, off, undef, val, bytes > 1u ? val : undef, undef, undef,
-                      mod.I8(static_cast<uint8_t>((1u << bytes) - 1u)), mod.I32(align)});
+        // Base dword address (byte address rounded down to a dword).
+        const dxil::V base = mod.EmitBin(b, dxil::Bin::And, off, mod.I32(0xFFFFFFCu));
+        if (bytes >= 4u) {
+            // A full dword names every byte, so there is no field to keep and no
+            // shift to make: the value is the merged dword.  (The field mask of a
+            // four-byte field is 1 << 32, which a dword cannot hold and a shift
+            // by 32 does not mean.)
+            store_raw_dword(b, h, base, val, 0xFu, align);
+            return;
+        }
+        const dxil::V old_dword = load_raw_dwords(b, h, base, 1u)[0];
+        // Byte lane within the dword (0-3) and the bit shift for the field.
+        const dxil::V lane = mod.EmitBin(b, dxil::Bin::And, off, mod.I32(3));
+        const dxil::V shift = mod.EmitBin(b, dxil::Bin::Shl, lane, mod.I32(3));
+        // Mask of the field the store writes: (1 << (bytes*8)) - 1, which for the
+        // widths this path can name (one to three bytes) is a dword constant.
+        const uint32_t field_bits = bytes * 8u;
+        const uint32_t field = (field_bits >= 32u) ? UINT32_MAX : ((1u << field_bits) - 1u);
+        const dxil::V field_mask = mod.I32(field);
+        const dxil::V keep_mask = mod.EmitBin(
+            b, dxil::Bin::Xor, mod.I32(UINT32_MAX),
+            mod.EmitBin(b, dxil::Bin::Shl, field_mask, shift));
+        const dxil::V new_field = mod.EmitBin(b, dxil::Bin::And, val, field_mask);
+        const dxil::V new_field_shifted = mod.EmitBin(b, dxil::Bin::Shl, new_field, shift);
+        const dxil::V merged = mod.EmitBin(
+            b, dxil::Bin::Or,
+            mod.EmitBin(b, dxil::Bin::And, old_dword, keep_mask),
+            new_field_shifted);
+        store_raw_dword(b, h, base, merged, 0xFu, align);
     };
 
     // The byte count of a store's write mask, for the masks a console store
@@ -3137,7 +3165,8 @@ Status LiftRdna2ToDxil(
         }
         // DXIL's unary maths (round, truncate, square and reciprocal root) is
         // declared for half and float only, so the `_f64` versions of those
-        // instructions have no intrinsic to lower onto and stay unimplemented.
+        // instructions have no intrinsic to lower onto and are lowered in
+        // software over IEEE-754 bits instead.
         if (name == "v_cvt_f32_f64" || name == "v_cvt_i32_f64" || name == "v_cvt_u32_f64") {
             if (v.src.empty()) return false;
             use_doubles = true;
@@ -3154,6 +3183,409 @@ Status LiftRdna2ToDxil(
             }
             return true;
         }
+        if (name == "v_trunc_f64" || name == "v_floor_f64" || name == "v_ceil_f64" ||
+            name == "v_rndne_f64") {
+            if (v.src.empty()) return false;
+            use_doubles = true;
+            use_int64 = true;
+            const dxil::V x = as_f64(read64_bits(inst, v.src[0]));
+            // Truncate toward zero: f64 -> i64 -> f64.  The integer form is kept
+            // as well: it is the value floor, ceil and rndne step away from, and
+            // its low bit is the parity rndne's tie rule asks about.
+            const dxil::V trunc_i = mod.EmitCast(cur, dxil::Cast::FpToSi, x, i64_t);
+            const dxil::V truncated = mod.EmitCast(cur, dxil::Cast::SiToFp, trunc_i, f64_t);
+            dxil::V r = truncated;
+            if (name == "v_floor_f64" || name == "v_ceil_f64" || name == "v_rndne_f64") {
+                const dxil::V zero = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                  mod.IntConst(i64_t, 0), f64_t);
+                const dxil::V is_int = mod.EmitCmp(cur, dxil::pred::kOeq, x, truncated);
+                const dxil::V neg = mod.EmitCmp(cur, dxil::pred::kOlt, x, zero);
+                const dxil::V pos = mod.EmitCmp(cur, dxil::pred::kOgt, x, zero);
+                const dxil::V one = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                 mod.IntConst(i64_t, 0x3FF0000000000000ull), f64_t);
+                if (name == "v_floor_f64") {
+                    // floor(x) = trunc(x) - (x < 0 && x != trunc(x) ? 1 : 0)
+                    const dxil::V adjust = mod.EmitBin(
+                        cur, dxil::Bin::And, neg,
+                        mod.EmitBin(cur, dxil::Bin::Xor, is_int, mod.Bool(true)));
+                    r = mod.EmitSelect(cur, adjust,
+                                       mod.EmitBin(cur, dxil::Bin::Sub, truncated, one), truncated);
+                } else if (name == "v_ceil_f64") {
+                    // ceil(x) = trunc(x) + (x > 0 && x != trunc(x) ? 1 : 0)
+                    const dxil::V adjust = mod.EmitBin(
+                        cur, dxil::Bin::And, pos,
+                        mod.EmitBin(cur, dxil::Bin::Xor, is_int, mod.Bool(true)));
+                    r = mod.EmitSelect(cur, adjust,
+                                       mod.EmitBin(cur, dxil::Bin::Add, truncated, one), truncated);
+                } else {
+                    // rndne(x): round to nearest, a tie going to the even one.
+                    const dxil::V half = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                      mod.IntConst(i64_t, 0x3FE0000000000000ull), f64_t);
+                    const dxil::V frac = mod.EmitBin(cur, dxil::Bin::Sub, x, truncated);
+                    const dxil::V abs_frac = mod.EmitBin(
+                        cur, dxil::Bin::And, as_bits(frac),
+                        mod.IntConst(i64_t, static_cast<int64_t>(0x7FFFFFFFFFFFFFFFull)));
+                    const dxil::V abs_frac_f = mod.EmitCast(cur, dxil::Cast::Bitcast, abs_frac, f64_t);
+                    const dxil::V frac_gt_half = mod.EmitCmp(cur, dxil::pred::kOgt, abs_frac_f, half);
+                    const dxil::V frac_eq_half = mod.EmitCmp(cur, dxil::pred::kOeq, abs_frac_f, half);
+                    // The tie goes up when the integer it moves away from is odd,
+                    // and `trunc_i` is that integer: the truncated double's bit
+                    // pattern is not its parity (-1.0's low bit is zero).
+                    const dxil::V low_bit = mod.EmitBin(
+                        cur, dxil::Bin::And, trunc_i, mod.IntConst(i64_t, 1));
+                    const dxil::V truncated_odd = mod.EmitCmp(cur, dxil::pred::kNe, low_bit,
+                                                              mod.IntConst(i64_t, 0));
+                    const dxil::V round_up =
+                        mod.EmitBin(cur, dxil::Bin::Or, frac_gt_half,
+                                    mod.EmitBin(cur, dxil::Bin::And, frac_eq_half, truncated_odd));
+                    // One step off the grid, away from zero: +1.0 or -1.0.  The
+                    // minus one is the double 0xBFF0000000000000, not the i64 -1
+                    // bitcast, which is a NaN.
+                    const dxil::V minus_one = mod.EmitCast(
+                        cur, dxil::Cast::Bitcast,
+                        mod.IntConst(i64_t, static_cast<int64_t>(0xBFF0000000000000ull)), f64_t);
+                    const dxil::V step = mod.EmitSelect(cur, neg, minus_one, one);
+                    r = mod.EmitSelect(cur, round_up,
+                                       mod.EmitBin(cur, dxil::Bin::Add, truncated, step), truncated);
+                }
+            }
+            write64_bits(inst, as_bits(r));
+            return true;
+        }
+        if (name == "v_sqrt_f64" || name == "v_rcp_f64" || name == "v_rsq_f64") {
+            if (v.src.empty()) return false;
+            use_doubles = true;
+            const dxil::V x = as_f64(read64_bits(inst, v.src[0]));
+            const dxil::V one = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                             mod.IntConst(i64_t, 0x3FF0000000000000ull), f64_t);
+            // A division on doubles is LLVM's `fdiv` in this module's encoding
+            // (the float and integer division share one binary arity).
+            auto fdiv = [&](dxil::V a, dxil::V b) { return mod.EmitBin(cur, dxil::Bin::SDiv, a, b); };
+            auto double_bits = [&](uint64_t bits) -> dxil::V {
+                return mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                    mod.IntConst(i64_t, static_cast<int64_t>(bits)), f64_t);
+            };
+            // The seed comes from the f32 unary the same instruction lowers to on
+            // floats: 24 is the square root, 25 the reciprocal square root.
+            auto seed = [&](uint32_t unary_op, dxil::V operand) -> dxil::V {
+                return mod.EmitCast(
+                    cur, dxil::Cast::FpExt,
+                    mod.EmitCall(cur, ensure_unary_f32(),
+                                 {mod.I32(unary_op),
+                                  mod.EmitCast(cur, dxil::Cast::FpTrunc, operand, f32_t)}),
+                    f64_t);
+            };
+            dxil::V r{};
+            if (name == "v_rcp_f64") {
+                // A reciprocal is an IEEE division, which the module's fdiv is
+                // over the whole double range.
+                r = fdiv(one, x);
+            } else {
+                const dxil::V x_bits = as_bits(x);
+                const dxil::V x_exp = mod.EmitBin(
+                    cur, dxil::Bin::And,
+                    mod.EmitBin(cur, dxil::Bin::LShr, x_bits, mod.IntConst(i64_t, 52)),
+                    mod.IntConst(i64_t, 0x7FF));
+                const dxil::V x_sign = mod.EmitBin(
+                    cur, dxil::Bin::And, x_bits,
+                    mod.IntConst(i64_t, static_cast<int64_t>(1ull << 63)));
+                const dxil::V x_neg = mod.EmitCmp(cur, dxil::pred::kNe, x_sign,
+                                                  mod.IntConst(i64_t, 0));
+                // The seed is a single-precision unary, so an operand outside
+                // single precision's range would seed it with inf or zero and the
+                // step would answer inf or NaN - and the f64 roots are used
+                // precisely on magnitudes an f32 cannot hold.  The operand is
+                // renormalized into [1, 4): a normal has its exponent field
+                // replaced by the bias (giving 1.f, in [1, 2)) and a denormal is
+                // scaled up by 2^600 instead, since its field carries no exponent.
+                // The power of two that was stripped is kept even, by doubling
+                // the significand when it is odd, so the scale put back is a whole
+                // power of two.
+                const dxil::V denormal = mod.EmitCmp(cur, dxil::pred::kEq, x_exp,
+                                                     mod.IntConst(i64_t, 0));
+                // A denormal is first lifted into the normal range by 2^600 (the
+                // smallest denormal times 2^600 is still a normal double), and
+                // the lift is taken back off its exponent below, so one strip
+                // serves both cases.
+                const dxil::V lifted = mod.EmitBin(
+                    cur, dxil::Bin::Mul, x,
+                    double_bits(static_cast<uint64_t>(1023 + 600) << 52));
+                const dxil::V operand = mod.EmitSelect(cur, denormal, lifted, x);
+                const dxil::V operand_bits = as_bits(operand);
+                const dxil::V operand_exp = mod.EmitBin(
+                    cur, dxil::Bin::And,
+                    mod.EmitBin(cur, dxil::Bin::LShr, operand_bits, mod.IntConst(i64_t, 52)),
+                    mod.IntConst(i64_t, 0x7FF));
+                const dxil::V stripped_bits = mod.EmitBin(
+                    cur, dxil::Bin::Or,
+                    mod.EmitBin(cur, dxil::Bin::And, operand_bits,
+                                mod.IntConst(i64_t, static_cast<int64_t>(0x800FFFFFFFFFFFFFull))),
+                    mod.IntConst(i64_t, static_cast<int64_t>(1023ull << 52)));
+                const dxil::V significand = mod.EmitCast(
+                    cur, dxil::Cast::Bitcast, stripped_bits, f64_t);
+                // The exponent `e` with x = significand * 2^e: the stripped field
+                // less the bias, less the 2^600 a denormal was lifted by.
+                const dxil::V stripped_exp = mod.EmitBin(
+                    cur, dxil::Bin::Sub,
+                    mod.EmitBin(cur, dxil::Bin::Sub, operand_exp,
+                                mod.IntConst(i64_t, 1023)),
+                    mod.EmitSelect(cur, denormal, mod.IntConst(i64_t, 600),
+                                   mod.IntConst(i64_t, 0)));
+                const dxil::V odd = mod.EmitCmp(
+                    cur, dxil::pred::kNe,
+                    mod.EmitBin(cur, dxil::Bin::And, stripped_exp, mod.IntConst(i64_t, 1)),
+                    mod.IntConst(i64_t, 0));
+                const dxil::V adjusted = mod.EmitSelect(
+                    cur, odd,
+                    mod.EmitBin(cur, dxil::Bin::Mul, significand, double_bits(0x4000000000000000ull)),
+                    significand);
+                const dxil::V even_exp = mod.EmitSelect(
+                    cur, odd,
+                    mod.EmitBin(cur, dxil::Bin::Sub, stripped_exp, mod.IntConst(i64_t, 1)),
+                    stripped_exp);
+                const dxil::V half_exp = mod.EmitBin(cur, dxil::Bin::AShr, even_exp,
+                                                     mod.IntConst(i64_t, 1));
+                // The scale goes back on through the result's exponent field,
+                // which is the exact power of two the renormalization took off.
+                auto scale_result = [&](dxil::V value, dxil::V half) -> dxil::V {
+                    const dxil::V bits = as_bits(value);
+                    const dxil::V field = mod.EmitBin(
+                        cur, dxil::Bin::And,
+                        mod.EmitBin(cur, dxil::Bin::LShr, bits, mod.IntConst(i64_t, 52)),
+                        mod.IntConst(i64_t, 0x7FF));
+                    const dxil::V scaled_bits = mod.EmitBin(
+                        cur, dxil::Bin::Or,
+                        mod.EmitBin(cur, dxil::Bin::And, bits,
+                                    mod.IntConst(i64_t, static_cast<int64_t>(0x800FFFFFFFFFFFFFull))),
+                        mod.EmitBin(cur, dxil::Bin::Shl,
+                                    mod.EmitBin(cur, dxil::Bin::Add, field, half),
+                                    mod.IntConst(i64_t, 52)));
+                    return mod.EmitCast(cur, dxil::Cast::Bitcast, scaled_bits, f64_t);
+                };
+                const dxil::V is_zero = mod.EmitCmp(cur, dxil::pred::kOeq, x, double_bits(0));
+                const dxil::V negative = mod.EmitCmp(cur, dxil::pred::kOlt, x, double_bits(0));
+                const dxil::V special = mod.EmitCmp(cur, dxil::pred::kEq, x_exp,
+                                                    mod.IntConst(i64_t, 0x7FF));
+                // A NaN is an infinity's exponent field with a mantissa: the
+                // reciprocal square root of one is not zero, only +inf's is.
+                const dxil::V nan = mod.EmitBin(
+                    cur, dxil::Bin::And, special,
+                    mod.EmitCmp(cur, dxil::pred::kNe,
+                                mod.EmitBin(cur, dxil::Bin::And, x_bits,
+                                            mod.IntConst(i64_t,
+                                                         static_cast<int64_t>(0x000FFFFFFFFFFFFFull))),
+                                mod.IntConst(i64_t, 0)));
+                if (name == "v_sqrt_f64") {
+                    // f64 sqrt has no DXIL intrinsic; one Newton step from the f32
+                    // square root, y1 = 0.5 * (y0 + m / y0), over the
+                    // renormalized significand.  One step from a 24-bit seed
+                    // leaves about 24 ulp of a double, so this is an
+                    // approximation and not the correctly rounded answer the
+                    // hardware form gives.
+                    const dxil::V y0 = seed(24u, adjusted);
+                    const dxil::V step = mod.EmitBin(
+                        cur, dxil::Bin::Mul, double_bits(0x3FE0000000000000ull),
+                        mod.EmitBin(cur, dxil::Bin::Add, y0, fdiv(adjusted, y0)));
+                    r = scale_result(step, half_exp);
+                    // A zero's square root is that zero (either sign), an
+                    // infinity's is itself and a NaN's is that NaN, and a
+                    // negative value - the negative infinity included - answers
+                    // the NaN it has no root for.  The negative select comes
+                    // before the others so the seed's own NaN cannot have its
+                    // exponent field scaled into a value.
+                    r = mod.EmitSelect(cur, negative, double_bits(0x7FF8000000000000ull), r);
+                    r = mod.EmitSelect(cur, is_zero, x, r);
+                    r = mod.EmitSelect(cur, special, x, r);
+                    r = mod.EmitSelect(
+                        cur,
+                        mod.EmitBin(cur, dxil::Bin::And, special, x_neg),
+                        double_bits(0x7FF8000000000000ull), r);
+                } else {
+                    // v_rsq_f64 = 1 / sqrt(x): the same step for the reciprocal,
+                    // y1 = y0 * (1.5 - 0.5 * m * y0 * y0), and the scale goes
+                    // back on the other way round.  A zero has no reciprocal
+                    // root (the answer is the signed infinity), +inf answers +0
+                    // and -inf or a NaN the quiet NaN.
+                    const dxil::V y0 = seed(25u, adjusted);
+                    const dxil::V y0_sq = mod.EmitBin(cur, dxil::Bin::Mul, y0, y0);
+                    const dxil::V correction =
+                        mod.EmitBin(cur, dxil::Bin::Sub, double_bits(0x3FF8000000000000ull),
+                                    mod.EmitBin(cur, dxil::Bin::Mul, double_bits(0x3FE0000000000000ull),
+                                                mod.EmitBin(cur, dxil::Bin::Mul, adjusted, y0_sq)));
+                    const dxil::V step = mod.EmitBin(cur, dxil::Bin::Mul, y0, correction);
+                    r = scale_result(step, mod.EmitBin(cur, dxil::Bin::Sub,
+                                                       mod.IntConst(i64_t, 0), half_exp));
+                    r = mod.EmitSelect(cur, negative, double_bits(0x7FF8000000000000ull), r);
+                    const dxil::V inf_bits = mod.EmitBin(
+                        cur, dxil::Bin::Or, x_sign,
+                        mod.IntConst(i64_t, static_cast<int64_t>(0x7FF0000000000000ull)));
+                    r = mod.EmitSelect(cur, is_zero, as_f64(inf_bits), r);
+                    r = mod.EmitSelect(
+                        cur, special,
+                        mod.EmitSelect(cur,
+                                       mod.EmitBin(cur, dxil::Bin::Or, nan, x_neg),
+                                       double_bits(0x7FF8000000000000ull), double_bits(0)),
+                        r);
+                }
+            }
+            write64_bits(inst, as_bits(r));
+            return true;
+        }
+        if (name == "v_cmp_class_f64" || name == "v_cmpx_class_f64") {
+            if (v.src.size() < 2u) return false;
+            use_doubles = true;
+            use_int64 = true;
+            const dxil::V x = as_f64(read64_bits(inst, v.src[0]));
+            const dxil::V cls_mask = read_op(cur, inst, v.src[1]);
+            // The class mask is a dword, the bits the compare asks about, while
+            // the value it is tested against is an i64: the mask is widened once
+            // so the two sides of every AND are the same type.
+            const dxil::V cls_bits =
+                mod.EmitCast(cur, dxil::Cast::ZExt, cls_mask, i64_t);
+            const dxil::V bits = as_bits(x);
+            const dxil::V sign = mod.EmitBin(cur, dxil::Bin::And, bits,
+                                             mod.IntConst(i64_t, static_cast<int64_t>(1ull << 63)));
+            const dxil::V exp_field = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitBin(cur, dxil::Bin::LShr, bits, mod.IntConst(i64_t, 52)),
+                mod.IntConst(i64_t, 0x7FF));
+            const dxil::V mantissa = mod.EmitBin(
+                cur, dxil::Bin::And, bits, mod.IntConst(i64_t, 0x000FFFFFFFFFFFFFull));
+            const dxil::V zero_exp = mod.EmitCmp(cur, dxil::pred::kEq, exp_field, mod.IntConst(i64_t, 0));
+            const dxil::V zero_man = mod.EmitCmp(cur, dxil::pred::kEq, mantissa, mod.IntConst(i64_t, 0));
+            const dxil::V inf_exp = mod.EmitCmp(cur, dxil::pred::kEq, exp_field, mod.IntConst(i64_t, 0x7FF));
+            const dxil::V is_neg = mod.EmitCmp(cur, dxil::pred::kNe, sign, mod.IntConst(i64_t, 0));
+            const dxil::V is_pos = mod.EmitCmp(cur, dxil::pred::kEq, sign, mod.IntConst(i64_t, 0));
+            const dxil::V is_neg_zero = mod.EmitBin(cur, dxil::Bin::And,
+                                                    mod.EmitBin(cur, dxil::Bin::And, zero_exp, zero_man), is_neg);
+            const dxil::V is_pos_zero = mod.EmitBin(cur, dxil::Bin::And,
+                                                    mod.EmitBin(cur, dxil::Bin::And, zero_exp, zero_man), is_pos);
+            const dxil::V is_denormal = mod.EmitBin(cur, dxil::Bin::And, zero_exp,
+                                                    mod.EmitCmp(cur, dxil::pred::kNe, mantissa, mod.IntConst(i64_t, 0)));
+            const dxil::V is_normal = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitCmp(cur, dxil::pred::kUgtI, exp_field, mod.IntConst(i64_t, 0)),
+                mod.EmitCmp(cur, dxil::pred::kUltI, exp_field, mod.IntConst(i64_t, 0x7FF)));
+            const dxil::V is_inf = mod.EmitBin(cur, dxil::Bin::And, inf_exp, zero_man);
+            const dxil::V is_nan = mod.EmitBin(cur, dxil::Bin::And, inf_exp,
+                                               mod.EmitCmp(cur, dxil::pred::kNe, mantissa, mod.IntConst(i64_t, 0)));
+            // The quiet bit of the mantissa (bit 51) is what separates a quiet
+            // NaN from a signalling one: both NaN classes are sign-agnostic, so
+            // the mask's two lowest bits are not a sign split.
+            const dxil::V quiet = mod.EmitCmp(
+                cur, dxil::pred::kNe,
+                mod.EmitBin(cur, dxil::Bin::And, mantissa,
+                            mod.IntConst(i64_t, static_cast<int64_t>(1ull << 51))),
+                mod.IntConst(i64_t, 0));
+            const dxil::V is_snan = mod.EmitBin(cur, dxil::Bin::And, is_nan,
+                                                mod.EmitBin(cur, dxil::Bin::Xor, quiet, mod.Bool(true)));
+            const dxil::V is_qnan = mod.EmitBin(cur, dxil::Bin::And, is_nan, quiet);
+            auto class_match = [&](dxil::V cond, FpClass cls) -> dxil::V {
+                const dxil::V bit = mod.IntConst(
+                    i64_t, static_cast<int64_t>(FpClassBit(cls)));
+                return mod.EmitBin(cur, dxil::Bin::And, cond,
+                                   mod.EmitCmp(cur, dxil::pred::kNe,
+                                               mod.EmitBin(cur, dxil::Bin::And, cls_bits, bit),
+                                               mod.IntConst(i64_t, 0)));
+            };
+            auto with_class = [&](dxil::V acc, dxil::V cond, FpClass cls) -> dxil::V {
+                return mod.EmitBin(cur, dxil::Bin::Or, acc, class_match(cond, cls));
+            };
+            // OR together the class-bit matches in the order the ISA numbers the
+            // mask: bit 0 is sNaN, then qNaN, -inf, -normal, -denormal, -0, +0,
+            // +denormal, +normal, +inf.  `FpClassBit` in rdna2_isa.h is the one
+            // place that numbering is written down, and the reference rule
+            // `ClassMaskMatchesF64` next to it is what the tests pin.
+            dxil::V any_match = class_match(is_snan, FpClass::kSnan);
+            any_match = with_class(any_match, is_qnan, FpClass::kQnan);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_inf, is_neg), FpClass::kNegInf);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_normal, is_neg),
+                                   FpClass::kNegNormal);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_denormal, is_neg),
+                                   FpClass::kNegDenormal);
+            any_match = with_class(any_match, is_neg_zero, FpClass::kNegZero);
+            any_match = with_class(any_match, is_pos_zero, FpClass::kPosZero);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_denormal, is_pos),
+                                   FpClass::kPosDenormal);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_normal, is_pos),
+                                   FpClass::kPosNormal);
+            any_match = with_class(any_match,
+                                   mod.EmitBin(cur, dxil::Bin::And, is_inf, is_pos), FpClass::kPosInf);
+            const dxil::V result = mod.EmitSelect(cur, any_match, mod.I32(UINT32_MAX), mod.I32(0));
+            if (name.rfind("v_cmpx_", 0) == 0) {
+                write_exec_mask(cur, inst, result, SaveMaskForm{});
+            } else {
+                assign_first_write(inst, result);
+            }
+            return true;
+        }
+        if (name == "v_ldexp_f64") {
+            if (v.src.size() < 2u) return false;
+            use_doubles = true;
+            use_int64 = true;
+            const dxil::V x = as_f64(read64_bits(inst, v.src[0]));
+            const dxil::V exp = read_op(cur, inst, v.src[1]);
+            // ldexp(x, exp) = x * 2^exp, done by adjusting the exponent field.
+            const dxil::V x_bits = as_bits(x);
+            const dxil::V x_sign = mod.EmitBin(cur, dxil::Bin::And, x_bits,
+                                               mod.IntConst(i64_t, static_cast<int64_t>(1ull << 63)));
+            const dxil::V x_exp = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitBin(cur, dxil::Bin::LShr, x_bits, mod.IntConst(i64_t, 52)),
+                mod.IntConst(i64_t, 0x7FF));
+            const dxil::V x_man = mod.EmitBin(
+                cur, dxil::Bin::And, x_bits, mod.IntConst(i64_t, 0x000FFFFFFFFFFFFFull));
+            const dxil::V new_exp = mod.EmitBin(cur, dxil::Bin::Add, x_exp,
+                                                mod.EmitCast(cur, dxil::Cast::SExt, exp, i64_t));
+            // Adjusting the exponent field is only the right answer for a finite
+            // non-zero operand: a zero's field is zero and adding the scale to it
+            // would make a non-zero value out of nothing, and an infinity's 0x7FF
+            // field wraps into the normal range.  Both are selected back to the
+            // operand, as the reference rule `LdexpF64` answers them.
+            const dxil::V zero_exp_field = mod.EmitCmp(cur, dxil::pred::kEq, x_exp,
+                                                       mod.IntConst(i64_t, 0));
+            const dxil::V special_exp_field = mod.EmitCmp(cur, dxil::pred::kEq, x_exp,
+                                                          mod.IntConst(i64_t, 0x7FF));
+            const dxil::V overflow = mod.EmitCmp(cur, dxil::pred::kSge, new_exp,
+                                                 mod.IntConst(i64_t, 0x7FF));
+            const dxil::V underflow = mod.EmitCmp(cur, dxil::pred::kSle, new_exp,
+                                                  mod.IntConst(i64_t, 0));
+            const dxil::V in_range_bits = mod.EmitBin(
+                cur, dxil::Bin::Or,
+                mod.EmitBin(cur, dxil::Bin::Or, x_sign,
+                            mod.EmitBin(cur, dxil::Bin::Shl,
+                                        mod.EmitBin(cur, dxil::Bin::And, new_exp,
+                                                    mod.IntConst(i64_t, 0x7FF)),
+                                        mod.IntConst(i64_t, 52))),
+                x_man);
+            const dxil::V inf_bits = mod.EmitBin(
+                cur, dxil::Bin::Or, x_sign,
+                mod.IntConst(i64_t, static_cast<int64_t>(0x7FF0000000000000ull)));
+            // A result that runs off the top of the range is the infinity it
+            // overflowed to and one that runs off the bottom is the zero it
+            // underflowed to (a denormal result is flushed, which is the gap the
+            // reference rule names).  The special operands win over both.
+            dxil::V new_bits = mod.EmitSelect(cur, overflow, inf_bits, in_range_bits);
+            new_bits = mod.EmitSelect(cur, underflow, x_sign, new_bits);
+            new_bits = mod.EmitSelect(cur, zero_exp_field, x_bits, new_bits);
+            new_bits = mod.EmitSelect(cur, special_exp_field, x_bits, new_bits);
+            // The exponent field is adjusted directly; the bits are the value
+            // written back (a double handed to the pair splitter would be the
+            // module's own type error).
+            write64_bits(inst, new_bits);
+            return true;
+        }
+        // `v_trig_preop_f64` stays unimplemented.  It reduces a sine or cosine
+        // argument into the quarter-wave the sine hardware works over, and DXIL
+        // has no f64 argument reduction to lower it onto: handing the value
+        // through unchanged would answer the wrong question silently, so the
+        // instruction keeps the conservative fallback that names it as a gap
+        // (docs/TIER3_PROGRESS.md) instead of a lower that looks like one.
         return false;
     };
 
@@ -3974,7 +4406,9 @@ Status LiftRdna2ToDxil(
                         // `count` components on a store that carries one dword
                         // would write the dwords after it as well, and the
                         // three- and four-dword masks have no byte count at all
-                        // (stage B6 audit of the note PR #67 left here).
+                        // (stage B6 audit of the note PR #67 left here).  The
+                        // mask names the components that are defined, which is
+                        // one per dword of the store.
                         mask = 0x1;
                         for (uint32_t k = 0; k < count; ++k) {
                             vals.push_back(read_vgpr_at(cur, inst, *buf->data, k));
@@ -5093,7 +5527,13 @@ Status LiftRdna2ToDxil(
                     const dxil::V cond = mod.EmitCmp(cur, dxil::pred::kNe, m, mod.I32(0));
                     assign_first_write(inst, mod.EmitSelect(cur, cond, read_op(cur, inst, valu->src[1]), read_op(cur, inst, valu->src[0])));
                 } else if ((name.rfind("v_cmp_", 0) == 0 || name.rfind("v_cmpx_", 0) == 0) &&
-                           valu->src.size() >= 2) {
+                           valu->src.size() >= 2 &&
+                           // The class compares take a class mask in their second
+                           // source, not a second value, so they belong to the
+                           // 64-bit handler below: read here, `is_f64` would take
+                           // the mask for the high half of a pair and compare the
+                           // value against it.
+                           name.find("_class_") == std::string_view::npos) {
                     const bool is_f64 = name.find("_f64") != std::string_view::npos;
                     const bool is_f32 = name.find("_f32") != std::string_view::npos;
                     const bool is_float = is_f32 || is_f64;
@@ -6247,15 +6687,34 @@ Status LiftRdna2ToDxil(
     }
 
     // ---- Entry properties ----
+    // The module the translator built carries the instructions one per machine
+    // instruction; a caller that asks for the optimizer runs the fixpoint over
+    // it before the entry's flags are worked out (stage N10), because the flags
+    // describe the module they are written into.  The fixpoint folds the last
+    // 64-bit integer or double operation of a program away when nothing reads
+    // it, and dxil.dll refuses a module that declares INT64_OPS or DOUBLES for
+    // a module that no longer computes on them, so the two feature bits are
+    // read back off the module instead of off the translator's own bookkeeping.
+    if (options.optimize) (void)mod.Optimize();
+    const bool module_int64 = use_int64 && mod.UsesInt64();
+    const bool module_doubles = use_doubles && mod.UsesDouble();
+    // The 11.1 double extensions are a narrower flag than the doubles one: the
+    // validator collects it for a double division and for the conversions
+    // between integers and doubles, and for nothing else, so a module that only
+    // adds and multiplies doubles that declare it is refused.
+    const bool module_double_extension = module_doubles && mod.UsesDoubleExtensions();
     uint64_t shader_flags = 0;
     if (use_wave_lane_idx || use_wave_read_first || use_wave_read_at || use_wave_ballot) {
         shader_flags |= (1ull << 19);  // WAVE_OPS (524288)
     }
-    if (use_int64) {
+    if (module_int64) {
         shader_flags |= (1ull << 20);  // INT64_OPS
     }
-    if (use_doubles) {
-        shader_flags |= (1ull << 2) | (1ull << 6);  // DOUBLES
+    if (module_doubles) {
+        shader_flags |= (1ull << 2);  // DOUBLES
+    }
+    if (module_double_extension) {
+        shader_flags |= (1ull << 6);  // 11_1_DOUBLE_EXTENSIONS
     }
     if (use_ray_query) {
         shader_flags |= (1ull << 25);  // RAYTRACING_TIER_1_1
@@ -6438,18 +6897,15 @@ Status LiftRdna2ToDxil(
     mod.NamedMd("llvm.ident", {ident});
 
     // The module the translator built carries the instructions one per machine
-    // instruction; a caller that asks for the optimizer runs the fixpoint over
-    // it before it is written (stage B6).
-    if (options.optimize) (void)mod.Optimize();
+    // instruction; the optimization fixpoint above already ran over it, before
+    // the entry's flags were worked out from what it still computes on.
     const std::vector<uint8_t> bitcode = mod.Write();
     const std::vector<uint8_t> dxil_chunk =
         dxil::WrapDxilProgram(DxbcProgramTypeForStage(program.stage), 6, sm_minor, 0x100u, bitcode);
     uint64_t sfi0_features = 0;
     if (shader_flags & (1ull << 19)) sfi0_features |= 0x4000ull;     // D3D_SHADER_FEATURE_WAVE_OPS
-    if (shader_flags & (1ull << 2)) {
-        // dxc declares both of these for a module that computes on doubles.
-        sfi0_features |= 0x1ull | 0x20ull;  // DOUBLES | 11_1_DOUBLE_EXTENSIONS
-    }
+    if (shader_flags & (1ull << 2)) sfi0_features |= 0x1ull;        // D3D_SHADER_FEATURE_DOUBLES
+    if (shader_flags & (1ull << 6)) sfi0_features |= 0x20ull;       // 11_1_DOUBLE_EXTENSIONS
     if (shader_flags & (1ull << 20)) sfi0_features |= 0x8000ull;     // D3D_SHADER_FEATURE_INT64_OPS
     if (shader_flags & (1ull << 30)) sfi0_features |= 0x2000000ull;  // RESOURCE_DESCRIPTOR_HEAP_INDEXING
     if (shader_flags & (1ull << 31)) sfi0_features |= 0x4000000ull;  // SAMPLER_DESCRIPTOR_HEAP_INDEXING

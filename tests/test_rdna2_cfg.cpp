@@ -318,6 +318,17 @@ bool BuildsIr(const std::vector<uint8_t>& code, blackwall::rdna2::IrProgram& ir)
 /// How many lowered modules the system dxil.dll was asked about.
 size_t validated_modules = 0;
 
+/// The options a byte-for-byte comparison of two lifts asks for: the
+/// translator's own instruction stream.  The lifter runs its optimization
+/// fixpoint by default from stage N10, which folds and removes instructions, so
+/// a check about what the lowering emitted (rather than what the optimizer left)
+/// turns it off.
+blackwall::rdna2::LiftOptions UnoptimizedLift() {
+    blackwall::rdna2::LiftOptions options{};
+    options.optimize = false;
+    return options;
+}
+
 bool LiftValidates(const std::vector<uint8_t>& code, const char* what) {
     std::vector<uint8_t> dxbc;
     const blackwall::Status st =
@@ -503,8 +514,9 @@ int main() {
         SX_CHECK(LiftValidates(to_other, "nested divergent region, restored to an SGPR"));
         std::vector<uint8_t> restored_to_exec;
         std::vector<uint8_t> restored_to_unrelated_sgpr;
-        SX_CHECK(LiftRdna2ToDxil(PixelProgram(to_exec), restored_to_exec).ok());
-        SX_CHECK(LiftRdna2ToDxil(PixelProgram(to_other), restored_to_unrelated_sgpr).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(to_exec), restored_to_exec, UnoptimizedLift()).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(to_other), restored_to_unrelated_sgpr, UnoptimizedLift())
+                     .ok());
         SX_CHECK(restored_to_exec != restored_to_unrelated_sgpr);
     }
 
@@ -526,9 +538,9 @@ int main() {
         std::vector<uint8_t> saved;
         std::vector<uint8_t> pre;
         std::vector<uint8_t> source;
-        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_saved), saved).ok());
-        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_pre), pre).ok());
-        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_source), source).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_saved), saved, UnoptimizedLift()).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_pre), pre, UnoptimizedLift()).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(from_source), source, UnoptimizedLift()).ok());
         SX_CHECK(saved == pre);
         SX_CHECK(saved != source);
     }

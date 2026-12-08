@@ -50,10 +50,10 @@ struct LiftOptions {
     Wave64Pairing wave64_pairing = Wave64Pairing::kSplit;
     // Run the module's optimization fixpoint (constant folding, the integer
     // identities, phi and branch simplification, dead-code elimination and
-    // unreachable-block removal) before the module is written.  Off by
-    // default so a caller that wants the translator's own instruction stream
-    // keeps it.  Stage B6 adds it.
-    bool optimize = false;
+    // unreachable-block removal) before the module is written.  On by default
+    // from stage N10; a caller that wants the translator's own instruction
+    // stream can set it false.
+    bool optimize = true;
 };
 
 // What a lift found out about the module it emitted, for a caller that has to

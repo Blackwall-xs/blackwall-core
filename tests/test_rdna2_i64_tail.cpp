@@ -245,6 +245,24 @@ bool LiftAndValidate(const std::vector<uint8_t>& code, const char* what,
     return Validates(out_dxbc, what);
 }
 
+/// The same lift of the translator's own instruction stream, which is what the
+/// negative controls below compare: the modules are lifted from programs whose
+/// inputs are registers nothing writes, and the optimization fixpoint the lifter
+/// runs by default (stage N10) folds on those, which would make two different
+/// lowerings look like one module for a reason that has nothing to do with the
+/// lowering.
+bool LiftAndValidateUnoptimized(const std::vector<uint8_t>& code, const char* what,
+                                std::vector<uint8_t>& out_dxbc) {
+    blackwall::rdna2::LiftOptions options{};
+    options.optimize = false;
+    const NativeProgram prog = MakeCompute(code);
+    if (!blackwall::rdna2::LiftRdna2ToDxil(prog, out_dxbc, options).ok()) {
+        std::cerr << "[test_rdna2_i64_tail] " << what << " did not lift\n";
+        return false;
+    }
+    return Validates(out_dxbc, what);
+}
+
 }  // namespace
 
 int main() {
@@ -475,9 +493,9 @@ int main() {
         std::vector<uint8_t> shl_dxbc;
         std::vector<uint8_t> lshr_dxbc;
         std::vector<uint8_t> ashr_dxbc;
-        SX_CHECK(LiftAndValidate(shl_code, "v_lshlrev_b64", shl_dxbc));
-        SX_CHECK(LiftAndValidate(lshr_code, "v_lshrrev_b64", lshr_dxbc));
-        SX_CHECK(LiftAndValidate(ashr_code, "v_ashrrev_i64", ashr_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(shl_code, "v_lshlrev_b64", shl_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(lshr_code, "v_lshrrev_b64", lshr_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(ashr_code, "v_ashrrev_i64", ashr_dxbc));
         // The negative control: a lowering that emitted the same shift for all
         // three would produce one module three times.
         SX_CHECK(shl_dxbc != lshr_dxbc);
@@ -508,9 +526,9 @@ int main() {
         std::vector<uint8_t> lt_i64_dxbc;
         std::vector<uint8_t> lt_u64_dxbc;
         std::vector<uint8_t> ge_u64_dxbc;
-        SX_CHECK(LiftAndValidate(lt_i64_code, "v_cmp_lt_i64", lt_i64_dxbc));
-        SX_CHECK(LiftAndValidate(lt_u64_code, "v_cmp_lt_u64", lt_u64_dxbc));
-        SX_CHECK(LiftAndValidate(ge_u64_code, "v_cmp_ge_u64", ge_u64_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(lt_i64_code, "v_cmp_lt_i64", lt_i64_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(lt_u64_code, "v_cmp_lt_u64", lt_u64_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(ge_u64_code, "v_cmp_ge_u64", ge_u64_dxbc));
         // The signed and the unsigned form must not lower to the same predicate.
         SX_CHECK(lt_i64_dxbc != lt_u64_dxbc);
         SX_CHECK(lt_u64_dxbc != ge_u64_dxbc);
@@ -566,8 +584,8 @@ int main() {
         SX_CHECK(DecodedName(i_code) == "v_mad_i64_i32");
         std::vector<uint8_t> u_dxbc;
         std::vector<uint8_t> i_dxbc;
-        SX_CHECK(LiftAndValidate(u_code, "v_mad_u64_u32", u_dxbc));
-        SX_CHECK(LiftAndValidate(i_code, "v_mad_i64_i32", i_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(u_code, "v_mad_u64_u32", u_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(i_code, "v_mad_i64_i32", i_dxbc));
         // The sign extension is the only difference, so the modules differ.
         SX_CHECK(u_dxbc != i_dxbc);
     }
@@ -600,8 +618,8 @@ int main() {
         PushScratchSink(plain_code, 3u, 0u);
         std::vector<uint8_t> clamped_dxbc;
         std::vector<uint8_t> plain_dxbc;
-        SX_CHECK(LiftAndValidate(clamped_code, "a scaled v_div_fmas_f32", clamped_dxbc));
-        SX_CHECK(LiftAndValidate(plain_code, "an unscaled v_div_fmas_f32", plain_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(clamped_code, "a scaled v_div_fmas_f32", clamped_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(plain_code, "an unscaled v_div_fmas_f32", plain_dxbc));
         SX_CHECK(clamped_dxbc != plain_dxbc);
     }
 
@@ -640,8 +658,8 @@ int main() {
         SX_CHECK(DecodedName(high_code) == "scratch_load_ubyte_d16_hi");
         std::vector<uint8_t> low_dxbc;
         std::vector<uint8_t> high_dxbc;
-        SX_CHECK(LiftAndValidate(low_code, "the _d16 loads and stores", low_dxbc));
-        SX_CHECK(LiftAndValidate(high_code, "the _d16_hi loads and stores", high_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(low_code, "the _d16 loads and stores", low_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(high_code, "the _d16_hi loads and stores", high_dxbc));
         // The half a load writes is the only difference, so the two modules
         // differ; a lowering that ignored the suffix would emit one twice.
         SX_CHECK(low_dxbc != high_dxbc);
@@ -737,7 +755,7 @@ int main() {
         std::vector<uint8_t> baseline_code;
         PushSinkBlock(baseline_code);
         std::vector<uint8_t> baseline_dxbc;
-        SX_CHECK(LiftAndValidate(baseline_code, "the sink baseline", baseline_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(baseline_code, "the sink baseline", baseline_dxbc));
 
         struct Single {
             const char* what;
@@ -788,7 +806,7 @@ int main() {
         for (auto& single : singles) {
             PushSinkBlock(single.code);
             std::vector<uint8_t> single_dxbc;
-            SX_CHECK(LiftAndValidate(single.code, single.what, single_dxbc));
+            SX_CHECK(LiftAndValidateUnoptimized(single.code, single.what, single_dxbc));
             if (!(single_dxbc.size() > baseline_dxbc.size())) {
                 std::cerr << "[test_rdna2_i64_tail] " << single.what
                           << " did not lower (" << single_dxbc.size() << " bytes against a "
@@ -858,8 +876,8 @@ int main() {
             const std::string other = std::string("the _ubyte_d16 loads of ") + space_name;
             std::vector<uint8_t> signed_dxbc;
             std::vector<uint8_t> unsigned_dxbc;
-            SX_CHECK(LiftAndValidate(signed_code, what.c_str(), signed_dxbc));
-            SX_CHECK(LiftAndValidate(unsigned_code, other.c_str(), unsigned_dxbc));
+            SX_CHECK(LiftAndValidateUnoptimized(signed_code, what.c_str(), signed_dxbc));
+            SX_CHECK(LiftAndValidateUnoptimized(unsigned_code, other.c_str(), unsigned_dxbc));
             SX_CHECK(signed_dxbc != unsigned_dxbc);
         }
     }
@@ -959,10 +977,10 @@ int main() {
         std::vector<uint8_t> ff0_dxbc;
         std::vector<uint8_t> absdiff_dxbc;
         std::vector<uint8_t> sub_dxbc;
-        SX_CHECK(LiftAndValidate(flbit_code, "s_flbit_i32_b32", flbit_dxbc));
-        SX_CHECK(LiftAndValidate(ff0_code, "s_ff0_i32_b32", ff0_dxbc));
-        SX_CHECK(LiftAndValidate(absdiff_code, "s_absdiff_i32", absdiff_dxbc));
-        SX_CHECK(LiftAndValidate(sub_code, "s_sub_i32", sub_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(flbit_code, "s_flbit_i32_b32", flbit_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(ff0_code, "s_ff0_i32_b32", ff0_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(absdiff_code, "s_absdiff_i32", absdiff_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(sub_code, "s_sub_i32", sub_dxbc));
         SX_CHECK(flbit_dxbc != ff0_dxbc);
         SX_CHECK(absdiff_dxbc != sub_dxbc);
     }

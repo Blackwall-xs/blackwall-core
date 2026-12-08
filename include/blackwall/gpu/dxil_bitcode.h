@@ -216,6 +216,22 @@ public:
     /// The basic blocks the module holds, dropped ones excluded.
     size_t BlockCount() const;
 
+    /// Whether the module still holds an instruction that computes on a 64-bit
+    /// integer, or on a double: its result or one of its operands carries that
+    /// type.  Folded and dropped instructions do not count, so this answers for
+    /// the module as it would be written.  A DXIL entry point's shader flags
+    /// have to name the features the module actually uses, which is why the
+    /// lifter asks this after the optimization fixpoint has run.
+    bool UsesInt64() const;
+    bool UsesDouble() const;
+
+    /// Whether the module asks for D3D 11.1's double extensions: it holds a
+    /// double division or a conversion between an integer and a double.  The
+    /// flag is that narrow in the validator's own collection (the doubles flag
+    /// alone covers every other use of the type), so a module that only adds and
+    /// multiplies doubles must not declare it.
+    bool UsesDoubleExtensions() const;
+
     std::vector<uint8_t> Write() const;
 
 private:
@@ -286,6 +302,11 @@ private:
         V val{};
         std::vector<std::optional<Md>> nodes;
     };
+
+    // Whether a live instruction's result or one of its operands is a value of
+    // the asked-for scalar type (`double_wanted`: a double; otherwise an
+    // integer of `int_bits` bits).
+    bool UsesScalar(bool double_wanted, uint32_t int_bits) const;
 
     Ty InternType(TypeDef def);
     V InternConst(ConstDef def);
