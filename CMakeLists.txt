@@ -589,6 +589,8 @@ blackwall_add_test(test_rdna2_wave64_dpp tests/test_rdna2_wave64_dpp.cpp)
 blackwall_enable_warnings(test_rdna2_wave64_dpp)
 blackwall_add_test(test_rdna2_i64_tail tests/test_rdna2_i64_tail.cpp)
 blackwall_enable_warnings(test_rdna2_i64_tail)
+blackwall_add_test(test_rdna2_f64_softops tests/test_rdna2_f64_softops.cpp)
+blackwall_enable_warnings(test_rdna2_f64_softops)
 blackwall_add_test(test_rdna2_dxil_opt_mesh tests/test_rdna2_dxil_opt_mesh.cpp)
 blackwall_enable_warnings(test_rdna2_dxil_opt_mesh)
 

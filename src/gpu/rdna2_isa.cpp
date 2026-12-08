@@ -1164,6 +1164,145 @@ float DivFixupF32(float quotient, float denominator, float numerator) {
     return static_cast<float>(negative ? -scaled : scaled);
 }
 
+namespace {
+
+// The bit pattern of a double and the double a bit pattern names: the f64 forms
+// are lowered over their bits, so their reference rules are too.
+double DoubleOfBits(uint64_t bits) {
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+uint64_t BitsOfDouble(double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+// The operand of a root form split into a significand in [1, 2) and the even
+// power of two that was stripped from it, which is the shape the lowering's
+// renormalization puts the operand in: the exponent field is replaced by the
+// bias, and an odd exponent is made even by doubling the significand, so the
+// scale on the way back is a whole power of two.  A denormal is lifted into the
+// normal range by 2^600 first so one strip serves both cases; the signed zero,
+// the infinities and the NaNs are handled by the caller.
+struct SeedOperand {
+    double significand = 1.0;
+    int32_t exponent = 0;
+};
+
+SeedOperand SeedOperandOfF64(uint64_t bits) {
+    SeedOperand out{};
+    // A denormal is lifted into the normal range by 2^600 first (the smallest
+    // denormal times 2^600 is still a normal double), so one exponent strip
+    // serves both cases; the lift comes back off the exponent below.
+    int32_t lift = 0;
+    uint64_t operand = bits;
+    if (((bits >> 52u) & 0x7FFu) == 0) {
+        operand = BitsOfDouble(DoubleOfBits(bits) * std::ldexp(1.0, 600));
+        lift = 600;
+    }
+    out.significand = DoubleOfBits((operand & 0x800FFFFFFFFFFFFFull) | (1023ull << 52u));
+    out.exponent = static_cast<int32_t>((operand >> 52u) & 0x7FFu) - 1023 - lift;
+    if ((out.exponent & 1) != 0) {
+        out.significand *= 2.0;
+        out.exponent -= 1;
+    }
+    return out;
+}
+
+// `bits` with `delta` added to its exponent field, which is how the lowering
+// puts the scale back: the significand it steps is in [1, 4), so the result is
+// in [1, 2) (or (0.5, 1]) and the adjusted field stays inside the normal range.
+uint64_t AddToExponentField(uint64_t bits, int32_t delta) {
+    const uint64_t sign = bits & 0x8000000000000000ull;
+    const int32_t field = static_cast<int32_t>((bits >> 52u) & 0x7FFu) + delta;
+    return sign | (static_cast<uint64_t>(field) << 52u) | (bits & 0x000FFFFFFFFFFFFFull);
+}
+
+}  // namespace
+
+uint32_t FpClassBit(FpClass cls) {
+    return 1u << static_cast<uint32_t>(cls);
+}
+
+FpClass FpClassOfF64(uint64_t bits) {
+    const bool negative = (bits >> 63u) != 0;
+    const uint64_t exponent_field = (bits >> 52u) & 0x7FFu;
+    const uint64_t mantissa = bits & 0x000FFFFFFFFFFFFFull;
+    if (exponent_field == 0x7FFu) {
+        if (mantissa == 0) return negative ? FpClass::kNegInf : FpClass::kPosInf;
+        // Bit 51 of the mantissa is the quiet bit, which is what separates the
+        // two NaN classes; the sign does not.
+        return (mantissa & (1ull << 51u)) != 0 ? FpClass::kQnan : FpClass::kSnan;
+    }
+    if (exponent_field == 0) {
+        if (mantissa == 0) return negative ? FpClass::kNegZero : FpClass::kPosZero;
+        return negative ? FpClass::kNegDenormal : FpClass::kPosDenormal;
+    }
+    return negative ? FpClass::kNegNormal : FpClass::kPosNormal;
+}
+
+bool ClassMaskMatchesF64(uint64_t bits, uint32_t mask) {
+    return (mask & FpClassBit(FpClassOfF64(bits))) != 0;
+}
+
+uint64_t LdexpF64(uint64_t bits, int32_t exponent) {
+    const uint64_t sign = bits & 0x8000000000000000ull;
+    const uint64_t exponent_field = (bits >> 52u) & 0x7FFu;
+    const uint64_t mantissa = bits & 0x000FFFFFFFFFFFFFull;
+    // A zero or a denormal has no exponent to add the scale to, and an infinity
+    // or a NaN is the value it is however it is scaled: each comes back as it
+    // stands.
+    if (exponent_field == 0 || exponent_field == 0x7FFu) return bits;
+    const int64_t scaled = static_cast<int64_t>(exponent_field) + static_cast<int64_t>(exponent);
+    if (scaled >= 0x7FF) return sign | 0x7FF0000000000000ull;
+    // A result below the normal range is flushed to zero rather than made a
+    // denormal: the gradual underflow is the one gap this rule keeps.
+    if (scaled <= 0) return sign;
+    return sign | (static_cast<uint64_t>(scaled) << 52u) | mantissa;
+}
+
+uint64_t SqrtF64Bits(uint64_t bits) {
+    // The square root of either zero is that zero.
+    if ((bits & 0x7FFFFFFFFFFFFFFFull) == 0) return bits;
+    if (((bits >> 52u) & 0x7FFu) == 0x7FFu) {
+        // An infinity's root is itself except for the negative one, which has
+        // none and answers the quiet NaN; a NaN answers itself, quieted.
+        return (bits >> 63u) != 0 ? 0x7FF8000000000000ull : bits;
+    }
+    // The root of a negative value is the NaN that says so; the sign of a zero
+    // was answered above, and -inf above that.
+    if ((bits >> 63u) != 0) return 0x7FF8000000000000ull;
+    const SeedOperand operand = SeedOperandOfF64(bits);
+    // The f32 seed, then one Newton-Raphson step in double.
+    const double y0 = static_cast<double>(std::sqrt(static_cast<float>(operand.significand)));
+    const double y1 = 0.5 * (y0 + operand.significand / y0);
+    return AddToExponentField(BitsOfDouble(y1), operand.exponent / 2);
+}
+
+uint64_t RsqF64Bits(uint64_t bits) {
+    if ((bits & 0x7FFFFFFFFFFFFFFFull) == 0) {
+        // 1 / sqrt(±0) is ±inf; the sign of the answer is the operand's.
+        return (bits & 0x8000000000000000ull) | 0x7FF0000000000000ull;
+    }
+    if (((bits >> 52u) & 0x7FFu) == 0x7FFu) {
+        // 1 / sqrt(+inf) is +0; -inf and a NaN of either sign answer the quiet
+        // NaN, since only an infinity has a zero reciprocal root.
+        const bool nan = (bits & 0x000FFFFFFFFFFFFFull) != 0;
+        return ((bits >> 63u) != 0 || nan) ? 0x7FF8000000000000ull : 0ull;
+    }
+    if ((bits >> 63u) != 0) return 0x7FF8000000000000ull;
+    const SeedOperand operand = SeedOperandOfF64(bits);
+    // The f32 reciprocal-square-root seed, then the reciprocal step:
+    // y1 = y0 * (1.5 - 0.5 * x * y0 * y0).
+    const float seed = 1.0f / std::sqrt(static_cast<float>(operand.significand));
+    const double y0 = static_cast<double>(seed);
+    const double y1 = y0 * (1.5 - 0.5 * operand.significand * y0 * y0);
+    return AddToExponentField(BitsOfDouble(y1), -operand.exponent / 2);
+}
+
 uint32_t D16MergeHalf(uint32_t old_dword, uint32_t value, bool high) {
     const uint32_t bits = value & 0xFFFFu;
     const uint32_t placed = high ? (bits << 16u) : bits;
