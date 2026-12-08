@@ -115,9 +115,11 @@ the run has established, and what it has not:
 - **Not established.** *Why* it traps. The candidate classes are the ones this
   code path can produce: a console-only branch taken because an API answered
   something the title did not expect, a package-mount or archive-open failure, or
-  a start-up state the title reads out of its own image. Nothing in the runner
-  yet observes the file and API calls that precede the trap, so naming one of
-  those classes today would be a guess.
+  a start-up state the title reads out of its own image. At the time of the run
+  nothing in the runner observed the file and API calls that precede the trap, so
+  naming one of those classes would have been a guess. The trace in §5 now
+  observes them; until a run with the switch on is recorded here, it is still a
+  guess.
 - **Not established.** Anything about rendering. There is no frame, no
   translated pipeline, no D3D12.X call and therefore no fidelity comparison.
 
@@ -130,7 +132,8 @@ crash is not attributable to the loader.
 
 ## 5. What was added to the runner for this
 
-The only code this run needed and did not have was a way to see where a guest
+The first pass added the only code the run itself needed and did not have: a way
+to see where a guest
 faults: the symbolizer (`crash_symbolizer.h`, N09) could name an address but
 nothing handed it an exception. `crash_report.h` / `crash_report.cpp` install a
 last-chance filter around the in-process call into the guest, print one symbolized
@@ -144,11 +147,65 @@ child path already did.
 Cost on a normal run: one filter install and one removal per boot; no allocation
 on the fault path beyond the report itself.
 
+The second pass (N12) added the start-up trace §4 said was missing:
+`boot_trace.h` / `boot_trace.cpp` record three observations and the crash report
+prints them under the symbolized block.
+
+| Observation | Where it is taken |
+| :--- | :--- |
+| Last file opened | The virtual-drive hooks the guest's `CreateFileW` / `CreateFileA` / `CreateFile2` imports resolve to, plus the loader's own map of the title's image. The path recorded is the one the guest asked for, and a failed open records the host's error code. |
+| Last import resolved | Each IAT resolution the loader patches while it maps the image, with the route it took (`hle`, `host`, `title-dll`, `stub`). |
+| Last call routed into a replacement | Every call through a patched IAT slot. |
+
+The third one is not a logger added to 20 shims. While the trace is armed, each
+IAT slot the loader patches is bound to a generated 32-byte tracing thunk that
+stores the import's id, increments a counter and jumps to the real target. The
+three instructions use rip-relative memory operands only: no register, no flag and
+not the stack is touched, so a guest cannot tell the thunk from the function it
+imported, and one memory write per call is the whole cost. That one mechanism
+covers a shim DLL export, an HLE override and a logged stub thunk alike, which is
+what makes "no shim was called" checkable instead of inferred from the shims' own
+logging.
+
+```
+blackwall boot <package> --headless --in-process --boot-trace
+...
+[Blackwall][crash] in-process native entry point of game_scarlett_master.exe
+  BREAKPOINT (0x80000003) at 0x0000000141E1D3A7
+  ...
+[Blackwall][boot-trace] in-process start-up, times are ms after the trace was armed
+  files opened:         12  last +1831.4 ms  <path> [failed, host error 2]
+  imports resolved:    587  last +88.1 ms  libHttpClient.GDK!HCHttpCallCreate [stub]
+  routed calls:          3  last              xgameruntime.dll!XGameRuntimeInitialize
+```
+
+The shape of that block is the diagnosis. A failed open at the end of the run is
+the package/archive class; a routed call into a stub is the console-only branch
+taken because an API answered zero; neither, with the last event long before the
+trap, is start-up state read out of the title's own image.
+
+The trace is a switch and it is off by default: without `--boot-trace` (or
+`BLACKWALL_BOOT_TRACE=1`) nothing is recorded, no slot is bound to a thunk, and the
+run is byte-identical to one before this change. `test_boot_trace` holds both
+halves - the off state changes nothing, the on state records the three
+observations, a traced slot still reaches the import it was built for, and a real
+child that faults prints the trace under its crash report.
+
+What the trace does not see: an open a *shim* performs on the guest's behalf
+(`DStorageOpenXvdFile` and the other dstorage entry points read the archive
+themselves, in the shim's own module), and a delay-loaded import the Windows
+delay-load helper resolves after the loader has patched the slot. Both are named
+here rather than papered over, because they are the two ways a package open could
+be missed.
+
+The trace is not a re-run of the title: no title data was read to build it, and
+§4's "not established" stands until a run with the switch on is recorded there.
+
 ## 6. Where the figure of record stands
 
-- `ctest`: **87/87** on this branch (`Release`, MSVC x64 + Ninja,
-  `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, measured 2026-12-08), the new
-  `test_crash_report` included.
+- `ctest`: **89/89** on this tree (`Release`, MSVC 14.44 x64 + Ninja,
+  `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, measured 2026-12-09), the `test_crash_report`
+  of N11 and the `test_boot_trace` of N12 included.
 - Gates `G1`–`G4`: `python tools/check_gates.py` passes.
 - No title data, personal path, binary or capture is in this change.
 
@@ -172,9 +229,10 @@ the HTTP exports are the pre-fix state, and a re-run should find 16.
 
 1. **Name the trap.** Instrument the in-process start-up so the last file opened,
    the last import resolved and the last shim call are printed beside the crash
-   report (`docs/TITLE_BRINGUP.md` §4 says exactly which three observations are
-   missing). One run then separates "the title could not open its package" from
-   "an API answered wrong" instead of guessing between them.
+   report. That is §5's N12 trace, and it is in the tree behind `--boot-trace`;
+   what is still missing is the run with the switch on. One run then separates
+   "the title could not open its package" from "an API answered wrong" instead of
+   guessing between them.
 2. **Close the stub gap.** Implement the 22 `libHttpClient.GDK` and 16
    `Bink2Scarlett` imports the title actually uses, so no call returns a zero
    answer to a title that expects the console's.

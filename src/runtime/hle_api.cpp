@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "blackwall/runtime/hle_api.h"
+#include "blackwall/runtime/boot_trace.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -394,13 +395,40 @@ ReadFileFn HostReadFile() {
 
 #if defined(_WIN32)
 
+// The start-up trace's view of a file open: the path the title asked for and
+// whether the host gave it a handle. Nothing here is the guest's business, so
+// with the switch off it returns before it copies a byte, and a failed open's
+// last-error code is put back after it has been recorded.
+void TraceFileOpen(const wchar_t* path, HANDLE handle) {
+    if (!BootTraceEnabled()) {
+        return;
+    }
+    const bool opened = handle != INVALID_HANDLE_VALUE;
+    const DWORD error = opened ? 0 : GetLastError();
+    RecordBootFileOpened(std::wstring(path ? path : L""), opened, error);
+    if (!opened) {
+        SetLastError(error);
+    }
+}
+
+std::wstring WidenAnsi(const char* text) {
+    std::wstring wide;
+    for (const char* p = text; p && *p; ++p) {
+        wide.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*p)));
+    }
+    return wide;
+}
+
 extern "C" HANDLE WINAPI HleCreateFileW(LPCWSTR path, DWORD access, DWORD share,
                                          LPSECURITY_ATTRIBUTES security, DWORD disposition,
                                          DWORD flags, HANDLE template_file) {
     const HostPath host = HostPathOf(path);
     CreateFileWFn fn = HostCreateFileW();
-    return fn ? fn(host.c_str(), access, share, security, disposition, flags, template_file)
-              : INVALID_HANDLE_VALUE;
+    const HANDLE handle =
+        fn ? fn(host.c_str(), access, share, security, disposition, flags, template_file)
+           : INVALID_HANDLE_VALUE;
+    TraceFileOpen(path, handle);
+    return handle;
 }
 
 extern "C" HANDLE WINAPI HleCreateFileA(LPCSTR path, DWORD access, DWORD share,
@@ -409,19 +437,31 @@ extern "C" HANDLE WINAPI HleCreateFileA(LPCSTR path, DWORD access, DWORD share,
     const std::optional<std::wstring> host = NarrowHostPath(path);
     if (host) {
         CreateFileWFn fn = HostCreateFileW();
-        return fn ? fn(host->c_str(), access, share, security, disposition, flags, template_file)
-                  : INVALID_HANDLE_VALUE;
+        const HANDLE handle =
+            fn ? fn(host->c_str(), access, share, security, disposition, flags, template_file)
+               : INVALID_HANDLE_VALUE;
+        TraceFileOpen(host->c_str(), handle);
+        return handle;
     }
     CreateFileAFn fn = HostCreateFileA();
-    return fn ? fn(path, access, share, security, disposition, flags, template_file)
-              : INVALID_HANDLE_VALUE;
+    const HANDLE handle =
+        fn ? fn(path, access, share, security, disposition, flags, template_file)
+           : INVALID_HANDLE_VALUE;
+    if (BootTraceEnabled()) {
+        const std::wstring wide_path = WidenAnsi(path);
+        TraceFileOpen(wide_path.c_str(), handle);
+    }
+    return handle;
 }
 
 extern "C" HANDLE WINAPI HleCreateFile2(LPCWSTR path, DWORD access, DWORD share, DWORD disposition,
                                          LPVOID params) {
     const HostPath host = HostPathOf(path);
     CreateFile2Fn fn = HostCreateFile2();
-    return fn ? fn(host.c_str(), access, share, disposition, params) : INVALID_HANDLE_VALUE;
+    const HANDLE handle =
+        fn ? fn(host.c_str(), access, share, disposition, params) : INVALID_HANDLE_VALUE;
+    TraceFileOpen(path, handle);
+    return handle;
 }
 
 extern "C" BOOL WINAPI HleDeleteFileW(LPCWSTR path) {

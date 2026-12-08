@@ -28,7 +28,10 @@ void PrintUsage() {
               << "Usage:\n"
               << "  blackwall --version\n"
               << "  blackwall inspect <package_dir>\n"
-              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "    --boot-trace arms the in-process start-up trace (off by default): the crash\n"
+              << "      report then carries the last file the run opened, the last import it\n"
+              << "      resolved and the last call it routed into a replacement.\n"
               << "    --xmem-mapping turns on the N4 XMem mapping engine (off by default).\n"
               << "    --readiness-gate turns on the N6 pipeline readiness gate (off by default): input is\n"
               << "      held until the pipeline is ready, refused when it is faulted, and the boot-to-ready\n"
@@ -440,6 +443,8 @@ int main(int argc, char** argv) {
                 cfg.prefer_warp = true;
             } else if (arg == "--trace") {
                 cfg.trace = true;
+            } else if (arg == "--boot-trace") {
+                cfg.boot_trace = true;
             } else if (arg == "--stats") {
                 cfg.stats = true;
             } else if (arg == "--fcap" && i + 1 < argc) {

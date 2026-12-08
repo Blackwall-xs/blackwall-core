@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/crash_symbolizer.h"
 
 #if defined(_WIN32)
@@ -78,6 +79,9 @@ std::string FormatCrashReport(const std::string& context, const void* exception_
     text += "\n  (no exception structures on this host)";
 #endif
     text += "\n";
+    // What the run was doing when it got here: the in-process start-up trace,
+    // when it is armed. A run without the switch appends nothing.
+    text += FormatBootTrace();
     return text;
 }
 

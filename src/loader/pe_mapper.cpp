@@ -4,6 +4,7 @@
 #include "blackwall/loader/pe_mapper.h"
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/loader/pe_tls.h"
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/hle_api.h"
 
 #include "guest_modules.h"
@@ -25,6 +26,21 @@
 namespace blackwall {
 
 namespace {
+
+// The route an import took, as the start-up trace names it.
+const char* RouteName(ImportResolutionKind kind) {
+    switch (kind) {
+        case ImportResolutionKind::HleRegistry:
+            return "hle";
+        case ImportResolutionKind::HostDll:
+            return "host";
+        case ImportResolutionKind::TitleDll:
+            return "title-dll";
+        case ImportResolutionKind::StubThunk:
+            return "stub";
+    }
+    return "unknown";
+}
 
 #if defined(_WIN32)
 // Host-process registrations made for a mapped image; undone in Unmap().
@@ -820,6 +836,19 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     // Resolves one thunk, records the route of the import, and patches the IAT
     // slot. The recorded bucket follows what actually happened, so the table can
     // never claim a replacement that fell through to the host or a stub.
+    //
+    // The slot is what the start-up trace may change: with the trace armed it
+    // holds a tracing thunk that records the call and jumps to `resolved`, and
+    // the resolution the report names is still `resolved` itself.
+    auto slot_value = [&](const PeImportResolution& res, void* resolved) -> void* {
+        if (resolved == nullptr) {
+            return nullptr;
+        }
+        const std::string symbol = res.by_ordinal ? "#" + std::to_string(res.ordinal)
+                                                  : res.symbol_name;
+        return blackwall::TraceImportResolution(res.dll_name, symbol, RouteName(res.kind),
+                                                resolved);
+    };
     auto resolve_thunk = [&](const std::string& guest_dll, const std::string& target_dll,
                              bool is_hle, const std::string& sym_name, bool by_ordinal,
                              uint16_t ordinal, IMAGE_THUNK_DATA64* iat_slot,
@@ -878,8 +907,8 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         }
 
         if (resolved) {
-            iat_slot->u1.Function = reinterpret_cast<ULONGLONG>(resolved);
             res.resolved_address = reinterpret_cast<uint64_t>(resolved);
+            iat_slot->u1.Function = reinterpret_cast<ULONGLONG>(slot_value(res, resolved));
         } else {
             if (!options.auto_stub_missing) {
                 return Status::Error(StatusCode::NotFound,
@@ -895,8 +924,8 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
             }
             res.kind = ImportResolutionKind::StubThunk;
             res.stub_id = stub_id;
-            iat_slot->u1.Function = reinterpret_cast<ULONGLONG>(resolved);
             res.resolved_address = reinterpret_cast<uint64_t>(resolved);
+            iat_slot->u1.Function = reinterpret_cast<ULONGLONG>(slot_value(res, resolved));
         }
 
         if (res.kind == ImportResolutionKind::HleRegistry) {

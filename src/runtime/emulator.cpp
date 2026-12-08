@@ -10,6 +10,7 @@
 #include <memory>
 
 #include "blackwall/loader/pe_mapper.h"
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/virtual_drive.h"
 
@@ -176,6 +177,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     set_env("BLACKWALL_HEADLESS", config_.headless ? "1" : "0");
     set_env("BLACKWALL_PREFER_WARP", config_.prefer_warp ? "1" : "0");
     set_env("BLACKWALL_TRACE", config_.trace ? "1" : "0");
+    set_env("BLACKWALL_BOOT_TRACE", config_.boot_trace ? "1" : "0");
     set_env("BLACKWALL_STATS", config_.stats ? "1" : "0");
     set_env("BLACKWALL_FCAP", std::to_string(config_.fps_cap).c_str());
     if (!report.config.title_id.empty()) {
@@ -207,6 +209,11 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
 
     if (config_.in_process) {
+        // N12: the start-up trace is armed before the image is mapped, so the
+        // import resolutions and the package's own opens are part of what it
+        // records. With the switch off it is never armed and the mapping binds
+        // every IAT slot straight to the function it resolved.
+        SetBootTraceEnabled(config_.boot_trace);
         MappedPeImage image;
         HleSymbolRegistry hle_registry;
         PeMapOptions map_opts;
@@ -220,6 +227,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         if (!map_st.ok()) {
             return map_st;
         }
+        RecordBootFileOpened(report.executable_path, true, 0);
         std::cout << "[Blackwall][loader] Mapped " << report.executable_path << " at 0x"
                   << std::hex << image.MappedBase() << std::dec
                   << " (relocated=" << (image.WasRelocated() ? "yes" : "no")
@@ -276,6 +284,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             call_st = image.CallEntryPoint(exit_code);
         }
         RemoveCrashReporter();
+        // A run that comes back still says what the trace recorded; a run that
+        // does not prints it beside the crash report instead.
+        std::cout << FormatBootTrace();
+        std::cout.flush();
         if (config_.import_routing && !config_.report_path.empty() &&
             config_.report_path != "-") {
             const Status report_st = WriteRunReportJson(config_.report_path,

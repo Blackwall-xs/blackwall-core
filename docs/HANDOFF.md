@@ -5,11 +5,13 @@ Updated: 2026-12-07
 > **Snapshot, not live state.** The commit, PR numbers and percentages below
 > are what the tree looked like at this update. Check `origin/main`, its CI run
 > and [`../README.md`](../README.md) for the current state before relying on
-> any of them. CTest baseline: **88/88** on this tree's merge of `origin/main`
-> `81e98d1` (Release MSVC 14.44 + Ninja, `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`,
-> measured 2026-12-08 — the M3 Stage 4 targets from PR #129 and the N11
-> `test_crash_report` from PR #133 both included); `origin/main` alone reported
-> **86/86** on `4c0e9b6` and **64/64** on `1045832` before those two landed.
+> any of them. CTest baseline: **89/89** on this tree's merge of `origin/main`
+> `67c1082` plus the N12 `test_boot_trace` (Release MSVC 14.44 + Ninja,
+> `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, measured 2026-12-09 — the M3 Stage 4
+> targets from PR #129, the N11 `test_crash_report` from PR #133 and the N12
+> start-up trace all included); `origin/main` alone reported **88/88** on
+> `67c1082`, **86/86** on `4c0e9b6` and **64/64** on `1045832` before those
+> landed.
 >
 > **Nothing here is a claim that a title runs.** No commercial title boots,
 > draws and stays playable on this runner today and no build is published —
