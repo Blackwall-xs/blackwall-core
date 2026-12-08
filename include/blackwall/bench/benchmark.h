@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/bench/targets.h"
 #include "blackwall/core/status.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
@@ -602,6 +603,11 @@ struct TitleMeasurement {
     // Free-form lines for what the run could not measure. They reach the report
     // unchanged, so a reader learns the gap from the same file as the numbers.
     std::vector<std::string> notes;
+
+    // M3: the Stage 4 verdict this measurement was judged by, from
+    // `EvaluateStage4`. Empty `stage4.title_id` means the run was not evaluated,
+    // and the report then carries no verdict rather than a pass by default.
+    Stage4Verdict stage4;
 
     // The comparison the writer reports, computed from `adapters`.
     AdapterComparison Compare() const { return CompareAdapters(adapters); }

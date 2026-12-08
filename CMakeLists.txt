@@ -125,6 +125,7 @@ add_library(blackwall_core STATIC
     src/bench/cache.cpp
     src/bench/workload.cpp
     src/bench/gpu_workload.cpp
+    src/bench/targets.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -360,6 +361,7 @@ blackwall_enable_warnings_for_source(src/bench/process_memory.cpp)
 blackwall_enable_warnings_for_source(src/bench/cache.cpp)
 blackwall_enable_warnings_for_source(src/bench/workload.cpp)
 blackwall_enable_warnings_for_source(src/bench/gpu_workload.cpp)
+blackwall_enable_warnings_for_source(src/bench/targets.cpp)
 
 # ---------------------------------------------------------------------------
 # The COM-boundary frame recorder and the offline replayer.
@@ -875,6 +877,8 @@ blackwall_add_test(test_bench_workload tests/test_bench_workload.cpp)
 blackwall_enable_warnings(test_bench_workload)
 blackwall_add_test(test_bench_extended tests/test_bench_extended.cpp)
 blackwall_enable_warnings(test_bench_extended)
+blackwall_add_test(test_bench_targets tests/test_bench_targets.cpp)
+blackwall_enable_warnings(test_bench_targets)
 if(WIN32)
     # The present path under the D3D12 debug layer: it is D3D12, a DXGI swap chain
     # and a window, so it is Windows-only.

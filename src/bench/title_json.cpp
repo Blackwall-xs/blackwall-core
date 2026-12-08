@@ -337,6 +337,44 @@ void WriteAdapter(JsonWriter& writer, const AdapterMeasurement& adapter) {
     writer.CloseObject();
 }
 
+void WriteStage4(JsonWriter& writer, const Stage4Verdict& verdict) {
+    if (verdict.Empty()) {
+        return;
+    }
+    writer.Name("stage4");
+    writer.OpenObject();
+    writer.Field("profile", verdict.profile);
+    writer.Field("source", verdict.source);
+    writer.Field("measured_per_title", verdict.measured_per_title);
+    writer.Field("targets_met", verdict.targets_met);
+    writer.Field("targets_enforced", verdict.targets_enforced);
+    writer.Field("summary", verdict.summary);
+    writer.Name("metrics");
+    writer.OpenArray();
+    for (const Stage4MetricResult& row : verdict.metrics) {
+        writer.OpenObject();
+        writer.Field("metric", row.name);
+        writer.Field("unit", Stage4MetricUnit(row.metric));
+        writer.Field("measured", row.measured);
+        // An unmeasured metric writes no value: a zero there would read as a
+        // reading of zero, which is the one thing this gate exists to refuse.
+        if (row.measured) {
+            writer.Name("value");
+            writer.Number(row.value);
+        }
+        writer.Field("has_target", row.has_target);
+        if (row.has_target) {
+            writer.Field("target", row.target);
+            writer.Field("at_least", row.at_least);
+            writer.Field("target_met", row.target_met);
+        }
+        writer.Field("note", row.note);
+        writer.CloseObject();
+    }
+    writer.CloseArray();
+    writer.CloseObject();
+}
+
 void WriteComparison(JsonWriter& writer, const AdapterComparison& comparison) {
     writer.Name("comparison");
     writer.OpenObject();
@@ -392,6 +430,7 @@ Status WriteTitleJson(const TitleMeasurement& measurement, std::string& out) {
     }
     writer.CloseArray();
     WriteComparison(writer, measurement.Compare());
+    WriteStage4(writer, measurement.stage4);
     writer.Name("notes");
     writer.OpenArray();
     for (const std::string& note : measurement.notes) {
