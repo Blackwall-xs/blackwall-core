@@ -10,6 +10,7 @@
 #include <memory>
 
 #include "blackwall/loader/pe_mapper.h"
+#include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/virtual_drive.h"
 
 #if defined(_WIN32)
@@ -249,7 +250,22 @@ Status Emulator::BootPackage(const std::string& package_dir) {
 
         int exit_code = 0;
         Status call_st = Status::Ok();
-        if (image.GetExportAddress(config_.in_process_entry) != nullptr) {
+        // A guest that faults has no module in the host's list and no exit code
+        // worth reading, so the call into it is wrapped in the reporter: the
+        // unhandled exception is symbolized against the mapped image (and the
+        // modules below it) before the process goes down. A run that returns
+        // normally never reaches the filter and prints nothing.
+        const std::string guest_name = std::filesystem::path(report.executable_path).filename().string();
+        // The context names the call the run actually makes: a title that
+        // exports the configured entry is entered there, and one that does not
+        // is entered at its own PE entry point, which is a different address a
+        // reader of the report would otherwise be told about wrongly.
+        const bool call_export = image.GetExportAddress(config_.in_process_entry) != nullptr;
+        const std::string crash_context =
+            call_export ? "in-process guest entry " + config_.in_process_entry + " of " + guest_name
+                        : "in-process native entry point of " + guest_name;
+        InstallCrashReporter(crash_context);
+        if (call_export) {
             call_st = image.CallExportedEntry(config_.in_process_entry, exit_code);
         } else {
             set_env("BLACKWALL_REAL_TITLE", "1");
@@ -259,6 +275,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                       << image.EntryPointAddress() << std::endl;
             call_st = image.CallEntryPoint(exit_code);
         }
+        RemoveCrashReporter();
         if (config_.import_routing && !config_.report_path.empty() &&
             config_.report_path != "-") {
             const Status report_st = WriteRunReportJson(config_.report_path,
@@ -277,9 +294,15 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             return call_st;
         }
         if (exit_code != 0) {
+            // The same two forms the child path reports: the decimal code and
+            // the hex spelling a host exception leaves behind, so a STATUS_*
+            // code is readable at a glance.
+            char hex_buf[32] = {};
+            std::snprintf(hex_buf, sizeof(hex_buf), "0x%08lX",
+                          static_cast<unsigned long>(exit_code));
             return Status::Error(StatusCode::DeviceError,
                                  "In-process guest exited with non-zero code: " +
-                                     std::to_string(exit_code));
+                                     std::to_string(exit_code) + " (" + hex_buf + ")");
         }
         return Status::Ok();
     }
