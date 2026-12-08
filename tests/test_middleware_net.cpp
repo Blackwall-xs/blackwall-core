@@ -30,6 +30,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #endif
 
 namespace {
@@ -300,6 +301,202 @@ int main() {
         HCCleanup();
     }
 
+    // 3b. libHttpClient.GDK: the 22 exports import routing used to log as stubs
+    {
+        SX_CHECK(HCInitialize(nullptr) == SX_S_OK);
+
+#if defined(_WIN32)
+        // Routing counts an import as a stub when the replacement DLL does not
+        // export the name, so ask the built module itself about all 22.
+        HMODULE hc_module = GetModuleHandleA("libHttpClient.GDK.dll");
+        SX_CHECK(hc_module != nullptr);
+        const char* const hc_exports[] = {
+            "HCCleanupAsync",
+            "HCHttpCallDuplicateHandle",
+            "HCHttpCallGetRequestUrl",
+            "HCHttpCallRequestGetHeaderAtIndex",
+            "HCHttpCallRequestGetNumHeaders",
+            "HCHttpCallRequestGetRequestBodyBytes",
+            "HCHttpCallRequestGetRetryAllowed",
+            "HCHttpCallRequestGetRetryCacheId",
+            "HCHttpCallRequestGetRetryDelay",
+            "HCHttpCallRequestGetTimeout",
+            "HCHttpCallRequestGetTimeoutWindow",
+            "HCHttpCallRequestGetUrl",
+            "HCHttpCallRequestSetRequestBodyString",
+            "HCHttpCallRequestSetRetryAllowed",
+            "HCHttpCallRequestSetRetryCacheId",
+            "HCHttpCallRequestSetRetryDelay",
+            "HCHttpCallRequestSetTimeoutWindow",
+            "HCHttpCallResponseGetPlatformNetworkErrorMessage",
+            "HCHttpCallSetTracing",
+            "HCSettingsGetTraceLevel",
+            "HCTraceImplMessage",
+            "HCTraceSetEtwEnabled",
+        };
+        const uint32_t hc_export_count =
+            static_cast<uint32_t>(sizeof(hc_exports) / sizeof(hc_exports[0]));
+        SX_CHECK(hc_export_count == 22);
+        for (const char* name : hc_exports) {
+            if (GetProcAddress(hc_module, name) == nullptr) {
+                std::cerr << "[test_middleware_net] libHttpClient.GDK does not export " << name
+                          << "\n";
+                return 1;
+            }
+        }
+#endif
+
+        HCCallHandle probe = nullptr;
+        SX_CHECK(HCHttpCallCreate(&probe) == SX_S_OK);
+
+        // The defaults a fresh call reports, and the values it reports after a set.
+        uint32_t timeout = 0;
+        uint32_t window = 0;
+        uint32_t retry_delay = 0;
+        uint32_t cache_id = 0;
+        bool retry_allowed = false;
+        SX_CHECK(HCHttpCallRequestGetTimeout(probe, &timeout) == SX_S_OK && timeout == 30);
+        SX_CHECK(HCHttpCallRequestGetTimeoutWindow(probe, &window) == SX_S_OK && window == 20);
+        SX_CHECK(HCHttpCallRequestGetRetryDelay(probe, &retry_delay) == SX_S_OK &&
+                 retry_delay == 2);
+        SX_CHECK(HCHttpCallRequestGetRetryCacheId(probe, &cache_id) == SX_S_OK && cache_id == 0);
+        SX_CHECK(HCHttpCallRequestGetRetryAllowed(probe, &retry_allowed) == SX_S_OK &&
+                 retry_allowed);
+
+        // A null handle reads the defaults the next call will start from.
+        SX_CHECK(HCHttpCallRequestGetTimeout(nullptr, &timeout) == SX_S_OK && timeout == 30);
+        SX_CHECK(HCHttpCallRequestGetRetryDelay(nullptr, &retry_delay) == SX_S_OK &&
+                 retry_delay == 2);
+
+        SX_CHECK(HCHttpCallRequestSetTimeout(probe, 7) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestGetTimeout(probe, &timeout) == SX_S_OK && timeout == 7);
+        SX_CHECK(HCHttpCallRequestSetTimeoutWindow(probe, 45) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestGetTimeoutWindow(probe, &window) == SX_S_OK && window == 45);
+        SX_CHECK(HCHttpCallRequestSetRetryAllowed(probe, false) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestGetRetryAllowed(probe, &retry_allowed) == SX_S_OK &&
+                 !retry_allowed);
+        SX_CHECK(HCHttpCallRequestSetRetryCacheId(probe, 17) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestGetRetryCacheId(probe, &cache_id) == SX_S_OK && cache_id == 17);
+        SX_CHECK(HCHttpCallRequestSetRetryDelay(probe, 5) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestGetRetryDelay(probe, &retry_delay) == SX_S_OK &&
+                 retry_delay == 5);
+        // The GDK documents two seconds as the minimum retry delay.
+        SX_CHECK(HCHttpCallRequestSetRetryDelay(probe, 1) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestGetRetryDelay(probe, &retry_delay) == SX_S_OK &&
+                 retry_delay == 2);
+
+        // URL, headers and body read back through the accessors the title uses.
+        SX_CHECK(HCHttpCallRequestSetUrl(probe, "POST",
+                                         "https://title.mgt.xboxlive.com/telemetry") ==
+                 SX_S_OK);
+        const char* probe_method = nullptr;
+        const char* probe_url = nullptr;
+        SX_CHECK(HCHttpCallRequestGetUrl(probe, &probe_method, &probe_url) == SX_S_OK);
+        SX_CHECK(probe_method && std::string(probe_method) == "POST");
+        SX_CHECK(probe_url && std::string(probe_url) ==
+                                  "https://title.mgt.xboxlive.com/telemetry");
+        const char* url_only = nullptr;
+        SX_CHECK(HCHttpCallGetRequestUrl(probe, &url_only) == SX_S_OK);
+        SX_CHECK(url_only && std::string(url_only) == "https://title.mgt.xboxlive.com/telemetry");
+
+        SX_CHECK(HCHttpCallRequestSetHeader(probe, "Accept", "application/json", 1) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestSetHeader(probe, "X-Client", "Blackwall", 1) == SX_S_OK);
+        uint32_t request_headers = 0;
+        SX_CHECK(HCHttpCallRequestGetNumHeaders(probe, &request_headers) == SX_S_OK);
+        SX_CHECK(request_headers == 2);
+        const char* req_name = nullptr;
+        const char* req_value = nullptr;
+        SX_CHECK(HCHttpCallRequestGetHeaderAtIndex(probe, 0, &req_name, &req_value) == SX_S_OK);
+        SX_CHECK(req_name && std::string(req_name) == "Accept");
+        SX_CHECK(req_value && std::string(req_value) == "application/json");
+        SX_CHECK(HCHttpCallRequestGetHeaderAtIndex(probe, 1, &req_name, &req_value) == SX_S_OK);
+        SX_CHECK(req_name && std::string(req_name) == "X-Client");
+        SX_CHECK(req_value && std::string(req_value) == "Blackwall");
+        SX_CHECK(HCHttpCallRequestGetHeaderAtIndex(probe, 2, &req_name, &req_value) ==
+                 SX_E_INVALIDARG);
+
+        const std::string probe_body = "{\"ping\":true}";
+        SX_CHECK(HCHttpCallRequestSetRequestBodyString(probe, probe_body.c_str()) == SX_S_OK);
+        const uint8_t* body_bytes = nullptr;
+        uint32_t body_size = 0;
+        SX_CHECK(HCHttpCallRequestGetRequestBodyBytes(probe, &body_bytes, &body_size) == SX_S_OK);
+        SX_CHECK(body_bytes != nullptr && body_size == probe_body.size());
+        SX_CHECK(std::string(reinterpret_cast<const char*>(body_bytes), body_size) == probe_body);
+
+        SX_CHECK(HCHttpCallSetTracing(probe, true) == SX_S_OK);
+        SX_CHECK(HCHttpCallSetTracing(nullptr, true) == SX_E_INVALIDARG);
+
+        // Trace level and the level filter: a message above the area's verbosity or
+        // above the library level is dropped before it is formatted.
+        _putenv_s("BLACKWALL_TRACE", "0");
+        HCTraceLevel trace_level = HCTraceLevel_Off;
+        SX_CHECK(HCSettingsGetTraceLevel(&trace_level) == SX_S_OK &&
+                 trace_level == HCTraceLevel_Off);
+        const HCTraceImplArea trace_area{"test_middleware_net", HCTraceLevel_Important};
+        HCTraceSetEtwEnabled(true);
+        HCTraceImplMessage(&trace_area, HCTraceLevel_Important, "dropped: tracing is %s", "off");
+        HCTraceSetEtwEnabled(false);
+
+        _putenv_s("BLACKWALL_TRACE", "1");
+        SX_CHECK(HCSettingsGetTraceLevel(&trace_level) == SX_S_OK &&
+                 trace_level == HCTraceLevel_Verbose);
+        HCTraceImplMessage(nullptr, HCTraceLevel_Error, "dropped: no area");
+        HCTraceImplMessage(&trace_area, HCTraceLevel_Verbose, "dropped: area is Important");
+        HCTraceImplMessage(&trace_area, HCTraceLevel_Important, "emitted at %s", "important");
+        // Longer than the shim's stack buffer, so the second formatting pass runs.
+        const std::string trace_long(520, 'w');
+        HCTraceImplMessage(&trace_area, HCTraceLevel_Error, "%s", trace_long.c_str());
+
+        // A call asked to be traced writes its own line through the same filter.
+        HCCallHandle traced_call = nullptr;
+        SX_CHECK(HCHttpCallCreate(&traced_call) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestSetUrl(traced_call, "GET",
+                                        "https://services.blackwall.local/trace") == SX_S_OK);
+        SX_CHECK(HCHttpCallSetTracing(traced_call, true) == SX_S_OK);
+        SX_CHECK(HCHttpCallPerformAsync(traced_call, nullptr) == SX_S_OK);
+        SX_CHECK(HCHttpCallCloseHandle(traced_call) == SX_S_OK);
+        _putenv_s("BLACKWALL_TRACE", "");
+
+        // A duplicate handle names the same call and keeps it alive through a close.
+        SX_CHECK(HCHttpCallRequestSetUrl(probe, "GET",
+                                         "https://title.mgt.xboxlive.com/config") == SX_S_OK);
+        HCCallHandle duplicate = HCHttpCallDuplicateHandle(probe);
+        SX_CHECK(duplicate == probe);
+        SX_CHECK(HCHttpCallDuplicateHandle(nullptr) == nullptr);
+        SX_CHECK(HCHttpCallCloseHandle(probe) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestGetUrl(duplicate, &probe_method, &probe_url) == SX_S_OK);
+        SX_CHECK(probe_url && std::string(probe_url) ==
+                                  "https://title.mgt.xboxlive.com/config");
+        SX_CHECK(HCHttpCallCloseHandle(duplicate) == SX_S_OK);
+        // The last close released the call, so the handle no longer names one.
+        SX_CHECK(HCHttpCallRequestGetUrl(probe, &probe_method, &probe_url) == SX_E_INVALIDARG);
+
+        // An offline call fails at the HTTP layer, so it has no platform error text.
+        HCCallHandle offline_probe = nullptr;
+        SX_CHECK(HCHttpCallCreate(&offline_probe) == SX_S_OK);
+        SX_CHECK(HCHttpCallRequestSetUrl(offline_probe, "POST",
+                                         "https://services.blackwall.local/none") == SX_S_OK);
+        SX_CHECK(HCHttpCallPerformAsync(offline_probe, nullptr) == SX_S_OK);
+        const char* platform_message = nullptr;
+        SX_CHECK(HCHttpCallResponseGetPlatformNetworkErrorMessage(offline_probe, &platform_message) ==
+                 SX_S_OK);
+        SX_CHECK(platform_message == nullptr);
+        SX_CHECK(HCHttpCallCloseHandle(offline_probe) == SX_S_OK);
+
+        // HCCleanupAsync reclaims the library and completes the block it was given.
+        SX_CHECK(HCCleanupAsync(nullptr) == SX_E_INVALIDARG);
+        int cleanup_callbacks = 0;
+        XAsyncBlock cleanup_block{};
+        cleanup_block.context = &cleanup_callbacks;
+        cleanup_block.callback = [](XAsyncBlock* ab) {
+            ++*static_cast<int*>(ab->context);
+        };
+        SX_CHECK(HCCleanupAsync(&cleanup_block) == SX_S_OK);
+        SX_CHECK(cleanup_callbacks == 1);
+        SX_CHECK(HCIsInitialized() == 0);
+        SX_CHECK(HCHttpCallRequestGetUrl(probe, &probe_method, &probe_url) == SX_E_INVALIDARG);
+    }
+
     // 4. XCurl.dll
     {
         SX_CHECK(curl_global_init(0) == CURLE_OK);
@@ -459,6 +656,11 @@ int main() {
         uint32_t plat_err = 0;
         SX_CHECK(HCHttpCallResponseGetNetworkErrorCode(hc_cancel, &net_err, &plat_err) == SX_S_OK);
         SX_CHECK(net_err != SX_S_OK && plat_err != 0);
+        const char* cancel_message = nullptr;
+        SX_CHECK(HCHttpCallResponseGetPlatformNetworkErrorMessage(hc_cancel, &cancel_message) ==
+                 SX_S_OK);
+        SX_CHECK(cancel_message != nullptr &&
+                 std::strstr(cancel_message, "platform network error") != nullptr);
         SX_CHECK(HCHttpCallCloseHandle(hc_cancel) == SX_S_OK);
         HCCleanup();
 
