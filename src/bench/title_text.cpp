@@ -332,6 +332,62 @@ std::string RenderComparison(const AdapterComparison& comparison) {
     return body;
 }
 
+// A Stage 4 value or threshold in its own unit, so a row never shows a number
+// whose unit the reader has to guess from the metric name.
+std::string Stage4Amount(Stage4Metric metric, double value) {
+    switch (metric) {
+        case Stage4Metric::BytesCopiedPerFrame:
+        case Stage4Metric::PeakRssBytes:
+        case Stage4Metric::PeakCommitBytes:
+            return Mebibytes(static_cast<uint64_t>(value)) + " MiB";
+        case Stage4Metric::RenderedFps:
+        case Stage4Metric::PresentedFps:
+            return detail::FormatFixed(value, 1) + " fps";
+        case Stage4Metric::FrameTimeMeanMs:
+        case Stage4Metric::FrameTimeP95Ms:
+        case Stage4Metric::FrameTimeP99Ms:
+            return detail::FormatFixed(value) + " ms";
+        case Stage4Metric::LadderRungs:
+        case Stage4Metric::LadderScaledRungs:
+            return std::to_string(static_cast<uint64_t>(value));
+    }
+    return detail::FormatFixed(value);
+}
+
+// The Stage 4 verdict: every metric, whether it has a reading, and where it
+// stands against the title's target. A metric with no reading shows a dash and
+// no value, because a zero would read as a measurement of zero.
+std::string RenderStage4(const Stage4Verdict& verdict) {
+    if (verdict.Empty()) {
+        return {};
+    }
+    std::string body = "profile: " + verdict.profile + "\n";
+    if (!verdict.source.empty()) {
+        body += "source: " + verdict.source + "\n";
+    }
+    Table table({false, false, true, true, false});
+    table.AddRow({"metric", "measured", "value", "target", "status"});
+    for (const Stage4MetricResult& row : verdict.metrics) {
+        const char* status = !row.measured    ? "not measured"
+                             : !row.has_target ? "no target"
+                             : row.target_met  ? "met"
+                                               : "missed";
+        table.AddRow({row.name, row.measured ? "yes" : "no",
+                      row.measured ? Stage4Amount(row.metric, row.value) : std::string("-"),
+                      row.has_target ? Stage4Amount(row.metric, row.target) : std::string("-"),
+                      status});
+    }
+    body += table.Render();
+    for (const Stage4MetricResult& row : verdict.metrics) {
+        if (!row.note.empty()) {
+            body += "- " + row.name + ": " + row.note + "\n";
+        }
+    }
+    body += std::string("verdict: ") + (Stage4Passed(verdict) ? "PASS" : "FAIL") + " - " +
+            verdict.summary + "\n";
+    return body;
+}
+
 std::string RenderNotes(const std::vector<std::string>& notes) {
     std::string body;
     for (const std::string& note : notes) {
@@ -376,6 +432,7 @@ Status WriteTitleText(const TitleMeasurement& measurement, std::string& out) {
     report += Section("resolution ladder D3D12 work", RenderLadderGpu(measurement.adapters));
     report += Section("ADR 0004 arms", RenderArms(measurement.arm_results));
     report += Section("integrated vs discrete", RenderComparison(comparison));
+    report += Section("stage 4 measurement targets", RenderStage4(measurement.stage4));
     report += Section("notes", RenderNotes(measurement.notes));
 
     out = std::move(report);

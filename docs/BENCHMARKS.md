@@ -1,4 +1,4 @@
-# Benchmarks (M1 and M2)
+# Benchmarks (M1, M2 and M3)
 
 The measurement harness for stage 4 fidelity and reach: frame time, page-op
 cost, the bytes copied per frame, rendered against presented frame rate, this
@@ -12,6 +12,11 @@ with a 1% low each, peak RSS and peak commit for a run and for each rung, at
 least three internal render resolutions presented onto one output resolution,
 and the same workload recorded cold and warm. It also runs the three ADR 0004
 experiment arms M1 named and left unrun.
+
+M3 adds the Stage 4 measurement targets: which quantities a per-title report has
+to carry, the "measured per title" gate that says whether it carries them, the
+thresholds a title's numbers are compared with, and the CI job that runs the
+harness once per build and keeps its report (section 6).
 
 Everything here measures the runner's own frame loop and memory machinery. No
 title, package, offset or capture takes part, and no report carries one. A
@@ -245,7 +250,8 @@ nothing the JSON does not carry.
 
 M2 adds members to this schema and changes the meaning of none, so the schema
 string stays `blackwall.bench.title/1`: a reader that ignores a member it does
-not know still reads the M1 fields exactly as before.
+not know still reads the M1 fields exactly as before. M3 adds `stage4` under the
+same rule, so a report from either side of M3 is read by the same reader.
 
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
@@ -257,6 +263,7 @@ not know still reads the M1 fields exactly as before.
 | `adapters` | array of object | One entry per measured adapter; at least one is required |
 | `arm_results` | array of object | The ADR 0004 arms this run executed, each with its rungs. Empty when the run was the frame loop alone |
 | `comparison` | object | Integrated against discrete, computed from `adapters` |
+| `stage4` | object | The Stage 4 verdict, section 6.4. Absent when the run passed `--no-stage4` |
 | `notes` | array of string | What the run could not measure, in the report itself |
 
 Each `adapters[]` entry:
@@ -411,6 +418,13 @@ discrete:   <description>
 metric  integrated  discrete  delta  ratio
 note: <note>
 --------
+stage 4 measurement targets      (omitted when the run was not evaluated)
+profile: <profile>               (each line only when it has a value)
+source: <where the thresholds come from>
+metric  measured  value  target  status
+- <metric>: <why it has no reading>   (one line per unmeasured metric)
+verdict: <PASS|FAIL> - <summary>
+--------
 notes
 - <note>
 ```
@@ -448,6 +462,11 @@ build/blackwall_bench --arm r1-rung2-vs-rung3 --duration-s 60 --json r1.json
 | `--present-divisor N` | 1 | One present per N rendered frames, so dropped presents can be measured |
 | `--present-delay-ms MS` | 0 | Delay added before each present, so paced presents can be measured |
 | `--present-swapchain` | off | Present through a DXGI swap chain on a hidden window; a host that cannot present keeps the frame's own submit and fence wait, and `present_path` says `queue-submit` |
+| `--no-stage4` | off | Skip the Stage 4 verdict: the report carries no `stage4` block and no gate runs |
+| `--require-targets` | off | Count the title's thresholds as a gate: the run fails when a measured metric is outside its target |
+
+The exit status is `0` when the run and the gates it counted passed, `1` when the
+run failed and `2` when the Stage 4 gate failed (section 6.4).
 
 Adapters are enumerated through DXGI. The class comes from
 `ClassifyXMemAdapter`, with the UMA capability and `ID3D12Device13` from a
@@ -457,7 +476,173 @@ Adapters that describe themselves identically are measured once. An arm runs on
 one adapter: the first discrete one the host offers, else the first observed,
 because an ADR 0004 arm compares two rungs on one host.
 
-## 6. What this does not prove
+## 6. Stage 4 measurement targets and the measured-per-title gate
+
+Stage 4's exit gate is **measured per title**: a number counts once every Stage 4
+quantity was measured for one title on one host and filed under that title. M3
+adds the targets that gate is read against, the verdict it produces, and the CI
+job that runs the harness so every title run leaves a comparable report.
+
+Nothing in this section adds a measurement. The quantities are the ones
+sections 1 to 3 already produce, read from the same struct; what is new is the
+statement of which of them a Stage 4 report has to carry and what a title's
+numbers are compared with.
+
+- Header: [`../include/blackwall/bench/targets.h`](../include/blackwall/bench/targets.h)
+- Source: `src/bench/targets.cpp`
+
+### 6.1 The quantities
+
+| Metric | Unit | Direction | Read from |
+| :--- | :--- | :--- | :--- |
+| `frame_time_mean_ms` | `ms` | at most | `frame_time.mean_ms` |
+| `frame_time_p95_ms` | `ms` | at most | `frame_time.p95_ms` |
+| `frame_time_p99_ms` | `ms` | at most | `frame_time.p99_ms` |
+| `rendered_fps` | `fps` | at least | `rendered.fps` |
+| `presented_fps` | `fps` | at least | `presented.fps` |
+| `bytes_copied_per_frame` | `bytes` | at most | `copies.bytes_per_frame_mean` |
+| `peak_rss_bytes` | `bytes` | at most | `memory.peak_rss_bytes` |
+| `peak_commit_bytes` | `bytes` | at most | `memory.peak_commit_bytes` |
+| `ladder_rungs` | `count` | at least | the rungs the ladder ran |
+| `ladder_scaled_rungs` | `count` | at least | the rungs whose internal resolution is not the output resolution |
+
+A rate is a floor and a cost is a ceiling. The direction is part of the metric
+rather than of the profile, because a threshold read backwards is a gate that
+passes when the run got worse.
+
+### 6.2 The two gates
+
+**The measured-per-title gate** asks whether the report carries a reading of
+every metric above. It is a fact about the run, so it always counts, and it
+fails when:
+
+- the report covers no adapter at all;
+- an adapter the report covers has no reading of a metric — the note names the
+  adapter, because "not measured" on its own does not say which host is missing
+  the number;
+- the run was a single M2 frame loop and not a ladder, in which case the two
+  ladder rows have no reading.
+
+A metric counts as measured only when **every** adapter the report covers
+carries a reading, so one host's missing number is never hidden behind another
+host's number.
+
+**The targets gate** asks whether each metric is inside the title's threshold.
+It is computed on every run and counts only when the caller asks for it with
+`--require-targets`, because a shared CI runner is not a measurement host: what
+a four-core runner proves is that the quantities were measured and reported, not
+that they were fast.
+
+Three rules keep the verdict from reading better than it is:
+
+- the value compared with a threshold is the **worst** adapter's: the largest
+  cost or the smallest rate, because a gate a fast adapter passes and a slow one
+  misses has not been passed;
+- a copy of zero bytes is a reading of zero, and a ladder with zero scaled rungs
+  is a reading of zero; both are compared like any other sample. A run that took
+  no sample at all is the unmeasured case;
+- a title with no thresholds is not a pass for the targets gate. It is reported
+  as measured, and `--require-targets` on it fails, because a run cannot meet
+  targets that were never written.
+
+### 6.3 Profiles
+
+`DefaultStage4Targets(title_id)` returns the profile a report is judged against.
+One profile is built in:
+
+| Metric | Target for `blackwall-synthetic` |
+| :--- | :--- |
+| `frame_time_mean_ms` | 16.667 |
+| `frame_time_p95_ms` | 25 |
+| `frame_time_p99_ms` | 33.333 |
+| `rendered_fps` | 60 |
+| `presented_fps` | 60 |
+| `bytes_copied_per_frame` | 64 MiB |
+| `peak_rss_bytes` | 1024 MiB |
+| `peak_commit_bytes` | 1024 MiB |
+| `ladder_rungs` | 3 |
+| `ladder_scaled_rungs` | 2 |
+
+The numbers are the M2 recorded ladder with headroom, not the recorded peaks:
+the slowest recorded rung is 107.6 rendered fps and 9.292 ms mean / 11.233 ms
+p99 at 2560x1440 on WARP with 84.1 MiB observed peak commit, so a run that
+halves the frame rate fails and a runner that is merely slower than the M2 host
+does not. The profile's `source` string carries that reasoning into the report,
+so a stored measurement says what it was judged against.
+
+Any other title id gets the generic profile: every metric must still be
+measured, no threshold is set, and the verdict says so. That is the state a new
+title starts in — its numbers are collected before its targets are chosen,
+because a target picked before the first measurement is a guess. Adding a title's
+targets means adding one profile to `DefaultStage4Targets`, and that is a code
+change with a test, not a data file.
+
+### 6.4 The verdict in the report
+
+The verdict travels in the same document as the numbers it was taken from: a
+`stage4` object in the JSON report and a `stage 4 measurement targets` section in
+the readable one. A run that passed `--no-stage4` carries neither, rather than a
+block that reads like a pass.
+
+The `stage4` object:
+
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `profile` | string | The profile's title id |
+| `source` | string | Where the thresholds come from, in one sentence |
+| `measured_per_title` | bool | The first gate |
+| `targets_met` | bool | The second gate as computed |
+| `targets_enforced` | bool | Whether the second gate counted on this run |
+| `summary` | string | What the two gates concluded, in one sentence |
+| `metrics` | array of object | One entry per metric, in the order of section 6.1 |
+
+Each `metrics[]` entry carries `metric`, `unit`, `measured`, `value` (only when
+measured, because a zero would read as a reading of zero), `has_target`,
+`target`, `at_least`, `target_met` (the last three only when a target exists) and
+`note`, which says why a metric has no reading.
+
+A real run whose ladder had two rungs instead of three (`--internal-resolutions
+1280x720,1920x1080`), with the middle rows elided:
+
+```
+stage 4 measurement targets
+profile: blackwall-synthetic
+source: The harness's own frame loop against the M2 recorded ladder ...
+metric                  measured  value      target     status
+----------------------------------------------------------------
+frame_time_mean_ms      yes        8.484 ms  16.667 ms  met
+...
+ladder_rungs            yes               2          3  missed
+ladder_scaled_rungs     yes               1          2  missed
+verdict: PASS - measured per title: PASS; targets: FAIL - 2 metric(s) outside target
+         (ladder_rungs, ladder_scaled_rungs), not enforced on this run
+         (profile: blackwall-synthetic)
+```
+
+`blackwall_bench`'s exit status follows the gates: `0` the run and the gates it
+counted passed, `1` the run itself failed, `2` the Stage 4 gate failed. The
+report is written before the status is returned, so a failed gate still leaves
+the numbers it failed on.
+
+### 6.5 CI
+
+`.github/workflows/ci.yml` runs the harness once per build on a Windows runner
+and keeps its report as the job's artifact:
+
+```
+cmake --build build --target blackwall_bench
+./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
+```
+
+The job gates the measured-per-title gate and reports the thresholds without
+enforcing them, which is the division section 6.2 describes. The uploaded
+`stage4-bench.json` is the comparable report: the same schema, the same metric
+names and the same profile string as every other run, so two of them differ by
+their numbers and not by their shape. The verdict also names what the runner
+could not measure — an adapter it did not see, a memory counter the host does not
+publish — in the same document as the numbers.
+
+## 7. What this does not prove
 
 - **No title ran.** The frame loop is synthetic: it measures the allocator, the
   page store and the rung policy, not a game's frame. It takes reserve, commit,
@@ -487,12 +672,25 @@ because an ADR 0004 arm compares two rungs on one host.
   can share a range size at the ceiling. The ladder stops describing a larger
   target once it hits the clamp.
 - **No regression tracking.** A report is stored, not compared: watching a
-  series of reports for a change is a later task.
+  series of reports for a change is a later task. The CI job of section 6.5
+  keeps one report per build, which is what a comparison would be able to read,
+  and it does not diff them.
+- **The thresholds are a locator, not a claim.** The one built-in profile is
+  written with headroom over the M2 recorded ladder, so it catches a run that
+  halved, not a run that regressed by a few percent; and it is not enforced on a
+  shared runner at all (section 6.2).
+- **A real title has no profile yet.** Any title id other than
+  `blackwall-synthetic` gets the generic profile: its Stage 4 metrics are
+  collected and no threshold is set, so its targets gate says "no threshold"
+  rather than "met".
+- **The verdict judges the harness, not a game.** A `stage4` block that passes
+  says the Stage 4 quantities were measured and inside this title's targets on
+  this host. It says nothing about a title's frame, because no title ran.
 - **One number per percentile.** Nearest-rank is not interpolated, so p99 of
   twenty frames is the largest of twenty and says less than it looks like it
   says. A run worth quoting uses hundreds of frames.
 
-## 6. The frame capture tool
+## 8. The frame capture tool
 
 `blackwall_frame_capture` (issue `#90`) lives beside `blackwall_bench` and is not
 part of the M1/M2 measurement: it records a frame's D3D12.X calls at the COM
