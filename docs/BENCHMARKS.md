@@ -635,7 +635,14 @@ cmake --build build --target blackwall_bench
 ```
 
 The job gates the measured-per-title gate and reports the thresholds without
-enforcing them, which is the division section 6.2 describes. The uploaded
+enforcing them, which is the division section 6.2 describes. The first run of the
+job is the case that split exists for: on a two-vCPU `windows-latest` runner with
+the Microsoft Basic Render Driver and 8 GiB of RAM, all ten metrics had a reading
+and the thresholds did not - 28.2 rendered fps against the 60 fps floor, 35.4 ms
+mean and 68.8 ms p99 frame time. The gate the job enforces passed, because the
+runner measured what Stage 4 asks for; the gate it reports did not, because a
+shared two-core software rasterizer is not the host the profile was written for.
+Neither number is a claim about a title. The uploaded
 `stage4-bench.json` is the comparable report: the same schema, the same metric
 names and the same profile string as every other run, so two of them differ by
 their numbers and not by their shape. The verdict also names what the runner
