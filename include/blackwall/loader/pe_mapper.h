@@ -64,6 +64,11 @@ struct PeMapOptions {
     bool resolve_delay_imports = true;
     uint64_t default_stub_return = 0;
     bool run_tls_callbacks = true;
+    // N09 static TLS redirection (off by default): move the image's static TLS
+    // block into runner-owned memory and point the image's TLS directory at the
+    // copy, so every thread's block is seeded from runner memory rather than
+    // from a section of the mapped image.
+    bool redirect_static_tls = false;
     bool verbose_stub_logging = false;
     std::string shim_directory;
     // Title package directory. DLLs that ship side-by-side with the title are

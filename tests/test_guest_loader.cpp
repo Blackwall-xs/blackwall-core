@@ -58,10 +58,12 @@ void** TlsArray() {
     return *reinterpret_cast<void***>(reinterpret_cast<uint8_t*>(NtCurrentTeb()) + 0x58);
 }
 
-// The block as compiled guest code reaches it: DLLs through _tls_index,
-// executables through slot 0.
-uint8_t* GuestBlock(const FakeImage& image, bool is_exe) {
-    return static_cast<uint8_t*>(TlsArray()[is_exe ? 0 : image.tls_index]);
+// The block as compiled guest code reaches it: both DLLs and executables read
+// through _tls_index, which AttachTls patches to the carrier's slot. Slot 0 is
+// never shadowed: host CRT code on this process's threads (including worker
+// threads spawned by XTaskQueue/D3D12) expects slot 0 to be the host's block.
+uint8_t* GuestBlock(const FakeImage& image, bool /*is_exe*/) {
+    return static_cast<uint8_t*>(TlsArray()[image.tls_index]);
 }
 
 bool BlockIsFreshTemplate(const uint8_t* block) {
@@ -101,9 +103,10 @@ void TestImplicitTls(bool is_exe) {
     early.join();
     SX_REQUIRE(g_thread_attach.load() == 0 && g_thread_detach.load() == 0);
     guest::EnableTlsCallbacks(&binding);
-    if (is_exe) {
-        SX_REQUIRE(TlsArray()[0] == TlsArray()[binding.index]);
-    }
+    // Guest code reads TLS through _tls_index (the carrier's slot, patched by
+    // AttachTls) for both DLLs and executables. Slot 0 is never shadowed, so the
+    // host's slot 0 stays untouched on every thread.
+    SX_REQUIRE(TlsArray()[binding.index] != nullptr);
     main_block[8] = 0xAA;  // this thread's copy only
 
     for (int round = 0; round < 8; ++round) {
@@ -117,7 +120,7 @@ void TestImplicitTls(bool is_exe) {
             }
         });
         worker.join();
-        SX_REQUIRE(fresh);
+                SX_REQUIRE(fresh);
         SX_REQUIRE(seen != main_block);
     }
     SX_REQUIRE(main_block[8] == 0xAA && main_block[9] == kTemplate[9]);

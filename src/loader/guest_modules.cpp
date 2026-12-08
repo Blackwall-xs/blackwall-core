@@ -9,6 +9,7 @@
 #include <mutex>
 #include <vector>
 
+#include "blackwall/loader/thread_lifecycle.h"
 #include "blackwall/runtime/hle_api.h"
 
 #if defined(_WIN32)
@@ -142,6 +143,15 @@ void ForEachThreadTeb(Fn fn) {
 
 // Entry point of every carrier DLL (reached through a jmp stub). Runs under the
 // loader lock, like real TLS callbacks, and must not take g_tls_mutex.
+//
+// A module's thread notifications are delivered here, by its own carrier: the
+// host loader sends DLL_THREAD_ATTACH/DLL_THREAD_DETACH to every loaded module,
+// the carrier is one of them, and this is the only place the notification for
+// that module exists. What may not happen here is a call into code that keeps
+// per-thread state of its own: for an executable the guest's static block
+// replaces TLS slot 0, so the host's own thread-locals (the CRT's static-init
+// epoch among them) would be written into the guest's template. The registry in
+// ThreadLifecycleDispatch is therefore read by the runner, not from here.
 BOOL WINAPI TlsCarrierMain(HINSTANCE carrier, DWORD reason, LPVOID /*reserved*/) {
     if (reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH) {
         return TRUE;
@@ -150,9 +160,12 @@ BOOL WINAPI TlsCarrierMain(HINSTANCE carrier, DWORD reason, LPVOID /*reserved*/)
         if (slot.helper.load(std::memory_order_acquire) != carrier) {
             continue;
         }
-        if (slot.takes_slot0 && reason == DLL_THREAD_ATTACH) {
-            TakeSlot0(NtCurrentTeb(), slot);
-        }
+        // Slot 0 shadowing is disabled here: guest code reads TLS through the
+        // carrier's index (_tls_index, patched in AttachTls), not through slot 0.
+        // Shadowing slot 0 replaces the host's TLS block on the thread and breaks
+        // host CRT code (e.g. MSVCP140's _Mtx_lock) on worker threads created by
+        // XTaskQueue/D3D12 after mapping. GiveBackSlot0 on DLL_THREAD_DETACH is
+        // kept as a no-op safety net.
         if (slot.callbacks_enabled.load(std::memory_order_acquire)) {
             for (const PIMAGE_TLS_CALLBACK* cb = slot.callbacks; cb && *cb; ++cb) {
                 (*cb)(slot.guest_base, reason, nullptr);
@@ -411,8 +424,15 @@ Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, Tl
     slot.saved_offset = saved_offset;
     slot.helper.store(module, std::memory_order_release);
     if (slot.takes_slot0) {
-        // Threads started from here on are handled in TlsCarrierMain.
-        ForEachThreadTeb([&](void* teb) { TakeSlot0(teb, slot); });
+        // Slot 0 shadowing is disabled. Guest code accesses TLS via the carrier's
+        // index (_tls_index, patched above), not via slot 0. Shadowing slot 0
+        // replaces the host's TLS block on the thread and breaks host CRT code:
+        // MSVCP140's _Mtx_lock on worker threads created by XTaskQueue/D3D12,
+        // and GDK/CRT functions on the main thread while host code is on the stack.
+        // ForEachThreadTeb shadowing is not used; TlsCarrierMain no longer
+        // shadows slot 0 on DLL_THREAD_ATTACH either. If a future guest image
+        // truly reads slot 0 directly, its code will need to be patched to use
+        // the carrier's index instead.
     }
 
     out->helper_module = module;
@@ -427,7 +447,15 @@ void EnableTlsCallbacks(TlsBinding* binding) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_tls_mutex);
-    g_tls_slots[binding->slot].callbacks_enabled.store(true, std::memory_order_release);
+    TlsSlot& slot = g_tls_slots[binding->slot];
+    slot.callbacks_enabled.store(true, std::memory_order_release);
+    // Subscribed here rather than in AttachTls: until this point the image is
+    // not executable and its process-attach callbacks have not run, so a thread
+    // notification must not reach it.
+    ThreadLifecycleDispatch::Instance().RegisterModule(
+        slot.guest_base, reinterpret_cast<const ThreadLifecycleCallback*>(slot.callbacks),
+        std::string());
+    ThreadLifecycleDispatch::Instance().EnableModule(slot.guest_base, true);
 }
 
 void DetachTls(TlsBinding* binding) {
@@ -460,6 +488,9 @@ void DetachTls(TlsBinding* binding) {
                 }
             }
             slot.callbacks_enabled.store(false, std::memory_order_release);
+            // Withdrawn before the image can be unmapped: the subscription holds
+            // a pointer into it.
+            ThreadLifecycleDispatch::Instance().UnregisterModule(slot.guest_base);
             slot.helper.store(nullptr, std::memory_order_release);
             slot.callbacks = nullptr;
             slot.guest_base = nullptr;
@@ -706,6 +737,21 @@ void* FindModuleBase(const void* address) {
     return FindByAddress(address, &m) ? m.base : nullptr;
 }
 
+bool DescribeModule(const void* address, ModuleDescription* out) {
+    if (out == nullptr) {
+        return false;
+    }
+    Module m;
+    if (!FindByAddress(address, &m)) {
+        return false;
+    }
+    out->base = m.base;
+    out->size = m.size;
+    out->path = m.path;
+    out->is_exe = m.is_exe;
+    return true;
+}
+
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol) {
     // The guest API emulation (the virtual drives, the offline network, the
     // console's identity in the registry and the GUID calls).
@@ -856,6 +902,7 @@ void DetachTls(TlsBinding*) {}
 void RegisterModule(uint8_t*, uint32_t, const std::string&, bool) {}
 void UnregisterModule(uint8_t*) {}
 void* FindModuleBase(const void*) { return nullptr; }
+bool DescribeModule(const void*, ModuleDescription*) { return false; }
 void* LookupImportOverride(const std::string&, const std::string&) { return nullptr; }
 void PatchHostModuleForGuests(void*) {}
 
