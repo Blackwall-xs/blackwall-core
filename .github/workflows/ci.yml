@@ -42,6 +42,44 @@ jobs:
   # exact-host-VA APIs are missing, so its tests are built and run on a
   # non-Windows host as well. The runner target itself is Windows-only, so this
   # job configures the project and builds the standalone engine test target.
+  # M3: the Stage 4 measurement framework. The harness runs once per build on the
+  # runner, and its per-title report is the artifact the job leaves behind, so
+  # every title run produces a document with the same schema, the same metric
+  # names and the same profile string as the next one (docs/BENCHMARKS.md,
+  # section 6). What the job gates is the measured-per-title gate: every Stage 4
+  # quantity has a reading on this host. The title's thresholds are reported and
+  # not enforced, because a shared runner is not a measurement host; a run that
+  # wants them counted passes `--require-targets` on a quiet host.
+  stage4-bench:
+    name: Stage 4 bench report
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+
+      - name: Build the benchmark harness
+        run: cmake --build build --target blackwall_bench
+
+      - name: Run the Stage 4 frame loop
+        run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
+
+      # Kept even when the gate fails: the report is what says which metric had
+      # no reading, so losing it would leave the failure unexplained.
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4-bench-report
+          path: stage4-bench.json
+          if-no-files-found: error
+
   xmem-mapping-linux:
     runs-on: ubuntu-latest
     steps:

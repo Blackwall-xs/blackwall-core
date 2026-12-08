@@ -1,14 +1,16 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// `blackwall_bench` - the M1 + M2 harness as a command.
+// `blackwall_bench` - the M1 + M2 + M3 harness as a command.
 //
 // It runs the synthetic workload on the adapters the host offers: the
 // resolution ladder by default, or one of the ADR 0004 experiment arms when
 // `--arm` names one. It prints the per-title report of docs/BENCHMARKS.md and
-// optionally stores the same numbers as JSON. No title, no package and no game
-// data take part: what is measured is the runner's own frame loop and memory
-// machinery on this host.
+// optionally stores the same numbers as JSON. M3 judges the run against the
+// title's Stage 4 targets and puts that verdict in the same report.
+//
+// No title, no package and no game data take part: what is measured is the
+// runner's own frame loop and memory machinery on this host.
 
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +44,11 @@ struct CliOptions {
     blackwall::bench::BenchOptions bench{};
     std::string title_id = "blackwall-synthetic";
     std::string json_path;
+    // M3: whether the run is judged by the Stage 4 gate, and whether the title's
+    // thresholds count. The measured-per-title gate is always enforced; only the
+    // thresholds are the caller's decision.
+    bool evaluate_stage4 = true;
+    bool require_targets = false;
 };
 
 void PrintUsage() {
@@ -65,7 +72,15 @@ void PrintUsage() {
         "  --present-delay-ms MS      delay added before each present (default 0)\n"
         "  --present-swapchain        present through a DXGI swap chain on a hidden window\n"
         "                             (default off: a present is the frame's own queue submit\n"
-        "                             and fence wait, and present_path says queue-submit)\n");
+        "                             and fence wait, and present_path says queue-submit)\n"
+        "  --no-stage4                skip the Stage 4 verdict and its gates\n"
+        "  --require-targets          count the title's thresholds as a gate: the run fails\n"
+        "                             when a measured metric is outside its target (default:\n"
+        "                             the thresholds are reported and only the measured-per-\n"
+        "                             title gate fails the run)\n"
+        "\n"
+        "exit status: 0 the run and its gates passed, 1 the run failed, 2 the Stage 4 gate\n"
+        "failed\n");
 }
 
 bool ParseCount(const char* text, uint64_t& out) {
@@ -213,6 +228,10 @@ bool ParseArguments(int argc, char** argv, CliOptions& options, bool& ok_to_run)
             if (!ParseSeconds(argv[++index], options.bench.present_delay_ms)) return false;
         } else if (flag == "--present-swapchain") {
             options.bench.present_swapchain = true;
+        } else if (flag == "--no-stage4") {
+            options.evaluate_stage4 = false;
+        } else if (flag == "--require-targets") {
+            options.require_targets = true;
         } else {
             std::fprintf(stderr, "blackwall_bench: unknown or incomplete argument: %s\n",
                          flag.c_str());
@@ -318,6 +337,13 @@ int main(int argc, char** argv) {
     measurement.host = HostDescription();
     measurement.arms = {blackwall::bench::ArmName(options.bench.arm)};
     measurement.notes = DefaultNotes(adapters, options.bench);
+    if (options.evaluate_stage4) {
+        measurement.notes.push_back(
+            "Stage 4 is measured per title: the stage 4 block says which metrics were measured and "
+            "where each stands against this title's targets. A metric with no reading is reported "
+            "as such and fails the measured-per-title gate; thresholds are only a gate when the "
+            "run asks for one with --require-targets.");
+    }
 
     const bool arm_mode = options.bench.arm != blackwall::bench::Arm::FrameLoop;
 
@@ -398,6 +424,16 @@ int main(int argc, char** argv) {
         measurement.arm_results.push_back(std::move(arm));
     }
 
+    // M3: Stage 4 is measured per title, so the verdict is taken before either
+    // writer runs and travels in the report itself. The profile is the title's
+    // own; the thresholds count only when the caller asked for them.
+    if (options.evaluate_stage4) {
+        const blackwall::bench::Stage4Targets targets =
+            blackwall::bench::DefaultStage4Targets(options.title_id);
+        measurement.stage4 =
+            blackwall::bench::EvaluateStage4(measurement, targets, options.require_targets);
+    }
+
     std::string text;
     blackwall::Status written = blackwall::bench::WriteTitleText(measurement, text);
     if (!written.ok()) {
@@ -425,6 +461,14 @@ int main(int argc, char** argv) {
                          options.json_path.c_str());
             return 1;
         }
+    }
+
+    // M3: the measured-per-title gate always counts, and the thresholds only when
+    // the run asked for them. The report is written first, so a failed gate still
+    // leaves the numbers it failed on.
+    if (!measurement.stage4.Empty() && !blackwall::bench::Stage4Passed(measurement.stage4)) {
+        std::fputs(blackwall::bench::Stage4FailureText(measurement.stage4).c_str(), stderr);
+        return 2;
     }
     return 0;
 }

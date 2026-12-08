@@ -1,0 +1,425 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// M3: the Stage 4 measurement targets and the "measured per title" gate. The
+// quantities are the harness's own (docs/BENCHMARKS.md); this file only decides
+// whether a report carries a reading of each one and whether that reading is
+// inside the title's target.
+
+#include "blackwall/bench/targets.h"
+
+#include <cmath>
+#include <string>
+#include <vector>
+
+#include "blackwall/bench/benchmark.h"
+#include "report_internal.h"
+
+namespace blackwall::bench {
+namespace {
+
+constexpr double kMebibyte = 1024.0 * 1024.0;
+
+// The synthetic title id a run uses when it measures the harness itself rather
+// than a game. It is the one id with a built-in profile.
+constexpr const char* kSyntheticTitleId = "blackwall-synthetic";
+
+// One metric's reading from one adapter row.
+struct AdapterReading {
+    bool measured = false;
+    double value = 0.0;
+    // Why there is no reading. Never empty when `measured` is false.
+    std::string note;
+};
+
+uint64_t Pixels(const Resolution& resolution) noexcept {
+    return static_cast<uint64_t>(resolution.width) * static_cast<uint64_t>(resolution.height);
+}
+
+bool Positive(double value) noexcept {
+    return std::isfinite(value) && value > 0.0;
+}
+
+// The output resolution a rung was upscaled onto: the rung's own copy of it, or
+// the adapter row's when the rung does not carry one.
+Resolution RungOutput(const ResolutionRungMeasurement& rung, const AdapterMeasurement& adapter) {
+    return Pixels(rung.output) > 0 ? rung.output : adapter.output_resolution;
+}
+
+AdapterReading ReadFrameTime(const AdapterMeasurement& adapter, Stage4Metric metric) {
+    AdapterReading reading;
+    const FrameTimeReport& report = adapter.frame_time;
+    if (report.frames == 0) {
+        reading.note = "the frame loop recorded no frame interval";
+        return reading;
+    }
+    const double value = metric == Stage4Metric::FrameTimeMeanMs     ? report.mean_ms
+                         : metric == Stage4Metric::FrameTimeP95Ms    ? report.p95_ms
+                                                                     : report.p99_ms;
+    if (!Positive(value)) {
+        reading.note = "the frame-time report carries no positive interval";
+        return reading;
+    }
+    reading.measured = true;
+    reading.value = value;
+    return reading;
+}
+
+AdapterReading ReadFramerate(const AdapterMeasurement& adapter, Stage4Metric metric) {
+    AdapterReading reading;
+    const FramerateReport& report =
+        metric == Stage4Metric::RenderedFps ? adapter.rendered : adapter.presented;
+    if (report.frames == 0) {
+        reading.note = metric == Stage4Metric::RenderedFps
+                           ? "no rendered frame was recorded"
+                           : "no present was recorded";
+        return reading;
+    }
+    if (!Positive(report.fps)) {
+        reading.note = "the framerate report carries no positive rate";
+        return reading;
+    }
+    reading.measured = true;
+    reading.value = report.fps;
+    return reading;
+}
+
+AdapterReading ReadCopies(const AdapterMeasurement& adapter) {
+    AdapterReading reading;
+    if (adapter.copies.frames == 0) {
+        reading.note = "no copy sample was taken";
+        return reading;
+    }
+    // A zero is a reading here: a frame that copied nothing is the result the
+    // staging-copy decision was measured for, and the counters around it say it
+    // was taken.
+    reading.measured = true;
+    reading.value = static_cast<double>(adapter.copies.bytes_per_frame_mean);
+    return reading;
+}
+
+AdapterReading ReadMemory(const AdapterMeasurement& adapter, Stage4Metric metric) {
+    AdapterReading reading;
+    const ProcessMemoryReport& memory = adapter.memory;
+    if (!memory.measured) {
+        reading.note = "this host does not report its own process memory";
+        return reading;
+    }
+    const uint64_t bytes = metric == Stage4Metric::PeakRssBytes ? memory.peak_rss_bytes
+                                                                : memory.peak_commit_bytes;
+    if (bytes == 0) {
+        reading.note = "the process-memory reading carries a zero peak";
+        return reading;
+    }
+    reading.measured = true;
+    reading.value = static_cast<double>(bytes);
+    return reading;
+}
+
+AdapterReading ReadLadder(const AdapterMeasurement& adapter, Stage4Metric metric) {
+    AdapterReading reading;
+    if (adapter.rungs.empty()) {
+        reading.note = "no resolution ladder ran";
+        return reading;
+    }
+    if (metric == Stage4Metric::LadderRungs) {
+        reading.measured = true;
+        reading.value = static_cast<double>(adapter.rungs.size());
+        return reading;
+    }
+    uint64_t scaled = 0;
+    for (const ResolutionRungMeasurement& rung : adapter.rungs) {
+        if (Pixels(rung.internal) != Pixels(RungOutput(rung, adapter))) {
+            ++scaled;
+        }
+    }
+    reading.measured = true;
+    reading.value = static_cast<double>(scaled);
+    return reading;
+}
+
+AdapterReading ReadMetric(const AdapterMeasurement& adapter, Stage4Metric metric) {
+    switch (metric) {
+        case Stage4Metric::FrameTimeMeanMs:
+        case Stage4Metric::FrameTimeP95Ms:
+        case Stage4Metric::FrameTimeP99Ms:
+            return ReadFrameTime(adapter, metric);
+        case Stage4Metric::RenderedFps:
+        case Stage4Metric::PresentedFps:
+            return ReadFramerate(adapter, metric);
+        case Stage4Metric::BytesCopiedPerFrame:
+            return ReadCopies(adapter);
+        case Stage4Metric::PeakRssBytes:
+        case Stage4Metric::PeakCommitBytes:
+            return ReadMemory(adapter, metric);
+        case Stage4Metric::LadderRungs:
+        case Stage4Metric::LadderScaledRungs:
+            return ReadLadder(adapter, metric);
+    }
+    AdapterReading reading;
+    reading.note = "the metric is not one this gate reads";
+    return reading;
+}
+
+const Stage4Target* FindTarget(const Stage4Targets& targets, Stage4Metric metric) {
+    for (const Stage4Target& target : targets.targets) {
+        if (target.metric == metric) {
+            return &target;
+        }
+    }
+    return nullptr;
+}
+
+const Stage4Metric kAllMetrics[] = {
+    Stage4Metric::FrameTimeMeanMs,     Stage4Metric::FrameTimeP95Ms,
+    Stage4Metric::FrameTimeP99Ms,      Stage4Metric::RenderedFps,
+    Stage4Metric::PresentedFps,        Stage4Metric::BytesCopiedPerFrame,
+    Stage4Metric::PeakRssBytes,        Stage4Metric::PeakCommitBytes,
+    Stage4Metric::LadderRungs,         Stage4Metric::LadderScaledRungs,
+};
+
+constexpr size_t kMetricCount = sizeof(kAllMetrics) / sizeof(kAllMetrics[0]);
+
+std::string MetricList(const std::vector<const Stage4MetricResult*>& rows) {
+    std::string list;
+    for (const Stage4MetricResult* row : rows) {
+        if (!list.empty()) {
+            list += ", ";
+        }
+        list += row->name;
+    }
+    return list;
+}
+
+Stage4Targets SyntheticProfile() {
+    Stage4Targets targets;
+    targets.title_id = kSyntheticTitleId;
+    targets.source =
+        "The harness's own frame loop against the M2 recorded ladder "
+        "(docs/BENCHMARKS.md): the slowest recorded rung is 107.6 rendered fps and 9.292 ms "
+        "mean / 11.233 ms p99 at 2560x1440 on WARP, with 84.1 MiB observed peak commit. The "
+        "floor here is 60 fps (16.667 ms mean, 25 ms p95, 33.333 ms p99), the ladder keeps its "
+        "three default rungs with two of them at an internal resolution other than the output (the "
+        "1280x720 upscale and the 2560x1440 downscale), and the memory and copy ceilings are the "
+        "recorded peaks with headroom, not the peaks.";
+    targets.targets = {
+        {Stage4Metric::FrameTimeMeanMs, 16.667},
+        {Stage4Metric::FrameTimeP95Ms, 25.0},
+        {Stage4Metric::FrameTimeP99Ms, 33.333},
+        {Stage4Metric::RenderedFps, 60.0},
+        {Stage4Metric::PresentedFps, 60.0},
+        {Stage4Metric::BytesCopiedPerFrame, 64.0 * kMebibyte},
+        {Stage4Metric::PeakRssBytes, 1024.0 * kMebibyte},
+        {Stage4Metric::PeakCommitBytes, 1024.0 * kMebibyte},
+        {Stage4Metric::LadderRungs, 3.0},
+        {Stage4Metric::LadderScaledRungs, 2.0},
+    };
+    return targets;
+}
+
+}  // namespace
+
+const char* Stage4MetricName(Stage4Metric metric) noexcept {
+    switch (metric) {
+        case Stage4Metric::FrameTimeMeanMs: return "frame_time_mean_ms";
+        case Stage4Metric::FrameTimeP95Ms: return "frame_time_p95_ms";
+        case Stage4Metric::FrameTimeP99Ms: return "frame_time_p99_ms";
+        case Stage4Metric::RenderedFps: return "rendered_fps";
+        case Stage4Metric::PresentedFps: return "presented_fps";
+        case Stage4Metric::BytesCopiedPerFrame: return "bytes_copied_per_frame";
+        case Stage4Metric::PeakRssBytes: return "peak_rss_bytes";
+        case Stage4Metric::PeakCommitBytes: return "peak_commit_bytes";
+        case Stage4Metric::LadderRungs: return "ladder_rungs";
+        case Stage4Metric::LadderScaledRungs: return "ladder_scaled_rungs";
+    }
+    return "unknown";
+}
+
+bool Stage4MetricAtLeast(Stage4Metric metric) noexcept {
+    switch (metric) {
+        case Stage4Metric::RenderedFps:
+        case Stage4Metric::PresentedFps:
+        case Stage4Metric::LadderRungs:
+        case Stage4Metric::LadderScaledRungs:
+            return true;
+        case Stage4Metric::FrameTimeMeanMs:
+        case Stage4Metric::FrameTimeP95Ms:
+        case Stage4Metric::FrameTimeP99Ms:
+        case Stage4Metric::BytesCopiedPerFrame:
+        case Stage4Metric::PeakRssBytes:
+        case Stage4Metric::PeakCommitBytes:
+            return false;
+    }
+    return false;
+}
+
+const char* Stage4MetricUnit(Stage4Metric metric) noexcept {
+    switch (metric) {
+        case Stage4Metric::FrameTimeMeanMs:
+        case Stage4Metric::FrameTimeP95Ms:
+        case Stage4Metric::FrameTimeP99Ms:
+            return "ms";
+        case Stage4Metric::RenderedFps:
+        case Stage4Metric::PresentedFps:
+            return "fps";
+        case Stage4Metric::BytesCopiedPerFrame:
+        case Stage4Metric::PeakRssBytes:
+        case Stage4Metric::PeakCommitBytes:
+            return "bytes";
+        case Stage4Metric::LadderRungs:
+        case Stage4Metric::LadderScaledRungs:
+            return "count";
+    }
+    return "count";
+}
+
+Stage4Targets DefaultStage4Targets(const std::string& title_id) {
+    if (title_id == kSyntheticTitleId) {
+        return SyntheticProfile();
+    }
+    Stage4Targets targets;
+    targets.title_id = title_id;
+    targets.source =
+        "No profile is defined for this title, so no threshold is set: the report is collected "
+        "under a Stage 4 metric set and is judged only by the measured-per-title gate.";
+    return targets;
+}
+
+Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Targets& targets,
+                             bool enforce_targets) {
+    Stage4Verdict verdict;
+    verdict.title_id = measurement.title_id;
+    verdict.targets_enforced = enforce_targets;
+    verdict.profile = targets.title_id;
+    verdict.source = targets.source;
+
+    for (const Stage4Metric metric : kAllMetrics) {
+        Stage4MetricResult result;
+        result.metric = metric;
+        result.name = Stage4MetricName(metric);
+        result.at_least = Stage4MetricAtLeast(metric);
+        const Stage4Target* target = FindTarget(targets, metric);
+        if (target != nullptr) {
+            result.has_target = true;
+            result.target = target->value;
+        }
+
+        if (measurement.adapters.empty()) {
+            result.note = "the report covers no adapter, so nothing was measured";
+        } else {
+            // The worst adapter decides both questions: a metric one adapter
+            // never measured has no reading, and a metric one adapter missed is
+            // outside the target whatever the other adapters reported.
+            bool first = true;
+            for (const AdapterMeasurement& adapter : measurement.adapters) {
+                const AdapterReading reading = ReadMetric(adapter, metric);
+                if (!reading.measured) {
+                    result.measured = false;
+                    result.note = "adapter '" + adapter.description + "': " + reading.note;
+                    break;
+                }
+                if (first) {
+                    result.value = reading.value;
+                    first = false;
+                } else if (result.at_least ? reading.value < result.value
+                                           : reading.value > result.value) {
+                    result.value = reading.value;
+                }
+                result.measured = true;
+            }
+        }
+
+        if (result.measured && result.has_target) {
+            result.target_met = result.at_least ? result.value >= result.target
+                                                : result.value <= result.target;
+        }
+        verdict.metrics.push_back(result);
+    }
+
+    // The two failure lists are taken from the finished rows, so a row's address
+    // is stable while they are built.
+    std::vector<const Stage4MetricResult*> unmeasured;
+    std::vector<const Stage4MetricResult*> outside;
+    for (const Stage4MetricResult& row : verdict.metrics) {
+        if (!row.measured) {
+            unmeasured.push_back(&row);
+        } else if (row.has_target && !row.target_met) {
+            outside.push_back(&row);
+        }
+    }
+
+    verdict.measured_per_title = unmeasured.empty() && !measurement.adapters.empty();
+    verdict.targets_met = !targets.targets.empty() && outside.empty() && verdict.measured_per_title;
+
+    std::string summary;
+    if (!verdict.measured_per_title) {
+        summary = "measured per title: FAIL - ";
+        if (measurement.adapters.empty()) {
+            summary += "no adapter was measured";
+        } else {
+            summary += std::to_string(unmeasured.size()) + " of " + std::to_string(kMetricCount) +
+                       " Stage 4 metrics have no reading (" + MetricList(unmeasured) + ")";
+        }
+    } else if (targets.targets.empty()) {
+        summary = "measured per title: PASS - all " + std::to_string(kMetricCount) +
+                  " Stage 4 metrics were measured; ";
+        if (enforce_targets) {
+            // Asking for thresholds on a title that has none is not a pass: a
+            // run that cannot name its targets has not met them.
+            summary +=
+                "targets: FAIL - this title has no threshold profile, so --require-targets cannot "
+                "be satisfied";
+        } else {
+            summary +=
+                "no threshold is defined for this title, so the targets gate does not apply";
+        }
+    } else if (verdict.targets_met) {
+        summary = "measured per title: PASS - all " + std::to_string(kMetricCount) +
+                  " Stage 4 metrics were measured; targets: PASS - every metric is inside its "
+                  "target";
+    } else {
+        summary = "measured per title: PASS; targets: FAIL - " +
+                  std::to_string(outside.size()) + " metric(s) outside target (" +
+                  MetricList(outside) + ")";
+        if (!verdict.targets_enforced) {
+            summary += ", not enforced on this run";
+        }
+    }
+    if (!verdict.title_id.empty()) {
+        summary += " (profile: " + verdict.profile + ")";
+    }
+    verdict.summary = summary;
+    return verdict;
+}
+
+bool Stage4Passed(const Stage4Verdict& verdict) noexcept {
+    if (verdict.Empty()) {
+        return false;
+    }
+    if (!verdict.measured_per_title) {
+        return false;
+    }
+    return !verdict.targets_enforced || verdict.targets_met;
+}
+
+std::string Stage4FailureText(const Stage4Verdict& verdict) {
+    std::string text = "stage4: ";
+    text += Stage4Passed(verdict) ? "PASS" : "FAIL";
+    text += " - " + verdict.summary + "\n";
+    for (const Stage4MetricResult& row : verdict.metrics) {
+        if (row.measured && (!row.has_target || row.target_met)) {
+            continue;
+        }
+        text += "  " + row.name + ": ";
+        if (!row.note.empty()) {
+            text += row.note;
+        } else {
+            text += detail::FormatFixed(row.value) + " against a target of " +
+                    detail::FormatFixed(row.target) + " " + Stage4MetricUnit(row.metric);
+        }
+        text += "\n";
+    }
+    return text;
+}
+
+}  // namespace blackwall::bench
