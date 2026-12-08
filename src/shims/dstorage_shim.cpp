@@ -21,6 +21,7 @@
 
 #include "blackwall/loader/xvd_container.h"
 #include "blackwall/io/bcpack.h"
+#include "blackwall/io/streaming_pagefault.h"
 
 namespace {
 
@@ -503,6 +504,9 @@ struct FileObject {
     bool is_xvd = false;
     std::string path;
     uint64_t size = 0;
+    // The factory that opened the file: its streaming budget is what the
+    // file's demand-paged reader runs with.
+    uint64_t factory = 0;
     blackwall::XvdContainer xvd;
 };
 
@@ -535,6 +539,7 @@ struct QueueItem {
 struct QueueObject {
     DSTORAGE_QUEUE_DESC desc{};
     std::string name;
+    uint64_t factory = 0;
     std::mutex mu;
     std::condition_variable cv;
     std::condition_variable idle_cv;
@@ -545,15 +550,36 @@ struct QueueObject {
     bool busy = false;
     DSTORAGE_ERROR_RECORD error_record{};
     int32_t last_batch_hr = kS_OK;
+    // What the queue has moved; the worker writes these under `mu`.
+    uint64_t bytes_read = 0;
+    uint64_t requests_completed = 0;
+    uint64_t requests_failed = 0;
     std::thread worker;
     std::thread::id worker_id;
 };
+
+// The factory's streaming budget, shared by every XVD its files stream from.
+struct FactoryObject {
+    DSTORAGE_STREAMING_CONFIG streaming{};
+};
+
+// The streaming budget a factory opens with.
+constexpr uint32_t kDefaultStreamingResidentPages =
+    blackwall::io::StreamingPageFaultTracker::kDefaultResidentPages;
+constexpr uint32_t kDefaultStreamingReadaheadPages =
+    blackwall::io::StreamingPageFaultTracker::kDefaultReadaheadPages;
+
+// Applies a factory's streaming budget to one XVD-backed stream.
+void ApplyStreamingConfig(const FactoryObject& factory, blackwall::XvdContainer& xvd) {
+    blackwall::io::StreamingPageFaultTracker& pages = xvd.StreamingPages();
+    pages.Configure(factory.streaming.ResidentPages, factory.streaming.ReadaheadPages);
+}
 
 struct DStorageState {
     std::mutex mu;
     DSTORAGE_CONFIGURATION config{};
     uint64_t next_handle = 1;
-    std::unordered_map<uint64_t, bool> factories;
+    std::unordered_map<uint64_t, FactoryObject> factories;
     std::unordered_map<uint64_t, std::shared_ptr<FileObject>> files;
     std::unordered_map<uint64_t, std::shared_ptr<StatusArrayObject>> status_arrays;
     std::unordered_map<uint64_t, std::shared_ptr<QueueObject>> queues;
@@ -591,10 +617,11 @@ int32_t EnqueueItem(QueueObject& q, QueueItem item) {
     return kS_OK;
 }
 
-int32_t ExecuteRequest(const DSTORAGE_REQUEST& req) {
+int32_t ExecuteRequest(const DSTORAGE_REQUEST& req, uint64_t* out_bytes_read) {
     if (!req.DestinationMemory || req.DestinationSize == 0) {
         return kE_INVALIDARG;
     }
+    if (out_bytes_read) *out_bytes_read = 0;
 
     std::vector<uint8_t> raw;
     if (req.SourceType == DSTORAGE_REQUEST_SOURCE_FILE) {
@@ -610,7 +637,10 @@ int32_t ExecuteRequest(const DSTORAGE_REQUEST& req) {
             return kE_INVALIDARG;
         }
         if (file->is_xvd) {
-            auto st = file->xvd.ReadUserData(req.SourceFileOffset, req.SourceSize, raw);
+            // An XVD-backed read is demand-paged: the 4 KiB pages of the range
+            // are faulted in through the file's tracker, and the ones that are
+            // still resident are served without reading the image again.
+            auto st = file->xvd.ReadUserDataStreamed(req.SourceFileOffset, req.SourceSize, raw);
             if (!st.ok()) return kE_FAIL;
         } else {
             raw.resize(req.SourceSize);
@@ -630,6 +660,7 @@ int32_t ExecuteRequest(const DSTORAGE_REQUEST& req) {
         return kE_INVALIDARG;
     }
 
+    if (out_bytes_read) *out_bytes_read = raw.size();
     if (req.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_NONE) {
         if (raw.size() > req.DestinationSize) {
             return kE_DSTORAGE_BUFFER_TOO_SMALL;
@@ -673,7 +704,17 @@ void QueueWorkerLoop(std::shared_ptr<QueueObject> q) {
 
         if (item.kind == QueueItemKind::kRequest) {
             // Cancelled requests retire in queue order without recording a failure.
-            const int32_t hr = item.cancelled ? kS_OK : ExecuteRequest(item.req);
+            uint64_t bytes_read = 0;
+            const int32_t hr = item.cancelled ? kS_OK : ExecuteRequest(item.req, &bytes_read);
+            {
+                std::lock_guard<std::mutex> lk(q->mu);
+                if (hr >= 0) {
+                    q->requests_completed++;
+                    q->bytes_read += bytes_read;
+                } else {
+                    q->requests_failed++;
+                }
+            }
             if (hr < 0) {
                 std::lock_guard<std::mutex> lk(q->mu);
                 if (q->error_record.FailureCount == 0) {
@@ -739,11 +780,23 @@ int32_t DStorageSetConfiguration(const DSTORAGE_CONFIGURATION* config) {
     return kS_OK;
 }
 
+int32_t DStorageGetConfiguration(DSTORAGE_CONFIGURATION* out_config) {
+    if (!out_config) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    *out_config = State().config;
+    return kS_OK;
+}
+
 int32_t DStorageGetFactory(uint64_t* out_factory) {
     if (!out_factory) return kE_INVALIDARG;
     std::lock_guard<std::mutex> lk(State().mu);
     const uint64_t h = State().next_handle++;
-    State().factories[h] = true;
+    FactoryObject factory;
+    factory.streaming.ResidentPages = kDefaultStreamingResidentPages;
+    factory.streaming.ReadaheadPages = kDefaultStreamingReadaheadPages;
+    factory.streaming.Reserved[0] = 0;
+    factory.streaming.Reserved[1] = 0;
+    State().factories[h] = factory;
     *out_factory = h;
     return kS_OK;
 }
@@ -770,6 +823,7 @@ int32_t DStorageOpenFile(uint64_t factory, const char* path, uint64_t* out_file)
     obj->is_xvd = false;
     obj->path = path;
     obj->size = static_cast<uint64_t>(end_pos);
+    obj->factory = factory;
 
     std::lock_guard<std::mutex> lk(State().mu);
     const uint64_t h = State().next_handle++;
@@ -780,23 +834,100 @@ int32_t DStorageOpenFile(uint64_t factory, const char* path, uint64_t* out_file)
 
 int32_t DStorageOpenXvdFile(uint64_t factory, const char* xvd_path, uint64_t* out_file) {
     if (!xvd_path || !out_file) return kE_INVALIDARG;
+    FactoryObject factory_object;
     {
         std::lock_guard<std::mutex> lk(State().mu);
-        if (State().factories.find(factory) == State().factories.end()) return kE_HANDLE;
+        auto it = State().factories.find(factory);
+        if (it == State().factories.end()) return kE_HANDLE;
+        factory_object = it->second;
     }
 
     auto obj = std::make_shared<FileObject>();
     obj->is_xvd = true;
     obj->path = xvd_path;
+    obj->factory = factory;
     auto st = obj->xvd.OpenFile(xvd_path);
     if (!st.ok()) return kE_FAIL;
     if (obj->xvd.Header().is_encrypted) return kE_NOTIMPL;
     obj->size = obj->xvd.Header().user_data_length;
+    ApplyStreamingConfig(factory_object, obj->xvd);
 
     std::lock_guard<std::mutex> lk(State().mu);
     const uint64_t h = State().next_handle++;
     State().files[h] = std::move(obj);
     *out_file = h;
+    return kS_OK;
+}
+
+int32_t DStorageSetStreamingConfiguration(
+    uint64_t factory,
+    const DSTORAGE_STREAMING_CONFIG* config) {
+    if (!config) return kE_INVALIDARG;
+    std::vector<std::shared_ptr<FileObject>> streams;
+    {
+        std::lock_guard<std::mutex> lk(State().mu);
+        auto it = State().factories.find(factory);
+        if (it == State().factories.end()) return kE_HANDLE;
+        it->second.streaming = *config;
+        for (const auto& entry : State().files) {
+            if (entry.second->is_xvd && entry.second->factory == factory) {
+                streams.push_back(entry.second);
+            }
+        }
+        // The budget applies to the streams the factory already opened.
+        for (const auto& stream : streams) {
+            ApplyStreamingConfig(it->second, stream->xvd);
+        }
+    }
+    return kS_OK;
+}
+
+int32_t DStorageGetPageFaultStats(uint64_t factory, DSTORAGE_PAGEFAULT_STATS* out_stats) {
+    if (!out_stats) return kE_INVALIDARG;
+    std::lock_guard<std::mutex> lk(State().mu);
+    if (State().factories.find(factory) == State().factories.end()) return kE_HANDLE;
+
+    DSTORAGE_PAGEFAULT_STATS total{};
+    for (const auto& entry : State().files) {
+        const FileObject& file = *entry.second;
+        if (!file.is_xvd || file.factory != factory) continue;
+        const blackwall::io::StreamingPageFaultStats stats = file.xvd.StreamingPages().Stats();
+        total.Requests += stats.requests;
+        total.PagesRequested += stats.pages_requested;
+        total.PageFaults += stats.page_faults;
+        total.ResidentHits += stats.resident_hits;
+        total.ReadaheadPages += stats.readahead_pages;
+        total.Evictions += stats.evictions;
+        total.BytesFaulted += stats.bytes_faulted;
+        total.ResidentPages += stats.resident_pages;
+        total.PeakResidentPages += stats.peak_resident_pages;
+    }
+    *out_stats = total;
+    return kS_OK;
+}
+
+int32_t DStorageGetStats(uint64_t factory, DSTORAGE_STATS* out_stats) {
+    if (!out_stats) return kE_INVALIDARG;
+    std::vector<std::shared_ptr<QueueObject>> queues;
+    {
+        std::lock_guard<std::mutex> lk(State().mu);
+        if (State().factories.find(factory) == State().factories.end()) return kE_HANDLE;
+        for (const auto& entry : State().queues) {
+            if (entry.second->factory == factory) queues.push_back(entry.second);
+        }
+    }
+
+    DSTORAGE_STATS total{};
+    for (const auto& queue : queues) {
+        std::lock_guard<std::mutex> lk(queue->mu);
+        total.BytesRead += queue->bytes_read;
+        total.RequestsCompleted += queue->requests_completed;
+        total.RequestsFailed += queue->requests_failed;
+        if (queue->busy || queue->submitted_count != 0) {
+            total.BusyQueues++;
+        }
+    }
+    *out_stats = total;
     return kS_OK;
 }
 
@@ -826,6 +957,7 @@ int32_t DStorageCreateQueue(
 
     auto q = std::make_shared<QueueObject>();
     q->desc = *desc;
+    q->factory = factory;
     if (desc->Name) q->name = desc->Name;
     q->worker = std::thread(QueueWorkerLoop, q);
     q->worker_id = q->worker.get_id();

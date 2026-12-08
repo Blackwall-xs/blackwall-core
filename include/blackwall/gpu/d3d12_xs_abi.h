@@ -327,6 +327,46 @@ BLACKWALL_D3D12_API int32_t D3D12XboxPresentXParams(
 BLACKWALL_D3D12_API int32_t D3D12XboxGetFrameStatisticsX(
     uint64_t device_handle,
     D3D12XBOX_FRAME_STATISTICS* out_stats);
+
+// ---------------------------------------------------------------------------
+// F21: the present schedule
+// ---------------------------------------------------------------------------
+//
+// A present is paced to a slot one interval after the slot before it. The
+// interval is what the title asked for with `SetFrameIntervalX`, and the clock
+// that holds the frame is the display's own vblank (`IDXGIOutput::WaitForVBlank`
+// on the swap chain's output, which is what hardware VSync is) when that output
+// answers one, and the runner's high-resolution timer when it does not. The
+// schedule never bursts to catch up: a frame that runs long re-bases it.
+//
+// `PacingHeldBy` is the clock that held the last frame, `MissedFrames` counts
+// slots that went by before a present began and `LateFrames` the frames that
+// began in the second half of their own interval, so a run's smoothness is a
+// number rather than an impression. The latency figures are measured from the
+// frame's slot to the present's completion.
+typedef struct D3D12XBOX_PRESENT_PACING_STATS {
+    uint64_t FramesPresented;
+    uint64_t FramesRefused;   // the host refused the present (a lost output)
+    uint64_t VblankWaits;     // frames handed to the output's own vblank
+    uint64_t VblankFailures;  // an output that stopped answering WaitForVBlank
+    uint64_t SoftwareWaits;   // frames the runner's timer held to their slot
+    uint64_t MissedFrames;
+    uint64_t LateFrames;
+    uint64_t LastPresentLatencyUs;
+    uint64_t MaxPresentLatencyUs;
+    uint64_t AveragePresentLatencyUs;
+    uint32_t PacingBudgetUs;  // the interval a frame is held to, 0 when unpaced
+    uint32_t RefreshHz;       // the output's rate, 0 when the host had none
+    uint32_t HardwareVblank;  // 1 while the frame is held by the output
+    uint32_t PacingHeldBy;    // 0 unpaced, 1 the timer, 2 the output's vblank
+} D3D12XBOX_PRESENT_PACING_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetPresentPacingStats(
+    D3D12XBOX_PRESENT_PACING_STATS* out_stats);
+// Clears the counters. The schedule itself is not restarted: the next frame is
+// still measured from the slot the frame before it took.
+BLACKWALL_D3D12_API int32_t D3D12XboxResetPresentPacingStats(void);
+
 BLACKWALL_D3D12_API int32_t D3D12XboxSuspendX(
     uint64_t device_handle,
     uint32_t flags);
@@ -405,6 +445,18 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     // copy.
     uint64_t ReadBacks;
     uint64_t ReadBackBytes;
+    // F10: the writebacks decided by what a command list bound where a shader may
+    // write. `WritebackBytes` is what those writebacks actually copied back,
+    // `WritebackRanges` the copy commands they recorded, and `ElidedWritebacks`/
+    // `ElidedBytes` the writebacks a resource nothing was bound to did not need.
+    uint64_t WritebackBytes;
+    uint64_t WritebackRanges;
+    uint64_t ElidedWritebacks;
+    uint64_t ElidedBytes;
+    // The passes that found a shadow's dirty pages on the GPU, and the bytes they
+    // proved changed (which is what the writeback then copied).
+    uint64_t GpuDiffPasses;
+    uint64_t GpuDiffBytes;
 } D3D12XBOX_SHADOW_SYNC_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(
@@ -517,6 +569,25 @@ typedef struct D3D12XBOX_INDIRECT_CLAMP_STATS {
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetIndirectClampStats(
     D3D12XBOX_INDIRECT_CLAMP_STATS* out_stats);
+
+// Issue #96: the per-draw spill arena the RDNA2 lifter's `scratch_*` accesses read
+// and write.  A lift gives them a UAV of their own at register 1 of the UAV
+// class; the runner allocates the buffer and binds it at that register for the
+// dispatches whose pipeline spills.  These counters say which of the two paths a
+// dispatch took, so a run that never bound the arena cannot look like one that
+// did.
+typedef struct D3D12XBOX_SPILL_ARENA_STATS {
+    // Dispatches whose shader spills and whose arena was bound before it ran.
+    uint64_t Bound;
+    // Dispatches whose shader spills with no arena to bind: the switch is off,
+    // the signature already reaches register 1, or the buffer could not be made.
+    uint64_t Unbound;
+    // The bytes the arena of the first device that made one holds.
+    uint64_t ArenaBytes;
+} D3D12XBOX_SPILL_ARENA_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetSpillArenaStats(
+    D3D12XBOX_SPILL_ARENA_STATS* out_stats);
 
 // ---------------------------------------------------------------------------
 // Stage CORE-E3: D3D12.X vtable slot telemetry, TDR diagnostics and the
@@ -1270,5 +1341,34 @@ BLACKWALL_BVH_API int32_t XboxBvhDispatchRays(
     const char* optional_ppm_path,
     uint64_t* out_frame_hash);
 BLACKWALL_BVH_API int32_t XboxBvhDestroy(uint64_t handle);
+
+// ---------------------------------------------------------------------------
+// The remaining DXR surface of XboxBvhBuilder.dll (mangled C++ ABI, 16 exports)
+// ---------------------------------------------------------------------------
+//
+// The console's builder ABI also carries the batched commands and the
+// serialized form of a structure, which a title uses when it builds a frame's
+// whole batch on one command list or saves a structure and rehydrates it on a
+// later run. They are C++ member functions of `XboxBvhBuilder` and are exported
+// by their MSVC-mangled names in `src/shims/xbox_bvh_builder.def`; the four below
+// complete the 24-item DXR / XboxBvhBuilder surface this tree tracks:
+//
+//   ?BuildRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z
+//     (void) (ID3D12GraphicsCommandList4* list, uint32_t num_descs,
+//             const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* descs)
+//     Records the whole batch on one command list and submits it once.
+//   ?SerializeRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJ_KPEAX_KPEA_K@Z
+//     (int32_t) (uint64_t structure_va, void* blob, uint64_t blob_size,
+//                uint64_t* out_size)
+//     Writes the structure's serialized bytes to the caller's memory; a null or
+//     too small buffer answers the size and writes nothing.
+//   ?RehydrateRaytracingAccelerationStructureFromBlobX@XboxBvhBuilder@@QEAAJ_KPEBX_K_K@Z
+//     (int32_t) (uint64_t dest_va, const void* blob, uint64_t blob_size,
+//                uint64_t result_bytes)
+//     Uploads serialized bytes and turns them back into a structure with the
+//     device's DESERIALIZE copy.
+//   ?DiscardRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJ_K@Z
+//     (int32_t) (uint64_t structure_va)
+//     Drops a structure the builder kept for the title, with its resources.
 
 }  // extern "C"

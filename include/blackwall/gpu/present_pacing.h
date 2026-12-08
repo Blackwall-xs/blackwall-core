@@ -1,0 +1,122 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// F21: the frame schedule behind PresentX.
+//
+// A present is paced to a slot: one interval after the slot before it. The
+// interval is what the title asked for with SetFrameIntervalX, or the display's
+// own refresh period when hardware VSync is what holds the frame. What the pacer
+// adds over a plain sleep is the bookkeeping a run is judged by - the frames
+// presented, the waits that were handed to the output, the frames that missed
+// their slot, and how long a present took past its slot - and a schedule that
+// never bursts to catch up: a frame that runs long re-bases the schedule instead
+// of letting the next few presents fire back to back.
+//
+// The clock, the timer wait and the vblank wait are injected, so the whole
+// schedule is exercised by a test with no device, no window and no sleep. The
+// shim installs the console's present target and its high-resolution timer when
+// it makes a swap chain for a title (src/shims/d3d12_xs_shim.cpp).
+
+#ifndef BLACKWALL_GPU_PRESENT_PACING_H
+#define BLACKWALL_GPU_PRESENT_PACING_H
+
+#include <cstdint>
+#include <functional>
+
+namespace blackwall::gpu {
+
+// How a frame reached its slot.
+enum class PacingPath : uint8_t {
+    Unpaced = 0,         // no interval: the present is not held back
+    SoftwareTimer = 1,   // the runner's own timer held the frame to its slot
+    HardwareVblank = 2,  // the display's vblank (IDXGIOutput::WaitForVBlank) held it
+};
+
+// What the pacer holds. `interval_us` of zero leaves the frames unpaced, which is
+// what a title that never asked for an interval gets.
+struct PacingConfig {
+    uint32_t interval_us = 0;
+    uint32_t refresh_hz = 0;            // the output's own rate, 0 when unknown
+    uint32_t max_latency_intervals = 1; // SetFrameIntervalX's `period`
+    bool hardware_vblank = false;       // a present target that answers WaitForVBlank
+};
+
+// The numbers a run reports. `missed_frames` counts slots that went by before the
+// present began; `late_frames` counts frames that began after their slot but
+// before half an interval had passed (a jitter, not a miss).
+struct PacingTelemetry {
+    uint64_t frames_presented = 0;
+    uint64_t frames_refused = 0;   // the host refused the present
+    uint64_t vblank_waits = 0;
+    uint64_t vblank_failures = 0;  // the output stopped answering WaitForVBlank
+    uint64_t software_waits = 0;
+    uint64_t missed_frames = 0;
+    uint64_t late_frames = 0;
+    uint64_t present_latency_us_last = 0;
+    uint64_t present_latency_us_max = 0;
+    uint64_t present_latency_us_total = 0;
+    uint32_t pacing_budget_us = 0;
+    uint32_t refresh_hz = 0;
+    bool hardware_vblank = false;
+    PacingPath last_path = PacingPath::Unpaced;
+};
+
+// The average present latency, or 0 when nothing was presented.
+uint64_t AveragePresentLatencyUs(const PacingTelemetry& telemetry);
+
+class PresentPacer {
+public:
+    // Microseconds on a monotonic clock.
+    using ClockFn = std::function<int64_t()>;
+    // Blocks until the deadline (microseconds, same clock as ClockFn).
+    using WaitFn = std::function<void(int64_t deadline_us)>;
+    // Blocks until the next vblank. Answers false when the present target is
+    // gone or refuses to wait, which is not fatal: the frame is paced by the
+    // timer from then on.
+    using VblankFn = std::function<bool()>;
+
+    PresentPacer();
+
+    // Takes the frame interval, the period and the target. The telemetry is
+    // cleared, because the numbers belong to the schedule they were taken under.
+    void Configure(const PacingConfig& config);
+    const PacingConfig& Config() const { return config_; }
+
+    void SetClock(ClockFn clock);
+    void SetTimerWait(WaitFn wait);
+    void SetVblankWait(VblankFn wait);
+
+    // Blocks until this frame's slot. Answers the path the frame took.
+    PacingPath BeginFrame();
+
+    // Records the frame against the slot BeginFrame held: its latency past the
+    // slot, and whether the host took the present.
+    void EndFrame(bool presented);
+
+    PacingTelemetry Snapshot() const;
+    void Reset();
+
+    // The slot the last BeginFrame held, in clock microseconds.
+    int64_t LastSlotUs() const { return slot_us_; }
+
+private:
+    int64_t NowUs() const;
+    void SleepTo(int64_t deadline_us);
+
+    PacingConfig config_{};
+    ClockFn clock_;
+    WaitFn timer_wait_;
+    VblankFn vblank_wait_;
+    // A target that refused WaitForVBlank once is not asked again: a lost output
+    // does not turn every later frame into a failed call.
+    bool vblank_available_ = false;
+    // False until the first slot is taken, so the first frame is not a miss.
+    bool started_ = false;
+    int64_t slot_us_ = 0;
+    int64_t next_slot_us_ = 0;
+    PacingTelemetry telemetry_{};
+};
+
+}  // namespace blackwall::gpu
+
+#endif  // BLACKWALL_GPU_PRESENT_PACING_H

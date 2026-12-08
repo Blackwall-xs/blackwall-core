@@ -7,6 +7,7 @@
 // Windows-managed implicit TLS, a registry of guest modules for the module
 // queries the OS loader cannot answer, and import overrides built on it.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -36,8 +37,26 @@ void DetachTls(TlsBinding* binding);
 void RegisterModule(uint8_t* base, uint32_t size, const std::string& path, bool is_exe);
 void UnregisterModule(uint8_t* base);
 
+// How many guest modules are registered right now, and how many implicit TLS
+// slots are held for them. Both drop back to zero when every mapped image has
+// been unmapped; a non-zero count after a teardown is a leaked registration
+// that names freed memory.
+size_t RegisteredModuleCount();
+size_t ActiveTlsSlotCount();
+
 // Base of the guest module containing `address`, or null.
 void* FindModuleBase(const void* address);
+
+// What the guest registry knows about the module containing `address`: its base,
+// its size, the path it was mapped from and whether it is the title's
+// executable. False when no registered module contains the address.
+struct ModuleDescription {
+    void* base = nullptr;
+    uint32_t size = 0;
+    std::string path;
+    bool is_exe = false;
+};
+bool DescribeModule(const void* address, ModuleDescription* out);
 
 // Replacement for a host import the guest (or a host CRT acting for it) must not
 // call directly. `target_dll_lower` is the resolved host DLL name in lower case.

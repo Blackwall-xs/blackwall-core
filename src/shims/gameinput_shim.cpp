@@ -3,6 +3,8 @@
 
 #include "blackwall/input/gameinput_abi.h"
 
+#include "gameinput_hid.h"
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,12 +23,12 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <unordered_map>
 #include <vector>
-
 namespace {
 
 bool GameInputTraceEnabled() {
@@ -436,12 +438,34 @@ std::array<GiComFn, 29> BuildReadingVtable() {
 const auto kGiReadingVtbl = BuildReadingVtable();
 
 // ---------------------------------------------------------------------------
-// Host input for the virtual gamepad: the first XInput controller when one
-// is connected, plus the keyboard while a window of this process has focus.
-//   arrows = D-pad, WASD = left stick, IJKL = right stick,
-//   Enter/Space = A, Escape/Backspace = B, X = X, Y = Y,
-//   Q/E = shoulders, 1/3 = triggers, Tab = View, P = Menu.
+// Host input for the virtual gamepad, in this order of precedence:
+//  1. the first connected XInput pad;
+//  2. else a raw HID pad (DualShock 4 / DualSense), decoded here because XInput
+//     does not see it;
+//  3. the keyboard + mouse map, whose buttons, sticks and triggers are merged
+//     in. The map is the one GameInputSetKeyboardMouseConfig installed, or the
+//     built-in one.
+// Default keyboard: arrows = D-pad, WASD = left stick, IJKL = right stick,
+// Enter/Space = A, Escape/Backspace = B, X = X, Y = Y, Q/E = shoulders,
+// 1/3 = triggers, Tab = View, P = Menu. Mouse: pointer = right stick, left
+// button = right trigger, right button = left trigger, middle = right stick.
 // ---------------------------------------------------------------------------
+
+std::mutex& KbmMutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+blackwall::gameinput::KbmConfig& KbmConfig() {
+    static blackwall::gameinput::KbmConfig config = blackwall::gameinput::DefaultKbmConfig();
+    return config;
+}
+
+blackwall::gameinput::KbmConfig KbmConfigSnapshot() {
+    std::lock_guard<std::mutex> lk(KbmMutex());
+    return KbmConfig();
+}
+
 void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out) {
     *out = GAMEINPUT_GAMEPAD_STATE{};
 #if defined(_WIN32)
@@ -496,39 +520,86 @@ void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out) {
         out->LeftThumbstickY = axis(host.pad.ly);
         out->RightThumbstickX = axis(host.pad.rx);
         out->RightThumbstickY = axis(host.pad.ry);
+    } else {
+        // No XInput pad in any slot: try the raw HID pads next. They fill the
+        // same state, so nothing downstream can tell them apart.
+        GAMEINPUT_GAMEPAD_STATE hid{};
+        if (blackwall::gameinput::PollHidPad(&hid, nullptr, nullptr)) {
+            *out = hid;
+            static std::atomic<bool> traced{false};
+            if (!traced.exchange(true, std::memory_order_relaxed) && GameInputTraceEnabled()) {
+                std::cerr << "[Blackwall][GameInput] raw HID pad in use (DualShock 4 / DualSense)"
+                          << " buttons=0x" << std::hex << hid.Buttons << std::dec << "\n";
+            }
+        }
     }
 
     DWORD focused_process = 0;
     const HWND foreground = GetForegroundWindow();
     if (foreground) GetWindowThreadProcessId(foreground, &focused_process);
-    if (focused_process != GetCurrentProcessId()) return;
-    const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
-    static const struct {
-        int key;
-        uint32_t gameinput;
-    } kKeys[] = {
-        {VK_UP, GAMEINPUT_GAMEPAD_DPAD_UP},     {VK_DOWN, GAMEINPUT_GAMEPAD_DPAD_DOWN},
-        {VK_LEFT, GAMEINPUT_GAMEPAD_DPAD_LEFT}, {VK_RIGHT, GAMEINPUT_GAMEPAD_DPAD_RIGHT},
-        {VK_RETURN, GAMEINPUT_GAMEPAD_A},       {VK_SPACE, GAMEINPUT_GAMEPAD_A},
-        {VK_ESCAPE, GAMEINPUT_GAMEPAD_B},       {VK_BACK, GAMEINPUT_GAMEPAD_B},
-        {'X', GAMEINPUT_GAMEPAD_X},             {'Y', GAMEINPUT_GAMEPAD_Y},
-        {'Q', GAMEINPUT_GAMEPAD_LEFT_SHOULDER}, {'E', GAMEINPUT_GAMEPAD_RIGHT_SHOULDER},
-        {VK_TAB, GAMEINPUT_GAMEPAD_VIEW},       {'P', GAMEINPUT_GAMEPAD_MENU},
-    };
-    for (const auto& k : kKeys) {
-        if (k.key == VK_RETURN && down(VK_MENU)) continue;
-        if (down(k.key)) out->Buttons |= k.gameinput;
+    // The pointer is only tracked while one of our windows has focus; dropping
+    // the last position here keeps the first frame after refocusing from
+    // reporting the whole jump as one look movement.
+    static POINT last_cursor{};
+    static bool have_cursor = false;
+    if (focused_process != GetCurrentProcessId()) {
+        have_cursor = false;
+        return;
     }
-    const auto stick = [&](int negative, int positive, float* value) {
-        const float keys = (down(positive) ? 1.0f : 0.0f) - (down(negative) ? 1.0f : 0.0f);
-        if (keys != 0.0f) *value = keys;
+
+    const blackwall::gameinput::KbmConfig config = KbmConfigSnapshot();
+    if (!config.enabled) return;
+
+    // Collect the key state of exactly the keys the map looks at.
+    std::vector<uint32_t> bindings_keys;
+    bindings_keys.reserve(config.bindings.size() + 10);
+    for (const auto& binding : config.bindings) bindings_keys.push_back(binding.virtual_key);
+    const uint32_t axis_keys[] = {
+        config.left_stick_up,    config.left_stick_down,  config.left_stick_left,  config.left_stick_right,
+        config.right_stick_up,   config.right_stick_down, config.right_stick_left, config.right_stick_right,
+        config.left_trigger,     config.right_trigger,
     };
-    stick('A', 'D', &out->LeftThumbstickX);
-    stick('S', 'W', &out->LeftThumbstickY);
-    stick('J', 'L', &out->RightThumbstickX);
-    stick('K', 'I', &out->RightThumbstickY);
-    if (down('1')) out->LeftTrigger = 1.0f;
-    if (down('3')) out->RightTrigger = 1.0f;
+    bindings_keys.insert(bindings_keys.end(), std::begin(axis_keys), std::end(axis_keys));
+
+    std::vector<uint32_t> pressed;
+    pressed.reserve(bindings_keys.size());
+    for (const uint32_t key : bindings_keys) {
+        if (key != 0 && (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0) pressed.push_back(key);
+    }
+    // Enter with Alt held is a menu accelerator, not a button press.
+    if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) {
+        pressed.erase(std::remove(pressed.begin(), pressed.end(), static_cast<uint32_t>(VK_RETURN)), pressed.end());
+    }
+
+    blackwall::gameinput::KbmState kbm{};
+    kbm.pressed_keys = pressed.data();
+    kbm.pressed_key_count = static_cast<uint32_t>(pressed.size());
+    POINT cursor{};
+    if (GetCursorPos(&cursor)) {
+        if (have_cursor) {
+            kbm.mouse_delta_x = static_cast<float>(cursor.x - last_cursor.x);
+            kbm.mouse_delta_y = static_cast<float>(cursor.y - last_cursor.y);
+        }
+        last_cursor = cursor;
+        have_cursor = true;
+    }
+    const auto mouse_down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+    if (mouse_down(VK_LBUTTON)) kbm.mouse_buttons |= 0x1u;
+    if (mouse_down(VK_RBUTTON)) kbm.mouse_buttons |= 0x2u;
+    if (mouse_down(VK_MBUTTON)) kbm.mouse_buttons |= 0x4u;
+    if (mouse_down(VK_XBUTTON1)) kbm.mouse_buttons |= 0x8u;
+    if (mouse_down(VK_XBUTTON2)) kbm.mouse_buttons |= 0x10u;
+
+    GAMEINPUT_GAMEPAD_STATE mapped{};
+    blackwall::gameinput::TranslateKeyboardMouse(config, kbm, &mapped);
+    // Merge: a real pad wins on the sticks, the map fills the rest in.
+    out->Buttons |= mapped.Buttons;
+    out->LeftTrigger = std::max(out->LeftTrigger, mapped.LeftTrigger);
+    out->RightTrigger = std::max(out->RightTrigger, mapped.RightTrigger);
+    if (mapped.LeftThumbstickX != 0.0f) out->LeftThumbstickX = mapped.LeftThumbstickX;
+    if (mapped.LeftThumbstickY != 0.0f) out->LeftThumbstickY = mapped.LeftThumbstickY;
+    if (mapped.RightThumbstickX != 0.0f) out->RightThumbstickX = mapped.RightThumbstickX;
+    if (mapped.RightThumbstickY != 0.0f) out->RightThumbstickY = mapped.RightThumbstickY;
 #endif
 }
 
@@ -970,6 +1041,106 @@ int32_t GameInputInjectKeyState(
 
     std::lock_guard<std::mutex> lk(obj->mu);
     obj->PushReading(std::move(entry));
+    return kS_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Raw HID gamepads (DualShock 4 / DualSense)
+// ---------------------------------------------------------------------------
+
+int32_t GameInputGetHidDeviceType(uint16_t vendor_id, uint16_t product_id) {
+    return static_cast<int32_t>(blackwall::gameinput::ClassifyHidPad(vendor_id, product_id));
+}
+
+int32_t GameInputDecodeHidReport(const GAMEINPUT_HID_REPORT* report, GAMEINPUT_GAMEPAD_STATE* out_state) {
+    if (!report || !out_state) return kE_INVALIDARG;
+    const blackwall::gameinput::HidPadType type =
+        blackwall::gameinput::ClassifyHidPad(report->VendorId, report->ProductId);
+    if (type == blackwall::gameinput::HidPadType::None) return 1;  // S_FALSE: not a PlayStation pad
+    const bool ok = blackwall::gameinput::DecodeHidReport(type, report->ReportId, report->Data, report->Length,
+                                                          out_state);
+    return ok ? kS_OK : 1;  // S_FALSE: a report this pad does not send, or a short one
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard + mouse to virtual gamepad
+// ---------------------------------------------------------------------------
+
+int32_t GameInputSetKeyboardMouseConfig(const GAMEINPUT_KBM_CONFIG* config) {
+    if (!config) return kE_INVALIDARG;
+    blackwall::gameinput::KbmConfig next = blackwall::gameinput::DefaultKbmConfig();
+    next.enabled = config->Enabled != 0;
+    if (config->Bindings && config->BindingCount > 0) {
+        if (config->BindingCount > 256u) return kE_INVALIDARG;
+        next.bindings.clear();
+        next.bindings.reserve(config->BindingCount);
+        for (uint32_t i = 0; i < config->BindingCount; ++i) {
+            blackwall::gameinput::KbmBinding binding;
+            binding.virtual_key = config->Bindings[i].VirtualKey;
+            binding.button = config->Bindings[i].Button;
+            next.bindings.push_back(binding);
+        }
+    }
+    next.left_stick_up = config->LeftStickUp;
+    next.left_stick_down = config->LeftStickDown;
+    next.left_stick_left = config->LeftStickLeft;
+    next.left_stick_right = config->LeftStickRight;
+    next.right_stick_up = config->RightStickUp;
+    next.right_stick_down = config->RightStickDown;
+    next.right_stick_left = config->RightStickLeft;
+    next.right_stick_right = config->RightStickRight;
+    next.left_trigger = config->LeftTriggerKey;
+    next.right_trigger = config->RightTriggerKey;
+    for (size_t i = 0; i < next.mouse_buttons.size(); ++i) next.mouse_buttons[i] = config->MouseButtons[i];
+    next.mouse_sensitivity = config->MouseSensitivity > 0.0f ? config->MouseSensitivity : 0.0f;
+    next.mouse_dead_zone = std::max(0.0f, config->MouseDeadZone);
+    next.invert_mouse_y = config->InvertMouseY != 0;
+    next.right_button_is_trigger = config->RightButtonIsTrigger != 0;
+    {
+        std::lock_guard<std::mutex> lk(KbmMutex());
+        KbmConfig() = std::move(next);
+    }
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] keyboard + mouse map installed (" << config->BindingCount
+                  << " button bindings)\n";
+    }
+    return kS_OK;
+}
+
+int32_t GameInputResetKeyboardMouseConfig(void) {
+    {
+        std::lock_guard<std::mutex> lk(KbmMutex());
+        KbmConfig() = blackwall::gameinput::DefaultKbmConfig();
+    }
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] keyboard + mouse map reset to the built-in one\n";
+    }
+    return kS_OK;
+}
+
+int32_t GameInputTranslateKeyboardMouse(
+    const GAMEINPUT_KEYBOARD_MOUSE_STATE* input,
+    GAMEINPUT_GAMEPAD_STATE* out_state) {
+    if (!input || !out_state) return kE_INVALIDARG;
+    blackwall::gameinput::KbmState state;
+    state.pressed_keys = input->PressedKeys;
+    state.pressed_key_count = input->PressedKeyCount;
+    state.mouse_delta_x = input->MouseDeltaX;
+    state.mouse_delta_y = input->MouseDeltaY;
+    state.mouse_buttons = input->MouseButtons;
+    blackwall::gameinput::TranslateKeyboardMouse(KbmConfigSnapshot(), state, out_state);
+    return kS_OK;
+}
+
+int32_t GameInputSetKeyboardMouseEnabled(uint32_t enabled) {
+    {
+        std::lock_guard<std::mutex> lk(KbmMutex());
+        KbmConfig().enabled = enabled != 0;
+    }
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] keyboard + mouse mapper " << (enabled ? "enabled" : "disabled")
+                  << "\n";
+    }
     return kS_OK;
 }
 

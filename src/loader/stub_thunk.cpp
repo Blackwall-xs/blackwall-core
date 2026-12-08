@@ -222,6 +222,19 @@ size_t StubThunkTable::StubCount() const {
     return records_.size();
 }
 
+void StubThunkTable::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    records_.clear();
+    records_.shrink_to_fit();
+#if defined(_WIN32)
+    if (code_buffer_) {
+        VirtualFree(code_buffer_, 0, MEM_RELEASE);
+        code_buffer_ = nullptr;
+        code_buffer_size_ = 0;
+    }
+#endif
+}
+
 uint64_t StubThunkTable::TotalHitCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     uint64_t total = 0;

@@ -621,7 +621,14 @@ int TestLiveShadowSync() {
     }
     D3D12XBOX_SHADOW_SYNC_STATS after_read{};
     SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_read), 0);
-    SX_CHECK_EQ(after_read.ReadBacks, uint64_t{3});
+    // F10: one copy, not three. The first read finds the output buffer bound to a
+    // shader, so the copy back runs and the bindings are spent; the two reads after
+    // it find nothing a shader wrote since and are answered from the CPU's copy,
+    // which the first one made equal to the GPU's.
+    SX_CHECK_EQ(after_read.ReadBacks, uint64_t{1});
+    SX_CHECK_EQ(after_read.ElidedWritebacks, uint64_t{2});
+    SX_CHECK(after_read.ElidedBytes > uint64_t{0});
+    SX_CHECK_EQ(after_read.WritebackBytes, uint64_t{kBufferBytes});
     SX_CHECK(after_read.ReadBackBytes >=
              uint64_t{sizeof(partial) + sizeof(prefix) + sizeof(readback)});
 

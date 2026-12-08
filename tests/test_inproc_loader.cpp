@@ -618,6 +618,172 @@ int main() {
         std::filesystem::remove(fixed_dll);
     }
 
+    // 9. The map lifecycle (blackwall-core#38).
+    //
+    // The report is "the process dies with 0xC0000409 after a map reported
+    // success", triggered by an extra ~1 KB heap block allocated after the
+    // mapping and freed at scope exit. A successful map therefore has to be
+    // undoable completely: once the image is gone, no host registration may
+    // still name it, or the next allocation, thread exit or process exit walks
+    // freed memory and the host terminates the process instead of the guest.
+    //
+    // Each round maps, runs the parts of the image that touch host state
+    // (relocations, a C++ exception through the image's unwind table, implicit
+    // TLS on this thread and on a new one, a stub call and the delay-load
+    // stub), then gives the image back and checks every trace of it is gone.
+    // The round count also exceeds the loader's TLS slot table, so a slot the
+    // teardown forgot fails the run here instead of after 32 title loads.
+    {
+        // The report's own trigger, and the same shape the maintainers tried:
+        // a heap block allocated after the mapping and freed at scope exit.
+        const auto heap_trigger = [] {
+            std::vector<uint8_t> block(1024, 0xCD);
+            auto* raw = new uint8_t[1024];
+            raw[0] = block[0];
+            raw[1023] = 0xAB;
+            delete[] raw;
+            const std::string text(512, 'a');
+            SX_REQUIRE(text.size() == 512);
+        };
+
+        const blackwall::LoaderResidualState baseline = blackwall::ResidualLoaderState();
+        SX_REQUIRE(baseline.guest_modules >= 1);
+
+        constexpr int kRounds = 40;
+        for (int round = 0; round < kRounds; ++round) {
+            heap_trigger();
+            uint64_t image_base = 0;
+            uint64_t unwind_probe_pc = 0;
+            uint64_t stub_thunk_address = 0;
+            {
+                blackwall::MappedPeImage image;
+                const auto map_st = image.MapFile(probe_dll.string(), redirects, hle_reg, opts);
+                if (!map_st.ok()) {
+                    std::cerr << "[test_inproc_loader] round " << round
+                              << " MapFile failed: " << map_st.message << "\n";
+                    return 1;
+                }
+                image_base = image.MappedBase();
+                SX_REQUIRE(image.IsMapped());
+                SX_REQUIRE(blackwall::ResidualLoaderState().guest_modules ==
+                           baseline.guest_modules + 1);
+                SX_REQUIRE(blackwall::ResidualLoaderState().guest_tls_slots ==
+                           baseline.guest_tls_slots + 1);
+
+                // An address the image's own unwind table describes, so the
+                // lookup below proves the registration, not a stray entry.
+                const auto* image_bytes = reinterpret_cast<const uint8_t*>(image_base);
+                const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+                    image_bytes +
+                    reinterpret_cast<const IMAGE_DOS_HEADER*>(image_bytes)->e_lfanew);
+                const auto& dir =
+                    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+                SX_REQUIRE(dir.VirtualAddress != 0 && dir.Size >= sizeof(RUNTIME_FUNCTION));
+                const auto* first =
+                    reinterpret_cast<const RUNTIME_FUNCTION*>(image_bytes + dir.VirtualAddress);
+                unwind_probe_pc = image_base + first->BeginAddress;
+                DWORD64 unwind_base = 0;
+                SX_REQUIRE(RtlLookupFunctionEntry(unwind_probe_pc, &unwind_base, nullptr) !=
+                           nullptr);
+                SX_REQUIRE(unwind_base == image_base);
+
+                // Guest code that touches host state, as in steps 4-6.
+                using ProbeRelocFn = uint64_t (*)();
+                using ProbeThrowFn = int (*)(int);
+                using ProbeTlsFn = int (*)();
+                const auto probe_reloc = reinterpret_cast<ProbeRelocFn>(
+                    image.GetExportAddress("ProbeRelocatedGlobal"));
+                const auto probe_throw = reinterpret_cast<ProbeThrowFn>(
+                    image.GetExportAddress("ProbeThrowCatch"));
+                const auto probe_tls = reinterpret_cast<ProbeTlsFn>(
+                    image.GetExportAddress("ProbeThreadLocalCounter"));
+                const auto probe_named = reinterpret_cast<ProbeRelocFn>(
+                    image.GetExportAddress("ProbeMissingNamedStub"));
+                const auto probe_delay = reinterpret_cast<ProbeRelocFn>(
+                    image.GetExportAddress("ProbeDelayLoadStub"));
+                SX_REQUIRE(probe_reloc && probe_throw && probe_tls && probe_named && probe_delay);
+                SX_REQUIRE(probe_reloc() == 0x5CA81E7700001234ull);
+                SX_REQUIRE(probe_throw(round) == round + 1);
+                SX_REQUIRE(probe_tls() == 42);
+                int on_thread = 0;
+                std::thread worker([&] { on_thread = probe_tls(); });
+                worker.join();
+                SX_REQUIRE(on_thread == 42);
+                SX_REQUIRE(probe_named() == 0x55AA1234ull);
+                SX_REQUIRE(probe_delay() == 0x55AA1234ull);
+
+                // The generated trampoline this image's IAT points at. It must
+                // not stay executable once the image is given back.
+                for (const auto& r : image.Resolutions()) {
+                    if (r.kind == blackwall::ImportResolutionKind::StubThunk) {
+                        stub_thunk_address = r.resolved_address;
+                        break;
+                    }
+                }
+                SX_REQUIRE(stub_thunk_address != 0);
+                SX_REQUIRE(image.Stubs().StubCount() >= 1);
+
+                image.Unmap();
+                SX_REQUIRE(!image.IsMapped());
+                // Nor may the records that name the departed image survive it,
+                // or the next dispatch reports a hit for an image that is gone.
+                SX_REQUIRE(image.Stubs().StubCount() == 0);
+                SX_REQUIRE(image.Stubs().TotalHitCount() == 0);
+                SX_REQUIRE(image.Resolutions().empty());
+            }
+
+            // The 1 KB trigger again, now that the image has been given back.
+            heap_trigger();
+
+            // A stub thunk page is host memory the loader made executable on
+            // behalf of the image. It has to go back with it: a stale pointer
+            // the guest cached before the unmap must fault, not run a
+            // trampoline for an image that reported success and is gone.
+            MEMORY_BASIC_INFORMATION thunk_mbi{};
+            SX_REQUIRE(VirtualQuery(reinterpret_cast<const void*>(stub_thunk_address), &thunk_mbi,
+                                    sizeof(thunk_mbi)) != 0);
+            SX_REQUIRE(thunk_mbi.State != MEM_COMMIT);
+
+            // Nothing the loader registered for that image may survive it.
+            const blackwall::LoaderResidualState after = blackwall::ResidualLoaderState();
+            SX_REQUIRE(after.guest_modules == baseline.guest_modules);
+            SX_REQUIRE(after.guest_tls_slots == baseline.guest_tls_slots);
+            SX_REQUIRE(after.guest_at_exit_entries == baseline.guest_at_exit_entries);
+
+            // ... and neither may the unwind table or the committed pages.
+            DWORD64 unwind_base = 0;
+            SX_REQUIRE(RtlLookupFunctionEntry(unwind_probe_pc, &unwind_base, nullptr) == nullptr);
+            MEMORY_BASIC_INFORMATION mbi{};
+            SX_REQUIRE(VirtualQuery(reinterpret_cast<const void*>(image_base), &mbi,
+                                    sizeof(mbi)) != 0);
+            SX_REQUIRE(mbi.State != MEM_COMMIT);
+        }
+
+        // The same object, mapped again. Unmap() runs at the top of MapFile, so
+        // the new image must start from an empty stub table instead of
+        // inheriting the trampolines and records of the image it replaced.
+        {
+            blackwall::MappedPeImage image;
+            SX_REQUIRE(image.MapFile(probe_dll.string(), redirects, hle_reg, opts).ok());
+            const size_t first_stubs = image.Stubs().StubCount();
+            SX_REQUIRE(first_stubs >= 1);
+            SX_REQUIRE(image.MapFile(probe_dll.string(), redirects, hle_reg, opts).ok());
+            SX_REQUIRE(image.Stubs().StubCount() == first_stubs);
+            uint32_t highest_stub_id = 0;
+            bool saw_stub = false;
+            for (const auto& r : image.Resolutions()) {
+                if (r.kind == blackwall::ImportResolutionKind::StubThunk) {
+                    highest_stub_id = (std::max)(highest_stub_id, r.stub_id);
+                    saw_stub = true;
+                }
+            }
+            SX_REQUIRE(saw_stub);
+            SX_REQUIRE(static_cast<size_t>(highest_stub_id) + 1 == first_stubs);
+            image.Unmap();
+            SX_REQUIRE(image.Stubs().StubCount() == 0);
+        }
+    }
+
     std::cout << "[test_inproc_loader] PASSED (relocs=" << mapped.RelocationsApplied()
               << ", imports=" << mapped.Resolutions().size()
               << ", stubs=" << mapped.Stubs().StubCount() << ")\n";

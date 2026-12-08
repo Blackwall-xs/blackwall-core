@@ -63,6 +63,33 @@ is called, because the proxy knows which role it was reached as.
 | Queue ring size, graphics and compute scratch sizes | Recorded and never applied. The host owns its ring and its scratch memory, and inventing an equivalent would put a console number into a host allocation |
 | SDK version | Names which role baseline applies; zero means the unversioned baseline, and that is a note |
 
+### The host runtime is named, not assumed
+
+`src/gpu/d3d12_core_probe.cpp` fills `D3D12CoreCapabilities` when the backend
+creates its device: the full path of the loaded `D3D12Core.dll`, the four parts
+of its file version, whether the runner's own image announces an Agility SDK
+runtime (`D3D12SDKVersion`/`D3D12SDKPath`, read back from the executable's
+exports) and the device's answers to the four queries a Gen9 feature set needs -
+`D3D12_FEATURE_SHADER_MODEL` (walked from 6.9 down, because the query answers
+`E_INVALIDARG` for a level the device does not have), `RESOURCE_BINDING_TIER`,
+`RAYTRACING_TIER` and `D3D12_FEATURE_D3D12_OPTIONS1`'s wave lanes.
+`FormatD3D12CoreReport` prints it as one block at startup, and
+`MissingD3D12Capabilities` names every miss with the required value and the one
+found (SM 6.6, binding tier 3, DXR 1.1, a 32-lane wave) instead of the run
+discovering them at the first call that needs one. `D3D12AdapterInfo` carries the
+same shader model, binding tier and wave lanes, and
+`LastProbedD3D12Capabilities()` hands the block to a shim or a test without
+creating a second device.
+
+An Agility SDK runtime is announced with `-DBLACKWALL_AGILITY_SDK_DIR=<dir>`
+(pointing at a directory holding `D3D12Core.dll`), which compiles the two exports
+into the runner (`src/gpu/d3d12_agility_exports.cpp`, version from
+`-DBLACKWALL_AGILITY_SDK_VERSION`) and copies the runtime to `D3D12/` beside the
+executable, the directory the exported path names. Without a directory nothing is
+exported, the inbox runtime is used, and the report states "not announced" rather
+than leaving the fallback implicit. `test_d3d12_core_probe` drives the naming,
+every missing-capability reason, the formatted block and a live WARP probe.
+
 ## 4. Command queue
 
 | Console call | Translation |
@@ -217,3 +244,44 @@ ctest --test-dir build -R test_d3d12x_translate --output-on-failure
 
 The test needs no GPU and no host adapter: every case is a call into the
 decisions described above.
+## 11. The extended console slots
+
+The console's device and command list carry methods the PC API has none for.
+Each one is a decision in `src/gpu/d3d12x_translate.cpp` (section 7 of that
+module) and a D3D12 call in `src/shims/d3d12_xs_shim.cpp`. All of them sit
+behind the same kind of switch as the rest of this layer: with
+`BLACKWALL_D3D12X_EXTENDED_SLOTS` unset, each slot is the `E_NOTIMPL` stub it
+was before and no pipeline state keeps the description a derived state would be
+rebuilt from.
+
+| Console call | Translation |
+|---|---|
+| `CreateDerivedPipelineState` with no base | Refused: there is nothing to derive from |
+| `CreateDerivedPipelineState` with no enabled override | The base object is handed back with a reference; no second state is made |
+| `CreateDerivedPipelineState` with an enabled override | The base's description - kept when the base was built, with its own copy of each stage's bytecode - is rebuilt with the override applied |
+| An override kind this build does not know | Reported and not applied: a made-up field would change the state the title asked for |
+| The console's depth-acceleration hint | Carried, logged and not acted on: no PC pipeline state has a field for it |
+| `CreatePipelineStateX` | The shared graphics description at the head of the console's block is built; the console state after it is reported and not applied |
+| `AllocateUploadMemory` | A slice of a committed upload heap the runner maps once per 8 MiB slab: the plan decides alignment and rounding, a slab with no room is left behind, and the answer is the CPU pointer and the GPU address of the same bytes |
+| `OMSetSampleMaskX` | The host keeps the output-merger mask in the pipeline state, so the mask is bound with a variant of the state the title selects, made on first use and kept per mask. A mask with every bit the target has set binds nothing; a state with no pixel shader, or a sample count outside one to thirty-two, drops the override and says so once |
+| A rectangle or quad primitive list | Four vertices per primitive assemble the same coverage as a triangle strip, so the draw is issued with that topology: same vertices, no shader added, no vertex renumbered. A count that is not four vertices per rectangle, or a state that brings its own geometry shader, is refused and counted instead of drawn |
+| `WriteValueImmediate` (`write32`/`write64`) | Recorded on the list and applied on the queue that submits it, after the title's own lists, as a copy from a staging buffer: that is the ordering the console's bottom-of-pipe write has. A 32-bit write of a wider value keeps its low word; an address the runner did not hand out is refused rather than guessed at |
+| `WaitOnAddress` (`wait32`/`wait64`) | Ordered on the submitting queue as a queue wait on the fence the writing submission armed, so the GPU honours it before the first command of the lists and the CPU never stalls. A wait for a value no queued write armed can never complete and is dropped with a note |
+| A GPU timestamp write | A timestamp is the GPU clock at that point of the pipe, which the host cannot write from a copy. It is counted and refused rather than filled in with a value that is not a clock |
+
+The evidence is in two places. `tests/test_d3d12x_translate.cpp` checks every
+rule above without a device, including the fences a wait is honoured against.
+`tests/test_d3d12x_extended_slots.cpp` drives the guest COM path with the switch
+on: a derived state that is the base object, a derived state that clears the
+output-merger mask and covers nothing, the same mask set through
+`OMSetSampleMaskX`, a four-vertex rectangle list that covers the quad it names,
+`CreatePipelineStateX`, two slices of upload memory, and a `write64` on one
+queue that a `wait64` on another queue orders behind, after which the second
+queue's copy reads the value the first wrote.
+
+What this does not prove: the console's own rectangle-list vertex order was not
+measured on hardware, so the strip substitution is right for a four-vertex
+closed quad and unmeasured for any other order; a timestamp write is refused
+rather than emulated; and a bottom-of-pipe write lands at the end of the
+submission that carried it, which is where the console's own bottom-of-pipe
+command runs but not where a mid-list write would.

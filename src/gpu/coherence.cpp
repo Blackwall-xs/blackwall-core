@@ -3,6 +3,8 @@
 
 #include "blackwall/gpu/coherence.h"
 
+#include "blackwall/kernel/xmemory.h"
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -182,7 +184,47 @@ Status ShadowBuffers::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>
     if (!st.ok()) {
         return st;
     }
+    // The shadow's own watch sees a block the host allocated; the pages the
+    // memory layer reported are the ones its read-only watch saw on a view the
+    // host could not watch at all. Both are the title's writes and both are
+    // uploaded, joined where they follow each other.
+    std::vector<DirtyRange> marked;
+    marked.swap(entry->dirty);
+    watched.insert(watched.end(), marked.begin(), marked.end());
+    if (watched.size() > 1) {
+        std::sort(watched.begin(), watched.end(),
+                  [](const DirtyRange& a, const DirtyRange& b) { return a.offset < b.offset; });
+        std::vector<DirtyRange> joined;
+        joined.reserve(watched.size());
+        for (const DirtyRange& range : watched) {
+            if (!joined.empty()) {
+                DirtyRange& last = joined.back();
+                if (range.offset <= last.offset + last.size) {
+                    const uint64_t end = std::max<uint64_t>(last.offset + last.size,
+                                                            range.offset + range.size);
+                    last.size = end - last.offset;
+                    continue;
+                }
+            }
+            joined.push_back(range);
+        }
+        joined.swap(watched);
+    }
     out = watched;
+    return Status::Ok();
+}
+
+Status ShadowBuffers::MarkDirty(uint64_t guest_va, uint64_t offset, uint64_t size) {
+    Entry* entry = Find(guest_va);
+    if (!entry) {
+        return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
+    }
+    if (size == 0 || offset >= entry->size) {
+        // A range that names no byte of the shadow is not a write to it.
+        return Status::Ok();
+    }
+    const uint64_t bytes = std::min<uint64_t>(size, entry->size - offset);
+    entry->dirty.push_back(DirtyRange{offset, bytes});
     return Status::Ok();
 }
 
@@ -772,6 +814,354 @@ IndirectClampDispatches PlanIndirectClampDispatches(uint32_t records) {
     plan.thread_groups = static_cast<uint32_t>((std::min)(groups, kLimit));
     plan.records_per_dispatch = plan.thread_groups * kIndirectClampThreadsPerGroup;
     return plan;
+}
+
+// ---------------------------------------------------------------------------
+// The memory layer's changes, turned into shadows
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The part of a physical region's dirty range that one of its views covers.
+bool OverlapOfView(const uint64_t view_gpu_va, const uint64_t view_phys_offset,
+                   const uint64_t view_size, const uint64_t dirty_offset, const uint64_t dirty_size,
+                   uint64_t& out_gpu_va, uint64_t& out_offset, uint64_t& out_size) {
+    if (dirty_size == 0 || view_size == 0) {
+        return false;
+    }
+    const uint64_t view_end = view_phys_offset + view_size;
+    const uint64_t dirty_end = dirty_offset + dirty_size;
+    const uint64_t start = std::max(dirty_offset, view_phys_offset);
+    const uint64_t end = std::min(dirty_end, view_end);
+    if (start >= end) {
+        return false;
+    }
+    out_gpu_va = view_gpu_va;
+    out_offset = start - view_phys_offset;
+    out_size = end - start;
+    return true;
+}
+
+}  // namespace
+
+XMemShadowSync::XMemShadowSync(ShadowBuffers& shadows) : shadows_(shadows) {}
+
+XMemShadowSync::~XMemShadowSync() {
+    Detach();
+}
+
+Status XMemShadowSync::Attach(UnifiedMemoryManager& memory) {
+    if (memory_ && memory_ != &memory) {
+        Detach();
+    }
+    memory_ = &memory;
+    memory.SetChangeSink([this](const XMemChange& change) { OnChange(change); });
+    return Status::Ok();
+}
+
+void XMemShadowSync::Detach() {
+    if (memory_) {
+        memory_->SetChangeSink(XMemChangeSink());
+        memory_ = nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    views_.clear();
+}
+
+bool XMemShadowSync::attached() const {
+    return memory_ != nullptr;
+}
+
+Status XMemShadowSync::Acquire(uint64_t guest_va, uint64_t size) {
+    return shadows_.Acquire(guest_va, size, nullptr);
+}
+
+Status XMemShadowSync::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>& out) {
+    return shadows_.TakeDirtyRanges(guest_va, out);
+}
+
+XMemShadowSync::Stats XMemShadowSync::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void XMemShadowSync::OnChange(const XMemChange& change) {
+    switch (change.kind) {
+        case XMemChangeKind::Allocate: {
+            if (change.gpu_va != 0 && change.size != 0) {
+                (void)shadows_.Acquire(change.gpu_va, change.size, nullptr);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.allocations;
+            return;
+        }
+        case XMemChangeKind::Free: {
+            const bool had_shadow = change.gpu_va != 0;
+            if (had_shadow) {
+                shadows_.Forget(change.gpu_va);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.frees;
+            if (had_shadow) {
+                ++stats_.shadows_dropped;
+            }
+            return;
+        }
+        case XMemChangeKind::Map: {
+            if (change.gpu_va != 0 && change.size != 0) {
+                (void)shadows_.Acquire(change.gpu_va, change.size, nullptr);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            views_[change.phys_id].push_back(View{change.gpu_va, change.phys_offset, change.size});
+            ++stats_.mappings;
+            return;
+        }
+        case XMemChangeKind::Unmap: {
+            if (change.gpu_va != 0) {
+                shadows_.Forget(change.gpu_va);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = views_.find(change.phys_id);
+            if (it != views_.end()) {
+                auto& list = it->second;
+                list.erase(std::remove_if(list.begin(), list.end(),
+                                          [&](const View& view) { return view.gpu_va == change.gpu_va; }),
+                           list.end());
+                if (list.empty()) {
+                    views_.erase(it);
+                }
+            }
+            ++stats_.unmappings;
+            ++stats_.shadows_dropped;
+            return;
+        }
+        case XMemChangeKind::Dirty: {
+            if (!change.dirty || change.dirty->empty()) {
+                return;
+            }
+            uint64_t bytes = 0;
+            if (change.gpu_va != 0) {
+                // A block the host allocated: its own address is the shadow's.
+                for (const XMemByteRange& range : *change.dirty) {
+                    if (shadows_.MarkDirty(change.gpu_va, range.offset, range.size).ok()) {
+                        bytes += range.size;
+                    }
+                }
+            } else {
+                // A physical region: every view of it covers its own slice of
+                // the dirty frame, and each gets the part of the range it
+                // covers.
+                std::vector<View> views;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    auto it = views_.find(change.phys_id);
+                    if (it != views_.end()) {
+                        views = it->second;
+                    }
+                }
+                for (const View& view : views) {
+                    for (const XMemByteRange& range : *change.dirty) {
+                        uint64_t gpu_va = 0;
+                        uint64_t offset = 0;
+                        uint64_t size = 0;
+                        if (!OverlapOfView(view.gpu_va, view.phys_offset, view.size, range.offset,
+                                           range.size, gpu_va, offset, size)) {
+                            continue;
+                        }
+                        if (shadows_.MarkDirty(gpu_va, offset, size).ok()) {
+                            bytes += size;
+                        }
+                    }
+                }
+            }
+            if (bytes == 0) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.dirty_changes;
+            stats_.dirty_bytes += bytes;
+            return;
+        }
+        case XMemChangeKind::Count:
+            return;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The GPU-side diffing of a shadow's pages
+// ---------------------------------------------------------------------------
+
+Status PlanDirtyDiff(
+    uint64_t bytes,
+    uint64_t page_bytes,
+    uint64_t min_gpu_bytes,
+    uint64_t max_report_pages,
+    DirtyDiffPlan& out) {
+    out = DirtyDiffPlan{};
+    if (page_bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A diff pass compares whole pages");
+    }
+    if (page_bytes > (std::numeric_limits<uint32_t>::max)() / 4u) {
+        // A page is one dword per four bytes in the program's own arithmetic, so
+        // a page past this cannot be walked by one thread of the pass.
+        return Status::Error(StatusCode::InvalidArgument, "A page is too large to compare");
+    }
+    out.page_bytes = page_bytes;
+    if (bytes == 0) {
+        // Nothing to compare is not an error: a buffer of no bytes has no dirty
+        // page, and the caller's walk over it finds nothing either.
+        return Status::Ok();
+    }
+    out.pages = (bytes + page_bytes - 1) / page_bytes;
+    out.tail_bytes = bytes - (out.pages - 1) * page_bytes;
+    out.pages_per_group = kDirtyDiffThreadsPerGroup;
+    out.groups = static_cast<uint32_t>((out.pages + out.pages_per_group - 1) / out.pages_per_group);
+    // A dispatch runs one group per page group, so a buffer with more of them than
+    // one dispatch may ask for is covered by several dispatches, the second
+    // starting where the first stopped.
+    out.dispatches = (out.groups + kDirtyDiffMaxGroups - 1) / kDirtyDiffMaxGroups;
+    // Both copies are read once, and the report is one dword of count and one
+    // dword per page.
+    out.compare_bytes = bytes * 2;
+    out.report_bytes = static_cast<uint64_t>(out.pages) * 4u + 4u;
+    const bool fits = out.pages <= max_report_pages;
+    out.use_gpu = fits && out.compare_bytes >= min_gpu_bytes;
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// The automatic writeback of what a shader wrote
+// ---------------------------------------------------------------------------
+
+void UavWriteTracker::NoteBinding(uint64_t guest_va,
+                                 uint64_t offset,
+                                 uint64_t size,
+                                 bool range_known) {
+    if (guest_va == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    Entry& entry = entries_[guest_va];
+    ++stats_.bindings;
+    if (!range_known) {
+        // A binding that names no range says only that the resource may have been
+        // written anywhere, and that outranks every range known so far.
+        entry.range_known = false;
+        return;
+    }
+    // A range of zero bytes is the rest of the resource, which the binding does
+    // not size: the resource's own size is what bounds it, so the range is left
+    // unknown and the writeback copies the whole resource.
+    if (size == 0) {
+        entry.range_known = false;
+        return;
+    }
+    ++stats_.ranged_bindings;
+    entry.ranges.push_back(DirtyRange{offset, size});
+}
+
+void UavWriteTracker::NoteBinding(uint64_t guest_va) {
+    // A root descriptor names an address and no size, so what it covers is the
+    // rest of the resource: the whole of it comes back.
+    NoteBinding(guest_va, 0, 0, false);
+}
+
+void UavWriteTracker::NoteRanges(uint64_t guest_va, const std::vector<DirtyRange>& ranges) {
+    if (guest_va == 0 || ranges.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    Entry& entry = entries_[guest_va];
+    ++stats_.ranged_bindings;
+    entry.ranges.insert(entry.ranges.end(), ranges.begin(), ranges.end());
+}
+
+WritebackPlan UavWriteTracker::PlanWriteback(uint64_t guest_va,
+                                            uint64_t resource_size,
+                                            uint64_t coalesce_bytes,
+                                            size_t max_ranges) {
+    WritebackPlan plan;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(guest_va);
+    if (it == entries_.end() || resource_size == 0) {
+        // Nothing was bound where a shader may write this resource, so the CPU's
+        // copy holds everything the GPU was given: the writeback is elided.
+        plan.decision = WritebackDecision::kElidedGpuOnly;
+        ++stats_.elided_gpu_only;
+        stats_.elided_bytes += resource_size;
+        return plan;
+    }
+    const Entry& entry = it->second;
+    if (!entry.range_known) {
+        plan.decision = WritebackDecision::kFullResource;
+        plan.ranges.push_back(ShadowUploadRange{0, resource_size});
+        plan.bytes = resource_size;
+        ++stats_.full_writebacks;
+        stats_.full_bytes += resource_size;
+        return plan;
+    }
+    if (entry.ranges.empty()) {
+        // Bound, but every binding named a range of no bytes: nothing the CPU is
+        // missing.
+        plan.decision = WritebackDecision::kElidedGpuOnly;
+        ++stats_.elided_gpu_only;
+        stats_.elided_bytes += resource_size;
+        return plan;
+    }
+    std::vector<ShadowUploadRange> ranges;
+    CoalesceDirtyRanges(resource_size, entry.ranges, coalesce_bytes, ranges);
+    if (max_ranges != 0 && ranges.size() > max_ranges) {
+        // The same rule the upload plan is held to: widen the copy rather than
+        // leave a byte out of it.
+        uint64_t gap = coalesce_bytes;
+        while (ranges.size() > max_ranges) {
+            const uint64_t wider =
+                gap == 0 ? 1 : (gap > resource_size / 2 ? resource_size : gap * 2);
+            CoalesceDirtyRanges(resource_size, entry.ranges, wider, ranges);
+            if (wider == gap || wider >= resource_size) {
+                break;
+            }
+            gap = wider;
+        }
+    }
+    if (ranges.empty()) {
+        plan.decision = WritebackDecision::kElidedGpuOnly;
+        ++stats_.elided_gpu_only;
+        stats_.elided_bytes += resource_size;
+        return plan;
+    }
+    plan.decision = WritebackDecision::kTrackedRanges;
+    plan.ranges = std::move(ranges);
+    for (const ShadowUploadRange& range : plan.ranges) {
+        plan.bytes += range.size;
+    }
+    ++stats_.tracked_writebacks;
+    stats_.tracked_bytes += plan.bytes;
+    return plan;
+}
+
+void UavWriteTracker::Consume(uint64_t guest_va) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.erase(guest_va);
+}
+
+void UavWriteTracker::Forget(uint64_t guest_va) {
+    Consume(guest_va);
+}
+
+void UavWriteTracker::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
+}
+
+bool UavWriteTracker::bound(uint64_t guest_va) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entries_.find(guest_va) != entries_.end();
+}
+
+UavWriteTracker::Stats UavWriteTracker::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
 }
 
 }  // namespace blackwall::gpu

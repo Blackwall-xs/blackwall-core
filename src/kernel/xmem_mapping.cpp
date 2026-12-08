@@ -1,6 +1,9 @@
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/kernel/xmem_dirty_watch.h"
+#include "blackwall/kernel/xmem_sections_detail.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -8,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <set>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -272,7 +276,13 @@ void XMemMetrics::Reset() {
 // Physical page frame store
 // ---------------------------------------------------------------------------
 
-XMemPhysicalPageStore::XMemPhysicalPageStore(uint64_t capacity_bytes) {
+XMemPhysicalPageStore::XMemPhysicalPageStore(uint64_t capacity_bytes, XMemSectionOptions options)
+    : options_(std::move(options)) {
+    // A token of its own, so the pages one store watches are never reported as
+    // another store's: two stores in one process share the exception handler
+    // and nothing else.
+    static std::atomic<uint64_t> next_token{1};
+    watch_token_ = next_token.fetch_add(1, std::memory_order_relaxed);
     const uint64_t minimum = static_cast<uint64_t>(kXMemClusterPages) * kXMemPageBytes;
     const uint64_t bytes = std::max(capacity_bytes, minimum);
     uint64_t rounded = 0;
@@ -432,14 +442,12 @@ void* XMemPhysicalPageStore::EnsureSectionLocked(size_t cluster) {
         return clusters_[cluster].section;
     }
 #if defined(_WIN32)
-    constexpr DWORD kHigh = static_cast<DWORD>(kXMemClusterBytes >> 32);
-    constexpr DWORD kLow = static_cast<DWORD>(kXMemClusterBytes & 0xFFFFFFFFu);
-    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
-                                        kHigh, kLow, nullptr);
-    if (!section) {
+    detail::XMemSectionBacking backing;
+    if (!detail::CreateSectionBacking(static_cast<size_t>(kXMemClusterBytes), options_, backing).ok()) {
         return nullptr;
     }
-    clusters_[cluster].section = static_cast<void*>(section);
+    clusters_[cluster].section = backing.section;
+    clusters_[cluster].section_path = std::move(backing.path);
 #else
     void* buffer = std::calloc(1, static_cast<size_t>(kXMemClusterBytes));
     if (!buffer) {
@@ -454,12 +462,21 @@ void XMemPhysicalPageStore::ReleaseSectionLocked(size_t cluster) {
     if (cluster >= clusters_.size() || !clusters_[cluster].section) {
         return;
     }
+    // A view of the cluster that is still watched is the allocator's to drop:
+    // it lets the address go in UnbindPage, which also takes the pages out of
+    // the watch. Nothing is forgotten here, because the watch is keyed by
+    // address and this cluster's views carry other clusters' pages only by
+    // mistake.
 #if defined(_WIN32)
-    CloseHandle(static_cast<HANDLE>(clusters_[cluster].section));
+    detail::XMemSectionBacking backing;
+    backing.section = clusters_[cluster].section;
+    backing.path = std::move(clusters_[cluster].section_path);
+    detail::CloseSectionBacking(backing);
 #else
     std::free(clusters_[cluster].section);
 #endif
     clusters_[cluster].section = nullptr;
+    clusters_[cluster].section_path.clear();
 }
 
 Status XMemPhysicalPageStore::MapPageAtIdentity(XMemPfn pfn, void* address) {
@@ -478,6 +495,7 @@ Status XMemPhysicalPageStore::MapPageAtIdentity(XMemPfn pfn, void* address) {
     if (view != address) {
         return Status::Error(StatusCode::DeviceError, "MapViewOfFile3 failed at the identity address");
     }
+    WatchViewLocked(pfn, address);
     return Status::Ok();
 #else
     (void)pfn;
@@ -551,6 +569,87 @@ size_t XMemPhysicalPageStore::FreePageCount() const {
 size_t XMemPhysicalPageStore::ClusterCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return cluster_count_;
+}
+
+// ---------------------------------------------------------------------------
+// Where the clusters live and which pages were written
+// ---------------------------------------------------------------------------
+
+const char* XMemPhysicalPageStore::SectionBackingName() const noexcept {
+    return XMemSectionBackingName(options_);
+}
+
+size_t XMemPhysicalPageStore::FileBackedSectionCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t live = 0;
+    for (const Cluster& cluster : clusters_) {
+        if (cluster.section && !cluster.section_path.empty()) {
+            ++live;
+        }
+    }
+    return live;
+}
+
+std::string XMemPhysicalPageStore::SectionPath(XMemPfn pfn) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
+        return std::string();
+    }
+    const size_t cluster = pfn / kXMemClusterPages;
+    return clusters_[cluster].section_path;
+}
+
+void XMemPhysicalPageStore::WatchViewLocked(XMemPfn pfn, void* address) {
+    if (!options_.dirty_page_tracking || !address) {
+        return;
+    }
+    // A watch that cannot be installed is not a failed mapping: the title
+    // still reads and writes the page, and the caller sees the page it wrote
+    // in no dirty answer. The counters say the watch did not take.
+    (void)XMemDirtyPageWatch::Instance().Watch(address, static_cast<size_t>(kXMemPageBytes),
+                                               watch_token_, pfn);
+}
+
+Status XMemPhysicalPageStore::WatchView(XMemPfn pfn, void* address) {
+    if (!options_.dirty_page_tracking) {
+        return Status::Error(StatusCode::NotImplemented,
+                             "The store was made without the dirty-page watch");
+    }
+    if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_ || !address) {
+        return Status::Error(StatusCode::InvalidArgument, "A watched view needs a frame and an address");
+    }
+    return XMemDirtyPageWatch::Instance().Watch(address, static_cast<size_t>(kXMemPageBytes),
+                                                watch_token_, pfn);
+}
+
+void XMemPhysicalPageStore::ForgetDirtyWatch(void* address, size_t bytes) noexcept {
+    if (!options_.dirty_page_tracking) {
+        return;
+    }
+    XMemDirtyPageWatch::Instance().Unwatch(address, bytes);
+}
+
+size_t XMemPhysicalPageStore::WatchedPageCount() const {
+    if (!options_.dirty_page_tracking) {
+        return 0;
+    }
+    return XMemDirtyPageWatch::Instance().WatchedPageCountFor(watch_token_);
+}
+
+uint64_t XMemPhysicalPageStore::DirtyFaultCount() const {
+    if (!options_.dirty_page_tracking) {
+        return 0;
+    }
+    return XMemDirtyPageWatch::Instance().HandledFaultCount();
+}
+
+Status XMemPhysicalPageStore::TakeDirtyPages(std::vector<XMemPfn>& out_pfns) {
+    out_pfns.clear();
+    if (!options_.dirty_page_tracking) {
+        return Status::Error(StatusCode::NotImplemented,
+                             "The store was made without the dirty-page watch");
+    }
+    return XMemDirtyPageWatch::Instance().TakeDirty(watch_token_, out_pfns);
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +763,10 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
 }
 
 bool XMemVirtualAllocator::DropPageView(uintptr_t address, bool exact_view) noexcept {
+    // The watch holds the page read-only and re-arms it on the next ask, so it
+    // is let go before the view it belongs to is: an address that no longer
+    // holds the frame must not be re-protected for it.
+    store_.ForgetDirtyWatch(reinterpret_cast<void*>(address), static_cast<size_t>(kXMemPageBytes));
 #if defined(_WIN32)
     if (exact_view) {
         return MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(address),
@@ -876,6 +979,10 @@ Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact
             return copied;
         }
         metrics_.RecordCopiedBytes(kXMemPageBytes);
+        // The private page is the frame's only copy while it is mapped, so a
+        // write through it is a write to the frame: it goes under the same
+        // watch the section views use.
+        (void)store_.WatchView(pfn, reinterpret_cast<void*>(address));
     }
     Binding binding{};
     binding.pfn = pfn;
@@ -900,6 +1007,10 @@ Status XMemVirtualAllocator::UnbindPage(uintptr_t address, detail::XMemFrameOutc
         outcome->bound = true;
         outcome->unbound = false;
     }
+    // The page goes out of the watch before the view goes: the frame the
+    // watch would re-arm is no longer at this address. Restoring the page to
+    // writable also lets the copy fallback read it without a fault.
+    store_.ForgetDirtyWatch(reinterpret_cast<void*>(address), static_cast<size_t>(kXMemPageBytes));
     if (binding.exact_view) {
 #if defined(_WIN32)
         if (!MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(address),
@@ -942,6 +1053,7 @@ void XMemVirtualAllocator::ForgetBinding(uintptr_t address) {
 #if defined(_WIN32)
     // Best effort: the reservation is being torn down, so the view has to go
     // even when the unbind above failed.
+    store_.ForgetDirtyWatch(reinterpret_cast<void*>(address), static_cast<size_t>(kXMemPageBytes));
     if (binding.exact_view) {
         MappingApi().unmap_view2(GetCurrentProcess(), reinterpret_cast<void*>(address),
                                  MEM_PRESERVE_PLACEHOLDER);

@@ -51,6 +51,13 @@ public:
     size_t StubCount() const;
     uint64_t TotalHitCount() const;
 
+    // Gives back every generated trampoline and the records that name them.
+    // Called when the image that owned them is unmapped: a stub page that is
+    // still executable keeps the departed image reachable through a pointer a
+    // guest cached before the map was given back, and a record that survives
+    // makes that call look like a hit of the image that is gone.
+    void Reset();
+
     // Called from generated x86-64 trampolines.
     uint64_t Dispatch(uint32_t stub_id, const uint64_t* args4);
 

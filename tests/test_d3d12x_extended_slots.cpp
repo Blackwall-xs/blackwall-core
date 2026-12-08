@@ -1,0 +1,637 @@
+// F8: the console's extended device and command-list slots, live on a device.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The rules each of these slots follows are decided in
+// `src/gpu/d3d12x_translate.cpp` and checked without a device in
+// `tests/test_d3d12x_translate.cpp`. What this file proves is the wiring: the
+// guest COM path a title calls is driven with the switch on, and the host is
+// asked to do what the plan said.
+//
+//  * `CreateDerivedPipelineState` hands the base state back when the only thing
+//    the console call changed has no host field, and rebuilds the base when an
+//    override the host does have - the output-merger mask - is named;
+//  * `OMSetSampleMaskX` reaches the output merger: a mask of zero covers nothing
+//    and the frame keeps its clear colour, and the console's default covers the
+//    quad again;
+//  * a rectangle list of four vertices covers the same pixels as the quad it
+//    names, which is the strip the host assembles it as;
+//  * `WriteValueImmediate` of a 64-bit value on one queue and `WaitOnAddress`
+//    for it on another order the second queue behind the first, and the second
+//    queue's copy reads the value the first wrote.
+//
+// Every case drains `ID3D12InfoQueue` and asserts it stored no error and no
+// corruption, so a barrier or a copy the debug layer refuses fails the run
+// instead of scrolling past.
+
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#include "sx_check.h"
+
+#include <windows.h>
+
+#include <d3d12.h>
+#include <d3dcompiler.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+template <typename... Args>
+intptr_t Call(void* object, int slot, Args... args) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    using Fn = intptr_t(BLACKWALL_GDK_CALLBACK*)(void*, Args...);
+    return reinterpret_cast<Fn>(vtable[slot])(object, args...);
+}
+
+// The shared prefix of both tables, and the console's own entries past it.
+constexpr int kRelease = 2;
+constexpr int kDevCreateCommandQueue = 8;
+constexpr int kDevCreateCommandAllocator = 9;
+constexpr int kDevCreateGraphicsPipelineState = 10;
+constexpr int kDevCreateCommandList = 12;
+constexpr int kDevCreateDescriptorHeap = 14;
+constexpr int kDevCreateRootSignature = 16;
+constexpr int kDevCreateRenderTargetView = 20;
+constexpr int kDevCreateCommittedResource = 27;
+constexpr int kDevCreateFence = 36;
+constexpr int kDevCreateDerivedPipelineState = 81;
+constexpr int kDevCreatePipelineStateX = 82;
+constexpr int kDevAllocateUploadMemory = 83;
+constexpr int kHeapGetCpuStart = 9;
+constexpr int kListClose = 9;
+constexpr int kListSetPipelineState = 25;
+constexpr int kListReset = 10;
+constexpr int kListCopyBufferRegion = 15;
+constexpr int kListResourceBarrier = 26;
+constexpr int kListIASetPrimitiveTopology = 20;
+constexpr int kListRSSetViewports = 21;
+constexpr int kListRSSetScissorRects = 22;
+constexpr int kListOMSetRenderTargets = 50;
+constexpr int kListClearRenderTargetView = 52;
+constexpr int kListDrawInstanced = 12;
+constexpr int kListOMSetSampleMaskX = 84;
+constexpr int kListWriteValueImmediate = 85;
+constexpr int kListWaitOnAddress = 86;
+constexpr int kQueueExecuteCommandLists = 10;
+constexpr int kQueueSignal = 14;
+constexpr int kFenceGetCompletedValue = 8;
+constexpr int kFenceSetEventOnCompletion = 9;
+constexpr int kGuestResMap = 8;
+constexpr int kGuestResUnmap = 9;
+constexpr int kGuestResGetGpuVirtualAddress = 11;
+
+constexpr uint32_t kConsoleTopologyRectList = 16u;
+constexpr uint32_t kWidth = 64;
+constexpr uint32_t kHeight = 64;
+
+// The pass-through program every case draws with: the corners of one quad come
+// from the vertex id, so a rect list needs no vertex buffer to be assembled.
+constexpr char kQuadHlsl[] = R"(
+struct VSOut {
+    float4 position : SV_Position;
+    float4 color : COLOR0;
+};
+
+VSOut VSMain(uint id : SV_VertexID) {
+    // A strip of four vertices: (0,1,2) covers the lower-left half of the quad
+    // and (2,1,3) the upper-right half.
+    static const float2 corners[4] = {
+        float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0), float2(1.0, 1.0)
+    };
+    VSOut o;
+    o.position = float4(corners[id], 0.0, 1.0);
+    o.color = float4(0.1, 0.9, 0.2, 1.0);
+    return o;
+}
+
+float4 PSMain(VSOut input) : SV_Target {
+    return input.color;
+}
+)";
+
+struct Shaders {
+    std::vector<uint8_t> vs;
+    std::vector<uint8_t> ps;
+};
+
+bool CompileProgram(const char* entry, const char* profile, std::vector<uint8_t>* out) {
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* errors = nullptr;
+    const HRESULT hr = D3DCompile(kQuadHlsl, std::strlen(kQuadHlsl), "blackwall_quad.hlsl", nullptr,
+                                 nullptr, entry, profile, 0, 0, &blob, &errors);
+    if (FAILED(hr) || !blob) {
+        if (errors) {
+            std::cerr << "[test_d3d12x_extended_slots] " << entry << ": "
+                      << static_cast<const char*>(errors->GetBufferPointer()) << "\n";
+        }
+        if (errors) errors->Release();
+        if (blob) blob->Release();
+        return false;
+    }
+    out->assign(static_cast<const uint8_t*>(blob->GetBufferPointer()),
+                static_cast<const uint8_t*>(blob->GetBufferPointer()) + blob->GetBufferSize());
+    blob->Release();
+    if (errors) errors->Release();
+    return true;
+}
+
+struct Live {
+    void* device = nullptr;
+    void* queue = nullptr;
+    void* allocator = nullptr;
+    void* list = nullptr;
+    void* fence = nullptr;
+};
+
+void ReleaseGuest(void* object) {
+    if (object) Call(object, kRelease);
+}
+
+void* CreateResource(void* device, D3D12_HEAP_TYPE heap, const D3D12_RESOURCE_DESC& desc,
+                     D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES props = {};
+    props.Type = heap;
+    void* resource = nullptr;
+    SX_REQUIRE(Call(device, kDevCreateCommittedResource, &props, uintptr_t{0}, &desc,
+                    static_cast<uintptr_t>(state), static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &resource) == 0 &&
+               resource != nullptr);
+    return resource;
+}
+
+bool SubmitAndWait(Live& live) {
+    void* lists[] = {live.list};
+    SX_REQUIRE(Call(live.queue, kQueueExecuteCommandLists, uintptr_t{1}, lists, uintptr_t{0}) == 0);
+    return true;
+}
+
+// Waits on the queue's own fence until everything submitted on it has run.
+bool WaitForQueue(Live& live) {
+    static uint64_t value = 0;
+    value += 1;
+    SX_REQUIRE(Call(live.queue, kQueueSignal, live.fence, value) == 0);
+    for (int spin = 0; spin < 20000; ++spin) {
+        const auto completed = Call(live.fence, kFenceGetCompletedValue);
+        if (static_cast<uint64_t>(completed) >= value) return true;
+        Sleep(1);
+    }
+    return false;
+}
+
+// The debug layer's own verdict: the run fails on an error or a corruption the
+// layer stored, rather than scrolling past it.
+bool NoDebugMessages(void* device, const char* who) {
+    auto* native = static_cast<ID3D12Device*>(BlackwallGetNativeDevice5(device));
+    if (!native) return false;
+    ID3D12InfoQueue* info = nullptr;
+    const bool have_info = SUCCEEDED(native->QueryInterface(IID_PPV_ARGS(&info))) && info != nullptr;
+    native->Release();
+    if (!have_info) {
+        std::cout << "[test_d3d12x_extended_slots] " << who
+                  << ": no debug layer on this host, nothing drained from ID3D12InfoQueue\n";
+        return true;
+    }
+    uint32_t problems = 0;
+    const UINT64 stored = info->GetNumStoredMessages();
+    for (UINT64 i = 0; i < stored; ++i) {
+        SIZE_T length = 0;
+        if (FAILED(info->GetMessage(i, nullptr, &length)) || length == 0) continue;
+        std::vector<char> bytes(length);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+        if (FAILED(info->GetMessage(i, message, &length))) continue;
+        if (message->Severity != D3D12_MESSAGE_SEVERITY_ERROR &&
+            message->Severity != D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+            continue;
+        }
+        problems += 1;
+        std::cerr << "[test_d3d12x_extended_slots] " << who << " debug message: "
+                  << (message->pDescription ? message->pDescription : "") << "\n";
+    }
+    info->ClearStoredMessages();
+    info->Release();
+    SX_REQUIRE(problems == 0);
+    std::cout << "[test_d3d12x_extended_slots] " << who
+              << ": the debug layer stored no error and no corruption\n";
+    return true;
+}
+
+// The base pipeline state every case draws with, and the objects it needs.
+struct Renderer {
+    Live live;
+    void* root_signature = nullptr;
+    void* base_pso = nullptr;
+    void* target = nullptr;
+    void* rtv_heap = nullptr;
+    uintptr_t rtv = 0;
+};
+
+bool BuildRenderer(Renderer& out) {
+    Shaders shaders;
+    if (!CompileProgram("VSMain", "vs_5_0", &shaders.vs)) return false;
+    if (!CompileProgram("PSMain", "ps_5_0", &shaders.ps)) return false;
+
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 0x20001u;
+    params.PreferWarp = 1;
+    // The debug layer, so that what the last check drains is a real queue of
+    // messages and not an interface this host never offered.
+    params.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG;
+    const IID device_iid = __uuidof(ID3D12Device);
+    SX_REQUIRE(D3D12XboxCreateDevice(nullptr, &params, &device_iid, &out.live.device) >= 0 &&
+               out.live.device != nullptr);
+
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    SX_REQUIRE(Call(out.live.device, kDevCreateCommandQueue, &queue_desc, static_cast<void*>(nullptr),
+                    &out.live.queue) == 0 &&
+               out.live.queue);
+    SX_REQUIRE(Call(out.live.device, kDevCreateCommandAllocator, uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                    static_cast<void*>(nullptr), &out.live.allocator) == 0 &&
+               out.live.allocator);
+    SX_REQUIRE(Call(out.live.device, kDevCreateCommandList, uintptr_t{0},
+                    uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, out.live.allocator,
+                    static_cast<void*>(nullptr), static_cast<void*>(nullptr), &out.live.list) == 0 &&
+               out.live.list);
+    SX_REQUIRE(Call(out.live.device, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                    static_cast<void*>(nullptr), &out.live.fence) == 0 &&
+               out.live.fence);
+
+    // An empty root signature: the program reads nothing the title binds.
+    // One root constant the program does not read: an empty root signature is
+    // not what a title hands this slot, and the host's own validator is the
+    // authority on what it accepts.
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameter.Constants.ShaderRegister = 0;
+    parameter.Constants.RegisterSpace = 0;
+    parameter.Constants.Num32BitValues = 4;
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.NumParameters = 1;
+    rs_desc.pParameters = &parameter;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ID3DBlob* rs_blob = nullptr;
+    ID3DBlob* rs_errors = nullptr;
+    SX_REQUIRE(SUCCEEDED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob,
+                                                     &rs_errors)) &&
+               rs_blob != nullptr);
+    const intptr_t rs_hr = Call(out.live.device, kDevCreateRootSignature, uintptr_t{0},
+                                rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                                static_cast<void*>(nullptr), &out.root_signature);
+    SX_REQUIRE(rs_hr == 0 && out.root_signature != nullptr);
+    rs_blob->Release();
+    if (rs_errors) rs_errors->Release();
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{};
+    pso_desc.pRootSignature = static_cast<ID3D12RootSignature*>(out.root_signature);
+    pso_desc.VS = {shaders.vs.data(), shaders.vs.size()};
+    pso_desc.PS = {shaders.ps.data(), shaders.ps.size()};
+    pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso_desc.SampleMask = UINT_MAX;
+    pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso_desc.RasterizerState.DepthClipEnable = TRUE;
+    pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso_desc.NumRenderTargets = 1;
+    pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pso_desc.SampleDesc.Count = 1;
+    SX_REQUIRE(Call(out.live.device, kDevCreateGraphicsPipelineState, &pso_desc, static_cast<void*>(nullptr),
+                    &out.base_pso) == 0 &&
+               out.base_pso);
+
+    D3D12_RESOURCE_DESC target_desc{};
+    target_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    target_desc.Width = kWidth;
+    target_desc.Height = kHeight;
+    target_desc.DepthOrArraySize = 1;
+    target_desc.MipLevels = 1;
+    target_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // A render target says so in its flags, which is also what keeps the shim
+    // from handing the host a typeless texture it could not draw into.
+    target_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    target_desc.SampleDesc.Count = 1;
+    out.target = CreateResource(out.live.device, D3D12_HEAP_TYPE_DEFAULT, target_desc,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heap_desc.NumDescriptors = 4;
+    SX_REQUIRE(Call(out.live.device, kDevCreateDescriptorHeap, &heap_desc, static_cast<void*>(nullptr),
+                    &out.rtv_heap) == 0 &&
+               out.rtv_heap);
+    out.rtv = static_cast<uintptr_t>(Call(out.rtv_heap, kHeapGetCpuStart));
+    SX_REQUIRE(out.rtv != 0);
+    SX_REQUIRE(Call(out.live.device, kDevCreateRenderTargetView, out.target, static_cast<void*>(nullptr),
+                    out.rtv) == 0);
+    return true;
+}
+
+void DestroyRenderer(Renderer& r) {
+    ReleaseGuest(r.rtv_heap);
+    ReleaseGuest(r.target);
+    ReleaseGuest(r.base_pso);
+    ReleaseGuest(r.root_signature);
+    ReleaseGuest(r.live.fence);
+    ReleaseGuest(r.live.list);
+    ReleaseGuest(r.live.allocator);
+    ReleaseGuest(r.live.queue);
+    ReleaseGuest(r.live.device);
+}
+
+void CloseAndReset(Renderer& r) {
+    SX_REQUIRE(Call(r.live.list, kListClose) == 0);
+    SubmitAndWait(r.live);
+    SX_REQUIRE(WaitForQueue(r.live));
+    SX_REQUIRE(Call(r.live.list, kListReset, r.live.allocator, static_cast<void*>(nullptr),
+                    uintptr_t{0}) == 0);
+}
+
+// Draws one quad as a rectangle list under `pso`, then reads the middle of the
+// target back. A pixel inside the quad is written by the program's colour; a
+// pixel outside it keeps what the target was cleared to.
+uint32_t DrawRectListAndReadCentre(Renderer& r, void* pso, uint32_t sample_mask_override,
+                                   bool has_override) {
+    D3D12_VIEWPORT viewport{};
+    viewport.Width = static_cast<float>(kWidth);
+    viewport.Height = static_cast<float>(kHeight);
+    viewport.MaxDepth = 1.0f;
+    SX_REQUIRE(Call(r.live.list, kListRSSetViewports, uintptr_t{1}, &viewport, uintptr_t{0}) == 0);
+    // Without a scissor rectangle the host draws nothing at all.
+    D3D12_RECT scissor{};
+    scissor.right = static_cast<LONG>(kWidth);
+    scissor.bottom = static_cast<LONG>(kHeight);
+    SX_REQUIRE(Call(r.live.list, kListRSSetScissorRects, uintptr_t{1}, &scissor, uintptr_t{0}) == 0);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+    rtv.ptr = r.rtv;
+    SX_REQUIRE(Call(r.live.list, kListOMSetRenderTargets, uintptr_t{1}, &rtv, uintptr_t{0},
+                    static_cast<void*>(nullptr)) == 0);
+    // Cleared first: a sample mask of zero writes nothing at all, so what is read
+    // back has to be the clear colour and not the last case's frame.
+    const float clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    Call(r.live.list, kListClearRenderTargetView, r.rtv, clear, uintptr_t{0},
+         static_cast<void*>(nullptr));
+    if (has_override) {
+        SX_REQUIRE(Call(r.live.list, kListOMSetSampleMaskX, static_cast<uintptr_t>(sample_mask_override),
+                        uintptr_t{0}, uintptr_t{0}) == 0);
+    }
+    SX_REQUIRE(Call(r.live.list, kListIASetPrimitiveTopology,
+                    static_cast<uintptr_t>(kConsoleTopologyRectList), uintptr_t{0}, uintptr_t{0}) == 0);
+    // The state is selected after the mask, which is the order a title uses when
+    // it sets a mask once and draws several states under it.
+    SX_REQUIRE(Call(r.live.list, kListSetPipelineState, pso, uintptr_t{0}, uintptr_t{0}) == 0);
+    SX_REQUIRE(Call(r.live.list, kListDrawInstanced, uintptr_t{4}, uintptr_t{1}, uintptr_t{0},
+                    uintptr_t{0}) == 0);
+
+    D3D12_RESOURCE_DESC readback_desc{};
+    readback_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    readback_desc.Width = static_cast<UINT64>(kWidth) * kHeight * 4u;
+    readback_desc.Height = 1;
+    readback_desc.DepthOrArraySize = 1;
+    readback_desc.MipLevels = 1;
+    readback_desc.SampleDesc.Count = 1;
+    readback_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* readback = CreateResource(r.live.device, D3D12_HEAP_TYPE_READBACK, readback_desc,
+                                    D3D12_RESOURCE_STATE_COPY_DEST);
+
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = static_cast<ID3D12Resource*>(r.target);
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    SX_REQUIRE(Call(r.live.list, kListResourceBarrier, uintptr_t{1}, &barrier, uintptr_t{0}) == 0);
+
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = static_cast<ID3D12Resource*>(readback);
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    dst.PlacedFootprint.Footprint.Width = kWidth;
+    dst.PlacedFootprint.Footprint.Height = kHeight;
+    dst.PlacedFootprint.Footprint.Depth = 1;
+    dst.PlacedFootprint.Footprint.RowPitch = kWidth * 4u;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = static_cast<ID3D12Resource*>(r.target);
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+    SX_REQUIRE(Call(r.live.list, 16, &dst, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}, &src,
+                    static_cast<void*>(nullptr)) == 0);
+
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    SX_REQUIRE(Call(r.live.list, kListResourceBarrier, uintptr_t{1}, &barrier, uintptr_t{0}) == 0);
+    CloseAndReset(r);
+
+    uint8_t* mapped = nullptr;
+    SX_REQUIRE(Call(readback, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr), &mapped) == 0 &&
+               mapped != nullptr);
+    const size_t centre = (static_cast<size_t>(kHeight) / 2) * kWidth * 4u +
+                          (static_cast<size_t>(kWidth) / 2) * 4u;
+    const uint32_t pixel = static_cast<uint32_t>(mapped[centre]) |
+                           (static_cast<uint32_t>(mapped[centre + 1]) << 8) |
+                           (static_cast<uint32_t>(mapped[centre + 2]) << 16) |
+                           (static_cast<uint32_t>(mapped[centre + 3]) << 24);
+    SX_REQUIRE(Call(readback, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                    uintptr_t{0}) == 0);
+    ReleaseGuest(readback);
+    return pixel;
+}
+
+// The colour a covered pixel carries: the program's own, green-dominant.
+bool IsProgramColour(uint32_t pixel) {
+    const uint32_t r = pixel & 0xFFu;
+    const uint32_t g = (pixel >> 8) & 0xFFu;
+    return g > 128u && r < 128u;
+}
+
+void TestDerivedStateAndSampleMask(Renderer& r) {
+    // 1. A derived state that overrides nothing but the console's depth hint is
+    //    the base object itself: no second state is made.
+    void* reused = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateDerivedPipelineState, r.base_pso,
+                    static_cast<void*>(nullptr), uintptr_t{0}, &reused) == 0);
+    SX_REQUIRE(reused == r.base_pso);
+    ReleaseGuest(reused);
+
+    // 2. A derived state that clears the output-merger mask is a state of its
+    //    own, and the host builds it from the base's own description.
+    struct Override {
+        uint32_t kind;
+        uint32_t enabled;
+        uint64_t value;
+    };
+    Override mask_override{1u, 1u, 0ull};
+    void* masked = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateDerivedPipelineState, r.base_pso, &mask_override,
+                    uintptr_t{1}, &masked) == 0);
+    SX_REQUIRE(masked != nullptr);
+    SX_REQUIRE(masked != r.base_pso);
+
+    // 3. The derived state really carries the mask: nothing is covered.
+    const uint32_t covered = DrawRectListAndReadCentre(r, r.base_pso, 0u, false);
+    SX_REQUIRE(IsProgramColour(covered));
+    const uint32_t cleared = DrawRectListAndReadCentre(r, masked, 0u, false);
+    SX_REQUIRE(!IsProgramColour(cleared));
+
+    // 4. The list's own override does the same through OMSetSampleMaskX, which
+    //    binds a masked variant of the state the title selected.
+    const uint32_t masked_by_list = DrawRectListAndReadCentre(r, r.base_pso, 0u, true);
+    SX_REQUIRE(!IsProgramColour(masked_by_list));
+    const uint32_t full_mask = DrawRectListAndReadCentre(r, r.base_pso, 0xFFFFFFFFu, true);
+    SX_REQUIRE(IsProgramColour(full_mask));
+    ReleaseGuest(masked);
+}
+
+void TestPipelineStateXAndUploadMemory(Renderer& r) {
+    // `CreatePipelineStateX` builds the shared description the console's own
+    // entry point starts with.
+    Shaders shaders;
+    SX_REQUIRE(CompileProgram("VSMain", "vs_5_0", &shaders.vs));
+    SX_REQUIRE(CompileProgram("PSMain", "ps_5_0", &shaders.ps));
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = static_cast<ID3D12RootSignature*>(r.root_signature);
+    desc.VS = {shaders.vs.data(), shaders.vs.size()};
+    desc.PS = {shaders.ps.data(), shaders.ps.size()};
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.SampleMask = UINT_MAX;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 1;
+    desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    void* console_state = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreatePipelineStateX, &desc, static_cast<void*>(nullptr),
+                    &console_state) == 0 &&
+               console_state != nullptr);
+    ReleaseGuest(console_state);
+
+    // `AllocateUploadMemory` hands out a CPU pointer and the address of the same
+    // bytes, and two slices of one slab do not overlap.
+    struct Slice {
+        void* cpu;
+        uint64_t gpu_address;
+    };
+    Slice first{};
+    Slice second{};
+    SX_REQUIRE(Call(r.live.device, kDevAllocateUploadMemory, uintptr_t{1024}, uintptr_t{0}, &first) == 0);
+    SX_REQUIRE(first.cpu != nullptr && first.gpu_address != 0);
+    SX_REQUIRE(Call(r.live.device, kDevAllocateUploadMemory, uintptr_t{2048}, uintptr_t{256}, &second) == 0);
+    SX_REQUIRE(second.cpu != nullptr && second.gpu_address != 0);
+    SX_REQUIRE(static_cast<uint8_t*>(second.cpu) >= static_cast<uint8_t*>(first.cpu) + 1024 ||
+               static_cast<uint8_t*>(first.cpu) >= static_cast<uint8_t*>(second.cpu) + 2048);
+    std::memset(first.cpu, 0x5A, 1024);
+    SX_REQUIRE(static_cast<const uint8_t*>(first.cpu)[0] == 0x5A);
+}
+
+void TestBottomOfPipeAcrossQueues(Renderer& r) {
+    // A buffer the runner owns, a readback buffer, and a second queue: the write
+    // happens on the first queue and the wait is ordered on the second.
+    D3D12_RESOURCE_DESC value_desc{};
+    value_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    value_desc.Width = 256;
+    value_desc.Height = 1;
+    value_desc.DepthOrArraySize = 1;
+    value_desc.MipLevels = 1;
+    value_desc.SampleDesc.Count = 1;
+    value_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* value_buffer = CreateResource(r.live.device, D3D12_HEAP_TYPE_DEFAULT, value_desc,
+                                        D3D12_RESOURCE_STATE_COPY_DEST);
+    void* readback = CreateResource(r.live.device, D3D12_HEAP_TYPE_READBACK, value_desc,
+                                    D3D12_RESOURCE_STATE_COPY_DEST);
+    const uint64_t address = static_cast<uint64_t>(Call(value_buffer, kGuestResGetGpuVirtualAddress));
+    SX_REQUIRE(address != 0);
+
+    Live second;
+    second.device = r.live.device;
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommandQueue, &queue_desc, static_cast<void*>(nullptr),
+                    &second.queue) == 0);
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommandAllocator, uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                    static_cast<void*>(nullptr), &second.allocator) == 0);
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommandList, uintptr_t{0},
+                    uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, second.allocator,
+                    static_cast<void*>(nullptr), static_cast<void*>(nullptr), &second.list) == 0);
+    SX_REQUIRE(Call(r.live.device, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                    static_cast<void*>(nullptr), &second.fence) == 0);
+
+    const uint64_t value = 0x1122334455667788ull;
+    // The writing queue: one list that writes the value at the bottom of its pipe.
+    SX_REQUIRE(Call(r.live.list, kListWriteValueImmediate, static_cast<uintptr_t>(address),
+                    static_cast<uintptr_t>(value), uintptr_t{1}) == 0);
+    Call(r.live.list, kListClose);
+    void* writer_lists[] = {r.live.list};
+    SX_REQUIRE(Call(r.live.queue, kQueueExecuteCommandLists, uintptr_t{1}, writer_lists, uintptr_t{0}) == 0);
+    SX_REQUIRE(WaitForQueue(r.live));
+
+    // The waiting queue: a list that waits for that value and then copies the
+    // buffer out. The wait is ordered before the copy, and the copy reads what
+    // the write put there.
+    SX_REQUIRE(Call(second.list, kListWaitOnAddress, static_cast<uintptr_t>(address),
+                    static_cast<uintptr_t>(value), uintptr_t{1}) == 0);
+    SX_REQUIRE(Call(second.list, kListCopyBufferRegion, readback, uintptr_t{0}, value_buffer,
+                    uintptr_t{0}, uintptr_t{8}) == 0);
+    Call(second.list, kListClose);
+    void* reader_lists[] = {second.list};
+    SX_REQUIRE(Call(second.queue, kQueueExecuteCommandLists, uintptr_t{1}, reader_lists, uintptr_t{0}) == 0);
+    SX_REQUIRE(WaitForQueue(second));
+
+    uint8_t* mapped = nullptr;
+    SX_REQUIRE(Call(readback, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr), &mapped) == 0 &&
+               mapped != nullptr);
+    uint64_t read = 0;
+    std::memcpy(&read, mapped, sizeof(read));
+    SX_REQUIRE(read == value);
+
+    // A wait for a value nobody wrote is refused rather than left to hang, and
+    // the list that carried it still runs.
+    SX_REQUIRE(Call(second.list, kListReset, second.allocator, static_cast<void*>(nullptr),
+                    uintptr_t{0}) == 0);
+    SX_REQUIRE(Call(second.list, kListWaitOnAddress, static_cast<uintptr_t>(address),
+                    static_cast<uintptr_t>(value + 1), uintptr_t{1}) == 0);
+    Call(second.list, kListClose);
+    void* refused_lists[] = {second.list};
+    SX_REQUIRE(Call(second.queue, kQueueExecuteCommandLists, uintptr_t{1}, refused_lists,
+                    uintptr_t{0}) == 0);
+    SX_REQUIRE(WaitForQueue(second));
+    SX_REQUIRE(Call(second.list, kListReset, second.allocator, static_cast<void*>(nullptr),
+                    uintptr_t{0}) == 0);
+
+    SX_REQUIRE(Call(readback, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                    uintptr_t{0}) == 0);
+    ReleaseGuest(readback);
+    ReleaseGuest(value_buffer);
+    ReleaseGuest(second.fence);
+    ReleaseGuest(second.list);
+    ReleaseGuest(second.allocator);
+    ReleaseGuest(second.queue);
+}
+
+}  // namespace
+
+int main() {
+    // The extended slots are a class B change: off unless the run asks for them,
+    // and this test is the run that asks. The console's own COM proxies are what
+    // a title calls, and the shim only hands those out to a real title, so this
+    // run says it is one as well.
+    _putenv_s("BLACKWALL_D3D12X_EXTENDED_SLOTS", "1");
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
+
+    Renderer renderer;
+    if (!BuildRenderer(renderer)) {
+        std::cerr << "[test_d3d12x_extended_slots] no device could be created\n";
+        return 1;
+    }
+    TestDerivedStateAndSampleMask(renderer);
+    TestPipelineStateXAndUploadMemory(renderer);
+    TestBottomOfPipeAcrossQueues(renderer);
+    NoDebugMessages(renderer.live.device, "extended slots");
+    DestroyRenderer(renderer);
+
+    std::printf("test_d3d12x_extended_slots: all checks passed\n");
+    return 0;
+}

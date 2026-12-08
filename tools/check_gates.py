@@ -9,6 +9,10 @@ Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):
                   game-asset files, in the tracked tree.
   G2 (docs)     : every relative markdown link resolves to a real file.
   G3 (scripts)  : every tools/*.py parses.
+  G4 (status)   : the status artifacts are exactly what a fresh render of
+                  tools/generate_status.py produces, and every document quotes
+                  the same opcode figure, CTest baseline and AAA readiness
+                  total as the Tier 3 tracker they are derived from.
 
 G2 here drops the plan repository's task-front-matter check: this repository
 holds runner code, not task files.
@@ -26,6 +30,13 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# G4 imports the status tool to reuse its figures of record; keep that import from
+# leaving a __pycache__ directory in the tree the gate is checking.
+sys.dont_write_bytecode = True
+
+import generate_status  # noqa: E402  (the status figures G4 checks live in that tool)
+
 PERSONAL_PATH = re.compile(
     r"(?i)(?:[A-Z]:[\\/]Users[\\/]|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)"
 )
@@ -40,6 +51,22 @@ FORBIDDEN_EXTENSIONS = {
 }
 
 MARKDOWN_LINK = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
+
+# G4 markers. A document that states the current state of the tree has to use one of
+# these forms, so the figure it quotes is the one `docs/TIER3_PROGRESS.md` carries
+# rather than a number that was true when the paragraph was written. The opcode and
+# CTest markers are matched against the line with its markdown emphasis removed, so a
+# bolded or backticked figure is checked as well as a plain one.
+OPCODE_FIGURE = re.compile(r"(\d+) of the (\d+) GFX10 opcodes the tracker counts")
+CTEST_BASELINE = re.compile(r"CTest baseline:\s*[^\n]*?(\d+)/(\d+)")
+MARKDOWN_EMPHASIS = re.compile(r"[*`]")
+READINESS_TOTAL = re.compile(r"Current Overall Progress:\*\*\s*\*\*([\d.]+)%\*\*")
+READINESS_STATEMENTS = (
+    re.compile(r"Overall AAA Title Readiness:\s*\**([\d.]+)%"),
+    re.compile(r"`([\d.]+)%`(?:\s*weighted)?\s*(?:overall|readiness)"),
+    re.compile(r"AAA Readiness Queue \(([\d.]+)%"),
+)
+READINESS_SOURCE = "docs/AAA_READINESS.md"
 
 
 def tracked_files():
@@ -122,6 +149,66 @@ def gate_g3_hits(files):
     return failures, len(scripts)
 
 
+def gate_g4_hits(files):
+    """Generated artifacts and the current-state figures every document quotes."""
+    failures = []
+
+    render = subprocess.run(
+        [sys.executable, os.path.join("tools", "generate_status.py"), "--check"],
+        capture_output=True,
+        text=True,
+    )
+    if render.returncode != 0:
+        detail = (render.stdout + render.stderr).strip().splitlines()
+        failures.extend("G4: %s" % line.strip() for line in detail if line.strip())
+
+    facts = generate_status.read_tracker()
+    markdown = [f for f in files if f.lower().endswith(".md") and os.path.isfile(f)]
+    readiness_total = None
+    if os.path.isfile(READINESS_SOURCE):
+        match = READINESS_TOTAL.search(read_text(READINESS_SOURCE) or "")
+        if match:
+            readiness_total = match.group(1)
+        else:
+            failures.append(
+                "G4: '%s' no longer states 'Current Overall Progress:** N%'" % READINESS_SOURCE
+            )
+
+    for rel in markdown:
+        text = read_text(rel)
+        if text is None:
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            plain = MARKDOWN_EMPHASIS.sub("", line)
+            for tracked, total in OPCODE_FIGURE.findall(plain):
+                if (int(tracked), int(total)) != (facts.opcodes_tracked, facts.opcodes_total):
+                    failures.append(
+                        "G4: '%s:%d' quotes %s of %s lowered opcodes, the tracker says %s"
+                        % (rel, number, tracked, total, facts.opcode_figure)
+                    )
+            for passed, total in CTEST_BASELINE.findall(plain):
+                if (int(passed), int(total)) != (facts.tests_passed, facts.tests_total):
+                    failures.append(
+                        "G4: '%s:%d' quotes a CTest baseline of %s/%s, the tracker says %s/%s"
+                        % (rel, number, passed, total, facts.tests_passed, facts.tests_total)
+                    )
+            if readiness_total is not None and rel != READINESS_SOURCE:
+                for pattern in READINESS_STATEMENTS:
+                    for quoted in pattern.findall(line):
+                        if quoted != readiness_total:
+                            failures.append(
+                                "G4: '%s:%d' quotes %s%% AAA readiness, '%s' says %s%%"
+                                % (rel, number, quoted, READINESS_SOURCE, readiness_total)
+                            )
+
+    note = "%s opcodes, %s CTest, %s markdown file(s)" % (
+        facts.opcode_figure,
+        facts.tests_figure,
+        len(markdown),
+    )
+    return failures, note
+
+
 def report(name, failures, passed_note):
     if failures:
         print("%s: FAIL (%d issue(s))" % (name, len(failures)))
@@ -142,10 +229,12 @@ def main():
     g1 = gate_g1_hits(files)
     g2, markdown_count = gate_g2_hits(files)
     g3, script_count = gate_g3_hits(files)
+    g4, g4_note = gate_g4_hits(files)
 
     ok = report("G1 (hygiene)", g1, "%d tracked files" % len(files))
     ok = report("G2 (docs)", g2, "%d markdown files" % markdown_count) and ok
     ok = report("G3 (scripts)", g3, "%d python tool(s)" % script_count) and ok
+    ok = report("G4 (status)", g4, g4_note) and ok
     return 0 if ok else 1
 
 

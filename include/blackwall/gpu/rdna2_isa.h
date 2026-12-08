@@ -191,8 +191,9 @@ bool Dpp8IsIdentity(const DppLanes& dpp, uint8_t wave_size);
 // and have to be changed together.
 uint32_t PermLaneSource(uint64_t selectors, uint32_t lane, bool cross);
 
-// A wave64 program run on 32-lane host waves is two host waves per guest wave:
-// the low half of the guest wave (lanes 0-31) and its high half (lanes 32-63).
+// A wave64 program run on 32-lane host waves is two host waves per guest wave
+// in the split mapping of stage B4: the low half of the guest wave (lanes 0-31)
+// and its high half (lanes 32-63).
 // The guest lane is the host's lane index plus 32 for the high half, and a
 // thread's half is its position in its group, so the emulation derives it from
 // the group's flat thread index.
@@ -202,6 +203,41 @@ uint32_t GuestLaneIndex(uint32_t host_lane, uint32_t half);
 // The host wave's own view of a guest lane: the low five bits, which is the
 // lane the host wave holding that guest lane can address.
 uint32_t HostLaneOf(uint32_t guest_lane);
+
+// --- Stage F5: the paired Wave64-on-Wave32 mapping ------------------------
+//
+// The split above needs two host waves per guest wave, so a form that reads
+// across the halves has no host wave that holds both of its operands.  The
+// paired mapping does: one host wave of 32 threads covers a whole 64-lane guest
+// wave, and each thread executes guest lane `n` and guest lane `n + 32`.  The
+// two lanes a thread executes are its halves, half 0 (guest lanes 0-31) and
+// half 1 (guest lanes 32-63); both halves' values are live in the thread at
+// once, which is what makes a cross-half read one selection and not a refusal.
+//
+// The group is consequently half the guest's size: `threads[0] / 2` host
+// threads per group, with the guest's flat thread `f` covered by host thread
+// `f / 2`'s half `f % 2`.
+
+inline constexpr uint32_t kPairedHalves = 2;
+
+// The two guest lanes one host lane executes, in half order.
+uint32_t PairedGuestLane(uint32_t host_lane, uint32_t half);
+// The guest flat thread id the host thread `host_flat` runs `half` of.  A host
+// wave is one guest wave, so the host wave's place in the group doubles when
+// the guest's flat id is taken back out of it.
+uint32_t PairedGuestFlatThread(uint32_t host_flat, uint32_t half);
+// The host thread a guest flat thread id is run by, and the half of it.
+uint32_t PairedHostThread(uint32_t guest_flat);
+uint32_t PairedHalfOfGuestFlat(uint32_t guest_flat);
+// Which half's copy of a register a cross-half form names when it names guest
+// lane `guest_lane`, and the lane of that half's own 32-lane wave.
+uint32_t PairedSourceHalf(uint32_t guest_lane);
+uint32_t PairedSourceLane(uint32_t guest_lane);
+// The first lane of a 64-lane execution mask, or 64 when no lane is active:
+// the guest lane `v_readfirstlane_b32` answers with.  Its half is the copy the
+// value comes from, which is all the lowering has to select on.
+uint32_t PairedFirstActiveLane(uint64_t exec_mask);
+uint32_t PairedFirstActiveHalf(uint64_t exec_mask);
 
 // --- Stage B5: 64-bit integer, division and `_d16` reference rules --------
 //

@@ -3,6 +3,7 @@
 
 #include "blackwall/loader/pe_mapper.h"
 #include "blackwall/loader/console_insn.h"
+#include "blackwall/loader/pe_tls.h"
 #include "blackwall/runtime/hle_api.h"
 
 #include "guest_modules.h"
@@ -29,6 +30,7 @@ namespace {
 // Host-process registrations made for a mapped image; undone in Unmap().
 struct LoaderState {
     guest::TlsBinding tls;
+    PeTlsStaticBlock static_tls;
     PRUNTIME_FUNCTION function_table = nullptr;
     uint8_t* registered_base = nullptr;
 };
@@ -462,6 +464,9 @@ void MappedPeImage::Unmap() {
             RtlDeleteFunctionTable(state->function_table);
         }
         guest::DetachTls(&state->tls);
+        // After the carrier is gone -- it was seeded from the block -- and
+        // before the image is released, which still holds the directory.
+        RestoreStaticTls(&state->static_tls);
         delete state;
         loader_state_ = nullptr;
     }
@@ -487,6 +492,10 @@ void MappedPeImage::Unmap() {
     resolutions_.clear();
     delay_load_imports_ = 0;
     router_ = ImportRouter{};
+    // The generated stub trampolines are host pages this image made executable;
+    // they and the records that name them go back with it, so no pointer a
+    // guest cached before the unmap can still reach the image that is gone.
+    stubs_.Reset();
 }
 
 ImportRoutingSummary MappedPeImage::RoutingSummary() const noexcept {
@@ -495,6 +504,19 @@ ImportRoutingSummary MappedPeImage::RoutingSummary() const noexcept {
         summary.Count(resolution.bucket);
     }
     return summary;
+}
+
+LoaderResidualState ResidualLoaderState() {
+    LoaderResidualState state;
+    state.guest_modules = guest::RegisteredModuleCount();
+    state.guest_tls_slots = guest::ActiveTlsSlotCount();
+#if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lock(GuestAtExitMutex());
+        state.guest_at_exit_entries = GuestAtExitTable().size();
+    }
+#endif
+    return state;
 }
 
 Status MappedPeImage::MapFile(const std::string& pe_path,
@@ -1122,9 +1144,19 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         const auto& dirs = nt->OptionalHeader.DataDirectory;
         const DWORD dir_count = nt->OptionalHeader.NumberOfRvaAndSizes;
         if (dir_count > IMAGE_DIRECTORY_ENTRY_TLS && dirs[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0) {
-            Status tls_st = guest::AttachTls(
-                mapped_base_, mapped_base_ + dirs[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress,
-                !is_dll_, &state->tls);
+            void* tls_directory = mapped_base_ + dirs[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+            if (options.redirect_static_tls) {
+                // The static block moves into runner memory before the host
+                // loader is told about it, so every thread's copy is seeded from
+                // the runner's block and not from a section of the image.
+                Status redirect_st = RedirectStaticTls(mapped_base_, size_of_image_,
+                                                       tls_directory, &state->static_tls);
+                if (!redirect_st.ok()) {
+                    Unmap();
+                    return redirect_st;
+                }
+            }
+            Status tls_st = guest::AttachTls(mapped_base_, tls_directory, !is_dll_, &state->tls);
             if (!tls_st.ok()) {
                 Unmap();
                 return tls_st;

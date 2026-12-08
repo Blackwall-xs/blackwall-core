@@ -42,6 +42,10 @@ constexpr XGameResult XGR_E_GS_CONTAINER_NOT_IN_SYNC = static_cast<XGameResult>(
 constexpr XGameResult XGR_E_GS_BLOB_NOT_FOUND = static_cast<XGameResult>(0x80830008u);
 constexpr XGameResult XGR_E_GS_PROVIDED_BUFFER_TOO_SMALL = static_cast<XGameResult>(0x80830007u);
 constexpr XGameResult XGR_E_GS_QUOTA_EXCEEDED = static_cast<XGameResult>(0x80830006u);
+constexpr XGameResult XGR_E_NOINTERFACE = static_cast<XGameResult>(0x80004002u);
+constexpr XGameResult XGR_E_NOTIMPL = static_cast<XGameResult>(0x80004001u);
+constexpr XGameResult XGR_RO_E_CLOSED = static_cast<XGameResult>(0x80000013u);
+constexpr XGameResult XGR_CLASS_E_CLASSNOTAVAILABLE = static_cast<XGameResult>(0x80040111u);
 
 // ---------------------------------------------------------------------------
 // XGameRuntimeInit.h
@@ -136,6 +140,7 @@ BLACKWALL_XGR_API XGameResult XTaskQueueTerminate(
     bool wait,
     void* callbackContext,
     XTaskQueueTerminatedCallback* callback);
+BLACKWALL_XGR_API bool XTaskQueueIsTerminated(XTaskQueueHandle queue);
 // Returns false (and a null handle) when the process queue was set to null.
 // On success the caller owns the returned handle and must close it.
 BLACKWALL_XGR_API bool XTaskQueueGetCurrentProcessTaskQueue(
@@ -265,6 +270,8 @@ BLACKWALL_XGR_API XGameResult XSystemGetXboxLiveSandboxId(
     char* sandboxId,
     size_t* sandboxIdUsed);
 BLACKWALL_XGR_API bool XSystemIsHandleValid(void* handle);
+BLACKWALL_XGR_API void* XSystemGetProcessHandle();
+BLACKWALL_XGR_API uint32_t XSystemGetConsoleType();
 
 // ---------------------------------------------------------------------------
 // XUser.h
@@ -563,6 +570,16 @@ BLACKWALL_XGR_API XGameResult XGameSaveEnumerateContainerInfo(
     XGameSaveProviderHandle provider,
     void* context,
     XGameSaveContainerInfoCallback* callback);
+BLACKWALL_XGR_API XGameResult XGameSaveEnumerateContainerInfoByName(
+    XGameSaveProviderHandle provider,
+    const char* containerNamePrefix,
+    void* context,
+    XGameSaveContainerInfoCallback* callback);
+BLACKWALL_XGR_API XGameResult XGameSaveGetContainerInfo(
+    XGameSaveProviderHandle provider,
+    const char* containerName,
+    void* context,
+    XGameSaveContainerInfoCallback* callback);
 BLACKWALL_XGR_API XGameResult XGameSaveCreateUpdate(
     XGameSaveContainerHandle container,
     const char* displayName,
@@ -600,6 +617,11 @@ BLACKWALL_XGR_API XGameResult XGameSaveReadBlobDataResult(
     uint32_t* countOfBlobs);
 BLACKWALL_XGR_API XGameResult XGameSaveEnumerateBlobInfo(
     XGameSaveContainerHandle container,
+    void* context,
+    XGameSaveBlobInfoCallback* callback);
+BLACKWALL_XGR_API XGameResult XGameSaveEnumerateBlobInfoByName(
+    XGameSaveContainerHandle container,
+    const char* blobNamePrefix,
     void* context,
     XGameSaveBlobInfoCallback* callback);
 
@@ -754,6 +776,8 @@ BLACKWALL_XGR_API int32_t XMemTransferMemory(
     uint32_t dwKind,
     size_t dwSize);
 BLACKWALL_XGR_API int32_t XMemIsToolsMemAvailable(void);
+BLACKWALL_XGR_API int32_t XMemUnmapPhysicalPages(void* lpVirtualAddress, size_t numberOfPages);
+BLACKWALL_XGR_API size_t XMemGetPageSize(uint64_t dwXMemFlags);
 
 BLACKWALL_XGR_API uint32_t XThreadGetCurrentThreadId(void);
 
@@ -873,6 +897,227 @@ BLACKWALL_XGR_API XGameResult XblMultiplayerSessionJoin(
 BLACKWALL_XGR_API void XblMultiplayerSessionCloseHandle(
     XblMultiplayerSessionHandle handle);
 
+// Presence (offline). `presenceState` is one of XblPresenceState below and
+// `presenceText` is the status a title set, or empty.
+enum XblPresenceState : uint32_t {
+    XblPresenceState_Unknown = 0,
+    XblPresenceState_Online = 1,
+    XblPresenceState_Away = 2,
+    XblPresenceState_Offline = 3,
+};
+
+typedef struct XblPresenceRecord {
+    uint64_t xboxUserId;
+    uint32_t presenceState;  // XblPresenceState
+    char presenceText[128];
+} XblPresenceRecord;
+
+BLACKWALL_XGR_API XGameResult XblPresenceSetPresenceAsync(
+    XblContextHandle xboxLiveContext,
+    bool isUserActive,
+    const char* customStatus,
+    XAsyncBlock* async);
+BLACKWALL_XGR_API XGameResult XblPresenceGetPresenceAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    XAsyncBlock* async);
+BLACKWALL_XGR_API XGameResult XblPresenceGetPresenceResult(
+    XAsyncBlock* async,
+    XblPresenceRecord* record);
+
+// Gamertag on its own, because titles query it without the profile record.
+BLACKWALL_XGR_API XGameResult XblProfileGetGamertagAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    XAsyncBlock* async);
+BLACKWALL_XGR_API XGameResult XblProfileGetGamertagResult(
+    XAsyncBlock* async,
+    size_t bufferSize,
+    char* buffer,
+    size_t* bufferUsed);
+
+// A single achievement fetch, and the reference-counted result handle.
+BLACKWALL_XGR_API XGameResult XblAchievementsGetAchievementAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    const char* achievementId,
+    XAsyncBlock* async);
+BLACKWALL_XGR_API XGameResult XblAchievementsGetAchievementResult(
+    XAsyncBlock* async,
+    XblAchievement* achievement);
+BLACKWALL_XGR_API XGameResult XblAchievementsResultDuplicateHandle(
+    XblAchievementsResultHandle resultHandle,
+    XblAchievementsResultHandle* duplicatedHandle);
+
+// User statistics (offline). Values are deterministic per statistic name and
+// are never sent anywhere.
+typedef struct XblStatistic {
+    char name[64];
+    char value[64];
+} XblStatistic;
+
+BLACKWALL_XGR_API XGameResult XblUserStatisticsTrackStatisticsAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    const char* const* statisticNames,
+    size_t statisticCount);
+BLACKWALL_XGR_API XGameResult XblUserStatisticsGetSingleUserStatisticAsync(
+    XblContextHandle xboxLiveContext,
+    uint64_t xboxUserId,
+    const char* statisticName,
+    XAsyncBlock* async);
+BLACKWALL_XGR_API XGameResult XblUserStatisticsGetSingleUserStatisticResult(
+    XAsyncBlock* async,
+    XblStatistic* statistic);
+
+// Multiplayer session state (offline).
+typedef struct XblMultiplayerSessionState {
+    uint32_t visibility;
+    uint32_t joinRestriction;
+    uint32_t memberCount;
+    bool closed;
+    bool joined;
+} XblMultiplayerSessionState;
+
+BLACKWALL_XGR_API XGameResult XblMultiplayerSessionSetVisibility(
+    XblMultiplayerSessionHandle handle,
+    uint32_t visibility);
+BLACKWALL_XGR_API XGameResult XblMultiplayerSessionSetJoinRestriction(
+    XblMultiplayerSessionHandle handle,
+    uint32_t joinRestriction);
+BLACKWALL_XGR_API XGameResult XblMultiplayerSessionSetClosed(
+    XblMultiplayerSessionHandle handle,
+    bool closed);
+BLACKWALL_XGR_API XGameResult XblMultiplayerSessionSetMemberCount(
+    XblMultiplayerSessionHandle handle,
+    uint32_t memberCount);
+BLACKWALL_XGR_API XGameResult XblMultiplayerSessionLeave(
+    XblMultiplayerSessionHandle handle);
+BLACKWALL_XGR_API XGameResult XblMultiplayerSessionGetState(
+    XblMultiplayerSessionHandle handle,
+    XblMultiplayerSessionState* state);
+BLACKWALL_XGR_API XGameResult XblGetScid(size_t bufferSize, char* buffer, size_t* bufferUsed);
+BLACKWALL_XGR_API XGameResult XblIsInitialized(bool* isInitialized);
+
+// ---------------------------------------------------------------------------
+// Offline WinRT: HSTRING, IInspectable, IActivationFactory and the
+// activation-factory registry
+//
+// The subset below is the ABI a title touches during boot: a class id turned
+// into an IActivationFactory, that factory turned into an instance, and the
+// IInspectable methods every WinRT object answers. Everything is offline and
+// deterministic; nothing reaches the Windows Runtime or the network.
+// ---------------------------------------------------------------------------
+
+// An HSTRING is the shim's own string object. `XWinRTStringHandle` and
+// `XWinRTHString` are the same handle, named for the ABI they stand in for.
+typedef XWinRTStringHandle XWinRTHString;
+
+// 16-byte GUID layout, as REFIID points at it.
+typedef struct XWinRTGuid {
+    uint32_t data1;
+    uint16_t data2;
+    uint16_t data3;
+    uint8_t data4[8];
+} XWinRTGuid;
+
+// IInspectable and IActivationFactory: the two interfaces an offline factory
+// and its instances answer. A title passes one of these by address.
+constexpr XWinRTGuid XWinRTIid_IInspectable = {0xAF86E2E0u, 0xB12Du, 0x4C6Au,
+                                               {0x9C, 0x5A, 0xD7, 0xAA, 0x65, 0x10, 0x1E, 0x90}};
+constexpr XWinRTGuid XWinRTIid_IActivationFactory = {0x00000035u, 0x0000u, 0x0000u,
+                                                     {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+// WinRT trust level reported by every offline instance.
+constexpr uint32_t XWinRTTrustLevel_Base = 2u;
+
+struct XWinRTIInspectable;
+struct XWinRTIActivationFactory;
+
+typedef struct XWinRTIInspectableVtbl {
+    XGameResult(BLACKWALL_GDK_CALLBACK* QueryInterface)(
+        XWinRTIInspectable* self, const XWinRTGuid* iid, void** outObject);
+    uint32_t(BLACKWALL_GDK_CALLBACK* AddRef)(XWinRTIInspectable* self);
+    uint32_t(BLACKWALL_GDK_CALLBACK* Release)(XWinRTIInspectable* self);
+    XGameResult(BLACKWALL_GDK_CALLBACK* GetIids)(
+        XWinRTIInspectable* self, uint32_t* iidCount, XWinRTGuid** iids);
+    XGameResult(BLACKWALL_GDK_CALLBACK* GetRuntimeClassName)(
+        XWinRTIInspectable* self, XWinRTHString* className);
+    XGameResult(BLACKWALL_GDK_CALLBACK* GetTrustLevel)(
+        XWinRTIInspectable* self, uint32_t* trustLevel);
+} XWinRTIInspectableVtbl;
+
+typedef struct XWinRTIActivationFactoryVtbl {
+    XWinRTIInspectableVtbl IInspectable;
+    XGameResult(BLACKWALL_GDK_CALLBACK* ActivateInstance)(
+        XWinRTIActivationFactory* self, XWinRTIInspectable** instance);
+} XWinRTIActivationFactoryVtbl;
+
+struct XWinRTIInspectable {
+    const XWinRTIInspectableVtbl* lpVtbl;
+};
+
+struct XWinRTIActivationFactory {
+    const XWinRTIActivationFactoryVtbl* lpVtbl;
+};
+
+// What an offline instance stands for. A title that asks for a class the shim
+// models gets one of these, so a probe that reads a device count or a class
+// kind sees a consistent offline answer instead of failing.
+enum XWinRTOfflineClassKind : uint32_t {
+    XWinRTOfflineClassKind_Unknown = 0,
+    XWinRTOfflineClassKind_InputDevice = 1,  // Windows.Gaming.Input.*
+    XWinRTOfflineClassKind_Package = 2,      // Windows.ApplicationModel.*
+    XWinRTOfflineClassKind_Storage = 3,      // Windows.Storage.*
+    XWinRTOfflineClassKind_System = 4,       // Windows.System.*
+    XWinRTOfflineClassKind_Display = 5,      // Windows.Graphics.Display.*
+    XWinRTOfflineClassKind_Ui = 6,           // Windows.UI.*
+    XWinRTOfflineClassKind_Networking = 7,   // Windows.Networking.*
+    XWinRTOfflineClassKind_Foundation = 8,   // Windows.Foundation.*
+};
+
+typedef struct XWinRTOfflineClassInfo {
+    char activatableClassId[128];
+    uint32_t kind;       // XWinRTOfflineClassKind
+    uint32_t itemCount;  // devices attached, entries in a container, ...
+    uint32_t isOffline;  // always 1: the offline shim answers this class
+} XWinRTOfflineClassInfo;
+
+// Builds the instance a factory hands out. `info` describes it; a routine that
+// leaves `info` alone gets the registration's kind and item count and the class
+// id as the runtime class name.
+typedef XGameResult(BLACKWALL_GDK_CALLBACK* XWinRTActivateInstanceRoutine)(
+    const char* activatableClassId,
+    void* context,
+    XWinRTIInspectable** instance,
+    XWinRTOfflineClassInfo* info);
+
+// Registers an activation factory for a class id. A null `activate` makes
+// ActivateInstance answer E_NOTIMPL while the factory itself still resolves.
+// Registering a class id twice replaces the earlier entry. The registry is
+// process-wide and independent of XWinRTInitialize.
+typedef struct XWinRTActivationFactoryRegistration {
+    const char* activatableClassId;
+    XWinRTActivateInstanceRoutine activate;
+    void* context;
+    uint32_t kind;     // XWinRTOfflineClassKind
+    uint32_t itemCount;
+} XWinRTActivationFactoryRegistration;
+
+BLACKWALL_XGR_API XGameResult XWinRTRegisterActivationFactory(
+    const XWinRTActivationFactoryRegistration* registration);
+BLACKWALL_XGR_API XGameResult XWinRTUnregisterActivationFactory(
+    const char* activatableClassId);
+BLACKWALL_XGR_API uint32_t XWinRTGetActivationFactoryCount(void);
+BLACKWALL_XGR_API XGameResult XWinRTGetActivationFactoryClassId(
+    uint32_t index,
+    size_t bufferSize,
+    char* buffer,
+    size_t* bufferUsed);
+BLACKWALL_XGR_API XGameResult XWinRTGetOfflineClassInfo(
+    const XWinRTIInspectable* instance,
+    XWinRTOfflineClassInfo* info);
+
 BLACKWALL_XGR_API XGameResult XWinRTInitialize(uint32_t initType);
 BLACKWALL_XGR_API void XWinRTUninitialize(void);
 BLACKWALL_XGR_API XGameResult XWinRTCreateString(
@@ -883,6 +1128,23 @@ BLACKWALL_XGR_API void XWinRTDeleteString(XWinRTStringHandle str);
 BLACKWALL_XGR_API const char* XWinRTGetStringRawBuffer(
     XWinRTStringHandle str,
     uint32_t* outLength);
+BLACKWALL_XGR_API XGameResult XWinRTCreateStringReference(
+    const char* sourceString,
+    uint32_t length,
+    XWinRTStringHandle* outString);
+BLACKWALL_XGR_API XGameResult XWinRTDuplicateString(
+    XWinRTStringHandle str,
+    XWinRTStringHandle* outString);
+BLACKWALL_XGR_API XGameResult XWinRTCompareStringOrdinal(
+    XWinRTStringHandle left,
+    XWinRTStringHandle right,
+    bool ignoreCase,
+    int32_t* result);
+BLACKWALL_XGR_API bool XWinRTStringHasEmbeddedNull(XWinRTStringHandle str);
+BLACKWALL_XGR_API XGameResult XWinRTRoGetActivationFactory(
+    XWinRTHString activatableClassId,
+    const XWinRTGuid* iid,
+    void** outFactory);
 BLACKWALL_XGR_API XGameResult XWinRTGetActivationFactory(
     const char* activatableClassId,
     const void* iid,

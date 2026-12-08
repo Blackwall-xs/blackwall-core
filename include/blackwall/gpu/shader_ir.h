@@ -56,6 +56,10 @@ struct ShaderTranslationResult {
     std::vector<uint8_t> pc_bytecode;
     uint64_t translated_hash = 0;
     uint32_t stripped_xbox_chunks = 0;
+    // A module the RDNA2 lifter produced from a console program, whose
+    // `scratch_*` spills name the per-draw spill arena at UAV register 1: the
+    // caller has to allocate and bind that arena for the spills to reach memory.
+    bool uses_spill_arena = false;
 };
 
 uint64_t HashShaderBytes(const uint8_t* data, size_t size);

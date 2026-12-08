@@ -3,6 +3,7 @@
 
 #include "blackwall/gpu/d3d12_backend.h"
 
+#include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
 #include <cstdio>
@@ -279,6 +280,24 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
     if (SUCCEEDED(impl_->device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)))) {
         adapter_info_.raytracing_tier = static_cast<uint32_t>(opts5.RaytracingTier);
+    }
+
+    // Which D3D12Core.dll answered this device, what version it is and whether
+    // it has the tiers a Gen9 title's feature set needs. The block is printed as
+    // one piece so a run states its host instead of discovering a missing tier
+    // at the first call that needs it.
+    D3D12CoreCapabilities capabilities;
+    if (ProbeD3D12Capabilities(impl_->device, capabilities).ok()) {
+        const std::string report = FormatD3D12CoreReport(capabilities);
+        std::cerr << "[Blackwall][d3d12] " << report;
+        if (capabilities.device_queried && capabilities.wave_lane_min > 0) {
+            adapter_info_.wave_lane_min = capabilities.wave_lane_min;
+            adapter_info_.wave_lane_max = capabilities.wave_lane_max;
+            adapter_info_.shader_model = capabilities.highest_shader_model;
+            adapter_info_.resource_binding_tier = capabilities.resource_binding_tier;
+        }
+    } else {
+        std::cerr << "[Blackwall][d3d12] The host capability probe failed\n";
     }
 
     D3D12_COMMAND_QUEUE_DESC qdesc{};

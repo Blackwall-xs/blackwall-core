@@ -76,6 +76,58 @@ No title binary, asset, offset or capture is used by either.
   than only against a table. `D3D12AdapterInfo` now carries the DXGI memory
   sizes and the D3D12 `UMA` capability that the classification reads.
 
+## Section backing and the dirty-page watch
+
+Two host facts decide how a title's physical memory is served, and both are run
+time options (`include/blackwall/kernel/xmem_sections.h`). Neither changes a
+default: a run that asks for nothing gets the pagefile section and no watch.
+
+- **Section backing.** Each 2 MiB cluster is a section created on first use. By
+  default it is pagefile-backed (`CreateFileMappingW(INVALID_HANDLE_VALUE, ...)`),
+  which costs no file and disappears with the process. With
+  `BLACKWALL_XMEM_SECTION_DIR` set, or `BLACKWALL_XMEM_FILEBACKED=1`, each
+  cluster is a file of exactly 2 MiB in that directory instead, so a title's
+  physical memory is isolated from the system pagefile and its space is
+  returned the moment the last frame of a cluster is freed: the section is
+  closed and the file is deleted, which is the only trimming the store does.
+  The directory is made when it does not exist. A directory that cannot be used
+  fails the allocation rather than quietly falling back to the pagefile, and a
+  process that is killed leaves its section files behind (they are named
+  `blackwall-xmem-<pid>-<n>.sec`), because they are deleted on close and not on
+  process exit.
+- **The read-only dirty-page watch.** `MEM_WRITE_WATCH` is a `VirtualAlloc`
+  flag, so it cannot be asked for on a view of a section: without a watch, a
+  write the title makes through a physical page is invisible to
+  `GetWriteWatch` and a submission cannot know what to copy.
+  `BLACKWALL_XMEM_VEH_WATCH=1` (or `XMemSectionOptions::dirty_page_tracking`)
+  maps those views read-only and installs one vectored exception handler for
+  the process. A write faults on the host's 4 KiB protection page, the handler
+  records the caller's own index for that page - the PFN for the page store,
+  the frame's offset in the region for the unified manager - makes the page
+  writable for the faulting thread and lets the instruction run again. Asking
+  for the pages re-arms exactly the pages it reports, so each write is reported
+  once and no write is lost. The watch is keyed by address and carries the
+  caller's token, so two views of the same physical frame (`MapViewOfFile` over
+  one section) are two watched pages with the same token and index: a write
+  through either one names that frame once. The granularity reported is the
+  console's 64 KiB frame, whatever number of host pages inside it was written.
+
+The memory layer then tells the GPU side about it. `UnifiedMemoryManager` reports
+every allocation, free, mapping, unmapping and dirty answer to a
+`XMemChangeSink` (`include/blackwall/kernel/xmemory.h`), with the sink called
+with the manager's lock dropped so it may call back in. `gpu::XMemShadowSync`
+(`include/blackwall/gpu/coherence.h`) is that subscriber: it keeps one
+`ShadowBuffers` entry per mapped range, marks it dirty with exactly the ranges
+the memory layer reported - in each view's own coordinates when a physical
+region has several views - and drops the shadow when the range is unmapped or
+freed. `ShadowBuffers::TakeDirtyRanges` joins those ranges with what the host's
+own write watch saw for a private allocation, so one submission copies one list
+of ranges whatever kind of memory the title wrote.
+
+Tests are `tests/test_xmem_filebacked_veh.cpp` (the backing and the watch) and
+`tests/test_xmem_gpu_sync.cpp` (the notifications and the shadows); neither
+needs a GPU and neither uses a title.
+
 ## Per-range rung policy (ADR 0004)
 
 The heap plan above is one per adapter, and on its own it is the wrong
@@ -273,9 +325,13 @@ fails with `OutOfMemory`.
   selection, not AAA title memory behaviour.
 - 2 MiB pages are allocated and tracked as clusters, but the platform view is
   still mapped in 64 KiB placeholders. There is no single 2 MiB view yet.
-- A PFN is bound at most once, so a title cannot map one frame at two game
-  addresses in this stage. Adding reference-counted aliases would need the
-  frame to return to the store only when the last alias is unbound.
+- The allocator binds a PFN at most once, so a title cannot map one frame at
+  two game addresses through `Map`/`Commit` in this stage. The page store
+  itself will map one frame at several addresses (`MapPageAtIdentity`), and the
+  dirty-page watch already reports a write through any of those views as a
+  write to the frame, but reference-counted aliases through the allocator - the
+  frame returning to the store only when the last alias is unbound - are not
+  there yet.
 - The copy fallback copies through the store on map and unmap, so it has
   snapshot semantics per view rather than the shared memory of the exact
   Windows path. One PFN cannot be mapped twice, so there is no second view to
@@ -291,6 +347,20 @@ fails with `OutOfMemory`.
   needs those bytes has to unbind the page before the allocator is destroyed.
   The engine is class B, opt-in behind `--xmem-mapping` and off by default, so
   no current title path reaches this limit.
+- The dirty-page watch is a run-time option and costs a fault per host page
+  per ask: the first write to a page after it was watched, or after its pages
+  were reported, traps into the handler. It is off by default for that reason,
+  and a title that writes a large range every frame pays one fault per 4 KiB of
+  it. The handler is installed once for the whole process and is not removed,
+  and a watch only sees writes from threads of this process: a debugger or a
+  second process writing the memory is not reported. A page that cannot be
+  protected, or a reported page that cannot be re-armed, is counted
+  (`PageFailureCount`) rather than throwing, so an unwatchable view degrades to
+  the unwatched behaviour.
+- `BLACKWALL_XMEM_VEH_WATCH`/`BLACKWALL_XMEM_FILEBACKED` are read by the store
+  and the unified manager when they are constructed. The runner and its tests
+  pass their options explicitly, so the switches apply to the host-side engine
+  and not yet to a guest `XMem` call routed through the shims.
 - The existing `xgameruntime` / `xmem.dll` shim page table remains in place.
   Routing guest XMem calls through this engine is a later stage and would
   change current title behaviour.

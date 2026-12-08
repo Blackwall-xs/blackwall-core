@@ -68,6 +68,7 @@ enum {
 BLACKWALL_XCURL_API CURLcode curl_global_init(int64_t flags);
 BLACKWALL_XCURL_API void curl_global_cleanup(void);
 BLACKWALL_XCURL_API CURL* curl_easy_init(void);
+BLACKWALL_XCURL_API CURL* curl_easy_duphandle(CURL* curl);
 BLACKWALL_XCURL_API void curl_easy_cleanup(CURL* curl);
 BLACKWALL_XCURL_API void curl_easy_reset(CURL* curl);
 BLACKWALL_XCURL_API CURLcode curl_easy_setopt(CURL* curl, CURLoption option, ...);
@@ -113,6 +114,13 @@ BLACKWALL_XCURL_API CURLMcode curl_multi_poll(
     unsigned int extra_nfds,
     int timeout_ms,
     int* numfds);
+BLACKWALL_XCURL_API CURLMcode curl_multi_wait(
+    CURLM* multi,
+    struct curl_waitfd* extra_fds,
+    unsigned int extra_nfds,
+    int timeout_ms,
+    int* numfds);
+BLACKWALL_XCURL_API CURLMcode curl_multi_setopt(CURLM* multi, int32_t option, ...);
 BLACKWALL_XCURL_API CURLMcode curl_multi_cleanup(CURLM* multi);
 
 // Deterministic offline mock registration for Blackwall tests & offline play

@@ -25,6 +25,13 @@ struct D3D12AdapterInfo {
     bool is_uma = false;                  // D3D12_FEATURE_DATA_ARCHITECTURE.UMA
     uint64_t dedicated_video_memory = 0;  // DXGI_ADAPTER_DESC1.DedicatedVideoMemory
     uint64_t shared_system_memory = 0;    // DXGI_ADAPTER_DESC1.SharedSystemMemory
+    // What the device answered when it was created, from `d3d12_core_probe.h`:
+    // the shader model, the resource binding tier and the wave the device runs.
+    // Zero when the probe did not answer.
+    uint32_t shader_model = 0;             // D3D12_SHADER_MODEL: 0x66 is 6.6
+    uint32_t resource_binding_tier = 0;    // D3D12_RESOURCE_BINDING_TIER
+    uint32_t wave_lane_min = 0;
+    uint32_t wave_lane_max = 0;
 };
 
 struct FrameBufferRgba8 {

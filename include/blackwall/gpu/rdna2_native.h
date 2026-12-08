@@ -21,6 +21,9 @@ enum class HwStage : uint8_t {
     Ps = 5,
     Ms = 6,
     Cs = 7,
+    // The amplification stage (stage F6): the group-wide program that dispatches
+    // mesh work and hands it a payload.  DXIL knows it as `as_6_5`.
+    As = 8,
 };
 
 struct RootLayoutEntry {
@@ -60,6 +63,51 @@ struct NativeProgram {
     uint32_t mesh_max_vertices = 128;
     uint32_t mesh_max_primitives = 128;
     uint32_t mesh_topology = 2;
+    // A hull program's control point counts and tessellation state (Tier 3,
+    // issue #96).  The console's stage record does not spell these out in a form
+    // this translation reads yet, so they are the lowering's declaration in the
+    // same way the mesh maxima above are: three control points in and three out,
+    // a triangle tessellator producing clockwise triangle patches with
+    // fractional-odd partitioning.  A caller that knows better states it here.
+    uint32_t hs_input_control_points = 3;
+    uint32_t hs_output_control_points = 3;
+    uint32_t hs_tessellator_domain = 2;            // D3D_TESSELLATOR_DOMAIN_TRI
+    uint32_t hs_tessellator_partitioning = 3;      // fractional-odd
+    uint32_t hs_tessellator_output_primitive = 3;  // triangle_cw
+    float hs_max_tess_factor = 64.0f;
+    // The factors the patch constant function writes: the domain's edge factors
+    // in order and then its inside factors.  A hull program whose factors are
+    // computed from its own control points is not read yet (see
+    // docs/TIER3_PROGRESS.md), so the patch the lowering emits carries these.
+    std::array<float, 4> patch_constant_factors = {2.0f, 2.0f, 2.0f, 2.0f};
+    // A domain program's input control point count and tessellator domain, which
+    // has to agree with the hull program that feeds it.
+    uint32_t ds_input_control_points = 3;
+    uint32_t ds_tessellator_domain = 2;
+    // A geometry program's declared state: the primitive it is given, the most
+    // vertices one invocation may emit, the topology and the stream mask.
+    uint32_t gs_input_primitive = 3;       // D3D_PRIMITIVE_TRIANGLE
+    uint32_t gs_max_vertex_count = 3;
+    uint32_t gs_output_topology = 5;       // D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+    uint32_t gs_output_stream_mask = 1;
+    // Where a mesh program's per-primitive export targets begin (stage F6).
+    // The console's mesh container does not declare the split, so the lowering
+    // states it: an export target at or above this one is an attribute of the
+    // lane's primitive (the container's PSG1 part), one below it an attribute
+    // of the lane's vertex.  48 is `param16`, which leaves `param0..15` to the
+    // vertex.
+    uint32_t mesh_prim_param_base = 48;
+    // An amplification program's dispatch (stage F6): the group counts it asks
+    // for and the byte size of the payload it hands the mesh programs.  The
+    // count triple is in groups, as `DispatchMesh` takes it; the payload size
+    // is a whole number of dwords, which is what a DXIL amplification program
+    // may carry.
+    std::array<uint32_t, 3> as_dispatch = {1, 1, 1};
+    uint32_t as_payload_bytes = 0;
+    // The scalar register the payload starts at.  The console hands an
+    // amplification program its input payload in its user data, so the dwords
+    // the dispatch passes are the scalar registers from this one up.
+    uint8_t as_payload_sgpr = 0;
     std::vector<uint8_t> code;
     std::vector<RootLayoutEntry> layout;
     std::vector<UsedResourceEntry> used;
