@@ -16,6 +16,10 @@ struct EmulatorConfig {
     bool prefer_warp = false;
     bool enable_debug_layer = false;
     bool trace = false;
+    // N12 start-up trace switch (--boot-trace). Off by default: with the switch
+    // off nothing is recorded, no IAT slot is bound to a tracing thunk, and the
+    // run prints the report it printed before.
+    bool boot_trace = false;
     bool stats = false;
     int32_t fps_cap = -1;  // --fcap: frames per second, 0 = no cap, -1 = the title's own rate
     bool in_process = false;

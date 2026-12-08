@@ -116,6 +116,7 @@ add_library(blackwall_core STATIC
     src/runtime/tdr_diagnostics.cpp
     src/runtime/crash_symbolizer.cpp
     src/runtime/crash_report.cpp
+    src/runtime/boot_trace.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -606,6 +607,12 @@ if(WIN32)
     # the filter wrote and not a string the test built.
     blackwall_add_test(test_crash_report tests/test_crash_report.cpp)
     blackwall_enable_warnings(test_crash_report)
+    # N12: the in-process start-up trace. The test holds the switch to what it
+    # promises - off means nothing recorded and every slot left alone - and
+    # calls through one generated tracing thunk to prove it reaches the import
+    # it was built for and records the call.
+    blackwall_add_test(test_boot_trace tests/test_boot_trace.cpp)
+    blackwall_enable_warnings(test_boot_trace)
 endif()
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
@@ -626,6 +633,7 @@ blackwall_enable_warnings_for_source(src/loader/thread_lifecycle.cpp)
 if(WIN32)
     blackwall_enable_warnings_for_source(src/runtime/crash_symbolizer.cpp)
     blackwall_enable_warnings_for_source(src/runtime/crash_report.cpp)
+    blackwall_enable_warnings_for_source(src/runtime/boot_trace.cpp)
 endif()
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
