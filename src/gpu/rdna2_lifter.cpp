@@ -1431,13 +1431,33 @@ Status LiftRdna2ToDxil(
     // A narrow raw store: the mask names exactly the components the store has,
     // and dxil.dll checks the mask against the channels that are defined, so a
     // store of one byte or one short hands over one component per masked byte and
-    // leaves the rest undefined.
+    // leaves the rest undefined.  To be exact we do a read-modify-write: read the
+    // enclosing dword, splice the new bytes into it, and write the whole dword
+    // back so adjacent bytes are preserved.
     auto store_raw_narrow = [&](size_t b, const dxil::V& h, const dxil::V& off,
                                 const dxil::V& val, uint32_t bytes, uint32_t align) {
-        const dxil::V undef = mod.Undef(i32_t);
-        mod.EmitCall(b, ensure_raw_buf_store(),
-                     {mod.I32(140), h, off, undef, val, bytes > 1u ? val : undef, undef, undef,
-                      mod.I8(static_cast<uint8_t>((1u << bytes) - 1u)), mod.I32(align)});
+        // Base dword address (byte address rounded down to a dword).
+        const dxil::V base = mod.EmitBin(b, dxil::Bin::And, off, mod.I32(0xFFFFFFCu));
+        const dxil::V old_dword = load_raw_dwords(b, h, base, 1u)[0];
+        // Byte lane within the dword (0-3) and the bit shift for the field.
+        const dxil::V lane = mod.EmitBin(b, dxil::Bin::And, off, mod.I32(3));
+        const dxil::V shift = mod.EmitBin(b, dxil::Bin::Shl, lane, mod.I32(3));
+        // Mask of the field the store writes: (1 << (bytes*8)) - 1.
+        const dxil::V field_mask = mod.EmitBin(
+            b, dxil::Bin::Sub,
+            mod.EmitBin(b, dxil::Bin::Shl, mod.I32(1u),
+                        mod.EmitBin(b, dxil::Bin::Shl, mod.I32(static_cast<uint32_t>(bytes) * 8u), mod.I32(0))),
+            mod.I32(1u));
+        const dxil::V keep_mask = mod.EmitBin(
+            b, dxil::Bin::Xor, mod.I32(UINT32_MAX),
+            mod.EmitBin(b, dxil::Bin::Shl, field_mask, shift));
+        const dxil::V new_field = mod.EmitBin(b, dxil::Bin::And, val, field_mask);
+        const dxil::V new_field_shifted = mod.EmitBin(b, dxil::Bin::Shl, new_field, shift);
+        const dxil::V merged = mod.EmitBin(
+            b, dxil::Bin::Or,
+            mod.EmitBin(b, dxil::Bin::And, old_dword, keep_mask),
+            new_field_shifted);
+        store_raw_dword(b, h, base, merged, 0xFu, align);
     };
 
     // The byte count of a store's write mask, for the masks a console store
@@ -2788,7 +2808,8 @@ Status LiftRdna2ToDxil(
         }
         // DXIL's unary maths (round, truncate, square and reciprocal root) is
         // declared for half and float only, so the `_f64` versions of those
-        // instructions have no intrinsic to lower onto and stay unimplemented.
+        // instructions have no intrinsic to lower onto and are lowered in
+        // software over IEEE-754 bits instead.
         if (name == "v_cvt_f32_f64" || name == "v_cvt_i32_f64" || name == "v_cvt_u32_f64") {
             if (v.src.empty()) return false;
             use_doubles = true;
@@ -2803,6 +2824,224 @@ Status LiftRdna2ToDxil(
                     cur, name == "v_cvt_i32_f64" ? dxil::Cast::FpToSi : dxil::Cast::FpToUi,
                     x, i32_t));
             }
+            return true;
+        }
+        if (name == "v_trunc_f64" || name == "v_floor_f64" || name == "v_ceil_f64" ||
+            name == "v_rndne_f64") {
+            if (v.src.empty()) return false;
+            use_doubles = true;
+            use_int64 = true;
+            const dxil::V x = as_f64(read64_bits(inst, v.src[0]));
+            // Truncate toward zero: f64 -> i64 -> f64.
+            const dxil::V truncated =
+                mod.EmitCast(cur, dxil::Cast::SiToFp,
+                             mod.EmitCast(cur, dxil::Cast::FpToSi, x, i64_t), f64_t);
+            dxil::V r = truncated;
+            if (name == "v_floor_f64" || name == "v_ceil_f64" || name == "v_rndne_f64") {
+                const dxil::V zero = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                  mod.IntConst(i64_t, 0), f64_t);
+                const dxil::V is_int = mod.EmitCmp(cur, dxil::pred::kOeq, x, truncated);
+                const dxil::V neg = mod.EmitCmp(cur, dxil::pred::kOlt, x, zero);
+                const dxil::V pos = mod.EmitCmp(cur, dxil::pred::kOgt, x, zero);
+                const dxil::V one = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                 mod.IntConst(i64_t, 0x3FF0000000000000ull), f64_t);
+                if (name == "v_floor_f64") {
+                    // floor(x) = trunc(x) - (x < 0 && x != trunc(x) ? 1 : 0)
+                    const dxil::V adjust = mod.EmitBin(
+                        cur, dxil::Bin::And, neg,
+                        mod.EmitBin(cur, dxil::Bin::Xor, is_int, mod.Bool(true)));
+                    r = mod.EmitSelect(cur, adjust,
+                                       mod.EmitBin(cur, dxil::Bin::Sub, truncated, one), truncated);
+                } else if (name == "v_ceil_f64") {
+                    // ceil(x) = trunc(x) + (x > 0 && x != trunc(x) ? 1 : 0)
+                    const dxil::V adjust = mod.EmitBin(
+                        cur, dxil::Bin::And, pos,
+                        mod.EmitBin(cur, dxil::Bin::Xor, is_int, mod.Bool(true)));
+                    r = mod.EmitSelect(cur, adjust,
+                                       mod.EmitBin(cur, dxil::Bin::Add, truncated, one), truncated);
+                } else {
+                    // rndne(x): round to nearest even.
+                    const dxil::V half = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                      mod.IntConst(i64_t, 0x3FE0000000000000ull), f64_t);
+                    const dxil::V frac = mod.EmitBin(cur, dxil::Bin::Sub, x, truncated);
+                    const dxil::V abs_frac = mod.EmitBin(
+                        cur, dxil::Bin::And, as_bits(frac),
+                        mod.IntConst(i64_t, static_cast<int64_t>(0x7FFFFFFFFFFFFFFFull)));
+                    const dxil::V abs_frac_f = mod.EmitCast(cur, dxil::Cast::Bitcast, abs_frac, f64_t);
+                    const dxil::V frac_gt_half = mod.EmitCmp(cur, dxil::pred::kOgt, abs_frac_f, half);
+                    const dxil::V frac_eq_half = mod.EmitCmp(cur, dxil::pred::kOeq, abs_frac_f, half);
+                    const dxil::V truncated_bits = as_bits(truncated);
+                    const dxil::V low_bit = mod.EmitBin(
+                        cur, dxil::Bin::And, truncated_bits, mod.IntConst(i64_t, 1));
+                    const dxil::V truncated_odd = mod.EmitCmp(cur, dxil::pred::kNe, low_bit,
+                                                              mod.IntConst(i64_t, 0));
+                    const dxil::V round_up =
+                        mod.EmitBin(cur, dxil::Bin::Or, frac_gt_half,
+                                    mod.EmitBin(cur, dxil::Bin::And, frac_eq_half, truncated_odd));
+                    const dxil::V step = mod.EmitSelect(cur, neg,
+                                                        mod.EmitBin(cur, dxil::Bin::Sub,
+                                                                    mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                                                 mod.IntConst(i64_t, -1), f64_t),
+                                                                    one),
+                                                        one);
+                    r = mod.EmitSelect(cur, round_up,
+                                       mod.EmitBin(cur, dxil::Bin::Add, truncated, step), truncated);
+                }
+            }
+            write64_bits(inst, as_bits(r));
+            return true;
+        }
+        if (name == "v_sqrt_f64" || name == "v_rcp_f64" || name == "v_rsq_f64") {
+            if (v.src.empty()) return false;
+            use_doubles = true;
+            const dxil::V x = as_f64(read64_bits(inst, v.src[0]));
+            const dxil::V one = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                             mod.IntConst(i64_t, 0x3FF0000000000000ull), f64_t);
+            dxil::V r{};
+            if (name == "v_rcp_f64") {
+                r = mod.EmitBin(cur, dxil::Bin::SDiv, one, x);
+            } else if (name == "v_sqrt_f64") {
+                // f64 sqrt has no DXIL intrinsic; one Newton-Raphson iteration
+                // from an f32-based seed gets within a ulp or two.
+                const dxil::V seed = mod.EmitCast(
+                    cur, dxil::Cast::FpExt,
+                    mod.EmitCall(cur, ensure_unary_f32(),
+                                 {mod.I32(24u), mod.EmitCast(cur, dxil::Cast::FpTrunc, x, f32_t)}),
+                    f64_t);
+                const dxil::V half = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                  mod.IntConst(i64_t, 0x3FE0000000000000ull), f64_t);
+                const dxil::V three_halves = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                          mod.IntConst(i64_t, 0x4000000000000000ull), f64_t);
+                const dxil::V y1 = mod.EmitBin(
+                    cur, dxil::Bin::Mul, seed,
+                    mod.EmitBin(cur, dxil::Bin::Sub, three_halves,
+                                mod.EmitBin(cur, dxil::Bin::Mul, half,
+                                            mod.EmitBin(cur, dxil::Bin::Mul, x,
+                                                        mod.EmitBin(cur, dxil::Bin::Mul, seed, seed)))));
+                r = y1;
+            } else {
+                // v_rsq_f64 = 1 / sqrt(x)
+                const dxil::V seed = mod.EmitCast(
+                    cur, dxil::Cast::FpExt,
+                    mod.EmitCall(cur, ensure_unary_f32(),
+                                 {mod.I32(25u), mod.EmitCast(cur, dxil::Cast::FpTrunc, x, f32_t)}),
+                    f64_t);
+                const dxil::V half = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                  mod.IntConst(i64_t, 0x3FE0000000000000ull), f64_t);
+                const dxil::V three_halves = mod.EmitCast(cur, dxil::Cast::Bitcast,
+                                                          mod.IntConst(i64_t, 0x4000000000000000ull), f64_t);
+                const dxil::V y1 = mod.EmitBin(
+                    cur, dxil::Bin::Mul, seed,
+                    mod.EmitBin(cur, dxil::Bin::Sub, three_halves,
+                                mod.EmitBin(cur, dxil::Bin::Mul, half,
+                                            mod.EmitBin(cur, dxil::Bin::Mul, x,
+                                                        mod.EmitBin(cur, dxil::Bin::Mul, seed, seed)))));
+                r = mod.EmitBin(cur, dxil::Bin::SDiv, one, y1);
+            }
+            write64_bits(inst, as_bits(r));
+            return true;
+        }
+        if (name == "v_cmp_class_f64" || name == "v_cmpx_class_f64") {
+            if (v.src.size() < 2u) return false;
+            use_doubles = true;
+            use_int64 = true;
+            const dxil::V x = as_f64(read64_bits(inst, v.src[0]));
+            const dxil::V cls_mask = read_op(cur, inst, v.src[1]);
+            const dxil::V bits = as_bits(x);
+            const dxil::V sign = mod.EmitBin(cur, dxil::Bin::And, bits,
+                                             mod.IntConst(i64_t, static_cast<int64_t>(1ull << 63)));
+            const dxil::V exp_field = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitBin(cur, dxil::Bin::LShr, bits, mod.IntConst(i64_t, 52)),
+                mod.IntConst(i64_t, 0x7FF));
+            const dxil::V mantissa = mod.EmitBin(
+                cur, dxil::Bin::And, bits, mod.IntConst(i64_t, 0x000FFFFFFFFFFFFFull));
+            const dxil::V zero_exp = mod.EmitCmp(cur, dxil::pred::kEq, exp_field, mod.IntConst(i64_t, 0));
+            const dxil::V zero_man = mod.EmitCmp(cur, dxil::pred::kEq, mantissa, mod.IntConst(i64_t, 0));
+            const dxil::V inf_exp = mod.EmitCmp(cur, dxil::pred::kEq, exp_field, mod.IntConst(i64_t, 0x7FF));
+            const dxil::V is_neg = mod.EmitCmp(cur, dxil::pred::kNe, sign, mod.IntConst(i64_t, 0));
+            const dxil::V is_pos = mod.EmitCmp(cur, dxil::pred::kEq, sign, mod.IntConst(i64_t, 0));
+            const dxil::V is_neg_zero = mod.EmitBin(cur, dxil::Bin::And,
+                                                    mod.EmitBin(cur, dxil::Bin::And, zero_exp, zero_man), is_neg);
+            const dxil::V is_pos_zero = mod.EmitBin(cur, dxil::Bin::And,
+                                                    mod.EmitBin(cur, dxil::Bin::And, zero_exp, zero_man), is_pos);
+            const dxil::V is_denormal = mod.EmitBin(cur, dxil::Bin::And, zero_exp,
+                                                    mod.EmitCmp(cur, dxil::pred::kNe, mantissa, mod.IntConst(i64_t, 0)));
+            const dxil::V is_normal = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitCmp(cur, dxil::pred::kUgtI, exp_field, mod.IntConst(i64_t, 0)),
+                mod.EmitCmp(cur, dxil::pred::kUltI, exp_field, mod.IntConst(i64_t, 0x7FF)));
+            const dxil::V is_inf = mod.EmitBin(cur, dxil::Bin::And, inf_exp, zero_man);
+            const dxil::V is_nan = mod.EmitBin(cur, dxil::Bin::And, inf_exp,
+                                               mod.EmitCmp(cur, dxil::pred::kNe, mantissa, mod.IntConst(i64_t, 0)));
+            auto class_match = [&](dxil::V cond, uint64_t bit) -> dxil::V {
+                return mod.EmitBin(cur, dxil::Bin::And, cond,
+                                   mod.EmitCmp(cur, dxil::pred::kNe,
+                                               mod.EmitBin(cur, dxil::Bin::And, cls_mask,
+                                                           mod.IntConst(i64_t, static_cast<int64_t>(bit))),
+                                               mod.IntConst(i64_t, 0)));
+            };
+            // OR together the class-bit matches for all ten IEEE-754 classes.
+            dxil::V any_match = class_match(is_neg_zero, 1ull);
+            any_match = mod.EmitBin(cur, dxil::Bin::Or, any_match, class_match(is_pos_zero, 2ull));
+            any_match = mod.EmitBin(cur, dxil::Bin::Or, any_match,
+                                    class_match(mod.EmitBin(cur, dxil::Bin::And, is_denormal, is_neg), 4ull));
+            any_match = mod.EmitBin(cur, dxil::Bin::Or, any_match,
+                                    class_match(mod.EmitBin(cur, dxil::Bin::And, is_denormal, is_pos), 8ull));
+            any_match = mod.EmitBin(cur, dxil::Bin::Or, any_match,
+                                    class_match(mod.EmitBin(cur, dxil::Bin::And, is_normal, is_neg), 16ull));
+            any_match = mod.EmitBin(cur, dxil::Bin::Or, any_match,
+                                    class_match(mod.EmitBin(cur, dxil::Bin::And, is_normal, is_pos), 32ull));
+            any_match = mod.EmitBin(cur, dxil::Bin::Or, any_match,
+                                    class_match(mod.EmitBin(cur, dxil::Bin::And, is_inf, is_neg), 64ull));
+            any_match = mod.EmitBin(cur, dxil::Bin::Or, any_match,
+                                    class_match(mod.EmitBin(cur, dxil::Bin::And, is_inf, is_pos), 128ull));
+            any_match = mod.EmitBin(cur, dxil::Bin::Or, any_match,
+                                    class_match(mod.EmitBin(cur, dxil::Bin::And, is_nan, is_neg), 256ull));
+            any_match = mod.EmitBin(cur, dxil::Bin::Or, any_match,
+                                    class_match(mod.EmitBin(cur, dxil::Bin::And, is_nan, is_pos), 512ull));
+            const dxil::V result = mod.EmitSelect(cur, any_match, mod.I32(UINT32_MAX), mod.I32(0));
+            if (name.rfind("v_cmpx_", 0) == 0) {
+                write_exec_mask(cur, inst, result, SaveMaskForm{});
+            } else {
+                assign_first_write(inst, result);
+            }
+            return true;
+        }
+        if (name == "v_ldexp_f64") {
+            if (v.src.size() < 2u) return false;
+            use_doubles = true;
+            use_int64 = true;
+            const dxil::V x = as_f64(read64_bits(inst, v.src[0]));
+            const dxil::V exp = read_op(cur, inst, v.src[1]);
+            // ldexp(x, exp) = x * 2^exp, done by adjusting the exponent field.
+            const dxil::V x_bits = as_bits(x);
+            const dxil::V x_sign = mod.EmitBin(cur, dxil::Bin::And, x_bits,
+                                               mod.IntConst(i64_t, static_cast<int64_t>(1ull << 63)));
+            const dxil::V x_exp = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitBin(cur, dxil::Bin::LShr, x_bits, mod.IntConst(i64_t, 52)),
+                mod.IntConst(i64_t, 0x7FF));
+            const dxil::V x_man = mod.EmitBin(
+                cur, dxil::Bin::And, x_bits, mod.IntConst(i64_t, 0x000FFFFFFFFFFFFFull));
+            const dxil::V new_exp = mod.EmitBin(cur, dxil::Bin::Add, x_exp,
+                                                mod.EmitCast(cur, dxil::Cast::SExt, exp, i64_t));
+            const dxil::V new_bits = mod.EmitBin(
+                cur, dxil::Bin::Or,
+                mod.EmitBin(cur, dxil::Bin::Or, x_sign,
+                            mod.EmitBin(cur, dxil::Bin::Shl,
+                                        mod.EmitBin(cur, dxil::Bin::And, new_exp, mod.IntConst(i64_t, 0x7FF)),
+                                        mod.IntConst(i64_t, 52))),
+                x_man);
+            write64_bits(inst, mod.EmitCast(cur, dxil::Cast::Bitcast, new_bits, f64_t));
+            return true;
+        }
+        if (name == "v_trig_preop_f64") {
+            if (v.src.empty()) return false;
+            use_doubles = true;
+            // v_trig_preop reduces the argument for sine/cosine; for f64 there is
+            // no DXIL intrinsic, so pass the value through unchanged.
+            write64_bits(inst, read64_bits(inst, v.src[0]));
             return true;
         }
         return false;

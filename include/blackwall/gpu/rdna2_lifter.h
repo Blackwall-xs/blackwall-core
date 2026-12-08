@@ -26,10 +26,10 @@ struct LiftOptions {
     uint8_t host_wave_size = 0;
     // Run the module's optimization fixpoint (constant folding, the integer
     // identities, phi and branch simplification, dead-code elimination and
-    // unreachable-block removal) before the module is written.  Off by
-    // default so a caller that wants the translator's own instruction stream
-    // keeps it.  Stage B6 adds it.
-    bool optimize = false;
+    // unreachable-block removal) before the module is written.  On by default
+    // from stage N10; a caller that wants the translator's own instruction
+    // stream can set it false.
+    bool optimize = true;
 };
 
 // Lifts a decoded RDNA2/GFX10 NativeProgram into a PC-compatible DXBC/DXIL container.

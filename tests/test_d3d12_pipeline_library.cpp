@@ -408,12 +408,14 @@ int TestLiftCache() {
     //    module, the contract a caller signs and the program's own bytes are three
     //    different entries, and none of them answers another's lift.
     {
+        LiftOptions plain_unoptimized{};
+        plain_unoptimized.optimize = false;
         LiftOptions optimized = plain;
         optimized.optimize = true;
         LiftOptions host_wave = plain;
         host_wave.host_wave_size = 32;
 
-        const LiftKey plain_key = MakeLiftKey(program, plain, 0);
+        const LiftKey plain_key = MakeLiftKey(program, plain_unoptimized, 0);
         const LiftKey optimized_key = MakeLiftKey(program, optimized, 0);
         const LiftKey contract_key = MakeLiftKey(program, plain, 0xABCDEF0123456789ull);
         const LiftKey wave_key = MakeLiftKey(program, host_wave, 0);
@@ -430,9 +432,9 @@ int TestLiftCache() {
         std::vector<uint8_t> a;
         std::vector<uint8_t> b;
         std::vector<uint8_t> c;
-        SX_CHECK(separated.Lift(program, plain, a).ok());
+        SX_CHECK(separated.Lift(program, plain_unoptimized, a).ok());
         SX_CHECK(separated.Lift(program, optimized, b, 0xABCDEF0123456789ull).ok());
-        SX_CHECK(separated.Lift(program, plain, c, 0xABCDEF0123456789ull).ok());
+        SX_CHECK(separated.Lift(program, plain_unoptimized, c, 0xABCDEF0123456789ull).ok());
         SX_CHECK_EQ(separated.Stats().misses, uint64_t{3});
         SX_CHECK_EQ(separated.Stats().writes, uint64_t{3});
         SX_CHECK_EQ(separated.MemoryEntries(), size_t{3});
@@ -440,7 +442,7 @@ int TestLiftCache() {
         // The same program under the same contract again is a hit, and the
         // module it answers is the one that lift produced.
         std::vector<uint8_t> again;
-        SX_CHECK(separated.Lift(program, plain, again, 0xABCDEF0123456789ull).ok());
+        SX_CHECK(separated.Lift(program, plain_unoptimized, again, 0xABCDEF0123456789ull).ok());
         SX_CHECK(again == c);
         SX_CHECK_EQ(separated.Stats().hits, uint64_t{1});
     }
