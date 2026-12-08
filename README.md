@@ -13,13 +13,13 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `81.6%` (772 of 946 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `495` · **Tests:** `88/88` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `82.0%` (794 of 968 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `517` · **Tests:** `88/88` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
 | **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `95 of 95` | `100%` | 94 exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC parser; exercised by the synthetic packages only, so many AAA Xbox slots remain |
+| **Networking (HTTP / XCurl — Offline)** | `Networking` | `66 of 66` | `100%` | 44 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, async callbacks, headers (live TLS/HTTP sockets not yet wired) |
 | **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `58 of 58` | `100%` | 58 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough & silent fallback, 2048-byte XMA2 MDCT decoder, Opus packet layer, partitioned block-convolution DSP, 32-bit APU device-address heap (Opus spectral bands, effect-chain passthrough not yet wired) |
-| **Networking (HTTP / XCurl — Offline)** | `Networking` | `44 of 44` | `100%` | 22 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, async callbacks, headers (live TLS/HTTP sockets not yet wired) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `36 of 36` | `100%` | 14 Bink2Scarlett + 22 FidelityFX exports; KB2 B2BS 8x8 IDCT + Haar wavelet video decoding, CPU+GPU FSR 2/3 temporal history (jitter sequence, motion-vector reprojection, depth disocclusion rejection, reactive-mask blending, saturating accumulation) over EASU+RCAS |
 | **XUser & Identity** | `xgameruntime` | `35 of 35` | `100%` | 35 exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, offline XBL3.0 tokens/signatures, privileges, UI/deferrals |
 | **XGameSave (persistent)** | `xgameruntime` | `30 of 30` | `100%` | 30 exports; disk-backed containers, sync/async blob R/W, async quota & delete |
