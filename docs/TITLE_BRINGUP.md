@@ -198,6 +198,44 @@ delay-load helper resolves after the loader has patched the slot. Both are named
 here rather than papered over, because they are the two ways a package open could
 be missed.
 
+### Excluded blocker classes
+
+Issue [#137](https://github.com/Blackwall-xs/blackwall-core/issues/137) names the
+two gaps above as candidate blocker classes for the `STATUS_BREAKPOINT` of §4.
+Neither is the class. The reasoning for each is below, and it is evidence-based:
+it uses what the run recorded, not what the code might do in a different run.
+Neither gap is *confirmed* excluded by a run of its own, because the title
+package cannot be read or booted here, so both remain named blind spots of the
+boot trace. What the exclusion removes is each gap's ability to explain *this*
+trap, not its ability to hide a future one.
+
+**Gap 1: archive open performed by the shim itself, via `DStorageOpenXvdFile`
+(`src/shims/dstorage_shim.cpp`).** The shim opens the XVD through its own
+`std::ifstream` on a host path: `DStorageOpenXvdFile` calls
+`XvdContainer::OpenFile` (`src/loader/xvd_container.cpp`), which does the
+`std::ifstream` open and the header parse itself. That open is invisible to
+import routing, and the shim logs nothing at that point, so the opened archive
+path is never recorded by the runner.
+
+Excluded as the `STATUS_BREAKPOINT` class: the trap is a deterministic `int3` in
+the title's own `.text` at `0x141E1D3A7`, reached before any shim call was
+logged and before any D3D12 call. No archive open was in flight when the trap
+fired. An archive-open failure would surface as an `HRESULT` from
+`DStorageOpenXvdFile`, not as an `int3`. Not confirmed as the class; it remains
+a named blind spot of the boot trace.
+
+**Gap 2: delay-loaded import resolved by the Windows delay-load helper
+(`src/loader/pe_mapper.cpp` §4.4).** Delay imports are resolved eagerly through
+the routing table only when `import_routing` is on.
+`EmulatorConfig::import_routing` defaults to `false`
+(`include/blackwall/core/config.h`), so with the default config delay imports
+are left to the Windows delay-load helper on first call.
+
+Excluded as the `STATUS_BREAKPOINT` class: delay-load resolution happens on an
+import *call*, and no import call was logged before the trap, so the delay-load
+helper had no opportunity to run before the trap. Not confirmed as the class; it
+remains a named blind spot.
+
 The trace is not a re-run of the title: no title data was read to build it, and
 §4's "not established" stands until a run with the switch on is recorded there.
 
