@@ -518,6 +518,331 @@ int TestLiftCache() {
 }
 
 // ---------------------------------------------------------------------------
+// Part A2 (stage N10): the software f64 forms and the narrow raw-buffer stores
+// ---------------------------------------------------------------------------
+//
+// DXIL's unary maths is declared for half and float only, so the `_f64`
+// rounding, root, classify and `ldexp` forms are lowered in software over their
+// IEEE-754 bits; the narrow raw-buffer stores do a read-modify-write so the bytes
+// beside the field survive.  What is checked here is that each form lowers (the
+// module is clearly larger than the same program without it, so none of them is
+// a zeroed destination) and that the forms do not lower to one another, in a
+// module dxil.dll accepts both as the cache stores it (the optimized module, the
+// lifter's default from stage N10) and as the translator emitted it.  What is not
+// checked is numerical agreement with the console GPU: there is no reference
+// device, which is the gap docs/TIER3_PROGRESS.md records for the stage.
+namespace {
+
+// The RDNA2 encodings these programs are written in.
+constexpr uint32_t kVop1MovB32 = 0x001u;
+constexpr uint32_t kVop1TruncF64 = 0x017u;
+constexpr uint32_t kVop1CeilF64 = 0x018u;
+constexpr uint32_t kVop1RndneF64 = 0x019u;
+constexpr uint32_t kVop1FloorF64 = 0x01Au;
+constexpr uint32_t kVop1RcpF64 = 0x02Fu;
+constexpr uint32_t kVop1RsqF64 = 0x031u;
+constexpr uint32_t kVop1SqrtF64 = 0x034u;
+constexpr uint32_t kVopcCmpClassF64 = 0x0A8u;
+constexpr uint32_t kVopcCmpxClassF64 = 0x0B8u;
+constexpr uint32_t kVop3CndmaskB32 = 0x001u;
+constexpr uint32_t kVop3MulHiU32 = 0x16Au;
+constexpr uint32_t kVop3LdexpF64 = 0x168u;
+constexpr uint32_t kDsWriteB32 = 0x00Du;
+// The inline constants a `v_mov_b32` can name: 129 is 1 and 242 is 2.
+constexpr uint32_t kInlineOne = 129u;
+constexpr uint32_t kInlineTwo = 242u;
+// MUBUF opcodes: a one-byte store, a two-byte one and a whole-dword one.
+constexpr uint32_t kBufferStoreByte = 0x018u;
+constexpr uint32_t kBufferStoreShort = 0x01Au;
+constexpr uint32_t kBufferStoreDword = 0x01Cu;
+
+// The encoders the f64 and narrow-store programs below are written with, in the
+// shapes tests/test_shader_pipeline.cpp uses for the same families.
+struct ProgramAsm {
+    std::vector<uint8_t> code;
+
+    static uint32_t Vgpr(uint32_t r) { return 256u + r; }
+
+    void Word(uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            code.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    }
+    void Vop1(uint32_t op, uint32_t vdst, uint32_t s0) {
+        Word((0x3Fu << 25) | (vdst << 17) | (op << 9) | s0);
+    }
+    void Vop3(uint32_t op, uint32_t vdst, uint32_t s0, uint32_t s1, uint32_t s2) {
+        Word((0x35u << 26) | (op << 16) | vdst);
+        Word((s2 << 18) | (s1 << 9) | s0);
+    }
+    // A compare writes the mask register the form implies: VCC, or EXEC for the
+    // `v_cmpx_` family.
+    void Vopc(uint32_t op, uint32_t v0, uint32_t v1) {
+        Word((0x3Eu << 25) | (op << 17) | (v1 << 9) | Vgpr(v0));
+    }
+    // `ds_write_b32 offset:<byte>, vdata` - the observable sink, so a value the
+    // program computes is read by something and cannot be removed as dead.
+    void LdsStore(uint32_t byte_offset, uint32_t vdata) {
+        Word((0x36u << 26) | (kDsWriteB32 << 18) | (byte_offset & 0xFFu));
+        Word((vdata << 8) | 0u);
+    }
+    // A MUBUF store: s8 names the resource descriptor, v1 the value and v0 the
+    // offset VGPR.
+    void BufferStore(uint32_t opcode, uint32_t byte_offset) {
+        Word((0x38u << 26) | (opcode << 18) | (1u << 12) | (byte_offset & 0xFFFu));
+        Word((0x7Fu << 24) | ((8u >> 2) << 16) | (1u << 8) | 0u);
+    }
+    void Endpgm() { Word((0x17Fu << 23) | (1u << 16)); }
+
+    // The program the encoders filled in: a 64-thread compute shader whose shared
+    // memory is where the sinks write.
+    NativeProgram Program(uint32_t vgprs) const {
+        NativeProgram program{};
+        program.stage = HwStage::Cs;
+        program.wave64 = false;
+        program.threads = {64u, 1u, 1u};
+        program.vgprs = vgprs;
+        program.sgprs = 32;
+        program.lds_bytes = 1024u;
+        program.code = code;
+        return program;
+    }
+};
+
+// Lifts a finished program.  `optimize` is the lifter's own default (true from
+// stage N10: the module the cache stores) or false for the translator's
+// instruction stream, which is the shape a size or difference comparison has to
+// be taken over.
+bool LiftProgram(const NativeProgram& program, bool optimize, std::vector<uint8_t>& out_dxbc) {
+    LiftOptions options{};
+    options.optimize = optimize;
+    return blackwall::rdna2::LiftRdna2ToDxil(program, out_dxbc, options).ok();
+}
+
+}  // namespace
+
+int TestF64SoftOpsAndNarrowRmw() {
+    // (a) Every `_f64` software form lowers, in one program, and the module it
+    //     makes is one dxil.dll accepts optimized and unoptimized.
+    {
+        auto f64_program = [](bool with_ops) {
+            ProgramAsm a;
+            // v0 is the f64 operand's bits (v0 low dword, v1 high) and v2 the
+            // class mask and the `ldexp` exponent.
+            a.Vop1(kVop1MovB32, 0u, kInlineOne);
+            a.Vop1(kVop1MovB32, 1u, kInlineOne);
+            a.Vop1(kVop1MovB32, 2u, kInlineTwo);
+            uint32_t next = 4u;
+            if (with_ops) {
+                // The rounding family, then the roots, then `ldexp`: each result
+                // pair starts at an even register, as the ISA asks.
+                for (const uint32_t op : {kVop1TruncF64, kVop1FloorF64, kVop1CeilF64,
+                                          kVop1RndneF64, kVop1SqrtF64, kVop1RcpF64,
+                                          kVop1RsqF64}) {
+                    a.Vop1(op, next, ProgramAsm::Vgpr(0u));
+                    next += 2u;
+                }
+                a.Vop3(kVop3LdexpF64, next, ProgramAsm::Vgpr(0u), ProgramAsm::Vgpr(2u), 0u);
+                next += 2u;
+                // The first class compare leaves its mask in VCC and a select
+                // carries it into a dword the sink can read.
+                a.Vopc(kVopcCmpClassF64, 0u, 2u);
+                a.Vop3(kVop3CndmaskB32, next, ProgramAsm::Vgpr(4u), ProgramAsm::Vgpr(6u), 106u);
+                ++next;
+            }
+            // Sink the low dword of every result.  The `v_cmpx_` form comes last,
+            // so the stores above are not the ones its narrowed mask predicates.
+            for (uint32_t pair = 4u; pair < next; pair += 1u) {
+                a.LdsStore(4u * pair, pair);
+            }
+            if (with_ops) a.Vopc(kVopcCmpxClassF64, 0u, 2u);
+            a.Endpgm();
+            return a.Program(32u);
+        };
+
+        std::vector<uint8_t> stream;
+        std::vector<uint8_t> control;
+        std::vector<uint8_t> optimized;
+        SX_CHECK(LiftProgram(f64_program(true), false, stream));
+        SX_CHECK(LiftProgram(f64_program(false), false, control));
+        SX_CHECK(LiftProgram(f64_program(true), true, optimized));
+        SX_CHECK(ValidateWithDxil(stream, "the f64 software forms"));
+        SX_CHECK(ValidateWithDxil(control, "the f64 control"));
+        SX_CHECK(ValidateWithDxil(optimized, "the optimized f64 software forms"));
+        // Each form is a sequence of its own, so the ten of them have to be worth
+        // a visible amount of module: a family that quietly zeroed its
+        // destination instead of lowering would come out at the control's size.
+        SX_CHECK(stream.size() > control.size() + 1000u);
+    }
+
+    // (b) The rounding forms are not one form: a truncation, a floor, a ceiling
+    //     and a tie of the same value come out different, so a lowering that
+    //     emitted one sequence for the family is caught here.
+    {
+        auto single = [](uint32_t opcode) {
+            ProgramAsm a;
+            a.Vop1(kVop1MovB32, 0u, kInlineOne);
+            a.Vop1(kVop1MovB32, 1u, kInlineOne);
+            a.Vop1(opcode, 2u, ProgramAsm::Vgpr(0u));
+            a.LdsStore(0u, 2u);
+            a.LdsStore(4u, 3u);
+            a.Endpgm();
+            return a.Program(16u);
+        };
+        std::vector<uint8_t> trunc;
+        std::vector<uint8_t> floor_dxbc;
+        std::vector<uint8_t> ceil_dxbc;
+        std::vector<uint8_t> rndne;
+        SX_CHECK(LiftProgram(single(kVop1TruncF64), false, trunc));
+        SX_CHECK(LiftProgram(single(kVop1FloorF64), false, floor_dxbc));
+        SX_CHECK(LiftProgram(single(kVop1CeilF64), false, ceil_dxbc));
+        SX_CHECK(LiftProgram(single(kVop1RndneF64), false, rndne));
+        SX_CHECK(trunc != floor_dxbc);
+        SX_CHECK(floor_dxbc != ceil_dxbc);
+        SX_CHECK(ceil_dxbc != rndne);
+        SX_CHECK(trunc != rndne);
+        // The nearest-even form steps off the truncated value by one whole number,
+        // away from zero: -1.0 for a negative operand, +1.0 for a positive one,
+        // where the negative step is the double 0xBFF0000000000000 and not the i64
+        // -1 bitcast (which is a NaN).  dxil.dll cannot see a wrong constant, so
+        // this pins only that the form carries the work.
+        SX_CHECK(rndne.size() > trunc.size());
+    }
+
+    // (c) The roots are three different sequences, in modules dxil.dll accepts.
+    {
+        auto single = [](uint32_t opcode) {
+            ProgramAsm a;
+            a.Vop1(kVop1MovB32, 0u, kInlineOne);
+            a.Vop1(kVop1MovB32, 1u, kInlineOne);
+            a.Vop1(opcode, 2u, ProgramAsm::Vgpr(0u));
+            a.LdsStore(0u, 2u);
+            a.LdsStore(4u, 3u);
+            a.Endpgm();
+            return a.Program(16u);
+        };
+        std::vector<uint8_t> sqrt_dxbc;
+        std::vector<uint8_t> rcp_dxbc;
+        std::vector<uint8_t> rsq_dxbc;
+        SX_CHECK(LiftProgram(single(kVop1SqrtF64), false, sqrt_dxbc));
+        SX_CHECK(LiftProgram(single(kVop1RcpF64), false, rcp_dxbc));
+        SX_CHECK(LiftProgram(single(kVop1RsqF64), false, rsq_dxbc));
+        SX_CHECK(ValidateWithDxil(sqrt_dxbc, "v_sqrt_f64"));
+        SX_CHECK(ValidateWithDxil(rcp_dxbc, "v_rcp_f64"));
+        SX_CHECK(ValidateWithDxil(rsq_dxbc, "v_rsq_f64"));
+        SX_CHECK(sqrt_dxbc != rcp_dxbc);
+        SX_CHECK(rcp_dxbc != rsq_dxbc);
+        SX_CHECK(sqrt_dxbc != rsq_dxbc);
+    }
+
+    // (d) The two class compares are not the same form: one leaves a mask in VCC
+    //     and the other narrows EXEC.  The class mask operand is a dword that the
+    //     lowering widens to the i64 the IEEE-754 bit fields are read from - a
+    //     dword ANDed with an i64 is not a module the validator would take.
+    {
+        auto class_program = [](bool exec_form) {
+            ProgramAsm a;
+            a.Vop1(kVop1MovB32, 0u, kInlineOne);
+            a.Vop1(kVop1MovB32, 1u, kInlineOne);
+            a.Vop1(kVop1MovB32, 2u, kInlineTwo);
+            a.Vopc(exec_form ? kVopcCmpxClassF64 : kVopcCmpClassF64, 0u, 2u);
+            if (!exec_form) {
+                // Carry the VCC mask into a dword the sink can read.
+                a.Vop3(kVop3CndmaskB32, 3u, ProgramAsm::Vgpr(0u), ProgramAsm::Vgpr(1u), 106u);
+                a.LdsStore(0u, 3u);
+            }
+            a.Endpgm();
+            return a.Program(16u);
+        };
+        std::vector<uint8_t> cmp_dxbc;
+        std::vector<uint8_t> cmpx_dxbc;
+        SX_CHECK(LiftProgram(class_program(false), false, cmp_dxbc));
+        SX_CHECK(LiftProgram(class_program(true), false, cmpx_dxbc));
+        SX_CHECK(ValidateWithDxil(cmp_dxbc, "v_cmp_class_f64"));
+        SX_CHECK(ValidateWithDxil(cmpx_dxbc, "v_cmpx_class_f64"));
+        SX_CHECK(cmp_dxbc != cmpx_dxbc);
+    }
+
+    // (e) A narrow raw-buffer store is a read-modify-write: the module reads the
+    //     dword that holds the field, splices the field in and writes the whole
+    //     dword back, so the bytes beside it are not disturbed.  Each narrow form
+    //     is a module dxil.dll accepts, optimized and not, and the widths are not
+    //     one field: a one-byte store and a two-byte one differ in the field mask
+    //     and the lane shift they splice with.  The whole-dword field has no
+    //     shift to make and the helper writes the value back as it stands - its
+    //     guard is unreachable from a program, since the store paths ask the
+    //     helper for one, two or four bytes and only the four-byte one covers
+    //     the dword - which is why this part of the path is only covered by the
+    //     validation below and by the review that asked for the guard.
+    {
+        auto buffer_store = [](uint32_t opcode, uint32_t byte_offset) {
+            ProgramAsm a;
+            a.Vop1(kVop1MovB32, 1u, kInlineOne);
+            // The access lands on an unaligned byte, which is the case the lane
+            // shift and the keep mask exist for.
+            a.BufferStore(opcode, byte_offset);
+            a.Endpgm();
+            return a.Program(16u);
+        };
+        std::vector<uint8_t> byte_store;
+        std::vector<uint8_t> byte_optimized;
+        std::vector<uint8_t> short_store;
+        std::vector<uint8_t> stored_nothing;
+        SX_CHECK(LiftProgram(buffer_store(kBufferStoreByte, 1u), false, byte_store));
+        SX_CHECK(LiftProgram(buffer_store(kBufferStoreByte, 1u), true, byte_optimized));
+        SX_CHECK(LiftProgram(buffer_store(kBufferStoreShort, 2u), false, short_store));
+        {
+            ProgramAsm a;
+            a.Vop1(kVop1MovB32, 1u, kInlineOne);
+            a.Endpgm();
+            SX_CHECK(LiftProgram(a.Program(16u), false, stored_nothing));
+        }
+        SX_CHECK(ValidateWithDxil(byte_store, "a one-byte buffer store"));
+        SX_CHECK(ValidateWithDxil(byte_optimized, "an optimized one-byte buffer store"));
+        SX_CHECK(ValidateWithDxil(short_store, "a two-byte buffer store"));
+        // The store is in the module: it declares the raw-buffer store the
+        // program without one does not.
+        SX_CHECK(byte_store.size() > stored_nothing.size() + 100u);
+        SX_CHECK(short_store.size() > stored_nothing.size() + 100u);
+        // One byte and two bytes are different fields to splice.
+        SX_CHECK(short_store != byte_store);
+    }
+
+    // (f) The entry point's flags describe the module that is written, not what
+    //     the translator emitted: a 64-bit product nothing reads is optimized
+    //     away, and a module that declared INT64_OPS for it is one dxil.dll
+    //     refuses with "Flags must match usage".  This is the N10 review's first
+    //     finding, asked of both paths.
+    {
+        auto dead_i64_program = []() {
+            ProgramAsm a;
+            a.Vop1(kVop1MovB32, 0u, kInlineOne);
+            a.Vop1(kVop1MovB32, 1u, kInlineTwo);
+            // v_mul_hi_u32 v2, v0, v1: the product is 64-bit wide, and nothing
+            // reads v2.
+            a.Vop3(kVop3MulHiU32, 2u, ProgramAsm::Vgpr(0u), ProgramAsm::Vgpr(1u), 0u);
+            a.LdsStore(0u, 3u);
+            a.Endpgm();
+            return a.Program(16u);
+        };
+        std::vector<uint8_t> optimized;
+        std::vector<uint8_t> stream;
+        SX_CHECK(LiftProgram(dead_i64_program(), true, optimized));
+        SX_CHECK(LiftProgram(dead_i64_program(), false, stream));
+        SX_CHECK(ValidateWithDxil(optimized, "a dead 64-bit product, optimized away"));
+        SX_CHECK(ValidateWithDxil(stream, "a dead 64-bit product, translator stream"));
+        // The fixpoint removed the product, so the module it wrote is the smaller
+        // of the two.
+        SX_CHECK(optimized.size() < stream.size());
+    }
+
+    std::cout << "[test_d3d12_pipeline_library] the N10 software f64 forms and the narrow "
+                 "read-modify-write stores: every form dxil.dll-validated, optimized and "
+                 "unoptimized, and the entry flags follow the module the fixpoint wrote\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Part B: the live pipeline library and the PSO disk cache
 // ---------------------------------------------------------------------------
 
@@ -1043,6 +1368,7 @@ int TestLivePipelineLibrary() {
 
 int main() {
     if (TestLiftCache() != 0) return 1;
+    if (TestF64SoftOpsAndNarrowRmw() != 0) return 1;
     if (TestLivePipelineLibrary() != 0) return 1;
     std::cout << "[test_d3d12_pipeline_library] PASSED\n";
     return 0;

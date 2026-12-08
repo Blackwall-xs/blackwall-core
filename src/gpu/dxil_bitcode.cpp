@@ -848,6 +848,33 @@ size_t BitcodeModule::Optimize() {
         }
 
         // ---- 4. Branches whose condition is known ----
+        // Folding a branch away takes an edge into one of its targets with it,
+        // and the phis in that target kept an entry per incoming edge: left
+        // behind, they would outnumber the block's predecessors, which is an
+        // invalid module ("PHINode should have one entry for each predecessor of
+        // its parent basic block").  `keep` is how many of the edges from `from`
+        // into `to` are still there.
+        auto drop_edges = [&](size_t from, size_t to, size_t keep) {
+            if (to >= blocks_.size() || dropped_[to] != 0u) return;
+            for (uint32_t pi : blocks_[to].phis) {
+                auto& inc = insts_[pi].phi_in;
+                std::vector<std::pair<V, size_t>> kept;
+                kept.reserve(inc.size());
+                size_t seen = 0;
+                for (const auto& pair : inc) {
+                    if (pair.second == from) {
+                        ++seen;
+                        if (seen > keep) continue;
+                    }
+                    kept.push_back(pair);
+                }
+                if (kept.size() != inc.size()) {
+                    inc = std::move(kept);
+                    ++changes;
+                    progress = true;
+                }
+            }
+        };
         for (size_t b = 0; b < blocks_.size(); ++b) {
             if (dropped_[b] != 0u) continue;
             auto& blk = blocks_[b];
@@ -855,11 +882,15 @@ size_t BitcodeModule::Optimize() {
             const V cond = resolve(blk.term->cond);
             uint64_t c = 0;
             if (blk.term->target == blk.term->false_target) {
+                // Both arms name the same block, so one edge of the pair goes.
+                drop_edges(b, blk.term->target, 1u);
                 blk.term = Term::Br(blk.term->target);
                 ++changes;
                 progress = true;
             } else if (int_const(cond, c)) {
                 const size_t taken = (c != 0u) ? blk.term->target : blk.term->false_target;
+                const size_t untaken = (c != 0u) ? blk.term->false_target : blk.term->target;
+                drop_edges(b, untaken, 0u);
                 blk.term = Term::Br(taken);
                 ++changes;
                 progress = true;
@@ -978,6 +1009,86 @@ size_t BitcodeModule::BlockCount() const {
         ++n;
     }
     return n;
+}
+
+bool BitcodeModule::UsesScalar(bool double_wanted, uint32_t int_bits) const {
+    auto match = [&](Ty t) -> bool {
+        if (t.id >= types_.size()) return false;
+        const TypeDef& d = types_[t.id];
+        if (double_wanted) return d.kind == TypeDef::Kind::Double;
+        return d.kind == TypeDef::Kind::Int && d.a == int_bits;
+    };
+    auto scans = [&](uint32_t id) -> bool {
+        if (id >= insts_.size()) return false;
+        if (id < folded_.size() && folded_[id] != 0u) return false;
+        const InstDef& inst = insts_[id];
+        if (match(inst.ty)) return true;
+        for (const V& arg : inst.args) {
+            // A function is carried as a pointer; asking the module for its type
+            // is not what this test is about.
+            if (arg.kind == V::Kind::Func) continue;
+            if (match(TypeOf(arg))) return true;
+        }
+        return false;
+    };
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (b < dropped_.size() && dropped_[b] != 0u) continue;
+        for (uint32_t id : blocks_[b].phis) {
+            if (scans(id)) return true;
+        }
+        for (uint32_t id : blocks_[b].body) {
+            if (scans(id)) return true;
+        }
+    }
+    return false;
+}
+
+bool BitcodeModule::UsesInt64() const { return UsesScalar(false, 64u); }
+
+bool BitcodeModule::UsesDouble() const { return UsesScalar(true, 0u); }
+
+bool BitcodeModule::UsesDoubleExtensions() const {
+    auto is_double = [&](Ty t) -> bool {
+        return t.id < types_.size() && types_[t.id].kind == TypeDef::Kind::Double;
+    };
+    // The use of the type comes first (the result or any operand), then the
+    // opcodes the 11.1 extension is collected for.
+    auto match = [&](const InstDef& inst) -> bool {
+        bool doubles = is_double(inst.ty);
+        if (!doubles) {
+            for (const V& arg : inst.args) {
+                if (arg.kind == V::Kind::Func) continue;
+                if (is_double(TypeOf(arg))) {
+                    doubles = true;
+                    break;
+                }
+            }
+        }
+        if (!doubles) return false;
+        if (inst.kind == InstDef::Kind::Bin) {
+            return static_cast<Bin>(inst.sub) == Bin::SDiv;  // a double division
+        }
+        if (inst.kind == InstDef::Kind::Cast) {
+            const Cast cast = static_cast<Cast>(inst.sub);
+            return cast == Cast::FpToUi || cast == Cast::FpToSi || cast == Cast::UiToFp ||
+                   cast == Cast::SiToFp;
+        }
+        return false;
+    };
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (b < dropped_.size() && dropped_[b] != 0u) continue;
+        for (uint32_t id : blocks_[b].phis) {
+            if (id >= folded_.size() || folded_[id] == 0u) {
+                if (id < insts_.size() && match(insts_[id])) return true;
+            }
+        }
+        for (uint32_t id : blocks_[b].body) {
+            if (id >= folded_.size() || folded_[id] == 0u) {
+                if (id < insts_.size() && match(insts_[id])) return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::vector<uint8_t> BitcodeModule::Write() const {

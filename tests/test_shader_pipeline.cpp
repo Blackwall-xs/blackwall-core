@@ -1471,8 +1471,14 @@ int main() {
         // SOPP s_endpgm
         push_u32(prog.code, (0x17Fu << 23) | (1u << 16));
 
+        // The size comparison below is about the instructions the translator
+        // emits, so this lift asks for its own stream: the optimization fixpoint
+        // (on by default from stage N10) folds part of it away, and the measured
+        // numbers are the translator's own.
+        blackwall::rdna2::LiftOptions options{};
+        options.optimize = false;
         std::vector<uint8_t> dxbc;
-        if (!blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc).ok()) lifted_ok = false;
+        if (!blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc, options).ok()) lifted_ok = false;
         return dxbc;
         };
         const std::vector<uint8_t> lifted = lift(true);

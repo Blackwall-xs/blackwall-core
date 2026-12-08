@@ -212,6 +212,16 @@ bool Validates(const std::vector<uint8_t>& dxbc, const char* what) {
     return true;
 }
 
+// The options a lift of the translator's own instruction stream asks for.  Every
+// check below compares module shapes and sizes, and the optimization fixpoint the
+// lifter runs by default (stage N10) folds over the registers these programs
+// leave undefined, so both sides of a comparison are taken with it off.
+blackwall::rdna2::LiftOptions UnoptimizedStream() {
+    blackwall::rdna2::LiftOptions options{};
+    options.optimize = false;
+    return options;
+}
+
 }  // namespace
 
 int main() {
@@ -403,7 +413,7 @@ int main() {
         NativeProgram dpp{};
         MakeWave64Compute(dpp_code, dpp);
         std::vector<uint8_t> dpp_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(dpp, dpp_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(dpp, dpp_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(dpp_dxbc, "a DPP source with a quad permute"));
 
         std::vector<uint8_t> identity_code;
@@ -411,7 +421,7 @@ int main() {
         NativeProgram identity{};
         MakeWave64Compute(identity_code, identity);
         std::vector<uint8_t> identity_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(identity, identity_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(identity, identity_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(identity_dxbc, "an identity DPP source"));
 
         std::vector<uint8_t> plain_code;
@@ -419,7 +429,7 @@ int main() {
         NativeProgram plain{};
         MakeWave64Compute(plain_code, plain);
         std::vector<uint8_t> plain_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(plain, plain_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(plain, plain_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(plain_dxbc, "a plain move"));
         // The identity control asks the source lane for its own value, so the
         // module is the plain move: no lane read, no ballot, no selection.
@@ -438,7 +448,7 @@ int main() {
         NativeProgram guarded{};
         MakeWave64Compute(guarded_code, guarded);
         std::vector<uint8_t> guarded_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(guarded, guarded_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(guarded, guarded_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(guarded_dxbc, "a DPP shift with bound control"));
 
         std::vector<uint8_t> fi_code;
@@ -446,7 +456,7 @@ int main() {
         NativeProgram fi{};
         MakeWave64Compute(fi_code, fi);
         std::vector<uint8_t> fi_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(fi, fi_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(fi, fi_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(fi_dxbc, "a DPP shift that fetches inactive lanes"));
         // Fetching an inactive source lane skips the ballot and the activity
         // test, so the two modules cannot be the same size.
@@ -462,7 +472,7 @@ int main() {
         NativeProgram dpp8{};
         MakeWave64Compute(dpp8_code, dpp8);
         std::vector<uint8_t> dpp8_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(dpp8, dpp8_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(dpp8, dpp8_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(dpp8_dxbc, "a DPP8 source"));
         SX_CHECK(dpp8_dxbc.size() > 0u);
 
@@ -471,7 +481,7 @@ int main() {
         NativeProgram bcast{};
         MakeWave64Compute(bcast_code, bcast);
         std::vector<uint8_t> bcast_dxbc;
-        const blackwall::Status st = LiftRdna2ToDxil(bcast, bcast_dxbc);
+        const blackwall::Status st = LiftRdna2ToDxil(bcast, bcast_dxbc, UnoptimizedStream());
         SX_CHECK(!st.ok());
         SX_CHECK(st.message.find("DPP control") != std::string::npos);
     }
@@ -484,7 +494,7 @@ int main() {
         NativeProgram permlane{};
         MakeWave64Compute(permlane_code, permlane);
         std::vector<uint8_t> permlane_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(permlane, permlane_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(permlane, permlane_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(permlane_dxbc, "v_permlane16_b32"));
 
         std::vector<uint8_t> cross_code;
@@ -492,7 +502,7 @@ int main() {
         NativeProgram cross{};
         MakeWave64Compute(cross_code, cross);
         std::vector<uint8_t> cross_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(cross, cross_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(cross, cross_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(cross_dxbc, "v_permlanex16_b32"));
         // The x16 form reads the other row of the half and does not fetch
         // inactive lanes, so it is not the same module as the plain form.
@@ -509,14 +519,14 @@ int main() {
         NativeProgram native{};
         MakeWave64Compute(code, native);
         std::vector<uint8_t> native_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(native, native_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(native, native_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(native_dxbc, "a 64-lane wave"));
         const std::optional<Psv0Wave> native_wave = Psv0WaveSize(native_dxbc);
         SX_CHECK(native_wave.has_value());
         SX_CHECK(native_wave->min == 64u && native_wave->max == 64u);
 
         std::vector<uint8_t> emulated_dxbc;
-        LiftOptions options{};
+        LiftOptions options = UnoptimizedStream();
         options.host_wave_size = 32;
         SX_CHECK(LiftRdna2ToDxil(native, emulated_dxbc, options).ok());
         SX_CHECK(Validates(emulated_dxbc, "a 64-lane wave emulated on 32-lane host waves"));
@@ -538,11 +548,11 @@ int main() {
         NativeProgram native{};
         MakeWave64Compute(readlane_code, native);
         std::vector<uint8_t> native_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(native, native_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(native, native_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(native_dxbc, "a lane read of a whole 64-lane wave"));
 
         std::vector<uint8_t> emulated_dxbc;
-        LiftOptions options{};
+        LiftOptions options = UnoptimizedStream();
         options.host_wave_size = 32;
         const blackwall::Status st = LiftRdna2ToDxil(native, emulated_dxbc, options);
         SX_CHECK(!st.ok());
@@ -567,7 +577,7 @@ int main() {
         SX_CHECK(LiftRdna2ToDxil(wave32, same_dxbc, options).ok());
         SX_CHECK(Validates(same_dxbc, "a wave32 program asked for 32-lane host waves"));
         std::vector<uint8_t> plain_dxbc;
-        SX_CHECK(LiftRdna2ToDxil(wave32, plain_dxbc).ok());
+        SX_CHECK(LiftRdna2ToDxil(wave32, plain_dxbc, UnoptimizedStream()).ok());
         SX_CHECK(Validates(plain_dxbc, "a wave32 program on its own wave size"));
         SX_CHECK(same_dxbc.size() == plain_dxbc.size());
     }
@@ -613,7 +623,7 @@ int main() {
             NativeProgram program{};
             MakeWave64Compute(code, program);
             std::vector<uint8_t> dxbc;
-            SX_CHECK(LiftRdna2ToDxil(program, dxbc).ok());
+            SX_CHECK(LiftRdna2ToDxil(program, dxbc, UnoptimizedStream()).ok());
             SX_CHECK(Validates(dxbc, opcode == 0x004u ? "a two-source DPP subtract"
                                                       : "a two-source DPP multiply"));
         }
@@ -632,7 +642,7 @@ int main() {
             PushMovDpp(code, 1u, 0u, 0x101u, 0xF, 0xF, bound_ctrl, fi);  // row_shl:1
             NativeProgram program{};
             MakeWave64Compute(code, program);
-            return LiftRdna2ToDxil(program, dxbc).ok();
+            return LiftRdna2ToDxil(program, dxbc, UnoptimizedStream()).ok();
         };
         std::vector<uint8_t> bounded;    // bound_ctrl, no fi
         std::vector<uint8_t> unbounded;  // neither
@@ -661,7 +671,7 @@ int main() {
             NativeProgram program{};
             MakeWave64Compute(code, program);
             std::vector<uint8_t> dxbc;
-            const blackwall::Status st = LiftRdna2ToDxil(program, dxbc);
+            const blackwall::Status st = LiftRdna2ToDxil(program, dxbc, UnoptimizedStream());
             SX_CHECK(!st.ok());
             SX_CHECK(st.message.find("DPP control") != std::string::npos);
         }
