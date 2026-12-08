@@ -115,6 +115,7 @@ add_library(blackwall_core STATIC
     src/runtime/readiness_gate.cpp
     src/runtime/tdr_diagnostics.cpp
     src/runtime/crash_symbolizer.cpp
+    src/runtime/crash_report.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -597,6 +598,12 @@ if(WIN32)
     blackwall_add_test(test_crash_symbolizer tests/test_crash_symbolizer.cpp)
     add_dependencies(test_crash_symbolizer xtitleside)
     blackwall_enable_warnings(test_crash_symbolizer)
+    # The last-chance report a run prints for itself: one filter, one block, and
+    # the exception still leaves the process. The test judges a real unhandled
+    # exception by re-running itself as a child, so the block it reads is the one
+    # the filter wrote and not a string the test built.
+    blackwall_add_test(test_crash_report tests/test_crash_report.cpp)
+    blackwall_enable_warnings(test_crash_report)
 endif()
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
@@ -616,6 +623,7 @@ blackwall_enable_warnings_for_source(src/loader/pe_tls.cpp)
 blackwall_enable_warnings_for_source(src/loader/thread_lifecycle.cpp)
 if(WIN32)
     blackwall_enable_warnings_for_source(src/runtime/crash_symbolizer.cpp)
+    blackwall_enable_warnings_for_source(src/runtime/crash_report.cpp)
 endif()
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the

@@ -1,0 +1,42 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <string>
+
+// The last-chance report for a run.
+//
+// A guest image is mapped by hand, so when it faults the host prints nothing
+// but an exit code: no module, no offset, no line. The symbolizer
+// (`crash_symbolizer.h`) can already turn that address into
+// `xtitleside.dll+0x1234 XTitleSideValue+0x14 (guest)`; this is the piece that
+// hands it the exception. It is installed around the call into a guest entry
+// point and reports one block to stderr when that call does not come back.
+//
+// Nothing is reported for a run that returns normally, and a fault outside the
+// window installed here keeps the filter that was already there.
+
+namespace blackwall {
+
+// Installs the reporter. `context` names the run the crash belongs to and is
+// printed on the report's first line (for example "in-process guest
+// game_scarlett_master.exe"); it must not be a path. Installing twice replaces
+// the context and leaves one filter chain on the process, as `Remove` does.
+void InstallCrashReporter(const std::string& context);
+
+// Takes the reporter out again and restores the filter that was installed
+// before it, so a crash after this point is not reported as the guest's.
+void RemoveCrashReporter();
+
+// True when the reporter catches an exception right now.
+bool CrashReporterInstalled();
+
+// The one report, formatted from an `EXCEPTION_POINTERS*` the way the filter
+// prints it: the context line, then the symbolized exception text indented by
+// two spaces per line. Exposed so a test can hold the format against a real
+// exception without killing the process that checks it. On a host without
+// Windows structures this answers the context line alone.
+std::string FormatCrashReport(const std::string& context, const void* exception_pointers);
+
+}  // namespace blackwall

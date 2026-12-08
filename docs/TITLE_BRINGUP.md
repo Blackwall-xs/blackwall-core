@@ -1,0 +1,176 @@
+# Title Bring-Up — the first Stage 4 title run
+
+Last Updated: 2026-12-08
+
+This is the record of the first run of a commercial title through the runner, the
+Stage 4 gate's evidence file ("measured per title"). It states what the runner did,
+what it measured, and what stopped it. **The title does not boot to a frame**: it
+traps inside its own image before it makes its first graphics call, and the run is
+documented here as a blocker rather than a result.
+
+Two rules hold for every number below. No game data, asset, executable or capture
+is in this repository; what is recorded is the runner's own output, the title's
+package metadata (title id, version, import counts) and one address inside the
+title's image. The run is local only — CI never touches a title.
+
+## 1. What was run
+
+| | |
+| :--- | :--- |
+| Runner | `blackwall` at this branch's head, MSVC 14.44 x64, Ninja, `Release`, `-DBLACKWALL_WARNINGS_AS_ERRORS=ON` |
+| Host | Windows 11 (build 26300), 16 logical CPUs, 32 GB RAM |
+| Host adapter as the runner saw it | Microsoft Basic Render Driver (WARP), D3D12Core `6.2.26100.9818`, Shader Model 6.8, resource binding tier 3, DXR 1.1, **wave lanes 4..4** |
+| Title | Grand Theft Auto VI, title id `7952987A`, `RockstarGamesInc.28872443D20A` v1.0.2.1, native XboxGen9 (Game Core) package |
+| Commands | `blackwall inspect <package>`, `blackwall boot <package> --headless`, `blackwall boot <package> --headless --in-process` |
+
+`--headless` names the mode the run used after this; `--in-process` maps the
+title's own image into the runner's process instead of starting it as a child,
+which is the path the crash report below comes from. Neither run is in CI: a
+title is never part of a test target.
+
+The wave-lane note matters for something this run never reached: the WARP adapter
+of this session reports a 4-lane wave, and the lifter declares the console's 32- or
+64-lane wave, so a lifted RDNA2 stage would be validated and passed through but not
+compiled on this adapter (the `[CORE-E3]` and `F21` behaviour). It is recorded
+because it is the ceiling a later graphics run on this host would hit, not because
+this one hit it.
+
+## 2. What the package inspection reported
+
+`blackwall inspect` reads the package's `MicrosoftGame.Config`, checks the primary
+executable is a PE64 and walks its import table. For this title:
+
+| Quantity | Value |
+| :--- | :---: |
+| Import modules | 68 |
+| Imported functions | 587 |
+| Routed to a replacement (HLE) module | 109 |
+| Routed to a title DLL in the package | 135 |
+| Routed to a Windows DLL | 305 |
+| Left as a logged stub | 38 |
+
+The 38 stubs are the imports this tree does not implement: 22 `libHttpClient.GDK`
+(`HCHttpCall*`, `HCSettings*`, `HCTrace*`, `HCCleanupAsync`) and 16
+`Bink2Scarlett` (`BinkOpenWithOptions`, `BinkDoFrameAsync*`, `BinkSetMemory`,
+`BinkGetKeyFrame`, `BinkSetSoundSystem`, …). Both shims exist and both exports
+lists stop short of what the title imports, so the loader falls back to the stub
+thunk and the call returns a zero answer to the title. Both gaps are filed:
+[#131](https://github.com/Blackwall-xs/blackwall-core/issues/131) for the HTTP
+group and [#132](https://github.com/Blackwall-xs/blackwall-core/issues/132) for
+the movie group.
+
+## 3. What the run measured
+
+Three runs of each path, on the same host, back to back. "Wall" is the runner
+process's own wall clock, measured from the shell.
+
+| Path | Guest result | Runner output | Wall (3 runs) |
+| :--- | :--- | :--- | :---: |
+| Child process (the title started by Windows, the shims on its search path) | `2147483651` (`0x80000003`, `STATUS_BREAKPOINT`) | `[boot] Error: Guest process exited with non-zero code: 2147483651 (0x80000003)`, exit `1` | 1094 / 1117 / 1152 ms |
+| In-process (the title mapped by the loader, its entry point called) | `0x80000003` | the crash report below, exit `3` | 1930 / 2456 / 2554 ms |
+
+| Stage 4 metric | This title, this run |
+| :--- | :--- |
+| Frames rendered | **0** |
+| Frames presented | **0** |
+| Rendered fps | not measurable (0 frames) |
+| Presented fps | not measurable (0 frames) |
+| Frame time (mean / p95 / p99) | not measurable (0 frames) |
+| Boot to first frame | not reached |
+| Fidelity | **no frame exists to compare** |
+| Peak working set of the runner (in-process path, sampled every 20 ms) | 6.2 MB |
+
+A zero is the honest reading and not a missing one: the runner counts a frame when
+a present is paced through `PresentPacer`, and no present was ever submitted.
+
+## 4. The blocker, symbolized
+
+The in-process run installs the crash reporter (`include/blackwall/runtime/crash_report.h`)
+around the call into the title's entry point. It printed, identically in all three
+runs:
+
+```
+[Blackwall][crash] in-process native entry point of game_scarlett_master.exe
+  BREAKPOINT (0x80000003) at 0x0000000141E1D3A7
+  #0 0x0000000141E1D3A7 game_scarlett_master.exe+0x1E1D3A7 (guest)
+  ...
+```
+
+The image is mapped at its preferred base, so the frame reads directly as an
+offset into the title's own `.text`, which is 96 MB of the image's 185 MB. The
+title exports no `ScarlettGuestMain`, so the run enters at the image's own PE
+entry point (`0x56A1EC8`) rather than at a console guest entry. What
+the run has established, and what it has not:
+
+- **Established.** The loader maps the image, resolves 587 imports, relocates
+  nothing (preferred base), and reaches the entry point. The fault is inside the
+  title's own code, at the same byte every run, within about two seconds of the
+  call, and it is a deliberate `int3` — not an access violation, not a bad
+  instruction, not a host bug showing through.
+- **Established.** With the shims' own call logging on (`--trace`, which sets
+  `BLACKWALL_TRACE=1`) no shim logged a call before the trap, and no D3D12.X
+  entry point was reached: the runner printed no device, adapter or present
+  line. The title's own start-up is what stops, before the graphics layer is
+  asked for anything.
+- **Not established.** *Why* it traps. The candidate classes are the ones this
+  code path can produce: a console-only branch taken because an API answered
+  something the title did not expect, a package-mount or archive-open failure, or
+  a start-up state the title reads out of its own image. Nothing in the runner
+  yet observes the file and API calls that precede the trap, so naming one of
+  those classes today would be a guess.
+- **Not established.** Anything about rendering. There is no frame, no
+  translated pipeline, no D3D12.X call and therefore no fidelity comparison.
+
+The child-process row is not a second opinion on the same failure. In that mode
+Windows loads the title's imported DLLs from the package directory first, and the
+package ships the console builds of `Bink2Scarlett.dll` and
+`libHttpClient.GDK.dll`, which cannot run on a Windows host. The row is recorded
+because it is what `blackwall boot` without `--in-process` does today, and its
+crash is not attributable to the loader.
+
+## 5. What was added to the runner for this
+
+The only code this run needed and did not have was a way to see where a guest
+faults: the symbolizer (`crash_symbolizer.h`, N09) could name an address but
+nothing handed it an exception. `crash_report.h` / `crash_report.cpp` install a
+last-chance filter around the in-process call into the guest, print one symbolized
+block to stderr, and pass the exception on, so the process still dies of it and
+anything already chained (the package drive's own cleanup) still runs. A run that
+returns normally prints nothing. `test_crash_report` judges it against a real
+unhandled access violation in a child process, not against a string the test
+built. The in-process non-zero exit now also prints the host's hex code, as the
+child path already did.
+
+Cost on a normal run: one filter install and one removal per boot; no allocation
+on the fault path beyond the report itself.
+
+## 6. Where the figure of record stands
+
+- `ctest`: **87/87** on this branch (`Release`, MSVC x64 + Ninja,
+  `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, measured 2026-12-08), the new
+  `test_crash_report` included.
+- Gates `G1`–`G4`: `python tools/check_gates.py` passes.
+- No title data, personal path, binary or capture is in this change.
+
+## 7. Open issues from this run
+
+| Issue | What it holds |
+| :--- | :--- |
+| [#130](https://github.com/Blackwall-xs/blackwall-core/issues/130) | The blocker in §4: the title's `STATUS_BREAKPOINT`, the evidence, why it is not yet diagnosed, and what would close it |
+| [#131](https://github.com/Blackwall-xs/blackwall-core/issues/131) | The 22 `libHttpClient.GDK` imports that answer from the stub thunk |
+| [#132](https://github.com/Blackwall-xs/blackwall-core/issues/132) | The 16 `Bink2Scarlett` imports that answer from the stub thunk |
+
+## 8. Next steps, in the order they unblock things
+
+1. **Name the trap.** Instrument the in-process start-up so the last file opened,
+   the last import resolved and the last shim call are printed beside the crash
+   report (`docs/TITLE_BRINGUP.md` §4 says exactly which three observations are
+   missing). One run then separates "the title could not open its package" from
+   "an API answered wrong" instead of guessing between them.
+2. **Close the stub gap.** Implement the 22 `libHttpClient.GDK` and 16
+   `Bink2Scarlett` imports the title actually uses, so no call returns a zero
+   answer to a title that expects the console's.
+3. **Then measure.** With a frame reached, the Stage 4 profile
+   (`blackwall.bench` targets) has a per-title row to fill: frame time,
+   rendered vs presented fps, bytes copied per frame and the resolution ladder,
+   against thresholds rather than against nothing.

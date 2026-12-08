@@ -12,12 +12,11 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published (ADR 0003 in
-> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **83/83** on this
-> branch's merge of `origin/main` `373b591` (Release MSVC + Ninja,
-> `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, measured 2026-12-07); `origin/main`
-> alone reported **64/64** on `1045832` (`build-and-test` job of that
-> commit's CI run, measured 2026-12-07) before the stage targets below
-> landed.
+> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **87/87** on
+> `n/title-bringup-gta-vi` over `origin/main` `4c0e9b6` (Release MSVC + Ninja,
+> `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, measured 2026-12-08, the N11
+> `test_crash_report` included); `origin/main` alone reported **86/86** on the
+> same build settings before it.
 >
 > **Out of scope, per ADR 0003.** Retail XVC/XVD key and licence acquisition,
 > and live Xbox Live sign-in, matchmaking and WinRT activation factories, are
