@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -23,16 +25,43 @@
 #include <winhttp.h>
 #endif
 
+namespace {
+
+// Defaults the GDK documents for a fresh call, and the floor it puts on the retry
+// delay ("the default and minimum delay is 2 seconds").
+constexpr uint32_t kDefaultTimeoutSeconds = 30;
+constexpr uint32_t kDefaultTimeoutWindowSeconds = 20;
+constexpr uint32_t kDefaultRetryDelaySeconds = 2;
+constexpr uint32_t kMinimumRetryDelaySeconds = 2;
+constexpr bool kDefaultRetryAllowed = true;
+constexpr uint32_t kDefaultRetryCacheId = 0;
+
+// The area HCHttpCallPerformAsync reports a traced call through.
+const HCTraceImplArea kHttpCallTraceArea{"libHttpClient", HCTraceLevel_Information};
+
+}  // namespace
+
 struct HC_CALL {
     std::string method = "GET";
     std::string url;
     std::unordered_map<std::string, std::string> req_headers;
+    // Insertion order, so HCHttpCallRequestGetHeaderAtIndex answers the same
+    // header twice in a row instead of walking a hash table.
+    std::vector<std::pair<std::string, std::string>> req_headers_ordered;
     std::vector<uint8_t> req_body;
-    uint32_t timeout_seconds = 30;
+    uint32_t timeout_seconds = kDefaultTimeoutSeconds;
+    uint32_t timeout_window_seconds = kDefaultTimeoutWindowSeconds;
+    uint32_t retry_delay_seconds = kDefaultRetryDelaySeconds;
+    uint32_t retry_cache_id = kDefaultRetryCacheId;
+    bool retry_allowed = kDefaultRetryAllowed;
+    bool trace_call = false;
+    // References held by HCHttpCallCreate and each HCHttpCallDuplicateHandle.
+    uint32_t refs = 1;
 
     uint32_t status_code = 0;
     SX_HRESULT network_error = SX_S_OK;
     uint32_t platform_error = 0;
+    std::string platform_error_message;
     std::vector<uint8_t> resp_body;
     std::string resp_string;
     std::unordered_map<std::string, std::string> resp_headers;
@@ -54,6 +83,52 @@ std::mutex g_mutex;
 bool g_initialized = false;
 std::unordered_map<HC_CALL*, std::unique_ptr<HC_CALL>> g_calls;
 std::vector<HttpMockRule> g_mocks;
+std::atomic<bool> g_etw_enabled{false};
+
+// Caller holds g_mutex. Returns the call object a handle names, or nullptr when
+// the handle was never created or has already been closed.
+HC_CALL* LookupCall(HCCallHandle call) {
+    auto it = g_calls.find(call);
+    return it == g_calls.end() ? nullptr : it->second.get();
+}
+
+void CleanupLibraryState() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_calls.clear();
+    g_initialized = false;
+}
+
+// Blackwall keeps one trace switch (BLACKWALL_TRACE, the same one the other shims
+// read) and reports it as a GDK trace level. Off means no message is built.
+HCTraceLevel CurrentTraceLevel() {
+    const char* val = std::getenv("BLACKWALL_TRACE");
+    const bool enabled = val && val[0] != '\0' && val[0] != '0';
+    return enabled ? HCTraceLevel_Verbose : HCTraceLevel_Off;
+}
+
+const char* TraceLevelName(HCTraceLevel level) {
+    switch (level) {
+        case HCTraceLevel_Error: return "error";
+        case HCTraceLevel_Warning: return "warning";
+        case HCTraceLevel_Important: return "important";
+        case HCTraceLevel_Information: return "information";
+        case HCTraceLevel_Verbose: return "verbose";
+        case HCTraceLevel_Off:
+        default: return "off";
+    }
+}
+
+std::string PlatformErrorMessage(uint32_t code) {
+    char text[48]{};
+    std::snprintf(text, sizeof(text), "platform network error 0x%08X", code);
+    return std::string(text);
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK CleanupAsyncWork(XAsyncBlock* async_block) {
+    (void)async_block;
+    CleanupLibraryState();
+    return SX_S_OK;
+}
 
 bool IsHostSocketsEnabled() {
 #if defined(_WIN32)
@@ -277,9 +352,24 @@ SX_HRESULT HCInitialize(void* args) {
 }
 
 void HCCleanup(void) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_calls.clear();
-    g_initialized = false;
+    CleanupLibraryState();
+}
+
+SX_HRESULT HCCleanupAsync(XAsyncBlock* async) {
+    if (!async) return SX_E_INVALIDARG;
+    if (async->queue) {
+        // A guest that named a task queue gets the completion on it, through the
+        // runtime's own async machinery, so XAsyncGetStatus answers for the block.
+        const XGameResult hr = XAsyncRun(async, &CleanupAsyncWork);
+        if (hr >= 0) return hr;
+    }
+    // No queue (or the runtime refused one): reclaim here and complete the block
+    // inline, the way HCHttpCallPerformAsync completes its own.
+    CleanupLibraryState();
+    if (async->callback) {
+        async->callback(async);
+    }
+    return SX_S_OK;
 }
 
 uint32_t HCIsInitialized(void) {
@@ -307,13 +397,37 @@ SX_HRESULT HCHttpCallCreate(HCCallHandle* call) {
 SX_HRESULT HCHttpCallCloseHandle(HCCallHandle call) {
     if (!call) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    return g_calls.erase(call) > 0 ? SX_S_OK : SX_E_INVALIDARG;
+    HC_CALL* state = LookupCall(call);
+    if (!state) return SX_E_INVALIDARG;
+    if (state->refs > 1) {
+        --state->refs;
+        return SX_S_OK;
+    }
+    g_calls.erase(call);
+    return SX_S_OK;
+}
+
+HCCallHandle HCHttpCallDuplicateHandle(HCCallHandle call) {
+    if (!call) return nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    HC_CALL* state = LookupCall(call);
+    if (!state) return nullptr;
+    ++state->refs;
+    return call;
+}
+
+SX_HRESULT HCHttpCallSetTracing(HCCallHandle call, bool trace_call) {
+    if (!call) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    call->trace_call = trace_call;
+    return SX_S_OK;
 }
 
 SX_HRESULT HCHttpCallRequestSetUrl(HCCallHandle call, const char* method, const char* url) {
     if (!call || !method || !url) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     call->method = method;
     call->url = url;
     return SX_S_OK;
@@ -327,8 +441,63 @@ SX_HRESULT HCHttpCallRequestSetHeader(
     (void)allow_tracing;
     if (!call || !header_name || !header_value) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     call->req_headers[header_name] = header_value;
+    // Keep the enumeration order the order the title set them in, and keep the
+    // last value a repeated name was set to.
+    bool replaced = false;
+    for (auto& header : call->req_headers_ordered) {
+        if (header.first == header_name) {
+            header.second = header_value;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        call->req_headers_ordered.emplace_back(header_name, header_value);
+    }
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestGetUrl(
+    HCCallHandle call,
+    const char** method,
+    const char** url) {
+    if (!call || !method || !url) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    *method = call->method.c_str();
+    *url = call->url.c_str();
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallGetRequestUrl(HCCallHandle call, const char** url) {
+    if (!call || !url) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    *url = call->url.c_str();
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestGetNumHeaders(HCCallHandle call, uint32_t* num_headers) {
+    if (!call || !num_headers) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    *num_headers = static_cast<uint32_t>(call->req_headers_ordered.size());
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestGetHeaderAtIndex(
+    HCCallHandle call,
+    uint32_t header_index,
+    const char** header_name,
+    const char** header_value) {
+    if (!call || !header_name || !header_value) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    if (header_index >= call->req_headers_ordered.size()) return SX_E_INVALIDARG;
+    *header_name = call->req_headers_ordered[header_index].first.c_str();
+    *header_value = call->req_headers_ordered[header_index].second.c_str();
     return SX_S_OK;
 }
 
@@ -338,16 +507,125 @@ SX_HRESULT HCHttpCallRequestSetRequestBodyBytes(
     uint32_t request_body_size) {
     if (!call || (!request_body_bytes && request_body_size > 0)) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     call->req_body.assign(request_body_bytes, request_body_bytes + request_body_size);
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestSetRequestBodyString(
+    HCCallHandle call,
+    const char* request_body_string) {
+    if (!call || !request_body_string) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(request_body_string);
+    call->req_body.assign(bytes, bytes + std::strlen(request_body_string));
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestGetRequestBodyBytes(
+    HCCallHandle call,
+    const uint8_t** request_body_bytes,
+    uint32_t* request_body_size) {
+    if (!call || !request_body_bytes || !request_body_size) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    *request_body_bytes = call->req_body.empty() ? nullptr : call->req_body.data();
+    *request_body_size = static_cast<uint32_t>(call->req_body.size());
     return SX_S_OK;
 }
 
 SX_HRESULT HCHttpCallRequestSetTimeout(HCCallHandle call, uint32_t timeout_in_seconds) {
     if (!call) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     call->timeout_seconds = timeout_in_seconds;
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestGetTimeout(HCCallHandle call, uint32_t* timeout_in_seconds) {
+    if (!timeout_in_seconds) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    HC_CALL* state = call ? LookupCall(call) : nullptr;
+    if (call && !state) return SX_E_INVALIDARG;
+    *timeout_in_seconds = state ? state->timeout_seconds : kDefaultTimeoutSeconds;
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestGetRetryAllowed(HCCallHandle call, bool* retry_allowed) {
+    if (!retry_allowed) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    HC_CALL* state = call ? LookupCall(call) : nullptr;
+    if (call && !state) return SX_E_INVALIDARG;
+    *retry_allowed = state ? state->retry_allowed : kDefaultRetryAllowed;
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestSetRetryAllowed(HCCallHandle call, bool retry_allowed) {
+    if (!call) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    call->retry_allowed = retry_allowed;
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestGetRetryDelay(
+    HCCallHandle call,
+    uint32_t* retry_delay_in_seconds) {
+    if (!retry_delay_in_seconds) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    HC_CALL* state = call ? LookupCall(call) : nullptr;
+    if (call && !state) return SX_E_INVALIDARG;
+    *retry_delay_in_seconds = state ? state->retry_delay_seconds : kDefaultRetryDelaySeconds;
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestSetRetryDelay(
+    HCCallHandle call,
+    uint32_t retry_delay_in_seconds) {
+    if (!call) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    call->retry_delay_seconds = std::max(retry_delay_in_seconds, kMinimumRetryDelaySeconds);
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestGetRetryCacheId(HCCallHandle call, uint32_t* retry_cache_id) {
+    if (!retry_cache_id) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    HC_CALL* state = call ? LookupCall(call) : nullptr;
+    if (call && !state) return SX_E_INVALIDARG;
+    *retry_cache_id = state ? state->retry_cache_id : kDefaultRetryCacheId;
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestSetRetryCacheId(HCCallHandle call, uint32_t retry_cache_id) {
+    if (!call) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    call->retry_cache_id = retry_cache_id;
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestGetTimeoutWindow(
+    HCCallHandle call,
+    uint32_t* timeout_window_in_seconds) {
+    if (!timeout_window_in_seconds) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    HC_CALL* state = call ? LookupCall(call) : nullptr;
+    if (call && !state) return SX_E_INVALIDARG;
+    *timeout_window_in_seconds =
+        state ? state->timeout_window_seconds : kDefaultTimeoutWindowSeconds;
+    return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallRequestSetTimeoutWindow(
+    HCCallHandle call,
+    uint32_t timeout_window_in_seconds) {
+    if (!call) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    call->timeout_window_seconds = timeout_window_in_seconds;
     return SX_S_OK;
 }
 
@@ -355,7 +633,7 @@ SX_HRESULT HCHttpCallPerformAsync(HCCallHandle call, XAsyncBlock* async_block) {
     if (!call) return SX_E_INVALIDARG;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+        if (!LookupCall(call)) return SX_E_INVALIDARG;
 
         bool matched = false;
         for (const auto& rule : g_mocks) {
@@ -396,6 +674,13 @@ SX_HRESULT HCHttpCallPerformAsync(HCCallHandle call, XAsyncBlock* async_block) {
                 };
             }
         }
+
+        // HCHttpCallSetTracing asks for this call's own line in the trace log, and
+        // the level filter still decides whether it is written.
+        if (call->trace_call) {
+            HCTraceImplMessage(&kHttpCallTraceArea, HCTraceLevel_Information, "%s %s -> %u",
+                               call->method.c_str(), call->url.c_str(), call->status_code);
+        }
     }
 
     if (async_block) {
@@ -409,7 +694,7 @@ SX_HRESULT HCHttpCallPerformAsync(HCCallHandle call, XAsyncBlock* async_block) {
 SX_HRESULT HCHttpCallCancelAsync(HCCallHandle call) {
     if (!call) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     call->cancelled.store(true);
     return SX_S_OK;
 }
@@ -417,7 +702,7 @@ SX_HRESULT HCHttpCallCancelAsync(HCCallHandle call) {
 SX_HRESULT HCHttpCallResponseGetStatusCode(HCCallHandle call, uint32_t* status_code) {
     if (!call || !status_code) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     *status_code = call->status_code;
     return SX_S_OK;
 }
@@ -428,7 +713,7 @@ SX_HRESULT HCHttpCallResponseGetNetworkErrorCode(
     uint32_t* platform_network_error_code) {
     if (!call || !network_error_code) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     *network_error_code = call->network_error;
     if (platform_network_error_code) {
         *platform_network_error_code = call->platform_error;
@@ -439,7 +724,7 @@ SX_HRESULT HCHttpCallResponseGetNetworkErrorCode(
 SX_HRESULT HCHttpCallResponseGetResponseString(HCCallHandle call, const char** response_string) {
     if (!call || !response_string) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     *response_string = call->resp_string.c_str();
     return SX_S_OK;
 }
@@ -447,7 +732,7 @@ SX_HRESULT HCHttpCallResponseGetResponseString(HCCallHandle call, const char** r
 SX_HRESULT HCHttpCallResponseGetResponseBodyBytesSize(HCCallHandle call, size_t* buffer_size) {
     if (!call || !buffer_size) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     *buffer_size = call->resp_body.size();
     return SX_S_OK;
 }
@@ -459,7 +744,7 @@ SX_HRESULT HCHttpCallResponseGetResponseBodyBytes(
     size_t* buffer_used) {
     if (!call || (!buffer && buffer_size > 0)) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     const size_t n = std::min(buffer_size, call->resp_body.size());
     if (n > 0) {
         std::memcpy(buffer, call->resp_body.data(), n);
@@ -476,7 +761,7 @@ SX_HRESULT HCHttpCallResponseGetHeader(
     const char** header_value) {
     if (!call || !header_name || !header_value) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     auto it = call->resp_headers.find(header_name);
     *header_value = (it != call->resp_headers.end()) ? it->second.c_str() : nullptr;
     return SX_S_OK;
@@ -485,7 +770,7 @@ SX_HRESULT HCHttpCallResponseGetHeader(
 SX_HRESULT HCHttpCallResponseGetNumHeaders(HCCallHandle call, uint32_t* num_headers) {
     if (!call || !num_headers) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     if (call->resp_headers_ordered.empty() && !call->resp_headers.empty()) {
         for (const auto& kv : call->resp_headers) {
             call->resp_headers_ordered.push_back(kv);
@@ -502,7 +787,7 @@ SX_HRESULT HCHttpCallResponseGetHeaderAtIndex(
     const char** header_value) {
     if (!call || !header_name || !header_value) return SX_E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_calls.find(call) == g_calls.end()) return SX_E_INVALIDARG;
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
     if (call->resp_headers_ordered.empty() && !call->resp_headers.empty()) {
         for (const auto& kv : call->resp_headers) {
             call->resp_headers_ordered.push_back(kv);
@@ -512,6 +797,76 @@ SX_HRESULT HCHttpCallResponseGetHeaderAtIndex(
     *header_name = call->resp_headers_ordered[header_index].first.c_str();
     *header_value = call->resp_headers_ordered[header_index].second.c_str();
     return SX_S_OK;
+}
+
+SX_HRESULT HCHttpCallResponseGetPlatformNetworkErrorMessage(
+    HCCallHandle call,
+    const char** platform_network_error_message) {
+    if (!call || !platform_network_error_message) return SX_E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!LookupCall(call)) return SX_E_INVALIDARG;
+    // A call that failed at the HTTP layer has no platform error to describe.
+    if (call->platform_error == 0) {
+        *platform_network_error_message = nullptr;
+        return SX_S_OK;
+    }
+    call->platform_error_message = PlatformErrorMessage(call->platform_error);
+    *platform_network_error_message = call->platform_error_message.c_str();
+    return SX_S_OK;
+}
+
+SX_HRESULT HCSettingsGetTraceLevel(HCTraceLevel* trace_level) {
+    if (!trace_level) return SX_E_INVALIDARG;
+    *trace_level = CurrentTraceLevel();
+    return SX_S_OK;
+}
+
+void HCTraceImplMessage(const HCTraceImplArea* area, HCTraceLevel level, const char* format, ...) {
+    if (!area || !format) return;
+    // The GDK drops a message above the area's own verbosity, and above the
+    // library's trace level before it does any formatting at all.
+    if (static_cast<int>(level) > static_cast<int>(area->Verbosity)) return;
+    if (static_cast<int>(level) > static_cast<int>(CurrentTraceLevel())) return;
+
+    va_list args;
+    va_start(args, format);
+    char stack_text[512]{};
+    const int written = std::vsnprintf(stack_text, sizeof(stack_text), format, args);
+    va_end(args);
+    if (written < 0) return;
+
+    std::string message;
+    if (static_cast<size_t>(written) < sizeof(stack_text)) {
+        message.assign(stack_text, static_cast<size_t>(written));
+    } else {
+        // A message longer than the stack buffer, which the GDK's own tests cover
+        // with an 8 KiB one: format again into exactly the size it needs.
+        message.resize(static_cast<size_t>(written) + 1u);
+        va_start(args, format);
+        std::vsnprintf(message.data(), message.size(), format, args);
+        va_end(args);
+        message.resize(static_cast<size_t>(written));
+    }
+
+    std::string line = "[Blackwall][libHttpClient] ";
+    line.append(area->Name ? area->Name : "(unnamed area)");
+    line.push_back(' ');
+    line.append(TraceLevelName(level));
+    line.append(": ");
+    line.append(message);
+    line.push_back('\n');
+    std::fputs(line.c_str(), stderr);
+#if defined(_WIN32)
+    // There is no libHttpClient ETW provider on this host, so a guest that asked
+    // for ETW output gets the same line on the debugger's stream instead.
+    if (g_etw_enabled.load()) {
+        OutputDebugStringA(line.c_str());
+    }
+#endif
+}
+
+void HCTraceSetEtwEnabled(bool enabled) {
+    g_etw_enabled.store(enabled);
 }
 
 SX_HRESULT HCHttpCallRegisterMock(

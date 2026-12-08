@@ -160,6 +160,14 @@ on the fault path beyond the report itself.
 | [#131](https://github.com/Blackwall-xs/blackwall-core/issues/131) | The 22 `libHttpClient.GDK` imports that answer from the stub thunk |
 | [#132](https://github.com/Blackwall-xs/blackwall-core/issues/132) | The 16 `Bink2Scarlett` imports that answer from the stub thunk |
 
+The `libHttpClient.GDK` half of the table is implemented (issue #131). The shim
+now exports all 22 names, each of them answers from the call object instead of
+returning zero, and import routing on a synthetic guest that imports the same
+group reports them as `replacement` with `logged_stub=0`. The figures in §1–§4
+are left as the N11 run measured them: the title itself has not been re-run
+against the new exports, so this document's `38` stubs and the §2 sentence about
+the HTTP exports are the pre-fix state, and a re-run should find 16.
+
 ## 8. Next steps, in the order they unblock things
 
 1. **Name the trap.** Instrument the in-process start-up so the last file opened,
