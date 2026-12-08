@@ -752,6 +752,22 @@ bool DescribeModule(const void* address, ModuleDescription* out) {
     return true;
 }
 
+size_t RegisteredModuleCount() {
+    std::lock_guard<std::mutex> lock(g_modules_mutex);
+    return g_modules.size();
+}
+
+size_t ActiveTlsSlotCount() {
+    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    size_t count = 0;
+    for (const auto& slot : g_tls_slots) {
+        if (slot.used) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol) {
     // The guest API emulation (the virtual drives, the offline network, the
     // console's identity in the registry and the GUID calls).
@@ -905,6 +921,8 @@ void* FindModuleBase(const void*) { return nullptr; }
 bool DescribeModule(const void*, ModuleDescription*) { return false; }
 void* LookupImportOverride(const std::string&, const std::string&) { return nullptr; }
 void PatchHostModuleForGuests(void*) {}
+size_t RegisteredModuleCount() { return 0; }
+size_t ActiveTlsSlotCount() { return 0; }
 
 #endif
 
