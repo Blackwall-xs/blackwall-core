@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -15,6 +16,15 @@
 #include <vector>
 
 namespace {
+
+// Async decode threads are process-wide in the Bink 2 API (none of the three
+// pool entry points names a stream), so the pool bookkeeping lives here rather
+// than in a stream. Eight is the widest pool a caller may ask for; a wider index
+// is refused instead of growing a table.
+constexpr uint32_t kMaxAsyncThreads = 8u;
+// The frame buffer ring the title registers: frame `n` decodes into set
+// `n % BINKFRAMEBUFFER_SETS`.
+constexpr uint32_t kFrameBufferSets = BINKFRAMEBUFFER_SETS;
 
 struct BinkStreamState {
     BINK pub{};
@@ -28,12 +38,43 @@ struct BinkStreamState {
     std::vector<uint32_t> frame_offsets;  // Bit 0 = keyframe, bits [31:1] << 1 = byte offset
     bool has_file_frames = false;
     bool loop_enabled = false;
+
+    // The frame buffers the title registered with BinkRegisterFrameBuffers.
+    BINKFRAMEBUFFERS* frame_buffers = nullptr;
+    // Planes this shim allocated because the title left them null, with the
+    // free that matches the allocator that produced each one (null for the
+    // runner's own), so no caller pointer ever reaches std::free.
+    struct OwnedPlane {
+        void* ptr;
+        BINKFREE free_fn;
+    };
+    std::vector<OwnedPlane> owned_planes;
+
+    // Async chain bookkeeping. The decode completes inside the call that asks
+    // for it, so `frames_in_flight` only ever records a wait that was refused
+    // for want of a completed frame.
+    uint32_t async_frames_completed = 0;
+    uint32_t async_frames_in_flight = 0;
+    bool async_wait_expired = false;
 };
 
 std::mutex g_mutex;
 uint64_t g_next_id = 1;
 std::unordered_map<uint64_t, std::unique_ptr<BinkStreamState>> g_streams;
 std::string g_last_error;
+
+// Recorded caller hooks. A null entry means the runner's own default is used.
+BINKMALLOC g_caller_malloc = nullptr;
+BINKFREE g_caller_free = nullptr;
+BINKOSFILEOPEN g_file_open = nullptr;
+BINKOSFILEREAD g_file_read = nullptr;
+BINKOSFILECLOSE g_file_close = nullptr;
+void* g_sound_system_open = nullptr;
+uint64_t g_sound_system_param = 0;
+
+// The process-wide async pool mask the title starts and stops.
+uint32_t g_async_threads_running = 0;
+uint32_t g_async_threads_stopping = 0;
 
 uint32_t ReadLe32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) |
@@ -536,6 +577,61 @@ enum class FrameResult {
     kCorrupt,     // the frame exists but could not be decoded
 };
 
+// The bytes of one stream, read either through the file callbacks the caller
+// recorded with BinkSetOSFileCallbacks or through the runner's own file I/O.
+// Every read names an absolute offset, so no read depends on where the previous
+// one stopped. The container header is still parsed by BinkOpen itself: only the
+// decode path goes through here.
+class FrameSource {
+public:
+    explicit FrameSource(const BinkStreamState& s) {
+        if (g_file_open && g_file_read && g_file_close) {
+            handle_ = g_file_open(s.path.c_str(), s.pub.OpenFlags);
+            if (handle_) {
+                use_callbacks_ = true;
+                return;
+            }
+        }
+        file_.open(s.path, std::ios::binary);
+    }
+
+    ~FrameSource() {
+        if (use_callbacks_ && handle_) {
+            g_file_close(handle_);
+        }
+    }
+
+    FrameSource(const FrameSource&) = delete;
+    FrameSource& operator=(const FrameSource&) = delete;
+
+    bool ok() const { return use_callbacks_ || file_.is_open(); }
+
+    // Returns the bytes read, which is short when the file ends early or the
+    // callback reports less than was asked for.
+    size_t ReadAt(uint64_t offset, void* dest, size_t size) {
+        if (size == 0) return 0;
+        // A single frame range is bounded far below this, so the clamp only
+        // keeps a 32-bit callback contract from being fed a wrapped length.
+        const size_t capped = std::min<size_t>(size, 0xFFFFFF00u);
+        if (use_callbacks_) {
+            const uint32_t got = g_file_read(handle_, static_cast<int64_t>(offset), dest,
+                                            static_cast<uint32_t>(capped));
+            return std::min<size_t>(static_cast<size_t>(got), capped);
+        }
+        if (!file_.is_open()) return 0;
+        file_.clear();
+        file_.seekg(static_cast<std::streamoff>(offset));
+        file_.read(static_cast<char*>(dest), static_cast<std::streamsize>(capped));
+        const std::streamsize got = file_.gcount();
+        return got > 0 ? static_cast<size_t>(got) : 0u;
+    }
+
+private:
+    std::ifstream file_;
+    void* handle_ = nullptr;
+    bool use_callbacks_ = false;
+};
+
 FrameResult TryDecodeFileFrame(BinkStreamState& s) {
     if (!s.has_file_frames || s.pub.FrameNum == 0 || s.pub.FrameNum > s.frame_offsets.size()) {
         return FrameResult::kNoFileData;
@@ -569,12 +665,10 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
         return FrameResult::kCorrupt;
     }
 
-    std::ifstream file(s.path, std::ios::binary);
-    if (!file.is_open()) return FrameResult::kNoFileData;
-    file.seekg(static_cast<std::streamoff>(raw_off));
+    FrameSource file(s);
+    if (!file.ok()) return FrameResult::kNoFileData;
     uint8_t tag[4] = {};
-    file.read(reinterpret_cast<char*>(tag), 4);
-    if (file.gcount() != 4) {
+    if (file.ReadAt(raw_off, tag, sizeof(tag)) != sizeof(tag)) {
         s.pub.ReadError = 1u;
         g_last_error = "Bink 2 frame payload is truncated";
         return FrameResult::kCorrupt;
@@ -608,9 +702,8 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
         // `frame_bytes >= kBinkFrameTagBytes` was established above, so the
         // body length can never wrap. Only the bytes actually read are kept.
         const size_t body_bytes = payload_size - kBinkFrameTagBytes;
-        file.read(reinterpret_cast<char*>(payload.data() + kBinkFrameTagBytes),
-                  static_cast<std::streamsize>(body_bytes));
-        const size_t read_bytes = static_cast<size_t>(file.gcount());
+        const size_t read_bytes = file.ReadAt(raw_off + kBinkFrameTagBytes,
+                                              payload.data() + kBinkFrameTagBytes, body_bytes);
         if (read_bytes != body_bytes) {
             payload.resize(kBinkFrameTagBytes + read_bytes);
         }
@@ -625,15 +718,17 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
 
     if (std::memcmp(tag, "Y420", 4) == 0) {
         std::vector<uint8_t> buf(y_bytes + 2u * c_bytes);
-        file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-        if (static_cast<size_t>(file.gcount()) != buf.size()) return FrameResult::kNoFileData;
+        if (file.ReadAt(raw_off + kBinkFrameTagBytes, buf.data(), buf.size()) != buf.size()) {
+            return FrameResult::kNoFileData;
+        }
         DecodeYCbCr420ToRgba(buf.data(), buf.data() + y_bytes, buf.data() + y_bytes + c_bytes, w, h, s.frame_rgba);
         return FrameResult::kDecoded;
     }
     if (std::memcmp(tag, "Y42A", 4) == 0) {
         std::vector<uint8_t> buf(2u * y_bytes + 2u * c_bytes);
-        file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-        if (static_cast<size_t>(file.gcount()) != buf.size()) return FrameResult::kNoFileData;
+        if (file.ReadAt(raw_off + kBinkFrameTagBytes, buf.data(), buf.size()) != buf.size()) {
+            return FrameResult::kNoFileData;
+        }
         DecodeYCbCr420ToRgba(buf.data(), buf.data() + y_bytes, buf.data() + y_bytes + c_bytes, w, h, s.frame_rgba);
         const uint8_t* alpha = buf.data() + y_bytes + 2u * c_bytes;
         for (size_t i = 0; i < y_bytes; ++i) {
@@ -643,13 +738,15 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
     }
     if (std::memcmp(tag, "YRLE", 4) == 0) {
         uint8_t sz_buf[4] = {};
-        file.read(reinterpret_cast<char*>(sz_buf), 4);
-        if (file.gcount() != 4) return FrameResult::kNoFileData;
+        if (file.ReadAt(raw_off + kBinkFrameTagBytes, sz_buf, sizeof(sz_buf)) != sizeof(sz_buf)) {
+            return FrameResult::kNoFileData;
+        }
         const uint32_t payload_sz = ReadLe32(sz_buf);
         if (payload_sz == 0 || payload_sz > 16u * 1024u * 1024u) return FrameResult::kNoFileData;
         std::vector<uint8_t> comp(payload_sz);
-        file.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(payload_sz));
-        if (static_cast<size_t>(file.gcount()) != payload_sz) return FrameResult::kNoFileData;
+        if (file.ReadAt(raw_off + kBinkFrameTagBytes + 4u, comp.data(), comp.size()) != comp.size()) {
+            return FrameResult::kNoFileData;
+        }
         const size_t need = y_bytes + 2u * c_bytes;
         std::vector<uint8_t> raw;
         raw.reserve(need);
@@ -673,9 +770,10 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
     if (std::memcmp(tag, "RGBA", 4) == 0) {
         const size_t rgba_bytes = static_cast<size_t>(w) * h * 4ull;
         s.frame_rgba.resize(rgba_bytes);
-        file.read(reinterpret_cast<char*>(s.frame_rgba.data()), static_cast<std::streamsize>(rgba_bytes));
-        return static_cast<size_t>(file.gcount()) == rgba_bytes ? FrameResult::kDecoded
-                                                                : FrameResult::kNoFileData;
+        return file.ReadAt(raw_off + kBinkFrameTagBytes, s.frame_rgba.data(), rgba_bytes) ==
+                       rgba_bytes
+                   ? FrameResult::kDecoded
+                   : FrameResult::kNoFileData;
     }
     return FrameResult::kNoFileData;
 }
@@ -694,6 +792,144 @@ void SynthesizeFrame(BinkStreamState& s) {
             s.frame_rgba[idx + 3] = 255u;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Registered frame buffers and the async chain
+// ---------------------------------------------------------------------------
+
+// Releases every plane this shim allocated for a stream. A plane is freed with
+// the allocator that produced it, so a caller that changes its allocator
+// between two registrations cannot have its own memory handed to std::free.
+void FreeOwnedPlanes(BinkStreamState& s) {
+    for (const auto& owned : s.owned_planes) {
+        if (!owned.ptr) continue;
+        if (owned.free_fn) {
+            owned.free_fn(owned.ptr);
+        } else {
+            std::free(owned.ptr);
+        }
+    }
+    s.owned_planes.clear();
+}
+
+uint32_t FrameBufferSetCount(const BinkStreamState& s) {
+    if (!s.frame_buffers) return 0u;
+    const int32_t declared = s.frame_buffers->total_frames;
+    if (declared < 1) return 1u;
+    return static_cast<uint32_t>(
+        std::min<int32_t>(declared, static_cast<int32_t>(kFrameBufferSets)));
+}
+
+// BT.601 limited range, in integer arithmetic so a plane write cannot depend on
+// the host's floating point rounding mode. Every result is clamped to a byte.
+uint8_t LumaOf(const uint8_t* rgba) {
+    const int32_t y = (77 * rgba[0] + 150 * rgba[1] + 29 * rgba[2] + 128) >> 8;
+    return static_cast<uint8_t>(std::clamp(y, 0, 255));
+}
+
+uint8_t ChromaRedOf(const uint8_t* rgba) {
+    const int32_t cr = 128 + ((128 * rgba[0] - 107 * rgba[1] - 21 * rgba[2] + 128) >> 8);
+    return static_cast<uint8_t>(std::clamp(cr, 0, 255));
+}
+
+uint8_t ChromaBlueOf(const uint8_t* rgba) {
+    const int32_t cb = 128 + ((-43 * rgba[0] - 85 * rgba[1] + 128 * rgba[2] + 128) >> 8);
+    return static_cast<uint8_t>(std::clamp(cb, 0, 255));
+}
+
+// Copies the decoded picture into the plane ring the title registered: full
+// size luma and alpha, half size chroma, each row written at the pitch the
+// title set. Frame `n` lands in set `n % total_frames`, and a plane the title
+// left without a buffer is skipped rather than invented.
+void WriteFramePlanes(BinkStreamState& s) {
+    const uint32_t sets = FrameBufferSetCount(s);
+    if (sets == 0u) return;
+    const uint32_t w = s.pub.Width;
+    const uint32_t h = s.pub.Height;
+    if (w == 0u || h == 0u) return;
+    if (s.frame_rgba.size() < static_cast<size_t>(w) * h * 4ull) return;
+
+    BINKFRAMEPLANESET& set = s.frame_buffers->frames[s.pub.FrameNum % sets];
+    const uint32_t cw = (w + 1u) / 2u;
+    const uint32_t ch = (h + 1u) / 2u;
+
+    const auto plane_row = [](BINKPLANE& plane, uint32_t row) -> uint8_t* {
+        return static_cast<uint8_t*>(plane.buffer) + static_cast<size_t>(row) * plane.buffer_pitch;
+    };
+    const auto sample = [&](uint32_t x, uint32_t y) -> const uint8_t* {
+        return s.frame_rgba.data() + (static_cast<size_t>(y) * w + x) * 4ull;
+    };
+
+    BINKPLANE& luma = set.planes[BINKPLANE_Y];
+    if (luma.buffer && luma.buffer_pitch >= w) {
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t* row = plane_row(luma, y);
+            for (uint32_t x = 0; x < w; ++x) row[x] = LumaOf(sample(x, y));
+        }
+    }
+    BINKPLANE& chroma_red = set.planes[BINKPLANE_CR];
+    if (chroma_red.buffer && chroma_red.buffer_pitch >= cw) {
+        for (uint32_t y = 0; y < ch; ++y) {
+            uint8_t* row = plane_row(chroma_red, y);
+            for (uint32_t x = 0; x < cw; ++x) {
+                row[x] = ChromaRedOf(sample(std::min(x * 2u, w - 1u), std::min(y * 2u, h - 1u)));
+            }
+        }
+    }
+    BINKPLANE& chroma_blue = set.planes[BINKPLANE_CB];
+    if (chroma_blue.buffer && chroma_blue.buffer_pitch >= cw) {
+        for (uint32_t y = 0; y < ch; ++y) {
+            uint8_t* row = plane_row(chroma_blue, y);
+            for (uint32_t x = 0; x < cw; ++x) {
+                row[x] = ChromaBlueOf(sample(std::min(x * 2u, w - 1u), std::min(y * 2u, h - 1u)));
+            }
+        }
+    }
+    BINKPLANE& alpha = set.planes[BINKPLANE_A];
+    if (alpha.buffer && alpha.buffer_pitch >= w) {
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t* row = plane_row(alpha, y);
+            for (uint32_t x = 0; x < w; ++x) row[x] = sample(x, y)[3];
+        }
+    }
+}
+
+// Decodes the stream's current frame into the RGBA picture and, when the title
+// registered frame buffers, into its planes. Returns false when the frame is
+// present but undecodable, so the caller keeps the previous picture and reports
+// the failure instead of inventing one.
+bool DecodeCurrentFrame(BinkStreamState& s) {
+    switch (TryDecodeFileFrame(s)) {
+        case FrameResult::kDecoded:
+            s.pub.ReadError = 0u;
+            break;
+        case FrameResult::kCorrupt:
+            return false;
+        case FrameResult::kNoFileData:
+            SynthesizeFrame(s);
+            break;
+    }
+    s.pub.LastFrameNum = s.pub.FrameNum;
+    ++s.played_frames;
+    WriteFramePlanes(s);
+    return true;
+}
+
+// The newest keyframe at or before `frame`, read from the container's offset
+// table whose low bit marks a keyframe. Frame 1 is always a keyframe, which is
+// also the answer for a stream with no table.
+uint32_t KeyFrameAtOrBefore(const BinkStreamState& s, uint32_t frame) {
+    if (s.frame_offsets.empty()) return 1u;
+    const uint32_t total = static_cast<uint32_t>(s.frame_offsets.size());
+    const uint32_t wanted = frame == 0u ? s.pub.FrameNum : frame;
+    const uint32_t start = std::clamp<uint32_t>(wanted, 1u, total);
+    for (int64_t f = static_cast<int64_t>(start); f >= 1; --f) {
+        if ((s.frame_offsets[static_cast<size_t>(f - 1)] & 1u) != 0u) {
+            return static_cast<uint32_t>(f);
+        }
+    }
+    return 1u;
 }
 
 }  // namespace
@@ -755,7 +991,8 @@ BINK* BinkOpen(const char* name, uint32_t flags) {
                     state->pub.FrameRateDiv = fps_div;
                 }
                 state->video_flags = video_flags;
-                state->loop_enabled = (flags & BINKLOOP) != 0u;
+                state->loop_enabled =
+                    (flags & (BINKLOOP | BINKWILLLOOP)) != 0u;
                 // Parse the frame offset table: Frames + 1 entries, low bit =
                 // keyframe. It only survives if it fits inside the file.
                 const uint64_t table_bytes = (static_cast<uint64_t>(state->pub.Frames) + 1ull) * sizeof(uint32_t);
@@ -788,7 +1025,10 @@ BINK* BinkOpen(const char* name, uint32_t flags) {
 void BinkClose(BINK* bnk) {
     if (!bnk) return;
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_streams.erase(bnk->InternalId);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return;
+    FreeOwnedPlanes(*it->second);
+    g_streams.erase(it);
 }
 
 int32_t BinkDoFrame(BINK* bnk) {
@@ -799,22 +1039,9 @@ int32_t BinkDoFrame(BINK* bnk) {
     auto& s = *it->second;
     if (s.pub.Paused) return 0;
 
-    switch (TryDecodeFileFrame(s)) {
-        case FrameResult::kDecoded:
-            s.pub.ReadError = 0u;
-            break;
-        case FrameResult::kCorrupt:
-            // The frame is present but undecodable. Keep the previous picture
-            // and report the failure instead of inventing one.
-            return -1;
-        case FrameResult::kNoFileData:
-            SynthesizeFrame(s);
-            break;
-    }
-
-    s.pub.LastFrameNum = s.pub.FrameNum;
-    ++s.played_frames;
-    return 0;  // 0 = frame decoded (no skip)
+    // A frame that is present but undecodable keeps the previous picture and
+    // reports the failure instead of inventing one.
+    return DecodeCurrentFrame(s) ? 0 : -1;  // 0 = frame decoded (no skip)
 }
 
 void BinkNextFrame(BINK* bnk) {
@@ -905,6 +1132,7 @@ void BinkGoto(BINK* bnk, uint32_t frame, int32_t flags) {
     if (TryDecodeFileFrame(s) != FrameResult::kDecoded) {
         SynthesizeFrame(s);
     }
+    WriteFramePlanes(s);
 }
 
 void BinkSetSoundOnOff(BINK* bnk, int32_t onoff) {
@@ -968,6 +1196,344 @@ int32_t BinkIsLooping(BINK* bnk) {
 const char* BinkGetError(void) {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_last_error.c_str();
+}
+
+// ---------------------------------------------------------------------------
+// The Scarlett bring-up exports
+// ---------------------------------------------------------------------------
+
+BINK* BinkOpenWithOptions(const char* name, uint32_t flags, const void* options) {
+    // `options` is a caller structure this shim does not read: the frame buffer
+    // and platform entry points below are where a title asks for the geometry it
+    // needs, so every movie the title plays opens with the same defaults.
+    (void)options;
+    return BinkOpen(name, flags);
+}
+
+void BinkSetMemory(BINKMALLOC malloc_fn, BINKFREE free_fn) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    // A caller allocator is only usable as a pair: one without the other would
+    // hand the matching free to the runner's allocator or the reverse.
+    if (malloc_fn && free_fn) {
+        g_caller_malloc = malloc_fn;
+        g_caller_free = free_fn;
+    } else {
+        g_caller_malloc = nullptr;
+        g_caller_free = nullptr;
+    }
+}
+
+void BinkSetOSFileCallbacks(
+    BINKOSFILEOPEN open_fn,
+    BINKOSFILEREAD read_fn,
+    BINKOSFILECLOSE close_fn,
+    void* seek_fn) {
+    (void)seek_fn;  // every read in this shim names its offset, so no seek hook
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (open_fn && read_fn && close_fn) {
+        g_file_open = open_fn;
+        g_file_read = read_fn;
+        g_file_close = close_fn;
+    } else {
+        g_file_open = nullptr;
+        g_file_read = nullptr;
+        g_file_close = nullptr;
+    }
+}
+
+uint64_t BinkSetSoundSystem(void* open_fn, uint64_t param) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    // The runner mixes no Bink audio of its own, so the answer is the sound
+    // system that was in force until this call: 0 the first time, which says
+    // there was none to restore.
+    const uint64_t previous =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_sound_system_open));
+    g_sound_system_open = open_fn;
+    g_sound_system_param = param;
+    return previous;
+}
+
+void BinkGetFrameBuffersInfo(BINK* bnk, BINKFRAMEBUFFERS* fbset) {
+    if (!fbset) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    // Only the five header words this shim understands and the three plane sets
+    // are written, exactly as the shipped library does: the sixth header word is
+    // left as the caller set it, because its meaning is not established here.
+    fbset->total_frames = static_cast<int32_t>(kFrameBufferSets);
+
+    uint32_t w = 0;
+    uint32_t h = 0;
+    auto it = bnk ? g_streams.find(bnk->InternalId) : g_streams.end();
+    if (it != g_streams.end()) {
+        w = it->second->pub.Width;
+        h = it->second->pub.Height;
+    }
+    fbset->ya_width = w;
+    fbset->ya_height = h;
+    fbset->crcb_width = (w + 1u) / 2u;
+    fbset->crcb_height = (h + 1u) / 2u;
+
+    // Every plane starts described but unallocated, which is what the shipped
+    // library reports: the caller fills the pointers, or leaves `allocate` set
+    // and lets BinkRegisterFrameBuffers do it.
+    for (auto& set : fbset->frames) {
+        for (auto& plane : set.planes) {
+            plane.buffer = nullptr;
+            plane.allocate = 1;
+            plane.buffer_pitch = 0u;
+        }
+    }
+}
+
+int32_t BinkRegisterFrameBuffers(BINK* bnk, BINKFRAMEBUFFERS* fbset) {
+    if (!bnk || !fbset) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return 0;
+    auto& s = *it->second;
+
+    const uint32_t w = s.pub.Width;
+    const uint32_t h = s.pub.Height;
+    if (w == 0u || h == 0u) return 0;
+
+    const int32_t declared = fbset->total_frames;
+    if (declared < 1 || static_cast<uint32_t>(declared) > kFrameBufferSets) {
+        g_last_error =
+            "BinkRegisterFrameBuffers: the frame buffer ring is not between 1 and "
+            "BINKFRAMEBUFFER_SETS frames";
+        return 0;
+    }
+
+    // A second registration replaces the first, so the planes this shim
+    // allocated for the earlier one are released here rather than leaked.
+    FreeOwnedPlanes(s);
+
+    const uint32_t cw = (w + 1u) / 2u;
+    const uint32_t ch = (h + 1u) / 2u;
+    const auto plane_bytes = [&](uint32_t plane_index, uint32_t& pitch) -> uint64_t {
+        switch (plane_index) {
+            case BINKPLANE_Y:
+            case BINKPLANE_A:
+                pitch = w;
+                return static_cast<uint64_t>(w) * h;
+            case BINKPLANE_CR:
+            case BINKPLANE_CB:
+                pitch = cw;
+                return static_cast<uint64_t>(cw) * ch;
+            default:
+                pitch = 0u;
+                return 0u;  // the H plane is not produced by this decoder
+        }
+    };
+
+    for (uint32_t set = 0; set < static_cast<uint32_t>(declared); ++set) {
+        for (uint32_t p = 0; p < BINKPLANE_COUNT; ++p) {
+            BINKPLANE& plane = fbset->frames[set].planes[p];
+            uint32_t pitch = 0u;
+            const uint64_t bytes = plane_bytes(p, pitch);
+            if (bytes == 0u) continue;
+            if (plane.buffer) {
+                // The title owns this plane; only its pitch is normalised when
+                // it left the stride unset.
+                if (plane.buffer_pitch == 0u) plane.buffer_pitch = pitch;
+                plane.allocate = 0;
+                continue;
+            }
+            if (plane.allocate == 0) continue;  // described but not to be filled
+
+            BINKFREE free_fn = nullptr;
+            void* memory = nullptr;
+            if (g_caller_malloc && g_caller_free) {
+                memory = g_caller_malloc(bytes);
+                free_fn = g_caller_free;
+            } else {
+                memory = std::malloc(static_cast<size_t>(bytes));
+            }
+            if (!memory) {
+                g_last_error = "BinkRegisterFrameBuffers: plane allocation failed";
+                FreeOwnedPlanes(s);
+                return 0;
+            }
+            std::memset(memory, 0, static_cast<size_t>(bytes));
+            plane.buffer = memory;
+            plane.buffer_pitch = pitch;
+            s.owned_planes.push_back(BinkStreamState::OwnedPlane{memory, free_fn});
+        }
+    }
+
+    s.frame_buffers = fbset;
+    g_last_error.clear();
+    return 1;
+}
+
+int32_t BinkGetPlatformInfo(BINK* bnk, BINKPLATFORMINFO* info) {
+    if (!info) return 0;
+    std::memset(info, 0, sizeof(*info));
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = bnk ? g_streams.find(bnk->InternalId) : g_streams.end();
+    if (it == g_streams.end()) return 0;
+    const auto& s = *it->second;
+
+    info->width = s.pub.Width;
+    info->height = s.pub.Height;
+    info->ya_pitch = s.pub.Width;
+    info->crcb_pitch = (s.pub.Width + 1u) / 2u;
+    info->frame_buffer_sets = FrameBufferSetCount(s);
+    info->plane_count = BINKPLANE_COUNT;
+    info->open_flags = s.pub.OpenFlags;
+
+    // The pool is process wide, so the count is the whole mask rather than this
+    // stream's share of it.
+    uint32_t running = 0;
+    for (uint32_t thread_num = 0; thread_num < kMaxAsyncThreads; ++thread_num) {
+        if ((g_async_threads_running & (1u << thread_num)) != 0u) ++running;
+    }
+    info->async_threads = running;
+
+    const uint32_t sets = FrameBufferSetCount(s);
+    if (sets > 0u && s.frame_buffers) {
+        const BINKPLANE& luma = s.frame_buffers->frames[0].planes[BINKPLANE_Y];
+        info->frame_buffer_address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(luma.buffer));
+        if (luma.buffer_pitch != 0u) info->ya_pitch = luma.buffer_pitch;
+        const BINKPLANE& chroma = s.frame_buffers->frames[0].planes[BINKPLANE_CR];
+        if (chroma.buffer_pitch != 0u) info->crcb_pitch = chroma.buffer_pitch;
+    }
+    return 1;
+}
+
+uint32_t BinkGetKeyFrame(BINK* bnk, uint32_t frame, int32_t flags) {
+    (void)flags;
+    if (!bnk) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return 0;
+    return KeyFrameAtOrBefore(*it->second, frame);
+}
+
+int32_t BinkSetWillLoop(BINK* bnk, int32_t will_loop) {
+    if (!bnk) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return 0;
+    auto& s = *it->second;
+    s.loop_enabled = will_loop != 0;
+    if (s.loop_enabled) {
+        s.pub.OpenFlags |= BINKWILLLOOP;
+    } else {
+        s.pub.OpenFlags &= ~static_cast<uint32_t>(BINKWILLLOOP);
+    }
+    return s.loop_enabled ? 1 : 0;
+}
+
+int32_t BinkShouldSkip(BINK* bnk) {
+    if (!bnk) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return 0;
+    const auto& s = *it->second;
+    // Skipping costs a picture the caller has already decoded, so it is only
+    // worth answering yes when the frame on screen is the only good one: the
+    // last wait went unanswered, or the last decode failed.
+    return (s.async_wait_expired || s.pub.ReadError != 0u) ? 1 : 0;
+}
+
+int32_t BinkDoFrameAsyncMulti(BINK* bnk, const uint32_t* frames, uint32_t num_frames) {
+    if (!bnk || !frames || num_frames == 0u) return -1;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return -1;
+    auto& s = *it->second;
+
+    // The decoder holds one picture at a time, so the frames are decoded in the
+    // order given and the last one is the picture the planes carry afterwards.
+    int32_t result = 0;
+    const uint32_t total = std::max(1u, s.pub.Frames);
+    for (uint32_t i = 0; i < num_frames; ++i) {
+        s.pub.FrameNum = std::clamp(frames[i], 1u, total);
+        if (!DecodeCurrentFrame(s)) {
+            result = -1;
+            continue;
+        }
+        ++s.async_frames_completed;
+    }
+    // Whatever the answer, nothing the caller asked for is still in flight.
+    s.async_frames_in_flight = 0;
+    s.async_wait_expired = false;
+    return result;
+}
+
+int32_t BinkDoFrameAsyncWait(BINK* bnk, int32_t max_wait_micros) {
+    (void)max_wait_micros;
+    if (!bnk) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return 0;
+    auto& s = *it->second;
+    // BinkDoFrameAsyncMulti finishes every frame before it returns, so the wait
+    // answers 1 (ready) at once whatever budget it was given.
+    s.async_wait_expired = s.async_frames_in_flight != 0u;
+    return s.async_wait_expired ? 0 : 1;
+}
+
+void BinkStartAsyncThread(uint32_t thread_num, void* param) {
+    (void)param;  // a worker's private parameter; no worker is created here
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (thread_num >= kMaxAsyncThreads) {
+        g_last_error = "BinkStartAsyncThread: thread index is out of range";
+        return;
+    }
+    g_async_threads_running |= (1u << thread_num);
+    g_async_threads_stopping &= ~(1u << thread_num);
+}
+
+void BinkRequestStopAsyncThreadsMulti(uint32_t thread_num, uint32_t thread_count) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (thread_num >= kMaxAsyncThreads) {
+        g_last_error = "BinkRequestStopAsyncThreadsMulti: thread index is out of range";
+        return;
+    }
+    const uint32_t count = std::clamp(thread_count, 1u, kMaxAsyncThreads - thread_num);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t bit = 1u << (thread_num + i);
+        // Only a thread that was started is asked to stop, so a request for an
+        // index the caller never started is not recorded as a running thread.
+        if ((g_async_threads_running & bit) != 0u) g_async_threads_stopping |= bit;
+    }
+}
+
+void BinkWaitStopAsyncThreadsMulti(uint32_t thread_num, uint32_t thread_count) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (thread_num >= kMaxAsyncThreads) {
+        g_last_error = "BinkWaitStopAsyncThreadsMulti: thread index is out of range";
+        return;
+    }
+    const uint32_t count = std::clamp(thread_count, 1u, kMaxAsyncThreads - thread_num);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t bit = 1u << (thread_num + i);
+        // The decode the pool would drive already completed inside the call that
+        // asked for it, so the join is immediate: the mask is cleared here.
+        g_async_threads_running &= ~bit;
+        g_async_threads_stopping &= ~bit;
+    }
+}
+
+void BinkFreeGlobals(void) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto& entry : g_streams) {
+        FreeOwnedPlanes(*entry.second);
+    }
+    g_streams.clear();
+    g_caller_malloc = nullptr;
+    g_caller_free = nullptr;
+    g_file_open = nullptr;
+    g_file_read = nullptr;
+    g_file_close = nullptr;
+    g_sound_system_open = nullptr;
+    g_sound_system_param = 0;
+    g_async_threads_running = 0u;
+    g_async_threads_stopping = 0u;
+    g_last_error.clear();
 }
 
 }  // extern "C"

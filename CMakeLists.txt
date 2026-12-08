@@ -252,6 +252,9 @@ if(WIN32)
     target_link_libraries(GameInput PRIVATE setupapi hid)
 endif()
 
+# The Bink 2 shim is warning-clean at /W4, so it opts in on its own instead of
+# pulling the rest of blackwall_core with it (see the warnings note above).
+blackwall_enable_warnings_for_source(src/shims/bink2_scarlett_shim.cpp)
 add_library(Bink2Scarlett SHARED src/shims/bink2_scarlett_shim.cpp)
 set_target_properties(Bink2Scarlett PROPERTIES PREFIX "" OUTPUT_NAME "Bink2Scarlett")
 target_link_libraries(Bink2Scarlett PRIVATE blackwall_core)
@@ -488,6 +491,27 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/iat_probe/MicrosoftGame.Config"
             "${CMAKE_BINARY_DIR}/packages/iat_probe/MicrosoftGame.Config"
+    )
+
+    # Synthetic Scarlett title for the Bink 2 imports (issue #132): its import
+    # table names the sixteen Bink2Scarlett entry points a real title imports.
+    # `test_bink2_bitstream` maps it in-process with import routing on, and
+    # `blackwall boot packages/bink_imports --in-process --import-routing
+    # --report report.json` records the same routes from the command line.
+    add_library(bink_imports SHARED tests/synthetic_games/bink_imports/main.cpp)
+    target_link_libraries(bink_imports PRIVATE Bink2Scarlett)
+    target_include_directories(bink_imports PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(bink_imports PROPERTIES
+        PREFIX ""
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/bink_imports"
+    )
+    add_custom_command(TARGET bink_imports POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/bink_imports/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:bink_imports>/MicrosoftGame.Config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:Bink2Scarlett>"
+            "$<TARGET_FILE_DIR:bink_imports>"
     )
 endif()
 
@@ -824,6 +848,12 @@ blackwall_add_test(test_xaudio2_effects tests/test_xaudio2_effects.cpp)
 target_link_libraries(test_xaudio2_effects PRIVATE xaudio2_9)
 blackwall_add_test(test_bink2_bitstream tests/test_bink2_bitstream.cpp)
 target_link_libraries(test_bink2_bitstream PRIVATE Bink2Scarlett)
+if(WIN32)
+    # The routing check in this test maps the synthetic bink_imports title with
+    # import routing on, so it needs the loader and the title's own import table.
+    target_link_libraries(test_bink2_bitstream PRIVATE blackwall_core)
+    add_dependencies(test_bink2_bitstream bink_imports)
+endif()
 blackwall_add_test(test_dstorage_guest tests/test_dstorage_guest.cpp)
 target_link_libraries(test_dstorage_guest PRIVATE xcrdapi)
 blackwall_add_test(test_gameinput tests/test_gameinput.cpp)
