@@ -64,6 +64,8 @@ add_library(blackwall_core STATIC
     src/loader/game_config.cpp
     src/loader/pe_loader.cpp
     src/loader/pe_mapper.cpp
+    src/loader/pe_tls.cpp
+    src/loader/thread_lifecycle.cpp
     src/loader/import_router.cpp
     src/loader/guest_modules.cpp
     src/loader/stub_thunk.cpp
@@ -112,6 +114,7 @@ add_library(blackwall_core STATIC
     src/runtime/hle_api.cpp
     src/runtime/readiness_gate.cpp
     src/runtime/tdr_diagnostics.cpp
+    src/runtime/crash_symbolizer.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -448,6 +451,17 @@ if(WIN32)
         ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/dummy_import_libs"
     )
 
+    # N09: a module with real static TLS, mapped by this loader rather than by
+    # the host. Its epoch lives in the image's TLS block and starts at a known
+    # value, so a test can tell runner memory from a section of the image.
+    add_library(tls_probe SHARED
+        tests/synthetic_games/tls_probe/tls_probe.cpp
+    )
+    set_target_properties(tls_probe PROPERTIES
+        PREFIX ""
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/iat_probe"
+    )
+
     add_library(iat_probe SHARED
         tests/synthetic_games/iat_probe/iat_probe.cpp
     )
@@ -572,6 +586,17 @@ if(WIN32)
     blackwall_add_test(test_inproc_loader tests/test_inproc_loader.cpp)
     add_dependencies(test_inproc_loader iat_probe xtitleside xgameruntime)
     blackwall_add_test(test_guest_loader tests/test_guest_loader.cpp)
+    # N09: the PE loader's fidelity stage. The TLS redirect is checked on a
+    # synthetic image in memory and end to end on a real module with static TLS;
+    # the thread lifecycle dispatch is checked with fake subscribers and with
+    # real threads; the crash symbolizer against a real exception and a mapped
+    # guest module.
+    blackwall_add_test(test_loader_tls_lifecycle tests/test_loader_tls_lifecycle.cpp)
+    add_dependencies(test_loader_tls_lifecycle tls_probe)
+    blackwall_enable_warnings(test_loader_tls_lifecycle)
+    blackwall_add_test(test_crash_symbolizer tests/test_crash_symbolizer.cpp)
+    add_dependencies(test_crash_symbolizer xtitleside)
+    blackwall_enable_warnings(test_crash_symbolizer)
 endif()
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
@@ -585,6 +610,13 @@ blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
 blackwall_add_test(test_readiness_gate tests/test_readiness_gate.cpp)
 blackwall_enable_warnings(test_readiness_gate)
 blackwall_enable_warnings_for_source(src/runtime/readiness_gate.cpp)
+# N09's three pieces are warning-clean at the policy levels and are pinned to
+# them here, as the N4 and N7 pairs are.
+blackwall_enable_warnings_for_source(src/loader/pe_tls.cpp)
+blackwall_enable_warnings_for_source(src/loader/thread_lifecycle.cpp)
+if(WIN32)
+    blackwall_enable_warnings_for_source(src/runtime/crash_symbolizer.cpp)
+endif()
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
 # tree on purpose; see the Warnings section at the top of this file.
