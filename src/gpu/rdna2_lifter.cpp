@@ -262,6 +262,57 @@ uint32_t LiftLdsDwords(uint32_t lds_bytes) {
     return std::max<uint32_t>(1u, (lds_bytes + 3u) / 4u);
 }
 
+LiftReport ReportFromLiftedModule(const std::vector<uint8_t>& dxbc) {
+    LiftReport report{};
+    // The container is a DXBC one, so its chunk offset table is at a fixed place:
+    // the magic, the digest, the version, the total size and the chunk count, then
+    // one offset per chunk.
+    if (dxbc.size() < 32u || std::memcmp(dxbc.data(), "DXBC", 4) != 0) return report;
+    const auto read_u32 = [&dxbc](size_t at) -> uint32_t {
+        uint32_t v = 0;
+        if (at + 4u > dxbc.size()) return 0;
+        std::memcpy(&v, dxbc.data() + at, sizeof(v));
+        return v;
+    };
+    const uint32_t chunk_count = read_u32(28);
+    for (uint32_t i = 0; i != chunk_count; ++i) {
+        const size_t chunk_off = read_u32(32u + static_cast<size_t>(i) * 4u);
+        if (chunk_off + 8u > dxbc.size()) continue;
+        if (std::memcmp(dxbc.data() + chunk_off, "PSV0", 4) != 0) continue;
+        const uint32_t chunk_size = read_u32(chunk_off + 4);
+        if (chunk_off + 8u + chunk_size > dxbc.size()) return report;
+        const uint8_t* psv = dxbc.data() + chunk_off + 8u;
+        // The runtime-info block comes first and states its own size, then the
+        // resource-binding count and the stride of one binding, then one entry
+        // per binding whose first dword is the resource class and whose third is
+        // its register.
+        if (chunk_size < 4u) return report;
+        const uint32_t info_size = read_u32(chunk_off + 8u);
+        const size_t table = 4u + static_cast<size_t>(info_size);
+        if (table + 8u > chunk_size) return report;
+        const auto read_psv_u32 = [psv](size_t at) -> uint32_t {
+            uint32_t v = 0;
+            std::memcpy(&v, psv + at, sizeof(v));
+            return v;
+        };
+        const uint32_t binding_count = read_psv_u32(table);
+        uint32_t stride = read_psv_u32(table + 4u);
+        if (binding_count > 4096u) return report;
+        if (stride < 12u) stride = 24u;
+        for (uint32_t b = 0; b != binding_count; ++b) {
+            const size_t at = table + 8u + static_cast<size_t>(b) * stride;
+            if (at + 12u > chunk_size) return report;
+            // 7 is the raw UAV class, and register 1 is the per-draw spill arena.
+            if (read_psv_u32(at) == 7u && read_psv_u32(at + 8u) == 1u) {
+                report.uses_spill_arena = true;
+                return report;
+            }
+        }
+        return report;
+    }
+    return report;
+}
+
 Status LiftRdna2ToDxil(
     const NativeProgram& program,
     std::vector<uint8_t>& out_dxbc) {
@@ -7333,15 +7384,22 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
 }
 
 Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
-                       std::vector<uint8_t>& out_dxbc, uint64_t contract_digest) {
+                       std::vector<uint8_t>& out_dxbc, uint64_t contract_digest,
+                       LiftReport* report) {
     const LiftKey key = MakeLiftKey(program, options, contract_digest);
-    if (Lookup(key, out_dxbc)) return Status::Ok();
+    if (Lookup(key, out_dxbc)) {
+        // A cached module is the module a lift emits, so what it needs at run time
+        // is read back out of it: an entry written before a report existed, or by
+        // another build, still describes itself correctly.
+        if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
+        return Status::Ok();
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.misses;
     }
     std::vector<uint8_t> lifted;
-    Status st = LiftRdna2ToDxil(program, lifted, options);
+    Status st = LiftRdna2ToDxil(program, lifted, options, report);
     if (!st.ok()) return st;
     {
         std::lock_guard<std::mutex> lock(mutex_);

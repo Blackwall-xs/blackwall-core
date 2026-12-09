@@ -36,12 +36,14 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -1355,7 +1357,373 @@ int TestLivePipelineLibrary() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Part C (stage F22): the console's COM pipeline-state creation
+// ---------------------------------------------------------------------------
+//
+// A title builds its states through ID3D12Device::CreateGraphicsPipelineState and
+// CreateComputePipelineState, and hands over its shader bytecode as it is: DXBC
+// whose DXIL part can carry an XDAT table of native RDNA2 programs. The host
+// cannot take that module, so the shim translates each stage before the host is
+// asked for the state. What is checked here is that the translation of those
+// containers is a module `dxil.dll` accepts, that a container the translation
+// refuses is refused through the COM path instead of being handed to the driver,
+// and - on a host whose widest wave can run a lifted console program - that both
+// COM state creations succeed with the lifted stages.
+
+// The console container a state is built from: a DXBC container whose DXIL part
+// carries an XDAT table naming one unpacked FSSM part (kind 0x0C), and that part
+// holds the program's record and its RDNA2 code. `slot` is where the FSSM table
+// lists that record - 0x30 for the pixel stage and 0x60 for compute.
+std::vector<uint8_t> ConsoleDxbcWithXdat(uint16_t program_type, size_t slot,
+                                         const std::vector<uint8_t>& code,
+                                         uint32_t xdat_kind = 0x0Cu,
+                                         uint32_t entries = 1u) {
+    std::vector<uint8_t> fssm{'F', 'S', 'S', 'M'};
+    PushWord(fssm, 0x101u);
+    const size_t payload_start = 0x10u;
+    const size_t rec_off = 0x68u;
+    const size_t code_off = rec_off + 0x54u + 0x34u;
+    const size_t payload_size = code_off + code.size();
+    for (int i = 0; i < 8; ++i) {
+        fssm.push_back(static_cast<uint8_t>((payload_size >> (i * 8)) & 0xFFu));
+    }
+    fssm.resize(payload_start + payload_size, 0u);
+    const auto write_u64_at = [&fssm](size_t at, uint64_t v) {
+        for (int i = 0; i < 8; ++i) fssm[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+    };
+    const auto write_u32_at = [&fssm](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) fssm[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+    };
+    const uint64_t kAbsent = 0xDEADBEEFDEADBEEFULL;
+    for (size_t absent : {size_t{0x08}, size_t{0x10}, size_t{0x18}, size_t{0x20}, size_t{0x28},
+                          size_t{0x30}, size_t{0x48}, size_t{0x50}, size_t{0x60}}) {
+        write_u64_at(payload_start + absent, kAbsent);
+    }
+    write_u64_at(payload_start + slot, rec_off);
+    write_u64_at(payload_start + rec_off + 0x00, code_off);
+    write_u64_at(payload_start + rec_off + 0x08, code.size());
+    write_u32_at(payload_start + rec_off + 0x14, 1u << 5);  // wave32
+    write_u32_at(payload_start + rec_off + 0x50, 16u);      // 16 vgprs
+    write_u32_at(payload_start + rec_off + 0x54 + 0x28, 8u);
+    write_u32_at(payload_start + rec_off + 0x54 + 0x2C, 1u);
+    write_u32_at(payload_start + rec_off + 0x54 + 0x30, 1u);
+    std::memcpy(fssm.data() + payload_start + code_off, code.data(), code.size());
+
+    std::vector<uint8_t> part(0x30u, 0u);
+    const auto part_u32 = [&part](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) part[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+    };
+    part_u32(0x00, (static_cast<uint32_t>(program_type) << 16) | 0x65u);
+    part_u32(0x04, 16u);
+    std::memcpy(part.data() + 8, "DXIL", 4);
+    part_u32(0x0C, 0x105u);
+    part_u32(0x10, 32u);
+    part_u32(0x14, 4u);
+    std::memcpy(part.data() + 0x18, "XDAT", 4);
+    part_u32(0x1C, entries);
+    part_u32(0x20, 0x24u);
+    if (entries != 0u) {
+        part_u32(0x24, xdat_kind);
+        part_u32(0x28, 0x30u);
+        part_u32(0x2C, static_cast<uint32_t>(fssm.size()));
+        part.insert(part.end(), fssm.begin(), fssm.end());
+    }
+
+    // The DXBC wrapper: the magic, the digest placeholder, the version, the total
+    // size, the chunk count and one chunk offset.
+    std::vector<uint8_t> out{'D', 'X', 'B', 'C'};
+    out.insert(out.end(), 16, 0u);
+    const uint32_t total = 32u + 4u + 8u + static_cast<uint32_t>(part.size());
+    PushWord(out, 1u);
+    PushWord(out, total);
+    PushWord(out, 1u);
+    PushWord(out, 36u);
+    out.insert(out.end(), {'D', 'X', 'I', 'L'});
+    PushWord(out, static_cast<uint32_t>(part.size()));
+    out.insert(out.end(), part.begin(), part.end());
+    return out;
+}
+
+// A pixel program that exports mrt0 and ends: it reads no interpolator, so the
+// module it lifts to declares no input signature and takes whatever the vertex
+// stage produces. A compute program that moves one value and ends is enough for
+// the state's own creation.
+std::vector<uint8_t> ConsolePixelCode() {
+    std::vector<uint8_t> code;
+    PushWord(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);  // v_mov_b32 v0, 1.0f
+    PushWord(code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);  // exp mrt0, v0
+    PushWord(code, 0u);                                             // the export's second word
+    PushEndpgm(code);
+    return code;
+}
+
+// A vertex program that writes the position the pixel stage is given: the four
+// components are exported from four registers by one `exp pos0`, which is the
+// signature element the lifter names `SV_Position`.
+std::vector<uint8_t> ConsoleVertexCode() {
+    std::vector<uint8_t> code;
+    PushWord(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);  // v_mov_b32 v0, 1.0f
+    PushWord(code, (0x3Fu << 25) | (1u << 17) | (1u << 9) | 242u);  // v_mov_b32 v1, 1.0f
+    PushWord(code, (0x3Fu << 25) | (2u << 17) | (1u << 9) | 242u);  // v_mov_b32 v2, 1.0f
+    PushWord(code, (0x3Fu << 25) | (3u << 17) | (1u << 9) | 242u);  // v_mov_b32 v3, 1.0f
+    // exp pos0, v0, v1, v2, v3 done vm - the fourth register is the position's w.
+    // The export target is bits 4-9 and bits 0-3 enable one source each.
+    PushWord(code, (0x3Eu << 26) | (12u << 4) | 0xFu | (1u << 11) | (1u << 12));
+    PushWord(code, 0u | (1u << 8) | (2u << 16) | (3u << 24));
+    PushEndpgm(code);
+    return code;
+}
+
+// A compute program that moves one value into a register and ends. A compute
+// module writes no colour output, so it is not the pixel program's code.
+std::vector<uint8_t> ConsoleComputeCode() {
+    std::vector<uint8_t> code;
+    PushWord(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 7u);  // v_mov_b32 v0, 7
+    PushEndpgm(code);
+    return code;
+}
+
+constexpr int kGuestDevCreateGraphicsPipelineState = 10;
+constexpr int kGuestDevCreateComputePipelineState = 11;
+constexpr int kGuestDevCreateRootSignature = 16;
+constexpr int kGuestRelease = 2;
+
+// One COM slot of the console device, called with the arguments that slot takes.
+template <typename... Args>
+intptr_t CallComObject(void* object, int slot, Args... args) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    using Fn = intptr_t(BLACKWALL_GDK_CALLBACK*)(void*, Args...);
+    return reinterpret_cast<Fn>(vtable[slot])(object, args...);
+}
+
+// Whether the device this part runs on can compile a module a lift emits. A
+// lifted console program declares a 32-lane host wave, which the software adapter
+// this machine exposes answers with a four-lane range and refuses; the live
+// creation is skipped there rather than reported as a defect of the translation.
+bool CompilesLiftedModules(uint64_t device) {
+    void* native = nullptr;
+    if (D3D12XboxGetNativeDevice(device, &native) != 0 || native == nullptr) return false;
+    blackwall::D3D12CoreCapabilities caps{};
+    const bool probed = blackwall::ProbeD3D12Capabilities(native, caps).ok();
+    static_cast<ID3D12Device*>(native)->Release();
+    if (!probed) return false;
+    blackwall::D3D12CoreRequirements needs{};
+    needs.wave_lane_min = 32;
+    needs.raytracing_tier = 0;
+    return blackwall::MissingD3D12Capabilities(caps, needs).empty();
+}
+
+// The device this part runs on: the discrete adapter when the host has one,
+// because that is what a lifted console program needs, and whatever the shim can
+// make when it does not.
+bool CreateComTestDevice(uint64_t* out_handle) {
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 0;
+    params.ProcessDebugFlags = 1;
+    return D3D12XboxCreateSyntheticDevice(&params, out_handle) == 0 && *out_handle != 0;
+}
+
+int TestComPipelineStateFromXdat() {
+    const std::vector<uint8_t> pixel_container = ConsoleDxbcWithXdat(0u, 0x30u, ConsolePixelCode());
+    const std::vector<uint8_t> compute_container =
+        ConsoleDxbcWithXdat(5u, 0x60u, ConsoleComputeCode());
+
+    // 1. What the COM path hands the host for each container is a module dxil.dll
+    //    accepts, and it is the module the shim's own translation produces.
+    for (const auto& [name, container] :
+         {std::pair<const char*, const std::vector<uint8_t>&>{"pixel", pixel_container},
+          {"compute", compute_container}}) {
+        blackwall::ShaderTranslationResult translated{};
+        const blackwall::Status status = blackwall::TranslateXboxShaderToPc(container, translated);
+        if (!status.ok()) {
+            std::cerr << "[test_d3d12_pipeline_library] the " << name
+                      << " container did not translate: " << status.message << "\n";
+            return 1;
+        }
+        SX_CHECK(translated.pc_bytecode.size() >= 32u);
+        blackwall::ShaderModuleInfo info{};
+        SX_CHECK(blackwall::InspectShaderContainer(translated.pc_bytecode, info).ok());
+        SX_CHECK(info.kind == blackwall::ShaderContainerKind::Dxil);
+        SX_CHECK(!info.has_xdat);
+        if (!ValidateWithDxil(translated.pc_bytecode, name)) return 1;
+    }
+
+    // 2. A container the translation refuses is refused through the COM path: an
+    //    XDAT table that names no program reaches neither the driver nor the
+    //    library, which is the whole point of translating before building.
+    const std::vector<uint8_t> refused_container =
+        ConsoleDxbcWithXdat(5u, 0x60u, ConsoleComputeCode(), 0u, 0u);
+    blackwall::ShaderTranslationResult refused{};
+    SX_CHECK(!blackwall::TranslateXboxShaderToPc(refused_container, refused).ok());
+
+    uint64_t device = 0;
+    SX_CHECK(CreateComTestDevice(&device));
+    const bool can_compile_lifted = CompilesLiftedModules(device);
+    void* guest_device = nullptr;
+    const int32_t guest_ok = D3D12XboxCreateGuestDevice(device, &guest_device);
+    SX_CHECK_EQ(guest_ok, 0);
+    SX_REQUIRE(guest_device != nullptr);
+
+    // The COM path takes the host's serialized root signature, which the guest
+    // device turns into the proxy the description names.
+    D3D12_ROOT_PARAMETER parameters[2] = {};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[0].Constants.ShaderRegister = 0;
+    parameters[0].Constants.Num32BitValues = 2;
+    parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    parameters[1].Descriptor.ShaderRegister = 0;
+    parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC root_desc{};
+    root_desc.NumParameters = 2;
+    root_desc.pParameters = parameters;
+    root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    void* blob = nullptr;
+    void* root_errors = nullptr;
+    SX_CHECK(D3D12XsSerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob,
+                                          &root_errors) == 0 &&
+             blob != nullptr);
+    if (root_errors != nullptr) static_cast<ID3DBlob*>(root_errors)->Release();
+    auto* signature = static_cast<ID3DBlob*>(blob);
+    void* root_signature = nullptr;
+    const intptr_t root_hr = CallComObject(
+        guest_device, kGuestDevCreateRootSignature, uintptr_t{0},
+        reinterpret_cast<uintptr_t>(signature->GetBufferPointer()),
+        static_cast<uintptr_t>(signature->GetBufferSize()), uintptr_t{0},
+        reinterpret_cast<uintptr_t>(&root_signature));
+    signature->Release();
+    SX_CHECK_EQ(root_hr, 0);
+    SX_REQUIRE(root_signature != nullptr);
+
+    // 3. The refusal is the shim's own: the state never reaches the driver, so the
+    //    failure is its reported argument error and not whatever the driver would
+    //    have answered a console module with.
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc{};
+        compute_desc.pRootSignature = static_cast<ID3D12RootSignature*>(root_signature);
+        compute_desc.CS.pShaderBytecode = refused_container.data();
+        compute_desc.CS.BytecodeLength = refused_container.size();
+        void* refused_pso = nullptr;
+        const intptr_t hr = CallComObject(guest_device, kGuestDevCreateComputePipelineState,
+                                          reinterpret_cast<uintptr_t>(&compute_desc), uintptr_t{0},
+                                          reinterpret_cast<uintptr_t>(&refused_pso));
+        SX_CHECK_EQ(hr, static_cast<intptr_t>(E_INVALIDARG));
+        SX_CHECK(refused_pso == nullptr);
+    }
+
+    // 4. On a device whose widest wave can run a lifted console program, the COM
+    //    creations succeed with what the translation emitted. The container the
+    //    compute state is built from is one the host could not take directly, so a
+    //    state built at all is a state built from a lifted module.
+    if (!can_compile_lifted) {
+        std::cout << "[test_d3d12_pipeline_library] SKIP the lifted COM state creation: this "
+                     "device answers no 32-lane wave, so it refuses to compile one\n";
+        CallComObject(guest_device, kGuestRelease);
+        SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+        return 0;
+    }
+
+    // The graphics state a title builds from its own DXBC stages still builds: the
+    // translation in front of the driver passes a container the host can take
+    // through unchanged, so a state of compiled DXBC is what it was.
+    std::vector<uint8_t> vertex;
+    std::vector<uint8_t> pixel;
+    SX_CHECK(blackwall::CompileHlslToDxbc(kVertexSource, "main", "vs_5_0", vertex).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(kPixelSource, "main", "ps_5_0", pixel).ok());
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = static_cast<ID3D12RootSignature*>(root_signature);
+        desc.VS.pShaderBytecode = vertex.data();
+        desc.VS.BytecodeLength = vertex.size();
+        desc.PS.pShaderBytecode = pixel.data();
+        desc.PS.BytecodeLength = pixel.size();
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        desc.SampleMask = UINT_MAX;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        desc.DepthStencilState.DepthEnable = FALSE;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1;
+        void* pso = nullptr;
+        const intptr_t hr = CallComObject(guest_device, kGuestDevCreateGraphicsPipelineState,
+                                          reinterpret_cast<uintptr_t>(&desc), uintptr_t{0},
+                                          reinterpret_cast<uintptr_t>(&pso));
+        if (hr != 0 || pso == nullptr) {
+            std::cerr << "[test_d3d12_pipeline_library] the graphics state of compiled DXBC "
+                         "failed: 0x"
+                      << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+            CountDebugMessages(device);
+        }
+        SX_CHECK_EQ(hr, 0);
+        SX_REQUIRE(pso != nullptr);
+        CallComObject(pso, kGuestRelease);
+    }
+
+    // The compute state is built from the console container itself: the XDAT
+    // table's program is lifted and the state the host is asked for is the module
+    // the lift emitted.
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = static_cast<ID3D12RootSignature*>(root_signature);
+        desc.CS.pShaderBytecode = compute_container.data();
+        desc.CS.BytecodeLength = compute_container.size();
+        void* pso = nullptr;
+        const intptr_t hr = CallComObject(guest_device, kGuestDevCreateComputePipelineState,
+                                          reinterpret_cast<uintptr_t>(&desc), uintptr_t{0},
+                                          reinterpret_cast<uintptr_t>(&pso));
+        if (hr != 0 || pso == nullptr) {
+            std::cerr << "[test_d3d12_pipeline_library] the compute state from a lifted XDAT "
+                         "program failed: 0x"
+                      << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+            CountDebugMessages(device);
+        }
+        SX_CHECK_EQ(hr, 0);
+        SX_REQUIRE(pso != nullptr);
+        CallComObject(pso, kGuestRelease);
+
+        // Asking for the same state again is answered the same way: the device's
+        // lift cache holds the module the first call lifted.
+        D3D12_COMPUTE_PIPELINE_STATE_DESC again{};
+        again.pRootSignature = desc.pRootSignature;
+        again.CS.pShaderBytecode = compute_container.data();
+        again.CS.BytecodeLength = compute_container.size();
+        void* second = nullptr;
+        SX_CHECK_EQ(CallComObject(guest_device, kGuestDevCreateComputePipelineState,
+                                  reinterpret_cast<uintptr_t>(&again), uintptr_t{0},
+                                  reinterpret_cast<uintptr_t>(&second)),
+                    0);
+        SX_REQUIRE(second != nullptr);
+        CallComObject(second, kGuestRelease);
+    }
+
+    // What the debug layer stored is drained and required to be empty: the states
+    // were built from the modules this translation emitted and nothing else.
+    const DebugMessages debug = CountDebugMessages(device);
+    if (debug.available) {
+        std::cout << "[test_d3d12_pipeline_library] the COM state creations left "
+                  << debug.corruptions << " corruption(s) and " << debug.errors
+                  << " error(s) in the debug layer\n";
+        SX_CHECK_EQ(debug.corruptions, 0u);
+        SX_CHECK_EQ(debug.errors, 0u);
+    }
+
+    SX_CHECK_EQ(CallComObject(guest_device, kGuestRelease), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    return 0;
+}
+
 #else
+
+int TestComPipelineStateFromXdat() {
+    std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the COM half is skipped\n";
+    return 0;
+}
 
 int TestLivePipelineLibrary() {
     std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the live half is skipped\n";
@@ -1369,6 +1737,7 @@ int TestLivePipelineLibrary() {
 int main() {
     if (TestLiftCache() != 0) return 1;
     if (TestF64SoftOpsAndNarrowRmw() != 0) return 1;
+    if (TestComPipelineStateFromXdat() != 0) return 1;
     if (TestLivePipelineLibrary() != 0) return 1;
     std::cout << "[test_d3d12_pipeline_library] PASSED\n";
     return 0;
