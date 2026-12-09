@@ -529,6 +529,96 @@ PcPresentPlan PlanPresent(const ConsolePresent& present, const PresentTarget& ta
     return plan;
 }
 
+PresentCompositionPlan PlanPresentComposition(const ConsolePresent& present,
+                                             const PresentTarget& target,
+                                             bool hdr_requested) {
+    PresentCompositionPlan plan;
+
+    // The colour space first: a 10-bit frame the presenter asked to send as HDR
+    // is presented in HDR10 (PQ over Rec.2020), and everything else stays in the
+    // sRGB space the desktop composites in.
+    constexpr std::uint32_t kR10G10B10A2Unorm = 24;
+    plan.hdr10 = hdr_requested && target.back_buffer_format == kR10G10B10A2Unorm;
+    plan.color_space = plan.hdr10 ? PresentColorSpace::RgbFullG2084NoneP2020
+                                  : PresentColorSpace::RgbFullG22NoneP709;
+    if (hdr_requested && !plan.hdr10 &&
+        target.back_buffer_format != 0) {
+        plan.diagnostics.push_back(
+            "HDR10 was asked for but the back buffer is not a 10-bit format; the frame is presented in sRGB");
+    }
+
+    if (present.planes == nullptr || present.plane_count == 0) {
+        if (hdr_requested) {
+            plan.diagnostics.push_back("a present with no planes has nothing to compose");
+        }
+        return plan;
+    }
+
+    // Plane 0 is the frame and covers the whole back buffer; the layers after it
+    // are the console's hardware planes, which land in their own rectangle and are
+    // drawn over the frame.
+    for (std::size_t i = 0; i < present.plane_count; ++i) {
+        if (plan.plane_count == kMaxPresentPlanes) {
+            plan.diagnostics.push_back("the present names more planes than the display controller has layers; "
+                                       "the extra planes are not composed");
+            break;
+        }
+        const PresentPlane& plane = present.planes[i];
+        if (plane.resource_count == 0 || plane.first_resource == nullptr) {
+            plan.diagnostics.push_back("a plane carries no resource; it is not composed");
+            continue;
+        }
+        PresentPlanePlacement placement;
+        placement.plane_index = i;
+        placement.overlay = i != 0;
+        placement.source_width = plane.source_width;
+        placement.source_height = plane.source_height;
+        if (i == 0 || !plane.has_destination_rect) {
+            placement.destination = Rect{0, 0, static_cast<std::int32_t>(target.back_buffer_width),
+                                        static_cast<std::int32_t>(target.back_buffer_height)};
+            if (i != 0) {
+                plan.diagnostics.push_back("an overlay plane carries no destination rectangle; it covers the frame");
+            }
+        } else {
+            if (plane.destination_rect.empty()) {
+                plan.diagnostics.push_back("an overlay plane carries an empty destination rectangle; it is not composed");
+                continue;
+            }
+            // Clamp the layer into the back buffer: a rectangle outside it is a
+            // title bug, and a clamped one still puts the HUD where it belongs.
+            Rect dest = plane.destination_rect;
+            dest.left = std::max<std::int32_t>(0, dest.left);
+            dest.top = std::max<std::int32_t>(0, dest.top);
+            dest.right = std::min<std::int32_t>(static_cast<std::int32_t>(target.back_buffer_width), dest.right);
+            dest.bottom = std::min<std::int32_t>(static_cast<std::int32_t>(target.back_buffer_height), dest.bottom);
+            if (dest.empty()) {
+                plan.diagnostics.push_back("an overlay plane lies outside the back buffer; it is not composed");
+                continue;
+            }
+            placement.destination = dest;
+        }
+        const std::uint32_t source_w =
+            plane.source_width != 0 ? plane.source_width
+                                    : static_cast<std::uint32_t>(plane.source_rect.width() > 0
+                                                                     ? plane.source_rect.width()
+                                                                     : placement.destination.width());
+        const std::uint32_t source_h =
+            plane.source_height != 0 ? plane.source_height
+                                     : static_cast<std::uint32_t>(plane.source_rect.height() > 0
+                                                                      ? plane.source_rect.height()
+                                                                      : placement.destination.height());
+        placement.source_width = source_w;
+        placement.source_height = source_h;
+        placement.scale = source_w != 0 && source_h != 0 &&
+                          (source_w != static_cast<std::uint32_t>(placement.destination.width()) ||
+                           source_h != static_cast<std::uint32_t>(placement.destination.height()));
+        if (placement.scale) plan.scaled = true;
+        if (placement.overlay) plan.composed = true;
+        plan.planes[plan.plane_count++] = placement;
+    }
+    return plan;
+}
+
 // ---------------------------------------------------------------------------
 // 5. Descriptors
 // ---------------------------------------------------------------------------

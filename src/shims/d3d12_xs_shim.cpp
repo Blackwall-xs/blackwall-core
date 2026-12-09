@@ -48,6 +48,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #endif
 
@@ -5882,6 +5883,8 @@ std::array<ComVtableFn, 96> BuildDmaCmdListVtable() {
 const auto kXboxDmaCmdListProxyVtbl = BuildDmaCmdListVtable();
 
 
+struct PresentComposePipeline;
+
 struct XboxD3D12CommandQueueProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
@@ -5910,6 +5913,14 @@ struct XboxD3D12CommandQueueProxy {
     UINT swap_h = 0;
     DXGI_FORMAT swap_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     bool present_init_attempted = false;
+    // F35: the chain presents in HDR10 (PQ over Rec.2020) when the title asked
+    // for it and the back buffer is 10-bit.
+    bool swap_hdr10 = false;
+    // The composition of the console's HUD layers over the frame, built on the
+    // first present that carries more than one plane.
+    PresentComposePipeline* compose = nullptr;
+    ID3D12DescriptorHeap* present_rtv_heap = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE present_rtv_handle = {};
 #endif
 };
 
@@ -6673,6 +6684,353 @@ void DumpResourceToBmp(
     rb->Release();
 }
 
+// ---------------------------------------------------------------------------
+// F35: present composition (the console's HUD layers), plane scaling and HDR10
+// ---------------------------------------------------------------------------
+//
+// The console's display controller composites a frame and the HUD layers a title
+// hands it in one PresentX call. On this host the frame is a copy into the back
+// buffer and each layer after it is a textured quad drawn over that copy, sampled
+// with a bilinear filter so a layer that is not its destination's own size is
+// scaled instead of sitting in one corner. A layer the composition cannot use (a
+// resource that is not a 2D texture, a device that will not build the pipeline)
+// is skipped with one diagnostic and the frame still goes out: the composition is
+// never a reason to drop a present.
+//
+// HDR10 is the same chain with a stated colour space: a 10-bit back buffer the
+// presenter asked to send as HDR is presented in PQ over Rec.2020, everything else
+// stays in the sRGB space the desktop composites in.
+bool Hdr10Requested() {
+    const char* on = std::getenv("BLACKWALL_HDR10");
+    return on != nullptr && on[0] != '\0' && on[0] != '0';
+}
+
+struct PresentComposePipeline {
+    ID3D12RootSignature* root = nullptr;
+    ID3D12PipelineState* pso = nullptr;
+    ID3D12DescriptorHeap* srv_heap = nullptr;
+    UINT srv_stride = 0;
+    bool ready = false;
+};
+
+const char* kPresentComposeHlsl = R"(
+cbuffer Quad : register(b0) {
+    // The destination rectangle in NDC: x0, y0, x1, y1.
+    float4 rect;
+    // The layer's own opacity, so a HUD plane can be faded by the title.
+    float alpha;
+    float3 pad;
+};
+Texture2D<float4> Layer : register(t0);
+SamplerState LayerSampler : register(s0);
+
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+VSOut VSMain(uint id : SV_VertexID) {
+    // Two triangles covering the destination rectangle.
+    float2 corners[6] = {
+        float2(0, 0), float2(1, 0), float2(0, 1),
+        float2(1, 0), float2(1, 1), float2(0, 1)
+    };
+    float2 c = corners[id];
+    VSOut o;
+    o.pos = float4(lerp(rect.xy, rect.zw, c), 0.0, 1.0);
+    o.uv = c;
+    return o;
+}
+
+float4 PSMain(VSOut i) : SV_Target {
+    float4 c = Layer.Sample(LayerSampler, i.uv);
+    return float4(c.rgb, c.a * alpha);
+}
+)";
+
+bool BuildPresentComposePipeline(ID3D12Device* device, PresentComposePipeline& pipeline) {
+    if (pipeline.ready) return true;
+    if (!device) return false;
+
+    ID3DBlob* vs_blob = nullptr;
+    ID3DBlob* ps_blob = nullptr;
+    ID3DBlob* error = nullptr;
+    struct Target {
+        const char* entry;
+        const char* profile;
+        ID3DBlob** out;
+    };
+    const Target targets[2] = {{"VSMain", "vs_5_0", &vs_blob}, {"PSMain", "ps_5_0", &ps_blob}};
+    for (const Target& target : targets) {
+        if (FAILED(D3DCompile(kPresentComposeHlsl, std::strlen(kPresentComposeHlsl),
+                              "present_compose.hlsl", nullptr, nullptr, target.entry, target.profile,
+                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, target.out, &error))) {
+            if (error) error->Release();
+            if (vs_blob) vs_blob->Release();
+            return false;
+        }
+        if (error) {
+            error->Release();
+            error = nullptr;
+        }
+    }
+
+    D3D12_DESCRIPTOR_RANGE srv_range{};
+    srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srv_range.NumDescriptors = 1;
+    srv_range.BaseShaderRegister = 0;
+    srv_range.OffsetInDescriptorsFromTableStart = 0;
+
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister = 0;
+    params[0].Constants.Num32BitValues = 8;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1;
+    params[1].DescriptorTable.pDescriptorRanges = &srv_range;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.ShaderRegister = 0;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.NumParameters = 2;
+    rs_desc.pParameters = params;
+    rs_desc.NumStaticSamplers = 1;
+    rs_desc.pStaticSamplers = &sampler;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+                    D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+                    D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+
+    ID3DBlob* signature = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &error)) &&
+        signature != nullptr) {
+        if (SUCCEEDED(device->CreateRootSignature(0, signature->GetBufferPointer(),
+                                                  signature->GetBufferSize(),
+                                                  __uuidof(ID3D12RootSignature),
+                                                  reinterpret_cast<void**>(&pipeline.root))) &&
+            pipeline.root != nullptr) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{};
+            pso_desc.pRootSignature = pipeline.root;
+            pso_desc.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
+            pso_desc.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
+            pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            pso_desc.RasterizerState.DepthClipEnable = TRUE;
+            pso_desc.BlendState.RenderTarget[0].BlendEnable = TRUE;
+            pso_desc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            pso_desc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+            pso_desc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+            pso_desc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+            pso_desc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+            pso_desc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            pso_desc.SampleMask = UINT_MAX;
+            pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pso_desc.NumRenderTargets = 1;
+            pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pso_desc.SampleDesc.Count = 1;
+            ok = SUCCEEDED(device->CreateGraphicsPipelineState(
+                     &pso_desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pipeline.pso))) &&
+                 pipeline.pso != nullptr;
+        }
+        signature->Release();
+    }
+    if (error) error->Release();
+    vs_blob->Release();
+    ps_blob->Release();
+
+    // A shader-visible heap with one SRV per layer the composition can draw.
+    if (ok) {
+        D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+        heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heap_desc.NumDescriptors = static_cast<UINT>(d3d12x::kMaxPresentPlanes);
+        heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ok = SUCCEEDED(device->CreateDescriptorHeap(&heap_desc, __uuidof(ID3D12DescriptorHeap),
+                                                    reinterpret_cast<void**>(&pipeline.srv_heap))) &&
+             pipeline.srv_heap != nullptr;
+        pipeline.srv_stride =
+            device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    pipeline.ready = ok;
+    return ok;
+}
+
+// One layer of a composed present, already resolved to its host resource.
+struct ComposeLayer {
+    ID3D12Resource* resource = nullptr;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    d3d12x::Rect destination;
+    bool overlay = false;
+};
+
+// The destination rectangle of a layer in normalised device coordinates, and the
+// scale factors a layer that is not its destination's size is sampled with.
+bool PresentScale(const d3d12x::Rect& destination, uint32_t back_buffer_width,
+                  uint32_t back_buffer_height, uint32_t source_width, uint32_t source_height,
+                  float out_rect_ndc[4], float* out_scale_x, float* out_scale_y) {
+    if (out_rect_ndc == nullptr || back_buffer_width == 0 || back_buffer_height == 0) return false;
+    if (destination.empty()) return false;
+    const float w = static_cast<float>(back_buffer_width);
+    const float h = static_cast<float>(back_buffer_height);
+    out_rect_ndc[0] = static_cast<float>(destination.left) / w * 2.0f - 1.0f;
+    out_rect_ndc[1] = 1.0f - static_cast<float>(destination.top) / h * 2.0f;
+    out_rect_ndc[2] = static_cast<float>(destination.right) / w * 2.0f - 1.0f;
+    out_rect_ndc[3] = 1.0f - static_cast<float>(destination.bottom) / h * 2.0f;
+    if (out_scale_x) {
+        *out_scale_x = static_cast<float>(destination.width()) /
+                       static_cast<float>(source_width != 0 ? source_width : destination.width());
+    }
+    if (out_scale_y) {
+        *out_scale_y = static_cast<float>(destination.height()) /
+                       static_cast<float>(source_height != 0 ? source_height : destination.height());
+    }
+    return true;
+}
+
+// Composes the layers after the frame onto the back buffer. The back buffer is in
+// COPY_DEST when this is called and is in COPY_DEST when it returns, so the
+// caller's own barriers still apply around it.
+bool ComposePresentPlanes(XboxD3D12CommandQueueProxy* obj, ID3D12Resource* back_buffer,
+                          const std::vector<ComposeLayer>& layers,
+                          const d3d12x::PresentCompositionPlan& plan, bool* out_used_pipeline) {
+    if (out_used_pipeline) *out_used_pipeline = false;
+    if (!obj || !obj->present_list || !obj->pc_device || !back_buffer) return false;
+    std::vector<const ComposeLayer*> overlays;
+    for (const ComposeLayer& layer : layers) {
+        if (layer.overlay && layer.resource != nullptr) overlays.push_back(&layer);
+    }
+    if (overlays.empty()) return false;
+    if (overlays.size() > d3d12x::kMaxPresentPlanes - 1) overlays.resize(d3d12x::kMaxPresentPlanes - 1);
+
+    if (obj->compose == nullptr) obj->compose = new PresentComposePipeline();
+    if (!BuildPresentComposePipeline(obj->pc_device, *obj->compose)) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            std::cerr << "[Blackwall][d3d12_xs] the present composition pipeline could not be built; "
+                         "the HUD layers are not composed\n";
+        }
+        return false;
+    }
+
+    // An RTV for the back buffer, made once per queue.
+    if (!obj->present_rtv_heap) {
+        D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{};
+        rtv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rtv_desc.NumDescriptors = 1;
+        if (FAILED(obj->pc_device->CreateDescriptorHeap(&rtv_desc, __uuidof(ID3D12DescriptorHeap),
+                                                        reinterpret_cast<void**>(&obj->present_rtv_heap))) ||
+            !obj->present_rtv_heap) {
+            return false;
+        }
+        obj->present_rtv_handle = obj->present_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    }
+
+    ID3D12GraphicsCommandList* list = obj->present_list;
+    const D3D12_RESOURCE_DESC bb_desc = back_buffer->GetDesc();
+
+    D3D12_RESOURCE_BARRIER to_rt{};
+    to_rt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_rt.Transition.pResource = back_buffer;
+    to_rt.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_rt.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    to_rt.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    list->ResourceBarrier(1, &to_rt);
+
+    obj->pc_device->CreateRenderTargetView(back_buffer, nullptr, obj->present_rtv_handle);
+    list->OMSetRenderTargets(1, &obj->present_rtv_handle, FALSE, nullptr);
+    D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(bb_desc.Width),
+                            static_cast<float>(bb_desc.Height), 0.0f, 1.0f};
+    D3D12_RECT scissor{0, 0, static_cast<LONG>(bb_desc.Width), static_cast<LONG>(bb_desc.Height)};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    ID3D12DescriptorHeap* heaps[] = {obj->compose->srv_heap};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetGraphicsRootSignature(obj->compose->root);
+    list->SetPipelineState(obj->compose->pso);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    std::vector<const ComposeLayer*> transitioned;
+    UINT slot = 0;
+    bool drew = false;
+    for (const ComposeLayer* layer : overlays) {
+        const D3D12_RESOURCE_DESC layer_desc = layer->resource->GetDesc();
+        if (layer_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) continue;
+        float rect_ndc[4] = {};
+        if (!PresentScale(layer->destination, static_cast<uint32_t>(bb_desc.Width),
+                          static_cast<uint32_t>(bb_desc.Height), static_cast<uint32_t>(layer_desc.Width),
+                          layer_desc.Height, rect_ndc, nullptr, nullptr)) {
+            continue;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = layer_desc.Format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        D3D12_CPU_DESCRIPTOR_HANDLE handle = obj->compose->srv_heap->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += static_cast<SIZE_T>(slot) * obj->compose->srv_stride;
+        obj->pc_device->CreateShaderResourceView(layer->resource, &srv, handle);
+
+        if (layer->state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
+            D3D12_RESOURCE_BARRIER in{};
+            in.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            in.Transition.pResource = layer->resource;
+            in.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            in.Transition.StateBefore = layer->state;
+            in.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            list->ResourceBarrier(1, &in);
+            transitioned.push_back(layer);
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = obj->compose->srv_heap->GetGPUDescriptorHandleForHeapStart();
+        gpu.ptr += static_cast<UINT64>(slot) * obj->compose->srv_stride;
+        float constants[8] = {rect_ndc[0], rect_ndc[1], rect_ndc[2], rect_ndc[3], 1.0f, 0.0f, 0.0f, 0.0f};
+        list->SetGraphicsRoot32BitConstants(0, 8, constants, 0);
+        list->SetGraphicsRootDescriptorTable(1, gpu);
+        list->DrawInstanced(6, 1, 0, 0);
+        drew = true;
+        ++slot;
+        if (slot == d3d12x::kMaxPresentPlanes) break;
+    }
+
+    for (const ComposeLayer* layer : transitioned) {
+        D3D12_RESOURCE_BARRIER out{};
+        out.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        out.Transition.pResource = layer->resource;
+        out.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        out.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        out.Transition.StateAfter = layer->state;
+        list->ResourceBarrier(1, &out);
+    }
+
+    D3D12_RESOURCE_BARRIER to_copy{};
+    to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_copy.Transition.pResource = back_buffer;
+    to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    list->ResourceBarrier(1, &to_copy);
+
+    if (out_used_pipeline) *out_used_pipeline = drew;
+    if (TraceEnabled() && drew) {
+        static std::atomic<uint64_t> composed{0};
+        const uint64_t k = composed.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (k <= 4 || (k % 60) == 0) {
+            std::cerr << "[Blackwall][d3d12_xs] PresentX composed " << slot << " plane(s), scaled="
+                      << (plan.scaled ? 1 : 0) << ", hdr10=" << (plan.hdr10 ? 1 : 0) << "\n";
+        }
+    }
+    return drew;
+}
+
 void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXGI_FORMAT src_fmt) {
     if (!obj || obj->present_init_attempted || !obj->pc_device || !obj->pc_queue) return;
     obj->present_init_attempted = true;
@@ -6698,6 +7056,10 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
     sc_desc.BufferCount = 3;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sc_desc.Scaling = DXGI_SCALING_STRETCH;
+    // F35: a 10-bit back buffer the presenter asked to send as HDR is created in
+    // the HDR10 colour space (PQ over Rec.2020), which the chain below is also
+    // told with SetColorSpace1.
+    obj->swap_hdr10 = Hdr10Requested() && obj->swap_fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
 
     IDXGISwapChain1* sc1 = nullptr;
     HRESULT hr = factory->CreateSwapChainForHwnd(
@@ -6712,6 +7074,17 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
     }
     sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&obj->swapchain));
     sc1->Release();
+    if (obj->swap_hdr10 && obj->swapchain != nullptr) {
+        const HRESULT cs_hr =
+            obj->swapchain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        if (FAILED(cs_hr)) {
+            // The chain keeps the space it was created with; the frame is still
+            // presented, in the sRGB space the desktop composites in.
+            obj->swap_hdr10 = false;
+            std::cerr << "[Blackwall][d3d12_xs] SetColorSpace1(HDR10) failed hr=0x" << std::hex
+                      << static_cast<uint32_t>(cs_hr) << std::dec << "; presenting in sRGB\n";
+        }
+    }
 
     // F21: the chain's own output is the display's clock. Naming it here is what
     // makes hardware VSync possible: until an output answers WaitForVBlank, a
@@ -6754,6 +7127,13 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
     // Reading it by role is what keeps this file free of raw offsets.
     d3d12x::PresentPlane plane;
+    // F35: the console composes its HUD layers in the same call as the frame, so
+    // the plane block is read for every plane it names. The first plane's block is
+    // the token, the resource count and the resources; the layers after it are
+    // read at the stride this shim documents (token, resource count, resource,
+    // destination rectangle packed as two 32-bit pairs).
+    std::vector<d3d12x::PresentPlane> plane_blocks;
+    std::vector<ComposeLayer> compose_layers;
     XboxD3D12ResourceProxy* src_proxy = nullptr;
     if (D3d12xTranslateEnabled()) {
         if (pPlaneParams && planeCount > 0) {
@@ -6791,6 +7171,49 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     if (src_proxy && src_proxy->pc_res && obj && obj->pc_device && obj->pc_queue) {
         const D3D12_RESOURCE_DESC sdesc = src_proxy->pc_res->GetDesc();
         EnsurePresentSwapChain(obj, static_cast<UINT>(sdesc.Width), sdesc.Height, sdesc.Format);
+
+        // The layers after the frame: each is read from its own block and resolved
+        // through the D3D12 shim's resource proxies the same way the frame is.
+        if (planeCount > 1 && pPlaneParams) {
+            const auto* qwords = reinterpret_cast<const uint64_t*>(pPlaneParams);
+            const uintptr_t limit = std::min<uintptr_t>(planeCount, d3d12x::kMaxPresentPlanes);
+            for (uintptr_t i = 0; i < limit; ++i) {
+                const uint64_t* block = qwords + i * 4u;
+                d3d12x::PresentPlane extra;
+                extra.token = block[0];
+                extra.resource_count = static_cast<uint32_t>(block[1]);
+                extra.first_resource = reinterpret_cast<const void*>(block[2]);
+                const uint32_t rect_words[2] = {static_cast<uint32_t>(block[3] & 0xFFFFFFFFull),
+                                                static_cast<uint32_t>(block[3] >> 32)};
+                extra.has_destination_rect = true;
+                extra.destination_rect.left = static_cast<int32_t>(rect_words[0] & 0xFFFFu);
+                extra.destination_rect.top = static_cast<int32_t>(rect_words[0] >> 16);
+                extra.destination_rect.right = static_cast<int32_t>(rect_words[1] & 0xFFFFu);
+                extra.destination_rect.bottom = static_cast<int32_t>(rect_words[1] >> 16);
+                if (extra.first_resource != nullptr) {
+                    auto* layer_proxy = reinterpret_cast<XboxD3D12ResourceProxy*>(
+                        const_cast<void*>(extra.first_resource));
+                    if (layer_proxy->lpVtbl != kXboxResourceProxyVtbl.data()) {
+                        auto* deref = *reinterpret_cast<XboxD3D12ResourceProxy* const*>(
+                            extra.first_resource);
+                        layer_proxy = deref;
+                    }
+                    if (layer_proxy != nullptr && layer_proxy->pc_res != nullptr) {
+                        const D3D12_RESOURCE_DESC layer_desc = layer_proxy->pc_res->GetDesc();
+                        extra.source_width = static_cast<uint32_t>(layer_desc.Width);
+                        extra.source_height = layer_desc.Height;
+                        ComposeLayer layer;
+                        layer.resource = layer_proxy->pc_res;
+                        layer.state = static_cast<D3D12_RESOURCE_STATES>(
+                            layer_proxy->tracked_state.load(std::memory_order_relaxed));
+                        layer.destination = extra.destination_rect;
+                        layer.overlay = i != 0;
+                        compose_layers.push_back(layer);
+                    }
+                }
+                plane_blocks.push_back(extra);
+            }
+        }
 
         const auto cur_state = static_cast<D3D12_RESOURCE_STATES>(
             src_proxy->tracked_state.load(std::memory_order_relaxed));
@@ -6852,6 +7275,44 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                 obj->present_list->ResourceBarrier(pre_n, pre);
 
                 obj->present_list->CopyResource(bb, src_proxy->pc_res);
+
+                // F35: the HUD layers the console's display controller would
+                // composite are drawn over the frame here, on the same list and
+                // before the frame is presented.
+                if (!compose_layers.empty()) {
+                    d3d12x::ConsolePresent console_planes;
+                    console_planes.plane_count = plane_blocks.size();
+                    console_planes.planes = plane_blocks.data();
+                    d3d12x::PresentPlane frame_plane = plane;
+                    frame_plane.source_width = static_cast<uint32_t>(sdesc.Width);
+                    frame_plane.source_height = sdesc.Height;
+                    std::vector<d3d12x::PresentPlane> all_planes;
+                    all_planes.push_back(frame_plane);
+                    for (const d3d12x::PresentPlane& extra : plane_blocks) all_planes.push_back(extra);
+                    console_planes.plane_count = all_planes.size();
+                    console_planes.planes = all_planes.data();
+
+                    d3d12x::PresentTarget compose_target;
+                    compose_target.swap_chain_ready = obj->swapchain != nullptr;
+                    compose_target.flip_model = true;
+                    compose_target.back_buffer_width = obj->swap_w;
+                    compose_target.back_buffer_height = obj->swap_h;
+                    compose_target.back_buffer_format = static_cast<uint32_t>(obj->swap_fmt);
+                    compose_target.source_width = static_cast<uint32_t>(sdesc.Width);
+                    compose_target.source_height = sdesc.Height;
+                    compose_target.source_format = static_cast<uint32_t>(sdesc.Format);
+                    const d3d12x::PresentCompositionPlan composition =
+                        d3d12x::PlanPresentComposition(console_planes, compose_target,
+                                                       Hdr10Requested());
+                    if (TraceEnabled()) {
+                        for (const std::string& note : composition.diagnostics) {
+                            std::cerr << "[Blackwall][d3d12_xs] PresentX(#" << n
+                                      << ") composition: " << note << "\n";
+                        }
+                    }
+                    bool used_pipeline = false;
+                    ComposePresentPlanes(obj, bb, compose_layers, composition, &used_pipeline);
+                }
 
                 D3D12_RESOURCE_BARRIER post[2] = {};
                 UINT post_n = 0;
@@ -9642,6 +10103,40 @@ extern "C" BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device
     return nullptr;
 #else
     (void)xbox_device;
+    return nullptr;
+#endif
+}
+
+// The host's `ID3D12GraphicsCommandList` behind the title's list, so a helper of
+// the title's (the console's `XboxBvhBuilder`) records its work onto the list the
+// title's own frame already submits instead of a queue of its own. The reference
+// is counted; the caller releases it.
+extern "C" BLACKWALL_D3D12_API void* BlackwallGetNativeCommandList(void* xbox_list) {
+#if defined(_WIN32)
+    if (!xbox_list || reinterpret_cast<uintptr_t>(xbox_list) < 0x10000) {
+        return nullptr;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(xbox_list, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return nullptr;
+    }
+    const auto offset = reinterpret_cast<uintptr_t>(xbox_list) -
+                        reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (offset > mbi.RegionSize || mbi.RegionSize - offset < sizeof(XboxD3D12GraphicsCommandListProxy)) {
+        return nullptr;
+    }
+    auto* proxy = static_cast<XboxD3D12GraphicsCommandListProxy*>(xbox_list);
+    if (proxy->pc_list == nullptr) {
+        return nullptr;
+    }
+    void* list = nullptr;
+    if (SUCCEEDED(proxy->pc_list->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), &list))) {
+        return list;
+    }
+    return nullptr;
+#else
+    (void)xbox_list;
     return nullptr;
 #endif
 }

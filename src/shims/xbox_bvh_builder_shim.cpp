@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -330,6 +331,24 @@ ID3D12Device5* HostDeviceFromShim(void* xbox_device) {
     return fn ? fn(xbox_device) : nullptr;
 }
 
+// The host command list behind the title's: the builds are recorded on the list
+// the title's own frame submits, so the GPU sees them in the order the title
+// wrote them and the builder never stalls a frame waiting for its own queue.
+using GetNativeListFn = ID3D12GraphicsCommandList4* (*)(void*);
+
+ID3D12GraphicsCommandList4* HostCommandListFromShim(void* xbox_list) {
+    if (xbox_list == nullptr) {
+        return nullptr;
+    }
+    HMODULE shim = GetModuleHandleA("d3d12_xs.dll");
+    if (!shim) {
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<GetNativeListFn>(
+        GetProcAddress(shim, "BlackwallGetNativeCommandList"));
+    return fn ? fn(xbox_list) : nullptr;
+}
+
 // A structure the builder keeps for the title.
 struct HostAs {
     ID3D12Resource* result = nullptr;
@@ -365,9 +384,25 @@ struct GeometryUpload {
     }
 };
 
+// How long a submission on the builder's own queue is waited for before the
+// build is called a failure. Nothing a title supplies goes through this queue any
+// more (see ExecuteOnCallerCommandList); it is what the readback and copy
+// operations the builder itself performs are waited on with.
+constexpr DWORD kSubmitWaitMillis = 5000;
+
+// The transient GPU resources a recording on a caller's list read. The title
+// executes that list in its own frame, so the runner cannot know when the queue is
+// done with them: each build call's resources are held for a fixed number of
+// further calls instead of being released the moment the recording returns.
+constexpr size_t kDeferredGenerations = 16;
+
 class DxrContext {
 public:
     ~DxrContext() {
+        for (auto& generation : deferred_) {
+            for (ID3D12Resource* resource : generation) resource->Release();
+        }
+        deferred_.clear();
         if (fence_event_) CloseHandle(fence_event_);
         if (fence_) fence_->Release();
         if (list_) list_->Release();
@@ -437,11 +472,38 @@ public:
         }
         if (fence_->GetCompletedValue() < value) {
             fence_->SetEventOnCompletion(value, fence_event_);
-            WaitForSingleObject(fence_event_, 5000);
+            WaitForSingleObject(fence_event_, kSubmitWaitMillis);
         }
         allocator_->Reset();
         list_->Reset(allocator_, nullptr);
         return true;
+    }
+
+    // The list a build is recorded onto. When the title supplies its own, every
+    // command of the build is recorded there and the builder's own queue is never
+    // submitted: the title's frame owns the submission, so nothing stalls waiting
+    // for a fence this side of the call.
+    void ExecuteOnCallerCommandList(ID3D12GraphicsCommandList4* caller_list) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        caller_list_ = caller_list;
+    }
+
+    // The list the recording goes to: the title's when it gave one, the builder's
+    // own otherwise.
+    ID3D12GraphicsCommandList4* record_list() const { return caller_list_ ? caller_list_ : list_; }
+
+    // Set for the duration of a call that carries the title's own list.
+    bool recording_for_caller() const { return caller_list_ != nullptr; }
+
+    // Keeps the resources a caller-list recording read alive for a bounded number
+    // of further calls.
+    void RetainForCallerList(std::vector<ID3D12Resource*>&& resources) {
+        if (resources.empty()) return;
+        deferred_.push_back(std::move(resources));
+        while (deferred_.size() > kDeferredGenerations) {
+            for (ID3D12Resource* resource : deferred_.front()) resource->Release();
+            deferred_.pop_front();
+        }
     }
 
 private:
@@ -454,6 +516,8 @@ private:
     ID3D12Fence* fence_ = nullptr;
     HANDLE fence_event_ = nullptr;
     uint64_t fence_value_ = 0;
+    ID3D12GraphicsCommandList4* caller_list_ = nullptr;
+    std::deque<std::vector<ID3D12Resource*>> deferred_;
     std::unordered_map<uint64_t, HostAs> as_;
 };
 
@@ -1013,31 +1077,43 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
     if (rehydrate && desc.source_va != 0) {
         build.SourceAccelerationStructureData = desc.source_va;
     }
-    ctx.list()->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+    ctx.record_list()->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     barrier.UAV.pResource = host.result;
-    ctx.list()->ResourceBarrier(1, &barrier);
+    ctx.record_list()->ResourceBarrier(1, &barrier);
     if (instance_buffer) {
         keep_alive->push_back(instance_buffer);
     }
     return true;
 }
 
-// Records and submits one structure of the title's.
+// Records one structure of the title's.
+//
+// On the title's own command list the build is only recorded: the title submits
+// that list in its frame, so there is nothing here to submit and nothing to wait
+// for, and the buffers the recording read are held for a bounded number of calls
+// instead of being released under a queue that has not run yet. Only a build the
+// builder records on its own list (`caller_list == nullptr`, the shape the
+// readback paths use) still submits and waits.
 bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
     std::vector<ID3D12Resource*> keep_alive;
     if (!RecordOne(ctx, desc, rehydrate, &keep_alive)) {
         return false;
     }
     const auto it = ctx.structures().find(desc.dest_va);
-    const bool ok = ctx.Submit();
+    const bool for_caller = ctx.recording_for_caller();
+    const bool ok = for_caller ? true : ctx.Submit();
     if (it != ctx.structures().end()) {
         it->second.built = ok;
     }
-    // The queue is done with the buffers the recording read.
-    for (ID3D12Resource* resource : keep_alive) {
-        resource->Release();
+    if (for_caller) {
+        ctx.RetainForCallerList(std::move(keep_alive));
+    } else {
+        // The queue is done with the buffers the recording read.
+        for (ID3D12Resource* resource : keep_alive) {
+            resource->Release();
+        }
     }
     return ok;
 }
@@ -1074,15 +1150,20 @@ bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, boo
         }
         return false;
     }
-    const bool ok = ctx.Submit();
+    const bool for_caller = ctx.recording_for_caller();
+    const bool ok = for_caller ? true : ctx.Submit();
     for (const uint64_t va : recorded) {
         const auto it = ctx.structures().find(va);
         if (it != ctx.structures().end()) {
             it->second.built = ok;
         }
     }
-    for (ID3D12Resource* resource : keep_alive) {
-        resource->Release();
+    if (for_caller) {
+        ctx.RetainForCallerList(std::move(keep_alive));
+    } else {
+        for (ID3D12Resource* resource : keep_alive) {
+            resource->Release();
+        }
     }
     return ok;
 }
@@ -1332,6 +1413,36 @@ struct XboxPrebuildInfoAbi {
     uint64_t update_scratch_data_size_in_bytes;
 };
 
+// Installs the title's own command list for the duration of one build call, so
+// every build entry point that carries one records onto it. A null or unknown
+// list leaves the builder's own list in place.
+class CallerCommandListScope {
+public:
+    explicit CallerCommandListScope(void* guest_list)
+#if defined(_WIN32)
+        : list_(HostCommandListFromShim(guest_list)) {
+        if (list_) Ctx().ExecuteOnCallerCommandList(list_);
+    }
+    ~CallerCommandListScope() {
+        if (list_) Ctx().ExecuteOnCallerCommandList(nullptr);
+        if (list_) list_->Release();
+    }
+    bool active() const { return list_ != nullptr; }
+
+private:
+    ID3D12GraphicsCommandList4* list_ = nullptr;
+#else
+        : list_(nullptr) {
+        (void)guest_list;
+    }
+    ~CallerCommandListScope() = default;
+    bool active() const { return false; }
+
+private:
+    void* list_ = nullptr;
+#endif
+};
+
 void* BwXboxBvhCtor(XboxBvhObject* self, void* device, bool rehydrate_only) {
     if (self) {
         self->device = device;
@@ -1395,7 +1506,7 @@ void BwXboxBvhGetPrebuildInfoMangled(
 
 void BwXboxBvhBuildSingle(
     XboxBvhObject* self,
-    void* /*cmd_list*/,
+    void* cmd_list,
     const void* desc,
     uint32_t /*num_postbuild*/,
     const void* /*postbuild*/) {
@@ -1406,16 +1517,18 @@ void BwXboxBvhBuildSingle(
     if (!Ctx().Ensure(self->device)) {
         return;
     }
+    CallerCommandListScope caller_list(cmd_list);
     BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), false);
 #else
     (void)self;
+    (void)cmd_list;
     (void)desc;
 #endif
 }
 
 void BwXboxBvhBuildBatched2X(
     XboxBvhObject* self,
-    void* /*cmd_list*/,
+    void* cmd_list,
     uint32_t num_descs,
     const void* descs) {
 #if defined(_WIN32)
@@ -1425,6 +1538,7 @@ void BwXboxBvhBuildBatched2X(
     if (!Ctx().Ensure(self->device)) {
         return;
     }
+    CallerCommandListScope caller_list(cmd_list);
     const auto* list = reinterpret_cast<const XbBatchedBuildDesc2*>(descs);
     // The batch is recorded on one command list and submitted once, so a title
     // that hands its whole frame's batch over pays for one submission and not
@@ -1454,7 +1568,7 @@ void BwXboxBvhBuildBatched2X(
 
 void BwXboxBvhBuildBatchedX(
     XboxBvhObject* self,
-    void* /*cmd_list*/,
+    void* cmd_list,
     uint32_t num_descs,
     const void* descs) {
 #if defined(_WIN32)
@@ -1464,6 +1578,7 @@ void BwXboxBvhBuildBatchedX(
     if (!Ctx().Ensure(self->device)) {
         return;
     }
+    CallerCommandListScope caller_list(cmd_list);
     // The descriptors are the host's own (a `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`
     // has the console's layout), and the whole batch is one submission.
     BuildBatched(Ctx(), reinterpret_cast<const XbBuildDesc*>(descs), num_descs, false);
@@ -1554,7 +1669,7 @@ int32_t BwXboxBvhDiscardX(
 
 void BwXboxBvhCopyAs(
     XboxBvhObject* self,
-    void* /*cmd_list*/,
+    void* cmd_list,
     uint64_t dest_va,
     uint64_t src_va,
     uint32_t mode) {
@@ -1577,13 +1692,15 @@ void BwXboxBvhCopyAs(
         !src_it->second.result) {
         return;
     }
-    Ctx().list()->CopyRaytracingAccelerationStructure(
+    CallerCommandListScope caller_list(cmd_list);
+    Ctx().record_list()->CopyRaytracingAccelerationStructure(
         dst_it->second.result->GetGPUVirtualAddress(),
         src_it->second.result->GetGPUVirtualAddress(),
         static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
-    Ctx().Submit();
+    if (!caller_list.active()) Ctx().Submit();
 #else
     (void)self;
+    (void)cmd_list;
     (void)dest_va;
     (void)src_va;
     (void)mode;
@@ -1592,7 +1709,7 @@ void BwXboxBvhCopyAs(
 
 int32_t BwXboxBvhRehydrateBatched2X(
     XboxBvhObject* self,
-    void* /*cmd_list*/,
+    void* cmd_list,
     uint32_t num_descs,
     const void* descs,
     const uint64_t* /*src_vas*/) {
@@ -1607,10 +1724,12 @@ int32_t BwXboxBvhRehydrateBatched2X(
         return static_cast<int32_t>(0x80004005u);  // E_FAIL
     }
     const auto* list = reinterpret_cast<const XbBuildDesc*>(descs);
-    // One submission for the whole batch of rehydrations, as for a batch of
-    // builds.
+    // The whole batch of rehydrations is recorded once, on the title's list when
+    // it supplied one and on the builder's own otherwise.
+    CallerCommandListScope caller_list(cmd_list);
     BuildBatched(Ctx(), list, num_descs, true);
 #else
+    (void)cmd_list;
     (void)num_descs;
     (void)descs;
 #endif
@@ -1619,10 +1738,10 @@ int32_t BwXboxBvhRehydrateBatched2X(
 
 int32_t BwXboxBvhRehydrateBatchedX(
     XboxBvhObject* self,
-    void* /*cmd_list*/,
+    void* cmd_list,
     uint32_t num_descs,
     const void* descs) {
-    return BwXboxBvhRehydrateBatched2X(self, nullptr, num_descs, descs, nullptr);
+    return BwXboxBvhRehydrateBatched2X(self, cmd_list, num_descs, descs, nullptr);
 }
 
 int32_t BwXboxBvhRehydrateX(
@@ -1668,7 +1787,7 @@ int32_t BwXboxBvhValidateRehydrate(
 
 void BwXboxBvhCpuValidateResultX(
     XboxBvhObject* self,
-    void* /*cmd_list*/,
+    void* cmd_list,
     const void* desc) {
 #if defined(_WIN32)
     if (!self || !desc) {
@@ -1677,6 +1796,7 @@ void BwXboxBvhCpuValidateResultX(
     if (!Ctx().Ensure(self->device)) {
         return;
     }
+    CallerCommandListScope caller_list(cmd_list);
     // The structure is built again and the host checks it: a structure the
     // hardware rejects is caught here and not by the title's own use.
     BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), false);
