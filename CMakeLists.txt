@@ -108,6 +108,7 @@ add_library(blackwall_core STATIC
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
     src/io/bcpack_rans.cpp
+    src/io/dstorage_codec.cpp
     src/io/streaming_pagefault.cpp
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp
@@ -234,8 +235,11 @@ set_target_properties(dstorage_xs PROPERTIES PREFIX "" OUTPUT_NAME "dstorage_xs"
 target_link_libraries(dstorage_xs PRIVATE blackwall_core)
 target_compile_definitions(dstorage_xs PRIVATE BLACKWALL_BUILDING_DSTORAGE=1)
 
+# The guest COM objects a title reaches through XCRDAPI.dll!DStorageGetFactory
+# decode a request's source with the same codecs the handle-based shim uses.
 add_library(xcrdapi SHARED src/shims/dstorage_guest.cpp)
 set_target_properties(xcrdapi PROPERTIES PREFIX "" OUTPUT_NAME "xcrdapi")
+target_link_libraries(xcrdapi PRIVATE blackwall_core)
 
 add_library(xaudio2_9 SHARED src/shims/xaudio2_shim.cpp src/shims/xma2_decoder.cpp src/shims/xaudio2_guest.cpp src/shims/xaudio2_null_output.cpp src/shims/xaudio2_9.def)
 set_target_properties(xaudio2_9 PROPERTIES PREFIX "" OUTPUT_NAME "xaudio2_9")
@@ -855,7 +859,7 @@ if(WIN32)
     add_dependencies(test_bink2_bitstream bink_imports)
 endif()
 blackwall_add_test(test_dstorage_guest tests/test_dstorage_guest.cpp)
-target_link_libraries(test_dstorage_guest PRIVATE xcrdapi)
+target_link_libraries(test_dstorage_guest PRIVATE xcrdapi blackwall_core)
 blackwall_add_test(test_gameinput tests/test_gameinput.cpp)
 target_link_libraries(test_gameinput PRIVATE GameInput)
 blackwall_add_test(test_gameinput_hid tests/test_gameinput_hid.cpp)
