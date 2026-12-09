@@ -458,6 +458,239 @@ ShadowResidencyDecision DecideShadowResidency(
 }
 
 // ---------------------------------------------------------------------------
+// Pooled VRAM slabs (stage F38)
+// ---------------------------------------------------------------------------
+
+uint32_t VramSlabClassFor(uint64_t bytes) noexcept {
+    if (bytes == 0 || bytes > kVramSlabMaxBlockBytes) {
+        return kVramSlabClassCount;
+    }
+    uint32_t size_class = 0;
+    uint64_t block = kVramSlabMinBlockBytes;
+    while (block < bytes) {
+        block <<= 1;
+        size_class += 1;
+    }
+    return size_class < kVramSlabClassCount ? size_class : kVramSlabClassCount;
+}
+
+uint64_t VramSlabBlockBytes(uint32_t size_class) noexcept {
+    if (size_class >= kVramSlabClassCount) {
+        return 0;
+    }
+    return kVramSlabMinBlockBytes << size_class;
+}
+
+VramSlabPool::VramSlabPool(uint64_t max_bytes) : max_bytes_(max_bytes) {}
+
+uint32_t VramSlabPool::BlocksPerSlab(uint32_t size_class) const {
+    const uint64_t block = VramSlabBlockBytes(size_class);
+    if (block == 0 || block > kVramSlabBytes) {
+        return 0;
+    }
+    return static_cast<uint32_t>(kVramSlabBytes / block);
+}
+
+VramSlabPool::Slab* VramSlabPool::FindSlab(uint32_t index) {
+    if (index >= slabs_.size()) {
+        return nullptr;
+    }
+    Slab& slab = slabs_[index];
+    return slab.trimmed ? nullptr : &slab;
+}
+
+const VramSlabPool::Slab* VramSlabPool::FindSlab(uint32_t index) const {
+    if (index >= slabs_.size()) {
+        return nullptr;
+    }
+    const Slab& slab = slabs_[index];
+    return slab.trimmed ? nullptr : &slab;
+}
+
+uint32_t VramSlabPool::NewSlab(uint32_t size_class) {
+    Slab slab;
+    slab.size_class = size_class;
+    slab.block_bytes = VramSlabBlockBytes(size_class);
+    slab.block_count = BlocksPerSlab(size_class);
+    slab.free_count = slab.block_count;
+    slab.free.assign(slab.block_count, true);
+    slab.used.assign(slab.block_count, false);
+    slabs_.push_back(std::move(slab));
+    const uint32_t slab_index = static_cast<uint32_t>(slabs_.size() - 1);
+    // Blocks are pushed high-index first, so the lowest index is handed out
+    // first: nothing depends on the order, it just keeps a small live set at the
+    // start of the slab when a trace is read.
+    for (uint32_t block_index = slabs_.back().block_count; block_index > 0; --block_index) {
+        free_blocks_[size_class].push_back(FreeBlock{slab_index, block_index - 1});
+    }
+    const uint64_t slab_bytes =
+        static_cast<uint64_t>(slabs_.back().block_count) * slabs_.back().block_bytes;
+    stats_.slabs += 1;
+    stats_.committed_bytes += slab_bytes;
+    return slab_index;
+}
+
+Status VramSlabPool::Allocate(uint64_t bytes, VramSlabBlock& out) {
+    out = VramSlabBlock{};
+    if (bytes == 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.refusals += 1;
+        return Status::Error(StatusCode::InvalidArgument, "vram slab: a zero-byte request");
+    }
+    const uint32_t size_class = VramSlabClassFor(bytes);
+    if (size_class >= kVramSlabClassCount) {
+        // Not pooled. A caller that needs this much takes a committed resource
+        // of its own, which is exactly what the pool spares it for the sizes it
+        // does serve.
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.refusals += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "vram slab: the request is larger than the largest class");
+    }
+    const uint64_t block_bytes = VramSlabBlockBytes(size_class);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (free_blocks_[size_class].empty()) {
+        // A new slab is a new committed resource, so the budget is checked
+        // before one is made and not after.
+        const uint64_t slab_bytes =
+            static_cast<uint64_t>(BlocksPerSlab(size_class)) * block_bytes;
+        if (max_bytes_ != 0 && stats_.committed_bytes + slab_bytes > max_bytes_) {
+            stats_.refusals += 1;
+            return Status::Error(StatusCode::OutOfMemory,
+                                 "vram slab: the pool's byte budget is spent");
+        }
+        NewSlab(size_class);
+    }
+    if (free_blocks_[size_class].empty()) {
+        stats_.refusals += 1;
+        return Status::Error(StatusCode::OutOfMemory, "vram slab: no free block in the class");
+    }
+    const FreeBlock free = free_blocks_[size_class].back();
+    free_blocks_[size_class].pop_back();
+    Slab* slab = FindSlab(free.slab);
+    if (!slab || slab->size_class != size_class || free.index >= slab->block_count) {
+        stats_.refusals += 1;
+        return Status::Error(StatusCode::DeviceError, "vram slab: the free list named a dead block");
+    }
+    const bool reused = slab->used[free.index];
+    slab->used[free.index] = true;
+    slab->free[free.index] = false;
+    slab->free_count -= 1;
+    blocks_in_use_[size_class] += 1;
+    bytes_in_use_[size_class] += block_bytes;
+
+    out.valid = true;
+    out.size_class = size_class;
+    out.slab = free.slab;
+    out.index = free.index;
+    out.offset = static_cast<uint64_t>(free.index) * block_bytes;
+    out.bytes = block_bytes;
+
+    stats_.blocks_in_use += 1;
+    stats_.bytes_in_use += block_bytes;
+    stats_.peak_bytes_in_use = std::max(stats_.peak_bytes_in_use, stats_.bytes_in_use);
+    stats_.allocations += 1;
+    if (reused) {
+        stats_.reuses += 1;
+    }
+    if (bytes < block_bytes) {
+        stats_.wasted_bytes += block_bytes - bytes;
+    }
+    return Status::Ok();
+}
+
+Status VramSlabPool::Release(const VramSlabBlock& block) {
+    if (!block.valid || block.size_class >= kVramSlabClassCount) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.refusals += 1;
+        return Status::Error(StatusCode::InvalidArgument, "vram slab: not a block of this pool");
+    }
+    const uint64_t block_bytes = VramSlabBlockBytes(block.size_class);
+    std::lock_guard<std::mutex> lock(mutex_);
+    Slab* slab = FindSlab(block.slab);
+    if (!slab || slab->size_class != block.size_class || block.index >= slab->block_count ||
+        block.bytes != block_bytes || block.offset != static_cast<uint64_t>(block.index) * block_bytes) {
+        stats_.refusals += 1;
+        return Status::Error(StatusCode::InvalidArgument, "vram slab: not a block of this pool");
+    }
+    if (slab->free[block.index]) {
+        // A block handed back twice would be handed out twice, so the second
+        // release is refused and the accounting does not move.
+        stats_.refusals += 1;
+        return Status::Error(StatusCode::InvalidArgument, "vram slab: the block is already free");
+    }
+    slab->free[block.index] = true;
+    slab->free_count += 1;
+    free_blocks_[block.size_class].push_back(FreeBlock{block.slab, block.index});
+    blocks_in_use_[block.size_class] -= 1;
+    bytes_in_use_[block.size_class] -= block_bytes;
+    stats_.blocks_in_use -= 1;
+    stats_.bytes_in_use -= block_bytes;
+    return Status::Ok();
+}
+
+uint64_t VramSlabPool::Trim() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t freed = 0;
+    for (Slab& slab : slabs_) {
+        if (slab.trimmed || slab.free_count != slab.block_count) {
+            continue;
+        }
+        slab.trimmed = true;
+        const uint64_t bytes = static_cast<uint64_t>(slab.block_count) * slab.block_bytes;
+        stats_.committed_bytes -= bytes;
+        stats_.slabs -= 1;
+        stats_.trimmed_slabs += 1;
+        freed += bytes;
+    }
+    // A trimmed slab's blocks are no longer a slab's to hand out, so the free
+    // list is rebuilt from the slabs that survived. The list is a stack of
+    // interchangeable blocks, so dropping the dead entries keeps the rest in the
+    // order they were pushed.
+    for (uint32_t size_class = 0; size_class < kVramSlabClassCount; ++size_class) {
+        auto& list = free_blocks_[size_class];
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [this](const FreeBlock& entry) {
+                                      const Slab* slab = FindSlab(entry.slab);
+                                      return slab == nullptr || !slab->free[entry.index];
+                                  }),
+                   list.end());
+    }
+    return freed;
+}
+
+void VramSlabPool::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    slabs_.clear();
+    for (uint32_t size_class = 0; size_class < kVramSlabClassCount; ++size_class) {
+        free_blocks_[size_class].clear();
+        blocks_in_use_[size_class] = 0;
+        bytes_in_use_[size_class] = 0;
+    }
+    stats_ = VramSlabPoolStats{};
+}
+
+uint64_t VramSlabPool::max_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return max_bytes_;
+}
+
+void VramSlabPool::set_max_bytes(uint64_t max_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    max_bytes_ = max_bytes;
+}
+
+VramSlabPoolStats VramSlabPool::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+size_t VramSlabPool::SlabSlots() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return slabs_.size();
+}
+
+// ---------------------------------------------------------------------------
 // Heap placement (stage F30)
 // ---------------------------------------------------------------------------
 

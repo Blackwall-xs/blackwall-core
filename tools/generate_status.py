@@ -207,6 +207,13 @@ XVD_IN_SCOPE_SURFACE = (
     "ReadUserData",
     "SetContentKey",
     "ComputeUserDataSha256",
+    # F37: the container's own integrity and mutable-block surface. A stored
+    # block is hashed and walked up the parsed tree to the header's root hash
+    # (VerifyHashTree / VerifyBlockAt, and on every read through ReadUserData),
+    # and a logical block is resolved through the mutable table
+    # (MapMutableBlock / BlockMap).
+    "VerifyHashTree",
+    "MapMutableBlock",
 )
 
 
@@ -509,7 +516,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         CapabilityCheck("shared XMem page registry (#147)", "src/kernel/xmem_mapping.cpp", r"\bSharedXMemPageRegistry\b"),
         CapabilityCheck("non-UAV DEFAULT buffer shadowing", "src/shims/d3d12_xs_shim.cpp", r"\bShadowDefaultBuffer\b|\bNonUavShadow\b"),
         CapabilityCheck(">64 MiB shadow buffers (#147)", "src/shims/d3d12_xs_shim.cpp", r"kMaxShadowBufferBytes\s*=\s*(?:64|128|256|512)ull\s*<<\s*20"),
-        CapabilityCheck("chunked shadow staging & budget eviction (#147)", "src/shims/d3d12_xs_shim.cpp", r"\bPlanChunkedShadowStaging\b[\s\S]{0,6000}\bDecideShadowResidency\b"),
+        # Both halves of F30's bounded staging are wired into the shim, and the
+        # probe asks that both are there rather than that one appears before the
+        # other: the order the two calls sit in is an accident of where the code
+        # grew, and a probe on it fails a file that has not lost either capability.
+        CapabilityCheck("chunked shadow staging & budget eviction (#147)", "src/shims/d3d12_xs_shim.cpp", r"(?=[\s\S]*\bPlanChunkedShadowStaging\b)(?=[\s\S]*\bDecideShadowResidency\b)"),
         CapabilityCheck("OpenExistingHeapFromAddress wiring (#147)", "src/shims/d3d12_xs_shim.cpp", r"\bOpenExistingHeapFromAddress\s*\("),
     )
     xmem_impl, xmem_target, _, _ = evaluate_capabilities(xmem_checks)
@@ -658,7 +669,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
                 f"{xmem_cnt} exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; the XMemRuntime and the "
                 "shared physical-page registry are wired into xgameruntime and d3d12_xs, non-UAV DEFAULT buffers are "
                 "shadowed on Map, real host heaps back CreateHeap/CreatePlacedResource placements with heapOffset "
-                "aliasing, and the shadow pool is chunk-staged under the DXGI budget (#147)"
+                "aliasing, the shadow pool is chunk-staged under the DXGI budget (#147), and the pooled VRAM slabs "
+                "and the 40-bit GPU address to copy page directory answer small transient buffers and raw accesses (#168)"
             ),
         ),
         Subsystem(
@@ -714,7 +726,10 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=dstor_target,
             notes=(
                 f"{ds_cnt} DStorage exports + XVD container; COM dstorage_guest wired to dstorage_codec + "
-                "EnqueueSignal/CancelRequestsWithTag/RetrieveErrorRecord (#149) landed; missing: XVD hash-tree & mutable block mapping"
+                "EnqueueSignal/CancelRequestsWithTag/RetrieveErrorRecord (#149) landed; SHA-256 hash tree over the "
+                "stored XVD blocks checked block by block against the header's root hash (tampered pages refused), "
+                "and the mutable logical-to-physical block table ReadUserData/ReadUserDataStreamed resolve through "
+                "(#167)"
             ),
         ),
         Subsystem(
@@ -825,9 +840,10 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             out_of_scope=("retail XVC/XVD key and licence acquisition",),
             notes=(
                 f"{crypt_implemented} of {crypt_target} in-scope items: AES-128-CBC 4 KB page decryption, "
-                "SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification and "
-                "XVD header parsing; retail key/licence acquisition is out of scope per ADR 0003 and is not "
-                "part of the denominator"
+                "SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification, "
+                "XVD header parsing, per-block hash-tree verification against the header's root hash and the "
+                "mutable block table the reads resolve through; retail key/licence acquisition is out of scope "
+                "per ADR 0003 and is not part of the denominator"
             ),
         ),
     ]

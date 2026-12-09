@@ -1,14 +1,17 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/d3d12x_out_of_line.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -528,6 +531,256 @@ int RunComVtableParity() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// F43: the out-of-line command-list header
+// ---------------------------------------------------------------------------
+// A console command list writes a recorded command into its own packet buffer
+// while that buffer has room, and calls the interface method's vtable slot when
+// it does not. A proxy that reported room would take the commands a title
+// records into bytes it does not own, and the method the run implements would
+// never be called. The header contract in `d3d12x_out_of_line.h` is the answer:
+// the device says commands are out of line, and the list's cursor has reached
+// its end pointer.
+//
+// Two halves below. The first checks the layout and the predicate with no
+// device. The second reads the live proxies a title is handed, records a command
+// on one of them, and proves the command reached the host: a clear is the
+// cheapest command whose effect can be read back byte for byte, and the header
+// bytes are unchanged afterwards, which is what out of line means.
+namespace ool = blackwall::gpu::d3d12x;
+
+constexpr int kF43Width = 64;
+constexpr int kF43Height = 64;
+constexpr int kF43ListClose = 9;
+constexpr int kF43ListCopyTextureRegion = 16;
+constexpr int kF43ListResourceBarrier = 26;
+constexpr int kF43ListClearRenderTargetView = 52;
+constexpr int kF43ResMap = 8;
+constexpr int kF43ResUnmap = 9;
+constexpr int kF43HeapCpuStart = 9;
+constexpr int kF43QueueExecuteCommandLists = 10;
+constexpr int kF43QueueSignal = 14;
+constexpr int kF43FenceGetCompletedValue = 8;
+
+int CheckOutOfLineHeaderContract() {
+    // The mirror structs the header publishes agree with the offsets it names, so
+    // a reader of one is a reader of the other.
+    SX_CHECK_EQ(offsetof(ool::DeviceProxyHeader, lpVtbl), size_t{ool::kProxyVtableOffset});
+    SX_CHECK_EQ(offsetof(ool::DeviceProxyHeader, ref_count), size_t{ool::kDeviceRefCountOffset});
+    SX_CHECK_EQ(offsetof(ool::DeviceProxyHeader, sdk_version),
+                size_t{ool::kDeviceSdkVersionOffset});
+    SX_CHECK_EQ(offsetof(ool::DeviceProxyHeader, out_of_line),
+                size_t{ool::kDeviceOutOfLineOffset});
+    SX_CHECK_EQ(offsetof(ool::CommandListProxyHeader, lpVtbl),
+                size_t{ool::kProxyVtableOffset});
+    SX_CHECK_EQ(offsetof(ool::CommandListProxyHeader, put), size_t{ool::kCmdListPutOffset});
+    SX_CHECK_EQ(offsetof(ool::CommandListProxyHeader, limit), size_t{ool::kCmdListLimitOffset});
+    // The two pointers sit in the packet buffer, not past its end.
+    SX_CHECK(ool::kCmdListPutOffset >= ool::kCmdListInlineFirst);
+    SX_CHECK(ool::kCmdListLimitOffset + sizeof(void*) <= ool::kCmdListInlineEnd);
+
+    uint8_t buffer[64] = {};
+    // A device that says commands are out of line closes the path on its own.
+    SX_CHECK(!ool::InlinePacketAllowed(true, buffer, buffer + sizeof(buffer)));
+    // So does a list whose cursor names no buffer, or one that reached the end.
+    SX_CHECK(!ool::InlinePacketAllowed(false, nullptr, buffer + sizeof(buffer)));
+    SX_CHECK(!ool::InlinePacketAllowed(false, buffer, nullptr));
+    SX_CHECK(!ool::InlinePacketAllowed(false, buffer + 8, buffer + 8));
+    // The only state that opens it is a flag that is off beside real room.
+    SX_CHECK(ool::InlinePacketAllowed(false, buffer, buffer + sizeof(buffer)));
+
+    // The header every proxy of this tree installs is the closed one, and the
+    // predicate applied to it is what forces the vtable path.
+    SX_CHECK(ool::kOutOfLineHeaderState.out_of_line);
+    SX_CHECK(ool::kOutOfLineHeaderState.put == nullptr);
+    SX_CHECK(ool::kOutOfLineHeaderState.limit == nullptr);
+    SX_CHECK(ool::OutOfLineHeaderForcesVtable(ool::kOutOfLineHeaderState.out_of_line,
+                                              ool::kOutOfLineHeaderState.put,
+                                              ool::kOutOfLineHeaderState.limit));
+    return 0;
+}
+
+// A field of a proxy header, read the way a caller that only knows the offsets
+// reads it: from the object's own bytes at the offset the contract names. The
+// mirror structs above are offsets only, so nothing here depends on the two
+// types being the same type.
+template <typename T>
+T ReadHeaderField(const void* object, std::size_t offset) {
+    T value{};
+    std::memcpy(&value, static_cast<const uint8_t*>(object) + offset, sizeof(T));
+    return value;
+}
+
+// The bytes of the list's packet buffer, as a title's inline path would see it.
+std::vector<uint8_t> ReadInlineHeader(const void* list) {
+    const auto* bytes = static_cast<const uint8_t*>(list);
+    return std::vector<uint8_t>(bytes + ool::kCmdListInlineFirst, bytes + ool::kCmdListInlineEnd);
+}
+
+int RunOutOfLineHeaderLive() {
+    // The console's own COM proxies are only handed to a run that says it is a
+    // title, which is the same switch the parity section above turns on.
+    const char* previous = std::getenv("BLACKWALL_REAL_TITLE");
+    const std::string saved = previous ? previous : "";
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
+
+    void* device = nullptr;
+    ASSERT_OK((CreateParityDevice(0x20001u, &device)));
+
+    // The device the title is handed says its commands are recorded out of line.
+    const uint8_t out_of_line =
+        ReadHeaderField<uint8_t>(device, ool::kDeviceOutOfLineOffset);
+    const uint32_t sdk_version =
+        ReadHeaderField<uint32_t>(device, ool::kDeviceSdkVersionOffset);
+    SX_CHECK_EQ(out_of_line, uint8_t{1});
+    SX_CHECK_EQ(sdk_version, uint32_t{0x20001u});
+
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    void* queue = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandQueue, &queue_desc,
+                        static_cast<void*>(nullptr), &queue)));
+    void* allocator = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandAllocator,
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                        static_cast<void*>(nullptr), &allocator)));
+    void* list = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandList, uintptr_t{0},
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, allocator,
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &list)));
+
+    // The list's cursor has reached its end pointer: two values that are equal
+    // and name no buffer. That is the console's spelling of "no room", and the
+    // device flag says the same thing from the other side.
+    const auto* put = ReadHeaderField<const uint8_t*>(list, ool::kCmdListPutOffset);
+    const auto* limit = ReadHeaderField<const uint8_t*>(list, ool::kCmdListLimitOffset);
+    SX_CHECK(put == nullptr);
+    SX_CHECK(limit == nullptr);
+    SX_CHECK_EQ(reinterpret_cast<std::uintptr_t>(put), reinterpret_cast<std::uintptr_t>(limit));
+    SX_CHECK(!ool::InlinePacketAllowed(out_of_line, put, limit));
+    SX_CHECK(ool::OutOfLineHeaderForcesVtable(out_of_line, put, limit));
+
+    // Nothing has been written into the packet buffer yet.
+    const std::vector<uint8_t> untouched = ReadInlineHeader(list);
+    SX_CHECK_EQ(untouched.size(),
+                size_t{ool::kCmdListInlineEnd - ool::kCmdListInlineFirst});
+    SX_CHECK(std::all_of(untouched.begin(), untouched.end(),
+                         [](uint8_t byte) { return byte == 0; }));
+
+    // A target the clear can be read back from.
+    D3D12_RESOURCE_DESC target_desc{};
+    target_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    target_desc.Width = kF43Width;
+    target_desc.Height = kF43Height;
+    target_desc.DepthOrArraySize = 1;
+    target_desc.MipLevels = 1;
+    target_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    target_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    target_desc.SampleDesc.Count = 1;
+    D3D12_HEAP_PROPERTIES target_props{};
+    target_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    void* target = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommittedResource, &target_props, uintptr_t{0},
+                        &target_desc, uintptr_t{D3D12_RESOURCE_STATE_RENDER_TARGET},
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &target)));
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc{};
+    rtv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtv_heap_desc.NumDescriptors = 1;
+    void* rtv_heap = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateDescriptorHeap, &rtv_heap_desc,
+                        static_cast<void*>(nullptr), &rtv_heap)));
+    const uintptr_t rtv = static_cast<uintptr_t>(CallSlot(rtv_heap, kF43HeapCpuStart));
+    ASSERT_OK((CallSlot(device, kDevCreateRenderTargetView, target, static_cast<void*>(nullptr),
+                        rtv)));
+
+    // The method is declared `void` on the interface, so its slot has no answer to
+    // check; what it did is read back below.
+    const float clear[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    CallSlot(list, kF43ListClearRenderTargetView, rtv, clear, uintptr_t{0},
+             static_cast<void*>(nullptr));
+
+    // The command was recorded through the COM method. Had it been written into
+    // the list's own packet buffer, its bytes would carry it now; they do not,
+    // and neither pointer moved.
+    const std::vector<uint8_t> recorded = ReadInlineHeader(list);
+    SX_CHECK(recorded == untouched);
+    SX_CHECK(ReadHeaderField<const uint8_t*>(list, ool::kCmdListPutOffset) == nullptr);
+    SX_CHECK(ReadHeaderField<const uint8_t*>(list, ool::kCmdListLimitOffset) == nullptr);
+
+    const uint64_t readback_bytes = static_cast<uint64_t>(kF43Width) * kF43Height * 4u;
+    void* readback = CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK, readback_bytes,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+    SX_CHECK(readback != nullptr);
+
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = static_cast<ID3D12Resource*>(target);
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    ASSERT_OK((CallSlot(list, kF43ListResourceBarrier, uintptr_t{1}, &barrier, uintptr_t{0})));
+
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = static_cast<ID3D12Resource*>(readback);
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    dst.PlacedFootprint.Footprint.Width = kF43Width;
+    dst.PlacedFootprint.Footprint.Height = kF43Height;
+    dst.PlacedFootprint.Footprint.Depth = 1;
+    dst.PlacedFootprint.Footprint.RowPitch = kF43Width * 4u;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = static_cast<ID3D12Resource*>(target);
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+    ASSERT_OK((CallSlot(list, kF43ListCopyTextureRegion, &dst, uintptr_t{0}, uintptr_t{0},
+                        uintptr_t{0}, &src, static_cast<void*>(nullptr))));
+
+    ASSERT_OK((CallSlot(list, kF43ListClose)));
+    void* lists[] = {list};
+    ASSERT_OK((CallSlot(queue, kF43QueueExecuteCommandLists, uintptr_t{1}, lists,
+                        uintptr_t{0})));
+    void* fence = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                        static_cast<void*>(nullptr), &fence)));
+    ASSERT_OK((CallSlot(queue, kF43QueueSignal, fence, uintptr_t{1}, uintptr_t{0})));
+    int spins = 0;
+    while (static_cast<uint64_t>(CallSlot(fence, kF43FenceGetCompletedValue)) < 1u &&
+           spins < 20000) {
+        Sleep(1);
+        ++spins;
+    }
+    SX_CHECK(spins < 20000);
+
+    void* mapped = nullptr;
+    D3D12_RANGE read_range{0, static_cast<SIZE_T>(readback_bytes)};
+    ASSERT_OK((CallSlot(readback, kF43ResMap, uintptr_t{0}, &read_range, &mapped)));
+    SX_CHECK(mapped != nullptr);
+    const auto* pixels = static_cast<const uint8_t*>(mapped);
+    const size_t centre = ((size_t{kF43Height} / 2) * kF43Width + kF43Width / 2) * 4;
+    // A quarter, a half and three quarters, as the host rounds them.
+    SX_CHECK(std::abs(static_cast<int>(pixels[centre + 0]) - 64) <= 2);
+    SX_CHECK(std::abs(static_cast<int>(pixels[centre + 1]) - 128) <= 2);
+    SX_CHECK(std::abs(static_cast<int>(pixels[centre + 2]) - 191) <= 2);
+    SX_CHECK_EQ(pixels[centre + 3], uint8_t{255});
+    D3D12_RANGE no_write{0, 0};
+    ASSERT_OK((CallSlot(readback, kF43ResUnmap, uintptr_t{0}, &no_write)));
+
+    ReleaseGuest(readback);
+    ReleaseGuest(rtv_heap);
+    ReleaseGuest(target);
+    ReleaseGuest(fence);
+    ReleaseGuest(list);
+    ReleaseGuest(allocator);
+    ReleaseGuest(queue);
+    ReleaseGuest(device);
+
+    _putenv_s("BLACKWALL_REAL_TITLE", saved.c_str());
+    std::cout << "[test_d3d12_xs_abi] F43: the device says out of line, the list's put "
+                 "pointer sits at its limit, and the clear it recorded reached the "
+                 "host with the packet buffer untouched\n";
+    return 0;
+}
+
 }  // namespace
 #endif  // _WIN32
 
@@ -795,6 +1048,11 @@ int main() {
 
 #if defined(_WIN32)
     if (RunComVtableParity() != 0) return 1;
+
+    // F43: the out-of-line command-list header, first as a contract and then on
+    // the live proxies a title is handed.
+    if (CheckOutOfLineHeaderContract() != 0) return 1;
+    if (RunOutOfLineHeaderLive() != 0) return 1;
 #endif
 
     std::cout << "[PASS] test_d3d12_xs_abi (adapter=" << rt_caps.AdapterName

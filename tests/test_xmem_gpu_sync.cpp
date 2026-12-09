@@ -339,6 +339,260 @@ void TestChunkedStagingPlan() {
     SX_REQUIRE(total == 9000);
 }
 
+// F38: the pooled VRAM slabs. A small buffer is a block of a committed slab
+// instead of a committed resource of its own, and a released block is handed out
+// again - which is the whole point of the pool.
+void TestVramSlabPool() {
+    using blackwall::gpu::VramSlabBlock;
+    using blackwall::gpu::VramSlabClassFor;
+    using blackwall::gpu::VramSlabPool;
+    using blackwall::gpu::kVramSlabClassCount;
+    using blackwall::gpu::kVramSlabMaxBlockBytes;
+    using blackwall::gpu::kVramSlabMinBlockBytes;
+
+    // The classes are powers of two from the smallest block to the largest, and a
+    // request that fits none of them is not pooled at all.
+    SX_REQUIRE(VramSlabClassFor(0) == kVramSlabClassCount);
+    SX_REQUIRE(VramSlabClassFor(kVramSlabMinBlockBytes) == 0);
+    SX_REQUIRE(VramSlabClassFor(kVramSlabMinBlockBytes + 1) == 1);
+    SX_REQUIRE(VramSlabClassFor(kVramSlabMinBlockBytes * 4) == 2);
+    SX_REQUIRE(VramSlabClassFor(kVramSlabMaxBlockBytes) == kVramSlabClassCount - 1);
+    SX_REQUIRE(VramSlabClassFor(kVramSlabMaxBlockBytes + 1) == kVramSlabClassCount);
+
+    VramSlabPool pool;
+    VramSlabBlock first;
+    SX_REQUIRE(pool.Allocate(256, first).ok());
+    SX_REQUIRE(first.valid);
+    SX_REQUIRE(first.size_class == 0);
+    SX_REQUIRE(first.bytes == 256);
+    SX_REQUIRE(first.offset == 0);
+    // A block has to be a block of a slab the pool committed, so one slab exists
+    // and its bytes are the four mebibytes the constant names.
+    auto stats = pool.GetStats();
+    SX_REQUIRE(stats.slabs == 1);
+    SX_REQUIRE(stats.committed_bytes == 4ull * 1024 * 1024);
+    SX_REQUIRE(stats.blocks_in_use == 1);
+    SX_REQUIRE(stats.bytes_in_use == 256);
+    SX_REQUIRE(stats.allocations == 1);
+    SX_REQUIRE(stats.reuses == 0);
+
+    // A second block of the same class is a different block of the same slab, and
+    // a block of another class is its own slab: the classes do not share.
+    VramSlabBlock second;
+    SX_REQUIRE(pool.Allocate(256, second).ok());
+    SX_REQUIRE(second.offset != first.offset);
+    SX_REQUIRE(second.slab == first.slab);
+    VramSlabBlock other;
+    SX_REQUIRE(pool.Allocate(1024, other).ok());
+    SX_REQUIRE(other.size_class == 2);
+    SX_REQUIRE(other.slab != first.slab);
+    SX_REQUIRE(pool.GetStats().slabs == 2);
+    SX_REQUIRE(pool.GetStats().bytes_in_use == 256 + 256 + 1024);
+
+    // The released block is the one handed out next, and the pool counted the
+    // reuse: this is the churn the pool removes.
+    SX_REQUIRE(pool.Release(first).ok());
+    SX_REQUIRE(pool.GetStats().blocks_in_use == 2);
+    SX_REQUIRE(pool.GetStats().bytes_in_use == 256 + 1024);
+    VramSlabBlock again;
+    SX_REQUIRE(pool.Allocate(256, again).ok());
+    SX_REQUIRE(again.slab == first.slab);
+    SX_REQUIRE(again.index == first.index);
+    SX_REQUIRE(again.offset == first.offset);
+    SX_REQUIRE(pool.GetStats().reuses == 1);
+    SX_REQUIRE(pool.GetStats().slabs == 2);  // no new committed slab for the reuse
+
+    // A block released twice is refused and the accounting does not move.
+    SX_REQUIRE(pool.Release(again).ok());
+    const uint64_t blocks_before = pool.GetStats().blocks_in_use;
+    const uint64_t refusals_before = pool.GetStats().refusals;
+    SX_REQUIRE(!pool.Release(again).ok());
+    SX_REQUIRE(pool.GetStats().blocks_in_use == blocks_before);
+    SX_REQUIRE(pool.GetStats().refusals == refusals_before + 1);
+
+    // A request past the largest class, and one of no bytes, are refused and
+    // counted; neither moves the pool.
+    VramSlabBlock too_big;
+    SX_REQUIRE(!pool.Allocate(kVramSlabMaxBlockBytes + 1, too_big).ok());
+    SX_REQUIRE(!too_big.valid);
+    VramSlabBlock empty;
+    SX_REQUIRE(!pool.Allocate(0, empty).ok());
+    SX_REQUIRE(pool.GetStats().refusals == refusals_before + 3);
+
+    // A block that is not this pool's is refused: the index has to be inside the
+    // slab's own block count and the class has to be the one the block names.
+    VramSlabBlock forged = first;
+    forged.index = 1u << 20;
+    SX_REQUIRE(!pool.Release(forged).ok());
+    forged = first;
+    forged.size_class = (forged.size_class + 1) % kVramSlabClassCount;
+    SX_REQUIRE(!pool.Release(forged).ok());
+
+    // A budget bounds what the pool will commit: with every block of a class
+    // still in flight, the next class's slab is refused rather than made.
+    VramSlabPool bounded(4ull * 1024 * 1024);
+    VramSlabBlock held;
+    SX_REQUIRE(bounded.Allocate(256, held).ok());
+    SX_REQUIRE(bounded.GetStats().committed_bytes == 4ull * 1024 * 1024);
+    VramSlabBlock refused;
+    SX_REQUIRE(!bounded.Allocate(1024, refused).ok());
+    SX_REQUIRE(bounded.GetStats().refusals == 1);
+    SX_REQUIRE(bounded.GetStats().slabs == 1);
+
+    // Trimming gives back only the slabs with nothing in flight. The bounded pool
+    // holds one block, so its slab stays; a pool whose blocks are all back gives
+    // its slab up and the pool is empty again.
+    SX_REQUIRE(bounded.Trim() == 0);
+    VramSlabPool trim;
+    VramSlabBlock a;
+    SX_REQUIRE(trim.Allocate(256, a).ok());
+    SX_REQUIRE(trim.Release(a).ok());
+    SX_REQUIRE(trim.Trim() == 4ull * 1024 * 1024);
+    SX_REQUIRE(trim.GetStats().slabs == 0);
+    SX_REQUIRE(trim.GetStats().committed_bytes == 0);
+    SX_REQUIRE(trim.GetStats().blocks_in_use == 0);
+    // A trimmed class is empty, so the next allocation makes a new slab rather
+    // than handing out a block of one that is gone.
+    VramSlabBlock b;
+    SX_REQUIRE(trim.Allocate(256, b).ok());
+    SX_REQUIRE(trim.GetStats().slabs == 1);
+    // Nothing trims a slab a caller still holds a block of.
+    SX_REQUIRE(trim.Trim() == 0);
+
+    // The waste counter sums what the classes did not use.
+    VramSlabPool waste;
+    VramSlabBlock w;
+    SX_REQUIRE(waste.Allocate(300, w).ok());  // class 1: 512 bytes
+    SX_REQUIRE(waste.GetStats().wasted_bytes == 212);
+    SX_REQUIRE(waste.BlocksPerSlab(w.size_class) == (4ull * 1024 * 1024) / 512);
+
+    // A block's words are not aliased by another block's: every block of a class
+    // is a distinct offset inside its slab.
+    VramSlabPool distinct;
+    std::vector<uint64_t> offsets;
+    for (uint32_t i = 0; i < 8; ++i) {
+        VramSlabBlock block;
+        SX_REQUIRE(distinct.Allocate(4096, block).ok());
+        for (uint64_t seen : offsets) {
+            SX_REQUIRE(seen != block.offset);
+        }
+        offsets.push_back(block.offset);
+        SX_REQUIRE(block.offset % 4096 == 0);
+    }
+}
+
+// F38: the 40-bit GPU virtual address to copy page directory.
+void TestGpuVaPageDirectory() {
+    using blackwall::XMemGpuVaLookup;
+    using blackwall::XMemGpuVaPage;
+    using blackwall::XMemGpuVaPageDirectory;
+    using blackwall::kXMemGpuVaPageBytes;
+    using blackwall::kXMemGpuVaSpaceBytes;
+
+    XMemGpuVaPageDirectory directory;
+    SX_REQUIRE(directory.PageCount() == 0);
+
+    // A page of the space maps to the copy page it names, and an address inside
+    // that page resolves to it - including an address that is not the page's own
+    // base, because an access names bytes and not a page.
+    SX_REQUIRE(directory.Map(0x100000000ull, kXMemGpuVaPageBytes, 1).ok());
+    SX_REQUIRE(directory.PageCount() == 1);
+    XMemGpuVaPage page;
+    SX_REQUIRE(directory.Lookup(0x100000000ull, page) == XMemGpuVaLookup::Mapped);
+    SX_REQUIRE(page.copy_page == 1);
+    SX_REQUIRE(page.gpu_va == 0x100000000ull);
+    SX_REQUIRE(directory.Lookup(0x10000FFFFull, page) == XMemGpuVaLookup::Mapped);
+    SX_REQUIRE(page.copy_page == 1);
+
+    // The next page is a different copy page, and a page nothing mapped is
+    // answered as such rather than refused as out of the space.
+    SX_REQUIRE(directory.Map(0x100010000ull, kXMemGpuVaPageBytes, 2).ok());
+    SX_REQUIRE(directory.Lookup(0x100010000ull, page) == XMemGpuVaLookup::Mapped);
+    SX_REQUIRE(page.copy_page == 2);
+    SX_REQUIRE(directory.Lookup(0x100020000ull, page) == XMemGpuVaLookup::Unmapped);
+
+    // The address space is 40 bits wide, so the last byte is inside it and one
+    // past the last byte is not.
+    static_assert(kXMemGpuVaSpaceBytes == (1ull << 40), "the space is 40 bits wide");
+    SX_REQUIRE(directory.Map(kXMemGpuVaSpaceBytes - kXMemGpuVaPageBytes, kXMemGpuVaPageBytes, 7).ok());
+    SX_REQUIRE(directory.Lookup(kXMemGpuVaSpaceBytes - 1, page) == XMemGpuVaLookup::Mapped);
+    SX_REQUIRE(directory.Lookup(kXMemGpuVaSpaceBytes, page) == XMemGpuVaLookup::OutOfSpace);
+
+    // A range that would run off the end is refused whole: mapping the part that
+    // fits would answer some addresses the title meant and silently drop the
+    // rest.
+    const size_t pages_before = directory.PageCount();
+    SX_REQUIRE(!directory.Map(kXMemGpuVaSpaceBytes - 4096, 8192, 8).ok());
+    SX_REQUIRE(directory.PageCount() == pages_before);
+    SX_REQUIRE(directory.GetStats().refused == 1);
+    // A map with no frame answers nothing and is refused.
+    SX_REQUIRE(!directory.Map(0x200000000ull, kXMemGpuVaPageBytes, 0).ok());
+    SX_REQUIRE(directory.GetStats().refused == 2);
+
+    // A second map over a page replaces it and is counted as a remap: a title
+    // reuses a range.
+    SX_REQUIRE(directory.Map(0x100000000ull, kXMemGpuVaPageBytes, 9).ok());
+    SX_REQUIRE(directory.Lookup(0x100000000ull, page) == XMemGpuVaLookup::Mapped);
+    SX_REQUIRE(page.copy_page == 9);
+    SX_REQUIRE(directory.GetStats().remaps == 1);
+
+    // The frame run of an access: two pages of consecutive frames are one run and
+    // not one entry per page.
+    XMemGpuVaPageDirectory runs;
+    SX_REQUIRE(runs.Map(0x400000000ull, 3 * kXMemGpuVaPageBytes, 10).ok());
+    std::vector<XMemGpuVaPageDirectory::CopyRun> out;
+    SX_REQUIRE(runs.Resolve(0x400000000ull, 3 * kXMemGpuVaPageBytes, out).ok());
+    SX_REQUIRE(out.size() == 1);
+    SX_REQUIRE(out[0].copy_offset == 10 * kXMemGpuVaPageBytes);
+    SX_REQUIRE(out[0].bytes == 3 * kXMemGpuVaPageBytes);
+
+    // A gap in the frames splits the run, and the second run's copy offset is its
+    // own page and not the first run's end.
+    XMemGpuVaPageDirectory split;
+    SX_REQUIRE(split.Map(0x500000000ull, kXMemGpuVaPageBytes, 20).ok());
+    SX_REQUIRE(split.Map(0x500010000ull, kXMemGpuVaPageBytes, 40).ok());
+    SX_REQUIRE(split.Resolve(0x500000000ull, 2 * kXMemGpuVaPageBytes, out).ok());
+    SX_REQUIRE(out.size() == 2);
+    SX_REQUIRE(out[0].copy_offset == 20 * kXMemGpuVaPageBytes);
+    SX_REQUIRE(out[0].bytes == kXMemGpuVaPageBytes);
+    SX_REQUIRE(out[1].copy_offset == 40 * kXMemGpuVaPageBytes);
+    SX_REQUIRE(out[1].bytes == kXMemGpuVaPageBytes);
+
+    // An access that starts mid-page and runs past its end is still one run when
+    // the next page is the next frame: the whole of it is one copy.
+    SX_REQUIRE(runs.Resolve(0x400008000ull, kXMemGpuVaPageBytes, out).ok());
+    SX_REQUIRE(out.size() == 1);
+    SX_REQUIRE(out[0].bytes == kXMemGpuVaPageBytes);
+    SX_REQUIRE(out[0].copy_offset == 10 * kXMemGpuVaPageBytes + kXMemGpuVaPageBytes / 2);
+
+    // Where the frames are not consecutive, the same access is two runs, one per
+    // frame, each with its own copy offset.
+    SX_REQUIRE(split.Resolve(0x500008000ull, kXMemGpuVaPageBytes, out).ok());
+    SX_REQUIRE(out.size() == 2);
+    SX_REQUIRE(out[0].bytes == kXMemGpuVaPageBytes / 2);
+    SX_REQUIRE(out[0].copy_offset == 20 * kXMemGpuVaPageBytes + kXMemGpuVaPageBytes / 2);
+    SX_REQUIRE(out[1].bytes == kXMemGpuVaPageBytes / 2);
+    SX_REQUIRE(out[1].copy_offset == 40 * kXMemGpuVaPageBytes);
+
+    // An access that names an unmapped page is refused with no runs at all.
+    SX_REQUIRE(!runs.Resolve(0x400030000ull, 16, out).ok());
+    SX_REQUIRE(out.empty());
+
+    // Unmapping drops exactly the pages of the range, and a page nothing mapped
+    // is not an error.
+    SX_REQUIRE(directory.Unmap(0x100000000ull, kXMemGpuVaPageBytes).ok());
+    SX_REQUIRE(directory.Lookup(0x100000000ull, page) == XMemGpuVaLookup::Unmapped);
+    SX_REQUIRE(directory.Lookup(0x100010000ull, page) == XMemGpuVaLookup::Mapped);
+    SX_REQUIRE(directory.Unmap(0x100000000ull, kXMemGpuVaPageBytes).ok());
+    // A directory is made for the pages it holds and dropped with the last of
+    // them, so a range mapped high in the 1 TiB space costs one directory.
+    SX_REQUIRE(runs.GetStats().directories == 1);
+    SX_REQUIRE(split.GetStats().directories == 1);
+    directory.Clear();
+    SX_REQUIRE(directory.PageCount() == 0);
+    SX_REQUIRE(directory.GetStats().directories == 0);
+}
+
 void TestShadowResidency() {
     using blackwall::gpu::DecideShadowResidency;
 
@@ -480,6 +734,8 @@ void TestSharedPageRegistry() {
 
 int main() {
     TestChunkedStagingPlan();
+    TestVramSlabPool();
+    TestGpuVaPageDirectory();
     TestShadowResidency();
     TestHeapPlacement();
     TestSharedPageRegistry();

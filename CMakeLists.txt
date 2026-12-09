@@ -853,6 +853,12 @@ blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
 blackwall_enable_warnings(test_frame_capture)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
+# F37: the XVD container's own integrity surface, off the DirectStorage shim: a
+# SHA-256 hash tree over the stored blocks checked block by block against the
+# header's root hash, and the mutable logical-to-physical block table that
+# ReadUserData / ReadUserDataStreamed remap through.
+blackwall_add_test(test_xvd_container tests/test_xvd_container.cpp)
+blackwall_enable_warnings(test_xvd_container)
 blackwall_add_test(test_dstorage_streaming_pagefault tests/test_dstorage_streaming_pagefault.cpp)
 target_link_libraries(test_dstorage_streaming_pagefault PRIVATE dstorage)
 # The byte-exact BCPack vectors: the test's clean-room rANS encoder codes the
