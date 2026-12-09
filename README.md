@@ -47,10 +47,14 @@ _Regenerate with `python tools/generate_status.py` after adding new HLE APIs or 
 
 ## Access and distribution
 
-- **This repository is private and entered by invitation.** The way in is the
-  Blackwall Discord (<https://discord.gg/eeuYhcP3av>): join it, say what you
-  want to work on, and a maintainer sends the invitation. There is no public
-  issue tracker and no anonymous contribution path.
+- **This repository is public.** Anyone can read the tree, open an issue and
+  send a pull request; there is no invitation and no private gate. Start with
+  [`CONTRIBUTING.md`](CONTRIBUTING.md): claim a `ready` issue, branch from
+  `origin/main`, and keep one focused change per pull request.
+- **The Blackwall Discord is for coordination, not access.** Join it
+  (<https://discord.gg/eeuYhcP3av>) to ask questions, agree scope before you
+  write a large patch, and find out what a maintainer is already working on.
+  Nothing in the repository is gated behind it.
 - **No build is published.** There is no release, no installer, no download
   and no CI artifact to install, because nothing runs end to end yet. What you
   run is what you build from your own checkout.
