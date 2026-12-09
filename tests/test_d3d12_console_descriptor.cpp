@@ -15,10 +15,14 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 
+#include <d3d12.h>
+
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
 
 #define SX_CHECK(cond)                                                          \
@@ -638,14 +642,347 @@ int TestLiveHeapWrites() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// F27: the byte-offset buffer SRV plan
+// ---------------------------------------------------------------------------
+//
+// A buffer SRV is stated in elements, so the host has no form for a view that
+// starts past 4 GiB into a buffer. `PlanConsoleBufferSrv` is that decision: the
+// byte-offset dimension on an adapter that creates one, the element form on an
+// adapter that does not, and a sanitized null SRV for a range no adapter form
+// can state rather than a view that removes the device.
+int TestBufferSrvPlan() {
+    using blackwall::gpu::HostBufferSrvPlan;
+    constexpr uint64_t kAddress = 0x40000000ull;
+
+    // An adapter that creates byte-offset views is given the range in bytes,
+    // whatever the stride is and wherever it starts.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 4096u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferSrvPlan plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleBufferSrv(d, 16u, 0u, 512u, true, plan).ok());
+        SX_CHECK(plan.byte_offset_views);
+        SX_CHECK(!plan.sanitized);
+        SX_CHECK_EQ(plan.byte_offset, 512ull);
+        SX_CHECK_EQ(plan.byte_size, 4096ull);
+        SX_CHECK_EQ(plan.first_element, 32u);   // 512 / 16
+        SX_CHECK_EQ(plan.num_elements, 256u);
+        SX_CHECK_EQ(plan.structure_stride, 16u);
+    }
+
+    // The same view on an adapter without the dimension keeps the element form
+    // it had before, so nothing regresses there.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 4096u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferSrvPlan plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleBufferSrv(d, 16u, 0u, 512u, false, plan).ok());
+        SX_CHECK(!plan.byte_offset_views);
+        SX_CHECK(!plan.sanitized);
+        SX_CHECK_EQ(plan.first_element, 32u);
+        SX_CHECK_EQ(plan.num_elements, 256u);
+    }
+
+    // A view that starts past 4 GiB has no element form at all: it is sanitized,
+    // not handed to the host as whatever element the arithmetic wrapped to.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 65536u);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferSrvPlan plan{};
+        const uint64_t past_four_gib = 0x100000000ull;
+        SX_CHECK(blackwall::gpu::PlanConsoleBufferSrv(d, 4u, 0u, past_four_gib, false, plan)
+                     .ok());
+        SX_CHECK(!plan.byte_offset_views);
+        SX_CHECK(plan.sanitized);
+        SX_CHECK_EQ(plan.num_elements, 0u);
+        SX_CHECK_EQ(plan.byte_offset, 0ull);
+        // The dimension that states bytes takes it exactly.
+        HostBufferSrvPlan byte_plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleBufferSrv(d, 4u, 0u, past_four_gib, true, byte_plan)
+                     .ok());
+        SX_CHECK(byte_plan.byte_offset_views);
+        SX_CHECK(!byte_plan.sanitized);
+        SX_CHECK_EQ(byte_plan.byte_offset, past_four_gib);
+        SX_CHECK_EQ(byte_plan.byte_size, 65536ull);
+    }
+
+    // A console descriptor whose element range is exactly the 4 GiB a view can
+    // state is still an element view; one byte past it is not.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 0x100000000ull);
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferSrvPlan plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleBufferSrv(d, 0u, 0u, 0u, false, plan).ok());
+        SX_CHECK(!plan.sanitized);
+        SX_CHECK_EQ(plan.byte_size, 0x100000000ull);
+
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 0x100000004ull);
+        const ConsoleDescriptor bigger = DecodeOrDie(raw, sizeof(raw));
+        HostBufferSrvPlan past{};
+        SX_CHECK(blackwall::gpu::PlanConsoleBufferSrv(bigger, 0u, 0u, 0u, false, past).ok());
+        SX_CHECK(past.sanitized);
+        SX_CHECK_EQ(past.num_elements, 0u);
+    }
+
+    // A descriptor the host cannot take at all is refused, the same way the
+    // element translation refuses it.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0u, 4096u);  // no address
+        const ConsoleDescriptor d = DecodeOrDie(raw, sizeof(raw));
+        HostBufferSrvPlan plan{};
+        SX_CHECK(!blackwall::gpu::PlanConsoleBufferSrv(d, 0u, 0u, 0u, true, plan).ok());
+
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, kAddress, 4096u);
+        const ConsoleDescriptor sized = DecodeOrDie(raw, sizeof(raw));
+        SX_CHECK(!blackwall::gpu::PlanConsoleBufferSrv(sized, 6u, 0u, 0u, false, plan).ok());
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// F27: the COM descriptor heap proxy
+// ---------------------------------------------------------------------------
+//
+// The mirrored heap is driven the way a title drives one: the heap through the
+// device's own COM slot, the descriptors through the handles the heap hands out.
+namespace {
+
+template <typename... Args>
+intptr_t CallComSlot(void* object, int slot, Args... args) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    using Fn = intptr_t(BLACKWALL_GDK_CALLBACK*)(void*, Args...);
+    return reinterpret_cast<Fn>(vtable[slot])(object, args...);
+}
+
+constexpr int kDeviceSlotCreateDescriptorHeap = 14;
+constexpr int kDeviceSlotGetDescriptorIncrement = 15;
+constexpr int kDeviceSlotCreateShaderResourceView = 18;
+constexpr int kDeviceSlotGetDeviceRemovedReason = 37;
+constexpr int kHeapSlotGetDevice = 7;
+constexpr int kHeapSlotGetDesc = 8;
+constexpr int kHeapSlotGetCPUStart = 9;
+constexpr int kComSlotRelease = 2;
+
+}  // namespace
+
+// A console heap larger than the host's pool is made at the pool and served
+// through a mirror: the description it answers is still the console's own, the
+// device it answers is the console's, and a descriptor written at a console slot
+// the host heap does not have is placed in the pool instead of past its end.
+int TestMirroredComDescriptorHeap() {
+    uint64_t device = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &device), 0);
+    SX_CHECK(device != 0);
+
+    void* guest_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest_device), 0);
+    SX_CHECK(guest_device != nullptr);
+
+    // 200 console slots over the 64-slot pool the environment published in
+    // `main`, which is the case the mirror exists for.
+    D3D12_DESCRIPTOR_HEAP_DESC desc{};
+    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    desc.NumDescriptors = 200;
+    desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* heap = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateDescriptorHeap,
+                            reinterpret_cast<uintptr_t>(&desc), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&heap)),
+                0);
+    SX_CHECK(heap != nullptr);
+
+    // The mirror is the one that served the heap, and the console's slot count
+    // is untouched.
+    D3D12XBOX_DESCRIPTOR_MIRROR_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.Mirrored, 1u);
+    SX_CHECK_EQ(stats.ConsoleSlots, 200u);
+    SX_CHECK_EQ(stats.HostSlots, 64u);
+    SX_CHECK_EQ(stats.Writes, 0ull);
+
+    // GetDesc answers the console's description and not the host heap's.
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC read_back{};
+        SX_CHECK_EQ(CallComSlot(heap, kHeapSlotGetDesc,
+                                reinterpret_cast<uintptr_t>(&read_back)),
+                    0);
+        SX_CHECK_EQ(read_back.NumDescriptors, 200u);
+        SX_CHECK_EQ(static_cast<uint32_t>(read_back.Type),
+                    static_cast<uint32_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+        SX_CHECK_EQ(static_cast<uint32_t>(read_back.Flags),
+                    static_cast<uint32_t>(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE));
+        // A missing description is the caller's error, not a crash.
+        SX_CHECK_EQ(CallComSlot(heap, kHeapSlotGetDesc, uintptr_t{0}),
+                    static_cast<intptr_t>(static_cast<int32_t>(0x80070057u)));  // E_INVALIDARG
+    }
+
+    // GetDevice answers the device the heap was made on, which is the proxy the
+    // title holds and not the host device behind it.
+    {
+        void* device_back = nullptr;
+        SX_CHECK_EQ(CallComSlot(heap, kHeapSlotGetDevice, uintptr_t{0},
+                                reinterpret_cast<uintptr_t>(&device_back)),
+                    0);
+        SX_CHECK(device_back == guest_device);
+        SX_CHECK_EQ(CallComSlot(device_back, kComSlotRelease), 1);  // the heap's own reference
+    }
+
+    const uintptr_t cpu_start = static_cast<uintptr_t>(CallComSlot(heap, kHeapSlotGetCPUStart));
+    SX_CHECK(cpu_start != 0);
+    const uintptr_t increment = static_cast<uintptr_t>(CallComSlot(
+        guest_device, kDeviceSlotGetDescriptorIncrement,
+        static_cast<uintptr_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)));
+    SX_CHECK(increment != 0);
+
+    // Four descriptors at console slots the host heap has no room for. A null
+    // buffer SRV is enough to write a descriptor: what is under test is where it
+    // lands. (The host requires a description whenever the resource is null.)
+    D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{};
+    null_srv.Format = DXGI_FORMAT_R32_UINT;
+    null_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    null_srv.Buffer.NumElements = 0;
+    const uint32_t guest_slots[4] = {150u, 151u, 199u, 20u};
+    for (uint32_t slot : guest_slots) {
+        const uintptr_t handle = cpu_start + slot * increment;
+        SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateShaderResourceView, uintptr_t{0},
+                                reinterpret_cast<uintptr_t>(&null_srv), handle),
+                    0);
+    }
+
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.Writes, 4ull);
+    SX_CHECK(stats.PeakHostSlots <= 4ull);
+    SX_CHECK(stats.HostSlotsInUse <= 4ull);
+    SX_CHECK_EQ(stats.PoolExhaustions, 0ull);
+
+    // The host heap was never asked for a slot past its own end: the device is
+    // still there and has no removal reason.
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotGetDeviceRemovedReason),
+                static_cast<intptr_t>(0));
+
+    // A heap inside the host's limit keeps the direct index, so a run that never
+    // crosses the limit never pays for the mirror.
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC unpooled{};
+        unpooled.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        unpooled.NumDescriptors = 32;
+        unpooled.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        void* small_heap = nullptr;
+        SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateDescriptorHeap,
+                                reinterpret_cast<uintptr_t>(&unpooled), uintptr_t{0},
+                                reinterpret_cast<uintptr_t>(&small_heap)),
+                    0);
+        SX_CHECK(small_heap != nullptr);
+        D3D12XBOX_DESCRIPTOR_MIRROR_STATS unpooled_stats{};
+        SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(small_heap, &unpooled_stats), 0);
+        SX_CHECK_EQ(unpooled_stats.Mirrored, 0u);
+        SX_CHECK_EQ(unpooled_stats.ConsoleSlots, 32u);
+        SX_CHECK_EQ(CallComSlot(small_heap, kComSlotRelease), 0);
+    }
+
+    SX_CHECK_EQ(CallComSlot(heap, kComSlotRelease), 0);
+    // The export refuses what is not one of the shim's heaps.
+    {
+        D3D12XBOX_DESCRIPTOR_MIRROR_STATS none{};
+        SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(guest_device, &none), -1);
+        SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(nullptr, &none), -1);
+    }
+    SX_CHECK_EQ(CallComSlot(guest_device, kComSlotRelease), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// F27: the >4 GiB console buffer SRV
+// ---------------------------------------------------------------------------
+//
+// The console path is handed a descriptor whose element range runs past 4 GiB on
+// a device whose runtime does not answer D3D12_OPTIONS22 (every inbox runtime so
+// far). The write must be answered by a null SRV: the call succeeds and the
+// device is still there afterwards, where the element view the host was handed
+// before this stage is what removes it.
+int TestOversizedBufferSrvIsSanitized() {
+    uint64_t device = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &device), 0);
+    SX_CHECK(device != 0);
+
+    // What this host's runtime answers, so a run says which case it took.
+    void* native = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native), 0);
+    SX_CHECK(native != nullptr);
+    blackwall::D3D12CoreCapabilities caps{};
+    SX_CHECK(blackwall::ProbeD3D12Device(native, caps).ok());
+    std::cout << "[test_d3d12_console_descriptor] byte-offset views: "
+              << (caps.create_byte_offset_views_supported ? "supported" : "not supported")
+              << (caps.byte_offset_views_probed ? " (D3D12_OPTIONS22 answered)"
+                                                : " (D3D12_OPTIONS22 refused)")
+              << "\n";
+
+    D3D12XBOX_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = 4;
+    heap_desc.ShaderVisible = 1;
+    uint64_t heap = 0;
+    SX_CHECK_EQ(D3D12XboxCreateDescriptorHeap(device, &heap_desc, &heap), 0);
+
+    // 0x2_0000_0000 bytes of typed elements: twice the range an element-stated
+    // buffer SRV can name. The resource size is left unknown, which is the case
+    // a title's descriptor reaches when its address was not registered.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0x60000000ull, 0x200000000ull);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(device, heap, 0u, raw, sizeof(raw),
+                                                  42u /* DXGI_FORMAT_R32_UINT */,
+                                                  D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 0u),
+                    0);
+    }
+    // The control: an ordinary view of the same heap still writes.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0x60000000ull, 4096u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(device, heap, 1u, raw, sizeof(raw), 42u,
+                                                  D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 4096u),
+                    0);
+    }
+
+    // Nothing removed the device: the sanitized SRV stood in for the view.
+    static_cast<ID3D12Device*>(native)->Release();
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(device, heap), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
+    // F27: the mirrored COM heap is armed before anything in this process asks
+    // the shim whether the mirror is on, because that answer is read once. The
+    // pool is small so a heap of 200 slots is one the host could not make whole.
+#ifdef _WIN32
+    _putenv_s("BLACKWALL_DESCRIPTOR_MIRROR", "1");
+    _putenv_s("BLACKWALL_DESCRIPTOR_HOST_LIMIT", "64");
+#endif
     if (TestBufferViewArithmetic() != 0) return 1;
     if (TestConstantBufferLimits() != 0) return 1;
     if (TestInspectDescriptor() != 0) return 1;
     if (TestInspectSampler() != 0) return 1;
+    if (TestBufferSrvPlan() != 0) return 1;
     if (TestLiveHeapWrites() != 0) return 1;
+    if (TestMirroredComDescriptorHeap() != 0) return 1;
+    if (TestOversizedBufferSrvIsSanitized() != 0) return 1;
 
     std::cout << "[PASS] test_d3d12_console_descriptor\n";
     return 0;

@@ -4,6 +4,7 @@
 #include "blackwall/gpu/d3d12_core_probe.h"
 
 #include <cstdio>
+#include <cstring>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -61,6 +62,47 @@ std::string WideToUtf8(const wchar_t* text) {
     std::string out(static_cast<size_t>(bytes - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), bytes, nullptr, nullptr);
     return out;
+}
+
+// The Agility SDK's D3D12_OPTIONS22, asked for by value: an SDK older than the
+// one that introduced it stops its D3D12_FEATURE before this number and answers
+// E_INVALIDARG, which is the "not this one" the probe reads as unsupported.
+constexpr uint32_t kFeatureOptions22 = 65;
+
+// The head of `D3D12_FEATURE_DATA_D3D12_OPTIONS22`, which is all this reads: the
+// structure opens with two BOOLs and the second is the one that matters. The SDK
+// appends the rest, and `CheckFeatureSupport` wants exactly the size the loaded
+// runtime knows, so the probe offers the sizes a runtime can declare and keeps
+// the first one it answers. A structure that grows in front of these two fields
+// instead would be read as the wrong answer, so the fields are taken in the
+// order the SDK documents them and a refused size is simply tried next.
+struct Options22Head {
+    int32_t shader_execution_reordering_actually_reorders;
+    int32_t create_byte_offset_views_supported;
+};
+
+// Whether the device creates byte-offset buffer views, and whether it answered
+// the question at all. The answer is not a requirement of a run: it selects
+// between two ways of writing the same view.
+bool ProbeCreateByteOffsetViews(ID3D12Device* device, bool& supported) {
+    static constexpr UINT kSizes[] = {16u, 24u, 32u, 48u, 64u};
+    for (UINT size : kSizes) {
+        if (size < sizeof(Options22Head)) {
+            continue;
+        }
+        std::vector<uint8_t> answer(size, 0);
+        const HRESULT hr = device->CheckFeatureSupport(
+            static_cast<D3D12_FEATURE>(kFeatureOptions22), answer.data(), size);
+        if (FAILED(hr)) {
+            continue;
+        }
+        Options22Head head{};
+        std::memcpy(&head, answer.data(), sizeof(head));
+        supported = head.create_byte_offset_views_supported != 0;
+        return true;
+    }
+    supported = false;
+    return false;
 }
 
 // The module's file version, from its version resource. A module without one
@@ -162,6 +204,13 @@ Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out) {
         out.wave_lane_min = options1.WaveLaneCountMin;
         out.wave_lane_max = options1.WaveLaneCountMax;
     }
+
+    // F27: the Agility SDK's byte-offset buffer views. A runtime that predates
+    // D3D12_OPTIONS22 refuses the check, and the runner then writes a range it
+    // cannot place in elements as a null SRV instead of asking for a view that
+    // removes the device.
+    out.byte_offset_views_probed = ProbeCreateByteOffsetViews(
+        d3d_device, out.create_byte_offset_views_supported);
 
     out.device_queried = true;
     return Status::Ok();
@@ -284,6 +333,13 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
         report += line;
     } else {
         report += "Capabilities: not queried (no device)\n";
+    }
+    if (caps.byte_offset_views_probed) {
+        report += caps.create_byte_offset_views_supported
+                      ? "Byte-offset buffer views: supported (D3D12_OPTIONS22)\n"
+                      : "Byte-offset buffer views: not supported (D3D12_OPTIONS22 says no)\n";
+    } else if (caps.device_queried) {
+        report += "Byte-offset buffer views: not supported (the runtime answers no D3D12_OPTIONS22)\n";
     }
     const std::vector<std::string> missing = MissingD3D12Capabilities(caps, requirements);
     if (missing.empty()) {

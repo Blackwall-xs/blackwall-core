@@ -1092,6 +1092,126 @@ std::optional<BitScanLowering> BitScanLoweringOf(std::string_view name) {
     return std::nullopt;
 }
 
+uint32_t BitReverse32(uint32_t value) {
+    // The five halving swaps `S_BREV_B32` describes: each round trades every
+    // run of `w` bits with the run `w` bits above it, from single bits up to
+    // the two halves.
+    uint32_t x = value;
+    for (uint32_t w = 1u; w < 32u; w <<= 1u) {
+        const uint32_t lo = [&]() -> uint32_t {
+            uint32_t mask = 0;
+            for (uint32_t bit = 0; bit < 32u; ++bit) {
+                if (((bit / w) % 2u) == 0u) mask |= (1u << bit);
+            }
+            return mask;
+        }();
+        x = ((x & lo) << w) | ((x >> w) & lo);
+    }
+    return x;
+}
+
+FrexpSplit FrexpSplitF32(uint32_t bits) {
+    // The exponent field is read as it stands and the mantissa's own field is
+    // set to the format's one.  A denormal's field is zero, so the mantissa is
+    // shifted up until its top bit is where the format's convention puts it and
+    // the exponent is counted down from the smallest normal's; a zero has no
+    // mantissa to normalize and keeps its sign.
+    FrexpSplit out{};
+    const uint32_t sign = bits & 0x80000000u;
+    const uint32_t man = bits & 0x007FFFFFu;
+    const uint32_t field = (bits >> 23u) & 0xFFu;
+    if (field == 0u) {
+        if (man == 0u) {
+            out.exponent = 0;
+            out.mantissa = bits;
+            return out;
+        }
+        uint32_t shift = 0;
+        while (((man << shift) & 0x00800000u) == 0u) ++shift;
+        out.exponent = -126 - static_cast<int32_t>(shift);
+        out.mantissa = sign | ((man << shift) & 0x007FFFFFu) | 0x3F800000u;
+        return out;
+    }
+    out.exponent = static_cast<int32_t>(field) - 127;
+    out.mantissa = sign | man | 0x3F800000u;
+    return out;
+}
+
+FrexpSplit FrexpSplitF16(uint32_t half) {
+    FrexpSplit out{};
+    const uint32_t sign = half & 0x8000u;
+    const uint32_t man = half & 0x03FFu;
+    const uint32_t field = (half >> 10u) & 0x1Fu;
+    if (field == 0u) {
+        if (man == 0u) {
+            out.exponent = 0;
+            out.mantissa = half;
+            return out;
+        }
+        uint32_t shift = 0;
+        while (((man << shift) & 0x0400u) == 0u) ++shift;
+        out.exponent = -14 - static_cast<int32_t>(shift);
+        out.mantissa = sign | ((man << shift) & 0x03FFu) | 0x3C00u;
+        return out;
+    }
+    out.exponent = static_cast<int32_t>(field) - 15;
+    out.mantissa = sign | man | 0x3C00u;
+    return out;
+}
+
+uint32_t MsadU8(uint32_t a, uint32_t b, uint32_t mask) {
+    // Each of the four bytes is its own distance, and a byte of the mask that
+    // is zero leaves that distance out of the sum.
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t x = (a >> (8u * i)) & 0xFFu;
+        const uint32_t y = (b >> (8u * i)) & 0xFFu;
+        const uint32_t m = (mask >> (8u * i)) & 0xFFu;
+        if (m != 0u) sum += (x > y) ? (x - y) : (y - x);
+    }
+    return sum;
+}
+
+uint64_t QsadPkU16U8(uint64_t a, uint32_t b, uint64_t addend) {
+    // The form's first source is eight bytes wide and its second four, which is
+    // what makes it a quad sum: the second quad's distances use the same four
+    // bytes again.  Each quad sums into one 16-bit half and the pair is added
+    // to the 64-bit accumulator.
+    uint32_t halves[2] = {0u, 0u};
+    for (uint32_t quad = 0; quad < 2u; ++quad) {
+        uint32_t sum = 0;
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint32_t x = static_cast<uint32_t>((a >> (8u * (4u * quad + i))) & 0xFFu);
+            const uint32_t y = (b >> (8u * i)) & 0xFFu;
+            sum += (x > y) ? (x - y) : (y - x);
+        }
+        halves[quad] = sum & 0xFFFFu;
+    }
+    return addend + static_cast<uint64_t>(halves[0] | (halves[1] << 16u));
+}
+
+uint32_t LerpU8(uint32_t a, uint32_t b, uint32_t c) {
+    // The eight-bit lerp: the first two sources multiplied and the third
+    // brought in at bit 8, with the half-way rounding the form's 0x80 carries.
+    const uint32_t x = a & 0xFFu;
+    const uint32_t y = b & 0xFFu;
+    const uint32_t z = c & 0xFFu;
+    return (x * y + (z << 8u) + 0x80u) >> 8u;
+}
+
+uint32_t SatPkU8I16(uint32_t value) {
+    // Both signed halves of the source saturated into the range a byte holds
+    // and packed low half first.
+    const auto sat = [](int32_t x) -> uint32_t {
+        if (x < 0) return 0u;
+        if (x > 255) return 255u;
+        return static_cast<uint32_t>(x);
+    };
+    const int32_t lo = static_cast<int16_t>(value & 0xFFFFu);
+    const int32_t hi = static_cast<int16_t>((value >> 16u) & 0xFFFFu);
+    return sat(lo) | (sat(hi) << 8u);
+}
+
 namespace {
 
 // The bits of the exponent field of a float as the wide integer the reference

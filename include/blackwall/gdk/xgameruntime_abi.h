@@ -650,6 +650,54 @@ BLACKWALL_XGR_API XGameResult XGameSaveFilesGetRemainingQuota(
 // package declares when there are any. BLACKWALL_LOCALE overrides it.
 BLACKWALL_XGR_API XGameResult XPackageGetUserLocale(size_t localeSize, char* locale);
 
+// How much of a chunk set is on the disk. Values match the public
+// XPackage.h, and a guest passes them as raw integers through the API table.
+enum XPackageChunkAvailability : uint32_t {
+    XPackageChunkAvailability_Ready = 0,        // installed, readable now
+    XPackageChunkAvailability_Pending = 1,      // not installed, install queued
+    XPackageChunkAvailability_Installable = 2,  // not installed, could download
+    XPackageChunkAvailability_Unavailable = 3,  // cannot be downloaded
+};
+
+// How a title names the chunks it asks about. Only the shape the offline shim
+// reads is modelled: the selector kind, the chunk id it names, and the tag
+// string for the tag selector.
+enum XPackageChunkSelectorType : uint32_t {
+    XPackageChunkSelectorType_Language = 0,
+    XPackageChunkSelectorType_Tag = 1,
+    XPackageChunkSelectorType_ChunkId = 2,
+    XPackageChunkSelectorType_Feature = 3,
+};
+
+struct XPackageChunkSelector {
+    uint32_t type;      // XPackageChunkSelectorType
+    uint32_t chunkId;   // the ChunkId selector's id
+    const char* tag;    // the Tag selector's name
+};
+
+// What an installation monitor reports. The offline shim has already
+// installed everything it models, so a monitor created here is complete and
+// launchable on its first read.
+struct XPackageInstallationProgress {
+    uint64_t totalBytes;
+    uint64_t installedBytes;
+    uint32_t totalChunks;
+    uint32_t installedChunks;
+    uint32_t launchable;  // bool: the installed set can be launched
+    uint32_t reserved;
+};
+
+// Output write statistics of a mounted installation. The offline shim reads
+// no guest-supplied output stream, so every field is zero and the call
+// succeeds; a title that logs the figures sees "no writes yet".
+struct XPackageWriteStats {
+    uint64_t startTime;   // QPC of the first write
+    uint64_t duration;    // QPC span of the write window
+    uint64_t bytesWritten;
+    uint32_t writeCount;
+    uint32_t reserved;
+};
+
 // ---------------------------------------------------------------------------
 // XMem.h (GDK Memory & Unified Virtual Memory Hooks)
 // ---------------------------------------------------------------------------
@@ -1082,6 +1130,47 @@ typedef struct XWinRTOfflineClassInfo {
     uint32_t itemCount;  // devices attached, entries in a container, ...
     uint32_t isOffline;  // always 1: the offline shim answers this class
 } XWinRTOfflineClassInfo;
+
+// The typed projection every offline instance answers in addition to
+// IInspectable. A class the shim models is not an empty shell: the instance
+// can be projected onto an interface shaped like the class, read back through
+// this vtable, and it reports the same offline snapshot
+// XWinRTGetOfflineClassInfo returns for the object.
+//
+// Two interface ids answer here. `XWinRTIid_ITypedOfflineObject` is the shared
+// projection every built-in class implements; XWinRTTypedInterfaceIid derives
+// a class-specific id from the class id, so a title that asks for "the
+// projection of Windows.Gaming.Input.Gamepad" gets an answer distinguishable
+// from the projection of any other class. Both ids are the shim's own: they are
+// derived here, not read from the Windows Runtime.
+constexpr XWinRTGuid XWinRTIid_ITypedOfflineObject = {
+    0x6B8F31A5u, 0x2C47u, 0x4E19u, {0x9D, 0x62, 0x1A, 0xF4, 0x08, 0xC3, 0x5B, 0x77}};
+
+struct XWinRTTypedInterface;
+typedef struct XWinRTTypedInterfaceVtbl {
+    XWinRTIInspectableVtbl IInspectable;
+    // The XWinRTOfflineClassKind the instance was activated as.
+    XGameResult(BLACKWALL_GDK_CALLBACK* GetClassKind)(
+        XWinRTTypedInterface* self, uint32_t* classKind);
+    // Devices attached, records in a container, ...: the class's offline answer.
+    XGameResult(BLACKWALL_GDK_CALLBACK* GetItemCount)(
+        XWinRTTypedInterface* self, uint32_t* itemCount);
+    // Always true for an object this shim handed out: nothing here is live.
+    XGameResult(BLACKWALL_GDK_CALLBACK* GetIsOffline)(
+        XWinRTTypedInterface* self, bool* isOffline);
+} XWinRTTypedInterfaceVtbl;
+
+struct XWinRTTypedInterface {
+    const XWinRTTypedInterfaceVtbl* lpVtbl;
+};
+
+// The class-specific projection id of `activatableClassId`. The derivation is
+// fixed (FNV-1a over the class id, laid out into the GUID fields with the RFC
+// 4122 version/variant bits set), so the same class id always names the same
+// interface, on every run and in every process.
+BLACKWALL_XGR_API XGameResult XWinRTTypedInterfaceIid(
+    const char* activatableClassId,
+    XWinRTGuid* iid);
 
 // Builds the instance a factory hands out. `info` describes it; a routine that
 // leaves `info` alone gets the registration's kind and item count and the class
