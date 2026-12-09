@@ -26,24 +26,88 @@ enum class HwStage : uint8_t {
     As = 8,
 };
 
+// The root-parameter kinds the FSSM layout table records, numbered in the
+// order the D3D12 root signature uses: a descriptor table, 32-bit root
+// constants, and a root CBV, SRV and UAV descriptor.  The lowering reads the
+// table with these meanings, so a record that states none of them leaves the
+// program on the register-quadratic fallback the lifter always had.
+enum class RootKind : uint8_t {
+    kDescriptorTable = 0,
+    kConstants = 1,
+    kCbv = 2,
+    kSrv = 3,
+    kUav = 4,
+};
+
+// The resource kinds a used-resource entry states, numbered as DXIL's own
+// `ResourceKind` (the one `dx.resources` and `dx.types.ResourceProperties`
+// use), so a validated container can carry the shape the program was compiled
+// against rather than the class-based guess of the early lowering.  A record
+// that states 0 leaves the shape to the instruction that names it.
+enum class ResourceKind : uint8_t {
+    kUnknown = 0,
+    kTexture1D = 1,
+    kTexture2D = 2,
+    kTexture2DMS = 3,
+    kTexture3D = 4,
+    kTextureCube = 5,
+    kTexture1DArray = 6,
+    kTexture2DArray = 7,
+    kTexture2DMSArray = 8,
+    kTextureCubeArray = 9,
+    kTypedBuffer = 10,
+    kRawBuffer = 11,
+    kStructuredBuffer = 12,
+    kCbuffer = 13,
+    kSampler = 14,
+    kTbuffer = 15,
+    kRtAccelStruct = 16,
+};
+
+// The DXIL component types a used-resource entry states for the elements of a
+// typed view (`dx.types.ResourceProperties`' element type).  These are DXIL's
+// own numbers, so the lowering passes the recorded one through instead of
+// declaring four f32 components for every typed view.
+enum class ComponentType : uint8_t {
+    kUnknown = 0,
+    kI16 = 2,
+    kU16 = 3,
+    kI32 = 4,
+    kU32 = 5,
+    kF16 = 8,
+    kF32 = 9,
+};
+
 struct RootLayoutEntry {
-    uint32_t root_type = 0;
+    uint32_t root_type = 0;  // a RootKind
     uint32_t table_offset = 0;  // in dwords
     uint32_t user_sgprs = 0;
     uint32_t base_register = 0;
     uint8_t first_user_data_dword = 0;
     uint8_t root_slot = 0;
+    // The register space the root's ranges live in.  The console record's
+    // trailing byte carries it; a record that does not state one leaves the
+    // root in space 0, which is where a single-space signature puts it.
+    uint8_t register_space = 0;
 };
 
 struct UsedResourceEntry {
-    uint8_t resource_type = 0;
-    uint8_t root_type = 0;
+    uint8_t resource_type = 0;  // a ResourceKind
+    uint8_t root_type = 0;      // a RootKind
     uint32_t table_offset = 0;  // in dwords
     uint32_t lower_bound = 0;
+    // A structured buffer's stride in bytes, and - for a constant buffer,
+    // whose record has no stride of its own - the size of the view in bytes.
     uint32_t stride = 0;
     uint8_t descriptor_dwords = 0;
     uint8_t first_user_data_dword = 0;
     uint8_t root_slot = 0;
+    // The typed view's element type (a ComponentType) and component count, and
+    // the register space the range is in.  A record that states none of them
+    // leaves the lowering on the four-f32 shape it used to declare.
+    uint8_t value_type = 0;
+    uint8_t components = 0;
+    uint8_t register_space = 0;
 };
 
 struct NativeProgram {

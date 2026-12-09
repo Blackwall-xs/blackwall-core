@@ -1826,6 +1826,416 @@ int main() {
         SX_CHECK(refused.code == blackwall::StatusCode::ShaderError);
     }
 
+    // 29. Tier 3 stage F23: the FSSM root layout and used-resource tables drive
+    //     the DXIL bindings the program's descriptor operands name, instead of
+    //     the register/4 guess in space 0 with a 64 KiB constant buffer and
+    //     four f32 components.  The resolver is checked directly (it is what
+    //     the lifter uses) and the module it produces is validated by dxil.dll.
+    {
+        using namespace blackwall::rdna2;
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        // SMEM: s_load/s_scratch with sdata = destination base, sbase = base
+        // pair, soffset = 0x7F for none, offset in bytes.
+        auto push_smem = [&](std::vector<uint8_t>& b, uint32_t op, uint32_t sdata,
+                             uint32_t sbase, uint32_t soffset, uint32_t offset) {
+            push_u32(b, (0x3Du << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+            push_u32(b, offset | (soffset << 25));
+        };
+        auto layout_entry = [](uint32_t root_type, uint32_t base, uint32_t dwords,
+                               uint8_t slot, uint8_t space) {
+            RootLayoutEntry e{};
+            e.root_type = root_type;
+            e.table_offset = 0;
+            e.user_sgprs = dwords;
+            e.base_register = base;
+            e.first_user_data_dword = static_cast<uint8_t>(base);
+            e.root_slot = slot;
+            e.register_space = space;
+            return e;
+        };
+        auto used_entry = [](uint8_t kind, uint8_t root_type, uint32_t table_offset,
+                             uint32_t lower_bound, uint32_t stride, uint8_t descriptor_dwords,
+                             uint8_t user_dword, uint8_t slot, uint8_t value_type,
+                             uint8_t components, uint8_t space) {
+            UsedResourceEntry e{};
+            e.resource_type = kind;
+            e.root_type = root_type;
+            e.table_offset = table_offset;
+            e.lower_bound = lower_bound;
+            e.stride = stride;
+            e.descriptor_dwords = descriptor_dwords;
+            e.first_user_data_dword = user_dword;
+            e.root_slot = slot;
+            e.value_type = value_type;
+            e.components = components;
+            e.register_space = space;
+            return e;
+        };
+        const uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
+        const uint32_t kNullSoffset = 0x7Fu;
+        auto validate = [](const std::vector<uint8_t>& dxbc, const char* what) {
+            blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(dxbc);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[FAIL] F23 " << what << " DXIL validation error: " << vr.error
+                              << "\n";
+                }
+                SX_CHECK(vr.passed);
+            }
+        };
+
+        // (a) A compute program naming a root CBV (b2, space 0), a raw buffer
+        //     fetched from a descriptor table (t0, space 2) and a structured
+        //     UAV root (u1, stride 16 in space 3).
+        NativeProgram prog{};
+        prog.stage = HwStage::Cs;
+        prog.threads = {64u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 8;
+        prog.sgprs = 16;
+        prog.layout.push_back(layout_entry(2u, 4u, 2u, 0u, 0u));   // root CBV b2
+        prog.layout.push_back(layout_entry(0u, 6u, 2u, 1u, 2u));   // descriptor table t0
+        prog.layout.push_back(layout_entry(4u, 12u, 2u, 2u, 3u));  // root UAV u1
+        prog.used.push_back(
+            used_entry(13u, 2u, 0u, 2u, 4096u, 4u, 4u, 0u, 5u, 1u, 0u));  // CBuffer b2
+        prog.used.push_back(
+            used_entry(11u, 0u, 0u, 0u, 0u, 4u, 6u, 1u, 5u, 1u, 2u));  // raw SRV t0
+        prog.used.push_back(
+            used_entry(12u, 4u, 0u, 1u, 16u, 4u, 12u, 2u, 5u, 1u, 3u));  // structured u1
+        // s_load_dwordx4 s[8:11], s[6:7], 0x0: a descriptor-table fetch.
+        push_smem(prog.code, 0x002u, 8u, 6u, kNullSoffset, 0x0u);
+        // s_load_dword s2, s[4:5], 0x20: a constant-buffer read.
+        push_smem(prog.code, 0x000u, 2u, 4u, kNullSoffset, 0x20u);
+        // buffer_load_dword v0, v0, s[8:11], 0 offen
+        push_u32(prog.code, (0x38u << 26) | (0x00Cu << 18) | (1u << 12));
+        push_u32(prog.code, (2u << 16) | (0u << 8) | 0u | (kNullSoffset << 24));
+        // buffer_store_dword v0, v0, s[12:15], 0 offen
+        push_u32(prog.code, (0x38u << 26) | (0x01Cu << 18) | (1u << 12));
+        push_u32(prog.code, (3u << 16) | (0u << 8) | 0u | (kNullSoffset << 24));
+        push_u32(prog.code, kEndpgm);
+
+        ResourceBindings plan;
+        SX_CHECK(LiftResourceBindings(prog, plan).ok());
+        SX_CHECK(plan.metadata_driven);
+        SX_CHECK(plan.bindings.size() == 3u);
+        const ResourceBinding* cbv = plan.FindRootRange(0u, ResourceClass::kCbv);
+        SX_CHECK(cbv != nullptr);
+        SX_CHECK(cbv->dxil_kind == 13u);  // DXIL ResourceKind::CBuffer
+        SX_CHECK(cbv->space == 0u);
+        SX_CHECK(cbv->lower_bound == 2u);
+        SX_CHECK(cbv->cbv_size == 4096u);
+        SX_CHECK(cbv->element_type == 5u);  // DXIL ComponentType::U32
+        const ResourceBinding* srv = plan.FindRootRange(1u, ResourceClass::kSrv);
+        SX_CHECK(srv != nullptr);
+        SX_CHECK(srv->dxil_kind == 11u);  // RawBuffer
+        SX_CHECK(srv->space == 2u);
+        SX_CHECK(srv->lower_bound == 0u);
+        const ResourceBinding* uav = plan.FindRootRange(2u, ResourceClass::kUav);
+        SX_CHECK(uav != nullptr);
+        SX_CHECK(uav->dxil_kind == 12u);  // StructuredBuffer
+        SX_CHECK(uav->space == 3u);
+        SX_CHECK(uav->lower_bound == 1u);
+        SX_CHECK(uav->stride == 16u);
+        // The three descriptor operands: the root CBV's base register, the
+        // register the table fetch wrote, and the root UAV's base register.
+        const DescriptorUse* cbv_use = plan.FindUse(ResourceClass::kCbv, 4u);
+        SX_CHECK(cbv_use != nullptr);
+        SX_CHECK(plan.BindingOf(*cbv_use) == cbv);
+        SX_CHECK(!cbv_use->dynamic_index && !cbv_use->spilled);
+        SX_CHECK(plan.FindUse(ResourceClass::kUav, 12u) != nullptr);
+        const DescriptorUse* srv_use = plan.FindUse(ResourceClass::kSrv, 8u);
+        SX_CHECK(srv_use != nullptr);
+        SX_CHECK(plan.BindingOf(*srv_use) == srv);
+        SX_CHECK(!srv_use->dynamic_index);
+        const DescriptorFetch* fetch = plan.FindFetch(8u);
+        SX_CHECK(fetch != nullptr);
+        SX_CHECK(fetch->root_slot == 1u);
+        SX_CHECK(fetch->descriptor_dwords == 4u);
+        SX_CHECK(!fetch->dynamic_index);
+        SX_CHECK(fetch->constant_index == 0u);
+
+        std::vector<uint8_t> dxbc;
+        SX_CHECK(LiftRdna2ToDxil(prog, dxbc).ok());
+        SX_CHECK(!FindDxbcChunk(dxbc, "DXIL").empty());
+        validate(dxbc, "root layout");
+
+        // The metadata has to reach the module: a program with the same code
+        // and no tables lifts to a different module.
+        NativeProgram legacy = prog;
+        legacy.layout.clear();
+        legacy.used.clear();
+        std::vector<uint8_t> legacy_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(legacy, legacy_dxbc).ok());
+        SX_CHECK(legacy_dxbc != dxbc);
+        ResourceBindings no_meta;
+        SX_CHECK(LiftResourceBindings(legacy, no_meta).ok());
+        SX_CHECK(!no_meta.metadata_driven);
+        SX_CHECK(no_meta.uses.empty());
+
+        // (b) A descriptor fetched at a run-time table offset: the range the
+        //     used table declares spans t0..t1, and the fetch's scalar offset
+        //     becomes the handle's index.
+        NativeProgram dynamic_prog{};
+        dynamic_prog.stage = HwStage::Cs;
+        dynamic_prog.threads = {64u, 1u, 1u};
+        dynamic_prog.wave64 = false;
+        dynamic_prog.vgprs = 8;
+        dynamic_prog.sgprs = 16;
+        dynamic_prog.layout.push_back(layout_entry(0u, 6u, 2u, 1u, 2u));
+        dynamic_prog.used.push_back(
+            used_entry(11u, 0u, 0u, 0u, 0u, 4u, 6u, 1u, 5u, 1u, 2u));
+        dynamic_prog.used.push_back(
+            used_entry(11u, 0u, 4u, 1u, 0u, 4u, 6u, 1u, 5u, 1u, 2u));
+        // s_load_dwordx4 s[8:11], s[6:7], s0
+        push_smem(dynamic_prog.code, 0x002u, 8u, 6u, 0u, 0x0u);
+        // buffer_load_dword v0, v0, s[8:11], 0 offen
+        push_u32(dynamic_prog.code, (0x38u << 26) | (0x00Cu << 18) | (1u << 12));
+        push_u32(dynamic_prog.code, (2u << 16) | (0u << 8) | 0u | (kNullSoffset << 24));
+        push_u32(dynamic_prog.code, kEndpgm);
+
+        ResourceBindings dynamic_plan;
+        SX_CHECK(LiftResourceBindings(dynamic_prog, dynamic_plan).ok());
+        const ResourceBinding* dynamic_range =
+            dynamic_plan.FindRootRange(1u, ResourceClass::kSrv);
+        SX_CHECK(dynamic_range != nullptr);
+        SX_CHECK(dynamic_range->lower_bound == 0u);
+        SX_CHECK(dynamic_range->range == 2u);
+        const DescriptorFetch* dynamic_fetch = dynamic_plan.FindFetch(8u);
+        SX_CHECK(dynamic_fetch != nullptr);
+        SX_CHECK(dynamic_fetch->dynamic_index);
+        SX_CHECK(dynamic_fetch->index_scale_bytes == 16u);
+        std::vector<uint8_t> dynamic_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(dynamic_prog, dynamic_dxbc).ok());
+        validate(dynamic_dxbc, "dynamic table");
+        SX_CHECK(dynamic_dxbc != dxbc);
+
+        // (c) The spilled user-SGPR table: a compute program spills the root
+        //     CBV's user-data dword to its scratch space and reloads it, and
+        //     the constant-buffer load through the reloaded base resolves back
+        //     to the root parameter it came from.
+        NativeProgram spilled{};
+        spilled.stage = HwStage::Cs;
+        spilled.threads = {64u, 1u, 1u};
+        spilled.wave64 = false;
+        spilled.vgprs = 8;
+        spilled.sgprs = 16;
+        spilled.layout.push_back(layout_entry(2u, 4u, 2u, 0u, 0u));
+        spilled.used.push_back(
+            used_entry(13u, 2u, 0u, 2u, 4096u, 4u, 4u, 0u, 5u, 1u, 0u));
+        // s_scratch_store_dword s4, s0, 0x0: spill the root pointer.
+        push_smem(spilled.code, 0x015u, 4u, 0u, kNullSoffset, 0x0u);
+        // s_scratch_load_dword s8, s0, 0x0: reload it.
+        push_smem(spilled.code, 0x005u, 8u, 0u, kNullSoffset, 0x0u);
+        // s_load_dword s2, s[8:9], 0x10: a constant-buffer read through it.
+        push_smem(spilled.code, 0x000u, 2u, 8u, kNullSoffset, 0x10u);
+        push_u32(spilled.code, kEndpgm);
+
+        ResourceBindings spilled_plan;
+        SX_CHECK(LiftResourceBindings(spilled, spilled_plan).ok());
+        const DescriptorUse* spilled_use = spilled_plan.FindUse(ResourceClass::kCbv, 8u);
+        SX_CHECK(spilled_use != nullptr);
+        SX_CHECK(spilled_use->spilled);
+        const ResourceBinding* spilled_binding = spilled_plan.BindingOf(*spilled_use);
+        SX_CHECK(spilled_binding != nullptr);
+        SX_CHECK(spilled_binding->lower_bound == 2u);
+        SX_CHECK(spilled_binding->dxil_kind == 13u);
+        std::vector<uint8_t> spilled_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(spilled, spilled_dxbc).ok());
+        validate(spilled_dxbc, "spilled user SGPRs");
+
+        // (d) A descriptor operand that reaches its root through an SSA copy
+        //     and a phi: both arms of a diamond copy the root CBV's base
+        //     register, and the load under the merge resolves to that root.
+        NativeProgram phi_prog{};
+        phi_prog.stage = HwStage::Cs;
+        phi_prog.threads = {64u, 1u, 1u};
+        phi_prog.wave64 = false;
+        phi_prog.vgprs = 8;
+        phi_prog.sgprs = 16;
+        phi_prog.layout.push_back(layout_entry(2u, 4u, 2u, 0u, 0u));
+        phi_prog.used.push_back(
+            used_entry(13u, 2u, 0u, 2u, 4096u, 4u, 4u, 0u, 5u, 1u, 0u));
+        // s_cmp_eq_u32 s0, s1
+        push_u32(phi_prog.code, (0x17Eu << 23) | (0u << 16) | (1u << 8) | 0u);
+        // s_cbranch_scc1 +2
+        push_u32(phi_prog.code, (0x17Fu << 23) | (5u << 16) | 2u);
+        // s_mov_b32 s8, s4
+        push_u32(phi_prog.code, (0b10u << 30) | (0x17Du << 23) | (8u << 16) | (0x003u << 8) | 4u);
+        // s_branch +1
+        push_u32(phi_prog.code, (0x17Fu << 23) | (2u << 16) | 1u);
+        // s_mov_b32 s8, s4
+        push_u32(phi_prog.code, (0b10u << 30) | (0x17Du << 23) | (8u << 16) | (0x003u << 8) | 4u);
+        // s_load_dword s2, s[8:9], 0x0
+        push_smem(phi_prog.code, 0x000u, 2u, 8u, kNullSoffset, 0x0u);
+        push_u32(phi_prog.code, kEndpgm);
+
+        ResourceBindings phi_plan;
+        SX_CHECK(LiftResourceBindings(phi_prog, phi_plan).ok());
+        const DescriptorUse* phi_use = phi_plan.FindUse(ResourceClass::kCbv, 8u);
+        SX_CHECK(phi_use != nullptr);
+        SX_CHECK(!phi_use->spilled && !phi_use->dynamic_index);
+        SX_CHECK(phi_plan.BindingOf(*phi_use) ==
+                 phi_plan.FindRootRange(0u, ResourceClass::kCbv));
+        std::vector<uint8_t> phi_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(phi_prog, phi_dxbc).ok());
+        validate(phi_dxbc, "copied and phi'd operand");
+
+        // (e) The metadata reaches the extraction: an FSSM payload that carries
+        //     the stage record's layout and used tables is extracted into the
+        //     NativeProgram the resolver reads, and that extracted program
+        //     lifts to the same validated bindings.
+        auto build_fssm_part = [&](const NativeProgram& src) -> std::vector<uint8_t> {
+            auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+                for (int i = 0; i < 4; ++i) {
+                    b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+                }
+            };
+            auto push_u64 = [&](std::vector<uint8_t>& b, uint64_t v) {
+                push_u32(b, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+                push_u32(b, static_cast<uint32_t>(v >> 32));
+            };
+            const uint64_t rec_off = 0x68u;
+            const uint64_t cs_block = 0x34u;
+            const uint64_t layout_off = rec_off + 0x54u + cs_block;
+            const uint64_t used_off =
+                layout_off + static_cast<uint64_t>(src.layout.size()) * 20u;
+            const uint64_t code_off =
+                used_off + static_cast<uint64_t>(src.used.size()) * 20u;
+            const uint64_t payload_size = code_off + src.code.size();
+            std::vector<uint8_t> payload(static_cast<size_t>(payload_size), 0u);
+            auto write_u64_at = [&](size_t pos, uint64_t v) {
+                for (int i = 0; i < 8; ++i) {
+                    payload[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+                }
+            };
+            auto write_u32_at = [&](size_t pos, uint32_t v) {
+                for (int i = 0; i < 4; ++i) {
+                    payload[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+                }
+            };
+            const uint64_t kAbsent = 0xDEADBEEFDEADBEEFULL;
+            for (size_t slot : {size_t{0x08}, size_t{0x10}, size_t{0x18}, size_t{0x20},
+                                size_t{0x28}, size_t{0x30}, size_t{0x48}, size_t{0x50}}) {
+                write_u64_at(slot, kAbsent);
+            }
+            write_u64_at(0x60u, rec_off);
+            write_u64_at(rec_off + 0x00u, code_off);
+            write_u64_at(rec_off + 0x08u, src.code.size());
+            write_u32_at(rec_off + 0x14u, src.wave64 ? 0u : (1u << 5));
+            write_u32_at(rec_off + 0x28u, layout_off);
+            write_u32_at(rec_off + 0x2Cu, static_cast<uint32_t>(layout_off >> 32));
+            write_u32_at(rec_off + 0x30u, used_off);
+            write_u32_at(rec_off + 0x34u, static_cast<uint32_t>(used_off >> 32));
+            write_u32_at(rec_off + 0x38u, static_cast<uint32_t>(src.layout.size()));
+            write_u32_at(rec_off + 0x3Cu, static_cast<uint32_t>(src.used.size()));
+            write_u32_at(rec_off + 0x4Cu, src.lds_bytes);
+            write_u32_at(rec_off + 0x50u, static_cast<uint32_t>(src.vgprs) |
+                                              (static_cast<uint32_t>(src.sgprs) << 20));
+            write_u32_at(rec_off + 0x54u + 0x28u, src.threads[0]);
+            write_u32_at(rec_off + 0x54u + 0x2Cu, src.threads[1]);
+            write_u32_at(rec_off + 0x54u + 0x30u, src.threads[2]);
+            for (size_t i = 0; i < src.layout.size(); ++i) {
+                const RootLayoutEntry& e = src.layout[i];
+                const size_t at = static_cast<size_t>(layout_off) + i * 20u;
+                write_u32_at(at + 0u, e.root_type);
+                write_u32_at(at + 4u, e.table_offset);
+                write_u32_at(at + 8u, e.user_sgprs);
+                write_u32_at(at + 12u, e.base_register);
+                payload[at + 16u] = e.first_user_data_dword;
+                payload[at + 17u] = e.root_slot;
+                payload[at + 18u] = e.register_space;
+            }
+            for (size_t i = 0; i < src.used.size(); ++i) {
+                const UsedResourceEntry& e = src.used[i];
+                const size_t at = static_cast<size_t>(used_off) + i * 20u;
+                payload[at + 0u] = e.resource_type;
+                payload[at + 1u] = e.root_type;
+                payload[at + 2u] = e.value_type;
+                payload[at + 3u] = e.components;
+                write_u32_at(at + 4u, e.table_offset);
+                write_u32_at(at + 8u, e.lower_bound);
+                write_u32_at(at + 12u, e.stride);
+                payload[at + 16u] = e.descriptor_dwords;
+                payload[at + 17u] = e.first_user_data_dword;
+                payload[at + 18u] = e.root_slot;
+                payload[at + 19u] = e.register_space;
+            }
+            for (size_t i = 0; i < src.code.size(); ++i) {
+                payload[static_cast<size_t>(code_off) + i] = src.code[i];
+            }
+
+            std::vector<uint8_t> fssm;
+            fssm.insert(fssm.end(), {'F', 'S', 'S', 'M'});
+            push_u32(fssm, 0x101u);
+            push_u64(fssm, payload_size);
+            fssm.insert(fssm.end(), payload.begin(), payload.end());
+
+            std::vector<uint8_t> zlib_stream;
+            zlib_stream.push_back(0x78u);
+            zlib_stream.push_back(0x01u);
+            zlib_stream.push_back(0x01u);
+            const uint16_t len = static_cast<uint16_t>(fssm.size());
+            const uint16_t nlen = static_cast<uint16_t>(len ^ 0xFFFFu);
+            zlib_stream.push_back(static_cast<uint8_t>(len & 0xFFu));
+            zlib_stream.push_back(static_cast<uint8_t>(len >> 8));
+            zlib_stream.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+            zlib_stream.push_back(static_cast<uint8_t>(nlen >> 8));
+            zlib_stream.insert(zlib_stream.end(), fssm.begin(), fssm.end());
+            push_u32(zlib_stream, 0u);
+
+            std::vector<uint8_t> xbch;
+            xbch.insert(xbch.end(), {'X', 'B', 'C', 'H'});
+            push_u32(xbch, 3u);
+            push_u64(xbch, zlib_stream.size());
+            push_u64(xbch, fssm.size());
+            xbch.insert(xbch.end(), zlib_stream.begin(), zlib_stream.end());
+
+            std::vector<uint8_t> part(0x30u, 0u);
+            part[0x18] = 'X';
+            part[0x19] = 'D';
+            part[0x1A] = 'A';
+            part[0x1B] = 'T';
+            auto part_u32 = [&](size_t pos, uint32_t v) {
+                for (int i = 0; i < 4; ++i) {
+                    part[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+                }
+            };
+            part_u32(0x1C, 1u);
+            part_u32(0x20, 0x24u);
+            part_u32(0x24, 0x0Du);
+            part_u32(0x28, 0x30u);
+            part_u32(0x2C, static_cast<uint32_t>(xbch.size()));
+            part.insert(part.end(), xbch.begin(), xbch.end());
+            return part;
+        };
+
+        const std::vector<uint8_t> part = build_fssm_part(prog);
+        std::vector<NativeProgram> extracted;
+        SX_CHECK(ExtractNativePrograms(part.data(), part.size(), extracted).ok());
+        SX_CHECK(extracted.size() == 1u);
+        SX_CHECK(extracted[0].layout.size() == prog.layout.size());
+        SX_CHECK(extracted[0].used.size() == prog.used.size());
+        SX_CHECK(extracted[0].layout[2].register_space == 3u);
+        SX_CHECK(extracted[0].used[0].resource_type == 13u);
+        SX_CHECK(extracted[0].used[0].value_type == 5u);
+        SX_CHECK(extracted[0].used[0].components == 1u);
+        SX_CHECK(extracted[0].used[0].stride == 4096u);
+        SX_CHECK(extracted[0].used[2].register_space == 3u);
+        SX_CHECK(extracted[0].used[2].stride == 16u);
+        ResourceBindings extracted_plan;
+        SX_CHECK(LiftResourceBindings(extracted[0], extracted_plan).ok());
+        SX_CHECK(extracted_plan.metadata_driven);
+        SX_CHECK(extracted_plan.bindings.size() == 3u);
+        SX_CHECK(extracted_plan.FindRootRange(1u, ResourceClass::kSrv) != nullptr);
+        std::vector<uint8_t> extracted_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(extracted[0], extracted_dxbc).ok());
+        SX_CHECK(extracted_dxbc == dxbc);
+        validate(extracted_dxbc, "extracted FSSM metadata");
+    }
+
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;
 }

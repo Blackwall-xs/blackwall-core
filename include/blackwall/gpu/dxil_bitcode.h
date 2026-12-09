@@ -373,6 +373,10 @@ struct PsvBinding {
     uint32_t space = 0;
     uint32_t reg = 0;
     uint32_t dxil_kind = 0;  // 13 cbuffer, 14 sampler, 11 raw_buffer, etc.
+    // How many consecutive registers the range covers.  `PSV0` records both
+    // bounds, so a range another part of the module declares (a descriptor
+    // table's span, stage F23) has to be stated here too.
+    uint32_t reg_count = 1;
 };
 
 struct PsvInfo {

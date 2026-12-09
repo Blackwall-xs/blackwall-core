@@ -250,7 +250,552 @@ bool AtomicBinOpCode(std::string_view name, uint32_t& out_code) {
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// FSSM root layout and resource-binding resolution (stage F23)
+// ---------------------------------------------------------------------------
+//
+// The resolver behind `LiftResourceBindings`: it follows a descriptor operand
+// back to the root parameter it came from, through the SSA copies, phis and
+// spill reloads the program put between the two, and through the
+// `s_load_dwordx4`/`x8` that fetched it out of a descriptor table.  A program
+// whose FSSM record declares neither a layout nor a used table resolves to
+// nothing, and the lifter keeps the register-quadratic lowering it had.
+
+// Whether the scalar operand `op` names a real register rather than one of the
+// ISA's sentinels.
+bool NamesScalarRegister(const Operand& op) {
+    return op.kind == Operand::Kind::Scalar && op.code != kOperandNull && op.code != 0x7Fu;
+}
+
+ResourceClass ClassOfUsedEntry(const UsedResourceEntry& ur) {
+    switch (static_cast<RootKind>(ur.root_type)) {
+        case RootKind::kCbv: return ResourceClass::kCbv;
+        case RootKind::kSrv: return ResourceClass::kSrv;
+        case RootKind::kUav: return ResourceClass::kUav;
+        default: break;
+    }
+    switch (static_cast<ResourceKind>(ur.resource_type)) {
+        case ResourceKind::kCbuffer: return ResourceClass::kCbv;
+        case ResourceKind::kSampler: return ResourceClass::kSampler;
+        default: break;
+    }
+    return ResourceClass::kSrv;
+}
+
+// The stride a metadata-driven structured view accesses its elements with, or
+// 0 for a raw view, whose byte address is its own coordinate.
+uint32_t StructuredStride(const ResourceBinding* meta) {
+    if (meta == nullptr) return 0u;
+    if (meta->dxil_kind != static_cast<uint32_t>(ResourceKind::kStructuredBuffer)) return 0u;
+    return meta->stride;
+}
+
+// The dwords one descriptor of a range occupies: what the used-resource table
+// states, or the four dwords of a buffer descriptor when it states none.
+uint32_t DescriptorDwordsOf(const UsedResourceEntry& ur) {
+    if (ur.descriptor_dwords == 4u || ur.descriptor_dwords == 8u) {
+        return ur.descriptor_dwords;
+    }
+    return 4u;
+}
+
+// What a value the resolver follows ultimately came from.
+struct TracedSource {
+    enum class Kind : uint8_t {
+        kUnknown = 0,
+        kUserData,  // a dword of the program's user data
+        kFetch,     // a descriptor fetched out of a descriptor table
+    } kind = Kind::kUnknown;
+    // kUserData: the user-data dword the value holds.
+    uint32_t dword = 0;
+    // kFetch: the SGPR the fetching instruction's first destination dword is.
+    uint32_t fetch_register = 0;
+    // The value was reloaded from the per-thread spilled user-SGPR table.
+    bool spilled = false;
+};
+
+// Where one SSA value was defined.
+struct ValueDef {
+    enum class Kind : uint8_t { kNone = 0, kInput, kInst, kPhi } kind = Kind::kNone;
+    uint32_t input_register = 0;
+    uint32_t block = 0;
+    uint32_t inst = 0;
+    const Phi* phi = nullptr;
+};
+
+class BindingResolver {
+public:
+    BindingResolver(const NativeProgram& program, const IrProgram& ir)
+        : program_(program), ir_(ir) {}
+
+    ResourceBindings Run() {
+        ResourceBindings out;
+        out.metadata_driven = !program_.layout.empty() || !program_.used.empty();
+        IndexValues();
+        CollectBindings(out);
+        FollowProgram(out);
+        return out;
+    }
+
+private:
+    // The value each register read names, as the instruction itself recorded it.
+    static std::optional<Value> ReadOf(const IrInst& inst, uint8_t reg) {
+        for (const auto& [r, v] : inst.reads) {
+            if (r.kind == Reg::Kind::S && r.index == reg) return v;
+        }
+        return std::nullopt;
+    }
+
+    // Every SSA value's definition site and every phi, so a trace can walk back
+    // from a value to the register or instruction it came from.
+    void IndexValues() {
+        for (const auto& [reg, value] : ir_.inputs) {
+            // A descriptor operand is a scalar register pair; a vector or SCC
+            // input names no user-data dword and stays unresolved.
+            if (reg.kind != Reg::Kind::S) continue;
+            ValueDef def{};
+            def.kind = ValueDef::Kind::kInput;
+            def.input_register = reg.index;
+            defs_.emplace(value, def);
+        }
+        for (uint32_t b = 0; b < ir_.blocks.size(); ++b) {
+            const IrBlock& block = ir_.blocks[b];
+            for (uint32_t p = 0; p < block.phis.size(); ++p) {
+                ValueDef def{};
+                def.kind = ValueDef::Kind::kPhi;
+                def.block = b;
+                def.inst = p;
+                def.phi = &block.phis[p];
+                defs_[block.phis[p].value] = def;
+            }
+            for (uint32_t i = 0; i < block.insts.size(); ++i) {
+                for (const auto& [reg, value] : block.insts[i].writes) {
+                    ValueDef def{};
+                    def.kind = ValueDef::Kind::kInst;
+                    def.block = b;
+                    def.inst = i;
+                    defs_[value] = def;
+                }
+            }
+        }
+    }
+
+    // The root parameter whose user-data dwords cover `dword`.
+    const RootLayoutEntry* RootCovering(uint32_t dword) const {
+        for (const RootLayoutEntry& e : program_.layout) {
+            const uint32_t base = e.base_register != 0u ? e.base_register : e.first_user_data_dword;
+            const uint32_t count = std::max<uint32_t>(1u, e.user_sgprs);
+            if (dword >= base && dword < base + count) return &e;
+        }
+        return nullptr;
+    }
+
+    // The byte address of the scratch (spill) table an access names, or nothing
+    // when the access has a run-time address (which this resolver does not
+    // follow) or no spill base of its own.
+    static std::optional<uint64_t> ScratchKey(const IrInst& inst) {
+        const auto* smem = std::get_if<SmemFields>(&inst.fields);
+        if (smem == nullptr) return std::nullopt;
+        if (smem->soffset.kind == Operand::Kind::Scalar &&
+            smem->soffset.code != kOperandNull && smem->soffset.code != 0x7Fu) {
+            return std::nullopt;
+        }
+        const uint32_t base = NamesScalarRegister(smem->base) ? smem->base.code : 0u;
+        const uint32_t offset = static_cast<uint32_t>(smem->offset);
+        return (static_cast<uint64_t>(base) << 32) | offset;
+    }
+
+    // What the value `value` holds, following copies, phis, table fetches and
+    // reloads of the spilled user-SGPR table.
+    TracedSource Trace(Value value, int depth = 0) {
+        if (depth > 12) return {};
+        if (const auto memo = traced_.find(value); memo != traced_.end()) return memo->second;
+        TracedSource result{};
+        const auto def = defs_.find(value);
+        if (def == defs_.end()) return traced_[value] = result;
+        switch (def->second.kind) {
+            case ValueDef::Kind::kInput:
+                result.kind = TracedSource::Kind::kUserData;
+                result.dword = def->second.input_register;
+                break;
+            case ValueDef::Kind::kPhi: {
+                // A phi holds whatever its predecessors handed it; it names a
+                // user-data dword only when every one of them does.
+                const Phi& phi = *def->second.phi;
+                bool first = true;
+                for (const Value arg : phi.args) {
+                    const TracedSource arg_source = Trace(arg, depth + 1);
+                    if (arg_source.kind == TracedSource::Kind::kUnknown) {
+                        result = {};
+                        first = false;
+                        break;
+                    }
+                    if (first) {
+                        result = arg_source;
+                        first = false;
+                    } else if (result.kind != arg_source.kind ||
+                               result.dword != arg_source.dword ||
+                               result.fetch_register != arg_source.fetch_register) {
+                        result = {};
+                        break;
+                    }
+                }
+                break;
+            }
+            case ValueDef::Kind::kInst: {
+                const IrBlock& block = ir_.blocks[def->second.block];
+                const IrInst& inst = block.insts[def->second.inst];
+                const std::string_view name =
+                    inst.machine.name != nullptr ? std::string_view(inst.machine.name)
+                                                : std::string_view{};
+                if (name == "s_mov_b32" || name == "s_mov_b64") {
+                    if (!inst.reads.empty()) result = Trace(inst.reads[0].second, depth + 1);
+                } else if (name.rfind("s_scratch_load_", 0) == 0) {
+                    if (const auto key = ScratchKey(inst); key.has_value()) {
+                        if (const auto stored = spill_shadow_.find(*key);
+                            stored != spill_shadow_.end()) {
+                            result = stored->second;
+                            result.spilled = true;
+                        }
+                    }
+                } else if (name.rfind("s_load_", 0) == 0 ||
+                           name.rfind("s_buffer_load_", 0) == 0) {
+                    // A descriptor the program fetched out of a descriptor
+                    // table: the fetch's own destination register names it.
+                    for (const auto& entry : inst.writes) {
+                        if (entry.first.kind == Reg::Kind::S) {
+                            result.kind = TracedSource::Kind::kFetch;
+                            result.fetch_register = entry.first.index;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            case ValueDef::Kind::kNone:
+                break;
+        }
+        traced_[value] = result;
+        return result;
+    }
+
+    // The binding a used entry belongs to, grouping the entries of one root
+    // parameter and class into one range.  A range starts where its first
+    // entry's register does and covers as many descriptors as the program's
+    // own entries span.
+    void CollectBindings(ResourceBindings& out) {
+        for (const UsedResourceEntry& ur : program_.used) {
+            const ResourceClass cls = ClassOfUsedEntry(ur);
+            const uint32_t root_slot = ur.root_slot;
+            size_t index = 0u;
+            bool found = false;
+            for (size_t i = 0; i < out.bindings.size(); ++i) {
+                if (out.bindings[i].root_slot == static_cast<int32_t>(root_slot) &&
+                    out.bindings[i].cls == cls) {
+                    index = i;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                ResourceBinding binding{};
+                binding.cls = cls;
+                binding.dxil_kind = ur.resource_type;
+                binding.space = ur.register_space;
+                binding.lower_bound = ur.lower_bound;
+                binding.range = 1u;
+                binding.root_slot = static_cast<int32_t>(root_slot);
+                binding.stride = ur.stride;
+                binding.element_type = ur.value_type;
+                binding.components = ur.components;
+                if (cls == ResourceClass::kCbv) binding.cbv_size = ur.stride;
+                out.bindings.push_back(binding);
+                index = out.bindings.size() - 1u;
+            } else {
+                ResourceBinding& binding = out.bindings[index];
+                const uint32_t low = std::min(binding.lower_bound, ur.lower_bound);
+                const uint32_t high = std::max(binding.lower_bound + binding.range - 1u,
+                                               ur.lower_bound);
+                binding.lower_bound = low;
+                binding.range = high - low + 1u;
+                if (binding.dxil_kind == 0u) binding.dxil_kind = ur.resource_type;
+                if (binding.stride == 0u) binding.stride = ur.stride;
+                if (binding.element_type == 0u) binding.element_type = ur.value_type;
+                if (binding.components == 0u) binding.components = ur.components;
+                if (binding.space == 0u) binding.space = ur.register_space;
+                if (cls == ResourceClass::kCbv && binding.cbv_size == 0u) {
+                    binding.cbv_size = std::max(binding.cbv_size, ur.stride);
+                }
+            }
+        }
+    }
+
+    void PushUse(ResourceBindings& out, ResourceClass cls, uint32_t descriptor_register,
+                 uint32_t binding, uint32_t constant_index, bool dynamic_index,
+                 bool spilled) {
+        for (const DescriptorUse& existing : out.uses) {
+            if (existing.cls == cls && existing.descriptor_register == descriptor_register) {
+                return;
+            }
+        }
+        DescriptorUse use{};
+        use.cls = cls;
+        use.descriptor_register = descriptor_register;
+        use.binding = binding;
+        use.constant_index = constant_index;
+        use.dynamic_index = dynamic_index;
+        use.spilled = spilled;
+        out.uses.push_back(use);
+    }
+
+    // The binding index of a root parameter's range in `cls`, or nothing.
+    std::optional<uint32_t> RootRangeIndex(const ResourceBindings& out, uint32_t root_slot,
+                                          ResourceClass cls) const {
+        for (size_t i = 0; i < out.bindings.size(); ++i) {
+            if (out.bindings[i].root_slot == static_cast<int32_t>(root_slot) &&
+                out.bindings[i].cls == cls) {
+                return static_cast<uint32_t>(i);
+            }
+        }
+        return std::nullopt;
+    }
+
+    // The `s_load_dword*` that fetched the descriptor `register` names: what
+    // the program's root layout says about its base and its used table about
+    // the range it belongs to.
+    bool ResolveFetch(const IrInst& fetch, ResourceBindings& out) {
+        const auto* smem = std::get_if<SmemFields>(&fetch.fields);
+        if (smem == nullptr) return false;
+        const std::optional<Value> base_value = ReadOf(fetch, smem->base.code);
+        if (!base_value.has_value()) return false;
+        const TracedSource base = Trace(*base_value);
+        if (base.kind != TracedSource::Kind::kUserData) return false;
+        const RootLayoutEntry* root = RootCovering(base.dword);
+        if (root == nullptr || static_cast<RootKind>(root->root_type) != RootKind::kDescriptorTable) {
+            return false;
+        }
+        uint32_t descriptor_register = 0u;
+        for (const auto& [reg, value] : fetch.writes) {
+            if (reg.kind == Reg::Kind::S) {
+                descriptor_register = reg.index;
+                break;
+            }
+        }
+        // What the program's own used table says about the descriptor this
+        // fetch reads: the entry whose table offset names it.
+        const uint32_t offset_dwords = static_cast<uint32_t>(smem->offset) / 4u;
+        const UsedResourceEntry* matched = nullptr;
+        uint32_t descriptor_dwords = 4u;
+        for (const UsedResourceEntry& ur : program_.used) {
+            if (ur.root_slot != root->root_slot) continue;
+            if (matched == nullptr) {
+                matched = &ur;
+                descriptor_dwords = DescriptorDwordsOf(ur);
+            }
+            if (ur.table_offset == offset_dwords) {
+                matched = &ur;
+                descriptor_dwords = DescriptorDwordsOf(ur);
+                break;
+            }
+        }
+        const bool dynamic_index = NamesScalarRegister(smem->soffset);
+        DescriptorFetch fetch_info{};
+        fetch_info.descriptor_register = descriptor_register;
+        fetch_info.root_slot = root->root_slot;
+        fetch_info.descriptor_dwords = descriptor_dwords;
+        fetch_info.index_scale_bytes = descriptor_dwords * 4u;
+        fetch_info.dynamic_index = dynamic_index;
+        const uint32_t descriptor_index = offset_dwords / descriptor_dwords;
+        fetch_info.constant_index =
+            matched != nullptr && matched->lower_bound >= descriptor_index
+                ? matched->lower_bound - descriptor_index
+                : descriptor_index;
+        for (const DescriptorFetch& existing : out.fetches) {
+            if (existing.descriptor_register == descriptor_register &&
+                existing.root_slot == fetch_info.root_slot) {
+                return true;
+            }
+        }
+        out.fetches.push_back(fetch_info);
+        return true;
+    }
+
+    // The binding a descriptor operand of `cls` at `register` resolves to.
+    void ResolveDescriptorUse(const IrInst& inst, ResourceClass cls,
+                              uint8_t register_code, ResourceBindings& out) {
+        const std::optional<Value> value = ReadOf(inst, register_code);
+        if (!value.has_value()) return;
+        const TracedSource source = Trace(*value);
+        if (source.kind == TracedSource::Kind::kFetch) {
+            const DescriptorFetch* fetch = nullptr;
+            for (const DescriptorFetch& f : out.fetches) {
+                if (f.descriptor_register == source.fetch_register) {
+                    fetch = &f;
+                    break;
+                }
+            }
+            if (fetch == nullptr) return;
+            const std::optional<uint32_t> index = RootRangeIndex(out, fetch->root_slot, cls);
+            if (!index.has_value()) return;
+            PushUse(out, cls, register_code, *index, fetch->constant_index,
+                    fetch->dynamic_index, false);
+            return;
+        }
+        if (source.kind != TracedSource::Kind::kUserData) return;
+        const RootLayoutEntry* root = RootCovering(source.dword);
+        if (root == nullptr) return;
+        const RootKind kind = static_cast<RootKind>(root->root_type);
+        const ResourceClass root_cls =
+            kind == RootKind::kCbv ? ResourceClass::kCbv
+            : kind == RootKind::kSrv ? ResourceClass::kSrv
+            : kind == RootKind::kUav ? ResourceClass::kUav
+                                     : cls;
+        if (root_cls != cls) return;
+        const std::optional<uint32_t> index = RootRangeIndex(out, root->root_slot, cls);
+        if (!index.has_value()) return;
+        PushUse(out, cls, register_code, *index, 0u, false, source.spilled);
+    }
+
+    // The class a buffer/texture instruction's descriptor belongs to.
+    static ResourceClass ClassOfAccess(std::string_view name) {
+        if (name.rfind("buffer_atomic_", 0) == 0 || name.rfind("image_atomic_", 0) == 0) {
+            return ResourceClass::kUav;
+        }
+        if (name.find("_store_") != std::string_view::npos ||
+            name.find("image_store") != std::string_view::npos) {
+            return ResourceClass::kUav;
+        }
+        return ResourceClass::kSrv;
+    }
+
+    void FollowProgram(ResourceBindings& out) {
+        for (uint32_t b = 0; b < ir_.blocks.size(); ++b) {
+            const IrBlock& block = ir_.blocks[b];
+            for (const IrInst& inst : block.insts) {
+                const std::string_view name =
+                    inst.machine.name != nullptr ? std::string_view(inst.machine.name)
+                                                : std::string_view{};
+                if (const auto* smem = std::get_if<SmemFields>(&inst.fields); smem != nullptr) {
+                    if (name.rfind("s_scratch_store_", 0) == 0) {
+                        // A store into the spilled user-SGPR table: remember
+                        // what it holds, so the reload of that dword resolves
+                        // back to the user-data dword it came from.
+                        if (const auto key = ScratchKey(inst); key.has_value() &&
+                            smem->data.has_value()) {
+                            const std::optional<Value> stored = ReadOf(inst, smem->data->code);
+                            if (stored.has_value()) {
+                                const TracedSource source = Trace(*stored);
+                                if (source.kind == TracedSource::Kind::kUserData) {
+                                    spill_shadow_[*key] = source;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (name.rfind("s_scratch_", 0) == 0) continue;
+                    if (name.rfind("s_load_", 0) != 0 &&
+                        name.rfind("s_buffer_load_", 0) != 0) {
+                        continue;
+                    }
+                    if (!NamesScalarRegister(smem->base)) continue;
+                    if (ResolveFetch(inst, out)) continue;
+                    // A constant-buffer or root-buffer load: the base names a
+                    // root descriptor the layout accounts for.
+                    const std::optional<Value> base_value = ReadOf(inst, smem->base.code);
+                    if (!base_value.has_value()) continue;
+                    const TracedSource base = Trace(*base_value);
+                    if (base.kind != TracedSource::Kind::kUserData) continue;
+                    const RootLayoutEntry* root = RootCovering(base.dword);
+                    if (root == nullptr) continue;
+                    const RootKind kind = static_cast<RootKind>(root->root_type);
+                    const ResourceClass cls =
+                        kind == RootKind::kCbv ? ResourceClass::kCbv
+                        : kind == RootKind::kSrv ? ResourceClass::kSrv
+                        : kind == RootKind::kUav ? ResourceClass::kUav
+                                                 : ResourceClass::kSrv;
+                    if (kind == RootKind::kConstants || kind == RootKind::kDescriptorTable) continue;
+                    const std::optional<uint32_t> index = RootRangeIndex(out, root->root_slot, cls);
+                    if (!index.has_value()) continue;
+                    PushUse(out, cls, smem->base.code, *index, 0u, false, base.spilled);
+                } else if (const auto* buf = std::get_if<BufferFields>(&inst.fields); buf != nullptr) {
+                    if (!NamesScalarRegister(buf->rsrc)) continue;
+                    ResolveDescriptorUse(inst, ClassOfAccess(name), buf->rsrc.code, out);
+                } else if (const auto* img = std::get_if<ImageFields>(&inst.fields); img != nullptr) {
+                    if (NamesScalarRegister(img->rsrc)) {
+                        ResolveDescriptorUse(inst, ClassOfAccess(name), img->rsrc.code, out);
+                    }
+                    if (img->sampler.has_value() && NamesScalarRegister(*img->sampler)) {
+                        ResolveDescriptorUse(inst, ResourceClass::kSampler,
+                                             img->sampler->code, out);
+                    }
+                }
+            }
+        }
+    }
+
+    const NativeProgram& program_;
+    const IrProgram& ir_;
+    std::unordered_map<uint32_t, ValueDef> defs_;
+    std::unordered_map<uint32_t, TracedSource> traced_;
+    std::unordered_map<uint64_t, TracedSource> spill_shadow_;
+};
+
 }  // namespace
+
+const DescriptorUse* ResourceBindings::FindUse(ResourceClass cls,
+                                               uint32_t descriptor_register) const {
+    for (const DescriptorUse& use : uses) {
+        if (use.cls == cls && use.descriptor_register == descriptor_register) return &use;
+    }
+    return nullptr;
+}
+
+const ResourceBinding* ResourceBindings::BindingOf(const DescriptorUse& use) const {
+    if (use.binding >= bindings.size()) return nullptr;
+    return &bindings[use.binding];
+}
+
+const DescriptorFetch* ResourceBindings::FindFetch(uint32_t descriptor_register) const {
+    for (const DescriptorFetch& fetch : fetches) {
+        if (fetch.descriptor_register == descriptor_register) return &fetch;
+    }
+    return nullptr;
+}
+
+const ResourceBinding* ResourceBindings::FindRootRange(uint32_t root_slot,
+                                                       ResourceClass cls) const {
+    for (const ResourceBinding& binding : bindings) {
+        if (binding.root_slot == static_cast<int32_t>(root_slot) && binding.cls == cls) {
+            return &binding;
+        }
+    }
+    return nullptr;
+}
+
+Status LiftResourceBindings(
+    const NativeProgram& program,
+    const IrProgram& ir,
+    ResourceBindings& out) {
+    out = ResourceBindings{};
+    BindingResolver resolver(program, ir);
+    out = resolver.Run();
+    return Status::Ok();
+}
+
+Status LiftResourceBindings(const NativeProgram& program, ResourceBindings& out) {
+    IrProgram ir;
+    const Status st = BuildSsaIr(
+        program.code.data(),
+        program.code.size(),
+        program.wave64,
+        program.vgprs,
+        ir);
+    if (!st.ok()) {
+        out = ResourceBindings{};
+        return st;
+    }
+    return LiftResourceBindings(program, ir, out);
+}
 
 uint8_t AbsDiffI32Predicate() {
     // The signed integer comparison, `icmp sgt`, which is the one the ISA's
@@ -436,6 +981,18 @@ Status LiftRdna2ToDxil(
         st = RecognizeWaterfallLoops(ir, control_flow, waterfall);
         if (!st.ok()) return st;
     }
+
+    // Stage F23: what the program's own FSSM root layout and used-resource
+    // table say about the descriptors it names.  The resolution follows the
+    // operands through the same IR the lowering walks, so the handles the
+    // module makes carry the console's register space, range, kind and shape
+    // instead of the register-quadratic guess of the stages before this one.
+    ResourceBindings resource_plan;
+    if (!program.layout.empty() || !program.used.empty()) {
+        st = LiftResourceBindings(program, ir, resource_plan);
+        if (!st.ok()) return st;
+    }
+    const bool metadata_driven = resource_plan.metadata_driven;
 
     dxil::BitcodeModule mod;
     const dxil::Ty void_t = mod.Void();
@@ -1100,6 +1657,11 @@ Status LiftRdna2ToDxil(
     // order they are first met.  The element's index is the attribute.
     std::vector<dxil::SigElement> inputs;
     std::vector<dxil::PsvBinding> bindings;
+    // The FSSM binding each entry of `bindings` was resolved from, or nullptr
+    // for a resource the program's metadata does not account for.  It is what
+    // makes the module state the console's own kind, space, shape and size
+    // instead of the lowering's four-f32 default.
+    std::vector<const ResourceBinding*> binding_meta;
     // Tier 3, Track 1 Batch 1F: a mesh program's counts, its primitive slots
     // and its vertex outputs.  Each export target is one output element, named
     // by its place in the signature.
@@ -1150,12 +1712,29 @@ Status LiftRdna2ToDxil(
     std::vector<std::pair<uint32_t, uint32_t>> mesh_out_ids;
     std::vector<std::pair<uint32_t, uint32_t>> mesh_prim_ids;
     std::vector<dxil::SigElement> prim_outputs;
-    auto record_binding = [&](uint32_t psv_kind, uint32_t dxil_kind, uint32_t reg) {
-        for (const auto& b : bindings) {
-            if (b.kind == psv_kind && b.reg == reg) return;
+    auto record_binding = [&](uint32_t psv_kind, uint32_t dxil_kind, uint32_t reg,
+                              const ResourceBinding* meta = nullptr) {
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            if (bindings[i].kind == psv_kind && bindings[i].reg == reg) {
+                // A metadata-driven use states a better kind than the
+                // instruction-based guess, so it takes the entry over.
+                if (meta != nullptr && binding_meta[i] == nullptr) {
+                    bindings[i].dxil_kind = dxil_kind;
+                    bindings[i].space = meta->space;
+                    bindings[i].reg_count = std::max<uint32_t>(1u, meta->range);
+                    binding_meta[i] = meta;
+                }
+                return;
+            }
         }
-        bindings.push_back({psv_kind, 0u, reg, dxil_kind});
+        const uint32_t space = meta != nullptr ? meta->space : 0u;
+        const uint32_t reg_count = meta != nullptr ? std::max<uint32_t>(1u, meta->range) : 1u;
+        bindings.push_back({psv_kind, space, reg, dxil_kind, reg_count});
+        binding_meta.push_back(meta);
     };
+    // The run-time index a fetched descriptor adds to its range's constant
+    // index, filled in when the fetching instruction is lowered.
+    std::unordered_map<uint32_t, dxil::V> fetch_index_values;
     // `dx.resources` names a binding by its place in its class list, and
     // `dx.op.createHandle` takes that id as the range it indexes.  The class
     // order is SRV, UAV, CBV, Sampler.
@@ -1325,7 +1904,14 @@ Status LiftRdna2ToDxil(
     // structured buffer's stride, a typed view's element type and component
     // count).  An access that needs the properties — a buffer read or write, a
     // ray traversal — only takes an annotated handle.
-    auto annotate = [&](size_t b, uint8_t kind, uint32_t slot, dxil::V h) -> dxil::V {
+    //
+    // Stage F23: a resource the program's FSSM used table accounts for states
+    // the shape that table records, which is what the console compiled
+    // against.  A resource it does not account for keeps the class-based shape
+    // the lowering declared before (four f32 components, and the 64 KiB
+    // constant-buffer bound).
+    auto annotate = [&](size_t b, uint8_t kind, uint32_t slot, dxil::V h,
+                        const ResourceBinding* meta) -> dxil::V {
         uint32_t dxil_kind = 0;
         for (const auto& bn : bindings) {
             const uint32_t cls = (bn.kind == 4u) ? 0u
@@ -1339,7 +1925,19 @@ Status LiftRdna2ToDxil(
         }
         const uint32_t props0 = dxil_kind | (kind == 1u ? 0x1000u : 0u);
         uint32_t props1 = 0u;
-        if (dxil_kind == 13u) {
+        if (meta != nullptr) {
+            const uint32_t meta_kind = meta->dxil_kind != 0u ? meta->dxil_kind : dxil_kind;
+            if (meta->cls == ResourceClass::kCbv) {
+                props1 = meta->cbv_size != 0u ? meta->cbv_size : 65536u;
+            } else if (meta_kind == static_cast<uint32_t>(ResourceKind::kStructuredBuffer)) {
+                // A structured view's properties word is its stride in bytes.
+                props1 = meta->stride;
+            } else if (meta->element_type != 0u) {
+                // A typed view: the component type, then the count.
+                const uint32_t components = meta->components != 0u ? meta->components : 4u;
+                props1 = (components << 8) | meta->element_type;
+            }
+        } else if (dxil_kind == 13u) {
             props1 = 65536u;  // the constant buffer size the metadata declares
         } else if (dxil_kind >= 1u && dxil_kind <= 10u) {
             props1 = 0x409u;  // four f32 components (component type 9)
@@ -1353,14 +1951,33 @@ Status LiftRdna2ToDxil(
     // uniform binding, and its back edge does not iterate.
     const WaterfallLoop* ring = nullptr;
 
-    // The handle of the resource at register `slot` of class `kind` (0 SRV,
-    // 1 UAV, 2 CBV, 3 sampler): the range's place in its class list and the
-    // register itself, which `dx.op.createHandle` takes as the index into a
-    // range that starts at that register.
-    auto make_handle = [&](size_t b, uint8_t kind, uint32_t slot) -> dxil::V {
-        // `slot` is the resource's place in its class, which is one quarter of
-        // the register it occupies: a descriptor is four dwords.  The waterfall
-        // pass names the register itself.
+    // What the program's FSSM tables say about the descriptor at `reg` of class
+    // `kind`: the use and the binding it resolves to, or null when the program
+    // states no layout for it (which keeps the register-quadratic lowering).
+    struct ResolvedBinding {
+        const DescriptorUse* use = nullptr;
+        const ResourceBinding* meta = nullptr;
+    };
+    auto resolve_binding = [&](uint8_t kind, uint32_t reg) -> ResolvedBinding {
+        ResolvedBinding resolved{};
+        if (!metadata_driven) return resolved;
+        resolved.use = resource_plan.FindUse(static_cast<ResourceClass>(kind), reg);
+        if (resolved.use != nullptr) resolved.meta = resource_plan.BindingOf(*resolved.use);
+        return resolved;
+    };
+    // The register a descriptor's range starts at: the metadata's lower bound,
+    // or the register's place in its class (one quarter of it, since a
+    // descriptor is four dwords) where the program states none.
+    auto bound_slot = [](const ResolvedBinding& resolved, uint32_t reg) -> uint32_t {
+        return resolved.meta != nullptr ? resolved.meta->lower_bound : (reg >> 2);
+    };
+
+    // The handle of the range at `slot` of class `kind` (0 SRV, 1 UAV, 2 CBV,
+    // 3 sampler), with `use` naming the range index the program's metadata
+    // resolved and `meta` the shape it states.
+    auto make_handle = [&](size_t b, uint8_t kind, uint32_t slot,
+                           const DescriptorUse* use,
+                           const ResourceBinding* meta) -> dxil::V {
         if (ring != nullptr && ring->References(kind, slot * 4u)) {
             // A descriptor the waterfall loop's peeled index selected is one
             // every lane has its own of, so the access indexes the heap itself:
@@ -1377,7 +1994,7 @@ Status LiftRdna2ToDxil(
             const dxil::V h = mod.EmitCall(b, ensure_create_handle_from_heap(),
                                            {mod.I32(218), index, mod.Bool(sampler),
                                             mod.Bool(true)});
-            return annotate(b, kind, slot, h);
+            return annotate(b, kind, slot, h, meta);
         }
         const uint32_t id = binding_id(kind, slot);
         if (!binding_handles) {
@@ -1385,14 +2002,45 @@ Status LiftRdna2ToDxil(
                 b, ensure_create_handle(),
                 {mod.I32(57), mod.I8(kind), mod.I32(id), mod.I32(slot), mod.Bool(false)});
         }
-        // The range the register belongs to: this lowering gives every
-        // resource a range of its own, one register wide, in space 0.
+        // The range the descriptor belongs to.  A program whose FSSM tables
+        // state it names the console's own space and range; one that states
+        // none keeps this lowering's own one-register range in space 0.
+        const uint32_t range_size = meta != nullptr ? std::max<uint32_t>(1u, meta->range) : 1u;
+        const uint32_t space = meta != nullptr ? meta->space : 0u;
+        dxil::V index = mod.I32(use != nullptr ? use->constant_index : 0u);
+        if (use != nullptr && use->dynamic_index) {
+            // A descriptor fetched at a run-time offset of its table: the
+            // index the fetch computed is added to its constant part.
+            const auto fetched = fetch_index_values.find(use->descriptor_register);
+            if (fetched != fetch_index_values.end()) {
+                index = mod.EmitBin(b, dxil::Bin::Add, index, fetched->second);
+            }
+        }
         const dxil::V range = mod.Aggregate(
-            res_bind_ty, {mod.I32(slot), mod.I32(1u), mod.I32(0u), mod.I8(kind)});
+            res_bind_ty, {mod.I32(slot), mod.I32(range_size), mod.I32(space), mod.I8(kind)});
         const dxil::V h = mod.EmitCall(
             b, ensure_create_handle_from_binding(),
-            {mod.I32(217), range, mod.I32(slot), mod.Bool(false)});
-        return annotate(b, kind, slot, h);
+            {mod.I32(217), range, index, mod.Bool(use != nullptr && use->dynamic_index)});
+        return annotate(b, kind, slot, h, meta);
+    };
+    // The handle of the range a descriptor operand names, resolved through the
+    // program's FSSM tables.
+    auto make_descriptor_handle = [&](size_t b, uint8_t kind, uint32_t reg) -> dxil::V {
+        const ResolvedBinding resolved = resolve_binding(kind, reg);
+        return make_handle(b, kind, bound_slot(resolved, reg), resolved.use, resolved.meta);
+    };
+    // Records the binding a descriptor operand names, and returns the shape the
+    // program's metadata states for it (or null).
+    auto record_descriptor_binding = [&](uint32_t psv_kind, uint32_t fallback_kind,
+                                         uint8_t kind, uint32_t reg)
+        -> const ResourceBinding* {
+        const ResolvedBinding resolved = resolve_binding(kind, reg);
+        const uint32_t dxil_kind =
+            resolved.meta != nullptr && resolved.meta->dxil_kind != 0u
+                ? resolved.meta->dxil_kind
+                : fallback_kind;
+        record_binding(psv_kind, dxil_kind, bound_slot(resolved, reg), resolved.meta);
+        return resolved.meta;
     };
 
     // The bits of the float `v`.
@@ -1730,16 +2378,33 @@ Status LiftRdna2ToDxil(
     };
 
     // `n` dwords read from the raw buffer `h` at the byte `off`.
-    auto load_raw_dwords = [&](size_t b, const dxil::V& h, const dxil::V& off, uint32_t n) {
+    // The two coordinates a raw access hands dxil.dll: a raw view's byte
+    // address and no element offset (which must be undefined), or - for a
+    // structured view, whose handle states its stride - the element index and
+    // the byte offset within that element.
+    auto buffer_coords = [&](size_t b, const dxil::V& off, uint32_t stride,
+                             dxil::V& index, dxil::V& element_offset) {
+        if (stride == 0u) {
+            index = off;
+            element_offset = mod.Undef(i32_t);
+            return;
+        }
+        index = mod.EmitBin(b, dxil::Bin::UDiv, off, mod.I32(stride));
+        element_offset = mod.EmitBin(b, dxil::Bin::URem, off, mod.I32(stride));
+    };
+    auto load_raw_dwords = [&](size_t b, const dxil::V& h, const dxil::V& off, uint32_t n,
+                               uint32_t stride = 0u) {
         std::vector<dxil::V> out;
-        const dxil::V undef_i = mod.Undef(i32_t);
         for (uint32_t k = 0; k < n; ++k) {
             const dxil::V at = (k == 0u)
                                    ? off
                                    : mod.EmitBin(b, dxil::Bin::Add, off, mod.I32(4u * k));
+            dxil::V index{};
+            dxil::V element_offset{};
+            buffer_coords(b, at, stride, index, element_offset);
             const dxil::V r = mod.EmitCall(
                 b, ensure_raw_buf_load(),
-                {mod.I32(139), h, at, undef_i, mod.I8(0xF), mod.I32(4)});
+                {mod.I32(139), h, index, element_offset, mod.I8(0xF), mod.I32(4)});
             // `dx.types.ResRet.i32` holds the dword as it is.
             out.push_back(mod.EmitExtract(b, r, 0));
         }
@@ -1752,9 +2417,13 @@ Status LiftRdna2ToDxil(
     // a raw access carries no element offset (it must be undefined) while every
     // value channel has to be defined, even the ones the mask does not select.
     auto store_raw_dword = [&](size_t b, const dxil::V& h, const dxil::V& off,
-                               const dxil::V& val, uint8_t mask, uint32_t align) {
+                               const dxil::V& val, uint8_t mask, uint32_t align,
+                               uint32_t stride = 0u) {
+        dxil::V index{};
+        dxil::V element_offset{};
+        buffer_coords(b, off, stride, index, element_offset);
         mod.EmitCall(b, ensure_raw_buf_store(),
-                     {mod.I32(140), h, off, mod.Undef(i32_t), val, mod.I32(0), mod.I32(0),
+                     {mod.I32(140), h, index, element_offset, val, mod.I32(0), mod.I32(0),
                       mod.I32(0), mod.I8(mask), mod.I32(align)});
     };
 
@@ -1765,7 +2434,8 @@ Status LiftRdna2ToDxil(
     // enclosing dword, splice the new bytes into it, and write the whole dword
     // back so adjacent bytes are preserved.
     auto store_raw_narrow = [&](size_t b, const dxil::V& h, const dxil::V& off,
-                                const dxil::V& val, uint32_t bytes, uint32_t align) {
+                                const dxil::V& val, uint32_t bytes, uint32_t align,
+                                uint32_t stride = 0u) {
         // Base dword address (byte address rounded down to a dword).
         const dxil::V base = mod.EmitBin(b, dxil::Bin::And, off, mod.I32(0xFFFFFFCu));
         if (bytes >= 4u) {
@@ -1773,10 +2443,10 @@ Status LiftRdna2ToDxil(
             // shift to make: the value is the merged dword.  (The field mask of a
             // four-byte field is 1 << 32, which a dword cannot hold and a shift
             // by 32 does not mean.)
-            store_raw_dword(b, h, base, val, 0xFu, align);
+            store_raw_dword(b, h, base, val, 0xFu, align, stride);
             return;
         }
-        const dxil::V old_dword = load_raw_dwords(b, h, base, 1u)[0];
+        const dxil::V old_dword = load_raw_dwords(b, h, base, 1u, stride)[0];
         // Byte lane within the dword (0-3) and the bit shift for the field.
         const dxil::V lane = mod.EmitBin(b, dxil::Bin::And, off, mod.I32(3));
         const dxil::V shift = mod.EmitBin(b, dxil::Bin::Shl, lane, mod.I32(3));
@@ -1794,7 +2464,7 @@ Status LiftRdna2ToDxil(
             b, dxil::Bin::Or,
             mod.EmitBin(b, dxil::Bin::And, old_dword, keep_mask),
             new_field_shifted);
-        store_raw_dword(b, h, base, merged, 0xFu, align);
+        store_raw_dword(b, h, base, merged, 0xFu, align, stride);
     };
 
     // The byte count of a store's write mask, for the masks a console store
@@ -1835,7 +2505,7 @@ Status LiftRdna2ToDxil(
     auto scratch_load = [&](const IrInst& inst, std::string_view op,
                             const dxil::V& at) -> std::vector<dxil::V> {
         record_binding(7u, 11u, kScratchSlot);  // UAV
-        const dxil::V h = make_handle(cur, 1u, kScratchSlot);
+        const dxil::V h = make_handle(cur, 1u, kScratchSlot, nullptr, nullptr);
         const auto [shape, count] = scratch_shape(op);
         std::vector<dxil::V> vals = load_raw_dwords(cur, h, at, count);
         const dxil::V byte = mod.EmitBin(cur, dxil::Bin::And, at, mod.I32(3u));
@@ -1871,7 +2541,7 @@ Status LiftRdna2ToDxil(
                              const std::vector<dxil::V>& data) {
         if (data.empty()) return;
         record_binding(7u, 11u, kScratchSlot);  // UAV
-        const dxil::V h = make_handle(cur, 1u, kScratchSlot);
+        const dxil::V h = make_handle(cur, 1u, kScratchSlot, nullptr, nullptr);
         const auto [shape, count] = scratch_shape(op);
         const uint8_t mask = (shape == ScratchShape::Dword) ? 0xFu
                            : (shape == ScratchShape::Ubyte || shape == ScratchShape::Sbyte)
@@ -4281,24 +4951,76 @@ Status LiftRdna2ToDxil(
                         scratch_store(name, at, vals);
                     }
                 } else if (is_load && smem->data.has_value() && !inst.writes.empty()) {
-                    const uint32_t slot = static_cast<uint32_t>(smem->base.code >> 2);
-                    record_binding(2u, 13u, slot);  // CBV
-                    const dxil::V h = make_handle(cur, 2u, slot);
-                    const uint32_t count = static_cast<uint32_t>(inst.writes.size());
-                    if (!has_soffset) {
-                        const uint32_t base = static_cast<uint32_t>(smem->offset);
-                        for (uint32_t k = 0; k < count; ++k) {
-                            val_map[inst.writes[k].second] =
-                                cbuffer_dword_at(cur, h, base + 4u * k);
+                    // Stage F23: an `s_load_dword*` reads one of three things,
+                    // and the program's own FSSM tables say which.  Over a
+                    // descriptor table's base address it fetches a descriptor
+                    // (which DXIL names as a handle, not as data); over a root
+                    // CBV's address it reads the constant buffer; over a root
+                    // SRV/UAV's address it reads that buffer through its
+                    // handle.
+                    const uint32_t descriptor_register = [&]() -> uint32_t {
+                        for (const auto& [r, sv] : inst.writes) {
+                            if (r.kind == Reg::Kind::S) return r.index;
                         }
+                        return 0u;
+                    }();
+                    const DescriptorFetch* fetch =
+                        metadata_driven ? resource_plan.FindFetch(descriptor_register) : nullptr;
+                    const DescriptorUse* root_srv =
+                        metadata_driven
+                            ? resource_plan.FindUse(ResourceClass::kSrv, smem->base.code)
+                            : nullptr;
+                    const DescriptorUse* root_uav =
+                        metadata_driven
+                            ? resource_plan.FindUse(ResourceClass::kUav, smem->base.code)
+                            : nullptr;
+                    if (fetch != nullptr) {
+                        // The fetched dwords are the descriptor itself, so the
+                        // registers they land in hold nothing a DXIL module
+                        // reads as data; the access that uses the descriptor
+                        // names its range.  A run-time index is computed here,
+                        // where the fetch's scalar offset is still in hand.
+                        if (fetch->dynamic_index && has_soffset) {
+                            const dxil::V so = read_op(cur, inst, smem->soffset);
+                            fetch_index_values[descriptor_register] = mod.EmitBin(
+                                cur, dxil::Bin::UDiv, so, mod.I32(fetch->index_scale_bytes));
+                        }
+                        for (const auto& [r, sv] : inst.writes) {
+                            val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
+                        }
+                    } else if (root_srv != nullptr || root_uav != nullptr) {
+                        const bool uav = root_srv == nullptr;
+                        const ResourceBinding* meta = record_descriptor_binding(
+                            uav ? 7u : 4u, 2u, uav ? 1u : 0u, smem->base.code);
+                        const uint32_t stride = StructuredStride(meta);
+                        const dxil::V h =
+                            make_descriptor_handle(cur, uav ? 1u : 0u, smem->base.code);
+                        dxil::V at = mod.I32(static_cast<uint32_t>(smem->offset));
+                        if (has_soffset) {
+                            at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                             read_op(cur, inst, smem->soffset));
+                        }
+                        const uint32_t count = static_cast<uint32_t>(inst.writes.size());
+                        write_results(inst, load_raw_dwords(cur, h, at, count, stride));
                     } else {
-                        const dxil::V so = read_op(cur, inst, smem->soffset);
-                        const dxil::V at = mod.EmitBin(
-                            cur, dxil::Bin::Add, mod.I32(static_cast<uint32_t>(smem->offset)), so);
-                        for (uint32_t k = 0; k < count; ++k) {
-                            dxil::V a = at;
-                            if (k != 0u) a = mod.EmitBin(cur, dxil::Bin::Add, at, mod.I32(4u * k));
-                            val_map[inst.writes[k].second] = cbuffer_dword_v(cur, h, a);
+                        record_descriptor_binding(2u, 13u, 2u, smem->base.code);  // CBV
+                        const dxil::V h = make_descriptor_handle(cur, 2u, smem->base.code);
+                        const uint32_t count = static_cast<uint32_t>(inst.writes.size());
+                        if (!has_soffset) {
+                            const uint32_t base = static_cast<uint32_t>(smem->offset);
+                            for (uint32_t k = 0; k < count; ++k) {
+                                val_map[inst.writes[k].second] =
+                                    cbuffer_dword_at(cur, h, base + 4u * k);
+                            }
+                        } else {
+                            const dxil::V so = read_op(cur, inst, smem->soffset);
+                            const dxil::V at = mod.EmitBin(
+                                cur, dxil::Bin::Add, mod.I32(static_cast<uint32_t>(smem->offset)), so);
+                            for (uint32_t k = 0; k < count; ++k) {
+                                dxil::V a = at;
+                                if (k != 0u) a = mod.EmitBin(cur, dxil::Bin::Add, at, mod.I32(4u * k));
+                                val_map[inst.writes[k].second] = cbuffer_dword_v(cur, h, a);
+                            }
                         }
                     }
                 } else {
@@ -4328,7 +5050,6 @@ Status LiftRdna2ToDxil(
                     }
                 }
             } else if (const auto* buf = std::get_if<BufferFields>(&inst.fields)) {
-                const uint32_t slot = static_cast<uint32_t>(buf->rsrc.code >> 2);
                 // The byte the access is at: the constant offset, the scalar
                 // offset register, the offset VGPR and the index.
                 const auto byte_offset = [&]() -> dxil::V {
@@ -4364,8 +5085,8 @@ Status LiftRdna2ToDxil(
                             val_map[sv] = mod.I32(0);
                         }
                     } else {
-                        record_binding(7u, 11u, slot);  // UAV
-                        const dxil::V h = make_handle(cur, 1, slot);
+                        record_descriptor_binding(7u, 11u, 1u, buf->rsrc.code);  // UAV
+                        const dxil::V h = make_descriptor_handle(cur, 1, buf->rsrc.code);
                         const dxil::V at = byte_offset();
                         const dxil::V undef_i = mod.Undef(i32_t);
                         if (cmpswap) {
@@ -4394,8 +5115,10 @@ Status LiftRdna2ToDxil(
                         }
                     }
                 } else if (is_store) {
-                    record_binding(7u, 11u, slot);  // UAV
-                    const dxil::V h = make_handle(cur, 1, slot);
+                    const ResourceBinding* meta =
+                        record_descriptor_binding(7u, 11u, 1u, buf->rsrc.code);  // UAV
+                    const uint32_t stride = StructuredStride(meta);
+                    const dxil::V h = make_descriptor_handle(cur, 1, buf->rsrc.code);
                     const dxil::V at = byte_offset();
                     const dxil::V undef_i = mod.Undef(i32_t);
                     // A raw store writes up to four dwords; the mask says how
@@ -4470,21 +5193,20 @@ Status LiftRdna2ToDxil(
                                                   ? at
                                                   : mod.EmitBin(cur, dxil::Bin::Add, at, mod.I32(4u * k));
                         if (mask == 0xFu) {
-                            mod.EmitCall(
-                                cur, ensure_raw_buf_store(),
-                                {mod.I32(140), h, where, undef_i, vals[k], undef_i, undef_i,
-                                 undef_i, mod.I8(mask), mod.I32(align)});
+                            store_raw_dword(cur, h, where, vals[k], mask, align, stride);
                         } else {
                             // The mask names exactly the components the store
                             // has, so a short's second component is defined too
                             // and a byte's is not.
                             store_raw_narrow(cur, h, where, vals[k],
-                                             *store_mask_bytes(mask), align);
+                                             *store_mask_bytes(mask), align, stride);
                         }
                     }
                 } else if (buf->data.has_value()) {
-                    record_binding(4u, 11u, slot);  // SRV
-                    const dxil::V h = make_handle(cur, 0, slot);
+                    const ResourceBinding* meta =
+                        record_descriptor_binding(4u, 11u, 0u, buf->rsrc.code);  // SRV
+                    const uint32_t stride = StructuredStride(meta);
+                    const dxil::V h = make_descriptor_handle(cur, 0, buf->rsrc.code);
                     const dxil::V at = byte_offset();
                     std::vector<dxil::V> vals;
                     if (name.find("_format_") != std::string_view::npos) {
@@ -4499,7 +5221,8 @@ Status LiftRdna2ToDxil(
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;
                         else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                         else if (name.find("dwordx4") != std::string_view::npos) count = 4;
-                        const std::vector<dxil::V> words = load_raw_dwords(cur, h, at, count);
+                        const std::vector<dxil::V> words =
+                            load_raw_dwords(cur, h, at, count, stride);
                         if (name.find("d16") != std::string_view::npos) {
                             // A 16-bit-packed load reads a byte or a short at
                             // the byte address and merges it into the half of
@@ -4547,15 +5270,14 @@ Status LiftRdna2ToDxil(
                     write_results(inst, vals);
                 }
             } else if (const auto* img = std::get_if<ImageFields>(&inst.fields)) {
-                const uint32_t slot = static_cast<uint32_t>(img->rsrc.code >> 2);
                 if (name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray") {
                     // Lower RDNA2 BVH intersection to DXIL SM 6.5 inline RayQuery intrinsics.
                     ensure_ray_query();
-                    record_binding(4u, 16u, slot);  // RTAccelerationStructure SRV (ResourceKind=16)
+                    record_descriptor_binding(4u, 16u, 0u, img->rsrc.code);
                     // The handle is already annotated with the view's
                     // properties (kind 16, no element shape), which the
                     // traversal requires.
-                    const dxil::V tlas_h = make_handle(cur, 0u, slot);
+                    const dxil::V tlas_h = make_descriptor_handle(cur, 0u, img->rsrc.code);
                     const dxil::V rq = mod.EmitCall(cur, rq_alloc_fn, {mod.I32(178), mod.I32(0)});
                     auto f32_const = [&](float f) -> dxil::V {
                         uint32_t bits = 0;
@@ -4704,8 +5426,8 @@ Status LiftRdna2ToDxil(
                     };
                     const dxil::V zero_f = mod.F32Bits(f32_bits(0.0f));
                     if (is_resinfo) {
-                        record_binding(4u, kind, slot);
-                        const dxil::V h = make_handle(cur, 0, slot);
+                        record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                        const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
                         const dxil::V mip = read_vgpr(cur, inst, addr_reg(0));
                         const dxil::V dims =
                             mod.EmitCall(cur, ensure_get_dims(), {mod.I32(72), h, mip});
@@ -4715,11 +5437,11 @@ Status LiftRdna2ToDxil(
                         }
                         write_results(inst, vals);
                     } else if (is_lod) {
-                        record_binding(4u, kind, slot);
-                        const uint32_t sslot = static_cast<uint32_t>(img->sampler->code >> 2);
-                        record_binding(1u, 14u, sslot);  // sampler
-                        const dxil::V h = make_handle(cur, 0, slot);
-                        const dxil::V sh = make_handle(cur, 3, sslot);
+                        record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                        record_descriptor_binding(1u, 14u, 3u, img->sampler->code);  // sampler
+                        const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
+                        const dxil::V sh =
+                            make_descriptor_handle(cur, 3, img->sampler->code);
                         const dxil::V clamped = mod.EmitCall(
                             cur, ensure_calc_lod(),
                             {mod.I32(81), h, sh, coord_f32(0), coord_f32(1), coord_f32(2), mod.Bool(true)});
@@ -4730,8 +5452,8 @@ Status LiftRdna2ToDxil(
                                       {mod.EmitCast(cur, dxil::Cast::Bitcast, clamped, i32_t),
                                        mod.EmitCast(cur, dxil::Cast::Bitcast, raw, i32_t)});
                     } else if (is_store) {
-                        record_binding(7u, kind, slot);  // UAV
-                        const dxil::V h = make_handle(cur, 1, slot);
+                        record_descriptor_binding(7u, kind, 1u, img->rsrc.code);  // UAV
+                        const dxil::V h = make_descriptor_handle(cur, 1, img->rsrc.code);
                         std::vector<dxil::V> vals;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             vals.push_back(mod.EmitCast(
@@ -4744,8 +5466,8 @@ Status LiftRdna2ToDxil(
                              vals[0], vals[1], vals[2], vals[3],
                              mod.I8(img->dmask != 0u ? img->dmask : 0xFu)});
                     } else if (is_atomic) {
-                        record_binding(7u, kind, slot);  // UAV
-                        const dxil::V h = make_handle(cur, 1, slot);
+                        record_descriptor_binding(7u, kind, 1u, img->rsrc.code);  // UAV
+                        const dxil::V h = make_descriptor_handle(cur, 1, img->rsrc.code);
                         const std::string_view op =
                             name.substr(std::string_view("image_atomic_").size());
                         uint32_t code = 0u;
@@ -4774,8 +5496,8 @@ Status LiftRdna2ToDxil(
                             write_results(inst, {old});
                         }
                     } else if (is_gather) {
-                        record_binding(4u, kind, slot);
-                        const dxil::V h = make_handle(cur, 0, slot);
+                        record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                        const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
                         std::vector<dxil::V> cs;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             cs.push_back(k < ncoords ? coord_f32(k) : mod.Undef(f32_t));
@@ -4791,11 +5513,11 @@ Status LiftRdna2ToDxil(
                         }
                         write_results(inst, vals);
                     } else if (is_sample) {
-                        record_binding(4u, kind, slot);
-                        const uint32_t sslot = static_cast<uint32_t>(img->sampler->code >> 2);
-                        record_binding(1u, 14u, sslot);  // sampler
-                        const dxil::V h = make_handle(cur, 0, slot);
-                        const dxil::V sh = make_handle(cur, 3, sslot);
+                        record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                        record_descriptor_binding(1u, 14u, 3u, img->sampler->code);  // sampler
+                        const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
+                        const dxil::V sh =
+                            make_descriptor_handle(cur, 3, img->sampler->code);
                         // The coordinates of the view, and `undef` for the
                         // ones its dimensions do not take (dxil.dll refuses a
                         // value there).
@@ -4918,8 +5640,8 @@ Status LiftRdna2ToDxil(
                         write_results(inst, vals);
                     } else {
                         // A load.
-                        record_binding(4u, kind, slot);
-                        const dxil::V h = make_handle(cur, 0, slot);
+                        record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                        const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
                         const bool with_mip = (name == "image_load_mip");
                         const dxil::V mip =
                             with_mip ? read_vgpr(cur, inst, addr_reg(0)) : mod.I32(0);
@@ -5109,7 +5831,7 @@ Status LiftRdna2ToDxil(
                         const bool cmpswap = op.starts_with("cmpswap");
                         if (cmpswap) {
                             record_binding(7u, 11u, kGlobalSlot);  // UAV
-                            const dxil::V h = make_handle(cur, 1, kGlobalSlot);
+                            const dxil::V h = make_handle(cur, 1, kGlobalSlot, nullptr, nullptr);
                             const dxil::V comparand = read_vgpr_at(cur, inst, *flat->data, 0);
                             const dxil::V value = read_vgpr_at(cur, inst, *flat->data, 1);
                             const dxil::V old = mod.EmitCall(
@@ -5119,7 +5841,7 @@ Status LiftRdna2ToDxil(
                             write_results(inst, {old});
                         } else if (AtomicBinOpCode(op, code)) {
                             record_binding(7u, 11u, kGlobalSlot);  // UAV
-                            const dxil::V h = make_handle(cur, 1, kGlobalSlot);
+                            const dxil::V h = make_handle(cur, 1, kGlobalSlot, nullptr, nullptr);
                             dxil::V value = read_vgpr_at(cur, inst, *flat->data, 0);
                             if (op == "sub" || op == "csub") {
                                 value = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(0), value);
@@ -5136,7 +5858,7 @@ Status LiftRdna2ToDxil(
                         }
                     } else if (is_store) {
                         record_binding(7u, 11u, kGlobalSlot);  // UAV
-                        const dxil::V h = make_handle(cur, 1, kGlobalSlot);
+                        const dxil::V h = make_handle(cur, 1, kGlobalSlot, nullptr, nullptr);
                         const dxil::V undef_i = mod.Undef(i32_t);
                         uint32_t count = 1;
                         uint32_t align = 4;
@@ -5193,7 +5915,7 @@ Status LiftRdna2ToDxil(
                         }
                     } else if (flat->dst.has_value()) {
                         record_binding(4u, 11u, kGlobalSlot);  // SRV
-                        const dxil::V h = make_handle(cur, 0, kGlobalSlot);
+                        const dxil::V h = make_handle(cur, 0, kGlobalSlot, nullptr, nullptr);
                         const dxil::V at = address();
                         uint32_t count = 1;
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;
@@ -6572,6 +7294,9 @@ Status LiftRdna2ToDxil(
         uint32_t dxil_kind; // ResourceKind (shape)
         uint32_t reg;       // lower bound (register)
         uint32_t id;        // position within its class list
+        // What the program's FSSM used table states about the range (stage
+        // F23), or null for a binding it does not account for.
+        const ResourceBinding* meta = nullptr;
     };
     std::vector<ResRec> res_recs;
     uint32_t next_cls_id[4] = {0, 0, 0, 0};
@@ -6584,7 +7309,8 @@ Status LiftRdna2ToDxil(
             default: return 0u;
         }
     };
-    for (const auto& b : bindings) {
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const auto& b = bindings[i];
         const uint32_t cls = psv_to_cls(b.kind);
         // Deduplicate by (class, register).
         bool found = false;
@@ -6592,7 +7318,8 @@ Status LiftRdna2ToDxil(
             if (r.cls == cls && r.reg == b.reg) { found = true; break; }
         }
         if (!found) {
-            res_recs.push_back({cls, b.kind, b.dxil_kind, b.reg, next_cls_id[cls]++});
+            res_recs.push_back({cls, b.kind, b.dxil_kind, b.reg, next_cls_id[cls]++,
+                                binding_meta[i]});
         }
     }
 
@@ -6611,8 +7338,10 @@ Status LiftRdna2ToDxil(
                 case 0u:  // SRV
                     if (r.dxil_kind == 16u) {
                         struct_ty = mod.NamedStruct("struct.RaytracingAccelerationStructure", {i32_t});
-                    } else if (r.dxil_kind == 2u) {
+                    } else if (r.dxil_kind >= 1u && r.dxil_kind <= 9u) {
                         struct_ty = mod.NamedStruct("struct.Texture2D", {i32_t});
+                    } else if (r.dxil_kind == 12u) {
+                        struct_ty = mod.NamedStruct("struct.StructuredBuffer", {i32_t});
                     } else {
                         struct_ty = mod.NamedStruct("struct.ByteAddressBuffer", {i32_t});
                     }
@@ -6634,10 +7363,19 @@ Status LiftRdna2ToDxil(
             const dxil::V undef_var = mod.Undef(ptr_ty);
             const dxil::Md var_md = mod.MdValue(undef_var);
 
+            // Stage F23: the space and the range the program's own tables
+            // state, and a constant buffer's size or a typed view's element
+            // type, instead of space 0, a one-register range and the four-f32
+            // shape for every view.
+            const uint32_t space = r.meta != nullptr ? r.meta->space : 0u;
+            const uint32_t range = r.meta != nullptr ? std::max<uint32_t>(1u, r.meta->range) : 1u;
             if (cls == 0u) {
                 // SRV: [id, var, name, space, lower, range, shape, sampleCount, tags]
                 std::optional<dxil::Md> tags = std::nullopt;
-                if (r.dxil_kind == 2u) {
+                if (r.meta != nullptr && r.meta->element_type != 0u) {
+                    // The element type the program's used table records.
+                    tags = mod.MdNode({md_i32(0), md_i32(r.meta->element_type)});
+                } else if (r.dxil_kind == 2u) {
                     // Texture2D: tag 0 (ElementType) = 9 (f32)
                     tags = mod.MdNode({md_i32(0), md_i32(9)});
                 } else if (r.dxil_kind == 16u) {
@@ -6647,30 +7385,35 @@ Status LiftRdna2ToDxil(
                 }
                 records.push_back(mod.MdNode({
                     md_i32(r.id), var_md, empty_str,
-                    md_i32(0), md_i32(r.reg), md_i32(1),
+                    md_i32(space), md_i32(r.reg), md_i32(range),
                     md_i32(r.dxil_kind), md_i32(0), tags,
                 }));
             } else if (cls == 1u) {
                 // UAV: [id, var, name, space, lower, range, shape, coherent, counter, rasterOrdered, tags]
+                std::optional<dxil::Md> tags = std::nullopt;
+                if (r.meta != nullptr && r.meta->element_type != 0u) {
+                    tags = mod.MdNode({md_i32(0), md_i32(r.meta->element_type)});
+                }
                 records.push_back(mod.MdNode({
                     md_i32(r.id), var_md, empty_str,
-                    md_i32(0), md_i32(r.reg), md_i32(1),
+                    md_i32(space), md_i32(r.reg), md_i32(range),
                     md_i32(r.dxil_kind), md_bool(false), md_bool(false), md_bool(false),
-                    std::nullopt,
+                    tags,
                 }));
             } else if (cls == 2u) {
                 // CBV: [id, var, name, space, lower, range, sizeInBytes, tags]
-                // Use 65536 as a safe upper bound for cbuffer size.
+                const uint32_t cbv_size =
+                    r.meta != nullptr && r.meta->cbv_size != 0u ? r.meta->cbv_size : 65536u;
                 records.push_back(mod.MdNode({
                     md_i32(r.id), var_md, empty_str,
-                    md_i32(0), md_i32(r.reg), md_i32(1),
-                    md_i32(65536), std::nullopt,
+                    md_i32(space), md_i32(r.reg), md_i32(range),
+                    md_i32(cbv_size), std::nullopt,
                 }));
             } else {
                 // Sampler: [id, var, name, space, lower, range, kind, tags]
                 records.push_back(mod.MdNode({
                     md_i32(r.id), var_md, empty_str,
-                    md_i32(0), md_i32(r.reg), md_i32(1),
+                    md_i32(space), md_i32(r.reg), md_i32(range),
                     md_i32(0), std::nullopt,
                 }));
             }
@@ -6784,6 +7527,16 @@ Status LiftRdna2ToDxil(
         if (b.kind == 7u) {
             shader_flags |= (1ull << 4);
             break;
+        }
+    }
+    // A range the module indexes at run time is one dxil.dll cannot prove the
+    // access to is read-only, so it counts the module as using a UAV.
+    if ((shader_flags & (1ull << 4)) == 0u) {
+        for (const DescriptorUse& use : resource_plan.uses) {
+            if (use.dynamic_index) {
+                shader_flags |= (1ull << 4);
+                break;
+            }
         }
     }
     std::vector<std::optional<dxil::Md>> prop_entries;
