@@ -891,6 +891,22 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t LibraryCacheWrites;
     uint64_t LibraryCacheLoads;
     uint64_t LibraryCacheFallbacks;
+    // F29: the per-state driver blob cache and the residency of the states the
+    // device holds.  `PsoBlobStores` is a blob written by this run and
+    // `PsoBlobLoads` one an earlier run's file answered, so a warm run shows its
+    // cache being used without the driver being asked to compile; `PsoBlobMisses`
+    // and `PsoBlobPersistFailures` are the two ways that did not happen.
+    // `PsoColdEvictions` counts the graphics states this run dropped from host
+    // memory after persisting their blob, `PsoHostResidentGraphics` is how many it
+    // still holds, and `PsoCompilerFaults` is how many compiles the SEH guard
+    // caught as a fault instead of letting them take the process down.
+    uint64_t PsoBlobStores;
+    uint64_t PsoBlobLoads;
+    uint64_t PsoBlobMisses;
+    uint64_t PsoBlobPersistFailures;
+    uint64_t PsoColdEvictions;
+    uint64_t PsoHostResidentGraphics;
+    uint64_t PsoCompilerFaults;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {

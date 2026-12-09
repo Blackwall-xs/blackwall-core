@@ -76,6 +76,15 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     summary.skipped_no_blob = skipped_no_blob.load(std::memory_order_relaxed);
     summary.shaders_translated = shaders.load(std::memory_order_relaxed);
     summary.translated_bytes = bytes.load(std::memory_order_relaxed);
+    // F29: the shader work a driver update invalidates is not the only cache the
+    // warm-up can keep clean. The per-PSO driver blobs beside the book belong to
+    // one adapter and one driver build; the ones another build wrote are deleted
+    // here, before a title's first frame has to discover them one at a time.
+    if (!options.pso_blob_directory.empty()) {
+        PsoBlobCache blobs(options.pso_blob_directory);
+        blobs.SetScope(options.pso_blob_scope);
+        summary.pso_blobs_pruned = blobs.PruneToScope();
+    }
     // What this warm-up learned about states that cannot build is written back,
     // so the next warm-up and the next title run start from it.
     pool.SaveJournal((directory / std::string(kPipelineJournalFileName)).string());

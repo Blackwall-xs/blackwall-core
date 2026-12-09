@@ -28,6 +28,13 @@ namespace blackwall::gpu {
 struct WarmupOptions {
     // Where the book, its shader blobs and its journal live.
     std::string book_directory;
+    // F29: where the per-PSO driver blobs of the same run live. A warm-up given
+    // this directory and a scope keeps the blobs this machine's adapter and driver
+    // wrote and deletes the ones another driver or another card left behind, which
+    // is what a driver update would otherwise accumulate. Empty means the
+    // directory is left alone.
+    std::string pso_blob_directory;
+    PsoBlobScope pso_blob_scope{};
     uint32_t workers = kDefaultPipelineWorkers;
     // The bounded wait a compile gets before it is built on the caller's thread.
     // Zero is allowed here: the warm-up has no frame to protect.
@@ -46,6 +53,9 @@ struct WarmupSummary {
     // The shaders translated, and the bytes they produced.
     uint64_t shaders_translated = 0;
     uint64_t translated_bytes = 0;
+    // F29: the per-PSO blob files the warm-up kept and pruned, so a run reports
+    // what a driver update did to the cache rather than silently rewriting it.
+    uint64_t pso_blobs_pruned = 0;
 };
 
 // Runs one shard of the book in `options.book_directory`. A directory with no

@@ -31,8 +31,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "blackwall/core/status.h"
@@ -213,5 +216,212 @@ struct WarmupReport {
 WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
                                const std::function<Status(const PipelineBookEntry&)>& compile);
+
+// ---------------------------------------------------------------------------
+// F29: the per-PSO driver blob cache
+// ---------------------------------------------------------------------------
+//
+// A title that streams builds 60k-85k pipeline states, and the driver's record of
+// one of them - the compiled program it hands back from `GetCachedBlob` - is a few
+// kilobytes to a few hundred kilobytes each. Held in one pipeline library, that is
+// a multi-gigabyte blob that has to be rewritten whole on every save, so the cache
+// here stores one state per file instead: a state is written by the run that built
+// it, replaced atomically, and answered to a later run of the same state without
+// the library being loaded, parsed or rewritten.
+//
+// A blob belongs to the adapter and the driver that made it, and the driver
+// refuses one from another adapter or another driver build, so the file is named
+// by a key that folds the state's own digest with that identity and the header
+// repeats it. A file whose header does not match is deleted rather than handed to
+// a driver that would refuse it, which is what makes a driver update cost a
+// recompile instead of a failed boot.
+
+// Arms the per-PSO blob cache: with it off, no file is read or written and every
+// creation path is what it was.
+inline constexpr std::string_view kPsoBlobCacheEnvVar = "BLACKWALL_PSO_BLOB_CACHE";
+// Arms the eviction of cold graphics states from host memory. It is off unless a
+// run asks for it, because dropping a state the driver still holds changes what a
+// later creation costs.
+inline constexpr std::string_view kPsoEvictEnvVar = "BLACKWALL_PSO_EVICT";
+// How many graphics states a device keeps resident before its cold ones are
+// candidates for eviction.
+inline constexpr std::string_view kPsoResidentEnvVar = "BLACKWALL_PSO_RESIDENT_MAX";
+// The file name prefix of one state's blob, followed by its hexadecimal key and
+// ".bin".
+inline constexpr std::string_view kPsoBlobPrefix = "psoblob-";
+// The largest single state blob a file may carry. A driver blob past this is
+// refused before anything is sized from it.
+inline constexpr uint64_t kPsoBlobMaxBytes = 64ull * 1024ull * 1024ull;
+// The graphics states a device keeps resident when the run does not say.
+inline constexpr uint32_t kDefaultPsoResidentGraphics = 4096;
+// How many sweeps a state may go undrawn before it counts as cold.
+inline constexpr uint32_t kDefaultPsoColdSweeps = 2;
+
+// What a blob was made by: the adapter and the driver build. Both are digests of
+// their own, because neither is a value the host hands over as one number.
+struct PsoBlobScope {
+    uint64_t adapter_luid = 0;
+    uint64_t driver_version = 0;
+
+    friend bool operator==(const PsoBlobScope&, const PsoBlobScope&) = default;
+    bool Known() const { return adapter_luid != 0 || driver_version != 0; }
+};
+
+// The key one state's blob is filed under: its own digest folded with the scope.
+uint64_t PsoBlobKey(uint64_t state_digest, const PsoBlobScope& scope);
+// The file name of that key, inside the cache directory.
+std::string PsoBlobFileName(uint64_t key);
+
+// A digest of a file's identity on disk - its size and the two timestamps the
+// filesystem keeps for it - which is what the blob cache uses for the driver's
+// build when no call reports one directly. Zero when the file cannot be read.
+uint64_t PsoDriverFileIdentity(const std::string& path);
+
+// The resident-state ceiling a published value names, clamped to
+// [1, 1'000'000]. Anything else is the default.
+uint32_t PsoResidentCeilingFromValue(const char* value);
+
+struct PsoBlobCacheStats {
+    uint64_t stores = 0;         // blobs written
+    uint64_t store_failures = 0;  // blobs that could not be written
+    uint64_t loads = 0;          // blobs read back and validated
+    uint64_t misses = 0;         // keys with no file
+    uint64_t rejected = 0;       // files refused by their header and deleted
+    uint64_t pruned = 0;         // files deleted because they belong to another scope
+    uint64_t bytes_written = 0;
+    uint64_t bytes_read = 0;
+};
+
+// One directory of per-state driver blobs.
+//
+// The cache is safe to call from several threads: a store takes the directory
+// under one lock, writes a temporary file and replaces the target in one call, so
+// a reader sees the previous file or the new one and never a torn one. Every
+// method is a no-op that answers false while no directory is set.
+class PsoBlobCache {
+public:
+    PsoBlobCache() = default;
+    explicit PsoBlobCache(std::string directory) : directory_(std::move(directory)) {}
+
+    // The directory the blobs live in. Setting it starts a new cache: the scope and
+    // the counters of the previous directory do not carry over.
+    void SetDirectory(std::string directory);
+    const std::string& directory() const { return directory_; }
+
+    // The adapter and driver the cache answers for. A load for another scope is a
+    // miss, and `PruneToScope` deletes what belongs to any other.
+    void SetScope(const PsoBlobScope& scope);
+    const PsoBlobScope& scope() const { return scope_; }
+
+    // Writes one state's blob, replacing any file the key already has. False when
+    // there is no directory, the bytes are empty or past `kPsoBlobMaxBytes`, or the
+    // file could not be written.
+    bool Store(uint64_t state_digest, const void* blob, size_t size);
+    // Reads and validates one state's blob for this scope. A file that does not
+    // validate is deleted and counted as rejected, so the next run starts clean.
+    bool Load(uint64_t state_digest, std::vector<uint8_t>& out);
+    // Deletes every file in the directory that belongs to another scope, or that
+    // does not validate at all. Answers how many files went.
+    uint64_t PruneToScope();
+
+    PsoBlobCacheStats Stats() const;
+
+private:
+    std::string PathOf(uint64_t key) const;
+
+    mutable std::mutex mutex_;
+    std::string directory_;
+    PsoBlobScope scope_{};
+    PsoBlobCacheStats stats_{};
+};
+
+// ---------------------------------------------------------------------------
+// F29: which pipeline states are resident in host memory
+// ---------------------------------------------------------------------------
+//
+// The states a title builds are not the states it draws with: a run that streams
+// creates tens of thousands of variants and draws with the few hundred the frame
+// asks for. Every state the device keeps is driver host memory that never comes
+// back until the device goes, so a graphics state whose blob has been written to
+// disk can be dropped and rebuilt from that blob on the frame that needs it again.
+// A compute state is never dropped: a dispatch is recorded between the state's
+// creation and its use, and the cost of rebuilding one is not bounded the way a
+// draw's is.
+
+enum class PsoKind : uint8_t { kGraphics, kCompute };
+
+struct PsoResidencyStats {
+    uint64_t tracked = 0;         // states ever registered
+    uint64_t drawn = 0;           // marks of a state being bound or drawn with
+    uint64_t sweeps = 0;
+    uint64_t candidates = 0;      // cold states a sweep named, all sweeps
+    uint64_t evicted = 0;
+    uint64_t retained_compute = 0;  // compute states a sweep refused to name
+    uint64_t retained_hot = 0;      // graphics states a sweep refused to name
+    uint64_t resident_graphics = 0;
+    uint64_t resident_compute = 0;
+};
+
+// The residency of one device's pipeline states, keyed the same way the device's
+// own cache is.
+class PsoResidencyTracker {
+public:
+    explicit PsoResidencyTracker(uint64_t max_resident_graphics = kDefaultPsoResidentGraphics,
+                                 uint32_t cold_after_sweeps = kDefaultPsoColdSweeps);
+
+    void Track(uint64_t key, PsoKind kind);
+    // Records that the state was bound or drawn with. A state that was never
+    // tracked is ignored, so a creation path that skipped tracking cannot be
+    // resurrected by a draw.
+    void MarkDrawn(uint64_t key);
+    bool IsResident(uint64_t key) const;
+    bool KindOf(uint64_t key, PsoKind* out) const;
+
+    // Names the graphics states that are cold now: at most
+    // `resident_graphics - ceiling` of them, oldest first, and none that was drawn
+    // with in the last `cold_after_sweeps` sweeps. Compute states are never named.
+    std::vector<uint64_t> ColdGraphics();
+    // Drops a state the caller has already persisted and released.
+    void MarkEvicted(uint64_t key);
+
+    uint64_t resident_graphics() const;
+    // The number of graphics states the tracker lets stay resident, which is what a
+    // caller compares its own count against to decide that a sweep is due.
+    uint64_t ceiling_graphics() const { return max_resident_graphics_; }
+    PsoResidencyStats Stats() const;
+
+private:
+    struct Entry {
+        PsoKind kind = PsoKind::kGraphics;
+        uint64_t last_drawn_sweep = 0;
+        uint64_t use_count = 0;
+        bool resident = true;
+    };
+
+    mutable std::mutex mutex_;
+    std::unordered_map<uint64_t, Entry> entries_;
+    uint64_t max_resident_graphics_ = kDefaultPsoResidentGraphics;
+    uint32_t cold_after_sweeps_ = kDefaultPsoColdSweeps;
+    uint64_t sweep_ = 0;
+    uint64_t resident_graphics_ = 0;
+    uint64_t resident_compute_ = 0;
+    PsoResidencyStats stats_{};
+};
+
+struct PsoEvictionOutcome {
+    uint64_t considered = 0;     // cold states the sweep named
+    uint64_t persisted = 0;      // blobs written before the state was dropped
+    uint64_t persist_failed = 0;  // states kept because their blob was not written
+    uint64_t evicted = 0;        // states the caller dropped
+};
+
+// Persist then evict, one state at a time: a state whose blob could not be written
+// stays resident, because dropping it would lose the compile it holds. `evict` is
+// the caller's own release of the state and is only called after `persist`
+// answered true.
+PsoEvictionOutcome PersistThenEvict(PsoResidencyTracker& tracker,
+                                    const std::vector<uint64_t>& cold,
+                                    const std::function<bool(uint64_t)>& persist,
+                                    const std::function<void(uint64_t)>& evict);
 
 }  // namespace blackwall::gpu

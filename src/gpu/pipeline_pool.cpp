@@ -15,9 +15,14 @@
 #include <fstream>
 #include <mutex>
 #include <set>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace blackwall::gpu {
 namespace {
@@ -549,6 +554,445 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
     }
     report.elapsed_us = MicrosSince(start);
     return report;
+}
+
+// ---------------------------------------------------------------------------
+// F29: the per-PSO driver blob cache
+// ---------------------------------------------------------------------------
+namespace {
+
+// The eight software bytes of a state's blob file, so a file of another format is
+// refused by its first eight bytes alone.
+constexpr uint8_t kPsoBlobMagic[8] = {'B', 'W', 'P', 'S', 'O', 'B', 'L', '1'};
+// The blob file's own format version. A file carrying another one is refused
+// rather than parsed.
+constexpr uint32_t kPsoBlobFormatVersion = 1;
+// The file's header, in the order it sits on disk: this, then exactly
+// `blob_bytes` of the driver's own cached pipeline state.
+struct PsoBlobFileHeader {
+    uint8_t magic[8];
+    uint32_t format_version;
+    uint32_t header_bytes;
+    uint64_t key;
+    uint64_t state_digest;
+    uint64_t adapter_luid;
+    uint64_t driver_version;
+    uint64_t blob_bytes;
+    uint64_t blob_checksum;
+    uint64_t header_checksum;
+};
+static_assert(sizeof(PsoBlobFileHeader) == 72, "the per-state blob header is a fixed 72 bytes");
+
+uint64_t FoldDigest(uint64_t hash, uint64_t value) {
+    hash ^= value;
+    hash *= 1099511628211ull;
+    return hash;
+}
+
+// FNV-1a over a byte range, which is the checksum both pipeline caches use.
+uint64_t DigestOfBytes(const void* data, size_t size) {
+    uint64_t hash = 1469598103934665603ull;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    if (bytes == nullptr) return hash;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+// The header's own checksum, with its checksum field taken as zero so a flipped
+// bit anywhere in the header is caught.
+uint64_t HeaderChecksum(const PsoBlobFileHeader& header) {
+    PsoBlobFileHeader copy = header;
+    copy.header_checksum = 0;
+    return DigestOfBytes(&copy, sizeof(copy));
+}
+
+// A per-process counter, so two saves of the same file from two threads cannot
+// pick the same temporary name.
+std::atomic<uint64_t> g_pso_blob_temp_counter{0};
+
+bool ReplaceFileAtomically(const std::string& temp_path, const std::string& final_path) {
+#if defined(_WIN32)
+    const std::filesystem::path temp_fs(temp_path);
+    const std::filesystem::path final_fs(final_path);
+    return MoveFileExW(temp_fs.wstring().c_str(), final_fs.wstring().c_str(),
+                       MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return std::rename(temp_path.c_str(), final_path.c_str()) == 0;
+#endif
+}
+
+std::string HexDigits(uint64_t value) {
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
+    return std::string(text);
+}
+
+bool HasBlobName(const std::string& name, uint64_t* out_key) {
+    const std::string prefix(kPsoBlobPrefix);
+    constexpr std::string_view suffix{".bin"};
+    if (name.size() != prefix.size() + 16 + suffix.size()) return false;
+    if (name.compare(0, prefix.size(), prefix) != 0) return false;
+    if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+    const std::string digits = name.substr(prefix.size(), 16);
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(digits.c_str(), &end, 16);
+    if (end == digits.c_str() || *end != '\0') return false;
+    if (out_key != nullptr) *out_key = static_cast<uint64_t>(parsed);
+    return true;
+}
+
+}  // namespace
+
+uint64_t PsoBlobKey(uint64_t state_digest, const PsoBlobScope& scope) {
+    uint64_t hash = 0xCBF29CE484222325ull;
+    hash = FoldDigest(hash, state_digest);
+    hash = FoldDigest(hash, scope.adapter_luid);
+    hash = FoldDigest(hash, scope.driver_version);
+    return hash;
+}
+
+std::string PsoBlobFileName(uint64_t key) {
+    return std::string(kPsoBlobPrefix) + HexDigits(key) + ".bin";
+}
+
+uint64_t PsoDriverFileIdentity(const std::string& path) {
+    if (path.empty()) return 0;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) return 0;
+    const auto stamp = std::filesystem::last_write_time(path, ec);
+    const uint64_t stamp_ticks =
+        ec ? 0ull : static_cast<uint64_t>(stamp.time_since_epoch().count());
+    uint64_t hash = 0x9E3779B97F4A7C15ull;
+    hash = FoldDigest(hash, static_cast<uint64_t>(size));
+    hash = FoldDigest(hash, stamp_ticks);
+    return hash == 0 ? 1ull : hash;
+}
+
+uint32_t PsoResidentCeilingFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') {
+        return kDefaultPsoResidentGraphics;
+    }
+    uint64_t parsed = 0;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return kDefaultPsoResidentGraphics;
+        parsed = parsed * 10u + static_cast<uint64_t>(*p - '0');
+        if (parsed > 1000000ull) return 1000000u;
+    }
+    if (parsed == 0) return 1u;
+    return static_cast<uint32_t>(parsed);
+}
+
+void PsoBlobCache::SetDirectory(std::string directory) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    directory_ = std::move(directory);
+    scope_ = PsoBlobScope{};
+    stats_ = PsoBlobCacheStats{};
+}
+
+void PsoBlobCache::SetScope(const PsoBlobScope& scope) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    scope_ = scope;
+}
+
+std::string PsoBlobCache::PathOf(uint64_t key) const {
+    if (directory_.empty()) return {};
+    return (std::filesystem::path(directory_) / PsoBlobFileName(key)).string();
+}
+
+bool PsoBlobCache::Store(uint64_t state_digest, const void* blob, size_t size) {
+    if (blob == nullptr || size == 0 || size > kPsoBlobMaxBytes) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (directory_.empty()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(directory_, ec);
+    if (!std::filesystem::is_directory(directory_, ec)) {
+        ++stats_.store_failures;
+        return false;
+    }
+    const uint64_t key = PsoBlobKey(state_digest, scope_);
+    PsoBlobFileHeader header{};
+    std::memcpy(header.magic, kPsoBlobMagic, sizeof(kPsoBlobMagic));
+    header.format_version = kPsoBlobFormatVersion;
+    header.header_bytes = static_cast<uint32_t>(sizeof(PsoBlobFileHeader));
+    header.key = key;
+    header.state_digest = state_digest;
+    header.adapter_luid = scope_.adapter_luid;
+    header.driver_version = scope_.driver_version;
+    header.blob_bytes = size;
+    header.blob_checksum = DigestOfBytes(blob, size);
+    header.header_checksum = HeaderChecksum(header);
+    const std::string final_path = PathOf(key);
+    const std::string temp_path =
+        final_path + ".tmp" + std::to_string(g_pso_blob_temp_counter.fetch_add(1));
+    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        ++stats_.store_failures;
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    out.write(static_cast<const char*>(blob), static_cast<std::streamsize>(size));
+    out.flush();
+    bool ok = static_cast<bool>(out);
+    out.close();
+    if (!ok) ++stats_.store_failures;
+    if (!ok) {
+        std::error_code remove_ec;
+        std::filesystem::remove(temp_path, remove_ec);
+        return false;
+    }
+    if (!ok || !ReplaceFileAtomically(temp_path, final_path)) {
+        std::error_code remove_ec;
+        std::filesystem::remove(temp_path, remove_ec);
+        ++stats_.store_failures;
+        return false;
+    }
+    ++stats_.stores;
+    stats_.bytes_written += sizeof(header) + size;
+    return true;
+}
+
+bool PsoBlobCache::Load(uint64_t state_digest, std::vector<uint8_t>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (directory_.empty()) return false;
+    const uint64_t key = PsoBlobKey(state_digest, scope_);
+    const std::string path = PathOf(key);
+    std::error_code exists_ec;
+    if (!std::filesystem::exists(path, exists_ec)) {
+        ++stats_.misses;
+        return false;
+    }
+    PsoBlobFileHeader header{};
+    std::vector<uint8_t> bytes;
+    bool ok = false;
+    {
+        // The stream is closed before anything below deletes the file, because a
+        // handle still open on it would make the delete fail silently on Windows.
+        std::ifstream in(path, std::ios::binary);
+        ok = static_cast<bool>(in);
+        if (ok) {
+            in.read(reinterpret_cast<char*>(&header), sizeof(header));
+            ok = in.gcount() == static_cast<std::streamsize>(sizeof(header));
+        }
+        ok = ok && std::memcmp(header.magic, kPsoBlobMagic, sizeof(kPsoBlobMagic)) == 0;
+        ok = ok && header.format_version == kPsoBlobFormatVersion;
+        ok = ok && header.header_bytes == sizeof(PsoBlobFileHeader);
+        ok = ok && header.header_checksum == HeaderChecksum(header);
+        ok = ok && header.key == key;
+        ok = ok && header.state_digest == state_digest;
+        ok = ok && header.adapter_luid == scope_.adapter_luid;
+        ok = ok && header.driver_version == scope_.driver_version;
+        ok = ok && header.blob_bytes != 0 && header.blob_bytes <= kPsoBlobMaxBytes;
+        if (ok) {
+            bytes.resize(static_cast<size_t>(header.blob_bytes));
+            in.read(reinterpret_cast<char*>(bytes.data()),
+                    static_cast<std::streamsize>(bytes.size()));
+            ok = in.gcount() == static_cast<std::streamsize>(bytes.size());
+            ok = ok && DigestOfBytes(bytes.data(), bytes.size()) == header.blob_checksum;
+        }
+    }
+    if (!ok) {
+        // A file that does not validate is deleted rather than handed to a driver
+        // that would refuse it, so the next run starts from a clean directory.
+        std::error_code remove_ec;
+        std::filesystem::remove(path, remove_ec);
+        ++stats_.rejected;
+        return false;
+    }
+    ++stats_.loads;
+    stats_.bytes_read += sizeof(header) + bytes.size();
+    out = std::move(bytes);
+    return true;
+}
+
+uint64_t PsoBlobCache::PruneToScope() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (directory_.empty()) return 0;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(directory_, ec)) return 0;
+    uint64_t removed = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory_, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file()) continue;
+        uint64_t key = 0;
+        if (!HasBlobName(entry.path().filename().string(), &key)) continue;
+        bool keep = false;
+        {
+            // The stream is closed before the delete below, because a handle still
+            // open on the file makes the delete fail silently on Windows.
+            std::ifstream in(entry.path(), std::ios::binary);
+            if (in) {
+                PsoBlobFileHeader header{};
+                in.read(reinterpret_cast<char*>(&header), sizeof(header));
+                const bool read = in.gcount() == static_cast<std::streamsize>(sizeof(header));
+                keep = read &&
+                       std::memcmp(header.magic, kPsoBlobMagic, sizeof(kPsoBlobMagic)) == 0 &&
+                       header.format_version == kPsoBlobFormatVersion &&
+                       header.header_bytes == sizeof(PsoBlobFileHeader) &&
+                       header.header_checksum == HeaderChecksum(header) && header.key == key &&
+                       header.adapter_luid == scope_.adapter_luid &&
+                       header.driver_version == scope_.driver_version;
+            }
+        }
+        if (keep) continue;
+        std::error_code remove_ec;
+        if (std::filesystem::remove(entry.path(), remove_ec)) ++removed;
+    }
+    stats_.pruned += removed;
+    return removed;
+}
+
+PsoBlobCacheStats PsoBlobCache::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+// ---------------------------------------------------------------------------
+// F29: pipeline state residency
+// ---------------------------------------------------------------------------
+
+PsoResidencyTracker::PsoResidencyTracker(uint64_t max_resident_graphics,
+                                        uint32_t cold_after_sweeps)
+    : max_resident_graphics_(max_resident_graphics == 0 ? kDefaultPsoResidentGraphics
+                                                       : max_resident_graphics),
+      cold_after_sweeps_(cold_after_sweeps) {}
+
+void PsoResidencyTracker::Track(uint64_t key, PsoKind kind) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+        if (it->second.resident) return;
+        // A state that was evicted and is being made again is resident again.
+        it->second.resident = true;
+        it->second.kind = kind;
+        it->second.last_drawn_sweep = sweep_;
+        if (kind == PsoKind::kCompute) {
+            ++resident_compute_;
+        } else {
+            ++resident_graphics_;
+        }
+        return;
+    }
+    Entry entry;
+    entry.kind = kind;
+    entry.last_drawn_sweep = sweep_;
+    entries_.emplace(key, entry);
+    ++stats_.tracked;
+    if (kind == PsoKind::kCompute) {
+        ++resident_compute_;
+    } else {
+        ++resident_graphics_;
+    }
+}
+
+void PsoResidencyTracker::MarkDrawn(uint64_t key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it == entries_.end()) return;
+    it->second.last_drawn_sweep = sweep_;
+    ++it->second.use_count;
+    ++stats_.drawn;
+}
+
+bool PsoResidencyTracker::IsResident(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    return it != entries_.end() && it->second.resident;
+}
+
+bool PsoResidencyTracker::KindOf(uint64_t key, PsoKind* out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it == entries_.end() || !it->second.resident) return false;
+    if (out != nullptr) *out = it->second.kind;
+    return true;
+}
+
+std::vector<uint64_t> PsoResidencyTracker::ColdGraphics() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++sweep_;
+    ++stats_.sweeps;
+    std::vector<uint64_t> cold;
+    for (const auto& kv : entries_) {
+        if (!kv.second.resident) continue;
+        if (kv.second.kind == PsoKind::kCompute) {
+            ++stats_.retained_compute;
+            continue;
+        }
+        if (sweep_ - kv.second.last_drawn_sweep <= cold_after_sweeps_) {
+            ++stats_.retained_hot;
+            continue;
+        }
+        cold.push_back(kv.first);
+    }
+    // The oldest use goes first, so a sweep that cannot reach the ceiling still
+    // names the states whose loss costs the least.
+    uint64_t needed = resident_graphics_ > max_resident_graphics_
+                          ? resident_graphics_ - max_resident_graphics_
+                          : 0;
+    std::sort(cold.begin(), cold.end(), [this](uint64_t a, uint64_t b) {
+        const auto& left = entries_.at(a);
+        const auto& right = entries_.at(b);
+        if (left.last_drawn_sweep != right.last_drawn_sweep) {
+            return left.last_drawn_sweep < right.last_drawn_sweep;
+        }
+        if (left.use_count != right.use_count) return left.use_count < right.use_count;
+        return a < b;
+    });
+    if (cold.size() > needed) cold.resize(static_cast<size_t>(needed));
+    stats_.candidates += cold.size();
+    return cold;
+}
+
+void PsoResidencyTracker::MarkEvicted(uint64_t key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it == entries_.end() || !it->second.resident) return;
+    it->second.resident = false;
+    if (it->second.kind == PsoKind::kCompute) {
+        if (resident_compute_ > 0) --resident_compute_;
+    } else if (resident_graphics_ > 0) {
+        --resident_graphics_;
+    }
+    ++stats_.evicted;
+}
+
+uint64_t PsoResidencyTracker::resident_graphics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return resident_graphics_;
+}
+
+PsoResidencyStats PsoResidencyTracker::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    PsoResidencyStats stats = stats_;
+    stats.resident_graphics = resident_graphics_;
+    stats.resident_compute = resident_compute_;
+    return stats;
+}
+
+PsoEvictionOutcome PersistThenEvict(PsoResidencyTracker& tracker,
+                                    const std::vector<uint64_t>& cold,
+                                    const std::function<bool(uint64_t)>& persist,
+                                    const std::function<void(uint64_t)>& evict) {
+    PsoEvictionOutcome outcome;
+    outcome.considered = cold.size();
+    for (uint64_t key : cold) {
+        if (persist && !persist(key)) {
+            // Nothing was written, so nothing is dropped: a state without a blob
+            // could only be rebuilt by compiling it again.
+            ++outcome.persist_failed;
+            continue;
+        }
+        ++outcome.persisted;
+        if (evict) evict(key);
+        tracker.MarkEvicted(key);
+        ++outcome.evicted;
+    }
+    return outcome;
 }
 
 }  // namespace blackwall::gpu
