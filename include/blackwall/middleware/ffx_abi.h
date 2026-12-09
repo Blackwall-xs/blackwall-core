@@ -56,6 +56,11 @@ enum {
     FFX_API_DESC_TYPE_UPSCALE_DISPATCH_TEMPORAL = 0x00010007u,
     FFX_API_DESC_TYPE_UPSCALE_TEMPORAL_STATS = 0x00010008u,
 
+    // The DX12 dispatch shape: the render and upscale images are the title's own
+    // ID3D12Resource buffers and the work is recorded onto the title's own
+    // ID3D12GraphicsCommandList, so no pixel crosses the CPU boundary.
+    FFX_API_DESC_TYPE_UPSCALE_DISPATCH_DX12 = 0x00010009u,
+
     // The FfxApi backend and swap descriptors: the create description's pNext
     // may carry a device the title already owns, and the loader's swap entry
     // point carries the device that replaces it.
@@ -103,6 +108,40 @@ typedef struct ffxDispatchDescUpscale {
     uint32_t reset;
     uint64_t* outFrameHash;
 } ffxDispatchDescUpscale;
+
+// The host interfaces the DX12 dispatch names. They are declared as incomplete
+// types here because this header is the ABI a title imports, not a header that
+// pulls in d3d12.h; a caller that has the interfaces passes its own pointers.
+struct ID3D12Resource;
+struct ID3D12GraphicsCommandList;
+
+// The DX12 dispatch: the same upscale as ffxDispatchDescUpscale, with the render
+// and upscale images held in the title's own ID3D12Resource buffers instead of
+// CPU memory. The provider binds them as byte-addressed buffers at the offsets
+// given, records the dispatch onto `commandList` (whose state the caller owns)
+// and leaves the resources in the states it was told they were in. A null
+// `commandList` asks the provider to submit the work on its own queue; a resource
+// that is not a buffer is refused with FFX_API_RETURN_ERROR_PARAMETER rather than
+// read as one.
+typedef struct ffxDispatchDescUpscaleDx12 {
+    ffxApiHeader header;
+    struct ID3D12Resource* color;               // render-resolution RGBA8 buffer
+    struct ID3D12Resource* output;              // upscale-resolution RGBA8 buffer
+    struct ID3D12GraphicsCommandList* commandList;  // the title's list, or null
+    uint32_t colorState;    // D3D12_RESOURCE_STATES `color` is in
+    uint32_t outputState;   // D3D12_RESOURCE_STATES `output` is in
+    uint32_t colorOffset;   // byte offset of the render image inside `color`
+    uint32_t outputOffset;  // byte offset of the upscale image inside `output`
+    uint32_t renderWidth;
+    uint32_t renderHeight;
+    uint32_t upscaleWidth;
+    uint32_t upscaleHeight;
+    float jitterOffsetX;
+    float jitterOffsetY;
+    float sharpness;
+    uint32_t enableSharpening;
+    uint32_t reset;
+} ffxDispatchDescUpscaleDx12;
 
 // A device the title already created, attached through the create
 // description's pNext (FFX_API_DESC_TYPE_CREATE_BACKEND_DX12). A context

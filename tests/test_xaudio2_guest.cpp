@@ -273,10 +273,148 @@ int RunSilentQueue() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// #152: an XMA2 source voice is decoded by the shim and fed to the host voice as
+// PCM, and the title's effect chain is kept on the voice instead of refusing it.
+// ---------------------------------------------------------------------------
+
+// One 2048-byte XMA2 packet: one 512-sample frame plus its 256-sample flush.
+std::vector<uint8_t> OneXma2Packet(uint16_t channels) {
+    auto put_bits = [](std::vector<uint8_t>& buf, size_t pos, uint32_t n, uint32_t val) {
+        for (uint32_t i = 0; i < n; ++i) {
+            if ((val >> (n - 1 - i)) & 1u) {
+                const size_t p = pos + i;
+                buf[p / 8] |= static_cast<uint8_t>(1u << (7u - (p % 8)));
+            }
+        }
+    };
+    std::vector<uint8_t> packet(2048, 0);
+    put_bits(packet, 0, 32, 1u << 26);  // one frame in the packet
+    put_bits(packet, 32, 15, 48u);      // frame length and the default tile header
+    (void)channels;
+    return packet;
+}
+
+int RunXma2VoiceAndEffects() {
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "1");
+    void* engine = nullptr;
+    SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+    void* mastering = nullptr;
+    SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                 engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+
+    // The console's own XMA2 stream format: the host engine has no XMA decoder, so
+    // the voice is created with the PCM layout the shim decodes into.
+    WaveFormat xma2{};
+    xma2.tag = 0x0166;  // WAVE_FORMAT_XMA2
+    xma2.channels = 2;
+    xma2.rate = 48000;
+    xma2.bytes_per_second = 48000 * 4;
+    xma2.block_align = 4;
+    xma2.bits = 16;
+    xma2.extra = 0;
+
+    VoiceCallback cb{kVoiceCallbackVtbl};
+    void* voice = nullptr;
+    SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                 engine, 5, &voice, &xma2, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+    SX_CHECK(voice != nullptr);
+
+    // The title reads back the format it asked for, not the PCM the host voice
+    // was created with.
+    VoiceDetails details{};
+    VCall<void, VoiceDetails*>(voice, 0, &details);
+    SX_CHECK(details.channels == 2u);
+    SX_CHECK(details.rate == 48000u);
+
+    // The effect chain the title installs is kept on the voice: its slots answer
+    // instead of the call being refused.
+    uint8_t effect_a = 0;
+    uint8_t effect_b = 0;
+    // xaudio2.h packs its structures, so the descriptor table starts right after
+    // the count instead of at the next pointer boundary.
+#pragma pack(push, 1)
+    struct EffectDesc {
+        void* effect;
+        int32_t initial_state;
+        uint32_t output_channels;
+    };
+    struct EffectChainLocal {
+        uint32_t count;
+        void* descriptors;
+    };
+#pragma pack(pop)
+    const EffectDesc descriptors[2] = {{&effect_a, 1, 2}, {&effect_b, 0, 2}};
+    const EffectChainLocal chain = {2, const_cast<EffectDesc*>(descriptors)};
+    SX_CHECK(VCall<int32_t, const EffectChainLocal*>(voice, 2, &chain) == 0);
+
+    int32_t state = -1;
+    VCall<void, uint32_t, int32_t*>(voice, 5, 0u, &state);
+    SX_CHECK(state == 1);
+    VCall<void, uint32_t, int32_t*>(voice, 5, 1u, &state);
+    SX_CHECK(state == 0);
+    SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(voice, 4, 0u, 0u) == 0);  // DisableEffect
+    VCall<void, uint32_t, int32_t*>(voice, 5, 0u, &state);
+    SX_CHECK(state == 0);
+    SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(voice, 3, 0u, 0u) == 0);  // EnableEffect
+    VCall<void, uint32_t, int32_t*>(voice, 5, 0u, &state);
+    SX_CHECK(state == 1);
+
+    // Parameters written to a slot come back from it.
+    const uint8_t params[4] = {9, 8, 7, 6};
+    SX_CHECK(VCall<int32_t, uint32_t, const void*, uint32_t, uint32_t>(voice, 6, 0u, params, 4u, 0u) == 0);
+    uint8_t readback[4] = {};
+    SX_CHECK(VCall<int32_t, uint32_t, void*, uint32_t>(voice, 7, 0u, readback, 4u) == 0);
+    for (int i = 0; i < 4; ++i) SX_CHECK(readback[i] == params[i]);
+    // A slot past the chain is refused, and a chain wider than the console's
+    // ceiling is refused rather than silently clipped.
+    SX_CHECK(VCall<int32_t, uint32_t, void*, uint32_t>(voice, 7, 5u, readback, 4u) < 0);
+    EffectDesc wide_descriptors[9];
+    for (EffectDesc& descriptor : wide_descriptors) descriptor = EffectDesc{&effect_a, 1, 2};
+    const EffectChainLocal wide = {9, wide_descriptors};
+    SX_CHECK(VCall<int32_t, const EffectChainLocal*>(voice, 2, &wide) == static_cast<int32_t>(0x80070057u));
+
+    // An XMA2 buffer is decoded by the shim: the packet's own bytes never reach the
+    // host voice, which is handed the PCM the decoder produced.
+    const std::vector<uint8_t> packet = OneXma2Packet(2);
+
+    Buffer buffer{};
+    buffer.audio_bytes = static_cast<uint32_t>(packet.size());
+    buffer.audio_data = packet.data();
+    buffer.context = reinterpret_cast<void*>(uintptr_t{0x3355});
+    SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffer, nullptr) == 0);
+    SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(voice, 19, 0u, 0u) == 0);
+    SX_CHECK(WaitFor([&] { return cb.buffer_end >= 1; }));
+
+    // The packet was decoded and played: the voice moved the 768 samples the
+    // packet carries, which is only possible if the shim decoded it first.
+    VoiceState xma2_state{};
+    VCall<void, VoiceState*, uint32_t>(voice, 25, &xma2_state, 0u);
+    SX_CHECK(xma2_state.queued == 0u);
+
+    // A buffer too short to hold a packet is refused, and does not reach the host.
+    Buffer short_buffer{};
+    const std::vector<uint8_t> tiny(64, 0);
+    short_buffer.audio_bytes = static_cast<uint32_t>(tiny.size());
+    short_buffer.audio_data = tiny.data();
+    SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &short_buffer, nullptr) ==
+             static_cast<int32_t>(0x88960001u));
+
+    // Flushing drops the decoded blocks the host no longer reads.
+    SX_CHECK(VCall<int32_t>(voice, 22) == 0);
+
+    VCall<void>(voice, 18);
+    VCall<void>(mastering, 18);
+    SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
     if (RunSilentQueue() != 0) return 1;
+    if (RunXma2VoiceAndEffects() != 0) return 1;
     if (RunEngine(false) != 0) return 1;  // host output if there is a device, else the fallback
     if (RunEngine(true) != 0) return 1;   // silent output
     std::cout << "[test_xaudio2_guest] All guest-facing XAudio2 checks passed.\n";

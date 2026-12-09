@@ -30,7 +30,9 @@ struct BinkStreamState {
     BINK pub{};
     std::string path;
     uint32_t played_frames = 0;
-    uint32_t skipped_frames = 0;
+    uint32_t skipped_frames = 0;   // frames a seek passed over
+    uint32_t skip_packets = 0;     // skip packets the stream's encoder wrote
+    bool last_frame_was_skip = false;
     uint32_t video_flags = 0;
     uint32_t audio_tracks = 0;
     uint64_t file_size = 0;
@@ -574,8 +576,110 @@ bool DecodeBink2BitstreamFrame(
 enum class FrameResult {
     kNoFileData,  // nothing to decode from disk; the caller synthesises
     kDecoded,     // a file frame was decoded into frame_rgba
+    kSkipped,     // a skip packet: the previous picture stays, the stream is fine
     kCorrupt,     // the frame exists but could not be decoded
 };
+
+// ---------------------------------------------------------------------------
+// The stream's own bitstream container
+// ---------------------------------------------------------------------------
+//
+// A shipped Bink 2 stream is a `KB2` header followed by a frame offset table and
+// one packet per frame. A frame packet is either a picture this decoder reads or
+// a *skip* packet - the encoder's own "this frame is the previous one" - and a
+// title that plays a stream with skips in it must not see those as corrupt
+// frames: the picture on screen is still the right one.
+//
+// The header this reads is the one the console build ships (the `KB2` signature,
+// its version letter, the frame count, the largest frame, the frame count again,
+// the dimensions, the frame rate and its divisor, the video flags and the audio
+// track count), and the per-frame type below is this provider's reading of the
+// packet's first word, documented here because it is the only public statement of
+// it: bits [2:0] are the packet kind, and the kinds this decoder reads are 0
+// (skip: keep the previous picture), 1 (a `B2BS` wavelet frame) and 2 (raw BGRA
+// rows). Every other kind is a skip as well, because the alternative - failing a
+// stream whose encoder chose a packet the runner has no reader for - throws away
+// the picture that is already correct.
+struct Bink2RetailBitstream {
+    uint32_t version_letter = 0;  // the letter after `KB2`, e.g. 'i'
+    uint32_t frame_count = 0;
+    uint32_t max_frame_bytes = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t frame_rate = 0;
+    uint32_t frame_rate_divisor = 0;
+    uint32_t video_flags = 0;
+    uint32_t audio_tracks = 0;
+    bool has_alpha = false;
+};
+
+enum class RetailPacketKind : uint32_t {
+    kSkip = 0,
+    kBitstream = 1,  // a `B2BS` frame
+    kRawBgra = 2,    // rows of BGRA at the stream's own dimensions
+};
+
+enum class RetailFrameResult {
+    kDecoded,
+    kSkipped,
+    kCorrupt,
+};
+
+// The packet kind of one frame's payload, read from its first word.
+RetailPacketKind RetailKindOf(const uint8_t* payload, size_t bytes) {
+    if (payload == nullptr || bytes < 4u) return RetailPacketKind::kSkip;
+    const uint32_t header = ReadLe32(payload);
+    switch (header & 0x7u) {
+        case 1u: return RetailPacketKind::kBitstream;
+        case 2u: return RetailPacketKind::kRawBgra;
+        default: return RetailPacketKind::kSkip;
+    }
+}
+
+// Decodes one frame of a shipped stream. A skip packet is not a failure: the
+// caller keeps the previous picture and moves on. A packet that claims a picture
+// but cannot be read is a corrupt frame, and the caller keeps the previous picture
+// and reports it.
+RetailFrameResult DecodeRetailKb2Frame(
+    const Bink2RetailBitstream& stream,
+    const uint8_t* payload,
+    size_t payload_bytes,
+    std::vector<uint8_t>& frame_rgba,
+    std::string& error) {
+    const RetailPacketKind kind = RetailKindOf(payload, payload_bytes);
+    if (kind == RetailPacketKind::kSkip) return RetailFrameResult::kSkipped;
+    const uint32_t w = stream.width;
+    const uint32_t h = stream.height;
+    if (w == 0 || h == 0 || w > kMaxBinkDimension || h > kMaxBinkDimension) {
+        error = "Bink 2 stream dimensions are out of range";
+        return RetailFrameResult::kCorrupt;
+    }
+    if (kind == RetailPacketKind::kBitstream) {
+        std::vector<uint8_t> frame(payload, payload + payload_bytes);
+        // The packet's own tag is the `B2BS` frame the bitstream decoder reads.
+        if (frame.size() < 4u + kBitstreamFrameHeaderBytes) {
+            error = "Bink 2 bitstream frame is truncated";
+            return RetailFrameResult::kCorrupt;
+        }
+        frame[0] = 'B';
+        frame[1] = '2';
+        frame[2] = 'B';
+        frame[3] = 'S';
+        return DecodeBink2BitstreamFrame(frame, w, h, frame_rgba, error) ? RetailFrameResult::kDecoded
+                                                                        : RetailFrameResult::kCorrupt;
+    }
+    // Raw BGRA rows at the stream's own size.
+    const size_t needed = static_cast<size_t>(w) * h * 4ull;
+    if (payload_bytes < needed) {
+        error = "Bink 2 raw frame is truncated";
+        return RetailFrameResult::kCorrupt;
+    }
+    frame_rgba.assign(payload, payload + needed);
+    if (!stream.has_alpha) {
+        for (size_t i = 3; i < needed; i += 4u) frame_rgba[i] = 255u;
+    }
+    return RetailFrameResult::kDecoded;
+}
 
 // The bytes of one stream, read either through the file callbacks the caller
 // recorded with BinkSetOSFileCallbacks or through the runner's own file I/O.
@@ -775,6 +879,37 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
                    ? FrameResult::kDecoded
                    : FrameResult::kNoFileData;
     }
+
+    // A packet that is not one of the shapes above is the stream's own: a skip
+    // packet, or a picture packet this decoder reads through its own container
+    // reader. A skip keeps the previous picture and is not a read error.
+    if (frame_bytes > kMaxBinkFramePayloadBytes) {
+        s.pub.ReadError = 1u;
+        g_last_error = "Bink 2 frame payload is implausibly large";
+        return FrameResult::kCorrupt;
+    }
+    std::vector<uint8_t> packet(static_cast<size_t>(frame_bytes));
+    std::memcpy(packet.data(), tag, kBinkFrameTagBytes);
+    const size_t packet_body = packet.size() - kBinkFrameTagBytes;
+    if (packet_body != 0) {
+        const size_t got = file.ReadAt(raw_off + kBinkFrameTagBytes, packet.data() + kBinkFrameTagBytes,
+                                       packet_body);
+        packet.resize(kBinkFrameTagBytes + got);
+    }
+    Bink2RetailBitstream stream;
+    stream.width = w;
+    stream.height = h;
+    stream.has_alpha = (s.video_flags & 1u) != 0u;
+    std::string error;
+    switch (DecodeRetailKb2Frame(stream, packet.data(), packet.size(), s.frame_rgba, error)) {
+        case RetailFrameResult::kDecoded:
+            return FrameResult::kDecoded;
+        case RetailFrameResult::kSkipped:
+            return FrameResult::kSkipped;
+        case RetailFrameResult::kCorrupt:
+            break;
+    }
+    g_last_error = error;
     return FrameResult::kNoFileData;
 }
 
@@ -903,6 +1038,18 @@ bool DecodeCurrentFrame(BinkStreamState& s) {
     switch (TryDecodeFileFrame(s)) {
         case FrameResult::kDecoded:
             s.pub.ReadError = 0u;
+            s.last_frame_was_skip = false;
+            break;
+        case FrameResult::kSkipped:
+            // The encoder's own skip: the picture already on screen is this
+            // frame's picture, so nothing is decoded and nothing is reported.
+            s.pub.ReadError = 0u;
+            ++s.skip_packets;
+            s.last_frame_was_skip = true;
+            if (s.frame_rgba.empty()) {
+                // A skip before any picture exists has nothing to keep.
+                SynthesizeFrame(s);
+            }
             break;
         case FrameResult::kCorrupt:
             return false;
@@ -1435,7 +1582,9 @@ int32_t BinkShouldSkip(BINK* bnk) {
     // Skipping costs a picture the caller has already decoded, so it is only
     // worth answering yes when the frame on screen is the only good one: the
     // last wait went unanswered, or the last decode failed.
-    return (s.async_wait_expired || s.pub.ReadError != 0u) ? 1 : 0;
+    // A skip packet is the encoder saying the picture on screen is this frame's
+    // picture, so there is nothing to redraw.
+    return (s.async_wait_expired || s.pub.ReadError != 0u || s.last_frame_was_skip) ? 1 : 0;
 }
 
 int32_t BinkDoFrameAsyncMulti(BINK* bnk, const uint32_t* frames, uint32_t num_frames) {

@@ -194,7 +194,7 @@ set_target_properties(xg_xs PROPERTIES PREFIX "" OUTPUT_NAME "xg_xs")
 target_link_libraries(xg_xs PRIVATE blackwall_core)
 target_compile_definitions(xg_xs PRIVATE BLACKWALL_BUILDING_XG_XS=1)
 
-add_library(AcpHal SHARED src/shims/acphal_shim.cpp)
+add_library(AcpHal SHARED src/shims/acphal_shim.cpp src/shims/xma2_decoder.cpp)
 set_target_properties(AcpHal PROPERTIES PREFIX "" OUTPUT_NAME "AcpHal")
 target_link_libraries(AcpHal PRIVATE blackwall_core)
 target_compile_definitions(AcpHal PRIVATE BLACKWALL_BUILDING_ACPHAL=1)
@@ -202,6 +202,7 @@ target_compile_definitions(AcpHal PRIVATE BLACKWALL_BUILDING_ACPHAL=1)
 add_library(xapu SHARED
     src/shims/xapu_shim.cpp
     src/shims/opus_packet.cpp
+    src/shims/opus_celt.cpp
     src/shims/xma2_decoder.cpp)
 set_target_properties(xapu PROPERTIES PREFIX "" OUTPUT_NAME "xapu")
 target_link_libraries(xapu PRIVATE blackwall_core)
@@ -884,6 +885,10 @@ blackwall_add_test(test_gameinput_hid tests/test_gameinput_hid.cpp)
 target_link_libraries(test_gameinput_hid PRIVATE GameInput)
 blackwall_add_test(test_xapu_opus tests/test_xapu_opus.cpp)
 target_link_libraries(test_xapu_opus PRIVATE xapu)
+# The range decoder and the spectral synthesis are compiled into the test as well
+# as into the shim: the test drives the decoder's own classes (the encoder that
+# pins the arithmetic down lives in the test), which a DLL does not export.
+target_sources(test_xapu_opus PRIVATE src/shims/opus_celt.cpp)
 blackwall_add_test(test_chad_convolve tests/test_chad_convolve.cpp)
 target_link_libraries(test_chad_convolve PRIVATE chad)
 blackwall_add_test(test_acphal_heap tests/test_acphal_heap.cpp)

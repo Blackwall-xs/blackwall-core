@@ -308,6 +308,137 @@ void TestConcurrentAllocation() {
     CHECK_EQ(state.bytesFree, 256u * 1024u);
 }
 
+// ---------------------------------------------------------------------------
+// #152: IAcpHal::SubmitCommand. A command is dispatched as it arrives (there is
+// no APU to run it later), the transfer it names lands in the APU's own device
+// memory, and it leaves one completion message for PopMessage.
+// ---------------------------------------------------------------------------
+void TestCommandQueue() {
+    void* acphal = nullptr;
+    CHECK_EQ(AcpHalCreate(&acphal), 0);
+    CHECK(acphal != nullptr);
+
+    auto** vtable = *reinterpret_cast<void***>(acphal);
+    CHECK(vtable != nullptr);
+    using ConnectFn = int32_t (*)(void*, uint32_t, uint32_t);
+    using DisconnectFn = int32_t (*)(void*);
+    using SubmitFn = int32_t (*)(void*, uint32_t, uint32_t, uint32_t, const void*, uint32_t);
+    using PopFn = uint8_t (*)(void*, void*);
+    using ReleaseFn = uint32_t (*)(void*);
+    auto connect = reinterpret_cast<ConnectFn>(vtable[0]);
+    auto disconnect = reinterpret_cast<DisconnectFn>(vtable[1]);
+    auto submit = reinterpret_cast<SubmitFn>(vtable[2]);
+    auto pop = reinterpret_cast<PopFn>(vtable[3]);
+    auto release = reinterpret_cast<ReleaseFn>(vtable[5]);
+
+    CHECK_EQ(connect(acphal, 8u, 8u), 0);
+
+    // The command's destination is an APU device address, so the heap has to own
+    // it before a command can be dispatched into it.
+    CHECK_EQ(ApuCreateHeap(256u * 1024u, 0), 0);
+    void* target_va = nullptr;
+    uint32_t target_device = 0;
+    CHECK_EQ(ApuAlloc(&target_va, &target_device, 8192, 64, 0), 0);
+    CHECK(target_va != nullptr);
+
+    // 1. An XMA2 decode: the packets are decoded by the shim and the PCM lands at
+    //    the device address the command names.
+    std::vector<uint8_t> packet(2048, 0);
+    auto put_bits = [](std::vector<uint8_t>& buf, size_t pos, uint32_t n, uint32_t val) {
+        for (uint32_t i = 0; i < n; ++i) {
+            if ((val >> (n - 1 - i)) & 1u) {
+                const size_t p = pos + i;
+                buf[p / 8] |= static_cast<uint8_t>(1u << (7u - (p % 8)));
+            }
+        }
+    };
+    put_bits(packet, 0, 32, 1u << 26);  // one frame
+    put_bits(packet, 32, 15, 48u);      // frame length and the default tile header
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_XMA2_DECODE, target_device, 2u, packet.data(),
+                    static_cast<uint32_t>(packet.size())),
+             0);
+
+    BLACKWALL_ACP_HAL_STATS stats{};
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.commandsSubmitted, 1u);
+    CHECK_EQ(stats.commandsCompleted, 1u);
+    CHECK_EQ(stats.commandsRejected, 0u);
+    CHECK_EQ(stats.framesDecoded, 768u);
+    CHECK_EQ(stats.messagesPending, 1u);
+    CHECK_EQ(stats.decodeFailures, 0u);
+
+    uint32_t message[6] = {};
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK_EQ(message[0], static_cast<uint32_t>(BLACKWALL_ACP_MSG_COMMAND_DONE));
+    CHECK_EQ(message[1], target_device);
+    CHECK_EQ(message[2], 0u);
+    CHECK_EQ(message[3], 768u * 2u * sizeof(float));
+    CHECK_EQ(pop(acphal, message), 0u);  // the queue is empty
+
+    // The decoded PCM is at the address the command named, and it is what the
+    // decoder produced (all zeros for this silent frame, but written).
+    float* mapped = static_cast<float*>(ApuMapApuAddress(target_device));
+    CHECK(mapped != nullptr);
+    if (mapped) {
+        bool all_zero = true;
+        for (size_t i = 0; i < 768u * 2u; ++i) {
+            if (mapped[i] != 0.0f) all_zero = false;
+            CHECK(mapped[i] >= -1.0f && mapped[i] <= 1.0f);
+        }
+        CHECK(all_zero);
+    }
+
+    // 2. A PCM copy reaches the same address.
+    const uint8_t payload[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_PCM_COPY, target_device, 0u, payload, sizeof(payload)), 0);
+    auto* bytes = static_cast<uint8_t*>(ApuMapApuAddress(target_device));
+    CHECK(bytes != nullptr);
+    if (bytes) {
+        for (size_t i = 0; i < sizeof(payload); ++i) CHECK_EQ(bytes[i], payload[i]);
+    }
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.pcmBytesCopied, sizeof(payload));
+    CHECK_EQ(stats.messagesPending, 1u);
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK_EQ(message[3], sizeof(payload));
+
+    // 3. A family the shim has no transfer for is accepted and completed: a
+    //    title's command stream keeps moving.
+    CHECK_EQ(submit(acphal, 0x77u, 0u, 0u, nullptr, 0u), 0);
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.commandsCompleted, 3u);
+    CHECK_EQ(pop(acphal, message), 1u);
+
+    // 4. A command whose destination is not mapped is refused at the message, and
+    //    the refusal is counted instead of being answered as success.
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_XMA2_DECODE, 0u, 2u, packet.data(),
+                    static_cast<uint32_t>(packet.size())),
+             0);
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.commandsRejected, 1u);
+    CHECK_EQ(stats.decodeFailures, 1u);
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK(static_cast<int32_t>(message[2]) < 0);  // the command's own status is an error
+
+    // 5. A buffer too short to hold a packet is refused as a call, not queued.
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_XMA2_DECODE, target_device, 2u, packet.data(), 64u), 0);
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.commandsRejected, 2u);
+    CHECK_EQ(pop(acphal, message), 1u);
+
+    // 6. Disconnect's message comes after whatever the queue still holds, and the
+    //    buffer it fills starts with the 0x80 a title's Disconnect expects.
+    CHECK_EQ(disconnect(acphal), 0);
+    std::memset(message, 0xCD, sizeof(message));
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK_EQ(message[0], 0x80u);
+    CHECK_EQ(pop(acphal, message), 0u);
+    CHECK_EQ(release(acphal), 0u);
+
+    // The heap's own allocation goes back.
+    CHECK_EQ(ApuFree(target_va), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -317,6 +448,7 @@ int main() {
     TestAddressSpaceLimit();
     TestShapeContexts();
     TestConcurrentAllocation();
+    TestCommandQueue();
     if (g_failures != 0) {
         std::cerr << "[test_acphal_heap] " << g_failures << " check(s) failed\n";
         return 1;

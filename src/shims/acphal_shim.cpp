@@ -4,11 +4,14 @@
 #define BLACKWALL_BUILDING_ACPHAL 1
 #include "blackwall/audio/acphal_abi.h"
 
+#include "xma2_decoder.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -217,15 +220,46 @@ struct IAcpHalVtbl {
     int32_t (BLACKWALL_ACP_CALL* StubSlot7)(void* self);
 };
 
+// The completion message a submitted command leaves for PopMessage. The console's
+// own layout is private; this is the shim's, and it is what a title reads back
+// through the same 24-byte buffer the disconnect message uses.
+struct AcpMessage {
+    uint32_t kind = 0;
+    uint32_t command_id = 0;
+    int32_t status = 0;
+    uint32_t bytes_written = 0;
+    uint64_t sequence = 0;
+};
+static_assert(sizeof(AcpMessage) == 24, "the message buffer PopMessage fills");
+
+constexpr uint32_t kDefaultCommandQueue = 256u;
+constexpr uint32_t kDefaultMessageQueue = 256u;
+
 struct AcpHalImpl {
     const IAcpHalVtbl* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
     std::atomic<bool> disconnect_pending{false};
+
+    // The command and message queues Connect sized, and the counters a run reads
+    // back through BlackwallAcpHalGetStats. A command is executed when it is
+    // submitted (there is no APU to run it later), so the command queue is
+    // bookkeeping and the message queue is what a title actually polls.
+    std::mutex queue_mutex;
+    std::deque<AcpMessage> messages;
+    uint32_t command_capacity = kDefaultCommandQueue;
+    uint32_t message_capacity = kDefaultMessageQueue;
+    uint64_t next_sequence = 1;
+    BLACKWALL_ACP_HAL_STATS stats{};
 };
 
 int32_t BLACKWALL_ACP_CALL AcpConnect(void* self, uint32_t cmdLen, uint32_t msgLen) {
     auto* obj = static_cast<AcpHalImpl*>(self);
     obj->disconnect_pending.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(obj->queue_mutex);
+        obj->command_capacity = cmdLen != 0 ? cmdLen : kDefaultCommandQueue;
+        obj->message_capacity = msgLen != 0 ? msgLen : kDefaultMessageQueue;
+    }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][AcpHal] IAcpHal::Connect(cmd=" << cmdLen << ", msg=" << msgLen << ")\n";
     }
@@ -241,21 +275,126 @@ int32_t BLACKWALL_ACP_CALL AcpDisconnect(void* self) {
     return kS_OK;
 }
 
+// Decodes XMA2 packets from `data` into interleaved float PCM at the device
+// address the command id names. The APU heap maps that address onto host memory,
+// so the decode lands where the title's own audio code reads it.
+int32_t DispatchXma2Decode(uint32_t id, uint32_t flags, const void* data, uint32_t extra,
+                          uint32_t* out_bytes, uint32_t* out_frames) {
+    if (data == nullptr || extra < blackwall::xma2::kPacketBytes) return kE_INVALIDARG;
+    void* destination = ApuMapApuAddress(id);
+    if (destination == nullptr) return kE_INVALIDARG;
+    const uint32_t channels = flags & 0xFFFFu;
+    if (channels == 0 || channels > 8) return kE_INVALIDARG;
+    std::vector<float> pcm;
+    uint32_t frames = 0;
+    if (!blackwall::xma2::DecodeXma2Packets(static_cast<const uint8_t*>(data), extra,
+                                            static_cast<uint16_t>(channels), 48000u, pcm, frames) ||
+        frames == 0) {
+        return static_cast<int32_t>(0x80004005u);  // E_FAIL: the packet stream is not well formed
+    }
+    std::memcpy(destination, pcm.data(), pcm.size() * sizeof(float));
+    *out_bytes = static_cast<uint32_t>(pcm.size() * sizeof(float));
+    *out_frames = frames;
+    return kS_OK;
+}
+
+// Copies `extra` bytes from `data` into the APU device address the command id
+// names, the APU's own PCM path.
+int32_t DispatchPcmCopy(uint32_t id, const void* data, uint32_t extra, uint32_t* out_bytes) {
+    if (data == nullptr || extra == 0) return kE_INVALIDARG;
+    void* destination = ApuMapApuAddress(id);
+    if (destination == nullptr) return kE_INVALIDARG;
+    std::memcpy(destination, data, extra);
+    *out_bytes = extra;
+    return kS_OK;
+}
+
+// IAcpHal::SubmitCommand. The APU is a device this host does not have, so a
+// command is executed as it arrives instead of being queued for hardware: the two
+// families whose transfer the runner can perform (an XMA2 packet decode and a
+// PCM copy) write into the APU's own device memory through the heap this shim
+// owns, and every other family is completed as a command there is nothing to do
+// for. Each submission leaves one completion message for PopMessage, so a title
+// that drains messages sees its commands finish in order.
 int32_t BLACKWALL_ACP_CALL AcpSubmitCommand(
-    void* /*self*/, uint32_t type, uint32_t id, uint32_t /*flags*/, const void* /*data*/, uint32_t /*extra*/) {
+    void* self, uint32_t type, uint32_t id, uint32_t flags, const void* data, uint32_t extra) {
+    auto* obj = static_cast<AcpHalImpl*>(self);
+
+    AcpMessage message;
+    message.command_id = id;
+    uint32_t frames = 0;
+    switch (type & 0xFFu) {
+        case BLACKWALL_ACP_CMD_PCM_COPY:
+            message.status = DispatchPcmCopy(id, data, extra, &message.bytes_written);
+            break;
+        case BLACKWALL_ACP_CMD_XMA2_DECODE:
+            message.status =
+                DispatchXma2Decode(id, flags, data, extra, &message.bytes_written, &frames);
+            break;
+        case BLACKWALL_ACP_CMD_NONE:
+        default:
+            // A family this shim has no transfer for: the command is accepted and
+            // completes, which is what keeps a title's command stream moving.
+            message.status = kS_OK;
+            break;
+    }
+    message.kind = BLACKWALL_ACP_MSG_COMMAND_DONE;
+
+    {
+        std::lock_guard<std::mutex> lk(obj->queue_mutex);
+        ++obj->stats.commandsSubmitted;
+        if (message.status < 0) {
+            ++obj->stats.commandsRejected;
+            if ((type & 0xFFu) == BLACKWALL_ACP_CMD_XMA2_DECODE) ++obj->stats.decodeFailures;
+        } else {
+            ++obj->stats.commandsCompleted;
+            if ((type & 0xFFu) == BLACKWALL_ACP_CMD_PCM_COPY) {
+                obj->stats.pcmBytesCopied += message.bytes_written;
+            } else if ((type & 0xFFu) == BLACKWALL_ACP_CMD_XMA2_DECODE) {
+                obj->stats.framesDecoded += frames;
+            }
+        }
+        message.sequence = obj->next_sequence++;
+        // A command queue that a title never drains must not grow without end:
+        // the oldest completion is dropped and counted, exactly as a bounded APU
+        // message queue would drop it.
+        const uint32_t capacity = obj->command_capacity < obj->message_capacity
+                                      ? obj->command_capacity
+                                      : obj->message_capacity;
+        while (obj->messages.size() >= capacity && !obj->messages.empty()) {
+            obj->messages.pop_front();
+            ++obj->stats.messagesDropped;
+        }
+        obj->messages.push_back(message);
+        obj->stats.messagesPending = static_cast<uint32_t>(obj->messages.size());
+    }
+
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][AcpHal] IAcpHal::SubmitCommand(type=0x" << std::hex << type
-                  << ", id=" << std::dec << id << ")\n";
+                  << ", id=0x" << id << std::dec << ", flags=0x" << std::hex << flags << std::dec
+                  << ", " << extra << " bytes) -> 0x" << std::hex << static_cast<uint32_t>(message.status)
+                  << std::dec << ", " << frames << " frames\n";
     }
     return kS_OK;
 }
 
 uint8_t BLACKWALL_ACP_CALL AcpPopMessage(void* self, void* msg) {
     auto* obj = static_cast<AcpHalImpl*>(self);
+    // The disconnect message comes after whatever the queue still holds, which is
+    // the order the APU's own queue delivers in.
+    {
+        std::lock_guard<std::mutex> lk(obj->queue_mutex);
+        if (!obj->messages.empty()) {
+            if (msg) std::memcpy(msg, &obj->messages.front(), sizeof(AcpMessage));
+            obj->messages.pop_front();
+            obj->stats.messagesPending = static_cast<uint32_t>(obj->messages.size());
+            return 1;
+        }
+    }
     if (obj->disconnect_pending.exchange(false, std::memory_order_acq_rel)) {
         if (msg) {
-            std::memset(msg, 0, 24);
-            uint32_t disc = 0x80u;
+            std::memset(msg, 0, sizeof(AcpMessage));
+            uint32_t disc = BLACKWALL_ACP_MSG_DISCONNECT;
             std::memcpy(msg, &disc, sizeof(disc));
         }
         return 1;
@@ -288,6 +427,15 @@ const IAcpHalVtbl kAcpVtbl = {
 }  // namespace
 
 extern "C" {
+
+int32_t BLACKWALL_ACP_CALL BlackwallAcpHalGetStats(void* acpHal, BLACKWALL_ACP_HAL_STATS* out_stats) {
+    if (!acpHal || !out_stats) return kE_INVALIDARG;
+    auto* obj = static_cast<AcpHalImpl*>(acpHal);
+    std::lock_guard<std::mutex> lk(obj->queue_mutex);
+    *out_stats = obj->stats;
+    out_stats->messagesPending = static_cast<uint32_t>(obj->messages.size());
+    return kS_OK;
+}
 
 int32_t BLACKWALL_ACP_CALL AcpHalAllocateShapeContexts(ACP_SHAPE_CONTEXT_COUNTS* ctx) {
     if (!ctx) return kE_INVALIDARG;
