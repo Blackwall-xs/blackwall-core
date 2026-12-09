@@ -468,6 +468,27 @@ Status ParseFspx(const uint8_t* part, size_t size, std::vector<NativeProgram>& o
 
 }  // namespace
 
+// Stage F26: the two questions a DXR export's signature answers.  A miss and a
+// closest-hit or any-hit export are handed the ray payload (`inout`), and only
+// the two hit kinds are handed the intersection attributes too; a ray
+// generation, intersection and callable export take neither.
+bool DxrExportTakesPayload(DxrExportKind kind) {
+    switch (kind) {
+        case DxrExportKind::kMiss:
+        case DxrExportKind::kAnyHit:
+        case DxrExportKind::kClosestHit: return true;
+        default: return false;
+    }
+}
+
+bool DxrExportTakesAttributes(DxrExportKind kind) {
+    switch (kind) {
+        case DxrExportKind::kAnyHit:
+        case DxrExportKind::kClosestHit: return true;
+        default: return false;
+    }
+}
+
 Status InflateZlib(
     const uint8_t* src,
     size_t src_size,

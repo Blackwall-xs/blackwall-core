@@ -592,7 +592,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         CapabilityCheck("s_wqm quad helper lanes & pixel discard (#142)", "src/gpu/rdna2_lifter.cpp", r"\bQuadHelperLanes\b"),
         CapabilityCheck("Wave64->Wave32 retry cascade (#142)", "src/gpu/rdna2_lifter.cpp", r"\bLiftRdna2ToDxilWithWaveFallback\b"),
         CapabilityCheck("pixel-shader heap-index scalarization (#142)", "src/gpu/rdna2_lifter.cpp", r"\bPixelHeapIndex\b"),
-        CapabilityCheck("RayQuery traversal loop + lib_6_6 DXR (#143)", "src/gpu/rdna2_lifter.cpp", r"\blib_6_6\b"),
+        CapabilityCheck("RayQuery traversal loop (#143)", "src/gpu/rdna2_lifter.cpp", r"\brayQuery_CommitNonOpaqueTriangleHit\b"),
+        CapabilityCheck("lib_6_6 DXR library exports (#143)", "src/gpu/dxil_bitcode.cpp", r"\bBuildRdatPart\b"),
     )
     xs2_ms_impl, xs2_ms_target, _, _ = evaluate_capabilities(xs2_milestone_checks)
     xs2_implemented = FACTS.opcodes_tracked + xs2_ms_impl
@@ -777,7 +778,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             notes=(
                 f"{xs2_stages}: {TIER3_OPCODE_FIGURE_LONG} + DXBC+XDAT (#139) & FSSM (#140) landed; "
                 "stages F25 (#142: irreducible CFG, bounded s_setpc_b64, s_wqm/discard, Wave64->32 retry, pixel heap-index "
-                "scalarization) landed; missing: RayQuery traversal + lib_6_6 DXR (#143)"
+                "scalarization) and F26 (#143: the inline RayQuery traversal loop, the lib_6_6 DXR library stage with its "
+                "export kinds and its RDAT export record) landed; missing: the payload/attribute signature of a hit or "
+                "miss export and its per-export RDAT resource record"
             ),
         ),
         Subsystem(

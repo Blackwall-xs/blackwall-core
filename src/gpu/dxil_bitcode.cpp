@@ -2213,4 +2213,94 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
     return out;
 }
 
+// Stage F26: the runtime data part of a shader library container.  Its shape is
+// the one a state object reads: a header that names the parts, a string buffer
+// holding each export's function and export names, and the function table whose
+// one record per export says which shader kind it is and how large the payload
+// and attributes it is handed are.
+//
+// The header is `{version, partCount, partOffset[partCount]}` with version 0x10,
+// and every part is `{kind, size}` followed by `size` bytes of data - 1 is the
+// string buffer and 4 the function table.  A function record is thirteen dwords
+// wide: the two name offsets, two unused offset slots (-1), the shader kind, the
+// payload and attribute byte sizes, two feature words, the `1 << kind` stage
+// flag, the shader kind beside the 6.3 minimum target (0x63), a reserved dword
+// and the dependencies slot (-1).  This is the layout dxc writes for the same
+// one-export library, and dxil.dll checks the part is there and well formed.
+std::vector<uint8_t> BuildRdatPart(const std::vector<RdatExport>& exports) {
+    std::vector<uint8_t> strings = {0u};  // offset 0 is the empty string
+    // A string is written once and shared: a function and its export that carry
+    // the same name are one entry in the buffer, and the record's two name
+    // fields point at it.  A name that arrives mangled keeps the byte 1 in front
+    // of it, which is how the runtime data says the name is a mangled symbol
+    // rather than plain text; an unmangled name (the names this lift gives its
+    // own functions) is written as it is.
+    auto intern = [&strings](const std::string& text, bool mangled) -> uint32_t {
+        std::vector<uint8_t> wanted;
+        if (mangled) wanted.push_back(1u);
+        wanted.insert(wanted.end(), text.begin(), text.end());
+        wanted.push_back(0u);
+        for (size_t at = 0; at + wanted.size() <= strings.size(); ++at) {
+            if (std::equal(wanted.begin(), wanted.end(), strings.begin() + static_cast<std::ptrdiff_t>(at))) {
+                return static_cast<uint32_t>(at);
+            }
+        }
+        const uint32_t off = static_cast<uint32_t>(strings.size());
+        strings.insert(strings.end(), wanted.begin(), wanted.end());
+        return off;
+    };
+    std::vector<std::pair<uint32_t, uint32_t>> name_offsets;
+    name_offsets.reserve(exports.size());
+    for (const RdatExport& e : exports) {
+        const uint32_t fn_off = intern(e.function_name, e.function_name.starts_with("?"));
+        const uint32_t ex_off = intern(e.export_name, false);
+        name_offsets.emplace_back(fn_off, ex_off);
+    }
+    while ((strings.size() % 4u) != 0u) strings.push_back(0u);
+
+    // The function table: its count, the width of one record, then the records.
+    std::vector<uint32_t> table;
+    table.push_back(static_cast<uint32_t>(exports.size()));
+    table.push_back(52u);  // thirteen dwords, the record width dxc writes
+    for (size_t i = 0; i < exports.size(); ++i) {
+        const RdatExport& e = exports[i];
+        const uint32_t kind = e.shader_kind & 0xFFFFu;
+        table.push_back(name_offsets[i].first);
+        table.push_back(name_offsets[i].second);
+        table.push_back(0xFFFFFFFFu);  // resource records: none
+        table.push_back(0xFFFFFFFFu);  // function dependencies: none
+        table.push_back(kind);
+        table.push_back(e.payload_bytes);
+        table.push_back(e.attribute_bytes);
+        table.push_back(0u);  // feature word
+        table.push_back(0u);  // feature word
+        table.push_back(1u << kind);  // the stage the export belongs to
+        table.push_back((kind << 16) | 0x63u);  // kind beside the 6.3 minimum target
+        table.push_back(0u);
+        table.push_back(0xFFFFFFFFu);  // subobject/dependency slot: none
+    }
+
+    std::vector<uint8_t> out;
+    auto push_u32 = [&out](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+    const uint32_t string_part_off = 4u + 4u + 2u * 4u;
+    const uint32_t function_part_off =
+        string_part_off + 8u + static_cast<uint32_t>(strings.size());
+    push_u32(0x10u);  // the runtime data version dxc writes
+    push_u32(2u);     // two parts: the string buffer and the function table
+    push_u32(string_part_off);
+    push_u32(function_part_off);
+    push_u32(1u);  // string buffer
+    push_u32(static_cast<uint32_t>(strings.size()));
+    out.insert(out.end(), strings.begin(), strings.end());
+    push_u32(4u);  // function table
+    push_u32(static_cast<uint32_t>(table.size() * 4u));
+    for (uint32_t w : table) push_u32(w);
+    return out;
+}
+
 }  // namespace blackwall::dxil

@@ -424,6 +424,26 @@ std::vector<uint8_t> BuildSignaturePart(const std::vector<SigElement>& elements,
 // Builds a PSV0 runtime info v2 chunk payload.
 std::vector<uint8_t> BuildPsv0Part(const PsvInfo& info);
 
+// One function of a DXR shader library, as the container's `RDAT` part (stage
+// F26) describes it: the name the module's function carries, the name a state
+// object looks the export up by, the `ShaderKind` it is (7 RayGeneration, 8
+// Intersection, 9 AnyHit, 10 ClosestHit, 11 Miss, 12 Callable) and the byte
+// sizes of the ray payload and intersection attributes its signature carries.
+struct RdatExport {
+    std::string function_name;
+    std::string export_name;
+    uint32_t shader_kind = 7;
+    uint32_t payload_bytes = 0;
+    uint32_t attribute_bytes = 0;
+};
+
+// Builds the `RDAT` (runtime data) part a `lib_6_x` container has to carry: a
+// string buffer and the function table that describes each export, which is
+// where a state object reads a shader library's exports from.  dxil.dll refuses
+// a library container without one ("Missing part 'Runtime Data (RDAT)' required
+// by module"), which is why this exists beside the module itself.
+std::vector<uint8_t> BuildRdatPart(const std::vector<RdatExport>& exports);
+
 // Packages FourCC chunks into a valid DXBC container with the D3D12 MD5 digest.
 std::vector<uint8_t> BuildDxbcContainer(
     const std::vector<std::pair<std::string, std::vector<uint8_t>>>& parts);

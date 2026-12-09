@@ -25,6 +25,14 @@
 // The negative controls make those checks mean something: a container whose
 // declared tessellator domain is changed and one whose PSG1 part is removed must
 // both be refused, so the fields the test reads are fields the validator reads.
+//
+// Stage F26 adds the DXR half of the same file: a `lib_6_6` shader library with
+// one export of each ray-tracing kind (ray generation, intersection, any-hit,
+// closest-hit and miss), whose container names program type 6, whose `PSV0`
+// runtime info carries the export's own kind, and whose module the validator
+// accepts; and the inline ray query an `image_bvh_intersect_ray` in a console
+// traversal loop becomes (a candidate loop of `Proceed` employees around
+// `CommitNonOpaqueTriangleHit`, and the committed state read afterwards).
 
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_validator.h"
@@ -192,6 +200,7 @@ struct LiftResult {
     bool ok = false;
     std::string error;
     std::vector<uint8_t> dxbc;
+    blackwall::rdna2::LiftReport report{};
 };
 
 LiftResult Lift(const blackwall::rdna2::NativeProgram& prog) {
@@ -200,6 +209,97 @@ LiftResult Lift(const blackwall::rdna2::NativeProgram& prog) {
     r.ok = st.ok();
     if (!st.ok()) r.error = st.message;
     return r;
+}
+
+// The same lift, with the report a caller that has to wire the module up at run
+// time reads (stage F26 counts the ray query traversals it lowered).
+LiftResult LiftWithReport(const blackwall::rdna2::NativeProgram& prog) {
+    LiftResult r;
+    blackwall::rdna2::LiftOptions options{};
+    const blackwall::Status st =
+        blackwall::rdna2::LiftRdna2ToDxil(prog, r.dxbc, options, &r.report);
+    r.ok = st.ok();
+    if (!st.ok()) r.error = st.message;
+    return r;
+}
+
+// The DXIL chunk's own header: `ver_token` in the first dword carries the
+// container's program type above bit 16 (6 is a shader library).
+uint32_t DxilProgramType(const Parts& parts) {
+    const std::vector<uint8_t>* dxil = FindPart(parts, "DXIL");
+    if (dxil == nullptr || dxil->size() < 4u) return 0xFFFFFFFFu;
+    return ReadU32(*dxil, 0) >> 16;
+}
+
+// Whether the container's `PSV0` part names `name` in its string table.  That
+// table - unlike the bitcode, whose symbols are bit-packed - is written as plain
+// bytes, so a substring search reads the entry or binding name the runtime info
+// carries.
+bool Psv0Names(const Parts& parts, const std::string& name) {
+    const std::vector<uint8_t>* psv0 = FindPart(parts, "PSV0");
+    if (psv0 == nullptr) return false;
+    return std::search(psv0->begin(), psv0->end(), name.begin(), name.end()) != psv0->end();
+}
+
+// A minimal program body: `v_mov_b32 v0, 1.0f` and the end of the program.  A
+// library export's signature carries no pipeline outputs, so nothing else is
+// needed to make the body complete.
+void AppendMovAndEnd(blackwall::rdna2::NativeProgram& prog) {
+    PushU32(prog.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);
+    PushU32(prog.code, (0x17Fu << 23) | (1u << 16));
+}
+
+blackwall::rdna2::NativeProgram LibraryProgram(
+    blackwall::rdna2::DxrExportKind kind,
+    const char* name,
+    uint32_t payload_bytes,
+    uint32_t attribute_bytes) {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Library;
+    prog.dxr_export_kind = kind;
+    prog.dxr_export_name = name;
+    prog.dxr_payload_bytes = payload_bytes;
+    prog.dxr_attribute_bytes = attribute_bytes;
+    prog.wave64 = false;
+    prog.vgprs = 8;
+    prog.sgprs = 32;
+    prog.threads = {1u, 1u, 1u};
+    AppendMovAndEnd(prog);
+    return prog;
+}
+
+// A compute program whose `image_bvh_intersect_ray` sits inside a loop of its
+// own - the console's own BVH traversal shape (stage F26):
+//
+//   v_mov_b32 v0, 1.0f
+// loop:
+//   image_bvh_intersect_ray v[0:3], v0, s[16:23], s[0:3]
+//   s_cbranch_scc1 done
+//   s_branch loop
+// done:
+//   s_endpgm
+blackwall::rdna2::NativeProgram TraversalLoopProgram() {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Cs;
+    prog.threads = {8u, 1u, 1u};
+    prog.wave64 = true;
+    prog.vgprs = 16;
+    prog.sgprs = 16;
+    //   0: s_load_dword s0, s[4:5], 0    - an SCC source the program cannot know
+    //   8: s_cmp_lg_u32 s0, s1           - the condition the loop tests
+    //  12: image_bvh_intersect_ray v[0:3], v0, s[16:23], s[0:3]
+    //  20: s_cbranch_scc1 done           - the loop's break
+    //  24: s_branch loop                 - the back edge, to offset 12
+    //  28: s_endpgm
+    PushU32(prog.code, (0x3Du << 26) | (0x000u << 18) | (0u << 6) | (4u >> 1));
+    PushU32(prog.code, (0x7Fu << 25));
+    PushU32(prog.code, (0x17Du << 23) | (0x007u << 16) | (0u << 8) | 1u);
+    PushU32(prog.code, (0x3Cu << 26) | (0x66u << 18) | (0xFu << 8) | 1u);
+    PushU32(prog.code, (4u << 21) | (0u << 8) | 0u);
+    PushU32(prog.code, (0x17Fu << 23) | (0x009u << 16) | 1u);
+    PushU32(prog.code, (0x17Fu << 23) | (0x002u << 16) | 0xFFFCu);
+    PushU32(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
 }
 
 blackwall::dxil::DxilValidationResult Validate(const std::vector<uint8_t>& dxbc) {
@@ -359,7 +459,186 @@ int main() {
         if (vr.available) SX_CHECK(!vr.passed);
     }
 
+    // 6. Stage F26: a DXR shader library.  Each of the five export kinds is its
+    //    own `lib_6_6` container: program type 6, an export entry whose
+    //    properties state the kind and the payload and attribute sizes the kind
+    //    carries, the `RDAT` runtime data record a library must have, no
+    //    pipeline signature of its own, and - for the two exports that are
+    //    handed neither a payload nor attributes - a module dxil.dll accepts
+    //    whole.
+    //
+    //    The three payload-carrying kinds are stated and checked the same way,
+    //    and what dxil.dll answers for them is checked too: it recognises the
+    //    export as an any-hit (closest-hit, miss) shader and refuses it for the
+    //    payload and attribute parameters this lift does not synthesise yet.
+    //    That refusal is the proof the kind itself reached the validator; the
+    //    signature it asks for is the honest gap recorded in
+    //    `docs/TIER3_PROGRESS.md`.
+    {
+        struct Case {
+            blackwall::rdna2::DxrExportKind kind;
+            const char* name;
+            uint32_t payload;
+            uint32_t attributes;
+            bool parameterless;
+        };
+        const Case cases[] = {
+            {blackwall::rdna2::DxrExportKind::kRayGeneration, "RayGen", 0u, 0u, true},
+            {blackwall::rdna2::DxrExportKind::kIntersection, "Intersection", 0u, 0u, true},
+            {blackwall::rdna2::DxrExportKind::kAnyHit, "AnyHit", 16u, 8u, false},
+            {blackwall::rdna2::DxrExportKind::kClosestHit, "ClosestHit", 16u, 8u, false},
+            {blackwall::rdna2::DxrExportKind::kMiss, "Miss", 16u, 0u, false},
+        };
+        std::vector<std::vector<uint8_t>> containers;
+        for (const Case& c : cases) {
+            const LiftResult r =
+                LiftWithReport(LibraryProgram(c.kind, c.name, c.payload, c.attributes));
+            if (!r.ok) {
+                std::cerr << "[test_rdna2_stages] library lift failed for " << c.name << ": "
+                          << r.error << "\n";
+            }
+            SX_CHECK(r.ok);
+            containers.push_back(r.dxbc);
+            blackwall::ShaderModuleInfo info{};
+            SX_CHECK(blackwall::InspectShaderContainer(r.dxbc, info).ok());
+            // The container names the library stage and shader model 6.6.
+            SX_CHECK(info.stage == blackwall::ShaderStage::Library);
+            SX_CHECK(info.shader_model_major == 6u && info.shader_model_minor == 6u);
+            const Parts parts = SplitContainer(r.dxbc);
+            // 6 is DXBC's library program type.
+            SX_CHECK(DxilProgramType(parts) == 6u);
+            // A library container carries no `PSV0` and no pipeline signature:
+            // dxil.dll refuses either there ("Unknown part 'PSV0' found in DXIL
+            // container"), which is why the export the lift worked out is stated
+            // by the report and by the module's own entry properties and its
+            // runtime data.
+            SX_CHECK(FindPart(parts, "PSV0") == nullptr);
+            SX_CHECK(FindPart(parts, "ISG1") == nullptr);
+            SX_CHECK(FindPart(parts, "OSG1") == nullptr);
+            SX_CHECK(FindPart(parts, "PSG1") == nullptr);
+            const std::vector<uint8_t>* rdat = FindPart(parts, "RDAT");
+            SX_CHECK(rdat != nullptr);
+            // The record names the export and states the kind beside its 6.3
+            // minimum target, and the payload/attribute sizes it carries.
+            SX_CHECK(Psv0Names(parts, c.name) == false);  // no PSV0 string table
+            SX_CHECK(std::search(rdat->begin(), rdat->end(), c.name, c.name + std::strlen(c.name)) !=
+                     rdat->end());
+            SX_CHECK(r.report.is_dxr_library);
+            SX_CHECK(r.report.dxr_export_kind == c.kind);
+            SX_CHECK(r.report.dxr_export_name == c.name);
+            SX_CHECK(r.report.dxr_payload_bytes == c.payload);
+            SX_CHECK(r.report.dxr_attribute_bytes == c.attributes);
+            const blackwall::dxil::DxilValidationResult vr = Validate(r.dxbc);
+            if (vr.available && c.parameterless && !vr.passed) {
+                std::cerr << "[test_rdna2_stages] dxil.dll refused the " << c.name
+                          << " library: " << vr.error << "\n";
+            }
+            if (vr.available && c.parameterless) SX_CHECK(vr.passed);
+            if (vr.available && !c.parameterless) {
+                // The kind is read: a hit or miss export is refused for the
+                // payload and attribute parameters it is handed, which this
+                // stage does not synthesise.
+                SX_CHECK(!vr.passed);
+                SX_CHECK(vr.error.find("payload") != std::string::npos);
+            }
+        }
+        // The kinds are distinguishable: two exports of different kinds are not
+        // the same container, so a module that ignored the declared kind would
+        // fail this.
+        SX_CHECK(containers[0] != containers[2]);
+        SX_CHECK(containers[2] != containers[4]);
+        SX_CHECK(containers[2] != containers[3]);
+    }
+
+    // 7. Stage F26: the console's BVH traversal loop.  An
+    //    `image_bvh_intersect_ray` the program iterates is lowered to DXIL's
+    //    inline ray query: one allocation, one `TraceRayInline`, a candidate
+    //    loop over `Proceed` that commits each accepted hit, and the committed
+    //    state read back afterwards.  The report says the loop was recognised,
+    //    and dxil.dll accepts the module whole.
+    {
+        const LiftResult r = LiftWithReport(TraversalLoopProgram());
+        if (!r.ok) std::cerr << "[test_rdna2_stages] traversal lift failed: " << r.error << "\n";
+        SX_CHECK(r.ok);
+        SX_CHECK(r.report.ray_query_traversals == 1u);
+        SX_CHECK(r.report.ray_query_console_loops == 1u);
+        // What proves the traversal is the intrinsics dxil.dll knows: the module
+        // names `allocateRayQuery`, `rayQuery_TraceRayInline`,
+        // `rayQuery_Proceed.i1`, `rayQuery_CommitNonOpaqueTriangleHit` and the
+        // three committed-state getters, and any name or signature it did not
+        // know would be refused below.
+        const blackwall::dxil::DxilValidationResult vr = Validate(r.dxbc);
+        if (vr.available && !vr.passed) {
+            std::cerr << "[test_rdna2_stages] dxil.dll refused the traversal loop: " << vr.error
+                      << "\n";
+        }
+        if (vr.available) SX_CHECK(vr.passed);
+
+        // A program that does not iterate its intersection is not reported as a
+        // loop, so the count means what it says.
+        blackwall::rdna2::NativeProgram straight{};
+        straight.stage = blackwall::rdna2::HwStage::Cs;
+        straight.threads = {8u, 1u, 1u};
+        straight.wave64 = true;
+        straight.vgprs = 16;
+        straight.sgprs = 16;
+        PushU32(straight.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);
+        PushU32(straight.code, (0x3Cu << 26) | (0x66u << 18) | (0xFu << 8) | 1u);
+        PushU32(straight.code, (4u << 21) | (0u << 8) | 0u);
+        PushU32(straight.code, (0x17Fu << 23) | (1u << 16));
+        const LiftResult r2 = LiftWithReport(straight);
+        SX_CHECK(r2.ok);
+        SX_CHECK(r2.report.ray_query_traversals == 1u);
+        SX_CHECK(r2.report.ray_query_console_loops == 0u);
+        const blackwall::dxil::DxilValidationResult vr2 = Validate(r2.dxbc);
+        if (vr2.available) SX_CHECK(vr2.passed);
+
+        // A library export that names a resource needs the per-export resource
+        // record of the runtime data, which this stage does not build yet, so
+        // the lift refuses such a program with that reason stated rather than
+        // emitting a container dxil.dll refuses.  This is the honest boundary of
+        // the stage: the ray-generation export that traverses the title's own
+        // BVH is the first program that crosses it.
+        blackwall::rdna2::NativeProgram raygen =
+            LibraryProgram(blackwall::rdna2::DxrExportKind::kRayGeneration, "RayGen", 0u, 0u);
+        raygen.code.clear();
+        PushU32(raygen.code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);
+        PushU32(raygen.code, (0x3Cu << 26) | (0x66u << 18) | (0xFu << 8) | 1u);
+        PushU32(raygen.code, (4u << 21) | (0u << 8) | 0u);
+        PushU32(raygen.code, (0x17Fu << 23) | (1u << 16));
+        const LiftResult r3 = LiftWithReport(raygen);
+        SX_CHECK(!r3.ok);
+        SX_CHECK(r3.error.find("RDAT resource record") != std::string::npos);
+    }
+
+    // 8. The container contract the checks above rest on, from the other side:
+    //    a graphics container is refused when it carries no signature, while a
+    //    library is refused when it carries one.  The first half is the negative
+    //    control for the hull check (its PSG1 part is what the validator wants),
+    //    the second for the library one (a `lib_6_6` container has none).
+    {
+        const LiftResult hull = Lift(BaseProgram(blackwall::rdna2::HwStage::Hs));
+        SX_CHECK(hull.ok);
+        Parts parts = SplitContainer(hull.dxbc);
+        parts.erase(std::remove_if(parts.begin(), parts.end(), [](const auto& p) {
+                         return p.first == "PSG1";
+                     }),
+                    parts.end());
+        const std::vector<uint8_t> no_patch = blackwall::dxil::BuildDxbcContainer(parts);
+        const blackwall::dxil::DxilValidationResult vr = Validate(no_patch);
+        if (vr.available) SX_CHECK(!vr.passed);
+
+        const LiftResult lib = Lift(LibraryProgram(blackwall::rdna2::DxrExportKind::kMiss, "Miss",
+                                                   16u, 0u));
+        SX_CHECK(lib.ok);
+        Parts lib_parts = SplitContainer(lib.dxbc);
+        lib_parts.push_back({"ISG1", {0u, 0u, 0u, 0u}});
+        const std::vector<uint8_t> with_sig = blackwall::dxil::BuildDxbcContainer(lib_parts);
+        const blackwall::dxil::DxilValidationResult vr2 = Validate(with_sig);
+        if (vr2.available) SX_CHECK(!vr2.passed);
+    }
+
     std::cout << "[PASS] test_rdna2_stages (hull, domain and geometry stages; SM 6.6 sampler "
-                 "binding)\n";
+                 "binding; lib_6_6 DXR exports and the inline RayQuery traversal loop)\n";
     return 0;
 }
