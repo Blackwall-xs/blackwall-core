@@ -727,7 +727,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
                 f"{d3d_cnt} exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139), the "
                 "COM descriptor heap mirror with byte-offset buffer SRVs (#144), and 64KB_S/D/R_X/Z_X swizzles, "
                 "1D/3D/buffer computers and detile in the texture's own swizzle mode (#148) landed; "
-                "missing: stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145); "
+                "the device, command-list, queue V4 and resource COM vtable parity of #145 (stream PSO, "
+                "DispatchMesh, CreateStateObject, ExecuteBundle, enhanced Barrier, DXR and render-pass slots) landed; "
                 "the real host heap and CreatePlacedResource heapOffset aliasing (#147) and "
                 "per-PSO blob cache/SEH (#146) landed"
             ),

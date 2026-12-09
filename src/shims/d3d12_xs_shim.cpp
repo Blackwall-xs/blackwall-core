@@ -4694,6 +4694,67 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetGPUVirtualAddress(void* self, uintptr
 #endif
     return 0;
 }
+// ID3D12Resource::WriteToSubresource. The console writes a placed texture's
+// texels through the CPU address the title knows; the host resource behind the
+// proxy is the one the bytes belong to, so the write is issued on it. The
+// console's own layout is not applied: a host texture is written in the
+// footprint the host gave it (docs/D3D12X_TRANSLATION.md, section 6).
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyWriteToSubresource(
+    void* self, uintptr_t dst_subresource, uintptr_t pDstBox, uintptr_t pSrcData,
+    uintptr_t srcRowPitch, uintptr_t srcDepthPitch) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
+    if (!obj || !obj->pc_res) return static_cast<intptr_t>(E_INVALIDARG);
+    const HRESULT hr = obj->pc_res->WriteToSubresource(
+        static_cast<UINT>(dst_subresource),
+        reinterpret_cast<const D3D12_BOX*>(pDstBox),
+        reinterpret_cast<const void*>(pSrcData),
+        static_cast<UINT>(srcRowPitch), static_cast<UINT>(srcDepthPitch));
+    return static_cast<intptr_t>(hr);
+#else
+    (void)dst_subresource; (void)pDstBox; (void)pSrcData; (void)srcRowPitch; (void)srcDepthPitch;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12Resource::ReadFromSubresource. The read half of the above: a title that
+// cooked its own texel data into console memory reads it back the same way.
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyReadFromSubresource(
+    void* self, uintptr_t pDstData, uintptr_t dstRowPitch, uintptr_t dstDepthPitch,
+    uintptr_t srcSubresource, uintptr_t pSrcBox) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
+    if (!obj || !obj->pc_res) return static_cast<intptr_t>(E_INVALIDARG);
+    const HRESULT hr = obj->pc_res->ReadFromSubresource(
+        reinterpret_cast<void*>(pDstData),
+        static_cast<UINT>(dstRowPitch), static_cast<UINT>(dstDepthPitch),
+        static_cast<UINT>(srcSubresource),
+        reinterpret_cast<const D3D12_BOX*>(pSrcBox));
+    return static_cast<intptr_t>(hr);
+#else
+    (void)pDstData; (void)dstRowPitch; (void)dstDepthPitch; (void)srcSubresource; (void)pSrcBox;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12Resource::GetHeapProperties. The heap a resource lives on is the host's
+// answer for the committed (or placed) resource behind the proxy, which is what
+// the title is told - the console heap the title asked for is recorded on the
+// proxy, never invented here.
+intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetHeapProperties(
+    void* self, uintptr_t pHeapProperties, uintptr_t pHeapFlags, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
+    if (!obj || !obj->pc_res || !pHeapProperties) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_res->GetHeapProperties(reinterpret_cast<D3D12_HEAP_PROPERTIES*>(pHeapProperties),
+                                   reinterpret_cast<D3D12_HEAP_FLAGS*>(pHeapFlags));
+    return 0;
+#else
+    (void)pHeapProperties; (void)pHeapFlags;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
@@ -4715,6 +4776,11 @@ std::array<ComVtableFn, 24> BuildResProxyVtable() {
     vtbl[9] = &ResProxyUnmap;
     vtbl[10] = &ResProxyGetDesc;
     vtbl[11] = &ResProxyGetGPUVirtualAddress;
+    // The subresource read/write pair and the heap query sit where the host's
+    // own ID3D12Resource puts them, right past the GPU address.
+    vtbl[12] = reinterpret_cast<ComVtableFn>(&ResProxyWriteToSubresource);
+    vtbl[13] = reinterpret_cast<ComVtableFn>(&ResProxyReadFromSubresource);
+    vtbl[14] = reinterpret_cast<ComVtableFn>(&ResProxyGetHeapProperties);
     return vtbl;
 }
 const auto kXboxResourceProxyVtbl = BuildResProxyVtable();
@@ -4815,6 +4881,10 @@ struct XboxD3D12GraphicsCommandListProxy {
     // They are ordered around the submission the list belongs to, not around
     // the recording, because a list has no queue of its own.
     std::vector<d3d12x::BottomOfPipeCommand> bottom_of_pipe;
+    // F28: whether the guest recorded a GPU WaitForValue on this list. The queue
+    // splits the submission at this list, so the wait is honoured before the
+    // list's own commands rather than before the whole submission.
+    bool splits_on_wait = false;
 #endif
 };
 
@@ -6545,6 +6615,522 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTiles(
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// F28: the COM command-list slots a console title reaches that the shared
+// prefix did not wire. Each one is a thin forwarder: the console argument list
+// is the host's own for these methods, and the only translation is a guest
+// resource, heap or state object behind a proxy becoming the host object it
+// wraps. A host interface the adapter does not offer answers E_NOTIMPL instead
+// of forwarding to a null pointer.
+// ---------------------------------------------------------------------------
+#if defined(_WIN32)
+// The host interface a console command list is asked for. A later-interface
+// method (DXR, mesh, shading rate, enhanced barriers) exists only when the host
+// exposes that interface, so a missing one is a refusal rather than a crash.
+template <typename T>
+T* HostListInterface(ID3D12GraphicsCommandList* list) {
+    if (!list) return nullptr;
+    T* out = nullptr;
+    if (FAILED(list->QueryInterface(__uuidof(T), reinterpret_cast<void**>(&out)))) return nullptr;
+    return out;
+}
+
+// The host resource a console resource handle names. A handle the shim did not
+// make is passed through, so a caller holding a real host resource still works.
+ID3D12Resource* HostResourceOf(uintptr_t handle) {
+    if (handle == 0) return nullptr;
+    auto* proxy = reinterpret_cast<XboxD3D12ResourceProxy*>(handle);
+    if (proxy->lpVtbl != kXboxResourceProxyVtbl.data()) return reinterpret_cast<ID3D12Resource*>(handle);
+    return proxy->pc_res;
+}
+
+ID3D12QueryHeap* HostQueryHeapOf(uintptr_t handle) {
+    if (handle == 0) return nullptr;
+    auto* proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(handle);
+    if (proxy->lpVtbl != kXboxSimpleObjProxyVtbl.data()) return reinterpret_cast<ID3D12QueryHeap*>(handle);
+    return reinterpret_cast<ID3D12QueryHeap*>(proxy->pc_obj);
+}
+#endif
+
+// ID3D12GraphicsCommandList::ResolveSubresource.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
+    void* self, uintptr_t pDst, uintptr_t dstSubresource, uintptr_t pSrc,
+    uintptr_t srcSubresource, uintptr_t format, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    ID3D12Resource* dst = HostResourceOf(pDst);
+    ID3D12Resource* src = HostResourceOf(pSrc);
+    if (!obj || !obj->pc_list || !dst || !src) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_list->ResolveSubresource(dst, static_cast<UINT>(dstSubresource), src,
+                                    static_cast<UINT>(srcSubresource),
+                                    static_cast<DXGI_FORMAT>(format));
+    return 0;
+#else
+    (void)self; (void)pDst; (void)dstSubresource; (void)pSrc; (void)srcSubresource; (void)format;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12GraphicsCommandList::ExecuteBundle. A bundle is recorded on a list made
+// of the bundle allocator type; the host executes it into the parent list, which
+// is what the console call does.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteBundle(void* self, uintptr_t pList, uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* bundle = reinterpret_cast<XboxD3D12GraphicsCommandListProxy*>(pList);
+    if (!obj || !obj->pc_list || !bundle || !bundle->pc_list) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    obj->pc_list->ExecuteBundle(bundle->pc_list);
+    return 0;
+#else
+    (void)self; (void)pList;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// The query pair and the resolve: a console query heap is a host query heap
+// behind a proxy, so only the handle is translated.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListBeginQuery(
+    void* self, uintptr_t pHeap, uintptr_t type, uintptr_t index, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    ID3D12QueryHeap* heap = HostQueryHeapOf(pHeap);
+    if (!obj || !obj->pc_list || !heap) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_list->BeginQuery(heap, static_cast<D3D12_QUERY_TYPE>(type), static_cast<UINT>(index));
+    return 0;
+#else
+    (void)self; (void)pHeap; (void)type; (void)index;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListEndQuery(
+    void* self, uintptr_t pHeap, uintptr_t type, uintptr_t index, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    ID3D12QueryHeap* heap = HostQueryHeapOf(pHeap);
+    if (!obj || !obj->pc_list || !heap) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_list->EndQuery(heap, static_cast<D3D12_QUERY_TYPE>(type),
+                           static_cast<UINT>(index));
+    return 0;
+#else
+    (void)self; (void)pHeap; (void)type; (void)index;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveQueryData(
+    void* self, uintptr_t pHeap, uintptr_t type, uintptr_t start, uintptr_t count,
+    uintptr_t pDst, uintptr_t alignedOffset) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    ID3D12QueryHeap* heap = HostQueryHeapOf(pHeap);
+    ID3D12Resource* dst = HostResourceOf(pDst);
+    if (!obj || !obj->pc_list || !heap || !dst) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_list->ResolveQueryData(heap, static_cast<D3D12_QUERY_TYPE>(type),
+                                  static_cast<UINT>(start), static_cast<UINT>(count), dst,
+                                  static_cast<UINT64>(alignedOffset));
+    return 0;
+#else
+    (void)self; (void)pHeap; (void)type; (void)start; (void)count; (void)pDst; (void)alignedOffset;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12GraphicsCommandList::SetPredication.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPredication(
+    void* self, uintptr_t pBuffer, uintptr_t offset, uintptr_t operation, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (!obj || !obj->pc_list) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_list->SetPredication(HostResourceOf(pBuffer), static_cast<UINT64>(offset),
+                                 static_cast<D3D12_PREDICATION_OP>(operation));
+    return 0;
+#else
+    (void)self; (void)pBuffer; (void)offset; (void)operation;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// The two unordered-access clears and DiscardResource.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListClearUnorderedAccessViewUint(
+    void* self, uintptr_t viewGpu, uintptr_t viewCpu, uintptr_t pRes, uintptr_t pValues,
+    uintptr_t numRects, uintptr_t pRects) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+    gpu.ptr = static_cast<UINT64>(viewGpu);
+    cpu.ptr = static_cast<SIZE_T>(viewCpu);
+    if (!obj || !obj->pc_list || !pValues) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_list->ClearUnorderedAccessViewUint(
+        gpu, cpu, HostResourceOf(pRes), reinterpret_cast<const UINT*>(pValues),
+        static_cast<UINT>(numRects), reinterpret_cast<const D3D12_RECT*>(pRects));
+    return 0;
+#else
+    (void)self; (void)viewGpu; (void)viewCpu; (void)pRes; (void)pValues; (void)numRects; (void)pRects;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListClearUnorderedAccessViewFloat(
+    void* self, uintptr_t viewGpu, uintptr_t viewCpu, uintptr_t pRes, uintptr_t pValues,
+    uintptr_t numRects, uintptr_t pRects) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+    gpu.ptr = static_cast<UINT64>(viewGpu);
+    cpu.ptr = static_cast<SIZE_T>(viewCpu);
+    if (!obj || !obj->pc_list || !pValues) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_list->ClearUnorderedAccessViewFloat(
+        gpu, cpu, HostResourceOf(pRes), reinterpret_cast<const FLOAT*>(pValues),
+        static_cast<UINT>(numRects), reinterpret_cast<const D3D12_RECT*>(pRects));
+    return 0;
+#else
+    (void)self; (void)viewGpu; (void)viewCpu; (void)pRes; (void)pValues; (void)numRects; (void)pRects;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListDiscardResource(
+    void* self, uintptr_t pRes, uintptr_t pRegion, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    ID3D12Resource* res = HostResourceOf(pRes);
+    if (!obj || !obj->pc_list || !res) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_list->DiscardResource(res, reinterpret_cast<const D3D12_DISCARD_REGION*>(pRegion));
+    return 0;
+#else
+    (void)self; (void)pRes; (void)pRegion;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// A render pass is one host render pass: the console's description is the
+// host's, and every render target and depth view is a host descriptor handle.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListBeginRenderPass(
+    void* self, uintptr_t numRts, uintptr_t pRtDescs, uintptr_t pDsDesc, uintptr_t rtFlags) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    if (numRts != 0 && !pRtDescs) {
+        list->Release();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    list->BeginRenderPass(
+        static_cast<UINT>(numRts),
+        reinterpret_cast<const D3D12_RENDER_PASS_RENDER_TARGET_DESC*>(pRtDescs),
+        reinterpret_cast<const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC*>(pDsDesc),
+        static_cast<D3D12_RENDER_PASS_FLAGS>(rtFlags));
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)numRts; (void)pRtDescs; (void)pDsDesc; (void)rtFlags;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListEndRenderPass(void* self, uintptr_t, uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    list->EndRenderPass();
+    list->Release();
+    return 0;
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// OMSetDepthBounds takes two floats. The proxy is declared with the float
+// parameters the caller passes in XMM registers, because a uintptr_t signature
+// would read the integer registers and see nothing.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetDepthBounds(
+    void* self, float min_bound, float max_bound, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList1>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    list->OMSetDepthBounds(min_bound, max_bound);
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)min_bound; (void)max_bound;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
+    void* self, uintptr_t pDst, uintptr_t dstSub, uintptr_t dstX, uintptr_t dstY,
+    uintptr_t pSrc, uintptr_t srcSub, uintptr_t pSrcRect, uintptr_t format, uintptr_t mode) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList1>(obj ? obj->pc_list : nullptr);
+    ID3D12Resource* dst = HostResourceOf(pDst);
+    ID3D12Resource* src = HostResourceOf(pSrc);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    if (!dst || !src) {
+        list->Release();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    list->ResolveSubresourceRegion(dst, static_cast<UINT>(dstSub), static_cast<UINT>(dstX),
+                                  static_cast<UINT>(dstY), src, static_cast<UINT>(srcSub),
+                                  reinterpret_cast<D3D12_RECT*>(pSrcRect),
+                                  static_cast<DXGI_FORMAT>(format),
+                                  static_cast<D3D12_RESOLVE_MODE>(mode));
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)pDst; (void)dstSub; (void)dstX; (void)dstY; (void)pSrc; (void)srcSub;
+    (void)pSrcRect; (void)format; (void)mode;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// The DXR command-list group. Every address in a build description is already a
+// host GPU virtual address, because the resources it names are host resources,
+// so the description is forwarded unchanged once the list is known to expose
+// ID3D12GraphicsCommandList4.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListBuildRaytracingAccelerationStructure(
+    void* self, uintptr_t pDesc, uintptr_t numPostbuild, uintptr_t pPostbuild) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
+    if (!list || !pDesc) {
+        if (list) list->Release();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    list->BuildRaytracingAccelerationStructure(
+        reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*>(pDesc),
+        static_cast<UINT>(numPostbuild),
+        reinterpret_cast<const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*>(
+            pPostbuild));
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)pDesc; (void)numPostbuild; (void)pPostbuild;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListEmitRaytracingAccelerationStructurePostbuildInfo(
+    void* self, uintptr_t pDesc, uintptr_t num, uintptr_t pSrc) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    if (pDesc == 0) {
+        list->Release();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    list->EmitRaytracingAccelerationStructurePostbuildInfo(
+        reinterpret_cast<const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*>(pDesc),
+        static_cast<UINT>(num), reinterpret_cast<const D3D12_GPU_VIRTUAL_ADDRESS*>(pSrc));
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)pDesc; (void)num; (void)pSrc;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyRaytracingAccelerationStructure(
+    void* self, uintptr_t dst, uintptr_t src, uintptr_t mode, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    if (dst == 0 || src == 0) {
+        list->Release();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    list->CopyRaytracingAccelerationStructure(
+        static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(dst),
+        static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(src),
+        static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)dst; (void)src; (void)mode;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState1(
+    void* self, uintptr_t pStateObject, uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    if (pStateObject == 0) {
+        list->Release();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    auto* state = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pStateObject);
+    ID3D12StateObject* host = nullptr;
+    if (state && state->lpVtbl == kXboxSimpleObjProxyVtbl.data()) {
+        host = reinterpret_cast<ID3D12StateObject*>(state->pc_obj);
+    } else {
+        host = reinterpret_cast<ID3D12StateObject*>(pStateObject);
+    }
+    list->SetPipelineState1(host);
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)pStateObject;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatchRays(
+    void* self, uintptr_t pDesc, uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
+    if (!list || !pDesc) {
+        if (list) list->Release();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    list->DispatchRays(reinterpret_cast<const D3D12_DISPATCH_RAYS_DESC*>(pDesc));
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)pDesc;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetShadingRate(
+    void* self, uintptr_t base, uintptr_t pCombiners, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList5>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    list->RSSetShadingRate(static_cast<D3D12_SHADING_RATE>(base),
+                           reinterpret_cast<const D3D12_SHADING_RATE_COMBINER*>(pCombiners));
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)base; (void)pCombiners;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetShadingRateImage(
+    void* self, uintptr_t pImage, uintptr_t, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList5>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    list->RSSetShadingRateImage(HostResourceOf(pImage));
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)pImage;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12GraphicsCommandList6::DispatchMesh. The groups are the console's own
+// three counts, and a host without mesh-shader support answers E_NOTIMPL rather
+// than issuing a dispatch the adapter cannot run.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatchMesh(
+    void* self, uintptr_t x, uintptr_t y, uintptr_t z, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList6>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    list->DispatchMesh(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)x; (void)y; (void)z;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12GraphicsCommandList7::Barrier. The enhanced barrier groups are the
+// host's own shape, so only the resources inside them are translated: a console
+// texture or buffer barrier names a proxy, and the host barrier must name the
+// resource behind it.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListEnhancedBarrier(
+    void* self, uintptr_t numGroups, uintptr_t pGroups, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    auto* list = HostListInterface<ID3D12GraphicsCommandList7>(obj ? obj->pc_list : nullptr);
+    if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    const auto* groups = reinterpret_cast<const D3D12_BARRIER_GROUP*>(pGroups);
+    if (!groups || numGroups == 0) {
+        list->Release();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    std::vector<D3D12_BARRIER_GROUP> translated(numGroups);
+    std::vector<std::vector<D3D12_TEXTURE_BARRIER>> textures(numGroups);
+    std::vector<std::vector<D3D12_BUFFER_BARRIER>> buffers(numGroups);
+    for (uintptr_t g = 0; g < numGroups; ++g) {
+        translated[g] = groups[g];
+        if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[g].pTextureBarriers) {
+            textures[g].assign(groups[g].pTextureBarriers,
+                               groups[g].pTextureBarriers + groups[g].NumBarriers);
+            for (D3D12_TEXTURE_BARRIER& barrier : textures[g]) {
+                barrier.pResource = HostResourceOf(
+                    reinterpret_cast<uintptr_t>(barrier.pResource));
+            }
+            translated[g].pTextureBarriers = textures[g].data();
+        } else if (groups[g].Type == D3D12_BARRIER_TYPE_BUFFER && groups[g].pBufferBarriers) {
+            buffers[g].assign(groups[g].pBufferBarriers,
+                              groups[g].pBufferBarriers + groups[g].NumBarriers);
+            for (D3D12_BUFFER_BARRIER& barrier : buffers[g]) {
+                barrier.pResource = HostResourceOf(
+                    reinterpret_cast<uintptr_t>(barrier.pResource));
+            }
+            translated[g].pBufferBarriers = buffers[g].data();
+        }
+    }
+    list->Barrier(static_cast<UINT>(numGroups), translated.data());
+    list->Release();
+    return 0;
+#else
+    (void)self; (void)numGroups; (void)pGroups;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// The console's GPU WaitForValue. It is the same bottom-of-pipe wait the
+// WaitOnAddress slot records, with the addition that a list carrying one is
+// marked for splitting: the queue submits the lists before it, honours the
+// wait, and only then submits this list's own commands.
+intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitForValue(
+    void* self, uintptr_t address, uintptr_t value, uintptr_t word) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (!obj) return static_cast<intptr_t>(E_INVALIDARG);
+    d3d12x::BottomOfPipeCommand command;
+    command.op = static_cast<uint32_t>(word) == kConsoleWord64 ? d3d12x::BottomOfPipeOp::Wait64
+                                                              : d3d12x::BottomOfPipeOp::Wait32;
+    command.address = address;
+    command.value = value;
+    XboxD3D12ResourceProxy* owner = nullptr;
+    uint64_t offset = 0;
+    command.address_resolves = ResolveBottomOfPipeAddress(address, &owner, &offset);
+    obj->bottom_of_pipe.push_back(command);
+    obj->splits_on_wait = true;
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CmdList::WaitForValue("
+                  << d3d12x::BottomOfPipeOpName(command.op) << ", addr=0x" << std::hex << address
+                  << ", val=0x" << value << std::dec << ", splits=1)\n";
+    }
+    return 0;
+#else
+    (void)self; (void)address; (void)value; (void)word;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
 std::array<ComVtableFn, 96> BuildCmdListVtable() {
     auto vtbl = MakeCmdListVtable(std::make_index_sequence<93>{});
     vtbl[6] = &CmdListSetName;
@@ -6565,6 +7151,13 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     // The console's list carries the host's own order a fixed distance on, so
     // CopyTiles, six slots past CopyResource, sits at 18.
     vtbl[18] = reinterpret_cast<ComVtableFn>(&CmdListCopyTiles);
+    // F28: the host-order slots the shared prefix left as stubs, 19 through 31.
+    vtbl[19] = reinterpret_cast<ComVtableFn>(&CmdListResolveSubresource);
+    vtbl[27] = reinterpret_cast<ComVtableFn>(&CmdListExecuteBundle);
+    vtbl[28] = reinterpret_cast<ComVtableFn>(&CmdListBeginQuery);
+    vtbl[29] = reinterpret_cast<ComVtableFn>(&CmdListEndQuery);
+    vtbl[30] = reinterpret_cast<ComVtableFn>(&CmdListResolveQueryData);
+    vtbl[31] = reinterpret_cast<ComVtableFn>(&CmdListSetPredication);
     vtbl[20] = &CmdListIASetPrimitiveTopology;
     vtbl[21] = &CmdListRSSetViewports;
     vtbl[22] = &CmdListRSSetScissorRects;
@@ -6594,6 +7187,12 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     vtbl[50] = reinterpret_cast<ComVtableFn>(&CmdListOMSetRenderTargets);
     vtbl[51] = reinterpret_cast<ComVtableFn>(&CmdListClearDepthStencilViewTyped);
     vtbl[52] = reinterpret_cast<ComVtableFn>(&CmdListClearRenderTargetViewTyped);
+    // F28: the clears, the discard and the render pass, in the host's order.
+    vtbl[53] = reinterpret_cast<ComVtableFn>(&CmdListClearUnorderedAccessViewUint);
+    vtbl[54] = reinterpret_cast<ComVtableFn>(&CmdListClearUnorderedAccessViewFloat);
+    vtbl[55] = reinterpret_cast<ComVtableFn>(&CmdListDiscardResource);
+    vtbl[56] = reinterpret_cast<ComVtableFn>(&CmdListBeginRenderPass);
+    vtbl[57] = reinterpret_cast<ComVtableFn>(&CmdListEndRenderPass);
     // PC slot 56 (ExecuteIndirect) sits four slots later on the console's
     // list, past SetMarker/BeginEvent/EndEvent of the PC slot 57..59 order.
     vtbl[60] = reinterpret_cast<ComVtableFn>(&CmdListExecuteIndirect);
@@ -6607,6 +7206,22 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     vtbl[84] = &CmdListOMSetSampleMaskX;
     vtbl[85] = reinterpret_cast<ComVtableFn>(&CmdListWriteValueImmediate);
     vtbl[86] = reinterpret_cast<ComVtableFn>(&CmdListWaitOnAddress);
+    // F28: the later-interface group. Slots 65 onward are free in this table,
+    // so each method keeps its host-order position offset by the two console
+    // markers the table already carries, and the last two slots Close the set.
+    vtbl[65] = reinterpret_cast<ComVtableFn>(&CmdListOMSetDepthBounds);
+    vtbl[66] = reinterpret_cast<ComVtableFn>(&CmdListResolveSubresourceRegion);
+    vtbl[71] = reinterpret_cast<ComVtableFn>(&CmdListBuildRaytracingAccelerationStructure);
+    vtbl[72] = reinterpret_cast<ComVtableFn>(
+        &CmdListEmitRaytracingAccelerationStructurePostbuildInfo);
+    vtbl[73] = reinterpret_cast<ComVtableFn>(&CmdListCopyRaytracingAccelerationStructure);
+    vtbl[74] = reinterpret_cast<ComVtableFn>(&CmdListSetPipelineState1);
+    vtbl[75] = reinterpret_cast<ComVtableFn>(&CmdListDispatchRays);
+    vtbl[76] = reinterpret_cast<ComVtableFn>(&CmdListRSSetShadingRate);
+    vtbl[77] = reinterpret_cast<ComVtableFn>(&CmdListRSSetShadingRateImage);
+    vtbl[78] = reinterpret_cast<ComVtableFn>(&CmdListDispatchMesh);
+    vtbl[79] = reinterpret_cast<ComVtableFn>(&CmdListEnhancedBarrier);
+    vtbl[87] = reinterpret_cast<ComVtableFn>(&CmdListWaitForValue);
     return vtbl;
 }
 const auto kXboxCmdListProxyVtbl = BuildCmdListVtable();
@@ -6745,6 +7360,8 @@ std::atomic<uint64_t> g_bop_write_batches{0};
 std::atomic<uint64_t> g_bop_words_written{0};
 std::atomic<uint64_t> g_bop_waits_ordered{0};
 std::atomic<uint64_t> g_bop_refusals{0};
+// F28: how many times a GPU WaitForValue split a submission at a list boundary.
+std::atomic<uint64_t> g_list_splits{0};
 
 void RecordBottomOfPipeRange(XboxD3D12ResourceProxy* owner) {
     if (!owner || !owner->pc_res) return;
@@ -7022,49 +7639,52 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->owner_tdr) obj->owner_tdr->RecordSubmit();
     auto** guest_lists = reinterpret_cast<XboxD3D12GraphicsCommandListProxy**>(ppLists);
-    // F8: what the submitted lists recorded for the bottom of the pipe. The
-    // waits are ordered on this queue before the lists run and the writes are
-    // applied after them, which is the ordering the console gives them.
-    std::vector<d3d12x::BottomOfPipeCommand> bottom_waits;
+    // F8/F28: what the submitted lists recorded for the bottom of the pipe. A
+    // wait recorded by `WaitOnAddress` is ordered on this queue before the
+    // submission; a wait recorded by the console's `WaitForValue` splits the
+    // submission instead, so the lists ahead of it run first, the wait is
+    // honoured, and only then does the waiting list's own work run. The writes
+    // are applied after every segment, which is the bottom of the pipe.
+    std::vector<d3d12x::BottomOfPipePlan> list_plans;
     std::vector<d3d12x::BottomOfPipeCommand> bottom_writes;
+    std::vector<d3d12x::BottomOfPipeCommand> unsplit_waits;
+    bool any_split = false;
     if (ExtendedSlotsEnabled()) {
+        list_plans.resize(static_cast<size_t>(num));
         for (uintptr_t i = 0; i < num; ++i) {
-            if (!guest_lists[i] || guest_lists[i]->bottom_of_pipe.empty()) continue;
-            d3d12x::BottomOfPipePlan plan;
-            {
-                std::lock_guard<std::mutex> lock(g_bop_fence_mutex);
-                plan = d3d12x::PlanBottomOfPipe(guest_lists[i]->bottom_of_pipe, g_bop_fences);
-            }
-            if (TraceEnabled()) {
-                for (const auto& note : plan.notes) {
-                    std::cerr << "[Blackwall][d3d12_xs] bottom of pipe: " << note << "\n";
+            if (!guest_lists[i]) continue;
+            if (!guest_lists[i]->bottom_of_pipe.empty()) {
+                {
+                    std::lock_guard<std::mutex> lock(g_bop_fence_mutex);
+                    list_plans[i] = d3d12x::PlanBottomOfPipe(guest_lists[i]->bottom_of_pipe,
+                                                           g_bop_fences);
                 }
+                if (TraceEnabled()) {
+                    for (const auto& note : list_plans[i].notes) {
+                        std::cerr << "[Blackwall][d3d12_xs] bottom of pipe: " << note << "\n";
+                    }
+                }
+                g_bop_refusals.fetch_add(list_plans[i].refused, std::memory_order_relaxed);
+                bottom_writes.insert(bottom_writes.end(), list_plans[i].writes.begin(),
+                                     list_plans[i].writes.end());
+                if (!list_plans[i].waits.empty()) {
+                    if (guest_lists[i]->splits_on_wait) {
+                        any_split = true;
+                    } else {
+                        unsplit_waits.insert(unsplit_waits.end(), list_plans[i].waits.begin(),
+                                             list_plans[i].waits.end());
+                    }
+                }
+                guest_lists[i]->bottom_of_pipe.clear();
             }
-            g_bop_refusals.fetch_add(plan.refused, std::memory_order_relaxed);
-            bottom_waits.insert(bottom_waits.end(), plan.waits.begin(), plan.waits.end());
-            bottom_writes.insert(bottom_writes.end(), plan.writes.begin(), plan.writes.end());
-            guest_lists[i]->bottom_of_pipe.clear();
+            guest_lists[i]->splits_on_wait = false;
         }
-        if (!bottom_waits.empty()) ApplyBottomOfPipeWaits(obj, bottom_waits);
+        if (!unsplit_waits.empty()) ApplyBottomOfPipeWaits(obj, unsplit_waits);
     }
-    std::vector<ID3D12CommandList*> pc_lists;
-    // As above: the submission's count is the title's, so the reservation is
-    // bounded and the vector grows only for the lists that are real.
-    pc_lists.reserve(std::min<size_t>(static_cast<size_t>(num), 64));
-    for (uintptr_t i = 0; i < num; ++i) {
-        if (guest_lists[i] && guest_lists[i]->pc_list) {
-            pc_lists.push_back(guest_lists[i]->pc_list);
-        }
-    }
-    if (!pc_lists.empty()) {
-        g_submit_count.fetch_add(1, std::memory_order_relaxed);
-        if (TraceEnabled()) {
-            std::cerr << "[Blackwall][d3d12_xs] Queue::ExecuteCommandLists(q=" << self
-                      << ", count=" << pc_lists.size() << ")\n";
-        }
-        // Flush dirty guest textures once per presented frame, before the first
-        // submit of the frame. Every-submit flushing rescanned every texture
-        // for every command list the title queued.
+
+    // The flushes that belong to the frame, not to a segment: they run once,
+    // before the first list of the submission is executed.
+    auto prepare_gpu_side = [&obj]() {
         const uint64_t epoch = g_frame_epoch.load(std::memory_order_relaxed);
         if (epoch == 0 || g_flushed_epoch.load(std::memory_order_relaxed) != epoch) {
             LARGE_INTEGER freq{}, start{}, end{};
@@ -7082,8 +7702,48 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         // submission are copied to the resource here, on this queue, so the
         // copies below run before the lists that read them.
         FlushBufferShadows(obj->pc_queue, obj->shadow_flush);
-        obj->pc_queue->ExecuteCommandLists(static_cast<UINT>(pc_lists.size()), pc_lists.data());
+    };
+
+    auto execute_segment = [&obj, &self](std::vector<ID3D12CommandList*>& segment) {
+        if (segment.empty()) return;
+        g_submit_count.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] Queue::ExecuteCommandLists(q=" << self
+                      << ", count=" << segment.size() << ")\n";
+        }
+        obj->pc_queue->ExecuteCommandLists(static_cast<UINT>(segment.size()), segment.data());
+        segment.clear();
+    };
+
+    std::vector<ID3D12CommandList*> pc_lists;  // the current segment
+    pc_lists.reserve(std::min<size_t>(static_cast<size_t>(num), 64));
+    bool prepared = false;
+    for (uintptr_t i = 0; i < num; ++i) {
+        XboxD3D12GraphicsCommandListProxy* guest = guest_lists[i];
+        if (!guest || !guest->pc_list) continue;
+        const bool splits_here =
+            any_split && ExtendedSlotsEnabled() &&
+            !list_plans[i].waits.empty();
+        if (splits_here) {
+            // Everything ahead of this list is submitted first, then the wait it
+            // named is honoured on this queue, then its own commands are
+            // recorded after the wait.
+            if (!prepared) {
+                prepare_gpu_side();
+                prepared = true;
+            }
+            execute_segment(pc_lists);
+            ApplyBottomOfPipeWaits(obj, list_plans[i].waits);
+            g_list_splits.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!prepared) {
+            prepare_gpu_side();
+            prepared = true;
+        }
+        pc_lists.push_back(guest->pc_list);
     }
+    execute_segment(pc_lists);
+
     if (ExtendedSlotsEnabled() && !bottom_writes.empty()) {
         ApplyBottomOfPipeWrites(obj, bottom_writes);
     }
@@ -8422,7 +9082,17 @@ std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
     vtbl[8] = reinterpret_cast<ComVtableFn>(&QueueProxyUpdateTileMappings);
     vtbl[9] = reinterpret_cast<ComVtableFn>(&QueueProxyCopyTileMappings);
     vtbl[10] = &QueueProxyExecuteCommandLists;
+    // F28: the two methods the later SDK inserted ahead of Signal move every
+    // method after them two slots on, so the shared pair and the timestamp
+    // group that used to sit at 11..18 are wired at 13..20 here.
+    vtbl[13] = &QueueProxyNoop;  // SetMarker
+    vtbl[14] = &QueueProxyNoop;  // BeginEvent
+    vtbl[15] = &QueueProxyNoop;  // EndEvent
     vtbl[16] = &QueueProxySignal;    // +0x80, observed at 0x1404f6166
+    vtbl[17] = &QueueProxyWait;
+    vtbl[18] = &QueueProxyGetTimestampFrequency;
+    vtbl[19] = &QueueProxyGetClockCalibration;
+    vtbl[20] = &QueueProxyGetDesc;
     vtbl[32] = &QueueProxyPresentX;  // +0x100, observed at 0x1404f60d3
     return vtbl;
 }
@@ -8499,6 +9169,9 @@ struct XboxD3D12DeviceProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
     uint32_t sdk_version = 0;
+    // F28: whether the console's SuspendX has closed the device. A suspended
+    // device keeps its objects and refuses the console's own present path.
+    std::atomic<bool> suspended{false};
     // Stage CORE-E3: this proxy's removal state and breadcrumb ring. A guest COM
     // device and the handle-based device over the same host device each keep
     // their own, so one device's removal is never reported as the other's.
@@ -10815,6 +11488,401 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// F28: the device COM slots past the shared prefix that commercial Gen9 titles
+// reach. Every host interface is asked for by name at the call, so a host that
+// does not expose it answers E_NOTIMPL instead of forwarding to a null pointer.
+// ---------------------------------------------------------------------------
+#if defined(_WIN32)
+template <typename T>
+T* HostDeviceInterface(ID3D12Device* device) {
+    if (!device) return nullptr;
+    T* out = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(T), reinterpret_cast<void**>(&out)))) return nullptr;
+    return out;
+}
+
+D3D12_RESOURCE_DESC ResourceDescFromDesc1(const D3D12_RESOURCE_DESC1& src) {
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = src.Dimension;
+    desc.Alignment = src.Alignment;
+    desc.Width = src.Width;
+    desc.Height = src.Height;
+    desc.DepthOrArraySize = src.DepthOrArraySize;
+    desc.MipLevels = src.MipLevels;
+    desc.Format = src.Format;
+    desc.SampleDesc = src.SampleDesc;
+    desc.Layout = src.Layout;
+    desc.Flags = src.Flags;
+    return desc;
+}
+
+// The console's flags and heap type, mapped to what the host accepts. The same
+// rules the committed-resource path applies, kept in one place so a resource
+// created through a versioned slot is the same object as one created through
+// the base slot.
+void SanitizeCommittedResourceRequest(D3D12_HEAP_PROPERTIES* heap, D3D12_HEAP_FLAGS* heap_flags,
+                                      D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES* state) {
+    if (heap->Type == D3D12_HEAP_TYPE_CUSTOM) {
+        heap->Type = (heap->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)
+                         ? D3D12_HEAP_TYPE_UPLOAD
+                         : (heap->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+                                ? D3D12_HEAP_TYPE_READBACK
+                                : D3D12_HEAP_TYPE_DEFAULT);
+        heap->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        heap->MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    }
+    desc->Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<uint32_t>(desc->Flags) & 0x3Fu);
+    if (heap->Type == D3D12_HEAP_TYPE_UPLOAD || heap->Type == D3D12_HEAP_TYPE_READBACK) {
+        desc->Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            static_cast<uint32_t>(desc->Flags) & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                                  D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+    }
+    if ((static_cast<uint32_t>(desc->Flags) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0u) {
+        desc->Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            static_cast<uint32_t>(desc->Flags) & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    }
+    *state = SanitizePcResourceState(*state, desc->Dimension);
+    if (heap->Type == D3D12_HEAP_TYPE_UPLOAD) {
+        *state = D3D12_RESOURCE_STATE_GENERIC_READ;
+    } else if (heap->Type == D3D12_HEAP_TYPE_READBACK) {
+        *state = D3D12_RESOURCE_STATE_COPY_DEST;
+    }
+    *heap_flags = static_cast<D3D12_HEAP_FLAGS>(static_cast<uint32_t>(*heap_flags) & 0x3FFFu);
+}
+
+ID3D12ProtectedResourceSession* HostProtectedSession(uintptr_t session) {
+    if (session == 0) return nullptr;
+    auto* proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(session);
+    if (proxy->lpVtbl == kXboxSimpleObjProxyVtbl.data()) {
+        return reinterpret_cast<ID3D12ProtectedResourceSession*>(proxy->pc_obj);
+    }
+    return reinterpret_cast<ID3D12ProtectedResourceSession*>(session);
+}
+#endif
+
+// ID3D12Device::GetResourceTiling. The tile count, the packed-mip description
+// and the subresource tilings are the host's answer for the resource behind the
+// proxy, because the proxy is the host resource.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceTiling(
+    void* self, uintptr_t pResource, uintptr_t pTotalTileCount, uintptr_t pPackedMipInfo,
+    uintptr_t pTileShape, uintptr_t pNumSubresourceTilings, uintptr_t firstSubresourceTilingToGet,
+    uintptr_t pSubresourceTilings, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    if (!obj || !obj->pc_device || !pResource) return static_cast<intptr_t>(E_INVALIDARG);
+    auto* res = reinterpret_cast<XboxD3D12ResourceProxy*>(pResource);
+    if (!res->pc_res) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->pc_device->GetResourceTiling(
+        res->pc_res, reinterpret_cast<UINT*>(pTotalTileCount),
+        reinterpret_cast<D3D12_PACKED_MIP_INFO*>(pPackedMipInfo),
+        reinterpret_cast<D3D12_TILE_SHAPE*>(pTileShape),
+        reinterpret_cast<UINT*>(pNumSubresourceTilings),
+        static_cast<UINT>(firstSubresourceTilingToGet),
+        reinterpret_cast<D3D12_SUBRESOURCE_TILING*>(pSubresourceTilings));
+    return 0;
+#else
+    (void)self; (void)pResource; (void)pTotalTileCount; (void)pPackedMipInfo;
+    (void)pTileShape; (void)pNumSubresourceTilings;
+    (void)firstSubresourceTilingToGet; (void)pSubresourceTilings;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12Device2::CreatePipelineState. The console hands the tagged stream the
+// API defines (Mesh, amplification and DXIL library subobjects included); the
+// host device is given the same stream and the state it builds is wrapped in the
+// same proxy the graphics and compute paths use. The stream's shader blobs are
+// forwarded as the title recorded them: lifting a stream's stages is the mesh
+// and library path's own work, not this slot's.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineState(
+    void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppPso);
+    if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    *out = nullptr;
+    auto* desc = reinterpret_cast<const D3D12_PIPELINE_STATE_STREAM_DESC*>(pDesc);
+    if (desc->pPipelineStateSubobjectStream == nullptr || desc->SizeInBytes == 0) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    auto* device2 = HostDeviceInterface<ID3D12Device2>(obj->pc_device);
+    if (!device2) return static_cast<intptr_t>(E_NOTIMPL);
+    ID3D12PipelineState* pc_pso = nullptr;
+    const IID& iid = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12PipelineState);
+    const HRESULT hr = device2->CreatePipelineState(desc, iid, reinterpret_cast<void**>(&pc_pso));
+    device2->Release();
+    if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
+    auto* proxy = new XboxD3D12SimpleObjectProxy();
+    proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
+    proxy->pc_obj = pc_pso;
+    proxy->kind = "PipelineState";
+    proxy->owner_device_handle = obj->owner_device_handle;
+    *out = proxy;
+    return 0;
+#else
+    (void)self; (void)pDesc; (void)riid; (void)ppPso;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12Device4::CreateCommittedResource1.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource1(
+    void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc, uintptr_t initialState,
+    uintptr_t pClearVal, uintptr_t pSession, uintptr_t riid, uintptr_t ppvRes) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppvRes);
+    if (!obj || !obj->pc_device || !pHeapProps || !pDesc || !out) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *out = nullptr;
+    auto* device4 = HostDeviceInterface<ID3D12Device4>(obj->pc_device);
+    if (!device4) return static_cast<intptr_t>(E_NOTIMPL);
+    D3D12_HEAP_PROPERTIES heap = *reinterpret_cast<const D3D12_HEAP_PROPERTIES*>(pHeapProps);
+    D3D12_HEAP_FLAGS flags = static_cast<D3D12_HEAP_FLAGS>(static_cast<uint32_t>(heapFlags));
+    const D3D12_RESOURCE_DESC title_desc = *reinterpret_cast<const D3D12_RESOURCE_DESC*>(pDesc);
+    D3D12_RESOURCE_DESC desc = title_desc;
+    D3D12_RESOURCE_STATES state = static_cast<D3D12_RESOURCE_STATES>(static_cast<uint32_t>(initialState));
+    SanitizeCommittedResourceRequest(&heap, &flags, &desc, &state);
+    ID3D12Resource* pc_res = nullptr;
+    const IID& iid = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12Resource);
+    const HRESULT hr = device4->CreateCommittedResource1(
+        &heap, flags, &desc, state, reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
+        HostProtectedSession(pSession), iid, reinterpret_cast<void**>(&pc_res));
+    device4->Release();
+    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    *out = BuildResourceProxy(obj, pc_res, desc, title_desc.Format, heap.Type, state, false,
+                              static_cast<uint32_t>(title_desc.Flags));
+    return 0;
+#else
+    (void)self; (void)pHeapProps; (void)heapFlags; (void)pDesc; (void)initialState; (void)pClearVal;
+    (void)pSession; (void)riid; (void)ppvRes;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12Device8::CreateCommittedResource2. The description is a DESC1, whose
+// extra fields (the sampler feedback mip region and the layout) the host takes
+// as they are.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource2(
+    void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc, uintptr_t initialState,
+    uintptr_t pClearVal, uintptr_t pSession, uintptr_t riid, uintptr_t ppvRes) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppvRes);
+    if (!obj || !obj->pc_device || !pHeapProps || !pDesc || !out) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *out = nullptr;
+    auto* device8 = HostDeviceInterface<ID3D12Device8>(obj->pc_device);
+    if (!device8) return static_cast<intptr_t>(E_NOTIMPL);
+    D3D12_HEAP_PROPERTIES heap = *reinterpret_cast<const D3D12_HEAP_PROPERTIES*>(pHeapProps);
+    D3D12_HEAP_FLAGS flags = static_cast<D3D12_HEAP_FLAGS>(static_cast<uint32_t>(heapFlags));
+    D3D12_RESOURCE_DESC1 title_desc = *reinterpret_cast<const D3D12_RESOURCE_DESC1*>(pDesc);
+    const DXGI_FORMAT title_format = title_desc.Format;
+    D3D12_RESOURCE_DESC desc = ResourceDescFromDesc1(title_desc);
+    D3D12_RESOURCE_STATES state = static_cast<D3D12_RESOURCE_STATES>(static_cast<uint32_t>(initialState));
+    SanitizeCommittedResourceRequest(&heap, &flags, &desc, &state);
+    title_desc.Flags = desc.Flags;
+    ID3D12Resource* pc_res = nullptr;
+    const IID& iid = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12Resource);
+    const HRESULT hr = device8->CreateCommittedResource2(
+        &heap, flags, &title_desc, state, reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
+        HostProtectedSession(pSession), iid, reinterpret_cast<void**>(&pc_res));
+    device8->Release();
+    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    *out = BuildResourceProxy(obj, pc_res, desc, title_format, heap.Type, state, false,
+                              static_cast<uint32_t>(desc.Flags));
+    return 0;
+#else
+    (void)self; (void)pHeapProps; (void)heapFlags; (void)pDesc; (void)initialState; (void)pClearVal;
+    (void)pSession; (void)riid; (void)ppvRes;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12Device8::CreatePlacedResource1 and ID3D12Device10::CreatePlacedResource2.
+// The heap is a console heap proxy, and the placement uses the same sanitised
+// description the base slot builds.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource1(
+    void* self, uintptr_t pHeap, uintptr_t heapOffset, uintptr_t pDesc, uintptr_t initialState,
+    uintptr_t pClearVal, uintptr_t riid, uintptr_t ppvRes) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppvRes);
+    auto* heap = reinterpret_cast<XboxD3D12HeapProxy*>(pHeap);
+    if (!obj || !obj->pc_device || !heap || !heap->pc_heap || !pDesc || !out) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *out = nullptr;
+    auto* device8 = HostDeviceInterface<ID3D12Device8>(obj->pc_device);
+    if (!device8) return static_cast<intptr_t>(E_NOTIMPL);
+    const D3D12_RESOURCE_DESC1 title_desc = *reinterpret_cast<const D3D12_RESOURCE_DESC1*>(pDesc);
+    D3D12_RESOURCE_DESC desc = ResourceDescFromDesc1(title_desc);
+    const DXGI_FORMAT title_format = title_desc.Format;
+    D3D12_RESOURCE_STATES state = static_cast<D3D12_RESOURCE_STATES>(static_cast<uint32_t>(initialState));
+    D3D12_HEAP_PROPERTIES heap_props = heap->desc.Properties;
+    D3D12_HEAP_FLAGS heap_flags = heap->desc.Flags;
+    SanitizeCommittedResourceRequest(&heap_props, &heap_flags, &desc, &state);
+    ID3D12Resource* pc_res = nullptr;
+    const IID& iid = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12Resource);
+    const HRESULT hr = device8->CreatePlacedResource1(
+        heap->pc_heap, static_cast<UINT64>(heapOffset), &title_desc, state,
+        reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal), iid,
+        reinterpret_cast<void**>(&pc_res));
+    device8->Release();
+    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    *out = BuildResourceProxy(obj, pc_res, desc, title_format, heap_props.Type, state, false,
+                              static_cast<uint32_t>(desc.Flags));
+    return 0;
+#else
+    (void)self; (void)pHeap; (void)heapOffset; (void)pDesc; (void)initialState; (void)pClearVal;
+    (void)riid; (void)ppvRes;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource2(
+    void* self, uintptr_t pHeap, uintptr_t heapOffset, uintptr_t pDesc, uintptr_t layout,
+    uintptr_t pClearVal, uintptr_t numCastableFormats, uintptr_t pCastableFormats,
+    uintptr_t riid, uintptr_t ppvRes) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppvRes);
+    auto* heap = reinterpret_cast<XboxD3D12HeapProxy*>(pHeap);
+    if (!obj || !obj->pc_device || !heap || !heap->pc_heap || !pDesc || !out) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *out = nullptr;
+    auto* device10 = HostDeviceInterface<ID3D12Device10>(obj->pc_device);
+    if (!device10) return static_cast<intptr_t>(E_NOTIMPL);
+    const D3D12_RESOURCE_DESC1 title_desc = *reinterpret_cast<const D3D12_RESOURCE_DESC1*>(pDesc);
+    D3D12_RESOURCE_DESC desc = ResourceDescFromDesc1(title_desc);
+    const DXGI_FORMAT title_format = title_desc.Format;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_HEAP_PROPERTIES heap_props = heap->desc.Properties;
+    D3D12_HEAP_FLAGS heap_flags = heap->desc.Flags;
+    SanitizeCommittedResourceRequest(&heap_props, &heap_flags, &desc, &state);
+    ID3D12Resource* pc_res = nullptr;
+    const IID& iid = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12Resource);
+    const HRESULT hr = device10->CreatePlacedResource2(
+        heap->pc_heap, static_cast<UINT64>(heapOffset), &title_desc,
+        static_cast<D3D12_BARRIER_LAYOUT>(layout),
+        reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
+        static_cast<UINT32>(numCastableFormats),
+        reinterpret_cast<const DXGI_FORMAT*>(pCastableFormats), iid,
+        reinterpret_cast<void**>(&pc_res));
+    device10->Release();
+    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    *out = BuildResourceProxy(obj, pc_res, desc, title_format, heap_props.Type, state, false,
+                              static_cast<uint32_t>(desc.Flags));
+    return 0;
+#else
+    (void)self; (void)pHeap; (void)heapOffset; (void)pDesc; (void)layout; (void)pClearVal;
+    (void)numCastableFormats; (void)pCastableFormats; (void)riid; (void)ppvRes;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12Device8::GetResourceAllocationInfo2. The struct is returned by value,
+// so the hidden return pointer is the first argument the host passes and `self`
+// is the second, exactly as a member function's own ABI arranges it.
+D3D12_RESOURCE_ALLOCATION_INFO BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo2(
+    void* self, uintptr_t visibleMask, uintptr_t numResourceDescs, uintptr_t pResourceDescs,
+    uintptr_t pResourceAllocationInfo1) {
+    D3D12_RESOURCE_ALLOCATION_INFO info{};
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto* device8 = HostDeviceInterface<ID3D12Device8>(obj ? obj->pc_device : nullptr);
+    if (device8) {
+        info = device8->GetResourceAllocationInfo2(
+            static_cast<UINT>(visibleMask), static_cast<UINT>(numResourceDescs),
+            reinterpret_cast<const D3D12_RESOURCE_DESC1*>(pResourceDescs),
+            reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO1*>(pResourceAllocationInfo1));
+        device8->Release();
+    }
+#else
+    (void)self; (void)visibleMask; (void)numResourceDescs; (void)pResourceDescs;
+    (void)pResourceAllocationInfo1;
+#endif
+    return info;
+}
+
+// ID3D12Device5::CreateStateObject.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateStateObject(
+    void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppvState) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppvState);
+    if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    *out = nullptr;
+    auto* device5 = HostDeviceInterface<ID3D12Device5>(obj->pc_device);
+    if (!device5) return static_cast<intptr_t>(E_NOTIMPL);
+    ID3D12StateObject* state = nullptr;
+    const IID& iid = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12StateObject);
+    const HRESULT hr = device5->CreateStateObject(
+        reinterpret_cast<const D3D12_STATE_OBJECT_DESC*>(pDesc), iid,
+        reinterpret_cast<void**>(&state));
+    device5->Release();
+    if (FAILED(hr) || !state) return static_cast<intptr_t>(hr);
+    auto* proxy = new XboxD3D12SimpleObjectProxy();
+    proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
+    proxy->pc_obj = state;
+    proxy->kind = "StateObject";
+    *out = proxy;
+    return 0;
+#else
+    (void)self; (void)pDesc; (void)riid; (void)ppvState;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetRaytracingAccelerationStructurePrebuildInfo(
+    void* self, uintptr_t pInputs, uintptr_t pInfo, uintptr_t) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    if (!obj || !obj->pc_device || !pInputs || !pInfo) return static_cast<intptr_t>(E_INVALIDARG);
+    auto* device5 = HostDeviceInterface<ID3D12Device5>(obj->pc_device);
+    if (!device5) return static_cast<intptr_t>(E_NOTIMPL);
+    device5->GetRaytracingAccelerationStructurePrebuildInfo(
+        reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS*>(pInputs),
+        reinterpret_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO*>(pInfo));
+    device5->Release();
+    return 0;
+#else
+    (void)self; (void)pInputs; (void)pInfo;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// The console's device SuspendX/ResumeX. Suspending a device holds the frame
+// schedule shut - a present while suspended is refused, which is what the
+// exported entry points already do - and resuming opens it again.
+intptr_t BLACKWALL_GDK_CALLBACK ProxySuspendX(
+    void* self, uintptr_t flags, uintptr_t, uintptr_t) {
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    if (!obj) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->suspended.store(true, std::memory_order_relaxed);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::SuspendX(flags=0x" << std::hex << flags
+                  << std::dec << ") -> S_OK\n";
+    }
+    return 0;
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyResumeX(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    if (!obj) return static_cast<intptr_t>(E_INVALIDARG);
+    obj->suspended.store(false, std::memory_order_relaxed);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::ResumeX() -> S_OK\n";
+    }
+    return 0;
+}
+
 std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     auto vtbl = MakeProxyVtable(std::make_index_sequence<125>{});
     vtbl[6] = &ProxySetName;                                                           // +0x30
@@ -10853,6 +11921,8 @@ std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     vtbl[43] = &ProxyGetAdapterLuid;                                                   // +0x158
     vtbl[44] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineLibrary);             // +0x160
     vtbl[45] = &ProxySetResidencyPriority;                                             // +0x168
+    vtbl[42] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceTiling);                 // +0x150
+    vtbl[47] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineState);               // +0x178
     vtbl[48] = &ProxyCreateCommandQueueX;                                              // +0x180
     vtbl[68] = &ProxySlot68XboxInfo;                                                   // +0x220
     vtbl[69] = &ProxySlot69XboxSetting;                                                // +0x228
@@ -10866,6 +11936,18 @@ std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     vtbl[81] = reinterpret_cast<ComVtableFn>(&ProxyCreateDerivedPipelineState);
     vtbl[82] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineStateX);
     vtbl[83] = reinterpret_cast<ComVtableFn>(&ProxyAllocateUploadMemory);
+    // F28: the versioned D3D12 slots a commercial title reaches. Those whose
+    // host-order position is already taken by a console extension (68 and 69)
+    // move to the free positions after 69, which is why the group is 70..72.
+    vtbl[53] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource1);
+    vtbl[61] = reinterpret_cast<ComVtableFn>(&ProxyCreateStateObject);
+    vtbl[62] = reinterpret_cast<ComVtableFn>(&ProxyGetRaytracingAccelerationStructurePrebuildInfo);
+    vtbl[67] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceAllocationInfo2);
+    vtbl[70] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource2);
+    vtbl[71] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource1);
+    vtbl[72] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource2);
+    vtbl[84] = reinterpret_cast<ComVtableFn>(&ProxySuspendX);
+    vtbl[85] = reinterpret_cast<ComVtableFn>(&ProxyResumeX);
     return vtbl;
 }
 

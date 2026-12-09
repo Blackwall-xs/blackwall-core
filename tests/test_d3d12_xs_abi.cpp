@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
@@ -48,6 +49,487 @@ SCARLETT_BVH_TRIANGLE MakeTri(float z, float r, float g, float b) {
 }
 
 }  // namespace
+
+#if defined(_WIN32)
+namespace {
+
+// The guest COM vtable slots this file drives. They are the positions the shim
+// installs (see BuildXboxDeviceProxyVtable and BuildCmdListVtable); a slot the
+// host has no method for answers E_NOTIMPL, so a case that expects any other
+// answer is also the check that the slot was really wired.
+template <typename... Args>
+intptr_t CallSlot(void* object, int slot, Args... args) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    using Fn = intptr_t (*)(void*, Args...);
+    return reinterpret_cast<Fn>(vtable[slot])(object, args...);
+}
+
+constexpr int kRelease = 2;
+
+constexpr int kDevCreateCommandQueue = 8;
+constexpr int kDevCreateCommandAllocator = 9;
+constexpr int kDevCreateCommandList = 12;
+constexpr int kDevCreateDescriptorHeap = 14;
+constexpr int kDevCreateRenderTargetView = 20;
+constexpr int kDevCreateHeap = 28;
+constexpr int kDevCreateQueryHeap = 39;
+constexpr int kDevCreateCommittedResource = 27;
+constexpr int kDevCreateFence = 36;
+constexpr int kDevGetResourceTiling = 42;
+constexpr int kDevCreatePipelineState = 47;
+constexpr int kDevCreateCommittedResource1 = 53;
+constexpr int kDevCreateStateObject = 61;
+constexpr int kDevGetRaytracingPrebuildInfo = 62;
+constexpr int kDevGetResourceAllocationInfo2 = 67;
+constexpr int kDevCreateCommittedResource2 = 70;
+constexpr int kDevCreatePlacedResource1 = 71;
+constexpr int kDevCreatePlacedResource2 = 72;
+constexpr int kDevSuspendX = 84;
+constexpr int kDevResumeX = 85;
+
+constexpr int kResGetHeapProperties = 14;
+constexpr int kResWriteToSubresource = 12;
+constexpr int kResReadFromSubresource = 13;
+
+constexpr int kListResolveSubresource = 19;
+constexpr int kListExecuteBundle = 27;
+constexpr int kListBeginQuery = 28;
+constexpr int kListEndQuery = 29;
+constexpr int kListResolveQueryData = 30;
+constexpr int kListSetPredication = 31;
+constexpr int kListClearUavUint = 53;
+constexpr int kListClearUavFloat = 54;
+constexpr int kListDiscardResource = 55;
+constexpr int kListBeginRenderPass = 56;
+constexpr int kListEndRenderPass = 57;
+constexpr int kListOMSetDepthBounds = 65;
+constexpr int kListResolveSubresourceRegion = 66;
+constexpr int kListBuildRaytracingAs = 71;
+constexpr int kListEmitPostbuildInfo = 72;
+constexpr int kListCopyRaytracingAs = 73;
+constexpr int kListSetPipelineState1 = 74;
+constexpr int kListDispatchRays = 75;
+constexpr int kListRSSetShadingRate = 76;
+constexpr int kListRSSetShadingRateImage = 77;
+constexpr int kListDispatchMesh = 78;
+constexpr int kListEnhancedBarrier = 79;
+constexpr int kListWaitForValue = 87;
+constexpr int kListClose = 9;
+
+constexpr int kQueueExecuteCommandLists = 10;
+constexpr int kQueueSignal = 14;
+constexpr int kQueueWait = 15;
+constexpr int kQueueGetTimestampFrequency = 16;
+constexpr int kQueueGetClockCalibration = 17;
+constexpr int kQueueGetDesc = 18;
+// The later SDK inserts two methods ahead of Signal, so each method after them
+// sits two slots further on.
+constexpr int kQueueV4Signal = 16;
+constexpr int kQueueV4Wait = 17;
+constexpr int kQueueV4GetTimestampFrequency = 18;
+constexpr int kQueueV4GetClockCalibration = 19;
+constexpr int kQueueV4GetDesc = 20;
+constexpr int kListV4DispatchMesh = 80;
+
+constexpr intptr_t kNotImplemented = static_cast<intptr_t>(0x80004001u);
+
+#define ASSERT_OK(expr)                                                             do {                                                                                const intptr_t _hr = (expr);                                                    SX_CHECK_EQ(_hr, intptr_t{0});                                              } while (0)
+
+int CreateParityDevice(uint32_t version, void** out_device) {
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = version;
+    params.PreferWarp = 1;
+    const IID iid = __uuidof(ID3D12Device);
+    return D3D12XboxCreateDevice(nullptr, &params, &iid, out_device);
+}
+
+void ReleaseGuest(void* object) {
+    if (object) CallSlot(object, kRelease);
+}
+
+D3D12_RESOURCE_DESC BufferDesc(uint64_t bytes, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = flags;
+    return desc;
+}
+
+void* CreateCommittedBuffer(void* device, D3D12_HEAP_TYPE heap, uint64_t bytes,
+                            D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = heap;
+    const D3D12_RESOURCE_DESC desc = BufferDesc(bytes);
+    void* resource = nullptr;
+    const intptr_t hr = CallSlot(device, kDevCreateCommittedResource, &props, uintptr_t{0}, &desc,
+                                 static_cast<uintptr_t>(state), static_cast<void*>(nullptr),
+                                 static_cast<void*>(nullptr), &resource);
+    if (hr != 0) {
+        std::cerr << "[test_d3d12_xs_abi] FAILED: CreateCommittedResource -> 0x"
+                  << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+        return nullptr;
+    }
+    return resource;
+}
+
+int RunComVtableParity() {
+    // The console's own COM proxies are only handed to a run that says it is a
+    // title; this section is the run that says so.
+    const char* previous = std::getenv("BLACKWALL_REAL_TITLE");
+    const std::string saved = previous ? previous : "";
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
+
+    void* device = nullptr;
+    ASSERT_OK((CreateParityDevice(0x20001u, &device)));
+    SX_CHECK(device != nullptr);
+
+    // A wired slot answers something other than E_NOTIMPL. The null-argument
+    // cases are the cheapest way to name the slot without a valid object of
+    // every kind the method takes.
+    SX_CHECK(CallSlot(device, kDevCreatePipelineState, static_cast<void*>(nullptr),
+                      static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
+    SX_CHECK(CallSlot(device, kDevCreateStateObject, static_cast<void*>(nullptr),
+                      static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
+    SX_CHECK(CallSlot(device, kDevGetRaytracingPrebuildInfo, static_cast<void*>(nullptr),
+                      static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
+
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    void* queue = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandQueue, &queue_desc,
+                                          static_cast<void*>(nullptr), &queue)));
+    void* allocator = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandAllocator,
+                                          uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                                          static_cast<void*>(nullptr), &allocator)));
+    void* list = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandList, uintptr_t{0},
+                                          uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, allocator,
+                                          static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                                          &list)));
+    void* bundle_allocator = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandAllocator,
+                                          uintptr_t{D3D12_COMMAND_LIST_TYPE_BUNDLE},
+                                          static_cast<void*>(nullptr), &bundle_allocator)));
+    void* bundle = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandList, uintptr_t{0},
+                                          uintptr_t{D3D12_COMMAND_LIST_TYPE_BUNDLE},
+                                          bundle_allocator, static_cast<void*>(nullptr),
+                                          static_cast<void*>(nullptr), &bundle)));
+    void* fence = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                                          static_cast<void*>(nullptr), &fence)));
+    D3D12_QUERY_HEAP_DESC query_heap_desc{};
+    query_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    query_heap_desc.Count = 2;
+    void* query_heap = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateQueryHeap, &query_heap_desc,
+                                          static_cast<void*>(nullptr), &query_heap)));
+
+    void* buffer = CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT, 4096,
+                                         D3D12_RESOURCE_STATE_COMMON);
+
+    // The resource slots the console reaches past the shared prefix.
+    D3D12_HEAP_PROPERTIES heap_props{};
+    D3D12_HEAP_FLAGS heap_flags = D3D12_HEAP_FLAG_NONE;
+    ASSERT_OK((CallSlot(buffer, kResGetHeapProperties, &heap_props, &heap_flags,
+                                          uintptr_t{0})));
+    SX_CHECK_EQ(heap_props.Type, D3D12_HEAP_TYPE_DEFAULT);
+
+    // A DEFAULT-heap buffer has no CPU-side subresource write, so the host
+    // refuses it: the point is that the call reaches the host at all rather
+    // than the E_NOTIMPL stub.
+    SX_CHECK(CallSlot(buffer, kResWriteToSubresource, uintptr_t{0}, static_cast<void*>(nullptr),
+                      static_cast<void*>(nullptr), uintptr_t{0}, uintptr_t{0}) != kNotImplemented);
+    SX_CHECK(CallSlot(buffer, kResReadFromSubresource, static_cast<void*>(nullptr), uintptr_t{0},
+                      uintptr_t{0}, uintptr_t{0}, static_cast<void*>(nullptr)) != kNotImplemented);
+
+    // GetResourceTiling on a buffer reports the buffer's own tile count.
+    UINT total_tiles = 0;
+    D3D12_PACKED_MIP_INFO packed{};
+    D3D12_TILE_SHAPE shape{};
+    UINT num_tilings = 0;
+    ASSERT_OK((CallSlot(device, kDevGetResourceTiling, buffer, &total_tiles,
+                                          &packed, &shape, &num_tilings, uintptr_t{0},
+                                          static_cast<void*>(nullptr), uintptr_t{0})));
+
+    // The versioned committed-resource slots create the same proxy a title then
+    // releases like any other resource.
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    const D3D12_RESOURCE_DESC desc1 = BufferDesc(2048);
+    void* versioned = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommittedResource1, &props, uintptr_t{0},
+                                          &desc1, uintptr_t{D3D12_RESOURCE_STATE_COMMON},
+                                          static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                                          static_cast<void*>(nullptr), &versioned)));
+    SX_CHECK(versioned != nullptr);
+
+    D3D12_RESOURCE_DESC1 desc2{};
+    desc2.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc2.Width = 2048;
+    desc2.Height = 1;
+    desc2.DepthOrArraySize = 1;
+    desc2.MipLevels = 1;
+    desc2.Format = DXGI_FORMAT_UNKNOWN;
+    desc2.SampleDesc.Count = 1;
+    desc2.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_RESOURCE_ALLOCATION_INFO1 info1{};
+    using AllocationInfo2Fn = D3D12_RESOURCE_ALLOCATION_INFO (*)(void*, UINT, UINT,
+                                                               const D3D12_RESOURCE_DESC1*,
+                                                               D3D12_RESOURCE_ALLOCATION_INFO1*);
+    void** device_vtable = *reinterpret_cast<void***>(device);
+    auto allocation_info2 = reinterpret_cast<AllocationInfo2Fn>(
+        device_vtable[kDevGetResourceAllocationInfo2]);
+    UINT num_descs1 = 1;
+    const D3D12_RESOURCE_ALLOCATION_INFO alloc2 = allocation_info2(device, 0, num_descs1, &desc2,
+                                                                  &info1);
+    SX_CHECK(alloc2.SizeInBytes > 0);
+
+    void* versioned2 = nullptr;
+    const intptr_t committed2 = CallSlot(device, kDevCreateCommittedResource2, &props, uintptr_t{0},
+                                         &desc2, uintptr_t{D3D12_RESOURCE_STATE_COMMON},
+                                         static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                                         static_cast<void*>(nullptr), &versioned2);
+    SX_CHECK(committed2 == 0 || committed2 == kNotImplemented);
+
+    // A placed resource needs a heap of its own.
+    D3D12_HEAP_DESC heap_desc{};
+    heap_desc.SizeInBytes = 65536;
+    heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap_desc.Alignment = 65536;
+    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    void* heap = nullptr;
+    const intptr_t heap_hr = CallSlot(device, kDevCreateHeap, &heap_desc,
+                                      static_cast<void*>(nullptr), &heap);
+    if (heap_hr == 0 && heap != nullptr) {
+        void* placed = nullptr;
+        const intptr_t placed_hr = CallSlot(device, kDevCreatePlacedResource1, heap, uintptr_t{0},
+                                            &desc2, uintptr_t{D3D12_RESOURCE_STATE_COMMON},
+                                            static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                                            &placed);
+        SX_CHECK(placed_hr == 0 || placed_hr == kNotImplemented);
+        if (placed != nullptr) ReleaseGuest(placed);
+        ReleaseGuest(heap);
+    }
+
+    // The device's SuspendX/ResumeX pair.
+    ASSERT_OK((CallSlot(device, kDevSuspendX, uintptr_t{0}, uintptr_t{0},
+                                          uintptr_t{0})));
+    ASSERT_OK((CallSlot(device, kDevResumeX, uintptr_t{0}, uintptr_t{0},
+                                          uintptr_t{0})));
+
+    // A render target for the render-pass case: a render pass is the host's
+    // own, so the pass needs one real target and one real view.
+    D3D12_RESOURCE_DESC target_desc{};
+    target_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    target_desc.Width = 16;
+    target_desc.Height = 16;
+    target_desc.DepthOrArraySize = 1;
+    target_desc.MipLevels = 1;
+    target_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    target_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    target_desc.SampleDesc.Count = 1;
+    D3D12_HEAP_PROPERTIES target_heap{};
+    target_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    void* target = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommittedResource, &target_heap, uintptr_t{0},
+                        &target_desc, uintptr_t{D3D12_RESOURCE_STATE_RENDER_TARGET},
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &target)));
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc{};
+    rtv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtv_heap_desc.NumDescriptors = 1;
+    void* rtv_heap = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateDescriptorHeap, &rtv_heap_desc,
+                        static_cast<void*>(nullptr), &rtv_heap)));
+    const uintptr_t rtv = static_cast<uintptr_t>(CallSlot(rtv_heap, 9));
+    ASSERT_OK((CallSlot(device, kDevCreateRenderTargetView, target, static_cast<void*>(nullptr),
+                        rtv)));
+
+    // The command-list slots a title records before the close. Only the paths
+    // the whole adapter supports live here; the feature-dependent ones are on
+    // the probe list below, because a call a device does not support marks the
+    // list and would make the close fail for the wrong reason.
+    ASSERT_OK((CallSlot(list, kListSetPredication, static_cast<void*>(nullptr),
+                        uintptr_t{0}, uintptr_t{0})));
+    using DepthBoundsFn = intptr_t (*)(void*, float, float, uintptr_t);
+    auto depth_bounds = reinterpret_cast<DepthBoundsFn>(
+        reinterpret_cast<void**>(*reinterpret_cast<void***>(list))[kListOMSetDepthBounds]);
+    ASSERT_OK((depth_bounds(list, 0.0f, 1.0f, uintptr_t{0})));
+
+    D3D12_RENDER_PASS_RENDER_TARGET_DESC rt_pass{};
+    rt_pass.cpuDescriptor.ptr = static_cast<SIZE_T>(rtv);
+    rt_pass.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
+    rt_pass.BeginningAccess.Clear.ClearValue.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rt_pass.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+    ASSERT_OK((CallSlot(list, kListBeginRenderPass, uintptr_t{1}, &rt_pass,
+                        static_cast<void*>(nullptr), uintptr_t{0})));
+    ASSERT_OK((CallSlot(list, kListEndRenderPass, uintptr_t{0}, uintptr_t{0}, uintptr_t{0})));
+
+    ASSERT_OK((CallSlot(list, kListBeginQuery, query_heap,
+                        uintptr_t{D3D12_QUERY_TYPE_OCCLUSION}, uintptr_t{0}, uintptr_t{0})));
+    ASSERT_OK((CallSlot(list, kListEndQuery, query_heap,
+                        uintptr_t{D3D12_QUERY_TYPE_OCCLUSION}, uintptr_t{0}, uintptr_t{0})));
+    void* query_readback = CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK, 256,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST);
+    ASSERT_OK((CallSlot(list, kListResolveQueryData, query_heap,
+                        uintptr_t{D3D12_QUERY_TYPE_OCCLUSION}, uintptr_t{0}, uintptr_t{2},
+                        query_readback, uintptr_t{0})));
+
+    ASSERT_OK((CallSlot(bundle, kListClose)));
+    ASSERT_OK((CallSlot(list, kListExecuteBundle, bundle, uintptr_t{0}, uintptr_t{0})));
+
+    // DiscardResource is a hint the host may ignore; it must not be a stub.
+    ASSERT_OK((CallSlot(list, kListDiscardResource, target, static_cast<void*>(nullptr),
+                        uintptr_t{0})));
+
+    // The console's GPU WaitForValue is recorded on the list and its split is
+    // honoured by the queue; recording it must succeed.
+    ASSERT_OK((CallSlot(list, kListWaitForValue, uintptr_t{0}, uintptr_t{0}, uintptr_t{0})));
+
+    ASSERT_OK((CallSlot(list, kListClose)));
+    void* lists[] = {list};
+    ASSERT_OK((CallSlot(queue, kQueueExecuteCommandLists, uintptr_t{1}, lists,
+                                          uintptr_t{0})));
+    ASSERT_OK((CallSlot(queue, kQueueSignal, fence, uintptr_t{1}, uintptr_t{0})));
+    UINT64 frequency = 0;
+    UINT64 gpu_clock = 0;
+    UINT64 cpu_clock = 0;
+    // A software adapter may answer no timestamp at all; what matters is that
+    // the slot reaches the host's queue rather than the E_NOTIMPL stub.
+    SX_CHECK(CallSlot(queue, kQueueGetTimestampFrequency, &frequency, uintptr_t{0},
+                      uintptr_t{0}) != kNotImplemented);
+    // The calibration pair is the host's own answer; a software adapter may
+    // report no calibration, so the slot is driven and its answer accepted.
+    (void)CallSlot(queue, kQueueGetClockCalibration, &gpu_clock, &cpu_clock, uintptr_t{0});
+
+    // The feature-dependent slots are asked of the adapter, not assumed: a host
+    // without mesh shaders, shading-rate or enhanced barriers records an error
+    // on the list, so they are driven on a probe list that is released without
+    // a close and the main submission above keeps its clean state.
+    void* probe_allocator = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandAllocator,
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, static_cast<void*>(nullptr),
+                        &probe_allocator)));
+    void* probe_list = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandList, uintptr_t{0},
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, probe_allocator,
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &probe_list)));
+    SX_CHECK(CallSlot(probe_list, kListResolveSubresourceRegion, static_cast<void*>(nullptr),
+                      uintptr_t{0}, uintptr_t{0}, uintptr_t{0}, static_cast<void*>(nullptr),
+                      uintptr_t{0}, static_cast<void*>(nullptr), uintptr_t{0},
+                      uintptr_t{D3D12_RESOLVE_MODE_DECOMPRESS}) != kNotImplemented);
+    SX_CHECK(CallSlot(probe_list, kListBuildRaytracingAs, static_cast<void*>(nullptr), uintptr_t{0},
+                      static_cast<void*>(nullptr)) != kNotImplemented);
+    SX_CHECK(CallSlot(probe_list, kListDispatchRays, static_cast<void*>(nullptr), uintptr_t{0},
+                      uintptr_t{0}) != kNotImplemented);
+    SX_CHECK(CallSlot(probe_list, kListClearUavUint, uintptr_t{0}, uintptr_t{0}, buffer,
+                      static_cast<void*>(nullptr), uintptr_t{0},
+                      static_cast<void*>(nullptr)) != kNotImplemented);
+    SX_CHECK(CallSlot(probe_list, kListClearUavFloat, uintptr_t{0}, uintptr_t{0}, buffer,
+                      static_cast<void*>(nullptr), uintptr_t{0},
+                      static_cast<void*>(nullptr)) != kNotImplemented);
+    SX_CHECK(CallSlot(probe_list, kListCopyRaytracingAs, uintptr_t{0}, uintptr_t{0}, uintptr_t{0},
+                      uintptr_t{0}) != kNotImplemented);
+    SX_CHECK(CallSlot(probe_list, kListEmitPostbuildInfo, static_cast<void*>(nullptr), uintptr_t{0},
+                      static_cast<void*>(nullptr)) != kNotImplemented);
+    SX_CHECK(CallSlot(probe_list, kListSetPipelineState1, static_cast<void*>(nullptr), uintptr_t{0},
+                      uintptr_t{0}) != kNotImplemented);
+    const intptr_t mesh_hr = CallSlot(probe_list, kListDispatchMesh, uintptr_t{1}, uintptr_t{1},
+                                      uintptr_t{1}, uintptr_t{0});
+    SX_CHECK(mesh_hr == 0 || mesh_hr == kNotImplemented);
+    const intptr_t shading_hr = CallSlot(probe_list, kListRSSetShadingRate,
+                                         uintptr_t{D3D12_SHADING_RATE_1X1},
+                                         static_cast<void*>(nullptr), uintptr_t{0});
+    SX_CHECK(shading_hr == 0 || shading_hr == kNotImplemented);
+    SX_CHECK(CallSlot(probe_list, kListRSSetShadingRateImage, static_cast<void*>(nullptr),
+                      uintptr_t{0}, uintptr_t{0}) != kNotImplemented);
+    D3D12_BUFFER_BARRIER buffer_barrier{};
+    buffer_barrier.pResource = static_cast<ID3D12Resource*>(buffer);
+    buffer_barrier.SyncBefore = D3D12_BARRIER_SYNC_ALL;
+    buffer_barrier.SyncAfter = D3D12_BARRIER_SYNC_ALL;
+    buffer_barrier.AccessBefore = D3D12_BARRIER_ACCESS_COMMON;
+    buffer_barrier.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
+    D3D12_BARRIER_GROUP barrier_group{};
+    barrier_group.Type = D3D12_BARRIER_TYPE_BUFFER;
+    barrier_group.NumBarriers = 1;
+    barrier_group.pBufferBarriers = &buffer_barrier;
+    const intptr_t barrier_hr = CallSlot(probe_list, kListEnhancedBarrier, uintptr_t{1},
+                                         &barrier_group, uintptr_t{0});
+    SX_CHECK(barrier_hr == 0 || barrier_hr == kNotImplemented);
+    ReleaseGuest(probe_list);
+    ReleaseGuest(probe_allocator);
+
+    // ---------------------------------------------------------------------
+    // The later SDK's queue: two extra methods ahead of Signal shift the
+    // shared pair and the timestamp group two slots on. The V4 table must
+    // answer them, and its command list must answer DispatchMesh at its own
+    // shifted position.
+    // ---------------------------------------------------------------------
+    void* device_v4 = nullptr;
+    ASSERT_OK((CreateParityDevice(0x20004u, &device_v4)));
+    D3D12_COMMAND_QUEUE_DESC queue_desc_v4{};
+    queue_desc_v4.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    void* queue_v4 = nullptr;
+    ASSERT_OK((CallSlot(device_v4, kDevCreateCommandQueue, &queue_desc_v4,
+                        static_cast<void*>(nullptr), &queue_v4)));
+    void* fence_v4 = nullptr;
+    ASSERT_OK((CallSlot(device_v4, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                        static_cast<void*>(nullptr), &fence_v4)));
+    void* allocator_v4 = nullptr;
+    ASSERT_OK((CallSlot(device_v4, kDevCreateCommandAllocator,
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, static_cast<void*>(nullptr),
+                        &allocator_v4)));
+    void* list_v4 = nullptr;
+    ASSERT_OK((CallSlot(device_v4, kDevCreateCommandList, uintptr_t{0},
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, allocator_v4,
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &list_v4)));
+    UINT64 frequency_v4 = 0;
+    SX_CHECK(CallSlot(queue_v4, kQueueV4GetTimestampFrequency, &frequency_v4, uintptr_t{0},
+                      uintptr_t{0}) != kNotImplemented);
+    UINT64 gpu_clock_v4 = 0;
+    UINT64 cpu_clock_v4 = 0;
+    (void)CallSlot(queue_v4, kQueueV4GetClockCalibration, &gpu_clock_v4, &cpu_clock_v4,
+                   uintptr_t{0});
+    D3D12_COMMAND_QUEUE_DESC desc_out{};
+    CallSlot(queue_v4, kQueueV4GetDesc, &desc_out, uintptr_t{0}, uintptr_t{0});
+    SX_CHECK_EQ(desc_out.Type, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    ASSERT_OK((CallSlot(queue_v4, kQueueV4Wait, fence_v4, uintptr_t{0}, uintptr_t{0})));
+    ASSERT_OK((CallSlot(queue_v4, kQueueV4Signal, fence_v4, uintptr_t{1}, uintptr_t{0})));
+    const intptr_t mesh_v4 = CallSlot(list_v4, kListV4DispatchMesh, uintptr_t{1}, uintptr_t{1},
+                                      uintptr_t{1}, uintptr_t{0});
+    SX_CHECK(mesh_v4 == 0 || mesh_v4 == kNotImplemented);
+    ReleaseGuest(list_v4);
+    ReleaseGuest(allocator_v4);
+    ReleaseGuest(fence_v4);
+    ReleaseGuest(queue_v4);
+    ReleaseGuest(device_v4);
+
+    ReleaseGuest(rtv_heap);
+    ReleaseGuest(target);
+    ReleaseGuest(query_readback);
+    ReleaseGuest(buffer);
+    ReleaseGuest(query_heap);
+    ReleaseGuest(fence);
+    ReleaseGuest(bundle);
+    ReleaseGuest(bundle_allocator);
+    ReleaseGuest(list);
+    ReleaseGuest(allocator);
+    ReleaseGuest(queue);
+    ReleaseGuest(device);
+
+    _putenv_s("BLACKWALL_REAL_TITLE", saved.c_str());
+    return 0;
+}
+
+}  // namespace
+#endif  // _WIN32
 
 int main() {
     // 1. Direct PC D3D12 creation via D3D12XboxCreateDevice + root signature serialization
@@ -310,6 +792,10 @@ int main() {
 
         SX_CHECK(D3D12XboxClampIndirectArguments(0u, 16u, 1u, nullptr, sizes, 1u) != 0);
     }
+
+#if defined(_WIN32)
+    if (RunComVtableParity() != 0) return 1;
+#endif
 
     std::cout << "[PASS] test_d3d12_xs_abi (adapter=" << rt_caps.AdapterName
               << ", hw_dxr_tier=" << rt_caps.HardwareRaytracingTier
