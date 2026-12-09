@@ -20,12 +20,13 @@
 #include <vector>
 
 #include "blackwall/loader/xvd_container.h"
-#include "blackwall/io/bcpack.h"
+#include "blackwall/io/dstorage_codec.h"
 #include "blackwall/io/streaming_pagefault.h"
 
 namespace {
 
-// The BCPack decoder of the console's DirectStorage hardware.
+// The console's lossless codecs (BCPack, GDeflate, zlib) and the shim's own
+// packet codec, shared with the guest COM objects in `dstorage_guest.cpp`.
 namespace bwio = blackwall::io;
 
 constexpr int32_t kS_OK = 0;
@@ -37,467 +38,11 @@ constexpr int32_t kE_OUTOFMEMORY = static_cast<int32_t>(0x8007000Eu);
 constexpr int32_t kE_DSTORAGE_FILE_NOT_FOUND = static_cast<int32_t>(0x80070002u);
 constexpr int32_t kE_DSTORAGE_BUFFER_TOO_SMALL = static_cast<int32_t>(0x8007007Au);
 
-// Simple lossless packet-RLE codec framed with 'SXCR' magic so both GDeflate-compat
-// and LZ_RLE requests round-trip deterministically in headless tests.
-// Packet format:
-//   [0..3]  magic 'SXCR'
-//   [4..7]  uncompressed_size (u32 LE)
-//   stream of control bytes:
-//     if (ctrl & 0x80): repeat next byte ((ctrl & 0x7F) + 3) times
-//     else:             copy (ctrl + 1) literal bytes
-constexpr uint8_t kCodecMagic[4] = {'S', 'X', 'C', 'R'};
-constexpr uint8_t kGDeflateId = 0x04u;
-constexpr uint8_t kGDeflateMagic = 0xFBu;
-constexpr uint32_t kGDeflateTileSize = 65536u;
-constexpr uint32_t kGDeflateNumStreams = 32u;
-
 uint32_t ReadU32Le(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) |
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
-}
-
-// The BCPack format of a BC number, and the size of its blocks.
-bool BcPackFormatOf(uint8_t bc, bwio::BcPackFormat* out_format, uint32_t* out_block_bytes) {
-    switch (bc) {
-        case 1:
-            *out_format = bwio::BcPackFormat::kBc1;
-            *out_block_bytes = 8u;
-            return true;
-        case 3:
-            *out_format = bwio::BcPackFormat::kBc3;
-            *out_block_bytes = 16u;
-            return true;
-        case 4:
-            *out_format = bwio::BcPackFormat::kBc4;
-            *out_block_bytes = 8u;
-            return true;
-        case 5:
-            *out_format = bwio::BcPackFormat::kBc5;
-            *out_block_bytes = 16u;
-            return true;
-        case 6:
-            *out_format = bwio::BcPackFormat::kBc6;
-            *out_block_bytes = 16u;
-            return true;
-        case 7:
-            *out_format = bwio::BcPackFormat::kBc7;
-            *out_block_bytes = 16u;
-            return true;
-        default:
-            return false;
-    }
-}
-
-struct GDeflateBitReader {
-    const uint8_t* base = nullptr;
-    size_t byte_len = 0;
-    size_t word_cursor = 0;  // Next 32-bit word index across the 32-lane interleaved stream.
-
-    struct Lane {
-        uint64_t bits = 0;
-        int count = 0;
-    };
-    Lane lanes[kGDeflateNumStreams]{};
-
-    bool Init(const uint8_t* data, size_t len) {
-        if (!data || len < kGDeflateNumStreams * 4u) return false;
-        base = data;
-        byte_len = len;
-        word_cursor = 0;
-        for (uint32_t i = 0; i < kGDeflateNumStreams; ++i) {
-            lanes[i].bits = ReadU32Le(base + word_cursor * 4u);
-            lanes[i].count = 32;
-            ++word_cursor;
-        }
-        return true;
-    }
-
-    bool Ensure(uint32_t lane, int needed) {
-        Lane& l = lanes[lane];
-        if (l.count >= needed) return true;
-        if ((word_cursor + 1u) * 4u > byte_len) return false;
-        const uint64_t w = ReadU32Le(base + word_cursor * 4u);
-        ++word_cursor;
-        l.bits |= (w << l.count);
-        l.count += 32;
-        return l.count >= needed;
-    }
-
-    bool ReadBits(uint32_t lane, int n, uint32_t& out) {
-        if (n == 0) {
-            out = 0;
-            return true;
-        }
-        if (!Ensure(lane, n)) return false;
-        Lane& l = lanes[lane];
-        out = static_cast<uint32_t>(l.bits & ((1ull << n) - 1ull));
-        l.bits >>= n;
-        l.count -= n;
-        return true;
-    }
-
-    void AlignByte(uint32_t lane) {
-        const int drop = lanes[lane].count & 7;
-        lanes[lane].bits >>= drop;
-        lanes[lane].count -= drop;
-    }
-};
-
-struct HuffTable {
-    static constexpr int kMaxBits = 15;
-    int counts[kMaxBits + 1]{};
-    int symbols[288]{};
-    int num_symbols = 0;
-
-    bool Build(const int* lengths, int n) {
-        std::memset(counts, 0, sizeof(counts));
-        for (int i = 0; i < n; ++i) {
-            if (lengths[i] < 0 || lengths[i] > kMaxBits) return false;
-            ++counts[lengths[i]];
-        }
-        if (counts[0] == n) return true;
-
-        int left = 1;
-        for (int len = 1; len <= kMaxBits; ++len) {
-            left <<= 1;
-            left -= counts[len];
-            if (left < 0) return false;
-        }
-
-        int offs[kMaxBits + 1]{};
-        for (int len = 1; len < kMaxBits; ++len) {
-            offs[len + 1] = offs[len] + counts[len];
-        }
-        for (int sym = 0; sym < n; ++sym) {
-            if (lengths[sym] != 0) {
-                symbols[offs[lengths[sym]]++] = sym;
-            }
-        }
-        num_symbols = n;
-        return true;
-    }
-
-    bool Decode(GDeflateBitReader& br, uint32_t lane, int& out_sym) const {
-        int code = 0;
-        int first = 0;
-        int index = 0;
-        for (int len = 1; len <= kMaxBits; ++len) {
-            uint32_t bit = 0;
-            if (!br.ReadBits(lane, 1, bit)) return false;
-            code |= static_cast<int>(bit);
-            const int count = counts[len];
-            if (code - count < first) {
-                out_sym = symbols[index + (code - first)];
-                return true;
-            }
-            index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
-        }
-        return false;
-    }
-};
-
-void BuildFixedTables(HuffTable& litlen, HuffTable& dist) {
-    int ll[288]{};
-    for (int i = 0; i <= 143; ++i) ll[i] = 8;
-    for (int i = 144; i <= 255; ++i) ll[i] = 9;
-    for (int i = 256; i <= 279; ++i) ll[i] = 7;
-    for (int i = 280; i <= 287; ++i) ll[i] = 8;
-    litlen.Build(ll, 288);
-
-    int dl[32]{};
-    for (int i = 0; i < 32; ++i) dl[i] = 5;
-    dist.Build(dl, 32);
-}
-
-bool DecodeDynamicTables(GDeflateBitReader& br, uint32_t lane, HuffTable& litlen, HuffTable& dist) {
-    constexpr int kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-    uint32_t hlit = 0, hdist = 0, hclen = 0;
-    if (!br.ReadBits(lane, 5, hlit) || !br.ReadBits(lane, 5, hdist) || !br.ReadBits(lane, 4, hclen)) {
-        return false;
-    }
-    const int nlit = static_cast<int>(hlit) + 257;
-    const int ndist = static_cast<int>(hdist) + 1;
-    const int nclen = static_cast<int>(hclen) + 4;
-    if (nlit > 286 || ndist > 30) return false;
-
-    int cl_lens[19]{};
-    for (int i = 0; i < nclen; ++i) {
-        uint32_t v = 0;
-        if (!br.ReadBits(lane, 3, v)) return false;
-        cl_lens[kOrder[i]] = static_cast<int>(v);
-    }
-    HuffTable cl_table;
-    if (!cl_table.Build(cl_lens, 19)) return false;
-
-    int all_lens[286 + 30]{};
-    int idx = 0;
-    while (idx < nlit + ndist) {
-        int sym = 0;
-        if (!cl_table.Decode(br, lane, sym)) return false;
-        if (sym < 16) {
-            all_lens[idx++] = sym;
-        } else {
-            int rep_val = 0;
-            int rep_cnt = 0;
-            uint32_t extra = 0;
-            if (sym == 16) {
-                if (idx == 0 || !br.ReadBits(lane, 2, extra)) return false;
-                rep_val = all_lens[idx - 1];
-                rep_cnt = 3 + static_cast<int>(extra);
-            } else if (sym == 17) {
-                if (!br.ReadBits(lane, 3, extra)) return false;
-                rep_cnt = 3 + static_cast<int>(extra);
-            } else {
-                if (!br.ReadBits(lane, 7, extra)) return false;
-                rep_cnt = 11 + static_cast<int>(extra);
-            }
-            if (idx + rep_cnt > nlit + ndist) return false;
-            for (int r = 0; r < rep_cnt; ++r) all_lens[idx++] = rep_val;
-        }
-    }
-    return litlen.Build(all_lens, nlit) && dist.Build(all_lens + nlit, ndist);
-}
-
-bool DecodeGDeflateTile(const uint8_t* tile_data, size_t tile_len, uint8_t* out, size_t expected_out) {
-    GDeflateBitReader br;
-    if (!br.Init(tile_data, tile_len)) return false;
-
-    static const uint16_t kLenBase[29] = {
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-    static const uint8_t kLenExtra[29] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-    static const uint16_t kDistBase[30] = {
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-    static const uint8_t kDistExtra[30] = {
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
-
-    size_t out_pos = 0;
-    bool bfinal = false;
-    uint32_t lane = 0;
-    HuffTable fixed_ll, fixed_dist;
-    BuildFixedTables(fixed_ll, fixed_dist);
-
-    while (!bfinal) {
-        uint32_t fin = 0, btype = 0;
-        if (!br.ReadBits(0, 1, fin) || !br.ReadBits(0, 2, btype)) return false;
-        bfinal = (fin != 0);
-
-        if (btype == 0) {
-            br.AlignByte(0);
-            uint32_t len_lo = 0, len_hi = 0, nlen_lo = 0, nlen_hi = 0;
-            if (!br.ReadBits(0, 8, len_lo) || !br.ReadBits(0, 8, len_hi) ||
-                !br.ReadBits(0, 8, nlen_lo) || !br.ReadBits(0, 8, nlen_hi)) {
-                return false;
-            }
-            const uint32_t len = len_lo | (len_hi << 8);
-            const uint32_t nlen = nlen_lo | (nlen_hi << 8);
-            if ((len ^ 0xFFFFu) != nlen || out_pos + len > expected_out) return false;
-            for (uint32_t i = 0; i < len; ++i) {
-                uint32_t b = 0;
-                if (!br.ReadBits(0, 8, b)) return false;
-                out[out_pos++] = static_cast<uint8_t>(b);
-            }
-            continue;
-        }
-
-        HuffTable dyn_ll, dyn_dist;
-        const HuffTable* ll = &fixed_ll;
-        const HuffTable* dl = &fixed_dist;
-        if (btype == 2) {
-            if (!DecodeDynamicTables(br, 0, dyn_ll, dyn_dist)) return false;
-            ll = &dyn_ll;
-            dl = &dyn_dist;
-        } else if (btype != 1) {
-            return false;
-        }
-
-        for (;;) {
-            int sym = 0;
-            if (!ll->Decode(br, lane, sym)) return false;
-            if (sym < 256) {
-                if (out_pos >= expected_out) return false;
-                out[out_pos++] = static_cast<uint8_t>(sym);
-            } else if (sym == 256) {
-                lane = (lane + 1u) % kGDeflateNumStreams;
-                break;
-            } else {
-                const int lidx = sym - 257;
-                if (lidx < 0 || lidx >= 29) return false;
-                uint32_t extra = 0;
-                if (!br.ReadBits(lane, kLenExtra[lidx], extra)) return false;
-                const uint32_t match_len = kLenBase[lidx] + extra;
-
-                int dsym = 0;
-                if (!dl->Decode(br, lane, dsym) || dsym < 0 || dsym >= 30) return false;
-                uint32_t dextra = 0;
-                if (!br.ReadBits(lane, kDistExtra[dsym], dextra)) return false;
-                const uint32_t match_dist = kDistBase[dsym] + dextra;
-                if (match_dist == 0 || match_dist > out_pos || out_pos + match_len > expected_out) return false;
-
-                for (uint32_t k = 0; k < match_len; ++k) {
-                    out[out_pos] = out[out_pos - match_dist];
-                    ++out_pos;
-                }
-            }
-            lane = (lane + 1u) % kGDeflateNumStreams;
-        }
-    }
-    return out_pos == expected_out;
-}
-
-int32_t DecompressGDeflate(
-    const uint8_t* src,
-    uint32_t src_size,
-    uint8_t* dst,
-    uint32_t dst_cap,
-    uint32_t* out_size) {
-    if (!src || src_size < 8 || !out_size) return kE_INVALIDARG;
-    if (src[0] != kGDeflateId || src[1] != kGDeflateMagic) return kE_FAIL;
-
-    const uint16_t num_tiles = static_cast<uint16_t>(src[2]) | (static_cast<uint16_t>(src[3]) << 8);
-    const uint32_t flags = ReadU32Le(src + 4);
-    const uint32_t tile_size_idx = flags & 0x3u;
-    if (tile_size_idx != 0) return kE_NOTIMPL;
-    const uint32_t last_tile_raw = (flags >> 2) & 0x3FFFFu;
-    const uint32_t last_tile_size = (last_tile_raw == 0) ? kGDeflateTileSize : last_tile_raw;
-
-    if (num_tiles == 0) {
-        *out_size = 0;
-        return kS_OK;
-    }
-
-    const uint64_t expected_u64 =
-        static_cast<uint64_t>(num_tiles - 1u) * kGDeflateTileSize + last_tile_size;
-    if (expected_u64 > 0xFFFFFFFFu) return kE_FAIL;
-    const uint32_t expected = static_cast<uint32_t>(expected_u64);
-    *out_size = expected;
-    if (!dst || dst_cap < expected) {
-        return kE_DSTORAGE_BUFFER_TOO_SMALL;
-    }
-
-    const size_t table_end = 8u + static_cast<size_t>(num_tiles) * 4u;
-    if (src_size < table_end) return kE_FAIL;
-
-    uint32_t prev_end = 0;
-    for (uint16_t t = 0; t < num_tiles; ++t) {
-        const uint32_t tile_end = ReadU32Le(src + 8u + static_cast<size_t>(t) * 4u);
-        if (tile_end < prev_end || table_end + tile_end > src_size) return kE_FAIL;
-        const size_t tile_out = (t + 1u == num_tiles) ? last_tile_size : kGDeflateTileSize;
-        if (!DecodeGDeflateTile(src + table_end + prev_end, tile_end - prev_end,
-                                dst + static_cast<size_t>(t) * kGDeflateTileSize, tile_out)) {
-            return kE_FAIL;
-        }
-        prev_end = tile_end;
-    }
-    return kS_OK;
-}
-
-int32_t CompressLzRle(
-    const uint8_t* src,
-    uint32_t src_size,
-    uint8_t* dst,
-    uint32_t dst_cap,
-    uint32_t* out_size) {
-    if (!out_size) return kE_INVALIDARG;
-    if (src_size > 0 && !src) return kE_INVALIDARG;
-
-    std::vector<uint8_t> tmp;
-    tmp.reserve(src_size + 16);
-    tmp.insert(tmp.end(), kCodecMagic, kCodecMagic + 4);
-    tmp.push_back(static_cast<uint8_t>(src_size & 0xFFu));
-    tmp.push_back(static_cast<uint8_t>((src_size >> 8) & 0xFFu));
-    tmp.push_back(static_cast<uint8_t>((src_size >> 16) & 0xFFu));
-    tmp.push_back(static_cast<uint8_t>((src_size >> 24) & 0xFFu));
-
-    uint32_t i = 0;
-    while (i < src_size) {
-        // Check for run of >= 3 identical bytes
-        uint32_t run = 1;
-        while (i + run < src_size && src[i + run] == src[i] && run < 130) {
-            ++run;
-        }
-        if (run >= 3) {
-            tmp.push_back(static_cast<uint8_t>(0x80u | (run - 3u)));
-            tmp.push_back(src[i]);
-            i += run;
-            continue;
-        }
-
-        // Accumulate literals until a run of >= 3 or 128 literals
-        uint32_t lit_start = i;
-        while (i < src_size && (i - lit_start) < 128) {
-            if (i + 2 < src_size && src[i] == src[i + 1] && src[i] == src[i + 2]) {
-                break;
-            }
-            ++i;
-        }
-        uint32_t lit_len = i - lit_start;
-        tmp.push_back(static_cast<uint8_t>(lit_len - 1u));
-        tmp.insert(tmp.end(), src + lit_start, src + lit_start + lit_len);
-    }
-
-    *out_size = static_cast<uint32_t>(tmp.size());
-    if (!dst || dst_cap < tmp.size()) {
-        return kE_DSTORAGE_BUFFER_TOO_SMALL;
-    }
-    std::memcpy(dst, tmp.data(), tmp.size());
-    return kS_OK;
-}
-
-int32_t DecompressLzRle(
-    const uint8_t* src,
-    uint32_t src_size,
-    uint8_t* dst,
-    uint32_t dst_cap,
-    uint32_t* out_size) {
-    if (!src || src_size < 8 || !out_size) return kE_INVALIDARG;
-    if (std::memcmp(src, kCodecMagic, 4) != 0) {
-        return kE_FAIL;
-    }
-    const uint32_t expected =
-        static_cast<uint32_t>(src[4]) |
-        (static_cast<uint32_t>(src[5]) << 8) |
-        (static_cast<uint32_t>(src[6]) << 16) |
-        (static_cast<uint32_t>(src[7]) << 24);
-    if (!dst || dst_cap < expected) {
-        *out_size = expected;
-        return kE_DSTORAGE_BUFFER_TOO_SMALL;
-    }
-
-    uint32_t in_pos = 8;
-    uint32_t out_pos = 0;
-    while (in_pos < src_size && out_pos < expected) {
-        const uint8_t ctrl = src[in_pos++];
-        if (ctrl & 0x80u) {
-            if (in_pos >= src_size) return kE_FAIL;
-            const uint32_t run = static_cast<uint32_t>(ctrl & 0x7Fu) + 3u;
-            const uint8_t val = src[in_pos++];
-            if (out_pos + run > expected) return kE_FAIL;
-            std::memset(dst + out_pos, val, run);
-            out_pos += run;
-        } else {
-            const uint32_t lit = static_cast<uint32_t>(ctrl) + 1u;
-            if (in_pos + lit > src_size || out_pos + lit > expected) return kE_FAIL;
-            std::memcpy(dst + out_pos, src + in_pos, lit);
-            in_pos += lit;
-            out_pos += lit;
-        }
-    }
-
-    if (out_pos != expected) {
-        return kE_FAIL;
-    }
-    *out_size = out_pos;
-    return kS_OK;
 }
 
 struct FileObject {
@@ -1186,11 +731,11 @@ int32_t DStorageCompressBuffer(
                     static_cast<const uint8_t*>(src)[static_cast<size_t>(b) * block_size + lane];
             }
         }
-        std::vector<uint8_t> inner(src_size * 2u + 64u);
-        uint32_t inner_sz = 0;
-        const int32_t rc = CompressLzRle(
-            transposed.data(), src_size, inner.data(), static_cast<uint32_t>(inner.size()), &inner_sz);
-        if (rc != kS_OK) return rc;
+        std::vector<uint8_t> inner;
+        const blackwall::Status packed =
+            bwio::DsEncodePacketRle(transposed.data(), src_size, inner);
+        if (!packed.ok()) return kE_FAIL;
+        const uint32_t inner_sz = static_cast<uint32_t>(inner.size());
         const uint32_t total = 12u + inner_sz;
         *out_compressed_size = total;
         if (!dst || dst_capacity < total) return kE_DSTORAGE_BUFFER_TOO_SMALL;
@@ -1205,12 +750,15 @@ int32_t DStorageCompressBuffer(
     }
     if (format == DSTORAGE_COMPRESSION_FORMAT_LZ_RLE ||
         format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
-        return CompressLzRle(
-            static_cast<const uint8_t*>(src),
-            src_size,
-            static_cast<uint8_t*>(dst),
-            dst_capacity,
-            out_compressed_size);
+        if (!out_compressed_size) return kE_INVALIDARG;
+        std::vector<uint8_t> packed;
+        const blackwall::Status status =
+            bwio::DsEncodePacketRle(static_cast<const uint8_t*>(src), src_size, packed);
+        if (!status.ok()) return kE_INVALIDARG;
+        *out_compressed_size = static_cast<uint32_t>(packed.size());
+        if (!dst || dst_capacity < packed.size()) return kE_DSTORAGE_BUFFER_TOO_SMALL;
+        std::memcpy(dst, packed.data(), packed.size());
+        return kS_OK;
     }
     return kE_NOTIMPL;
 }
@@ -1232,60 +780,33 @@ int32_t DStorageDecompressBuffer(
     if (format == DSTORAGE_COMPRESSION_FORMAT_BCPACK) {
         const auto* bytes = static_cast<const uint8_t*>(src);
         if (!bytes || src_size < 12u || !out_decompressed_size) return kE_INVALIDARG;
-        if (bytes[0] != 'B' || bytes[1] != 'C' || bytes[2] != 'P' || bytes[3] != 'K') {
-            return kE_FAIL;
-        }
-        const uint32_t block_size = static_cast<uint32_t>(bytes[4]) | (static_cast<uint32_t>(bytes[5]) << 8);
+        // The 'BCPK' container states the uncompressed size, so a destination
+        // too small for it answers with the size it needed.
         const uint32_t expected = ReadU32Le(bytes + 8);
-        if (block_size == 0 || (expected % block_size) != 0) return kE_FAIL;
         *out_decompressed_size = expected;
         if (!dst || dst_capacity < expected) return kE_DSTORAGE_BUFFER_TOO_SMALL;
-        // Byte 6 says what the payload is: 0 is the shim's own transposed
-        // stream, 1 a BCPack stream of the format in byte 7.
-        if (bytes[6] == 1u) {
-            bwio::BcPackFormat bc_format = bwio::BcPackFormat::kBc1;
-            uint32_t bc_block_bytes = 0;
-            if (!BcPackFormatOf(bytes[7], &bc_format, &bc_block_bytes)) return kE_FAIL;
-            if (bc_block_bytes != block_size) return kE_FAIL;
-            bwio::BcPackHeader header;
-            header.format = bc_format;
-            header.block_count = expected / block_size;
-            std::vector<uint8_t> blocks;
-            const blackwall::Status status =
-                bwio::DecodeBcPack(bytes + 12, src_size - 12u, header, blocks);
-            if (!status.ok() || blocks.size() != expected) return kE_FAIL;
-            std::memcpy(dst, blocks.data(), expected);
-            return kS_OK;
-        }
-        std::vector<uint8_t> transposed(expected);
-        uint32_t inner_out = 0;
-        const int32_t rc = DecompressLzRle(
-            bytes + 12, src_size - 12u, transposed.data(), expected, &inner_out);
-        if (rc != kS_OK || inner_out != expected) return kE_FAIL;
-        auto* out = static_cast<uint8_t*>(dst);
-        const uint32_t num_blocks = expected / block_size;
-        for (uint32_t b = 0; b < num_blocks; ++b) {
-            for (uint32_t lane = 0; lane < block_size; ++lane) {
-                out[static_cast<size_t>(b) * block_size + lane] =
-                    transposed[static_cast<size_t>(lane) * num_blocks + b];
-            }
-        }
+        std::vector<uint8_t> blocks;
+        const blackwall::Status status =
+            bwio::DsDecodeBcPackSource(bytes[7], bytes, src_size, dst_capacity, blocks);
+        if (!status.ok()) return kE_FAIL;
+        if (!blocks.empty()) std::memcpy(dst, blocks.data(), blocks.size());
         return kS_OK;
     }
-    if (format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
+    if (format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE ||
+        format == DSTORAGE_COMPRESSION_FORMAT_LZ_RLE) {
+        if (!out_decompressed_size) return kE_INVALIDARG;
         const auto* bytes = static_cast<const uint8_t*>(src);
-        if (bytes && src_size >= 2 && bytes[0] == kGDeflateId && bytes[1] == kGDeflateMagic) {
-            return DecompressGDeflate(bytes, src_size, static_cast<uint8_t*>(dst), dst_capacity, out_decompressed_size);
-        }
-        return DecompressLzRle(bytes, src_size, static_cast<uint8_t*>(dst), dst_capacity, out_decompressed_size);
-    }
-    if (format == DSTORAGE_COMPRESSION_FORMAT_LZ_RLE) {
-        return DecompressLzRle(
-            static_cast<const uint8_t*>(src),
-            src_size,
-            static_cast<uint8_t*>(dst),
-            dst_capacity,
-            out_decompressed_size);
+        const bwio::DsCompression kind = format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE
+                                             ? bwio::DsCompression::kGDeflate
+                                             : bwio::DsCompression::kLzRle;
+        std::vector<uint8_t> decoded;
+        const blackwall::Status status =
+            bwio::DsDecodeSource(kind, 0, bytes, src_size, dst_capacity, decoded);
+        if (!status.ok()) return kE_FAIL;
+        *out_decompressed_size = static_cast<uint32_t>(decoded.size());
+        if (!dst || dst_capacity < decoded.size()) return kE_DSTORAGE_BUFFER_TOO_SMALL;
+        if (!decoded.empty()) std::memcpy(dst, decoded.data(), decoded.size());
+        return kS_OK;
     }
     return kE_NOTIMPL;
 }
@@ -1298,16 +819,11 @@ int32_t DStorageDecompressBcPack(
     uint32_t dst_capacity,
     uint32_t* out_decompressed_size) {
     if (!src || !out_decompressed_size) return kE_INVALIDARG;
-    bwio::BcPackFormat format = bwio::BcPackFormat::kBc1;
-    uint32_t block_bytes = 0;
-    if (!BcPackFormatOf(bc_format, &format, &block_bytes)) return kE_INVALIDARG;
-    if (dst_capacity % block_bytes != 0u) return kE_INVALIDARG;
-    bwio::BcPackHeader header;
-    header.format = format;
-    header.block_count = dst_capacity / block_bytes;
+    uint32_t block_count = 0;
+    if (!bwio::DsBcPackBlockCount(bc_format, dst_capacity, &block_count)) return kE_INVALIDARG;
     std::vector<uint8_t> blocks;
-    const blackwall::Status status = bwio::DecodeBcPack(
-        static_cast<const uint8_t*>(src), src_size, header, blocks);
+    const blackwall::Status status =
+        bwio::DsDecodeBcPack(bc_format, static_cast<const uint8_t*>(src), src_size, block_count, blocks);
     if (!status.ok()) return kE_FAIL;
     if (blocks.size() > dst_capacity) return kE_DSTORAGE_BUFFER_TOO_SMALL;
     if (!blocks.empty()) std::memcpy(dst, blocks.data(), blocks.size());
