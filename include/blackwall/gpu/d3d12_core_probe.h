@@ -53,8 +53,17 @@ struct D3D12CoreCapabilities {
     uint32_t wave_lane_min = 0;
     uint32_t wave_lane_max = 0;
 
+    // D3D12_OPTIONS22::CreateByteOffsetViewsSupported (Agility SDK), which says
+    // whether the device creates a buffer SRV whose range is stated in bytes
+    // (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`). It is false on a runtime whose
+    // D3D12_FEATURE stops before D3D12_OPTIONS22, which is every inbox runtime so
+    // far, and on a driver the check refuses; `byte_offset_views_probed` says
+    // which of the two a run saw.
+    bool create_byte_offset_views_supported = false;
+    bool byte_offset_views_probed = false;
+
     // Whether a device answered the questions above. A probe of the module
-    // alone leaves this false and the four capability fields zero.
+    // alone leaves this false and the capability fields zero.
     bool device_queried = false;
 };
 

@@ -589,6 +589,43 @@ typedef struct D3D12XBOX_SPILL_ARENA_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetSpillArenaStats(
     D3D12XBOX_SPILL_ARENA_STATS* out_stats);
 
+// Issue #144 (stage F27): what a mirrored COM descriptor heap did. A console
+// heap larger than the host's view limit is made at the limit and its console
+// slots are placed in that pool by `DescriptorMirror`; these are the counters that
+// say the placement happened, so a run can tell a heap served through the mirror
+// from one the host made whole. A heap that was not mirrored answers
+// `Mirrored = 0` and zero everywhere else.
+typedef struct D3D12XBOX_DESCRIPTOR_MIRROR_STATS {
+    // 1 when the heap is served through a mirror, 0 when the host heap is the
+    // console heap.
+    uint32_t Mirrored;
+    // The slots the title asked for and the host slots the mirror has, which is
+    // smaller when the heap is pooled.
+    uint32_t ConsoleSlots;
+    uint32_t HostSlots;
+    // Writes answered with a host slot, and the writes that reached the dirty
+    // bitset.
+    uint64_t Writes;
+    uint64_t Marks;
+    // Host slots taken back from another console slot to make room, pool
+    // exhaustion and the clears a caller owed for a recycled slot.
+    uint64_t Evictions;
+    uint64_t PoolExhaustions;
+    uint64_t Clears;
+    // Root tables made resident as one run, and the ones the pool refused.
+    uint64_t WindowsPinned;
+    uint64_t WindowsRefused;
+    // The highest number of host slots in use at once, and the number in use now.
+    uint64_t PeakHostSlots;
+    uint64_t HostSlotsInUse;
+} D3D12XBOX_DESCRIPTOR_MIRROR_STATS;
+
+// The counters of the mirrored COM descriptor heap `guest_heap` is, or -1 when
+// the object is not a mirrored COM heap of this shim.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
+    void* guest_heap,
+    D3D12XBOX_DESCRIPTOR_MIRROR_STATS* out_stats);
+
 // ---------------------------------------------------------------------------
 // Stage CORE-E3: D3D12.X vtable slot telemetry, TDR diagnostics and the
 // software command-breadcrumb ring
