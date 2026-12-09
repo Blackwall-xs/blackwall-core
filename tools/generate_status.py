@@ -779,9 +779,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             notes=(
                 f"{xs2_stages}: {TIER3_OPCODE_FIGURE_LONG} + DXBC+XDAT (#139) & FSSM (#140) landed; "
                 "stages F25 (#142: irreducible CFG, bounded s_setpc_b64, s_wqm/discard, Wave64->32 retry, pixel heap-index "
-                "scalarization) and F26 (#143: the inline RayQuery traversal loop, the lib_6_6 DXR library stage with its "
-                "export kinds and its RDAT export record) landed; missing: the payload/attribute signature of a hit or "
-                "miss export and its per-export RDAT resource record"
+                "scalarization), F26 (#143: the inline RayQuery traversal loop, the lib_6_6 DXR library stage with its "
+                "export kinds and its RDAT export record) and F41 (#171: the quad SAD family, the 2/pi reduction, the "
+                "wave-mode and register-file scalars, the cube-map helpers and the 64-bit and _src2 group-shared "
+                "forms) landed; missing: the payload/attribute signature of a hit or miss export and its per-export "
+                "RDAT resource record"
             ),
         ),
         Subsystem(
