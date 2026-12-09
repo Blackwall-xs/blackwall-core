@@ -9,68 +9,118 @@
 namespace blackwall::gpu::xg {
 namespace {
 
-constexpr uint32_t kMode4KbS = XG_SWIZZLE_MODE_4KB_S;
-constexpr uint32_t kMode256BS = 1;
 constexpr uint32_t kBlockBytes = 4096;
 constexpr uint32_t kMaxMips = 15;
+// A buffer has no block pattern of its own, so it is only ever aligned.
+constexpr uint64_t kBufferAlignmentBytes = 65536;
 
-// Source of each offset bit inside a 4 KB block: 'x'/'y' and the coordinate bit.
-struct BitSource {
-    char axis;
+// One address bit of a swizzle block. The console's block patterns are sets of
+// bit equations: address bit `i` of a block carries the coordinate bit this
+// entry names, and no other bit of the block carries it, so the byte offset of an
+// element is the sum of the bits whose coordinate bit is set.
+struct Term {
+    uint8_t axis;  // kAxisX / kAxisY, or kAxisNone
     uint8_t bit;
 };
-struct BlockEquation {
-    uint32_t bytes_per_element;
-    BitSource bits[12];
+constexpr uint8_t kAxisNone = 0xFF;
+constexpr uint8_t kAxisX = 0;
+constexpr uint8_t kAxisY = 1;
+constexpr Term kNone{kAxisNone, 0};
+constexpr Term xb(uint8_t bit) { return Term{kAxisX, bit}; }
+constexpr Term yb(uint8_t bit) { return Term{kAxisY, bit}; }
+
+// The block patterns in sections: the first eight address bits of a block, then
+// the next four, then the last four. A row is selected per mode and per element
+// size (1, 2, 4, 8 and 16 bytes), which is how the console's tables carry them.
+constexpr Term kNibble01[][8] = {
+    {xb(0), xb(1), xb(2), xb(3), yb(0), yb(1), yb(2), yb(3)},        // 0
+    {kNone, xb(0), xb(1), xb(2), yb(0), yb(1), yb(2), xb(3)},        // 1
+    {kNone, kNone, xb(0), xb(1), yb(0), yb(1), yb(2), xb(2)},        // 2
+    {kNone, kNone, kNone, xb(0), yb(0), yb(1), xb(1), xb(2)},        // 3
+    {kNone, kNone, kNone, kNone, yb(0), yb(1), xb(0), xb(1)},        // 4
+    {xb(0), xb(1), xb(2), yb(1), yb(0), yb(2), xb(3), yb(3)},        // 5
+    {kNone, kNone, kNone, xb(0), yb(0), xb(1), xb(2), yb(1)},        // 6
+    {kNone, kNone, kNone, kNone, xb(0), yb(0), xb(1), yb(1)},        // 7
+    {xb(0), yb(0), xb(1), yb(1), xb(2), yb(2), xb(3), yb(3)},        // 8
+    {kNone, xb(0), yb(0), xb(1), yb(1), xb(2), yb(2), xb(3)},        // 9
+    {kNone, kNone, xb(0), yb(0), xb(1), yb(1), xb(2), yb(2)},        // 10
+    {kNone, kNone, kNone, xb(0), yb(0), xb(1), yb(1), xb(2)},        // 11
+    {xb(0), yb(0), xb(1), yb(1), xb(2), yb(2), xb(3), yb(4)},        // 12
+};
+constexpr Term kNibble2[][4] = {
+    {kNone, kNone, kNone, kNone},                                    // 0
+    {yb(4), xb(4), yb(5), xb(5)},                                    // 1
+    {yb(3), xb(4), yb(4), xb(5)},                                    // 2
+    {yb(3), xb(3), yb(4), xb(4)},                                    // 3
+    {yb(2), xb(3), yb(3), xb(4)},                                    // 4
+    {yb(2), xb(2), yb(3), xb(3)},                                    // 5
+};
+constexpr Term kNibble3[][4] = {
+    {kNone, kNone, kNone, kNone},                                    // 0
+    {yb(6), xb(6), yb(7), xb(7)},                                    // 1
+    {yb(5), xb(6), yb(6), xb(7)},                                    // 2
+    {yb(5), xb(5), yb(6), xb(6)},                                    // 3
+    {yb(4), xb(5), yb(5), xb(6)},                                    // 4
+    {yb(4), xb(4), yb(5), xb(5)},                                    // 5
 };
 
-constexpr BitSource N{0, 0};
-#define SX_X(n) BitSource{'x', n}
-#define SX_Y(n) BitSource{'y', n}
-constexpr BlockEquation kEquations[] = {
-    {1, {SX_X(0), SX_X(1), SX_X(2), SX_X(3), SX_Y(0), SX_Y(1), SX_Y(2), SX_Y(3), SX_Y(4), SX_X(4), SX_Y(5), SX_X(5)}},
-    {2, {N, SX_X(0), SX_X(1), SX_X(2), SX_Y(0), SX_Y(1), SX_Y(2), SX_X(3), SX_Y(3), SX_X(4), SX_Y(4), SX_X(5)}},
-    {4, {N, N, SX_X(0), SX_X(1), SX_Y(0), SX_Y(1), SX_Y(2), SX_X(2), SX_Y(3), SX_X(3), SX_Y(4), SX_X(4)}},
-    {8, {N, N, N, SX_X(0), SX_Y(0), SX_Y(1), SX_X(1), SX_X(2), SX_Y(2), SX_X(3), SX_Y(3), SX_X(4)}},
-    {16, {N, N, N, N, SX_Y(0), SX_Y(1), SX_X(0), SX_X(1), SX_Y(2), SX_X(2), SX_Y(3), SX_X(3)}},
+// The three sections one mode uses for one element size.
+struct PatternRows {
+    uint8_t nib01;
+    uint8_t nib2;
+    uint8_t nib3;
 };
-#undef SX_X
-#undef SX_Y
 
-// Offsets of the mips packed into the tail block, in 256-byte units.
-constexpr uint32_t kTailOffset256[8] = {8, 6, 5, 4, 3, 2, 1, 0};
+struct SwizzleModeInfo {
+    uint32_t mode;
+    uint32_t block_bytes;
+    PatternRows rows[5];  // by log2(bytes per element)
+};
 
-const BlockEquation* FindEquation(uint32_t bytes_per_element) {
-    for (const auto& eq : kEquations) {
-        if (eq.bytes_per_element == bytes_per_element) return &eq;
+// The modes whose block patterns this file carries. A mode the console reserves
+// (the plain 64 KB Z/R families and the 4 KB Z/R families) has no entry.
+constexpr SwizzleModeInfo kSwizzleModes[] = {
+    {XG_SWIZZLE_MODE_256B_S, 256,
+     {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {3, 0, 0}, {4, 0, 0}}},
+    {XG_SWIZZLE_MODE_256B_D, 256,
+     {{5, 0, 0}, {1, 0, 0}, {2, 0, 0}, {6, 0, 0}, {7, 0, 0}}},
+    {XG_SWIZZLE_MODE_4KB_S, 4096,
+     {{0, 1, 0}, {1, 2, 0}, {2, 3, 0}, {3, 4, 0}, {4, 5, 0}}},
+    {XG_SWIZZLE_MODE_4KB_D, 4096,
+     {{5, 1, 0}, {1, 2, 0}, {2, 3, 0}, {6, 4, 0}, {7, 5, 0}}},
+    {XG_SWIZZLE_MODE_64KB_S, 65536,
+     {{0, 1, 1}, {1, 2, 2}, {2, 3, 3}, {3, 4, 4}, {4, 5, 5}}},
+    {XG_SWIZZLE_MODE_64KB_D, 65536,
+     {{5, 1, 1}, {1, 2, 2}, {2, 3, 3}, {6, 4, 4}, {7, 5, 5}}},
+    {XG_SWIZZLE_MODE_64KB_S_T, 65536,
+     {{0, 1, 1}, {1, 2, 2}, {2, 3, 3}, {3, 4, 4}, {4, 5, 5}}},
+    {XG_SWIZZLE_MODE_64KB_D_T, 65536,
+     {{5, 1, 1}, {1, 2, 2}, {2, 3, 3}, {6, 4, 4}, {7, 5, 5}}},
+    {XG_SWIZZLE_MODE_64KB_Z_X, 65536,
+     {{8, 1, 1}, {9, 2, 2}, {10, 3, 3}, {11, 4, 4}, {7, 5, 5}}},
+    {XG_SWIZZLE_MODE_64KB_S_X, 65536,
+     {{0, 1, 1}, {1, 2, 2}, {2, 3, 3}, {3, 4, 4}, {4, 5, 5}}},
+    {XG_SWIZZLE_MODE_64KB_D_X, 65536,
+     {{5, 1, 1}, {1, 2, 2}, {2, 3, 3}, {6, 4, 4}, {7, 5, 5}}},
+    {XG_SWIZZLE_MODE_64KB_R_X, 65536,
+     {{5, 1, 1}, {1, 2, 2}, {2, 3, 3}, {6, 4, 4}, {7, 5, 5}}},
+};
+
+// One mode's block pattern: the block size, the coordinate bits it spans across
+// and down, and the term each of its address bits carries.
+struct BlockPattern {
+    uint32_t bytes = 0;
+    uint32_t bits = 0;
+    uint32_t x_bits = 0;
+    uint32_t y_bits = 0;
+    Term terms[16] = {};
+};
+
+const SwizzleModeInfo* FindSwizzleMode(uint32_t mode) {
+    for (const SwizzleModeInfo& info : kSwizzleModes) {
+        if (info.mode == mode) return &info;
     }
     return nullptr;
-}
-
-// Number of coordinate bits of `axis` among offset bits below `limit`.
-uint32_t AxisBits(const BlockEquation& eq, char axis, uint32_t limit) {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < limit && i < 12; ++i) {
-        if (eq.bits[i].axis == axis) ++n;
-    }
-    return n;
-}
-
-uint32_t AxisOffset(const BlockEquation& eq, char axis, uint32_t coord) {
-    uint32_t off = 0;
-    for (uint32_t i = 0; i < 12; ++i) {
-        if (eq.bits[i].axis == axis && ((coord >> eq.bits[i].bit) & 1u)) off |= 1u << i;
-    }
-    return off;
-}
-
-// Coordinate whose in-block offset is `offset`.
-uint32_t AxisOrigin(const BlockEquation& eq, char axis, uint32_t offset) {
-    uint32_t coord = 0;
-    for (uint32_t i = 0; i < 12; ++i) {
-        if (eq.bits[i].axis == axis && ((offset >> i) & 1u)) coord |= 1u << eq.bits[i].bit;
-    }
-    return coord;
 }
 
 uint32_t Log2(uint32_t v) {
@@ -81,18 +131,98 @@ uint32_t Log2(uint32_t v) {
 
 uint32_t AlignUp32(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
+bool PatternFor(uint32_t swizzle_mode, uint32_t bytes_per_element, BlockPattern* out) {
+    if (!out || bytes_per_element == 0) return false;
+    const SwizzleModeInfo* info = FindSwizzleMode(swizzle_mode);
+    if (!info) return false;
+    const uint32_t bpe_log2 = Log2(bytes_per_element);
+    if ((1u << bpe_log2) != bytes_per_element || bpe_log2 >= 5) return false;
+    const PatternRows& rows = info->rows[bpe_log2];
+    BlockPattern& pattern = *out;
+    pattern.bytes = info->block_bytes;
+    pattern.bits = Log2(info->block_bytes);
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < 8; ++i) pattern.terms[at++] = kNibble01[rows.nib01][i];
+    for (uint32_t i = 0; i < 4; ++i) pattern.terms[at++] = kNibble2[rows.nib2][i];
+    for (uint32_t i = 0; i < 4; ++i) pattern.terms[at++] = kNibble3[rows.nib3][i];
+    pattern.x_bits = 0;
+    pattern.y_bits = 0;
+    for (uint32_t i = 0; i < 16; ++i) {
+        // A block pattern is a thin, two-dimensional shape: a term on any other
+        // axis would be a volume whose depth is tiled inside a block, which no
+        // mode here carries.
+        if (pattern.terms[i].axis == kAxisNone) continue;
+        if (pattern.terms[i].axis != kAxisX && pattern.terms[i].axis != kAxisY) {
+            return false;
+        }
+        if (pattern.terms[i].axis == kAxisX) {
+            ++pattern.x_bits;
+        } else {
+            ++pattern.y_bits;
+        }
+    }
+    return pattern.x_bits != 0 || pattern.y_bits != 0;
+}
+
+// Number of coordinate bits of `axis` among the address bits below `limit`.
+uint32_t AxisBits(const BlockPattern& pattern, uint8_t axis, uint32_t limit) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < limit && i < 16; ++i) {
+        if (pattern.terms[i].axis == axis) ++n;
+    }
+    return n;
+}
+
+uint32_t AxisOffset(const BlockPattern& pattern, uint8_t axis, uint32_t coord) {
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (pattern.terms[i].axis == axis && ((coord >> pattern.terms[i].bit) & 1u)) {
+            off |= 1u << i;
+        }
+    }
+    return off;
+}
+
+// Coordinate whose in-block offset is `offset`, for the bits below `limit`.
+uint32_t AxisOrigin(const BlockPattern& pattern, uint8_t axis, uint64_t offset, uint32_t limit) {
+    uint32_t coord = 0;
+    for (uint32_t i = 0; i < limit && i < 16; ++i) {
+        if (pattern.terms[i].axis == axis && ((offset >> i) & 1u)) {
+            coord |= 1u << pattern.terms[i].bit;
+        }
+    }
+    return coord;
+}
+
 uint32_t TailRegionBytes(uint32_t slot) { return slot == 0 ? 0x800u : (slot == 1 ? 0x200u : 0x100u); }
 
 uint32_t BlockBytesForMode(uint32_t mode) {
-    if (mode == 0) return 256;
     if (mode <= 3) return 256;
     if (mode <= 7 || (mode >= 20 && mode <= 23)) return 4096;
     return 65536;
 }
 
+// How many mip levels a mode's tail block holds: a block of `block_bytes` packs
+// the smallest mips together, and the count follows the block size.
+uint32_t MaxMipsInTail(uint32_t block_bytes) {
+    const uint32_t bits = Log2(block_bytes);
+    if (bits <= 9) return 1;
+    if (bits <= 11) return 1 + (1u << (bits - 9));
+    return bits - 4;
+}
+
+// Where the mip of tail slot `slot` starts inside the tail block. The slots are
+// filled from the largest mip (the block's own top) downwards, and the pattern of
+// offsets is the console's: the first levels sit on 4 KB granularity and the
+// smallest ones on 256-byte granularity.
+uint32_t TailMipOffset(uint32_t slot, uint32_t max_mips) {
+    const uint32_t m = (max_mips > slot + 1) ? (max_mips - 1 - slot) : 0;
+    return (m > 6) ? (16u << m) : (m << 8);
+}
+
 struct MipView {
     const XG_MIPLEVEL_LAYOUT* ml = nullptr;
-    const BlockEquation* eq = nullptr;
+    BlockPattern pattern;
     uint32_t block_w = 0, block_h = 0;
     uint32_t origin_x = 0, origin_y = 0;  // position inside the tail block
     uint32_t pitch_blocks = 0;
@@ -104,16 +234,29 @@ bool ViewMip(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice, Mip
     const XG_PLANE_LAYOUT& plane = layout.Plane[0];
     const XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[mip];
     if (slice >= std::max<uint32_t>(1, ml.DepthOrArraySize)) return false;
-    const BlockEquation* eq = FindEquation(plane.BytesPerElement);
+    // A plane is laid out in one mode: its mips are all addressed by the mode's
+    // block pattern, and a mip packed into the tail sits somewhere inside the
+    // tail block of that same mode.
+    uint32_t mode = plane.MipLayout[0].SwizzleMode;
+    if (mode == XG_SWIZZLE_MODE_256B_S && plane.MipLayout[0].Reserved64) {
+        // Every mip is in the tail block, so no mip carries the plane's own
+        // family and the block the plane is aligned to names its size. The
+        // standard pattern addresses it; a display, Z-order or render family
+        // whose smallest mip is also its largest is not told apart here.
+        mode = plane.BaseAlignmentBytes >= 65536   ? XG_SWIZZLE_MODE_64KB_S
+               : plane.BaseAlignmentBytes >= 4096 ? XG_SWIZZLE_MODE_4KB_S
+                                                  : XG_SWIZZLE_MODE_256B_S;
+    }
+    if (!PatternFor(mode, plane.BytesPerElement, &view->pattern)) return false;
     view->ml = &ml;
-    view->eq = eq;
-    view->block_w = 1u << AxisBits(*eq, 'x', 12);
-    view->block_h = 1u << AxisBits(*eq, 'y', 12);
+    view->block_w = 1u << view->pattern.x_bits;
+    view->block_h = 1u << view->pattern.y_bits;
     view->base = static_cast<uint64_t>(slice) * plane.Reserved10;
     if (ml.Reserved64) {
-        const uint32_t in_block = static_cast<uint32_t>(ml.OffsetBytes) & (kBlockBytes - 1);
-        view->origin_x = AxisOrigin(*eq, 'x', in_block);
-        view->origin_y = AxisOrigin(*eq, 'y', in_block);
+        const uint64_t block_mask = static_cast<uint64_t>(view->pattern.bytes) - 1;
+        const uint64_t in_block = ml.OffsetBytes & block_mask;
+        view->origin_x = AxisOrigin(view->pattern, kAxisX, in_block, view->pattern.bits);
+        view->origin_y = AxisOrigin(view->pattern, kAxisY, in_block, view->pattern.bits);
         view->pitch_blocks = 1;
         view->base += ml.OffsetBytes - in_block;
     } else {
@@ -125,15 +268,16 @@ bool ViewMip(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice, Mip
 
 uint64_t XOffset(const MipView& v, uint32_t x) {
     x += v.origin_x;
-    return static_cast<uint64_t>(x / v.block_w) * kBlockBytes + AxisOffset(*v.eq, 'x', x % v.block_w);
+    return static_cast<uint64_t>(x / v.block_w) * v.pattern.bytes +
+           AxisOffset(v.pattern, kAxisX, x % v.block_w);
 }
 uint64_t YOffset(const MipView& v, uint32_t y) {
     y += v.origin_y;
-    return static_cast<uint64_t>(y / v.block_h) * v.pitch_blocks * kBlockBytes +
-           AxisOffset(*v.eq, 'y', y % v.block_h);
+    return static_cast<uint64_t>(y / v.block_h) * v.pitch_blocks * v.pattern.bytes +
+           AxisOffset(v.pattern, kAxisY, y % v.block_h);
 }
 
-// The byte range one row of a subresource touches, in whole 4 KB blocks. A row's
+// The byte range one row of a subresource touches, in whole blocks. A row's
 // elements are spread across every block the row crosses and land inside those
 // blocks wherever the swizzle puts them, so the block is the finest unit a byte
 // range can be resolved to without walking the row's texels one by one. The range
@@ -143,11 +287,148 @@ uint64_t YOffset(const MipView& v, uint32_t y) {
 bool RowByteSpan(const MipView& v, uint32_t y, uint64_t* begin, uint64_t* end) {
     if (!begin || !end || y >= v.ml->HeightElements || v.ml->WidthElements == 0) return false;
     const uint32_t yy = y + v.origin_y;
-    const uint64_t block_row = static_cast<uint64_t>(yy / v.block_h) * v.pitch_blocks * kBlockBytes;
+    const uint64_t block_row =
+        static_cast<uint64_t>(yy / v.block_h) * v.pitch_blocks * v.pattern.bytes;
     const uint64_t blocks_wide = (v.ml->WidthElements + v.block_w - 1) / v.block_w;
     *begin = v.base + block_row;
-    *end = *begin + blocks_wide * kBlockBytes;
+    *end = *begin + blocks_wide * v.pattern.bytes;
     return true;
+}
+
+// The resource a layout describes, stated once so the four dimensions share one
+// implementation of the block, padding and mip-tail rules.
+struct TextureShape {
+    uint32_t width = 1;
+    uint32_t height = 1;
+    uint32_t depth = 1;
+    uint32_t array_size = 1;
+    uint32_t mips = 1;
+    uint32_t format = 0;
+    uint32_t swizzle_mode = 0;
+    uint32_t sample_count = 1;
+    uint32_t dimension = 3;  // D3D12_RESOURCE_DIMENSION
+    bool volume = false;
+};
+
+void ComputeTextureLayout(const TextureShape& shape, XG_RESOURCE_LAYOUT* out_ptr) {
+    if (!out_ptr) return;
+    XG_RESOURCE_LAYOUT& out = *out_ptr;
+    std::memset(&out, 0, sizeof(out));
+
+    const uint32_t width = std::max<uint32_t>(1, shape.width);
+    const uint32_t height = std::max<uint32_t>(1, shape.height);
+    const uint32_t depth = std::max<uint32_t>(1, shape.depth);
+    const uint32_t array_size = std::max<uint32_t>(1, shape.array_size);
+    const uint32_t slices = shape.volume ? depth : array_size;
+    const uint32_t mips =
+        std::clamp<uint32_t>(shape.mips == 0 ? 1u : shape.mips, 1u, kMaxMips);
+    const uint32_t bpe = FormatBytesPerElement(shape.format);
+    const bool bc = IsBlockCompressed(shape.format);
+
+    BlockPattern pattern;
+    const bool swizzled = PatternFor(shape.swizzle_mode, bpe, &pattern);
+
+    // Block shape in elements. For modes without texel addressing only the
+    // padding is modelled, with a near-square block of the mode's size.
+    const uint32_t block_bytes = swizzled ? pattern.bytes : BlockBytesForMode(shape.swizzle_mode);
+    uint32_t block_w = 0, block_h = 0;
+    if (swizzled) {
+        block_w = 1u << pattern.x_bits;
+        block_h = 1u << pattern.y_bits;
+    } else {
+        const uint32_t elems_log2 = Log2(std::max<uint32_t>(1, block_bytes / std::max<uint32_t>(1, bpe)));
+        block_w = 1u << ((elems_log2 + 1) / 2);
+        block_h = 1u << (elems_log2 / 2);
+    }
+
+    out.Dimension = shape.dimension;
+    out.MipLevels = mips;
+    out.Planes = 1;
+    out.BaseAlignmentBytes = block_bytes;
+
+    XG_PLANE_LAYOUT& plane = out.Plane[0];
+    plane.Usage = 1;
+    plane.BaseAlignmentBytes = block_bytes;
+    plane.BytesPerElement = bpe;
+
+    uint32_t we[kMaxMips], he[kMaxMips];
+    uint32_t first_tail = mips;
+    const uint32_t max_mips_in_tail = MaxMipsInTail(block_bytes);
+    // The largest mip a tail block holds: the block's own width halved, which is
+    // the console's rule for every thin mode.
+    const uint32_t tail_dim_w = std::max<uint32_t>(1, block_w / 2);
+    const uint32_t tail_dim_h = block_h;
+    for (uint32_t m = 0; m < mips; ++m) {
+        const uint32_t mw = std::max<uint32_t>(1, width >> m);
+        const uint32_t mh = std::max<uint32_t>(1, height >> m);
+        const uint32_t md = std::max<uint32_t>(1, depth >> m);
+        we[m] = bc ? std::max<uint32_t>(1, (mw + 3) / 4) : mw;
+        he[m] = bc ? std::max<uint32_t>(1, (mh + 3) / 4) : mh;
+        XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[m];
+        ml.WidthElements = we[m];
+        ml.HeightElements = he[m];
+        ml.ReservedWidth = mw;
+        ml.ReservedHeight = mh;
+        ml.DepthOrArraySize = shape.volume ? md : array_size;
+        ml.PaddedDepthOrArraySize = shape.volume ? md : array_size;
+        ml.SampleCount = std::max<uint32_t>(1, shape.sample_count);
+        ml.Reserved60 = 1;
+        // Mips that fit in the tail block share it (mipped textures only). The
+        // test uses the top mip rounded up to a power of two.
+        const uint32_t tw = std::max<uint32_t>(1, (1u << Log2(we[0])) >> m);
+        const uint32_t th = std::max<uint32_t>(1, (1u << Log2(he[0])) >> m);
+        if (swizzled && mips > 1 && first_tail == mips && tw <= tail_dim_w && th <= tail_dim_h &&
+            (mips - m) <= max_mips_in_tail) {
+            first_tail = m;
+        }
+    }
+
+    uint64_t offset = first_tail < mips ? block_bytes : 0;
+    for (uint32_t i = first_tail; i-- > 0;) {
+        XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[i];
+        // Padding rounds the mip size up, while the reported size rounds down.
+        ml.PaddedWidthElements =
+            AlignUp32(std::max<uint32_t>(1, (we[0] + (1u << i) - 1) >> i), block_w);
+        ml.PaddedHeightElements =
+            AlignUp32(std::max<uint32_t>(1, (he[0] + (1u << i) - 1) >> i), block_h);
+        ml.PitchPixels = ml.PaddedWidthElements * (bc ? 4u : 1u);
+        ml.PitchBytes = ml.PaddedWidthElements * bpe;
+        ml.AlignmentBytes = block_bytes;
+        ml.SwizzleMode = shape.swizzle_mode;
+        ml.SizeBytes = static_cast<uint64_t>(ml.PaddedWidthElements) * ml.PaddedHeightElements * bpe;
+        ml.Slice2DSizeBytes = ml.SizeBytes;
+        ml.OffsetBytes = offset;
+        offset += ml.SizeBytes;
+    }
+    const uint32_t tail_mips = mips - first_tail;
+    for (uint32_t m = first_tail; m < mips; ++m) {
+        const uint32_t slot = m - first_tail;
+        // The slot offsets are the tail block's own packing, so they follow the
+        // block's capacity and not the number of levels the title asked for.
+        const uint32_t mip_offset = TailMipOffset(slot, max_mips_in_tail);
+        const uint32_t region_end =
+            slot == 0 ? block_bytes : TailMipOffset(slot - 1, max_mips_in_tail);
+        const uint32_t region = region_end > mip_offset ? region_end - mip_offset
+                                                        : TailRegionBytes(slot);
+        const uint32_t region_bits = Log2(region);
+        XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[m];
+        ml.PaddedWidthElements = 1u << AxisBits(pattern, kAxisX, region_bits);
+        ml.PaddedHeightElements = 1u << AxisBits(pattern, kAxisY, region_bits);
+        ml.PitchPixels = ml.PaddedWidthElements * (bc ? 4u : 1u);
+        ml.PitchBytes = ml.PaddedWidthElements * bpe;
+        ml.AlignmentBytes = 256;
+        ml.SwizzleMode = XG_SWIZZLE_MODE_256B_S;
+        ml.SizeBytes = region;
+        ml.Slice2DSizeBytes = region;
+        ml.OffsetBytes = mip_offset;
+        ml.Reserved64 = 1;
+    }
+
+    plane.Reserved10 = offset;  // one array slice (or one depth slice of a volume)
+    plane.Reserved2C = first_tail;
+    plane.Reserved30 = tail_mips;
+    plane.SizeBytes = offset * slices;
+    out.SizeBytes = plane.SizeBytes;
 }
 
 }  // namespace
@@ -187,12 +468,45 @@ bool IsBlockCompressed(uint32_t dxgi_format) {
     return (dxgi_format >= 70 && dxgi_format <= 84) || (dxgi_format >= 94 && dxgi_format <= 99);
 }
 
+uint32_t SwizzleBlockBytes(uint32_t swizzle_mode) {
+    const SwizzleModeInfo* info = FindSwizzleMode(swizzle_mode);
+    return info ? info->block_bytes : 0;
+}
+
+bool IsSwizzleModeAddressed(uint32_t swizzle_mode, uint32_t dxgi_format) {
+    BlockPattern pattern;
+    return PatternFor(swizzle_mode, FormatBytesPerElement(dxgi_format), &pattern);
+}
+
+uint32_t SuggestSwizzleMode(uint32_t dimension, uint32_t format, uint32_t width, uint32_t height,
+                            uint32_t depth_or_array, uint32_t sample_count, bool depth_stencil,
+                            bool render_target) {
+    (void)dimension;
+    (void)format;
+    (void)width;
+    (void)height;
+    (void)depth_or_array;
+    (void)sample_count;
+    if (depth_stencil) return XG_SWIZZLE_MODE_64KB_Z_X;
+    if (render_target) return XG_SWIZZLE_MODE_64KB_R_X;
+    // A sampled or copy-only texture is 4KB_S, the mode the titles here were
+    // given for one. The console's choice for a volume is one of the 64 KB
+    // `_T` modes and is not made here.
+    return XG_SWIZZLE_MODE_4KB_S;
+}
+
+uint64_t LayoutBlockBytes(const XG_RESOURCE_LAYOUT& layout) {
+    if (layout.Planes != 1) return kBlockBytes;
+    const uint32_t mode = layout.Plane[0].MipLayout[0].SwizzleMode;
+    const uint32_t bytes = SwizzleBlockBytes(mode);
+    return bytes != 0 ? bytes : BlockBytesForMode(mode);
+}
+
 bool IsAddressable(const XG_RESOURCE_LAYOUT& layout) {
     if (layout.Planes != 1 || layout.MipLevels == 0 || layout.MipLevels > kMaxMips) return false;
     const XG_PLANE_LAYOUT& plane = layout.Plane[0];
-    if (!FindEquation(plane.BytesPerElement)) return false;
-    const uint32_t mode = plane.MipLayout[0].SwizzleMode;
-    return mode == kMode4KbS || (plane.MipLayout[0].Reserved64 && mode == kMode256BS);
+    BlockPattern pattern;
+    return PatternFor(plane.MipLayout[0].SwizzleMode, plane.BytesPerElement, &pattern);
 }
 
 bool TexelElementOffset(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice,
@@ -209,10 +523,11 @@ bool SubresourceRange(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t s
     const XG_PLANE_LAYOUT& plane = layout.Plane[0];
     const XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[mip];
     if (slice >= std::max<uint32_t>(1, ml.DepthOrArraySize)) return false;
+    const uint64_t block = LayoutBlockBytes(layout);
     const uint64_t base = static_cast<uint64_t>(slice) * plane.Reserved10;
     if (ml.Reserved64) {
-        *offset = base + (ml.OffsetBytes & ~static_cast<uint64_t>(kBlockBytes - 1));
-        *size = kBlockBytes;
+        *offset = base + (ml.OffsetBytes & ~(block - 1));
+        *size = block;
     } else {
         *offset = base + ml.OffsetBytes;
         *size = ml.SizeBytes;
@@ -327,6 +642,7 @@ bool DirtySubresources(const XG_RESOURCE_LAYOUT& layout, uint32_t mip_levels,
     if (size == 0) return true;
     if (!IsAddressable(layout) || layout.SizeBytes == 0) return false;
     if (offset >= layout.SizeBytes) return true;  // names no byte of the layout
+    const uint64_t block = LayoutBlockBytes(layout);
     const uint64_t end = (offset + size < offset || offset + size > layout.SizeBytes)
                              ? layout.SizeBytes
                              : offset + size;
@@ -367,13 +683,13 @@ bool DirtySubresources(const XG_RESOURCE_LAYOUT& layout, uint32_t mip_levels,
             }
             d.first_row = first_row;
             if (d.row_count == 0) d.row_count = h;
-            // The 4 KB blocks of the subresource the range reaches.
-            const uint64_t tiles = std::max<uint64_t>(1, sr_size / kBlockBytes);
+            // The blocks of the subresource the range reaches.
+            const uint64_t tiles = std::max<uint64_t>(1, sr_size / block);
             const uint64_t local_begin = offset > sr_offset ? offset - sr_offset : 0;
             const uint64_t local_end = end < sr_end ? end - sr_offset : sr_size;
-            uint64_t first_tile = local_begin / kBlockBytes;
+            uint64_t first_tile = local_begin / block;
             if (first_tile >= tiles) first_tile = tiles - 1;
-            const uint64_t last_tile = (local_end + kBlockBytes - 1) / kBlockBytes;
+            const uint64_t last_tile = (local_end + block - 1) / block;
             uint64_t tile_count = last_tile > first_tile ? last_tile - first_tile : 1;
             if (first_tile + tile_count > tiles) tile_count = tiles - first_tile;
             d.first_tile = first_tile;
@@ -388,6 +704,7 @@ bool SubresourceTiles(const XG_RESOURCE_LAYOUT& layout, uint32_t mip_levels,
                       uint32_t array_size, std::vector<uint32_t>& out) {
     out.clear();
     if (!IsAddressable(layout) || layout.SizeBytes == 0) return false;
+    const uint64_t block = LayoutBlockBytes(layout);
     const uint32_t mips = std::min<uint32_t>(mip_levels == 0 ? layout.MipLevels : mip_levels,
                                              layout.MipLevels);
     const uint32_t slices = std::max<uint32_t>(1, array_size == 0 ? 1 : array_size);
@@ -398,7 +715,7 @@ bool SubresourceTiles(const XG_RESOURCE_LAYOUT& layout, uint32_t mip_levels,
                 out.clear();
                 return false;
             }
-            out.push_back(static_cast<uint32_t>(std::max<uint64_t>(1, sr_size / kBlockBytes)));
+            out.push_back(static_cast<uint32_t>(std::max<uint64_t>(1, sr_size / block)));
         }
     }
     return !out.empty();
@@ -446,104 +763,81 @@ bool ResolveTileRegion(const SubresourceTiling* subresource_tiling, uint32_t sub
     return true;
 }
 
-void ComputeTexture2DLayout(const XG_TEXTURE2D_DESC& desc, XG_RESOURCE_LAYOUT* out_ptr) {
+void ComputeTexture2DLayout(const XG_TEXTURE2D_DESC& desc, XG_RESOURCE_LAYOUT* out) {
+    TextureShape shape;
+    shape.width = desc.Width;
+    shape.height = desc.Height;
+    shape.array_size = desc.ArraySize;
+    shape.mips = desc.MipLevels;
+    shape.format = desc.Format;
+    shape.swizzle_mode = desc.SwizzleMode;
+    shape.sample_count = desc.SampleDesc.Count;
+    shape.dimension = 3;  // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+    ComputeTextureLayout(shape, out);
+}
+
+void ComputeTexture1DLayout(const XG_TEXTURE1D_DESC& desc, XG_RESOURCE_LAYOUT* out) {
+    TextureShape shape;
+    shape.width = desc.Width;
+    shape.height = 1;
+    shape.array_size = desc.ArraySize;
+    shape.mips = desc.MipLevels;
+    shape.format = desc.Format;
+    shape.swizzle_mode = desc.SwizzleMode;
+    shape.dimension = 2;  // D3D12_RESOURCE_DIMENSION_TEXTURE1D
+    ComputeTextureLayout(shape, out);
+}
+
+void ComputeTexture3DLayout(const XG_TEXTURE3D_DESC& desc, XG_RESOURCE_LAYOUT* out) {
+    TextureShape shape;
+    shape.width = desc.Width;
+    shape.height = desc.Height;
+    shape.depth = desc.Depth;
+    shape.array_size = 1;
+    shape.mips = desc.MipLevels;
+    shape.format = desc.Format;
+    shape.swizzle_mode = desc.SwizzleMode;
+    shape.sample_count = desc.SampleDesc.Count;
+    shape.dimension = 4;  // D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    shape.volume = true;
+    ComputeTextureLayout(shape, out);
+}
+
+void ComputeBufferLayout(const XG_BUFFER_DESC& desc, XG_RESOURCE_LAYOUT* out_ptr) {
+    if (!out_ptr) return;
     XG_RESOURCE_LAYOUT& out = *out_ptr;
     std::memset(&out, 0, sizeof(out));
-
-    const uint32_t width = std::max<uint32_t>(1, desc.Width);
-    const uint32_t height = std::max<uint32_t>(1, desc.Height);
-    const uint32_t array_size = std::max<uint32_t>(1, desc.ArraySize);
-    const uint32_t mips = std::clamp<uint32_t>(desc.MipLevels == 0 ? 1u : desc.MipLevels, 1u, kMaxMips);
-    const uint32_t bpe = FormatBytesPerElement(desc.Format);
-    const bool bc = IsBlockCompressed(desc.Format);
-    const BlockEquation* eq = FindEquation(bpe);
-    const bool swizzled = desc.SwizzleMode == kMode4KbS && eq != nullptr;
-
-    // Block shape in elements. For modes without texel addressing only the
-    // padding is modelled, with a near-square block of the mode's size.
-    const uint32_t block_bytes = swizzled ? kBlockBytes : BlockBytesForMode(desc.SwizzleMode);
-    uint32_t block_w = 0, block_h = 0;
-    if (swizzled) {
-        block_w = 1u << AxisBits(*eq, 'x', 12);
-        block_h = 1u << AxisBits(*eq, 'y', 12);
-    } else {
-        const uint32_t elems_log2 = Log2(std::max<uint32_t>(1, block_bytes / std::max<uint32_t>(1, bpe)));
-        block_w = 1u << ((elems_log2 + 1) / 2);
-        block_h = 1u << (elems_log2 / 2);
-    }
-
-    out.Dimension = 3;  // D3D12_RESOURCE_DIMENSION_TEXTURE2D
-    out.MipLevels = mips;
+    const uint64_t size = desc.Width;
+    const uint32_t width = desc.Width > 0xFFFFFFFFull ? 0xFFFFFFFFu
+                                                      : static_cast<uint32_t>(desc.Width);
+    out.SizeBytes = size;
+    out.BaseAlignmentBytes = kBufferAlignmentBytes;
+    out.MipLevels = 1;
     out.Planes = 1;
-    out.BaseAlignmentBytes = block_bytes;
-
+    out.Dimension = 1;  // D3D12_RESOURCE_DIMENSION_BUFFER
     XG_PLANE_LAYOUT& plane = out.Plane[0];
     plane.Usage = 1;
-    plane.BaseAlignmentBytes = block_bytes;
-    plane.BytesPerElement = bpe;
-
-    uint32_t we[kMaxMips], he[kMaxMips];
-    uint32_t first_tail = mips;
-    for (uint32_t m = 0; m < mips; ++m) {
-        const uint32_t mw = std::max<uint32_t>(1, width >> m);
-        const uint32_t mh = std::max<uint32_t>(1, height >> m);
-        we[m] = bc ? std::max<uint32_t>(1, (mw + 3) / 4) : mw;
-        he[m] = bc ? std::max<uint32_t>(1, (mh + 3) / 4) : mh;
-        XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[m];
-        ml.WidthElements = we[m];
-        ml.HeightElements = he[m];
-        ml.ReservedWidth = mw;
-        ml.ReservedHeight = mh;
-        ml.DepthOrArraySize = array_size;
-        ml.PaddedDepthOrArraySize = array_size;
-        ml.SampleCount = std::max<uint32_t>(1, desc.SampleDesc.Count);
-        ml.Reserved60 = 1;
-        // Mips that fit in half a block share one tail block (mipped textures only).
-        // The test uses the top mip rounded up to a power of two.
-        const uint32_t tw = std::max<uint32_t>(1, (1u << Log2(we[0])) >> m);
-        const uint32_t th = std::max<uint32_t>(1, (1u << Log2(he[0])) >> m);
-        if (swizzled && mips > 1 && first_tail == mips && tw <= block_w / 2 && th <= block_h) {
-            first_tail = m;
-        }
-    }
-
-    uint64_t offset = first_tail < mips ? block_bytes : 0;
-    for (uint32_t i = first_tail; i-- > 0;) {
-        XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[i];
-        // Padding rounds the mip size up, while the reported size rounds down.
-        ml.PaddedWidthElements = AlignUp32(std::max<uint32_t>(1, (we[0] + (1u << i) - 1) >> i), block_w);
-        ml.PaddedHeightElements = AlignUp32(std::max<uint32_t>(1, (he[0] + (1u << i) - 1) >> i), block_h);
-        ml.PitchPixels = ml.PaddedWidthElements * (bc ? 4u : 1u);
-        ml.PitchBytes = ml.PaddedWidthElements * bpe;
-        ml.AlignmentBytes = block_bytes;
-        ml.SwizzleMode = desc.SwizzleMode;
-        ml.SizeBytes = static_cast<uint64_t>(ml.PaddedWidthElements) * ml.PaddedHeightElements * bpe;
-        ml.Slice2DSizeBytes = ml.SizeBytes;
-        ml.OffsetBytes = offset;
-        offset += ml.SizeBytes;
-    }
-    for (uint32_t m = first_tail; m < mips; ++m) {
-        const uint32_t slot = std::min<uint32_t>(m - first_tail, 7);
-        const uint32_t region = TailRegionBytes(slot);
-        const uint32_t region_bits = Log2(region);
-        XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[m];
-        ml.PaddedWidthElements = 1u << AxisBits(*eq, 'x', region_bits);
-        ml.PaddedHeightElements = 1u << AxisBits(*eq, 'y', region_bits);
-        ml.PitchPixels = ml.PaddedWidthElements * (bc ? 4u : 1u);
-        ml.PitchBytes = ml.PaddedWidthElements * bpe;
-        ml.AlignmentBytes = 256;
-        ml.SwizzleMode = kMode256BS;
-        ml.SizeBytes = region;
-        ml.Slice2DSizeBytes = region;
-        ml.OffsetBytes = kTailOffset256[slot] * 256u;
-        ml.Reserved64 = 1;
-    }
-
-    plane.Reserved10 = offset;  // one array slice
-    plane.Reserved2C = first_tail;
-    plane.Reserved30 = mips - first_tail;
-    plane.SizeBytes = offset * array_size;
-    out.SizeBytes = plane.SizeBytes;
+    plane.SizeBytes = size;
+    plane.Reserved10 = size;
+    plane.BaseAlignmentBytes = kBufferAlignmentBytes;
+    plane.BytesPerElement = 1;
+    XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[0];
+    ml.SizeBytes = size;
+    ml.Slice2DSizeBytes = size;
+    ml.PitchPixels = width;
+    ml.PitchBytes = width;
+    ml.AlignmentBytes = kBufferAlignmentBytes;
+    ml.PaddedWidthElements = width;
+    ml.WidthElements = width;
+    ml.PaddedHeightElements = 1;
+    ml.HeightElements = 1;
+    ml.PaddedDepthOrArraySize = 1;
+    ml.DepthOrArraySize = 1;
+    ml.ReservedWidth = width;
+    ml.ReservedHeight = 1;
+    ml.SampleCount = 1;
+    ml.SwizzleMode = XG_SWIZZLE_MODE_LINEAR;
+    ml.Reserved60 = 1;
 }
 
 }  // namespace blackwall::gpu::xg

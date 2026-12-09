@@ -73,6 +73,49 @@ typedef struct XG_TEXTURE2D_DESC {
     uint32_t Pitch;
 } XG_TEXTURE2D_DESC;
 
+// A 1D texture or 1D array. Its surface is one element row, so the fields that
+// would describe rows and columns are the width and the array size.
+typedef struct XG_TEXTURE1D_DESC {
+    uint32_t Width;
+    uint32_t MipLevels;
+    uint32_t ArraySize;
+    uint32_t Format;
+    uint32_t Usage;
+    uint32_t BindFlags;
+    uint32_t CPUAccessFlags;
+    uint32_t MiscFlags;
+    uint32_t SwizzleMode;  // result of XGComputeOptimalSwizzleMode / XGSuggestSwizzleMode
+    uint32_t Pitch;
+} XG_TEXTURE1D_DESC;
+
+// A volume. Depth is the volume's own depth, not an array size: the console lays
+// a volume's depth slices in whole surfaces one mip chain apart.
+typedef struct XG_TEXTURE3D_DESC {
+    uint32_t Width;
+    uint32_t Height;
+    uint32_t Depth;
+    uint32_t MipLevels;
+    uint32_t Format;
+    XG_SAMPLE_DESC SampleDesc;
+    uint32_t Usage;
+    uint32_t BindFlags;
+    uint32_t CPUAccessFlags;
+    uint32_t MiscFlags;
+    uint32_t SwizzleMode;
+    uint32_t Pitch;
+} XG_TEXTURE3D_DESC;
+
+// A buffer resource. Its layout is linear: one row, no swizzle, alignment only.
+typedef struct XG_BUFFER_DESC {
+    uint64_t Width;
+    uint32_t Usage;
+    uint32_t BindFlags;
+    uint32_t CPUAccessFlags;
+    uint32_t MiscFlags;
+    uint32_t StructureByteStride;
+    uint32_t Reserved;
+} XG_BUFFER_DESC;
+
 typedef struct XG_MIPLEVEL_LAYOUT {
     uint64_t SizeBytes;               // +0x00
     uint64_t OffsetBytes;             // +0x08
@@ -162,6 +205,38 @@ BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGSuggestSwizzleMode(
 BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGCreateTextureComputer(
     const XG_RESOURCE_DESC* desc,
     void** computer);
+
+// The computers of the other resource dimensions the console library carries.
+// Each answers the same layout/offset/copy vtable as the 2D one.
+BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGCreateTexture1DComputer(
+    const XG_TEXTURE1D_DESC* desc,
+    void** computer);
+
+BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGCreateTexture3DComputer(
+    const XG_TEXTURE3D_DESC* desc,
+    void** computer);
+
+BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGCreateBufferComputer(
+    const XG_BUFFER_DESC* desc,
+    void** computer);
+
+// The layout query of each dimension, without a computer object: what a title
+// that only holds a description asks for.
+BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGGetTexture1DLayout(
+    const XG_TEXTURE1D_DESC* desc,
+    XG_RESOURCE_LAYOUT* layout);
+
+BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGGetTexture2DLayout(
+    const XG_TEXTURE2D_DESC* desc,
+    XG_RESOURCE_LAYOUT* layout);
+
+BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGGetTexture3DLayout(
+    const XG_TEXTURE3D_DESC* desc,
+    XG_RESOURCE_LAYOUT* layout);
+
+BLACKWALL_XG_API int32_t BLACKWALL_XG_CALL XGGetBufferLayout(
+    const XG_BUFFER_DESC* desc,
+    XG_RESOURCE_LAYOUT* layout);
 
 #ifdef __cplusplus
 }

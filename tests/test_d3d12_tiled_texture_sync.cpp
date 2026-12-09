@@ -615,7 +615,8 @@ void* CreateUploadBuffer(void* guest_device, uint32_t bytes) {
 // keeps a write-watched copy of.
 void* CreateGuestTexture(void* guest_device, uint32_t width, uint32_t height, uint32_t state,
                          uint64_t* out_va, uint32_t format = DXGI_FORMAT_R8G8B8A8_UNORM,
-                         uint32_t flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+                         uint32_t flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         uint32_t swizzle_mode = 0) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC desc{};
@@ -632,6 +633,12 @@ void* CreateGuestTexture(void* guest_device, uint32_t width, uint32_t height, ui
     if (CallGuest(guest_device, kGuestDevCreateCommittedResource, &heap,
                   uintptr_t{D3D12_HEAP_FLAG_NONE}, &desc, uintptr_t{state},
                   static_cast<void*>(nullptr), static_cast<void*>(nullptr), &resource) != 0) {
+        return nullptr;
+    }
+    // A texture's console memory is built when it is first asked for, so a mode
+    // a harness wants to exercise is stated before that call.
+    if (swizzle_mode != 0 && D3D12XboxSetTextureSwizzleMode(resource, swizzle_mode) != 0) {
+        CallGuest(resource, kGuestRelease);
         return nullptr;
     }
     const auto va = static_cast<uint64_t>(CallGuest(resource, kGuestResGetGpuVa, uintptr_t{0},
@@ -880,21 +887,113 @@ bool RecordBarrier(Live& live, void* resource, uint32_t before, uint32_t after, 
     return ok;
 }
 
-// Fills the console's own layout of the texture from a linear image, which is
-// what a title's own cooked data looks like before it is written there.
-bool FillConsoleMemory(uint64_t va, const XG_RESOURCE_LAYOUT& layout, uint32_t first_row,
-                       uint32_t row_count, bool pattern_b) {
+// Fills the console's own layout of a texture from a linear image, which is what
+// a title's own cooked data looks like before it is written there.
+bool FillConsoleMemoryEx(uint64_t va, const XG_RESOURCE_LAYOUT& layout, uint32_t width,
+                         uint32_t height, uint32_t pitch, uint32_t first_row,
+                         uint32_t row_count, bool pattern_b) {
     // The image is the whole subresource, because a row-limited copy keeps the
     // row offsets the image has; only the box's rows are written into memory.
-    std::vector<uint8_t> rows(static_cast<size_t>(kTexPitch) * kTexHeight, 0);
+    std::vector<uint8_t> rows(static_cast<size_t>(pitch) * height, 0);
     for (uint32_t y = first_row; y < first_row + row_count; ++y) {
-        for (uint32_t x = 0; x < kTexWidth; ++x) {
+        for (uint32_t x = 0; x < width; ++x) {
             const uint32_t v = pattern_b ? PatternB(x, y) : PatternA(x, y);
-            std::memcpy(rows.data() + static_cast<size_t>(y) * kTexPitch + x * 4, &v, 4);
+            std::memcpy(rows.data() + static_cast<size_t>(y) * pitch + x * 4, &v, 4);
         }
     }
     return xg::CopyRowsIntoSubresource(layout, reinterpret_cast<void*>(va), 0, 0, first_row,
-                                       row_count, rows.data(), kTexPitch);
+                                       row_count, rows.data(), pitch);
+}
+
+bool FillConsoleMemory(uint64_t va, const XG_RESOURCE_LAYOUT& layout, uint32_t first_row,
+                       uint32_t row_count, bool pattern_b) {
+    return FillConsoleMemoryEx(va, layout, kTexWidth, kTexHeight, kTexPitch, first_row, row_count,
+                               pattern_b);
+}
+
+// ---------------------------------------------------------------------------
+// The 64 KB block: the console layout a title's largest textures use
+// ---------------------------------------------------------------------------
+// A 128x128 texture of 4-byte texels is exactly one 64 KB block, which is the
+// smallest texture whose whole layout is one of the console's 64 KB swizzles.
+constexpr uint32_t k64Width = 128;
+constexpr uint32_t k64Height = 128;
+constexpr uint32_t k64Pitch = k64Width * 4;
+
+int Test64KDetile() {
+    auto layout = std::make_unique<XG_RESOURCE_LAYOUT>();
+    XG_TEXTURE2D_DESC d = Desc(k64Width, k64Height, 1);
+    d.SwizzleMode = XG_SWIZZLE_MODE_64KB_S;
+    xg::ComputeTexture2DLayout(d, layout.get());
+    SX_CHECK(xg::IsAddressable(*layout));
+    SX_CHECK_EQ(layout->SizeBytes, uint64_t{65536});
+    SX_CHECK_EQ(layout->BaseAlignmentBytes, uint64_t{65536});
+    SX_CHECK_EQ(xg::LayoutBlockBytes(*layout), uint64_t{65536});
+
+    std::vector<uint8_t> memory(static_cast<size_t>(layout->SizeBytes), 0);
+    SX_CHECK(FillConsoleMemoryEx(reinterpret_cast<uint64_t>(memory.data()), *layout, k64Width,
+                                 k64Height, k64Pitch, 0, k64Height, false));
+    // The console's layout is not the linear image: texel (4, 0) is 0x80 bytes
+    // into the block, where a row-major copy would have put it at 0x10.
+    uint64_t off = 0;
+    SX_CHECK(xg::TexelElementOffset(*layout, 0, 0, 4, 0, &off));
+    SX_CHECK_EQ(off, uint64_t{0x80});
+    uint32_t stored = 0;
+    std::memcpy(&stored, memory.data() + off, 4);
+    SX_CHECK_EQ(stored, PatternA(4, 0));
+    // ... and every texel of the block is where the addressing says it is.
+    std::vector<uint8_t> rows(static_cast<size_t>(k64Pitch) * k64Height, 0);
+    SX_CHECK(xg::CopyRowsFromSubresource(*layout, memory.data(), 0, 0, 0, k64Height, rows.data(),
+                                         k64Pitch));
+    for (uint32_t y = 0; y < k64Height; ++y) {
+        for (uint32_t x = 0; x < k64Width; ++x) {
+            uint32_t got = 0;
+            std::memcpy(&got, rows.data() + static_cast<size_t>(y) * k64Pitch + x * 4, 4);
+            SX_CHECK_EQ(got, PatternA(x, y));
+        }
+    }
+    // A write to one row of the block is a row-limited detile of its own.
+    SX_CHECK(FillConsoleMemoryEx(reinterpret_cast<uint64_t>(memory.data()), *layout, k64Width,
+                                 k64Height, k64Pitch, 32, 1, true));
+    uint64_t row_off = 0;
+    SX_CHECK(xg::TexelElementOffset(*layout, 0, 0, 0, 32, &row_off));
+    std::memcpy(&stored, memory.data() + row_off, 4);
+    SX_CHECK_EQ(stored, PatternB(0, 32));
+
+    // A dirty range is resolved to the 64 KB blocks of the console layout: the
+    // second block of a 128x256 texture is tile 1 and its own 128 rows.
+    XG_TEXTURE2D_DESC tall = Desc(k64Width, 2 * k64Height, 1);
+    tall.SwizzleMode = XG_SWIZZLE_MODE_64KB_S;
+    xg::ComputeTexture2DLayout(tall, layout.get());
+    SX_CHECK_EQ(layout->SizeBytes, uint64_t{131072});
+    std::vector<xg::DirtySubresource> dirty;
+    SX_CHECK(xg::DirtySubresources(*layout, 1, 1, 0x10000 + 0x10, 0x20, dirty));
+    SX_CHECK_EQ(dirty.size(), size_t{1});
+    SX_CHECK_EQ(dirty[0].first_row, 128u);
+    SX_CHECK_EQ(dirty[0].row_count, 128u);
+    SX_CHECK_EQ(dirty[0].first_tile, uint64_t{1});
+    SX_CHECK_EQ(dirty[0].tile_count, uint64_t{1});
+    std::vector<uint32_t> tiles;
+    SX_CHECK(xg::SubresourceTiles(*layout, 1, 1, tiles));
+    SX_CHECK_EQ(tiles.size(), size_t{1});
+    SX_CHECK_EQ(tiles[0], 2u);
+
+    // A mipped 256x256 texture's tail is one 64 KB block of its own, and a write
+    // into it is resolved to that block and to the first mip packed in it.
+    XG_TEXTURE2D_DESC mipped = Desc(256, 256, 9);
+    mipped.SwizzleMode = XG_SWIZZLE_MODE_64KB_S;
+    xg::ComputeTexture2DLayout(mipped, layout.get());
+    SX_CHECK_EQ(layout->SizeBytes, uint64_t{0x60000});
+    // The tail block holds seven mips, and each of them is answered as its own
+    // subresource: one entry per mip is what the detile uploads.
+    SX_CHECK(xg::DirtySubresources(*layout, 9, 1, 0, 0x8000, dirty));
+    SX_CHECK_EQ(dirty.size(), size_t{7});
+    for (uint32_t m = 0; m < 7; ++m) {
+        SX_CHECK_EQ(dirty[m].mip, 2u + m);
+        SX_CHECK_EQ(dirty[m].first_tile, uint64_t{0});
+        SX_CHECK_EQ(dirty[m].tile_count, uint64_t{1});
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1259,6 +1358,187 @@ const char* kBlockSampleSource = R"(
         Out.Store((tid.y * 32u + tid.x) * 4u, (uint)(c * 255.0f + 0.5f));
     }
 )";
+
+// ---------------------------------------------------------------------------
+// A 64 KB texture through the guest path: the mode the detile addresses
+// ---------------------------------------------------------------------------
+// The texture's console memory is built in the swizzle mode the resource
+// records, so a texture in 64KB_S is detiled from one 64 KB block and its
+// retile writes back into that block. The sampling program is the one above
+// with the wider stride this texture needs.
+const char* kSampleSource64 = R"(
+    Texture2D<float4> Src : register(t0);
+    RWByteAddressBuffer Out : register(u0);
+    [numthreads(8, 8, 1)]
+    void main(uint3 tid : SV_DispatchThreadID) {
+        float4 c = Src.Load(int3(tid.xy, 0));
+        uint r = (uint)(c.r * 255.0f + 0.5f);
+        uint g = (uint)(c.g * 255.0f + 0.5f);
+        uint b = (uint)(c.b * 255.0f + 0.5f);
+        uint a = (uint)(c.a * 255.0f + 0.5f);
+        Out.Store((tid.y * 128u + tid.x) * 4u, r | (g << 8) | (b << 16) | (a << 24));
+    }
+)";
+
+int TestLive64KTexture() {
+    Live live;
+    SX_REQUIRE(CreateLive(live));
+    XG_TEXTURE2D_DESC d = Desc(k64Width, k64Height, 1);
+    d.SwizzleMode = XG_SWIZZLE_MODE_64KB_S;
+    xg::ComputeTexture2DLayout(d, &live.layout);
+    SX_CHECK(xg::IsAddressable(live.layout));
+    SX_CHECK_EQ(live.layout.SizeBytes, uint64_t{65536});
+
+    D3D12XBOX_TILED_TEXTURE_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&before), 0);
+
+    uint64_t tex_va = 0;
+    void* tex = CreateGuestTexture(live.guest_device, k64Width, k64Height,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &tex_va,
+                                   DXGI_FORMAT_R8G8B8A8_UNORM,
+                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                   XG_SWIZZLE_MODE_64KB_S);
+    SX_REQUIRE(tex != nullptr);
+    SX_CHECK(tex_va != 0);
+
+    // The mode the texture carries is the one its console memory was built in,
+    // and a texture that already has that memory keeps the mode it has.
+    uint32_t mode = 0;
+    SX_CHECK_EQ(D3D12XboxGetTextureSwizzleMode(tex, &mode), 0);
+    SX_CHECK_EQ(mode, XG_SWIZZLE_MODE_64KB_S);
+    SX_CHECK_EQ(D3D12XboxSetTextureSwizzleMode(tex, XG_SWIZZLE_MODE_4KB_S), -1);
+    SX_CHECK_EQ(D3D12XboxSetTextureSwizzleMode(tex, XG_SWIZZLE_MODE_4KB_R), -1);
+
+    D3D12XBOX_TILED_TEXTURE_STATS after_alloc{};
+    SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&after_alloc), 0);
+    SX_CHECK_EQ(after_alloc.GuestTextures, before.GuestTextures + uint64_t{1});
+    SX_CHECK_EQ(after_alloc.GuestTextureBytes, before.GuestTextureBytes + uint64_t{65536});
+
+    void* out = CreateDeviceLocalBuffer(live.guest_device, k64Pitch * k64Height,
+                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    SX_REQUIRE(out != nullptr);
+    const uint64_t out_va = static_cast<uint64_t>(CallGuest(out, kGuestResGetGpuVa, uintptr_t{0},
+                                                            uintptr_t{0}, uintptr_t{0}));
+    SX_REQUIRE(out_va != 0);
+
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = kViewDescriptors;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* view_heap = nullptr;
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateDescriptorHeap, &heap_desc,
+                         static_cast<void*>(nullptr), &view_heap) == 0);
+    SX_REQUIRE(view_heap != nullptr);
+    const uint32_t increment = static_cast<uint32_t>(CallGuest(
+        live.guest_device, kGuestDevGetDescriptorHandleIncrementSize,
+        uintptr_t{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV}, uintptr_t{0}, uintptr_t{0}));
+    const uint64_t cpu_table = static_cast<uint64_t>(
+        CallGuest(view_heap, 9, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    const uint64_t gpu_table = static_cast<uint64_t>(
+        CallGuest(view_heap, 10, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    SX_CHECK(cpu_table != 0 && gpu_table != 0);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateShaderResourceView, tex, &srv,
+                         uintptr_t{cpu_table + kSrvIndex * increment}) == 0);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    SX_REQUIRE(CallGuest(live.guest_device, kGuestDevCreateUnorderedAccessView, tex,
+                         static_cast<void*>(nullptr), &uav,
+                         uintptr_t{cpu_table + kUavIndex * increment}) == 0);
+
+    void* pso_sample = nullptr;
+    SX_REQUIRE(CreatePipeline(live, kSampleSource64, &pso_sample));
+
+    // The CPU fills the console's 64 KB layout; the detile has to address it in
+    // that mode for the shader to sample the texels the memory holds.
+    SX_REQUIRE(FillConsoleMemoryEx(tex_va, live.layout, k64Width, k64Height, k64Pitch, 0,
+                                   k64Height, /*pattern_b=*/false));
+    SX_CHECK_EQ(D3D12XboxAdvanceFrameBoundary(), 0);
+    SX_REQUIRE(RecordDispatch(live, pso_sample, view_heap, gpu_table, out_va, 16, 16));
+    SX_REQUIRE(SubmitAndWait(live));
+
+    D3D12XBOX_TILED_TEXTURE_STATS after_sample{};
+    SX_CHECK_EQ(D3D12XboxGetTiledTextureStats(&after_sample), 0);
+    // The counters are the process's, so this texture's upload is the difference
+    // from what the run had already carried.
+    SX_CHECK_EQ(after_sample.UploadedSubresources, after_alloc.UploadedSubresources + uint64_t{1});
+    SX_CHECK_EQ(after_sample.UploadedRows, after_alloc.UploadedRows + uint64_t{k64Height});
+    // One 64 KB block, not sixteen 4 KB ones.
+    SX_CHECK_EQ(after_sample.UploadedTiles, after_alloc.UploadedTiles + uint64_t{1});
+
+    std::vector<uint32_t> sampled(k64Width * k64Height, 0);
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(out_va, 0, k64Pitch * k64Height, sampled.data()), 0);
+    for (uint32_t y = 0; y < k64Height; ++y) {
+        for (uint32_t x = 0; x < k64Width; ++x) {
+            const uint32_t expected = PatternA(x, y);
+            const uint32_t got = sampled[static_cast<size_t>(y) * k64Width + x];
+            if (got != expected) {
+                std::cerr << "[test_d3d12_tiled_texture_sync] 64 KB texel (" << x << "," << y
+                          << "): the shader sampled 0x" << std::hex << got
+                          << ", the console's memory holds 0x" << expected << std::dec << "\n";
+                return 1;
+            }
+        }
+    }
+
+    // The other direction: a dispatch writes the texture and the readback
+    // retiles those bytes back into the same 64 KB layout.
+    SX_REQUIRE(RecordBarrier(live, tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, /*open=*/true));
+    SX_REQUIRE(CallGuest(live.list, kListClose) == 0);
+    SX_REQUIRE(SubmitAndWait(live));
+    SX_REQUIRE(ResetList(live));
+    SX_REQUIRE(CallGuest(live.list, kListSetDescriptorHeaps, uintptr_t{1}, &view_heap,
+                         uintptr_t{0}) == 0);
+    SX_REQUIRE(CallGuest(live.list, kListSetComputeRootSignature, live.root_sig, uintptr_t{0},
+                         uintptr_t{0}) == 0);
+    SX_REQUIRE(CallGuest(live.list, kListSetPipelineState, live.pso_write) == 0);
+    SX_REQUIRE(CallGuest(live.list, kListSetComputeRootDescriptorTable, uintptr_t{0},
+                         uintptr_t{gpu_table}, uintptr_t{0}) == 0);
+    SX_REQUIRE(CallGuest(live.list, kListSetComputeRootUav, uintptr_t{1}, uintptr_t{out_va},
+                         uintptr_t{0}) == 0);
+    SX_REQUIRE(CallGuest(live.list, kListDispatch, uintptr_t{16}, uintptr_t{16},
+                         uintptr_t{1}) == 0);
+    SX_REQUIRE(CallGuest(live.list, kListClose) == 0);
+    live.recorded = true;
+    SX_REQUIRE(SubmitAndWait(live));
+    {
+        std::vector<uint8_t> rows(static_cast<size_t>(k64Pitch) * k64Height, 0);
+        SX_CHECK_EQ(D3D12XboxReadBackTexture(tex_va, 0, 0, rows.data(), k64Pitch), 0);
+        for (uint32_t y = 0; y < k64Height; ++y) {
+            for (uint32_t x = 0; x < k64Width; ++x) {
+                uint32_t got = 0;
+                std::memcpy(&got, rows.data() + static_cast<size_t>(y) * k64Pitch + x * 4, 4);
+                if (got != PatternD(x, y)) {
+                    std::cerr << "[test_d3d12_tiled_texture_sync] the 64 KB UAV write at ("
+                              << x << "," << y << ") reads back as 0x" << std::hex << got
+                              << ", expected 0x" << PatternD(x, y) << std::dec << "\n";
+                    return 1;
+                }
+            }
+        }
+    }
+
+    CallGuest(view_heap, kGuestRelease);
+    CallGuest(pso_sample, kGuestRelease);
+    CallGuest(out, kGuestRelease);
+    CallGuest(tex, kGuestRelease);
+
+    const DebugMessages debug = CountDebugMessages(live.handle);
+    if (debug.available) {
+        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
+        SX_CHECK_EQ(debug.errors, uint32_t{0});
+    }
+    DestroyLive(live);
+    return 0;
+}
 
 int TestLiveBlockCompressed() {
     Live live;
@@ -1676,8 +1956,12 @@ int main() {
     if (result != 0) return result;
     result = TestDxilStage();
     if (result != 0) return result;
+    result = Test64KDetile();
+    if (result != 0) return result;
 #if defined(_WIN32)
     result = TestLiveTextureSync();
+    if (result != 0) return result;
+    result = TestLive64KTexture();
     if (result != 0) return result;
     result = TestLiveBlockCompressed();
     if (result != 0) return result;

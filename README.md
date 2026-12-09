@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `69.0%` (457 of 662 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `533` · **Tests:** `89/89` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `69.1%` (459 of 664 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `542` · **Tests:** `89/89` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -29,11 +29,11 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `296 of 473` | `63%` | Stages 1-5B + Batches 1A-1G + stages B3-B6 (10 of 11 tracker stages landed): 294 of the 468 GFX10 opcodes the tracker counts + DXBC+XDAT (#139) & FSSM (#140) landed; missing: irreducible CFG / s_setpc_b64 / s_wqm / Wave64->32 retry (#142), RayQuery traversal + lib_6_6 DXR (#143) |
 | **DirectStorage & XVD** | `Storage` | `3 of 5` | `60%` | 27 DStorage exports + XVD container; COM dstorage_guest wired to dstorage_codec + EnqueueSignal/CancelRequestsWithTag/RetrieveErrorRecord (#149) landed; missing: XVD hash-tree & mutable block mapping |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `1 of 3` | `33%` | 30 Bink2Scarlett + 22 FidelityFX exports; FSR 2/3 temporal history landed; missing (#152): real Bink 2 bitstream decode, ffx_upscaler_shim DX12 ID3D12Resource* ABI |
+| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `4 of 14` | `29%` | 103 exports; DXIL/DXBC parser + COM PSO -> TranslateXboxShaderToPc (#139) landed; missing: DescriptorMirror/ID3D12Device15 (#144), stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147); 64KB_S/D/R_X/Z_X swizzles, 1D/3D/buffer computers and detile in the texture's own swizzle mode (#148) landed |
 | **PresentX / Display** | `Graphics` | `1 of 4` | `25%` | Single-plane PresentX -> DXGI FlipDiscard swapchain landed; missing (#152): multi-plane HUD composition, scaling, HDR10 swapchain |
 | **XMem, Physical Pages & Coherence** | `xgameruntime` | `1 of 4` | `25%` | 28 exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; missing (#147): XMemRuntime wired into xgameruntime/d3d12_xs, non-UAV DEFAULT buffer shadowing, >64 MiB shadow buffers |
 | **XSystem, XPackage & WinRT** | `xgameruntime` | `1 of 4` | `25%` | 24 exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; missing (#151): XPackage mount/chunk/install-monitor slots, XNetworking full slots, typed XWinRT interfaces |
 | **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `1 of 5` | `20%` | 58 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough landed; missing (#152): xaudio2_guest XMA2 decoding + SetEffectChain, IAcpHal::SubmitCommand dispatch, real xapu Opus spectral decode |
-| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `2 of 12` | `17%` | 94 exports; DXIL/DXBC parser + COM PSO -> TranslateXboxShaderToPc (#139) landed; missing: DescriptorMirror/ID3D12Device15 (#144), stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147), 64KB_S/D/R_X swizzles (#148) |
 
 > **Out of scope (ADR 0003, not counted in coverage):** retail XVC/XVD key and licence acquisition, and live Xbox Live sign-in, matchmaking and WinRT activation factories. The runner decrypts content for keys the caller already holds and answers XSAPI offline; nothing here acquires a retail key or opens a live service session.
 

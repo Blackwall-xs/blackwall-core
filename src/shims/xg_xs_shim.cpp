@@ -165,6 +165,29 @@ const IXGTexture2DComputerVtbl kVtbl = {
     &XgCopyFromSubresource,
 };
 
+// Wraps one computed layout in the computer object the title calls through.
+// Every resource dimension answers the same vtable, because the vtable is a
+// statement about a layout and not about how the layout was computed.
+int32_t MakeComputer(const XG_RESOURCE_LAYOUT& layout, const XG_TEXTURE2D_DESC* desc2d,
+                     void** computer) {
+    if (!computer) return static_cast<int32_t>(0x80070057u);
+    auto* obj = new XGTexture2DComputerImpl();
+    obj->lpVtbl = &kVtbl;
+    if (desc2d) {
+        obj->desc = *desc2d;
+    } else {
+        // A 1D texture, a volume or a buffer has no 2D description to keep; the
+        // layout is what the vtable answers from.
+        obj->desc.Width = layout.Plane[0].MipLayout[0].WidthElements;
+        obj->desc.Height = layout.Plane[0].MipLayout[0].HeightElements;
+        obj->desc.MipLevels = layout.MipLevels;
+        obj->desc.SwizzleMode = layout.Plane[0].MipLayout[0].SwizzleMode;
+    }
+    obj->layout = layout;
+    *computer = obj;
+    return 0;  // S_OK
+}
+
 }  // namespace
 
 extern "C" {
@@ -185,10 +208,12 @@ uint32_t BLACKWALL_XG_CALL XGComputeOptimalSwizzleMode(
                   << ", bind=0x" << std::hex << bindFlags << std::dec << ")\n";
     }
     (void)reserved;  // 0 at every call seen
-    // Matches what the console library answers for these bind flags.
-    if (bindFlags & 0x40u) return XG_SWIZZLE_MODE_64KB_Z_X;  // depth stencil
-    if (bindFlags & 0x20u) return XG_SWIZZLE_MODE_64KB_R_X;  // render target
-    return XG_SWIZZLE_MODE_4KB_S;
+    // Matches what the console library answers for these bind flags. The dot
+    // bind flags put depth stencil at 0x40 and render target at 0x20.
+    return blackwall::gpu::xg::SuggestSwizzleMode(resourceDimension, format, width, height,
+                                                  depthOrArraySize, sampleCount,
+                                                  (bindFlags & 0x40u) != 0,
+                                                  (bindFlags & 0x20u) != 0);
 }
 
 int32_t BLACKWALL_XG_CALL XGCreateTexture2DComputer(
@@ -202,12 +227,17 @@ int32_t BLACKWALL_XG_CALL XGCreateTexture2DComputer(
                   << desc->Height << ", mips=" << desc->MipLevels << ", fmt=" << desc->Format
                   << ", array=" << desc->ArraySize << ")\n";
     }
-    auto* obj = new XGTexture2DComputerImpl();
-    obj->lpVtbl = &kVtbl;
-    obj->desc = *desc;
-    ComputeLayout(obj->desc, obj->layout);
-    *computer = obj;
-    return 0;  // S_OK
+    XG_RESOURCE_LAYOUT layout{};
+    ComputeLayout(*desc, layout);
+    return MakeComputer(layout, desc, computer);
+}
+
+int32_t BLACKWALL_XG_CALL XGGetTexture2DLayout(
+    const XG_TEXTURE2D_DESC* desc,
+    XG_RESOURCE_LAYOUT* layout) {
+    if (!desc || !layout) return static_cast<int32_t>(0x80070057u);
+    ComputeLayout(*desc, *layout);
+    return 0;
 }
 
 int32_t BLACKWALL_XG_CALL XGSuggestSwizzleMode(
@@ -219,13 +249,11 @@ int32_t BLACKWALL_XG_CALL XGSuggestSwizzleMode(
     }
     (void)flags;
     // D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL = 0x2, ALLOW_RENDER_TARGET = 0x1
-    if (desc->Flags & 0x2u) {
-        *out_swizzle_mode = XG_SWIZZLE_MODE_64KB_Z_X;
-    } else if (desc->Flags & 0x1u) {
-        *out_swizzle_mode = XG_SWIZZLE_MODE_64KB_R_X;
-    } else {
-        *out_swizzle_mode = XG_SWIZZLE_MODE_4KB_S;
-    }
+    *out_swizzle_mode = blackwall::gpu::xg::SuggestSwizzleMode(
+        desc->Dimension, desc->Format,
+        desc->Width > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(desc->Width),
+        desc->Height, desc->DepthOrArraySize, desc->SampleDesc.Count,
+        (desc->Flags & 0x2u) != 0, (desc->Flags & 0x1u) != 0);
     return 0;
 }
 
@@ -235,6 +263,24 @@ int32_t BLACKWALL_XG_CALL XGCreateTextureComputer(
     if (!desc || !computer) {
         return static_cast<int32_t>(0x80070057u);
     }
+    // A description that names a buffer or a volume is carried to that
+    // dimension's computer; anything else is the 2D one a title uses most.
+    if (desc->Dimension == 1) {  // D3D12_RESOURCE_DIMENSION_BUFFER
+        XG_BUFFER_DESC bd{};
+        bd.Width = desc->Width;
+        return XGCreateBufferComputer(&bd, computer);
+    }
+    if (desc->Dimension == 4) {  // D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        XG_TEXTURE3D_DESC d3{};
+        d3.Width = static_cast<uint32_t>(desc->Width);
+        d3.Height = desc->Height ? desc->Height : 1u;
+        d3.Depth = desc->DepthOrArraySize ? desc->DepthOrArraySize : 1u;
+        d3.MipLevels = desc->MipLevels ? desc->MipLevels : 1u;
+        d3.Format = desc->Format;
+        d3.SampleDesc = desc->SampleDesc.Count ? desc->SampleDesc : XG_SAMPLE_DESC{1u, 0u};
+        XGSuggestSwizzleMode(desc, 0, &d3.SwizzleMode);
+        return XGCreateTexture3DComputer(&d3, computer);
+    }
     XG_TEXTURE2D_DESC d2{};
     d2.Width = static_cast<uint32_t>(desc->Width);
     d2.Height = desc->Height ? desc->Height : 1u;
@@ -242,10 +288,73 @@ int32_t BLACKWALL_XG_CALL XGCreateTextureComputer(
     d2.ArraySize = desc->DepthOrArraySize ? desc->DepthOrArraySize : 1u;
     d2.Format = desc->Format;
     d2.SampleDesc = desc->SampleDesc.Count ? desc->SampleDesc : XG_SAMPLE_DESC{1u, 0u};
-    uint32_t swz = XG_SWIZZLE_MODE_4KB_S;
-    XGSuggestSwizzleMode(desc, 0, &swz);
-    d2.SwizzleMode = swz;
+    XGSuggestSwizzleMode(desc, 0, &d2.SwizzleMode);
     return XGCreateTexture2DComputer(&d2, computer);
+}
+
+int32_t BLACKWALL_XG_CALL XGGetTexture1DLayout(
+    const XG_TEXTURE1D_DESC* desc,
+    XG_RESOURCE_LAYOUT* layout) {
+    if (!desc || !layout) return static_cast<int32_t>(0x80070057u);
+    blackwall::gpu::xg::ComputeTexture1DLayout(*desc, layout);
+    return 0;
+}
+
+int32_t BLACKWALL_XG_CALL XGCreateTexture1DComputer(
+    const XG_TEXTURE1D_DESC* desc,
+    void** computer) {
+    if (!desc || !computer) return static_cast<int32_t>(0x80070057u);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][xg_xs] XGCreateTexture1DComputer(" << desc->Width
+                  << ", mips=" << desc->MipLevels << ", fmt=" << desc->Format
+                  << ", array=" << desc->ArraySize << ")\n";
+    }
+    XG_RESOURCE_LAYOUT layout{};
+    blackwall::gpu::xg::ComputeTexture1DLayout(*desc, &layout);
+    return MakeComputer(layout, nullptr, computer);
+}
+
+int32_t BLACKWALL_XG_CALL XGGetTexture3DLayout(
+    const XG_TEXTURE3D_DESC* desc,
+    XG_RESOURCE_LAYOUT* layout) {
+    if (!desc || !layout) return static_cast<int32_t>(0x80070057u);
+    blackwall::gpu::xg::ComputeTexture3DLayout(*desc, layout);
+    return 0;
+}
+
+int32_t BLACKWALL_XG_CALL XGCreateTexture3DComputer(
+    const XG_TEXTURE3D_DESC* desc,
+    void** computer) {
+    if (!desc || !computer) return static_cast<int32_t>(0x80070057u);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][xg_xs] XGCreateTexture3DComputer(" << desc->Width << "x"
+                  << desc->Height << "x" << desc->Depth << ", mips=" << desc->MipLevels
+                  << ", fmt=" << desc->Format << ")\n";
+    }
+    XG_RESOURCE_LAYOUT layout{};
+    blackwall::gpu::xg::ComputeTexture3DLayout(*desc, &layout);
+    return MakeComputer(layout, nullptr, computer);
+}
+
+int32_t BLACKWALL_XG_CALL XGGetBufferLayout(
+    const XG_BUFFER_DESC* desc,
+    XG_RESOURCE_LAYOUT* layout) {
+    if (!desc || !layout) return static_cast<int32_t>(0x80070057u);
+    blackwall::gpu::xg::ComputeBufferLayout(*desc, layout);
+    return 0;
+}
+
+int32_t BLACKWALL_XG_CALL XGCreateBufferComputer(
+    const XG_BUFFER_DESC* desc,
+    void** computer) {
+    if (!desc || !computer) return static_cast<int32_t>(0x80070057u);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][xg_xs] XGCreateBufferComputer(" << desc->Width
+                  << " bytes, stride=" << desc->StructureByteStride << ")\n";
+    }
+    XG_RESOURCE_LAYOUT layout{};
+    blackwall::gpu::xg::ComputeBufferLayout(*desc, &layout);
+    return MakeComputer(layout, nullptr, computer);
 }
 
 }  // extern "C"

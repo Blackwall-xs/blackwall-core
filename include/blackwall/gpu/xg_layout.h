@@ -3,8 +3,15 @@
 //
 // Titles can write cooked texel data directly into a texture's memory, so the
 // layout reported by xg_xs and the addressing used to read that memory back
-// must agree with the console's. Texel addressing is implemented for
-// XG_SWIZZLE_MODE_4KB_S, the mode chosen for sampled textures.
+// must agree with the console's. Texel addressing is implemented for the console
+// swizzle families the RDNA2 hardware carries: the 256-byte, 4 KB and 64 KB
+// blocks, in the standard, display, Z-order and render variants, including the
+// 64 KB modes' mip tail and the depth pitch of a volume.
+//
+// The blocks of the families whose pattern is XOR-shaped by the GPU's pipe
+// configuration (`64KB_*_X`) are modelled in that configuration's one-pipe
+// arrangement: the inside of a block is exact for it, and the pipe bits that a
+// multi-pipe configuration XORs in from the neighbouring blocks are not carried.
 #pragma once
 
 #include <cstdint>
@@ -17,10 +24,36 @@ namespace blackwall::gpu::xg {
 uint32_t FormatBytesPerElement(uint32_t dxgi_format);
 bool IsBlockCompressed(uint32_t dxgi_format);
 
-// Fills `out` for a 2D texture (or 2D array). Mode 4KB_S follows the console
-// layout (block padding, mip tail, smallest mip first). Other modes get a
-// block-padded layout without texel addressing.
+// Fills `out` for a 2D texture (or 2D array). A mode this file addresses
+// follows the console layout (block padding, mip tail, smallest mip first);
+// every other mode gets a block-padded layout without texel addressing.
 void ComputeTexture2DLayout(const XG_TEXTURE2D_DESC& desc, XG_RESOURCE_LAYOUT* out);
+// The same for a 1D texture (or 1D array), whose surface is one element row.
+void ComputeTexture1DLayout(const XG_TEXTURE1D_DESC& desc, XG_RESOURCE_LAYOUT* out);
+// The same for a volume. A volume's depth slices are whole surfaces one mip
+// chain apart, which is what `XG_PLANE_LAYOUT::Reserved10` reports.
+void ComputeTexture3DLayout(const XG_TEXTURE3D_DESC& desc, XG_RESOURCE_LAYOUT* out);
+// A buffer's layout: linear, one row, alignment only.
+void ComputeBufferLayout(const XG_BUFFER_DESC& desc, XG_RESOURCE_LAYOUT* out);
+
+// The block a swizzle mode is laid out in: 256, 4096 or 65536 bytes, and 0 for a
+// mode this file does not know. The block is the console's own tiling unit and
+// the unit a mode's in-block pattern spans.
+uint32_t SwizzleBlockBytes(uint32_t swizzle_mode);
+// True when texel addressing is implemented for this mode (a block pattern is
+// known for it and for the format's element size).
+bool IsSwizzleModeAddressed(uint32_t swizzle_mode, uint32_t dxgi_format);
+
+// The swizzle mode the console picks for a resource with this description: a
+// depth/stencil surface takes 64KB_Z_X, a render target 64KB_R_X, and anything
+// else 4KB_S. `dimension` is a D3D12_RESOURCE_DIMENSION.
+uint32_t SuggestSwizzleMode(uint32_t dimension, uint32_t format, uint32_t width, uint32_t height,
+                            uint32_t depth_or_array, uint32_t sample_count, bool depth_stencil,
+                            bool render_target);
+
+// The block size of a layout's own swizzle mode, which is the unit its tiles and
+// its dirty byte ranges are counted in.
+uint64_t LayoutBlockBytes(const XG_RESOURCE_LAYOUT& layout);
 
 // True when texel addressing is available for this layout.
 bool IsAddressable(const XG_RESOURCE_LAYOUT& layout);

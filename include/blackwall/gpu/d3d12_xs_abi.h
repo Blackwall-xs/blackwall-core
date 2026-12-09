@@ -527,6 +527,23 @@ BLACKWALL_D3D12_API int32_t D3D12XboxReadBackTexture(
     void* out_rows,
     uint32_t row_pitch);
 
+// The swizzle mode a texture's console memory is built in. The console picks it
+// from the resource and the runner records that answer when the resource is
+// created (`xg::SuggestSwizzleMode`); the detile into the host texture and the
+// retile back are addressed in it. A harness that wants a texture laid out in a
+// mode of its own names it here, before the address `GetGPUVirtualAddress` hands
+// out is first asked for: a texture whose memory already exists keeps the mode
+// it was built with.
+BLACKWALL_D3D12_API int32_t D3D12XboxSetTextureSwizzleMode(
+    void* resource,
+    uint32_t xg_swizzle_mode);
+
+// The mode a texture's console memory is built in, or the mode it would be built
+// in when it has none yet.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetTextureSwizzleMode(
+    void* resource,
+    uint32_t* out_swizzle_mode);
+
 // The arguments of an indirect draw or dispatch, clamped to what the
 // buffers they name can hold.  `kind`: 0 = a draw, 1 = a dispatch.
 BLACKWALL_D3D12_API int32_t D3D12XboxClampIndirectArguments(

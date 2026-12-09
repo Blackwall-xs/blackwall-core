@@ -2421,6 +2421,11 @@ struct XboxD3D12ResourceProxy {
     std::atomic<uint32_t> tracked_state{0};
     DXGI_FORMAT guest_format = DXGI_FORMAT_UNKNOWN;
     bool promoted_typeless = false;
+    // The swizzle mode the texture's console memory is laid out in. The console
+    // picks it from the resource (see `xg::SuggestSwizzleMode`) and the runner
+    // records that answer here when the resource is created, so the detile and
+    // the retile address the memory in the mode the title's own copy used.
+    uint32_t guest_swizzle_mode = XG_SWIZZLE_MODE_4KB_S;
     GuestTextureMemory* guest_memory = nullptr;
     // Whether the CPU can map this resource's memory. A buffer on a DEFAULT heap
     // is written by command lists alone, and asking the host to map it is an
@@ -2526,7 +2531,7 @@ void* EnsureGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
     xd.Format = static_cast<uint32_t>(obj->guest_format != DXGI_FORMAT_UNKNOWN ? obj->guest_format : d.Format);
     xd.SampleDesc.Count = 1;
     xd.BindFlags = 0x8;
-    xd.SwizzleMode = XG_SWIZZLE_MODE_4KB_S;
+    xd.SwizzleMode = obj->guest_swizzle_mode;
     auto mem = std::make_unique<GuestTextureMemory>();
     blackwall::gpu::xg::ComputeTexture2DLayout(xd, &mem->layout);
     if (!blackwall::gpu::xg::IsAddressable(mem->layout) || mem->layout.SizeBytes == 0 ||
@@ -2543,8 +2548,8 @@ void* EnsureGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
     if (TraceEnabled()) {
         std::ostringstream os;
         os << "[Blackwall][d3d12_xs] texture " << d.Width << "x" << d.Height << " mips=" << d.MipLevels
-           << " fmt=" << xd.Format << ": guest memory " << mem->base << " size=0x" << std::hex << mem->size
-           << "\n";
+           << " fmt=" << xd.Format << " swizzle=" << xd.SwizzleMode << ": guest memory " << mem->base
+           << " size=0x" << std::hex << mem->size << "\n";
         std::cerr << os.str();
     }
     obj->guest_memory = mem.release();
@@ -8365,6 +8370,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
     proxy->cpu_mappable = hp.Type != D3D12_HEAP_TYPE_DEFAULT;
     proxy->guest_format = orig_fmt;
     proxy->promoted_typeless = promoted_typeless;
+    // The mode the console would lay this texture's memory out in, for the
+    // dimensions and flags the title created it with.
+    proxy->guest_swizzle_mode = blackwall::gpu::xg::SuggestSwizzleMode(
+        static_cast<uint32_t>(desc.Dimension),
+        static_cast<uint32_t>(orig_fmt != DXGI_FORMAT_UNKNOWN ? orig_fmt : desc.Format),
+        desc.Width > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(desc.Width),
+        desc.Height, desc.DepthOrArraySize,
+        std::max<uint32_t>(1, desc.SampleDesc.Count),
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0,
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) != 0);
     // A buffer both sides touch gets the CPU's copy of its bytes here, so the
     // copy exists for exactly as long as the resource does.
     AttachBufferShadow(proxy, obj->pc_device, hp.Type, desc);
@@ -10425,6 +10440,42 @@ int32_t D3D12XboxAdvanceFrameBoundary(void) {
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
 #endif
     return 0;
+}
+
+// The mode a texture's console memory is built in. Setting it after that memory
+// exists would leave the title's bytes addressed in one mode and the runner's
+// copy in another, so a texture that already has memory refuses the change
+// instead of mixing the two.
+int32_t D3D12XboxSetTextureSwizzleMode(void* resource, uint32_t xg_swizzle_mode) {
+#if defined(_WIN32)
+    if (!resource) return -1;
+    auto* obj = static_cast<XboxD3D12ResourceProxy*>(resource);
+    const uint32_t format = static_cast<uint32_t>(obj->guest_format);
+    if (!blackwall::gpu::xg::IsSwizzleModeAddressed(xg_swizzle_mode, format)) {
+        return -1;  // a mode this runner cannot address, or one with no pattern here
+    }
+    std::lock_guard<std::mutex> lock(g_guest_textures_mutex);
+    if (obj->guest_memory) return -1;
+    obj->guest_swizzle_mode = xg_swizzle_mode;
+    return 0;
+#else
+    (void)resource;
+    (void)xg_swizzle_mode;
+    return -1;
+#endif
+}
+
+int32_t D3D12XboxGetTextureSwizzleMode(void* resource, uint32_t* out_swizzle_mode) {
+#if defined(_WIN32)
+    if (!resource || !out_swizzle_mode) return -1;
+    std::lock_guard<std::mutex> lock(g_guest_textures_mutex);
+    *out_swizzle_mode = static_cast<XboxD3D12ResourceProxy*>(resource)->guest_swizzle_mode;
+    return 0;
+#else
+    (void)resource;
+    (void)out_swizzle_mode;
+    return -1;
+#endif
 }
 
 int32_t D3D12XboxGetTiledTextureStats(D3D12XBOX_TILED_TEXTURE_STATS* out_stats) {
