@@ -105,6 +105,20 @@ bool WritesHalf(std::string_view name) {
     return false;
 }
 
+/// Whether `name` adds to the value its destination already holds, so the
+/// destination is one of the form's inputs (the VOP2 accumulator products and
+/// the packed one of the same shape).  The IR records the destination as a read
+/// then, which is what lets the lowering name the value it accumulates into.
+bool ReadsDestination(std::string_view name) {
+    static constexpr const char* kAccumulator[] = {
+        "v_mac_f32", "v_fmac_f32", "v_mac_legacy_f32", "v_pk_fmac_f16",
+    };
+    for (const char* n : kAccumulator) {
+        if (name == n) return true;
+    }
+    return false;
+}
+
 bool WritesScc(Encoding enc, std::string_view name) {
     if (enc == Encoding::Sopc) return true;
     if (enc == Encoding::Sopk) {
@@ -292,9 +306,10 @@ Status ComputeEffects(
             Status st = add_regs(*valu->carry, out_writes);
             if (!st.ok()) return st;
         }
-        // A 16-bit result keeps the half it does not write, so the
-        // destination is an operand too.
-        if (WritesHalf(name) && valu->dst.has_value() &&
+        // A 16-bit result keeps the half it does not write, and the
+        // accumulate-into-the-destination products read the value they add to,
+        // so the destination is an operand of both.
+        if ((WritesHalf(name) || ReadsDestination(name)) && valu->dst.has_value() &&
             valu->dst->kind == Operand::Kind::Vector) {
             Status st = add_regs(*valu->dst, out_reads);
             if (!st.ok()) return st;

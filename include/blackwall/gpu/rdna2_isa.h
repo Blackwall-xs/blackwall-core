@@ -319,6 +319,43 @@ struct BitScanLowering {
 
 std::optional<BitScanLowering> BitScanLoweringOf(std::string_view name);
 
+// The rule of `s_brev_b32`/`v_bfrev_b32`: the source's bits in the opposite
+// order, which the lowering repeats as the five halving swaps the ISA states.
+uint32_t BitReverse32(uint32_t value);
+
+// The rule of the `v_frexp_exp_*`/`v_frexp_mant_*` pair: a float or a half
+// split into the exponent it carries and a mantissa whose exponent field is
+// the format's one, the two parts the hardware's own `frexp` step produces.  A
+// denormal is normalized first, by the leading-zero count of its mantissa, and
+// a zero keeps its sign with an exponent of zero.  The exponent is the plain
+// integer the form reports and the mantissa its own bit pattern, so the two
+// halves of the test read the same rule the lowering emits.
+struct FrexpSplit {
+    int32_t exponent = 0;
+    uint32_t mantissa = 0;
+};
+
+FrexpSplit FrexpSplitF32(uint32_t bits);
+FrexpSplit FrexpSplitF16(uint32_t half);
+
+// The rule of `v_msad_u8`: the sum of the four byte distances, counted only
+// where the mask's byte is not zero.
+uint32_t MsadU8(uint32_t a, uint32_t b, uint32_t mask);
+
+// The rule of `v_qsad_pk_u16_u8`: the form's first source is eight bytes wide
+// and its second four, so the second quad is compared against the same four
+// bytes the first one was.  Each quad's four byte distances are summed into one
+// 16-bit half and that pair is added to the 64-bit accumulator the third source
+// names.
+uint64_t QsadPkU16U8(uint64_t a, uint32_t b, uint64_t addend);
+
+// The rule of `v_lerp_u8`: `(s0.u8 * s1.u8 + (s2.u8 << 8) + 0x80) >> 8`.
+uint32_t LerpU8(uint32_t a, uint32_t b, uint32_t c);
+
+// The rule of `v_sat_pk_u8_i16`: the source's two signed 16-bit halves, each
+// saturated into the range a byte holds, packed low half first.
+uint32_t SatPkU8I16(uint32_t value);
+
 // The division sequence.  `v_div_scale_*` is handed the numerator, the
 // denominator and the numerator again as its third source: a non-zero fourth
 // value asks for the special path, and either way the quotient is returned with
