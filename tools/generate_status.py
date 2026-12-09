@@ -506,8 +506,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     xmem_checks = (
         CapabilityCheck("XMem physical pages & 64 KB/4 MB aliasing", "src/kernel/xmem_mapping.cpp", r"\bXMemRuntime\b"),
         CapabilityCheck("XMemRuntime wired into xgameruntime/d3d12_xs", "src/shims/d3d12_xs_shim.cpp", r"\bXMemRuntime\b"),
+        CapabilityCheck("shared XMem page registry (#147)", "src/kernel/xmem_mapping.cpp", r"\bSharedXMemPageRegistry\b"),
         CapabilityCheck("non-UAV DEFAULT buffer shadowing", "src/shims/d3d12_xs_shim.cpp", r"\bShadowDefaultBuffer\b|\bNonUavShadow\b"),
         CapabilityCheck(">64 MiB shadow buffers (#147)", "src/shims/d3d12_xs_shim.cpp", r"kMaxShadowBufferBytes\s*=\s*(?:64|128|256|512)ull\s*<<\s*20"),
+        CapabilityCheck("chunked shadow staging & budget eviction (#147)", "src/shims/d3d12_xs_shim.cpp", r"\bPlanChunkedShadowStaging\b[\s\S]{0,6000}\bDecideShadowResidency\b"),
+        CapabilityCheck("OpenExistingHeapFromAddress wiring (#147)", "src/shims/d3d12_xs_shim.cpp", r"\bOpenExistingHeapFromAddress\s*\("),
     )
     xmem_impl, xmem_target, _, _ = evaluate_capabilities(xmem_checks)
 
@@ -646,8 +649,10 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=xmem_impl,
             target=xmem_target,
             notes=(
-                f"{xmem_cnt} exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; "
-                "missing (#147): XMemRuntime wired into xgameruntime/d3d12_xs, non-UAV DEFAULT buffer shadowing, >64 MiB shadow buffers"
+                f"{xmem_cnt} exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; the XMemRuntime and the "
+                "shared physical-page registry are wired into xgameruntime and d3d12_xs, non-UAV DEFAULT buffers are "
+                "shadowed on Map, real host heaps back CreateHeap/CreatePlacedResource placements with heapOffset "
+                "aliasing, and the shadow pool is chunk-staged under the DXGI budget (#147)"
             ),
         ),
         Subsystem(
@@ -713,8 +718,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
                 f"{d3d_cnt} exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139), the "
                 "COM descriptor heap mirror with byte-offset buffer SRVs (#144), and 64KB_S/D/R_X/Z_X swizzles, "
                 "1D/3D/buffer computers and detile in the texture's own swizzle mode (#148) landed; "
-                "missing: stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), "
-                "PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147)"
+                "missing: stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145) and PSO cache/SEH "
+                "(#146); the real host heap and CreatePlacedResource heapOffset aliasing landed (#147)"
             ),
         ),
         Subsystem(
