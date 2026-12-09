@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -70,6 +71,9 @@ struct TlsSlot {
 TlsSlot g_tls_slots[32];
 std::mutex g_tls_mutex;
 std::atomic<uint32_t> g_carrier_counter{0};
+// Bumped whenever the set of attached guest images changes, so a thread knows
+// its guest TLS array was built against the current set. Guarded by g_tls_mutex.
+uint32_t g_tls_generation = 1;
 
 uint32_t AlignUp32(uint32_t value, uint32_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -417,6 +421,7 @@ Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, Tl
 
     TlsSlot& slot = g_tls_slots[slot_index];
     slot.used = true;
+    ++g_tls_generation;
     slot.guest_base = image_base;
     slot.callbacks = reinterpret_cast<const PIMAGE_TLS_CALLBACK*>(dir->AddressOfCallBacks);
     slot.index = index;
@@ -495,12 +500,86 @@ void DetachTls(TlsBinding* binding) {
             slot.callbacks = nullptr;
             slot.guest_base = nullptr;
             slot.used = false;
+            ++g_tls_generation;
         }
     }
     // Takes the loader lock, so a thread still inside TlsCarrierMain finishes first.
     FreeLibrary(static_cast<HMODULE>(binding->helper_module));
     DeleteFileW(binding->helper_path.c_str());
     *binding = TlsBinding{};
+}
+
+// ---------------------------------------------------------------------------
+// The guest's own TLS array
+//
+// A title reaches its thread-locals through `gs:[0x58]`, and an executable's own
+// `_tls_index` is 0, so it reads slot 0 of the host's array - the slot the host's
+// CRT and C++ runtime keep their thread state in. Rather than shadowing that
+// slot (which corrupts host state on every thread, the report behind issue #150),
+// the loader hands guest code its own array: the same entries as the host's,
+// except that slot 0 and every attached image's slot name the guest block.
+// ---------------------------------------------------------------------------
+namespace {
+
+// The array is per thread and only rebuilt when the set of attached images
+// changes; it is freed when the thread exits.
+struct GuestTlsArray {
+    void** slots = nullptr;
+    uint32_t capacity = 0;
+    uint32_t generation = 0;
+
+    ~GuestTlsArray() { std::free(slots); }
+};
+
+thread_local GuestTlsArray g_thread_tls_array;
+
+constexpr uint32_t kGuestTlsSlots = 64;  // TEB::TlsSlots
+
+}  // namespace
+
+void* GuestTlsArrayForCurrentThread() {
+    void** host_array = TlsArrayOf(NtCurrentTeb());
+    if (host_array == nullptr) {
+        return nullptr;
+    }
+    GuestTlsArray& mine = g_thread_tls_array;
+    if (mine.slots == nullptr) {
+        mine.slots = static_cast<void**>(std::calloc(kGuestTlsSlots, sizeof(void*)));
+        if (mine.slots == nullptr) {
+            return nullptr;
+        }
+        mine.capacity = kGuestTlsSlots;
+        mine.generation = 0;  // forces the fill below
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_tls_mutex);
+        if (mine.generation != g_tls_generation) {
+            for (uint32_t i = 0; i < kGuestTlsSlots; ++i) {
+                mine.slots[i] = host_array[i];
+            }
+            void* primary_block = nullptr;
+            for (const auto& slot : g_tls_slots) {
+                if (!slot.used || slot.index >= kGuestTlsSlots) {
+                    continue;
+                }
+                void* block = host_array[slot.index];
+                if (block == nullptr) {
+                    continue;
+                }
+                mine.slots[slot.index] = block;
+                // The slot-0 image is the title's executable when there is one:
+                // its own `_tls_index` is 0 on the console.
+                if (primary_block == nullptr || slot.takes_slot0) {
+                    primary_block = block;
+                }
+            }
+            if (primary_block != nullptr) {
+                mine.slots[0] = primary_block;
+            }
+            mine.generation = g_tls_generation;
+        }
+    }
+    return mine.slots;
 }
 
 // ---------------------------------------------------------------------------
@@ -711,7 +790,114 @@ PVOID WINAPI GuestRtlPcToFileHeader(PVOID pc, PVOID* base) {
     return real(pc, base);
 }
 
+bool ImageRange(uint64_t offset, uint64_t length, size_t image_size) {
+    return offset <= image_size && length <= static_cast<uint64_t>(image_size) - offset;
+}
+
 }  // namespace
+
+void* FindExportInImage(const uint8_t* image, size_t image_size, const char* name,
+                        uint16_t ordinal, bool by_ordinal) {
+    if (image == nullptr || image_size < sizeof(IMAGE_DOS_HEADER)) {
+        return nullptr;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+        !ImageRange(static_cast<uint64_t>(dos->e_lfanew), sizeof(IMAGE_NT_HEADERS64), image_size)) {
+        return nullptr;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        return nullptr;
+    }
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (dir.VirtualAddress == 0) {
+        return nullptr;
+    }
+    const uint64_t export_rva = dir.VirtualAddress;
+    if (!ImageRange(export_rva, sizeof(IMAGE_EXPORT_DIRECTORY), image_size)) {
+        return nullptr;
+    }
+    const auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(image + export_rva);
+    const uint64_t functions = exp->AddressOfFunctions;
+    const uint64_t names = exp->AddressOfNames;
+    const uint64_t name_ordinals = exp->AddressOfNameOrdinals;
+    if (exp->NumberOfFunctions != 0 &&
+        !ImageRange(functions, static_cast<uint64_t>(exp->NumberOfFunctions) * sizeof(uint32_t),
+                    image_size)) {
+        return nullptr;
+    }
+    if (exp->NumberOfNames != 0 &&
+        (!ImageRange(names, static_cast<uint64_t>(exp->NumberOfNames) * sizeof(uint32_t),
+                     image_size) ||
+         !ImageRange(name_ordinals,
+                     static_cast<uint64_t>(exp->NumberOfNames) * sizeof(uint16_t), image_size))) {
+        return nullptr;
+    }
+    const auto* function_table = reinterpret_cast<const uint32_t*>(image + functions);
+    uint32_t slot = 0;
+    if (by_ordinal) {
+        if (ordinal < exp->Base) {
+            return nullptr;
+        }
+        slot = static_cast<uint32_t>(ordinal - exp->Base);
+        if (slot >= exp->NumberOfFunctions) {
+            return nullptr;
+        }
+    } else {
+        if (name == nullptr) {
+            return nullptr;
+        }
+        const auto* name_table = reinterpret_cast<const uint32_t*>(image + names);
+        const auto* ordinal_table = reinterpret_cast<const uint16_t*>(image + name_ordinals);
+        bool found = false;
+        for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+            const uint64_t at = name_table[i];
+            if (!ImageRange(at, 1, image_size)) {
+                return nullptr;
+            }
+            if (std::strcmp(reinterpret_cast<const char*>(image + at), name) != 0) {
+                continue;
+            }
+            slot = ordinal_table[i];
+            found = true;
+            break;
+        }
+        if (!found || slot >= exp->NumberOfFunctions) {
+            return nullptr;
+        }
+    }
+    const uint32_t function_rva = function_table[slot];
+    if (function_rva == 0 || function_rva >= image_size) {
+        return nullptr;
+    }
+    // A forwarder's "address" is the RVA of a string inside the export
+    // directory. Following it would mean resolving another module for the guest,
+    // which is not what GetProcAddress answers here.
+    if (dir.Size != 0 && function_rva >= export_rva &&
+        function_rva - export_rva < dir.Size) {
+        return nullptr;
+    }
+    return const_cast<uint8_t*>(image + function_rva);
+}
+
+void* GuestGetProcAddress(void* module, const char* name) {
+    Module m;
+    if (ResolveHandle(static_cast<HMODULE>(module), &m)) {
+        const uintptr_t value = reinterpret_cast<uintptr_t>(name);
+        void* found = (value >> 16) == 0
+                          ? FindExportInImage(m.base, m.size, nullptr,
+                                              static_cast<uint16_t>(value), true)
+                          : FindExportInImage(m.base, m.size, name, 0, false);
+        if (found == nullptr) {
+            SetLastError(ERROR_PROC_NOT_FOUND);
+        }
+        return found;
+    }
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(module), name));
+}
 
 void RegisterModule(uint8_t* base, uint32_t size, const std::string& path, bool is_exe) {
     Module m;
@@ -789,6 +975,10 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
         {"GetModuleHandleExW", reinterpret_cast<void*>(&GuestGetModuleHandleExW)},
         {"GetModuleFileNameA", reinterpret_cast<void*>(&GuestGetModuleFileNameA)},
         {"GetModuleFileNameW", reinterpret_cast<void*>(&GuestGetModuleFileNameW)},
+        // A module the runner mapped itself is not in the host loader's module
+        // list, so the host's GetProcAddress cannot answer for it: the export is
+        // read out of the mapped image instead.
+        {"GetProcAddress", reinterpret_cast<void*>(&GuestGetProcAddress)},
         {"RtlPcToFileHeader", reinterpret_cast<void*>(&GuestRtlPcToFileHeader)},
     };
     for (const auto& e : kEntries) {
@@ -920,6 +1110,9 @@ void UnregisterModule(uint8_t*) {}
 void* FindModuleBase(const void*) { return nullptr; }
 bool DescribeModule(const void*, ModuleDescription*) { return false; }
 void* LookupImportOverride(const std::string&, const std::string&) { return nullptr; }
+void* GuestTlsArrayForCurrentThread() { return nullptr; }
+void* FindExportInImage(const uint8_t*, size_t, const char*, uint16_t, bool) { return nullptr; }
+void* GuestGetProcAddress(void*, const char*) { return nullptr; }
 void PatchHostModuleForGuests(void*) {}
 size_t RegisteredModuleCount() { return 0; }
 size_t ActiveTlsSlotCount() { return 0; }

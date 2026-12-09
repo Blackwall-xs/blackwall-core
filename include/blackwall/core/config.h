@@ -52,6 +52,10 @@ struct EmulatorConfig {
     std::string shim_directory;
     // E1 import routing, off by default (PeMapOptions::import_routing).
     bool import_routing = false;
+    // F33 guest TLS slot-0 redirection, off by default
+    // (PeMapOptions::redirect_tls_slot0). With the switch off nothing is
+    // patched and the title's TLS is reached exactly as before.
+    bool tls_slot0_redirect = false;
     // Post-run route and stub report. Written only when asked for explicitly:
     // empty means no report, "-" means none as well.
     std::string report_path;

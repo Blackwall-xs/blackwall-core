@@ -222,6 +222,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         map_opts.shim_directory = shim_dir;
         map_opts.title_module_directory = abs_pkg_dir;
         map_opts.import_routing = config_.import_routing;
+        // F33: only a run that asks for it rewrites the title's `gs:[0x58]`
+        // loads; with the switch off the image is mapped exactly as before.
+        map_opts.redirect_tls_slot0 = config_.tls_slot0_redirect;
 
         Status map_st = image.MapFile(report.executable_path, redirects_, hle_registry, map_opts);
         if (!map_st.ok()) {

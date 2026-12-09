@@ -1,0 +1,211 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "blackwall/loader/load_config.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
+
+#if defined(_WIN32)
+#  include <windows.h>
+#endif
+
+namespace blackwall {
+
+namespace {
+
+#if defined(_WIN32)
+
+bool RangeInImage(uint64_t va, uint64_t length, uint64_t image_base, uint32_t image_size) {
+    if (va < image_base) {
+        return false;
+    }
+    const uint64_t offset = va - image_base;
+    return offset < image_size && length <= static_cast<uint64_t>(image_size) - offset;
+}
+
+uint8_t* AddressInImage(uint8_t* image_base, uint64_t image_base_va, uint64_t va) {
+    return image_base + (va - image_base_va);
+}
+
+uint64_t ReadPointer(const uint8_t* at) {
+    uint64_t value = 0;
+    std::memcpy(&value, at, sizeof(value));
+    return value;
+}
+
+void WritePointer(uint8_t* at, uint64_t value) {
+    DWORD saved = 0;
+    if (VirtualProtect(at, sizeof(value), PAGE_READWRITE, &saved)) {
+        std::memcpy(at, &value, sizeof(value));
+        DWORD ignored = 0;
+        VirtualProtect(at, sizeof(value), saved, &ignored);
+    }
+}
+
+// Control Flow Guard calls the check function before an indirect call; the
+// guest image is not in the host's CFG bitmap, so the check accepts every
+// address it is handed instead of failing the call.
+void __fastcall GuestGuardCheck(void* /*target*/) {}
+
+void* __fastcall GuestGuardDispatch(void* target) { return target; }
+
+// A per-image cookie value. It only has to be a value the image can read back
+// unchanged; the console run makes no claim about host-side mitigation.
+uint64_t MakeCookie(uint64_t image_base) {
+    static uint64_t counter = 0;
+    ++counter;
+    return 0x5AFE000000000000ull ^ (image_base << 16) ^ (GetTickCount64() << 20) ^ (counter * 0x9E3779B97F4A7C15ull);
+}
+
+#endif
+
+}  // namespace
+
+Status PrepareLoadConfig(uint8_t* image_base, uint32_t image_size, const void* directory,
+                         uint32_t directory_size, LoadConfigState* out) {
+    if (out == nullptr) {
+        return Status::Error(StatusCode::InvalidArgument, "LOAD_CONFIG needs somewhere to record its changes");
+    }
+    *out = LoadConfigState{};
+#if !defined(_WIN32)
+    (void)image_base;
+    (void)image_size;
+    (void)directory;
+    (void)directory_size;
+    return Status::Error(StatusCode::NotImplemented, "LOAD_CONFIG handling requires Windows x64");
+#else
+    if (image_base == nullptr || directory == nullptr) {
+        return Status::Error(StatusCode::InvalidArgument, "LOAD_CONFIG needs the image and the directory");
+    }
+    const uint64_t image_base_va = reinterpret_cast<uint64_t>(image_base);
+    const uint64_t directory_va = reinterpret_cast<uint64_t>(directory);
+    if (!RangeInImage(directory_va, sizeof(IMAGE_LOAD_CONFIG_DIRECTORY64), image_base_va,
+                      image_size)) {
+        return Status::Error(StatusCode::ParseError, "LOAD_CONFIG directory exceeds PE image size");
+    }
+    const auto* config = static_cast<const IMAGE_LOAD_CONFIG_DIRECTORY64*>(directory);
+    // Both sizes bound what may be read: the directory entry's Size and the
+    // struct's own Size, which older images set to a shorter prefix.
+    size_t available = sizeof(IMAGE_LOAD_CONFIG_DIRECTORY64);
+    if (directory_size != 0) {
+        available = std::min<size_t>(available, directory_size);
+    }
+    if (config->Size != 0) {
+        available = std::min<size_t>(available, config->Size);
+    }
+    if (available < sizeof(uint32_t)) {
+        return Status::Error(StatusCode::ParseError, "LOAD_CONFIG directory is truncated");
+    }
+    out->directory_address = directory_va;
+    out->directory_size = static_cast<uint32_t>(available);
+
+    auto field = [&](size_t offset) -> uint8_t* {
+        return AddressInImage(image_base, image_base_va, directory_va) + offset;
+    };
+    uint8_t* config_writable = AddressInImage(image_base, image_base_va, directory_va);
+
+    // 1. The stack cookie.
+    if (sizeof(uint64_t) + offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, SecurityCookie) <= available) {
+        const uint64_t cookie_va = config->SecurityCookie;
+        if (!RangeInImage(cookie_va, sizeof(uint64_t), image_base_va, image_size)) {
+            void* memory = VirtualAlloc(nullptr, sizeof(uint64_t), MEM_COMMIT | MEM_RESERVE,
+                                        PAGE_READWRITE);
+            if (memory == nullptr) {
+                return Status::Error(StatusCode::OutOfMemory,
+                                     "Cannot allocate the guest image's security cookie");
+            }
+            const uint64_t cookie = MakeCookie(image_base_va);
+            std::memcpy(memory, &cookie, sizeof(cookie));
+            out->cookie_field_address = reinterpret_cast<uint64_t>(field(offsetof(
+                IMAGE_LOAD_CONFIG_DIRECTORY64, SecurityCookie)));
+            out->cookie_original = cookie_va;
+            out->cookie_memory = memory;
+            out->cookie_replaced = true;
+            WritePointer(reinterpret_cast<uint8_t*>(out->cookie_field_address),
+                         reinterpret_cast<uint64_t>(memory));
+        }
+    }
+
+    // 2. The Control Flow Guard check and dispatch function pointers. Both
+    //    directory fields name a variable that holds the function address; the
+    //    variable has to be inside the image for the rewrite to be safe.
+    const auto replace_guard = [&](size_t field_offset, uint64_t* slot, uint64_t* original,
+                                   uint64_t replacement) -> const char* {
+        if (sizeof(uint64_t) + field_offset > available) {
+            return nullptr;
+        }
+        std::memcpy(original, config_writable + field_offset, sizeof(uint64_t));
+        if (*original == 0) {
+            return nullptr;
+        }
+        if (!RangeInImage(*original, sizeof(uint64_t), image_base_va, image_size)) {
+            return "LOAD_CONFIG guard pointer exceeds PE image size";
+        }
+        auto* variable = AddressInImage(image_base, image_base_va, *original);
+        uint64_t current = ReadPointer(variable);
+        if (current == 0) {
+            return nullptr;
+        }
+        WritePointer(variable, replacement);
+        *slot = reinterpret_cast<uint64_t>(variable);
+        std::memcpy(original, &current, sizeof(uint64_t));
+        return nullptr;
+    };
+
+    uint64_t check_original = 0;
+    uint64_t dispatch_original = 0;
+    if (const char* why = replace_guard(
+            offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFCheckFunctionPointer),
+            &out->guard_check_slot, &check_original,
+            reinterpret_cast<uint64_t>(&GuestGuardCheck))) {
+        RestoreLoadConfig(out);
+        return Status::Error(StatusCode::ParseError, why);
+    }
+    if (out->guard_check_slot != 0) {
+        out->guard_check_original = check_original;
+        out->guard_replaced = true;
+    }
+    if (const char* why = replace_guard(
+            offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFDispatchFunctionPointer),
+            &out->guard_dispatch_slot, &dispatch_original,
+            reinterpret_cast<uint64_t>(&GuestGuardDispatch))) {
+        RestoreLoadConfig(out);
+        return Status::Error(StatusCode::ParseError, why);
+    }
+    if (out->guard_dispatch_slot != 0) {
+        out->guard_dispatch_original = dispatch_original;
+        out->guard_replaced = true;
+    }
+
+    out->applied = true;
+    return Status::Ok();
+#endif
+}
+
+void RestoreLoadConfig(LoadConfigState* state) {
+    if (state == nullptr) {
+        return;
+    }
+#if defined(_WIN32)
+    if (state->guard_check_slot != 0) {
+        WritePointer(reinterpret_cast<uint8_t*>(state->guard_check_slot),
+                     state->guard_check_original);
+    }
+    if (state->guard_dispatch_slot != 0) {
+        WritePointer(reinterpret_cast<uint8_t*>(state->guard_dispatch_slot),
+                     state->guard_dispatch_original);
+    }
+    if (state->cookie_replaced && state->cookie_field_address != 0) {
+        WritePointer(reinterpret_cast<uint8_t*>(state->cookie_field_address),
+                     state->cookie_original);
+    }
+    if (state->cookie_memory != nullptr) {
+        VirtualFree(state->cookie_memory, 0, MEM_RELEASE);
+    }
+#endif
+    *state = LoadConfigState{};
+}
+
+}  // namespace blackwall
