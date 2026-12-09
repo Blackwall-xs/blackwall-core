@@ -1,0 +1,110 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+// Stage F49: what D3D12 DRED said about a device removal, as plain values.
+//
+// `ID3D12DeviceRemovedExtendedData` hands out three linked lists of pointers
+// into the runtime's own state: the auto-breadcrumb nodes with the command each
+// command list recorded, the page fault's virtual address with the allocations
+// that were live and the ones that were freed just before the fault. A crash
+// report cannot carry those pointers (they die with the process), and a test
+// cannot build them without a removed device, so the shim copies them into the
+// structures below and everything that reads them works on a value. The names
+// the runtime stores are wide strings; they are narrowed here once.
+//
+// `BLACKWALL_DRED=1` arms the expensive half of the capture: the breadcrumb
+// context of `ID3D12DeviceRemovedExtendedDataSettings1`, which makes the runtime
+// remember the debug name of what each command was for. That costs memory and a
+// little time on every submission, so it is off unless a run asks for it; the
+// base auto-breadcrumb and page-fault capture `stage CORE-E3` turned on stays on.
+namespace blackwall::gpu {
+
+// One `D3D12_AUTO_BREADCRUMB_NODE1`, flattened: the names of the list and the
+// queue, the commands it recorded oldest first, how far the GPU got through
+// them, and the context string of each breadcrumb when the runtime captured one.
+struct DredBreadcrumbNode {
+    std::string command_list_name;
+    std::string command_queue_name;
+    // `D3D12_AUTO_BREADCRUMB_OP` values, oldest first.
+    std::vector<uint32_t> command_history;
+    // `*pLastBreadcrumbValue`: how many of `command_history` the GPU completed.
+    // -1 when the runtime did not state it, which is what a node whose capture
+    // was cut short answers.
+    int32_t last_completed = -1;
+    // One entry per captured breadcrumb, in the node's own breadcrumb order. An
+    // empty string is a breadcrumb the runtime captured no context for, which is
+    // every breadcrumb of a run without `BLACKWALL_DRED=1`.
+    std::vector<std::string> contexts;
+};
+
+// One `D3D12_DRED_ALLOCATION_NODE1`: the debug name of a live allocation and the
+// kind of object it is. The page-fault output names the allocations that were
+// live at the fault and the ones freed just before it, which is what tells a
+// use-after-free apart from an out-of-bounds write.
+struct DredAllocation {
+    std::string object_name;
+    // `D3D12_DRED_ALLOCATION_TYPE`.
+    uint32_t allocation_type = 0;
+};
+
+// Everything a removal capture holds.
+struct DredForensics {
+    // `ID3D12DeviceRemovedExtendedDataSettings` was present, so the capture was
+    // configured at all.
+    bool settings = false;
+    // `ID3D12DeviceRemovedExtendedDataSettings1` was present, so the breadcrumb
+    // context could be armed.
+    bool settings1 = false;
+    bool breadcrumb_context = false;
+    // `GetPageFaultAllocationOutput` answered, so the allocation lists below are
+    // the runtime's answer rather than an empty capture.
+    bool page_fault_allocations = false;
+    // `D3D12_DRED_DEVICE_STATE` from `ID3D12DeviceRemovedExtendedData2`: 0 when
+    // the runtime did not carry that interface, so 0 is "unknown" and never a
+    // claim that the device did not hang.
+    uint32_t device_state = 0;
+    uint64_t page_fault_va = 0;
+    std::vector<DredBreadcrumbNode> breadcrumbs;
+    std::vector<DredAllocation> existing_allocations;
+    std::vector<DredAllocation> recently_freed_allocations;
+
+    // Nothing was captured at all: no node, no fault, no state. A report says so
+    // instead of printing an empty section.
+    bool Empty() const;
+    // The furthest any node got through its own commands, or -1 when no node
+    // stated one.
+    int32_t LastCompletedCommand() const;
+    // The node the GPU stopped in: the first one that completed fewer commands
+    // than it recorded. Null when every node finished, which is what a removal
+    // that was not a GPU hang looks like.
+    const DredBreadcrumbNode* StalledNode() const;
+};
+
+// The names of a `D3D12_AUTO_BREADCRUMB_OP`, a `D3D12_DRED_ALLOCATION_TYPE` and
+// a `D3D12_DRED_DEVICE_STATE`. A value this build does not know is stated as
+// "unknown (<value>)" by `FormatDredForensics`, and answered here as "unknown",
+// so a newer runtime's op is printed as its number and never as a guess.
+const char* DredBreadcrumbOpName(uint32_t op);
+const char* DredAllocationTypeName(uint32_t allocation_type);
+const char* DredDeviceStateName(uint32_t device_state);
+
+// What `BLACKWALL_DRED` says. The string form exists so a test can state every
+// answer: "1" arms the deep capture, and anything else, including no variable at
+// all, leaves it off. `DredEnabled()` reads the environment once.
+bool DredEnabledFromEnvironment(const char* value);
+bool DredEnabled();
+
+// The capture as the block of text a log or a crash report carries. The block
+// starts with a `DRED forensics` line, states what the settings objects allowed,
+// the device state and the page fault, then every breadcrumb node with its
+// command list and the command the GPU stopped on, then the page-fault
+// allocations. It ends without a trailing newline.
+std::string FormatDredForensics(const DredForensics& forensics);
+
+}  // namespace blackwall::gpu

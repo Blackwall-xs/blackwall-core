@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/amd_gpu_classifier.h"
 
 // What the host's D3D12 runtime actually is, at the moment a device is made.
 //
@@ -62,6 +63,16 @@ struct D3D12CoreCapabilities {
     bool create_byte_offset_views_supported = false;
     bool byte_offset_views_probed = false;
 
+    // Stage F49: the adapter the device was made on, from DXGI's own description
+    // of it. The PCI identifiers are what the AMD classifier reads, and the
+    // description is the marketing name a report prints beside them.
+    uint32_t adapter_vendor_id = 0;
+    uint32_t adapter_device_id = 0;
+    std::string adapter_name;
+    // The classification of those identifiers: RDNA 1 to 4, another vendor, or an
+    // AMD ID no Navi window this build knows.
+    gpu::AmdAdapterIdentity amd_identity;
+
     // Whether a device answered the questions above. A probe of the module
     // alone leaves this false and the capability fields zero.
     bool device_queried = false;
@@ -97,9 +108,16 @@ Status ProbeD3D12Capabilities(void* device, D3D12CoreCapabilities& out);
 std::vector<std::string> MissingD3D12Capabilities(const D3D12CoreCapabilities& caps,
                                                  const D3D12CoreRequirements& requirements = {});
 
+// Stage F49: the warning a run prints when the adapter's driver is older than
+// its generation needs, which is the case an AMD RDNA 3 or RDNA 4 board falls
+// into when it answers no `D3D12_OPTIONS22`. An empty string means there is
+// nothing to say about this adapter.
+std::string D3D12DriverAgeWarning(const D3D12CoreCapabilities& caps);
+
 // The formatted block a log line or a diagnostics dump prints: where the
-// runtime came from, which version it is, the four capabilities and, when there
-// are any, the misses.
+// runtime came from, which version it is, the adapter and its AMD generation,
+// the four capabilities, and, when there are any, the misses and the driver-age
+// warning.
 std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
                                  const D3D12CoreRequirements& requirements = {});
 
