@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `69.0%` (457 of 662 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `533` · **Tests:** `89/89` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `69.5%` (461 of 663 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `534` · **Tests:** `89/89` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -23,6 +23,7 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **Input (GameInput)** | `Input` | `21 of 21` | `100%` | 21 exports; virtual Xbox Series controller & keyboard, raw HID DualShock 4/DualSense reports (USB & Bluetooth), a configurable keyboard + mouse to gamepad map, reading history (Current/Next/Previous), state injection, XInput controller & rumble forwarding |
 | **Vulkan / Cross-Platform Backend** | `Graphics` | `20 of 20` | `100%` | Dynamic vulkan-1/libvulkan loader, vkd3d-proton probe, device/queue/buffer round-trip, descriptor sets and barriers, live SPIR-V graphics & compute pipelines drawn into an offscreen target and read back, and a Win32 swapchain acquired and presented (`test_vulkan_backend`); the runner itself still presents through D3D12 on Windows |
 | **PE64 Loader, TLS & Zen 2 VEH** | `Core` | `13 of 13` | `100%` | PE32+ mapping, tls_slot0.cpp, api_set.cpp, load_config.cpp, FindExportInImage/GetProcAddress, side-by-side MappedPeImage, console_alloc.cpp (#150), Zen 2 VEH (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ) |
+| **XSystem, XPackage & WinRT** | `xgameruntime` | `5 of 5` | `100%` | 24 exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; XPackage mount/chunk/install-monitor/write-stats slots, every XNetworking slot (#151) and the typed XWinRT projections for the 20 built-in offline classes |
 | **XVC/XVD Content Decryption** | `Storage` | `4 of 4` | `100%` | 4 of 4 in-scope items: AES-128-CBC 4 KB page decryption, SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification and XVD header parsing; retail key/licence acquisition is out of scope per ADR 0003 and is not part of the denominator |
 | **Networking (HTTP / XCurl)** | `Networking` | `2 of 2` | `100%` | 44 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, WinHTTP live transport, async callbacks, headers |
 | **DXR / XboxBvhBuilder** | `Graphics` | `2 of 3` | `67%` | 8 C + 16 MSVC-mangled exports; ID3D12Device5 BLAS/TLAS & GPU clamp_ib/copy_vb landed; missing (#152): async caller-command-list execution (still uses private-queue 5s stall) |
@@ -31,7 +32,6 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **Middleware (Bink2 / FSR)** | `Middleware` | `1 of 3` | `33%` | 30 Bink2Scarlett + 22 FidelityFX exports; FSR 2/3 temporal history landed; missing (#152): real Bink 2 bitstream decode, ffx_upscaler_shim DX12 ID3D12Resource* ABI |
 | **PresentX / Display** | `Graphics` | `1 of 4` | `25%` | Single-plane PresentX -> DXGI FlipDiscard swapchain landed; missing (#152): multi-plane HUD composition, scaling, HDR10 swapchain |
 | **XMem, Physical Pages & Coherence** | `xgameruntime` | `1 of 4` | `25%` | 28 exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; missing (#147): XMemRuntime wired into xgameruntime/d3d12_xs, non-UAV DEFAULT buffer shadowing, >64 MiB shadow buffers |
-| **XSystem, XPackage & WinRT** | `xgameruntime` | `1 of 4` | `25%` | 24 exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; missing (#151): XPackage mount/chunk/install-monitor slots, XNetworking full slots, typed XWinRT interfaces |
 | **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `1 of 5` | `20%` | 58 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough landed; missing (#152): xaudio2_guest XMA2 decoding + SetEffectChain, IAcpHal::SubmitCommand dispatch, real xapu Opus spectral decode |
 | **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `2 of 12` | `17%` | 94 exports; DXIL/DXBC parser + COM PSO -> TranslateXboxShaderToPc (#139) landed; missing: DescriptorMirror/ID3D12Device15 (#144), stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147), 64KB_S/D/R_X swizzles (#148) |
 

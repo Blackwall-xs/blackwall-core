@@ -173,6 +173,278 @@ int main() {
         CHECK(Slot<FnRelease>(speech, 2)(speech) == 0u);
     }
 
+    // 2b. GDK runtime COM parity (#151): the XPackage mount / chunk / monitor /
+    //     write-stats slots and the XNetworking slots answer from the offline
+    //     state instead of E_NOTIMPL.
+    {
+        using FnRelease = uint32_t(BLACKWALL_GDK_CALLBACK*)(void*);
+        constexpr XGameResult kNotImpl = static_cast<XGameResult>(0x80004001u);
+
+        // -- XPackage {AF406016}, asked for by the later interface id a title
+        //    built against a newer GDK uses.
+        constexpr Guid kApiPackage = {0xAF406016u, 0xE850u, 0x4AA8u, {0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E}};
+        constexpr Guid kIidPackageLater = {0xF92D8712u, 0x2B27u, 0x4D8Au, {0xBF, 0x01, 0x11, 0xA6, 0xF8, 0xE3, 0xEB, 0x42}};
+        void* package = nullptr;
+        CHECK(QueryApiImpl(&kApiPackage, &kIidPackageLater, &package) == XGR_S_OK && package != nullptr);
+
+        using FnIsPackaged = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, bool*);
+        using FnPackageId = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, size_t, char*);
+        using FnPackageKind = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, uint32_t*);
+        using FnFindChunk = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, uint32_t, const void*, uint32_t*);
+        using FnEstimate = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, uint32_t, const void*, uint64_t*, void*);
+        using FnCreateMonitor = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, uint32_t, const void*, uint32_t, XTaskQueueHandle, uint64_t*);
+        using FnProgress = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uint64_t, XPackageInstallationProgress*);
+        using FnRegProgress = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uint64_t, XTaskQueueHandle, void*, void*, XTaskQueueRegistrationToken*);
+        using FnUnregProgress = bool(BLACKWALL_GDK_CALLBACK*)(void*, XTaskQueueRegistrationToken, bool);
+        using FnCloseMonitor = bool(BLACKWALL_GDK_CALLBACK*)(void*, uint64_t);
+        using FnMount = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, uint64_t*);
+        using FnMountAsync = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, XAsyncBlock*);
+        using FnMountResult = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, uint64_t*);
+        using FnCloseMount = bool(BLACKWALL_GDK_CALLBACK*)(void*, uint64_t);
+        using FnMountPathSize = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uint64_t, size_t*);
+        using FnMountPath = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uint64_t, size_t, char*, size_t*);
+        using FnWriteStats = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, XPackageWriteStats*);
+        using FnUnimplemented = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
+
+        bool packaged = false;
+        CHECK(Slot<FnIsPackaged>(package, 3)(package, &packaged) == XGR_S_OK && packaged);
+        char package_id[128] = {};
+        CHECK(Slot<FnPackageId>(package, 4)(package, sizeof(package_id), package_id) == XGR_S_OK);
+        CHECK(std::strlen(package_id) > 0u);
+        char too_small[4] = {};
+        CHECK(Slot<FnPackageId>(package, 4)(package, sizeof(too_small), too_small) ==
+              static_cast<XGameResult>(0x8007007Au));
+        uint32_t package_kind = 99u;
+        CHECK(Slot<FnPackageKind>(package, 5)(package, package_id, &package_kind) == XGR_S_OK &&
+              package_kind == 0u);
+        CHECK(Slot<FnPackageKind>(package, 5)(package, package_id, nullptr) == XGR_E_POINTER);
+
+        // Chunk availability: the running package is installed and Ready, and
+        // anything else cannot be downloaded at all, so a title never waits on
+        // an install the shim cannot perform.
+        uint32_t availability = 99u;
+        CHECK(Slot<FnFindChunk>(package, 8)(package, package_id, 0, nullptr, &availability) == XGR_S_OK);
+        CHECK(availability == XPackageChunkAvailability_Ready);
+        CHECK(Slot<FnFindChunk>(package, 8)(package, "Blackwall.Other_1.0.0.0_x64__8wekyb3d8bbwe", 0,
+                                          nullptr, &availability) == XGR_S_OK);
+        CHECK(availability == XPackageChunkAvailability_Unavailable);
+        CHECK(Slot<FnFindChunk>(package, 8)(package, package_id, 1, nullptr, &availability) ==
+              XGR_E_INVALIDARG);
+        CHECK(Slot<FnFindChunk>(package, 8)(package, package_id, 0, nullptr, nullptr) == XGR_E_POINTER);
+
+        uint64_t download_size = 1ull;
+        CHECK(Slot<FnEstimate>(package, 9)(package, package_id, 0, nullptr, &download_size, nullptr) ==
+              XGR_S_OK);
+        CHECK(download_size == 0ull);
+
+        // Installation monitor: complete and launchable on its first read, with
+        // a progress registration that hands out a token the unregister accepts.
+        uint64_t monitor = 0;
+        CHECK(Slot<FnCreateMonitor>(package, 13)(package, package_id, 0, nullptr, 250u, nullptr,
+                                                 &monitor) == XGR_S_OK);
+        CHECK(monitor != 0ull);
+        XPackageInstallationProgress progress{};
+        CHECK(Slot<FnProgress>(package, 12)(package, monitor, &progress) == XGR_S_OK);
+        CHECK(progress.launchable == 1u);
+        CHECK(progress.totalChunks > 0u && progress.installedChunks == progress.totalChunks);
+        CHECK(Slot<FnProgress>(package, 12)(package, 0ull, &progress) == XGR_E_HANDLE);
+        XTaskQueueRegistrationToken progress_token{};
+        CHECK(Slot<FnRegProgress>(package, 16)(package, monitor, nullptr, nullptr,
+                                               reinterpret_cast<void*>(0x1), &progress_token) == XGR_S_OK);
+        CHECK(progress_token.token != 0ull);
+        CHECK(Slot<FnUnregProgress>(package, 38)(package, progress_token, false));
+        CHECK(Slot<FnCloseMonitor>(package, 15)(package, monitor));
+        CHECK(!Slot<FnCloseMonitor>(package, 15)(package, monitor));
+
+        // Mount, its path, and the close that stops the handle resolving.
+        uint64_t mount = 0;
+        CHECK(Slot<FnMount>(package, 23)(package, package_id, &mount) == XGR_S_OK && mount != 0ull);
+        size_t path_size = 0;
+        CHECK(Slot<FnMountPathSize>(package, 27)(package, mount, &path_size) == XGR_S_OK && path_size > 1u);
+        std::string mount_path(path_size, '\0');
+        size_t path_used = 0;
+        CHECK(Slot<FnMountPath>(package, 31)(package, mount, mount_path.size(), mount_path.data(),
+                                             &path_used) == XGR_S_OK);
+        CHECK(path_used == path_size && mount_path.back() == '\0');
+        char short_path[2] = {};
+        CHECK(Slot<FnMountPath>(package, 31)(package, mount, sizeof(short_path), short_path, nullptr) ==
+              static_cast<XGameResult>(0x8007007Au));
+        CHECK(Slot<FnCloseMount>(package, 26)(package, mount));
+        CHECK(Slot<FnMountPathSize>(package, 27)(package, mount, &path_size) == XGR_E_HANDLE);
+
+        XAsyncBlock mount_async{};
+        uint64_t async_mount = 0;
+        CHECK(Slot<FnMountAsync>(package, 24)(package, package_id, &mount_async) == XGR_S_OK);
+        CHECK(XAsyncGetStatus(&mount_async, true) == XGR_S_OK);
+        CHECK(Slot<FnMountResult>(package, 25)(package, &mount_async, &async_mount) == XGR_S_OK);
+        CHECK(async_mount != 0ull);
+        CHECK(Slot<FnCloseMount>(package, 26)(package, async_mount));
+        CHECK(Slot<FnMountAsync>(package, 24)(package, nullptr, &mount_async) == XGR_E_INVALIDARG);
+
+        // Write stats: nothing has been written on the package's behalf.
+        XPackageWriteStats write_stats{};
+        write_stats.bytesWritten = 7ull;
+        write_stats.writeCount = 3u;
+        CHECK(Slot<FnWriteStats>(package, 32)(package, &write_stats) == XGR_S_OK);
+        CHECK(write_stats.bytesWritten == 0ull && write_stats.writeCount == 0u);
+        CHECK(Slot<FnWriteStats>(package, 32)(package, nullptr) == XGR_E_POINTER);
+
+        // A slot the shim still does not model keeps the pre-existing answer.
+        CHECK(Slot<FnUnimplemented>(package, 17)(package, 0u, 0u, 0u) == kNotImpl);
+        CHECK(Slot<FnRelease>(package, 2)(package) == 0u);
+
+        // -- XNetworking {37E56907}: a network that is up and unrestricted.
+        constexpr Guid kApiNetwork = {0x37E56907u, 0x2F10u, 0x41E8u,
+                                      {0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A}};
+        constexpr Guid kIidNetworkLater = {0xBF2346B2u, 0x39AFu, 0x4658u,
+                                           {0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3}};
+        void* network = nullptr;
+        CHECK(QueryApiImpl(&kApiNetwork, &kIidNetworkLater, &network) == XGR_S_OK && network != nullptr);
+
+        using FnPort = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, uint16_t*);
+        using FnLevel = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uint32_t*);
+        using FnHint = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, void*);
+        using FnBoolOut = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, bool*);
+        using FnNetRegister = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, XTaskQueueHandle, void*, void*,
+                                                                   XTaskQueueRegistrationToken*);
+        using FnNetUnregister = bool(BLACKWALL_GDK_CALLBACK*)(void*, XTaskQueueRegistrationToken, bool);
+        using FnNetAsync = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, XAsyncBlock*);
+        using FnAsyncSize = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t*);
+        using FnPortResult = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, uint16_t*);
+        using FnSecurityResult = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, XAsyncBlock*, size_t, void*, size_t*);
+
+        uint16_t port = 0;
+        CHECK(Slot<FnPort>(network, 5)(network, nullptr, &port) == XGR_S_OK && port == 3074u);
+        CHECK(Slot<FnPort>(network, 5)(network, nullptr, nullptr) == XGR_E_POINTER);
+        uint32_t level = 0;
+        CHECK(Slot<FnLevel>(network, 8)(network, &level) == XGR_S_OK);
+        CHECK(level == 2u);  // XNetworkingConnectivityLevelHint_InternetAccess
+        uint32_t cost = 99u;
+        CHECK(Slot<FnLevel>(network, 13)(network, &cost) == XGR_S_OK && cost == 0u);
+        bool initialized = false;
+        CHECK(Slot<FnBoolOut>(network, 9)(network, &initialized) == XGR_S_OK && initialized);
+        uint8_t hint[16] = {};
+        CHECK(Slot<FnHint>(network, 15)(network, hint) == XGR_S_OK);
+        CHECK(hint[0] == 2u && hint[1] == 0u && hint[0x0c] == 1u);
+        CHECK(Slot<FnHint>(network, 15)(network, nullptr) == XGR_E_POINTER);
+
+        // The three change notifications hand out tokens and accept them back.
+        XTaskQueueRegistrationToken level_token{};
+        CHECK(Slot<FnNetRegister>(network, 6)(network, nullptr, nullptr, reinterpret_cast<void*>(0x1),
+                                              &level_token) == XGR_S_OK);
+        CHECK(Slot<FnNetUnregister>(network, 7)(network, level_token, false));
+        XTaskQueueRegistrationToken hint_token{};
+        CHECK(Slot<FnNetRegister>(network, 14)(network, nullptr, nullptr, reinterpret_cast<void*>(0x1),
+                                               &hint_token) == XGR_S_OK);
+        CHECK(hint_token.token != level_token.token);
+        CHECK(Slot<FnNetUnregister>(network, 22)(network, hint_token, true));
+        XTaskQueueRegistrationToken port_token{};
+        CHECK(Slot<FnNetRegister>(network, 21)(network, nullptr, nullptr, reinterpret_cast<void*>(0x1),
+                                              &port_token) == XGR_S_OK);
+        CHECK(Slot<FnNetUnregister>(network, 17)(network, port_token, false));
+        CHECK(Slot<FnNetRegister>(network, 6)(network, nullptr, nullptr, nullptr, &level_token) ==
+              XGR_E_INVALIDARG);
+
+        // The async port query answers the same port the synchronous one does.
+        XAsyncBlock port_async{};
+        uint16_t async_port = 0;
+        CHECK(Slot<FnNetAsync>(network, 16)(network, nullptr, &port_async) == XGR_S_OK);
+        CHECK(XAsyncGetStatus(&port_async, true) == XGR_S_OK);
+        size_t port_size = 0;
+        CHECK(Slot<FnAsyncSize>(network, 18)(network, &port_async, &port_size) == XGR_S_OK &&
+              port_size == sizeof(uint16_t));
+        CHECK(Slot<FnPortResult>(network, 19)(network, &port_async, &async_port) == XGR_S_OK &&
+              async_port == 3074u);
+
+        // The security description is reported, not refused: no restriction.
+        XAsyncBlock security_async{};
+        uint8_t security[32] = {};
+        size_t security_size = 0;
+        size_t security_used = 0;
+        CHECK(Slot<FnNetAsync>(network, 10)(network, nullptr, &security_async) == XGR_S_OK);
+        CHECK(XAsyncGetStatus(&security_async, true) == XGR_S_OK);
+        CHECK(Slot<FnAsyncSize>(network, 11)(network, &security_async, &security_size) == XGR_S_OK &&
+              security_size == 16u);
+        CHECK(Slot<FnSecurityResult>(network, 12)(network, &security_async, sizeof(security), security,
+                                                 &security_used) == XGR_S_OK);
+        CHECK(security_used == 16u && security[0] == 0u);
+
+        CHECK(Slot<FnRelease>(network, 2)(network) == 0u);
+    }
+
+    // 2c. Typed offline XWinRT projections (#151): a modelled class answers a
+    //     class-shaped interface instead of an empty IInspectable shell.
+    {
+        void* factory = nullptr;
+        CHECK(XWinRTGetActivationFactory("Windows.Storage.ApplicationData",
+                                         &XWinRTIid_IActivationFactory, &factory) == XGR_S_OK);
+        auto* activation = static_cast<XWinRTIActivationFactory*>(factory);
+        XWinRTIInspectable* instance = nullptr;
+        CHECK(activation->lpVtbl->ActivateInstance(activation, &instance) == XGR_S_OK &&
+              instance != nullptr);
+
+        XWinRTGuid class_iid{};
+        XWinRTGuid other_iid{};
+        XWinRTGuid again{};
+        CHECK(XWinRTTypedInterfaceIid("Windows.Storage.ApplicationData", &class_iid) == XGR_S_OK);
+        CHECK(XWinRTTypedInterfaceIid("Windows.Gaming.Input.Gamepad", &other_iid) == XGR_S_OK);
+        CHECK(std::memcmp(&class_iid, &other_iid, sizeof(class_iid)) != 0);
+        CHECK(XWinRTTypedInterfaceIid("Windows.Storage.ApplicationData", &again) == XGR_S_OK);
+        CHECK(std::memcmp(&again, &class_iid, sizeof(again)) == 0);
+        CHECK(XWinRTTypedInterfaceIid(nullptr, &again) == XGR_E_POINTER);
+        CHECK(XWinRTTypedInterfaceIid("", &again) == XGR_E_INVALIDARG);
+
+        // The class's own projection: the same object, read back through the
+        // typed vtable, reports the snapshot GetOfflineClassInfo reports.
+        void* typed = nullptr;
+        CHECK(instance->lpVtbl->QueryInterface(instance, &class_iid, &typed) == XGR_S_OK);
+        CHECK(typed == instance);
+        auto* projection = static_cast<XWinRTTypedInterface*>(typed);
+        uint32_t typed_kind = 99u;
+        uint32_t typed_count = 99u;
+        bool is_offline = false;
+        CHECK(projection->lpVtbl->GetClassKind(projection, &typed_kind) == XGR_S_OK &&
+              typed_kind == XWinRTOfflineClassKind_Storage);
+        CHECK(projection->lpVtbl->GetItemCount(projection, &typed_count) == XGR_S_OK &&
+              typed_count == 1u);
+        CHECK(projection->lpVtbl->GetIsOffline(projection, &is_offline) == XGR_S_OK && is_offline);
+        CHECK(projection->lpVtbl->GetClassKind(projection, nullptr) == XGR_E_POINTER);
+        CHECK(projection->lpVtbl->GetItemCount(projection, nullptr) == XGR_E_POINTER);
+        CHECK(projection->lpVtbl->GetIsOffline(projection, nullptr) == XGR_E_POINTER);
+
+        // The shared projection answers too, and another class's id does not.
+        CHECK(instance->lpVtbl->QueryInterface(instance, &XWinRTIid_ITypedOfflineObject, &typed) ==
+              XGR_S_OK && typed == instance);
+        typed = reinterpret_cast<void*>(0x1);
+        CHECK(instance->lpVtbl->QueryInterface(instance, &other_iid, &typed) == XGR_E_NOINTERFACE);
+        CHECK(typed == nullptr);
+
+        // Three references are held: the instance handed out by the factory and
+        // the two QueryInterface answers above.
+        CHECK(instance->lpVtbl->Release(instance) == 2u);
+        CHECK(instance->lpVtbl->Release(instance) == 1u);
+        CHECK(instance->lpVtbl->Release(instance) == 0u);
+        CHECK(activation->lpVtbl->IInspectable.Release(static_cast<XWinRTIInspectable*>(factory)) == 0u);
+
+        // A class the shim models as "no device attached" projects that number.
+        void* gamepad_factory = nullptr;
+        CHECK(XWinRTGetActivationFactory("Windows.Gaming.Input.Gamepad", &XWinRTIid_IActivationFactory,
+                                         &gamepad_factory) == XGR_S_OK);
+        auto* gamepad_activation = static_cast<XWinRTIActivationFactory*>(gamepad_factory);
+        XWinRTIInspectable* gamepad = nullptr;
+        CHECK(gamepad_activation->lpVtbl->ActivateInstance(gamepad_activation, &gamepad) == XGR_S_OK);
+        CHECK(gamepad->lpVtbl->QueryInterface(gamepad, &other_iid, &typed) == XGR_S_OK);
+        projection = static_cast<XWinRTTypedInterface*>(typed);
+        CHECK(projection->lpVtbl->GetClassKind(projection, &typed_kind) == XGR_S_OK &&
+              typed_kind == XWinRTOfflineClassKind_InputDevice);
+        CHECK(projection->lpVtbl->GetItemCount(projection, &typed_count) == XGR_S_OK &&
+              typed_count == 0u);
+        CHECK(gamepad->lpVtbl->Release(gamepad) == 1u);
+        CHECK(gamepad->lpVtbl->Release(gamepad) == 0u);
+        CHECK(gamepad_activation->lpVtbl->IInspectable.Release(
+                  static_cast<XWinRTIInspectable*>(gamepad_factory)) == 0u);
+    }
+
     // 3. xapu.dll & chad.dll audio co-processor shims
     {
         XAPU_CONNECT_INPUT in{};
