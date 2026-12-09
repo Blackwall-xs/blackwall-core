@@ -245,6 +245,59 @@ Status TranslateConsoleBufferView(
     uint32_t element_stride,
     HostBufferView& out);
 
+// ---------------------------------------------------------------------------
+// The byte-offset buffer SRV (stage F27)
+// ---------------------------------------------------------------------------
+//
+// A host buffer SRV is stated in elements: `FirstElement` and `NumElements` are
+// 32-bit, so a view that starts past 4 GiB into a buffer, or one whose byte
+// range runs past 4 GiB, has no element form at all. Handing the host the view
+// anyway is not an error it answers: the driver removes the device, far from the
+// descriptor the title wrote. The Agility SDK's
+// `D3D12_OPTIONS22::CreateByteOffsetViewsSupported` adds a view dimension that
+// states the same range in bytes (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`), so
+// on an adapter that answers it the view is created as it was written; on one
+// that does not, the view is replaced by a null SRV, which a shader reads as
+// zeros instead of the device going away.
+
+// The most a buffer SRV stated in elements may cover, which is the range a
+// 32-bit element index addresses: 4 GiB.
+inline constexpr uint64_t kMaxElementBufferViewBytes = 1ull << 32;
+
+// How a console buffer SRV is created on the host.
+struct HostBufferSrvPlan {
+    // The view states its range in bytes, which only an adapter that answers
+    // `CreateByteOffsetViewsSupported` takes.
+    bool byte_offset_views = false;
+    // The view is written as a null SRV: no adapter form can hold the range, so
+    // the shader reads zeros rather than the device being removed.
+    bool sanitized = false;
+    // The range, in bytes from the start of the resource.
+    uint64_t byte_offset = 0;
+    uint64_t byte_size = 0;
+    // The same range in the element form, filled even when the byte-offset form
+    // is the one that is written (a caller reports both).
+    uint32_t first_element = 0;
+    uint32_t num_elements = 0;
+    uint32_t structure_stride = 0;
+};
+
+// The plan for the buffer view a decoded console descriptor becomes.
+//
+// `first_element` is the element index the descriptor's own decode names (zero
+// for every console descriptor this tree has seen) and `resource_offset` is how
+// far into the resolved resource the descriptor's address starts. The bytes the
+// descriptor covers are the console's own: a view that runs past its resource is
+// the title's descriptor and not something this decides, exactly as the element
+// translation has always left it.
+Status PlanConsoleBufferSrv(
+    const ConsoleDescriptor& in,
+    uint32_t element_stride,
+    uint32_t first_element,
+    uint64_t resource_offset,
+    bool byte_offset_views_supported,
+    HostBufferSrvPlan& out);
+
 // The constant buffer view a decoded console descriptor becomes, under the
 // rules the host's own views are held to: a size rounded down to the host's
 // placement alignment of 256 bytes, a size of at most 65536 bytes, and a

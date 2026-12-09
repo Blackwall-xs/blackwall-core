@@ -822,8 +822,10 @@ int main() {
         CHECK(LoadVtableSlot<FnPkgUnregister>(package, 0x128)(package, token, true));
         CHECK(!LoadVtableSlot<FnPkgUnregister>(package, 0x128)(package, 0, true));
 
-        // A slot nothing identifies is in the table and fails.
-        CHECK(LoadVtableSlot<FnOther>(package, 0x18)(package, 0, 0, 0) == kENotImpl);
+        // A slot nothing identifies is in the table and fails. +0x88 is
+        // XPackageInstallChunks, which the offline shim does not answer: there
+        // is no download path, so it says so rather than queueing an install.
+        CHECK(LoadVtableSlot<FnOther>(package, 0x88)(package, 0, 0, 0) == kENotImpl);
         CHECK(LoadVtableSlot<FnRelease>(package, 0x10)(package) == 0u);
     }
 

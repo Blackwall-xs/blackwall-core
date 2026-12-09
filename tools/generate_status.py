@@ -496,9 +496,10 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
 
     xsys_checks = (
         CapabilityCheck("InitializeApiImplEx2 & QueryApiImpl", "src/shims/xgameruntime_shim.cpp", r"\bInitializeApiImplEx2\s*\("),
-        CapabilityCheck("XPackage mount/chunk/install-monitor slots (#151)", "src/shims/xgr_api_tables.cpp", r"\bXPackageMountWithUiAsync\b|\bXPackageFindChunkAvailability\b"),
+        CapabilityCheck("XPackage mount/chunk/install-monitor slots (#151)", "src/shims/xgr_api_tables.cpp", r"\bXPackageFindChunkAvailability\b"),
+        CapabilityCheck("XPackage write stats & mount path (#151)", "src/shims/xgr_api_tables.cpp", r"\bXPackageGetWriteStats\b"),
         CapabilityCheck("XNetworking full slots (#151)", "src/shims/xgr_api_tables.cpp", r"\bXNetworkingQueryPreferredLocalUdpMultiplayerPort\b"),
-        CapabilityCheck("typed XWinRT interfaces (#151)", "src/shims/xwinrt_activation.cpp", r"\bXWinRTTypedInterface\b|\bIGamepadStatics\b|\bIStorageFolder\b"),
+        CapabilityCheck("typed XWinRT interfaces (#151)", "src/shims/xwinrt_activation.cpp", r"\bXWinRTTypedInterface\b"),
     )
     xsys_impl, xsys_target, _, _ = evaluate_capabilities(xsys_checks)
 
@@ -629,7 +630,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=xsys_target,
             notes=(
                 f"{xruntime_cnt + xsystem_cnt} exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; "
-                "missing (#151): XPackage mount/chunk/install-monitor slots, XNetworking full slots, typed XWinRT interfaces"
+                "XPackage mount/chunk/install-monitor/write-stats slots, every XNetworking slot (#151) and the "
+                "typed XWinRT projections for the 20 built-in offline classes"
             ),
         ),
         Subsystem(
@@ -703,8 +705,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=d3d12_impl,
             target=d3d12_target,
             notes=(
-                f"{d3d_cnt} exports; DXIL/DXBC parser + COM PSO -> TranslateXboxShaderToPc (#139) landed; "
-                "missing: DescriptorMirror/ID3D12Device15 (#144), stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), "
+                f"{d3d_cnt} exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139) and the "
+                "COM descriptor heap mirror with byte-offset buffer SRVs (#144) landed; "
+                "missing: stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), "
                 "PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147), 64KB_S/D/R_X swizzles (#148)"
             ),
         ),
@@ -776,7 +779,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             notes=(
                 f"{xsapi_cnt} offline shim exports (Xbl* profile/gamertag/presence/single achievements/"
                 "statistics/multiplayer session state; XWinRT* HSTRING helpers, offline activation-factory "
-                "registry, IInspectable/IActivationFactory dispatch and 20 built-in offline runtime classes); "
+                "registry, IInspectable/IActivationFactory dispatch, 20 built-in offline runtime classes and "
+                "their typed offline projections); "
                 "live Xbox Live auth, matchmaking and retail WinRT projections are out of scope per ADR 0003 "
                 "and are not counted in the coverage denominator"
             ),

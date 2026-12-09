@@ -15,8 +15,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <map>
+#include <mutex>
 #include <new>
 #include <string>
+#include <system_error>
 #include <utility>
 
 namespace blackwall::xgr {
@@ -756,15 +760,358 @@ const Slot kGameEventVtbl[] = {
 // {AF406016}: XPackage. The console object answers seven interface ids with
 // one 39-entry table. Three methods are identified, by a title's calls and
 // by the console code behind the slot; in the console table 20, 28 and 35
-// are one function, as are 21, 29 and 36. The rest log the call and fail.
-//   11       XPackageGetUserLocale(size, buffer)
-//   20/28/35 XPackageEnumeratePackages(kind, scope, context, callback)
-//   21/29/36 XPackageRegisterPackageInstalled(queue, context, callback, token)
+// are one function, as are 21, 29 and 36. The other slots follow the public
+// XPackage.h declaration order, which is what the console table is a copy of.
+// Four slots are confirmed against a title's calls and are marked as such; the
+// rest are placed by that order, so a title that reaches them gets an offline
+// answer instead of E_NOTIMPL.
+//   11       XPackageGetUserLocale(size, buffer)                       (confirmed)
+//   20/28/35 XPackageEnumeratePackages(kind, scope, context, callback)  (confirmed)
+//   21/29/36 XPackageRegisterPackageInstalled(queue, ctx, cb, token)   (confirmed)
+//   22/30/37 XPackageUnregisterPackageInstalled(token, wait)           (confirmed)
+//
+// What the offline shim models: one package (the one this runner is running)
+// that is fully installed, is not enumerated because a title enumerates to find
+// add-on content and there is none, and can be mounted. Nothing can be
+// downloaded, so every chunk of any other package answers Unavailable rather
+// than Installable, and the install-chunk methods stay unimplemented instead of
+// promising an install that will never start.
 constexpr int kPackageSlots = 39;
+
+namespace fs = std::filesystem;
+
+// Defined beside the XStore table further down; the XPackage mount result reads
+// the same pending payload a completed XAsyncBlock carries.
+XGameResult CopyHleAsyncResult(XAsyncBlock* async, size_t buffer_size, void* buffer, size_t* used);
+
+// The public XPackage.h method each slot stands in for. It is documentation and
+// the name the unimplemented log prints, so a title that reaches a slot this
+// shim does not answer names itself in the trace.
+constexpr const char* kPackageSlotNames[kPackageSlots] = {
+    "QueryInterface",                                   // 0
+    "AddRef",                                           // 1
+    "Release",                                          // 2
+    "XPackageIsPackagedProcess",                        // 3
+    "XPackageGetCurrentProcessPackageIdentifier",       // 4
+    "XPackageGetPackageKind",                           // 5
+    "XPackageEnumerateFeatures",                        // 6
+    "XPackageEnumerateChunkAvailability",               // 7
+    "XPackageFindChunkAvailability",                    // 8
+    "XPackageEstimateDownloadSize",                     // 9
+    "XPackageChangeChunkInstallOrder",                  // 10
+    "XPackageGetUserLocale",                            // 11
+    "XPackageGetInstallationProgress",                   // 12
+    "XPackageCreateInstallationMonitor",                 // 13
+    "XPackageUpdateInstallationMonitor",                 // 14
+    "XPackageCloseInstallationMonitorHandle",            // 15
+    "XPackageRegisterInstallationProgressChanged",       // 16
+    "XPackageInstallChunks",                             // 17
+    "XPackageInstallChunksAsync",                        // 18
+    "XPackageInstallChunksResult",                       // 19
+    "XPackageEnumeratePackages",                         // 20
+    "XPackageRegisterPackageInstalled",                  // 21
+    "XPackageUnregisterPackageInstalled",                // 22
+    "XPackageMount",                                     // 23
+    "XPackageMountWithUiAsync",                          // 24
+    "XPackageMountWithUiResult",                         // 25
+    "XPackageCloseMountHandle",                          // 26
+    "XPackageGetMountPathSize",                          // 27
+    "XPackageEnumeratePackages",                         // 28
+    "XPackageRegisterPackageInstalled",                  // 29
+    "XPackageUnregisterPackageInstalled",                // 30
+    "XPackageGetMountPath",                              // 31
+    "XPackageGetWriteStats",                             // 32
+    "XPackageUninstallChunks",                           // 33
+    "XPackageUninstallPackage",                          // 34
+    "XPackageEnumeratePackages",                         // 35
+    "XPackageRegisterPackageInstalled",                  // 36
+    "XPackageUnregisterPackageInstalled",                // 37
+    "XPackageUnregisterInstallationProgressChanged",     // 38
+};
 
 template <int Index>
 XGameResult BLACKWALL_GDK_CALLBACK PackageUnimplemented(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    return LogUnimplemented("XPackage", "AF406016", Index, a1, a2, a3);
+    return LogUnimplemented(kPackageSlotNames[Index], "AF406016", Index, a1, a2, a3);
+}
+
+// The package the runner is itself running out of. It is the same identity the
+// XStore table answers with, so a title that carries it from one area to the
+// other sees one package.
+constexpr char kCurrentPackageIdentifier[] = "Blackwall.Title_1.0.0.0_x64__8wekyb3d8bbwe";
+// Public XPackageKind: the running title rather than add-on content.
+constexpr uint32_t kPackageKindMain = 0;
+
+bool IsCurrentPackage(const char* package_identifier) {
+    return package_identifier && std::strcmp(package_identifier, kCurrentPackageIdentifier) == 0;
+}
+
+// Every mount and monitor the guest asks for, so the handles it passes back
+// resolve and a released handle stops resolving.
+struct PackageMountRecord {
+    std::string identifier;
+    std::string path;
+};
+
+std::mutex g_package_mutex;
+std::map<uint64_t, PackageMountRecord> g_package_mounts;
+std::map<uint64_t, std::string> g_package_monitors;
+std::atomic<uint64_t> g_next_package_mount{0x5041434B00000001ull};
+std::atomic<uint64_t> g_next_package_monitor{1};
+std::atomic<uint64_t> g_package_progress_tokens{0};
+
+// The directory a mount answers with: a runner-owned tree beside the working
+// directory, named after the package. Nothing is read from it, and no retail
+// path is derived, so the answer is the same on every host.
+std::string MountPathFor(const std::string& identifier) {
+    std::error_code ec;
+    const fs::path root = fs::path("packages") / identifier;
+    const fs::path absolute = fs::absolute(root, ec);
+    return (ec ? root : absolute).string();
+}
+
+// Slot 3. The runner always acts as a packaged process: it has an installation
+// identity it can report through slot 4.
+XGameResult BLACKWALL_GDK_CALLBACK PackageIsPackagedProcess(void* /*self*/, bool* is_packaged) {
+    if (!is_packaged) return XGR_E_POINTER;
+    *is_packaged = true;
+    return XGR_S_OK;
+}
+
+// Slot 4.
+XGameResult BLACKWALL_GDK_CALLBACK PackageGetCurrentProcessPackageIdentifier(void* /*self*/, size_t size,
+                                                                              char* identifier) {
+    if (!identifier) return XGR_E_POINTER;
+    const size_t needed = sizeof(kCurrentPackageIdentifier);
+    if (size < needed) return kInsufficientBuffer;
+    std::memcpy(identifier, kCurrentPackageIdentifier, needed);
+    return XGR_S_OK;
+}
+
+// Slot 5. Only the running package exists, and it is the main one.
+XGameResult BLACKWALL_GDK_CALLBACK PackageGetPackageKind(void* /*self*/, const char* identifier,
+                                                          uint32_t* kind) {
+    if (!identifier || !kind) return XGR_E_POINTER;
+    if (!IsCurrentPackage(identifier)) return XGR_E_INVALIDARG;
+    *kind = kPackageKindMain;
+    return XGR_S_OK;
+}
+
+// Slot 6. The layout file declares no features here, so the callback is never
+// invoked and the enumeration succeeds.
+XGameResult BLACKWALL_GDK_CALLBACK PackageEnumerateFeatures(void* /*self*/, const char* identifier,
+                                                             void* /*context*/, void* callback) {
+    if (!callback) return XGR_E_INVALIDARG;
+    if (identifier && !IsCurrentPackage(identifier)) return XGR_E_INVALIDARG;
+    return XGR_S_OK;
+}
+
+// Slots 7, 8 and 9: chunk availability, the single-chunk answer and the
+// download estimate. The running package is installed, so its chunks are Ready
+// and there is nothing to download; any other package cannot be downloaded at
+// all, which is Unavailable rather than Installable because no store answers
+// here.
+XGameResult BLACKWALL_GDK_CALLBACK PackageEnumerateChunkAvailability(void* /*self*/, const char* identifier,
+                                                                    uint32_t /*selector_count*/,
+                                                                    const void* /*selectors*/, void* /*context*/,
+                                                                    void* callback) {
+    if (!callback) return XGR_E_INVALIDARG;
+    if (identifier && !IsCurrentPackage(identifier)) return XGR_E_INVALIDARG;
+    return XGR_S_OK;  // nothing to enumerate: the caller sees no chunks
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageFindChunkAvailability(void* /*self*/, const char* identifier,
+                                                                uint32_t selector_count, const void* selectors,
+                                                                uint32_t* availability) {
+    if (!availability) return XGR_E_POINTER;
+    if (!identifier || (selector_count > 0 && !selectors)) return XGR_E_INVALIDARG;
+    *availability = IsCurrentPackage(identifier) ? XPackageChunkAvailability_Ready
+                                                 : XPackageChunkAvailability_Unavailable;
+    if (Trace()) {
+        std::fprintf(stderr,
+                     "[Blackwall][xgameruntime] XPackageFindChunkAvailability(%s, %u selector(s)) -> 0x%08X "
+                     "(availability=%u)\n",
+                     identifier, static_cast<unsigned>(selector_count), 0u, *availability);
+    }
+    return XGR_S_OK;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageEstimateDownloadSize(void* /*self*/, const char* identifier,
+                                                               uint32_t /*selector_count*/,
+                                                               const void* /*selectors*/, uint64_t* download_size,
+                                                               void* /*future_selectors*/) {
+    if (!download_size) return XGR_E_POINTER;
+    if (!identifier) return XGR_E_INVALIDARG;
+    if (!IsCurrentPackage(identifier)) return XGR_E_INVALIDARG;
+    *download_size = 0;  // installed: there is nothing left to download
+    return XGR_S_OK;
+}
+
+// Slot 10. Nothing is pending, so there is no order to change.
+XGameResult BLACKWALL_GDK_CALLBACK PackageChangeChunkInstallOrder(void* /*self*/, const char* identifier,
+                                                                  uint32_t /*selector_count*/,
+                                                                  const void* /*selectors*/) {
+    return identifier && IsCurrentPackage(identifier) ? XGR_S_OK : XGR_E_INVALIDARG;
+}
+
+// Slots 12 to 16 and 38: the installation monitor. The whole package is
+// installed, so a monitor is launchable on its first read and its byte and
+// chunk counters are equal.
+void FillInstallationProgress(XPackageInstallationProgress* progress) {
+    std::memset(progress, 0, sizeof(*progress));
+    progress->totalChunks = 1;
+    progress->installedChunks = 1;
+    progress->launchable = 1;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageCreateInstallationMonitor(void* /*self*/, const char* identifier,
+                                                                    uint32_t /*selector_count*/,
+                                                                    const void* /*selectors*/,
+                                                                    uint32_t /*minimum_update_interval_ms*/,
+                                                                    XTaskQueueHandle /*queue*/,
+                                                                    uint64_t* monitor) {
+    if (!monitor) return XGR_E_POINTER;
+    *monitor = 0;
+    if (!identifier || !*identifier) return XGR_E_INVALIDARG;
+    const uint64_t handle = g_next_package_monitor.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_package_mutex);
+        g_package_monitors[handle] = identifier;
+    }
+    *monitor = handle;
+    return XGR_S_OK;
+}
+
+bool MonitorExists(uint64_t monitor) {
+    std::lock_guard<std::mutex> lock(g_package_mutex);
+    return g_package_monitors.find(monitor) != g_package_monitors.end();
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageGetInstallationProgress(void* /*self*/, uint64_t monitor,
+                                                                  XPackageInstallationProgress* progress) {
+    if (!progress) return XGR_E_POINTER;
+    if (!MonitorExists(monitor)) return XGR_E_HANDLE;
+    FillInstallationProgress(progress);
+    return XGR_S_OK;
+}
+
+// The install state cannot change offline, so a refresh is accepted and
+// changes nothing.
+XGameResult BLACKWALL_GDK_CALLBACK PackageUpdateInstallationMonitor(void* /*self*/, uint64_t monitor) {
+    return MonitorExists(monitor) ? XGR_S_OK : XGR_E_HANDLE;
+}
+
+bool BLACKWALL_GDK_CALLBACK PackageCloseInstallationMonitorHandle(void* /*self*/, uint64_t monitor) {
+    std::lock_guard<std::mutex> lock(g_package_mutex);
+    return g_package_monitors.erase(monitor) != 0;
+}
+
+// The progress never changes, so the callback is never invoked; the
+// registration only hands out a token.
+XGameResult BLACKWALL_GDK_CALLBACK PackageRegisterInstallationProgressChanged(void* /*self*/, uint64_t monitor,
+                                                                            XTaskQueueHandle /*queue*/,
+                                                                            void* /*context*/, void* callback,
+                                                                            XTaskQueueRegistrationToken* token) {
+    if (!callback || !token) return XGR_E_INVALIDARG;
+    if (!MonitorExists(monitor)) return XGR_E_HANDLE;
+    token->token = g_package_progress_tokens.fetch_add(1, std::memory_order_relaxed) + 1;
+    return XGR_S_OK;
+}
+
+bool BLACKWALL_GDK_CALLBACK PackageUnregisterInstallationProgressChanged(void* /*self*/,
+                                                                        XTaskQueueRegistrationToken token,
+                                                                        bool /*wait*/) {
+    return token.token != 0 && token.token <= g_package_progress_tokens.load(std::memory_order_relaxed);
+}
+
+// Slots 23 to 27 and 31: mount. Mounting an installation that is already on
+// the disk is a lookup, so both the deprecated synchronous mount and the async
+// one return a handle the first time they are asked.
+XGameResult OpenMount(const char* identifier, uint64_t* mount) {
+    if (!mount) return XGR_E_POINTER;
+    *mount = 0;
+    if (!identifier || !*identifier) return XGR_E_INVALIDARG;
+    PackageMountRecord record;
+    record.identifier = identifier;
+    record.path = MountPathFor(record.identifier);
+    const uint64_t handle = g_next_package_mount.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_package_mutex);
+        g_package_mounts[handle] = std::move(record);
+    }
+    *mount = handle;
+    return XGR_S_OK;
+}
+
+bool MountPath(uint64_t mount, std::string* path) {
+    std::lock_guard<std::mutex> lock(g_package_mutex);
+    const auto it = g_package_mounts.find(mount);
+    if (it == g_package_mounts.end()) return false;
+    if (path) *path = it->second.path;
+    return true;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageMount(void* /*self*/, const char* identifier, uint64_t* mount) {
+    const XGameResult hr = OpenMount(identifier, mount);
+    if (Trace()) {
+        std::fprintf(stderr, "[Blackwall][xgameruntime] XPackageMount(%s) -> 0x%08X (handle=%llu)\n",
+                     identifier ? identifier : "<null>", static_cast<unsigned>(hr),
+                     static_cast<unsigned long long>(mount ? *mount : 0ull));
+    }
+    return hr;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageMountWithUiAsync(void* /*self*/, const char* identifier,
+                                                           XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    if (!identifier || !*identifier) return XGR_E_INVALIDARG;
+    const std::string package(identifier);
+    return ::xgr::BeginHleAsync(async, [package](::xgr::HleAsyncState* st) {
+        uint64_t handle = 0;
+        const XGameResult hr = OpenMount(package.c_str(), &handle);
+        st->result_payload.resize(hr == XGR_S_OK ? sizeof(handle) : 0);
+        if (hr == XGR_S_OK) std::memcpy(st->result_payload.data(), &handle, sizeof(handle));
+        ::xgr::CompleteHleAsync(st, hr, st->result_payload.size());
+    });
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageMountWithUiResult(void* /*self*/, XAsyncBlock* async, uint64_t* mount) {
+    if (!async || !mount) return XGR_E_INVALIDARG;
+    *mount = 0;
+    size_t used = 0;
+    return CopyHleAsyncResult(async, sizeof(*mount), mount, &used);
+}
+
+bool BLACKWALL_GDK_CALLBACK PackageCloseMountHandle(void* /*self*/, uint64_t mount) {
+    std::lock_guard<std::mutex> lock(g_package_mutex);
+    return g_package_mounts.erase(mount) != 0;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageGetMountPathSize(void* /*self*/, uint64_t mount, size_t* size) {
+    if (!size) return XGR_E_POINTER;
+    std::string path;
+    if (!MountPath(mount, &path)) return XGR_E_HANDLE;
+    *size = path.size() + 1;
+    return XGR_S_OK;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageGetMountPath(void* /*self*/, uint64_t mount, size_t size, char* path,
+                                                       size_t* used) {
+    if (!path) return XGR_E_POINTER;
+    std::string mounted;
+    if (!MountPath(mount, &mounted)) return XGR_E_HANDLE;
+    const size_t needed = mounted.size() + 1;
+    if (used) *used = needed;
+    if (size < needed) return kInsufficientBuffer;
+    std::memcpy(path, mounted.c_str(), needed);
+    return XGR_S_OK;
+}
+
+// Slot 32. The shim reads no guest output stream, so nothing has been written
+// on the package's behalf and every figure is zero.
+XGameResult BLACKWALL_GDK_CALLBACK PackageGetWriteStats(void* /*self*/, XPackageWriteStats* stats) {
+    if (!stats) return XGR_E_POINTER;
+    std::memset(stats, 0, sizeof(*stats));
+    return XGR_S_OK;
 }
 
 XGameResult BLACKWALL_GDK_CALLBACK PackageGetUserLocale(void* /*self*/, size_t size, char* locale) {
@@ -810,13 +1157,275 @@ std::array<Slot, kPackageSlots> MakePackageVtbl(std::index_sequence<I...>) {
     vtbl[0] = reinterpret_cast<Slot>(&TableQueryInterface);
     vtbl[1] = reinterpret_cast<Slot>(&TableAddRef);
     vtbl[2] = reinterpret_cast<Slot>(&TableRelease);
+    vtbl[3] = reinterpret_cast<Slot>(&PackageIsPackagedProcess);
+    vtbl[4] = reinterpret_cast<Slot>(&PackageGetCurrentProcessPackageIdentifier);
+    vtbl[5] = reinterpret_cast<Slot>(&PackageGetPackageKind);
+    vtbl[6] = reinterpret_cast<Slot>(&PackageEnumerateFeatures);
+    vtbl[7] = reinterpret_cast<Slot>(&PackageEnumerateChunkAvailability);
+    vtbl[8] = reinterpret_cast<Slot>(&PackageFindChunkAvailability);
+    vtbl[9] = reinterpret_cast<Slot>(&PackageEstimateDownloadSize);
+    vtbl[10] = reinterpret_cast<Slot>(&PackageChangeChunkInstallOrder);
     vtbl[11] = reinterpret_cast<Slot>(&PackageGetUserLocale);
+    vtbl[12] = reinterpret_cast<Slot>(&PackageGetInstallationProgress);
+    vtbl[13] = reinterpret_cast<Slot>(&PackageCreateInstallationMonitor);
+    vtbl[14] = reinterpret_cast<Slot>(&PackageUpdateInstallationMonitor);
+    vtbl[15] = reinterpret_cast<Slot>(&PackageCloseInstallationMonitorHandle);
+    vtbl[16] = reinterpret_cast<Slot>(&PackageRegisterInstallationProgressChanged);
     for (int slot : {20, 28, 35}) vtbl[slot] = reinterpret_cast<Slot>(&PackageEnumeratePackages);
     for (int slot : {21, 29, 36}) vtbl[slot] = reinterpret_cast<Slot>(&PackageRegisterPackageInstalled);
     for (int slot : {22, 30, 37}) vtbl[slot] = reinterpret_cast<Slot>(&PackageUnregisterPackageInstalled);
+    vtbl[23] = reinterpret_cast<Slot>(&PackageMount);
+    vtbl[24] = reinterpret_cast<Slot>(&PackageMountWithUiAsync);
+    vtbl[25] = reinterpret_cast<Slot>(&PackageMountWithUiResult);
+    vtbl[26] = reinterpret_cast<Slot>(&PackageCloseMountHandle);
+    vtbl[27] = reinterpret_cast<Slot>(&PackageGetMountPathSize);
+    vtbl[31] = reinterpret_cast<Slot>(&PackageGetMountPath);
+    vtbl[32] = reinterpret_cast<Slot>(&PackageGetWriteStats);
+    vtbl[38] = reinterpret_cast<Slot>(&PackageUnregisterInstallationProgressChanged);
     return vtbl;
 }
 const std::array<Slot, kPackageSlots> kPackageVtbl = MakePackageVtbl(std::make_index_sequence<kPackageSlots>{});
+
+// ===========================================================================
+// XNetworking ({37E56907-2F10-41E8-B72F-36EDB185331A})
+//
+// The shim reports a network that is up and unrestricted, with no cap of its
+// own and no certificate to verify, because the socket transport behind it is a
+// host socket the title opens itself. Two method shapes (slots 5, 6, 7, 15, 16
+// and 17) were read from a title's calls and are marked as such; the rest are
+// placed so the area has no slot left answering E_NOTIMPL.
+// ===========================================================================
+constexpr Guid kApiNetwork = {0x37E56907u, 0x2F10u, 0x41E8u, {0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A}};
+// Interface id a title built against a later GDK asks this API for.
+constexpr Guid kIidNetworkLater = {0xBF2346B2u, 0x39AFu, 0x4658u, {0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3}};
+constexpr int kNetworkSlots = 24;
+
+constexpr const char* kNetworkSlotNames[kNetworkSlots] = {
+    "QueryInterface",                                   // 0
+    "AddRef",                                           // 1
+    "Release",                                          // 2
+    "XNetworkingInitialize",                            // 3  (confirmed shape)
+    "XNetworkingUninitialize",                          // 4  (confirmed shape)
+    "XNetworkingQueryPreferredLocalUdpMultiplayerPort",  // 5  (confirmed shape)
+    "XNetworkingRegisterConnectivityLevelChanged",       // 6  (confirmed shape)
+    "XNetworkingUnregisterConnectivityLevelChanged",     // 7  (confirmed shape)
+    "XNetworkingGetConnectivityLevel",                   // 8
+    "XNetworkingIsNetworkInitialized",                   // 9
+    "XNetworkingQuerySecurityInformationAsync",          // 10
+    "XNetworkingQuerySecurityInformationResultSize",     // 11
+    "XNetworkingQuerySecurityInformationResult",         // 12
+    "XNetworkingGetConnectivityCostPolicy",              // 13
+    "XNetworkingRegisterConnectivityHintChanged",        // 14
+    "XNetworkingGetConnectivityHint",                    // 15 (confirmed shape)
+    "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync",      // 16 (confirmed shape)
+    "XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged",  // 17 (confirmed shape)
+    "XNetworkingQueryPreferredLocalUdpMultiplayerPortResultSize",  // 18
+    "XNetworkingQueryPreferredLocalUdpMultiplayerPortResult",      // 19
+    "XNetworkingVerifyServerCertificate",                          // 20
+    "XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged",  // 21
+    "XNetworkingUnregisterConnectivityHintChanged",               // 22
+    "XNetworkingSetConfigurationSetting",                          // 23
+};
+
+// The public Xbox Live multiplayer port: the value the console hands a title
+// that asks which local UDP port it should listen on.
+constexpr uint16_t kPreferredLocalUdpMultiplayerPort = 3074;
+// XNetworkingConnectivityHint as the shim models it: 16 bytes, the level in the
+// first byte, the cost policy in the second, and the network-initialized flag a
+// title polls at +0x0c.
+constexpr size_t kConnectivityHintBytes = 16;
+constexpr uint8_t kConnectivityLevelInternetAccess = 2;
+constexpr uint8_t kConnectivityCostUnrestricted = 0;
+
+// XNetworkingSecurityInformation: the shim reports no restriction of its own, so
+// every field is zero and a title that reads it sees "the host decides".
+struct NetworkSecurityInformation {
+    uint32_t secureConnectionRequired;
+    uint32_t maxConnections;
+    uint32_t reserved[2];
+};
+
+// Each notification counts from its own base, so a token a title holds names one
+// notification only: the token ranges do not overlap.
+std::atomic<uint64_t> g_network_level_tokens{0x1000};
+std::atomic<uint64_t> g_network_hint_tokens{0x2000};
+std::atomic<uint64_t> g_network_port_tokens{0x3000};
+
+XGameResult BLACKWALL_GDK_CALLBACK NetworkInitialize(void* /*self*/) { return XGR_S_OK; }
+XGameResult BLACKWALL_GDK_CALLBACK NetworkUninitialize(void* /*self*/) { return XGR_S_OK; }
+
+// Slot 5.
+XGameResult BLACKWALL_GDK_CALLBACK NetworkQueryPreferredLocalUdpMultiplayerPort(void* /*self*/,
+                                                                                const char* /*package_id*/,
+                                                                                uint16_t* port) {
+    if (!port) return XGR_E_POINTER;
+    *port = kPreferredLocalUdpMultiplayerPort;
+    return XGR_S_OK;
+}
+
+// Slots 8 and 15: the level on its own and the whole hint. The transport is a
+// host socket that answers, so every read reports internet access.
+XGameResult BLACKWALL_GDK_CALLBACK NetworkGetConnectivityLevel(void* /*self*/, uint32_t* level) {
+    if (!level) return XGR_E_POINTER;
+    *level = kConnectivityLevelInternetAccess;
+    return XGR_S_OK;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK NetworkGetConnectivityHint(void* /*self*/, void* hint) {
+    if (!hint) return XGR_E_POINTER;
+    auto* bytes = static_cast<uint8_t*>(hint);
+    std::memset(bytes, 0, kConnectivityHintBytes);
+    bytes[0] = kConnectivityLevelInternetAccess;
+    bytes[1] = kConnectivityCostUnrestricted;
+    bytes[0x0c] = 1;  // networkInitialized
+    return XGR_S_OK;
+}
+
+// Slot 9.
+XGameResult BLACKWALL_GDK_CALLBACK NetworkIsNetworkInitialized(void* /*self*/, bool* initialized) {
+    if (!initialized) return XGR_E_POINTER;
+    *initialized = true;
+    return XGR_S_OK;
+}
+
+// Slot 13: no metered connection is modelled.
+XGameResult BLACKWALL_GDK_CALLBACK NetworkGetConnectivityCostPolicy(void* /*self*/, uint32_t* cost) {
+    if (!cost) return XGR_E_POINTER;
+    *cost = kConnectivityCostUnrestricted;
+    return XGR_S_OK;
+}
+
+// Slots 20: the shim never terminates TLS itself, so there is no certificate
+// for it to verify and the answer is that the check passed.
+XGameResult BLACKWALL_GDK_CALLBACK NetworkVerifyServerCertificate(void* /*self*/, const char* /*host*/,
+                                                                const void* /*certificate*/) {
+    return XGR_S_OK;
+}
+
+// Slot 23.
+XGameResult BLACKWALL_GDK_CALLBACK NetworkSetConfigurationSetting(void* /*self*/, const char* name,
+                                                                const char* /*value*/) {
+    return name && *name ? XGR_S_OK : XGR_E_INVALIDARG;
+}
+
+// Slots 10 to 12: the security description, as one completed payload.
+XGameResult BLACKWALL_GDK_CALLBACK NetworkQuerySecurityInformationAsync(void* /*self*/, const char* /*package_id*/,
+                                                                      XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    return ::xgr::BeginHleAsync(async, [](::xgr::HleAsyncState* st) {
+        st->result_payload.resize(sizeof(NetworkSecurityInformation));
+        std::memset(st->result_payload.data(), 0, sizeof(NetworkSecurityInformation));
+        ::xgr::CompleteHleAsync(st, XGR_S_OK, sizeof(NetworkSecurityInformation));
+    });
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK NetworkResultSize(void* /*self*/, XAsyncBlock* async, size_t* size) {
+    if (!async || !size) return XGR_E_INVALIDARG;
+    *size = 0;
+    return XAsyncGetResultSize(async, size);
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK NetworkQuerySecurityInformationResult(void* /*self*/, XAsyncBlock* async,
+                                                                        size_t size, void* buffer,
+                                                                        size_t* used) {
+    if (!async || !buffer) return XGR_E_INVALIDARG;
+    return CopyHleAsyncResult(async, size, buffer, used);
+}
+
+// Slots 16 and 18 to 21: the same port, handed out through the async shape a
+// title built against a later GDK uses.
+XGameResult BLACKWALL_GDK_CALLBACK NetworkQueryPreferredLocalUdpMultiplayerPortAsync(
+    void* /*self*/, const char* /*package_id*/, XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    return ::xgr::BeginHleAsync(async, [](::xgr::HleAsyncState* st) {
+        st->result_payload.resize(sizeof(uint16_t));
+        const uint16_t port = kPreferredLocalUdpMultiplayerPort;
+        std::memcpy(st->result_payload.data(), &port, sizeof(port));
+        ::xgr::CompleteHleAsync(st, XGR_S_OK, sizeof(port));
+    });
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK NetworkQueryPreferredLocalUdpMultiplayerPortResult(
+    void* /*self*/, XAsyncBlock* async, uint16_t* port) {
+    if (!async || !port) return XGR_E_INVALIDARG;
+    *port = 0;
+    size_t used = 0;
+    return CopyHleAsyncResult(async, sizeof(*port), port, &used);
+}
+
+// Slots 6, 7, 14, 17, 21 and 22: the four change notifications. Nothing the
+// shim reports changes, so no callback is ever invoked and a registration only
+// hands out a token the unregister call accepts again.
+XGameResult BLACKWALL_GDK_CALLBACK NetworkRegister(void* /*self*/, XTaskQueueHandle /*queue*/, void* /*context*/,
+                                                 void* callback, XTaskQueueRegistrationToken* token,
+                                                 std::atomic<uint64_t>* counter) {
+    if (!callback || !token) return XGR_E_INVALIDARG;
+    token->token = counter->fetch_add(1, std::memory_order_relaxed) + 1;
+    return XGR_S_OK;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK NetworkRegisterConnectivityLevelChanged(
+    void* self, XTaskQueueHandle queue, void* context, void* callback, XTaskQueueRegistrationToken* token) {
+    return NetworkRegister(self, queue, context, callback, token, &g_network_level_tokens);
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK NetworkRegisterConnectivityHintChanged(
+    void* self, XTaskQueueHandle queue, void* context, void* callback, XTaskQueueRegistrationToken* token) {
+    return NetworkRegister(self, queue, context, callback, token, &g_network_hint_tokens);
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK NetworkRegisterPreferredLocalUdpMultiplayerPortChanged(
+    void* self, XTaskQueueHandle queue, void* context, void* callback, XTaskQueueRegistrationToken* token) {
+    return NetworkRegister(self, queue, context, callback, token, &g_network_port_tokens);
+}
+
+bool NetworkUnregister(std::atomic<uint64_t>* counter, XTaskQueueRegistrationToken token) {
+    return token.token != 0 && token.token <= counter->load(std::memory_order_relaxed);
+}
+
+bool BLACKWALL_GDK_CALLBACK NetworkUnregisterConnectivityLevelChanged(void* /*self*/,
+                                                                     XTaskQueueRegistrationToken token,
+                                                                     bool /*wait*/) {
+    return NetworkUnregister(&g_network_level_tokens, token);
+}
+
+bool BLACKWALL_GDK_CALLBACK NetworkUnregisterConnectivityHintChanged(void* /*self*/,
+                                                                    XTaskQueueRegistrationToken token,
+                                                                    bool /*wait*/) {
+    return NetworkUnregister(&g_network_hint_tokens, token);
+}
+
+bool BLACKWALL_GDK_CALLBACK NetworkUnregisterPreferredLocalUdpMultiplayerPortChanged(
+    void* /*self*/, XTaskQueueRegistrationToken token, bool /*wait*/) {
+    return NetworkUnregister(&g_network_port_tokens, token);
+}
+
+const std::array<Slot, kNetworkSlots> kNetworkVtbl = {
+    reinterpret_cast<Slot>(&TableQueryInterface),
+    reinterpret_cast<Slot>(&TableAddRef),
+    reinterpret_cast<Slot>(&TableRelease),
+    reinterpret_cast<Slot>(&NetworkInitialize),                                    // 3
+    reinterpret_cast<Slot>(&NetworkUninitialize),                                  // 4
+    reinterpret_cast<Slot>(&NetworkQueryPreferredLocalUdpMultiplayerPort),         // 5
+    reinterpret_cast<Slot>(&NetworkRegisterConnectivityLevelChanged),              // 6
+    reinterpret_cast<Slot>(&NetworkUnregisterConnectivityLevelChanged),            // 7
+    reinterpret_cast<Slot>(&NetworkGetConnectivityLevel),                          // 8
+    reinterpret_cast<Slot>(&NetworkIsNetworkInitialized),                          // 9
+    reinterpret_cast<Slot>(&NetworkQuerySecurityInformationAsync),                 // 10
+    reinterpret_cast<Slot>(&NetworkResultSize),                                    // 11
+    reinterpret_cast<Slot>(&NetworkQuerySecurityInformationResult),                // 12
+    reinterpret_cast<Slot>(&NetworkGetConnectivityCostPolicy),                     // 13
+    reinterpret_cast<Slot>(&NetworkRegisterConnectivityHintChanged),               // 14
+    reinterpret_cast<Slot>(&NetworkGetConnectivityHint),                           // 15
+    reinterpret_cast<Slot>(&NetworkQueryPreferredLocalUdpMultiplayerPortAsync),    // 16
+    reinterpret_cast<Slot>(&NetworkUnregisterPreferredLocalUdpMultiplayerPortChanged),  // 17
+    reinterpret_cast<Slot>(&NetworkResultSize),                                    // 18
+    reinterpret_cast<Slot>(&NetworkQueryPreferredLocalUdpMultiplayerPortResult),   // 19
+    reinterpret_cast<Slot>(&NetworkVerifyServerCertificate),                       // 20
+    reinterpret_cast<Slot>(&NetworkRegisterPreferredLocalUdpMultiplayerPortChanged),  // 21
+    reinterpret_cast<Slot>(&NetworkUnregisterConnectivityHintChanged),             // 22
+    reinterpret_cast<Slot>(&NetworkSetConfigurationSetting),                       // 23
+};
 
 // ===========================================================================
 // XStore ({0DD112AC}) — offline licensed title, 0 DLC/consumables
@@ -1224,6 +1833,7 @@ const Slot* FindVtbl(const void* api_id, const void* riid, Guid* iid) {
     if (Equal(api_id, kApiFeature)) return main ? kFeatureVtbl : nullptr;
     if (Equal(api_id, kApiGameEvent)) return main ? kGameEventVtbl : nullptr;
     if (Equal(api_id, kApiPackage)) return main || Equal(riid, kIidPackageLater) ? kPackageVtbl.data() : nullptr;
+    if (Equal(api_id, kApiNetwork)) return main || Equal(riid, kIidNetworkLater) ? kNetworkVtbl.data() : nullptr;
     if (Equal(api_id, kApiStore)) {
         return (main || Equal(riid, kIidStore2026) || Equal(riid, kIidStoreDurables)) ? kStoreVtbl.data() : nullptr;
     }

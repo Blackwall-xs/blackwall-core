@@ -1,9 +1,12 @@
-# Descriptor Heap Mirroring and the Pipeline Pool (F9)
+# Descriptor Heap Mirroring and the Pipeline Pool (F9, F27)
 
 Two hitches of a title's first frames are addressed here: a console
 shader-visible descriptor heap that is larger than the host adapter allows, and
 a synchronous pipeline compile on the title's own thread. Both are Class B
-changes: off unless a run asks for them, and off by default.
+changes: off unless a run asks for them, and off by default. Stage F27 (issue
+`#144`) put the mirror behind the COM descriptor-heap proxy as well, and added
+the byte-offset buffer SRV the host needs for a view whose range runs past
+4 GiB (section 1.1).
 
 Code: `include/blackwall/gpu/descriptor_mirror.h`,
 `include/blackwall/gpu/pipeline_pool.h` and
@@ -52,6 +55,60 @@ placed (no free run, or a slot pinned by another table) is refused as a table
 rather than drawn wrong. The binding releases its run when the parameter is
 bound again. A window larger than a shard's own capacity cannot be placed, which
 is reported; the pool's shard count is what decides that capacity.
+
+### 1.1 The COM heap proxy (stage F27)
+
+A title that makes its heaps through its own `ID3D12Device` proxy reaches
+`ProxyCreateDescriptorHeap`, and F9's mirror only served the handle-based
+`D3D12XboxCreateDescriptorHeap` path. The COM path now applies the same rule
+(`MirrorComDescriptorHeap`), makes the host heap at the pool's size and gives
+the proxy a `DescriptorMirror` over the console's own slot count. What a title
+holds is a heap whose:
+
+- `GetDesc` answers the console's own description (the slot count it asked for),
+  never the pool's smaller one;
+- `GetDevice` answers the console device proxy the heap was made through, so a
+  device slot called on the answer is one that understands console handles;
+- `GetCPUDescriptorHandleForHeapStart` answers a base of the heap's own (an
+  address range no adapter's descriptors occupy, one run of slots per heap), so
+  the title's slot arithmetic names console slots; and
+- descriptor writes through `CreateConstantBufferView`,
+  `CreateShaderResourceView`, `CreateUnorderedAccessView` and `CreateSampler`
+  are translated: the console slot the handle names is placed in the pool and the
+  write lands at the host slot the mirror gave it, with the heap's recycled slots
+  cleared to null views first. A write the pool cannot place is refused rather
+  than written over a window a binding still names.
+
+`D3D12XboxGetGuestDescriptorHeapMirrorStats` reports what a mirrored COM heap
+did (writes, evictions, pool exhaustions, clears, pinned and refused windows,
+peak host slots), so a run can tell a pooled heap from one the host made whole.
+
+### 1.2 Byte-offset buffer SRVs (stage F27)
+
+A host buffer SRV states its range in elements, and `FirstElement`/`NumElements`
+are 32-bit, so a console view that starts past 4 GiB into a buffer has no element
+form at all. Handing the host the nearest element view is not a failed call: the
+driver removes the device. The Agility SDK's
+`D3D12_OPTIONS22::CreateByteOffsetViewsSupported` says whether the driver takes
+`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`, and `ID3D12Device15::
+TryCreateShaderResourceView` writes such a view and answers an `HRESULT` instead
+of removing the device. `PlanConsoleBufferSrv` (`coherence.cpp`) is the decision:
+
+- an adapter that answers `D3D12_OPTIONS22` gets the byte-offset dimension, which
+  states the range exactly whatever the stride is;
+- an adapter that does not gets the element form it always got, if the range fits
+  in one (a view of at most 4 GiB starting under the 4 GiB mark);
+- a range with no element form is written as a **null buffer SRV**, which a shader
+  reads as zeros, instead of a view that removes the device.
+
+The capability is asked once per device and remembered. The COM
+`CreateShaderResourceView` slot applies the same >4 GiB guard to a buffer view
+the title described itself. `blackwall::D3D12CoreCapabilities` gained
+`create_byte_offset_views_supported` and `byte_offset_views_probed`, and
+`ProbeD3D12Device` fills them (the probe offers the sizes a runtime's
+`D3D12_FEATURE_DATA_D3D12_OPTIONS22` can declare and keeps the first answer, so a
+runtime whose `D3D12_FEATURE` stops before the value is reported as unsupported
+rather than guessed).
 
 ## 2. The pipeline worker pool
 
@@ -126,9 +183,16 @@ that owns the device (stage C3).
   adapter: D3D12 does not expose a per-heap descriptor limit to a caller.
 - The mirror serves the console heap entry points
   (`D3D12XboxCreateDescriptorHeap`, `D3D12XboxWriteConsoleDescriptor` and the
-  console sampler write). A title that takes a heap's host CPU handle from the
-  COM proxy and writes descriptors itself bypasses the mapping, so a heap written
-  that way must stay at or below the ceiling.
+  console sampler write) and, since stage F27, the COM heap proxy's own creation
+  slots. The COM path translates CPU descriptor handles; it does not translate
+  the descriptors `CopyDescriptors`/`CopyDescriptorsSimple` move in bulk, and a
+  mirrored heap's GPU handle still spans only the pool, so a root table a title
+  binds itself at a console slot above the pool has no host GPU handle yet. Those
+  two shapes are stated here rather than passed to the host wrong.
+- A byte-offset buffer SRV is written through `ID3D12Device15` when the runtime
+  has it. On a runtime that answers `D3D12_OPTIONS22` but refuses the method (or
+  does not expose the interface), the element form is used, and a range with no
+  element form becomes a null SRV: the shader reads zeros where the range is.
 - A window larger than one shard's capacity cannot be placed.
 - A descriptor written on one thread while another thread's allocation evicts
   it loses its mapping; the shim serializes descriptor writes under its own
