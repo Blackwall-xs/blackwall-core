@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `81.2%` (540 of 665 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `544` · **Tests:** `90/90` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `81.6%` (545 of 668 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `544` · **Tests:** `90/90` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -26,7 +26,7 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **XSystem, XPackage & WinRT** | `xgameruntime` | `5 of 5` | `100%` | 24 exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; XPackage mount/chunk/install-monitor/write-stats slots, every XNetworking slot (#151) and the typed XWinRT projections for the 20 built-in offline classes |
 | **XVC/XVD Content Decryption** | `Storage` | `4 of 4` | `100%` | 4 of 4 in-scope items: AES-128-CBC 4 KB page decryption, SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification and XVD header parsing; retail key/licence acquisition is out of scope per ADR 0003 and is not part of the denominator |
 | **Networking (HTTP / XCurl)** | `Networking` | `2 of 2` | `100%` | 44 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, WinHTTP live transport, async callbacks, headers |
-| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `371 of 473` | `78%` | Stages 1-5B + Batches 1A-1G + stages B3-B6 (10 of 11 tracker stages landed): 369 of the 468 GFX10 opcodes the tracker counts + DXBC+XDAT (#139) & FSSM (#140) landed; missing: irreducible CFG / s_setpc_b64 / s_wqm / Wave64->32 retry (#142), RayQuery traversal + lib_6_6 DXR (#143) |
+| **RDNA2 XS2 → DXIL Shader Lifter** | `Graphics` | `376 of 476` | `79%` | Stages 1-5B + Batches 1A-1G + stages B3-B6 (10 of 11 tracker stages landed): 369 of the 468 GFX10 opcodes the tracker counts + DXBC+XDAT (#139) & FSSM (#140) landed; stages F25 (#142: irreducible CFG, bounded s_setpc_b64, s_wqm/discard, Wave64->32 retry, pixel heap-index scalarization) landed; missing: RayQuery traversal + lib_6_6 DXR (#143) |
 | **DXR / XboxBvhBuilder** | `Graphics` | `2 of 3` | `67%` | 8 C + 16 MSVC-mangled exports; ID3D12Device5 BLAS/TLAS & GPU clamp_ib/copy_vb landed; missing (#152): async caller-command-list execution (still uses private-queue 5s stall) |
 | **DirectStorage & XVD** | `Storage` | `3 of 5` | `60%` | 27 DStorage exports + XVD container; COM dstorage_guest wired to dstorage_codec + EnqueueSignal/CancelRequestsWithTag/RetrieveErrorRecord (#149) landed; missing: XVD hash-tree & mutable block mapping |
 | **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `6 of 14` | `43%` | 104 exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139), the COM descriptor heap mirror with byte-offset buffer SRVs (#144), and 64KB_S/D/R_X/Z_X swizzles, 1D/3D/buffer computers and detile in the texture's own swizzle mode (#148) landed; missing: stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147) |

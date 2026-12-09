@@ -72,6 +72,37 @@ struct Asm {
         word((0x3Fu << 25) | (vdst << 17) | (op << 9) | src0);
     }
 
+    /// `s_call_b64 s[sdst:sdst+1], <label>`: a direct call whose two dwords are
+    /// filled in once the callee's offset is known.
+    struct CallSite {
+        size_t at = 0;
+        uint32_t sdst = 0;
+    };
+    CallSite call(uint32_t sdst) {
+        CallSite site{pc(), sdst};
+        word((0b1011u << 28) | (0x016u << 23) | (sdst << 16));
+        return site;
+    }
+    void bind_call(const CallSite& site, size_t target) {
+        // The decoder reads the call's offset against the instruction after it.
+        const int64_t delta =
+            (static_cast<int64_t>(target) - static_cast<int64_t>(site.at) - 4) / 4;
+        const uint32_t w = (0b1011u << 28) | (0x016u << 23) | (site.sdst << 16) |
+                           (static_cast<uint32_t>(delta) & 0xFFFFu);
+        for (int i = 0; i < 4; ++i) {
+            code[site.at + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((w >> (i * 8)) & 0xFFu);
+        }
+    }
+
+    /// `exp <target>, <en bits>, off, off, <src>, vm, done`: an export of the
+    /// components its `en` bits name, with the valid-mask bit set.
+    void export_mask(uint32_t target, uint32_t en, uint32_t src, bool vm, bool done) {
+        word((0x3Eu << 26) | (target << 4) | (vm ? (1u << 12) : 0u) |
+             (done ? (1u << 11) : 0u) | (en & 0xFu));
+        word(src << 24);
+    }
+
     /// A SOPP instruction that carries an immediate rather than a target.
     void sopp_imm(uint32_t op, uint32_t simm) {
         word((0x17Fu << 23) | (op << 16) | (simm & 0xFFFFu));
@@ -200,20 +231,28 @@ std::vector<uint8_t> NestedLoopCode() {
 }
 
 /// A cycle with two entries: the branch above it can jump into either block of
-/// the cycle, so no single block of it is reached first.  No dominance-based
-/// loop describes this, so the structuring has to refuse it.
+/// the cycle, so no single block of it is reached first and no dominance-based
+/// loop describes it.  The cycle leaves on its own counter when the count runs
+/// out, so the duplicated copies the IR builder makes are loops with a way out
+/// (a DXIL loop needs one).
 std::vector<uint8_t> IrreducibleLoopCode() {
     Asm a;
-    a.sopc(kSopcCmpLtU32, 0u, 2u);
+    a.sopc(kSopcCmpLtU32, 0u, 2u);             // scc = s0 < 4
     const Asm::Branch into_second = a.sopp(kSoppCbranchScc1);
     const size_t first_block = a.pc();
-    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));    // s0 += 1
+    a.sopc(kSopcCmpLtU32, 0u, 2u);             // scc = s0 < 4
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
     const Asm::Branch to_second = a.sopp(kSoppBranch);
     const size_t second_block = a.pc();
-    a.sop2(kSop2AddI32, 1u, 1u, Inline(1));
+    a.sop2(kSop2AddI32, 1u, 1u, Inline(1));    // s1 += 1
     const Asm::Branch to_first = a.sopp(kSoppBranch);
+    const size_t done = a.pc();
+    a.vop1(kVop1MovB32, 0u, 1u);
+    a.export_mrt0(0u, 0u);
     a.stop();
     a.bind(into_second, second_block);
+    a.bind(leave, done);
     a.bind(to_second, second_block);
     a.bind(to_first, first_block);
     return a.code;
@@ -295,6 +334,51 @@ std::vector<uint8_t> SaveExecMaskCode(uint32_t restore_src) {
     a.stop();
     a.bind(join, join_at);
     a.bind(after, after_at);
+    return a.code;
+}
+
+/// A direct call and its return: the caller calls into the subroutine and
+/// carries on after it, the subroutine returns through the address the call
+/// saved.  That `s_setpc_b64` has no single address of its own, but the call's
+/// own return offset bounds it to exactly one target, which is what lets the
+/// lifter follow it instead of refusing the program.
+///
+///   s_call_b64 s[10:11], sub
+///   v0 = 1                     ; the return point
+///   s_branch done
+/// sub: v1 = 2
+///   s_setpc_b64 s[10:11]       ; the return
+/// done: exp mrt0, v0
+std::vector<uint8_t> SubroutineCallCode() {
+    Asm a;
+    const Asm::CallSite call = a.call(10u);
+    a.vop1(kVop1MovB32, 0u, Inline(1));       // v0 = 1, after the call returns
+    const Asm::Branch done = a.sopp(kSoppBranch);
+    const size_t sub = a.pc();
+    a.vop1(kVop1MovB32, 1u, Inline(2));       // the subroutine's body
+    a.sop1(kSop1SetpcB64, 0u, 10u);           // s_setpc_b64 s[10:11]
+    const size_t after = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind_call(call, sub);
+    a.bind(done, after);
+    return a.code;
+}
+
+/// A pixel shader that widens EXEC to whole quads and discards the lanes whose
+/// keep bit is zero:
+///
+///   s_wqm_b64 exec, exec
+///   v0 = 1
+///   exp <target>, off, off, off, v0 vm   ; the discard when the mask bit is set
+///   exp mrt0, v0, off, off, v0 vm done
+std::vector<uint8_t> QuadWqmDiscardCode(bool with_mask = true) {
+    Asm a;
+    a.sop1(0x00Au, 126u, 126u);               // s_wqm_b64 exec, exec
+    a.vop1(kVop1MovB32, 0u, Inline(1));       // v0 = 1
+    a.export_mask(9u, 0x8u, 0u, with_mask, true);  // exp null, ..., v0 vm done
+    a.export_mrt0(0u, 0u);
+    a.stop();
     return a.code;
 }
 
@@ -454,28 +538,31 @@ int main() {
         SX_CHECK(flow.InnermostLoop(outer->header) == outer);
     }
 
-    // 4. A loop with two entries cannot be structured, and the refusal says so
-    //    instead of leaving a module behind that the validator would reject.
+    // 4. A loop with two entries used to be refused.  The IR builder now
+    //    duplicates the cycle once per extra entry so that the dominance-based
+    //    structuring has one entry per loop (stage F25), and the program
+    //    lowers to a module the validator accepts.
     {
         const std::vector<uint8_t> code = IrreducibleLoopCode();
         IrProgram ir;
         SX_CHECK(BuildsIr(code, ir));
+        SX_CHECK(ir.irreducible_splits >= 1u);
+        SX_CHECK(ir.blocks.size() > 3u);
         ControlFlow flow;
-        const blackwall::Status st = AnalyzeControlFlow(ir, flow);
-        SX_CHECK(!st.ok());
-        SX_CHECK(st.code == blackwall::StatusCode::UnsupportedFormat);
-        SX_CHECK(Contains(st.message, "irreducible"));
-        // The lifting refuses at the same point and hands the reason back.
-        std::vector<uint8_t> dxbc;
-        const blackwall::Status lift = LiftRdna2ToDxil(PixelProgram(code), dxbc);
-        SX_CHECK(!lift.ok());
-        SX_CHECK(Contains(lift.message, "irreducible"));
-        SX_CHECK(dxbc.empty());
+        SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+        SX_CHECK(flow.irreducible_splits >= 1u);
+        // Every block appears exactly once in the emission order, and the
+        // duplicated copy is a block of its own.
+        std::vector<size_t> seen(ir.blocks.size(), 0);
+        for (size_t b : flow.order) ++seen[b];
+        for (size_t s : seen) SX_CHECK(s == 1u);
+        SX_CHECK(LiftValidates(code, "irreducible loop"));
     }
 
-    // 5. A program that leaves through `s_setpc_b64` is not followed, and the
-    //    refusal names the branch rather than returning a module that silently
-    //    stops there.
+    // 5. A program that leaves through an `s_setpc_b64` with no bound at all is
+    //    still not followed, and the refusal names the branch rather than
+    //    returning a module that silently stops there.  A *bounded* one is
+    //    followed: see the subroutine below.
     {
         Asm a;
         a.sop1(kSop1SetpcB64, 0u, 0u);
@@ -486,6 +573,60 @@ int main() {
         SX_CHECK(!st.ok());
         SX_CHECK(st.code == blackwall::StatusCode::UnsupportedFormat);
         SX_CHECK(Contains(st.message, "indirect"));
+    }
+
+    // 5b. A subroutine: the callee returns through the address the call saved,
+    //     which is the one target its `s_setpc_b64` can reach.  The IR resolves
+    //     that bound, the structuring follows the edge, and the lowering emits
+    //     the dispatch as the branch the return really is.
+    {
+        const std::vector<uint8_t> code = SubroutineCallCode();
+        IrProgram ir;
+        SX_CHECK(BuildsIr(code, ir));
+        size_t indirect = 0;
+        for (const auto& block : ir.blocks) {
+            if (block.exit.kind != Exit::Kind::Indirect) continue;
+            ++indirect;
+            SX_CHECK(block.exit.targets.size() == 1u);
+            SX_CHECK(block.exit.targets[0] < ir.blocks.size());
+        }
+        SX_CHECK(indirect == 1u);
+        ControlFlow flow;
+        SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+        // The return point is reached from the call and from the return.
+        SX_CHECK(LiftValidates(code, "bounded s_setpc_b64 subroutine return"));
+    }
+
+    // 5c. Pixel helper lanes and discard: `s_wqm_b64` keeps the quad's lanes and
+    //     the null export ends the lanes whose keep bit is clear.  Both spellings
+    //     of the helper-lane model lower to a validated module, and the
+    //     immediate-exit fallback is a different module from the inline one,
+    //     because it emits the early exit the other one leaves to DXIL.
+    {
+        const std::vector<uint8_t> code = QuadWqmDiscardCode();
+        SX_CHECK(LiftValidates(code, "s_wqm and pixel discard"));
+        std::vector<uint8_t> inlined;
+        std::vector<uint8_t> immediate_exit;
+        LiftOptions inline_options{};
+        inline_options.optimize = false;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(code), inlined, inline_options).ok());
+        LiftOptions exit_options = inline_options;
+        exit_options.quad_helper_lanes = LiftOptions::QuadHelperLanes::kImmediateExit;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(code), immediate_exit, exit_options).ok());
+        SX_CHECK(inlined != immediate_exit);
+        const blackwall::dxil::DxilValidationResult exit_check =
+            blackwall::dxil::ValidateDxbcContainer(immediate_exit);
+        if (exit_check.available) {
+            SX_CHECK(exit_check.passed);
+            ++validated_modules;
+        }
+        // The null export with the valid-mask bit is a discard; the same export
+        // without it is not, and the two programs are otherwise identical.
+        std::vector<uint8_t> no_mask;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(QuadWqmDiscardCode(false)), no_mask,
+                                 inline_options)
+                     .ok());
+        SX_CHECK(inlined != no_mask);
     }
 
     // 6. The nested loop with its early break lowers to DXIL the validator
@@ -551,7 +692,93 @@ int main() {
         SX_CHECK(LiftValidates(ContinueLoopCode(), "loop with a continue"));
     }
 
-    std::cout << "[PASS] test_rdna2_cfg (CFG structuring, nested loops, exec-mask nesting; "
-              << validated_modules << " modules checked by dxil.dll)\n";
+    // 9. A pixel shader's descriptor-table index that may differ per lane is
+    //    scalarized to the wave's first active lane for AMD's D3D12 runtime,
+    //    unless the caller asks for the lane's own index (stage F25).
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_smem = [&](std::vector<uint8_t>& b, uint32_t op, uint32_t sdata,
+                             uint32_t sbase, uint32_t soffset, uint32_t offset) {
+            push_u32(b, (0x3Du << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+            push_u32(b, offset | (soffset << 25));
+        };
+        const uint32_t kNullSoffset = 0x7Fu;
+        const uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
+
+        NativeProgram prog{};
+        prog.stage = HwStage::Ps;
+        prog.threads = {1u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 8;
+        prog.sgprs = 16;
+        RootLayoutEntry table{};
+        table.root_type = 0u;
+        table.base_register = 6u;
+        table.user_sgprs = 2u;
+        table.first_user_data_dword = 6u;
+        table.root_slot = 1u;
+        table.register_space = 2u;
+        prog.layout.push_back(table);
+        for (uint32_t lower = 0; lower < 2u; ++lower) {
+            UsedResourceEntry srv{};
+            srv.resource_type = 11u;
+            srv.root_type = 0u;
+            srv.lower_bound = lower;
+            srv.descriptor_dwords = 4u;
+            srv.first_user_data_dword = 6u;
+            srv.root_slot = 1u;
+            srv.value_type = 5u;
+            srv.components = 1u;
+            srv.register_space = 2u;
+            prog.used.push_back(srv);
+        }
+        // s_load_dwordx4 s[8:11], s[6:7], s0: a descriptor fetched at a
+        // run-time table offset.
+        push_smem(prog.code, 0x002u, 8u, 6u, 0u, 0x0u);
+        // buffer_load_dword v0, v0, s[8:11], 0 offen
+        push_u32(prog.code, (0x38u << 26) | (0x00Cu << 18) | (1u << 12));
+        push_u32(prog.code, (2u << 16) | (0u << 8) | 0u | (kNullSoffset << 24));
+        // exp mrt0, v0, off, off, v0 done
+        push_u32(prog.code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | 0x1u);
+        push_u32(prog.code, 0u);
+        push_u32(prog.code, kEndpgm);
+
+        LiftOptions scalarize{};
+        scalarize.pixel_binding_handles = true;
+        LiftOptions per_lane{};
+        per_lane.pixel_binding_handles = true;
+        per_lane.pixel_heap_index = LiftOptions::PixelHeapIndex::kPerLane;
+        std::vector<uint8_t> scalarized;
+        std::vector<uint8_t> lane_wise;
+        ResourceBindings plan;
+        SX_CHECK(LiftResourceBindings(prog, plan).ok());
+        SX_CHECK(plan.metadata_driven);
+        const DescriptorUse* use = plan.FindUse(ResourceClass::kSrv, 8u);
+        SX_CHECK(use != nullptr && use->dynamic_index);
+        SX_CHECK(LiftRdna2ToDxil(prog, scalarized, scalarize).ok());
+        SX_CHECK(LiftRdna2ToDxil(prog, lane_wise, per_lane).ok());
+        SX_CHECK(scalarized != lane_wise);
+        // The scalarized module declares one more intrinsic and one more call
+        // site than the per-lane one, because it reads the first active lane.
+        SX_CHECK(scalarized.size() != lane_wise.size());
+        for (const auto* module : {&scalarized, &lane_wise}) {
+            const blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(*module);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[test_rdna2_cfg] pixel heap index DXIL error: " << vr.error
+                              << "\n";
+                }
+                SX_CHECK(vr.passed);
+                ++validated_modules;
+            }
+        }
+    }
+
+    std::cout << "[PASS] test_rdna2_cfg (CFG structuring, irreducible loops, bounded "
+              << "s_setpc_b64 returns, quad helper lanes and discard, pixel heap-index "
+              << "scalarization; " << validated_modules << " modules checked by dxil.dll)\n";
     return 0;
 }

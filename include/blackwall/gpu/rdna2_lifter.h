@@ -67,6 +67,41 @@ struct LiftOptions {
         kReject = 1,
     };
     UnsupportedOpcode unsupported_opcode = UnsupportedOpcode::kDiagnose;
+
+    // What a pixel program's quad helper lanes lower to (stage F25).  A console
+    // pixel shader widens EXEC with `s_wqm_b32`/`s_wqm_b64` so that the whole
+    // quad a live lane belongs to stays live; DXIL's own helper lanes already do
+    // that for derivatives, so the default keeps the mask the program found.
+    // `kImmediateExit` is the fallback for a driver whose helper lanes are not
+    // kept: a wave with no live lane left at the `s_wqm` exits at once instead
+    // of running the block for lanes the quad does not need.
+    enum class QuadHelperLanes : uint8_t {
+        kInline = 0,
+        kImmediateExit = 1,
+    };
+    QuadHelperLanes quad_helper_lanes = QuadHelperLanes::kInline;
+
+    // How a pixel program's heap or descriptor-table index that may differ per
+    // lane is emitted (stage F25), once `pixel_binding_handles` has given the
+    // program a run-time index to scalarize.  AMD's D3D12 runtime is documented to want a
+    // uniform heap index in a pixel shader, so the default takes the index of
+    // the wave's first active lane with `dx.op.waveReadLaneFirst` and marks the
+    // handle as uniform; `kPerLane` keeps the lane's own index and the
+    // non-uniform handle the console's program describes.
+    enum class PixelHeapIndex : uint8_t {
+        kFirstLane = 0,
+        kPerLane = 1,
+    };
+    PixelHeapIndex pixel_heap_index = PixelHeapIndex::kFirstLane;
+
+    // Name a pixel program's descriptors the shader-model 6.6 way
+    // (`dx.op.createHandleFromBinding`) instead of the legacy per-register
+    // `dx.op.createHandle`, whose index has to be a constant and so cannot carry
+    // a run-time table offset at all (stage F25).  Off by default: the legacy
+    // form is what a pixel shader below 6.6 uses.  A caller whose device runs a
+    // 6.6 pixel shader turns it on, and it is what makes
+    // `pixel_heap_index` reach a pixel program's run-time index.
+    bool pixel_binding_handles = false;
 };
 
 // What a lift found out about the module it emitted, for a caller that has to
@@ -76,6 +111,16 @@ struct LiftReport {
     // `scratch_*` lowering reads and writes.  A module that spills nothing names
     // no UAV there, so a caller binds the arena only where it is read.
     bool uses_spill_arena = false;
+    // How many times the program's flow graph had to be split into reducible
+    // copies before it could be structured (stage F25): zero for a program whose
+    // control flow was already reducible.
+    uint32_t irreducible_splits = 0;
+    // The lift answered with a wave size other than the one the caller asked
+    // for, because the asked-for one had no exact lowering (stage F25, see
+    // `LiftRdna2ToDxilWithWaveFallback`): a 64-lane program emulated on 32-lane
+    // host waves, or a program's own 64-lane module when the emulation the
+    // caller asked for could not serve it.
+    bool wave_size_fallback = false;
     // The instructions of the program whose lowering has no DXIL form, by name,
     // sorted and deduplicated.  An empty list is a module that lowered whole;
     // a name here is an instruction that fell through to the conservative
@@ -107,6 +152,26 @@ Status LiftRdna2ToDxil(
     std::vector<uint8_t>& out_dxbc,
     const LiftOptions& options,
     LiftReport* report);
+
+// Lifts `program`, walking a cascade of wave models when the one asked for has
+// no exact lowering for a 64-lane program (stage F25).
+//
+// The asks cascade, and the first answer that exists is the one returned:
+//   * a caller that asked for the program's own wave size gets it tried first,
+//     then the 32-lane host emulation with the split mapping, then with the
+//     paired one;
+//   * a caller that asked for 32-lane host waves gets its own pairing first,
+//     then the other pairing, then the program's own 64-lane module.
+// Only a refusal the wave model can answer is retried: a program that fails for
+// any other reason keeps the status its own wave size produced, so a real error
+// is never masked by a later attempt.  A lift that succeeded as written is never
+// re-lifted, and a report this call fills says whether the answer came from a
+// later ask (`LiftReport::wave_size_fallback`).
+Status LiftRdna2ToDxilWithWaveFallback(
+    const NativeProgram& program,
+    std::vector<uint8_t>& out_dxbc,
+    const LiftOptions& options,
+    LiftReport* report = nullptr);
 
 // The DXIL predicate the lowering of `s_absdiff_i32` compares its two operands
 // with, as the `icmp` predicate code (38 is `sgt`, 34 `ugt`).  The ISA's
