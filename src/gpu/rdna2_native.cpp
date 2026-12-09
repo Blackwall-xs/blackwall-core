@@ -377,6 +377,7 @@ Status ParseFssm(const uint8_t* blob, size_t size, std::vector<NativeProgram>& o
                 rl.base_register = ReadU32(e + 12);
                 rl.first_user_data_dword = e[16];
                 rl.root_slot = e[17];
+                rl.register_space = e[18];
                 prog.layout.push_back(rl);
             }
         }
@@ -397,6 +398,11 @@ Status ParseFssm(const uint8_t* blob, size_t size, std::vector<NativeProgram>& o
                 ur.descriptor_dwords = e[16];
                 ur.first_user_data_dword = e[17];
                 ur.root_slot = e[18];
+                // The record's remaining tail: the typed view's element type
+                // and component count and the range's register space.
+                ur.value_type = e[2];
+                ur.components = e[3];
+                ur.register_space = e[19];
                 prog.used.push_back(ur);
             }
         }

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/rdna2_ir.h"
 #include "blackwall/gpu/rdna2_native.h"
 
 namespace blackwall::rdna2 {
@@ -97,6 +98,136 @@ uint8_t AbsDiffI32Predicate();
 // access of a program that writes LDS anyway has an array to land in; a byte
 // count that is not a whole number of dwords is rounded up.
 uint32_t LiftLdsDwords(uint32_t lds_bytes);
+
+// ---------------------------------------------------------------------------
+// FSSM root layout and resource bindings (stage F23)
+// ---------------------------------------------------------------------------
+//
+// An FSSM stage record carries the root layout the program was compiled
+// against (`NativeProgram::layout`, one entry per root parameter) and the
+// resources it actually names (`NativeProgram::used`, one entry per descriptor
+// range the program reads or writes).  The lowering resolves what a program's
+// descriptor operands mean from those two tables instead of assuming that a
+// descriptor's binding is `register >> 2` of its scalar register in space 0.
+//
+// A descriptor operand reaches its resource along one of four routes, and the
+// resolver follows all four:
+//
+//   * a root descriptor: the two user-data dwords of a root CBV/SRV/UAV are
+//     the resource's GPU virtual address, so a program that loads through them
+//     reads that root parameter's one view;
+//   * a descriptor table: the user data holds the table's base address and an
+//     `s_load_dwordx4`/`x8` fetches a descriptor out of it.  That fetch is a
+//     descriptor read, not a constant-buffer read, and the register it writes
+//     names the table's range, not a constant buffer;
+//   * root constants: a 32-bit-constant root's dwords are plain data, and a
+//     descriptor that resolves into one is not accounted for by the metadata;
+//   * the spilled user-SGPR table: a compute program spills its user data to
+//     its own scratch space and reloads it, so a reload of a spilled dword is
+//     resolved back to the user-data dword it holds.
+//
+// The chains are followed through SSA values: register copies, phis and the
+// offsets a load combines with its base.  Nothing here assumes the console's
+// own numbering: the tables state the register space, class, register, kind,
+// element type and component count, and the lowering passes them through.
+
+// The class of a bound resource, in the order `dx.resources` lists its four
+// class lists.
+enum class ResourceClass : uint8_t { kSrv = 0, kUav = 1, kCbv = 2, kSampler = 3 };
+
+// One descriptor range the FSSM used-resource table accounts for, resolved
+// into everything a DXIL handle needs.
+struct ResourceBinding {
+    ResourceClass cls = ResourceClass::kSrv;
+    // The DXIL `ResourceKind` of the view (0 when the table states none).
+    uint32_t dxil_kind = 0;
+    // The register space the range lives in.
+    uint32_t space = 0;
+    // The t/b/u/s register the range starts at, and how many descriptors the
+    // program's own table says the range covers.
+    uint32_t lower_bound = 0;
+    uint32_t range = 1;
+    // A typed view's element type (a `blackwall::rdna2::ComponentType`) and
+    // component count; a structured buffer's stride in bytes; a constant
+    // buffer's size in bytes.  Each is 0 when the table states none and the
+    // lowering keeps its own shape.
+    uint32_t element_type = 0;
+    uint32_t components = 0;
+    uint32_t stride = 0;
+    uint32_t cbv_size = 0;
+    // The root parameter the range came from, or -1 for a binding the layout
+    // table does not account for.
+    int32_t root_slot = -1;
+};
+
+// A register a program names as a descriptor, and which binding it resolves to.
+struct DescriptorUse {
+    ResourceClass cls = ResourceClass::kSrv;
+    // The SGPR the descriptor operand names (its base register).
+    uint32_t descriptor_register = 0;
+    // The binding's place in `ResourceBindings::bindings`.
+    uint32_t binding = 0;
+    // The descriptor's place in the binding's range: the constant part of the
+    // index `dx.op.createHandleFromBinding` is given.
+    uint32_t constant_index = 0;
+    // The fetch adds a scalar offset register, so the index is a run-time one.
+    bool dynamic_index = false;
+    // The descriptor was reached through a spilled user-SGPR dword.
+    bool spilled = false;
+};
+
+// A descriptor fetched out of a descriptor table: the `s_load_dwordx4`/`x8`
+// the program used and the table it read from.
+struct DescriptorFetch {
+    // The SGPR the fetch's first destination dword is written to.
+    uint32_t descriptor_register = 0;
+    // The root slot of the descriptor table that was read.
+    uint32_t root_slot = 0;
+    // The constant part of the fetch, in descriptors: the immediate offset and
+    // any constant scalar offset divided by the descriptor's dword width.
+    uint32_t constant_index = 0;
+    // How many dwords one descriptor of the table occupies (4 or 8).
+    uint32_t descriptor_dwords = 4;
+    // The fetch's offset comes from a scalar register, so the descriptor's
+    // index within the table is a run-time value.
+    bool dynamic_index = false;
+    // The bytes the fetch's descriptor index covers, which is what the index
+    // expression is divided by for a dynamic fetch.
+    uint32_t index_scale_bytes = 16;
+};
+
+// What the FSSM tables say about a program, resolved once per lift.
+struct ResourceBindings {
+    std::vector<ResourceBinding> bindings;
+    std::vector<DescriptorUse> uses;
+    std::vector<DescriptorFetch> fetches;
+    // The program declared a root layout and a used-resource table, so the
+    // lowering drives its handles from them.  A program with neither keeps the
+    // register-quadratic lowering of the stages before this one.
+    bool metadata_driven = false;
+
+    // The use of `cls` at `descriptor_register`, or nullptr.
+    const DescriptorUse* FindUse(ResourceClass cls, uint32_t descriptor_register) const;
+    // The binding `use` names.
+    const ResourceBinding* BindingOf(const DescriptorUse& use) const;
+    // The fetch that wrote `descriptor_register`, or nullptr.
+    const DescriptorFetch* FindFetch(uint32_t descriptor_register) const;
+    // The binding a descriptor table's range has in `cls` under `root_slot`.
+    const ResourceBinding* FindRootRange(uint32_t root_slot, ResourceClass cls) const;
+};
+
+// Resolves `program.layout` and `program.used` into the bindings the program's
+// descriptor operands name.  This builds the program's SSA IR to follow the
+// operands through copies, phis, table fetches and spill reloads, and is the
+// same resolution `LiftRdna2ToDxil` uses, exposed so a test can check a
+// program's bindings without reading the module it becomes.
+Status LiftResourceBindings(const NativeProgram& program, ResourceBindings& out);
+
+// The same, for a caller that already holds the program's SSA IR.
+Status LiftResourceBindings(
+    const NativeProgram& program,
+    const IrProgram& ir,
+    ResourceBindings& out);
 
 // ---------------------------------------------------------------------------
 // Lifted DXIL disk cache (stage C3)

@@ -2077,7 +2077,7 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
             push_u32(PsvResType(b.kind, b.dxil_kind));
             push_u32(b.space);
             push_u32(b.reg);
-            push_u32(b.reg);
+            push_u32(b.reg + (b.reg_count > 1u ? b.reg_count - 1u : 0u));
             push_u32(b.dxil_kind);
             push_u32(0u);
         }
