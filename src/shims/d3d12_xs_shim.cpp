@@ -29,6 +29,7 @@
 #include "blackwall/gpu/d3d12_backend.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/dirty_diff.h"
+#include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/descriptor_mirror.h"
@@ -4804,12 +4805,23 @@ struct XboxD3D12DeviceProxy;
 
 struct XboxD3D12GraphicsCommandListProxy {
     const ComVtableFn* lpVtbl;
-    // Xbox d3d12_xs inline command-list fast-paths read/write cached state inside the
-    // command-list object (e.g. +0x18/+0x30 cursor/end, +0x540/+0x550 cached PSO).
-    // Keeping +0x08..+0x1007 zeroed ensures cursor >= end (0 >= 0) so inline fast-paths
-    // safely fall through to the virtual vtable slot (e.g. vtable[25] SetPipelineState)
-    // without corrupting proxy fields or faulting.
-    uint8_t xbox_inline_cmdbuf[0x1000] = {};
+    // F43: the out-of-line command-list header. A console list carries the packet
+    // buffer its inline fast paths write into: a cursor at +0x18, an end pointer
+    // at +0x30, and the bytes between them (the region also holds cached state a
+    // fast path reads, such as the +0x540/+0x550 pipeline state). This list only
+    // ever records through its COM vtable, so the buffer is held out of line: the
+    // cursor has reached the end pointer, neither pointer names a buffer, and
+    // every other byte of the header stays zero. A fast path that asks for room
+    // gets none and falls through to the vtable slot. The offsets are the
+    // contract in `blackwall/gpu/d3d12x_out_of_line.h`, asserted below.
+    uint8_t inline_header_lead[blackwall::gpu::d3d12x::kCmdListPutOffset -
+                               blackwall::gpu::d3d12x::kCmdListInlineFirst] = {};
+    const uint8_t* put = nullptr;
+    uint8_t inline_header_middle[blackwall::gpu::d3d12x::kCmdListLimitOffset -
+                                blackwall::gpu::d3d12x::kCmdListPutOffset - sizeof(void*)] = {};
+    const uint8_t* limit = nullptr;
+    uint8_t inline_header_tail[blackwall::gpu::d3d12x::kCmdListInlineEnd -
+                               blackwall::gpu::d3d12x::kCmdListLimitOffset - sizeof(void*)] = {};
     std::atomic<uint32_t> ref_count{1};
 #if defined(_WIN32)
     ID3D12GraphicsCommandList* pc_list = nullptr;
@@ -4887,6 +4899,18 @@ struct XboxD3D12GraphicsCommandListProxy {
     bool splits_on_wait = false;
 #endif
 };
+
+// F43: the header a title's inline command path reads is the one this struct
+// spells out. A field added or reordered ahead of them breaks the out-of-line
+// guarantee silently, so the check lives here, at the definition.
+static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, lpVtbl) ==
+              blackwall::gpu::d3d12x::kProxyVtableOffset);
+static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, put) ==
+              blackwall::gpu::d3d12x::kCmdListPutOffset);
+static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, limit) ==
+              blackwall::gpu::d3d12x::kCmdListLimitOffset);
+static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, ref_count) ==
+              blackwall::gpu::d3d12x::kCmdListInlineEnd);
 
 #if defined(_WIN32)
 // Publishes the bindings of the bindless signature the guest set on `obj`,
@@ -5875,12 +5899,18 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
                   << ", vb_cnt=" << g_set_vb_count.load(std::memory_order_relaxed)
                   << ", ib_cnt=" << g_set_ib_count.load(std::memory_order_relaxed)
                   << ", vp_cnt=" << g_set_vp_count.load(std::memory_order_relaxed) << ")\n";
-        // Check if Xbox inline cmdbuf has non-zero qwords written by guest fast-paths
-        const auto* qw = reinterpret_cast<const uint64_t*>(obj->xbox_inline_cmdbuf);
-        for (size_t i = 0; i < 0x1000 / 8; ++i) {
+        // Whether an inline fast path wrote into the list's own header. The
+        // header is the region ahead of the proxy's state, so it is walked from
+        // its first byte to the end pointer's own slot: a non-zero word there is
+        // a packet that should have been a vtable call (F43).
+        const auto* qw = reinterpret_cast<const uint64_t*>(obj->inline_header_lead);
+        constexpr size_t kHeaderWords =
+            (d3d12x::kCmdListInlineEnd - d3d12x::kCmdListInlineFirst) / sizeof(uint64_t);
+        for (size_t i = 0; i < kHeaderWords; ++i) {
             if (qw[i] != 0) {
-                std::cerr << "  [inline_cmdbuf +0x" << std::hex << (8 + i * 8)
-                          << "] = 0x" << qw[i] << std::dec << "\n";
+                std::cerr << "  [inline_header +0x" << std::hex
+                          << (d3d12x::kCmdListInlineFirst + i * sizeof(uint64_t)) << "] = 0x"
+                          << qw[i] << std::dec << "\n";
             }
         }
     }
@@ -9169,6 +9199,12 @@ struct XboxD3D12DeviceProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
     uint32_t sdk_version = 0;
+    // F43: the out-of-line switch, set for every device this shim hands a title.
+    // A console command list asks its device whether commands may be written into
+    // the list's own packet buffer; a device that answers no leaves the COM method
+    // as the only way a command can be recorded. The layout is the contract in
+    // `blackwall/gpu/d3d12x_out_of_line.h`, asserted below.
+    uint8_t out_of_line = blackwall::gpu::d3d12x::kOutOfLineHeaderState.out_of_line ? 1 : 0;
     // F28: whether the console's SuspendX has closed the device. A suspended
     // device keeps its objects and refuses the console's own present path.
     std::atomic<bool> suspended{false};
@@ -9235,6 +9271,10 @@ struct XboxD3D12DeviceProxy {
     }
 #endif
 };
+
+// F43: the out-of-line byte sits where the layout contract says it does.
+static_assert(offsetof(XboxD3D12DeviceProxy, out_of_line) ==
+              blackwall::gpu::d3d12x::kDeviceOutOfLineOffset);
 
 #if defined(_WIN32)
 blackwall::indirect::gpu::Clamper* IndirectClamperOf(void* device_proxy) {
