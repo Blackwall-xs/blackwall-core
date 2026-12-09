@@ -253,6 +253,8 @@ constexpr int kGuestDevCreateComputePipelineState = 11;
 constexpr int kGuestDevCreateCommandList = 12;
 constexpr int kGuestDevCreateRootSignature = 16;
 constexpr int kGuestDevCreateCommittedResource = 27;
+constexpr int kGuestDevCreateHeap = 28;
+constexpr int kGuestDevCreatePlacedResource = 29;
 constexpr int kGuestDevCreateFence = 36;
 constexpr int kQueueExecuteCommandLists = 10;
 constexpr int kQueueSignal = 16;
@@ -715,6 +717,183 @@ int TestLiveShadowSync() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// F30: a mapped DEFAULT buffer no shader writes
+// ---------------------------------------------------------------------------
+// The D1 rule kept the CPU's copy for a buffer a shader may write, so a buffer
+// with no UAV flag on a DEFAULT heap had no copy at all: Map asked the host for
+// memory it does not have, which is an error the debug layer stores rather than
+// an address. F30 makes the copy on the Map call, so the title's own writes
+// reach the shader before the next submission.
+int TestLiveNonUavDefaultBufferMap() {
+    Live live;
+    SX_REQUIRE(CreateLive(live));
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = kBufferBytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    void* input = nullptr;
+    SX_CHECK_EQ(CallGuest(live.guest_device, kGuestDevCreateCommittedResource, &heap,
+                          uintptr_t{D3D12_HEAP_FLAG_NONE}, &desc,
+                          uintptr_t{D3D12_RESOURCE_STATE_COMMON}, static_cast<void*>(nullptr),
+                          static_cast<void*>(nullptr), &input),
+                0);
+    SX_CHECK(input != nullptr);
+    const uint64_t input_va = static_cast<uint64_t>(
+        CallGuest(input, kGuestResGetGpuVa, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    SX_CHECK(input_va != 0);
+
+    // It holds no copy until the title maps it: nothing said the CPU would.
+    D3D12XBOX_SHADOW_SYNC_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&before), 0);
+    void* mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(input, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &mapped),
+                0);
+    SX_CHECK(mapped != nullptr);
+    const uint32_t written[4] = {9u, 10u, 11u, 12u};
+    std::memcpy(static_cast<uint8_t*>(mapped) + kInputOffset, written, sizeof(written));
+    SX_CHECK_EQ(CallGuest(input, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+    D3D12XBOX_SHADOW_SYNC_STATS after_map{};
+    SX_CHECK_EQ(D3D12XboxGetShadowSyncStats(&after_map), 0);
+    SX_CHECK_EQ(after_map.ShadowBuffers, before.ShadowBuffers + uint64_t{1});
+
+    // One submission: the pages the CPU wrote are copied before the dispatch that
+    // reads them, and the shader's output is read back on the CPU.
+    live.input_va = input_va;
+    SX_CHECK(BeginDispatch(live, /*reset=*/false));
+    SX_CHECK(RecordAndSubmit(live));
+    uint32_t readback[4] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, sizeof(readback), readback), 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        SX_CHECK_EQ(readback[i], written[i] * 3u + 7u);
+    }
+
+    const DebugMessages debug = CountDebugMessages(live.handle);
+    if (debug.available) {
+        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
+        SX_CHECK_EQ(debug.errors, uint32_t{0});
+    }
+    CallGuest(input, kGuestRelease);
+    DestroyLive(live);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// F30: a real host heap and two placements that alias
+// ---------------------------------------------------------------------------
+// A title's CreateHeap makes a host ID3D12Heap, and a placed resource takes the
+// offset the title named instead of an allocation of its own. Two placements at
+// one offset share their bytes, so the second costs nothing - which is what the
+// console's transient resources are built on.
+int TestLivePlacedAliasing() {
+    Live live;
+    SX_REQUIRE(CreateLive(live));
+
+    D3D12XBOX_HEAP_PLACEMENT_STATS before{};
+    SX_CHECK_EQ(D3D12XboxGetHeapPlacementStats(&before), 0);
+
+    D3D12_HEAP_DESC heap_desc{};
+    heap_desc.SizeInBytes = 64 * 1024;
+    heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    void* heap = nullptr;
+    SX_CHECK_EQ(CallGuest(live.guest_device, kGuestDevCreateHeap, &heap_desc,
+                          static_cast<void*>(nullptr), &heap),
+                0);
+    SX_CHECK(heap != nullptr);
+
+    D3D12_RESOURCE_DESC buffer_desc{};
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = kBufferBytes;
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.Format = DXGI_FORMAT_UNKNOWN;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    buffer_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    auto create_placed = [&](void** out) {
+        return CallGuest(live.guest_device, kGuestDevCreatePlacedResource, heap, uintptr_t{0},
+                         &buffer_desc, uintptr_t{D3D12_RESOURCE_STATE_COMMON},
+                         static_cast<void*>(nullptr), static_cast<void*>(nullptr), out);
+    };
+    void* placed = nullptr;
+    void* alias = nullptr;
+    SX_CHECK_EQ(create_placed(&placed), 0);
+    SX_CHECK(placed != nullptr);
+    SX_CHECK_EQ(create_placed(&alias), 0);
+    SX_CHECK(alias != nullptr);
+    SX_CHECK(placed != alias);
+
+    // The two placements are the same heap bytes, so the host gives them the
+    // same GPU address: that is the console's aliasing, not two allocations.
+    const uint64_t placed_va = static_cast<uint64_t>(
+        CallGuest(placed, kGuestResGetGpuVa, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    const uint64_t alias_va = static_cast<uint64_t>(
+        CallGuest(alias, kGuestResGetGpuVa, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    SX_CHECK(placed_va != 0);
+    SX_CHECK_EQ(alias_va, placed_va);
+
+    D3D12XBOX_HEAP_PLACEMENT_STATS after{};
+    SX_CHECK_EQ(D3D12XboxGetHeapPlacementStats(&after), 0);
+    SX_CHECK_EQ(after.Heaps, before.Heaps + uint64_t{1});
+    SX_CHECK(after.HostHeaps >= before.HostHeaps + uint64_t{1});
+    SX_CHECK(after.HostHeapBytes >= before.HostHeapBytes + uint64_t{64 * 1024});
+    SX_CHECK(after.PlacedResources >= before.PlacedResources + uint64_t{2});
+    SX_CHECK_EQ(after.CommittedFallbacks, before.CommittedFallbacks);
+    SX_CHECK(after.AliasedPlacements >= before.AliasedPlacements + uint64_t{1});
+    SX_CHECK(after.AliasedBytes >= before.AliasedBytes + uint64_t{kBufferBytes});
+    SX_CHECK(after.XMemHeaps >= before.XMemHeaps + uint64_t{1});
+    SX_CHECK(after.XMemBytes > before.XMemBytes);
+
+    // The placed buffer is on a heap the CPU cannot map and no shader writes, so
+    // its copy is made on the Map call; the dispatch then reads what the CPU
+    // wrote at the offset it wrote it at.
+    void* mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(placed, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &mapped),
+                0);
+    SX_CHECK(mapped != nullptr);
+    const uint32_t written[4] = {13u, 14u, 15u, 16u};
+    std::memcpy(static_cast<uint8_t*>(mapped) + kInputOffset, written, sizeof(written));
+    SX_CHECK_EQ(CallGuest(placed, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+
+    live.input_va = placed_va;
+    SX_CHECK(BeginDispatch(live, /*reset=*/false));
+    SX_CHECK(RecordAndSubmit(live));
+    uint32_t readback[4] = {};
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, sizeof(readback), readback), 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        SX_CHECK_EQ(readback[i], written[i] * 3u + 7u);
+    }
+
+    const DebugMessages debug = CountDebugMessages(live.handle);
+    if (debug.available) {
+        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
+        SX_CHECK_EQ(debug.errors, uint32_t{0});
+    }
+    CallGuest(alias, kGuestRelease);
+    CallGuest(placed, kGuestRelease);
+    CallGuest(heap, kGuestRelease);
+    DestroyLive(live);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -726,6 +905,10 @@ int main() {
     if (result != 0) return result;
 #if defined(_WIN32)
     result = TestLiveShadowSync();
+    if (result != 0) return result;
+    result = TestLiveNonUavDefaultBufferMap();
+    if (result != 0) return result;
+    result = TestLivePlacedAliasing();
     if (result != 0) return result;
 #else
     std::cout << "[test_d3d12_shadow_draw_sync] the live half needs D3D12 and Windows\n";

@@ -2048,4 +2048,93 @@ Status XMemRuntime::RunSelfTest(std::string& out_summary) {
     return Status::Ok();
 }
 
+// ---------------------------------------------------------------------------
+// The process-wide physical-page registry (stage F30)
+// ---------------------------------------------------------------------------
+//
+// The registry is portable: a mutex and an ordered map, with no host API behind
+// it, so the mapping engine and its Linux host test compile and pass it. The
+// page counts are stated in the console's own 64 KiB frames.
+
+namespace {
+
+constexpr uint64_t kRegistryFrameBytes = kXMemPageBytes;
+
+}  // namespace
+
+XMemPageRegistry::XMemPageRegistry() = default;
+
+Status XMemPageRegistry::Register(uint64_t base, uint64_t size, uint32_t kind, bool gpu_visible) {
+    if (size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A registered range names its bytes");
+    }
+    XMemRegisteredRange range;
+    range.base = base;
+    range.size = size;
+    range.pages = (size + kRegistryFrameBytes - 1) / kRegistryFrameBytes;
+    range.kind = kind;
+    range.gpu_visible = gpu_visible;
+    std::lock_guard<std::mutex> lock(mutex_);
+    ranges_[base] = range;
+    return Status::Ok();
+}
+
+Status XMemPageRegistry::Unregister(uint64_t base) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (ranges_.erase(base) == 0) {
+        return Status::Error(StatusCode::NotFound, "No range is registered at that base");
+    }
+    return Status::Ok();
+}
+
+void XMemPageRegistry::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ranges_.clear();
+}
+
+size_t XMemPageRegistry::Count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ranges_.size();
+}
+
+XMemPageRegistrySnapshot XMemPageRegistry::Snapshot() const {
+    XMemPageRegistrySnapshot snapshot;
+    std::lock_guard<std::mutex> lock(mutex_);
+    snapshot.ranges = ranges_.size();
+    for (const auto& entry : ranges_) {
+        const XMemRegisteredRange& range = entry.second;
+        snapshot.bytes += range.size;
+        snapshot.pages += range.pages;
+        if (range.gpu_visible) {
+            ++snapshot.gpu_ranges;
+            snapshot.gpu_bytes += range.size;
+        }
+        if (range.kind == kXMemPageRegistryKindGpuHeap) {
+            ++snapshot.heap_ranges;
+        } else {
+            ++snapshot.host_ranges;
+        }
+    }
+    return snapshot;
+}
+
+XMemPageRegistry& SharedXMemPageRegistry() {
+    static XMemPageRegistry registry;
+    return registry;
+}
+
+XMemRuntime& SharedXMemRuntime() {
+    // Initialized once, under the language's own guard, so two threads that reach
+    // this at the same time get one runtime and a title's device creation cannot
+    // initialize it twice. The runtime owns a page store and an allocator, so it
+    // is neither copyable nor movable; it is made on the heap once and lives for
+    // the process, which is the lifetime the runner gives a title's memory.
+    static XMemRuntime* runtime = []() {
+        auto* created = new XMemRuntime();
+        created->Initialize(QueryXMemAdapterMemoryInfo());
+        return created;
+    }();
+    return *runtime;
+}
+
 }  // namespace blackwall

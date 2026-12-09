@@ -713,4 +713,67 @@ private:
     bool initialized_ = false;
 };
 
+// ---------------------------------------------------------------------------
+// The process-wide physical-page registry (stage F30)
+// ---------------------------------------------------------------------------
+//
+// The page table is one table, and more than one module talks about it:
+// `xgameruntime.dll` hands a title its 64 KiB physical pages, `d3d12_xs.dll`
+// makes the host heaps those pages back resources in, and a run wants both
+// counted in one place. The registry is that place. It records the base and
+// size of a range, what kind of range it is, and whether the GPU reads it,
+// and it is the only state the two shims share.
+//
+// The registry is portable on purpose: it is a mutex and an ordered map, so
+// the Linux `test_xmem_mapping_host` target compiles and passes it with no
+// host API behind it.
+
+inline constexpr uint32_t kXMemPageRegistryKindHostPages = 0;  // 64 KiB physical pages
+inline constexpr uint32_t kXMemPageRegistryKindGpuHeap = 1;    // a host D3D12 heap
+
+struct XMemRegisteredRange {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    uint64_t pages = 0;  // 64 KiB frames the range covers, rounded up
+    uint32_t kind = kXMemPageRegistryKindHostPages;
+    bool gpu_visible = false;
+};
+
+struct XMemPageRegistrySnapshot {
+    size_t ranges = 0;
+    size_t host_ranges = 0;
+    size_t heap_ranges = 0;
+    uint64_t bytes = 0;
+    uint64_t pages = 0;
+    uint64_t gpu_ranges = 0;
+    uint64_t gpu_bytes = 0;
+};
+
+class XMemPageRegistry {
+public:
+    XMemPageRegistry();
+
+    // Registers `size` bytes at `base`. A base registered again replaces the
+    // record it had, so a heap that is made and dropped and made again at the
+    // same host address is one entry and not two.
+    Status Register(uint64_t base, uint64_t size, uint32_t kind, bool gpu_visible);
+    Status Unregister(uint64_t base);
+    void Clear();
+
+    size_t Count() const;
+    XMemPageRegistrySnapshot Snapshot() const;
+
+private:
+    mutable std::mutex mutex_;
+    std::map<uint64_t, XMemRegisteredRange> ranges_;
+};
+
+// The registry the two shims and the runner share. One instance per process.
+XMemPageRegistry& SharedXMemPageRegistry();
+
+// The runtime the shims announce their heaps and pages to. It is initialized
+// from `QueryXMemAdapterMemoryInfo()` on first use, so a caller on a host with
+// no DXGI gets the conservative staged plan rather than an uninitialized one.
+XMemRuntime& SharedXMemRuntime();
+
 }  // namespace blackwall

@@ -30,6 +30,7 @@
 #  include <windows.h>
 #endif
 
+#include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xruntime.h"
 #include "xgr_api_tables.h"
 #include "xgr_task_queue.h"
@@ -2007,6 +2008,10 @@ int32_t XMemAllocatePhysicalPages(
     }
     auto section = std::make_shared<XMemSection>();
     section->num_pages = n;
+    // F30: the pages this call hands out are recorded in the process-wide XMem
+    // registry, which is the one place the memory layer and `d3d12_xs` both read.
+    // The record is keyed by the first frame the call reports, so the free below
+    // can name it without keeping a second table.
     const uint64_t total_bytes = static_cast<uint64_t>(n) * kXMemPageSize;
 #if defined(_WIN32)
     section->handle = CreateFileMappingW(
@@ -2036,12 +2041,21 @@ int32_t XMemAllocatePhysicalPages(
     for (size_t i = 0; i < n; ++i) {
         pPageArray[i] = first_frame + i * kXMemFramesPerPage;
     }
+    blackwall::SharedXMemPageRegistry().Register(
+        static_cast<uint64_t>(pPageArray[0]), static_cast<uint64_t>(n) * kXMemPageSize,
+        blackwall::kXMemPageRegistryKindHostPages, /*gpu_visible=*/true);
+    // The plan the adapter gets is the plan these pages are served under; asking
+    // for the shared runtime initializes it once, from DXGI, for both DLLs.
+    blackwall::SharedXMemRuntime();
     return 1;
 }
 
 int32_t XMemFreePhysicalPages(size_t numberOfPages, const size_t* pPageArray) {
     if (!pPageArray) {
         return 0;
+    }
+    if (numberOfPages != 0) {
+        blackwall::SharedXMemPageRegistry().Unregister(static_cast<uint64_t>(pPageArray[0]));
     }
     std::vector<XMemPageSlice> removed;
     removed.reserve(numberOfPages);
@@ -2224,6 +2238,12 @@ int32_t XMemGetWorkingSetStatistics(
         lpStats->TitleUsed = tbl.pages.size() * kXMemPageSize +
                              static_cast<size_t>(GetUnifiedMem().TotalPhysicalBytes());
     }
+    // F30: the shared registry is where the GPU-side heap ranges live, so they
+    // are part of what the title holds rather than a number only the other DLL
+    // knows about.
+    const blackwall::XMemPageRegistrySnapshot registry =
+        blackwall::SharedXMemPageRegistry().Snapshot();
+    lpStats->TitleUsed += static_cast<size_t>(registry.gpu_bytes);
     return 1;
 }
 

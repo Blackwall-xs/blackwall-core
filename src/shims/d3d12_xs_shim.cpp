@@ -38,6 +38,7 @@
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/vulkan_backend.h"
+#include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
 
 // The GPU clamping pass of stage D3: the arguments a title's compute shader
@@ -2654,21 +2655,36 @@ std::array<PipelineLibraryFn, 13> BuildPipelineLibraryVtable() {
 
 const std::array<PipelineLibraryFn, 13> kXboxPipelineLibraryVtbl = BuildPipelineLibraryVtable();
 
-// Guest-facing heap. The host has no heap behind it: the proxy records what
-// the title asked for, and a resource placed in it gets its own host memory.
-// Host heaps are bound to one resource category on tier-1 hardware and have
-// their own placement rules, neither of which the console layout follows.
-// Two resources placed at overlapping offsets therefore do not alias.
+// Guest-facing heap. Stage F30 gives it a real host heap: the proxy records
+// what the title asked for, makes the host's `ID3D12Heap` at that description
+// (or opens one over memory the runner already owns, where the XMem policy
+// says that rung is available), and records the byte range of every resource
+// placed in it. Two placed resources that name overlapping offsets therefore
+// alias, which is what the console's transient resources are built on.
 struct XboxD3D12HeapProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
 #if defined(_WIN32)
     D3D12_HEAP_DESC desc{};
-    // The host heap this one becomes when a title uses it as a tile pool. A
-    // heap of a title's is normally only a description the placed resources are
-    // asked for, so the host heap is made on the first tile mapping and not
-    // when the title creates the heap.
+    // The host heap the title's description became. Made when the title creates
+    // the heap, so a placement is one host call and not a committed allocation
+    // of its own; null when the host refused the description, in which case a
+    // placed resource falls back to a committed one of its own.
     ID3D12Heap* pc_heap = nullptr;
+    // F30: the byte ranges of the resources placed in this heap. A placement
+    // that overlaps one of these saves the bytes they share, and the ranges are
+    // what tells a transient reuse from a resource running past the heap.
+    std::mutex placements_mutex;
+    std::vector<blackwall::gpu::HeapPlacement> placements;
+    // The memory the host heap was opened over, when it was opened instead of
+    // made, so the range can be given back with the heap. Zero for a heap the
+    // host allocated itself.
+    void* xmem_range = nullptr;
+    uint64_t xmem_range_bytes = 0;
+    // Whether this heap's host bytes came from the runner's own page store
+    // (`ID3D12Device3::OpenExistingHeapFromAddress`), which is the rung 3 of
+    // ADR 0004 rather than a host allocation.
+    bool opened_from_xmem = false;
     // The tiles of 64 KiB the pool holds, which is what a mapping's heap range
     // is held to.
     uint32_t tile_count = 0;
@@ -2702,6 +2718,19 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
     if (rem == 0) {
 #if defined(_WIN32)
         if (obj->pc_heap) obj->pc_heap->Release();
+        // F30: the heap's bytes come out of the shared page registry when the
+        // heap goes, and a range the runner opened the heap over is given back
+        // to the mapping engine only after the heap that stood on it is gone.
+        if (obj->opened_from_xmem && obj->xmem_range != nullptr) {
+            blackwall::SharedXMemPageRegistry().Unregister(
+                reinterpret_cast<uint64_t>(obj->xmem_range));
+            auto& runtime = blackwall::SharedXMemRuntime();
+            runtime.Allocator().Release(obj->xmem_range,
+                                        static_cast<size_t>(obj->xmem_range_bytes));
+        } else if (obj->pc_heap) {
+            blackwall::SharedXMemPageRegistry().Unregister(
+                reinterpret_cast<uint64_t>(obj->pc_heap));
+        }
         // The reference taken in ProxyCreateHeap, through the proxy's own
         // vtable because the device is the title's object and not a host one.
         if (obj->owner_device) {
@@ -2752,6 +2781,13 @@ struct XboxD3D12ResourceProxy {
     // The CPU's copy of a buffer resource's bytes, for a buffer both sides
     // touch (see AttachBufferShadow). Null for every other resource.
     GuestBufferShadow* buffer_shadow = nullptr;
+    // F30: the description facts a Map() on a DEFAULT buffer needs to keep its
+    // CPU copy going, and the bytes a buffer holds. A DEFAULT buffer on a heap
+    // the CPU cannot map is shadowed on the Map call, because that is the only
+    // call that says the title intends to touch it from the CPU.
+    D3D12_HEAP_TYPE guest_heap_type = D3D12_HEAP_TYPE_DEFAULT;
+    uint32_t guest_resource_flags = 0;
+    uint64_t guest_bytes = 0;
     // The tile mapping of a reserved resource (see AttachTiledResource). Null for
     // a resource whose tiles are all backed, which is every resource that is not
     // reserved.
@@ -3356,11 +3392,17 @@ bool ApplyTileMapping(GuestTiledResource* tiled,
 // then answers.
 
 // The most of one buffer the runner will shadow, and the most it will shadow at
-// once. A shadow is a second copy of the bytes, so an unbounded rule would
-// double a title's memory rather than serve it; a buffer past either ceiling is
-// left to the title and counted.
-constexpr uint64_t kMaxShadowBufferBytes = 8ull << 20;
-constexpr uint64_t kMaxShadowTotalBytes = 64ull << 20;
+// once when the device answers no memory budget. A shadow is a second copy of
+// the bytes, so an unbounded rule would double a title's memory rather than
+// serve it; a buffer past either ceiling is left to the title and counted.
+//
+// F30 raised both: a per-buffer shadow is no longer staged in one host buffer of
+// the resource's size (it is staged in chunks, see PlanChunkedShadowStaging), so
+// the old 8 MiB per-buffer / 64 MiB total ceilings no longer describe what a
+// shadow costs. The total is now the device's own DXGI budget where one is
+// answered, and the constants below are the per-buffer bound and the fallback.
+constexpr uint64_t kMaxShadowBufferBytes = 512ull << 20;
+constexpr uint64_t kMaxShadowTotalBytes = 2ull << 30;
 
 // Two dirty ranges a 4 KiB page apart are copied as one: a copy that spans a few
 // untouched bytes costs less than a second copy command, and the watch reports
@@ -3451,10 +3493,16 @@ struct GuestBufferShadow {
     uint64_t guest_va = 0;
     uint64_t size = 0;
     // The staging buffer a submission copies from, and the fence that says when
-    // the GPU has finished reading it.
+    // the GPU has finished reading it. F30: the staging buffer is bounded by
+    // `blackwall::gpu::kShadowStagingChunkBytes` whatever the shadow's size is,
+    // and a submission that has more to copy than that stages it in passes.
     ID3D12Resource* upload = nullptr;
+    uint64_t upload_bytes = 0;
     ID3D12Fence* upload_fence = nullptr;
     UINT64 upload_value = 0;
+    // F30: when the title last touched the buffer, which is what orders the
+    // eviction: the shadow dropped for room is the least recently used one.
+    uint64_t last_used = 0;
     // The buffer a readback lands in, on its own copy queue.
     ID3D12Resource* readback = nullptr;
     ID3D12CommandQueue* readback_queue = nullptr;
@@ -3471,17 +3519,111 @@ struct GuestBufferShadow {
     std::unique_ptr<blackwall::gpu::GpuPageDiffer> differ;
 };
 
+// ---------------------------------------------------------------------------
+// F30: the shadow pool's budget, its eviction order and the non-UAV buffers
+// ---------------------------------------------------------------------------
+// A shadow is a second copy of a title's bytes, so the pool may only hold what
+// the device can spare. Before this stage the pool's size was the constant
+// `kMaxShadowTotalBytes` and a buffer past it was refused outright; now the
+// pool is held to a share of the device's own DXGI budget
+// (`blackwall::gpu::DecideShadowResidency`) and the least recently used shadow
+// is dropped to make room for a new one.
+
+std::atomic<uint64_t> g_shadow_clock{0};
+std::atomic<uint64_t> g_shadow_evictions{0};
+std::atomic<uint64_t> g_shadow_evicted_bytes{0};
+
+// Whether a buffer is one the CPU's copy is kept for because no shader may
+// write it. A buffer a shader may write is shadowed when it is created (the D1
+// rule); a DEFAULT buffer no shader writes is shadowed the first time the title
+// maps it, because that is when the CPU's view of it is first needed.
+bool NonUavShadow(const D3D12_RESOURCE_DESC& desc) {
+    return (static_cast<uint32_t>(desc.Flags) & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u;
+}
+
+// Whether a buffer's shadow is one the CPU asked for by mapping it. The rule is
+// the same for both: a buffer on a heap the CPU cannot map, whose bytes the CPU
+// touches, keeps a copy.
+bool ShadowDefaultBuffer(const D3D12_RESOURCE_DESC& desc) {
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc.Width != 0;
+}
+
+// The device's own memory budget, cached because a shadow is admitted many times
+// a frame and the query costs a call into DXGI. Zero means the device did not
+// answer one, and the pool then falls back to its own constant ceiling.
+uint64_t QueryShadowBudgetBytes(ID3D12Device* device) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<ID3D12Device*, uint64_t> cache;
+    if (!device) {
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cache.find(device);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+    uint64_t budget = 0;
+    IDXGIDevice* dxgi_device = nullptr;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi_device))) && dxgi_device) {
+        IDXGIAdapter* adapter = nullptr;
+        if (SUCCEEDED(dxgi_device->GetAdapter(&adapter)) && adapter) {
+            IDXGIAdapter3* adapter3 = nullptr;
+            if (SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&adapter3))) && adapter3) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(
+                        0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+                    budget = static_cast<uint64_t>(info.Budget);
+                }
+                adapter3->Release();
+            }
+            adapter->Release();
+        }
+        dxgi_device->Release();
+    }
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cache[device] = budget;
+    return budget;
+}
+
+// Drops one shadow. The caller holds `g_buffer_shadows_mutex`, so this is the
+// body of ReleaseBufferShadow and the step the pool's eviction takes.
+void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj);
+
+// The least recently used shadow other than `keep`, or null when there is none.
+XboxD3D12ResourceProxy* OldestShadowLocked(XboxD3D12ResourceProxy* keep) {
+    XboxD3D12ResourceProxy* oldest = nullptr;
+    uint64_t oldest_used = 0;
+    for (const auto& entry : g_buffer_shadows) {
+        XboxD3D12ResourceProxy* owner = entry.second;
+        GuestBufferShadow* shadow = owner ? owner->buffer_shadow : nullptr;
+        if (!owner || !shadow || owner == keep) {
+            continue;
+        }
+        if (!oldest || shadow->last_used < oldest_used) {
+            oldest = owner;
+            oldest_used = shadow->last_used;
+        }
+    }
+    return oldest;
+}
+
 // Registers the CPU's copy of a buffer the title just created, when the buffer
 // is one both sides touch and it fits under the runner's ceilings. A buffer that
 // is refused is left exactly as it was: no Map, no copy, nothing to clean up.
+// `force` is the Map path's rule: the CPU is about to write the buffer, so the
+// copy is made whatever a shader may do with it. A buffer that is not forced is
+// shadowed only when a shader may write it, which is the D1 rule.
 void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
                         ID3D12Device* device,
                         D3D12_HEAP_TYPE heap_type,
-                        const D3D12_RESOURCE_DESC& desc) {
+                        const D3D12_RESOURCE_DESC& desc,
+                        bool force = false) {
     if (!obj || !obj->pc_res || !device || !BufferShadowsEnabled()) {
         return;
     }
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+    if (!ShadowDefaultBuffer(desc)) {
         return;
     }
     // A heap the CPU can map is already one memory: the title writes the bytes
@@ -3489,7 +3631,9 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     if (heap_type != D3D12_HEAP_TYPE_DEFAULT) {
         return;
     }
-    if ((static_cast<uint32_t>(desc.Flags) & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) {
+    // A buffer no shader writes is shadowed on the Map call, not here: nothing
+    // else says the CPU intends to touch it.
+    if (!force && NonUavShadow(desc)) {
         return;
     }
     const uint64_t va = static_cast<uint64_t>(obj->pc_res->GetGPUVirtualAddress());
@@ -3505,7 +3649,21 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     if (g_buffer_shadows.find(va) != g_buffer_shadows.end()) {
         return;
     }
-    if (g_shadow_bytes.load(std::memory_order_relaxed) + size > kMaxShadowTotalBytes) {
+    // F30: the pool is held to a share of the device's budget, and the least
+    // recently used shadows make room for the one being admitted.
+    const uint64_t budget = QueryShadowBudgetBytes(device);
+    blackwall::gpu::ShadowResidencyDecision decision = blackwall::gpu::DecideShadowResidency(
+        budget, g_shadow_bytes.load(std::memory_order_relaxed), size, kMaxShadowTotalBytes);
+    while (decision.admit && decision.evict_bytes != 0) {
+        XboxD3D12ResourceProxy* victim = OldestShadowLocked(obj);
+        if (!victim) {
+            break;
+        }
+        ReleaseBufferShadowLocked(victim);
+        decision = blackwall::gpu::DecideShadowResidency(
+            budget, g_shadow_bytes.load(std::memory_order_relaxed), size, kMaxShadowTotalBytes);
+    }
+    if (!decision.admit) {
         g_shadow_refusals.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -3518,6 +3676,7 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     shadow->device = device;
     shadow->guest_va = va;
     shadow->size = size;
+    shadow->last_used = g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
     obj->buffer_shadow = shadow.release();
     g_buffer_shadows[va] = obj;
     // F10: a fresh shadow has nothing a shader wrote before it existed.
@@ -3525,16 +3684,50 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     g_shadow_bytes.fetch_add(size, std::memory_order_relaxed);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] shadow of buffer va=0x" << std::hex << va << std::dec
-                  << " size=" << size << "\n";
+                  << " size=" << size << " non_uav=" << (NonUavShadow(desc) ? "yes" : "no")
+                  << " budget=" << budget << "\n";
     }
 }
 
-// The resource is gone, so the copies kept for it go with it.
-void ReleaseBufferShadow(XboxD3D12ResourceProxy* obj) {
+// F30: the copy a mapped DEFAULT buffer needs, made on the Map call. A buffer
+// that already has one keeps it; a buffer the pool refuses answers false, and
+// Map then reports the refusal instead of handing out a pointer nothing copies.
+bool EnsureBufferShadow(XboxD3D12ResourceProxy* obj) {
+    if (!obj) {
+        return false;
+    }
+    if (obj->buffer_shadow) {
+        obj->buffer_shadow->last_used = g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+        return true;
+    }
+    if (!obj->pc_res || obj->cpu_mappable) {
+        return false;
+    }
+    ID3D12Device* device = nullptr;
+    if (FAILED(obj->pc_res->GetDevice(IID_PPV_ARGS(&device))) || !device) {
+        return false;
+    }
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = obj->guest_bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(obj->guest_resource_flags);
+    AttachBufferShadow(obj, device, obj->guest_heap_type, desc, /*force=*/true);
+    device->Release();
+    return obj->buffer_shadow != nullptr;
+}
+
+// Drops one shadow's copies. The caller holds `g_buffer_shadows_mutex`, which is
+// what lets the pool's eviction call it while it walks the same map.
+void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj) {
     if (!obj || !obj->buffer_shadow) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
     GuestBufferShadow* shadow = obj->buffer_shadow;
     obj->buffer_shadow = nullptr;
     if (!shadow) {
@@ -3553,6 +3746,15 @@ void ReleaseBufferShadow(XboxD3D12ResourceProxy* obj) {
     if (shadow->readback_fence) shadow->readback_fence->Release();
     g_shadow_bytes.fetch_sub(shadow->size, std::memory_order_relaxed);
     delete shadow;
+}
+
+// The resource is gone, so the copies kept for it go with it.
+void ReleaseBufferShadow(XboxD3D12ResourceProxy* obj) {
+    if (!obj || !obj->buffer_shadow) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+    ReleaseBufferShadowLocked(obj);
 }
 
 // F10: `va` is an address a command list is about to bind where a shader may
@@ -3578,37 +3780,51 @@ void NoteUavBindingAddress(uint64_t va) {
     }
 }
 
-// Copies `ranges` of the shadow's CPU copy into the staging buffer a command
-// list copies from, and answers with that buffer. The copy recorded last time
-// has to have run first: the GPU may still be reading those bytes.
-ID3D12Resource* StageShadowRanges(
-    GuestBufferShadow* shadow,
-    ID3D12Device* device,
-    const std::vector<blackwall::gpu::ShadowUploadRange>& ranges) {
-    if (!shadow || !device || ranges.empty()) {
-        return nullptr;
+// Makes the staging buffer a shadow copies through. F30: it is bounded to
+// `blackwall::gpu::kShadowStagingChunkBytes`, whatever the shadow's size is, so a
+// large shadow costs a bounded upload buffer and its copies are staged in passes
+// rather than in one allocation of the resource's size.
+bool EnsureShadowStaging(GuestBufferShadow* shadow, ID3D12Device* device) {
+    if (!shadow || !device) {
+        return false;
     }
-    if (!shadow->upload) {
-        D3D12_HEAP_PROPERTIES hp = {};
-        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC bd = {};
-        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = shadow->size;
-        bd.Height = 1;
-        bd.DepthOrArraySize = 1;
-        bd.MipLevels = 1;
-        bd.SampleDesc.Count = 1;
-        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
-                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                   IID_PPV_ARGS(&shadow->upload)))) {
-            return nullptr;
-        }
+    if (shadow->upload) {
+        return true;
+    }
+    const uint64_t staging =
+        std::min<uint64_t>(shadow->size, blackwall::gpu::kShadowStagingChunkBytes);
+    if (staging == 0) {
+        return false;
+    }
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = staging;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               IID_PPV_ARGS(&shadow->upload)))) {
+        return false;
+    }
+    shadow->upload_bytes = staging;
+    return true;
+}
+
+// Waits for the copies recorded last time to have read the staging buffer: the
+// GPU may still be reading the bytes a new pass is about to write.
+bool WaitShadowStaging(GuestBufferShadow* shadow, ID3D12Device* device) {
+    if (!shadow || !device) {
+        return false;
     }
     if (!shadow->upload_fence &&
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
                                   IID_PPV_ARGS(&shadow->upload_fence)))) {
-        return nullptr;
+        return false;
     }
     // A null event makes the wait return when the value is reached, and a
     // removed device completes its fences rather than hanging here.
@@ -3616,19 +3832,107 @@ ID3D12Resource* StageShadowRanges(
         shadow->upload_fence->GetCompletedValue() < shadow->upload_value) {
         shadow->upload_fence->SetEventOnCompletion(shadow->upload_value, nullptr);
     }
+    return true;
+}
+
+// Copies one staging pass into the shadow's own staging buffer, and answers with
+// it. The staging extents of the pass do not overlap because
+// `PlanChunkedShadowStaging` decides that, so one Map carries them all.
+ID3D12Resource* StageShadowCopies(GuestBufferShadow* shadow, ID3D12Device* device,
+                                  const std::vector<blackwall::gpu::ShadowStageCopy>& copies) {
+    if (!shadow || !device || copies.empty()) {
+        return nullptr;
+    }
+    if (!EnsureShadowStaging(shadow, device) || !WaitShadowStaging(shadow, device)) {
+        return nullptr;
+    }
     void* mapped = nullptr;
     if (FAILED(shadow->upload->Map(0, nullptr, &mapped)) || !mapped) {
         return nullptr;
     }
-    for (const auto& range : ranges) {
-        std::memcpy(static_cast<uint8_t*>(mapped) + range.offset,
-                    static_cast<const uint8_t*>(shadow->watch.base()) + range.offset,
-                    static_cast<size_t>(range.size));
+    uint64_t first = 0;
+    uint64_t last = 0;
+    bool any = false;
+    for (const auto& copy : copies) {
+        if (copy.staging_offset + copy.range.size > shadow->upload_bytes ||
+            copy.range.offset + copy.range.size > shadow->size) {
+            shadow->upload->Unmap(0, nullptr);
+            return nullptr;
+        }
+        std::memcpy(static_cast<uint8_t*>(mapped) + copy.staging_offset,
+                    static_cast<const uint8_t*>(shadow->watch.base()) + copy.range.offset,
+                    static_cast<size_t>(copy.range.size));
+        if (!any) {
+            first = copy.staging_offset;
+            any = true;
+        }
+        last = std::max<uint64_t>(last, copy.staging_offset + copy.range.size);
     }
-    const D3D12_RANGE written{static_cast<SIZE_T>(ranges.front().offset),
-                              static_cast<SIZE_T>(ranges.back().offset + ranges.back().size)};
+    const D3D12_RANGE written{static_cast<SIZE_T>(first), static_cast<SIZE_T>(last)};
     shadow->upload->Unmap(0, &written);
     return shadow->upload;
+}
+
+// Stages `ranges` into a temporary upload buffer packed to exactly the bytes they
+// carry, and answers with it and the copies that read it. A readback is an
+// explicit, waited call rather than a per-frame one, so it takes a buffer of its
+// own instead of the shadow's bounded per-submission staging; the caller releases
+// it once the list that reads it has run.
+ID3D12Resource* StageShadowPacked(GuestBufferShadow* shadow, ID3D12Device* device,
+                                  const std::vector<blackwall::gpu::ShadowUploadRange>& ranges,
+                                  std::vector<blackwall::gpu::ShadowStageCopy>& copies) {
+    copies.clear();
+    if (!shadow || !device || ranges.empty()) {
+        return nullptr;
+    }
+    uint64_t total = 0;
+    for (const auto& range : ranges) {
+        if (range.size == 0 || range.offset >= shadow->size ||
+            range.size > shadow->size - range.offset) {
+            continue;
+        }
+        blackwall::gpu::ShadowStageCopy copy;
+        copy.range = range;
+        copy.staging_offset = total;
+        copy.batch = 0;
+        total += range.size;
+        copies.push_back(copy);
+    }
+    if (copies.empty() || total == 0) {
+        return nullptr;
+    }
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = total;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* staging = nullptr;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               IID_PPV_ARGS(&staging))) ||
+        !staging) {
+        copies.clear();
+        return nullptr;
+    }
+    void* mapped = nullptr;
+    if (FAILED(staging->Map(0, nullptr, &mapped)) || !mapped) {
+        staging->Release();
+        copies.clear();
+        return nullptr;
+    }
+    for (const auto& copy : copies) {
+        std::memcpy(static_cast<uint8_t*>(mapped) + copy.staging_offset,
+                    static_cast<const uint8_t*>(shadow->watch.base()) + copy.range.offset,
+                    static_cast<size_t>(copy.range.size));
+    }
+    const D3D12_RANGE written{0, static_cast<SIZE_T>(total)};
+    staging->Unmap(0, &written);
+    return staging;
 }
 
 // One queue's allocator, list and fence for the buffer-shadow copies. They are
@@ -3687,11 +3991,15 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
     }
     struct Job {
         GuestBufferShadow* shadow = nullptr;
-        std::vector<blackwall::gpu::ShadowUploadRange> ranges;
+        // The copies this submission records, split into the passes the shadow's
+        // bounded staging buffer can carry (F30).
+        std::vector<blackwall::gpu::ShadowStageCopy> copies;
+        uint32_t batches = 0;
     };
     std::vector<Job> jobs;
     std::vector<blackwall::gpu::DirtyRange> dirty;
     std::vector<blackwall::gpu::ShadowUploadRange> plan;
+    uint32_t total_batches = 0;
     for (auto& entry : g_buffer_shadows) {
         XboxD3D12ResourceProxy* owner = entry.second;
         GuestBufferShadow* shadow = owner ? owner->buffer_shadow : nullptr;
@@ -3710,9 +4018,21 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
             g_shadow_skips.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        const uint64_t staging =
+            std::min<uint64_t>(shadow->size, blackwall::gpu::kShadowStagingChunkBytes);
+        std::vector<blackwall::gpu::ShadowStageCopy> copies;
+        if (!blackwall::gpu::PlanChunkedShadowStaging(shadow->size, plan, staging, copies).ok() ||
+            copies.empty()) {
+            g_shadow_skips.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
         Job job;
         job.shadow = shadow;
-        job.ranges = plan;
+        job.copies = std::move(copies);
+        for (const auto& copy : job.copies) {
+            job.batches = std::max(job.batches, copy.batch + 1);
+        }
+        total_batches = std::max(total_batches, job.batches);
         jobs.push_back(std::move(job));
     }
     if (jobs.empty()) {
@@ -3761,38 +4081,12 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
     uint64_t recorded_bytes = 0;
     uint64_t recorded_ranges = 0;
 
-    for (size_t i = 0; ready && i < jobs.size(); ++i) {
-        Job& job = jobs[i];
-        GuestBufferShadow* shadow = job.shadow;
-        if (!StageShadowRanges(shadow, device, job.ranges)) {
-            continue;
+    // Closes and runs the pass the list holds, and signals both the queue's fence
+    // and each shadow's own staging fence.
+    auto run_pass = [&]() -> bool {
+        if (FAILED(list->Close())) {
+            return false;
         }
-
-        const auto recorded =
-            static_cast<D3D12_RESOURCE_STATES>(shadow->owner->tracked_state.load(
-                std::memory_order_relaxed));
-        D3D12_RESOURCE_BARRIER b = {};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = shadow->owner->pc_res;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = recorded;
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        if (recorded != D3D12_RESOURCE_STATE_COPY_DEST) {
-            list->ResourceBarrier(1, &b);
-        }
-        for (const auto& range : job.ranges) {
-            list->CopyBufferRegion(shadow->owner->pc_res, range.offset, shadow->upload,
-                                   range.offset, range.size);
-            recorded_bytes += range.size;
-            recorded_ranges += 1;
-        }
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        if (recorded != D3D12_RESOURCE_STATE_COPY_DEST) {
-            list->ResourceBarrier(1, &b);
-        }
-    }
-
-    if (ready && SUCCEEDED(list->Close())) {
         ctx->recorded = true;
         ID3D12CommandList* lists[] = {list};
         queue->ExecuteCommandLists(1, lists);
@@ -3801,6 +4095,7 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
         ctx->value += 1;
         if (FAILED(queue->Signal(ctx->fence, ctx->value))) {
             ctx->value -= 1;
+            return false;
         }
         for (Job& job : jobs) {
             GuestBufferShadow* shadow = job.shadow;
@@ -3815,12 +4110,80 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
                 shadow->upload_value = previous;
             }
         }
+        return true;
+    };
+
+    bool ran_any = false;
+    for (uint32_t batch = 0; ready && batch < total_batches; ++batch) {
+        if (batch != 0) {
+            // The pass before this one has to have read the staging buffer
+            // before this pass writes it again, and the list it recorded on has
+            // to be finished before it may be reset.
+            if (ctx->value != 0 && ctx->fence->GetCompletedValue() < ctx->value) {
+                ctx->fence->SetEventOnCompletion(ctx->value, nullptr);
+            }
+            if (FAILED(ctx->alloc->Reset()) || FAILED(list->Reset(ctx->alloc, nullptr))) {
+                ready = false;
+                break;
+            }
+        }
+        bool any = false;
+        for (Job& job : jobs) {
+            std::vector<blackwall::gpu::ShadowStageCopy> copies;
+            for (const auto& copy : job.copies) {
+                if (copy.batch == batch) {
+                    copies.push_back(copy);
+                }
+            }
+            if (copies.empty()) {
+                continue;
+            }
+            GuestBufferShadow* shadow = job.shadow;
+            if (!StageShadowCopies(shadow, device, copies)) {
+                continue;
+            }
+            any = true;
+            shadow->last_used = g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+
+            const auto recorded = static_cast<D3D12_RESOURCE_STATES>(
+                shadow->owner->tracked_state.load(std::memory_order_relaxed));
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = shadow->owner->pc_res;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = recorded;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            if (recorded != D3D12_RESOURCE_STATE_COPY_DEST) {
+                list->ResourceBarrier(1, &b);
+            }
+            for (const auto& copy : copies) {
+                list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset, shadow->upload,
+                                       copy.staging_offset, copy.range.size);
+                recorded_bytes += copy.range.size;
+                recorded_ranges += 1;
+            }
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            if (recorded != D3D12_RESOURCE_STATE_COPY_DEST) {
+                list->ResourceBarrier(1, &b);
+            }
+        }
+        if (!any) {
+            continue;
+        }
+        ran_any = true;
+        if (!run_pass()) {
+            ready = false;
+            break;
+        }
+    }
+
+    if (ready && ran_any) {
         g_shadow_uploads.fetch_add(1, std::memory_order_relaxed);
         g_shadow_upload_bytes.fetch_add(recorded_bytes, std::memory_order_relaxed);
         g_shadow_ranges.fetch_add(recorded_ranges, std::memory_order_relaxed);
         if (TraceEnabled()) {
             std::cerr << "[Blackwall][d3d12_xs] buffer shadows: " << jobs.size()
-                      << " buffer(s) copied before submit\n";
+                      << " buffer(s) copied before submit in " << total_batches << " pass(es)\n";
         }
     }
     device->Release();
@@ -3889,6 +4252,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyMap(void* self, uintptr_t subres, uintpt
     // CPU copy: what the title writes there is what the next submission copies
     // to the resource, and the host resource itself stays on the device's heap.
     if (obj->buffer_shadow) {
+        auto** out = reinterpret_cast<void**>(ppData);
+        if (!out) return static_cast<intptr_t>(E_INVALIDARG);
+        obj->buffer_shadow->last_used =
+            g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+        *out = obj->buffer_shadow->watch.base();
+        return 0;
+    }
+    // F30: a DEFAULT buffer the title maps is one the CPU and the GPU both
+    // touch, so its copy is made here when no shader writes it. A buffer the
+    // pool refuses reports the refusal rather than a pointer nothing copies.
+    if (!obj->cpu_mappable && obj->guest_bytes != 0) {
+        if (!EnsureBufferShadow(obj)) {
+            return static_cast<intptr_t>(E_FAIL);
+        }
         auto** out = reinterpret_cast<void**>(ppData);
         if (!out) return static_cast<intptr_t>(E_INVALIDARG);
         *out = obj->buffer_shadow->watch.base();
@@ -7352,6 +7729,218 @@ blackwall::indirect::gpu::Clamper* IndirectClamperOf(void* device_proxy) {
     return device ? device->IndirectClamper() : nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// F30: real host heaps, XMem-backed placement and the counters behind them
+// ---------------------------------------------------------------------------
+// A title's `CreateHeap` used to be a description the runner kept and never
+// asked the host for, so every placed resource got a committed allocation of
+// its own and two placements at one offset could not alias. The functions here
+// make the host heap the description names, record what is placed where, and
+// report the aliasing the host's own placed resources carry.
+
+std::atomic<uint64_t> g_heap_count{0};
+std::atomic<uint64_t> g_host_heap_count{0};
+std::atomic<uint64_t> g_host_heap_bytes{0};
+std::atomic<uint64_t> g_opened_heap_count{0};
+std::atomic<uint64_t> g_placed_resource_count{0};
+std::atomic<uint64_t> g_placed_fallback_count{0};
+std::atomic<uint64_t> g_aliased_placement_count{0};
+std::atomic<uint64_t> g_aliased_bytes{0};
+std::atomic<uint64_t> g_heap_refusals{0};
+
+// A run states with this switch that the resources it places carry
+// D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, which is the P6 clause of the runner's
+// rung-3 predicate. A heap description does not carry the resource's flags, so
+// the rung can only be chosen when the run says so; without the switch the host
+// makes the heap the ordinary way.
+bool XMemOpenedHeapsEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_XMEM_OPEN_HEAP");
+        if (!v || v[0] == 0) {
+            return false;
+        }
+        return !(v[0] == '0' && v[1] == 0);
+    }();
+    return enabled;
+}
+
+// Opens a heap over memory from the runner's own page store, which is rung 3 of
+// ADR 0004: the identity pages are the heap's bytes, so a resource placed there
+// needs no second copy. The range is reserved and committed through the shared
+// XMem runtime and registered in the shared page registry, so the pages the heap
+// covers are the pages the memory layer reports.
+//
+// `*out_range` is the reservation, which HeapRelease gives back; null with the
+// reason counted when the host or the policy would not serve it.
+ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, void** out_range,
+                                         uint64_t* out_range_bytes) {
+    *out_range = nullptr;
+    *out_range_bytes = 0;
+    if (!device || size == 0 || !XMemOpenedHeapsEnabled()) {
+        return nullptr;
+    }
+    ID3D12Device3* device3 = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
+        return nullptr;
+    }
+    auto& runtime = blackwall::SharedXMemRuntime();
+    const uint64_t aligned = (size + blackwall::kXMemClusterBytes - 1) /
+                             blackwall::kXMemClusterBytes * blackwall::kXMemClusterBytes;
+    void* range = nullptr;
+    if (!runtime.Allocator()
+             .Reserve(nullptr, static_cast<size_t>(aligned), blackwall::XMemPageSize::Page2MB, &range)
+             .ok() ||
+        !range) {
+        device3->Release();
+        return nullptr;
+    }
+    if (!runtime.Allocator()
+             .Commit(range, static_cast<size_t>(aligned), blackwall::XMemPageSize::Page2MB)
+             .ok()) {
+        runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+        device3->Release();
+        return nullptr;
+    }
+    // The range is its own whole allocation, committed, one protection, a buffer,
+    // and the run stated the resource flag the predicate asks for.
+    blackwall::XMemRangeDescriptor descriptor;
+    descriptor.base = reinterpret_cast<uint64_t>(range);
+    descriptor.size = aligned;
+    descriptor.allocation_base = descriptor.base;
+    descriptor.allocation_size = aligned;
+    descriptor.range_class = blackwall::XMemRangeClass::R1GpuReadOnce;
+    descriptor.shape = blackwall::XMemRangeShape::Buffer;
+    descriptor.committed = true;
+    descriptor.one_protection = true;
+    descriptor.cross_adapter_flag = true;
+    std::string reason;
+    ID3D12Heap* heap = nullptr;
+    if (blackwall::SelectXMemRung(descriptor, runtime.Adapter(), reason) !=
+        blackwall::XMemRung::OpenedHeap) {
+        runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+        device3->Release();
+        return nullptr;
+    }
+    const HRESULT hr = device3->OpenExistingHeapFromAddress(range, IID_PPV_ARGS(&heap));
+    device3->Release();
+    if (FAILED(hr) || !heap) {
+        runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+        return nullptr;
+    }
+    blackwall::SharedXMemPageRegistry().Register(reinterpret_cast<uint64_t>(range), aligned,
+                                                 blackwall::kXMemPageRegistryKindGpuHeap, true);
+    *out_range = range;
+    *out_range_bytes = aligned;
+    return heap;
+}
+
+// Makes the host heap a title's description asks for, and registers its bytes.
+//
+// The console's heap properties and flags are not all host ones: a CUSTOM heap
+// becomes the host's DEFAULT heap, and a description the host refuses is retried
+// without its category flags, which a placed resource states for itself anyway.
+// A description the host still refuses leaves `pc_heap` null, and the heap is
+// then only a description - exactly what every heap was before this stage.
+HRESULT CreateHostHeapForDesc(XboxD3D12DeviceProxy* owner, XboxD3D12HeapProxy* heap) {
+    if (!owner || !owner->pc_device || !heap) return E_INVALIDARG;
+    D3D12_HEAP_DESC desc = heap->desc;
+    desc.Flags = static_cast<D3D12_HEAP_FLAGS>(static_cast<uint32_t>(desc.Flags) & 0x3FFFu);
+    if (desc.Properties.Type == D3D12_HEAP_TYPE_CUSTOM) {
+        desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        desc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        desc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    }
+    heap->pc_heap = TryOpenHostHeapFromXMemRange(
+        owner->pc_device, desc.SizeInBytes, &heap->xmem_range, &heap->xmem_range_bytes);
+    if (heap->pc_heap) {
+        heap->opened_from_xmem = true;
+        g_opened_heap_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    HRESULT hr = heap->pc_heap ? S_OK
+                               : owner->pc_device->CreateHeap(&desc, IID_PPV_ARGS(&heap->pc_heap));
+    if (FAILED(hr) && desc.Flags != D3D12_HEAP_FLAG_NONE) {
+        // The category flags are the first thing a host refuses; without them the
+        // heap is just the byte range the placements are held to.
+        desc.Flags = D3D12_HEAP_FLAG_NONE;
+        hr = owner->pc_device->CreateHeap(&desc, IID_PPV_ARGS(&heap->pc_heap));
+    }
+    if (FAILED(hr) || !heap->pc_heap) {
+        heap->pc_heap = nullptr;
+        g_heap_refusals.fetch_add(1, std::memory_order_relaxed);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    g_host_heap_count.fetch_add(1, std::memory_order_relaxed);
+    g_host_heap_bytes.fetch_add(desc.SizeInBytes, std::memory_order_relaxed);
+    blackwall::SharedXMemPageRegistry().Register(reinterpret_cast<uint64_t>(heap->pc_heap),
+                                                 desc.SizeInBytes,
+                                                 blackwall::kXMemPageRegistryKindGpuHeap, true);
+    return S_OK;
+}
+
+// The description a placed resource's host call takes, with the same
+// normalizations the committed path applies: Xbox-only resource flags out, the
+// flags a UPLOAD/READBACK heap refuses out, and the initial state sanitized for
+// the resource's dimension.
+D3D12_RESOURCE_DESC SanitizePlacedResourceDesc(const D3D12_RESOURCE_DESC& in,
+                                               D3D12_HEAP_TYPE heap_type,
+                                               D3D12_RESOURCE_STATES* inout_state) {
+    D3D12_RESOURCE_DESC desc = in;
+    desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<uint32_t>(desc.Flags) & 0x3Fu);
+    if (heap_type == D3D12_HEAP_TYPE_UPLOAD || heap_type == D3D12_HEAP_TYPE_READBACK) {
+        desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            static_cast<uint32_t>(desc.Flags) &
+            ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+    }
+    if ((static_cast<uint32_t>(desc.Flags) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0u) {
+        desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            static_cast<uint32_t>(desc.Flags) & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    }
+    if (inout_state) {
+        *inout_state = SanitizePcResourceState(*inout_state, desc.Dimension);
+    }
+    return desc;
+}
+
+// Builds the guest proxy around a host resource the device just made, whichever
+// call made it - a committed resource or a resource placed in a heap - so both
+// creation paths produce objects a title cannot tell apart. `desc` is the
+// description the host was given, and `orig_flags` the flags the title wrote.
+XboxD3D12ResourceProxy* BuildResourceProxy(XboxD3D12DeviceProxy* obj, ID3D12Resource* pc_res,
+                                          const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT orig_fmt,
+                                          D3D12_HEAP_TYPE heap_type,
+                                          D3D12_RESOURCE_STATES pc_state, bool promoted_typeless,
+                                          uint32_t orig_flags) {
+    auto* proxy = new XboxD3D12ResourceProxy();
+    proxy->lpVtbl = kXboxResourceProxyVtbl.data();
+    proxy->device = obj;
+    obj->ref_count.fetch_add(1, std::memory_order_relaxed);
+    proxy->pc_res = pc_res;
+    proxy->tracked_state.store(static_cast<uint32_t>(pc_state), std::memory_order_relaxed);
+    proxy->cpu_mappable = heap_type != D3D12_HEAP_TYPE_DEFAULT;
+    proxy->guest_format = orig_fmt;
+    proxy->promoted_typeless = promoted_typeless;
+    proxy->guest_heap_type = heap_type;
+    proxy->guest_resource_flags = orig_flags;
+    proxy->guest_bytes = desc.Width;
+    // The mode the console would lay this texture's memory out in, for the
+    // dimensions and flags the title created it with.
+    proxy->guest_swizzle_mode = blackwall::gpu::xg::SuggestSwizzleMode(
+        static_cast<uint32_t>(desc.Dimension),
+        static_cast<uint32_t>(orig_fmt != DXGI_FORMAT_UNKNOWN ? orig_fmt : desc.Format),
+        desc.Width > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(desc.Width),
+        desc.Height, desc.DepthOrArraySize,
+        std::max<uint32_t>(1, desc.SampleDesc.Count),
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0,
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) != 0);
+    // A buffer both sides touch gets the CPU's copy of its bytes here, so the
+    // copy exists for exactly as long as the resource does. F30: a buffer the
+    // CPU maps later is shadowed on the Map call, which is why the description
+    // and heap type are kept on the proxy.
+    AttachBufferShadow(proxy, obj->pc_device, heap_type, desc);
+    return proxy;
+}
+
 ID3D12Heap* EnsureTilePoolHeap(XboxD3D12HeapProxy* heap) {
     if (!heap) return nullptr;
     if (heap->pc_heap) return heap->pc_heap;
@@ -8619,6 +9208,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
         std::min<uint64_t>(proxy->desc.SizeInBytes / 65536ull, 0xFFFFFFFFull));
     proxy->owner_device = obj;
     obj->ref_count.fetch_add(1, std::memory_order_relaxed);
+    // F30: the host heap the description names is made here, so a resource
+    // placed in this heap is one host call and two placements at one offset
+    // alias. A description the host refuses leaves the proxy without a host
+    // heap, and a placement then falls back to a committed resource of its own.
+    const HRESULT heap_hr = CreateHostHeapForDesc(obj, proxy);
+    g_heap_count.fetch_add(1, std::memory_order_relaxed);
     if (TraceEnabled()) {
         const auto& d = proxy->desc;
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateHeap(size=0x" << std::hex << d.SizeInBytes
@@ -8626,7 +9221,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
                   << static_cast<uint32_t>(d.Properties.CPUPageProperty) << "/"
                   << static_cast<uint32_t>(d.Properties.MemoryPoolPreference) << ", align=0x" << std::hex
                   << d.Alignment << ", flags=0x" << static_cast<uint32_t>(d.Flags) << std::dec << ") -> S_OK (proxy="
-                  << proxy << ")\n";
+                  << proxy << ", host_heap=" << proxy->pc_heap << ", opened="
+                  << (proxy->opened_from_xmem ? "yes" : "no") << ", hr=0x" << std::hex
+                  << static_cast<uint32_t>(heap_hr) << std::dec << ")\n";
     }
     *out = proxy;
     return 0;
@@ -8743,28 +9340,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
                   << ") -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
-    auto* proxy = new XboxD3D12ResourceProxy();
-    proxy->lpVtbl = kXboxResourceProxyVtbl.data();
-    proxy->device = obj;
-    obj->ref_count.fetch_add(1, std::memory_order_relaxed);
-    proxy->pc_res = pc_res;
-    proxy->tracked_state.store(static_cast<uint32_t>(pc_state), std::memory_order_relaxed);
-    proxy->cpu_mappable = hp.Type != D3D12_HEAP_TYPE_DEFAULT;
-    proxy->guest_format = orig_fmt;
-    proxy->promoted_typeless = promoted_typeless;
-    // The mode the console would lay this texture's memory out in, for the
-    // dimensions and flags the title created it with.
-    proxy->guest_swizzle_mode = blackwall::gpu::xg::SuggestSwizzleMode(
-        static_cast<uint32_t>(desc.Dimension),
-        static_cast<uint32_t>(orig_fmt != DXGI_FORMAT_UNKNOWN ? orig_fmt : desc.Format),
-        desc.Width > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(desc.Width),
-        desc.Height, desc.DepthOrArraySize,
-        std::max<uint32_t>(1, desc.SampleDesc.Count),
-        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0,
-        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) != 0);
-    // A buffer both sides touch gets the CPU's copy of its bytes here, so the
-    // copy exists for exactly as long as the resource does.
-    AttachBufferShadow(proxy, obj->pc_device, hp.Type, desc);
+    XboxD3D12ResourceProxy* proxy =
+        BuildResourceProxy(obj, pc_res, desc, orig_fmt, hp.Type, pc_state, promoted_typeless,
+                           static_cast<uint32_t>(orig_flags));
     *out = proxy;
     return 0;
 #else
@@ -8772,30 +9350,102 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
 #endif
 }
 
-// ID3D12Device::CreatePlacedResource. `pHeap` is a heap proxy from
-// CreateHeap; the resource gets host memory of its own with the heap's
-// properties (see XboxD3D12HeapProxy), so `heapOffset` only matters to the
-// title's own bookkeeping.
+// ID3D12Device::CreatePlacedResource. `pHeap` is a heap proxy from CreateHeap,
+// and the resource is placed in the host heap at the offset the title names, so
+// two resources placed at one offset really do share their bytes - which is what
+// the console's transient resources are built on and what saves the memory.
+//
+// A placement the host refuses (a description the host heap cannot hold, an
+// offset past the heap, an alignment the adapter does not accept) falls back to
+// a committed resource of the title's own, so a title's mistake costs a fallback
+// and not a lost resource. Both paths build the same guest proxy.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
     void* self, uintptr_t pHeap, uintptr_t heapOffset, uintptr_t pDesc,
     uintptr_t initialState, uintptr_t pClearVal, uintptr_t riid, uintptr_t ppvRes) {
 #if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto* heap = reinterpret_cast<XboxD3D12HeapProxy*>(pHeap);
     auto** out = reinterpret_cast<void**>(ppvRes);
     if (out) *out = nullptr;
-    if (!heap || heap->lpVtbl != kXboxHeapProxyVtbl.data() || !pDesc || !out) {
+    if (!obj || !obj->pc_device || !heap || heap->lpVtbl != kXboxHeapProxyVtbl.data() || !pDesc ||
+        !out) {
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    const D3D12_RESOURCE_DESC title_desc = *reinterpret_cast<const D3D12_RESOURCE_DESC*>(pDesc);
+    const uint32_t title_flags = static_cast<uint32_t>(title_desc.Flags);
+    const DXGI_FORMAT title_format = title_desc.Format;
+    D3D12_RESOURCE_STATES state = static_cast<D3D12_RESOURCE_STATES>(static_cast<uint32_t>(initialState));
+    D3D12_RESOURCE_DESC desc = SanitizePlacedResourceDesc(
+        title_desc, heap->desc.Properties.Type, &state);
+    const D3D12_CLEAR_VALUE* clear_value = reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal);
+
+    // The host's own alignment and footprint for this description: the plan below
+    // is held to what the adapter says a placement of it costs, not to a constant.
+    const D3D12_RESOURCE_ALLOCATION_INFO info =
+        obj->pc_device->GetResourceAllocationInfo(0, 1, &desc);
+    const uint64_t alignment = info.Alignment != 0 ? info.Alignment : 65536ull;
+    const uint64_t placement_bytes = info.SizeInBytes != 0 ? info.SizeInBytes : desc.Width;
+
+    bool record_placement = false;
+    bool aliased = false;
+    uint64_t aliased_bytes = 0;
+    if (heap->pc_heap && placement_bytes != 0) {
+        blackwall::gpu::HeapPlacementPlan plan;
+        {
+            std::lock_guard<std::mutex> lock(heap->placements_mutex);
+            plan = blackwall::gpu::PlanHeapPlacement(heap->desc.SizeInBytes, alignment, heapOffset,
+                                                     placement_bytes, heap->placements);
+        }
+        if (plan.outcome == blackwall::gpu::HeapPlacementOutcome::Placed ||
+            plan.outcome == blackwall::gpu::HeapPlacementOutcome::Aliased) {
+            ID3D12Resource* placed = nullptr;
+            const HRESULT placed_hr = obj->pc_device->CreatePlacedResource(
+                heap->pc_heap, heapOffset, &desc, state, clear_value, IID_PPV_ARGS(&placed));
+            if (SUCCEEDED(placed_hr) && placed) {
+                XboxD3D12ResourceProxy* proxy = BuildResourceProxy(
+                    obj, placed, desc, title_format, heap->desc.Properties.Type, state, false,
+                    title_flags);
+                {
+                    std::lock_guard<std::mutex> lock(heap->placements_mutex);
+                    heap->placements.push_back(
+                        blackwall::gpu::HeapPlacement{heapOffset, placement_bytes});
+                }
+                record_placement = true;
+                aliased = plan.outcome == blackwall::gpu::HeapPlacementOutcome::Aliased;
+                aliased_bytes = plan.aliased_bytes;
+                g_placed_resource_count.fetch_add(1, std::memory_order_relaxed);
+                if (aliased) {
+                    g_aliased_placement_count.fetch_add(1, std::memory_order_relaxed);
+                    g_aliased_bytes.fetch_add(aliased_bytes, std::memory_order_relaxed);
+                }
+                if (TraceEnabled()) {
+                    std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePlacedResource(heap="
+                              << heap << ", offset=0x" << std::hex << heapOffset << ", bytes=0x"
+                              << placement_bytes << std::dec << ") -> S_OK ("
+                              << blackwall::gpu::HeapPlacementOutcomeName(plan.outcome)
+                              << ", aliased_bytes=" << aliased_bytes << ")\n";
+                }
+                *out = proxy;
+                return 0;
+            }
+        }
+    }
+
+    // The placement was not one the host could make. The title still gets its
+    // resource, on memory of its own, and the fallback is counted.
+    g_placed_fallback_count.fetch_add(1, std::memory_order_relaxed);
     // The category restrictions describe the heap, not a committed resource.
     const uint32_t category_flags = D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES |
                                     D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES;
     const uintptr_t heap_flags = static_cast<uint32_t>(heap->desc.Flags) & ~category_flags;
     const intptr_t hr = ProxyCreateCommittedResource(
-        self, reinterpret_cast<uintptr_t>(&heap->desc.Properties), heap_flags, pDesc, initialState, pClearVal, riid,
-        ppvRes);
+        self, reinterpret_cast<uintptr_t>(&heap->desc.Properties), heap_flags, pDesc, initialState,
+        pClearVal, riid, ppvRes);
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePlacedResource(heap=" << heap << ", offset=0x"
-                  << std::hex << heapOffset << ") -> 0x" << static_cast<uint32_t>(hr) << std::dec << "\n";
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePlacedResource(heap=" << heap
+                  << ", offset=0x" << std::hex << heapOffset << std::dec
+                  << ") -> committed fallback 0x" << std::hex << static_cast<uint32_t>(hr)
+                  << std::dec << " (recorded=" << (record_placement ? "yes" : "no") << ")\n";
     }
     return hr;
 #else
@@ -10518,13 +11168,20 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     // the same staging path a submission uses.
     std::vector<blackwall::gpu::DirtyRange> dirty;
     std::vector<blackwall::gpu::ShadowUploadRange> pending;
+    // F30: a readback is explicit and waited, so it stages its bytes through a
+    // buffer packed to exactly what it carries instead of the shadow's bounded
+    // per-submission staging.
+    std::vector<blackwall::gpu::ShadowStageCopy> staging_copies;
+    ID3D12Resource* staging_upload = nullptr;
     shadow->watch.TakeDirtyRanges(dirty);
-    const bool staged = !dirty.empty() &&
-                        blackwall::gpu::PlanShadowUpload(shadow->size, dirty,
-                                                         kShadowCoalesceBytes,
-                                                         kMaxShadowRangesPerSubmit, pending)
-                            .ok() &&
-                        !pending.empty() && StageShadowRanges(shadow, device, pending) != nullptr;
+    if (!dirty.empty() &&
+        blackwall::gpu::PlanShadowUpload(shadow->size, dirty, kShadowCoalesceBytes,
+                                         kMaxShadowRangesPerSubmit, pending)
+            .ok() &&
+        !pending.empty()) {
+        staging_upload = StageShadowPacked(shadow, device, pending, staging_copies);
+    }
+    const bool staged = staging_upload != nullptr;
 
     // F10: what comes back is what a shader may have written, and not the whole
     // resource. A buffer nothing was bound to where a shader may write holds no
@@ -10660,13 +11317,13 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     }
     uint64_t staged_bytes = 0;
     if (staged) {
-        for (const auto& range : pending) {
-            list->CopyBufferRegion(shadow->owner->pc_res, range.offset, shadow->upload,
-                                   range.offset, range.size);
-            staged_bytes += range.size;
+        for (const auto& copy : staging_copies) {
+            list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset, staging_upload,
+                                   copy.staging_offset, copy.range.size);
+            staged_bytes += copy.range.size;
         }
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        g_shadow_ranges.fetch_add(pending.size(), std::memory_order_relaxed);
+        g_shadow_ranges.fetch_add(staging_copies.size(), std::memory_order_relaxed);
     }
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     if (b.Transition.StateBefore != b.Transition.StateAfter) {
@@ -10693,6 +11350,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     ID3D12Fence* fence = shadow->readback_fence;
     ID3D12CommandQueue* queue = shadow->readback_queue;
     if (FAILED(list->Close())) {
+        if (staging_upload) staging_upload->Release();
         return -3;
     }
     shadow->readback_recorded = true;
@@ -10701,6 +11359,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     shadow->readback_value += 1;
     const UINT64 value = shadow->readback_value;
     if (FAILED(queue->Signal(fence, value))) {
+        if (staging_upload) staging_upload->Release();
         return -3;
     }
     // The staging bytes went out on this queue too, but its fence is not
@@ -10709,6 +11368,13 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     // still reading the same staging bytes. The wait below covers the staging
     // copy instead, because the copy is recorded ahead of the signal.
     fence->SetEventOnCompletion(value, nullptr);
+
+    // The copies above are the only readers of the packed staging buffer, and the
+    // wait just covered them.
+    if (staging_upload) {
+        staging_upload->Release();
+        staging_upload = nullptr;
+    }
 
     void* mapped = nullptr;
     const D3D12_RANGE read_range{0, static_cast<SIZE_T>(readback_end)};
@@ -10814,6 +11480,30 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
     out_stats->ElidedBytes = g_writeback_elided_bytes.load(std::memory_order_relaxed);
     out_stats->GpuDiffPasses = g_gpu_diff_passes.load(std::memory_order_relaxed);
     out_stats->GpuDiffBytes = g_gpu_diff_bytes.load(std::memory_order_relaxed);
+    return 0;
+}
+
+// F30: the host heaps, the placements in them and the shared page registry.
+int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats) {
+    if (!out_stats) {
+        return -1;
+    }
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->Heaps = g_heap_count.load(std::memory_order_relaxed);
+    out_stats->HostHeaps = g_host_heap_count.load(std::memory_order_relaxed);
+    out_stats->HostHeapBytes = g_host_heap_bytes.load(std::memory_order_relaxed);
+    out_stats->OpenedHeaps = g_opened_heap_count.load(std::memory_order_relaxed);
+    out_stats->RefusedHeaps = g_heap_refusals.load(std::memory_order_relaxed);
+    out_stats->PlacedResources = g_placed_resource_count.load(std::memory_order_relaxed);
+    out_stats->CommittedFallbacks = g_placed_fallback_count.load(std::memory_order_relaxed);
+    out_stats->AliasedPlacements = g_aliased_placement_count.load(std::memory_order_relaxed);
+    out_stats->AliasedBytes = g_aliased_bytes.load(std::memory_order_relaxed);
+    const blackwall::XMemPageRegistrySnapshot registry =
+        blackwall::SharedXMemPageRegistry().Snapshot();
+    out_stats->XMemRanges = registry.ranges;
+    out_stats->XMemHeaps = registry.heap_ranges;
+    out_stats->XMemBytes = registry.bytes;
+    out_stats->XMemPages = registry.pages;
     return 0;
 }
 

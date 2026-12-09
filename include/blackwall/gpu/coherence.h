@@ -176,6 +176,141 @@ Status PlanShadowReadBack(
     uint64_t size,
     ShadowUploadRange& out);
 
+// ---------------------------------------------------------------------------
+// Chunked staging for a shadow (stage F30)
+// ---------------------------------------------------------------------------
+//
+// A shadow used to hold one host upload buffer of the resource's whole size, so
+// a buffer larger than the runner's staging ceiling could not be shadowed at
+// all and a large one made the runner allocate a second copy of it in VRAM. The
+// staging buffer is now bounded: the bytes a submission carries are copied
+// through a buffer of at most `staging_bytes`, in pieces, so the size of a
+// shadowed buffer no longer decides how much staging the runner needs.
+
+// The staging a shadow's upload buffer is capped at: past this, a submission
+// stages its bytes in several passes, each through the same bounded buffer.
+inline constexpr uint64_t kShadowStagingChunkBytes = 4ull * 1024ull * 1024ull;
+
+// One copy a submission records: the range of the resource, where those bytes
+// sit in the staging buffer, and which staging pass carries them. Copies of one
+// pass may be staged together, because their staging extents do not overlap.
+struct ShadowStageCopy {
+    ShadowUploadRange range;
+    uint64_t staging_offset = 0;
+    uint32_t batch = 0;
+};
+
+// Splits `ranges` (already planned against the resource by PlanShadowUpload)
+// into the copies a bounded staging buffer can carry.
+//
+//  - every byte of every range is carried exactly once, in order, and no copy
+//    is larger than `staging_bytes`;
+//  - the staging extents of one batch do not overlap, so a pass can be staged
+//    with one Map and no later write can land on bytes a copy in the same pass
+//    still reads;
+//  - a range that does not fit in the rest of a batch starts the next one.
+//
+// A `staging_bytes` of zero, or no ranges at all, is refused rather than
+// answered with a plan that copies nothing.
+Status PlanChunkedShadowStaging(
+    uint64_t resource_size,
+    const std::vector<ShadowUploadRange>& ranges,
+    uint64_t staging_bytes,
+    std::vector<ShadowStageCopy>& out);
+
+// ---------------------------------------------------------------------------
+// Shadow residency under the device's own memory budget (stage F30)
+// ---------------------------------------------------------------------------
+//
+// A shadow is a second copy of a title's bytes, so the runner may only keep as
+// many as the device can spare. DXGI answers a budget per memory segment
+// (`IDXGIAdapter3::QueryVideoMemoryInfo`); the runner keeps shadows inside a
+// share of it and drops the least recently used one to make room, instead of
+// refusing every buffer past a fixed total.
+
+// The share of the budget shadows may occupy, in permille.
+inline constexpr uint32_t kShadowBudgetPermille = 500;
+
+// What one request for a shadow costs the pool.
+struct ShadowResidencyDecision {
+    // The shadow may be admitted, evicting `evict_bytes` of the oldest ones
+    // first. False when the request can never fit, so it is refused rather than
+    // paid for with the eviction of every other shadow.
+    bool admit = false;
+    uint64_t evict_bytes = 0;
+    // The bytes the pool may hold under the budget it was asked about.
+    uint64_t pool_limit = 0;
+};
+
+// Decides whether `request_bytes` may join a pool holding `used_bytes`.
+//
+//  - a budget of zero is a device that did not answer one: the pool falls back
+//    to `hard_ceiling_bytes`, and an unknown ceiling admits the request un-
+//    evicted (the hard per-buffer ceiling is applied by the caller);
+//  - a request larger than the pool's whole limit is refused, because evicting
+//    everything else would still not hold it;
+//  - otherwise the request is admitted, and the bytes that have to be evicted
+//    are the pool's overflow, which the caller pays by dropping its least
+//    recently used shadows.
+ShadowResidencyDecision DecideShadowResidency(
+    uint64_t budget_bytes,
+    uint64_t used_bytes,
+    uint64_t request_bytes,
+    uint64_t hard_ceiling_bytes);
+
+// ---------------------------------------------------------------------------
+// Placed resources inside one heap (stage F30)
+// ---------------------------------------------------------------------------
+//
+// The console lets two resources share heap bytes: a transient resource is
+// placed at an offset another resource has finished with, and the second one
+// costs no memory. The host's placed resources are the same mechanism, so the
+// runner places a resource at the offset the title names instead of giving it
+// a committed allocation of its own - and the plan below is what tells a
+// placement that aliases from one that would run past the heap or land
+// unaligned, before the host is asked.
+
+enum class HeapPlacementOutcome : uint32_t {
+    Placed = 0,    // the range is inside the heap and aliases nothing
+    Aliased,       // the range is inside the heap and shares bytes with a placement
+    OutOfRange,    // the range does not fit in the heap
+    Misaligned,    // the offset is not a multiple of the resource's alignment
+    Refused,       // the request cannot describe a placement at all
+};
+
+const char* HeapPlacementOutcomeName(HeapPlacementOutcome outcome) noexcept;
+
+// A range of a heap one placed resource occupies.
+struct HeapPlacement {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+
+struct HeapPlacementPlan {
+    HeapPlacementOutcome outcome = HeapPlacementOutcome::Refused;
+    // The bytes this placement shares with the placements already in the heap.
+    // A nonzero value is the transient aliasing the console's memory model is
+    // built on, and the bytes it names are the memory the placement saves.
+    uint64_t aliased_bytes = 0;
+};
+
+// Plans one placement of `size` bytes at `offset` in a heap of `heap_size`
+// bytes whose byte-placement alignment is `alignment`.
+//
+//  - a zero size, a zero heap or an alignment that is neither a power of two
+//    nor zero (zero meaning the host's own default alignment) is refused;
+//  - an offset that is not a multiple of the alignment is `Misaligned`;
+//  - a range that ends past the heap, or whose end wraps, is `OutOfRange`;
+//  - a range that overlaps an existing placement is `Aliased`, and the bytes it
+//    shares are summed over every placement it overlaps;
+//  - everything else is `Placed`.
+HeapPlacementPlan PlanHeapPlacement(
+    uint64_t heap_size,
+    uint64_t alignment,
+    uint64_t offset,
+    uint64_t size,
+    const std::vector<HeapPlacement>& existing);
+
 // The kind of a console descriptor.
 enum class ConsoleDescriptorKind : uint32_t {
     kSampler = 0,
