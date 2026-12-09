@@ -530,6 +530,90 @@ std::string ToLowerAscii(std::string value) {
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// #152: the stream's own bitstream framing. A frame packet whose kind word marks
+// it as a skip is the encoder saying "this frame is the previous one": the
+// picture stays and nothing is reported as a read error, while a packet that
+// claims a picture but cannot be read still is.
+// ---------------------------------------------------------------------------
+
+// A container of three frames: a real bitstream frame, a skip packet, then the
+// same bitstream frame again.
+std::vector<uint8_t> BuildSkipPacketStream() {
+    std::vector<std::vector<uint8_t>> frames;
+
+    FrameSpec spec;
+    spec.y.levels = 1;
+    spec.y.present = true;
+    spec.y.base = {2, 2, 8, &MakeLuma};
+    spec.y.details = {{{2, 2, 8, &MakeDetail}, {2, 2, 8, &MakeDetail}, {2, 2, 8, &MakeDetail}}};
+    spec.cb.levels = 0;
+    spec.cb.present = true;
+    spec.cb.base = {2, 2, 8, &MakeCb};
+    spec.cr.levels = 0;
+    spec.cr.present = true;
+    spec.cr.base = {2, 2, 8, &MakeCr};
+    g_ctx.flip = false;
+    g_ctx.chroma_scale = 10;
+    g_ctx.detail_scale = 8;
+    const std::vector<uint8_t> picture = BuildBitstreamFrame(spec);
+
+    // A skip packet: its kind word's low three bits are zero.
+    std::vector<uint8_t> skip(12, 0);
+    skip[0] = 0u;
+    skip[1] = 0u;
+    skip[2] = 0u;
+    skip[3] = 0u;
+
+    frames.push_back(picture);
+    frames.push_back(skip);
+    frames.push_back(picture);
+
+    ContainerSpec container;
+    container.width = 32;
+    container.height = 32;
+    container.fps = 30;
+    container.fps_div = 1;
+    container.audio_tracks = 0;
+    container.frames = std::move(frames);
+    return BuildContainer(container);
+}
+
+int TestRetailSkipPackets(const std::filesystem::path& dir) {
+    const std::filesystem::path path = dir / "bink2_skip_packets.bk2";
+    WriteFile(path, BuildSkipPacketStream());
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(bnk->Frames, 3u);
+
+    // Frame 1 is a picture.
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    SX_CHECK_EQ(bnk->ReadError, 0u);
+    std::vector<uint8_t> first(32u * 32u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, first.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+
+    // Frame 2 is a skip: the picture on screen stays, and it is not an error.
+    BinkNextFrame(bnk);
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    SX_CHECK_EQ(bnk->ReadError, 0u);
+    SX_CHECK_EQ(std::string(BinkGetError()), std::string());
+    SX_CHECK_EQ(BinkShouldSkip(bnk), 1);
+    std::vector<uint8_t> skipped(32u * 32u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, skipped.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+    // The skip packet kept the frame that was already decoded.
+    for (size_t i = 0; i < first.size(); ++i) SX_CHECK_EQ(first[i], skipped[i]);
+
+    // Frame 3 is a picture again, and the stream is still readable after a skip.
+    BinkNextFrame(bnk);
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    SX_CHECK_EQ(bnk->ReadError, 0u);
+    std::vector<uint8_t> third(32u * 32u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, third.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+    BinkClose(bnk);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -540,6 +624,7 @@ int main() {
 
     // 1. Container metadata, bitstream decode and spatial variation.
     WriteFile(stream_path, BuildTwoFrameStream(false));
+    if (TestRetailSkipPackets(dir) != 0) return 1;
     {
         BINK* bnk = BinkOpen(stream_path.string().c_str(), 0);
         SX_CHECK(bnk != nullptr);

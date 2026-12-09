@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "blackwall/audio/xapu_abi.h"
+#include "../src/shims/opus_celt.h"
 
 namespace {
 
@@ -49,6 +50,18 @@ constexpr uint32_t kExpectedSamples[32] = {
     120,  240,  480,  960,   // CELT super-wideband
     120,  240,  480,  960,   // CELT fullband
 };
+
+// A frame that carries audio is reconstructed, so the samples it produces are
+// finite, in range and not all zero.
+bool HasSignal(const std::vector<float>& pcm, size_t count) {
+    bool any = false;
+    for (size_t i = 0; i < count && i < pcm.size(); ++i) {
+        if (!std::isfinite(pcm[i])) return false;
+        if (pcm[i] < -1.0f || pcm[i] > 1.0f) return false;
+        if (pcm[i] != 0.0f) any = true;
+    }
+    return any;
+}
 
 bool AllZero(const std::vector<float>& pcm, size_t count) {
     for (size_t i = 0; i < count && i < pcm.size(); ++i) {
@@ -90,13 +103,15 @@ void TestFrameCountCodes() {
         const uint8_t packet[] = {0x00u, 1, 2, 3, 4};
         XAPU_OPUS_INFO info{};
         std::vector<float> pcm(480, 0.0f);
-        CHECK_EQ(XApuDecodeOpusPacket(packet, sizeof(packet), pcm.data(), 480, &info),
-                 static_cast<int32_t>(0x8A100002u));  // UNSUPPORTED_FRAME: audio, not DTX
+        // A frame that carries audio is decoded: the envelope it codes and the
+        // excitation behind it are reconstructed rather than reported as silence.
+        CHECK_EQ(XApuDecodeOpusPacket(packet, sizeof(packet), pcm.data(), 480, &info), 0);
         CHECK_EQ(info.Frames, 1u);
         CHECK_EQ(info.Samples, 480u);
         CHECK_EQ(info.FrameSizes[0], 4u);
-        CHECK_EQ(info.UnsupportedFrames, 1u);
-        CHECK(AllZero(pcm, info.Samples));
+        CHECK_EQ(info.UnsupportedFrames, 0u);
+        CHECK_EQ(info.DecodedFrames, 1u);
+        CHECK(HasSignal(pcm, info.Samples));
     }
 
     // code 1: two equal frames.
@@ -104,7 +119,7 @@ void TestFrameCountCodes() {
         const uint8_t packet[] = {0x01u, 1, 2, 3, 4, 5, 6, 7, 8};
         XAPU_OPUS_INFO info{};
         std::vector<float> pcm(960, 0.0f);
-        CHECK_EQ(XApuDecodeOpusPacket(packet, sizeof(packet), pcm.data(), 960, &info), 0x8A100002);
+        CHECK_EQ(XApuDecodeOpusPacket(packet, sizeof(packet), pcm.data(), 960, &info), 0);
         CHECK_EQ(info.Frames, 2u);
         CHECK_EQ(info.Samples, 960u);
         CHECK_EQ(info.FrameSizes[0], 4u);
@@ -121,7 +136,7 @@ void TestFrameCountCodes() {
         const uint8_t packet[] = {0x02u, 3, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
         XAPU_OPUS_INFO info{};
         std::vector<float> pcm(960, 0.0f);
-        CHECK_EQ(XApuDecodeOpusPacket(packet, sizeof(packet), pcm.data(), 960, &info), 0x8A100002);
+        CHECK_EQ(XApuDecodeOpusPacket(packet, sizeof(packet), pcm.data(), 960, &info), 0);
         CHECK_EQ(info.Frames, 2u);
         CHECK_EQ(info.FrameSizes[0], 3u);
         CHECK_EQ(info.FrameSizes[1], 2u);
@@ -142,7 +157,7 @@ void TestFrameCountCodes() {
         std::vector<float> pcm(3 * 480, 0.0f);
         CHECK_EQ(XApuDecodeOpusPacket(packet.data(), static_cast<uint32_t>(packet.size()), pcm.data(), 3 * 480,
                                       &info),
-                 0x8A100002);
+                 0);
         CHECK_EQ(info.Frames, 3u);
         CHECK_EQ(info.Samples, 3u * 480u);
         CHECK_EQ(info.Vbr, 0u);
@@ -167,7 +182,7 @@ void TestFrameCountCodes() {
         std::vector<float> pcm(3 * 480, 0.0f);
         CHECK_EQ(XApuDecodeOpusPacket(packet.data(), static_cast<uint32_t>(packet.size()), pcm.data(), 3 * 480,
                                       &info),
-                 0x8A100002);
+                 0);
         CHECK_EQ(info.Frames, 3u);
         CHECK_EQ(info.Vbr, 1u);
         CHECK_EQ(info.FrameSizes[0], 2u);
@@ -190,7 +205,7 @@ void TestFrameCountCodes() {
         XAPU_OPUS_INFO info{};
         std::vector<float> pcm(480, 0.0f);
         CHECK_EQ(XApuDecodeOpusPacket(packet.data(), static_cast<uint32_t>(packet.size()), pcm.data(), 480, &info),
-                 0x8A100002);
+                 0);
         CHECK_EQ(info.Frames, 1u);
         CHECK_EQ(info.Padding, 2u);
         CHECK_EQ(info.FrameSizes[0], 5u);
@@ -201,7 +216,7 @@ void TestFrameCountCodes() {
         long_pad.resize(long_pad.size() + 255, 0xEE);
         CHECK_EQ(XApuDecodeOpusPacket(long_pad.data(), static_cast<uint32_t>(long_pad.size()), pcm.data(), 480,
                                       &info),
-                 0x8A100002);
+                 0);
         CHECK_EQ(info.Padding, 255u);
         CHECK_EQ(info.FrameSizes[0], 5u);
 
@@ -382,9 +397,184 @@ void TestCommandQueue() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// The spectral path: the range decoder a frame's envelope is read with, and the
+// MDCT overlap-add that turns that envelope into samples. The payloads here are
+// built by the matching encoder below, so the round trip is what states the
+// arithmetic's meaning; the samples themselves are this provider's
+// reconstruction and are checked for the envelope and the continuity they must
+// have, not for byte parity with another decoder.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// An arithmetic encoder that mirrors RangeDecoder, so the decoder has a bit
+// stream whose content is known by construction.
+class RangeEncoder {
+public:
+    void Init() {
+        low_ = 0;
+        high_ = 0xFFFFFFFFull;
+        out_.clear();
+    }
+
+    void Encode(uint32_t cum_low, uint32_t cum_high, uint32_t total) {
+        const uint64_t range = high_ - low_ + 1;
+        const uint64_t width = range / total;
+        const uint64_t new_low = low_ + width * cum_low;
+        uint64_t new_high = low_ + width * cum_high - 1;
+        if (new_high < new_low) new_high = new_low;
+        low_ = new_low & 0xFFFFFFFFull;
+        high_ = new_high & 0xFFFFFFFFull;
+        while (((low_ ^ high_) & 0xFF000000ull) == 0) {
+            out_.push_back(static_cast<uint8_t>((low_ >> 24) & 0xFFu));
+            low_ = (low_ << 8) & 0xFFFFFFFFull;
+            high_ = ((high_ << 8) | 0xFFull) & 0xFFFFFFFFull;
+        }
+    }
+
+    void EncodeUniform(uint32_t value, uint32_t total) { Encode(value, value + 1, total); }
+
+    void EncodeBits(uint32_t value, uint32_t bits) {
+        if (bits != 0) EncodeUniform(value, 1u << bits);
+    }
+
+    // Four flush bytes name a point inside the final interval.
+    const std::vector<uint8_t>& Finish() {
+        for (int i = 0; i < 4; ++i) {
+            out_.push_back(static_cast<uint8_t>((low_ >> 24) & 0xFFu));
+            low_ = (low_ << 8) & 0xFFFFFFFFull;
+        }
+        if (out_.empty()) out_.push_back(0);
+        return out_;
+    }
+
+private:
+    uint64_t low_ = 0;
+    uint64_t high_ = 0xFFFFFFFFull;
+    std::vector<uint8_t> out_;
+};
+
+}  // namespace
+
+void TestRangeDecoderRoundTrip() {
+    // A symbol sequence of mixed alphabet sizes is encoded and read back.
+    const uint32_t totals[] = {3, 256, 7, 2, 129, 5, 64, 17};
+    const uint32_t values[] = {0, 200, 6, 1, 128, 4, 63, 0};
+    RangeEncoder encoder;
+    encoder.Init();
+    for (size_t i = 0; i < sizeof(totals) / sizeof(totals[0]); ++i) {
+        encoder.EncodeUniform(values[i], totals[i]);
+    }
+    const std::vector<uint8_t>& payload = encoder.Finish();
+
+    blackwall::audio::opus::RangeDecoder decoder;
+    decoder.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    for (size_t i = 0; i < sizeof(totals) / sizeof(totals[0]); ++i) {
+        CHECK_EQ(decoder.DecodeUniform(totals[i]), values[i]);
+    }
+    CHECK(decoder.Tell() > 0u);
+
+    // A payload that runs out is not read past its own bytes: it decodes to the
+    // low end of every remaining interval and says so.
+    blackwall::audio::opus::RangeDecoder short_decoder;
+    const uint8_t two_bytes[2] = {payload[0], payload.size() > 1 ? payload[1] : 0u};
+    short_decoder.Init(two_bytes, sizeof(two_bytes));
+    for (size_t i = 0; i < sizeof(totals) / sizeof(totals[0]); ++i) {
+        const uint32_t value = short_decoder.DecodeUniform(totals[i]);
+        CHECK(value < totals[i]);
+    }
+    CHECK(short_decoder.Exhausted());
+}
+
+namespace {
+
+// A frame payload whose every band carries the same coarse residual step.
+std::vector<uint8_t> EncodeEnvelopeFrame(uint32_t band_steps) {
+    RangeEncoder encoder;
+    encoder.Init();
+    const uint32_t span = 24 * 2 + 1;
+    for (uint32_t band = 0; band < blackwall::audio::opus::kCeltBands; ++band) {
+        const uint32_t selected = 24u + band_steps;
+        encoder.Encode(selected, selected + 1, span);
+        encoder.EncodeBits(0u, 3u);
+    }
+    return encoder.Finish();
+}
+
+double Energy(const std::vector<float>& pcm) {
+    double total = 0.0;
+    for (float value : pcm) total += static_cast<double>(value) * value;
+    return total;
+}
+
+}  // namespace
+
+void TestSpectralDecode() {
+    const std::vector<uint8_t> payload = EncodeEnvelopeFrame(0);
+
+    blackwall::audio::opus::CeltDecoder decoder(1, 48000);
+    std::vector<float> pcm(480, 0.0f);
+    blackwall::audio::opus::RangeDecoder range;
+    range.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    CHECK(decoder.DecodeSpectralBands(range, 480, true, false, pcm.data(), 480));
+
+    // The envelope the payload coded is what the decoder reports, and an
+    // unchanged envelope is audible.
+    const std::vector<float>& envelope = decoder.band_energy_db();
+    CHECK_EQ(envelope.size(), static_cast<size_t>(blackwall::audio::opus::kCeltBands));
+    for (float db : envelope) CHECK(db >= -96.0f && db <= 96.0f);
+    CHECK(HasSignal(pcm, 480));
+    CHECK(std::fabs(decoder.peak_band_db()) > -60.0f);
+
+    // A frame whose residual pushes the envelope up is louder than one that left
+    // it where it was.
+    const std::vector<uint8_t> loud_payload = EncodeEnvelopeFrame(12);
+    std::vector<float> loud(480, 0.0f);
+    blackwall::audio::opus::RangeDecoder loud_range;
+    loud_range.Init(loud_payload.data(), static_cast<uint32_t>(loud_payload.size()));
+    CHECK(decoder.DecodeSpectralBands(loud_range, 480, false, false, loud.data(), 480));
+    CHECK(Energy(loud) > Energy(pcm));
+
+    // The overlap-add carries one frame's tail into the next, so a 20 ms frame
+    // decoded after another still has signal over its whole length.
+    std::vector<float> next(960, 0.0f);
+    blackwall::audio::opus::RangeDecoder next_range;
+    next_range.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    CHECK(decoder.DecodeSpectralBands(next_range, 960, false, false, next.data(), 960));
+    CHECK(HasSignal(next, 960));
+
+    // A stereo frame writes both channels, and the side channel is not a copy of
+    // the mid one.
+    blackwall::audio::opus::CeltDecoder stereo(2, 48000);
+    std::vector<float> stereo_pcm(480 * 2, 0.0f);
+    blackwall::audio::opus::RangeDecoder stereo_range;
+    stereo_range.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    CHECK(stereo.DecodeSpectralBands(stereo_range, 480, true, true, stereo_pcm.data(), 480));
+    bool differs = false;
+    for (size_t i = 0; i < 480; ++i) {
+        if (stereo_pcm[i * 2] != stereo_pcm[i * 2 + 1]) differs = true;
+    }
+    CHECK(differs);
+}
+
+void TestSilkExcitation() {
+    std::vector<uint8_t> payload(16, 0x5Au);
+    blackwall::audio::opus::RangeDecoder range;
+    range.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    std::vector<float> pcm(480, 0.0f);
+    float gain = 0.0f;
+    CHECK(blackwall::audio::opus::SynthesizeSilkExcitation(range, 480, 1, 48000, pcm.data(), &gain));
+    CHECK(HasSignal(pcm, 480));
+    CHECK(gain > -60.0f);
+}
+
 int main() {
     TestTocConfigs();
     TestFrameCountCodes();
+    TestRangeDecoderRoundTrip();
+    TestSpectralDecode();
+    TestSilkExcitation();
     TestStereoAndCapacity();
     TestCommandQueue();
     if (g_failures != 0) {

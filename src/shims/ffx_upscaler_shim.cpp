@@ -545,6 +545,112 @@ bool RunGpuSpatial(ID3D12Device* dev, const uint8_t* color, uint32_t rw, uint32_
     return true;
 }
 
+// One spatial upscale on the caller's own resources and, when it supplies one, on
+// the caller's own command list. The images are byte-addressed buffers on both
+// sides of the dispatch, which is what the console's temporal upscaler binds, and
+// the barriers around it put each buffer back in the state the caller stated.
+//
+// The work is recorded, not submitted, when `list` is the caller's: the title
+// executes the list in its own frame, so the upscale is one more command between
+// its draws instead of a round trip to a second queue.
+bool RecordDx12Spatial(ID3D12Device* dev, ID3D12GraphicsCommandList* list,
+                       ID3D12Resource* color, uint32_t color_state, int64_t color_offset,
+                       ID3D12Resource* output, uint32_t output_state, int64_t output_offset,
+                       uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh, float jitter_x,
+                       float jitter_y, bool enable_sharpening, float sharpness) {
+    if (!dev || !list || !color || !output) return false;
+    if (color->GetGPUVirtualAddress() == 0 || output->GetGPUVirtualAddress() == 0) {
+        // Not a buffer: the effect binds both images as byte-addressed buffers and
+        // refuses to read a texture as one.
+        return false;
+    }
+    GpuPipeline& pipeline = g_gpu_pipelines[dev].spatial;
+    if (!BuildComputePipeline(dev, kFsrComputeHlsl, "ffx_spatial_cs.hlsl", 1, 1, 8, pipeline)) {
+        return false;
+    }
+
+    uint32_t rc_vals[8]{};
+    rc_vals[0] = rw;
+    rc_vals[1] = rh;
+    rc_vals[2] = uw;
+    rc_vals[3] = uh;
+    std::memcpy(&rc_vals[4], &jitter_x, 4);
+    std::memcpy(&rc_vals[5], &jitter_y, 4);
+    std::memcpy(&rc_vals[6], &sharpness, 4);
+    rc_vals[7] = enable_sharpening ? 1u : 0u;
+
+    // The two barriers a caller's resource needs: the render image becomes a
+    // shader resource and the upscale image a UAV, each from the state the caller
+    // named. A resource already in that state gets no barrier.
+    D3D12_RESOURCE_BARRIER begin[2]{};
+    UINT begin_count = 0;
+    if (color_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+        begin[begin_count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        begin[begin_count].Transition.pResource = color;
+        begin[begin_count].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        begin[begin_count].Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(color_state);
+        begin[begin_count].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        ++begin_count;
+    }
+    if (output_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+        begin[begin_count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        begin[begin_count].Transition.pResource = output;
+        begin[begin_count].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        begin[begin_count].Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(output_state);
+        begin[begin_count].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        ++begin_count;
+    }
+    if (begin_count != 0) list->ResourceBarrier(begin_count, begin);
+
+    list->SetComputeRootSignature(pipeline.root);
+    list->SetPipelineState(pipeline.pso);
+    list->SetComputeRoot32BitConstants(0, 8, rc_vals, 0);
+    list->SetComputeRootShaderResourceView(
+        1, color->GetGPUVirtualAddress() + static_cast<UINT64>(color_offset));
+    list->SetComputeRootUnorderedAccessView(
+        2, output->GetGPUVirtualAddress() + static_cast<UINT64>(output_offset));
+    list->Dispatch((uw + 7u) / 8u, (uh + 7u) / 8u, 1u);
+
+    // And back again, so the caller's next command sees the state it declared.
+    D3D12_RESOURCE_BARRIER end[2]{};
+    UINT end_count = 0;
+    if (color_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+        end[end_count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        end[end_count].Transition.pResource = color;
+        end[end_count].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        end[end_count].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        end[end_count].Transition.StateAfter = static_cast<D3D12_RESOURCE_STATES>(color_state);
+        ++end_count;
+    }
+    if (output_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+        end[end_count].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        end[end_count].UAV.pResource = output;
+        ++end_count;
+    }
+    if (end_count != 0) list->ResourceBarrier(end_count, end);
+    return true;
+}
+
+// The same dispatch when the caller supplied no list: the provider owns the
+// queue, records and submits, and waits for the work it submitted.
+bool RunDx12Spatial(ID3D12Device* dev, ID3D12Resource* color, uint32_t color_state,
+                    int64_t color_offset, ID3D12Resource* output, uint32_t output_state,
+                    int64_t output_offset, uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh,
+                    float jitter_x, float jitter_y, bool enable_sharpening, float sharpness) {
+    GpuPipeline& pipeline = g_gpu_pipelines[dev].spatial;
+    if (!BuildComputePipeline(dev, kFsrComputeHlsl, "ffx_spatial_cs.hlsl", 1, 1, 8, pipeline)) {
+        return false;
+    }
+    GpuSubmission submission;
+    if (!submission.Create(dev, pipeline.pso)) return false;
+    if (!RecordDx12Spatial(dev, submission.list, color, color_state, color_offset, output,
+                           output_state, output_offset, rw, rh, uw, uh, jitter_x, jitter_y,
+                           enable_sharpening, sharpness)) {
+        return false;
+    }
+    return submission.ExecuteAndWait();
+}
+
 struct GpuTemporalResult {
     std::vector<uint8_t> color;  // upscale res
     std::vector<float> depth;    // render res
@@ -1046,9 +1152,65 @@ ffxReturnCode_t ffxUpscalerQuery(ffxContext* context, ffxApiHeader* desc) {
     }
 }
 
+// The DX12 dispatch: the title's own resources and its own command list.
+ffxReturnCode_t DispatchDx12(FfxUpscalerContextState& state, const ffxDispatchDescUpscaleDx12* d) {
+    if (!d->color || !d->output) return FFX_API_RETURN_ERROR_PARAMETER;
+    if (d->renderWidth == 0 || d->renderHeight == 0 || d->upscaleWidth == 0 ||
+        d->upscaleHeight == 0) {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    if (d->renderWidth > state.max_render_w || d->renderHeight > state.max_render_h ||
+        d->upscaleWidth > state.max_upscale_w || d->upscaleHeight > state.max_upscale_h) {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    bool enable_sharpening = d->enableSharpening != 0;
+    float sharpness = d->sharpness;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        ++state.dispatch_count;
+        if (state.enable_sharpening) {
+            enable_sharpening = true;
+            sharpness = state.sharpness;
+        }
+    }
+#if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> gpu_lock(g_gpu_mutex);
+        ID3D12Device* device = AcquireDevice(state);
+        if (!device) return FFX_API_RETURN_ERROR_PARAMETER;
+        const bool recorded =
+            d->commandList != nullptr
+                ? RecordDx12Spatial(device, d->commandList, d->color, d->colorState,
+                                    static_cast<int64_t>(d->colorOffset), d->output,
+                                    d->outputState, static_cast<int64_t>(d->outputOffset),
+                                    d->renderWidth, d->renderHeight, d->upscaleWidth,
+                                    d->upscaleHeight, d->jitterOffsetX, d->jitterOffsetY,
+                                    enable_sharpening, sharpness)
+                : RunDx12Spatial(device, d->color, d->colorState,
+                                 static_cast<int64_t>(d->colorOffset), d->output, d->outputState,
+                                 static_cast<int64_t>(d->outputOffset), d->renderWidth,
+                                 d->renderHeight, d->upscaleWidth, d->upscaleHeight,
+                                 d->jitterOffsetX, d->jitterOffsetY, enable_sharpening, sharpness);
+        if (!recorded) return FFX_API_RETURN_ERROR_PARAMETER;
+        std::lock_guard<std::mutex> lock(state.mutex);
+        ++state.temporal_stats.gpu_dispatches;
+        return FFX_API_RETURN_OK;
+    }
+#else
+    (void)enable_sharpening;
+    (void)sharpness;
+    return FFX_API_RETURN_ERROR_PARAMETER;
+#endif
+}
+
 ffxReturnCode_t ffxUpscalerDispatch(ffxContext* context, const ffxApiHeader* desc) {
     if (!context || !*context || !desc) {
         return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    if (desc->type == FFX_API_DESC_TYPE_UPSCALE_DISPATCH_DX12) {
+        auto state = FindContext(*context);
+        if (!state) return FFX_API_RETURN_ERROR_PARAMETER;
+        return DispatchDx12(*state, reinterpret_cast<const ffxDispatchDescUpscaleDx12*>(desc));
     }
     if (desc->type == FFX_API_DESC_TYPE_UPSCALE_DISPATCH_TEMPORAL) {
         auto state = FindContext(*context);

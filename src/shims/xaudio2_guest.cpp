@@ -10,9 +10,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "xma2_decoder.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -22,8 +25,14 @@ namespace {
 constexpr int32_t kOk = 0;
 constexpr int32_t kInvalidArg = static_cast<int32_t>(0x80070057u);
 constexpr int32_t kNoInterface = static_cast<int32_t>(0x80004002u);
-constexpr int32_t kNotImpl = static_cast<int32_t>(0x80004001u);
 constexpr int32_t kPointer = static_cast<int32_t>(0x80004003u);
+constexpr int32_t kInvalidCall = static_cast<int32_t>(0x88960001u);  // XAUDIO2_E_INVALID_CALL
+
+// Process-wide XMA2 decode counters, so a run (and a test) can tell a decoded
+// stream from one that was refused before the host voice ever saw it.
+std::atomic<uint32_t> g_xma2_decoded{0};
+std::atomic<uint32_t> g_xma2_rejected{0};
+std::atomic<uint64_t> g_xma2_frames{0};
 
 bool TraceEnabled() {
     static const bool on = [] {
@@ -65,6 +74,33 @@ struct EffectChain {
     uint32_t effect_count;
     void* effect_descriptors;
 };
+// XAUDIO2_EFFECT_DESCRIPTOR: the title's effect object, its initial enable
+// state and the channel count it renders to.
+struct EffectDescriptor {
+    void* effect;
+    int32_t initial_state;
+    uint32_t output_channels;
+};
+// XAUDIO2_BUFFER: the flags, the payload, the play and loop window, the loop
+// count and the context the voice callback receives.
+struct SourceBufferDesc {
+    uint32_t flags;
+    uint32_t audio_bytes;
+    const void* audio_data;
+    uint32_t play_begin;
+    uint32_t play_length;
+    uint32_t loop_begin;
+    uint32_t loop_length;
+    uint32_t loop_count;
+    void* context;
+};
+// XAUDIO2_VOICE_DETAILS: what the title reads back about its own voice.
+struct VoiceDetailsDesc {
+    uint32_t creation_flags;
+    uint32_t active_flags;
+    uint32_t input_channels;
+    uint32_t input_sample_rate;
+};
 #pragma pack(pop)
 
 struct Guid {
@@ -76,6 +112,17 @@ bool SameGuid(const Guid& x, const Guid& y) { return std::memcmp(&x, &y, sizeof(
 const Guid kIidUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
 // IXAudio2 of XAudio2 2.9.
 const Guid kIidXAudio2 = {0x2B02E3CF, 0x2E0B, 0x4EC3, {0xBE, 0x45, 0x1B, 0x2A, 0x3F, 0xE7, 0x21, 0x0D}};
+
+// Format tags and limits of the voice paths this module drives itself.
+constexpr uint16_t kFormatXma2 = 0x0166;       // WAVE_FORMAT_XMA2
+constexpr uint16_t kFormatExtensible = 0xFFFE;  // WAVE_FORMAT_EXTENSIBLE
+// The chain slots a voice keeps. The console engine's own ceiling is 8.
+constexpr uint32_t kMaxEffectSlots = 8;
+// Decoded XMA2 PCM held for the host voice. A block is one packet stream's
+// worth of audio; the ring is bounded so a title that never lets its voice play
+// cannot make the runner grow without end.
+constexpr size_t kMaxDecodedBlocks = 256;
+constexpr size_t kMaxDecodedBytes = 8u * 1024u * 1024u;
 
 // ---- bridges: host -> title callback objects --------------------------------
 
@@ -124,12 +171,57 @@ enum class VoiceKind { kSource, kSubmix, kMastering };
 
 struct EngineProxy;
 
+// One slot of the effect chain the title installed on a voice. The effect
+// itself is the title's own object and is never handed to the host engine (the
+// host cannot call into a console XAPO); the slot keeps the state the title can
+// read back: whether it is enabled and the parameters it was last given.
+struct EffectSlot {
+    bool enabled = true;
+    std::vector<uint8_t> parameters;
+};
+
+// What an XMA2 source voice needs beyond the host voice it forwards to: the
+// stream layout, the PCM blocks the decoder produced that the host may still be
+// reading, and the counters a run reports.
+struct Xma2DecodeState {
+    uint16_t channels = 0;
+    uint32_t sample_rate = 48000;
+    std::vector<std::vector<float>> blocks;  // owned PCM, oldest first
+    size_t live_bytes = 0;
+    uint32_t decoded_blocks = 0;
+    uint32_t rejected_blocks = 0;
+    uint32_t decoded_frames = 0;
+
+    bool HasRoom(size_t bytes) const {
+        return blocks.size() < kMaxDecodedBlocks && live_bytes + bytes <= kMaxDecodedBytes;
+    }
+    void RetireOldest() {
+        if (blocks.empty()) return;
+        live_bytes -= blocks.front().size() * sizeof(float);
+        blocks.erase(blocks.begin());
+    }
+    void Clear() {
+        blocks.clear();
+        live_bytes = 0;
+    }
+};
+
 struct VoiceProxy {
     void* const* vtbl;
     void* host = nullptr;  // host IXAudio2Voice
     VoiceKind kind = VoiceKind::kSource;
     CallbackBridge* callback = nullptr;
     EngineProxy* engine = nullptr;
+    // Slot state of the title's effect chain, in the order the title passed it.
+    uint32_t effect_count = 0;
+    EffectSlot effects[kMaxEffectSlots];
+    // Set on a source voice whose format is XMA2: its packets are decoded here
+    // and the host voice is fed the PCM it can play.
+    std::unique_ptr<Xma2DecodeState> xma2;
+    // The console format the title asked for, so GetVoiceDetails answers it
+    // instead of the PCM format the host voice was created with.
+    uint16_t guest_channels = 0;
+    uint32_t guest_sample_rate = 0;
 };
 
 struct EngineProxy {
@@ -204,13 +296,93 @@ int32_t WINAPI VoiceSetOutputVoices(VoiceProxy* v, const VoiceSends* sends) {
     return VCall<int32_t, const VoiceSends*>(v->host, 1, &host_sends);
 }
 
+// Installs the title's effect chain on the voice. The effect objects are the
+// title's own; the host engine cannot call them, so what is translated is the
+// chain itself: the slot count, each slot's initial state and the parameters a
+// later SetEffectParameters stores. The host voice keeps no effects, which is
+// what stops it rejecting the chain, and EnableEffect / DisableEffect /
+// GetEffectState / SetEffectParameters / GetEffectParameters answer from this
+// state instead of falling through to an engine that has nothing on the slot.
 int32_t WINAPI VoiceSetEffectChain(VoiceProxy* v, const EffectChain* chain) {
-    if (chain && chain->effect_count != 0) {
-        // The effects are the title's own COM objects; not passed to the host yet.
-        XA2_TRACE(8, "voice SetEffectChain(%u effects) -> E_NOTIMPL", chain->effect_count);
-        return kNotImpl;
+    if (!chain) {
+        v->effect_count = 0;
+        return VCall<int32_t, const EffectChain*>(v->host, 2, nullptr);
     }
+    if (chain->effect_count > kMaxEffectSlots) {
+        XA2_TRACE(8, "voice %p SetEffectChain(%u effects) -> E_INVALIDARG (max %u)", static_cast<void*>(v),
+                  chain->effect_count, kMaxEffectSlots);
+        return kInvalidArg;
+    }
+    if (chain->effect_count != 0 && !chain->effect_descriptors) return kInvalidArg;
+    const auto* descs = static_cast<const EffectDescriptor*>(chain->effect_descriptors);
+    for (uint32_t i = 0; i < chain->effect_count; ++i) {
+        if (descs[i].effect == nullptr) return kInvalidArg;
+    }
+    for (uint32_t i = 0; i < kMaxEffectSlots; ++i) {
+        v->effects[i].enabled = i < chain->effect_count ? descs[i].initial_state != 0 : false;
+        if (i >= chain->effect_count) v->effects[i].parameters.clear();
+    }
+    v->effect_count = chain->effect_count;
+    XA2_TRACE(8, "voice %p SetEffectChain(%u effects): chain kept guest-side, host voice left effectless",
+              static_cast<void*>(v), chain->effect_count);
     return VCall<int32_t, const EffectChain*>(v->host, 2, nullptr);
+}
+
+int32_t WINAPI VoiceEnableEffect(VoiceProxy* v, uint32_t slot, uint32_t op_set) {
+    (void)op_set;
+    if (slot >= v->effect_count) return kInvalidArg;
+    v->effects[slot].enabled = true;
+    return kOk;
+}
+
+int32_t WINAPI VoiceDisableEffect(VoiceProxy* v, uint32_t slot, uint32_t op_set) {
+    (void)op_set;
+    if (slot >= v->effect_count) return kInvalidArg;
+    v->effects[slot].enabled = false;
+    return kOk;
+}
+
+void WINAPI VoiceGetEffectState(VoiceProxy* v, uint32_t slot, int32_t* enabled) {
+    if (!enabled) return;
+    if (slot >= v->effect_count) {
+        *enabled = 0;
+        return;
+    }
+    *enabled = v->effects[slot].enabled ? 1 : 0;
+}
+
+int32_t WINAPI VoiceSetEffectParameters(VoiceProxy* v, uint32_t slot, const void* params,
+                                        uint32_t bytes, uint32_t op_set) {
+    if (slot >= v->effect_count) return kInvalidArg;
+    if (bytes != 0 && !params) return kInvalidArg;
+    v->effects[slot].parameters.assign(static_cast<const uint8_t*>(params),
+                                       static_cast<const uint8_t*>(params) + bytes);
+    (void)op_set;
+    XA2_TRACE(8, "voice %p SetEffectParameters(slot=%u, %u bytes)", static_cast<void*>(v), slot, bytes);
+    return kOk;
+}
+
+int32_t WINAPI VoiceGetEffectParameters(VoiceProxy* v, uint32_t slot, void* params, uint32_t bytes) {
+    if (slot >= v->effect_count) return kInvalidArg;
+    if (bytes != 0 && !params) return kInvalidArg;
+    const std::vector<uint8_t>& stored = v->effects[slot].parameters;
+    const size_t copy = stored.size() < bytes ? stored.size() : bytes;
+    if (copy != 0) std::memcpy(params, stored.data(), copy);
+    if (copy < bytes) std::memset(static_cast<uint8_t*>(params) + copy, 0, bytes - copy);
+    return kOk;
+}
+
+// A source voice's own details: the stream layout the title asked for, over the
+// host voice's creation and activity flags.
+void WINAPI VoiceGetDetails(VoiceProxy* v, VoiceDetailsDesc* out) {
+    if (!out) return;
+    VoiceDetailsDesc host{};
+    VCall<void, void*>(v->host, 0, &host);
+    if (v->guest_channels != 0) {
+        host.input_channels = v->guest_channels;
+        host.input_sample_rate = v->guest_sample_rate;
+    }
+    *out = host;
 }
 
 int32_t WINAPI VoiceSetOutputFilterParameters(VoiceProxy* v, void* dest, const void* params, uint32_t op_set) {
@@ -243,6 +415,7 @@ void WINAPI VoiceGetOutputMatrix(VoiceProxy* v, void* dest, uint32_t src_channel
 void WINAPI VoiceDestroy(VoiceProxy* v) {
     XA2_TRACE(16, "voice %p DestroyVoice", static_cast<void*>(v));
     VCall<void>(v->host, 18);  // returns once no callback of this voice is running
+    if (v->xma2) v->xma2->Clear();  // the host voice is gone: no live block is read again
     {
         std::lock_guard<std::mutex> lock(v->engine->mu);
         auto& voices = v->engine->voices;
@@ -261,7 +434,14 @@ int32_t WINAPI SourceStart(VoiceProxy* v, uint32_t flags, uint32_t op_set) {
     return hr;
 }
 
+// Declared here because the source voice's vtable names this before its body.
+int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest);
+
 int32_t WINAPI SourceSubmitBuffer(VoiceProxy* v, const void* buffer, const void* buffer_wma) {
+    if (v->xma2) {
+        if (!buffer) return kInvalidArg;
+        return SubmitXma2Buffer(v, *static_cast<const SourceBufferDesc*>(buffer));
+    }
     const int32_t hr = VCall<int32_t, const void*, const void*>(v->host, 21, buffer, buffer_wma);
     if (buffer) {
         // XAUDIO2_BUFFER: Flags, AudioBytes, ..., LoopCount at +32.
@@ -271,6 +451,84 @@ int32_t WINAPI SourceSubmitBuffer(VoiceProxy* v, const void* buffer, const void*
         std::memcpy(&loops, static_cast<const uint8_t*>(buffer) + 32, 4);
         XA2_TRACE(8, "source voice %p SubmitSourceBuffer(flags=0x%x, bytes=%u, loops=%u, wma=%p) -> 0x%08x",
                   static_cast<void*>(v), flags, bytes, loops, buffer_wma, static_cast<uint32_t>(hr));
+    }
+    return hr;
+}
+
+// Decodes the XMA2 packet stream of one guest buffer and hands the PCM it
+// produced to the host voice. Returns a host XAUDIO2_BUFFER's worth of result:
+// XAUDIO2_E_INVALID_CALL when the stream cannot be decoded or the ring of
+// decoded blocks is full, so the title sees a rejected buffer rather than a
+// silent one.
+int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
+    Xma2DecodeState& state = *v->xma2;
+    if (guest.audio_data == nullptr ||
+        guest.audio_bytes < blackwall::xma2::kPacketBytes) {
+        ++state.rejected_blocks;
+        g_xma2_rejected.fetch_add(1, std::memory_order_relaxed);
+        XA2_TRACE(8, "xma2 voice %p rejected a buffer of %u bytes", static_cast<void*>(v),
+                  guest.audio_bytes);
+        return kInvalidCall;
+    }
+    std::vector<float> pcm;
+    uint32_t frames = 0;
+    if (!blackwall::xma2::DecodeXma2Packets(static_cast<const uint8_t*>(guest.audio_data), guest.audio_bytes,
+                                            state.channels, state.sample_rate, pcm, frames) ||
+        frames == 0 || pcm.empty()) {
+        ++state.rejected_blocks;
+        g_xma2_rejected.fetch_add(1, std::memory_order_relaxed);
+        XA2_TRACE(8, "xma2 voice %p could not decode %u bytes", static_cast<void*>(v), guest.audio_bytes);
+        return kInvalidCall;
+    }
+    // The host reads the block while the voice plays it, so it is kept until it
+    // has certainly been consumed (a flush or the voice's destruction).
+    while (!state.HasRoom(pcm.size() * sizeof(float)) && !state.blocks.empty()) state.RetireOldest();
+    if (!state.HasRoom(pcm.size() * sizeof(float))) {
+        ++state.rejected_blocks;
+        return kInvalidCall;
+    }
+    state.live_bytes += pcm.size() * sizeof(float);
+    state.decoded_frames += frames;
+    ++state.decoded_blocks;
+    g_xma2_decoded.fetch_add(1, std::memory_order_relaxed);
+    g_xma2_frames.fetch_add(frames, std::memory_order_relaxed);
+    state.blocks.push_back(std::move(pcm));
+
+    SourceBufferDesc host{};
+    host.flags = guest.flags;
+    host.audio_bytes = static_cast<uint32_t>(state.blocks.back().size() * sizeof(float));
+    host.audio_data = state.blocks.back().data();
+    host.loop_count = guest.loop_count;
+    host.context = guest.context;
+    // The play and loop windows are sample offsets into the stream the title
+    // gave; they are kept when they fit the decoded block.
+    if (guest.play_begin < frames) {
+        host.play_begin = guest.play_begin;
+        host.play_length = guest.play_length != 0 && guest.play_begin + guest.play_length <= frames
+                               ? guest.play_length
+                               : 0u;
+    }
+    if (guest.loop_count != 0 && guest.loop_begin < frames) {
+        host.loop_begin = guest.loop_begin;
+        host.loop_length = guest.loop_length != 0 && guest.loop_begin + guest.loop_length <= frames
+                               ? guest.loop_length
+                               : 0u;
+    }
+    const int32_t hr = VCall<int32_t, const void*, const void*>(v->host, 21, &host, nullptr);
+    XA2_TRACE(8, "xma2 voice %p decoded %u packet bytes -> %u frames, %u float samples queued -> 0x%08x "
+                 "(module totals: %u decoded, %u rejected, %llu frames)",
+              static_cast<void*>(v), guest.audio_bytes, frames, static_cast<uint32_t>(state.blocks.back().size()),
+              static_cast<uint32_t>(hr), g_xma2_decoded.load(std::memory_order_relaxed),
+              g_xma2_rejected.load(std::memory_order_relaxed),
+              static_cast<unsigned long long>(g_xma2_frames.load(std::memory_order_relaxed)));
+    return hr;
+}
+
+int32_t WINAPI SourceFlushBuffers(VoiceProxy* v) {
+    const int32_t hr = VCall<int32_t>(v->host, 22);
+    if (hr >= 0 && v->xma2) {
+        // The host no longer reads the flushed blocks, so the ring can go.
+        v->xma2->Clear();
     }
     return hr;
 }
@@ -290,14 +548,14 @@ void WINAPI SourceGetState(VoiceProxy* v, void* state, uint32_t flags) {
 
 #define XA2_FWD(slot, ...) reinterpret_cast<void*>(&VoiceForward<slot, __VA_ARGS__>)
 #define XA2_VOICE_COMMON                                                              \
-    XA2_FWD(0, void, void*),                        /* GetVoiceDetails */             \
+    reinterpret_cast<void*>(&VoiceGetDetails),                                        \
     reinterpret_cast<void*>(&VoiceSetOutputVoices),                                   \
     reinterpret_cast<void*>(&VoiceSetEffectChain),                                    \
-    XA2_FWD(3, int32_t, uint32_t, uint32_t),        /* EnableEffect */                \
-    XA2_FWD(4, int32_t, uint32_t, uint32_t),        /* DisableEffect */               \
-    XA2_FWD(5, void, uint32_t, int32_t*),           /* GetEffectState */              \
-    XA2_FWD(6, int32_t, uint32_t, const void*, uint32_t, uint32_t), /* SetEffectParameters */ \
-    XA2_FWD(7, int32_t, uint32_t, void*, uint32_t), /* GetEffectParameters */         \
+    reinterpret_cast<void*>(&VoiceEnableEffect),                                      \
+    reinterpret_cast<void*>(&VoiceDisableEffect),                                     \
+    reinterpret_cast<void*>(&VoiceGetEffectState),                                    \
+    reinterpret_cast<void*>(&VoiceSetEffectParameters),                               \
+    reinterpret_cast<void*>(&VoiceGetEffectParameters),                               \
     XA2_FWD(8, int32_t, const void*, uint32_t),     /* SetFilterParameters */         \
     XA2_FWD(9, void, void*),                        /* GetFilterParameters */         \
     reinterpret_cast<void*>(&VoiceSetOutputFilterParameters),                         \
@@ -315,7 +573,7 @@ void* const kSourceVoiceVtbl[29] = {
     reinterpret_cast<void*>(&SourceStart),
     XA2_FWD(20, int32_t, uint32_t, uint32_t),       // Stop
     reinterpret_cast<void*>(&SourceSubmitBuffer),
-    XA2_FWD(22, int32_t),                           // FlushSourceBuffers
+    reinterpret_cast<void*>(&SourceFlushBuffers),   // FlushSourceBuffers
     XA2_FWD(23, int32_t),                           // Discontinuity
     XA2_FWD(24, int32_t, uint32_t),                 // ExitLoop
     reinterpret_cast<void*>(&SourceGetState),
@@ -408,6 +666,43 @@ int32_t FinishVoice(EngineProxy* e, int32_t hr, void* host_voice, VoiceKind kind
     return hr;
 }
 
+// The 40-byte WAVEFORMATEXTENSIBLE a decoder-fed source voice is created with:
+// 32-bit IEEE float at the console stream's own channel count and rate, which is
+// what the XMA2 decoder produces.
+#pragma pack(push, 1)
+struct FloatVoiceFormat {
+    uint16_t tag;
+    uint16_t channels;
+    uint32_t sample_rate;
+    uint32_t avg_bytes_per_second;
+    uint16_t block_align;
+    uint16_t bits_per_sample;
+    uint16_t extra_size;
+    uint16_t valid_bits;
+    uint32_t channel_mask;
+    uint8_t sub_format[16];
+};
+#pragma pack(pop)
+
+// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.
+constexpr uint8_t kIeeeFloatSubFormat[16] = {0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                                             0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+
+FloatVoiceFormat MakeFloatFormat(uint16_t channels, uint32_t rate) {
+    FloatVoiceFormat f{};
+    f.tag = kFormatExtensible;
+    f.channels = channels;
+    f.sample_rate = rate;
+    f.bits_per_sample = 32;
+    f.block_align = static_cast<uint16_t>(channels * 4u);
+    f.avg_bytes_per_second = rate * f.block_align;
+    f.extra_size = 22;
+    f.valid_bits = 32;
+    f.channel_mask = channels == 2 ? 0x3u : 0x4u;
+    std::memcpy(f.sub_format, kIeeeFloatSubFormat, sizeof(f.sub_format));
+    return f;
+}
+
 int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* format, uint32_t flags,
                                        float max_frequency_ratio, void* guest_callback,
                                        const VoiceSends* sends, const EffectChain* chain) {
@@ -417,14 +712,6 @@ int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* f
     VoiceSends host_sends{};
     std::vector<SendDescriptor> storage;
     if (sends && !TranslateSends(sends, &host_sends, &storage)) return kInvalidArg;
-    if (chain && chain->effect_count != 0) {
-        XA2_TRACE(8, "IXAudio2::CreateSourceVoice: %u effects not passed to the host", chain->effect_count);
-    }
-    CallbackBridge* bridge = guest_callback ? new CallbackBridge{kVoiceCallbackVtbl, guest_callback} : nullptr;
-    void* host_voice = nullptr;
-    const int32_t hr = VCall<int32_t, void**, const void*, uint32_t, float, void*, const VoiceSends*, const void*>(
-        e->host, 5, &host_voice, format, flags, max_frequency_ratio, bridge, sends ? &host_sends : nullptr,
-        nullptr);
     // WAVEFORMATEX: tag, channels, samples per second, ..., bits per sample at +14.
     const auto* w = static_cast<const uint8_t*>(format);
     uint16_t tag, channels, bits;
@@ -433,11 +720,43 @@ int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* f
     std::memcpy(&channels, w + 2, 2);
     std::memcpy(&rate, w + 4, 4);
     std::memcpy(&bits, w + 14, 2);
+
+    // An XMA2 source voice is decoded here: the host engine has no XMA decoder,
+    // so it is handed 32-bit float PCM instead of a packet stream it would
+    // refuse. The voice keeps the console layout it was created with.
+    const bool is_xma2 = tag == kFormatXma2 && channels >= 1 && channels <= 8 && rate != 0;
+    FloatVoiceFormat pcm_format{};
+    if (is_xma2) {
+        pcm_format = MakeFloatFormat(channels, rate);
+    }
+    CallbackBridge* bridge = guest_callback ? new CallbackBridge{kVoiceCallbackVtbl, guest_callback} : nullptr;
+    void* host_voice = nullptr;
+    const int32_t hr = VCall<int32_t, void**, const void*, uint32_t, float, void*, const VoiceSends*, const void*>(
+        e->host, 5, &host_voice, is_xma2 ? static_cast<const void*>(&pcm_format) : format, flags,
+        max_frequency_ratio, bridge, sends ? &host_sends : nullptr, nullptr);
     XA2_TRACE(32, "IXAudio2::CreateSourceVoice(tag=0x%x, ch=%u, rate=%u, bits=%u, flags=0x%x, ratio=%g, "
-                  "callback=%p, sends=%u) -> 0x%08x",
+                  "callback=%p, sends=%u%s) -> 0x%08x",
               tag, channels, rate, bits, flags, static_cast<double>(max_frequency_ratio), guest_callback,
-              sends ? sends->send_count : 0u, static_cast<uint32_t>(hr));
-    return FinishVoice(e, hr, host_voice, VoiceKind::kSource, kSourceVoiceVtbl, bridge, out);
+              sends ? sends->send_count : 0u, is_xma2 ? ", xma2 -> float pcm" : "",
+              static_cast<uint32_t>(hr));
+    const int32_t finished =
+        FinishVoice(e, hr, host_voice, VoiceKind::kSource, kSourceVoiceVtbl, bridge, out);
+    if (finished >= 0 && *out) {
+        auto* voice = static_cast<VoiceProxy*>(*out);
+        voice->guest_channels = channels;
+        voice->guest_sample_rate = rate;
+        if (is_xma2) {
+            voice->xma2 = std::make_unique<Xma2DecodeState>();
+            voice->xma2->channels = static_cast<uint16_t>(channels);
+            voice->xma2->sample_rate = rate;
+        }
+    }
+    if (chain && chain->effect_count != 0 && finished >= 0 && *out) {
+        // The chain is kept on the voice rather than refused or handed to an
+        // engine that cannot call the title's effect objects.
+        VoiceSetEffectChain(static_cast<VoiceProxy*>(*out), chain);
+    }
+    return finished;
 }
 
 int32_t WINAPI EngineCreateSubmixVoice(EngineProxy* e, void** out, uint32_t channels, uint32_t rate,
@@ -448,15 +767,16 @@ int32_t WINAPI EngineCreateSubmixVoice(EngineProxy* e, void** out, uint32_t chan
     VoiceSends host_sends{};
     std::vector<SendDescriptor> storage;
     if (sends && !TranslateSends(sends, &host_sends, &storage)) return kInvalidArg;
-    if (chain && chain->effect_count != 0) {
-        XA2_TRACE(8, "IXAudio2::CreateSubmixVoice: %u effects not passed to the host", chain->effect_count);
-    }
     void* host_voice = nullptr;
     const int32_t hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, uint32_t, const VoiceSends*, const void*>(
         e->host, 6, &host_voice, channels, rate, flags, stage, sends ? &host_sends : nullptr, nullptr);
     XA2_TRACE(16, "IXAudio2::CreateSubmixVoice(ch=%u, rate=%u, flags=0x%x, stage=%u) -> 0x%08x", channels, rate,
               flags, stage, static_cast<uint32_t>(hr));
-    return FinishVoice(e, hr, host_voice, VoiceKind::kSubmix, kSubmixVoiceVtbl, nullptr, out);
+    const int32_t finished = FinishVoice(e, hr, host_voice, VoiceKind::kSubmix, kSubmixVoiceVtbl, nullptr, out);
+    if (chain && chain->effect_count != 0 && finished >= 0 && *out) {
+        VoiceSetEffectChain(static_cast<VoiceProxy*>(*out), chain);
+    }
+    return finished;
 }
 
 int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t channels, uint32_t rate,
@@ -464,9 +784,6 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
                                           uint32_t category) {
     if (!out) return kInvalidArg;
     *out = nullptr;
-    if (chain && chain->effect_count != 0) {
-        XA2_TRACE(8, "IXAudio2::CreateMasteringVoice: %u effects not passed to the host", chain->effect_count);
-    }
     // A console device id means nothing here: always the host's default device.
     void* host_voice = nullptr;
     int32_t hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
@@ -492,7 +809,12 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
     }
     XA2_TRACE(8, "IXAudio2::CreateMasteringVoice(ch=%u, rate=%u, flags=0x%x, device=%p, category=%u) -> 0x%08x",
               channels, rate, flags, static_cast<const void*>(device_id), category, static_cast<uint32_t>(hr));
-    return FinishVoice(e, hr, host_voice, VoiceKind::kMastering, kMasteringVoiceVtbl, nullptr, out);
+    const int32_t finished =
+        FinishVoice(e, hr, host_voice, VoiceKind::kMastering, kMasteringVoiceVtbl, nullptr, out);
+    if (chain && chain->effect_count != 0 && finished >= 0 && *out) {
+        VoiceSetEffectChain(static_cast<VoiceProxy*>(*out), chain);
+    }
+    return finished;
 }
 
 template <int Slot, typename Ret, typename... Args>

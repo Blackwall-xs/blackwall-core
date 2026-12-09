@@ -366,13 +366,19 @@ struct Rect {
 
 // One display plane, by role: the frame token the title was handed, the number
 // of resources the plane carries, the resources themselves and, when the title
-// sets one, the source rectangle the copy must use.
+// sets one, the source rectangle the copy must use. A present with more than one
+// plane carries the HUD and UI layers the display controller composes on top of
+// the frame, and each of those names where it goes in the back buffer.
 struct PresentPlane {
     std::uint64_t token = 0;
     std::uint32_t resource_count = 0;
     const void* first_resource = nullptr;
     bool has_source_rect = false;
     Rect source_rect;
+    bool has_destination_rect = false;
+    Rect destination_rect;
+    std::uint32_t source_width = 0;
+    std::uint32_t source_height = 0;
 };
 
 struct ConsolePresent {
@@ -424,6 +430,52 @@ struct PcPresentPlan {
 };
 
 PcPresentPlan PlanPresent(const ConsolePresent& present, const PresentTarget& target);
+
+// One plane of a composed present: where it lands in the back buffer, whether the
+// composition has to scale it, and whether it is drawn over the frame instead of
+// replacing it.
+struct PresentPlanePlacement {
+    std::size_t plane_index = 0;
+    Rect destination;
+    bool scale = false;
+    bool overlay = false;
+    std::uint32_t source_width = 0;
+    std::uint32_t source_height = 0;
+};
+
+// The most planes one present is composed from. The console's display controller
+// takes four layers; a present that asks for more is composed from the first four
+// and says so.
+inline constexpr std::size_t kMaxPresentPlanes = 4;
+
+// The colour space the chain is presented in: the HDR10 one when the frame is
+// HDR, the sRGB one otherwise. The values are the DXGI_COLOR_SPACE_TYPE numbering
+// so the caller can pass them straight to SetColorSpace1.
+enum class PresentColorSpace : std::uint32_t {
+    RgbFullG22NoneP709 = 0,
+    RgbFullG2084NoneP2020 = 12,
+};
+
+struct PresentCompositionPlan {
+    std::size_t plane_count = 0;
+    PresentPlanePlacement planes[kMaxPresentPlanes];
+    // Set when anything beyond the frame itself is composed.
+    bool composed = false;
+    // Set when at least one plane is not its destination's own size.
+    bool scaled = false;
+    // Set when the frame is 10-bit and the presenter asked for HDR10.
+    bool hdr10 = false;
+    PresentColorSpace color_space = PresentColorSpace::RgbFullG22NoneP709;
+    std::vector<std::string> diagnostics;
+};
+
+// Plans the composition of a PresentX call: which planes are drawn over the frame,
+// where each lands, which of them need scaling, and the colour space the chain is
+// set to. `hdr_requested` is the presenter's own request (the console's HDR mode);
+// a frame that is not 10-bit wide is never presented as HDR10.
+PresentCompositionPlan PlanPresentComposition(const ConsolePresent& present,
+                                             const PresentTarget& target,
+                                             bool hdr_requested);
 
 // ---------------------------------------------------------------------------
 // 5. Descriptors

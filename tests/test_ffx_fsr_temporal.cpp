@@ -913,6 +913,292 @@ int TestGpuTemporal() {
 
 }  // namespace
 
+// --- #152: the DX12 dispatch shape -----------------------------------------
+//
+// The DX12 dispatch names the title's own ID3D12Resource buffers and its own
+// ID3D12GraphicsCommandList instead of CPU pointers, so the upscale is recorded
+// as one more command in the title's frame. This drives it on a WARP device the
+// test owns: the colour image is written by the test, the dispatch is recorded on
+// the test's list, and the upscaled pixels are read back and compared with the
+// CPU path's own answer, which pins the ABI and the shader together.
+
+int TestDx12DispatchAbi() {
+    // 1. The shape is recognised by its descriptor type and validated by its
+    //    arguments: a missing resource or a zero size is a parameter error, not an
+    //    unknown description.
+    ffxContext context = nullptr;
+    ffxCreateContextDescUpscale create{};
+    create.header.type = FFX_API_DESC_TYPE_UPSCALE_CREATE;
+    create.maxRenderWidth = 64;
+    create.maxRenderHeight = 64;
+    create.maxUpscaleWidth = 128;
+    create.maxUpscaleHeight = 128;
+    create.flags = FFX_UPSCALE_ENABLE_GPU_COMPUTE;
+    if (ffxUpscalerCreateContext(&context, &create.header) != FFX_API_RETURN_OK) {
+        std::cout << "  dx12 dispatch: [SKIP] no upscaler context could be created\n";
+        return 0;
+    }
+
+    ffxDispatchDescUpscaleDx12 dispatch{};
+    dispatch.header.type = FFX_API_DESC_TYPE_UPSCALE_DISPATCH_DX12;
+    dispatch.renderWidth = 64;
+    dispatch.renderHeight = 64;
+    dispatch.upscaleWidth = 128;
+    dispatch.upscaleHeight = 128;
+    const ffxReturnCode_t no_resources =
+        ffxUpscalerDispatch(&context, &dispatch.header);
+    if (no_resources != FFX_API_RETURN_ERROR_PARAMETER) {
+        std::cerr << "[test_ffx_fsr_temporal] the DX12 dispatch without resources answered "
+                  << no_resources << ", not a parameter error\n";
+        ffxUpscalerDestroyContext(&context);
+        return 1;
+    }
+    // A description type the provider does not know is still reported as such.
+    ffxApiHeader unknown{};
+    unknown.type = 0x0001FFFFu;
+    if (ffxUpscalerDispatch(&context, &unknown) != FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE) {
+        std::cerr << "[test_ffx_fsr_temporal] an unknown dispatch type was not refused as one\n";
+        ffxUpscalerDestroyContext(&context);
+        return 1;
+    }
+
+#if defined(_WIN32)
+    ID3D12Device* device = nullptr;
+    bool debug_layer = false;
+    if (!CreateWarpDevice(&device, &debug_layer) || !device) {
+        std::cout << "  dx12 dispatch: [SKIP] this host has no D3D12 device\n";
+        ffxUpscalerDestroyContext(&context);
+        return 0;
+    }
+
+    // The context dispatches on the device the test owns.
+    ffxContext owned = nullptr;
+    ffxCreateContextDescUpscale owned_create = create;
+    ffxCreateBackendDX12Desc backend{};
+    backend.header.type = FFX_API_DESC_TYPE_CREATE_BACKEND_DX12;
+    backend.device = device;
+    owned_create.header.pNext = &backend.header;
+    if (ffxUpscalerCreateContext(&owned, &owned_create.header) != FFX_API_RETURN_OK) {
+        std::cerr << "[test_ffx_fsr_temporal] the DX12 context could not adopt the test's device\n";
+        device->Release();
+        ffxUpscalerDestroyContext(&context);
+        return 1;
+    }
+
+    const uint32_t rw = 64;
+    const uint32_t rh = 64;
+    const uint32_t uw = 128;
+    const uint32_t uh = 128;
+    const uint64_t src_bytes = static_cast<uint64_t>(rw) * rh * 4ull;
+    const uint64_t dst_bytes = static_cast<uint64_t>(uw) * uh * 4ull;
+
+    auto make_buffer = [&](D3D12_HEAP_TYPE heap, uint64_t bytes, D3D12_RESOURCE_FLAGS flags,
+                           D3D12_RESOURCE_STATES state, ID3D12Resource** out) {
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = heap;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = bytes;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = flags;
+        return SUCCEEDED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state,
+                                                        nullptr, IID_PPV_ARGS(out)));
+    };
+
+    // The colour image the dispatch reads, written through an upload buffer.
+    std::vector<uint8_t> color(static_cast<size_t>(src_bytes));
+    for (uint32_t y = 0; y < rh; ++y) {
+        for (uint32_t x = 0; x < rw; ++x) {
+            const size_t at = (static_cast<size_t>(y) * rw + x) * 4ull;
+            color[at + 0] = static_cast<uint8_t>(x * 4u);
+            color[at + 1] = static_cast<uint8_t>(y * 4u);
+            color[at + 2] = static_cast<uint8_t>((x ^ y) * 2u);
+            color[at + 3] = 255u;
+        }
+    }
+    ID3D12Resource* upload = nullptr;
+    ID3D12Resource* color_buffer = nullptr;
+    ID3D12Resource* output_buffer = nullptr;
+    ID3D12Resource* readback = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* allocator = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE fence_event = nullptr;
+    bool ok = make_buffer(D3D12_HEAP_TYPE_UPLOAD, src_bytes, D3D12_RESOURCE_FLAG_NONE,
+                          D3D12_RESOURCE_STATE_GENERIC_READ, &upload) &&
+              make_buffer(D3D12_HEAP_TYPE_DEFAULT, src_bytes, D3D12_RESOURCE_FLAG_NONE,
+                          D3D12_RESOURCE_STATE_COMMON, &color_buffer) &&
+              make_buffer(D3D12_HEAP_TYPE_DEFAULT, dst_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_COMMON, &output_buffer) &&
+              make_buffer(D3D12_HEAP_TYPE_READBACK, dst_bytes, D3D12_RESOURCE_FLAG_NONE,
+                          D3D12_RESOURCE_STATE_COPY_DEST, &readback);
+    if (ok) {
+        void* mapped = nullptr;
+        const D3D12_RANGE none{0, 0};
+        ok = SUCCEEDED(upload->Map(0, &none, &mapped)) && mapped != nullptr;
+        if (ok) {
+            std::memcpy(mapped, color.data(), static_cast<size_t>(src_bytes));
+            upload->Unmap(0, nullptr);
+        }
+    }
+    if (ok) {
+        D3D12_COMMAND_QUEUE_DESC qdesc{};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ok = SUCCEEDED(device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue))) &&
+             SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                      IID_PPV_ARGS(&allocator))) &&
+             SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+                                                nullptr, IID_PPV_ARGS(&list))) &&
+             SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+        fence_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        ok = ok && fence_event != nullptr;
+    }
+    if (!ok) {
+        std::cerr << "[test_ffx_fsr_temporal] the DX12 dispatch fixture could not be built\n";
+        if (fence_event) CloseHandle(fence_event);
+        if (fence) fence->Release();
+        if (list) list->Release();
+        if (allocator) allocator->Release();
+        if (queue) queue->Release();
+        if (readback) readback->Release();
+        if (output_buffer) output_buffer->Release();
+        if (color_buffer) color_buffer->Release();
+        if (upload) upload->Release();
+        device->Release();
+        ffxUpscalerDestroyContext(&owned);
+        ffxUpscalerDestroyContext(&context);
+        return 1;
+    }
+
+    // The upload is copied into the colour buffer, which is left in COMMON: the
+    // dispatch's own barriers are what put it in the read state.
+    D3D12_RESOURCE_BARRIER to_copy{};
+    to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_copy.Transition.pResource = color_buffer;
+    to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    list->ResourceBarrier(1, &to_copy);
+    list->CopyBufferRegion(color_buffer, 0, upload, 0, src_bytes);
+    D3D12_RESOURCE_BARRIER to_common{};
+    to_common.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_common.Transition.pResource = color_buffer;
+    to_common.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_common.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    to_common.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    list->ResourceBarrier(1, &to_common);
+
+    ffxDispatchDescUpscaleDx12 dx12{};
+    dx12.header.type = FFX_API_DESC_TYPE_UPSCALE_DISPATCH_DX12;
+    dx12.color = color_buffer;
+    dx12.output = output_buffer;
+    dx12.commandList = list;
+    dx12.colorState = D3D12_RESOURCE_STATE_COMMON;
+    dx12.outputState = D3D12_RESOURCE_STATE_COMMON;
+    dx12.renderWidth = rw;
+    dx12.renderHeight = rh;
+    dx12.upscaleWidth = uw;
+    dx12.upscaleHeight = uh;
+    dx12.enableSharpening = 0;
+    const ffxReturnCode_t dispatched = ffxUpscalerDispatch(&owned, &dx12.header);
+    if (dispatched != FFX_API_RETURN_OK) {
+        std::cerr << "[test_ffx_fsr_temporal] the DX12 dispatch answered " << dispatched << "\n";
+        return 1;
+    }
+
+    // The upscale is the only thing on the list: the copy out is recorded after
+    // it, and the whole list is one submission.
+    D3D12_RESOURCE_BARRIER to_src{};
+    to_src.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    to_src.Transition.pResource = output_buffer;
+    to_src.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    to_src.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    to_src.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &to_src);
+    list->CopyBufferRegion(readback, 0, output_buffer, 0, dst_bytes);
+    if (FAILED(list->Close())) {
+        std::cerr << "[test_ffx_fsr_temporal] the DX12 dispatch left the list unclosable\n";
+        return 1;
+    }
+    ID3D12CommandList* lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence, 1);
+    if (fence->GetCompletedValue() < 1) {
+        fence->SetEventOnCompletion(1, fence_event);
+        WaitForSingleObject(fence_event, 10000);
+    }
+    if (fence->GetCompletedValue() < 1) {
+        std::cerr << "[test_ffx_fsr_temporal] the DX12 dispatch never completed\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> gpu(static_cast<size_t>(dst_bytes), 0);
+    void* mapped = nullptr;
+    const D3D12_RANGE read_range{0, static_cast<SIZE_T>(dst_bytes)};
+    bool read_ok = SUCCEEDED(readback->Map(0, &read_range, &mapped)) && mapped != nullptr;
+    if (read_ok) {
+        std::memcpy(gpu.data(), mapped, static_cast<size_t>(dst_bytes));
+        const D3D12_RANGE none{0, 0};
+        readback->Unmap(0, &none);
+    }
+
+    // The same upscale on the CPU path: the two must agree to within the shader's
+    // rounding, which is what proves the DX12 path ran the same scale.
+    std::vector<uint8_t> cpu(static_cast<size_t>(dst_bytes), 0);
+    ffxDispatchDescUpscale cpu_dispatch{};
+    cpu_dispatch.header.type = FFX_API_DESC_TYPE_UPSCALE_DISPATCH;
+    cpu_dispatch.colorRgba8 = color.data();
+    cpu_dispatch.outputRgba8 = cpu.data();
+    cpu_dispatch.renderWidth = rw;
+    cpu_dispatch.renderHeight = rh;
+    cpu_dispatch.upscaleWidth = uw;
+    cpu_dispatch.upscaleHeight = uh;
+    const ffxReturnCode_t cpu_hr = ffxUpscalerDispatch(&owned, &cpu_dispatch.header);
+
+    uint32_t differing = 0;
+    uint32_t worst = 0;
+    if (read_ok && cpu_hr == FFX_API_RETURN_OK) {
+        for (size_t i = 0; i < gpu.size(); ++i) {
+            const int delta = static_cast<int>(gpu[i]) - static_cast<int>(cpu[i]);
+            const int magnitude = delta < 0 ? -delta : delta;
+            if (magnitude > 2) ++differing;
+            worst = std::max<uint32_t>(worst, static_cast<uint32_t>(magnitude));
+        }
+        if (differing != 0) {
+            std::cerr << "[test_ffx_fsr_temporal] the DX12 dispatch and the CPU path differ: "
+                      << differing << " byte(s), worst " << worst << "\n";
+        }
+    }
+
+    const DebugCounts counts = DrainDebugMessages(device, "dx12 dispatch");
+    std::cout << "  dx12 dispatch: " << (gpu.size() / 4) << " texels read back, "
+              << differing << " byte(s) differ from the CPU path, worst " << worst
+              << " (debug layer " << (counts.available ? "clean" : "absent") << ")\n";
+
+    if (fence_event) CloseHandle(fence_event);
+    fence->Release();
+    list->Release();
+    allocator->Release();
+    queue->Release();
+    readback->Release();
+    output_buffer->Release();
+    color_buffer->Release();
+    upload->Release();
+    device->Release();
+    ffxUpscalerDestroyContext(&owned);
+    ffxUpscalerDestroyContext(&context);
+    return (read_ok && cpu_hr == FFX_API_RETURN_OK && differing == 0) ? 0 : 1;
+#else
+    ffxUpscalerDestroyContext(&context);
+    return 0;
+#endif  // _WIN32
+}
+
 int main() {
     std::cout << "[test_ffx_fsr_temporal] FSR 2/3 temporal accumulation\n";
     if (TestProviderSurface() != 0) return 1;
@@ -923,6 +1209,7 @@ int main() {
     if (TestReactiveMaskBlending() != 0) return 1;
 #if defined(_WIN32)
     if (TestGpuTemporal() != 0) return 1;
+    if (TestDx12DispatchAbi() != 0) return 1;
 #endif
     std::cout << "[test_ffx_fsr_temporal] PASSED\n";
     return 0;
