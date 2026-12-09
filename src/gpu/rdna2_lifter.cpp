@@ -759,6 +759,74 @@ private:
     std::unordered_map<uint64_t, TracedSource> spill_shadow_;
 };
 
+// Stage F40: the 64-bit group-shared read-modify-writes.  A `ds_*` form with a
+// 64-bit data operand names a register pair and a pair of dwords of the block,
+// and applies one of these operations to it.  The `_rtn` suffix says whether the
+// previous contents come back in the destination pair, so a plain form names
+// one operation and its `_rtn` twin names the same one with the old value read
+// out.
+struct Ds64Rmw {
+    enum class Op : uint8_t {
+        kAdd,
+        kSub,
+        kRsub,
+        kInc,
+        kDec,
+        kMinI64,
+        kMaxI64,
+        kMinU64,
+        kMaxU64,
+        kAnd,
+        kOr,
+        kXor,
+        kMskor,
+        kCmpst,
+        kXchg,
+        kMinF64,
+        kMaxF64,
+    };
+    Op op = Op::kAdd;
+    bool returns = false;
+};
+
+// The operation and the return form of `name`, or nothing when the form is not
+// one of the 64-bit read-modify-writes.  The 64-bit float compare-store
+// (`ds_cmpst_f64`/`ds_cmpst_rtn_f64`) and the conditional exchange
+// (`ds_condxchg32_rtn_b64`) stay out: the hardware's comparison against a NaN
+// payload, and the bit that makes the exchange conditional, are not established
+// in this tree, which is the gap `docs/TIER3_PROGRESS.md` names.
+std::optional<Ds64Rmw> Ds64RmwOf(std::string_view name) {
+    struct Row {
+        std::string_view plain;
+        std::string_view rtn;
+        Ds64Rmw::Op op;
+    };
+    static constexpr Row kRows[] = {
+        {"ds_add_u64", "ds_add_rtn_u64", Ds64Rmw::Op::kAdd},
+        {"ds_sub_u64", "ds_sub_rtn_u64", Ds64Rmw::Op::kSub},
+        {"ds_rsub_u64", "ds_rsub_rtn_u64", Ds64Rmw::Op::kRsub},
+        {"ds_inc_u64", "ds_inc_rtn_u64", Ds64Rmw::Op::kInc},
+        {"ds_dec_u64", "ds_dec_rtn_u64", Ds64Rmw::Op::kDec},
+        {"ds_min_i64", "ds_min_rtn_i64", Ds64Rmw::Op::kMinI64},
+        {"ds_max_i64", "ds_max_rtn_i64", Ds64Rmw::Op::kMaxI64},
+        {"ds_min_u64", "ds_min_rtn_u64", Ds64Rmw::Op::kMinU64},
+        {"ds_max_u64", "ds_max_rtn_u64", Ds64Rmw::Op::kMaxU64},
+        {"ds_and_b64", "ds_and_rtn_b64", Ds64Rmw::Op::kAnd},
+        {"ds_or_b64", "ds_or_rtn_b64", Ds64Rmw::Op::kOr},
+        {"ds_xor_b64", "ds_xor_rtn_b64", Ds64Rmw::Op::kXor},
+        {"ds_mskor_b64", "ds_mskor_rtn_b64", Ds64Rmw::Op::kMskor},
+        {"ds_cmpst_b64", "ds_cmpst_rtn_b64", Ds64Rmw::Op::kCmpst},
+        {"", "ds_wrxchg_rtn_b64", Ds64Rmw::Op::kXchg},
+        {"ds_min_f64", "ds_min_rtn_f64", Ds64Rmw::Op::kMinF64},
+        {"ds_max_f64", "ds_max_rtn_f64", Ds64Rmw::Op::kMaxF64},
+    };
+    for (const Row& row : kRows) {
+        if (!row.plain.empty() && name == row.plain) return Ds64Rmw{row.op, false};
+        if (name == row.rtn) return Ds64Rmw{row.op, true};
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 const DescriptorUse* ResourceBindings::FindUse(ResourceClass cls,
@@ -3510,6 +3578,189 @@ Status LiftRdna2ToDxil(
         mod.Terminate(loop_b, dxil::Term::CondBr(done, exit_b, loop_b));
         cur = exit_b;
         return phi;
+    };
+
+    // --- Stage F40: 64-bit group-shared read-modify-writes -----------------
+
+    // The float order of `ds_min_f64` (`max` false) and `ds_max_f64`, over the
+    // doubles' bits: the same rule the single-precision pick states, which is
+    // measured on gfx1036 - an sNaN written quieted and winning, the data's
+    // first; a NaN losing to a number; and -0 below +0.  The reference rule is
+    // `DsFloatPickF64` in `rdna2_isa.cpp`.
+    auto lds_float_pick64 = [&](dxil::V mem, dxil::V data, bool max) -> dxil::V {
+        const dxil::V abs_mask = mod.IntConst(i64_t, 0x7FFFFFFFFFFFFFFFll);
+        const dxil::V inf = mod.IntConst(i64_t, 0x7FF0000000000000ll);
+        const dxil::V quiet = mod.IntConst(i64_t, 0x0008000000000000ll);
+        auto nan_of = [&](dxil::V x) -> dxil::V {
+            const dxil::V m = mod.EmitBin(cur, dxil::Bin::And, x, abs_mask);
+            return mod.EmitCmp(cur, dxil::pred::kUgtI, m, inf);
+        };
+        auto snan_of = [&](dxil::V x) -> dxil::V {
+            const dxil::V n = nan_of(x);
+            const dxil::V q = mod.EmitBin(cur, dxil::Bin::And, x, quiet);
+            const dxil::V sig = mod.EmitCmp(cur, dxil::pred::kEq, q, mod.IntConst(i64_t, 0));
+            return mod.EmitBin(cur, dxil::Bin::And, n, sig);
+        };
+        // A total order of the numbers as signed integers, -0 below +0: the
+        // magnitude bits of a negative double reversed.
+        auto key = [&](dxil::V x) -> dxil::V {
+            const dxil::V sign = mod.EmitBin(cur, dxil::Bin::AShr, x, mod.IntConst(i64_t, 63));
+            const dxil::V flip = mod.EmitBin(cur, dxil::Bin::And, sign, abs_mask);
+            return mod.EmitBin(cur, dxil::Bin::Xor, x, flip);
+        };
+        const dxil::V take =
+            mod.EmitCmp(cur, max ? dxil::pred::kSgt : dxil::pred::kSlt, key(data), key(mem));
+        dxil::V r = mod.EmitSelect(cur, take, data, mem);
+        const dxil::V dn = nan_of(data);
+        const dxil::V mn = nan_of(mem);
+        // One NaN: the number; two quiet NaNs: the data.
+        r = mod.EmitSelect(cur, mn, data, r);
+        const dxil::V both = mod.EmitBin(cur, dxil::Bin::And, dn, mn);
+        const dxil::V only_data = mod.EmitBin(
+            cur, dxil::Bin::And, dn, mod.EmitBin(cur, dxil::Bin::Xor, both, mod.Bool(true)));
+        r = mod.EmitSelect(cur, only_data, mem, r);
+        // Signalling NaNs win, quieted: the data's first.
+        const dxil::V qm = mod.EmitBin(cur, dxil::Bin::Or, mem, quiet);
+        r = mod.EmitSelect(cur, snan_of(mem), qm, r);
+        const dxil::V qd = mod.EmitBin(cur, dxil::Bin::Or, data, quiet);
+        return mod.EmitSelect(cur, snan_of(data), qd, r);
+    };
+
+    // The dword index of the first dword of the eight-byte slot a 64-bit
+    // `ds_*` access names.  A 64-bit form is an eight-byte access, so the pair
+    // starts on the even dword the address names - the dword index's low bit is
+    // the dword within the pair - and an index with no second dword after it is
+    // the first pair instead of running off the block, which is the clamp every
+    // other access makes.  The block is a dword array, and DXIL refuses a
+    // pointer bitcast ("Pointer type bitcast must be have same size"), so a
+    // pair is two dword accesses rather than one 64-bit one.
+    auto lds_pair_index = [&](dxil::V addr, uint32_t byte_off) -> dxil::V {
+        const dxil::V byte_at = mod.EmitBin(cur, dxil::Bin::Add, addr, mod.I32(byte_off));
+        const dxil::V dw_idx = mod.EmitBin(cur, dxil::Bin::LShr, byte_at, mod.I32(2u));
+        const dxil::V pair = mod.EmitBin(cur, dxil::Bin::And, dw_idx, mod.I32(~1u));
+        const uint32_t last = (lds_dwords > 1u) ? ((lds_dwords - 1u) & ~1u) : 0u;
+        return mod.EmitSelect(cur, mod.EmitCmp(cur, dxil::pred::kUleI, pair, mod.I32(last)),
+                              pair, mod.I32(0));
+    };
+
+    // A 64-bit read-modify-write of the pair whose first dword is `idx`, as a
+    // compare-exchange loop on its low dword: DXIL has no atomic wider than a
+    // dword on group-shared memory and none at all on a float, so the change is
+    // one exchange on the low dword against the value just read, with the high
+    // dword written by the lane that wins it.  The pair is read as one i64
+    // (`join_u64`) and the operation is stated over that value.
+    //
+    // *Honest gap:* the exchange and the high dword's store are two steps, so
+    // two lanes changing the same pair at once can interleave them.  The
+    // hardware's 64-bit atomic is one step, and DXIL has no spelling for it
+    // here, which is the gap `docs/TIER3_PROGRESS.md` names.
+    //
+    // The old pair comes back and the lowering goes on in the join block
+    // (`cur`).
+    auto lds_rmw64 = [&](dxil::V idx, Ds64Rmw wide, dxil::V d0, dxil::V d1) -> dxil::V {
+        const size_t pre = cur;
+        const dxil::V hi_idx = mod.EmitBin(pre, dxil::Bin::Add, idx, mod.I32(1u));
+        const dxil::V lo_ptr = mod.EmitElement(pre, ensure_lds(), idx);
+        const dxil::V hi_ptr = mod.EmitElement(pre, ensure_lds(), hi_idx);
+        const dxil::V init_lo = mod.EmitLoad(pre, lo_ptr);
+        const dxil::V init_hi = mod.EmitLoad(pre, hi_ptr);
+        const size_t loop_b = mod.NewBlock();
+        const size_t store_b = mod.NewBlock();
+        const size_t exit_b = mod.NewBlock();
+        mod.Terminate(pre, dxil::Term::Br(loop_b));
+        const dxil::V phi_lo = mod.EmitPhi(loop_b, i32_t);
+        cur = loop_b;
+        const dxil::V old = join_u64(phi_lo, init_hi);
+        const dxil::V one = mod.IntConst(i64_t, 1);
+        const dxil::V zero = mod.IntConst(i64_t, 0);
+        dxil::V next{};
+        switch (wide.op) {
+            case Ds64Rmw::Op::kAdd:
+                next = mod.EmitBin(loop_b, dxil::Bin::Add, old, d0);
+                break;
+            case Ds64Rmw::Op::kSub:
+                next = mod.EmitBin(loop_b, dxil::Bin::Sub, old, d0);
+                break;
+            case Ds64Rmw::Op::kRsub:
+                next = mod.EmitBin(loop_b, dxil::Bin::Sub, d0, old);
+                break;
+            case Ds64Rmw::Op::kInc: {
+                // The count stops at the top of the range instead of wrapping.
+                const dxil::V top = mod.EmitCmp(loop_b, dxil::pred::kEq, old,
+                                                mod.IntConst(i64_t, -1));
+                next = mod.EmitSelect(loop_b, top, old,
+                                      mod.EmitBin(loop_b, dxil::Bin::Add, old, one));
+                break;
+            }
+            case Ds64Rmw::Op::kDec: {
+                const dxil::V bottom = mod.EmitCmp(loop_b, dxil::pred::kEq, old, zero);
+                next = mod.EmitSelect(loop_b, bottom, old,
+                                      mod.EmitBin(loop_b, dxil::Bin::Sub, old, one));
+                break;
+            }
+            case Ds64Rmw::Op::kMinI64:
+                next = mod.EmitSelect(
+                    loop_b, mod.EmitCmp(loop_b, dxil::pred::kSlt, d0, old), d0, old);
+                break;
+            case Ds64Rmw::Op::kMaxI64:
+                next = mod.EmitSelect(
+                    loop_b, mod.EmitCmp(loop_b, dxil::pred::kSgt, d0, old), d0, old);
+                break;
+            case Ds64Rmw::Op::kMinU64:
+                next = mod.EmitSelect(
+                    loop_b, mod.EmitCmp(loop_b, dxil::pred::kUltI, d0, old), d0, old);
+                break;
+            case Ds64Rmw::Op::kMaxU64:
+                next = mod.EmitSelect(
+                    loop_b, mod.EmitCmp(loop_b, dxil::pred::kUgtI, d0, old), d0, old);
+                break;
+            case Ds64Rmw::Op::kAnd:
+                next = mod.EmitBin(loop_b, dxil::Bin::And, old, d0);
+                break;
+            case Ds64Rmw::Op::kOr:
+                next = mod.EmitBin(loop_b, dxil::Bin::Or, old, d0);
+                break;
+            case Ds64Rmw::Op::kXor:
+                next = mod.EmitBin(loop_b, dxil::Bin::Xor, old, d0);
+                break;
+            case Ds64Rmw::Op::kMskor: {
+                // `(old & ~mask) | (value & mask)`: the two data operands are
+                // the mask and the bits it selects.
+                const dxil::V cleared = mod.EmitBin(
+                    loop_b, dxil::Bin::And, old,
+                    mod.EmitBin(loop_b, dxil::Bin::Xor, d0, mod.IntConst(i64_t, -1)));
+                next = mod.EmitBin(loop_b, dxil::Bin::Or, cleared,
+                                   mod.EmitBin(loop_b, dxil::Bin::And, d1, d0));
+                break;
+            }
+            case Ds64Rmw::Op::kCmpst:
+                // The pair the second data operand names replaces the slot when
+                // the slot holds the first one, and the store is skipped
+                // otherwise: the answer of the comparison is the value already
+                // in the slot, which the exchange writes back unchanged.
+                next = mod.EmitSelect(
+                    loop_b, mod.EmitCmp(loop_b, dxil::pred::kEq, old, d0), d1, old);
+                break;
+            case Ds64Rmw::Op::kXchg:
+                next = d0;
+                break;
+            case Ds64Rmw::Op::kMinF64:
+            case Ds64Rmw::Op::kMaxF64:
+                next = lds_float_pick64(old, d0, wide.op == Ds64Rmw::Op::kMaxF64);
+                break;
+        }
+        dxil::V next_lo{};
+        dxil::V next_hi{};
+        split_u64(next, next_lo, next_hi);
+        const dxil::V prev = mod.EmitCmpXchg(loop_b, lo_ptr, phi_lo, next_lo);
+        const dxil::V won = mod.EmitCmp(loop_b, dxil::pred::kEq, prev, phi_lo);
+        mod.SetPhi(phi_lo, {{init_lo, pre}, {prev, loop_b}});
+        mod.Terminate(loop_b, dxil::Term::CondBr(won, store_b, loop_b));
+        cur = store_b;
+        mod.EmitStore(store_b, hi_ptr, next_hi);
+        mod.Terminate(store_b, dxil::Term::Br(exit_b));
+        cur = exit_b;
+        return old;
     };
 
     // --- Batch 1F: 16-bit and paired (packed) results -----------------------
@@ -7748,6 +7999,9 @@ Status LiftRdna2ToDxil(
                         "an amplification program reaches group shared memory");
                 }
                 const uint32_t ds_off = static_cast<uint32_t>(ds->offset0) | (static_cast<uint32_t>(ds->offset1) << 8);
+                // Stage F40: the 64-bit read-modify-write this instruction is,
+                // if it is one.
+                const std::optional<Ds64Rmw> wide = Ds64RmwOf(name);
                 auto read_vgpr_n = [&](const Operand& base, uint32_t k) -> dxil::V {
                     if (base.kind != Operand::Kind::Vector) return read_op(cur, inst, base);
                     Operand elem = base;
@@ -7866,6 +8120,54 @@ Status LiftRdna2ToDxil(
                         for (uint32_t k = 0; k < w; ++k) {
                             mod.EmitStore(cur, lds_ptr(ds_off + 4u * k), read_vgpr_n(ds->data[0], k));
                         }
+                    }
+                } else if (wide.has_value()) {
+                    // Stage F40: a 64-bit read-modify-write.  The data is a
+                    // register pair and the slot of the block it names is eight
+                    // bytes wide, so both sides of the change are one i64; DXIL
+                    // has no atomic wider than a dword on group-shared memory
+                    // and none at all on a float, so the change is the
+                    // compare-exchange loop `lds_rmw64` runs.
+                    const dxil::V addr = ds->addr.has_value() ? read_op(cur, inst, *ds->addr)
+                                                              : mod.I32(0);
+                    const dxil::V d0 = ds->data.empty() ? mod.IntConst(i64_t, 0)
+                                                        : read64_bits(inst, ds->data[0]);
+                    const dxil::V d1 = (ds->data.size() >= 2u)
+                                           ? read64_bits(inst, ds->data[1])
+                                           : mod.IntConst(i64_t, 0);
+                    use_int64 = true;
+                    const dxil::V old = lds_rmw64(lds_pair_index(addr, ds_off), *wide, d0, d1);
+                    if (wide->returns) write64_bits(inst, old);
+                } else if (name == "ds_wrxchg2_rtn_b64" || name == "ds_wrxchg2st64_rtn_b64") {
+                    // The two-address exchange: each offset names its own slot
+                    // (scaled by the eight bytes a 64-bit element takes, and by
+                    // 64 elements again in the `st64` form), the pair the data
+                    // operand names is exchanged into it, and the previous
+                    // contents of both come back, the first slot's pair first.
+                    if (ds->data.size() < 2u) {
+                        record_unsupported(name);
+                    } else {
+                        const uint32_t scale =
+                            8u * (name.find("st64") != std::string_view::npos ? 64u : 1u);
+                        const dxil::V addr = ds->addr.has_value() ? read_op(cur, inst, *ds->addr)
+                                                                 : mod.I32(0);
+                        use_int64 = true;
+                        const Ds64Rmw xchg{Ds64Rmw::Op::kXchg, true};
+                        const dxil::V d0 = read64_bits(inst, ds->data[0]);
+                        const dxil::V d1 = read64_bits(inst, ds->data[1]);
+                        const dxil::V old_a = lds_rmw64(
+                            lds_pair_index(addr, static_cast<uint32_t>(ds->offset0) * scale),
+                            xchg, d0, d0);
+                        const dxil::V old_b = lds_rmw64(
+                            lds_pair_index(addr, static_cast<uint32_t>(ds->offset1) * scale),
+                            xchg, d1, d1);
+                        dxil::V lo_a{};
+                        dxil::V hi_a{};
+                        dxil::V lo_b{};
+                        dxil::V hi_b{};
+                        split_u64(old_a, lo_a, hi_a);
+                        split_u64(old_b, lo_b, hi_b);
+                        write_results(inst, {lo_a, hi_a, lo_b, hi_b});
                     }
                 } else if (!ds->data.empty()) {
                     const dxil::V ptr = lds_ptr(ds_off);

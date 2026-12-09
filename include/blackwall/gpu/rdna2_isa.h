@@ -443,6 +443,30 @@ uint32_t D16MergeHalf(uint32_t old_dword, uint32_t value, bool high);
 // store without the suffix takes the low half, which is the plain form.
 uint32_t D16StoreBits(uint32_t source, uint32_t bytes, bool high);
 
+// --- Stage F40: the 64-bit group-shared read-modify-writes -----------------
+//
+// The 64-bit `ds_*` read-modify-writes are one rule each over a whole dword
+// pair.  DXIL has no atomic on more than a dword of group-shared memory and
+// none at all on a float, so the lowering states each rule twice: here over
+// plain integers, which the test checks against hand-computed answers, and in
+// `src/gpu/rdna2_lifter.cpp` over DXIL values inside a compare-exchange loop.
+
+// `ds_inc_u64`/`ds_dec_u64`: the count stops at the top or the bottom of the
+// range instead of wrapping, which is what the 32-bit forms do as well.
+uint64_t DsCountSatU64(uint64_t value, bool up);
+
+// `ds_mskor_b64`: `(old & ~mask) | (value & mask)` over both dwords.  The
+// first data operand is the mask and the second the bits it selects.
+uint64_t DsMskor64(uint64_t old_bits, uint64_t mask, uint64_t value);
+
+// `ds_min_f64`/`ds_max_f64`: the hardware's float order over the double's bits.
+// An sNaN comes back quieted, with the data operand's taken first; a NaN loses
+// to a number, two quiet NaNs answering the data; and -0 orders below +0.  The
+// single-precision rule of the same name is measured on gfx1036, so this one is
+// stated from it for the wider format rather than measured, which is the gap
+// `docs/TIER3_PROGRESS.md` names.
+uint64_t DsFloatPickF64(uint64_t mem_bits, uint64_t data_bits, bool max);
+
 struct SopFields {
     std::optional<Operand> dst;
     std::vector<Operand> src;

@@ -1489,6 +1489,48 @@ uint32_t D16StoreBits(uint32_t source, uint32_t bytes, bool high) {
     return shifted & width;
 }
 
+uint64_t DsCountSatU64(uint64_t value, bool up) {
+    // The count the 32-bit forms take, one width up: the top or the bottom of
+    // the register stops it instead of wrapping it.
+    if (up) return (value == UINT64_MAX) ? value : value + 1u;
+    return (value == 0u) ? value : value - 1u;
+}
+
+uint64_t DsMskor64(uint64_t old_bits, uint64_t mask, uint64_t value) {
+    // The dword pair with the mask's bits replaced by the value's: the same
+    // rule `ds_mskor_b32` states over one dword.
+    return (old_bits & ~mask) | (value & mask);
+}
+
+uint64_t DsFloatPickF64(uint64_t mem_bits, uint64_t data_bits, bool max) {
+    // The 64-bit twin of the single-precision pick: a signalling NaN is
+    // written quieted and wins, the data's first; a NaN loses to a number, two
+    // quiet NaNs answering the data; and the numbers order as doubles with -0
+    // below +0, which is why the comparison is the total order of the key the
+    // sign bit flips.
+    constexpr uint64_t kAbsMask = 0x7FFFFFFFFFFFFFFFull;
+    constexpr uint64_t kInf = 0x7FF0000000000000ull;
+    constexpr uint64_t kQuiet = 0x0008000000000000ull;
+    const auto nan_of = [](uint64_t x) { return (x & kAbsMask) > kInf; };
+    const auto snan_of = [&nan_of](uint64_t x) { return nan_of(x) && ((x & kQuiet) == 0u); };
+    const auto key = [](uint64_t x) {
+        const uint64_t sign = static_cast<uint64_t>(static_cast<int64_t>(x) >> 63);
+        return x ^ (sign & kAbsMask);
+    };
+    const auto worse = [max](int64_t a, int64_t b) { return max ? (a > b) : (a < b); };
+
+    uint64_t r = worse(static_cast<int64_t>(key(data_bits)), static_cast<int64_t>(key(mem_bits)))
+                     ? data_bits
+                     : mem_bits;
+    const bool dn = nan_of(data_bits);
+    const bool mn = nan_of(mem_bits);
+    if (mn) r = data_bits;              // one NaN in memory: the data
+    if (dn && !mn) r = mem_bits;        // the data alone is a NaN: the memory
+    if (snan_of(mem_bits)) r = mem_bits | kQuiet;
+    if (snan_of(data_bits)) r = data_bits | kQuiet;
+    return r;
+}
+
 DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
     const uint8_t lanes = (wave_size == 32) ? 1 : 2;
     const std::string_view name = inst.name ? std::string_view(inst.name) : std::string_view{};
