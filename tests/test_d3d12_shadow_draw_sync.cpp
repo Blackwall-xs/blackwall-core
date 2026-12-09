@@ -699,6 +699,18 @@ int TestLiveShadowSync() {
         CallGuest(visible, kGuestRelease);
     }
 
+    // F38: both shadowed buffers are in the 40-bit GPU address directory, so a
+    // raw address in them names its page without a scan. The two buffers of this
+    // run are 8 KiB each and 64 KiB-aligned, so the directory holds exactly the
+    // pages they cover.
+    {
+        D3D12XBOX_HEAP_PLACEMENT_STATS placement{};
+        SX_CHECK_EQ(D3D12XboxGetHeapPlacementStats(&placement), 0);
+        SX_CHECK(placement.GpuVaPages >= uint64_t{2});
+        SX_CHECK(placement.GpuVaDirectories >= uint64_t{1});
+        SX_CHECK(placement.GpuVaLookups > uint64_t{0});
+    }
+
     // What the debug layer stored is the last word on the run: the transitions,
     // the copy bounds and the Map calls above are its to refuse, and a stored
     // corruption or error fails the test here instead of scrolling past.
