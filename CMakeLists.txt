@@ -65,6 +65,9 @@ add_library(blackwall_core STATIC
     src/loader/pe_loader.cpp
     src/loader/pe_mapper.cpp
     src/loader/pe_tls.cpp
+    src/loader/tls_slot0.cpp
+    src/loader/load_config.cpp
+    src/loader/api_set.cpp
     src/loader/thread_lifecycle.cpp
     src/loader/import_router.cpp
     src/loader/guest_modules.cpp
@@ -112,6 +115,7 @@ add_library(blackwall_core STATIC
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
+    src/runtime/console_alloc.cpp
     src/runtime/readiness_gate.cpp
     src/runtime/tdr_diagnostics.cpp
     src/runtime/crash_symbolizer.cpp
@@ -613,7 +617,12 @@ add_dependencies(test_pe_loader hello_scarlett rt_showcase)
 if(WIN32)
     blackwall_add_test(test_inproc_loader tests/test_inproc_loader.cpp)
     add_dependencies(test_inproc_loader iat_probe xtitleside xgameruntime)
+    # F33: the guest loader's own fidelity test maps a package module with the
+    # loader (TLS slot-0 redirection, GetProcAddress on a mapped image, the
+    # side-by-side DLL route and the section copy bounds), so it needs the
+    # synthetic package and the TLS module built.
     blackwall_add_test(test_guest_loader tests/test_guest_loader.cpp)
+    add_dependencies(test_guest_loader iat_probe xtitleside tls_probe)
     # N09: the PE loader's fidelity stage. The TLS redirect is checked on a
     # synthetic image in memory and end to end on a real module with static TLS;
     # the thread lifecycle dispatch is checked with fake subscribers and with
@@ -654,6 +663,13 @@ blackwall_enable_warnings_for_source(src/runtime/readiness_gate.cpp)
 # them here, as the N4 and N7 pairs are.
 blackwall_enable_warnings_for_source(src/loader/pe_tls.cpp)
 blackwall_enable_warnings_for_source(src/loader/thread_lifecycle.cpp)
+# F33's loader pieces: the TLS slot-0 redirect, the LOAD_CONFIG preparation, the
+# ApiSet namespace reader and the console allocation translation. Each is
+# warning-clean at the policy levels and is pinned to them here.
+blackwall_enable_warnings_for_source(src/loader/tls_slot0.cpp)
+blackwall_enable_warnings_for_source(src/loader/load_config.cpp)
+blackwall_enable_warnings_for_source(src/loader/api_set.cpp)
+blackwall_enable_warnings_for_source(src/runtime/console_alloc.cpp)
 if(WIN32)
     blackwall_enable_warnings_for_source(src/runtime/crash_symbolizer.cpp)
     blackwall_enable_warnings_for_source(src/runtime/crash_report.cpp)

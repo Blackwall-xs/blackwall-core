@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -69,6 +70,12 @@ struct PeMapOptions {
     // copy, so every thread's block is seeded from runner memory rather than
     // from a section of the mapped image.
     bool redirect_static_tls = false;
+    // F33 guest TLS slot-0 redirection (off by default): rewrite every
+    // `mov reg, gs:[0x58]` in the image's executable sections to a thunk that
+    // loads the calling thread's guest TLS array. The host's own TLS slot 0 is
+    // then never overwritten, which is what broke MSVCP140/CRT state on worker
+    // threads when the mapper shadowed slot 0. See blackwall/loader/tls_slot0.h.
+    bool redirect_tls_slot0 = false;
     bool verbose_stub_logging = false;
     std::string shim_directory;
     // Title package directory. DLLs that ship side-by-side with the title are
@@ -120,6 +127,18 @@ public:
     ImportRoutingSummary RoutingSummary() const noexcept;
     size_t DelayLoadImportCount() const noexcept { return delay_load_imports_; }
 
+    // F33 loader fidelity, all zero/false for an image that did not need them.
+    // `tls_slot0_sites` is how many `gs:[0x58]` instructions were redirected,
+    // `title_modules` how many side-by-side package DLLs were mapped by this
+    // loader rather than by the host, and `load_config` whether the image's
+    // LOAD_CONFIG directory was prepared (cookie and CFG pointers).
+    size_t TlsSlot0SitesPatched() const noexcept { return tls_slot0_sites_; }
+    // The generated thunk page the image's `gs:[0x58]` loads call, for a report
+    // or a test. Null when nothing was redirected.
+    void* TlsSlot0ThunkPage() const noexcept;
+    size_t TitleModulesMapped() const noexcept { return title_modules_mapped_; }
+    bool LoadConfigApplied() const noexcept { return load_config_applied_; }
+
 private:
     uint8_t* mapped_base_ = nullptr;
     uint64_t preferred_image_base_ = 0;
@@ -132,8 +151,15 @@ private:
     bool dll_attached_ = false;
 
     std::vector<void*> loaded_modules_;
+    // Side-by-side package DLLs mapped by this loader (E1 rule 2): their images
+    // live here, so they are released with the image that imported them.
+    std::vector<std::unique_ptr<MappedPeImage>> title_images_;
+    std::unordered_map<std::string, MappedPeImage*> title_image_cache_;
     void* loader_state_ = nullptr;  // TLS binding, unwind table and module registration
     ImportRouter router_;
+    size_t tls_slot0_sites_ = 0;
+    size_t title_modules_mapped_ = 0;
+    bool load_config_applied_ = false;
     size_t delay_load_imports_ = 0;
     std::vector<PeImportResolution> resolutions_;
     StubThunkTable stubs_;
