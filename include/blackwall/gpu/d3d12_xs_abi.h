@@ -501,6 +501,22 @@ typedef struct D3D12XBOX_HEAP_PLACEMENT_STATS {
     uint64_t XMemHeaps;
     uint64_t XMemBytes;
     uint64_t XMemPages;
+    // Issue #168: the pooled VRAM slabs small and transient GPU buffers come out
+    // of, and the 40-bit GPU address directory the shim answers raw addresses
+    // from. `VramSlabBytes` is what the pool has committed, `VramSlabUsableBytes`
+    // what the blocks in flight hold, and `VramSlabBlocks` how many there are;
+    // `VramSlabReuses` is the committed resources a frame's churn did not make.
+    // `GpuVaPages`/`GpuVaDirectories` are the directory's, and `GpuVaLookups` the
+    // raw accesses it answered.
+    uint64_t VramSlabs;
+    uint64_t VramSlabBytes;
+    uint64_t VramSlabBlocks;
+    uint64_t VramSlabUsableBytes;
+    uint64_t VramSlabReuses;
+    uint64_t VramSlabRefusals;
+    uint64_t GpuVaPages;
+    uint64_t GpuVaDirectories;
+    uint64_t GpuVaLookups;
 } D3D12XBOX_HEAP_PLACEMENT_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetHeapPlacementStats(

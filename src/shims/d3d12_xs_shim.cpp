@@ -3098,7 +3098,7 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
         if (obj->opened_from_xmem && obj->xmem_range != nullptr) {
             blackwall::SharedXMemPageRegistry().Unregister(
                 reinterpret_cast<uint64_t>(obj->xmem_range));
-            auto& runtime = blackwall::SharedXMemRuntime();
+            blackwall::XMemRuntime& runtime = blackwall::SharedXMemRuntime();
             runtime.Allocator().Release(obj->xmem_range,
                                         static_cast<size_t>(obj->xmem_range_bytes));
         } else if (obj->pc_heap) {
@@ -3857,6 +3857,93 @@ std::atomic<uint64_t> g_writeback_us{0};
 std::atomic<uint64_t> g_uav_tables_bound{0};
 
 
+// ---------------------------------------------------------------------------
+// F38: the pooled slab small GPU buffers come out of
+// ---------------------------------------------------------------------------
+// A shadow's staging buffer is a committed upload resource of its own, and so is
+// the packed buffer a readback stages through - one committed resource per
+// buffer, however small the buffer is. Those are the transient small allocations
+// the pool exists for: one committed slab is carved into blocks, and a block is
+// the staging a submission copies through. The pool is off by default because it
+// changes nothing a title can observe until a run says so; `BLACKWALL_VRAM_SLABS`
+// is that statement.
+bool VramSlabsEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_VRAM_SLABS");
+        if (!v || v[0] == 0) {
+            return false;
+        }
+        return !(v[0] == '0' && v[1] == 0);
+    }();
+    return enabled;
+}
+
+struct PooledStagingSlab {
+    ID3D12Resource* resource = nullptr;
+    void* mapped = nullptr;
+    uint64_t bytes = 0;
+};
+
+struct VramSlabArena {
+    std::mutex mutex;
+    blackwall::gpu::VramSlabPool pool;
+    // One committed upload resource per slab slot the pool made. The slot index a
+    // block names is stable for the pool's life, so this vector is indexed by it.
+    std::vector<PooledStagingSlab> slabs;
+
+};
+
+// Deliberately never destroyed: a slab's ID3D12Resource belongs to a device the
+// title made, and the device is gone by the time a static object's destructor
+// would run. Releasing it then is a use of a destroyed device, which the debug
+// layer reports as the run ending in a fail-fast rather than as a leak.
+VramSlabArena& SharedVramSlabs() {
+    static VramSlabArena* arena = new VramSlabArena();
+    return *arena;
+}
+
+// Makes the committed upload resource a slab slot stands for, and answers false
+// when the host refused it. The slab is the pool's own four mebibytes, mapped
+// once, and a block of it is an offset into this resource.
+bool EnsureVramSlabLocked(ID3D12Device* device, size_t slot) {
+    while (SharedVramSlabs().slabs.size() <= slot) {
+        PooledStagingSlab slab;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = blackwall::gpu::kVramSlabBytes;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&slab.resource)))) {
+            return false;
+        }
+        D3D12_RANGE no_read = {0, 0};
+        if (FAILED(slab.resource->Map(0, &no_read, &slab.mapped)) || !slab.mapped) {
+            slab.resource->Release();
+            return false;
+        }
+        slab.bytes = blackwall::gpu::kVramSlabBytes;
+        SharedVramSlabs().slabs.push_back(slab);
+    }
+    return true;
+}
+
+// The staging bytes a shadow copies through, and the pool block they are. A
+// buffer that fits the pool takes a block and copies through the slab; the
+// staging a shadow needs past the largest class is the committed resource it
+// always was.
+struct PooledStaging {
+    ID3D12Resource* resource = nullptr;
+    uint64_t offset = 0;
+    blackwall::gpu::VramSlabBlock block;
+};
+
 struct GuestBufferShadow {
     // The CPU's copy of the resource's bytes, watched page by page.
     blackwall::gpu::WriteWatch watch;
@@ -3872,6 +3959,11 @@ struct GuestBufferShadow {
     // and a submission that has more to copy than that stages it in passes.
     ID3D12Resource* upload = nullptr;
     uint64_t upload_bytes = 0;
+    // F38: the pool block this shadow's staging is, when it came from the pool.
+    // `upload_offset` is where the staging begins inside the slab resource.
+    bool upload_pooled = false;
+    uint64_t upload_offset = 0;
+    blackwall::gpu::VramSlabBlock upload_block;
     ID3D12Fence* upload_fence = nullptr;
     UINT64 upload_value = 0;
     // F30: when the title last touched the buffer, which is what orders the
@@ -3891,7 +3983,68 @@ struct GuestBufferShadow {
     // the resource's bytes as of the last pass, so a pass reports exactly the
     // pages that changed after it.
     std::unique_ptr<blackwall::gpu::GpuPageDiffer> differ;
+    // F38: whether this shadow's guest address range is in the process-wide
+    // 40-bit GPU address directory, so it is dropped exactly once.
+    bool in_gpu_va_directory = false;
 };
+
+// ---------------------------------------------------------------------------
+// F38: the 40-bit GPU address directory the shim keeps for its shadows
+// ---------------------------------------------------------------------------
+// A raw GPU address a command buffer carries names bytes, not a resource, and
+// the runner has to find the CPU's copy of those bytes. `ShadowBuffers` answers
+// that by scanning the shadows it holds, which is linear in the buffers a title
+// has; the directory answers it from the address's own page index. Both are
+// registered: the scan is what a title with one buffer pays, and the directory is
+// what a title with thousands pays. The directory stores the host address of the
+// copy page, because that is what the shim already holds for a shadow.
+blackwall::XMemGpuVaPageDirectory g_gpu_va_directory;
+
+// The shadow whose copy begins at a page the directory answers with. A copy's
+// bytes start at the shadow's own watch allocation, so the page handle is the
+// host address of that allocation and one probe names the shadow that owns it -
+// which is what turns a raw address into the buffer it falls in without a scan.
+// The map is guarded by `g_buffer_shadows_mutex`, the lock a shadow's whole
+// lifecycle already runs under: two locks would mean an order, and the release
+// path reaches this one from inside the other. The two helpers below are called
+// with that lock held, which is why they take none of their own.
+std::unordered_map<uint64_t, GuestBufferShadow*> g_gpu_va_owners;
+
+// The directory's page handle for a host address: the address of the 64 KiB page
+// the bytes live in, which is what `Resolve` hands back for a run.
+blackwall::XMemCopyPage CopyPageOf(const void* host_address) {
+    return static_cast<blackwall::XMemCopyPage>(reinterpret_cast<uintptr_t>(host_address)) >>
+           blackwall::kXMemGpuVaPageShift;
+}
+
+// Registers a shadow's guest address range in the directory under its host copy.
+// A range the directory refuses (one that leaves the 40-bit space, which a
+// shadow's own size can put it on the edge of) is left out and the shadow relies
+// on the scan, exactly as it did before this stage.
+void RegisterShadowInGpuVaDirectory(GuestBufferShadow* shadow) {
+    if (!shadow || shadow->guest_va == 0 || shadow->size == 0 || !shadow->watch.base()) {
+        return;
+    }
+    const auto status = g_gpu_va_directory.Map(
+        shadow->guest_va, shadow->size, CopyPageOf(shadow->watch.base()));
+    if (!status.ok()) {
+        return;
+    }
+    g_gpu_va_owners[CopyPageOf(shadow->watch.base())] = shadow;
+    shadow->in_gpu_va_directory = true;
+}
+
+void ForgetShadowInGpuVaDirectory(GuestBufferShadow* shadow) {
+    if (!shadow || !shadow->in_gpu_va_directory) {
+        return;
+    }
+    g_gpu_va_directory.Unmap(shadow->guest_va, shadow->size);
+    auto it = g_gpu_va_owners.find(CopyPageOf(shadow->watch.base()));
+    if (it != g_gpu_va_owners.end() && it->second == shadow) {
+        g_gpu_va_owners.erase(it);
+    }
+    shadow->in_gpu_va_directory = false;
+}
 
 // ---------------------------------------------------------------------------
 // F30: the shadow pool's budget, its eviction order and the non-UAV buffers
@@ -4053,6 +4206,9 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     shadow->last_used = g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
     obj->buffer_shadow = shadow.release();
     g_buffer_shadows[va] = obj;
+    // F38: the shadow's guest range is now one the directory can answer for, so a
+    // raw address in it resolves without the scan.
+    RegisterShadowInGpuVaDirectory(obj->buffer_shadow);
     // F10: a fresh shadow has nothing a shader wrote before it existed.
     g_uav_writes.Forget(va);
     g_shadow_bytes.fetch_add(size, std::memory_order_relaxed);
@@ -4108,9 +4264,24 @@ void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj) {
         return;
     }
     g_buffer_shadows.erase(shadow->guest_va);
+    // F38: the directory's entry goes with the shadow, so a later shadow of the
+    // same address records itself rather than finding a copy that is gone.
+    ForgetShadowInGpuVaDirectory(shadow);
     // F10: the bindings reported for the resource go with it, so a buffer created
     // at the same address later does not inherit a writeback nobody asked for.
     g_uav_writes.Forget(shadow->guest_va);
+    // F38: a pooled block goes back to the pool rather than the slab resource
+    // being released - the slab is shared with other shadows and outlives them.
+    if (shadow->upload_pooled) {
+        {
+            std::lock_guard<std::mutex> lock(SharedVramSlabs().mutex);
+            SharedVramSlabs().pool.Release(shadow->upload_block);
+        }
+        shadow->upload = nullptr;
+        shadow->upload_pooled = false;
+        shadow->upload_block = blackwall::gpu::VramSlabBlock{};
+        shadow->upload_offset = 0;
+    }
     if (shadow->upload) shadow->upload->Release();
     if (shadow->upload_fence) shadow->upload_fence->Release();
     if (shadow->readback) shadow->readback->Release();
@@ -4140,7 +4311,21 @@ void NoteUavBindingAddress(uint64_t va) {
     if (!UavWritebackEnabled() || va == 0) {
         return;
     }
+    // F38: the directory answers which page of which copy the address names in one
+    // probe, and the page names the shadow that owns the copy. An address the
+    // directory has no page for is not one any registered shadow covers, so the
+    // scan below is the fallback for a title whose shadow was not registered (one
+    // whose range does not fit the 40-bit space) rather than the rule.
+    blackwall::XMemGpuVaPage page;
+    const bool mapped = g_gpu_va_directory.Lookup(va, page) == blackwall::XMemGpuVaLookup::Mapped;
     std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+    if (mapped) {
+        auto it = g_gpu_va_owners.find(page.copy_page);
+        if (it != g_gpu_va_owners.end() && it->second) {
+            g_uav_writes.NoteBinding(it->second->guest_va);
+            return;
+        }
+    }
     for (const auto& entry : g_buffer_shadows) {
         XboxD3D12ResourceProxy* owner = entry.second;
         GuestBufferShadow* shadow = owner ? owner->buffer_shadow : nullptr;
@@ -4169,6 +4354,28 @@ bool EnsureShadowStaging(GuestBufferShadow* shadow, ID3D12Device* device) {
         std::min<uint64_t>(shadow->size, blackwall::gpu::kShadowStagingChunkBytes);
     if (staging == 0) {
         return false;
+    }
+    // F38: a staging need that fits a pooled class is a block of a shared slab
+    // rather than a committed resource of its own. A title with many small
+    // buffers then pays for the slabs its peak use of each class needs, not one
+    // resource per buffer.
+    if (VramSlabsEnabled() && staging <= blackwall::gpu::kVramSlabMaxBlockBytes) {
+        std::lock_guard<std::mutex> lock(SharedVramSlabs().mutex);
+        blackwall::gpu::VramSlabBlock block;
+        if (SharedVramSlabs().pool.Allocate(staging, block).ok() &&
+            EnsureVramSlabLocked(device, block.slab)) {
+            shadow->upload = SharedVramSlabs().slabs[block.slab].resource;
+            shadow->upload_pooled = true;
+            shadow->upload_block = block;
+            shadow->upload_offset = block.offset;
+            shadow->upload_bytes = staging;
+            return true;
+        }
+        // A pool that refused the request leaves the shadow to the committed path
+        // below, which is the same resource it would have had before this stage.
+        if (block.valid) {
+            SharedVramSlabs().pool.Release(block);
+        }
     }
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -4228,19 +4435,28 @@ ID3D12Resource* StageShadowCopies(GuestBufferShadow* shadow, ID3D12Device* devic
     uint64_t last = 0;
     bool any = false;
     for (const auto& copy : copies) {
-        if (copy.staging_offset + copy.range.size > shadow->upload_bytes ||
-            copy.range.offset + copy.range.size > shadow->size) {
+        // The staging extent is the block the shadow was given, and the copy has
+        // to fit inside the bytes the resource actually holds: a pooled block is
+        // inside one four-mebibyte slab, and a committed staging buffer is
+        // exactly its own size.
+        const bool out_of_staging =
+            shadow->upload_pooled
+                ? shadow->upload_offset + copy.staging_offset + copy.range.size >
+                      blackwall::gpu::kVramSlabBytes
+                : copy.staging_offset + copy.range.size > shadow->upload_bytes;
+        if (out_of_staging || copy.range.offset + copy.range.size > shadow->size) {
             shadow->upload->Unmap(0, nullptr);
             return nullptr;
         }
-        std::memcpy(static_cast<uint8_t*>(mapped) + copy.staging_offset,
+        std::memcpy(static_cast<uint8_t*>(mapped) + shadow->upload_offset + copy.staging_offset,
                     static_cast<const uint8_t*>(shadow->watch.base()) + copy.range.offset,
                     static_cast<size_t>(copy.range.size));
         if (!any) {
-            first = copy.staging_offset;
+            first = shadow->upload_offset + copy.staging_offset;
             any = true;
         }
-        last = std::max<uint64_t>(last, copy.staging_offset + copy.range.size);
+        last = std::max<uint64_t>(last,
+                                  shadow->upload_offset + copy.staging_offset + copy.range.size);
     }
     const D3D12_RANGE written{static_cast<SIZE_T>(first), static_cast<SIZE_T>(last)};
     shadow->upload->Unmap(0, &written);
@@ -4531,8 +4747,10 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
                 list->ResourceBarrier(1, &b);
             }
             for (const auto& copy : copies) {
-                list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset, shadow->upload,
-                                       copy.staging_offset, copy.range.size);
+                list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset,
+                                       shadow->upload,
+                                       shadow->upload_offset + copy.staging_offset,
+                                       copy.range.size);
                 recorded_bytes += copy.range.size;
                 recorded_ranges += 1;
             }
@@ -9336,7 +9554,10 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
         return nullptr;
     }
-    auto& runtime = blackwall::SharedXMemRuntime();
+    // F38: named as the type it is rather than `auto`, because the pages this
+    // range is reserved from are the runtime's own page store and the
+    // reservation has to be the one the rest of the memory layer sees.
+    blackwall::XMemRuntime& runtime = blackwall::SharedXMemRuntime();
     const uint64_t aligned = (size + blackwall::kXMemClusterBytes - 1) /
                              blackwall::kXMemClusterBytes * blackwall::kXMemClusterBytes;
     void* range = nullptr;
@@ -13571,6 +13792,26 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
     out_stats->XMemHeaps = registry.heap_ranges;
     out_stats->XMemBytes = registry.bytes;
     out_stats->XMemPages = registry.pages;
+#if defined(_WIN32)
+    // F38: the pool's own counters and the address directory's. Both are read
+    // under their own locks, so a run that reports while a frame is in flight
+    // gets one consistent answer per structure and not a torn one.
+    VramSlabArena& arena = SharedVramSlabs();
+    {
+        std::lock_guard<std::mutex> lock(arena.mutex);
+        const blackwall::gpu::VramSlabPoolStats pool = arena.pool.GetStats();
+        out_stats->VramSlabs = pool.slabs;
+        out_stats->VramSlabBytes = pool.committed_bytes;
+        out_stats->VramSlabBlocks = pool.blocks_in_use;
+        out_stats->VramSlabUsableBytes = pool.bytes_in_use;
+        out_stats->VramSlabReuses = pool.reuses;
+        out_stats->VramSlabRefusals = pool.refusals;
+    }
+    const blackwall::XMemGpuVaDirectoryStats directory = g_gpu_va_directory.GetStats();
+    out_stats->GpuVaPages = directory.pages;
+    out_stats->GpuVaDirectories = directory.directories;
+    out_stats->GpuVaLookups = directory.mapped + directory.unmapped + directory.out_of_space;
+#endif
     return 0;
 }
 

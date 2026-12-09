@@ -259,6 +259,162 @@ ShadowResidencyDecision DecideShadowResidency(
     uint64_t hard_ceiling_bytes);
 
 // ---------------------------------------------------------------------------
+// Pooled VRAM slabs for small and transient buffers (stage F38)
+// ---------------------------------------------------------------------------
+//
+// A title makes the same small buffers every frame: a 256-byte constant, a
+// 4 KiB vertex range, a short indirect argument list, a staging block for one
+// copy. Each of those used to be a committed resource of its own, and a
+// committed resource is not free on the host even when it is small - the
+// runtime records it, the driver backs it and, when it is released, the work of
+// undoing all that runs on a thread the title is waiting on. The console has
+// none of that cost, because its memory is one.
+//
+// The pool below is that one memory, as far as the host allows: one committed
+// slab is carved into blocks of a few power-of-two size classes, and a small
+// buffer is a block of it. A block that is released comes back to its class's
+// free list and is handed out again, so the committed resources a frame makes
+// are bounded by its peak use of each class rather than by its buffer count.
+//
+// What it is not: a slab is a single committed resource, so two blocks of it are
+// the same host allocation and a placed-resource alias between them is not a
+// real alias. Blocks are for buffers whose bytes the runner does not have to
+// place at a title-named offset; a placed resource keeps going through
+// `PlanHeapPlacement` and the host's own `CreatePlacedResource`.
+
+// The smallest and largest block a slab serves, and the slab's own size.
+inline constexpr uint64_t kVramSlabMinBlockBytes = 256;
+inline constexpr uint64_t kVramSlabMaxBlockBytes = 64ull * 1024ull;
+inline constexpr uint64_t kVramSlabBytes = 4ull * 1024ull * 1024ull;
+
+// The number of power-of-two classes between the two bounds: 256 B .. 64 KiB.
+inline constexpr uint32_t kVramSlabClassCount = 9;
+
+// The size class a request of `bytes` belongs to, or `kVramSlabClassCount` when
+// the request is too large to be pooled. The class a block of class `index` is
+// `kVramSlabMinBlockBytes << index`.
+uint32_t VramSlabClassFor(uint64_t bytes) noexcept;
+
+// The bytes a block of `size_class` holds.
+uint64_t VramSlabBlockBytes(uint32_t size_class) noexcept;
+
+// What one block of a slab is.
+struct VramSlabBlock {
+    bool valid = false;
+    uint32_t size_class = 0;
+    // The slab the block came from, and the block's index inside it. The byte
+    // offset of the block is `index * VramSlabBlockBytes(size_class)`; the
+    // size of one slab of that class is `blocks * VramSlabBlockBytes`.
+    uint32_t slab = 0;
+    uint32_t index = 0;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+};
+
+// What the pool has done, for a statistics call or a test.
+struct VramSlabPoolStats {
+    // Slabs the pool has committed, and the bytes they hold.
+    uint64_t slabs = 0;
+    uint64_t committed_bytes = 0;
+    // Blocks handed out and bytes they hold, at this moment and at the highest
+    // the pool has ever been.
+    uint64_t blocks_in_use = 0;
+    uint64_t bytes_in_use = 0;
+    uint64_t peak_bytes_in_use = 0;
+    // Allocations served, and the ones served from a block a release had
+    // already given back - the reuse the pool exists for.
+    uint64_t allocations = 0;
+    uint64_t reuses = 0;
+    // Requests the pool refused: larger than the largest class, or past the
+    // pool's byte budget.
+    uint64_t refusals = 0;
+    // Slabs released whole because every block of them was free.
+    uint64_t trimmed_slabs = 0;
+    // The bytes the requests served so far did not use, summed over every
+    // allocation the pool has made: the class's block size less the request.
+    uint64_t wasted_bytes = 0;
+};
+
+// A pool of committed slabs carved into blocks of a few power-of-two classes.
+//
+// The pool owns no host API: a slab is a record it keeps, and the caller commits
+// (and releases) the resource a slab stands for. `CommittedBytes` and `slabs`
+// are therefore what the caller has paid for, and `max_bytes` is the bound the
+// pool refuses past rather than a bound the host enforces.
+class VramSlabPool {
+public:
+    explicit VramSlabPool(uint64_t max_bytes = 0);
+    ~VramSlabPool() = default;
+    VramSlabPool(const VramSlabPool&) = delete;
+    VramSlabPool& operator=(const VramSlabPool&) = delete;
+
+    // Hands out a block of at least `bytes`. A zero request, one past the
+    // largest class, or one that would take the pool past its budget is
+    // refused, and every refusal is counted.
+    Status Allocate(uint64_t bytes, VramSlabBlock& out);
+
+    // Gives a block back. A block that is not the pool's, or one already given
+    // back, is refused and counted, and the pool's accounting does not move.
+    Status Release(const VramSlabBlock& block);
+
+    // Releases the slabs whose blocks are all free, and answers how many bytes
+    // that gave back. A pool with blocks in flight keeps their slabs.
+    uint64_t Trim();
+
+    // Drops every record. A caller that owns host resources has to release
+    // them first: the pool does not know they exist.
+    void Clear();
+
+    uint64_t max_bytes() const;
+    void set_max_bytes(uint64_t max_bytes);
+
+    VramSlabPoolStats GetStats() const;
+    // The blocks a slab of `size_class` holds.
+    uint32_t BlocksPerSlab(uint32_t size_class) const;
+    // The slab slots the pool has made. A slot index is stable for the life of
+    // the pool - a trimmed slot is marked, never reused - so a caller that keeps
+    // one host resource per slot can index it by the slot a block names.
+    size_t SlabSlots() const;
+
+private:
+    // One committed slab. `free` is the block map: a set entry is a block no
+    // caller holds, so a double release is visible and a trim knows the slab is
+    // whole.
+    struct FreeBlock {
+        uint32_t slab = 0;
+        uint32_t index = 0;
+    };
+
+    struct Slab {
+        uint32_t size_class = 0;
+        uint64_t block_bytes = 0;
+        uint32_t block_count = 0;
+        uint32_t free_count = 0;
+        bool trimmed = false;
+        std::vector<bool> free;
+        // Whether a block has ever been handed out. A block that has is a reuse
+        // when it is handed out again; a block that has not is the slab being
+        // filled for the first time.
+        std::vector<bool> used;
+    };
+
+    Slab* FindSlab(uint32_t index);
+    const Slab* FindSlab(uint32_t index) const;
+    uint32_t NewSlab(uint32_t size_class);
+
+    uint64_t max_bytes_ = 0;
+    // Slabs in creation order. A trimmed slab is marked, not erased, so the
+    // index in a block a caller still holds names the slab it named before.
+    std::vector<Slab> slabs_;
+    // Free blocks per class, as a stack: the last released is the next one out.
+    std::vector<FreeBlock> free_blocks_[kVramSlabClassCount];
+    uint64_t blocks_in_use_[kVramSlabClassCount]{};
+    uint64_t bytes_in_use_[kVramSlabClassCount]{};
+    VramSlabPoolStats stats_;
+    mutable std::mutex mutex_;
+};
+
+// ---------------------------------------------------------------------------
 // Placed resources inside one heap (stage F30)
 // ---------------------------------------------------------------------------
 //
