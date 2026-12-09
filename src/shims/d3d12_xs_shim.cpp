@@ -21,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,7 @@
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/present_pacing.h"
+#include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_heap.h"
@@ -524,6 +526,11 @@ uint64_t SpillArenaBytes() {
 std::atomic<uint64_t> g_spill_arena_bound{0};
 std::atomic<uint64_t> g_spill_arena_unbound{0};
 
+// F29: the number of graphics states a device keeps resident in host memory
+// before its cold ones become candidates for eviction, read once from the
+// environment. A run that says nothing keeps the default.
+uint32_t ShimPsoResidentCeiling();
+
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
     std::unique_ptr<blackwall::VulkanBackend> vk_backend;
@@ -554,6 +561,14 @@ struct D3D12XsDeviceState {
     std::unordered_map<uint64_t, std::unique_ptr<PipelineStateEntry>> psos;
     uint64_t pso_cache_hits = 0;
     uint64_t pso_cache_misses = 0;
+    // F29: the stable digest of each cached state, so a sweep can name a state by
+    // the digest both the blob cache and the residency tracker use and find the
+    // device's own cache entry for it. A state the device holds without an entry
+    // here (one a COM device built) is never a candidate for a sweep.
+    std::unordered_map<uint64_t, uint64_t> pso_cache_key_of_digest;
+    // F29: the digests this device has already written a blob for, so a sweep that
+    // runs after the compile does not write the same file a second time.
+    std::unordered_set<uint64_t> pso_blob_written;
     // C3: the library the device looks in before it compiles a pipeline, and the
     // directory its cache files live in. The library is held by one reference of
     // the device's own, so a caller that drops its handle does not take the
@@ -565,6 +580,24 @@ struct D3D12XsDeviceState {
     uint64_t library_cache_writes = 0;
     uint64_t library_cache_loads = 0;
     uint64_t library_cache_fallbacks = 0;
+    // F29: one file per pipeline state, keyed by the state's own digest and the
+    // adapter and driver build that made it, so a state a run built is answered by
+    // its own blob on a later run instead of by a compile. The residency tracker
+    // says which of those states the device still holds in host memory, so a
+    // graphics state whose blob is on disk can be dropped and rebuilt from it.
+    blackwall::gpu::PsoBlobCache pso_blobs;
+    blackwall::gpu::PsoResidencyTracker pso_residency{ShimPsoResidentCeiling(),
+                                                      blackwall::gpu::kDefaultPsoColdSweeps};
+    bool pso_blob_scope_set = false;
+    uint64_t pso_blob_stores = 0;
+    uint64_t pso_blob_loads = 0;
+    uint64_t pso_blob_misses = 0;
+    uint64_t pso_blob_persist_failures = 0;
+    uint64_t pso_cold_evictions = 0;
+    uint64_t pso_compiler_faults = 0;
+    // How many states this device has created, so a sweep runs every so often
+    // rather than on every state a streamed run builds.
+    uint64_t pso_created = 0;
     // What the bindless binding path did, so a run can report whether a draw or
     // a dispatch really applied a console root signature (stage C2).
     D3D12XBOX_ROOT_BINDING_STATS root_binding_stats{};
@@ -1925,6 +1958,13 @@ struct XboxD3D12SimpleObjectProxy {
     ID3D12Object* pc_obj = nullptr;
 #endif
     const char* kind = "Object";
+    // F29: the stable digest of the state, and the handle of the handle-based device
+    // that built it. Both are zero on an object that is not a pipeline state and on
+    // a state built by a COM device this shim does not track, which is then never a
+    // candidate for a sweep. A bind of the state marks it, which is what keeps a
+    // state the title draws with resident.
+    uint64_t pso_cache_digest = 0;
+    uint64_t owner_device_handle = 0;
     // A command signature's indirect arguments (Tier 3, Track 3): the bytes
     // of one record and what the record runs, so that the command list can
     // bound the arguments before the host reads them.
@@ -2276,6 +2316,98 @@ void SavePipelineJournalFor(const std::string& directory) {
 }
 
 #if defined(_WIN32)
+// ---------------------------------------------------------------------------
+// F29: the compiler fault guard
+// ---------------------------------------------------------------------------
+//
+// A driver compiler that faults on one state would take the whole run down with
+// it, and a title that streams 60k-85k states has many chances to meet one. The
+// guard in blackwall/gpu/pso_seh_guard.h catches the fault, records the module and
+// RVA it happened at beside the state and shader digests, and answers E_FAIL - the
+// same answer a driver that refuses a state gives - so the caller carries on.
+//
+// The two bodies below are plain C on purpose: they own nothing, which is what
+// makes the guard's `__try` legal in a translation unit built with /EHsc. The
+// description and the out pointer stay in the caller's structure, so no C++ object
+// ever lives across the guarded call.
+
+struct GraphicsCompileCall {
+    ID3D12Device* device = nullptr;
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc = nullptr;
+    ID3D12PipelineState** out = nullptr;
+    HRESULT hr = E_FAIL;
+};
+
+struct ComputeCompileCall {
+    ID3D12Device* device = nullptr;
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc = nullptr;
+    ID3D12PipelineState** out = nullptr;
+    HRESULT hr = E_FAIL;
+};
+
+extern "C" long BW_PSO_SEH_CALL GraphicsCompileBody(void* context) {
+    auto* call = static_cast<GraphicsCompileCall*>(context);
+    call->hr = call->device->CreateGraphicsPipelineState(
+        call->desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(call->out));
+    return static_cast<long>(call->hr);
+}
+
+extern "C" long BW_PSO_SEH_CALL ComputeCompileBody(void* context) {
+    auto* call = static_cast<ComputeCompileCall*>(context);
+    call->hr = call->device->CreateComputePipelineState(
+        call->desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(call->out));
+    return static_cast<long>(call->hr);
+}
+
+// How many driver compiles this process caught as a fault instead of being ended by
+// one. The per-device counter beside it is what the cache statistics report.
+std::atomic<uint64_t> g_pso_compiler_faults{0};
+
+// One graphics compile, under the guard. A fault is counted and answered with
+// E_FAIL, and nothing is handed back: the driver built no state.
+HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
+                                      const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                                      ID3D12PipelineState** out, uint64_t state_digest,
+                                      uint64_t shader_hash) {
+    if (out == nullptr) return E_INVALIDARG;
+    GraphicsCompileCall call;
+    call.device = device;
+    call.desc = &desc;
+    call.out = out;
+    BwPsoCompileFault fault{};
+    const long guarded = BwPsoGuardedCompile(&GraphicsCompileBody, &call,
+                                             "CreateGraphicsPipelineState", state_digest,
+                                             shader_hash, &fault);
+    if (fault.handled != 0) {
+        g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
+        *out = nullptr;
+        return E_FAIL;
+    }
+    return static_cast<HRESULT>(guarded);
+}
+
+// One compute compile, under the same guard.
+HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
+                                     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+                                     ID3D12PipelineState** out, uint64_t state_digest,
+                                     uint64_t shader_hash) {
+    if (out == nullptr) return E_INVALIDARG;
+    ComputeCompileCall call;
+    call.device = device;
+    call.desc = &desc;
+    call.out = out;
+    BwPsoCompileFault fault{};
+    const long guarded = BwPsoGuardedCompile(&ComputeCompileBody, &call,
+                                             "CreateComputePipelineState", state_digest,
+                                             shader_hash, &fault);
+    if (fault.handled != 0) {
+        g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
+        *out = nullptr;
+        return E_FAIL;
+    }
+    return static_cast<HRESULT>(guarded);
+}
+
 // The description of one graphics state, as a key the pool can track. The same
 // state gives the same key within a session, and two states that share a root
 // signature and both modules are the same state.
@@ -2351,10 +2483,11 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
                 if (root) root->Release();
             });
     }
-    ShimPipelinePool().Submit(key, [native_dev, deferred, root_ref]() -> blackwall::Status {
+    ShimPipelinePool().Submit(key, [native_dev, deferred, root_ref, key]() -> blackwall::Status {
         ID3D12PipelineState* built = nullptr;
-        const HRESULT hr = native_dev->CreateGraphicsPipelineState(
-            &deferred->desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&built));
+        // F29: the worker's compile is guarded like the caller's, because a driver
+        // compiler fault on a worker thread ends the process just as surely.
+        const HRESULT hr = GuardedCreateGraphicsPipeline(native_dev, deferred->desc, &built, key, 0);
         {
             std::lock_guard<std::mutex> lock(deferred->mutex);
             deferred->hr = hr;
@@ -2382,9 +2515,9 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
     if (awaited.outcome == blackwall::gpu::PipelineWait::kBad) {
         return E_FAIL;
     }
-    // The wait did not cover the compile: build it here rather than wait again.
-    return native_dev->CreateGraphicsPipelineState(
-        &desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(out));
+    // The wait did not cover the compile: build it here rather than wait again, and
+    // under the same guard the worker's own compile took.
+    return GuardedCreateGraphicsPipeline(native_dev, desc, out, key, 0);
 }
 #endif
 
@@ -2440,6 +2573,245 @@ uint64_t AdapterLuidDigest(ID3D12Device* device) {
     const LUID luid = device->GetAdapterLuid();
     return (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) |
            static_cast<uint64_t>(luid.LowPart);
+}
+
+// ---------------------------------------------------------------------------
+// F29: the per-PSO driver blob cache and the residency of the states it holds
+// ---------------------------------------------------------------------------
+//
+// A title that streams builds tens of thousands of pipeline states, and the
+// driver's own record of one state - the bytes `ID3D12PipelineState::GetCachedBlob`
+// answers - is a few kilobytes to a few hundred kilobytes each. In one pipeline
+// library that is a multi-gigabyte file that has to be rewritten whole on every
+// save. Here each state is its own file: written once by the run that compiled it,
+// replaced atomically, and handed back to a later run through the description's
+// `CachedPSO` field, so the driver skips the compile.
+//
+// A blob belongs to the adapter and the driver build that made it, because that is
+// what the driver will accept it for. The scope below is what a file is keyed and
+// validated by; a file from another scope is deleted rather than handed to a driver
+// that would refuse it.
+
+// Whether the per-state blob cache is armed. It is on unless the run turns it off,
+// because a title that named a cache directory has already asked for the disk work
+// the library cache does.
+bool PsoBlobCacheArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kPsoBlobCacheEnvVar);
+        const char* value = std::getenv(name.c_str());
+        if (value == nullptr || value[0] == '\0') return true;
+        return !(value[0] == '0' && value[1] == '\0');
+    }();
+    return armed;
+}
+
+// Whether cold graphics states are released from host memory. It is off unless the
+// run asks for it: releasing a state changes what a later creation costs, so it is
+// a decision the run makes and not one a shim makes for it.
+bool PsoEvictionArmed() {
+    // Read on each call rather than remembered, so a run that turns the switch on or
+    // off between devices is obeyed, and so a test can drive a sweep without having
+    // to order itself against every other test in the process.
+    const std::string name(blackwall::gpu::kPsoEvictEnvVar);
+    const char* value = std::getenv(name.c_str());
+    return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
+}
+
+uint32_t ShimPsoResidentCeiling() {
+    // Read when a device is made rather than remembered for the process, so a run
+    // that names a ceiling before creating a device is obeyed.
+    const std::string name(blackwall::gpu::kPsoResidentEnvVar);
+    return blackwall::gpu::PsoResidentCeilingFromValue(std::getenv(name.c_str()));
+}
+
+// The driver build a blob belongs to. No D3D12 call reports it, so the identity is
+// the runtime module's own file identity: a driver update replaces the module and
+// the size and timestamps of the file follow it. A module the process cannot read
+// answers zero, which leaves the blob keyed by the adapter alone.
+uint64_t ShimDriverBuildIdentity() {
+    static const uint64_t identity = []() -> uint64_t {
+        const wchar_t* candidates[2] = {L"d3d12core.dll", L"d3d12.dll"};
+        for (const wchar_t* name : candidates) {
+            HMODULE module = GetModuleHandleW(name);
+            if (module == nullptr) continue;
+            wchar_t path[MAX_PATH] = {};
+            if (GetModuleFileNameW(module, path, static_cast<DWORD>(MAX_PATH)) == 0) continue;
+            char narrow[MAX_PATH * 2] = {};
+            if (WideCharToMultiByte(CP_UTF8, 0, path, -1, narrow, sizeof(narrow), nullptr, nullptr) <=
+                0) {
+                continue;
+            }
+            const uint64_t digest = blackwall::gpu::PsoDriverFileIdentity(std::string(narrow));
+            if (digest != 0) return digest;
+        }
+        return 0;
+    }();
+    return identity;
+}
+
+// The adapter and driver build one device's blobs belong to.
+blackwall::gpu::PsoBlobScope PsoScopeOf(ID3D12Device* device) {
+    blackwall::gpu::PsoBlobScope scope;
+    if (device == nullptr) return scope;
+    scope.adapter_luid = AdapterLuidDigest(device);
+    scope.driver_version = ShimDriverBuildIdentity();
+    return scope;
+}
+
+// Points the device's per-state cache at the directory the title named, once. The
+// scope is refreshed every call, because the adapter is answered by the device and
+// the driver identity by the module on disk. Called with the device lock held.
+void EnsurePsoBlobCache(D3D12XsDeviceState& dev, ID3D12Device* device) {
+    if (!PsoBlobCacheArmed() || dev.pipeline_cache_directory.empty()) return;
+    const blackwall::gpu::PsoBlobScope scope = PsoScopeOf(device);
+    if (dev.pso_blob_scope_set) {
+        dev.pso_blobs.SetScope(scope);
+        return;
+    }
+    dev.pso_blobs.SetDirectory(dev.pipeline_cache_directory);
+    dev.pso_blobs.SetScope(scope);
+    dev.pso_blob_scope_set = true;
+}
+
+// A driver that hands out no cached blob directly still serializes one state
+// through a one-state library, which is the other documented way to get the bytes.
+bool StoreBlobThroughLibrary(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t state_digest,
+                             ID3D12PipelineState* pso) {
+    if (device == nullptr || pso == nullptr) return false;
+    ID3D12Device1* device1 = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device1))) || device1 == nullptr) return false;
+    ID3D12PipelineLibrary* library = nullptr;
+    const HRESULT created =
+        device1->CreatePipelineLibrary(nullptr, 0, __uuidof(ID3D12PipelineLibrary),
+                                       reinterpret_cast<void**>(&library));
+    device1->Release();
+    if (FAILED(created) || library == nullptr) return false;
+    bool stored = false;
+    const std::wstring name = PipelineLibraryName(state_digest);
+    if (SUCCEEDED(library->StorePipeline(name.c_str(), pso))) {
+        const SIZE_T bytes = library->GetSerializedSize();
+        if (bytes != 0 && bytes <= blackwall::gpu::kPsoBlobMaxBytes) {
+            std::vector<uint8_t> blob(static_cast<size_t>(bytes));
+            if (SUCCEEDED(library->Serialize(blob.data(), blob.size()))) {
+                stored = dev.pso_blobs.Store(state_digest, blob.data(), blob.size());
+            }
+        }
+    }
+    library->Release();
+    return stored;
+}
+
+// Writes the blob of one state, keyed by the state's stable digest. Called with the
+// device lock held.
+bool PersistPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t state_digest,
+                    ID3D12PipelineState* pso) {
+    if (pso == nullptr || !PsoBlobCacheArmed()) return false;
+    // The file this device already wrote for this state is the one a later run
+    // reads; writing it again would only cost a write per sweep.
+    if (dev.pso_blob_written.find(state_digest) != dev.pso_blob_written.end()) return true;
+    EnsurePsoBlobCache(dev, device);
+    if (dev.pso_blobs.directory().empty()) return false;
+    bool stored = false;
+    ID3DBlob* cached = nullptr;
+    if (SUCCEEDED(pso->GetCachedBlob(&cached)) && cached != nullptr) {
+        stored = dev.pso_blobs.Store(state_digest, cached->GetBufferPointer(),
+                                     static_cast<size_t>(cached->GetBufferSize()));
+        cached->Release();
+    }
+    if (!stored) stored = StoreBlobThroughLibrary(dev, device, state_digest, pso);
+    if (stored) {
+        dev.pso_blob_written.insert(state_digest);
+        ++dev.pso_blob_stores;
+    } else {
+        ++dev.pso_blob_persist_failures;
+    }
+    return stored;
+}
+
+// The blob an earlier run stored for this state, if this scope has one. The bytes
+// become the description's `CachedPSO`, which is the driver's own stated way to hand
+// a compiled state back to it. Called with the device lock held.
+bool LoadPsoBlob(D3D12XsDeviceState& dev, ID3D12Device* device, uint64_t state_digest,
+                 std::vector<uint8_t>& out) {
+    if (!PsoBlobCacheArmed()) return false;
+    EnsurePsoBlobCache(dev, device);
+    if (dev.pso_blobs.directory().empty()) return false;
+    if (!dev.pso_blobs.Load(state_digest, out)) {
+        ++dev.pso_blob_misses;
+        return false;
+    }
+    ++dev.pso_blob_loads;
+    return true;
+}
+
+// The host device behind a handle-based device, or null when the run is on the
+// Vulkan backend.
+ID3D12Device* NativeDeviceOf(D3D12XsDeviceState& dev) {
+    return dev.backend ? static_cast<ID3D12Device*>(dev.backend->NativeDevice()) : nullptr;
+}
+
+// Releases the device's own reference on one cached state and forgets it, so the
+// next creation of that state is answered by its blob rather than by the driver's
+// copy still being resident. `digest` is the state's stable digest, which is what
+// the residency tracker and the blob cache name it by. Called with the device lock
+// held.
+void ReleaseCachedPso(D3D12XsDeviceState& dev, uint64_t digest) {
+    auto by_digest = dev.pso_cache_key_of_digest.find(digest);
+    if (by_digest == dev.pso_cache_key_of_digest.end()) return;
+    auto cached = dev.pso_cache.find(by_digest->second);
+    if (cached != dev.pso_cache.end()) {
+        if (cached->second) cached->second->Release();
+        dev.pso_cache.erase(cached);
+    }
+    dev.pso_cache_key_of_digest.erase(by_digest);
+}
+
+// Registers a state the device now holds, so a later sweep can decide whether the
+// frame still draws with it. Called with the device lock held.
+void TrackPsoResidency(D3D12XsDeviceState& dev, uint64_t digest, bool compute) {
+    dev.pso_residency.Track(digest, compute ? blackwall::gpu::PsoKind::kCompute
+                                            : blackwall::gpu::PsoKind::kGraphics);
+}
+
+// One sweep of the device's residency: the cold graphics states are persisted and
+// only then released. A compute state is never named, so a dispatch never waits for
+// a recompile, and a graphics state whose blob could not be written stays resident
+// because releasing it would lose the compile it holds. Called with the device lock
+// held.
+void SweepPsoResidency(D3D12XsDeviceState& dev) {
+    if (!PsoEvictionArmed()) return;
+    if (dev.pso_cache.empty()) return;
+    const std::vector<uint64_t> cold = dev.pso_residency.ColdGraphics();
+    if (cold.empty()) return;
+    ID3D12Device* native_device = NativeDeviceOf(dev);
+    const blackwall::gpu::PsoEvictionOutcome outcome = blackwall::gpu::PersistThenEvict(
+        dev.pso_residency, cold,
+        [&dev, native_device](uint64_t digest) {
+            auto by_digest = dev.pso_cache_key_of_digest.find(digest);
+            if (by_digest == dev.pso_cache_key_of_digest.end()) return false;
+            auto cached = dev.pso_cache.find(by_digest->second);
+            if (cached == dev.pso_cache.end() || cached->second == nullptr) return false;
+            return PersistPsoBlob(dev, native_device, digest, cached->second);
+        },
+        [&dev](uint64_t digest) { ReleaseCachedPso(dev, digest); });
+    dev.pso_cold_evictions += outcome.evicted;
+    dev.pso_blob_persist_failures += outcome.persist_failed;
+    if (TraceEnabled() && outcome.considered != 0) {
+        std::cerr << "[Blackwall][d3d12_xs] F29 sweep: " << outcome.considered
+                  << " cold state(s), " << outcome.evicted << " released, "
+                  << outcome.persist_failed << " kept because their blob was not written; "
+                  << dev.pso_residency.resident_graphics() << " graphics state(s) resident\n";
+    }
+}
+
+// Marks one state of a device as bound or drawn with, which is what keeps a state a
+// title uses out of a sweep. A key this shim never tracked is ignored.
+void MarkPsoDrawn(uint64_t device_handle, uint64_t key) {
+    if (device_handle == 0 || key == 0) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) return;
+    it->second->pso_residency.MarkDrawn(key);
 }
 #endif
 
@@ -5637,6 +6009,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
                 }
             }
             obj->pc_list->SetPipelineState(host_pso);
+            // F29: binding a state is this shim's evidence that a frame draws with
+            // it, and a state the frame draws with is never a cold one. The marks
+            // are what a sweep consults, so a state that was built once and never
+            // bound is the first to go.
+            if (pso->pso_cache_digest != 0 && pso->owner_device_handle != 0) {
+                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest);
+            }
             // Remembered so the GPU indirect clamping pass, which binds a state
             // of its own, can put the title's back before `ExecuteIndirect`.
             host_pso->AddRef();
@@ -8516,8 +8895,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     // way the handle-based creation path does.
     LibraryReference library;
     library.library = ActivePipelineLibraryOf(obj);
-    const std::wstring library_name =
-        PipelineLibraryName(ComGraphicsLibraryDigest(desc, vs_tr, ps_tr, gs_tr, hs_tr, ds_tr));
+    // F29: the digest names the state in both caches - the library the device
+    // carries and the per-state blob on disk - so it is computed once.
+    const uint64_t state_digest =
+        ComGraphicsLibraryDigest(desc, vs_tr, ps_tr, gs_tr, hs_tr, ds_tr);
+    const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
     if (library.library != nullptr && library.library->native != nullptr) {
         ID3D12PipelineState* from_library = nullptr;
@@ -8530,6 +8912,37 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
             answered_by_library = true;
         }
     }
+    // F29: before the driver is asked to compile, the blob an earlier run stored
+    // for this state is looked for. It goes into the description's `CachedPSO`, the
+    // field the API has for handing a compiled state back, so a warm run does not
+    // pay for the compile again. The vector owns the bytes, so it outlives every
+    // call below that reads them.
+    std::vector<uint8_t> cached_blob;
+    if (!answered_by_library && obj->owner_device_handle != 0) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(obj->owner_device_handle);
+        if (it != g_devices.end()) {
+            LoadPsoBlob(*it->second, obj->pc_device, state_digest, cached_blob);
+        }
+    }
+    if (!cached_blob.empty()) {
+        desc.CachedPSO.pCachedBlob = cached_blob.data();
+        desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
+    }
+    // The state's blob is written once the driver has built it, so the next run of
+    // this state is answered from the disk instead of by the compiler.
+    const auto persist_blob = [&obj, &state_digest, &answered_by_library, &pc_pso, &cached_blob]() {
+        // A state whose blob was already handed to the driver is not written again:
+        // the file on disk is the one it was read from, so rewriting it would only
+        // cost a write on every boot.
+        if (answered_by_library || pc_pso == nullptr || !cached_blob.empty()) return;
+        if (obj->owner_device_handle == 0) return;
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(obj->owner_device_handle);
+        if (it != g_devices.end()) {
+            PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso);
+        }
+    };
     // F9: with a wait configured, the compile goes to the pool and is waited for
     // once. With no wait, this is the one driver call it was before.
     if (answered_by_library) {
@@ -8541,10 +8954,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         if (library.library != nullptr && library.library->native != nullptr) {
             library.library->native->StorePipeline(library_name.c_str(), pc_pso);
         }
+        persist_blob();
         auto* pooled = new XboxD3D12SimpleObjectProxy();
         pooled->lpVtbl = kXboxSimpleObjProxyVtbl.data();
         pooled->pc_obj = pc_pso;
         pooled->kind = "PipelineState";
+        // F29: what a bind of this state marks, and which device's residency it
+        // belongs to.
+        pooled->pso_cache_digest = state_digest;
+        pooled->owner_device_handle = obj->owner_device_handle;
         *out = pooled;
         return 0;
     }
@@ -8561,7 +8979,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         const blackwall::Status compiled = blackwall::gpu::CompileShader(
             ShimShaderHeap(), shader_bytes,
             [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
-                hr = obj->pc_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pc_pso));
+                hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
                 if (FAILED(hr) || !pc_pso) {
                     // The driver built nothing, so the ceiling takes the
                     // reservation back inside CompileShader and this answers with
@@ -8577,12 +8995,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
                 compiled.code == blackwall::StatusCode::ShaderError ? E_OUTOFMEMORY : hr);
         }
     } else {
-        hr = obj->pc_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pc_pso));
+        hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
     }
     if (pc_pso != nullptr && !answered_by_library && library.library != nullptr &&
         library.library->native != nullptr) {
         library.library->native->StorePipeline(library_name.c_str(), pc_pso);
     }
+    persist_blob();
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateGraphicsPipelineState("
                   << "vs=" << desc.VS.BytecodeLength << ", ps=" << desc.PS.BytecodeLength
@@ -8599,6 +9018,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_pso;
     proxy->kind = "PipelineState";
+    // F29: what a bind of this state marks, and which device's residency it
+    // belongs to.
+    proxy->pso_cache_digest = state_digest;
+    proxy->owner_device_handle = obj->owner_device_handle;
     // N7: the bytes this pipeline holds against the ceiling. 0 while the switch
     // is off, and 0 as well when the description names no shader stages.
     proxy->shader_heap_bytes = shader_bytes;
@@ -8805,8 +9228,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
     // graphics state.
     LibraryReference library;
     library.library = ActivePipelineLibraryOf(obj);
-    const std::wstring library_name =
-        PipelineLibraryName(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull));
+    // F29: the state's stable digest, which names it in both caches.
+    const uint64_t state_digest = CacheFold(cs_tr.translated_hash, 0xC0DE0001ull);
+    const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
     if (library.library != nullptr && library.library->native != nullptr) {
         ID3D12PipelineState* from_library = nullptr;
@@ -8818,10 +9242,32 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
             answered_by_library = true;
         }
     }
-    const HRESULT hr = pc_pso != nullptr
-                           ? S_OK
-                           : obj->pc_device->CreateComputePipelineState(
-                                 &desc, IID_PPV_ARGS(&pc_pso));
+    // F29: the blob a previous run of this dispatch stored, handed to the driver so
+    // it does not compile the state a second time.
+    std::vector<uint8_t> cached_blob;
+    if (pc_pso == nullptr && obj->owner_device_handle != 0) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(obj->owner_device_handle);
+        if (it != g_devices.end()) {
+            LoadPsoBlob(*it->second, obj->pc_device, state_digest, cached_blob);
+        }
+    }
+    if (!cached_blob.empty()) {
+        desc.CachedPSO.pCachedBlob = cached_blob.data();
+        desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
+    }
+    const HRESULT hr =
+        pc_pso != nullptr
+            ? S_OK
+            : GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest, cs_tr.translated_hash);
+    if (pc_pso != nullptr && !answered_by_library && cached_blob.empty() &&
+        obj->owner_device_handle != 0) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(obj->owner_device_handle);
+        if (it != g_devices.end()) {
+            PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso);
+        }
+    }
     if (pc_pso != nullptr && !answered_by_library && library.library != nullptr &&
         library.library->native != nullptr) {
         library.library->native->StorePipeline(library_name.c_str(), pc_pso);
@@ -8835,6 +9281,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_pso;
     proxy->kind = "PipelineState";
+    // F29: a compute state is marked when a dispatch binds it, but the tracker
+    // never names one for eviction, so this is telemetry rather than a candidate.
+    proxy->pso_cache_digest = state_digest;
+    proxy->owner_device_handle = obj->owner_device_handle;
     *out = proxy;
     return 0;
 #else
@@ -13656,10 +14106,23 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         // A miss is a pipeline that had to be compiled, so the count follows what
         // the library did and not what the in-memory table did.
         if (!entry->native) ++dev.pso_cache_misses;
+        // F29: what the library did not hold may still be on disk as this state's
+        // own blob. It is handed to the driver through the description's
+        // `CachedPSO`, the field the API has for a compiled state, and the vector
+        // owns those bytes for as long as the description reads them.
+        std::vector<uint8_t> cached_blob;
+        if (!entry->native) {
+            LoadPsoBlob(dev, native_dev, library_digest, cached_blob);
+        }
+        if (!cached_blob.empty()) {
+            pso_desc.CachedPSO.pCachedBlob = cached_blob.data();
+            pso_desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
+        }
         HRESULT hr = E_FAIL;
         const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
-            hr = native_dev->CreateGraphicsPipelineState(
-                &pso_desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&entry->native));
+            // F29: the one driver compile, under the fault guard.
+            hr = GuardedCreateGraphicsPipeline(native_dev, pso_desc, &entry->native, library_digest,
+                                               vs_tr.translated_hash ^ ps_tr.translated_hash);
             if (FAILED(hr) || !entry->native) {
                 return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
                                                 "CreateGraphicsPipelineState failed");
@@ -13720,14 +14183,34 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         RecordGraphicsPipelineInBook(ShimPipelineBookDirectory(), library_digest, vs_in, ps_in,
                                      vs_tr, ps_tr, rtv_fmt, pso_desc.SampleDesc.Count,
                                      rs_it->second->blob_digest);
+        // F29: a state this run compiled has its blob written for the next run, and
+        // is tracked as resident so a later sweep can tell a state the frame draws
+        // with from one it never touches.
+        if (!answered_by_library && cached_blob.empty()) {
+            PersistPsoBlob(dev, native_dev, library_digest, entry->native);
+        }
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
+        dev.pso_cache_key_of_digest[library_digest] = pso_key;
+        TrackPsoResidency(dev, library_digest, /*compute=*/false);
     }
 #endif
 
     const uint64_t handle = dev.next_pso_handle++;
     dev.psos[handle] = std::move(entry);
     *out_pso_handle = handle;
+    // F29: a run that streams meets a sweep every so often rather than on every
+    // state it builds, so walking the table stays off the frame.
+    if (PsoEvictionArmed()) {
+        ++dev.pso_created;
+        // A sweep is due when the device holds more graphics states than its ceiling,
+        // and otherwise only every so often, so a run that stays under it never pays
+        // for a walk of the table.
+        if (dev.pso_created % 64u == 0u ||
+            dev.pso_residency.resident_graphics() > dev.pso_residency.ceiling_graphics()) {
+            SweepPsoResidency(dev);
+        }
+    }
     return 0;
 }
 
@@ -13809,9 +14292,20 @@ int32_t D3D12XboxCreateComputePipelineState(
             }
         }
         if (!entry->native) ++dev.pso_cache_misses;
+        // F29: a compute state has its own blob too, so a dispatch the title runs
+        // on every boot is answered without a compile. A compute state is never
+        // evicted, so its blob is written but the state stays resident.
+        std::vector<uint8_t> cached_blob;
         if (!entry->native) {
-            HRESULT hr = native_dev->CreateComputePipelineState(
-                &pso_desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&entry->native));
+            LoadPsoBlob(dev, native_dev, library_digest, cached_blob);
+        }
+        if (!cached_blob.empty()) {
+            pso_desc.CachedPSO.pCachedBlob = cached_blob.data();
+            pso_desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
+        }
+        if (!entry->native) {
+            const HRESULT hr = GuardedCreateComputePipeline(
+                native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash);
             if (FAILED(hr) || !entry->native) {
                 return static_cast<int32_t>(hr);
             }
@@ -13821,9 +14315,14 @@ int32_t D3D12XboxCreateComputePipelineState(
                     ++dev.library_pso_stores;
                 }
             }
+            if (cached_blob.empty()) {
+                PersistPsoBlob(dev, native_dev, library_digest, entry->native);
+            }
         }
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
+        dev.pso_cache_key_of_digest[library_digest] = pso_key;
+        TrackPsoResidency(dev, library_digest, /*compute=*/true);
     }
 #endif
 
@@ -14679,6 +15178,14 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->LibraryCacheWrites = dev.library_cache_writes;
     out_stats->LibraryCacheLoads = dev.library_cache_loads;
     out_stats->LibraryCacheFallbacks = dev.library_cache_fallbacks;
+    // F29: the per-state blob cache and the residency of what the device holds.
+    out_stats->PsoBlobStores = dev.pso_blob_stores;
+    out_stats->PsoBlobLoads = dev.pso_blob_loads;
+    out_stats->PsoBlobMisses = dev.pso_blob_misses;
+    out_stats->PsoBlobPersistFailures = dev.pso_blob_persist_failures;
+    out_stats->PsoColdEvictions = dev.pso_cold_evictions;
+    out_stats->PsoHostResidentGraphics = dev.pso_residency.resident_graphics();
+    out_stats->PsoCompilerFaults = g_pso_compiler_faults.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -14942,7 +15449,13 @@ int32_t D3D12XboxSetPipelineCacheDirectory(
     if (it == g_devices.end()) {
         return -2;
     }
-    it->second->pipeline_cache_directory = directory ? directory : "";
+    auto& dev = *it->second;
+    dev.pipeline_cache_directory = directory ? directory : "";
+    // F29: the per-state blobs live in the directory the title named, so a device
+    // that is pointed somewhere else starts a new cache rather than counting the
+    // files of the directory it left behind.
+    dev.pso_blobs.SetDirectory(dev.pipeline_cache_directory);
+    dev.pso_blob_scope_set = false;
     return 0;
 }
 

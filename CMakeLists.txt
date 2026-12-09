@@ -107,6 +107,7 @@ add_library(blackwall_core STATIC
     src/gpu/descriptor_mirror.cpp
     src/gpu/pipeline_pool.cpp
     src/gpu/pipeline_warmup.cpp
+    src/gpu/pso_seh_guard.cpp
     src/gpu/present_pacing.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
@@ -827,6 +828,7 @@ blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
 blackwall_enable_warnings_for_source(src/gpu/descriptor_mirror.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_pool.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_warmup.cpp)
+blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 # D4: the GPU-side geometry sanitization lives in a header the shim builds with

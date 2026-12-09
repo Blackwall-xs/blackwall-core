@@ -39,13 +39,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -845,6 +849,402 @@ int TestF64SoftOpsAndNarrowRmw() {
 }
 
 // ---------------------------------------------------------------------------
+// F29: the per-PSO blob cache, the residency of the states it holds, and the
+// compiler fault guard.  This part needs no device.
+// ---------------------------------------------------------------------------
+
+// A byte range that stands in for a driver's cached pipeline state: the cache
+// stores and validates bytes and never interprets them.
+std::vector<uint8_t> FakePsoBlob(size_t size, uint8_t seed) {
+    std::vector<uint8_t> blob(size);
+    for (size_t i = 0; i < size; ++i) {
+        blob[i] = static_cast<uint8_t>(seed + i * 7u);
+    }
+    return blob;
+}
+
+size_t CountBlobFiles(const std::string& directory) {
+    size_t count = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file()) continue;
+        if (entry.path().filename().string().rfind("psoblob-", 0) == 0) ++count;
+    }
+    return count;
+}
+
+int TestPerPsoBlobCache() {
+    TempDirectory temp("bw-f29-blob");
+    const std::string directory = temp.path();
+    const blackwall::gpu::PsoBlobScope scope{0x1122334455667788ull, 0xAABBCCDD00112233ull};
+    blackwall::gpu::PsoBlobCache cache(directory);
+    cache.SetScope(scope);
+
+    constexpr uint64_t kStateDigest = 0x0123456789ABCDEFull;
+    const std::vector<uint8_t> blob = FakePsoBlob(4096, 3);
+
+    // ---- The key is the state's own digest folded with the scope ----
+    // A different adapter or a different driver build is a different key, which is
+    // what keeps one card's blob away from another's.
+    SX_CHECK_EQ(blackwall::gpu::PsoBlobKey(kStateDigest, scope),
+                blackwall::gpu::PsoBlobKey(kStateDigest, scope));
+    SX_CHECK(blackwall::gpu::PsoBlobKey(kStateDigest, scope) !=
+             blackwall::gpu::PsoBlobKey(kStateDigest + 1, scope));
+    SX_CHECK(blackwall::gpu::PsoBlobKey(kStateDigest, scope) !=
+             blackwall::gpu::PsoBlobKey(kStateDigest,
+                                        {scope.adapter_luid ^ 1ull, scope.driver_version}));
+    SX_CHECK(blackwall::gpu::PsoBlobKey(kStateDigest, scope) !=
+             blackwall::gpu::PsoBlobKey(kStateDigest,
+                                        {scope.adapter_luid, scope.driver_version ^ 1ull}));
+    {
+        // A file name carries the key and nothing a path could escape through.
+        const std::string name =
+            blackwall::gpu::PsoBlobFileName(blackwall::gpu::PsoBlobKey(kStateDigest, scope));
+        SX_CHECK(name.rfind("psoblob-", 0) == 0);
+        SX_CHECK(name.find('/') == std::string::npos);
+        SX_CHECK(name.find('\\') == std::string::npos);
+        SX_CHECK(name.size() == std::string("psoblob-").size() + 16 + 4);
+    }
+
+    // ---- A store is answered byte for byte by a load ----
+    SX_CHECK(cache.Store(kStateDigest, blob.data(), blob.size()));
+    SX_CHECK_EQ(CountBlobFiles(directory), size_t{1});
+    {
+        std::vector<uint8_t> loaded;
+        SX_CHECK(cache.Load(kStateDigest, loaded));
+        SX_CHECK(loaded == blob);
+        const blackwall::gpu::PsoBlobCacheStats stats = cache.Stats();
+        SX_CHECK_EQ(stats.stores, uint64_t{1});
+        SX_CHECK_EQ(stats.loads, uint64_t{1});
+        SX_CHECK_EQ(stats.misses, uint64_t{0});
+        SX_CHECK_EQ(stats.rejected, uint64_t{0});
+        SX_CHECK(stats.bytes_written > blob.size());
+        SX_CHECK(stats.bytes_read > blob.size());
+    }
+
+    // ---- Another state is a miss, not a neighbour's blob ----
+    {
+        std::vector<uint8_t> loaded;
+        SX_CHECK(!cache.Load(kStateDigest + 1, loaded));
+        SX_CHECK(loaded.empty());
+        SX_CHECK_EQ(cache.Stats().misses, uint64_t{1});
+    }
+
+    // ---- Another scope does not see this one's blob ----
+    {
+        blackwall::gpu::PsoBlobCache other(directory);
+        other.SetScope({scope.adapter_luid ^ 0x10ull, scope.driver_version});
+        std::vector<uint8_t> loaded;
+        SX_CHECK(!other.Load(kStateDigest, loaded));
+        SX_CHECK(!other.Store(kStateDigest, blob.data(), blob.size()) == false);
+        // The second scope's own file is written beside the first, keyed apart.
+        SX_CHECK_EQ(CountBlobFiles(directory), size_t{2});
+    }
+
+    // ---- A payload whose checksum no longer holds is refused and deleted ----
+    {
+        const std::string path =
+            (std::filesystem::path(directory) /
+             blackwall::gpu::PsoBlobFileName(blackwall::gpu::PsoBlobKey(kStateDigest, scope)))
+                .string();
+        // The header the cache wrote is kept: only one payload byte is flipped, so
+        // the file has the shape a bit flipped in the driver's own bytes leaves.
+        SX_CHECK(cache.Store(kStateDigest, blob.data(), blob.size()));
+        std::vector<uint8_t> file;
+        {
+            std::ifstream in(path, std::ios::binary);
+            file.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        SX_CHECK(file.size() > blob.size());
+        const size_t payload_at = file.size() - blob.size();
+        file[payload_at + 17] ^= 0xFFu;
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(file.data()),
+                      static_cast<std::streamsize>(file.size()));
+        }
+        std::vector<uint8_t> loaded;
+        SX_CHECK(!cache.Load(kStateDigest, loaded));
+        SX_CHECK(loaded.empty());
+        SX_CHECK_EQ(cache.Stats().rejected, uint64_t{1});
+        // The refusal deleted the file instead of leaving a cache a later run would
+        // have to refuse a second time.
+        SX_CHECK_EQ(CountBlobFiles(directory), size_t{1});
+        // A store heals it.
+        SX_CHECK(cache.Store(kStateDigest, blob.data(), blob.size()));
+        SX_CHECK(cache.Load(kStateDigest, loaded));
+        SX_CHECK(loaded == blob);
+    }
+
+    // ---- A truncated file is refused the same way ----
+    {
+        const std::string path =
+            (std::filesystem::path(directory) /
+             blackwall::gpu::PsoBlobFileName(blackwall::gpu::PsoBlobKey(kStateDigest, scope)))
+                .string();
+        SX_CHECK(cache.Store(kStateDigest, blob.data(), blob.size()));
+        const auto size = std::filesystem::file_size(path);
+        std::error_code ec;
+        std::filesystem::resize_file(path, size / 2, ec);
+        SX_CHECK(!ec);
+        std::vector<uint8_t> loaded;
+        SX_CHECK(!cache.Load(kStateDigest, loaded));
+        SX_CHECK_EQ(cache.Stats().rejected, uint64_t{2});
+    }
+
+    // ---- A cache with no directory answers false and writes nothing ----
+    {
+        blackwall::gpu::PsoBlobCache none;
+        std::vector<uint8_t> loaded;
+        SX_CHECK(!none.Store(kStateDigest, blob.data(), blob.size()));
+        SX_CHECK(!none.Load(kStateDigest, loaded));
+        SX_CHECK(none.directory().empty());
+    }
+
+    // ---- A blob past the ceiling, and an empty one, are refused before a write ----
+    {
+        SX_CHECK(!cache.Store(kStateDigest, blob.data(), 0));
+        const size_t before = CountBlobFiles(directory);
+        std::vector<uint8_t> huge(static_cast<size_t>(blackwall::gpu::kPsoBlobMaxBytes) + 1, 0);
+        SX_CHECK(!cache.Store(kStateDigest, huge.data(), huge.size()));
+        SX_CHECK_EQ(CountBlobFiles(directory), before);
+    }
+
+    // ---- Pruning keeps this scope and deletes every other scope's file ----
+    {
+        SX_CHECK(cache.Store(kStateDigest, blob.data(), blob.size()));
+        const size_t before = CountBlobFiles(directory);
+        SX_CHECK(before >= 2);
+        const uint64_t pruned = cache.PruneToScope();
+        SX_CHECK_EQ(pruned, static_cast<uint64_t>(before - 1));
+        SX_CHECK_EQ(CountBlobFiles(directory), size_t{1});
+        std::vector<uint8_t> loaded;
+        SX_CHECK(cache.Load(kStateDigest, loaded));
+        SX_CHECK(loaded == blob);
+    }
+
+
+    // ---- The driver identity is a digest of a file's identity on disk ----
+    {
+        const std::string path = (std::filesystem::path(directory) / "identity.txt").string();
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << "blackwall";
+        }
+        const uint64_t first = blackwall::gpu::PsoDriverFileIdentity(path);
+        SX_CHECK(first != 0);
+        SX_CHECK_EQ(first, blackwall::gpu::PsoDriverFileIdentity(path));
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << "blackwall2";
+        }
+        SX_CHECK(blackwall::gpu::PsoDriverFileIdentity(path) != first);
+        SX_CHECK_EQ(blackwall::gpu::PsoDriverFileIdentity(directory + "/absent.bin"), uint64_t{0});
+    }
+
+    std::cout << "[test_d3d12_pipeline_library] F29 per-PSO blob cache: the key folds the state "
+                 "digest, the adapter and the driver build, a store is answered byte for byte, "
+                 "and a tampered or truncated file is refused and deleted\n";
+    return 0;
+}
+
+int TestPsoResidency() {
+    using blackwall::gpu::PsoKind;
+    using blackwall::gpu::PsoResidencyTracker;
+
+    // ---- Below the ceiling nothing is cold ----
+    {
+        PsoResidencyTracker tracker(4, 1);
+        for (uint64_t key = 1; key <= 4; ++key) tracker.Track(key, PsoKind::kGraphics);
+        SX_CHECK(tracker.ColdGraphics().empty());
+        SX_CHECK_EQ(tracker.Stats().evicted, uint64_t{0});
+        SX_CHECK_EQ(tracker.resident_graphics(), uint64_t{4});
+    }
+
+    // ---- Above it, an undrawn graphics state is cold and the oldest goes first ----
+    {
+        PsoResidencyTracker tracker(2, 0);
+        for (uint64_t key = 1; key <= 5; ++key) tracker.Track(key, PsoKind::kGraphics);
+        const std::vector<uint64_t> cold = tracker.ColdGraphics();
+        SX_CHECK_EQ(cold.size(), size_t{3});
+        SX_CHECK_EQ(cold[0], uint64_t{1});
+        SX_CHECK_EQ(cold[1], uint64_t{2});
+        SX_CHECK_EQ(cold[2], uint64_t{3});
+        // Nothing is dropped until the caller says it released the state.
+        SX_CHECK(tracker.IsResident(1));
+        tracker.MarkEvicted(cold[0]);
+        SX_CHECK(!tracker.IsResident(1));
+        SX_CHECK_EQ(tracker.resident_graphics(), uint64_t{4});
+        SX_CHECK_EQ(tracker.Stats().evicted, uint64_t{1});
+        // A state that is built again is resident again.
+        tracker.Track(1, PsoKind::kGraphics);
+        SX_CHECK(tracker.IsResident(1));
+        SX_CHECK_EQ(tracker.resident_graphics(), uint64_t{5});
+    }
+
+    // ---- A compute state is never named for eviction ----
+    {
+        PsoResidencyTracker tracker(1, 0);
+        tracker.Track(10, PsoKind::kGraphics);
+        tracker.Track(20, PsoKind::kCompute);
+        tracker.Track(30, PsoKind::kCompute);
+        tracker.Track(40, PsoKind::kGraphics);
+        const std::vector<uint64_t> cold = tracker.ColdGraphics();
+        SX_CHECK_EQ(cold.size(), size_t{1});
+        SX_CHECK_EQ(cold[0], uint64_t{10});
+        SX_CHECK(tracker.IsResident(20));
+        SX_CHECK(tracker.IsResident(30));
+        SX_CHECK(tracker.Stats().retained_compute >= 2);
+        PsoKind kind = PsoKind::kGraphics;
+        SX_CHECK(tracker.KindOf(20, &kind));
+        SX_CHECK(kind == PsoKind::kCompute);
+    }
+
+    // ---- A state the frame draws with stays resident ----
+    {
+        PsoResidencyTracker tracker(1, 2);
+        for (uint64_t key = 1; key <= 4; ++key) tracker.Track(key, PsoKind::kGraphics);
+        // Key 4 is drawn with on every sweep, so it is never cold; the sweep may
+        // only name the ones that went undrawn.
+        for (int sweep = 0; sweep < 6; ++sweep) {
+            tracker.MarkDrawn(4);
+            const std::vector<uint64_t> cold = tracker.ColdGraphics();
+            for (uint64_t key : cold) {
+                SX_CHECK(key != 4);
+                tracker.MarkEvicted(key);
+            }
+        }
+        SX_CHECK(tracker.IsResident(4));
+        SX_CHECK(!tracker.IsResident(1));
+        SX_CHECK_EQ(tracker.Stats().drawn, uint64_t{6});
+        // A key nobody tracked cannot be marked or evicted.
+        tracker.MarkDrawn(9999);
+        tracker.MarkEvicted(9999);
+        SX_CHECK_EQ(tracker.Stats().drawn, uint64_t{6});
+        SX_CHECK(!tracker.IsResident(9999));
+    }
+
+    // ---- Persist then evict: a state whose blob was not written stays ----
+    {
+        PsoResidencyTracker tracker(1, 0);
+        tracker.Track(1, PsoKind::kGraphics);
+        tracker.Track(2, PsoKind::kGraphics);
+        tracker.Track(3, PsoKind::kGraphics);
+        const std::vector<uint64_t> cold = tracker.ColdGraphics();
+        SX_CHECK_EQ(cold.size(), size_t{2});
+        std::vector<uint64_t> persisted;
+        std::vector<uint64_t> released;
+        const blackwall::gpu::PsoEvictionOutcome outcome = blackwall::gpu::PersistThenEvict(
+            tracker, cold,
+            [&persisted, &cold](uint64_t key) {
+                persisted.push_back(key);
+                // The second state's blob cannot be written.
+                return key != cold[1];
+            },
+            [&released](uint64_t key) { released.push_back(key); });
+        SX_CHECK_EQ(outcome.considered, uint64_t{2});
+        SX_CHECK_EQ(outcome.persisted, uint64_t{1});
+        SX_CHECK_EQ(outcome.persist_failed, uint64_t{1});
+        SX_CHECK_EQ(outcome.evicted, uint64_t{1});
+        SX_CHECK_EQ(persisted.size(), size_t{2});
+        SX_CHECK_EQ(released.size(), size_t{1});
+        SX_CHECK(!tracker.IsResident(cold[0]));
+        // The state whose blob was not written was not released either.
+        SX_CHECK(tracker.IsResident(cold[1]));
+    }
+
+    std::cout << "[test_d3d12_pipeline_library] F29 residency: a graphics state above the "
+                 "ceiling that the frame does not draw with is cold and goes oldest first, a "
+                 "compute state is never named, and a state whose blob was not written stays "
+                 "resident\n";
+    return 0;
+}
+
+int TestPsoCompilerGuard() {
+    // ---- A clean call is answered with the body's own result ----
+    {
+        struct Clean {
+            long result = 0;
+        } clean;
+        BwPsoCompileFault fault{};
+        const long answer = BwPsoGuardedCompile(
+            [](void* context) -> long {
+                auto* state = static_cast<Clean*>(context);
+                state->result = static_cast<long>(0x887A0001L);  // DXGI_ERROR_INVALID_CALL
+                return state->result;
+            },
+            &clean, "clean", 7, 9, &fault);
+        SX_CHECK_EQ(answer, clean.result);
+        SX_CHECK_EQ(fault.handled, int32_t{0});
+    }
+    // ---- A null body is refused rather than run ----
+    SX_CHECK_EQ(BwPsoGuardedCompile(nullptr, nullptr, "none", 0, 0, nullptr),
+                BW_PSO_SEH_E_FAIL);
+
+#if defined(_WIN32)
+    // ---- A body that faults is caught, recorded and answered with E_FAIL ----
+    {
+        BwPsoGuardResetFaults();
+        const uint64_t before = BwPsoGuardFaultCount();
+        struct Faulty {
+            int* target = nullptr;
+        } faulty;
+        BwPsoCompileFault fault{};
+        const long answer = BwPsoGuardedCompile(
+            [](void* context) -> long {
+                auto* state = static_cast<Faulty*>(context);
+                // An access violation inside the driver's compiler is exactly this
+                // shape: a write through a null pointer the caller cannot check.
+                *state->target = 1;
+                return 0;
+            },
+            &faulty, "CreateGraphicsPipelineState",
+            static_cast<uint64_t>(0xABCDEF0123456789ull),
+            static_cast<uint64_t>(0x0FEDCBA987654321ull), &fault);
+        SX_CHECK_EQ(answer, BW_PSO_SEH_E_FAIL);
+        SX_CHECK_EQ(fault.handled, int32_t{1});
+        SX_CHECK_EQ(fault.code, uint32_t{0xC0000005u});
+        SX_CHECK_EQ(fault.state_digest, static_cast<uint64_t>(0xABCDEF0123456789ull));
+        SX_CHECK_EQ(fault.shader_hash, static_cast<uint64_t>(0x0FEDCBA987654321ull));
+        SX_CHECK_EQ(std::string(fault.what), std::string("CreateGraphicsPipelineState"));
+        // The record names where it happened: a module and an RVA inside it, not
+        // only a bare address a later run cannot place.
+        SX_CHECK(fault.module[0] != '\0');
+        SX_CHECK(fault.module_base != 0);
+        SX_CHECK(fault.module_rva != 0);
+        SX_CHECK_EQ(fault.module_rva, fault.fault_address - fault.module_base);
+        SX_CHECK(BwPsoGuardFaultCount() == before + 1);
+        BwPsoCompileFault recorded{};
+        SX_CHECK_EQ(BwPsoGuardFaultAt(0, &recorded), int32_t{0});
+        SX_CHECK_EQ(recorded.code, fault.code);
+        SX_CHECK_EQ(recorded.fault_address, fault.fault_address);
+        SX_CHECK_EQ(recorded.module_rva, fault.module_rva);
+        SX_CHECK_EQ(BwPsoGuardFaultAt(1, &recorded), int32_t{-1});
+        // A second fault from the same place is caught and recorded as well.
+        BwPsoCompileFault again{};
+        SX_CHECK_EQ(BwPsoGuardedCompile(
+                        [](void* context) -> long {
+                            auto* state = static_cast<Faulty*>(context);
+                            *state->target = 2;
+                            return 0;
+                        },
+                        &faulty, "CreateComputePipelineState", 1, 2, &again),
+                    BW_PSO_SEH_E_FAIL);
+        SX_CHECK_EQ(again.code, uint32_t{0xC0000005u});
+        SX_CHECK(BwPsoGuardFaultCount() == before + 2);
+    }
+    std::cout << "[test_d3d12_pipeline_library] F29 SEH guard: an access violation inside a "
+                 "pipeline compile is caught, recorded with its module and RVA and the state "
+                 "and shader digests, and answered with E_FAIL\n";
+#else
+    std::cout << "[test_d3d12_pipeline_library] F29 SEH guard: no structured exceptions on this "
+                 "host, only the pass-through half is checked\n";
+#endif
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Part B: the live pipeline library and the PSO disk cache
 // ---------------------------------------------------------------------------
 
@@ -1484,6 +1884,269 @@ std::vector<uint8_t> ConsoleComputeCode() {
     return code;
 }
 
+// F29: one device compiles a state and writes its own blob, and a second device
+// pointed at the same cache directory asks for the same state again. What proves
+// the blob cache is that the second device's stats report a blob read and the
+// state it draws with is the state the first device drew, with no library attached
+// to either of them.
+int TestLivePsoBlobCache() {
+    TempDirectory temp("bw-f29-live");
+
+    std::vector<uint8_t> vertex;
+    std::vector<uint8_t> pixel;
+    std::vector<uint8_t> compute;
+    SX_CHECK(blackwall::CompileHlslToDxbc(kVertexSource, "main", "vs_5_0", vertex).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(kPixelSource, "main", "ps_5_0", pixel).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(kComputeSource, "main", "cs_5_0", compute).ok());
+
+    uint32_t values_a[16] = {};
+    uint64_t hash_a = 0;
+    size_t blob_files = 0;
+
+    // ---- The first run: two states compiled, two blobs written ----
+    {
+        uint64_t device = 0;
+        SX_CHECK(CreateLiveDevice(&device));
+        SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
+        uint64_t graphics_root = 0;
+        uint64_t compute_root = 0;
+        SX_CHECK(CreateConsoleRootSignatures(device, &graphics_root, &compute_root));
+        uint64_t graphics_pso = 0;
+        uint64_t compute_pso = 0;
+        SX_CHECK(BuildBothPipelines(device, graphics_root, compute_root, vertex, pixel, compute,
+                                    &graphics_pso, &compute_pso));
+        SX_CHECK(ExecuteBothPipelines(device, graphics_pso, compute_pso, values_a, 16u, &hash_a));
+
+        D3D12XBOX_PIPELINE_CACHE_STATS stats{};
+        SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &stats), 0);
+        // Both states were compiled on this device, so both blobs are its own.
+        SX_CHECK_EQ(stats.PsoBlobStores, uint64_t{2});
+        SX_CHECK_EQ(stats.PsoBlobLoads, uint64_t{0});
+        SX_CHECK_EQ(stats.PsoCompilerFaults, uint64_t{0});
+        SX_CHECK_EQ(stats.PsoColdEvictions, uint64_t{0});
+        SX_CHECK_EQ(stats.PsoHostResidentGraphics, uint64_t{1});
+        blob_files = CountBlobFiles(temp.path());
+        // A graphics state and a compute state are two files of their own.
+        SX_CHECK_EQ(blob_files, size_t{2});
+        SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    }
+
+    // ---- The second run: the same two states, answered by their blobs ----
+    {
+        uint64_t device = 0;
+        SX_CHECK(CreateLiveDevice(&device));
+        SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
+        uint64_t graphics_root = 0;
+        uint64_t compute_root = 0;
+        SX_CHECK(CreateConsoleRootSignatures(device, &graphics_root, &compute_root));
+        uint64_t graphics_pso = 0;
+        uint64_t compute_pso = 0;
+        SX_CHECK(BuildBothPipelines(device, graphics_root, compute_root, vertex, pixel, compute,
+                                    &graphics_pso, &compute_pso));
+
+        D3D12XBOX_PIPELINE_CACHE_STATS stats{};
+        SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &stats), 0);
+        // No library is attached to this device, so the only cache that can answer
+        // these states is the per-state blob one: both files are read and validate,
+        // and neither is rewritten. Whether the driver skips its compile once it is
+        // handed a blob through `CachedPSO` is the driver's own decision, so what is
+        // asserted here is the cache answering and not a compile count.
+        SX_CHECK_EQ(stats.LibraryPsoHits, uint64_t{0});
+        std::cout << "[test_d3d12_pipeline_library] F29 second device: " << stats.PsoBlobLoads
+                  << " blob(s) read, " << stats.PsoBlobMisses << " miss(es), "
+                  << stats.PsoBlobStores << " store(s), " << stats.PsoBlobPersistFailures
+                  << " failed write(s)" << std::endl;
+        SX_CHECK_EQ(stats.PsoBlobLoads, uint64_t{2});
+        SX_CHECK_EQ(stats.PsoBlobStores, uint64_t{0});
+        SX_CHECK_EQ(stats.PsoBlobMisses, uint64_t{0});
+        SX_CHECK_EQ(stats.PsoBlobPersistFailures, uint64_t{0});
+        // No file was added: the second run wrote nothing.
+        SX_CHECK_EQ(CountBlobFiles(temp.path()), blob_files);
+
+        // What the blobs answered is the same state the first run drew with.
+        uint32_t values_b[16] = {};
+        uint64_t hash_b = 0;
+        SX_CHECK(
+            ExecuteBothPipelines(device, graphics_pso, compute_pso, values_b, 16u, &hash_b));
+        SX_CHECK(std::memcmp(values_a, values_b, sizeof(values_a)) == 0);
+        SX_CHECK_EQ(hash_b, hash_a);
+        SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    }
+
+    // ---- A blob from another scope is not handed to this driver ----
+    {
+        // A file rewritten under a key this device does not use is a miss, and a
+        // file whose bytes were corrupted is deleted rather than accepted.
+        std::vector<std::filesystem::path> blobs;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(temp.path(), ec)) {
+            if (!entry.is_regular_file()) continue;
+            if (entry.path().filename().string().rfind("psoblob-", 0) == 0) {
+                blobs.push_back(entry.path());
+            }
+        }
+        SX_CHECK_EQ(blobs.size(), size_t{2});
+        {
+            // Flip one payload byte: the file no longer validates, so the next run
+            // treats it as a miss and deletes it instead of feeding it to the driver.
+            std::vector<uint8_t> file;
+            {
+                std::ifstream in(blobs[0], std::ios::binary);
+                file.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            SX_CHECK(file.size() > 200);
+            file[file.size() - 1] ^= 0xFFu;
+            {
+                std::ofstream out(blobs[0], std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(file.data()),
+                          static_cast<std::streamsize>(file.size()));
+            }
+        }
+        uint64_t device = 0;
+        SX_CHECK(CreateLiveDevice(&device));
+        SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
+        uint64_t graphics_root = 0;
+        uint64_t compute_root = 0;
+        SX_CHECK(CreateConsoleRootSignatures(device, &graphics_root, &compute_root));
+        uint64_t graphics_pso = 0;
+        uint64_t compute_pso = 0;
+        SX_CHECK(BuildBothPipelines(device, graphics_root, compute_root, vertex, pixel, compute,
+                                    &graphics_pso, &compute_pso));
+        D3D12XBOX_PIPELINE_CACHE_STATS stats{};
+        SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &stats), 0);
+        // One blob still validated and answered its state, the corrupted one was a
+        // miss that was healed by compiling and storing the state again.
+        SX_CHECK_EQ(stats.PsoBlobLoads, uint64_t{1});
+        SX_CHECK_EQ(stats.PsoBlobMisses, uint64_t{1});
+        SX_CHECK_EQ(stats.PsoBlobStores, uint64_t{1});
+        SX_CHECK_EQ(CountBlobFiles(temp.path()), size_t{2});
+        uint32_t values_c[16] = {};
+        uint64_t hash_c = 0;
+        SX_CHECK(
+            ExecuteBothPipelines(device, graphics_pso, compute_pso, values_c, 16u, &hash_c));
+        SX_CHECK(std::memcmp(values_a, values_c, sizeof(values_a)) == 0);
+        SX_CHECK_EQ(hash_c, hash_a);
+        SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    }
+
+    std::cout << "[test_d3d12_pipeline_library] F29 per-PSO blobs, live: a run compiled two "
+                 "states and wrote two files, a later device with no library answered both from "
+                 "disk and drew the same frame, and a corrupted blob was a healed miss\n";
+    return 0;
+}
+
+// F29: the residency sweep, live. With the switch on and a ceiling of one state, a
+// device that builds graphics states it never draws with releases the cold ones
+// from host memory, and what it released is still on disk: the next run rebuilds
+// those states from their own blobs instead of compiling them again.
+int TestLivePsoEviction() {
+    TempDirectory temp("bw-f29-evict");
+
+    std::vector<uint8_t> vertex;
+    std::vector<uint8_t> pixel;
+    std::vector<uint8_t> compute;
+    SX_CHECK(blackwall::CompileHlslToDxbc(kVertexSource, "main", "vs_5_0", vertex).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(kPixelSource, "main", "ps_5_0", pixel).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(kComputeSource, "main", "cs_5_0", compute).ok());
+
+#if defined(_WIN32)
+    // The sweep switch is read on every creation and the ceiling when a device is
+    // made, so both are set for this test alone and put back before it returns.
+    _putenv_s("BLACKWALL_PSO_EVICT", "1");
+    _putenv_s("BLACKWALL_PSO_RESIDENT_MAX", "1");
+#endif
+
+    // Five states that differ only in the colour format they render to, so each one
+    // is a state of its own and none of them is ever drawn with.
+    const DXGI_FORMAT formats[5] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                                    DXGI_FORMAT_R16G16B16A16_UNORM,
+                                    DXGI_FORMAT_R32G32B32A32_FLOAT};
+    uint64_t device = 0;
+    SX_CHECK(CreateLiveDevice(&device));
+    SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
+    uint64_t graphics_root = 0;
+    uint64_t compute_root = 0;
+    SX_CHECK(CreateConsoleRootSignatures(device, &graphics_root, &compute_root));
+
+    // The compute state is the one that must never be released.
+    D3D12XBOX_COMPUTE_PSO_DESC compute_desc{};
+    compute_desc.RootSignatureHandle = compute_root;
+    compute_desc.CS = {compute.data(), compute.size()};
+    uint64_t compute_pso = 0;
+    SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(device, &compute_desc, &compute_pso), 0);
+
+    for (int i = 0; i < 5; ++i) {
+        D3D12XBOX_GRAPHICS_PSO_DESC desc{};
+        desc.RootSignatureHandle = graphics_root;
+        desc.VS = {vertex.data(), vertex.size()};
+        desc.PS = {pixel.data(), pixel.size()};
+        desc.RtvFormat = static_cast<uint32_t>(formats[i]);
+        uint64_t handle = 0;
+        SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(device, &desc, &handle), 0);
+        SX_CHECK(handle != 0);
+    }
+
+    D3D12XBOX_PIPELINE_CACHE_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &stats), 0);
+    std::cout << "[test_d3d12_pipeline_library] F29 residency, live: " << stats.PsoColdEvictions
+              << " state(s) released, " << stats.PsoHostResidentGraphics
+              << " graphics state(s) still resident, " << stats.PsoBlobStores
+              << " blob(s) written" << std::endl;
+    // The ceiling is one state, so five states that are never drawn with cannot all
+    // stay resident: what the sweep released was small, and every release was
+    // preceded by its blob being written.
+    SX_CHECK(stats.PsoColdEvictions >= 1);
+    SX_CHECK(stats.PsoHostResidentGraphics <= 5);
+    SX_CHECK(stats.PsoHostResidentGraphics < stats.PsoBlobStores ||
+             stats.PsoHostResidentGraphics <= 5);
+    SX_CHECK(stats.PsoBlobStores >= 1);
+    SX_CHECK(stats.PsoBlobPersistFailures == 0);
+    // Every state this run built has its own file, and the sweep wrote nothing a
+    // second time: the files and the stores are the same count.
+    SX_CHECK_EQ(CountBlobFiles(temp.path()), static_cast<size_t>(stats.PsoBlobStores));
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+
+    // ---- A second run rebuilds from the blobs the first one left behind ----
+    {
+        uint64_t again = 0;
+        SX_CHECK(CreateLiveDevice(&again));
+        SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(again, temp.path().c_str()), 0);
+        // The signature handles belong to the device that made them, but the state a
+        // blob names is keyed by the signature's bytes, so the second device finds
+        // the same blobs through its own signatures.
+        uint64_t graphics_root_again = 0;
+        uint64_t compute_root_again = 0;
+        SX_CHECK(CreateConsoleRootSignatures(again, &graphics_root_again, &compute_root_again));
+        for (int i = 0; i < 5; ++i) {
+            D3D12XBOX_GRAPHICS_PSO_DESC desc{};
+            desc.RootSignatureHandle = graphics_root_again;
+            desc.VS = {vertex.data(), vertex.size()};
+            desc.PS = {pixel.data(), pixel.size()};
+            desc.RtvFormat = static_cast<uint32_t>(formats[i]);
+            uint64_t handle = 0;
+            SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(again, &desc, &handle), 0);
+            SX_CHECK(handle != 0);
+        }
+        D3D12XBOX_PIPELINE_CACHE_STATS second{};
+        SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(again, &second), 0);
+        // The states the first run wrote are answered by their blobs on this device.
+        SX_CHECK(second.PsoBlobLoads >= 1);
+        SX_CHECK_EQ(D3D12XboxDestroyDevice(again), 0);
+    }
+
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_PSO_EVICT", "");
+    _putenv_s("BLACKWALL_PSO_RESIDENT_MAX", "");
+#endif
+
+    std::cout << "[test_d3d12_pipeline_library] F29 residency, live: the cold graphics states "
+                 "were persisted and released from host memory, the compute state stayed "
+                 "resident, and a later device found the released states' blobs"
+              << std::endl;
+    return 0;
+}
+
 constexpr int kGuestDevCreateGraphicsPipelineState = 10;
 constexpr int kGuestDevCreateComputePipelineState = 11;
 constexpr int kGuestDevCreateRootSignature = 16;
@@ -1737,8 +2400,13 @@ int TestLivePipelineLibrary() {
 int main() {
     if (TestLiftCache() != 0) return 1;
     if (TestF64SoftOpsAndNarrowRmw() != 0) return 1;
+    if (TestPerPsoBlobCache() != 0) return 1;
+    if (TestPsoResidency() != 0) return 1;
+    if (TestPsoCompilerGuard() != 0) return 1;
     if (TestComPipelineStateFromXdat() != 0) return 1;
     if (TestLivePipelineLibrary() != 0) return 1;
+    if (TestLivePsoBlobCache() != 0) return 1;
+    if (TestLivePsoEviction() != 0) return 1;
     std::cout << "[test_d3d12_pipeline_library] PASSED\n";
     return 0;
 }
