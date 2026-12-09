@@ -547,7 +547,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         CapabilityCheck("EnhancedBarrier (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bEnhancedBarrier\b"),
         CapabilityCheck("CreateHeap + CreatePlacedResource heapOffset aliasing (#147)", "src/shims/d3d12_xs_shim.cpp", r"pc_device->CreatePlacedResource\s*\("),
         CapabilityCheck("per-PSO blob cache / SEH guard (#146)", "src/shims/d3d12_xs_shim.cpp", r"\b__try\b"),
-        CapabilityCheck("64KB_S/64KB_D/64KB_R_X swizzles in xg_layout.cpp (#148)", "src/gpu/xg_layout.cpp", r"\bXG_SWIZZLE_MODE_64KB_S\b"),
+        CapabilityCheck("64KB_S/D/R_X/Z_X swizzle blocks & mip tails in xg_layout.cpp (#148)", "src/gpu/xg_layout.cpp", r"\bXG_SWIZZLE_MODE_64KB_S\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_R_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_Z_X\b"),
+        CapabilityCheck("1D/3D/Buffer computers & layout queries (#148)", "src/shims/xg_xs_shim.cpp", r"\bXGCreateTexture3DComputer\b[\s\S]{0,4000}\bXGCreateBufferComputer\b"),
+        CapabilityCheck("detile addresses the texture's own swizzle mode (#148)", "src/shims/d3d12_xs_shim.cpp", r"xd\.SwizzleMode = obj->guest_swizzle_mode;"),
     )
     d3d12_impl, d3d12_target, _, _ = evaluate_capabilities(d3d12_checks)
 
@@ -705,10 +707,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=d3d12_impl,
             target=d3d12_target,
             notes=(
-                f"{d3d_cnt} exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139) and the "
-                "COM descriptor heap mirror with byte-offset buffer SRVs (#144) landed; "
+                f"{d3d_cnt} exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139), the "
+                "COM descriptor heap mirror with byte-offset buffer SRVs (#144), and 64KB_S/D/R_X/Z_X swizzles, "
+                "1D/3D/buffer computers and detile in the texture's own swizzle mode (#148) landed; "
                 "missing: stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), "
-                "PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147), 64KB_S/D/R_X swizzles (#148)"
+                "PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147)"
             ),
         ),
         Subsystem(

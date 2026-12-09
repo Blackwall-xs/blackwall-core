@@ -1,7 +1,10 @@
 // Xbox texture memory layout: struct ABI, swizzled addressing and the xg_xs
 // SPDX-License-Identifier: GPL-3.0-or-later
-// texture computer. Expected numbers are the console library's answers for
-// the same inputs.
+// texture computer. The 4 KB numbers are the console library's answers for the
+// same inputs; the 64 KB numbers are derived from the RDNA2 block patterns the
+// console's swizzle tables carry, which is what the addressing is written
+// against (every texel of a block is checked for a distinct offset, so a pattern
+// cannot quietly alias two of them).
 #include "blackwall/gpu/xg_layout.h"
 #include "blackwall/gpu/xg_xs_abi.h"
 #include "sx_check.h"
@@ -38,7 +41,15 @@ uint64_t Offset(const XG_RESOURCE_LAYOUT& l, uint32_t mip, uint32_t slice, uint3
 constexpr uint32_t kRgba8 = 28;
 constexpr uint32_t kBc1 = 71;
 constexpr uint32_t kBc3 = 77;
+constexpr uint32_t kBc7 = 98;
 constexpr uint32_t kR8 = 61;
+
+XG_TEXTURE2D_DESC DescMode(uint32_t w, uint32_t h, uint32_t mips, uint32_t format,
+                           uint32_t swizzle_mode, uint32_t array = 1) {
+    XG_TEXTURE2D_DESC d = Desc(w, h, mips, format, array);
+    d.SwizzleMode = swizzle_mode;
+    return d;
+}
 
 void TestSingleMip() {
     auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
@@ -275,6 +286,275 @@ void TestComputer() {
     SX_REQUIRE(Slot<RefFn>(linear, 1)(linear) == 0);
 }
 
+// Every texel of every subresource of a mode's block must land on its own bytes:
+// a pattern that aliases two of them would silently overwrite one with the other.
+void CheckDisjoint(const XG_TEXTURE2D_DESC& d) {
+    auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
+    xg::ComputeTexture2DLayout(d, l.get());
+    SX_REQUIRE(xg::IsAddressable(*l));
+    const uint32_t bpe = l->Plane[0].BytesPerElement;
+    std::vector<uint32_t> owner(static_cast<size_t>(l->SizeBytes), 0);
+    uint32_t id = 0;
+    for (uint32_t slice = 0; slice < d.ArraySize; ++slice) {
+        for (uint32_t mip = 0; mip < l->MipLevels; ++mip) {
+            const XG_MIPLEVEL_LAYOUT& m = l->Plane[0].MipLayout[mip];
+            for (uint32_t y = 0; y < m.HeightElements; ++y) {
+                for (uint32_t x = 0; x < m.WidthElements; ++x) {
+                    const uint64_t off = Offset(*l, mip, slice, x, y);
+                    SX_REQUIRE(off + bpe <= l->SizeBytes);
+                    ++id;
+                    for (uint32_t b = 0; b < bpe; ++b) {
+                        SX_REQUIRE(owner[off + b] == 0);
+                        owner[off + b] = id;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void Test64KBlocks() {
+    auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
+    // 128x128 of 4-byte texels is exactly one 64 KB block.
+    xg::ComputeTexture2DLayout(DescMode(128, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_S), l.get());
+    SX_REQUIRE(xg::IsAddressable(*l));
+    SX_REQUIRE(l->SizeBytes == 0x10000 && l->BaseAlignmentBytes == 0x10000);
+    SX_REQUIRE(xg::LayoutBlockBytes(*l) == 0x10000 && xg::SwizzleBlockBytes(XG_SWIZZLE_MODE_64KB_S) == 0x10000);
+    const XG_MIPLEVEL_LAYOUT& m = l->Plane[0].MipLayout[0];
+    SX_REQUIRE(m.SwizzleMode == XG_SWIZZLE_MODE_64KB_S && m.Reserved64 == 0);
+    SX_REQUIRE(m.PaddedWidthElements == 128 && m.PaddedHeightElements == 128);
+    SX_REQUIRE(m.WidthElements == 128 && m.HeightElements == 128);
+    // Where the 64 KB pattern puts each coordinate bit of a 4-byte texel.
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 0) == 0);
+    SX_REQUIRE(Offset(*l, 0, 0, 1, 0) == 0x4);
+    SX_REQUIRE(Offset(*l, 0, 0, 2, 0) == 0x8);
+    SX_REQUIRE(Offset(*l, 0, 0, 4, 0) == 0x80);
+    SX_REQUIRE(Offset(*l, 0, 0, 8, 0) == 0x200);
+    SX_REQUIRE(Offset(*l, 0, 0, 16, 0) == 0x800);
+    SX_REQUIRE(Offset(*l, 0, 0, 32, 0) == 0x2000);
+    SX_REQUIRE(Offset(*l, 0, 0, 64, 0) == 0x8000);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 1) == 0x10);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 4) == 0x40);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 8) == 0x100);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 16) == 0x400);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 32) == 0x1000);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 64) == 0x4000);
+    // The last texel of the block sets every coordinate bit, and the block's
+    // lowest two bits belong to no coordinate (a 4-byte texel cannot reach them).
+    SX_REQUIRE(Offset(*l, 0, 0, 127, 127) == 0xFFFC);
+    // The next block is a whole 64 KB further on.
+    SX_REQUIRE(Offset(*l, 0, 0, 128, 0) == 0x10000);
+
+    // A second block's worth of width: the row is two blocks.
+    xg::ComputeTexture2DLayout(DescMode(256, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_S), l.get());
+    SX_REQUIRE(l->SizeBytes == 0x20000);
+    SX_REQUIRE(Offset(*l, 0, 0, 128, 1) == 0x10010);
+
+    // The standard and display families agree inside a 4-byte block and differ
+    // for the element sizes whose pattern they do not share.
+    xg::ComputeTexture2DLayout(DescMode(128, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_D), l.get());
+    SX_REQUIRE(Offset(*l, 0, 0, 1, 0) == 0x4 && Offset(*l, 0, 0, 0, 1) == 0x10);
+    xg::ComputeTexture2DLayout(DescMode(128, 128, 1, kR8, XG_SWIZZLE_MODE_64KB_S), l.get());
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 2) == 0x20);   // Y1, the standard order
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 4) == 0x40);   // Y2
+    xg::ComputeTexture2DLayout(DescMode(128, 128, 1, kR8, XG_SWIZZLE_MODE_64KB_D), l.get());
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 2) == 0x8);    // Y1, the display order
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 4) == 0x20);   // Y2
+
+    // Block-compressed: two BC1 blocks a texel-row... one element is a 4x4 block,
+    // so a 64 KB block of BC1 spans 128 elements across and 64 down.
+    xg::ComputeTexture2DLayout(DescMode(256, 128, 1, kBc1, XG_SWIZZLE_MODE_64KB_S), l.get());
+    SX_REQUIRE(xg::IsAddressable(*l));
+    SX_REQUIRE(l->SizeBytes == 0x10000);
+    SX_REQUIRE(l->Plane[0].MipLayout[0].PaddedWidthElements == 128);
+    SX_REQUIRE(l->Plane[0].MipLayout[0].PaddedHeightElements == 64);
+    SX_REQUIRE(l->Plane[0].MipLayout[0].PitchPixels == 512);
+    SX_REQUIRE(Offset(*l, 0, 0, 1, 0) == 0x8);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 1) == 0x10);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 4) == 0x100);
+    SX_REQUIRE(Offset(*l, 0, 0, 64, 0) == 0x8000);
+    SX_REQUIRE(Offset(*l, 0, 0, 127, 63) == 0xFFF8);
+
+    // The Z-order and render families have patterns of their own.
+    xg::ComputeTexture2DLayout(DescMode(128, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_Z_X), l.get());
+    SX_REQUIRE(xg::IsAddressable(*l) && l->SizeBytes == 0x10000);
+    // The Z-order pattern interleaves the two axes where the standard one does
+    // not: X1 sits at bit 4 and Y0 at bit 3.
+    SX_REQUIRE(Offset(*l, 0, 0, 1, 0) == 0x4);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 1) == 0x8);
+    SX_REQUIRE(Offset(*l, 0, 0, 2, 0) == 0x10);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 2) == 0x20);
+    SX_REQUIRE(Offset(*l, 0, 0, 127, 127) == 0xFFFC);
+    xg::ComputeTexture2DLayout(DescMode(128, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_R_X), l.get());
+    SX_REQUIRE(xg::IsAddressable(*l) && l->SizeBytes == 0x10000);
+
+    // A mode the console reserves on this hardware is not addressed, and keeps
+    // the block-padded layout.
+    xg::ComputeTexture2DLayout(DescMode(128, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_Z), l.get());
+    SX_REQUIRE(!xg::IsAddressable(*l));
+    SX_REQUIRE(xg::LayoutBlockBytes(*l) == 0x10000);
+    SX_REQUIRE(xg::SwizzleBlockBytes(XG_SWIZZLE_MODE_64KB_Z) == 0);
+    xg::ComputeTexture2DLayout(DescMode(128, 128, 1, kRgba8, XG_SWIZZLE_MODE_4KB_R), l.get());
+    SX_REQUIRE(!xg::IsAddressable(*l) && xg::LayoutBlockBytes(*l) == 0x1000);
+}
+
+void Test64KMipTail() {
+    auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
+    xg::ComputeTexture2DLayout(DescMode(256, 256, 9, kRgba8, XG_SWIZZLE_MODE_64KB_S), l.get());
+    const XG_PLANE_LAYOUT& p = l->Plane[0];
+    SX_REQUIRE(xg::IsAddressable(*l));
+    // One 64 KB tail block, then the two mips that do not fit it.
+    SX_REQUIRE(l->SizeBytes == 0x60000);
+    SX_REQUIRE(p.Reserved2C == 2 && p.Reserved30 == 7);
+    SX_REQUIRE(p.Reserved10 == 0x60000);
+    // Smallest mip first: the tail block, then mip 1, then mip 0.
+    const uint64_t offsets[9] = {0x20000, 0x10000, 0x8000, 0x4000, 0x2000, 0x1000, 0x800, 0x600, 0x500};
+    const uint64_t sizes[9] = {0x40000, 0x10000, 0x8000, 0x4000, 0x2000, 0x1000, 0x800, 0x200, 0x100};
+    for (uint32_t m = 0; m < 9; ++m) {
+        SX_REQUIRE(p.MipLayout[m].OffsetBytes == offsets[m]);
+        SX_REQUIRE(p.MipLayout[m].SizeBytes == sizes[m]);
+        SX_REQUIRE(p.MipLayout[m].Reserved64 == (m >= 2 ? 1u : 0u));
+        SX_REQUIRE(p.MipLayout[m].SwizzleMode ==
+                   (m >= 2 ? XG_SWIZZLE_MODE_256B_S : XG_SWIZZLE_MODE_64KB_S));
+    }
+    // The tail block is one 64 KB block, and the smallest mip is an 8x8 region
+    // inside it.
+    SX_REQUIRE(p.MipLayout[8].PaddedWidthElements == 8);
+    SX_REQUIRE(p.MipLayout[8].PaddedHeightElements == 8);
+    SX_REQUIRE(Offset(*l, 2, 0, 0, 0) == 0x8000);
+    SX_REQUIRE(Offset(*l, 8, 0, 7, 7) <= 0xFFFF);
+    // The array repeats the whole chain one mip chain apart.
+    xg::ComputeTexture2DLayout(DescMode(256, 256, 9, kRgba8, XG_SWIZZLE_MODE_64KB_S, 2), l.get());
+    SX_REQUIRE(l->SizeBytes == 0xC0000 && l->Plane[0].Reserved10 == 0x60000);
+    SX_REQUIRE(Offset(*l, 0, 1, 0, 0) == 0x20000 + 0x60000);
+}
+
+void Test64KRoundTrip() {
+    // Every 64 KB family, and the formats whose block shapes differ.
+    const uint32_t modes[] = {XG_SWIZZLE_MODE_64KB_S, XG_SWIZZLE_MODE_64KB_D,
+                              XG_SWIZZLE_MODE_64KB_S_X, XG_SWIZZLE_MODE_64KB_D_X,
+                              XG_SWIZZLE_MODE_64KB_Z_X, XG_SWIZZLE_MODE_64KB_R_X,
+                              XG_SWIZZLE_MODE_64KB_S_T, XG_SWIZZLE_MODE_64KB_D_T};
+    for (uint32_t mode : modes) {
+        for (uint32_t format : {kRgba8, kBc1, kBc7, kR8, uint32_t{10}}) {
+            CheckDisjoint(DescMode(64, 32, 1, format, mode));
+            RoundTrip(DescMode(64, 32, 1, format, mode));
+            RoundTrip(DescMode(96, 40, 6, format, mode));
+            RoundTrip(DescMode(40, 24, 5, format, mode, 2));
+        }
+    }
+}
+
+void TestVolumes1DAndBuffers() {
+    auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
+    // A volume's depth slices are whole surfaces one mip chain apart.
+    XG_TEXTURE3D_DESC d3{};
+    d3.Width = 128;
+    d3.Height = 128;
+    d3.Depth = 4;
+    d3.MipLevels = 1;
+    d3.Format = kRgba8;
+    d3.SampleDesc.Count = 1;
+    d3.SwizzleMode = XG_SWIZZLE_MODE_64KB_S_T;
+    xg::ComputeTexture3DLayout(d3, l.get());
+    SX_REQUIRE(xg::IsAddressable(*l));
+    SX_REQUIRE(l->Dimension == 4 && l->SizeBytes == 0x40000);
+    SX_REQUIRE(l->Plane[0].Reserved10 == 0x10000);  // the depth pitch
+    SX_REQUIRE(l->Plane[0].MipLayout[0].DepthOrArraySize == 4);
+    SX_REQUIRE(Offset(*l, 0, 1, 0, 0) == 0x10000);
+    SX_REQUIRE(Offset(*l, 0, 3, 0, 0) == 0x30000);
+    SX_REQUIRE(Offset(*l, 0, 2, 1, 1) == 0x20014);
+    // Each mip of a volume has its own depth.
+    d3.Width = 256;
+    d3.Height = 256;
+    d3.Depth = 8;
+    d3.MipLevels = 4;
+    xg::ComputeTexture3DLayout(d3, l.get());
+    SX_REQUIRE(l->Plane[0].MipLayout[0].DepthOrArraySize == 8);
+    SX_REQUIRE(l->Plane[0].MipLayout[1].DepthOrArraySize == 4);
+    SX_REQUIRE(l->Plane[0].MipLayout[3].DepthOrArraySize == 1);
+
+    // A 1D texture is one element row, laid out in its mode's blocks.
+    XG_TEXTURE1D_DESC d1{};
+    d1.Width = 1024;
+    d1.MipLevels = 1;
+    d1.ArraySize = 1;
+    d1.Format = kRgba8;
+    d1.SwizzleMode = XG_SWIZZLE_MODE_256B_S;
+    xg::ComputeTexture1DLayout(d1, l.get());
+    SX_REQUIRE(l->Dimension == 2 && xg::IsAddressable(*l));
+    SX_REQUIRE(l->SizeBytes == 0x8000);
+    SX_REQUIRE(l->Plane[0].MipLayout[0].HeightElements == 1);
+    SX_REQUIRE(Offset(*l, 0, 0, 8, 0) == 0x100);
+    d1.ArraySize = 2;
+    xg::ComputeTexture1DLayout(d1, l.get());
+    SX_REQUIRE(l->SizeBytes == 0x10000 && l->Plane[0].Reserved10 == 0x8000);
+
+    // A buffer is linear: one row, its own alignment, nothing swizzled.
+    XG_BUFFER_DESC db{};
+    db.Width = 1000;
+    xg::ComputeBufferLayout(db, l.get());
+    SX_REQUIRE(l->Dimension == 1 && l->SizeBytes == 1000);
+    SX_REQUIRE(l->MipLevels == 1 && l->Planes == 1);
+    SX_REQUIRE(l->BaseAlignmentBytes == 65536);
+    SX_REQUIRE(l->Plane[0].MipLayout[0].PitchBytes == 1000);
+    SX_REQUIRE(l->Plane[0].MipLayout[0].SwizzleMode == XG_SWIZZLE_MODE_LINEAR);
+    SX_REQUIRE(!xg::IsAddressable(*l));
+
+    // The layout queries answer the same numbers the free functions do.
+    XG_RESOURCE_LAYOUT direct{};
+    SX_REQUIRE(XGGetTexture2DLayout(nullptr, &direct) != 0);
+    XG_TEXTURE2D_DESC d2 = DescMode(128, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_S);
+    SX_REQUIRE(XGGetTexture2DLayout(&d2, &direct) == 0);
+    SX_REQUIRE(direct.SizeBytes == 0x10000);
+    XG_TEXTURE3D_DESC d3b{};
+    d3b.Width = 128;
+    d3b.Height = 128;
+    d3b.Depth = 4;
+    d3b.MipLevels = 1;
+    d3b.Format = kRgba8;
+    d3b.SampleDesc.Count = 1;
+    d3b.SwizzleMode = XG_SWIZZLE_MODE_64KB_S_T;
+    SX_REQUIRE(XGGetTexture3DLayout(&d3b, &direct) == 0 && direct.SizeBytes == 0x40000);
+    SX_REQUIRE(XGGetTexture1DLayout(&d1, &direct) == 0 && direct.SizeBytes == 0x10000);
+    SX_REQUIRE(XGGetBufferLayout(&db, &direct) == 0 && direct.SizeBytes == 1000);
+
+    // The 1D, volume and buffer computers answer through the same vtable.
+    using LayoutFn = int32_t (BLACKWALL_XG_CALL*)(void*, void*);
+    using SizeFn = uint64_t (BLACKWALL_XG_CALL*)(void*);
+    using RefFn = uint32_t (BLACKWALL_XG_CALL*)(void*);
+    void* computer = nullptr;
+    SX_REQUIRE(XGCreateTexture1DComputer(&d1, &computer) == 0 && computer != nullptr);
+    SX_REQUIRE(Slot<SizeFn>(computer, 3)(computer) == 0x10000);
+    SX_REQUIRE(Slot<RefFn>(computer, 1)(computer) == 0);
+    computer = nullptr;
+    SX_REQUIRE(XGCreateTexture3DComputer(&d3b, &computer) == 0 && computer != nullptr);
+    SX_REQUIRE(Slot<SizeFn>(computer, 3)(computer) == 0x40000);
+    std::vector<uint8_t> out(sizeof(XG_RESOURCE_LAYOUT), 0xCD);
+    SX_REQUIRE(Slot<LayoutFn>(computer, 2)(computer, out.data()) == 0);
+    auto rd64 = [&](size_t off) { uint64_t v; std::memcpy(&v, out.data() + off, 8); return v; };
+    SX_REQUIRE(rd64(0x00) == 0x40000);
+    SX_REQUIRE(Slot<RefFn>(computer, 1)(computer) == 0);
+    computer = nullptr;
+    XG_BUFFER_DESC db2{};
+    db2.Width = 4096;
+    SX_REQUIRE(XGCreateBufferComputer(&db2, &computer) == 0 && computer != nullptr);
+    SX_REQUIRE(Slot<SizeFn>(computer, 3)(computer) == 4096);
+    SX_REQUIRE(Slot<RefFn>(computer, 1)(computer) == 0);
+
+    // The shim's own mode choice is the one the runner records.
+    SX_REQUIRE(xg::SuggestSwizzleMode(3, kRgba8, 128, 128, 1, 1, false, false) ==
+               XG_SWIZZLE_MODE_4KB_S);
+    SX_REQUIRE(xg::SuggestSwizzleMode(3, kRgba8, 128, 128, 1, 1, false, true) ==
+               XG_SWIZZLE_MODE_64KB_R_X);
+    SX_REQUIRE(xg::SuggestSwizzleMode(3, 40, 128, 128, 1, 1, true, false) ==
+               XG_SWIZZLE_MODE_64KB_Z_X);
+    SX_REQUIRE(xg::IsSwizzleModeAddressed(XG_SWIZZLE_MODE_64KB_R_X, kBc1));
+    SX_REQUIRE(xg::IsSwizzleModeAddressed(XG_SWIZZLE_MODE_4KB_S, kBc7));
+    SX_REQUIRE(!xg::IsSwizzleModeAddressed(XG_SWIZZLE_MODE_4KB_R, kRgba8));
+    SX_REQUIRE(!xg::IsSwizzleModeAddressed(XG_SWIZZLE_MODE_LINEAR, kRgba8));
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +562,10 @@ int main() {
     TestMipChain();
     TestRoundTrip();
     TestComputer();
+    Test64KBlocks();
+    Test64KMipTail();
+    Test64KRoundTrip();
+    TestVolumes1DAndBuffers();
     std::printf("test_xg_layout: OK\n");
     return 0;
 }
