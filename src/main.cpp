@@ -28,7 +28,7 @@ void PrintUsage() {
               << "Usage:\n"
               << "  blackwall --version\n"
               << "  blackwall inspect <package_dir>\n"
-              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--tls-slot0-redirect] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
               << "    --boot-trace arms the in-process start-up trace (off by default): the crash\n"
               << "      report then carries the last file the run opened, the last import it\n"
               << "      resolved and the last call it routed into a replacement.\n"
@@ -40,6 +40,8 @@ void PrintUsage() {
               << "      compile (off by default): a compile that would cross it is refused as\n"
               << "      shader-heap-exhausted with the limit, built, free and peak bytes.\n"
               << "    --import-routing classifies every import into the E1 routing buckets (off by default);\n"
+              << "    --tls-slot0-redirect rewrites the title's gs:[0x58] TLS loads to a per-thread\n"
+              << "      guest array instead of shadowing host TLS slot 0 (off by default);\n"
               << "    --report writes the route and stub report of an --import-routing in-process run.\n"
               << "  blackwall diag\n"
               << "  blackwall warm-pipeline-cache <book_dir> [--workers N] [--wait-ms N]\n"
@@ -473,6 +475,8 @@ int main(int argc, char** argv) {
                 cfg.max_frames = static_cast<uint32_t>(frames);
             } else if (arg == "--import-routing") {
                 cfg.import_routing = true;
+            } else if (arg == "--tls-slot0-redirect") {
+                cfg.tls_slot0_redirect = true;
             } else if (arg == "--report" && i + 1 < argc) {
                 cfg.report_path = argv[++i];
             } else if (arg == "--rt-dump" && i + 1 < argc) {

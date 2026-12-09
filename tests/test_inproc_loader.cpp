@@ -665,7 +665,12 @@ int main() {
                 }
                 image_base = image.MappedBase();
                 SX_REQUIRE(image.IsMapped());
-                SX_REQUIRE(blackwall::ResidualLoaderState().guest_modules ==
+                // The image itself, plus every side-by-side package DLL this
+                // mapping loaded through the loader (F33: those are mapped and
+                // registered as guest modules rather than handed to the host
+                // loader), so the count is a floor and the teardown below is
+                // what has to return it to the baseline exactly.
+                SX_REQUIRE(blackwall::ResidualLoaderState().guest_modules >=
                            baseline.guest_modules + 1);
                 SX_REQUIRE(blackwall::ResidualLoaderState().guest_tls_slots ==
                            baseline.guest_tls_slots + 1);

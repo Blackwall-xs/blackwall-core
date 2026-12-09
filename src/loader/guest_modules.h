@@ -62,6 +62,29 @@ bool DescribeModule(const void* address, ModuleDescription* out);
 // call directly. `target_dll_lower` is the resolved host DLL name in lower case.
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol);
 
+// The guest's own view of `gs:[0x58]` for the calling thread: an array whose
+// slot 0 and whose slot for every attached guest image point at that image's
+// block for this thread, and whose other slots mirror the host's. A title that
+// reads TLS slot 0 directly (every executable does) reaches guest memory through
+// it while the host's slot 0 is left alone. Null only when this thread has no
+// TLS array at all; the array is built once per thread and thread and remains
+// valid until the thread exits.
+void* GuestTlsArrayForCurrentThread();
+
+// Looks an export up in a PE32+ image held in memory: name or ordinal, with the
+// export directory, its three tables and every name bounded inside
+// [image, image + image_size). A forwarder export (its "address" is a string in
+// the export directory) is not followed and reports nullptr. This is what
+// answers GetProcAddress for a manually mapped module, which the host loader
+// knows nothing about.
+void* FindExportInImage(const uint8_t* image, size_t image_size, const char* name,
+                        uint16_t ordinal, bool by_ordinal);
+
+// `GetProcAddress`, answered from the guest registry first: a module handle the
+// registry owns is looked up in its mapped image, and anything else - a host
+// module, a data-file handle - is passed to the host's own function.
+void* GuestGetProcAddress(void* module, const char* name);
+
 // Redirects `RtlPcToFileHeader` in the import table of a host module, so MSVC C++
 // exception throw info inside guest images resolves to the guest's base.
 void PatchHostModuleForGuests(void* host_module);

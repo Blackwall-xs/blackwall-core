@@ -1,6 +1,11 @@
 // Drives the guest-facing DirectStorage objects the way a title does: one
 // SPDX-License-Identifier: GPL-3.0-or-later
 // imported function, then raw vtable slots and SDK-layout structures.
+//
+// Beyond the plain transfers this covers what a title's own requests name: a
+// zlib source, a GDeflate tile stream, a BCPack block source, a swizzled
+// destination, physical-memory views, and the queue's fence signals,
+// cancellation, query and error record.
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -8,7 +13,11 @@
 #include <vector>
 
 #if defined(_WIN32)
+#include <malloc.h>
 #include <windows.h>
+
+#include "blackwall/gpu/xg_layout.h"
+#include "blackwall/io/dstorage_codec.h"
 
 extern "C" __declspec(dllimport) int32_t WINAPI DStorageGetFactory(const void* riid, void** out);
 
@@ -22,6 +31,8 @@ extern "C" __declspec(dllimport) int32_t WINAPI DStorageGetFactory(const void* r
     } while (0)
 
 namespace {
+
+namespace bwxg = blackwall::gpu::xg;
 
 template <typename Ret, typename... Args>
 Ret VCall(void* object, int slot, Args... args) {
@@ -54,13 +65,32 @@ struct Request {
     const char* name;
 };
 
-constexpr uint64_t kSourceMemory = 1ull << 22;
+struct ErrorRecord {
+    uint32_t failure_count;
+    int32_t first_failure;
+    uint32_t command_type;
+    uint32_t reserved;
+    char failed_request_name[64];
+};
+
+// The request option bits this test drives (see src/shims/dstorage_guest.cpp).
 constexpr uint64_t kZlib = 1ull << 0;
+constexpr uint64_t kBcFormatShift = 1;
+constexpr uint64_t kSwizzleShift = 5;
+constexpr uint64_t kDestinationPhysical = 1ull << 21;
+constexpr uint64_t kSourceMemory = 1ull << 22;
+constexpr uint64_t kSourcePhysical = 1ull << 23;
+constexpr uint64_t kGDeflate = 1ull << 24;
+constexpr uint64_t kBcPack = 1ull << 25;
+
 constexpr int kCreateQueue = 3, kOpenFile = 4, kCreateStatusArray = 5;
-constexpr int kEnqueueRequest = 3, kEnqueueStatus = 4, kSubmit = 6;
+constexpr int kEnqueueRequest = 3, kEnqueueStatus = 4, kEnqueueSignal = 5, kSubmit = 6;
+constexpr int kCancelRequestsWithTag = 7, kQuery = 9, kRetrieveErrorRecord = 10;
 constexpr int kFileClose = 3, kFileGetHandle = 4;
 constexpr int kIsComplete = 3, kGetHResult = 4;
 constexpr int kRelease = 2;
+
+constexpr int32_t kFailed = static_cast<int32_t>(0x80004005u);
 
 uint8_t Pattern(size_t i) { return static_cast<uint8_t>(i * 7 + (i >> 8) + 3); }
 
@@ -83,6 +113,17 @@ Request FileRead(void* file, uint64_t offset, void* destination, uint32_t size) 
     return r;
 }
 
+Request MemoryWrite(void* source, uint32_t size, void* destination, uint32_t destination_size) {
+    Request r{};
+    r.options = kSourceMemory;
+    r.destination = destination;
+    r.destination_size = destination_size;
+    r.source = source;
+    r.source_size = size;
+    r.name = "memory request";
+    return r;
+}
+
 bool Matches(const std::vector<uint8_t>& got, size_t offset) {
     for (size_t i = 0; i < got.size(); ++i) {
         if (got[i] != Pattern(offset + i)) return false;
@@ -90,11 +131,122 @@ bool Matches(const std::vector<uint8_t>& got, size_t offset) {
     return true;
 }
 
+uint32_t Adler32(const uint8_t* data, size_t size) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < size; ++i) {
+        a = (a + data[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+void PushU32Le(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+}
+
+// An RFC 1950 stream around one stored DEFLATE block, which every inflate
+// reads: the two header bytes, the block, then its Adler-32.
+std::vector<uint8_t> ZlibStored(const std::vector<uint8_t>& raw) {
+    std::vector<uint8_t> out;
+    out.push_back(0x78);
+    out.push_back(0x01);
+    out.push_back(0x01);  // bfinal = 1, btype = 00 and five padding bits
+    const uint16_t len = static_cast<uint16_t>(raw.size());
+    const uint16_t nlen = static_cast<uint16_t>(~len);
+    out.push_back(static_cast<uint8_t>(len & 0xFFu));
+    out.push_back(static_cast<uint8_t>(len >> 8));
+    out.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+    out.push_back(static_cast<uint8_t>(nlen >> 8));
+    out.insert(out.end(), raw.begin(), raw.end());
+    const uint32_t adler = Adler32(raw.data(), raw.size());
+    out.push_back(static_cast<uint8_t>(adler >> 24));
+    out.push_back(static_cast<uint8_t>(adler >> 16));
+    out.push_back(static_cast<uint8_t>(adler >> 8));
+    out.push_back(static_cast<uint8_t>(adler));
+    return out;
+}
+
+// One GDeflate tile holding the same stored DEFLATE block: the tile is 32
+// lanes' worth of initial words followed by the lane-0 stream, and a stored
+// block is read from lane 0 alone.
+std::vector<uint8_t> GDeflateStored(const std::vector<uint8_t>& raw) {
+    const uint16_t len = static_cast<uint16_t>(raw.size());
+    const uint16_t nlen = static_cast<uint16_t>(~len);
+    std::vector<uint8_t> tile(132 + raw.size(), 0);
+    tile[0] = 0x01;  // bfinal = 1, btype = 00
+    tile[1] = static_cast<uint8_t>(len & 0xFFu);
+    tile[2] = static_cast<uint8_t>(len >> 8);
+    tile[3] = static_cast<uint8_t>(nlen & 0xFFu);
+    tile[128] = static_cast<uint8_t>(nlen >> 8);
+    std::memcpy(tile.data() + 129, raw.data(), raw.size());
+
+    std::vector<uint8_t> stream;
+    stream.push_back(0x04);  // 'G'
+    stream.push_back(0xFB);  // 'D'
+    stream.push_back(1);     // one tile
+    stream.push_back(0);
+    PushU32Le(stream, static_cast<uint32_t>(raw.size()) << 2);  // 64 KiB tiles, last tile's size
+    PushU32Le(stream, static_cast<uint32_t>(tile.size()));      // the tile table
+    stream.insert(stream.end(), tile.begin(), tile.end());
+    return stream;
+}
+
+// The 'BCPK' container the shim's own compressor writes, for a stream of
+// 8-byte blocks: the block size, the uncompressed size, then the transposed
+// packet stream.
+std::vector<uint8_t> BcPackContainer(const std::vector<uint8_t>& blocks, uint32_t block_bytes) {
+    const uint32_t num_blocks = static_cast<uint32_t>(blocks.size() / block_bytes);
+    std::vector<uint8_t> transposed(blocks.size());
+    for (uint32_t b = 0; b < num_blocks; ++b) {
+        for (uint32_t lane = 0; lane < block_bytes; ++lane) {
+            transposed[static_cast<size_t>(lane) * num_blocks + b] =
+                blocks[static_cast<size_t>(b) * block_bytes + lane];
+        }
+    }
+    std::vector<uint8_t> inner;
+    if (!blackwall::io::DsEncodePacketRle(transposed.data(), transposed.size(), inner).ok()) {
+        return {};
+    }
+    std::vector<uint8_t> out;
+    out.push_back('B');
+    out.push_back('C');
+    out.push_back('P');
+    out.push_back('K');
+    out.push_back(static_cast<uint8_t>(block_bytes & 0xFFu));
+    out.push_back(static_cast<uint8_t>((block_bytes >> 8) & 0xFFu));
+    out.push_back(0);  // the shim's own transposed payload
+    out.push_back(0);
+    PushU32Le(out, static_cast<uint32_t>(blocks.size()));
+    out.insert(out.end(), inner.begin(), inner.end());
+    return out;
+}
+
+// A fence shaped the way a title's is: an object whose first word is its
+// vtable, with ID3D12Fence's Signal in slot 5.
+struct StubFence {
+    void* const* vtable;
+    uint64_t value;
+    int32_t signals;
+};
+
+int32_t WINAPI StubFenceSignal(void* self, uint64_t value) {
+    auto* fence = static_cast<StubFence*>(self);
+    fence->value = value;
+    fence->signals++;
+    return 0;
+}
+
+void* kStubFenceVtbl[6] = {nullptr, nullptr, nullptr, nullptr, nullptr,
+                           reinterpret_cast<void*>(&StubFenceSignal)};
+
 }  // namespace
 
 int main() {
     constexpr size_t kFileSize = 200000;
-    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    wchar_t dir[MAX_PATH], path[MAX_PATH], packed_path[MAX_PATH];
     SX_CHECK(GetTempPathW(MAX_PATH, dir) != 0);
     SX_CHECK(GetTempFileNameW(dir, L"sxd", 0, path) != 0);
     {
@@ -104,6 +256,25 @@ int main() {
         SX_CHECK(h != INVALID_HANDLE_VALUE);
         DWORD written = 0;
         SX_CHECK(WriteFile(h, content.data(), static_cast<DWORD>(kFileSize), &written, nullptr) && written == kFileSize);
+        CloseHandle(h);
+    }
+
+    // A file holding a zlib stream, so a title's compressed read from disk is
+    // driven end to end.
+    std::vector<uint8_t> zlib_payload;
+    {
+        std::vector<uint8_t> raw(4000);
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = Pattern(i + 5);
+        zlib_payload = ZlibStored(raw);
+    }
+    SX_CHECK(GetTempFileNameW(dir, L"sxz", 0, packed_path) != 0);
+    {
+        const HANDLE h = CreateFileW(packed_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+        SX_CHECK(h != INVALID_HANDLE_VALUE);
+        DWORD written = 0;
+        SX_CHECK(WriteFile(h, zlib_payload.data(), static_cast<DWORD>(zlib_payload.size()), &written, nullptr) &&
+                 written == zlib_payload.size());
         CloseHandle(h);
     }
 
@@ -160,9 +331,30 @@ int main() {
     SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
     SX_CHECK(Matches(a, 100) && Matches(b, 123456));
 
+    // A queue that has nothing in it says so, and it reports the description and
+    // the bytes it moved.
+    {
+        uint32_t info_size = 0;
+        uint32_t empty = 0xFFFFFFFFu;
+        VCall<void>(queue, kQuery, 1u, &empty, static_cast<uint32_t>(sizeof(empty)), &info_size);
+        SX_CHECK(info_size == sizeof(empty) && empty == 1u);
+        uint64_t bytes = 0;
+        VCall<void>(queue, kQuery, 2u, &bytes, static_cast<uint32_t>(sizeof(bytes)), &info_size);
+        SX_CHECK(info_size == sizeof(bytes) && bytes == 1000u + 50000u);
+        QueueDesc described{};
+        VCall<void>(queue, kQuery, 0u, &described, static_cast<uint32_t>(sizeof(described)), &info_size);
+        SX_CHECK(info_size == sizeof(described) && described.capacity == desc.capacity &&
+                 described.source_type == 0u);
+        // An info type the shim does not fill answers with a size of zero.
+        info_size = 0xFFFFFFFFu;
+        VCall<void>(queue, kQuery, 40u, &empty, static_cast<uint32_t>(sizeof(empty)), &info_size);
+        SX_CHECK(info_size == 0u);
+    }
+
     // A read past the end fails its status entry; the next batch is clean again.
     std::vector<uint8_t> c(64);
     Request rc = FileRead(file, kFileSize - 10, c.data(), static_cast<uint32_t>(c.size()));
+    rc.name = "past the end";
     Request rd = FileRead(file, 0, a.data(), static_cast<uint32_t>(a.size()));
     VCall<void>(queue, kEnqueueRequest, &rc);
     VCall<void>(queue, kEnqueueRequest, &rd);
@@ -171,22 +363,43 @@ int main() {
     SX_CHECK(WaitComplete(status, 1));
     SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) < 0);
     SX_CHECK(Matches(a, 0));
+
+    // The failure is in the queue's own record, which the reader drains.
+    {
+        ErrorRecord record{};
+        VCall<void>(queue, kRetrieveErrorRecord, &record);
+        SX_CHECK(record.failure_count == 1u && record.first_failure < 0);
+        SX_CHECK(std::strcmp(record.failed_request_name, "past the end") == 0);
+        ErrorRecord empty_record{};
+        VCall<void>(queue, kRetrieveErrorRecord, &empty_record);
+        SX_CHECK(empty_record.failure_count == 0u);
+    }
+
     VCall<void>(queue, kEnqueueRequest, &rb);
     VCall<void>(queue, kEnqueueStatus, status, 2u);
     VCall<void>(queue, kSubmit);
     SX_CHECK(WaitComplete(status, 2));
     SX_CHECK(VCall<int32_t>(status, kGetHResult, 2u) == 0);
 
-    // Decompression is not available: the request fails instead of copying raw bytes.
-    Request rz = FileRead(file, 0, c.data(), static_cast<uint32_t>(c.size()));
-    rz.options = kZlib;
-    std::memset(c.data(), 0x5A, c.size());
-    VCall<void>(queue, kEnqueueRequest, &rz);
-    VCall<void>(queue, kEnqueueStatus, status, 3u);
-    VCall<void>(queue, kSubmit);
-    SX_CHECK(WaitComplete(status, 3));
-    SX_CHECK(VCall<int32_t>(status, kGetHResult, 3u) == static_cast<int32_t>(0x80004001u));
-    SX_CHECK(c[0] == 0x5A && c[63] == 0x5A);
+    // A zlib source is inflated on the way to the destination, both from a file
+    // and from memory.
+    {
+        void* packed_file = nullptr;
+        SX_CHECK(VCall<int32_t>(factory, kOpenFile, static_cast<const wchar_t*>(packed_path), &kAnyIid,
+                                &packed_file) == 0 && packed_file != nullptr);
+        std::vector<uint8_t> inflated(4000, 0);
+        Request rz = FileRead(packed_file, 0, inflated.data(), static_cast<uint32_t>(zlib_payload.size()));
+        rz.destination_size = static_cast<uint32_t>(inflated.size());
+        rz.options = kZlib;
+        rz.name = "zlib read";
+        VCall<void>(queue, kEnqueueRequest, &rz);
+        VCall<void>(queue, kEnqueueStatus, status, 3u);
+        VCall<void>(queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 3));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 3u) == 0);
+        for (size_t i = 0; i < inflated.size(); ++i) SX_CHECK(inflated[i] == Pattern(i + 5));
+        SX_CHECK(VCall<uint32_t>(packed_file, kRelease) == 0);
+    }
 
     // More than half the capacity waiting (65 of 128 entries) submits without a Submit call.
     std::vector<uint8_t> many(64 * 16);
@@ -210,12 +423,8 @@ int main() {
     SX_CHECK(VCall<int32_t>(factory, kCreateQueue, &mem_desc, &kAnyIid, &mem_queue) == 0 && mem_queue != nullptr);
     std::vector<uint8_t> src(4096), dst(4096);
     for (size_t i = 0; i < src.size(); ++i) src[i] = Pattern(i + 77);
-    Request rm{};
-    rm.options = kSourceMemory;
-    rm.destination = dst.data();
-    rm.destination_size = static_cast<uint32_t>(dst.size());
-    rm.source = src.data();
-    rm.source_size = static_cast<uint32_t>(src.size());
+    Request rm = MemoryWrite(src.data(), static_cast<uint32_t>(src.size()), dst.data(),
+                             static_cast<uint32_t>(dst.size()));
     VCall<void>(mem_queue, kEnqueueRequest, &rm);
     VCall<void>(mem_queue, kEnqueueStatus, status, 1u);
     VCall<void>(mem_queue, kSubmit);
@@ -228,6 +437,219 @@ int main() {
     VCall<void>(mem_queue, kSubmit);
     SX_CHECK(WaitComplete(status, 1));
     SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) < 0);
+
+    // A GDeflate tile stream is the console's own hardware framing, and the
+    // request decodes it on the way to the destination.
+    {
+        std::vector<uint8_t> raw(4096);
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = Pattern(i + 9);
+        std::vector<uint8_t> stream = GDeflateStored(raw);
+        std::vector<uint8_t> out(4096, 0);
+        Request rg = MemoryWrite(stream.data(), static_cast<uint32_t>(stream.size()), out.data(),
+                                 static_cast<uint32_t>(out.size()));
+        rg.options |= kGDeflate;
+        rg.name = "gdeflate request";
+        VCall<void>(mem_queue, kEnqueueRequest, &rg);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 3u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 3));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 3u) == 0);
+        SX_CHECK(out == raw);
+    }
+
+    // A BCPack request reaches the block decoder: the container the shim's own
+    // compressor writes carries 8-byte blocks transposed by lane, and the
+    // destination is the blocks put back in order.
+    {
+        std::vector<uint8_t> blocks(4096);
+        for (size_t i = 0; i < blocks.size(); ++i) blocks[i] = Pattern(i + 11);
+        const std::vector<uint8_t> container = BcPackContainer(blocks, 8);
+        SX_CHECK(!container.empty());
+
+        std::vector<uint8_t> out(4096, 0);
+        Request rbc = MemoryWrite(const_cast<uint8_t*>(container.data()),
+                                  static_cast<uint32_t>(container.size()), out.data(),
+                                  static_cast<uint32_t>(out.size()));
+        rbc.options |= kBcPack | (1ull << kBcFormatShift);  // BC1
+        rbc.name = "bcpack request";
+        VCall<void>(mem_queue, kEnqueueRequest, &rbc);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 0u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 0));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
+        SX_CHECK(out == blocks);
+
+        // A destination that is not a whole number of the format's blocks is
+        // refused rather than decoded in part.
+        std::vector<uint8_t> odd(4000, 0);
+        Request rbad = rbc;
+        rbad.destination = odd.data();
+        rbad.destination_size = static_cast<uint32_t>(odd.size());
+        VCall<void>(mem_queue, kEnqueueRequest, &rbad);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 0u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 0));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) < 0);
+    }
+
+    // A swizzled destination is a texture's resource memory: the request's BC
+    // number names the format and `reserved` names the subresource's box in
+    // elements, and the rows land where the console's layout puts them.
+    {
+        const uint32_t width_elements = 64, height_elements = 32;
+        std::vector<uint8_t> linear(static_cast<size_t>(width_elements) * height_elements * 8);
+        for (size_t i = 0; i < linear.size(); ++i) linear[i] = Pattern(i + 3);
+
+        XG_TEXTURE2D_DESC texture_desc{};
+        texture_desc.Width = width_elements * 4;
+        texture_desc.Height = height_elements * 4;
+        texture_desc.MipLevels = 1;
+        texture_desc.ArraySize = 1;
+        texture_desc.Format = 71;  // DXGI_FORMAT_BC1_UNORM
+        texture_desc.SampleDesc.Count = 1;
+        texture_desc.SwizzleMode = XG_SWIZZLE_MODE_4KB_S;
+        XG_RESOURCE_LAYOUT layout{};
+        bwxg::ComputeTexture2DLayout(texture_desc, &layout);
+        SX_CHECK(bwxg::IsAddressable(layout) && layout.SizeBytes >= linear.size());
+
+        std::vector<uint8_t> texture(layout.SizeBytes, 0);
+        Request rsw = MemoryWrite(linear.data(), static_cast<uint32_t>(linear.size()), texture.data(),
+                                  static_cast<uint32_t>(texture.size()));
+        rsw.options |= (static_cast<uint64_t>(XG_SWIZZLE_MODE_4KB_S) << kSwizzleShift) |
+                       (1ull << kBcFormatShift);
+        rsw.reserved = width_elements | (height_elements << 16);
+        rsw.name = "swizzled request";
+        VCall<void>(mem_queue, kEnqueueRequest, &rsw);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 1u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 1));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) == 0);
+
+        // The bytes really are in the console's layout, not in row order ...
+        SX_CHECK(std::memcmp(texture.data(), linear.data(), linear.size()) != 0);
+        // ... and reading the subresource back through the same layout returns
+        // the rows the request carried.
+        std::vector<uint8_t> back(linear.size(), 0);
+        SX_CHECK(bwxg::CopyFromSubresource(layout, texture.data(), 0, 0, back.data(), width_elements * 8));
+        SX_CHECK(back == linear);
+
+        // A swizzle mode with no texel addressing is refused, and so is a
+        // swizzled destination that names no BC format.
+        Request rbad = rsw;
+        rbad.options = kSourceMemory |
+                       (static_cast<uint64_t>(XG_SWIZZLE_MODE_64KB_S) << kSwizzleShift) |
+                       (1ull << kBcFormatShift);
+        VCall<void>(mem_queue, kEnqueueRequest, &rbad);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 1u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 1));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) < 0);
+
+        Request rnoformat = rsw;
+        rnoformat.options = kSourceMemory | (static_cast<uint64_t>(XG_SWIZZLE_MODE_4KB_S) << kSwizzleShift);
+        VCall<void>(mem_queue, kEnqueueRequest, &rnoformat);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 1u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 1));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) < 0);
+    }
+
+    // A physical destination is a view of the console's own pages: the request
+    // names the 4 KiB page inside it the write starts at, and the view's base is
+    // a whole 64 KiB page.
+    {
+        auto* phys = static_cast<uint8_t*>(_aligned_malloc(65536, 65536));
+        SX_CHECK(phys != nullptr);
+        std::memset(phys, 0, 65536);
+
+        Request rp = MemoryWrite(src.data(), 4096, phys, 65536);
+        rp.options |= kDestinationPhysical;
+        rp.destination_page_offset = 1;  // the second page of the view
+        VCall<void>(mem_queue, kEnqueueRequest, &rp);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 0u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 0));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
+        SX_CHECK(std::memcmp(phys + 4096, src.data(), 4096) == 0);
+        SX_CHECK(phys[0] == 0 && phys[4095] == 0);
+
+        // A page past the view, and a view the host did not hand out on a page
+        // boundary, are both refused.
+        Request rpast = rp;
+        rpast.destination_page_offset = 16;  // 64 KiB in, which is the whole view
+        VCall<void>(mem_queue, kEnqueueRequest, &rpast);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 0u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 0));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) < 0);
+
+        Request rmisaligned = rp;
+        rmisaligned.destination = phys + 4096;
+        rmisaligned.destination_page_offset = 0;
+        VCall<void>(mem_queue, kEnqueueRequest, &rmisaligned);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 0u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 0));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) < 0);
+
+        // The source side of the same rule.
+        std::memcpy(phys, src.data(), 4096);
+        std::vector<uint8_t> from_phys(4096, 0);
+        Request rphys = MemoryWrite(phys, 4096, from_phys.data(), 4096);
+        rphys.options = kSourcePhysical;
+        VCall<void>(mem_queue, kEnqueueRequest, &rphys);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 0u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 0));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
+        SX_CHECK(from_phys == src);
+
+        Request rphysbad = rphys;
+        rphysbad.source = phys + 4096;
+        VCall<void>(mem_queue, kEnqueueRequest, &rphysbad);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 0u);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 0));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) < 0);
+
+        _aligned_free(phys);
+    }
+
+    // A fence signal retires in queue order: nothing is signalled before the
+    // queue is submitted, and the requests ahead of it have run when it is.
+    {
+        StubFence fence{const_cast<void* const*>(kStubFenceVtbl), 0, 0};
+        std::vector<uint8_t> out(1024, 0);
+        Request rf = MemoryWrite(src.data(), 1024, out.data(), 1024);
+        VCall<void>(mem_queue, kEnqueueRequest, &rf);
+        VCall<void>(mem_queue, kEnqueueSignal, static_cast<void*>(&fence), 500ull);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 2u);
+        SX_CHECK(fence.signals == 0);
+        SX_CHECK(out[0] == 0);
+        VCall<void>(mem_queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 2));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 2u) == 0);
+        SX_CHECK(fence.signals == 1 && fence.value == 500ull);
+        SX_CHECK(std::memcmp(out.data(), src.data(), 1024) == 0);
+    }
+
+    // Cancelling by tag retires the matching request without running it, and
+    // leaves the rest of the batch alone.
+    {
+        std::vector<uint8_t> keep(256, 0), drop(256, 0x5A);
+        Request rkeep = FileRead(file, 0, keep.data(), static_cast<uint32_t>(keep.size()));
+        rkeep.cancellation_tag = 0x21;
+        Request rdrop = FileRead(file, 512, drop.data(), static_cast<uint32_t>(drop.size()));
+        rdrop.cancellation_tag = 0x11;
+        VCall<void>(queue, kEnqueueRequest, &rkeep);
+        VCall<void>(queue, kEnqueueRequest, &rdrop);
+        VCall<void>(queue, kCancelRequestsWithTag, 0xF0ull, 0x10ull);
+        VCall<void>(queue, kEnqueueStatus, status, 3u);
+        VCall<void>(queue, kSubmit);
+        SX_CHECK(WaitComplete(status, 3));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 3u) == 0);
+        SX_CHECK(drop[0] == 0x5A && keep[0] == Pattern(0));
+    }
 
     // A request still queued keeps its file alive; a closed file fails its reads.
     VCall<void>(file, kFileClose);
@@ -243,8 +665,10 @@ int main() {
     SX_CHECK(VCall<uint32_t>(status, kRelease) == 0);
     VCall<uint32_t>(factory, kRelease);
     SX_CHECK(DeleteFileW(path));
+    SX_CHECK(DeleteFileW(packed_path));
 
-    std::cout << "[PASS] test_dstorage_guest (factory, file, queues, status array)\n";
+    std::cout << "[PASS] test_dstorage_guest (factory, file, queues, status array, zlib, GDeflate, "
+                 "BCPack, swizzle, physical views, signals, cancel, query, error record)\n";
     return 0;
 }
 

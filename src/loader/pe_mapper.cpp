@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "blackwall/loader/pe_mapper.h"
+#include "blackwall/loader/api_set.h"
 #include "blackwall/loader/console_insn.h"
+#include "blackwall/loader/load_config.h"
 #include "blackwall/loader/pe_tls.h"
+#include "blackwall/loader/tls_slot0.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/hle_api.h"
 
@@ -15,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <vector>
@@ -47,6 +51,11 @@ const char* RouteName(ImportResolutionKind kind) {
 struct LoaderState {
     guest::TlsBinding tls;
     PeTlsStaticBlock static_tls;
+    // The image's guest TLS slot-0 redirection (F33), undone before the image is
+    // released.
+    TlsSlot0Redirect tls_slot0;
+    // The image's LOAD_CONFIG cookie and CFG pointers, restored before release.
+    LoadConfigState load_config;
     PRUNTIME_FUNCTION function_table = nullptr;
     uint8_t* registered_base = nullptr;
 };
@@ -172,6 +181,19 @@ const char* CheckPeDirectories(const uint8_t* image, size_t image_size, uint64_t
     return nullptr;
 }
 #endif
+
+// How deep a chain of side-by-side package DLLs is followed before an import
+// falls through to a stub. A title ships a handful of levels at most; the cap is
+// what keeps a crafted or cyclic package from recursing without end.
+constexpr size_t kTitleMapDepthLimit = 8;
+
+// The package DLLs currently being mapped on this thread, by path. A DLL that
+// imports itself, or that closes a cycle through another package DLL, is not
+// mapped again while it is still on the stack.
+std::vector<std::string>& TitleMapStack() {
+    thread_local std::vector<std::string> stack;
+    return stack;
+}
 
 std::string ToLowerAscii(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
@@ -401,6 +423,15 @@ bool HostModuleResolvable(const std::string& module_name) {
 
 std::string ResolveApiSetDll(const std::string& dll_name) {
     const std::string lower = ToLowerAscii(dll_name);
+    // The host's own ApiSet namespace answers first: it is the only source that
+    // knows which DLL implements a contract on this Windows build, and a
+    // contract can move between DLLs between releases. The table below is the
+    // fallback for hosts without a readable namespace (and for the contracts a
+    // host does not carry at all).
+    const std::string from_host = ResolveApiSetDllFromPeb(lower);
+    if (!from_host.empty()) {
+        return from_host;
+    }
     if (StartsWith(lower, "api-ms-win-crt-")) {
         return "ucrtbase.dll";
     }
@@ -479,10 +510,14 @@ void MappedPeImage::Unmap() {
         if (state->function_table) {
             RtlDeleteFunctionTable(state->function_table);
         }
+        // The redirection patches this image's own code, so it goes back before
+        // anything else is undone and long before the image is released.
+        state->tls_slot0.Remove();
         guest::DetachTls(&state->tls);
         // After the carrier is gone -- it was seeded from the block -- and
         // before the image is released, which still holds the directory.
         RestoreStaticTls(&state->static_tls);
+        RestoreLoadConfig(&state->load_config);
         delete state;
         loader_state_ = nullptr;
     }
@@ -492,6 +527,13 @@ void MappedPeImage::Unmap() {
         }
     }
     loaded_modules_.clear();
+    // A package DLL this image mapped imports the host and the HLE shims, not
+    // this image, so it is released before the image it was loaded for.
+    title_images_.clear();
+    title_image_cache_.clear();
+    title_modules_mapped_ = 0;
+    tls_slot0_sites_ = 0;
+    load_config_applied_ = false;
     if (mapped_base_) {
         VirtualFree(mapped_base_, 0, MEM_RELEASE);
         mapped_base_ = nullptr;
@@ -636,14 +678,24 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         if (sec.SizeOfRawData == 0) {
             continue;
         }
+        // A section's raw data may be longer than its virtual size: the linker
+        // pads the last section of the file up to the file alignment, so the
+        // bytes past VirtualSize have no address in the image. The loader copies
+        // min(SizeOfRawData, VirtualSize) and so does this mapper; copying the
+        // whole raw range would either run past the committed image or overwrite
+        // the next section with file padding. The raw range itself still has to
+        // be in the file, because a truncated section is a truncated image.
+        const size_t copy_size = sec.Misc.VirtualSize == 0
+                                     ? static_cast<size_t>(sec.SizeOfRawData)
+                                     : std::min<size_t>(sec.SizeOfRawData, sec.Misc.VirtualSize);
         if (static_cast<size_t>(sec.PointerToRawData) + sec.SizeOfRawData > raw.size() ||
-            static_cast<size_t>(sec.VirtualAddress) + sec.SizeOfRawData > size_of_image_) {
+            static_cast<size_t>(sec.VirtualAddress) + copy_size > size_of_image_) {
             Unmap();
             return Status::Error(StatusCode::ParseError, "Section bounds exceed PE image size");
         }
         std::memcpy(mapped_base_ + sec.VirtualAddress,
                     raw.data() + sec.PointerToRawData,
-                    sec.SizeOfRawData);
+                    copy_size);
     }
 
     // 3. Apply base relocations if mapped away from preferred ImageBase.
@@ -710,7 +762,6 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     }
     stubs_.SetVerboseLogging(options.verbose_stub_logging);
     std::unordered_map<std::string, HMODULE> module_cache;
-    std::unordered_map<std::string, HMODULE> title_module_cache;
     std::unordered_map<std::string, bool> host_probe_cache;
     delay_load_imports_ = 0;
 
@@ -738,29 +789,57 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
     };
 
     // E1 rule 2: a module that ships side-by-side with the title is loaded from
-    // the package directory, never from the host search path.
-    auto load_title_module = [&](const std::string& target_dll) -> HMODULE {
+    // the package directory, never from the host search path. F33: it is mapped
+    // by this loader (MappedPeImage) instead of raw LoadLibraryExA, so a package
+    // DLL resolves its own imports through the HLE registry first - the order the
+    // title itself gets - and the guest registry still answers GetModuleHandle,
+    // GetProcAddress and RtlPcToFileHeader for it.
+    auto map_title_module = [&](const std::string& target_dll) -> MappedPeImage* {
         if (options.title_module_directory.empty()) {
             return nullptr;
         }
         const std::string key = ToLowerAscii(target_dll);
-        auto it = title_module_cache.find(key);
-        if (it != title_module_cache.end()) {
-            return it->second;
+        auto cached = title_image_cache_.find(key);
+        if (cached != title_image_cache_.end()) {
+            return cached->second;
         }
-        HMODULE mod = nullptr;
         std::error_code ec;
         const auto candidate = std::filesystem::absolute(
             std::filesystem::path(options.title_module_directory) / key, ec);
-        if (!ec && std::filesystem::exists(candidate, ec) && !ec) {
-            mod = LoadLibraryExA(candidate.string().c_str(), nullptr,
-                                 LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (ec || !std::filesystem::exists(candidate, ec) || ec) {
+            title_image_cache_[key] = nullptr;
+            return nullptr;
         }
-        if (mod) {
-            loaded_modules_.push_back(mod);
+        const std::string path = candidate.string();
+        std::vector<std::string>& stack = TitleMapStack();
+        if (stack.size() >= kTitleMapDepthLimit ||
+            std::find(stack.begin(), stack.end(), path) != stack.end()) {
+            // A package DLL that imports itself, or a chain longer than the cap,
+            // is not mapped again: the import falls through to a stub instead of
+            // recursing without end.
+            title_image_cache_[key] = nullptr;
+            return nullptr;
         }
-        title_module_cache[key] = mod;
-        return mod;
+        PeMapOptions nested = options;
+        // The package DLL cannot be allowed to land on the image that imported
+        // it, and its own side-by-sides come from its own directory.
+        nested.force_relocate = true;
+        nested.title_module_directory = candidate.parent_path().string();
+        auto image = std::make_unique<MappedPeImage>();
+        stack.push_back(path);
+        const Status mapped_st = image->MapFile(path, redirects, hle_registry, nested);
+        stack.pop_back();
+        if (!mapped_st.ok()) {
+            std::fprintf(stderr, "[Blackwall][loader] package module '%s' not mapped: %s\n",
+                         path.c_str(), mapped_st.message.c_str());
+            title_image_cache_[key] = nullptr;
+            return nullptr;
+        }
+        MappedPeImage* raw = image.get();
+        title_images_.push_back(std::move(image));
+        title_image_cache_[key] = raw;
+        ++title_modules_mapped_;
+        return raw;
     };
 
     // (a) In-process HLE symbol registry, the guest CRT atexit isolation, the
@@ -891,17 +970,25 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         }
 
         if (!resolved && bucket == ImportBucket::TitleDll) {
-            HMODULE mod = load_title_module(guest_dll);
-            if (!mod && ToLowerAscii(guest_dll) != ToLowerAscii(target_dll)) {
-                mod = load_title_module(target_dll);
+            // HLE first: a package DLL's export may be served by the runner
+            // without the image being mapped at all, and a package DLL's own
+            // imports reach the shims before the host.
+            resolved = lookup_replacement(guest_dll, target_dll, sym_name, by_ordinal, ordinal);
+            if (resolved) {
+                res.kind = ImportResolutionKind::HleRegistry;
             }
-            if (mod) {
-                FARPROC proc = by_ordinal
-                                   ? GetProcAddress(mod, MAKEINTRESOURCEA(ordinal))
-                                   : GetProcAddress(mod, sym_name.c_str());
-                if (proc) {
-                    resolved = reinterpret_cast<void*>(proc);
-                    res.kind = ImportResolutionKind::TitleDll;
+            if (!resolved) {
+                MappedPeImage* image = map_title_module(guest_dll);
+                if (!image && ToLowerAscii(guest_dll) != ToLowerAscii(target_dll)) {
+                    image = map_title_module(target_dll);
+                }
+                if (image) {
+                    void* address = by_ordinal ? image->GetExportAddress(ordinal)
+                                               : image->GetExportAddress(sym_name);
+                    if (address) {
+                        resolved = address;
+                        res.kind = ImportResolutionKind::TitleDll;
+                    }
                 }
             }
         }
@@ -1172,6 +1259,22 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         loader_state_ = state;
         const auto& dirs = nt->OptionalHeader.DataDirectory;
         const DWORD dir_count = nt->OptionalHeader.NumberOfRvaAndSizes;
+        // F33: the security cookie and the CFG pointers of a manually mapped
+        // image. The host loader normally rewrites them; without that a /GS
+        // prologue reads a cookie inside a read-only section and a /guard:cf
+        // image fails its first indirect call.
+        if (dir_count > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG &&
+            dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress != 0) {
+            Status config_st = PrepareLoadConfig(
+                mapped_base_, size_of_image_,
+                mapped_base_ + dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress,
+                dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size, &state->load_config);
+            if (!config_st.ok()) {
+                Unmap();
+                return config_st;
+            }
+            load_config_applied_ = state->load_config.applied;
+        }
         if (dir_count > IMAGE_DIRECTORY_ENTRY_TLS && dirs[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0) {
             void* tls_directory = mapped_base_ + dirs[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
             if (options.redirect_static_tls) {
@@ -1189,6 +1292,36 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
             if (!tls_st.ok()) {
                 Unmap();
                 return tls_st;
+            }
+            // F33: guest code reads its TLS array through `gs:[0x58]`, and an
+            // executable's own `_tls_index` is 0 - the host's slot 0. Rather than
+            // shadowing that slot (which corrupts the host's CRT and MSVCP140
+            // state on every thread), the loads are rewritten to a thunk that
+            // hands back the guest's own array for the calling thread. Only
+            // images with TLS are patched: without a block there is nothing for
+            // the thunk to name.
+            if (options.redirect_tls_slot0) {
+                std::vector<TlsCodeRange> ranges;
+                for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+                    const auto& sec = sections[i];
+                    if ((sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) {
+                        continue;
+                    }
+                    const size_t range_size = std::max<size_t>(sec.Misc.VirtualSize,
+                                                               sec.SizeOfRawData);
+                    if (range_size == 0 ||
+                        static_cast<size_t>(sec.VirtualAddress) + range_size > size_of_image_) {
+                        continue;
+                    }
+                    ranges.push_back(
+                        TlsCodeRange{mapped_base_ + sec.VirtualAddress, range_size});
+                }
+                Status slot0_st = state->tls_slot0.Install(mapped_base_, size_of_image_, ranges);
+                if (!slot0_st.ok()) {
+                    Unmap();
+                    return slot0_st;
+                }
+                tls_slot0_sites_ = state->tls_slot0.Stats().sites_patched;
             }
         }
         if (dir_count > IMAGE_DIRECTORY_ENTRY_EXCEPTION &&
@@ -1267,6 +1400,15 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
 
     return Status::Ok();
 #endif
+}
+
+void* MappedPeImage::TlsSlot0ThunkPage() const noexcept {
+#if defined(_WIN32)
+    if (auto* state = static_cast<LoaderState*>(loader_state_)) {
+        return state->tls_slot0.ThunkPage();
+    }
+#endif
+    return nullptr;
 }
 
 void* MappedPeImage::EntryPointAddress() const noexcept {

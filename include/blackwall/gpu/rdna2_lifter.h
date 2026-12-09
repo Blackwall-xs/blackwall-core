@@ -66,6 +66,12 @@ struct LiftReport {
     bool uses_spill_arena = false;
 };
 
+// What a lifted module says about its own run-time needs, read from the module
+// rather than remembered beside it. The `PSV0` part of a container a lift emitted
+// is the binding table of the module, so a module read back out of the lift cache
+// is described exactly as a module a cold lift produced.
+LiftReport ReportFromLiftedModule(const std::vector<uint8_t>& dxbc);
+
 // Lifts a decoded RDNA2/GFX10 NativeProgram into a PC-compatible DXBC/DXIL container.
 Status LiftRdna2ToDxil(
     const NativeProgram& program,
@@ -337,8 +343,13 @@ public:
     // or a failed write is not an error: the module is lifted and the entry is
     // healed.  The status is the translator's, so a program that cannot be
     // lifted still reports why.
+    //
+    // `report` (optional) is filled either way: a cold lift from the translator's
+    // own report, a cached one from the module the entry holds, so a caller cannot
+    // tell a hit from a miss by what the module says about itself.
     Status Lift(const NativeProgram& program, const LiftOptions& options,
-                std::vector<uint8_t>& out_dxbc, uint64_t contract_digest = 0);
+                std::vector<uint8_t>& out_dxbc, uint64_t contract_digest = 0,
+                LiftReport* report = nullptr);
 
     // The read half on its own: true when a validated entry was copied into
     // `out_dxbc`, false on a miss or on an entry that failed validation (which

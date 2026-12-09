@@ -1686,7 +1686,147 @@ int main() {
         }
     }
 
-    // 28. Tier 3 stage F23: the FSSM root layout and used-resource tables drive
+    // 28. Stage F22: a DXBC container whose DXIL part carries an XDAT table is
+    //     lifted, not passed through. The table names the native RDNA2 program the
+    //     console would run, so the translation extracts that program and lifts it
+    //     to PC DXIL; the module is validated with dxil.dll, and the same
+    //     translation answered through a lift cache is the same module.
+    {
+        using namespace blackwall::rdna2;
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_u64 = [&](std::vector<uint8_t>& b, uint64_t v) {
+            push_u32(b, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+            push_u32(b, static_cast<uint32_t>(v >> 32));
+        };
+
+        // A compute program of one dword move and `s_endpgm`, so what is under
+        // test is the container's translation rather than a particular lowering.
+        std::vector<uint8_t> code;
+        push_u32(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 7u);  // v_mov_b32 v0, 7
+        push_u32(code, (0x17Fu << 23) | (1u << 16));                 // s_endpgm
+
+        // The FSSM part the table entry of kind 0x0C names: a compute stage record
+        // at 0x68 whose code sits at the end of the payload.
+        std::vector<uint8_t> fssm;
+        fssm.insert(fssm.end(), {'F', 'S', 'S', 'M'});
+        push_u32(fssm, 0x101u);
+        const uint64_t payload_start = 0x10u;
+        const uint64_t rec_off = 0x68u;
+        const uint64_t code_off = rec_off + 0x54u + 0x34u;
+        const uint64_t payload_size = code_off + code.size();
+        push_u64(fssm, payload_size);
+        fssm.resize(static_cast<size_t>(payload_start + payload_size), 0);
+        auto write_u64_at = [&](size_t pos, uint64_t v) {
+            for (int i = 0; i < 8; ++i) fssm[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+        auto write_u32_at = [&](size_t pos, uint32_t v) {
+            for (int i = 0; i < 4; ++i) fssm[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+        const uint64_t kAbsent = 0xDEADBEEFDEADBEEFULL;
+        for (size_t slot : {size_t{0x08}, size_t{0x10}, size_t{0x18}, size_t{0x20},
+                            size_t{0x28}, size_t{0x30}, size_t{0x48}, size_t{0x50}}) {
+            write_u64_at(static_cast<size_t>(payload_start + slot), kAbsent);
+        }
+        write_u64_at(static_cast<size_t>(payload_start + 0x60), rec_off);
+        write_u64_at(static_cast<size_t>(payload_start + rec_off + 0x00), code_off);
+        write_u64_at(static_cast<size_t>(payload_start + rec_off + 0x08), code.size());
+        write_u32_at(static_cast<size_t>(payload_start + rec_off + 0x14), 1u << 5);  // wave32
+        write_u32_at(static_cast<size_t>(payload_start + rec_off + 0x50), 16u);      // 16 vgprs
+        write_u32_at(static_cast<size_t>(payload_start + rec_off + 0x54 + 0x28), 8u);
+        write_u32_at(static_cast<size_t>(payload_start + rec_off + 0x54 + 0x2C), 1u);
+        write_u32_at(static_cast<size_t>(payload_start + rec_off + 0x54 + 0x30), 1u);
+        std::memcpy(fssm.data() + payload_start + code_off, code.data(), code.size());
+
+        // The DXIL part: a shader-model-6.5 compute header, the XDAT table at
+        // +0x18 and its one entry pointing at the FSSM part.
+        std::vector<uint8_t> dxil_part(0x30u, 0u);
+        auto part_u32 = [&](size_t pos, uint32_t v) {
+            for (int i = 0; i < 4; ++i) dxil_part[pos + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+        part_u32(0x00, (5u << 16) | 0x65u);  // cs_6_5
+        part_u32(0x04, 16u);                 // size in dwords
+        std::memcpy(dxil_part.data() + 8, "DXIL", 4);
+        part_u32(0x0C, 0x105u);              // DXIL version
+        part_u32(0x10, 32u);                 // bitcode offset
+        part_u32(0x14, 4u);                  // bitcode size
+        std::memcpy(dxil_part.data() + 0x18, "XDAT", 4);
+        part_u32(0x1C, 1u);                  // one table entry
+        part_u32(0x20, 0x24u);               // reserved
+        part_u32(0x24, 0x0Cu);               // kind: unpacked native blob
+        part_u32(0x28, 0x30u);               // the FSSM part starts right here
+        part_u32(0x2C, static_cast<uint32_t>(fssm.size()));
+        dxil_part.insert(dxil_part.end(), fssm.begin(), fssm.end());
+
+        const std::vector<uint8_t> xdat_dxbc = BuildSyntheticDxbc({{"DXIL", dxil_part}});
+        blackwall::ShaderModuleInfo xdat_info{};
+        SX_CHECK(blackwall::InspectShaderContainer(xdat_dxbc, xdat_info).ok());
+        SX_CHECK(xdat_info.has_xdat);
+        SX_CHECK(xdat_info.stage == blackwall::ShaderStage::Compute);
+        SX_CHECK(xdat_info.xdat_entry_count == 1u);
+        // The part the table sits in is the one its offsets are relative to.
+        SX_CHECK(xdat_info.xdat_part_size == dxil_part.size());
+        SX_CHECK(xdat_info.xdat_part_offset + xdat_info.xdat_part_size <= xdat_dxbc.size());
+
+        // The translation lifts the table's program: the module is a DXIL container
+        // of the container's own stage, not the console's part passed through.
+        blackwall::ShaderTranslationResult lifted{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(xdat_dxbc, lifted).ok());
+        SX_CHECK(lifted.pc_bytecode.size() >= 32u);
+        SX_CHECK(lifted.pc_bytecode != xdat_dxbc);
+        blackwall::ShaderModuleInfo lifted_info{};
+        SX_CHECK(blackwall::InspectShaderContainer(lifted.pc_bytecode, lifted_info).ok());
+        SX_CHECK(lifted_info.kind == blackwall::ShaderContainerKind::Dxil);
+        SX_CHECK(lifted_info.stage == blackwall::ShaderStage::Compute);
+        SX_CHECK(lifted_info.shader_model_major == 6u);
+        SX_CHECK(!lifted_info.has_xdat);
+        SX_CHECK(lifted.translated_hash ==
+                 blackwall::HashShaderBytes(lifted.pc_bytecode.data(), lifted.pc_bytecode.size()));
+
+        // The same translation answered through a lift cache is the same module, and
+        // it is one lift: the second answer comes from the cache's own table.
+        LiftCache cache;
+        blackwall::ShaderTranslationResult cached{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(xdat_dxbc, cached, &cache).ok());
+        SX_CHECK(cached.pc_bytecode == lifted.pc_bytecode);
+        SX_CHECK(cached.uses_spill_arena == lifted.uses_spill_arena);
+        SX_CHECK(cached.translated_hash == lifted.translated_hash);
+        const LiftCacheStats after_first = cache.Stats();
+        SX_CHECK(after_first.misses == 1u);
+        blackwall::ShaderTranslationResult warm{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(xdat_dxbc, warm, &cache).ok());
+        SX_CHECK(warm.pc_bytecode == lifted.pc_bytecode);
+        SX_CHECK(warm.uses_spill_arena == lifted.uses_spill_arena);
+        SX_CHECK(cache.Stats().misses == after_first.misses);
+        SX_CHECK(cache.Stats().hits > after_first.hits);
+
+        blackwall::dxil::DxilValidationResult vr =
+            blackwall::dxil::ValidateDxbcContainer(lifted.pc_bytecode);
+        if (!vr.available) {
+            std::cout << "[SKIP] dxil.dll not found (" << vr.error << ")\n";
+        } else {
+            if (!vr.passed) {
+                std::cerr << "[FAIL] XDAT-lifted DXIL validation error: " << vr.error << "\n";
+            }
+            SX_CHECK(vr.passed);
+        }
+
+        // A table that names no program is refused rather than handed to the host
+        // as the console's own module, which the host could not take.
+        std::vector<uint8_t> empty_part(0x30u, 0u);
+        std::memcpy(empty_part.data() + 0x18, "XDAT", 4);
+        for (int i = 0; i < 4; ++i) {
+            empty_part[0x1C + i] = 0u;  // no entries
+        }
+        const std::vector<uint8_t> empty_dxbc = BuildSyntheticDxbc({{"DXIL", empty_part}});
+        blackwall::ShaderTranslationResult none{};
+        const blackwall::Status refused = blackwall::TranslateXboxShaderToPc(empty_dxbc, none);
+        SX_CHECK(!refused.ok());
+        SX_CHECK(refused.code == blackwall::StatusCode::ShaderError);
+    }
+
+    // 29. Tier 3 stage F23: the FSSM root layout and used-resource tables drive
     //     the DXIL bindings the program's descriptor operands name, instead of
     //     the register/4 guess in space 0 with a 64 KiB constant buffer and
     //     four f32 components.  The resolver is checked directly (it is what

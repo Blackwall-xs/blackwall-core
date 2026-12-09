@@ -3,6 +3,7 @@
 
 #include "blackwall/runtime/hle_api.h"
 #include "blackwall/runtime/boot_trace.h"
+#include "blackwall/runtime/console_alloc.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -572,6 +573,90 @@ extern "C" BOOL WINAPI HleReadFile(HANDLE file, LPVOID buffer, DWORD length, LPD
                                    LPOVERLAPPED overlapped) {
     ReadFileFn fn = HostReadFile();
     return fn ? fn(file, buffer, length, read, overlapped) : FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// The console's VirtualAlloc
+// ---------------------------------------------------------------------------
+
+using VirtualAllocFn = LPVOID(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD);
+
+VirtualAllocFn HostVirtualAlloc() {
+    static VirtualAllocFn fn = Proc<VirtualAllocFn>("kernel32.dll", "VirtualAlloc");
+    return fn;
+}
+
+// VirtualAlloc2 with an address requirement, for a low reservation the host will
+// not place at the exact address the title named. The structures are declared
+// here in the shape the API documents, so the header the runner is built against
+// does not have to carry the 1803 definitions.
+struct AddressRequirements {
+    void* lowest_starting_address;
+    void* highest_ending_address;
+    size_t alignment;
+};
+
+struct ExtendedParameter {
+    uint64_t type;
+    union {
+        uint64_t value;
+        void* pointer;
+        size_t size;
+    };
+};
+
+constexpr uint64_t kMemExtendedParameterAddressRequirements = 1;
+
+void* VirtualAllocBelow4GiB(size_t size, uint32_t alloc_type, uint32_t protect) {
+    using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
+                                           ExtendedParameter*, ULONG);
+    static VirtualAlloc2Fn va2 = []() -> VirtualAlloc2Fn {
+        HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+        return kernelbase ? reinterpret_cast<VirtualAlloc2Fn>(
+                                GetProcAddress(kernelbase, "VirtualAlloc2"))
+                          : nullptr;
+    }();
+    if (va2 != nullptr) {
+        AddressRequirements requirements{};
+        requirements.lowest_starting_address = reinterpret_cast<void*>(0x10000ull);
+        requirements.highest_ending_address = reinterpret_cast<void*>(kLowAddressLimit - 1);
+        ExtendedParameter parameter{};
+        parameter.type = kMemExtendedParameterAddressRequirements;
+        parameter.pointer = &requirements;
+        void* placed = va2(GetCurrentProcess(), nullptr, size, alloc_type, protect, &parameter, 1);
+        if (placed != nullptr) {
+            return placed;
+        }
+    }
+    return nullptr;
+}
+
+// A title's VirtualAlloc. The console's memory-type bits are translated instead
+// of forwarded (a request carrying them is refused by the host outright), and a
+// reservation the title wants below 4 GiB is placed there when the exact
+// address is already taken, instead of failing the allocation.
+extern "C" LPVOID WINAPI HleVirtualAlloc(LPVOID address, SIZE_T size, DWORD alloc_type,
+                                        DWORD protect) {
+    VirtualAllocFn host = HostVirtualAlloc();
+    if (host == nullptr) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return nullptr;
+    }
+    const ConsoleAllocation request = TranslateConsoleAllocation(
+        reinterpret_cast<uint64_t>(address), static_cast<uint64_t>(size),
+        static_cast<uint32_t>(alloc_type), static_cast<uint32_t>(protect));
+    if (void* placed = host(address, size, request.host_alloc_type, request.host_protect)) {
+        return placed;
+    }
+    if (!request.low_4gib) {
+        return nullptr;
+    }
+    // The exact address is gone: place the same reservation below 4 GiB rather
+    // than telling the title its memory does not exist.
+    if (void* placed = VirtualAllocBelow4GiB(size, request.host_alloc_type, request.host_protect)) {
+        return placed;
+    }
+    return nullptr;
 }
 
 #endif  // _WIN32
@@ -1895,6 +1980,10 @@ const Entry* Entries(size_t* count) {
         {"kernel32.dll", "MoveFileExW", reinterpret_cast<void*>(&HleMoveFileExW)},
         {"kernel32.dll", "SetCurrentDirectoryA", reinterpret_cast<void*>(&HleSetCurrentDirectoryA)},
         {"kernel32.dll", "ReadFile", reinterpret_cast<void*>(&HleReadFile)},
+#if defined(_WIN32)
+        // The console's allocation types and its low-address habit.
+        {"kernel32.dll", "VirtualAlloc", reinterpret_cast<void*>(&HleVirtualAlloc)},
+#endif
         {"ucrtbase.dll", "_wfopen", reinterpret_cast<void*>(&HleWfopen)},
         {"ucrtbase.dll", "_wfopen_s", reinterpret_cast<void*>(&HleWfopenS)},
         {"ucrtbase.dll", "_wfsopen", reinterpret_cast<void*>(&HleWfsopen)},

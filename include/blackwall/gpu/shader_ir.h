@@ -13,6 +13,10 @@
 
 namespace blackwall {
 
+namespace rdna2 {
+class LiftCache;
+}
+
 enum class ShaderContainerKind : uint32_t {
     Unknown = 0,
     Dxbc = 1,
@@ -46,6 +50,11 @@ struct ShaderModuleInfo {
     bool has_xbox_private_chunks = false;
     bool has_xdat = false;
     uint32_t xdat_entry_count = 0;
+    // Where the DXIL part carrying that table sits inside the container: the
+    // DXBC chunk the table's program offsets are relative to, which is the range
+    // the table's programs are extracted from.
+    uint32_t xdat_part_offset = 0;
+    uint32_t xdat_part_size = 0;
     uint32_t native_code_offset = 0;
     uint32_t native_code_size = 0;
     std::vector<std::string> chunk_fourccs;
@@ -67,12 +76,26 @@ uint64_t HashShaderBytes(const uint8_t* data, size_t size);
 Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModuleInfo& out_info);
 
 // Translates a Scarlett/Xbox DXBC or DXIL container into a PC-compatible DXBC/DXIL
-// container by stripping Xbox-private chunks (XBOX, XS2M, XDBG) and rebuilding the
-// DXBC chunk offset table. For precompiled RDNA2 (XS2\0) binaries, returns
-// UnsupportedFormat until an RDNA2-to-DXIL lifter is implemented.
+// container.
+//
+// A container that carries a native RDNA2 program is lifted, not passed through:
+// an `XS2\0`/`FSPX` Scarlett blob, and a DXBC container whose DXIL part carries an
+// Xbox `XDAT` table, both name the program the console would run, and the program
+// the table holds for the container's own stage is extracted and lifted to PC
+// DXIL. A container that carries no native program but does carry Xbox-private
+// chunks (XBOX, XS2M, XDBG) has them stripped and the chunk offset table rebuilt.
+//
+// `lift_cache` (optional) is where a lift that has to run is kept and where a
+// later translation of the same program is answered from, so a title that asks
+// for the same state twice - or a later run of it - pays for one lift. The module
+// a cache answers with is the module this translation emits; `contract_digest` is
+// whatever contract of the caller's the lift is signed against (a root layout),
+// and 0 for a caller that has none.
 Status TranslateXboxShaderToPc(
     const std::vector<uint8_t>& xbox_bytecode,
-    ShaderTranslationResult& out_result);
+    ShaderTranslationResult& out_result,
+    rdna2::LiftCache* lift_cache = nullptr,
+    uint64_t contract_digest = 0);
 
 // Compiles HLSL source to DXBC bytecode using d3dcompiler (Windows).
 // target examples: "vs_5_0", "ps_5_0", "cs_5_0".
