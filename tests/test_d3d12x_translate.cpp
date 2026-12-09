@@ -896,6 +896,131 @@ void TestExtendedSlotNames() {
 
 }  // namespace
 
+// --- 4b. PresentX composition, scaling and HDR10 (#152) --------------------
+
+void TestPresentComposition() {
+    PresentTarget target = ReadyTarget();
+
+    // One plane is the frame and nothing else: no composition and no scaling.
+    PresentPlane frame;
+    frame.resource_count = 1;
+    frame.first_resource = reinterpret_cast<const void*>(0x1000);
+    frame.source_width = 1280;
+    frame.source_height = 720;
+    ConsolePresent single;
+    single.plane_count = 1;
+    single.planes = &frame;
+    const PresentCompositionPlan plain = PlanPresentComposition(single, target, false);
+    SX_REQUIRE(plain.plane_count == 1);
+    SX_REQUIRE(!plain.composed);
+    SX_REQUIRE(!plain.scaled);
+    SX_REQUIRE(plain.planes[0].overlay == false);
+    SX_REQUIRE(plain.planes[0].destination.left == 0 && plain.planes[0].destination.top == 0);
+    SX_REQUIRE(plain.planes[0].destination.right == 1280 && plain.planes[0].destination.bottom == 720);
+    SX_REQUIRE(!plain.hdr10);
+    SX_REQUIRE(plain.color_space == PresentColorSpace::RgbFullG22NoneP709);
+
+    // A HUD layer in its own rectangle is composed over the frame.
+    PresentPlane hud;
+    hud.resource_count = 1;
+    hud.first_resource = reinterpret_cast<const void*>(0x2000);
+    hud.source_width = 320;
+    hud.source_height = 180;
+    hud.has_destination_rect = true;
+    hud.destination_rect = Rect{880, 480, 1160, 630};  // 280x150, not the layer's 320x180
+    PresentPlane planes[2] = {frame, hud};
+    ConsolePresent two;
+    two.plane_count = 2;
+    two.planes = planes;
+    const PresentCompositionPlan composed = PlanPresentComposition(two, target, false);
+    SX_REQUIRE(composed.plane_count == 2);
+    SX_REQUIRE(composed.composed);
+    SX_REQUIRE(composed.planes[1].overlay);
+    SX_REQUIRE(composed.planes[1].destination.left == 880);
+    SX_REQUIRE(composed.planes[1].destination.right == 1160);
+    // The layer is not its destination's size, so the composition scales it.
+    SX_REQUIRE(composed.planes[1].scale);
+    SX_REQUIRE(composed.scaled);
+    SX_REQUIRE(!composed.planes[0].scale);
+
+    // A layer that is exactly its destination's size needs no scaling.
+    PresentPlane full_hud = hud;
+    full_hud.source_width = 320;
+    full_hud.source_height = 180;
+    full_hud.destination_rect = Rect{0, 0, 320, 180};
+    PresentPlane same_size[2] = {frame, full_hud};
+    ConsolePresent same;
+    same.plane_count = 2;
+    same.planes = same_size;
+    const PresentCompositionPlan unscaled = PlanPresentComposition(same, target, false);
+    SX_REQUIRE(unscaled.composed);
+    SX_REQUIRE(!unscaled.planes[1].scale);
+    SX_REQUIRE(!unscaled.scaled);
+
+    // A layer outside the back buffer is clamped into it; one entirely outside is
+    // not composed at all, and says so.
+    PresentPlane clamped = full_hud;
+    clamped.destination_rect = Rect{1200, 700, 1500, 900};
+    PresentPlane clamped_planes[2] = {frame, clamped};
+    ConsolePresent clamp_present;
+    clamp_present.plane_count = 2;
+    clamp_present.planes = clamped_planes;
+    const PresentCompositionPlan clamp_plan = PlanPresentComposition(clamp_present, target, false);
+    SX_REQUIRE(clamp_plan.plane_count == 2);
+    SX_REQUIRE(clamp_plan.planes[1].destination.right == 1280);
+    SX_REQUIRE(clamp_plan.planes[1].destination.bottom == 720);
+
+    PresentPlane off_screen = full_hud;
+    off_screen.destination_rect = Rect{2000, 1000, 2100, 1100};
+    PresentPlane off_planes[2] = {frame, off_screen};
+    ConsolePresent off_present;
+    off_present.plane_count = 2;
+    off_present.planes = off_planes;
+    const PresentCompositionPlan off_plan = PlanPresentComposition(off_present, target, false);
+    SX_REQUIRE(off_plan.plane_count == 1);
+    SX_REQUIRE(!off_plan.diagnostics.empty());
+
+    // A layer with no resource is skipped, and a present naming more planes than
+    // the controller has layers composes the first four and says so.
+    PresentPlane empty_layer = full_hud;
+    empty_layer.resource_count = 0;
+    PresentPlane skip_planes[2] = {frame, empty_layer};
+    ConsolePresent skip_present;
+    skip_present.plane_count = 2;
+    skip_present.planes = skip_planes;
+    const PresentCompositionPlan skip_plan = PlanPresentComposition(skip_present, target, false);
+    SX_REQUIRE(skip_plan.plane_count == 1);
+    SX_REQUIRE(!skip_plan.composed);
+
+    PresentPlane many[6] = {frame, hud, hud, hud, hud, hud};
+    for (PresentPlane& plane : many) {
+        plane.resource_count = 1;
+        plane.first_resource = reinterpret_cast<const void*>(0x3000);
+        plane.has_destination_rect = true;
+        plane.destination_rect = Rect{0, 0, 64, 64};
+    }
+    ConsolePresent six;
+    six.plane_count = 6;
+    six.planes = many;
+    const PresentCompositionPlan six_plan = PlanPresentComposition(six, target, true);
+    SX_REQUIRE(six_plan.plane_count == kMaxPresentPlanes);
+    SX_REQUIRE(!six_plan.diagnostics.empty());
+
+    // HDR10 is a 10-bit back buffer plus the presenter's request, and nothing else.
+    PresentTarget hdr_target = ReadyTarget();
+    hdr_target.back_buffer_format = 24;  // DXGI_FORMAT_R10G10B10A2_UNORM
+    SX_REQUIRE(PlanPresentComposition(single, hdr_target, false).color_space ==
+               PresentColorSpace::RgbFullG22NoneP709);
+    const PresentCompositionPlan hdr = PlanPresentComposition(single, hdr_target, true);
+    SX_REQUIRE(hdr.hdr10);
+    SX_REQUIRE(hdr.color_space == PresentColorSpace::RgbFullG2084NoneP2020);
+    // A request on an 8-bit chain stays in the sRGB space and says why.
+    const PresentCompositionPlan not_hdr = PlanPresentComposition(single, target, true);
+    SX_REQUIRE(!not_hdr.hdr10);
+    SX_REQUIRE(not_hdr.color_space == PresentColorSpace::RgbFullG22NoneP709);
+    SX_REQUIRE(!not_hdr.diagnostics.empty());
+}
+
 int main() {
     TestDeviceRoleMapFollowsAnchors();
     TestDeviceRoleMapReportsASegmentThatDisagrees();
@@ -924,6 +1049,7 @@ int main() {
     TestDerivedPipelineState();
     TestUploadMemoryPlanning();
     TestRectListDraws();
+    TestPresentComposition();
     TestBottomOfPipeWritesAndWaits();
     TestExtendedSlotNames();
 

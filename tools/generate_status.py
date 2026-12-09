@@ -685,8 +685,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=audio_impl,
             target=audio_target,
             notes=(
-                f"{xa_cnt} exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough landed; "
-                "missing (#152): xaudio2_guest XMA2 decoding + SetEffectChain, IAcpHal::SubmitCommand dispatch, real xapu Opus spectral decode"
+                f"{xa_cnt} exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough, "
+                "xaudio2_guest XMA2 voices decoded through xma2_decoder into the host voice's PCM with the "
+                "title's effect chain kept on the voice, IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy "
+                "into APU device memory, and an xapu Opus path that reconstructs frames from the range-coded band "
+                "envelope through an MDCT overlap-add (#152)"
             ),
         ),
         Subsystem(
@@ -721,8 +724,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=dxr_impl,
             target=dxr_target,
             notes=(
-                f"{bvh_c_cnt} C + 16 MSVC-mangled exports; ID3D12Device5 BLAS/TLAS & GPU clamp_ib/copy_vb landed; "
-                "missing (#152): async caller-command-list execution (still uses private-queue 5s stall)"
+                f"{bvh_c_cnt} C + 16 MSVC-mangled exports; ID3D12Device5 BLAS/TLAS & GPU clamp_ib/copy_vb; a build "
+                "carrying the title's own command list records onto it and submits nothing, so no frame waits on a "
+                "private-queue fence (#152)"
             ),
         ),
         Subsystem(
@@ -732,8 +736,10 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=midw_impl,
             target=midw_target,
             notes=(
-                f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; FSR 2/3 temporal history landed; "
-                "missing (#152): real Bink 2 bitstream decode, ffx_upscaler_shim DX12 ID3D12Resource* ABI"
+                f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; FSR 2/3 temporal history, Bink 2 "
+                "bitstream frames whose skip packets keep the previous picture instead of failing the stream, and "
+                "an ffx_upscaler_shim dispatch with the DX12 ID3D12Resource*/ID3D12GraphicsCommandList* shape "
+                "beside the CPU RGBA path (#152)"
             ),
         ),
         Subsystem(
@@ -743,8 +749,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=present_impl,
             target=present_target,
             notes=(
-                "Single-plane PresentX -> DXGI FlipDiscard swapchain landed; "
-                "missing (#152): multi-plane HUD composition, scaling, HDR10 swapchain"
+                "Single-plane PresentX -> DXGI FlipDiscard swapchain, multi-plane HUD composition with per-plane "
+                "scaling drawn on the present list, and an HDR10 (PQ over Rec.2020) colour space on a 10-bit "
+                "chain (#152)"
             ),
         ),
         Subsystem(
