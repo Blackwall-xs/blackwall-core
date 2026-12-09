@@ -163,26 +163,30 @@ struct BlockGridSpec {
     Block (*make_block)(uint32_t bx, uint32_t by) = nullptr;
 };
 
+// One coded 8x8 block: a signed DC, then AC coefficients in zigzag order.
+void PutBlock(BitWriter& bw, const Block& block) {
+    bw.PutSigned(block.dc, 12);
+    uint32_t k = 1;
+    for (const auto& ac : block.ac) {
+        if (ac.zigzag_slot < k || ac.zigzag_slot >= 64u) continue;
+        const uint32_t run = ac.zigzag_slot - k;
+        if (run > 7u) continue;
+        bw.PutBit(1);
+        bw.PutBits(3, run);
+        PutMagnitude(bw, ac.magnitude);
+        bw.PutBit(ac.negative ? 1u : 0u);
+        k = ac.zigzag_slot + 1u;
+    }
+    bw.PutBit(0);  // end of block
+}
+
 void PutBlockGrid(BitWriter& bw, const BlockGridSpec& grid) {
     bw.PutBits(16, grid.blocks_x);
     bw.PutBits(16, grid.blocks_y);
     bw.PutBits(7, grid.quant_scale);
     for (uint32_t by = 0; by < grid.blocks_y; ++by) {
         for (uint32_t bx = 0; bx < grid.blocks_x; ++bx) {
-            const Block block = grid.make_block(bx, by);
-            bw.PutSigned(block.dc, 12);
-            uint32_t k = 1;
-            for (const auto& ac : block.ac) {
-                if (ac.zigzag_slot < k || ac.zigzag_slot >= 64u) continue;
-                const uint32_t run = ac.zigzag_slot - k;
-                if (run > 7u) continue;
-                bw.PutBit(1);
-                bw.PutBits(3, run);
-                PutMagnitude(bw, ac.magnitude);
-                bw.PutBit(ac.negative ? 1u : 0u);
-                k = ac.zigzag_slot + 1u;
-            }
-            bw.PutBit(0);  // end of block
+            PutBlock(bw, grid.make_block(bx, by));
         }
     }
 }
@@ -312,6 +316,198 @@ std::vector<uint8_t> BuildContainer(const ContainerSpec& spec) {
         if ((buf.size() & 1u) != 0u) buf.push_back(0u);
     }
     return buf;
+}
+
+// ---- macroblock frame encoder (B2BS version 2) -------------------------------
+//
+// The encoder for the layer the shim decodes as `B2BS` version 2: a grid of 16x16
+// luma macroblocks (8x8 on chroma, 16x16 on alpha), each intra or inter, each
+// carrying an 8x8 DCT residual per block. The tests below build their streams
+// with it, so no commercial asset is involved.
+
+struct MbSpec {
+    bool inter = false;
+    int32_t mv_x = 0;  // half-pel luma units
+    int32_t mv_y = 0;
+    // Residual per 8x8 block in raster order: four on luma and alpha, one on a
+    // chroma plane.
+    std::vector<Block> residuals;
+};
+
+struct MbPlaneSpec {
+    bool coded = true;
+    uint32_t cols = 0;
+    uint32_t rows = 0;
+    std::vector<MbSpec> macroblocks;  // rows * cols, raster order
+};
+
+struct MbFrameSpec {
+    bool has_alpha = false;
+    bool inter = false;
+    uint32_t quant = 8;
+    uint8_t version = 2;
+    MbPlaneSpec y;
+    MbPlaneSpec cr;
+    MbPlaneSpec cb;
+    MbPlaneSpec alpha;
+};
+
+void PutMacroblockPlane(BitWriter& bw, const MbPlaneSpec& plane) {
+    bw.PutBit(plane.coded ? 1u : 0u);
+    if (!plane.coded) return;
+    bw.PutBits(16, plane.cols);
+    bw.PutBits(16, plane.rows);
+    for (const auto& macroblock : plane.macroblocks) {
+        bw.PutBit(macroblock.inter ? 1u : 0u);
+        if (macroblock.inter) {
+            bw.PutSigned(macroblock.mv_x, 6);
+            bw.PutSigned(macroblock.mv_y, 6);
+        }
+        for (const auto& block : macroblock.residuals) PutBlock(bw, block);
+    }
+}
+
+std::vector<uint8_t> BuildMacroblockFrame(const MbFrameSpec& spec) {
+    BitWriter bw;
+    bw.PutBits(7, spec.quant);
+    PutMacroblockPlane(bw, spec.y);
+    PutMacroblockPlane(bw, spec.cr);
+    PutMacroblockPlane(bw, spec.cb);
+    if (spec.has_alpha) PutMacroblockPlane(bw, spec.alpha);
+
+    std::vector<uint8_t> payload{'B', '2', 'B', 'S', spec.version,
+                                 static_cast<uint8_t>((spec.has_alpha ? 1u : 0u) |
+                                                      (spec.inter ? 2u : 0u)),
+                                 0u, 0u};
+    payload.insert(payload.end(), bw.bytes().begin(), bw.bytes().end());
+    return payload;
+}
+
+// A macroblock whose four luma (or alpha) blocks are the same flat residual.
+MbSpec FlatMacroblock(int32_t dc, bool inter = false, int32_t mv_x = 0, int32_t mv_y = 0) {
+    MbSpec macroblock;
+    macroblock.inter = inter;
+    macroblock.mv_x = mv_x;
+    macroblock.mv_y = mv_y;
+    Block block;
+    block.dc = dc;
+    macroblock.residuals.assign(4u, block);
+    return macroblock;
+}
+
+// A chroma macroblock, which carries one 8x8 residual block.
+MbSpec FlatChromaMacroblock(int32_t dc, bool inter = false, int32_t mv_x = 0, int32_t mv_y = 0) {
+    MbSpec macroblock;
+    macroblock.inter = inter;
+    macroblock.mv_x = mv_x;
+    macroblock.mv_y = mv_y;
+    Block block;
+    block.dc = dc;
+    macroblock.residuals.assign(1u, block);
+    return macroblock;
+}
+
+// ---- audio section encoder (
+// "BAUD") --------------------------------------
+//
+// The audio the shim decodes: a band-coded block per frame per track, in a
+// section after the last video packet. The layout is the one the public header
+// documents beside BinkGetAudioInfo.
+
+struct AudioBin {
+    uint32_t index = 0;
+    uint32_t magnitude = 1;
+    bool negative = false;
+};
+
+struct AudioBlockSpec {
+    uint32_t quant = 8;
+    // Empty leaves the envelope out, which is a flat weight of 1 per band.
+    std::vector<uint32_t> band_exponents;
+    // Per channel, the non-zero bins. A bin not named here is coded as zero.
+    std::vector<std::vector<AudioBin>> bins;
+    // When non-zero the block's payload is cut to this many bytes, which is the
+    // truncated case.
+    size_t truncate_to = 0;
+};
+
+std::vector<uint8_t> BuildAudioBlock(const AudioBlockSpec& spec) {
+    BitWriter bw;
+    bw.PutBits(4, spec.quant);
+    bw.PutBit(spec.band_exponents.empty() ? 0u : 1u);
+    if (!spec.band_exponents.empty()) {
+        bw.PutBits(4, static_cast<uint32_t>(spec.band_exponents.size()) - 1u);
+        for (uint32_t exponent : spec.band_exponents) bw.PutBits(4, exponent);
+    }
+    constexpr uint32_t kBins = 128u;
+    for (const auto& channel : spec.bins) {
+        for (uint32_t bin = 0; bin < kBins; ++bin) {
+            const AudioBin* found = nullptr;
+            for (const auto& candidate : channel) {
+                if (candidate.index == bin) found = &candidate;
+            }
+            if (found == nullptr) {
+                bw.PutBit(0);
+                continue;
+            }
+            bw.PutBit(1);
+            PutMagnitude(bw, found->magnitude);
+            bw.PutBit(found->negative ? 1u : 0u);
+        }
+    }
+    std::vector<uint8_t> payload = bw.bytes();
+    if (spec.truncate_to != 0u && spec.truncate_to < payload.size()) payload.resize(spec.truncate_to);
+    return payload;
+}
+
+struct AudioTrackSpec {
+    uint32_t sample_rate = 48000;
+    uint32_t channels = 2;
+    uint32_t bits_per_sample = 16;
+    std::vector<std::vector<uint8_t>> blocks;
+};
+
+void PutLe16(std::vector<uint8_t>& buf, size_t off, uint32_t value) {
+    buf[off + 0] = static_cast<uint8_t>(value & 0xFFu);
+    buf[off + 1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+}
+
+std::vector<uint8_t> BuildAudioSection(const std::vector<AudioTrackSpec>& tracks) {
+    std::vector<uint8_t> section(12u + tracks.size() * 16u, 0u);
+    section[0] = 'B';
+    section[1] = 'A';
+    section[2] = 'U';
+    section[3] = 'D';
+    PutLe32(section, 4, 1u);
+    PutLe16(section, 8, static_cast<uint32_t>(tracks.size()));
+    for (size_t track = 0; track < tracks.size(); ++track) {
+        const size_t descriptor = 12u + track * 16u;
+        PutLe32(section, descriptor + 0, tracks[track].sample_rate);
+        PutLe16(section, descriptor + 4, tracks[track].channels);
+        PutLe16(section, descriptor + 6, tracks[track].bits_per_sample);
+        PutLe32(section, descriptor + 8, static_cast<uint32_t>(tracks[track].blocks.size()));
+    }
+    for (const auto& track : tracks) {
+        for (const auto& block : track.blocks) {
+            const size_t length_at = section.size();
+            section.resize(length_at + 4u, 0u);
+            PutLe32(section, length_at, static_cast<uint32_t>(block.size()));
+            section.insert(section.end(), block.begin(), block.end());
+            while ((section.size() & 3u) != 0u) section.push_back(0u);
+        }
+    }
+    return section;
+}
+
+// Appends an audio section to a built container. The frame offset table's last
+// entry already names the end of the last video packet, which is where the audio
+// section starts.
+std::vector<uint8_t> WithAudioSection(
+    std::vector<uint8_t> container,
+    const std::vector<AudioTrackSpec>& tracks) {
+    const std::vector<uint8_t> section = BuildAudioSection(tracks);
+    container.insert(container.end(), section.begin(), section.end());
+    return container;
 }
 
 void WriteFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
@@ -1236,7 +1432,7 @@ int main() {
         SX_CHECK_EQ(BinkDoFrameAsyncMulti(bnk, nullptr, 0), -1);
         const fs::path broken_path = dir / "bink2_bitstream_broken_frame.bk2";
         FrameSpec broken;
-        broken.version = 2;  // a version this decoder refuses
+        broken.version = 7;  // a version this decoder refuses
         broken.y.base = {2, 2, 8, &MakeLuma};
         broken.cb.base = {2, 2, 8, &MakeCb};
         broken.cr.base = {2, 2, 8, &MakeCr};
@@ -1322,6 +1518,512 @@ int main() {
         SX_CHECK_EQ(BinkDoFrame(reopened), 0);
         BinkClose(reopened);
         BinkSetMemory(nullptr, nullptr);
+    }
+
+    // 20. The macroblock layer, intra half: a frame whose macroblocks predict
+    // from the neutral level. At quantiser 8 the inverse transform of a DC-only
+    // residual block is that DC as a level offset, so every macroblock's level is
+    // exact and the test can name the pixel it expects rather than a range.
+    {
+        const fs::path intra_path = dir / "bink2_macroblock_intra.bk2";
+        MbFrameSpec spec;
+        spec.quant = 8;
+        spec.y.cols = 2;
+        spec.y.rows = 2;
+        spec.y.macroblocks = {FlatMacroblock(30 - 128), FlatMacroblock(200 - 128),
+                              FlatMacroblock(90 - 128), FlatMacroblock(160 - 128)};
+        spec.cr.cols = 2;
+        spec.cr.rows = 2;
+        spec.cr.macroblocks = {FlatChromaMacroblock(0), FlatChromaMacroblock(0),
+                               FlatChromaMacroblock(0), FlatChromaMacroblock(0)};
+        spec.cb = spec.cr;
+
+        ContainerSpec container;
+        container.width = 32;
+        container.height = 32;
+        container.frames = {BuildMacroblockFrame(spec)};
+        WriteFile(intra_path, BuildContainer(container));
+
+        BINK* bnk = BinkOpen(intra_path.string().c_str(), 0);
+        SX_CHECK(bnk != nullptr);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+        SX_CHECK_EQ(bnk->ReadError, 0u);
+        std::vector<uint8_t> rgba(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(bnk, rgba.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+
+        // One pixel from the middle of each macroblock, at its own level.
+        const auto red_at = [&](uint32_t x, uint32_t y) {
+            return static_cast<int>(rgba[(static_cast<size_t>(y) * 32u + x) * 4u + 0u]);
+        };
+        SX_CHECK_EQ(red_at(4, 4), 30);
+        SX_CHECK_EQ(red_at(20, 4), 200);
+        SX_CHECK_EQ(red_at(4, 20), 90);
+        SX_CHECK_EQ(red_at(20, 20), 160);
+        // Chroma is neutral, so the three channels carry the same level; alpha
+        // is opaque because the frame has no alpha plane.
+        for (uint32_t channel = 1; channel < 3; ++channel) {
+            SX_CHECK_EQ(static_cast<int>(rgba[(8u * 32u + 4u) * 4u + channel]), 30);
+        }
+        SX_CHECK_EQ(static_cast<int>(rgba[(8u * 32u + 4u) * 4u + 3u]), 255);
+
+        BinkClose(bnk);
+        std::error_code ec20;
+        fs::remove(intra_path, ec20);
+    }
+
+    // 21. The macroblock layer, inter half: motion compensation. A zero vector
+    // with a zero residual must reproduce the reference picture exactly; a
+    // whole-pixel vector must shift it; and a half-pel vector must land between
+    // the two samples it sits between.
+    {
+        const fs::path inter_path = dir / "bink2_macroblock_inter.bk2";
+        MbFrameSpec key;
+        key.quant = 8;
+        key.y.cols = 2;
+        key.y.rows = 2;
+        // A vertical edge down the middle of the picture: the left macroblocks
+        // are dark, the right ones bright.
+        key.y.macroblocks = {FlatMacroblock(40 - 128), FlatMacroblock(220 - 128),
+                             FlatMacroblock(40 - 128), FlatMacroblock(220 - 128)};
+        key.cr.cols = 2;
+        key.cr.rows = 2;
+        key.cr.macroblocks.assign(4u, FlatChromaMacroblock(0));
+        key.cb = key.cr;
+
+        const auto inter_frame = [](int32_t mv_x) {
+            MbFrameSpec frame;
+            frame.quant = 8;
+            frame.inter = true;
+            frame.y.cols = 2;
+            frame.y.rows = 2;
+            frame.y.macroblocks = {FlatMacroblock(0, true, mv_x, 0), FlatMacroblock(0, true, mv_x, 0),
+                                   FlatMacroblock(0, true, mv_x, 0), FlatMacroblock(0, true, mv_x, 0)};
+            frame.cr.cols = 2;
+            frame.cr.rows = 2;
+            frame.cr.macroblocks.assign(4u, FlatChromaMacroblock(0, true, mv_x, 0));
+            frame.cb = frame.cr;
+            return BuildMacroblockFrame(frame);
+        };
+
+        ContainerSpec container;
+        container.width = 32;
+        container.height = 32;
+        container.frames = {BuildMacroblockFrame(key), inter_frame(0), inter_frame(4), inter_frame(1)};
+        WriteFile(inter_path, BuildContainer(container));
+
+        BINK* bnk = BinkOpen(inter_path.string().c_str(), 0);
+        SX_CHECK(bnk != nullptr);
+
+        std::vector<uint8_t> key_picture(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(bnk, key_picture.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+
+        // Motion vector 0: prediction without motion, no residual, so the frame
+        // is the reference picture byte for byte.
+        BinkNextFrame(bnk);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+        std::vector<uint8_t> still(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(bnk, still.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+        SX_CHECK(still == key_picture);
+
+        // Each inter frame below is decoded with the keyframe as its reference:
+        // the seek back to frame 1 is what makes the prediction the key picture
+        // rather than the frame the stream happened to decode last.
+        const auto decode_from_key = [&](uint32_t frame) {
+            BinkGoto(bnk, 1, 0);
+            while (bnk->FrameNum < frame) BinkNextFrame(bnk);
+            return BinkDoFrame(bnk);
+        };
+
+        // Motion vector 4 half-pels: a vector points from the macroblock to its
+        // source in the reference, so every sample is taken two pixels to the
+        // right and the last two columns clamp to the edge sample.
+        SX_CHECK_EQ(decode_from_key(3), 0);
+        std::vector<uint8_t> shifted(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(bnk, shifted.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+        for (uint32_t y = 0; y < 32u; ++y) {
+            for (uint32_t x = 0; x < 32u; ++x) {
+                const uint32_t source_x = std::min(x + 2u, 31u);
+                SX_CHECK_EQ(static_cast<int>(shifted[(static_cast<size_t>(y) * 32u + x) * 4u]),
+                            static_cast<int>(key_picture[(static_cast<size_t>(y) * 32u + source_x) * 4u]));
+            }
+        }
+
+        // Motion vector 1 half-pel: a pixel that sits on the edge is the average
+        // of the two samples it falls between, which is the bilinear filter and
+        // nothing else.
+        SX_CHECK_EQ(decode_from_key(4), 0);
+        std::vector<uint8_t> half_pel(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(bnk, half_pel.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+        const int blended = static_cast<int>(half_pel[(8u * 32u + 15u) * 4u]);
+        SX_CHECK(blended >= 129 && blended <= 131);  // (40 + 220) / 2 is 130
+        // A pixel far from the edge is unambiguous at half-pel as well.
+        SX_CHECK_EQ(static_cast<int>(half_pel[(8u * 32u + 24u) * 4u]), 220);
+
+        BinkClose(bnk);
+        std::error_code ec21;
+        fs::remove(inter_path, ec21);
+    }
+
+    // 22. A seek into the middle of a group of pictures decodes the keyframe
+    // chain that leads to the frame, so an inter frame is never predicted from a
+    // picture the stream has not produced. The picture a seek lands on is the one
+    // sequential playback produced.
+    {
+        const fs::path chain_path = dir / "bink2_macroblock_chain.bk2";
+        MbFrameSpec key;
+        key.quant = 8;
+        key.y.cols = 2;
+        key.y.rows = 2;
+        key.y.macroblocks = {FlatMacroblock(40 - 128), FlatMacroblock(220 - 128),
+                             FlatMacroblock(40 - 128), FlatMacroblock(220 - 128)};
+        key.cr.cols = 2;
+        key.cr.rows = 2;
+        key.cr.macroblocks.assign(4u, FlatChromaMacroblock(0));
+        key.cb = key.cr;
+
+        std::vector<std::vector<uint8_t>> frames{BuildMacroblockFrame(key)};
+        for (int step = 0; step < 3; ++step) {
+            MbFrameSpec inter;
+            inter.quant = 8;
+            inter.inter = true;
+            inter.y.cols = 2;
+            inter.y.rows = 2;
+            inter.y.macroblocks = {FlatMacroblock(0, true, 4, 0), FlatMacroblock(0, true, 4, 0),
+                                   FlatMacroblock(0, true, 4, 0), FlatMacroblock(0, true, 4, 0)};
+            inter.cr.cols = 2;
+            inter.cr.rows = 2;
+            inter.cr.macroblocks.assign(4u, FlatChromaMacroblock(0, true, 4, 0));
+            inter.cb = inter.cr;
+            frames.push_back(BuildMacroblockFrame(inter));
+        }
+
+        ContainerSpec container;
+        container.width = 32;
+        container.height = 32;
+        container.frames = frames;
+        container.keyframes = {1u};
+        WriteFile(chain_path, BuildContainer(container));
+
+        // Sequential playback of the four frames.
+        std::vector<uint8_t> played(32u * 32u * 4u, 0);
+        BINK* sequential = BinkOpen(chain_path.string().c_str(), 0);
+        SX_CHECK(sequential != nullptr);
+        for (uint32_t frame = 0; frame < 4u; ++frame) {
+            SX_CHECK_EQ(BinkDoFrame(sequential), 0);
+            if (frame != 3u) BinkNextFrame(sequential);
+        }
+        SX_CHECK_EQ(BinkCopyToBuffer(sequential, played.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+        SX_CHECK_EQ(BinkGetKeyFrame(sequential, 4, 0), 1u);
+        BinkClose(sequential);
+
+        // A fresh stream seeking straight to the last frame.
+        BINK* seeking = BinkOpen(chain_path.string().c_str(), 0);
+        SX_CHECK(seeking != nullptr);
+        BinkGoto(seeking, 4, 0);
+        SX_CHECK_EQ(seeking->FrameNum, 4u);
+        std::vector<uint8_t> sought(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(seeking, sought.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+        SX_CHECK(sought == played);
+        SX_CHECK_EQ(seeking->ReadError, 0u);
+        BinkClose(seeking);
+
+        // An inter frame with no keyframe before it is refused rather than
+        // predicted from nothing.
+        ContainerSpec orphan;
+        orphan.width = 32;
+        orphan.height = 32;
+        orphan.frames = {frames[1]};
+        orphan.keyframes = {2u};  // whit no keyframe at frame 1
+        const fs::path orphan_path = dir / "bink2_macroblock_orphan.bk2";
+        WriteFile(orphan_path, BuildContainer(orphan));
+        BINK* orphaned = BinkOpen(orphan_path.string().c_str(), 0);
+        SX_CHECK(orphaned != nullptr);
+        SX_CHECK_EQ(BinkDoFrame(orphaned), -1);
+        SX_CHECK_EQ(orphaned->ReadError, 1u);
+        SX_CHECK(std::string(BinkGetError()).find("reference") != std::string::npos);
+        BinkClose(orphaned);
+
+        std::error_code ec22;
+        fs::remove(chain_path, ec22);
+        fs::remove(orphan_path, ec22);
+    }
+
+    // 23. The macroblock layer reaching the planes the title registered: a frame
+    // whose macroblocks are flat is written into the ring exactly, so a title that
+    // reads the planes and one that reads the RGBA copy see one picture.
+    {
+        const fs::path ring_path = dir / "bink2_macroblock_ring.bk2";
+        MbFrameSpec spec;
+        spec.quant = 8;
+        spec.has_alpha = true;
+        spec.y.cols = 2;
+        spec.y.rows = 2;
+        spec.y.macroblocks = {FlatMacroblock(60 - 128), FlatMacroblock(190 - 128),
+                              FlatMacroblock(60 - 128), FlatMacroblock(190 - 128)};
+        spec.cr.cols = 2;
+        spec.cr.rows = 2;
+        spec.cr.macroblocks.assign(4u, FlatChromaMacroblock(0));
+        spec.cb = spec.cr;
+        spec.alpha.cols = 2;
+        spec.alpha.rows = 2;
+        // Alpha residual blocks are at the same quantiser, so their DC is the
+        // level offset from the opaque prediction.
+        spec.alpha.macroblocks = {FlatMacroblock(128 - 255), FlatMacroblock(255 - 255),
+                                  FlatMacroblock(255 - 255), FlatMacroblock(128 - 255)};
+
+        ContainerSpec container;
+        container.width = 32;
+        container.height = 32;
+        container.frames = {BuildMacroblockFrame(spec)};
+        WriteFile(ring_path, BuildContainer(container));
+
+        BINKFRAMEBUFFERS buffers{};
+        BINK* bnk = BinkOpen(ring_path.string().c_str(), 0);
+        SX_CHECK(bnk != nullptr);
+        BinkGetFrameBuffersInfo(bnk, &buffers);
+        SX_CHECK_EQ(BinkRegisterFrameBuffers(bnk, &buffers), 1);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+
+        std::vector<uint8_t> rgba(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(bnk, rgba.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+        const auto* luma =
+            static_cast<const uint8_t*>(buffers.frames[1].planes[BINKPLANE_Y].buffer);
+        const auto* alpha =
+            static_cast<const uint8_t*>(buffers.frames[1].planes[BINKPLANE_A].buffer);
+        SX_CHECK(luma != nullptr && alpha != nullptr);
+        for (uint32_t y = 0; y < 32u; ++y) {
+            for (uint32_t x = 0; x < 32u; ++x) {
+                const uint8_t* pixel = rgba.data() + (static_cast<size_t>(y) * 32u + x) * 4u;
+                const int plane_luma = static_cast<int>(luma[static_cast<size_t>(y) * 32u + x]);
+                // The plane is the decoded picture and the RGBA is that picture
+                // converted, so they agree to the converter's rounding.
+                SX_CHECK(std::abs(plane_luma - static_cast<int>(ExpectedLuma(pixel))) <= 1);
+                SX_CHECK_EQ(static_cast<int>(alpha[static_cast<size_t>(y) * 32u + x]),
+                            static_cast<int>(pixel[3]));
+            }
+        }
+        // The alpha plane really carries both levels, so this is not a plane the
+        // decoder filled with one value.
+        SX_CHECK_EQ(static_cast<int>(alpha[4u * 32u + 4u]), 128);
+        SX_CHECK_EQ(static_cast<int>(alpha[4u * 32u + 28u]), 255);
+
+        BinkClose(bnk);
+        std::error_code ec23;
+        fs::remove(ring_path, ec23);
+    }
+
+    // 24. Bink audio: the track descriptors the stream carries, the decoded PCM
+    // of one block per track, silence when the block carries no coefficient, and
+    // every way a block can be refused.
+    {
+        const fs::path audio_path = dir / "bink2_audio.bk2";
+
+        // Track 0 is stereo at 48 kHz: one block with a DC coefficient and one
+        // silent block. Track 1 is mono at 44.1 kHz with a single non-zero bin.
+        AudioBlockSpec dc_block;
+        dc_block.quant = 8;
+        dc_block.bins.resize(2u);
+        dc_block.bins[0] = {AudioBin{0u, 4u, false}};
+        dc_block.bins[1] = {AudioBin{0u, 4u, false}};
+
+        AudioBlockSpec silent_block;
+        silent_block.quant = 0;
+        silent_block.bins.resize(2u);
+
+        AudioBlockSpec tone_block;
+        tone_block.quant = 8;
+        tone_block.bins.resize(1u);
+        tone_block.bins[0] = {AudioBin{8u, 8u, false}};
+
+        std::vector<AudioTrackSpec> tracks(2u);
+        tracks[0].sample_rate = 48000;
+        tracks[0].channels = 2;
+        tracks[0].blocks = {BuildAudioBlock(dc_block), BuildAudioBlock(silent_block)};
+        tracks[1].sample_rate = 44100;
+        tracks[1].channels = 1;
+        tracks[1].blocks = {BuildAudioBlock(tone_block)};
+
+        // Two frames of plain wavelet video, so the audio section has the same
+        // block count as the frame count has frames.
+        g_ctx.flip = false;
+        g_ctx.chroma_scale = 10;
+        g_ctx.detail_scale = 0;
+        FrameSpec video;
+        video.y.base = {2, 2, 8, &MakeLuma};
+        video.cb.base = {2, 2, 8, &MakeCb};
+        video.cr.base = {2, 2, 8, &MakeCr};
+        const std::vector<uint8_t> video_frame = BuildBitstreamFrame(video);
+
+        ContainerSpec container;
+        container.width = 32;
+        container.height = 32;
+        container.audio_tracks = 2;
+        container.frames = {video_frame, video_frame};
+        WriteFile(audio_path, WithAudioSection(BuildContainer(container), tracks));
+
+        BINK* bnk = BinkOpen(audio_path.string().c_str(), 0);
+        SX_CHECK(bnk != nullptr);
+
+        BINKAUDIOINFO info{};
+        SX_CHECK_EQ(BinkGetAudioInfo(bnk, 0, &info), 1);
+        SX_CHECK_EQ(info.track_count, 2u);
+        SX_CHECK_EQ(info.sample_rate, 48000u);
+        SX_CHECK_EQ(info.channels, 2u);
+        SX_CHECK_EQ(info.bits_per_sample, 16u);
+        SX_CHECK_EQ(info.block_samples, 128u);
+        SX_CHECK_EQ(info.blocks, 2u);
+        SX_CHECK_EQ(BinkGetAudioInfo(bnk, 1, &info), 1);
+        SX_CHECK_EQ(info.sample_rate, 44100u);
+        SX_CHECK_EQ(info.channels, 1u);
+        SX_CHECK_EQ(info.blocks, 1u);
+        // A track the stream does not have is answered with 0, not a guess.
+        SX_CHECK_EQ(BinkGetAudioInfo(bnk, 2, &info), 0);
+
+        // One block per channel of interleaved 16-bit PCM.
+        std::vector<int16_t> pcm(128u * 2u, 0);
+        SX_CHECK_EQ(BinkDecodeAudioFrame(bnk, 0, 1, pcm.data(),
+                                         static_cast<uint32_t>(pcm.size() * sizeof(int16_t))),
+                    128);
+        int loudest = 0;
+        for (int16_t sample : pcm) loudest = std::max(loudest, std::abs(static_cast<int>(sample)));
+        SX_CHECK(loudest > 100);
+        // Both channels carry the same coefficient set, so the two halves of
+        // every interleaved sample frame are the same sample.
+        for (size_t frame = 0; frame < pcm.size() / 2u; ++frame) {
+            SX_CHECK_EQ(pcm[frame * 2u + 0u], pcm[frame * 2u + 1u]);
+        }
+
+        // The second block of the track carries no coefficient: silence.
+        std::vector<int16_t> silent(128u * 2u, 99);
+        SX_CHECK_EQ(BinkDecodeAudioFrame(bnk, 0, 2, silent.data(),
+                                         static_cast<uint32_t>(silent.size() * sizeof(int16_t))),
+                    128);
+        for (int16_t sample : silent) SX_CHECK_EQ(sample, 0);
+
+        // A mono track: 128 samples, and a single non-zero bin is a cosine at
+        // that bin, so the signal crosses zero repeatedly instead of sitting on
+        // one level.
+        std::vector<int16_t> tone(128u, 0);
+        SX_CHECK_EQ(BinkDecodeAudioFrame(bnk, 1, 1, tone.data(),
+                                         static_cast<uint32_t>(tone.size() * sizeof(int16_t))),
+                    128);
+        uint32_t crossings = 0;
+        for (size_t i = 1; i < tone.size(); ++i) {
+            if ((tone[i - 1] < 0 && tone[i] >= 0) || (tone[i - 1] >= 0 && tone[i] < 0)) ++crossings;
+        }
+        SX_CHECK(crossings >= 4u);
+
+        // A destination too small for one block is refused, and the frame that
+        // has no audio block is answered with 0 rather than a failure.
+        std::vector<int16_t> short_buffer(8u, 0);
+        SX_CHECK_EQ(BinkDecodeAudioFrame(bnk, 0, 1, short_buffer.data(),
+                                         static_cast<uint32_t>(short_buffer.size() * sizeof(int16_t))),
+                    -1);
+        SX_CHECK(std::string(BinkGetError()).find("destination") != std::string::npos);
+        SX_CHECK_EQ(BinkDecodeAudioFrame(bnk, 0, 9, pcm.data(),
+                                         static_cast<uint32_t>(pcm.size() * sizeof(int16_t))),
+                    0);
+        // The same block decodes to the same PCM every time.
+        std::vector<int16_t> again(128u * 2u, 0);
+        SX_CHECK_EQ(BinkDecodeAudioFrame(bnk, 0, 1, again.data(),
+                                         static_cast<uint32_t>(again.size() * sizeof(int16_t))),
+                    128);
+        SX_CHECK(again == pcm);
+
+        BinkClose(bnk);
+
+        // A stream with no audio section describes no track at all, and a
+        // truncated block is refused rather than padded with silence.
+        const fs::path no_audio_path = dir / "bink2_audio_absent.bk2";
+        WriteFile(no_audio_path, BuildTwoFrameStream(false));
+        BINK* absent = BinkOpen(no_audio_path.string().c_str(), 0);
+        SX_CHECK(absent != nullptr);
+        SX_CHECK_EQ(BinkGetAudioInfo(absent, 0, &info), 0);
+        SX_CHECK_EQ(BinkDecodeAudioFrame(absent, 0, 1, pcm.data(),
+                                         static_cast<uint32_t>(pcm.size() * sizeof(int16_t))),
+                    0);
+        BinkClose(absent);
+
+        const fs::path truncated_path = dir / "bink2_audio_truncated.bk2";
+        AudioBlockSpec truncated;
+        truncated.quant = 8;
+        truncated.bins.resize(1u);
+        truncated.bins[0] = {AudioBin{4u, 8u, false}};
+        truncated.truncate_to = 2u;
+        std::vector<AudioTrackSpec> truncated_tracks(1u);
+        truncated_tracks[0].blocks = {BuildAudioBlock(truncated)};
+        WriteFile(truncated_path, WithAudioSection(BuildContainer(container), truncated_tracks));
+        BINK* cut = BinkOpen(truncated_path.string().c_str(), 0);
+        SX_CHECK(cut != nullptr);
+        std::vector<int16_t> scratch(128u * 2u, 0);
+        SX_CHECK_EQ(BinkDecodeAudioFrame(cut, 0, 1, scratch.data(),
+                                         static_cast<uint32_t>(scratch.size() * sizeof(int16_t))),
+                    -1);
+        SX_CHECK(BinkGetError()[0] != '\0');
+        BinkClose(cut);
+
+        std::error_code ec24;
+        fs::remove(audio_path, ec24);
+        fs::remove(no_audio_path, ec24);
+        fs::remove(truncated_path, ec24);
+    }
+
+    // 25. BLACKWALL_SKIP_BINK=1 is the headless switch: no frame payload is read
+    // at all, the picture is flat, and the caller is told to present what it has.
+    // Clearing the variable makes the same file decode again, so the switch is
+    // the only difference between the two runs.
+    {
+#if defined(_WIN32)
+        const int set_result = _putenv_s("BLACKWALL_SKIP_BINK", "1");
+        SX_CHECK_EQ(set_result, 0);
+#else
+        SX_CHECK_EQ(setenv("BLACKWALL_SKIP_BINK", "1", 1), 0);
+#endif
+
+        g_files = CallerFileStats{};
+        BinkSetOSFileCallbacks(&CallerFileOpen, &CallerFileRead, &CallerFileClose, nullptr);
+        BINK* bnk = BinkOpen(stream_path.string().c_str(), 0);
+        SX_CHECK(bnk != nullptr);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+        // No frame payload was read: the switch is above the decode path.
+        SX_CHECK_EQ(g_files.opens, 0u);
+        SX_CHECK_EQ(g_files.reads, 0u);
+        SX_CHECK_EQ(BinkShouldSkip(bnk), 1);
+        std::vector<uint8_t> flat(32u * 32u * 4u, 0x5A);
+        SX_CHECK_EQ(BinkCopyToBuffer(bnk, flat.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+        for (size_t i = 0; i < flat.size(); i += 4u) {
+            SX_CHECK_EQ(static_cast<int>(flat[i + 0]), 0);
+            SX_CHECK_EQ(static_cast<int>(flat[i + 1]), 0);
+            SX_CHECK_EQ(static_cast<int>(flat[i + 2]), 0);
+            SX_CHECK_EQ(static_cast<int>(flat[i + 3]), 255);
+        }
+        // The stream is still a stream: it advances, and it reports the geometry
+        // the container states.
+        BinkNextFrame(bnk);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+        SX_CHECK_EQ(bnk->FrameNum, 2u);
+        SX_CHECK_EQ(bnk->Width, 32u);
+        BinkGoto(bnk, 1, 0);
+        SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+        SX_CHECK_EQ(g_files.reads, 0u);
+        BinkClose(bnk);
+        BinkSetOSFileCallbacks(nullptr, nullptr, nullptr, nullptr);
+
+#if defined(_WIN32)
+        SX_CHECK_EQ(_putenv_s("BLACKWALL_SKIP_BINK", "0"), 0);
+#else
+        SX_CHECK_EQ(setenv("BLACKWALL_SKIP_BINK", "0", 1), 0);
+#endif
+        BINK* decoded = BinkOpen(stream_path.string().c_str(), 0);
+        SX_CHECK(decoded != nullptr);
+        SX_CHECK_EQ(BinkDoFrame(decoded), 0);
+        SX_CHECK_EQ(BinkShouldSkip(decoded), 0);
+        std::vector<uint8_t> picture(32u * 32u * 4u, 0);
+        SX_CHECK_EQ(BinkCopyToBuffer(decoded, picture.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+        const MinMax spread = ChannelSpread(picture, 32, 32, 0);
+        SX_CHECK(spread.max_value - spread.min_value > 30);
+        BinkClose(decoded);
     }
 
     // 19. The runner's own import routing resolves all sixteen entry points to

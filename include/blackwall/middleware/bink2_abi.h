@@ -173,6 +173,26 @@ BLACKWALL_BINK2_API void BinkSetVolume(BINK* bnk, uint32_t track_id, int32_t vol
 BLACKWALL_BINK2_API void BinkGetSummary(BINK* bnk, BINKSUMMARY* sum);
 BLACKWALL_BINK2_API const char* BinkGetError(void);
 
+// What one audio track of a stream carries. `block_samples` is how many sample
+// frames one coded block decodes to, per channel.
+//
+// A stream's audio lives in a section of its own after the last video packet,
+// reached through the final entry of the frame offset table: a `BAUD` signature,
+// the section version, the track count, one 16-byte descriptor per track (rate,
+// channels, bits, block count) and then that track's coded blocks, each one a
+// 32-bit byte length followed by its payload. Block `n` of a track belongs to
+// frame `n + 1`, which is what makes BinkDecodeAudioFrame a per-frame call.
+// A stream with no such section answers BinkGetAudioInfo with 0, which is how a
+// video-only movie reads.
+typedef struct BINKAUDIOINFO {
+    uint32_t track_count;
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint32_t bits_per_sample;
+    uint32_t block_samples;
+    uint32_t blocks;
+} BINKAUDIOINFO;
+
 // Presentation timing of one frame, derived from the container's frame rate
 // and its divisor. Integer microseconds, so a caller can pace playback.
 BLACKWALL_BINK2_API int64_t BinkGetFrameDurationMicros(BINK* bnk);
@@ -223,6 +243,25 @@ BLACKWALL_BINK2_API int32_t BinkRegisterFrameBuffers(BINK* bnk, BINKFRAMEBUFFERS
 // Report the stream's geometry, its registered planes and the async pool.
 // Returns 1 when `info` was filled and 0 when it was not.
 BLACKWALL_BINK2_API int32_t BinkGetPlatformInfo(BINK* bnk, BINKPLATFORMINFO* info);
+
+// Describe audio track `track` of the stream. Returns 1 when the stream has a
+// decodable audio section and `track` names one of its tracks, and 0 when it
+// does not.
+BLACKWALL_BINK2_API int32_t BinkGetAudioInfo(BINK* bnk, uint32_t track, BINKAUDIOINFO* info);
+
+// Decode the coded audio block that belongs to `frame` of `track` into
+// interleaved signed 16-bit PCM at the track's own rate and channel count. A
+// `frame` of 0 means the frame the stream is on.
+// interleaved signed 16-bit PCM at the track's own rate and channel count. A
+// Returns the sample frames written, 0 when that frame carries no audio (or
+// movies are being skipped), and -1 when the block is malformed or `dest_bytes`
+// cannot hold it.
+BLACKWALL_BINK2_API int32_t BinkDecodeAudioFrame(
+    BINK* bnk,
+    uint32_t track,
+    uint32_t frame,
+    void* dest,
+    uint32_t dest_bytes);
 
 // The number of the keyframe at or before `frame`, read from the container's
 // own offset table (its low bit marks a keyframe). Falls back to frame 1, which

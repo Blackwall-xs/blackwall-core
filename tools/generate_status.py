@@ -582,6 +582,12 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     midw_checks = (
         CapabilityCheck("FSR 2/3 temporal history & EASU+RCAS", "src/shims/ffx_upscaler_shim.cpp", r"\bCreateGpuBuffer\b"),
         CapabilityCheck("real Bink 2 bitstream decode (#152)", "src/shims/bink2_scarlett_shim.cpp", r"\bDecodeRetailKb2Frame\b|\bBink2RetailBitstream\b"),
+        CapabilityCheck(
+            "Bink 2 macroblock layer, motion compensation and audio tracks (#172)",
+            "src/shims/bink2_scarlett_shim.cpp",
+            r"(?=[\s\S]*\bDecodeBink2MacroblockFrame\b)(?=[\s\S]*\bSampleQuarterPel\b)"
+            r"(?=[\s\S]*\bDecodeAudioBlock\b)(?=[\s\S]*\bBinkDecodeAudioFrame\b)",
+        ),
         CapabilityCheck("ffx_upscaler_shim DX12 ID3D12Resource* ABI (#152)", "include/blackwall/middleware/ffx_abi.h", r"\bID3D12Resource\b"),
     )
     midw_impl, midw_target, _, _ = evaluate_capabilities(midw_checks)
@@ -768,7 +774,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=midw_target,
             notes=(
                 f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; FSR 2/3 temporal history, Bink 2 "
-                "bitstream frames whose skip packets keep the previous picture instead of failing the stream, and "
+                "bitstream frames whose skip packets keep the previous picture instead of failing the stream, "
+                "Bink 2 intra/inter macroblocks with half-pel motion compensation and decoded audio blocks, and "
                 "an ffx_upscaler_shim dispatch with the DX12 ID3D12Resource*/ID3D12GraphicsCommandList* shape "
                 "beside the CPU RGBA path (#152)"
             ),

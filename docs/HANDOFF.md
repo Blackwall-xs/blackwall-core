@@ -82,5 +82,5 @@ See [AAA_READINESS.md](AAA_READINESS.md) for the weighted 0% → 100% tracker, s
 | Priority | Phase / Stage | Next Concrete PR |
 | :--- | :--- | :--- |
 | **P0** | Phase B (`Batch 1G` remainder) | `v_trig_preop_f64`, the `mqsad` forms, the `_src2` and 64-bit `ds_*` families, the wave-mode (`s_wqm_*`, `s_quadmask_*`) and relative-index (`s_movrel*`) scalars and the register-file scalars — the 99 opcodes the tracker still counts and `LiftReport::unsupported_opcodes` now names (369 of 468 today) |
-| **P1** | Evidence hardening | A byte-exact vector of a real `BCPack` stream (the entropy layer is checked for shape today) and the `Bink 2.2` variants beyond `B2BS` |
+| **P1** | Evidence hardening | A byte-exact vector of a real `BCPack` stream (the entropy layer is checked for shape today) and one of a retail `Bink 2` movie: the `B2BS` version 2 macroblock layer and the `BAUD` audio section are this provider's own documented reading today (issue `#172`), matched by this tree's encoders rather than by a shipped file |
 | **P2** | Title bring-up | The only stage that can ever justify a compatibility claim: a verified Gen9 title boot-to-frame on this runner |
