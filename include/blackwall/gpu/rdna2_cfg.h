@@ -35,6 +35,14 @@ struct LoopRegion {
     size_t depth = 0;
     /// The loop directly around this one, or `kNoBlock`.
     size_t parent = kNoBlock;
+    /// The loop is only reached through `header` once its graph was split into
+    /// reducible copies, and the blocks outside the body that used to jump
+    /// straight in are named in `extra_entries` (stage F25).  A loop that was
+    /// already reducible has this false and no extra entries.
+    bool irreducible = false;
+    /// The blocks outside the body that made an irreducible loop irreducible:
+    /// each of them reached the body without passing its header.
+    std::vector<size_t> extra_entries;
 
     bool Contains(size_t block) const;
 };
@@ -54,6 +62,14 @@ struct ControlFlow {
     std::vector<size_t> depth;
     /// Every loop, ordered by its header's place in `order`.
     std::vector<LoopRegion> loops;
+    /// The loops the graph needed duplicating to structure, in `loops` order:
+    /// the count of `LoopRegion::irreducible` entries (stage F25).
+    size_t irreducible_loops = 0;
+    /// How many times the IR builder split an irreducible cycle into reducible
+    /// copies before this structuring ran.  A non-zero count is the program's
+    /// own report that its flow graph, as written, had a loop with more than one
+    /// entry (see `IrProgram::irreducible_splits`).
+    uint32_t irreducible_splits = 0;
 
     /// The loop directly around `block`, or nullptr when no loop surrounds it.
     const LoopRegion* InnermostLoop(size_t block) const;
@@ -64,11 +80,15 @@ struct ControlFlow {
 
 /// Structures a program's control-flow graph: its dominators, its natural
 /// loops and how those loops nest.  Returns a `ShaderError` with a readable
-/// message for a graph that cannot be lowered faithfully — one whose loops
-/// have more than one entry (irreducible), or one that leaves the program
-/// through an indirect branch.  A refusal here is the only place the lowering
-/// gives up on control flow, so a caller sees a stated reason rather than a
-/// module the DXIL validator later rejects.
+/// message for a graph that cannot be lowered faithfully — one that leaves the
+/// program through an indirect branch with no bounded target set (`s_setpc_b64`
+/// whose destinations are not statically known).  An irreducible graph is
+/// structured rather than refused: the IR builder already duplicated its cycles
+/// per entry (`IrProgram::irreducible_splits`), and a graph that still arrives
+/// with a loop reached more than one way is described by its dominant entry and
+/// marked `LoopRegion::irreducible` (stage F25).  A refusal here is the only
+/// place the lowering gives up on control flow, so a caller sees a stated
+/// reason rather than a module the DXIL validator later rejects.
 Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flow);
 
 }  // namespace blackwall::rdna2

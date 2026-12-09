@@ -462,6 +462,50 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(
     D3D12XBOX_SHADOW_SYNC_STATS* out_stats);
 
+// Issue #147 (stage F30): the host heaps the console's `CreateHeap` became, and
+// the resources placed in them.
+//
+// A title's heap used to be a description the runner kept and never asked the
+// host for, so every placed resource got a committed allocation of its own. Now
+// `ProxyCreateHeap` makes the host `ID3D12Heap` the description names (or opens
+// one over the runner's own page store, where ADR 0004's rung 3 serves it) and
+// `ProxyCreatePlacedResource` places the resource at the `heapOffset` the title
+// named. Two placements at one offset therefore share their bytes, and
+// `AliasedBytes` is the memory that sharing saves.
+//
+// `XMemRanges`/`XMemBytes`/`XMemPages` are the process-wide XMem page registry
+// (`blackwall::SharedXMemPageRegistry`), which is where both shims record the
+// ranges they serve.
+typedef struct D3D12XBOX_HEAP_PLACEMENT_STATS {
+    // Heaps the title asked for, and how many of those became a host heap.
+    uint64_t Heaps;
+    uint64_t HostHeaps;
+    uint64_t HostHeapBytes;
+    // Host heaps opened over the runner's page store (`ID3D12Device3::
+    // OpenExistingHeapFromAddress`) rather than allocated by the host.
+    uint64_t OpenedHeaps;
+    // Descriptions the host refused: the heap is then a description only, and a
+    // placement in it falls back to a committed resource.
+    uint64_t RefusedHeaps;
+    // Placements the host's `CreatePlacedResource` made, and the placements that
+    // fell back to a committed resource of the title's own.
+    uint64_t PlacedResources;
+    uint64_t CommittedFallbacks;
+    // Placements that overlap a resource already placed in the same heap, and the
+    // bytes they share with it.
+    uint64_t AliasedPlacements;
+    uint64_t AliasedBytes;
+    // The ranges the shared XMem page registry holds: everything, the host heaps
+    // alone, and the 64 KiB frames they cover.
+    uint64_t XMemRanges;
+    uint64_t XMemHeaps;
+    uint64_t XMemBytes;
+    uint64_t XMemPages;
+} D3D12XBOX_HEAP_PLACEMENT_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetHeapPlacementStats(
+    D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats);
+
 // The console's texture memory, detiled into the host's textures before a
 // submission reads them, and retiled back into the console's own layout when the
 // CPU asks a texture for its bytes.

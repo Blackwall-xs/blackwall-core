@@ -367,6 +367,161 @@ Status PlanShadowReadBack(
 }
 
 // ---------------------------------------------------------------------------
+// Chunked staging (stage F30)
+// ---------------------------------------------------------------------------
+
+Status PlanChunkedShadowStaging(
+    uint64_t resource_size,
+    const std::vector<ShadowUploadRange>& ranges,
+    uint64_t staging_bytes,
+    std::vector<ShadowStageCopy>& out) {
+    out.clear();
+    if (resource_size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A shadowed resource has a size");
+    }
+    if (staging_bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "Staging needs room for at least one byte");
+    }
+    if (ranges.empty()) {
+        return Status::Error(StatusCode::InvalidArgument, "No range was planned to stage");
+    }
+    // The staging buffer is what the copies of one batch share, so a batch ends
+    // when the next copy would run past its end. Every range is clipped to the
+    // resource here as well, so a caller that asks for bytes the resource does
+    // not have records no copy past its end.
+    uint64_t staging_used = 0;
+    uint32_t batch = 0;
+    for (const ShadowUploadRange& range : ranges) {
+        if (range.offset >= resource_size || range.size == 0) {
+            continue;
+        }
+        uint64_t copy_offset = range.offset;
+        uint64_t remaining = std::min<uint64_t>(range.size, resource_size - range.offset);
+        while (remaining > 0) {
+            if (staging_used == staging_bytes) {
+                ++batch;
+                staging_used = 0;
+            }
+            const uint64_t piece = std::min<uint64_t>(remaining, staging_bytes - staging_used);
+            ShadowStageCopy copy;
+            copy.range.offset = copy_offset;
+            copy.range.size = piece;
+            copy.staging_offset = staging_used;
+            copy.batch = batch;
+            out.push_back(copy);
+            copy_offset += piece;
+            remaining -= piece;
+            staging_used += piece;
+        }
+    }
+    if (out.empty()) {
+        out.clear();
+        return Status::Error(StatusCode::InvalidArgument, "The ranges name no byte of the resource");
+    }
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// Shadow residency (stage F30)
+// ---------------------------------------------------------------------------
+
+ShadowResidencyDecision DecideShadowResidency(
+    uint64_t budget_bytes,
+    uint64_t used_bytes,
+    uint64_t request_bytes,
+    uint64_t hard_ceiling_bytes) {
+    ShadowResidencyDecision decision;
+    // A budget of zero is a device that did not answer one. The caller's own
+    // ceiling is then the only bound, and it is applied to the request rather
+    // than to the pool: an unknown budget is not a reason to evict.
+    const uint64_t limit =
+        budget_bytes == 0
+            ? hard_ceiling_bytes
+            : std::max<uint64_t>(1, budget_bytes * kShadowBudgetPermille / 1000);
+    decision.pool_limit = limit;
+    if (request_bytes == 0) {
+        return decision;
+    }
+    if (limit != 0 && request_bytes > limit) {
+        // Evicting every other shadow would still leave this one over the pool.
+        return decision;
+    }
+    decision.admit = true;
+    if (limit == 0) {
+        return decision;
+    }
+    const uint64_t total = used_bytes + request_bytes;
+    if (total > limit) {
+        decision.evict_bytes = total - limit;
+    }
+    return decision;
+}
+
+// ---------------------------------------------------------------------------
+// Heap placement (stage F30)
+// ---------------------------------------------------------------------------
+
+const char* HeapPlacementOutcomeName(HeapPlacementOutcome outcome) noexcept {
+    switch (outcome) {
+        case HeapPlacementOutcome::Placed: return "placed";
+        case HeapPlacementOutcome::Aliased: return "aliased";
+        case HeapPlacementOutcome::OutOfRange: return "out-of-range";
+        case HeapPlacementOutcome::Misaligned: return "misaligned";
+        case HeapPlacementOutcome::Refused: return "refused";
+    }
+    return "unknown";
+}
+
+HeapPlacementPlan PlanHeapPlacement(
+    uint64_t heap_size,
+    uint64_t alignment,
+    uint64_t offset,
+    uint64_t size,
+    const std::vector<HeapPlacement>& existing) {
+    HeapPlacementPlan plan;
+    if (heap_size == 0 || size == 0) {
+        return plan;
+    }
+    // A zero alignment is the host's own default, which is at least one byte;
+    // any other alignment has to be a power of two, because the host rounds a
+    // resource's placement up to it.
+    if (alignment != 0 && (alignment & (alignment - 1)) != 0) {
+        return plan;
+    }
+    const uint64_t step = alignment == 0 ? 1 : alignment;
+    if (offset % step != 0) {
+        plan.outcome = HeapPlacementOutcome::Misaligned;
+        return plan;
+    }
+    if (offset > heap_size || size > heap_size - offset) {
+        plan.outcome = HeapPlacementOutcome::OutOfRange;
+        return plan;
+    }
+    const uint64_t end = offset + size;
+    uint64_t aliased = 0;
+    for (const HeapPlacement& other : existing) {
+        if (other.size == 0 || other.offset >= heap_size) {
+            continue;
+        }
+        const uint64_t other_end = other.size > heap_size - other.offset
+                                       ? heap_size
+                                       : other.offset + other.size;
+        const uint64_t overlap_begin = std::max(offset, other.offset);
+        const uint64_t overlap_end = std::min(end, other_end);
+        if (overlap_end > overlap_begin) {
+            aliased += overlap_end - overlap_begin;
+        }
+    }
+    if (aliased != 0) {
+        plan.outcome = HeapPlacementOutcome::Aliased;
+        plan.aliased_bytes = aliased;
+        return plan;
+    }
+    plan.outcome = HeapPlacementOutcome::Placed;
+    return plan;
+}
+
+// ---------------------------------------------------------------------------
 // The console's raw descriptors
 // ---------------------------------------------------------------------------
 
