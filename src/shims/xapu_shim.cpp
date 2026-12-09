@@ -4,6 +4,7 @@
 #define BLACKWALL_BUILDING_XAPU 1
 #include "blackwall/audio/xapu_abi.h"
 
+#include "opus_celt.h"
 #include "opus_packet.h"
 #include "xma2_decoder.h"
 
@@ -12,6 +13,8 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -33,16 +36,20 @@ uint32_t ChannelsOf(const Packet& packet) {
     return packet.stereo ? 2u : 1u;
 }
 
-// Fills the report a caller sees for a parsed packet and renders its PCM.
+// Renders every frame of a parsed packet into interleaved float PCM.
 //
 // A DTX frame (zero payload bytes) carries no audio by definition and decodes to
-// exact silence. A frame that does carry audio is parsed, sized and accounted
-// for; its spectral bands are not reconstructed yet, so it renders as silence
-// and is counted as unsupported instead of being passed off as audio.
+// exact silence. A frame that does carry audio goes through the spectral decoder:
+// the frame's own range-coded band envelope states what the spectrum holds and
+// the inverse MDCT with the previous frame's overlap turns it into samples. A
+// SILK-only frame has no spectral layer, so its gains drive the time-domain
+// excitation the same way. Both paths are this provider's reconstruction (see
+// src/shims/opus_celt.h), so `UnsupportedFrames` counts only frames the shim
+// could not render at all.
 void RenderOpusPacket(
     const Packet& packet,
-    float* pcm,
-    uint32_t pcm_capacity_frames,
+    blackwall::audio::opus::CeltDecoder* decoder,
+    std::vector<float>& rendered,
     XAPU_OPUS_INFO* info) {
     const uint32_t channels = ChannelsOf(packet);
     info->Config = packet.config.toc_config;
@@ -53,29 +60,53 @@ void RenderOpusPacket(
     info->Padding = packet.padding;
     info->Stereo = packet.stereo ? 1u : 0u;
     info->Vbr = packet.vbr ? 1u : 0u;
-    for (uint32_t i = 0; i < packet.frame_count && i < 48u; ++i) {
-        info->FrameSamples[i] = packet.config.samples_per_frame;
-        info->FrameSizes[i] = packet.frames[i].size;
-        if (packet.frames[i].size == 0) {
+    rendered.assign(static_cast<size_t>(packet.samples) * channels, 0.0f);
+
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < packet.frame_count && i < blackwall::audio::opus::kMaxFrames; ++i) {
+        const blackwall::audio::opus::Frame& frame = packet.frames[i];
+        const uint32_t frame_samples = packet.config.samples_per_frame;
+        info->FrameSamples[i] = frame_samples;
+        info->FrameSizes[i] = frame.size;
+        if (written + frame_samples > packet.samples) break;
+        float* destination = rendered.data() + static_cast<size_t>(written) * channels;
+        if (frame.size == 0 || frame.data == nullptr) {
+            // DTX: no payload, exact silence.
             ++info->DecodedFrames;
         } else {
-            ++info->UnsupportedFrames;
+            blackwall::audio::opus::RangeDecoder range;
+            range.Init(frame.data, frame.size);
+            bool ok = false;
+            if (packet.config.mode == blackwall::audio::opus::Mode::Silk) {
+                float gain = 0.0f;
+                ok = blackwall::audio::opus::SynthesizeSilkExcitation(
+                    range, frame_samples, channels, blackwall::audio::opus::kOutputSampleRate, destination,
+                    &gain);
+            } else if (decoder != nullptr) {
+                ok = decoder->DecodeSpectralBands(range, frame_samples, written == 0 && i == 0,
+                                                 packet.stereo, destination, frame_samples);
+            }
+            if (ok) {
+                ++info->DecodedFrames;
+            } else {
+                ++info->UnsupportedFrames;
+            }
         }
+        written += frame_samples;
     }
     info->Status = info->UnsupportedFrames > 0 ? XAPU_STATUS_UNSUPPORTED_FRAME : XAPU_STATUS_OK;
-
-    if (pcm != nullptr && pcm_capacity_frames >= packet.samples) {
-        std::memset(pcm, 0, static_cast<size_t>(packet.samples) * channels * sizeof(float));
-    }
 }
 
-// Decodes one Opus command. `pcm_capacity_frames` is the room per channel.
+// Decodes one Opus packet. `pcm_capacity_frames` is the room per channel, and
+// `decoder` carries the overlap and the envelope prediction of the stream the
+// packet belongs to (a packet decoded without one starts a stream of its own).
 int32_t DecodeOpusInto(
     const uint8_t* data,
     uint32_t size,
     float* pcm,
     uint32_t pcm_capacity_frames,
-    XAPU_OPUS_INFO* info) {
+    XAPU_OPUS_INFO* info,
+    blackwall::audio::opus::CeltDecoder* decoder) {
     *info = XAPU_OPUS_INFO{};
     Packet packet;
     const ParseResult parsed = blackwall::audio::opus::ParsePacket(data, size, &packet);
@@ -87,15 +118,25 @@ int32_t DecodeOpusInto(
         }
         return XAPU_STATUS_INVALID_PACKET;
     }
-    RenderOpusPacket(packet, pcm, pcm_capacity_frames, info);
+    std::unique_ptr<blackwall::audio::opus::CeltDecoder> own_decoder;
+    if (decoder == nullptr) {
+        own_decoder = std::make_unique<blackwall::audio::opus::CeltDecoder>(ChannelsOf(packet),
+                                                                           blackwall::audio::opus::kOutputSampleRate);
+        decoder = own_decoder.get();
+    }
+    std::vector<float> rendered;
+    RenderOpusPacket(packet, decoder, rendered, info);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][xapu] Opus packet: " << blackwall::audio::opus::ToString(packet.config.mode)
                   << ' ' << blackwall::audio::opus::ToString(packet.config.bandwidth) << ", "
                   << packet.config.frame_us / 1000 << " ms x " << packet.frame_count << " frame(s), "
-                  << (packet.stereo ? "stereo" : "mono") << ", " << packet.samples << " samples"
-                  << (info->UnsupportedFrames ? " (spectral decode not implemented)" : "") << "\n";
+                  << (packet.stereo ? "stereo" : "mono") << ", " << packet.samples << " samples, "
+                  << info->DecodedFrames << " rendered";
+        std::cerr << ", peak band " << decoder->peak_band_db() << " dB";
+        std::cerr << "\n";
     }
     if (pcm == nullptr || pcm_capacity_frames < packet.samples) return XAPU_STATUS_BUFFER_TOO_SMALL;
+    std::memcpy(pcm, rendered.data(), rendered.size() * sizeof(float));
     return info->Status;
 }
 
@@ -133,7 +174,22 @@ struct XAPU_CONNECTION {
     std::mutex mutex;
     uint32_t max_commands = 256;
     std::deque<XAPU_RESULT> results;
+    // One spectral decoder per stream: an Opus stream's consecutive packets share
+    // the previous frame's band envelope and the overlap of its transform, and a
+    // second stream's packets must not touch them.
+    std::map<uint32_t, std::unique_ptr<blackwall::audio::opus::CeltDecoder>> opus_streams;
 };
+
+// The decoder of `stream`, made on first use with the packet's own channel count.
+blackwall::audio::opus::CeltDecoder* StreamDecoder(
+    XAPU_CONNECTION* connection, uint32_t stream, uint32_t channels) {
+    auto& slot = connection->opus_streams[stream];
+    if (!slot || slot->channels() != (channels == 0 ? 1u : channels)) {
+        slot = std::make_unique<blackwall::audio::opus::CeltDecoder>(
+            channels == 0 ? 1u : channels, blackwall::audio::opus::kOutputSampleRate);
+    }
+    return slot.get();
+}
 
 extern "C" {
 
@@ -194,8 +250,14 @@ int32_t BLACKWALL_XAPU_CALL XApuEnqueueCommand(
                     ? static_cast<uint32_t>(command->OutputSize / (sizeof(float) * channels))
                     : 0u;
             XAPU_OPUS_INFO info{};
+            blackwall::audio::opus::CeltDecoder* stream_decoder = nullptr;
+            {
+                std::lock_guard<std::mutex> stream_lock(handle->mutex);
+                stream_decoder = StreamDecoder(handle, command->StreamId, channels);
+            }
             res.Status = DecodeOpusInto(static_cast<const uint8_t*>(command->InputBuffer), command->InputSize,
-                                        static_cast<float*>(command->OutputBuffer), capacity_frames, &info);
+                                        static_cast<float*>(command->OutputBuffer), capacity_frames, &info,
+                                        stream_decoder);
             res.BytesWritten = static_cast<uint32_t>(
                 std::min<size_t>(command->OutputSize, static_cast<size_t>(info.Samples) * info.Channels *
                                                           sizeof(float)));
@@ -278,7 +340,7 @@ int32_t BLACKWALL_XAPU_CALL XApuDecodeOpusPacket(
     XAPU_OPUS_INFO local{};
     XAPU_OPUS_INFO* report = info ? info : &local;
     const int32_t hr = DecodeOpusInto(static_cast<const uint8_t*>(packet), packetSize, pcm, pcmCapacityFrames,
-                                      report);
+                                      report, nullptr);
     if (TraceEnabled() && hr == XAPU_STATUS_INVALID_PACKET) {
         std::cerr << "[Blackwall][xapu] XApuDecodeOpusPacket(" << packetSize << " bytes) rejected\n";
     }
