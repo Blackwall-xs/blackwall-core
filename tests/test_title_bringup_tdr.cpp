@@ -441,8 +441,10 @@ int TestVtableSlotTelemetry() {
 
     SX_CHECK_EQ(D3D12XboxResetVtableSlotTelemetry(), 0);
 
-    // The device's slot 42 is one the host has no method for on this proxy.
-    const intptr_t device_result = GuestSlot<FourArgFn>(guest, 42)(guest, 0, 0, 0);
+    // The device's slot 33 (OpenSharedHandleByName) is one the host has no
+    // method for on this proxy. Slot 42 is wired by #145's COM parity, so it is
+    // no longer an unimplemented slot to probe.
+    const intptr_t device_result = GuestSlot<FourArgFn>(guest, 33)(guest, 0, 0, 0);
     SX_CHECK_EQ(static_cast<int32_t>(device_result), static_cast<int32_t>(0x80004001u));
 
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
@@ -473,9 +475,10 @@ int TestVtableSlotTelemetry() {
                 0);
     SX_CHECK(list != nullptr);
 
-    // The queue's slot 20 and the command list's slot 70 are extended slots of the
-    // console's vtables that the host has no method for.
-    SX_CHECK_EQ(static_cast<int32_t>(GuestSlot<FourArgFn>(queue, 20)(queue, 0, 0, 0)),
+    // The queue's slot 21 and the command list's slot 70 are extended slots of the
+    // console's vtables that the host has no method for. Queue slot 20 is the
+    // later SDK's GetDesc and is wired by #145, so the probe uses 21.
+    SX_CHECK_EQ(static_cast<int32_t>(GuestSlot<FourArgFn>(queue, 21)(queue, 0, 0, 0)),
                 static_cast<int32_t>(0x80004001u));
     SX_CHECK_EQ(static_cast<int32_t>(GuestSlot<FourArgFn>(list, 70)(list, 0, 0, 0)),
                 static_cast<int32_t>(0x80004001u));
@@ -494,8 +497,8 @@ int TestVtableSlotTelemetry() {
         if (entries[i].InterfaceKind == D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST) list_entry = &entries[i];
     }
     SX_CHECK(device_entry && queue_entry && list_entry);
-    SX_CHECK_EQ(device_entry->Slot, uint32_t{42});
-    SX_CHECK_EQ(queue_entry->Slot, uint32_t{20});
+    SX_CHECK_EQ(device_entry->Slot, uint32_t{33});
+    SX_CHECK_EQ(queue_entry->Slot, uint32_t{21});
     SX_CHECK_EQ(list_entry->Slot, uint32_t{70});
     SX_CHECK_EQ(device_entry->CallCount, uint64_t{1});
     SX_CHECK_EQ(queue_entry->CallCount, uint64_t{1});
@@ -521,7 +524,7 @@ int TestVtableSlotTelemetry() {
     GuestSlot<FourArgFn>(guest, 2)(guest, 0, 0, 0);
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
     std::cout << "[test_title_bringup_tdr] the extended device/queue/cmdlist slots answered "
-                 "E_NOTIMPL and the telemetry named slots 42/20/70 with one hit each\n";
+                 "E_NOTIMPL and the telemetry named slots 33/21/70 with one hit each\n";
     return 0;
 }
 
