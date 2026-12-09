@@ -35,6 +35,23 @@ bool GuidEquals(const XWinRTGuid& left, const XWinRTGuid& right) {
     return std::memcmp(&left, &right, sizeof(left)) == 0;
 }
 
+// 64-bit FNV-1a over a class id, then a final avalanche. The salt makes two
+// words of the derived GUID independent of each other, which is what keeps
+// "two class ids that share a prefix" from sharing a projection id.
+uint64_t DeriveWord(const std::string& class_id, uint8_t salt) {
+    uint64_t hash = 0xCBF29CE484222325ull;
+    for (const char raw : class_id) {
+        hash ^= static_cast<uint8_t>(raw);
+        hash *= 0x100000001B3ull;
+    }
+    hash ^= salt;
+    hash *= 0x100000001B3ull;
+    hash ^= hash >> 33;
+    hash *= 0xFF51AFD7ED558CCDull;
+    hash ^= hash >> 33;
+    return hash;
+}
+
 struct FactoryEntry {
     std::string class_id;
     XWinRTActivateInstanceRoutine activate = nullptr;
@@ -65,6 +82,9 @@ struct InstanceObject {
     XWinRTIInspectable iface{};
     std::atomic<uint32_t> ref_count{1};
     XWinRTOfflineClassInfo info{};
+    // The class-specific projection id of this instance, derived once when the
+    // object is built so QueryInterface compares against a stable value.
+    XWinRTGuid typed_iid{};
 };
 
 static_assert(offsetof(FactoryObject, iface) == 0, "the factory interface comes first");
@@ -129,7 +149,7 @@ XGameResult CopyClassId(const std::string& class_id, XWinRTOfflineClassInfo* inf
 // Declared here so the activation path can stamp an instance with its vtable
 // before the tables themselves are defined at the end of the file.
 extern const XWinRTIActivationFactoryVtbl kFactoryVtbl;
-extern const XWinRTIInspectableVtbl kInstanceVtbl;
+extern const XWinRTTypedInterfaceVtbl kInstanceVtbl;
 
 // -- IInspectable, shared by factories and instances ------------------------
 
@@ -253,8 +273,14 @@ InstanceObject* NewInstance(const XWinRTOfflineClassInfo& info) {
     if (!object) {
         return nullptr;
     }
-    object->iface.lpVtbl = &kInstanceVtbl;
+    object->iface.lpVtbl = &kInstanceVtbl.IInspectable;
     object->info = info;
+    // A class id too long for the info record cannot have been activated, so a
+    // failed derivation leaves the shared projection as the only typed answer.
+    const std::string class_id(info.activatableClassId);
+    if (TypedInterfaceIid(class_id, &object->typed_iid) != XGR_S_OK) {
+        object->typed_iid = XWinRTIid_ITypedOfflineObject;
+    }
     return object;
 }
 
@@ -311,9 +337,60 @@ XGameResult BLACKWALL_GDK_CALLBACK InstanceQueryInterface(XWinRTIInspectable* se
     if (!self) {
         return XGR_E_POINTER;
     }
+    if (out_object) {
+        *out_object = nullptr;
+    }
+    if (!iid) {
+        return XGR_E_POINTER;
+    }
     InstanceObject* object = InstanceOf(self);
+    // The typed projections the instance answers on top of IInspectable: the
+    // shared one every modelled class carries, and the one derived from this
+    // instance's own class id. Both project the same object, so a title that
+    // queries either one gets a pointer it can read the snapshot through.
+    const XWinRTGuid* const typed[] = {&XWinRTIid_ITypedOfflineObject, &object->typed_iid};
+    for (const XWinRTGuid* candidate : typed) {
+        if (GuidEquals(*iid, *candidate)) {
+            object->ref_count.fetch_add(1, std::memory_order_relaxed);
+            *out_object = self;
+            return XGR_S_OK;
+        }
+    }
     return QueryInterfaceCommon(iid, out_object, self, &object->ref_count, kInstanceInterfaces,
                                 std::size(kInstanceInterfaces));
+}
+
+// -- typed projection (the class-shaped half of an offline instance) ---------
+
+InstanceObject* TypedOf(XWinRTTypedInterface* self) {
+    return reinterpret_cast<InstanceObject*>(self);
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK TypedGetClassKind(XWinRTTypedInterface* self,
+                                                     uint32_t* class_kind) {
+    if (!self || !class_kind) {
+        return XGR_E_POINTER;
+    }
+    *class_kind = TypedOf(self)->info.kind;
+    return XGR_S_OK;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK TypedGetItemCount(XWinRTTypedInterface* self,
+                                                     uint32_t* item_count) {
+    if (!self || !item_count) {
+        return XGR_E_POINTER;
+    }
+    *item_count = TypedOf(self)->info.itemCount;
+    return XGR_S_OK;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK TypedGetIsOffline(XWinRTTypedInterface* self,
+                                                     bool* is_offline) {
+    if (!self || !is_offline) {
+        return XGR_E_POINTER;
+    }
+    *is_offline = TypedOf(self)->info.isOffline != 0;
+    return XGR_S_OK;
 }
 
 uint32_t BLACKWALL_GDK_CALLBACK InstanceAddRef(XWinRTIInspectable* self) {
@@ -365,11 +442,35 @@ const XWinRTIActivationFactoryVtbl kFactoryVtbl = {
      FactoryGetRuntimeClassName, FactoryGetTrustLevel},
     FactoryActivateInstance};
 
-const XWinRTIInspectableVtbl kInstanceVtbl = {InstanceQueryInterface, InstanceAddRef,
-                                               InstanceRelease, InstanceGetIids,
-                                               InstanceGetRuntimeClassName, InstanceGetTrustLevel};
+const XWinRTTypedInterfaceVtbl kInstanceVtbl = {{InstanceQueryInterface, InstanceAddRef,
+                                                 InstanceRelease, InstanceGetIids,
+                                                 InstanceGetRuntimeClassName, InstanceGetTrustLevel},
+                                                TypedGetClassKind, TypedGetItemCount,
+                                                TypedGetIsOffline};
 
 }  // namespace
+
+XGameResult TypedInterfaceIid(const std::string& class_id, XWinRTGuid* iid) {
+    if (!iid) {
+        return XGR_E_POINTER;
+    }
+    std::memset(iid, 0, sizeof(*iid));
+    if (class_id.empty()) {
+        return XGR_E_INVALIDARG;
+    }
+    const uint64_t high = DeriveWord(class_id, 0x01);
+    const uint64_t low = DeriveWord(class_id, 0x02);
+    iid->data1 = static_cast<uint32_t>(high >> 32);
+    iid->data2 = static_cast<uint16_t>(high & 0xFFFFu);
+    // Version 5 (name-based) and the RFC 4122 variant, so the derived id never
+    // collides with a nil or host-assigned GUID by construction.
+    iid->data3 = static_cast<uint16_t>(((high >> 16) & 0x0FFFu) | 0x5000u);
+    iid->data4[0] = static_cast<uint8_t>(((high >> 48) & 0x3Fu) | 0x80u);
+    for (size_t i = 1; i < sizeof(iid->data4); ++i) {
+        iid->data4[i] = static_cast<uint8_t>((low >> (8 * (i - 1))) & 0xFFu);
+    }
+    return XGR_S_OK;
+}
 
 const std::string& TextOf(XWinRTStringHandle str) {
     static const std::string kEmpty;
@@ -488,7 +589,7 @@ XGameResult GetOfflineClassInfo(const XWinRTIInspectable* instance,
     if (!instance || !info) {
         return XGR_E_POINTER;
     }
-    if (instance->lpVtbl == &kInstanceVtbl) {
+    if (instance->lpVtbl == &kInstanceVtbl.IInspectable) {
         *info = reinterpret_cast<const InstanceObject*>(instance)->info;
         return XGR_S_OK;
     }
