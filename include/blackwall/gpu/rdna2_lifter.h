@@ -55,6 +55,18 @@ struct LiftOptions {
     // from stage N10; a caller that wants the translator's own instruction
     // stream can set it false.
     bool optimize = true;
+
+    // What a lift does with an instruction it has no DXIL lowering for.  A
+    // form the table names but the lowering cannot express is never zeroed
+    // silently: `kDiagnose` names it in `LiftReport::unsupported_opcodes` and
+    // keeps the conservative fallback, and `kReject` refuses the whole program
+    // with every such name in the error, which is what a caller that has to
+    // tell a complete lowering from a partial one asks for.
+    enum class UnsupportedOpcode : uint8_t {
+        kDiagnose = 0,
+        kReject = 1,
+    };
+    UnsupportedOpcode unsupported_opcode = UnsupportedOpcode::kDiagnose;
 };
 
 // What a lift found out about the module it emitted, for a caller that has to
@@ -64,6 +76,12 @@ struct LiftReport {
     // `scratch_*` lowering reads and writes.  A module that spills nothing names
     // no UAV there, so a caller binds the arena only where it is read.
     bool uses_spill_arena = false;
+    // The instructions of the program whose lowering has no DXIL form, by name,
+    // sorted and deduplicated.  An empty list is a module that lowered whole;
+    // a name here is an instruction that fell through to the conservative
+    // fallback, which `LiftOptions::unsupported_opcode` turns into a refusal
+    // when a caller cannot accept one.
+    std::vector<std::string> unsupported_opcodes;
 };
 
 // What a lifted module says about its own run-time needs, read from the module
