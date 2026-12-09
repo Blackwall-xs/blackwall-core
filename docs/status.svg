@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="787" viewBox="0 0 900 787" role="img" aria-label="Status: 85.1%">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="787" viewBox="0 0 900 787" role="img" aria-label="Status: 89.6%">
   <style>
     text { font-family: 'Mona Sans', -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }
     .h2 { font-size: 26px; font-weight: 600; fill: #e6edf3; }
@@ -17,7 +17,7 @@
   <rect width="900" height="787" fill="#0d1117"/>
 
   <!-- 1. Heading -->
-  <text class="h2" x="36" y="56">Status: 85.1%</text>
+  <text class="h2" x="36" y="56">Status: 89.6%</text>
   <line x1="36" y1="66" x2="864" y2="66" stroke="#3d444d" stroke-width="1"/>
 
   <!-- 2. Badge row -->
@@ -26,7 +26,7 @@
     <rect x="36" y="82" width="72" height="20" fill="#555555"/>
     <rect x="108" y="82" width="59" height="20" fill="#a371f7"/>
     <text class="badge-txt" x="72.0" y="96" text-anchor="middle">functions</text>
-    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">575/676</text>
+    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">606/676</text>
   </g>
   <clipPath id="bclip1"><rect x="173" y="82" width="92" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip1)">
@@ -361,24 +361,24 @@
   <rect x="682.5" y="223.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
   <rect x="682.5" y="236.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
   <text class="g-label" x="701.5" y="148">XS2</text>
-  <rect x="701.5" y="158.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="701.5" y="171.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="701.5" y="184.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="701.5" y="197.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="701.5" y="210.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="701.5" y="223.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="701.5" y="236.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="714.5" y="158.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="714.5" y="171.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="714.5" y="184.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="714.5" y="197.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="714.5" y="210.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="714.5" y="223.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="714.5" y="236.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="727.5" y="158.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="727.5" y="171.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="727.5" y="184.0" width="11" height="11" rx="3" fill="#a371f7"/>
-  <rect x="728.0" y="197.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
+  <rect x="701.5" y="158.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="701.5" y="171.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="701.5" y="184.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="701.5" y="197.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="701.5" y="210.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="701.5" y="223.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="701.5" y="236.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="714.5" y="158.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="714.5" y="171.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="714.5" y="184.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="714.5" y="197.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="714.5" y="210.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="714.5" y="223.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="714.5" y="236.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="727.5" y="158.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="727.5" y="171.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="727.5" y="184.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="727.5" y="197.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
   <rect x="728.0" y="210.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
   <rect x="728.0" y="223.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
   <rect x="728.0" y="236.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
@@ -515,10 +515,10 @@
   <text class="r-count" x="812.0" y="538" text-anchor="end">14 of 16</text>
   <text class="r-pct" x="860.0" y="538" text-anchor="end">88%</text>
   <line x1="470.0" y1="549" x2="860.0" y2="549" stroke="#21262d" stroke-width="1"/>
-  <rect x="40.0" y="558.0" width="11" height="11" rx="2" fill="#a371f7"/>
+  <rect x="40.0" y="558.0" width="11" height="11" rx="2" fill="#d2a8ff"/>
   <text class="r-name" x="61.0" y="568">RDNA2 XS2 → DXIL Shader Lifter</text>
-  <text class="r-count" x="382.0" y="568" text-anchor="end">378 of 477</text>
-  <text class="r-pct" x="430.0" y="568" text-anchor="end">79%</text>
+  <text class="r-count" x="382.0" y="568" text-anchor="end">409 of 477</text>
+  <text class="r-pct" x="430.0" y="568" text-anchor="end">86%</text>
   <line x1="40.0" y1="579" x2="430.0" y2="579" stroke="#21262d" stroke-width="1"/>
 
   <!-- 5. ADR 0003 scope note -->
@@ -530,7 +530,7 @@
   <!-- 6. Warning callout -->
   <rect x="36" y="679" width="4" height="78" fill="#d29922"/>
   <g transform="translate(56,689)"><path d="M8 1.5 15 14H1z" fill="none" stroke="#d29922" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6v3.5M8 11.6v.4" stroke="#d29922" stroke-width="1.5" stroke-linecap="round"/></g>
-  <text class="callout-txt" x="82" y="698"><tspan class="callout-lead">Tier 3 In Progress:</tspan> Full RDNA2 opcode coverage (369 of the 468 GFX10 opcodes the tracker counts),</text>
+  <text class="callout-txt" x="82" y="698"><tspan class="callout-lead">Tier 3 In Progress:</tspan> Full RDNA2 opcode coverage (400 of the 468 GFX10 opcodes the tracker counts),</text>
   <text class="callout-txt" x="82" y="715">byte-exact BCPack and Bink 2.2 vectors, broader AAA d3d12_xs slots, and the first verified Gen9</text>
   <text class="callout-txt" x="82" y="732">title boot-to-frame. Offline shims and synthetic tests do not imply that a commercial retail title</text>
   <text class="callout-txt" x="82" y="749">runs; nothing runs end to end yet.</text>

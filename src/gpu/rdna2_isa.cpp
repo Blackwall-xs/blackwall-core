@@ -1212,6 +1212,114 @@ uint32_t SatPkU8I16(uint32_t value) {
     return sat(lo) | (sat(hi) << 8u);
 }
 
+uint32_t QuadMask32(uint32_t value) {
+    // One bit per quad: the four bits a quad holds are ORed together, which is
+    // the whole of the rule.  A source of 0xF answers the low bit alone and a
+    // source of 0x11111111 answers all eight.
+    uint32_t out = 0;
+    for (uint32_t quad = 0; quad < 8u; ++quad) {
+        if ((value & (0xFu << (4u * quad))) != 0u) out |= (1u << quad);
+    }
+    return out;
+}
+
+uint64_t BitReplicateB64B32(uint32_t value) {
+    // Each bit of the source becomes a pair in the destination, so bit i is
+    // written at 2i and 2i+1 and the 32 bits fill the 64-bit result.
+    uint64_t out = 0;
+    for (uint32_t bit = 0; bit < 32u; ++bit) {
+        if (((value >> bit) & 1u) != 0u) out |= (static_cast<uint64_t>(3u) << (2u * bit));
+    }
+    return out;
+}
+
+BitScan FlbitI32(uint32_t value) {
+    // The leading bits that hold the sign bit's value: for a positive source
+    // they are the zeros above the highest set bit, and for a negative one the
+    // ones above the highest clear bit.  A source of all zeros or all ones has
+    // no bit that differs, which is the -1 the family reports.
+    const uint32_t flip = (value & 0x80000000u) != 0u ? ~value : value;
+    BitScan out{};
+    if (flip == 0u) return out;
+    uint32_t leading = 0;
+    while (((flip >> (31u - leading)) & 1u) == 0u) ++leading;
+    out.value = static_cast<int32_t>(leading);
+    out.found = true;
+    return out;
+}
+
+HwRegField DecodeHwRegField(uint16_t simm) {
+    // The encoding's own packing: the id in the low four bits, the field's
+    // offset in the next six, the width less one in the five above those, and
+    // the sign-extension bit on top.
+    HwRegField field{};
+    field.id = simm & 0xFu;
+    field.offset = (simm >> 4u) & 0x3Fu;
+    field.size = (((simm >> 10u) & 0x1Fu) + 1u);
+    field.sign_extend = ((simm >> 15u) & 1u) != 0u;
+    return field;
+}
+
+uint32_t ReadHwRegField(uint32_t reg, const HwRegField& field) {
+    // A field that runs off the register is read as the bits the register has:
+    // the shift is still the offset the encoding names, and the mask covers
+    // only what is left.
+    if (field.offset >= 32u) return 0u;
+    const uint32_t width = std::min<uint32_t>(field.size, 32u - field.offset);
+    const uint32_t mask = (width == 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u);
+    uint32_t value = (reg >> field.offset) & mask;
+    if (field.sign_extend && width < 32u && ((value >> (width - 1u)) & 1u) != 0u) {
+        value |= ~mask;
+    }
+    return value;
+}
+
+uint32_t WriteHwRegField(uint32_t reg, const HwRegField& field, uint32_t value) {
+    // The bits outside the named field keep the value the register had, which
+    // is what makes the pair of a `s_getreg_b32` and a `s_setreg_b32` of the
+    // same field a round trip.
+    if (field.offset >= 32u) return reg;
+    const uint32_t width = std::min<uint32_t>(field.size, 32u - field.offset);
+    const uint32_t mask = ((width == 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u)) << field.offset;
+    return (reg & ~mask) | ((value << field.offset) & mask);
+}
+
+uint32_t InitialHwReg(HwReg reg, uint32_t sgprs, uint32_t vgprs, uint32_t lds_bytes) {
+    // What the model starts each register at: the allocation the program was
+    // launched with is what its own `s_getreg_b32` of the allocation reads, and
+    // the mode register starts at its reset state - round to nearest even, no
+    // denormal flushing, IEEE and DX10 clamp both on, which is the state a
+    // shader compiled for D3D expects to find.  The rest are zero: the console
+    // does not state them to the lifter, and a program that acts on one is
+    // reading a value this lowering declares rather than one it found.
+    switch (reg) {
+        case HwReg::kMode:
+            return (0x2u << 0u) |   // FP_ROUND: round to nearest even
+                   (0x0u << 4u) |   // FP_DENORM: no flushing
+                   (0x1u << 8u) |   // DX10_CLAMP
+                   (0x1u << 9u);    // IEEE
+        case HwReg::kGprAlloc:
+            // The dword layout the ISA states: the group's SGPR count in the
+            // low six bits and its VGPR count in the six above them.
+            return ((sgprs / 8u) & 0x3Fu) | (((vgprs / 4u) & 0x3Fu) << 6u);
+        case HwReg::kLdsAlloc:
+            // The LDS size in a granularity of 128 dwords, and the allocation
+            // that follows the one this program claims marked as unallocated.
+            return ((lds_bytes / 512u) & 0x1FFu) | (1u << 31u);
+        default:
+            return 0u;
+    }
+}
+
+uint32_t RelativeRegIndex(uint32_t base, uint32_t m0, uint32_t stride, uint32_t regs) {
+    // The base register the operand names plus the index M0 carries, scaled by
+    // the form's stride.  The answer is the register number itself, not one
+    // folded back into the file: an answer at or past `regs` names a register
+    // the program does not own, which the lowering answers with a zero.
+    (void)regs;
+    return base + m0 * stride;
+}
+
 namespace {
 
 // The bits of the exponent field of a float as the wide integer the reference

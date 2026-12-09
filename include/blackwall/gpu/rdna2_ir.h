@@ -87,6 +87,10 @@ struct IrBlock {
 struct IrProgram {
     bool wave64 = true;
     uint16_t vgprs = 0;
+    // The scalar registers the program declares, which is how far a relative
+    // scalar move can reach (stage F39).  Zero for a program that does not
+    // state its allocation, and then a relative move has no range to name.
+    uint16_t sgprs = 0;
     std::vector<IrBlock> blocks;
     std::vector<std::pair<Reg, Value>> inputs;
     // How many times an irreducible flow graph was split into reducible copies
@@ -98,12 +102,15 @@ struct IrProgram {
     uint32_t irreducible_splits = 0;
 };
 
-// Decodes GFX10/RDNA2 machine code and builds one-to-one SSA IR.
+// Decodes GFX10/RDNA2 machine code and builds one-to-one SSA IR.  `sgprs` is
+// the scalar allocation the program declares, which bounds the registers a
+// relative move can reach; a caller that does not know it leaves it zero.
 Status BuildSsaIr(
     const uint8_t* code,
     size_t size,
     bool wave64,
     uint16_t vgprs,
-    IrProgram& out_program);
+    IrProgram& out_program,
+    uint16_t sgprs = 0);
 
 }  // namespace blackwall::rdna2

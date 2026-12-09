@@ -53,7 +53,17 @@
 namespace {
 
 using blackwall::StatusCode;
+using blackwall::rdna2::BitReplicateB64B32;
 using blackwall::rdna2::BitReverse32;
+using blackwall::rdna2::DecodeHwRegField;
+using blackwall::rdna2::FlbitI32;
+using blackwall::rdna2::HwReg;
+using blackwall::rdna2::HwRegField;
+using blackwall::rdna2::InitialHwReg;
+using blackwall::rdna2::QuadMask32;
+using blackwall::rdna2::ReadHwRegField;
+using blackwall::rdna2::RelativeRegIndex;
+using blackwall::rdna2::WriteHwRegField;
 using blackwall::rdna2::DecodeProgram;
 using blackwall::rdna2::FrexpSplit;
 using blackwall::rdna2::FrexpSplitF16;
@@ -126,6 +136,19 @@ void PushSopc(std::vector<uint8_t>& code, uint32_t opcode, uint32_t ssrc0, uint3
 // SOPK `s_<op> sdst, simm16`.
 void PushSopk(std::vector<uint8_t>& code, uint32_t opcode, uint32_t sdst, uint16_t imm) {
     PushWord(code, 0xB0000000u | (opcode << 23) | (sdst << 16) | imm);
+}
+
+// SOPP `s_<op> simm16`.
+void PushSopp(std::vector<uint8_t>& code, uint32_t opcode, uint16_t imm = 0u) {
+    PushWord(code, (0x17Fu << 23) | (opcode << 16) | imm);
+}
+
+// SOPK `s_setreg_imm32_b32 hwreg(...), imm32`: the encoding in the immediate
+// field and the value in the word that follows it.
+void PushSopkImm32(std::vector<uint8_t>& code, uint32_t opcode, uint32_t sdst, uint16_t imm,
+                   uint32_t literal) {
+    PushSopk(code, opcode, sdst, imm);
+    PushWord(code, literal);
 }
 
 // DS `ds_<op> vdst, vaddr, data[, data2], offset`.
@@ -765,12 +788,13 @@ int main() {
 
     // 11. The unsupported-opcode report: a form no branch lowers is named, and
     //     the strict policy refuses the program with its name in the message.
-    //     `s_quadmask_b32` is one of the forms this lifter still has no DXIL
-    //     lowering for, so it is the honest example.
+    //     `s_swappc_b64` is one of the forms this lifter still has no DXIL
+    //     lowering for - the console's computed-address call, which the block
+    //     graph does not follow - so it is the honest example.
     {
         std::vector<uint8_t> quadmask;
-        PushSop1(quadmask, 0x02Cu, 9u, 0u);
-        SX_CHECK(DecodedName(quadmask) == "s_quadmask_b32");
+        PushSop1(quadmask, 0x021u, 0u, 0u);
+        SX_CHECK(DecodedName(quadmask) == "s_swappc_b64");
         PushScalarSink(quadmask, 9u, 20u);
 
         const NativeProgram prog = MakeCompute(quadmask);
@@ -782,7 +806,7 @@ int main() {
         SX_CHECK(!report.unsupported_opcodes.empty());
         bool named = false;
         for (const auto& op : report.unsupported_opcodes) {
-            if (op == "s_quadmask_b32") named = true;
+            if (op == "s_swappc_b64") named = true;
         }
         SX_CHECK(named);
         // A program that lowers whole reports nothing.
@@ -805,14 +829,344 @@ int main() {
             blackwall::rdna2::LiftRdna2ToDxil(prog, rejected_dxbc, strict);
         SX_CHECK(!refused.ok());
         SX_CHECK(refused.code == StatusCode::UnsupportedFormat);
-        SX_CHECK(refused.message.find("s_quadmask_b32") != std::string::npos);
+        SX_CHECK(refused.message.find("s_swappc_b64") != std::string::npos);
         // The strict policy leaves a properly lowered program alone.
         std::vector<uint8_t> strict_ok_dxbc;
         SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(clean_prog, strict_ok_dxbc, strict).ok());
         SX_CHECK(Validates(strict_ok_dxbc, "the strict policy on a complete program"));
     }
 
+    // 12. Stage F39's reference rules, over plain integers: the wave mask, the
+    //     bit replication, the signed leading-bit count, the hardware
+    //     register's field encoding and the relative index.
+    {
+        // `s_quadmask_b32` answers one bit per quad.
+        SX_CHECK(QuadMask32(0x00000000u) == 0x00u);
+        SX_CHECK(QuadMask32(0x0000000Fu) == 0x01u);
+        SX_CHECK(QuadMask32(0x000000F0u) == 0x02u);
+        SX_CHECK(QuadMask32(0x80000000u) == 0x80u);
+        SX_CHECK(QuadMask32(0xFFFFFFFFu) == 0xFFu);
+        // One bit in every quad is a bit in every quad, whatever the bit is.
+        SX_CHECK(QuadMask32(0x11111111u) == 0xFFu);
+        SX_CHECK(QuadMask32(0x88888888u) == 0xFFu);
+        // The negative control: a quad mask is not the set-bit count of the
+        // same source, which is the instruction a wrong lowering would emit.
+        SX_CHECK(QuadMask32(0x0000000Fu) != 4u);
+
+        // `s_bitreplicate_b64_b32` repeats every bit into a pair.
+        SX_CHECK(BitReplicateB64B32(0x00000000u) == 0u);
+        SX_CHECK(BitReplicateB64B32(0x00000001u) == 0x3u);
+        SX_CHECK(BitReplicateB64B32(0x80000000u) == 0xC000000000000000ull);
+        SX_CHECK(BitReplicateB64B32(0x00010000u) == 0x0000000300000000ull);
+        SX_CHECK(BitReplicateB64B32(0xFFFFFFFFu) == 0xFFFFFFFFFFFFFFFFull);
+        // The negative control: a replication is not the source widened, and a
+        // bit lands in its two own positions, not in the one above it.
+        SX_CHECK(BitReplicateB64B32(0x00000001u) != 0x1ull);
+        SX_CHECK(BitReplicateB64B32(0x00000002u) == 0xCu);
+
+        // `s_flbit_i32` counts the leading bits that hold the sign bit's value.
+        SX_CHECK(FlbitI32(0x00000000u).value == -1);
+        SX_CHECK(!FlbitI32(0x00000000u).found);
+        SX_CHECK(FlbitI32(0xFFFFFFFFu).value == -1);
+        SX_CHECK(FlbitI32(0x00000001u).value == 31);
+        SX_CHECK(FlbitI32(0x00000002u).value == 30);
+        // One leading bit matches and the next one does not.
+        SX_CHECK(FlbitI32(0x80000000u).value == 1);
+        SX_CHECK(FlbitI32(0xFFFFFFFEu).value == 31);
+        SX_CHECK(FlbitI32(0x7FFFFFFFu).value == 1);
+
+        // The hardware-register encoding: the id in the low four bits, the
+        // field's offset above them, the width less one above that, and the
+        // sign-extension bit on top.
+        const HwRegField alloc = DecodeHwRegField(0x7C05u);
+        SX_CHECK(alloc.id == 5u);
+        SX_CHECK(alloc.offset == 0u);
+        SX_CHECK(alloc.size == 32u);
+        SX_CHECK(!alloc.sign_extend);
+        const HwRegField signed_field =
+            DecodeHwRegField(static_cast<uint16_t>(0x8000u | (3u << 10u) | (8u << 4u) | 1u));
+        SX_CHECK(signed_field.id == 1u);
+        SX_CHECK(signed_field.offset == 8u);
+        SX_CHECK(signed_field.size == 4u);
+        SX_CHECK(signed_field.sign_extend);
+        // A field is read out of the register and written back into it, and the
+        // bits around it keep what they had.
+        SX_CHECK(ReadHwRegField(0x12345678u, signed_field) == 0x6u);
+        SX_CHECK(WriteHwRegField(0x12345678u, signed_field, 0xAu) == 0x12345A78u);
+        SX_CHECK(ReadHwRegField(WriteHwRegField(0u, alloc, 0xDEADBEEFu), alloc) == 0xDEADBEEFu);
+        // A sign-extended field sign-extends: 0x8 in a four-bit field is -8.  The
+        // unsigned reading of the same field does not.
+        const HwRegField wide = HwRegField{1u, 0u, 4u, true};
+        SX_CHECK(ReadHwRegField(0x8u, wide) == 0xFFFFFFF8u);
+        SX_CHECK(ReadHwRegField(0x7u, wide) == 0x7u);
+        const HwRegField narrow = HwRegField{1u, 0u, 4u, false};
+        SX_CHECK(ReadHwRegField(0x8u, narrow) == 0x8u);
+
+        // The model's own initial values: the allocation the program declares,
+        // the mode register's reset state and its LDS allocation.
+        SX_CHECK(InitialHwReg(HwReg::kGprAlloc, 32u, 32u, 0u) == (4u | (8u << 6u)));
+        SX_CHECK(InitialHwReg(HwReg::kGprAlloc, 16u, 8u, 0u) == (2u | (2u << 6u)));
+        SX_CHECK(InitialHwReg(HwReg::kMode, 0u, 0u, 0u) == 0x302u);
+        SX_CHECK(InitialHwReg(HwReg::kLdsAlloc, 0u, 0u, 1024u) == (2u | 0x80000000u));
+        SX_CHECK(InitialHwReg(HwReg::kTrapSts, 0u, 0u, 0u) == 0u);
+
+        // The relative index: the operand's own register plus M0's value in the
+        // form's stride, and an answer past the file names nothing.
+        SX_CHECK(RelativeRegIndex(4u, 3u, 1u, 32u) == 7u);
+        SX_CHECK(RelativeRegIndex(4u, 3u, 2u, 32u) == 10u);
+        SX_CHECK(RelativeRegIndex(4u, 60u, 1u, 32u) == 64u);
+        SX_CHECK(RelativeRegIndex(0u, 0u, 1u, 32u) == 0u);
+    }
+
+    // 13. The hardware registers a `s_getreg_b32`/`s_setreg_b32` models: the
+    //     field a program writes is the field it reads back, and a field it
+    //     never wrote keeps the value the model started at.
+    {
+        // Reading the allocation register answers this program's own allocation,
+        // and reading a different field of the same register answers a different
+        // value: a lowering that handed back one constant for every field would
+        // collapse the two modules.
+        std::vector<uint8_t> sgpr_field;
+        PushSopk(sgpr_field, 0x012u, 9u, 0x7C05u);  // s_getreg_b32 s9, hwreg(5, 0, 32)
+        SX_CHECK(DecodedName(sgpr_field) == "s_getreg_b32");
+        PushScalarSink(sgpr_field, 9u, 20u);
+
+        std::vector<uint8_t> vgpr_field;
+        PushSopk(vgpr_field, 0x012u, 9u,
+                 static_cast<uint16_t>(5u | (8u << 4u) | (6u << 10u)));  // hwreg(5, 8, 7)
+        SX_CHECK(DecodedName(vgpr_field) == "s_getreg_b32");
+        PushScalarSink(vgpr_field, 9u, 20u);
+
+        std::vector<uint8_t> sgpr_dxbc;
+        std::vector<uint8_t> vgpr_dxbc;
+        SX_CHECK(LiftAndValidateUnoptimized(sgpr_field, "s_getreg_b32 of the SGPR field",
+                                            sgpr_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(vgpr_field, "s_getreg_b32 of the VGPR field",
+                                            vgpr_dxbc));
+        SX_CHECK(sgpr_dxbc != vgpr_dxbc);
+
+        // A write of the mode register's rounding field is what the read of the
+        // same field answers afterwards, so the pair of a set and a get is a
+        // round trip and not the model's reset state.
+        const uint16_t mode_rounding = static_cast<uint16_t>((0u << 10u) | (0u << 4u) | 1u);
+        std::vector<uint8_t> written;
+        PushSopkImm32(written, 0x015u, 0u, mode_rounding, 0x1u);  // s_setreg_imm32_b32
+        SX_CHECK(DecodedName(written) == "s_setreg_imm32_b32");
+        PushSopk(written, 0x012u, 9u, mode_rounding);  // s_getreg_b32 of the same field
+        PushScalarSink(written, 9u, 20u);
+
+        std::vector<uint8_t> untouched;
+        PushSopk(untouched, 0x012u, 9u, mode_rounding);
+        PushScalarSink(untouched, 9u, 20u);
+
+        std::vector<uint8_t> written_dxbc;
+        std::vector<uint8_t> untouched_dxbc;
+        SX_CHECK(LiftAndValidateUnoptimized(written, "s_setreg_imm32_b32 then s_getreg_b32",
+                                            written_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(untouched, "s_getreg_b32 of an untouched field",
+                                            untouched_dxbc));
+        SX_CHECK(written_dxbc != untouched_dxbc);
+
+        // The register form of the same write carries its value in a register
+        // instead of the word after the instruction.
+        std::vector<uint8_t> from_register;
+        PushSopk(from_register, 0x013u, 6u, mode_rounding);  // s_setreg_b32 hwreg(...), s6
+        SX_CHECK(DecodedName(from_register) == "s_setreg_b32");
+        PushSopk(from_register, 0x012u, 9u, mode_rounding);
+        PushScalarSink(from_register, 9u, 20u);
+        std::vector<uint8_t> from_register_dxbc;
+        SX_CHECK(LiftAndValidateUnoptimized(from_register, "s_setreg_b32 then s_getreg_b32",
+                                            from_register_dxbc));
+        SX_CHECK(from_register_dxbc != untouched_dxbc);
+    }
+
+    // 14. Every form this stage lowers, as a program of its own: it has to lift
+    //     whole (nothing named in the report) and the module has to pass the
+    //     real validator.
+    {
+        struct Form {
+            const char* name;
+            std::vector<uint8_t> code;
+        };
+        std::vector<Form> forms;
+
+        const auto sop1 = [&](const char* name, uint32_t opcode, uint32_t sdst,
+                              uint32_t ssrc0) {
+            std::vector<uint8_t> code;
+            PushSop1(code, opcode, sdst, ssrc0);
+            PushScalarSink(code, sdst, 20u);
+            forms.push_back(Form{name, code});
+        };
+        const auto sopk = [&](const char* name, uint32_t opcode, uint32_t sdst,
+                              uint16_t imm) {
+            std::vector<uint8_t> code;
+            PushSopk(code, opcode, sdst, imm);
+            PushScalarSink(code, sdst, 20u);
+            forms.push_back(Form{name, code});
+        };
+        const auto sopp = [&](const char* name, uint32_t opcode, uint16_t imm = 0u) {
+            std::vector<uint8_t> code;
+            PushSopp(code, opcode, imm);
+            PushVectorSinks(code, 0u, 1u);
+            forms.push_back(Form{name, code});
+        };
+        const auto vop1 = [&](const char* name, uint32_t opcode, uint8_t vdst,
+                              uint32_t src0) {
+            std::vector<uint8_t> code;
+            PushVop1(code, opcode, vdst, src0);
+            PushVectorSinks(code, 0u, 5u);
+            forms.push_back(Form{name, code});
+        };
+
+        // The wave-mode scalars.
+        sop1("s_quadmask_b32", 0x02Cu, 9u, 0u);
+        sop1("s_quadmask_b64", 0x02Du, 10u, 0u);
+        // The relative-index scalars, reading and writing through M0.
+        sop1("s_movrels_b32", 0x02Eu, 9u, 0u);
+        sop1("s_movrels_b64", 0x02Fu, 10u, 0u);
+        sop1("s_movreld_b32", 0x030u, 4u, 0u);
+        sop1("s_movreld_b64", 0x031u, 4u, 0u);
+        sop1("s_movrelsd_2_b32", 0x049u, 4u, 0u);
+        // The bit replication and the signed bit count.
+        sop1("s_bitreplicate_b64_b32", 0x03Bu, 10u, 0u);
+        sop1("s_flbit_i32", 0x017u, 9u, 0u);
+        // The move that asks for the console's float exception detection.
+        sop1("s_mov_fed_b32", 0x035u, 9u, 0u);
+        // The register file.
+        sopk("s_getreg_b32", 0x012u, 9u, 0x7C05u);
+        sopk("s_setreg_b32", 0x013u, 9u, 0x7C05u);
+        sopk("s_version", 0x001u, 0u, 1u);
+        sopk("s_subvector_loop_begin", 0x01Bu, 0u, 0u);
+        sopk("s_subvector_loop_end", 0x01Cu, 0u, 0u);
+        {
+            std::vector<uint8_t> code;
+            PushSopkImm32(code, 0x015u, 0u, 0x7C05u, 0x00000010u);
+            SX_CHECK(DecodedName(code) == "s_setreg_imm32_b32");
+            PushScalarSink(code, 9u, 20u);
+            forms.push_back(Form{"s_setreg_imm32_b32", code});
+        }
+        // The scalar program control that is left once the structuring has the
+        // branches.
+        sopp("s_barrier", 0x00Au);
+        sopp("s_wakeup", 0x003u);
+        sopp("s_icache_inv", 0x013u);
+        sopp("s_sendmsg", 0x010u, 0x0004u);
+        sopp("s_round_mode", 0x024u, 0u);
+        sopp("s_denorm_mode", 0x025u, 0u);
+        sopp("s_sethalt", 0x00Du, 0u);
+        sopp("s_setkill", 0x00Bu, 0u);
+        sopp("s_sendmsghalt", 0x011u, 0x0004u);
+        sopp("s_trap", 0x012u, 0u);
+        // The vector relative moves.
+        vop1("v_movrels_b32", 0x043u, 4u, 0u);
+        vop1("v_movreld_b32", 0x042u, 4u, 0u);
+        vop1("v_movrelsd_b32", 0x044u, 4u, 0u);
+        vop1("v_movrelsd_2_b32", 0x048u, 4u, 0u);
+        vop1("v_swaprel_b32", 0x068u, 4u, 0u);
+
+        SX_CHECK(forms.size() == 31u);
+        for (const Form& form : forms) {
+            // A helper that encoded a form this test does not mean fails with
+            // the name it did get, before the lift is asked about it.
+            if (DecodedName(form.code) != form.name) {
+                std::cerr << "[test_rdna2_alu_parity] expected " << form.name
+                          << ", decoded " << DecodedName(form.code) << "\n";
+                return 1;
+            }
+            const NativeProgram program = MakeCompute(form.code);
+            std::vector<uint8_t> dxbc;
+            LiftReport report{};
+            LiftOptions options{};
+            options.optimize = false;
+            const blackwall::Status st =
+                blackwall::rdna2::LiftRdna2ToDxil(program, dxbc, options, &report);
+            if (!st.ok()) {
+                std::cerr << "[test_rdna2_alu_parity] " << form.name
+                          << " did not lift: " << st.message << "\n";
+                return 1;
+            }
+            if (!report.unsupported_opcodes.empty()) {
+                std::cerr << "[test_rdna2_alu_parity] " << form.name
+                          << " is still reported unsupported\n";
+                return 1;
+            }
+            if (!Validates(dxbc, form.name)) return 1;
+        }
+    }
+
+    // 15. The forms a wrong lowering would collapse, required to differ, and the
+    //     shapes the lowering refuses.
+    {
+        // The quad mask of a source is not its set-bit count.
+        std::vector<uint8_t> quadmask;
+        PushSop1(quadmask, 0x02Cu, 9u, 0u);
+        PushScalarSink(quadmask, 9u, 20u);
+        std::vector<uint8_t> bcnt;
+        PushSop1(bcnt, 0x00Fu, 9u, 0u);  // s_bcnt1_i32_b32
+        SX_CHECK(DecodedName(bcnt) == "s_bcnt1_i32_b32");
+        PushScalarSink(bcnt, 9u, 20u);
+        std::vector<uint8_t> quadmask_dxbc;
+        std::vector<uint8_t> bcnt_dxbc;
+        SX_CHECK(LiftAndValidateUnoptimized(quadmask, "s_quadmask_b32", quadmask_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(bcnt, "s_bcnt1_i32_b32", bcnt_dxbc));
+        SX_CHECK(quadmask_dxbc != bcnt_dxbc);
+
+        // A relative move reads through the register its operand names, so the
+        // same move from a different base register is a different program.
+        std::vector<uint8_t> from_zero;
+        PushSop1(from_zero, 0x02Eu, 9u, 0u);  // s_movrels_b32 s9, s0
+        PushScalarSink(from_zero, 9u, 20u);
+        std::vector<uint8_t> from_four;
+        PushSop1(from_four, 0x02Eu, 9u, 4u);  // s_movrels_b32 s9, s4
+        PushScalarSink(from_four, 9u, 20u);
+        std::vector<uint8_t> from_zero_dxbc;
+        std::vector<uint8_t> from_four_dxbc;
+        SX_CHECK(LiftAndValidateUnoptimized(from_zero, "s_movrels_b32 from s0",
+                                            from_zero_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(from_four, "s_movrels_b32 from s4",
+                                            from_four_dxbc));
+        SX_CHECK(from_zero_dxbc != from_four_dxbc);
+
+        // The bit replication is not the move of the same register.
+        std::vector<uint8_t> replicate;
+        PushSop1(replicate, 0x03Bu, 10u, 0u);
+        PushScalarSink(replicate, 10u, 20u);
+        std::vector<uint8_t> move;
+        PushSop1(move, 0x003u, 10u, 0u);  // s_mov_b32 s10, s0
+        SX_CHECK(DecodedName(move) == "s_mov_b32");
+        PushScalarSink(move, 10u, 20u);
+        std::vector<uint8_t> replicate_dxbc;
+        std::vector<uint8_t> move_dxbc;
+        SX_CHECK(LiftAndValidateUnoptimized(replicate, "s_bitreplicate_b64_b32",
+                                            replicate_dxbc));
+        SX_CHECK(LiftAndValidateUnoptimized(move, "s_mov_b32", move_dxbc));
+        SX_CHECK(replicate_dxbc != move_dxbc);
+
+        // `s_mov_fed_b32` is the move it says it is: the detection it asks for
+        // has no DXIL form, and nothing else about it changes.
+        std::vector<uint8_t> fed;
+        PushSop1(fed, 0x035u, 10u, 0u);
+        PushScalarSink(fed, 10u, 20u);
+        std::vector<uint8_t> fed_dxbc;
+        SX_CHECK(LiftAndValidateUnoptimized(fed, "s_mov_fed_b32", fed_dxbc));
+        SX_CHECK(fed_dxbc == move_dxbc);
+
+        // A relative move whose base register the program's own allocation does
+        // not hold is refused with that reason instead of reading a register the
+        // program does not own.  `MakeCompute` declares 32 SGPRs.
+        std::vector<uint8_t> past_the_file;
+        PushSop1(past_the_file, 0x02Eu, 9u, 40u);  // s_movrels_b32 s9, s40
+        PushScalarSink(past_the_file, 9u, 20u);
+        const NativeProgram refused = MakeCompute(past_the_file);
+        std::vector<uint8_t> refused_dxbc;
+        const blackwall::Status refused_status =
+            blackwall::rdna2::LiftRdna2ToDxil(refused, refused_dxbc, LiftOptions{});
+        SX_CHECK(!refused_status.ok());
+        SX_CHECK(refused_status.code == StatusCode::UnsupportedFormat);
+    }
+
     std::cout << "[PASS] test_rdna2_alu_parity (the remaining ALU forms, the shared-memory "
-                 "read-modify-writes and the unsupported-opcode report, dxil.dll validated)\n";
+                 "read-modify-writes, the unsupported-opcode report, and stage F39's "
+                 "wave-mode, relative-index and register-file forms, dxil.dll validated)\n";
     return 0;
 }

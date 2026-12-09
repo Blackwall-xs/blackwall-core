@@ -808,7 +808,8 @@ Status LiftResourceBindings(const NativeProgram& program, ResourceBindings& out)
         program.code.size(),
         program.wave64,
         program.vgprs,
-        ir);
+        ir,
+        program.sgprs);
     if (!st.ok()) {
         out = ResourceBindings{};
         return st;
@@ -981,7 +982,8 @@ Status LiftRdna2ToDxil(
         program.code.size(),
         program.wave64,
         program.vgprs,
-        ir);
+        ir,
+        program.sgprs);
     if (!st.ok()) return st;
 
     // The structuring comes before any lowering: it names the order the blocks
@@ -5095,6 +5097,144 @@ Status LiftRdna2ToDxil(
         return false;
     };
 
+    // --- Stage F39: wave mode, relative indexing and the hardware registers --
+
+    // `s_quadmask_b32`: one bit per quad, set when any of the four bits the quad
+    // holds is set.  `QuadMask32` in `rdna2_isa.cpp` is the same rule over a
+    // plain integer, so the two have to be changed together.
+    auto quadmask32 = [&](dxil::V word) -> dxil::V {
+        dxil::V out = mod.I32(0);
+        for (uint32_t quad = 0; quad < 8u; ++quad) {
+            const dxil::V four = mod.EmitBin(
+                cur, dxil::Bin::And,
+                mod.EmitBin(cur, dxil::Bin::LShr, word, mod.I32(4u * quad)),
+                mod.I32(0xFu));
+            const dxil::V set = mod.EmitCmp(cur, dxil::pred::kNe, four, mod.I32(0u));
+            out = mod.EmitBin(cur, dxil::Bin::Or, out,
+                              mod.EmitSelect(cur, set, mod.I32(1u << quad), mod.I32(0u)));
+        }
+        return out;
+    };
+
+    // `s_bitreplicate_b64_b32` over one half: sixteen bits of the source, each
+    // one written as the pair of bits the form repeats it into.
+    auto replicate16 = [&](dxil::V half) -> dxil::V {
+        dxil::V out = mod.I32(0u);
+        for (uint32_t bit = 0; bit < 16u; ++bit) {
+            const dxil::V one = mod.EmitCmp(
+                cur, dxil::pred::kNe,
+                mod.EmitBin(cur, dxil::Bin::And,
+                            mod.EmitBin(cur, dxil::Bin::LShr, half, mod.I32(bit)),
+                            mod.I32(1u)),
+                mod.I32(0u));
+            out = mod.EmitBin(cur, dxil::Bin::Or, out,
+                              mod.EmitSelect(cur, one, mod.I32(3u << (2u * bit)), mod.I32(0u)));
+        }
+        return out;
+    };
+
+    // The hardware registers a `s_getreg_b32`/`s_setreg_b32` reads and writes.
+    // The model is a value per register id, and the block that value was written
+    // in: `InitialHwReg` in `rdna2_isa.cpp` is where each one starts, and a
+    // register the program has not written in the block that reads it answers
+    // that starting value.  A value a write left in another block is not one this
+    // block is dominated by - DXIL refuses a module that reads it - so the pair
+    // of a `s_setreg_b32` and the `s_getreg_b32` of the same field in one block
+    // is the shape this models exactly, and the mem2reg shape a later stage can
+    // widen is not needed to lower these forms at all.
+    std::array<dxil::V, 16> hwreg_value{};
+    std::array<size_t, 16> hwreg_written_in{};
+    const auto initial_hwreg = [&](uint32_t id) -> dxil::V {
+        return mod.I32(InitialHwReg(static_cast<HwReg>(id & 0xFu), program.sgprs,
+                                    program.vgprs, program.lds_bytes));
+    };
+    for (uint32_t id = 0; id < 16u; ++id) {
+        hwreg_value[id] = initial_hwreg(id);
+        hwreg_written_in[id] = SIZE_MAX;
+    }
+    auto hwreg_read = [&](uint32_t id, size_t in_block) -> dxil::V {
+        const uint32_t slot = id & 0xFu;
+        if (hwreg_written_in[slot] != in_block) return initial_hwreg(slot);
+        return hwreg_value[slot];
+    };
+    auto hwreg_write = [&](uint32_t id, size_t in_block, dxil::V value) {
+        const uint32_t slot = id & 0xFu;
+        hwreg_value[slot] = value;
+        hwreg_written_in[slot] = in_block;
+    };
+    // The field the encoding names, shifted down and sign-extended when it asks
+    // for it: `ReadHwRegField`'s rule over DXIL values.
+    auto hwreg_field_read = [&](dxil::V reg, const HwRegField& field) -> dxil::V {
+        if (field.offset >= 32u) return mod.I32(0u);
+        const uint32_t width = std::min<uint32_t>(field.size, 32u - field.offset);
+        if (width == 0u) return mod.I32(0u);
+        const uint32_t mask = (width == 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u);
+        dxil::V value = mod.EmitBin(cur, dxil::Bin::And,
+                                    mod.EmitBin(cur, dxil::Bin::LShr, reg, mod.I32(field.offset)),
+                                    mod.I32(mask));
+        if (field.sign_extend && width < 32u) value = sext_bits(value, width);
+        return value;
+    };
+    // The same field written into the register, the bits around it kept.
+    auto hwreg_field_write = [&](dxil::V reg, const HwRegField& field,
+                                 dxil::V value) -> dxil::V {
+        if (field.offset >= 32u) return reg;
+        const uint32_t width = std::min<uint32_t>(field.size, 32u - field.offset);
+        if (width == 0u) return reg;
+        const uint32_t bits = (width == 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u);
+        const uint32_t mask = bits << field.offset;
+        const dxil::V placed = mod.EmitBin(
+            cur, dxil::Bin::And,
+            mod.EmitBin(cur, dxil::Bin::Shl, value, mod.I32(field.offset)), mod.I32(mask));
+        return mod.EmitBin(cur, dxil::Bin::Or,
+                           mod.EmitBin(cur, dxil::Bin::And, reg, mod.I32(~mask)), placed);
+    };
+
+    // The index a relative move carries out of M0, scaled by the form's stride,
+    // and the value register `base + index` holds.  The IR records the whole
+    // range from the operand's own register to the end of the file as reads of
+    // the instruction, because M0 is only known at run time, so the answer is a
+    // chain of selects over those values; an index that names nothing in the
+    // file (a move past its last register) answers zero.
+    auto rel_index_of = [&](const IrInst& inst, uint32_t stride) -> dxil::V {
+        dxil::V m0 = mod.I32(0u);
+        for (const auto& [r, sv] : inst.reads) {
+            if (r.kind == Reg::Kind::S && r.index == kRegM0) m0 = get_val(sv, i32_t);
+        }
+        if (stride == 1u) return m0;
+        return mod.EmitBin(cur, dxil::Bin::Mul, m0, mod.I32(stride));
+    };
+    auto rel_read = [&](const IrInst& inst, Reg::Kind kind, uint32_t base, uint32_t stride,
+                        uint32_t extra) -> dxil::V {
+        const dxil::V index = rel_index_of(inst, stride);
+        dxil::V sel = mod.I32(0u);
+        for (const auto& [r, sv] : inst.reads) {
+            if (r.kind != kind || r.index < base + extra) continue;
+            const dxil::V hit = mod.EmitCmp(cur, dxil::pred::kEq, index,
+                                            mod.I32(r.index - base - extra));
+            sel = mod.EmitSelect(cur, hit, get_val(sv, i32_t), sel);
+        }
+        return sel;
+    };
+    // The same walk for a relative destination: every register of the range the
+    // instruction does not reach keeps the value it already held.
+    auto rel_write = [&](const IrInst& inst, Reg::Kind kind, uint32_t base, uint32_t stride,
+                         uint32_t extra, dxil::V value) {
+        const dxil::V index = rel_index_of(inst, stride);
+        std::map<uint8_t, dxil::V> before;
+        for (const auto& [r, sv] : inst.reads) {
+            if (r.kind == kind) before[r.index] = get_val(sv, i32_t);
+        }
+        for (const auto& [r, sv] : inst.writes) {
+            if (r.kind != kind || r.index < base + extra) continue;
+            const dxil::V hit = mod.EmitCmp(cur, dxil::pred::kEq, index,
+                                            mod.I32(r.index - base - extra));
+            const auto old = before.find(r.index);
+            const dxil::V held = (old == before.end()) ? mod.I32(0u) : old->second;
+            val_map[sv] = mod.EmitSelect(cur, hit, value, held);
+        }
+    };
+
     // Every block once, in the structuring's order: a block follows the blocks
     // that dominate it, so each one is lowered after the values its
     // predecessors leave behind.
@@ -5191,6 +5331,113 @@ Status LiftRdna2ToDxil(
                         mod.Terminate(halt, dxil::Term::Ret());
                         cur = keep;
                     }
+                } else if ((name == "s_quadmask_b32" || name == "s_quadmask_b64") &&
+                           !sop->src.empty()) {
+                    // The quad mask of the wave: one bit per four lanes, set when
+                    // any of the four is set.  `QuadMask32` is the same rule over
+                    // a plain integer (stage F39).
+                    if (name == "s_quadmask_b32") {
+                        assign_first_write(inst, quadmask32(read_op(cur, inst, sop->src[0])));
+                    } else {
+                        const dxil::V lo = quadmask32(read_sop_half(inst, sop->src[0], 0));
+                        const dxil::V hi = quadmask32(read_sop_half(inst, sop->src[0], 1));
+                        write_sop_pair(inst, lo, hi);
+                    }
+                } else if ((name == "s_movrels_b32" || name == "s_movrels_b64" ||
+                            name == "s_movreld_b32" || name == "s_movreld_b64" ||
+                            name == "s_movrelsd_2_b32") &&
+                           sop->dst.has_value() && !sop->src.empty()) {
+                    // The relative moves: the register the operand names plus the
+                    // index in M0, in the stride the form's own name states - the
+                    // `_b64` and `_2` forms' index counts register pairs, so it is
+                    // scaled by two.  A `movrels` reads through it, a `movreld`
+                    // writes through it, and the `movrelsd` form does both (stage
+                    // F39).
+                    const bool reads = name.rfind("s_movrels", 0) == 0 ||
+                                       name == "s_movrelsd_2_b32";
+                    const bool writes = name.rfind("s_movreld", 0) == 0 ||
+                                        name == "s_movrelsd_2_b32";
+                    const bool pair = name == "s_movrels_b64" || name == "s_movreld_b64";
+                    const uint32_t stride = pair || name == "s_movrelsd_2_b32" ? 2u : 1u;
+                    const uint32_t src_base = static_cast<uint32_t>(sop->src[0].code);
+                    const uint32_t dst_base = static_cast<uint32_t>(sop->dst->code);
+                    dxil::V moved = reads ? rel_read(inst, Reg::Kind::S, src_base, stride, 0u)
+                                          : read_op(cur, inst, sop->src[0]);
+                    if (writes) {
+                        if (pair) {
+                            // A pair written through the index: the second dword
+                            // lands in the register above the one it names.
+                            const dxil::V hi = reads
+                                                   ? rel_read(inst, Reg::Kind::S, src_base,
+                                                              stride, 1u)
+                                                   : read_sop_half(inst, sop->src[0], 1);
+                            const dxil::V lo = moved;
+                            rel_write(inst, Reg::Kind::S, dst_base, stride, 0u, lo);
+                            rel_write(inst, Reg::Kind::S, dst_base, stride, 1u, hi);
+                        } else {
+                            rel_write(inst, Reg::Kind::S, dst_base, stride, 0u, moved);
+                        }
+                    } else if (pair) {
+                        const dxil::V lo = moved;
+                        const dxil::V hi = rel_read(inst, Reg::Kind::S, src_base, stride, 1u);
+                        write_sop_pair(inst, lo, hi);
+                    } else {
+                        assign_first_write(inst, moved);
+                    }
+                } else if (name == "s_bitreplicate_b64_b32" && !sop->src.empty()) {
+                    // Every one of the source's 32 bits repeated into a pair of
+                    // bits, which is what the wave's lane masks are built out of
+                    // (stage F39).
+                    const dxil::V src = read_op(cur, inst, sop->src[0]);
+                    const dxil::V lo = replicate16(
+                        mod.EmitBin(cur, dxil::Bin::And, src, mod.I32(0xFFFFu)));
+                    const dxil::V hi = replicate16(
+                        mod.EmitBin(cur, dxil::Bin::LShr, src, mod.I32(16u)));
+                    write_sop_pair(inst, lo, hi);
+                } else if (name == "s_mov_fed_b32" && sop->dst.has_value()) {
+                    // A move that asks the hardware to raise its float exception
+                    // detection wires.  The move itself is the whole semantic a
+                    // DXIL module can carry: the detection is a debug facility of
+                    // the console's own registers (stage F39).
+                    assign_first_write(inst,
+                                       sop->src.empty() ? mod.I32(0u)
+                                                        : read_op(cur, inst, sop->src[0]));
+                } else if (name == "s_flbit_i32" && !sop->src.empty()) {
+                    // The leading bits that hold the sign bit's value, which the
+                    // signed form of the bit scan answers, with SCC saying whether
+                    // the source's sign bit is set (stage F39).
+                    const dxil::V src = read_op(cur, inst, sop->src[0]);
+                    const dxil::V res = mod.EmitCall(cur, ensure_unary_bits(),
+                                                     {mod.I32(34u), src});
+                    assign_first_write(inst, res);
+                    assign_scc_write(inst, mod.EmitCmp(cur, dxil::pred::kSlt, src, mod.I32(0u)));
+                } else if (name == "s_getreg_b32" && sop->dst.has_value() &&
+                           sop->imm.has_value()) {
+                    // The hardware register's field, shifted down and
+                    // sign-extended when the encoding asks for it.  The model
+                    // holds the allocation the program was launched with and the
+                    // mode its float operations run in; the rest start at zero
+                    // (stage F39).
+                    const HwRegField field = DecodeHwRegField(*sop->imm);
+                    assign_first_write(inst,
+                                       hwreg_field_read(hwreg_read(field.id, b), field));
+                } else if ((name == "s_setreg_b32" || name == "s_setreg_imm32_b32") &&
+                           !sop->src.empty() && sop->imm.has_value()) {
+                    // The same field written back.  What the write does to the
+                    // modelled value is exact; a mode change that would alter the
+                    // rounding of the float operations after it is not carried
+                    // into the DXIL those operations are lowered to (stage F39).
+                    const HwRegField field = DecodeHwRegField(*sop->imm);
+                    hwreg_write(field.id, b,
+                                hwreg_field_write(hwreg_read(field.id, b), field,
+                                                  read_op(cur, inst, sop->src[0])));
+                } else if (name == "s_version" || name == "s_subvector_loop_begin" ||
+                           name == "s_subvector_loop_end") {
+                    // Forms with no state: `s_version` carries the assembler's
+                    // version as its immediate and writes nothing, and the two
+                    // subvector loop markers tell the console's scheduler where a
+                    // loop over subvectors is, which the structuring of the block
+                    // graph already states (stage F39).
                 } else if (name == "s_cmovk_i32" && sop->dst.has_value() &&
                            sop->imm.has_value()) {
                     // The sign-extended 16-bit immediate when SCC is set, and
@@ -5725,8 +5972,6 @@ Status LiftRdna2ToDxil(
                             cur, dxil::pred::kNe, res,
                             mod.I32(scan.op == 32u ? UINT32_MAX : 0u)));
                     }
-                } else if (name == "s_barrier") {
-                    mod.EmitCall(cur, ensure_barrier(), {mod.I32(80u), mod.I32(0x0B00u)});
                 } else if (name == "s_addc_u32" || name == "s_subb_u32") {
                     // `src0 + src1 + SCC` / `src0 - src1 - SCC`, the carry out
                     // in SCC (Batch 1F).
@@ -7019,6 +7264,63 @@ Status LiftRdna2ToDxil(
                 }
                 if (name == "v_mov_b32" && !valu->src.empty()) {
                     assign_first_write(inst, read_op(cur, inst, valu->src[0]));
+                } else if ((name == "v_movrels_b32" || name == "v_movreld_b32" ||
+                            name == "v_movrelsd_b32" || name == "v_movrelsd_2_b32" ||
+                            name == "v_swaprel_b32") &&
+                           valu->dst.has_value() && !valu->src.empty()) {
+                    // The vector sibling of the relative scalar moves: the VGPR
+                    // the operand names plus the index in M0, and the `sd` forms
+                    // read through it and write through it.  `_2` counts its
+                    // index in register pairs, and `v_swaprel_b32` trades the two
+                    // registers the index reaches (stage F39).
+                    const uint32_t stride = name == "v_movrelsd_2_b32" ? 2u : 1u;
+                    const bool reads = name == "v_movrels_b32" || name == "v_movrelsd_b32" ||
+                                       name == "v_movrelsd_2_b32" || name == "v_swaprel_b32";
+                    const bool writes = name == "v_movreld_b32" || name == "v_movrelsd_b32" ||
+                                        name == "v_movrelsd_2_b32" || name == "v_swaprel_b32";
+                    const uint32_t src_base = static_cast<uint32_t>(valu->src[0].code);
+                    const uint32_t dst_base = static_cast<uint32_t>(valu->dst->code);
+                    const dxil::V moved = reads
+                                              ? rel_read(inst, Reg::Kind::V, src_base, stride, 0u)
+                                              : read_op(cur, inst, valu->src[0]);
+                    if (name == "v_swaprel_b32") {
+                        // Both registers trade their values, so every write of the
+                        // instruction is decided against both indexes at once: an
+                        // overlap between the two ranges would otherwise have the
+                        // second walk overwrite the first.
+                        const dxil::V index = rel_index_of(inst, stride);
+                        const dxil::V other = rel_read(inst, Reg::Kind::V, dst_base, stride, 0u);
+                        std::map<uint8_t, dxil::V> held;
+                        for (const auto& [r, sv] : inst.reads) {
+                            if (r.kind == Reg::Kind::V) held[r.index] = get_val(sv, i32_t);
+                        }
+                        for (const auto& [r, sv] : inst.writes) {
+                            if (r.kind != Reg::Kind::V) continue;
+                            const auto old = held.find(r.index);
+                            const dxil::V was =
+                                (old == held.end()) ? mod.I32(0u) : old->second;
+                            dxil::V value = was;
+                            if (r.index >= src_base) {
+                                value = mod.EmitSelect(
+                                    cur,
+                                    mod.EmitCmp(cur, dxil::pred::kEq, index,
+                                                mod.I32(r.index - src_base)),
+                                    other, value);
+                            }
+                            if (r.index >= dst_base) {
+                                value = mod.EmitSelect(
+                                    cur,
+                                    mod.EmitCmp(cur, dxil::pred::kEq, index,
+                                                mod.I32(r.index - dst_base)),
+                                    moved, value);
+                            }
+                            val_map[sv] = value;
+                        }
+                    } else if (writes) {
+                        rel_write(inst, Reg::Kind::V, dst_base, stride, 0u, moved);
+                    } else {
+                        assign_first_write(inst, moved);
+                    }
                 } else if ((name == "v_permlane16_b32" || name == "v_permlanex16_b32") &&
                            valu->src.size() >= 3 && valu->dst.has_value()) {
                     // The two selector sources as one 64-bit selector: a 4-bit
@@ -7931,6 +8233,68 @@ Status LiftRdna2ToDxil(
                     for (const auto& [r, sv] : inst.writes) {
                         val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
                     }
+                }
+            } else if (const auto* sopp = std::get_if<SoppFields>(&inst.fields)) {
+                // The scalar program-control forms that are left once the
+                // structuring has taken the branches and the program's own end:
+                // the ones with a state of their own, and the ones a runner
+                // answers rather than the hardware (stage F39).  A form this
+                // chain does not name is named in the report below, so a
+                // program-control instruction never disappears silently.
+                if (name == "s_barrier") {
+                    // The group barrier every lane of the group waits at.  It
+                    // orders every UAV write made before it and holds the group's
+                    // waves at the barrier, which is DXIL's thread-group and
+                    // UAV-global pair (0x1 | 0x4).  The group-shared flag cannot be
+                    // named beside the UAV one - the validator takes the wider of
+                    // the two - so the write is the UAV global alone (stage F39).
+                    mod.EmitCall(cur, ensure_barrier(), {mod.I32(80u), mod.I32(0x5u)});
+                } else if (name == "s_wakeup" || name == "s_icache_inv" ||
+                           name == "s_version" || name == "s_subvector_loop_begin" ||
+                           name == "s_subvector_loop_end") {
+                    // No state and no effect on the values the program holds:
+                    // waking the waves that are asleep and invalidating an
+                    // instruction cache a lifted module does not have.
+                } else if (name == "s_sendmsg" || name == "s_sendmsghalt") {
+                    // A message to the console's debug interface, which is where
+                    // the console writes its own assertions and performance
+                    // counters.  A lifted module has no such interface, so the
+                    // write is answered by nothing rather than by a broken
+                    // module; the halt variant still halts the wave it was
+                    // issued on, which is the wave end below.
+                    if (name == "s_sendmsghalt") {
+                        mod.Terminate(cur, dxil::Term::Ret());
+                        block_ended = true;
+                    }
+                } else if (name == "s_sethalt" || name == "s_setkill" ||
+                           name == "s_trap") {
+                    // The three ways a program ends a wave before its own end:
+                    // halting it, killing it, and trapping it.  DXIL's thread
+                    // end is the only exit a module has, so a form that closes
+                    // its block ends this thread there and the rest of the block
+                    // is not emitted.  One that sits in the middle of a block
+                    // leaves the block whole: ending it would leave the phis of
+                    // the blocks that follow it with an entry for an edge that no
+                    // longer branches, which the validator refuses (stage F39).
+                    if (&inst == &block.insts.back()) {
+                        mod.Terminate(cur, dxil::Term::Ret());
+                        block_ended = true;
+                    }
+                } else if (name == "s_round_mode" || name == "s_denorm_mode") {
+                    // Writes to the mode register's rounding and denormal fields.
+                    // The value is recorded in the model so a `s_getreg_b32` of
+                    // the same field reads back what the program wrote, but the
+                    // float operations after it keep the rounding the DXIL module
+                    // was compiled with (stage F39).
+                    const uint32_t id = static_cast<uint32_t>(HwReg::kMode);
+                    const HwRegField field = name == "s_round_mode"
+                                                 ? HwRegField{id, 0u, 4u, false}
+                                                 : HwRegField{id, 4u, 4u, false};
+                    const uint32_t value = sopp->imm;
+                    hwreg_write(id, b, hwreg_field_write(hwreg_read(id, b), field,
+                                                         mod.I32(value)));
+                } else {
+                    record_unsupported(name);
                 }
             } else if (const auto* exp = std::get_if<ExpFields>(&inst.fields)) {
                 // Pixel discard: the export to the null target with the valid
