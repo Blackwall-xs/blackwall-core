@@ -85,6 +85,17 @@
 > counts quoted per stage are the figure recorded at that stage; the
 > batch-by-batch list in [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) is the live
 > tracker.
+>
+> **F37** (multi-level XVD hash-tree verification and the dynamic/mutable
+> XVD block-mapping table on `n/f37-xvd-hashtree-and-mutable-blocks`, issue
+> `#167`) added the `test_xvd_container` target, taking the baseline from
+> `90/90` to `91/91`. It closes the last two items of the DirectStorage & XVD
+> storage surface - a SHA-256 Merkle tree over the stored blocks checked block
+> by block against the header's root hash, and the mutable logical-to-physical
+> block table that `ReadUserData` / `ReadUserDataStreamed` remap through - and
+> it leaves every phase percentage unchanged, because that surface was already
+> scored in Phase A rather than being shader, descriptor or coherence coverage.
+> Retail XVD trees and key acquisition remain out of scope per ADR 0003.
 
 This file is the **single source of truth** for driving Blackwall from its current foundation (`100.0%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`-`#26`) following the protocol below.
 
