@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="787" viewBox="0 0 900 787" role="img" aria-label="Status: 69.0%">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="787" viewBox="0 0 900 787" role="img" aria-label="Status: 69.5%">
   <style>
     text { font-family: 'Mona Sans', -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }
     .h2 { font-size: 26px; font-weight: 600; fill: #e6edf3; }
@@ -17,7 +17,7 @@
   <rect width="900" height="787" fill="#0d1117"/>
 
   <!-- 1. Heading -->
-  <text class="h2" x="36" y="56">Status: 69.0%</text>
+  <text class="h2" x="36" y="56">Status: 69.5%</text>
   <line x1="36" y1="66" x2="864" y2="66" stroke="#3d444d" stroke-width="1"/>
 
   <!-- 2. Badge row -->
@@ -26,14 +26,14 @@
     <rect x="36" y="82" width="72" height="20" fill="#555555"/>
     <rect x="108" y="82" width="59" height="20" fill="#a371f7"/>
     <text class="badge-txt" x="72.0" y="96" text-anchor="middle">functions</text>
-    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">457/662</text>
+    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">461/663</text>
   </g>
   <clipPath id="bclip1"><rect x="173" y="82" width="92" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip1)">
     <rect x="173" y="82" width="59" height="20" fill="#555555"/>
     <rect x="232" y="82" width="33" height="20" fill="#007ec6"/>
     <text class="badge-txt" x="202.5" y="96" text-anchor="middle">exports</text>
-    <text class="badge-txt" x="248.5" y="96" text-anchor="middle">533</text>
+    <text class="badge-txt" x="248.5" y="96" text-anchor="middle">534</text>
   </g>
   <clipPath id="bclip2"><rect x="271" y="82" width="143" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip2)">
@@ -119,27 +119,27 @@
   <rect x="187.5" y="223.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
   <rect x="187.5" y="236.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
   <text class="g-label" x="206.5" y="148">XSys</text>
-  <rect x="206.5" y="158.0" width="11" height="11" rx="3" fill="#3c1e70"/>
-  <rect x="206.5" y="171.0" width="11" height="11" rx="3" fill="#3c1e70"/>
-  <rect x="206.5" y="184.0" width="11" height="11" rx="3" fill="#3c1e70"/>
-  <rect x="206.5" y="197.0" width="11" height="11" rx="3" fill="#3c1e70"/>
-  <rect x="206.5" y="210.0" width="11" height="11" rx="3" fill="#3c1e70"/>
-  <rect x="207.0" y="223.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="207.0" y="236.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="220.0" y="158.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="220.0" y="171.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="220.0" y="184.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="220.0" y="197.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="220.0" y="210.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="220.0" y="223.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="220.0" y="236.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="233.0" y="158.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="233.0" y="171.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="233.0" y="184.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="233.0" y="197.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="233.0" y="210.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="233.0" y="223.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
-  <rect x="233.0" y="236.5" width="10" height="10" rx="3" fill="#151b23" stroke="rgba(240,246,252,0.08)" stroke-width="1"/>
+  <rect x="206.5" y="158.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="206.5" y="171.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="206.5" y="184.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="206.5" y="197.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="206.5" y="210.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="206.5" y="223.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="206.5" y="236.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="219.5" y="158.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="219.5" y="171.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="219.5" y="184.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="219.5" y="197.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="219.5" y="210.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="219.5" y="223.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="219.5" y="236.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="232.5" y="158.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="232.5" y="171.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="232.5" y="184.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="232.5" y="197.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="232.5" y="210.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="232.5" y="223.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
+  <rect x="232.5" y="236.0" width="11" height="11" rx="3" fill="#d2a8ff"/>
   <text class="g-label" x="251.5" y="148">XMem</text>
   <rect x="251.5" y="158.0" width="11" height="11" rx="3" fill="#3c1e70"/>
   <rect x="251.5" y="171.0" width="11" height="11" rx="3" fill="#3c1e70"/>
@@ -466,47 +466,47 @@
   <text class="r-pct" x="860.0" y="388" text-anchor="end">100%</text>
   <line x1="470.0" y1="399" x2="860.0" y2="399" stroke="#21262d" stroke-width="1"/>
   <rect x="40.0" y="408.0" width="11" height="11" rx="2" fill="#d2a8ff"/>
-  <text class="r-name" x="61.0" y="418">XVC/XVD Content Decryption</text>
-  <text class="r-count" x="382.0" y="418" text-anchor="end">4 of 4</text>
+  <text class="r-name" x="61.0" y="418">XSystem, XPackage &amp; WinRT</text>
+  <text class="r-count" x="382.0" y="418" text-anchor="end">5 of 5</text>
   <text class="r-pct" x="430.0" y="418" text-anchor="end">100%</text>
   <line x1="40.0" y1="429" x2="430.0" y2="429" stroke="#21262d" stroke-width="1"/>
   <rect x="470.0" y="408.0" width="11" height="11" rx="2" fill="#d2a8ff"/>
-  <text class="r-name" x="491.0" y="418">Networking (HTTP / XCurl)</text>
-  <text class="r-count" x="812.0" y="418" text-anchor="end">2 of 2</text>
+  <text class="r-name" x="491.0" y="418">XVC/XVD Content Decryption</text>
+  <text class="r-count" x="812.0" y="418" text-anchor="end">4 of 4</text>
   <text class="r-pct" x="860.0" y="418" text-anchor="end">100%</text>
   <line x1="470.0" y1="429" x2="860.0" y2="429" stroke="#21262d" stroke-width="1"/>
-  <rect x="40.0" y="438.0" width="11" height="11" rx="2" fill="#a371f7"/>
-  <text class="r-name" x="61.0" y="448">DXR / XboxBvhBuilder</text>
-  <text class="r-count" x="382.0" y="448" text-anchor="end">2 of 3</text>
-  <text class="r-pct" x="430.0" y="448" text-anchor="end">67%</text>
+  <rect x="40.0" y="438.0" width="11" height="11" rx="2" fill="#d2a8ff"/>
+  <text class="r-name" x="61.0" y="448">Networking (HTTP / XCurl)</text>
+  <text class="r-count" x="382.0" y="448" text-anchor="end">2 of 2</text>
+  <text class="r-pct" x="430.0" y="448" text-anchor="end">100%</text>
   <line x1="40.0" y1="459" x2="430.0" y2="459" stroke="#21262d" stroke-width="1"/>
   <rect x="470.0" y="438.0" width="11" height="11" rx="2" fill="#a371f7"/>
-  <text class="r-name" x="491.0" y="448">RDNA2 XS2 → DXIL Shader Lifter</text>
-  <text class="r-count" x="812.0" y="448" text-anchor="end">296 of 473</text>
-  <text class="r-pct" x="860.0" y="448" text-anchor="end">63%</text>
+  <text class="r-name" x="491.0" y="448">DXR / XboxBvhBuilder</text>
+  <text class="r-count" x="812.0" y="448" text-anchor="end">2 of 3</text>
+  <text class="r-pct" x="860.0" y="448" text-anchor="end">67%</text>
   <line x1="470.0" y1="459" x2="860.0" y2="459" stroke="#21262d" stroke-width="1"/>
   <rect x="40.0" y="468.0" width="11" height="11" rx="2" fill="#a371f7"/>
-  <text class="r-name" x="61.0" y="478">DirectStorage &amp; XVD</text>
-  <text class="r-count" x="382.0" y="478" text-anchor="end">3 of 5</text>
-  <text class="r-pct" x="430.0" y="478" text-anchor="end">60%</text>
+  <text class="r-name" x="61.0" y="478">RDNA2 XS2 → DXIL Shader Lifter</text>
+  <text class="r-count" x="382.0" y="478" text-anchor="end">296 of 473</text>
+  <text class="r-pct" x="430.0" y="478" text-anchor="end">63%</text>
   <line x1="40.0" y1="489" x2="430.0" y2="489" stroke="#21262d" stroke-width="1"/>
-  <rect x="470.0" y="468.0" width="11" height="11" rx="2" fill="#3c1e70"/>
-  <text class="r-name" x="491.0" y="478">Middleware (Bink2 / FSR)</text>
-  <text class="r-count" x="812.0" y="478" text-anchor="end">1 of 3</text>
-  <text class="r-pct" x="860.0" y="478" text-anchor="end">33%</text>
+  <rect x="470.0" y="468.0" width="11" height="11" rx="2" fill="#a371f7"/>
+  <text class="r-name" x="491.0" y="478">DirectStorage &amp; XVD</text>
+  <text class="r-count" x="812.0" y="478" text-anchor="end">3 of 5</text>
+  <text class="r-pct" x="860.0" y="478" text-anchor="end">60%</text>
   <line x1="470.0" y1="489" x2="860.0" y2="489" stroke="#21262d" stroke-width="1"/>
   <rect x="40.0" y="498.0" width="11" height="11" rx="2" fill="#3c1e70"/>
-  <text class="r-name" x="61.0" y="508">PresentX / Display</text>
-  <text class="r-count" x="382.0" y="508" text-anchor="end">1 of 4</text>
-  <text class="r-pct" x="430.0" y="508" text-anchor="end">25%</text>
+  <text class="r-name" x="61.0" y="508">Middleware (Bink2 / FSR)</text>
+  <text class="r-count" x="382.0" y="508" text-anchor="end">1 of 3</text>
+  <text class="r-pct" x="430.0" y="508" text-anchor="end">33%</text>
   <line x1="40.0" y1="519" x2="430.0" y2="519" stroke="#21262d" stroke-width="1"/>
   <rect x="470.0" y="498.0" width="11" height="11" rx="2" fill="#3c1e70"/>
-  <text class="r-name" x="491.0" y="508">XMem, Physical Pages &amp; Coherence</text>
+  <text class="r-name" x="491.0" y="508">PresentX / Display</text>
   <text class="r-count" x="812.0" y="508" text-anchor="end">1 of 4</text>
   <text class="r-pct" x="860.0" y="508" text-anchor="end">25%</text>
   <line x1="470.0" y1="519" x2="860.0" y2="519" stroke="#21262d" stroke-width="1"/>
   <rect x="40.0" y="528.0" width="11" height="11" rx="2" fill="#3c1e70"/>
-  <text class="r-name" x="61.0" y="538">XSystem, XPackage &amp; WinRT</text>
+  <text class="r-name" x="61.0" y="538">XMem, Physical Pages &amp; Coherence</text>
   <text class="r-count" x="382.0" y="538" text-anchor="end">1 of 4</text>
   <text class="r-pct" x="430.0" y="538" text-anchor="end">25%</text>
   <line x1="40.0" y1="549" x2="430.0" y2="549" stroke="#21262d" stroke-width="1"/>

@@ -49,4 +49,8 @@ bool FactoryClassId(uint32_t index, std::string* class_id);
 XGameResult GetOfflineClassInfo(const XWinRTIInspectable* instance,
                                XWinRTOfflineClassInfo* info);
 
+// The class-specific typed projection id of `class_id`, derived from the id
+// alone (see the declaration in the public header for the derivation).
+XGameResult TypedInterfaceIid(const std::string& class_id, XWinRTGuid* iid);
+
 }  // namespace blackwall::xwinrt
