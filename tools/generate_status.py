@@ -705,8 +705,9 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=d3d12_impl,
             target=d3d12_target,
             notes=(
-                f"{d3d_cnt} exports; DXIL/DXBC parser + COM PSO -> TranslateXboxShaderToPc (#139) landed; "
-                "missing: DescriptorMirror/ID3D12Device15 (#144), stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), "
+                f"{d3d_cnt} exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139) and the "
+                "COM descriptor heap mirror with byte-offset buffer SRVs (#144) landed; "
+                "missing: stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), "
                 "PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147), 64KB_S/D/R_X swizzles (#148)"
             ),
         ),

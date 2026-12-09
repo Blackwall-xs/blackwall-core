@@ -538,6 +538,54 @@ Status TranslateConsoleBufferView(
     return Status::Ok();
 }
 
+Status PlanConsoleBufferSrv(
+    const ConsoleDescriptor& in,
+    uint32_t element_stride,
+    uint32_t first_element,
+    uint64_t resource_offset,
+    bool byte_offset_views_supported,
+    HostBufferSrvPlan& out) {
+    out = HostBufferSrvPlan{};
+    // The element arithmetic is the one a buffer view already has: the stride is
+    // the host's, the address is the descriptor's and the element count is the
+    // size the console named divided by the element it uses. A descriptor the
+    // host cannot take at all is refused here rather than at the heap.
+    HostBufferView element{};
+    const Status translated = TranslateConsoleBufferView(in, element_stride, element);
+    if (!translated.ok()) {
+        return translated;
+    }
+    const uint64_t element_bytes = element_stride == 0 ? kTypedElementBytes : element_stride;
+    out.structure_stride = element.structure_stride;
+    // A descriptor that names a resource offset the element does not divide is
+    // placed at the element that starts before it, which is what the element
+    // form can state; the byte-offset form keeps the descriptor's own start.
+    const uint64_t aligned_offset = resource_offset - (resource_offset % element_bytes);
+    out.byte_offset = static_cast<uint64_t>(first_element) * element_bytes + aligned_offset;
+    out.byte_size = static_cast<uint64_t>(element.num_elements) * element_bytes;
+    out.first_element = first_element + static_cast<uint32_t>(aligned_offset / element_bytes);
+    out.num_elements = static_cast<uint32_t>(out.byte_size / element_bytes);
+    // An adapter that creates byte-offset views is given the range in bytes,
+    // which is exact whatever the stride is and however far into the buffer the
+    // view starts.
+    if (byte_offset_views_supported) {
+        out.byte_offset_views = true;
+        return Status::Ok();
+    }
+    // The element form holds a 32-bit element index and, therefore, a view of at
+    // most 4 GiB. A range past that has no element form: it is replaced by a
+    // null SRV rather than handed to a driver that removes the device for it.
+    if (out.byte_offset + out.byte_size > kMaxElementBufferViewBytes ||
+        out.byte_offset > static_cast<uint64_t>(0xFFFFFFFFu) * element_bytes) {
+        out.sanitized = true;
+        out.byte_offset = 0;
+        out.byte_size = 0;
+        out.first_element = 0;
+        out.num_elements = 0;
+    }
+    return Status::Ok();
+}
+
 Status TranslateConsoleConstantBufferView(
     const ConsoleDescriptor& in,
     uint64_t resource_size,

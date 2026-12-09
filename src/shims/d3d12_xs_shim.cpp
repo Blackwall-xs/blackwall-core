@@ -26,6 +26,7 @@
 
 #include "blackwall/gpu/async_submit.h"
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/dirty_diff.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/coherence.h"
@@ -543,6 +544,10 @@ struct D3D12XsDeviceState {
     uint64_t next_root_sig_handle = 0x21000001ull;
     uint64_t next_heap_handle = 0x22000001ull;
     uint64_t next_pso_handle = 0x23000001ull;
+    // F27: whether this device creates byte-offset buffer views, asked once and
+    // remembered, because it decides how every console buffer SRV is written.
+    // -1 is "not asked yet".
+    std::atomic<int32_t> byte_offset_views{-1};
     std::unordered_map<uint64_t, std::unique_ptr<RootSignatureEntry>> root_signatures;
     std::unordered_map<uint64_t, std::unique_ptr<DescriptorHeapEntry>> descriptor_heaps;
     std::unordered_map<uint64_t, std::unique_ptr<PipelineStateEntry>> psos;
@@ -1119,6 +1124,19 @@ bool HeapNeedsMirror(const D3D12XBOX_DESCRIPTOR_HEAP_DESC& desc) {
            desc.Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER;
 }
 
+#if defined(_WIN32)
+// F27: whether a heap the COM device slot is asked for is one the mirror serves.
+// It is the handle path's rule - armed, shader-visible views or samplers, and
+// more slots than the host pool has - over the description the COM slot takes,
+// so the two paths pool exactly the same heaps.
+bool MirrorComDescriptorHeap(bool armed, const D3D12_DESCRIPTOR_HEAP_DESC& desc) {
+    if (!armed) return false;
+    if (desc.NumDescriptors <= ShimHostDescriptorLimit()) return false;
+    return desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+           desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+}
+#endif
+
 // The bytes a graphics pipeline state asks the driver for: the stages it names.
 // A stage that is not set carries no bytecode, so the sum is over the stages the
 // description actually has.
@@ -1163,6 +1181,117 @@ constexpr ProxyGuid kIidIDXGIAdapter1 = {
     0x29038F61u, 0x3839u, 0x4626u, {0x91, 0xFD, 0x08, 0x68, 0x79, 0x01, 0x1A, 0x05}};
 constexpr ProxyGuid kIidIDXGIDevice1 = {
     0x77DB970Fu, 0x6276u, 0x48BAu, {0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39, 0x2C}};
+
+// ---------------------------------------------------------------------------
+// F27: the Agility SDK's byte-offset buffer views
+// ---------------------------------------------------------------------------
+//
+// A host buffer SRV is stated in elements, and its `FirstElement` and
+// `NumElements` are 32-bit, so a console view whose byte range runs past 4 GiB
+// has no element form at all. Asking the host for one anyway is not a failed
+// call: the driver removes the device, far from the descriptor the title wrote.
+// The Agility SDK answers this with a view dimension that states the range in
+// bytes and a method that reports a refusal instead of removing the device:
+//
+//   * `D3D12_FEATURE_D3D12_OPTIONS22` (asked for by value, so a runtime whose
+//     `D3D12_FEATURE` stops before it answers `E_INVALIDARG`) states
+//     `CreateByteOffsetViewsSupported`, the driver's answer;
+//   * `ID3D12Device15::TryCreateShaderResourceView` writes the view. That
+//     interface is `ID3D12Device14`'s own 82 slots plus its two
+//     trim-notification callbacks, so the method is vtable slot 84; the
+//     interface is asked for by its IID and released again, so nothing here
+//     keeps a device alive.
+constexpr GUID kGuidID3D12Device15 = {
+    0x76CFF76Fu, 0x1E9Bu, 0x4450u, {0x8C, 0xDC, 0x34, 0xF1, 0xAF, 0x78, 0x8E, 0x5B}};
+constexpr uintptr_t kDevice15TryCreateShaderResourceViewSlot = 84;
+
+// `D3D12_BUFFER_SRV_BYTE_OFFSET`, the union member a view of the byte-offset
+// dimension carries: two 64-bit fields, then the stride and the flags. It is the
+// same 24 bytes as the element form it overlays, so the host's own description
+// takes it as it stands.
+struct BufferSrvByteOffset {
+    uint64_t offset;
+    uint64_t size;
+    uint32_t structure_byte_stride;
+    uint32_t flags;
+};
+static_assert(sizeof(BufferSrvByteOffset) == sizeof(D3D12_BUFFER_SRV),
+              "a byte-offset buffer SRV overlays the element one");
+constexpr uint32_t kSrvDimensionBufferByteOffset = 12;
+
+// Whether the device creates byte-offset buffer views, asked once per device and
+// remembered on it: the answer is a property of the adapter and the runtime, not
+// of a call. -1 is "not asked yet".
+bool DeviceCreatesByteOffsetViews(std::atomic<int32_t>& cached, ID3D12Device* device) {
+    const int32_t known = cached.load(std::memory_order_acquire);
+    if (known >= 0) return known != 0;
+    blackwall::D3D12CoreCapabilities caps{};
+    const bool supported =
+        device != nullptr && blackwall::ProbeD3D12Device(device, caps).ok() &&
+        caps.create_byte_offset_views_supported;
+    cached.store(supported ? 1 : 0, std::memory_order_release);
+    return supported;
+}
+
+#if defined(_WIN32)
+// Writes `plan` as a byte-offset buffer SRV through the device's own
+// `ID3D12Device15`. False when the interface is not there or the driver refused
+// the view, which is the caller's cue to fall back to the element form.
+bool TryCreateByteOffsetBufferSrv(ID3D12Device* device, ID3D12Resource* resource,
+                                  const blackwall::gpu::HostBufferSrvPlan& plan,
+                                  uint32_t format, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    if (device == nullptr) return false;
+    // The interface is named by its IID alone: a build of this tree against an
+    // SDK that declares ID3D12Device15 still hands the same 84th slot, and one
+    // that does not declare it would not compile against the name.
+    void* device15 = nullptr;
+    if (FAILED(device->QueryInterface(kGuidID3D12Device15, &device15)) ||
+        device15 == nullptr) {
+        return false;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+    desc.Format = static_cast<DXGI_FORMAT>(format);
+    desc.ViewDimension = static_cast<D3D12_SRV_DIMENSION>(kSrvDimensionBufferByteOffset);
+    desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    BufferSrvByteOffset range{plan.byte_offset, plan.byte_size, plan.structure_stride, 0u};
+    std::memcpy(&desc.Buffer, &range, sizeof(range));
+    void** vtable = *reinterpret_cast<void***>(device15);
+    using TryCreateSrvFn = HRESULT(STDMETHODCALLTYPE*)(void*, ID3D12Resource*,
+                                                       const D3D12_SHADER_RESOURCE_VIEW_DESC*,
+                                                       D3D12_CPU_DESCRIPTOR_HANDLE);
+    const auto* slot = vtable != nullptr ? vtable[kDevice15TryCreateShaderResourceViewSlot]
+                                         : nullptr;
+    HRESULT hr = E_NOINTERFACE;
+    if (slot != nullptr) {
+        hr = reinterpret_cast<TryCreateSrvFn>(slot)(device15, resource, &desc, handle);
+    }
+    static_cast<IUnknown*>(device15)->Release();
+    return SUCCEEDED(hr);
+}
+
+// The sanitized view a range with no host form becomes: a null buffer SRV, which
+// a shader reads as zeros. It is written instead of a view the driver would
+// remove the device for, so the frame that names it costs one wrong read rather
+// than the device.
+void WriteNullBufferSrv(ID3D12Device* device, uint32_t format, uint32_t structure_stride,
+                        D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    if (device == nullptr) return;
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+    desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    if (structure_stride != 0) {
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.Buffer.StructureByteStride = structure_stride;
+    } else {
+        desc.Format = static_cast<DXGI_FORMAT>(format) == DXGI_FORMAT_R32_TYPELESS
+                          ? DXGI_FORMAT_R32_UINT
+                          : static_cast<DXGI_FORMAT>(format);
+    }
+    desc.Buffer.FirstElement = 0;
+    desc.Buffer.NumElements = 0;
+    device->CreateShaderResourceView(nullptr, &desc, handle);
+}
+#endif  // _WIN32
 
 // A title gets its output from IDXGIAdapter::EnumOutputs only to hand it to
 // SetFrameIntervalX, so the output is an identity with a reference count.
@@ -1316,14 +1445,159 @@ std::array<ComVtableFn, 24> BuildAdapterProxyVtable() {
 
 const auto kXboxDXGIAdapterProxyVtbl = BuildAdapterProxyVtable();
 
+// The marker a heap proxy carries, so the inspection export below can tell one
+// of the shim's heaps from a pointer it was not handed.
+constexpr uint32_t kDescHeapProxyMagic = 0x48454150u;  // 'HEAP'
+
 struct XboxD3D12DescriptorHeapProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
+    uint32_t magic = kDescHeapProxyMagic;
+    // The console device the heap was made on, so `GetDevice` answers with the
+    // proxy the title made it through rather than with a host device its own
+    // slots do not understand.
+    void* owner_device = nullptr;
 #if defined(_WIN32)
     ID3D12DescriptorHeap* pc_heap = nullptr;
     D3D12_DESCRIPTOR_HEAP_DESC orig_desc{};
+    // The host's own stride between two descriptors, read when the heap was
+    // made: a console heap carries no descriptor size.
+    uint32_t increment = 0;
+    // How many descriptors the host heap has. It is `orig_desc.NumDescriptors`
+    // unless the heap is mirrored, in which case it is the pool's size.
+    uint32_t host_descriptors = 0;
+    // The host heap's own CPU start, which is where a descriptor is actually
+    // written, and the base a title is handed. The two are the same for a heap
+    // the host made whole; a mirrored heap is handed a base of its own, because
+    // its console slots run past the end of the host heap and a handle the title
+    // computed there has to name a console slot, not host memory.
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu_start{};
+    D3D12_CPU_DESCRIPTOR_HANDLE virtual_start{};
+    // F27: the mirror a console heap larger than the host's view limit is served
+    // through. It is null on a heap the host made whole, which is every heap of a
+    // run that did not arm the mirror.
+    std::unique_ptr<blackwall::gpu::DescriptorMirror> mirror;
+    // The host device behind the heap, so a recycled slot can be cleared with a
+    // null view before it is written again.
+    ID3D12Device* native_device = nullptr;
 #endif
 };
+
+#if defined(_WIN32)
+// F27: the mirrored COM heaps of this run, which is what turns a descriptor
+// handle a title computed from a heap's own CPU start into the host slot the
+// mirror placed it at. Only a mirrored heap is in here, so a run that never
+// crosses the host's limit never looks at the list; the mirror itself takes no
+// lock at all on a slot that is already resident, and one of its 64 shard locks
+// only when a slot has to be placed.
+std::mutex g_mirrored_heaps_mutex;
+std::vector<XboxD3D12DescriptorHeapProxy*> g_mirrored_heaps;
+// How many mirrored heaps the run has. The write path reads it before it takes
+// the registry's lock, so a title with no pooled heap pays one atomic load per
+// descriptor rather than a lock.
+std::atomic<uint32_t> g_mirrored_heap_count{0};
+
+// The next base a mirrored heap hands out. A descriptor handle is an opaque
+// SIZE_T a title only does arithmetic on, so a mirrored heap's base lives in an
+// address range no adapter's descriptors occupy and its slots are the console's
+// own indices. Each heap reserves room for every slot it has, so two heaps never
+// overlap.
+std::atomic<uint64_t> g_next_virtual_descriptor_base{0x40000000ull};
+
+D3D12_CPU_DESCRIPTOR_HANDLE AllocateVirtualDescriptorBase(uint32_t console_slots,
+                                                          uint32_t increment) {
+    const uint64_t span =
+        (static_cast<uint64_t>(console_slots) + 1u) * (increment == 0 ? 32u : increment);
+    D3D12_CPU_DESCRIPTOR_HANDLE base{};
+    base.ptr = static_cast<SIZE_T>(
+        g_next_virtual_descriptor_base.fetch_add(span, std::memory_order_relaxed));
+    return base;
+}
+
+void RegisterMirroredHeap(XboxD3D12DescriptorHeapProxy* heap) {
+    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
+    g_mirrored_heaps.push_back(heap);
+    g_mirrored_heap_count.fetch_add(1, std::memory_order_release);
+}
+
+void UnregisterMirroredHeap(XboxD3D12DescriptorHeapProxy* heap) {
+    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
+    for (auto it = g_mirrored_heaps.begin(); it != g_mirrored_heaps.end(); ++it) {
+        if (*it == heap) {
+            g_mirrored_heaps.erase(it);
+            g_mirrored_heap_count.fetch_sub(1, std::memory_order_release);
+            return;
+        }
+    }
+}
+
+// The mirrored heap a CPU descriptor handle names, and how far into the console
+// heap the handle is. A handle outside every mirrored heap is not one of theirs
+// and the caller leaves it alone.
+bool FindMirroredHeapForHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle,
+                               XboxD3D12DescriptorHeapProxy*& out_heap,
+                               uint32_t& out_console_slot) {
+    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_mirrored_heaps) {
+        if (heap == nullptr || heap->mirror == nullptr || heap->increment == 0) continue;
+        const uint64_t start = heap->virtual_start.ptr;
+        const uint64_t end =
+            start + static_cast<uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
+        if (handle.ptr < start || handle.ptr >= end) continue;
+        const uint64_t index = (handle.ptr - start) / heap->increment;
+        if (index >= heap->orig_desc.NumDescriptors) continue;
+        out_heap = heap;
+        out_console_slot = static_cast<uint32_t>(index);
+        return true;
+    }
+    return false;
+}
+
+// The host slots a mirrored heap recycled, cleared before anything new is
+// written into them: a recycled descriptor must not keep a view of a resource
+// that may already be gone. The slot about to be written is skipped, because the
+// write that follows replaces it whole.
+void ClearRecycledHeapSlots(XboxD3D12DescriptorHeapProxy& heap, uint32_t except_slot) {
+    if (!heap.mirror || !heap.pc_heap || !heap.native_device) return;
+    const std::vector<uint32_t> clears = heap.mirror->TakeClears();
+    for (uint32_t host_slot : clears) {
+        if (host_slot == except_slot) continue;
+        D3D12_CPU_DESCRIPTOR_HANDLE target = heap.cpu_start;
+        target.ptr += static_cast<SIZE_T>(host_slot) * heap.increment;
+        if (heap.orig_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+            D3D12_SAMPLER_DESC d{};
+            d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+            d.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            d.MaxLOD = 0.0f;
+            heap.native_device->CreateSampler(&d, target);
+        } else {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
+            heap.native_device->CreateConstantBufferView(&d, target);
+        }
+    }
+}
+
+// F27: the host slot a console descriptor handle must be written at. False when
+// the pool had no unpinned slot to give, which is the only case the write is
+// refused in: a mirrored heap never writes over a window a binding still names.
+bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
+    if (g_mirrored_heap_count.load(std::memory_order_acquire) == 0) return true;
+    XboxD3D12DescriptorHeapProxy* heap = nullptr;
+    uint32_t console_slot = 0;
+    if (!FindMirroredHeapForHandle(handle, heap, console_slot)) return true;
+    const auto target = heap->mirror->BeginWrite(console_slot);
+    if (target.host_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+        return false;
+    }
+    handle.ptr = heap->cpu_start.ptr +
+                 static_cast<SIZE_T>(target.host_slot) * heap->increment;
+    ClearRecycledHeapSlots(*heap, target.host_slot);
+    return true;
+}
+#endif  // _WIN32
 
 intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
@@ -1344,11 +1618,47 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyRelease(void* self, uintptr_t, uint
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
 #if defined(_WIN32)
+        // The heap leaves the mirrored list before its mirror goes with it, so no
+        // descriptor write can find a mirror that is about to stop existing.
+        UnregisterMirroredHeap(obj);
         if (obj->pc_heap) obj->pc_heap->Release();
 #endif
         delete obj;
     }
     return static_cast<intptr_t>(rem);
+}
+
+// F27: `ID3D12DeviceChild::GetDevice`, which the console heap proxy did not
+// answer at all. The console's heap hands back the device it was made on - the
+// title's own proxy - so a title that asks the heap for its device and calls a
+// device slot on the answer reaches a proxy, not a host device whose descriptors
+// its handle arithmetic does not describe.
+intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetDevice(void* self, uintptr_t /*riid*/, uintptr_t ppv,
+                                                      uintptr_t) {
+    auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppv);
+    if (!out) return static_cast<intptr_t>(0x80004003u);
+    if (!obj->owner_device) return static_cast<intptr_t>(0x80004005u);  // E_FAIL
+    // The reference the caller is handed is the proxy's own, so it is counted the
+    // way every other slot of the proxy counts one.
+    auto** device_vtable = *reinterpret_cast<void***>(obj->owner_device);
+    using AddRefFn = intptr_t(BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
+    reinterpret_cast<AddRefFn>(device_vtable[1])(obj->owner_device, 0, 0, 0);
+    *out = obj->owner_device;
+    return 0;
+}
+
+// F27: `ID3D12DescriptorHeap::GetDesc`, which was another slot that answered
+// E_NOTIMPL. The description a heap answers is the console's own - the count the
+// title asked for - and never the host heap's, which is smaller when the heap is
+// mirrored. A title that reads its own heap back therefore sees the heap it
+// made, which is what its slot arithmetic is written against.
+intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetDesc(void* self, uintptr_t pDesc, uintptr_t,
+                                                     uintptr_t) {
+    auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
+    if (!pDesc) return static_cast<intptr_t>(E_INVALIDARG);
+    *reinterpret_cast<D3D12_DESCRIPTOR_HEAP_DESC*>(pDesc) = obj->orig_desc;
+    return 0;
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
@@ -1365,6 +1675,10 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetCPUStart(void* self, uintptr_t, 
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
     if (obj && obj->pc_heap) {
+        // A mirrored heap is handed its own base: the title's slot arithmetic
+        // names console slots, and the write path turns each one into the host
+        // slot the mirror placed it at.
+        if (obj->mirror) return static_cast<intptr_t>(obj->virtual_start.ptr);
         const D3D12_CPU_DESCRIPTOR_HANDLE h = obj->pc_heap->GetCPUDescriptorHandleForHeapStart();
         return static_cast<intptr_t>(h.ptr);
     }
@@ -1410,6 +1724,8 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDescHeapProxyVtable(std
 std::array<ComVtableFn, 16> BuildDescHeapProxyVtable() {
     auto vtbl = MakeDescHeapProxyVtable(std::make_index_sequence<13>{});
     vtbl[6] = &DescHeapProxySetName;      // +0x30
+    vtbl[7] = &DescHeapProxyGetDevice;    // +0x38 (ID3D12DeviceChild)
+    vtbl[8] = &DescHeapProxyGetDesc;      // +0x40 (ID3D12DescriptorHeap)
     vtbl[9] = &DescHeapProxyGetCPUStart;  // +0x48 (verified in ConceptDestruction.exe: returns SIZE_T in RAX)
     vtbl[10] = &DescHeapProxyGetGPUStart; // +0x50
     return vtbl;
@@ -7003,6 +7319,11 @@ struct XboxD3D12DeviceProxy {
     // that was not opened from one, which then asks no library at all.
     uint64_t owner_device_handle = 0;
 
+    // F27: whether this device creates byte-offset buffer views, asked once and
+    // remembered, because it decides how every buffer SRV is written. -1 is "not
+    // asked yet".
+    std::atomic<int32_t> byte_offset_views{-1};
+
     // F22: the device's own lifter cache. A COM pipeline state whose console
     // bytecode carries an RDNA2 program is lifted through it, so a program a
     // title names in two states - or a state it asks for twice - is lifted once
@@ -7305,12 +7626,26 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
         pc_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
         pc_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     }
+    // F27: a console heap larger than the host's view limit is made at the limit
+    // and served through a DescriptorMirror, so the host is never asked for a heap
+    // it cannot make and the console's own slot count stays what the title asked.
+    // It is the mirror stage F9 already gave the handle-based heaps, with the same
+    // striped locking: a write of a resident slot takes no lock, a first write
+    // takes one of the mirror's 64 shard locks, and two threads writing different
+    // shards never wait for each other.
+    const bool mirrored = MirrorComDescriptorHeap(DescriptorMirrorArmed(), *guest_desc);
+    const uint32_t host_descriptors =
+        mirrored ? ShimHostDescriptorLimit() : guest_desc->NumDescriptors;
+    D3D12_DESCRIPTOR_HEAP_DESC host_desc = pc_desc;
+    host_desc.NumDescriptors = host_descriptors;
     ID3D12DescriptorHeap* pc_heap = nullptr;
-    const HRESULT hr = obj->pc_device->CreateDescriptorHeap(&pc_desc, IID_PPV_ARGS(&pc_heap));
+    const HRESULT hr = obj->pc_device->CreateDescriptorHeap(&host_desc, IID_PPV_ARGS(&pc_heap));
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateDescriptorHeap(type="
                   << static_cast<uint32_t>(guest_desc->Type)
                   << ", num=" << guest_desc->NumDescriptors
+                  << ", host_num=" << host_descriptors
+                  << ", mirrored=" << (mirrored ? 1 : 0)
                   << ", flags=0x" << std::hex << static_cast<uint32_t>(guest_desc->Flags)
                   << ") -> 0x" << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
@@ -7319,11 +7654,28 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     proxy->lpVtbl = kXboxD3D12DescriptorHeapProxyVtbl.data();
     proxy->pc_heap = pc_heap;
     proxy->orig_desc = *guest_desc;
+    proxy->owner_device = self;
+    proxy->native_device = obj->pc_device;
+    proxy->increment = obj->pc_device->GetDescriptorHandleIncrementSize(host_desc.Type);
+    proxy->host_descriptors = host_descriptors;
+    proxy->cpu_start = pc_heap->GetCPUDescriptorHandleForHeapStart();
+    proxy->virtual_start = proxy->cpu_start;
+    if (mirrored) {
+        proxy->virtual_start =
+            AllocateVirtualDescriptorBase(guest_desc->NumDescriptors, proxy->increment);
+        // The pool is the host heap the mirror was made over; the console keeps
+        // every slot it asked for and the mirror decides where each one lives.
+        proxy->mirror = std::make_unique<blackwall::gpu::DescriptorMirror>(
+            guest_desc->NumDescriptors, host_descriptors);
+        RegisterMirroredHeap(proxy);
+    }
     *out = proxy;
     return 0;  // S_OK
 #else
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
+
+
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyGetDescriptorHandleIncrementSize(
@@ -7985,7 +8337,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateConstantBufferView(
                       << ", dst=0x" << std::hex << destDesc << std::dec << ")\n";
         }
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
-        obj->pc_device->CreateConstantBufferView(d, h);
+        // F27: a handle into a mirrored heap names a console slot, and the write
+        // goes to the host slot the mirror gave it.
+        if (TranslateMirroredDescriptorHandle(h)) {
+            obj->pc_device->CreateConstantBufferView(d, h);
+        }
     }
 #endif
     return 0;
@@ -8017,6 +8373,26 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
                       << ", dst=0x" << std::hex << destDesc << std::dec << ")\n";
         }
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
+        if (!TranslateMirroredDescriptorHandle(h)) {
+            return 0;  // the pool had no slot to give; the write is refused
+        }
+        // F27: a guest buffer view whose byte range runs past 4 GiB has no element
+        // form, so on a device that does not create byte-offset views it is
+        // written as a null SRV rather than as a view the driver removes the
+        // device for. The guest wrote the numbers itself, so the range is taken
+        // from its own description.
+        if (d != nullptr && d->ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
+            !DeviceCreatesByteOffsetViews(obj->byte_offset_views, obj->pc_device)) {
+            const uint32_t stride = d->Buffer.StructureByteStride;
+            const uint64_t element_bytes = stride == 0 ? 4u : stride;
+            const uint64_t byte_offset =
+                static_cast<uint64_t>(d->Buffer.FirstElement) * element_bytes;
+            const uint64_t byte_size = static_cast<uint64_t>(d->Buffer.NumElements) * element_bytes;
+            if (byte_offset + byte_size > blackwall::gpu::kMaxElementBufferViewBytes) {
+                WriteNullBufferSrv(obj->pc_device, static_cast<uint32_t>(d->Format), stride, h);
+                return 0;
+            }
+        }
         obj->pc_device->CreateShaderResourceView(pc_res, d, h);
     }
 #endif
@@ -8031,6 +8407,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
         ID3D12Resource* pc_res = pResource ? reinterpret_cast<XboxD3D12ResourceProxy*>(pResource)->pc_res : nullptr;
         ID3D12Resource* pc_cnt = pCounter ? reinterpret_cast<XboxD3D12ResourceProxy*>(pCounter)->pc_res : nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
+        if (!TranslateMirroredDescriptorHandle(h)) {
+            return 0;
+        }
         obj->pc_device->CreateUnorderedAccessView(
             pc_res, pc_cnt, reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(pDesc), h);
     }
@@ -8088,6 +8467,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSampler(
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj && obj->pc_device && pDesc) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
+        if (!TranslateMirroredDescriptorHandle(h)) {
+            return 0;
+        }
         obj->pc_device->CreateSampler(reinterpret_cast<const D3D12_SAMPLER_DESC*>(pDesc), h);
     }
 #endif
@@ -11689,6 +12071,44 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
 #endif
 }
 
+int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
+    void* guest_heap,
+    D3D12XBOX_DESCRIPTOR_MIRROR_STATS* out_stats) {
+    if (!guest_heap || !out_stats) {
+        return -1;
+    }
+    *out_stats = D3D12XBOX_DESCRIPTOR_MIRROR_STATS{};
+    // The pointer is only read as the shim's own heap proxy once its marker says
+    // that is what it is.
+    const auto* candidate = static_cast<const XboxD3D12DescriptorHeapProxy*>(guest_heap);
+    if (candidate->magic != kDescHeapProxyMagic) {
+        return -1;
+    }
+#if defined(_WIN32)
+    auto* heap = const_cast<XboxD3D12DescriptorHeapProxy*>(
+        static_cast<const XboxD3D12DescriptorHeapProxy*>(guest_heap));
+    out_stats->ConsoleSlots = heap->orig_desc.NumDescriptors;
+    out_stats->HostSlots = heap->host_descriptors;
+    if (!heap->mirror) {
+        return 0;
+    }
+    out_stats->Mirrored = 1;
+    const blackwall::gpu::DescriptorMirrorStats counters = heap->mirror->Stats();
+    out_stats->Writes = counters.writes;
+    out_stats->Marks = counters.marks;
+    out_stats->Evictions = counters.evictions;
+    out_stats->PoolExhaustions = counters.pool_exhaustions;
+    out_stats->Clears = counters.clears;
+    out_stats->WindowsPinned = counters.windows_pinned;
+    out_stats->WindowsRefused = counters.windows_refused;
+    out_stats->PeakHostSlots = counters.peak_host_slots;
+    out_stats->HostSlotsInUse = counters.host_slots_in_use;
+    return 0;
+#else
+    return -3;
+#endif
+}
+
 int32_t D3D12XboxCreateDescriptorHeap(
     uint64_t device_handle,
     const D3D12XBOX_DESCRIPTOR_HEAP_DESC* desc,
@@ -12023,18 +12443,45 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
             break;
         }
         case blackwall::gpu::ConsoleDescriptorKind::kShaderResource: {
-            const uint32_t element_bytes =
-                plan.buffer.structure_stride != 0u ? plan.buffer.structure_stride : 4u;
-            const uint64_t shift = resource != nullptr ? resource_offset / element_bytes : 0u;
+            // F27: the range in bytes, which is what decides whether the host has
+            // a form for this view at all. `PlanConsoleBufferSrv` answers the
+            // byte-offset dimension on an adapter that creates one, the element
+            // form on an adapter that does not, and a sanitized null SRV for a
+            // range with no host form - the >4 GiB view whose element form would
+            // remove the device.
+            const DXGI_FORMAT format = IsRawBufferDimension(inputs.view_dimension)
+                                           ? DXGI_FORMAT_R32_TYPELESS
+                                           : static_cast<DXGI_FORMAT>(inputs.dxgi_format);
+            const bool byte_offset_views =
+                DeviceCreatesByteOffsetViews(dev.byte_offset_views, native_dev);
+            blackwall::gpu::HostBufferSrvPlan srv{};
+            if (!blackwall::gpu::PlanConsoleBufferSrv(
+                     decoded, inputs.element_stride, plan.buffer.first_element,
+                     resource != nullptr ? resource_offset : 0u, byte_offset_views, srv)
+                     .ok()) {
+                return -1;
+            }
+            if (srv.sanitized) {
+                // The frame reads zeros where the range is, rather than the run
+                // losing the device to a view no adapter form can state.
+                WriteNullBufferSrv(native_dev, static_cast<uint32_t>(format),
+                                   srv.structure_stride, handle);
+                break;
+            }
+            if (srv.byte_offset_views &&
+                TryCreateByteOffsetBufferSrv(native_dev, view_resource, srv,
+                                             static_cast<uint32_t>(format), handle)) {
+                break;
+            }
+            // The element form, which is also the fallback for a device whose
+            // `ID3D12Device15` refused the byte-offset view.
             D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-            d.Format = IsRawBufferDimension(inputs.view_dimension)
-                           ? DXGI_FORMAT_R32_TYPELESS
-                           : static_cast<DXGI_FORMAT>(inputs.dxgi_format);
+            d.Format = format;
             d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            d.Buffer.FirstElement = plan.buffer.first_element + static_cast<uint32_t>(shift);
-            d.Buffer.NumElements = plan.buffer.num_elements;
-            d.Buffer.StructureByteStride = plan.buffer.structure_stride;
+            d.Buffer.FirstElement = srv.first_element;
+            d.Buffer.NumElements = srv.num_elements;
+            d.Buffer.StructureByteStride = srv.structure_stride;
             native_dev->CreateShaderResourceView(view_resource, &d, handle);
             break;
         }
