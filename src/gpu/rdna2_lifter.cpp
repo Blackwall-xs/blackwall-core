@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1095,6 +1096,8 @@ Status LiftRdna2ToDxil(
     dxil::V as_payload_ptr{};
     const dxil::Ty barrier_ty = mod.FuncTy(void_t, {i32_t, i32_t});
     const dxil::Ty wave_lane_idx_ty = mod.FuncTy(i32_t, {i32_t});
+    // dx.op.discard(i1): ends this lane's pixel shader invocation (stage F25).
+    const dxil::Ty discard_ty = mod.FuncTy(void_t, {i32_t, i1_t});
     const dxil::Ty wave_read_first_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
     const dxil::Ty wave_read_at_ty = mod.FuncTy(i32_t, {i32_t, i32_t, i32_t});
     // dx.op.waveActiveBallot(i1) -> the wave's active lanes as four dwords,
@@ -1188,6 +1191,7 @@ Status LiftRdna2ToDxil(
     bool use_store_primitive_out = false;
     bool use_barrier = false;
     bool use_wave_lane_idx = false;
+    bool use_discard = false;
     bool use_wave_read_first = false;
     bool use_wave_read_at = false;
     bool use_wave_ballot = false;
@@ -1245,6 +1249,7 @@ Status LiftRdna2ToDxil(
     dxil::V store_patch_constant_fn{};
     dxil::V barrier_fn{};
     dxil::V wave_lane_idx_fn{};
+    dxil::V discard_fn{};
     dxil::V wave_read_first_fn{};
     dxil::V wave_read_at_fn{};
     dxil::V wave_ballot_fn{};
@@ -1497,6 +1502,13 @@ Status LiftRdna2ToDxil(
         }
         return wave_lane_idx_fn;
     };
+    auto ensure_discard = [&]() -> dxil::V {
+        if (!use_discard) {
+            use_discard = true;
+            discard_fn = mod.Function("dx.op.discard", discard_ty, dxil::Attr::NoUnwind, false);
+        }
+        return discard_fn;
+    };
     auto ensure_wave_read_first = [&]() -> dxil::V {
         if (!use_wave_read_first) {
             use_wave_read_first = true;
@@ -1684,6 +1696,10 @@ Status LiftRdna2ToDxil(
     // A `prim` export names up to four primitives' connectivity words, one per
     // enabled column, which is what the export instruction carries.
     constexpr uint32_t kMeshPrimExportColumns = 4u;
+    // A pixel shader's export to no render target: the null MRT of the console's
+    // export table, which is how a compiled `discard` reaches the hardware
+    // (stage F25).
+    constexpr uint32_t kExpNullTarget = 9u;
     // Where this program's per-primitive export targets begin.  The console's
     // container does not declare the split, so the program does (`param16` by
     // default, which leaves the first sixteen parameter targets to the
@@ -1696,7 +1712,12 @@ Status LiftRdna2ToDxil(
     // `dx.op.annotateHandle`) instead.  It is the shader model the metadata
     // below asks for: compute, and the tessellation and geometry stages this
     // lowering emits at 6.6 (issue #96).
-    const bool binding_handles = IsSm66Stage(program.stage);
+    // Stage F25: a caller that asked for a pixel program's descriptors to be
+    // named the 6.6 way gets the same handle form the compute stages use, which
+    // is what gives a pixel program a run-time table index to scalarize.
+    const bool binding_handles =
+        IsSm66Stage(program.stage) ||
+        (program.stage == HwStage::Ps && options.pixel_binding_handles);
     // Issue #96: the tessellation and geometry stages.  A hull program's
     // exported control points are its output signature and the parent patch's
     // constants are a signature of their own (the third slot of the entry, and
@@ -1877,6 +1898,10 @@ Status LiftRdna2ToDxil(
     // the loop's join, so every instruction after it is emitted there.
     size_t cur = 0;
     std::vector<size_t> block_end(ir.blocks.size(), 0);
+    // For an edge a block's own terminator did not write directly (the compare
+    // cascade a bounded indirect branch becomes, stage F25): the last block of
+    // the predecessor's lowering, which is the block the target's phi names.
+    std::map<std::pair<size_t, size_t>, size_t> edge_end;
 
     // --- Batch 1E helpers -------------------------------------------------
 
@@ -1907,6 +1932,7 @@ Status LiftRdna2ToDxil(
         // them would report a form the module already handles.
         if (op == "s_endpgm" || op == "s_branch" || op == "s_code_end" ||
             op == "s_endpgm_saved" || op == "s_endpgm_ordered_ps_done" ||
+            op == "s_setpc_b64" ||
             op.rfind("s_cbranch_", 0) == 0) {
             return;
         }
@@ -2015,14 +2041,29 @@ Status LiftRdna2ToDxil(
             } else {
                 use_resource_heap = true;
             }
-            const dxil::V index = get_val(ring->lane_index, i32_t);
+            const dxil::V lane_index = get_val(ring->lane_index, i32_t);
+            // AMD D3D12 safety (stage F25): a pixel shader's heap index is taken
+            // from the wave's first active lane unless the caller asks for the
+            // lane's own, because the runtime wants a uniform index there.  The
+            // handle is marked uniform only when the index really is.
+            const bool scalarize =
+                program.stage == HwStage::Ps &&
+                options.pixel_heap_index == LiftOptions::PixelHeapIndex::kFirstLane;
+            const dxil::V index =
+                scalarize
+                    ? mod.EmitCall(b, ensure_wave_read_first(), {mod.I32(118u), lane_index})
+                    : lane_index;
             const dxil::V h = mod.EmitCall(b, ensure_create_handle_from_heap(),
                                            {mod.I32(218), index, mod.Bool(sampler),
-                                            mod.Bool(true)});
+                                            mod.Bool(!scalarize)});
             return annotate(b, kind, slot, h, meta);
         }
         const uint32_t id = binding_id(kind, slot);
         if (!binding_handles) {
+            // The legacy form names a constant register, so a run-time table
+            // index has nowhere to go here: it is the 6.6 form below (which a
+            // pixel program reaches through `pixel_binding_handles`) that
+            // carries one.
             return mod.EmitCall(
                 b, ensure_create_handle(),
                 {mod.I32(57), mod.I8(kind), mod.I32(id), mod.I32(slot), mod.Bool(false)});
@@ -2033,6 +2074,7 @@ Status LiftRdna2ToDxil(
         const uint32_t range_size = meta != nullptr ? std::max<uint32_t>(1u, meta->range) : 1u;
         const uint32_t space = meta != nullptr ? meta->space : 0u;
         dxil::V index = mod.I32(use != nullptr ? use->constant_index : 0u);
+        bool non_uniform = use != nullptr && use->dynamic_index;
         if (use != nullptr && use->dynamic_index) {
             // A descriptor fetched at a run-time offset of its table: the
             // index the fetch computed is added to its constant part.
@@ -2040,12 +2082,20 @@ Status LiftRdna2ToDxil(
             if (fetched != fetch_index_values.end()) {
                 index = mod.EmitBin(b, dxil::Bin::Add, index, fetched->second);
             }
+            // A pixel shader's dynamic table index is scalarized to the wave's
+            // first active lane (stage F25): AMD's D3D12 runtime wants the
+            // index uniform there, and a wave that agrees on it loses nothing.
+            if (program.stage == HwStage::Ps &&
+                options.pixel_heap_index == LiftOptions::PixelHeapIndex::kFirstLane) {
+                index = mod.EmitCall(b, ensure_wave_read_first(), {mod.I32(118u), index});
+                non_uniform = false;
+            }
         }
         const dxil::V range = mod.Aggregate(
             res_bind_ty, {mod.I32(slot), mod.I32(range_size), mod.I32(space), mod.I8(kind)});
         const dxil::V h = mod.EmitCall(
             b, ensure_create_handle_from_binding(),
-            {mod.I32(217), range, index, mod.Bool(use != nullptr && use->dynamic_index)});
+            {mod.I32(217), range, index, mod.Bool(non_uniform)});
         return annotate(b, kind, slot, h, meta);
     };
     // The handle of the range a descriptor operand names, resolved through the
@@ -5003,10 +5053,14 @@ Status LiftRdna2ToDxil(
         // them; the paired mapping has the two halves of a 64-lane guest wave,
         // and each instruction is lowered once for each, so both halves' values
         // are live at every point and a cross-half read can name either.
+        // An instruction that ends the block on its own (a `done` discard, stage
+        // F25) leaves nothing after it to emit.
+        bool block_ended = false;
         for (uint32_t half = 0; half < halves; ++half) {
             val_map.half = static_cast<uint8_t>(half);
             cur = db;
             for (const auto& inst : block.insts) {
+            if (block_ended) break;
             const std::string_view name =
                 inst.machine.name ? std::string_view(inst.machine.name) : std::string_view{};
 
@@ -5017,6 +5071,44 @@ Status LiftRdna2ToDxil(
                                                 static_cast<int16_t>(*sop->imm))))
                                           : read_op(cur, inst, sop->src[0]);
                     assign_first_write(inst, v);
+                } else if (name == "s_getpc_b64") {
+                    // The address of the instruction after this one, which is
+                    // what the ISA's `s_getpc_b64` answers.  A pair of dwords:
+                    // the program is far smaller than 4 GiB, so the high half
+                    // is zero (stage F25).
+                    const uint32_t pc = static_cast<uint32_t>(
+                        inst.machine.offset + 4u * inst.machine.words.size());
+                    write_results(inst, {mod.I32(pc), mod.I32(0)});
+                } else if (name == "s_call_b64" && sop->dst.has_value()) {
+                    // A direct call: the destination pair holds the address it
+                    // returns to, and the edge into the callee is the one the
+                    // structuring already added to the caller's block.  The
+                    // return address is a compile-time constant, which is what
+                    // makes a callee's `s_setpc_b64` a bounded indirect branch
+                    // (stage F25).
+                    const uint32_t pc = static_cast<uint32_t>(
+                        inst.machine.offset + 4u * inst.machine.words.size());
+                    write_results(inst, {mod.I32(pc), mod.I32(0)});
+                } else if (name == "s_wqm_b32" || name == "s_wqm_b64") {
+                    // Quad helper-lane liveness.  The console widens EXEC to
+                    // every quad a live lane belongs to so the block runs for a
+                    // lane's neighbours too; DXIL's own helper lanes are what
+                    // keep that neighbour live for derivatives, so the mask the
+                    // program found is kept as it is.  The immediate-exit
+                    // fallback for a driver that keeps no helper lanes leaves a
+                    // wave with nothing live at once, and the rest of the block
+                    // is emitted for a wave that still has a lane (stage F25).
+                    if (options.quad_helper_lanes ==
+                        LiftOptions::QuadHelperLanes::kImmediateExit) {
+                        const dxil::V any = any_half(cur, [&]() {
+                            return exec_active(cur, inst);
+                        });
+                        const size_t halt = mod.NewBlock();
+                        const size_t keep = mod.NewBlock();
+                        mod.Terminate(cur, dxil::Term::CondBr(any, keep, halt));
+                        mod.Terminate(halt, dxil::Term::Ret());
+                        cur = keep;
+                    }
                 } else if (name == "s_cmovk_i32" && sop->dst.has_value() &&
                            sop->imm.has_value()) {
                     // The sign-extended 16-bit immediate when SCC is set, and
@@ -7698,6 +7790,30 @@ Status LiftRdna2ToDxil(
                     }
                 }
             } else if (const auto* exp = std::get_if<ExpFields>(&inst.fields)) {
+                // Pixel discard: the export to the null target with the valid
+                // mask bit set.  The program has already narrowed EXEC to the
+                // lanes that survive, and the export's fourth source is the
+                // per-lane keep bit (`1` keeps the lane), so the lanes whose
+                // bit is zero are the ones DXIL's `dx.op.discard` ends.  An
+                // export that is also `done` finishes the shader there: the
+                // rest of the block is not reachable for any lane.
+                if (program.stage == HwStage::Ps && exp->target == kExpNullTarget) {
+                    if (exp->vm && exp->src[3].has_value()) {
+                        const dxil::V keep_mask = read_op(cur, inst, *exp->src[3]);
+                        const dxil::V keep = mod.EmitCmp(
+                            cur, dxil::pred::kNe,
+                            mod.EmitBin(cur, dxil::Bin::And, keep_mask, mod.I32(1u)),
+                            mod.I32(0u));
+                        mod.EmitCall(cur, ensure_discard(),
+                                     {mod.I32(82),
+                                      mod.EmitBin(cur, dxil::Bin::Xor, keep, mod.Bool(true))});
+                    }
+                    if (exp->done) {
+                        mod.Terminate(cur, dxil::Term::Ret());
+                        block_ended = true;
+                    }
+                    continue;
+                }
                 uint8_t usage = 0;
                 // A mesh program writes its own vertex (the position and the
                 // attributes of the lane's vertex), its primitive's attributes
@@ -7887,16 +8003,20 @@ Status LiftRdna2ToDxil(
             // wave with no block of this one to be emitted into, so a paired
             // program that reaches one is refused rather than lowered with half
             // of its state missing.
-            if (halves > 1u && cur != db) {
+            if (halves > 1u && cur != db && !block_ended) {
                 return Status::Error(
                     StatusCode::UnsupportedFormat,
                     "a paired wave64 program reaches a form whose lowering builds a loop of "
                     "its own (an LDS compare-exchange loop), which the two halves cannot share");
             }
+            if (block_ended) break;
         }
         val_map.half = 0;
 
-        if (block.exit.kind == Exit::Kind::Jump) {
+        if (block_ended) {
+            // The block ended inside an instruction; its terminator is already
+            // written.
+        } else if (block.exit.kind == Exit::Kind::Jump) {
             mod.Terminate(cur, dxil::Term::Br(dxil_blocks[block.exit.taken]));
         } else if (ring != nullptr && ring->latch == b) {
             // F4: a collapsed waterfall loop does its whole job in one pass, so
@@ -7906,6 +8026,46 @@ Status LiftRdna2ToDxil(
             mod.Terminate(cur, dxil::Term::CondBr(mod.Bool(false),
                                                  dxil_blocks[block.exit.taken],
                                                  dxil_blocks[block.exit.not_taken]));
+        } else if (block.exit.kind == Exit::Kind::Indirect) {
+            // A bounded indirect branch (`s_setpc_b64` over the handful of
+            // targets the IR resolved) lowers as the compare cascade a dispatch
+            // needs: the address the program computed is compared with each
+            // target's own offset, in the order the IR named them, and the last
+            // one is the fall-through of the cascade.  A lane that matches none
+            // of them leaves the shader, which is what a return past the
+            // program's own blocks means (stage F25).
+            dxil::V address = mod.I32(0);
+            if (!block.insts.empty()) {
+                const IrInst& last = block.insts.back();
+                if (const auto* sop = std::get_if<SopFields>(&last.fields)) {
+                    if (!sop->src.empty()) address = read_op(cur, last, sop->src[0]);
+                }
+            }
+            const std::vector<size_t>& targets = block.exit.targets;
+            if (!targets.empty() && !block_ended) {
+                // The cascade is a chain of conditional branches, so every
+                // test but the last needs a block of its own.
+                size_t test_block = cur;
+                for (size_t k = 0; k < targets.size(); ++k) {
+                    const dxil::V match = mod.EmitCmp(
+                        test_block, dxil::pred::kEq, address,
+                        mod.I32(static_cast<uint32_t>(ir.blocks[targets[k]].offset)));
+                    edge_end[{b, targets[k]}] = test_block;
+                    if (k + 1u == targets.size()) {
+                        mod.Terminate(test_block, dxil::Term::Br(dxil_blocks[targets[k]]));
+                        break;
+                    }
+                    const size_t unmatched = mod.NewBlock();
+                    mod.Terminate(test_block,
+                                  dxil::Term::CondBr(match, dxil_blocks[targets[k]],
+                                                     unmatched));
+                    test_block = unmatched;
+                }
+                cur = test_block;
+            } else if (!block_ended) {
+                if (is_amplification) emit_dispatch_mesh(cur);
+                mod.Terminate(cur, dxil::Term::Ret());
+            }
         } else if (block.exit.kind == Exit::Kind::Branch) {
             dxil::V cond = mod.Bool(false);
             bool invert = false;
@@ -7989,7 +8149,11 @@ Status LiftRdna2ToDxil(
                 std::vector<std::pair<dxil::V, size_t>> inc;
                 inc.reserve(phi.args.size());
                 for (size_t k = 0; k < phi.args.size(); ++k) {
-                    inc.emplace_back(get_val(phi.args[k], pty), block_end[block.preds[k]]);
+                    const size_t pred = block.preds[k];
+                    const auto edge = edge_end.find({pred, b});
+                    inc.emplace_back(get_val(phi.args[k], pty),
+                                     edge != edge_end.end() ? edge->second
+                                                            : block_end[pred]);
                 }
                 mod.SetPhi(block_phis[b][half][pi], std::move(inc));
             }
@@ -8627,8 +8791,81 @@ Status LiftRdna2ToDxil(
                 break;
             }
         }
+        // Stage F25: a flow graph the IR builder had to duplicate to make
+        // reducible is named here, so a caller can tell a program that was
+        // structured as written from one that needed splitting.
+        report->irreducible_splits = ir.irreducible_splits;
     }
     return Status::Ok();
+}
+
+/// Whether a refusal is one the 32-lane emulation can answer: the lowering
+/// named a wave64 form, or a lane form that only the paired mapping serves.
+namespace {
+bool WaveEmulationMayAnswer(const Status& status) {
+    if (status.code != StatusCode::UnsupportedFormat) return false;
+    return status.message.find("wave64") != std::string::npos ||
+           status.message.find("64-lane") != std::string::npos ||
+           status.message.find("lane of the other") != std::string::npos ||
+           status.message.find("both 32-lane halves") != std::string::npos;
+}
+}  // namespace
+
+Status LiftRdna2ToDxilWithWaveFallback(
+    const NativeProgram& program,
+    std::vector<uint8_t>& out_dxbc,
+    const LiftOptions& options,
+    LiftReport* report) {
+    LiftReport local{};
+    LiftReport* target = report != nullptr ? report : &local;
+    *target = LiftReport{};
+    const Status first = LiftRdna2ToDxil(program, out_dxbc, options, target);
+    if (first.ok()) return first;
+    // Only a 64-lane program, and only a refusal the wave model can answer, is
+    // retried: a program that failed for any other reason keeps the status its
+    // own wave size produced, so a real error is never masked by a second
+    // attempt.
+    if (!program.wave64 || !WaveEmulationMayAnswer(first)) return first;
+    // The attempts, in the order the cascade tries them: the caller's other
+    // pairing when it already asked for 32-lane host waves, then the pairing it
+    // did not ask for, then the program's own wave size as the last resort.
+    std::vector<LiftOptions> attempts;
+    if (options.host_wave_size == 32u) {
+        LiftOptions other = options;
+        other.wave64_pairing = options.wave64_pairing == Wave64Pairing::kSplit
+                                   ? Wave64Pairing::kPaired
+                                   : Wave64Pairing::kSplit;
+        attempts.push_back(other);
+    } else {
+        for (Wave64Pairing pairing : {Wave64Pairing::kSplit, Wave64Pairing::kPaired}) {
+            LiftOptions emulated = options;
+            emulated.host_wave_size = 32u;
+            emulated.wave64_pairing = pairing;
+            attempts.push_back(emulated);
+        }
+    }
+    if (options.host_wave_size == 32u) {
+        // A caller that asked for 32-lane host waves gets the program's own
+        // wave only when no emulation serves it at all.
+        LiftOptions native = options;
+        native.host_wave_size = 0u;
+        attempts.push_back(native);
+    }
+    for (const LiftOptions& attempt_options : attempts) {
+        out_dxbc.clear();
+        LiftReport attempt{};
+        const Status st = LiftRdna2ToDxil(program, out_dxbc, attempt_options, &attempt);
+        if (st.ok()) {
+            *target = attempt;
+            target->wave_size_fallback = true;
+            return st;
+        }
+    }
+    out_dxbc.clear();
+    // The first attempt's status is the one a caller sees: it describes the
+    // program's own wave size, which is what the caller asked for.
+    if (report != nullptr) *report = LiftReport{};
+    return first;
 }
 
 // ---------------------------------------------------------------------------
@@ -8715,6 +8952,10 @@ uint64_t DigestOptions(const NativeProgram& program, const LiftOptions& options)
     h = Fold(h, options.host_wave_size);
     h = Fold(h, static_cast<uint64_t>(options.wave64_pairing));
     h = Fold(h, options.optimize ? 1u : 0u);
+    h = Fold(h, static_cast<uint64_t>(options.unsupported_opcode));
+    h = Fold(h, static_cast<uint64_t>(options.quad_helper_lanes));
+    h = Fold(h, static_cast<uint64_t>(options.pixel_heap_index));
+    h = Fold(h, options.pixel_binding_handles ? 1u : 0u);
     return h;
 }
 

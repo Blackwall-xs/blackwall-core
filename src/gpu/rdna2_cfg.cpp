@@ -22,8 +22,14 @@ void AppendSuccessors(const IrBlock& block, std::vector<size_t>& out_successors)
             out_successors.push_back(block.exit.taken);
             out_successors.push_back(block.exit.not_taken);
             break;
-        case Exit::Kind::End:
         case Exit::Kind::Indirect:
+            // A bounded indirect branch (`s_setpc_b64` over a known few
+            // targets, stage F25) reaches exactly those blocks.  One with no
+            // target set reaches nothing, and is refused below.
+            out_successors.insert(out_successors.end(), block.exit.targets.begin(),
+                                  block.exit.targets.end());
+            break;
+        case Exit::Kind::End:
             break;
     }
 }
@@ -123,6 +129,7 @@ Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flo
     const std::vector<IrBlock>& blocks = program.blocks;
     out_control_flow.dominator.assign(blocks.size(), kNoBlock);
     out_control_flow.depth.assign(blocks.size(), 0);
+    out_control_flow.irreducible_splits = program.irreducible_splits;
     if (blocks.empty()) {
         return Status::Error(StatusCode::ShaderError, "Shader program has no basic blocks");
     }
@@ -131,12 +138,12 @@ Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flo
     // indirect branch leaves the graph the structuring knows.
     std::vector<size_t> successors;
     for (size_t b = 0; b < blocks.size(); ++b) {
-        if (blocks[b].exit.kind == Exit::Kind::Indirect) {
+        if (blocks[b].exit.kind == Exit::Kind::Indirect && blocks[b].exit.targets.empty()) {
             return Status::Error(
                 StatusCode::UnsupportedFormat,
                 "Shader block " + std::to_string(blocks[b].offset) +
-                    " leaves through an indirect branch (s_setpc_b64), which the lifter "
-                    "does not follow");
+                    " leaves through an unbounded indirect branch (s_setpc_b64): no call "
+                    "site or constant address bounds the targets it can reach");
         }
         successors.clear();
         AppendSuccessors(blocks[b], successors);
@@ -253,9 +260,16 @@ Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flo
             }
         }
     }
+    // A component that more than one block enters is a loop reached more than
+    // one way.  The IR builder has already duplicated such a cycle once per
+    // entry (`IrProgram::irreducible_splits`), so a graph that still answers
+    // here is one whose duplication hit the cap: it is structured through its
+    // dominant entry and marked, and the extra entries are named, rather than
+    // refused (stage F25).
+    std::vector<uint8_t> multi_entry_scc(scc_count, 0);
+    std::vector<size_t> component_entry(scc_count, kNoBlock);
     {
         std::vector<size_t> entries(scc_count, 0);
-        std::vector<size_t> first_entry(scc_count, kNoBlock);
         for (size_t b = 0; b < blocks.size(); ++b) {
             bool is_entry = (b == entry);
             for (size_t p : preds[b]) {
@@ -264,17 +278,10 @@ Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flo
             if (!is_entry) continue;
             const size_t component = scc_of[b];
             ++entries[component];
-            if (first_entry[component] == kNoBlock) first_entry[component] = b;
+            if (component_entry[component] == kNoBlock) component_entry[component] = b;
         }
-        for (size_t b = 0; b < blocks.size(); ++b) {
-            if (entries[scc_of[b]] < 2u) continue;
-            const size_t first = first_entry[scc_of[b]];
-            return Status::Error(
-                StatusCode::UnsupportedFormat,
-                "Shader control flow is irreducible: the loop that holds block " +
-                    std::to_string(first) + " (offset " +
-                    std::to_string(blocks[first].offset) +
-                    ") is entered from more than one block");
+        for (size_t c = 0; c < scc_count; ++c) {
+            if (entries[c] > 1u) multi_entry_scc[c] = 1;
         }
     }
 
@@ -341,7 +348,30 @@ Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flo
         }
         if (outside.size() == 1u) loop.preheader = outside[0];
 
+        // A body a block outside it reaches without passing the header is a
+        // cycle with more than one entry: the loop is named for its dominant
+        // entry and the other ways in are listed (stage F25).
+        if (multi_entry_scc[scc_of[loop.header]] != 0) {
+            loop.irreducible = true;
+            for (size_t block : loop.blocks) {
+                for (size_t p : preds[block]) {
+                    if (in_body[p]) continue;
+                    if (p == loop.preheader) continue;
+                    if (std::find(loop.extra_entries.begin(), loop.extra_entries.end(), p) !=
+                        loop.extra_entries.end()) {
+                        continue;
+                    }
+                    loop.extra_entries.push_back(p);
+                }
+            }
+            std::sort(loop.extra_entries.begin(), loop.extra_entries.end());
+        }
+
         out_control_flow.loops.push_back(std::move(loop));
+    }
+
+    for (const auto& loop : out_control_flow.loops) {
+        if (loop.irreducible) ++out_control_flow.irreducible_loops;
     }
 
     // The loops by header, the way the emission order meets them.

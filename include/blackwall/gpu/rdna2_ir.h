@@ -53,6 +53,14 @@ struct Exit {
     Kind kind = Kind::End;
     size_t taken = 0;
     size_t not_taken = 0;
+    // For `Kind::Indirect`: the blocks the indirect branch can reach, in
+    // ascending order.  An `s_setpc_b64` whose target the decoder cannot fold
+    // into one address is only lowerable while this set is bounded and
+    // statically known - a subroutine return to the program's own call sites,
+    // or a select over a handful of address constants.  An empty list is an
+    // indirect branch the structuring does not follow, which is refused with a
+    // stated reason instead of being guessed at.
+    std::vector<size_t> targets;
 };
 
 struct Phi {
@@ -81,6 +89,13 @@ struct IrProgram {
     uint16_t vgprs = 0;
     std::vector<IrBlock> blocks;
     std::vector<std::pair<Reg, Value>> inputs;
+    // How many times an irreducible flow graph was split into reducible copies
+    // while this program's blocks were built (stage F25).  Zero for a program
+    // whose control flow was already reducible; a non-zero count is a program
+    // that a dominance-based structuring could not describe as written, and
+    // that the lifter now lowers from its duplicated blocks instead of
+    // refusing.
+    uint32_t irreducible_splits = 0;
 };
 
 // Decodes GFX10/RDNA2 machine code and builds one-to-one SSA IR.

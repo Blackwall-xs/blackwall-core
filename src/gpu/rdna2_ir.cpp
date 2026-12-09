@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -12,6 +13,10 @@
 namespace blackwall::rdna2 {
 
 namespace {
+
+/// "No block" for the passes in this file that run before the public
+/// `kNoBlock` of the CFG header applies (a block index no block has).
+constexpr size_t kNoBlockIndirect = static_cast<size_t>(-1);
 
 constexpr size_t kNumRegs = 513;  // 256 SGPRs + 1 SCC + 256 VGPRs
 constexpr size_t kRegWords = (kNumRegs + 63u) / 64u;
@@ -220,7 +225,7 @@ Status ComputeEffects(
 
     if (const auto* sop = std::get_if<SopFields>(&fields)) {
         if (StartsWith(name, "s_movrel") || StartsWith(name, "s_subvector_loop") ||
-            name == "s_call_b64" || name == "s_rfe_b64") {
+            name == "s_rfe_b64") {
             return Status::Error(StatusCode::UnsupportedFormat, "Unsupported scalar control/relative instruction");
         }
         for (const auto& s : sop->src) {
@@ -482,7 +487,7 @@ Status ComputeEffects(
     return Status::Ok();
 }
 
-enum class FlowKind : uint8_t { Next, Jump, Branch, Stop };
+enum class FlowKind : uint8_t { Next, Jump, Branch, Stop, Indirect };
 
 struct FlowInfo {
     FlowKind kind = FlowKind::Next;
@@ -507,22 +512,51 @@ FlowInfo ComputeFlow(const Instruction& inst, size_t code_size) {
     if (inst.encoding == Encoding::Sopp && StartsWith(nm, "s_cbranch_")) {
         return {FlowKind::Branch, branch_target()};
     }
+    if (inst.encoding == Encoding::Sopk && nm == "s_call_b64") {
+        // A direct call is both edges: the callee it jumps to and the
+        // instruction after it, which the callee's `s_setpc_b64` returns to
+        // (stage F25).
+        return {FlowKind::Branch, branch_target()};
+    }
     if (inst.encoding == Encoding::Sop1 && nm == "s_setpc_b64") {
-        return {FlowKind::Stop, 0};
+        // An `s_setpc_b64` whose address the decoder folded into a `getpc` +
+        // offset pair is a plain jump and never reaches this.  What is left is
+        // an indirect jump, which the block graph follows only once its target
+        // set is known to be bounded (see ResolveBoundedIndirectExits).
+        return {FlowKind::Indirect, 0};
     }
     (void)code_size;
     return {FlowKind::Next, 0};
 }
 
+/// The blocks `block`'s exit reaches, in the order the exit names them.  An
+/// indirect exit reaches the bounded target set it carries; an exit with an
+/// empty one reaches nothing.
+void CollectSuccessors(const IrBlock& block, std::vector<size_t>& out_successors) {
+    switch (block.exit.kind) {
+        case Exit::Kind::Jump:
+            out_successors.push_back(block.exit.taken);
+            break;
+        case Exit::Kind::Branch:
+            out_successors.push_back(block.exit.taken);
+            out_successors.push_back(block.exit.not_taken);
+            break;
+        case Exit::Kind::Indirect:
+            out_successors.insert(out_successors.end(), block.exit.targets.begin(),
+                                  block.exit.targets.end());
+            break;
+        case Exit::Kind::End:
+            break;
+    }
+}
+
 void LinkPredecessors(std::vector<IrBlock>& blocks) {
     for (auto& b : blocks) b.preds.clear();
+    std::vector<size_t> successors;
     for (size_t i = 0; i < blocks.size(); ++i) {
-        if (blocks[i].exit.kind == Exit::Kind::Jump) {
-            blocks[blocks[i].exit.taken].preds.push_back(i);
-        } else if (blocks[i].exit.kind == Exit::Kind::Branch) {
-            blocks[blocks[i].exit.taken].preds.push_back(i);
-            blocks[blocks[i].exit.not_taken].preds.push_back(i);
-        }
+        successors.clear();
+        CollectSuccessors(blocks[i], successors);
+        for (size_t s : successors) blocks[s].preds.push_back(i);
     }
 }
 
@@ -531,9 +565,10 @@ std::vector<size_t> ReversePostorder(const std::vector<IrBlock>& blocks) {
     std::vector<size_t> postorder;
     postorder.reserve(blocks.size());
 
+    std::vector<size_t> successors;
     struct Frame {
         size_t b;
-        uint8_t step;
+        size_t next_successor;
     };
     std::vector<Frame> stack;
     if (!blocks.empty()) {
@@ -542,26 +577,416 @@ std::vector<size_t> ReversePostorder(const std::vector<IrBlock>& blocks) {
     }
     while (!stack.empty()) {
         auto& f = stack.back();
-        const auto& ex = blocks[f.b].exit;
-        size_t succ = SIZE_MAX;
-        if (f.step == 0) {
-            f.step = 1;
-            if (ex.kind == Exit::Kind::Jump || ex.kind == Exit::Kind::Branch) succ = ex.taken;
-        } else if (f.step == 1) {
-            f.step = 2;
-            if (ex.kind == Exit::Kind::Branch) succ = ex.not_taken;
-        } else {
-            postorder.push_back(f.b);
-            stack.pop_back();
+        successors.clear();
+        CollectSuccessors(blocks[f.b], successors);
+        if (f.next_successor < successors.size()) {
+            const size_t succ = successors[f.next_successor++];
+            if (!visited[succ]) {
+                visited[succ] = true;
+                stack.push_back({succ, 0});
+            }
             continue;
         }
-        if (succ != SIZE_MAX && !visited[succ]) {
-            visited[succ] = true;
-            stack.push_back({succ, 0});
-        }
+        postorder.push_back(f.b);
+        stack.pop_back();
     }
     std::reverse(postorder.begin(), postorder.end());
     return postorder;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded `s_setpc_b64` targets (stage F25)
+// ---------------------------------------------------------------------------
+//
+// A compiler emits three shapes for an indirect branch: a `getpc` + offset
+// pair, which the decoder folds into a plain jump; a select between a handful of
+// such addresses, which is a dispatch; and a return through the address a call
+// saved, which is a subroutine return.  The last two are bounded, and the
+// block graph follows them by naming the few program offsets the branch can
+// reach.  An indirect branch with no such bound stays unfollowed, and the
+// structuring refuses it with a stated reason rather than guessing.
+
+/// The most targets a bounded indirect branch may name.
+constexpr size_t kMaxIndirectTargets = 8u;
+/// How far back one register's definition is followed.
+constexpr size_t kMaxAddressSteps = 64u;
+
+/// The scalar register a SOP instruction writes first, or -1.
+int32_t ScalarDestination(const Instruction& inst, const DecodedFields& fields) {
+    const auto* sop = std::get_if<SopFields>(&fields);
+    if (sop == nullptr || !sop->dst.has_value()) return -1;
+    if (sop->dst->kind != Operand::Kind::Scalar) return -1;
+    return sop->dst->code;
+}
+
+/// A source operand's value, when the instruction states it as a constant.
+std::optional<uint32_t> ConstantOperand(const Instruction& inst, const Operand& op) {
+    if (op.kind == Operand::Kind::Literal) return op.literal;
+    if (op.kind == Operand::Kind::Const) {
+        // The inline constants: 128..192 are the integers 0..64, 193..208 the
+        // negative ones, and the rest are not whole numbers this can use.
+        if (op.code >= 128u && op.code <= 192u) return op.code - 128u;
+        if (op.code >= 193u && op.code <= 208u) return static_cast<uint32_t>(-static_cast<int32_t>(op.code - 192u));
+        return std::nullopt;
+    }
+    (void)inst;
+    return std::nullopt;
+}
+
+/// How a program's own `s_call_b64`/`s_swappc_b64` sites bound a return: the
+/// byte offsets every one of them comes back to.
+std::vector<size_t> CallReturnOffsets(const std::vector<Instruction>& list) {
+    std::vector<size_t> offsets;
+    for (const auto& inst : list) {
+        const std::string_view nm = inst.name ? std::string_view(inst.name) : std::string_view{};
+        if (nm == "s_call_b64" || nm == "s_swappc_b64") {
+            offsets.push_back(inst.offset + 4u * inst.words.size());
+        }
+    }
+    std::sort(offsets.begin(), offsets.end());
+    offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+    return offsets;
+}
+
+/// Resolves the low dword of the scalar register `reg` into the program offsets
+/// it can hold, following the instruction stream backwards from `before`.  Only
+/// the address-forming forms are followed; anything else ends the search with an
+/// empty set, which is an unbounded target.
+struct BoundedAddressWalk {
+    const std::vector<Instruction>& list;
+    const std::vector<size_t>& call_returns;
+    mutable size_t steps = 0;
+
+    std::vector<size_t> Resolve(uint32_t reg, size_t before) const {
+        std::vector<size_t> values;
+        if (steps >= kMaxAddressSteps) return values;
+        ++steps;
+        for (size_t i = before; i-- > 0;) {
+            const Instruction& inst = list[i];
+            const DecodedFields fields = DecodeFields(inst, 32);
+            const std::string_view name =
+                inst.name ? std::string_view(inst.name) : std::string_view{};
+            const auto* sop = std::get_if<SopFields>(&fields);
+            if (sop == nullptr) continue;
+            if (ScalarDestination(inst, fields) != static_cast<int32_t>(reg)) continue;
+            // The instruction writes the register: interpret it.
+            if (name == "s_getpc_b64") {
+                values.push_back(inst.offset + 4u);
+                return values;
+            }
+            if (name == "s_call_b64" || name == "s_swappc_b64") {
+                values = call_returns;
+                return values;
+            }
+            if (name == "s_mov_b32" && !sop->src.empty()) {
+                if (const auto constant = ConstantOperand(inst, sop->src[0])) {
+                    values.push_back(*constant);
+                    return values;
+                }
+            }
+            if ((name == "s_add_u32" || name == "s_sub_u32") && sop->src.size() >= 2) {
+                const std::optional<uint32_t> constant = ConstantOperand(inst, sop->src[1]);
+                if (constant.has_value() && sop->src[0].kind == Operand::Kind::Scalar) {
+                    BoundedAddressWalk inner = *this;
+                    for (size_t base : inner.Resolve(sop->src[0].code, i)) {
+                        values.push_back(name == "s_add_u32" ? base + *constant
+                                                             : base - *constant);
+                    }
+                }
+                return values;
+            }
+            if (name == "s_cselect_b32" && sop->src.size() >= 2) {
+                for (size_t k = 0; k < 2u; ++k) {
+                    if (sop->src[k].kind == Operand::Kind::Scalar) {
+                        BoundedAddressWalk inner = *this;
+                        const std::vector<size_t> picked = inner.Resolve(sop->src[k].code, i);
+                        values.insert(values.end(), picked.begin(), picked.end());
+                    } else if (const auto constant = ConstantOperand(inst, sop->src[k])) {
+                        values.push_back(*constant);
+                    }
+                }
+                return values;
+            }
+            return values;
+        }
+        return values;
+    }
+};
+
+/// Fills in the bounded target set of every indirect exit.  A target has to be
+/// the first instruction of a block, and the set is sorted and deduplicated.
+void ResolveBoundedIndirectExits(const std::vector<Instruction>& list,
+                                 const std::vector<size_t>& leaders,
+                                 std::vector<IrBlock>& blocks) {
+    const std::vector<size_t> call_returns = CallReturnOffsets(list);
+    auto block_of = [&](size_t offset) -> size_t {
+        const auto it = std::lower_bound(leaders.begin(), leaders.end(), offset);
+        if (it == leaders.end() || *it != offset) return kNoBlockIndirect;
+        return static_cast<size_t>(it - leaders.begin());
+    };
+    for (auto& block : blocks) {
+        if (block.exit.kind != Exit::Kind::Indirect) continue;
+        block.exit.targets.clear();
+        if (block.insts.empty()) continue;
+        const IrInst& last = block.insts.back();
+        const std::string_view name =
+            last.machine.name ? std::string_view(last.machine.name) : std::string_view{};
+        if (name != "s_setpc_b64") continue;
+        const auto* sop = std::get_if<SopFields>(&last.fields);
+        if (sop == nullptr || sop->src.empty() || sop->src[0].kind != Operand::Kind::Scalar) {
+            continue;
+        }
+        // The instruction's place in the program's instruction stream is where
+        // the backwards walk starts.
+        size_t before = list.size();
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i].offset == last.machine.offset) {
+                before = i;
+                break;
+            }
+        }
+        if (before == list.size()) continue;
+        BoundedAddressWalk walk{list, call_returns, 0};
+        std::vector<size_t> values = walk.Resolve(sop->src[0].code, before);
+        std::vector<size_t> targets;
+        for (size_t value : values) {
+            const size_t target = block_of(value);
+            if (target == kNoBlockIndirect) continue;
+            if (targets.size() >= kMaxIndirectTargets) {
+                targets.clear();
+                break;
+            }
+            targets.push_back(target);
+        }
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        if (targets.size() <= kMaxIndirectTargets) block.exit.targets = std::move(targets);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Irreducible flow, made reducible by duplicating a loop's second entry (F25)
+// ---------------------------------------------------------------------------
+//
+// A dominance-based structuring can only describe a loop that one block is
+// reached through first.  A flow graph whose cycle has two entries has no such
+// block, and the usual answer - which this lifter now gives - is to duplicate
+// the cycle once per extra entry, so that each entry reaches its own copy and
+// every copy has one entry again.  The duplication happens here, on blocks
+// whose instructions carry no SSA values yet, so the renaming that follows
+// builds correct phis for the duplicated blocks on its own.
+
+constexpr size_t kMaxFlowSplits = 8u;
+
+/// The strongly connected components of a block graph, as a component index per
+/// block and the components themselves.
+struct Components {
+    std::vector<size_t> of_block;
+    std::vector<std::vector<size_t>> members;
+};
+
+Components StronglyConnectedComponents(const std::vector<IrBlock>& blocks) {
+    Components result;
+    result.of_block.assign(blocks.size(), kNoBlockIndirect);
+    std::vector<size_t> number(blocks.size(), kNoBlockIndirect);
+    std::vector<size_t> low(blocks.size(), 0);
+    std::vector<uint8_t> on_stack(blocks.size(), 0);
+    std::vector<size_t> component_stack;
+    struct Frame {
+        size_t block;
+        size_t next_successor;
+    };
+    std::vector<Frame> frames;
+    std::vector<size_t> succ;
+    size_t next_number = 0;
+    for (size_t root = 0; root < blocks.size(); ++root) {
+        if (number[root] != kNoBlockIndirect) continue;
+        number[root] = low[root] = next_number++;
+        component_stack.push_back(root);
+        on_stack[root] = 1;
+        frames.push_back({root, 0});
+        while (!frames.empty()) {
+            const size_t block = frames.back().block;
+            succ.clear();
+            CollectSuccessors(blocks[block], succ);
+            if (frames.back().next_successor < succ.size()) {
+                const size_t next = succ[frames.back().next_successor++];
+                if (number[next] == kNoBlockIndirect) {
+                    number[next] = low[next] = next_number++;
+                    component_stack.push_back(next);
+                    on_stack[next] = 1;
+                    frames.push_back({next, 0});
+                } else if (on_stack[next] != 0) {
+                    low[block] = std::min(low[block], number[next]);
+                }
+                continue;
+            }
+            if (low[block] == number[block]) {
+                std::vector<size_t> members;
+                for (;;) {
+                    const size_t member = component_stack.back();
+                    component_stack.pop_back();
+                    on_stack[member] = 0;
+                    result.of_block[member] = result.members.size();
+                    members.push_back(member);
+                    if (member == block) break;
+                }
+                result.members.push_back(std::move(members));
+            }
+            frames.pop_back();
+            if (!frames.empty()) {
+                low[frames.back().block] = std::min(low[frames.back().block], low[block]);
+            }
+        }
+    }
+    return result;
+}
+
+/// The component of `blocks` with more than one entry, and the block one of its
+/// extra entries comes from, or `kNoBlockIndirect` when the graph is reducible.
+size_t FindIrreducibleEntry(const std::vector<IrBlock>& blocks, size_t& out_entry_block,
+                            size_t& out_from_block) {
+    const Components components = StronglyConnectedComponents(blocks);
+    std::vector<size_t> predecessors;
+    for (size_t c = 0; c < components.members.size(); ++c) {
+        const std::vector<size_t>& members = components.members[c];
+        if (members.size() < 2u) continue;
+        // The component's entries: the blocks the program starts at or that a
+        // block outside the component jumps into.
+        std::vector<size_t> entries;
+        for (size_t b : members) {
+            bool entry = (b == 0u);
+            for (size_t p = 0; p < blocks.size() && !entry; ++p) {
+                if (components.of_block[p] == c) continue;
+                std::vector<size_t> succ;
+                CollectSuccessors(blocks[p], succ);
+                if (std::find(succ.begin(), succ.end(), b) != succ.end()) entry = true;
+            }
+            if (entry) entries.push_back(b);
+        }
+        if (entries.size() < 2u) continue;
+        // Every entry but the program's first is duplicated: the first one the
+        // program reaches keeps the original blocks.
+        std::sort(entries.begin(), entries.end());
+        std::vector<size_t> extra;
+        for (size_t e : entries) {
+            if (e != 0u) extra.push_back(e);
+        }
+        if (extra.empty()) extra.push_back(entries[1]);
+        out_entry_block = extra[0];
+        out_from_block = kNoBlockIndirect;
+        for (size_t p = 0; p < blocks.size(); ++p) {
+            if (components.of_block[p] == c) continue;
+            std::vector<size_t> succ;
+            CollectSuccessors(blocks[p], succ);
+            if (std::find(succ.begin(), succ.end(), out_entry_block) != succ.end()) {
+                out_from_block = p;
+                break;
+            }
+        }
+        if (out_from_block == kNoBlockIndirect) {
+            // The extra entry is the program's own entry; there is nothing to
+            // duplicate it away from.
+            continue;
+        }
+        return c;
+    }
+    return kNoBlockIndirect;
+}
+
+/// Duplicates the cycle `entry` closes over, so that the edge `from` -> `entry`
+/// reaches the copy and every other entry keeps the original.  Returns how many
+/// blocks were added.
+void SplitIrreducibleRegion(std::vector<IrBlock>& blocks, size_t entry, size_t from,
+                            size_t component) {
+    const Components components = StronglyConnectedComponents(blocks);
+    // The region duplicated is the entry's own cycle: the blocks of the
+    // component that the entry reaches before leaving it.
+    std::vector<size_t> region;
+    std::vector<uint8_t> in_region(blocks.size(), 0);
+    std::vector<size_t> work = {entry};
+    in_region[entry] = 1;
+    region.push_back(entry);
+    while (!work.empty()) {
+        const size_t block = work.back();
+        work.pop_back();
+        std::vector<size_t> succ;
+        CollectSuccessors(blocks[block], succ);
+        for (size_t s : succ) {
+            if (components.of_block[s] != component || in_region[s] != 0) continue;
+            in_region[s] = 1;
+            region.push_back(s);
+            work.push_back(s);
+        }
+    }
+    std::sort(region.begin(), region.end());
+    // One copy per duplicated block.  A successor inside the region lands in
+    // the copy; one outside it keeps the block it named.
+    std::vector<size_t> copy_of(blocks.size(), kNoBlockIndirect);
+    const size_t original_count = blocks.size();
+    for (size_t b : region) {
+        copy_of[b] = blocks.size();
+        blocks.push_back(blocks[b]);
+        blocks.back().preds.clear();
+    }
+    auto retarget = [&](size_t successor) -> size_t {
+        return successor < original_count && copy_of[successor] != kNoBlockIndirect
+                   ? copy_of[successor]
+                   : successor;
+    };
+    for (size_t b : region) {
+        IrBlock& copy = blocks[copy_of[b]];
+        switch (copy.exit.kind) {
+            case Exit::Kind::Jump:
+                copy.exit.taken = retarget(copy.exit.taken);
+                break;
+            case Exit::Kind::Branch:
+                copy.exit.taken = retarget(copy.exit.taken);
+                copy.exit.not_taken = retarget(copy.exit.not_taken);
+                break;
+            case Exit::Kind::Indirect:
+                for (size_t& target : copy.exit.targets) target = retarget(target);
+                break;
+            case Exit::Kind::End:
+                break;
+        }
+    }
+    // The edge that made the cycle a second entry now reaches the copy.
+    IrBlock& source = blocks[from];
+    switch (source.exit.kind) {
+        case Exit::Kind::Jump:
+            if (source.exit.taken == entry) source.exit.taken = copy_of[entry];
+            break;
+        case Exit::Kind::Branch:
+            if (source.exit.taken == entry) source.exit.taken = copy_of[entry];
+            if (source.exit.not_taken == entry) source.exit.not_taken = copy_of[entry];
+            break;
+        case Exit::Kind::Indirect:
+            for (size_t& target : source.exit.targets) {
+                if (target == entry) target = copy_of[entry];
+            }
+            break;
+        case Exit::Kind::End:
+            break;
+    }
+    // A duplicated block keeps its offset: the address it was reached by is the
+    // one the copy answers to as well, so an indirect branch that named the
+    // original keeps reaching it.
+}
+
+/// Makes a program's flow graph reducible by duplicating loop bodies, a bounded
+/// number of times.  Returns how many splits were made.
+uint32_t MakeFlowReducible(std::vector<IrBlock>& blocks) {
+    uint32_t splits = 0;
+    while (splits < kMaxFlowSplits) {
+        size_t entry = kNoBlockIndirect;
+        size_t from = kNoBlockIndirect;
+        const size_t component = FindIrreducibleEntry(blocks, entry, from);
+        if (component == kNoBlockIndirect) break;
+        SplitIrreducibleRegion(blocks, entry, from, component);
+        ++splits;
+    }
+    return splits;
 }
 
 void RemoveTrivialPhis(std::vector<IrBlock>& blocks, uint32_t num_values) {
@@ -569,6 +994,11 @@ void RemoveTrivialPhis(std::vector<IrBlock>& blocks, uint32_t num_values) {
     for (uint32_t i = 0; i < num_values; ++i) replaced[i] = i;
 
     auto find_root = [&](Value v) -> Value {
+        // A phi argument can be "no value": a block with two predecessors holds
+        // a register that is live in from one of them and not live at all along
+        // the other, which is an incoming value nobody reads.  It has no root
+        // to follow, and following it would index past the rename table.
+        if (v == kNoValue) return kNoValue;
         Value root = v;
         while (replaced[root] != root) root = replaced[root];
         Value cur = v;
@@ -590,7 +1020,14 @@ void RemoveTrivialPhis(std::vector<IrBlock>& blocks, uint32_t num_values) {
                 Value only = kNoValue;
                 bool non_trivial = false;
                 for (Value a : phi.args) {
-                    Value r = find_root(a);
+                    const Value r = find_root(a);
+                    // An argument nobody supplies keeps the phi where it is: the
+                    // incoming value is unread on that edge, and the lowering
+                    // answers it with a constant of the phi's own type.
+                    if (r == kNoValue) {
+                        non_trivial = true;
+                        break;
+                    }
                     if (r == phi.value || r == only) continue;
                     if (only != kNoValue) {
                         non_trivial = true;
@@ -702,9 +1139,10 @@ Status BuildSsaIr(
                     return Status::Error(StatusCode::ShaderError, "Branch into instruction");
                 }
                 blocks[b].exit = Exit{Exit::Kind::Branch, t, nt};
+            } else if (flow.kind == FlowKind::Indirect) {
+                blocks[b].exit = Exit{Exit::Kind::Indirect, 0, 0};
             } else {
-                const std::string_view nm = machine.name ? std::string_view(machine.name) : std::string_view{};
-                blocks[b].exit = Exit{(nm == "s_setpc_b64") ? Exit::Kind::Indirect : Exit::Kind::End, 0, 0};
+                blocks[b].exit = Exit{Exit::Kind::End, 0, 0};
             }
         }
 
@@ -725,6 +1163,12 @@ Status BuildSsaIr(
             blocks[b].insts.push_back(std::move(ir_inst));
         }
     }
+
+    // The bounded targets of every indirect branch, then the flow graph itself:
+    // an irreducible cycle is duplicated per entry so that the dominance-based
+    // structuring that follows has one entry per loop to describe.
+    ResolveBoundedIndirectExits(list, leaders, blocks);
+    out_program.irreducible_splits = MakeFlowReducible(blocks);
 
     LinkPredecessors(blocks);
 
@@ -751,12 +1195,10 @@ Status BuildSsaIr(
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             const size_t b = *it;
             RegSet out{};
-            const auto& ex = blocks[b].exit;
-            if (ex.kind == Exit::Kind::Jump || ex.kind == Exit::Kind::Branch) {
-                for (size_t w = 0; w < kRegWords; ++w) out[w] |= live_in[ex.taken][w];
-            }
-            if (ex.kind == Exit::Kind::Branch) {
-                for (size_t w = 0; w < kRegWords; ++w) out[w] |= live_in[ex.not_taken][w];
+            std::vector<size_t> successors;
+            CollectSuccessors(blocks[b], successors);
+            for (size_t s : successors) {
+                for (size_t w = 0; w < kRegWords; ++w) out[w] |= live_in[s][w];
             }
             RegSet in{};
             for (size_t w = 0; w < kRegWords; ++w) {
