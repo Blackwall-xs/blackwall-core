@@ -41,6 +41,9 @@ uint64_t Offset(const XG_RESOURCE_LAYOUT& l, uint32_t mip, uint32_t slice, uint3
 constexpr uint32_t kRgba8 = 28;
 constexpr uint32_t kBc1 = 71;
 constexpr uint32_t kBc3 = 77;
+constexpr uint32_t kBc4 = 80;
+constexpr uint32_t kBc5 = 83;
+constexpr uint32_t kBc6 = 95;
 constexpr uint32_t kBc7 = 98;
 constexpr uint32_t kR8 = 61;
 
@@ -445,6 +448,148 @@ void Test64KRoundTrip() {
     }
 }
 
+// The `_X` families' pipe and bank XOR: the block a linear block index lands in
+// (the equation on its own, hand-checked), and the texel addressing that reads
+// it back (every texel of every subresource on its own bytes).
+void CheckPipeRoundTrip(uint32_t mode, uint32_t format, const xg::SwizzlePipeConfig& config) {
+    // A one-block layout says how many elements a 64 KB block spans for this mode
+    // and format; eight blocks across and two down is a subresource every
+    // arrangement in this test holds whole.
+    auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
+    xg::SetSwizzlePipeConfig(xg::SwizzlePipeConfig{});
+    xg::ComputeTexture2DLayout(DescMode(16, 16, 1, format, mode), l.get());
+    const uint32_t block_w = l->Plane[0].MipLayout[0].PaddedWidthElements;
+    const uint32_t block_h = l->Plane[0].MipLayout[0].PaddedHeightElements;
+    const uint32_t texels = xg::ElementTexels(format);
+    xg::SetSwizzlePipeConfig(config);
+    const XG_TEXTURE2D_DESC desc =
+        DescMode(block_w * 8 * texels, block_h * 2 * texels, 1, format, mode);
+    // No two texels of the subresource may share memory, and the rows must read
+    // back the way they were written: a permutation that was not a permutation
+    // fails one of the two.
+    CheckDisjoint(desc);
+    RoundTrip(desc);
+}
+
+void TestPipeXor() {
+    using xg::SwizzlePipeConfig;
+
+    // The default is one pipe and one bank, which is the arrangement the earlier
+    // stages modelled and which no `_X` layout may change unnoticed.
+    const SwizzlePipeConfig identity{};
+    SX_REQUIRE(xg::IsValidSwizzlePipeConfig(identity));
+    SX_REQUIRE(xg::GetSwizzlePipeConfig().pipes == 1);
+    SX_REQUIRE(xg::GetSwizzlePipeConfig().pipe_interleave_blocks == 1);
+    SX_REQUIRE(xg::GetSwizzlePipeConfig().banks == 1);
+
+    // Exactly the four `_X` families carry the pipe bits.
+    for (const uint32_t mode : {uint32_t{XG_SWIZZLE_MODE_64KB_Z_X}, uint32_t{XG_SWIZZLE_MODE_64KB_S_X},
+                                uint32_t{XG_SWIZZLE_MODE_64KB_D_X}, uint32_t{XG_SWIZZLE_MODE_64KB_R_X}}) {
+        SX_REQUIRE(xg::IsPipeXorMode(mode));
+    }
+    SX_REQUIRE(!xg::IsPipeXorMode(XG_SWIZZLE_MODE_64KB_S));
+    SX_REQUIRE(!xg::IsPipeXorMode(XG_SWIZZLE_MODE_64KB_S_T));
+    SX_REQUIRE(!xg::IsPipeXorMode(XG_SWIZZLE_MODE_4KB_S));
+
+    // A configuration the equation is not written for is refused, not run.
+    SwizzlePipeConfig bad;
+    bad.pipes = 3;
+    SX_REQUIRE(!xg::IsValidSwizzlePipeConfig(bad));
+    xg::SetSwizzlePipeConfig(bad);
+    SX_REQUIRE(xg::GetSwizzlePipeConfig().pipes == 1);
+    bad = SwizzlePipeConfig{};
+    bad.pipe_interleave_blocks = 3;  // not a power of two
+    SX_REQUIRE(!xg::IsValidSwizzlePipeConfig(bad));
+    bad = SwizzlePipeConfig{};
+    bad.banks = 8;
+    SX_REQUIRE(!xg::IsValidSwizzlePipeConfig(bad));
+
+    // The equation itself, against hand-computed sequences. Two pipes exchange
+    // every other block; four pipes exchange the low two bits every round; an
+    // interleave of two blocks keeps each pipe's pair together.
+    SwizzlePipeConfig two;
+    two.pipes = 2;
+    const uint64_t two_expected[8] = {0, 1, 3, 2, 4, 5, 7, 6};
+    for (uint64_t i = 0; i < 8; ++i) SX_REQUIRE(xg::PipeXorBlock(i, 8, two) == two_expected[i]);
+    SwizzlePipeConfig four;
+    four.pipes = 4;
+    const uint64_t four_expected[8] = {0, 1, 2, 3, 5, 4, 7, 6};
+    for (uint64_t i = 0; i < 8; ++i) SX_REQUIRE(xg::PipeXorBlock(i, 8, four) == four_expected[i]);
+    SwizzlePipeConfig pairs;
+    pairs.pipes = 2;
+    pairs.pipe_interleave_blocks = 2;
+    const uint64_t pairs_expected[8] = {0, 1, 2, 3, 6, 7, 4, 5};
+    for (uint64_t i = 0; i < 8; ++i) SX_REQUIRE(xg::PipeXorBlock(i, 8, pairs) == pairs_expected[i]);
+    // A bank rotation of two exchanges every other round, which for one pipe is
+    // every other block.
+    SwizzlePipeConfig banks;
+    banks.banks = 2;
+    const uint64_t banks_expected[8] = {0, 1, 3, 2, 4, 5, 7, 6};
+    for (uint64_t i = 0; i < 8; ++i) SX_REQUIRE(xg::PipeXorBlock(i, 8, banks) == banks_expected[i]);
+    // One pipe is the identity, whatever the interleave.
+    SX_REQUIRE(xg::PipeXorBlock(12345, 1u << 16, identity) == 12345);
+    // The tail of a subresource that ends in a partial super-group keeps its own
+    // place, so a block is never moved past the end of its subresource.
+    SX_REQUIRE(xg::PipeXorBlock(2, 3, two) == 2);
+    SX_REQUIRE(xg::PipeXorBlock(2, 4, two) == 3);
+    SX_REQUIRE(xg::PipeXorBlock(0, 1, four) == 0);
+
+    // The addressing reads the equation: a 512x128 `64KB_S_X` texture is four
+    // blocks wide, and the third block's texels sit in the fourth block's bytes.
+    xg::SetSwizzlePipeConfig(two);
+    auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
+    xg::ComputeTexture2DLayout(DescMode(512, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_S_X), l.get());
+    SX_REQUIRE(xg::IsAddressable(*l));
+    SX_REQUIRE(xg::LayoutCarriesPipeBits(*l));
+    SX_REQUIRE(l->SizeBytes == 0x40000);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 0) == 0);
+    SX_REQUIRE(Offset(*l, 0, 0, 128, 0) == 0x10000);
+    SX_REQUIRE(Offset(*l, 0, 0, 256, 0) == 0x30000);
+    SX_REQUIRE(Offset(*l, 0, 0, 384, 0) == 0x20000);
+    // A standard family's blocks are never moved by the configuration, and a
+    // one-pipe configuration moves nothing in an `_X` family either.
+    xg::ComputeTexture2DLayout(DescMode(512, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_S), l.get());
+    SX_REQUIRE(!xg::LayoutCarriesPipeBits(*l));
+    SX_REQUIRE(Offset(*l, 0, 0, 256, 0) == 0x20000);
+    xg::SetSwizzlePipeConfig(identity);
+    xg::ComputeTexture2DLayout(DescMode(512, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_S_X), l.get());
+    SX_REQUIRE(!xg::LayoutCarriesPipeBits(*l));
+    SX_REQUIRE(Offset(*l, 0, 0, 256, 0) == 0x20000);
+
+    // A dirty byte range of a permuted subresource cannot be narrowed to the rows
+    // it names, because one physical block holds texels of many rows: the rows
+    // answered are the whole subresource, which errs outward rather than losing a
+    // write. The tiles stay the physical blocks the range touches.
+    xg::SetSwizzlePipeConfig(two);
+    xg::ComputeTexture2DLayout(DescMode(512, 128, 1, kRgba8, XG_SWIZZLE_MODE_64KB_S_X), l.get());
+    std::vector<xg::DirtySubresource> dirty;
+    SX_REQUIRE(xg::DirtySubresources(*l, 1, 1, 0x10010, 16, dirty));
+    SX_REQUIRE(dirty.size() == 1);
+    SX_REQUIRE(dirty[0].first_row == 0 && dirty[0].row_count == 128);
+    SX_REQUIRE(dirty[0].first_tile == 1 && dirty[0].tile_count == 1);
+
+    // Every `_X` family, every element size and every BC format, under each
+    // arrangement whose super-group the sixteen-block subresource holds whole.
+    const xg::SwizzlePipeConfig configs[] = {
+        {2, 1, 1}, {4, 1, 1}, {8, 1, 1}, {2, 2, 1}, {4, 2, 2}, {8, 2, 1},
+    };
+    const uint32_t piped_modes[] = {XG_SWIZZLE_MODE_64KB_S_X, XG_SWIZZLE_MODE_64KB_D_X,
+                                    XG_SWIZZLE_MODE_64KB_Z_X, XG_SWIZZLE_MODE_64KB_R_X};
+    const uint32_t formats[] = {kR8, 49u, kRgba8, 10u, 2u, kBc1, kBc4, kBc3, kBc5, kBc6, kBc7};
+    for (const xg::SwizzlePipeConfig& config : configs) {
+        SX_REQUIRE(xg::IsValidSwizzlePipeConfig(config));
+        for (const uint32_t mode : piped_modes) {
+            for (const uint32_t format : formats) {
+                CheckPipeRoundTrip(mode, format, config);
+            }
+        }
+    }
+
+    // The default is put back, so a later stage's numbers are the one-pipe ones.
+    xg::SetSwizzlePipeConfig(identity);
+    SX_REQUIRE(xg::GetSwizzlePipeConfig().pipes == 1);
+}
+
 void TestVolumes1DAndBuffers() {
     auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
     // A volume's depth slices are whole surfaces one mip chain apart.
@@ -566,6 +711,7 @@ int main() {
     Test64KMipTail();
     Test64KRoundTrip();
     TestVolumes1DAndBuffers();
+    TestPipeXor();
     std::printf("test_xg_layout: OK\n");
     return 0;
 }

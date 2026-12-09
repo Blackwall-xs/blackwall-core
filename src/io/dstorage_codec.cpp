@@ -7,8 +7,16 @@
 
 #include "blackwall/io/dstorage_codec.h"
 
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <utility>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/io/bcpack.h"
@@ -639,12 +647,282 @@ Status DsDecodeSource(
         case DsCompression::kBcPack:
             // A BCPack stream carries no block count: the destination states
             // it, and a destination that is not a whole number of blocks is
-            // refused rather than truncated.
-            return DsDecodeBcPackSource(bc_format, src, src_size, destination_capacity, out);
+            // refused rather than truncated. The decode goes through the
+            // disk cache, which is off unless a directory names it.
+            return BcPackDecodeCache::Shared().Decode(bc_format, src, src_size,
+                                                      destination_capacity, out);
         case DsCompression::kLzRle:
             return DsDecodePacketRle(src, src_size, out);
     }
     return Status::Error(StatusCode::InvalidArgument, "unknown compression");
+}
+
+// ---------------------------------------------------------------------------
+// Decoded BCPack disk cache (stage F51)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// "BWBKPKC1": eight bytes, so a file of another format is refused by its first
+// eight bytes alone.
+constexpr uint8_t kBcPackCacheMagic[8] = {'B', 'W', 'B', 'K', 'P', 'K', 'C', '1'};
+
+uint64_t FoldChecksum(uint64_t h, uint64_t value) {
+    h ^= value;
+    h *= kDsCacheFnvPrime;
+    return h;
+}
+
+std::string CacheDirectoryFromEnvironment() {
+    const char* value = std::getenv(BcPackDecodeCache::kDirectoryVariable);
+    if (!value || value[0] == '\0') return std::string();
+    return std::string(value);
+}
+
+bool EndsWithEntrySuffix(const std::string& name) {
+    const size_t suffix = std::strlen(BcPackDecodeCache::kEntrySuffix);
+    if (name.size() <= suffix) return false;
+    return name.compare(name.size() - suffix, suffix, BcPackDecodeCache::kEntrySuffix) == 0;
+}
+
+// A replace a crash cannot leave half done: the entry is written to a temporary
+// name in the same directory and replaced under one call, so a reader sees the
+// old entry or the new one and never a torn one.
+bool ReplaceFileAtomically(const std::string& temp_path, const std::string& final_path) {
+#if defined(_WIN32)
+    const std::filesystem::path temp_fs(temp_path);
+    const std::filesystem::path final_fs(final_path);
+    return MoveFileExW(temp_fs.wstring().c_str(), final_fs.wstring().c_str(),
+                       MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return std::rename(temp_path.c_str(), final_path.c_str()) == 0;
+#endif
+}
+
+// A per-process counter, so two stores of the same entry from two threads cannot
+// pick the same temporary name.
+std::atomic<uint64_t> g_bcpack_cache_temp_counter{0};
+
+bool WriteWholeFile(const std::string& path, const void* head, size_t head_bytes,
+                    const void* payload, size_t payload_bytes) {
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    if (!file) return false;
+    bool ok = true;
+    if (head_bytes != 0) ok = ok && std::fwrite(head, 1, head_bytes, file) == head_bytes;
+    if (payload_bytes != 0) ok = ok && std::fwrite(payload, 1, payload_bytes, file) == payload_bytes;
+    if (std::fflush(file) != 0) ok = false;
+    if (std::fclose(file) != 0) ok = false;
+    return ok;
+}
+
+}  // namespace
+
+uint64_t DsCacheChecksum(const void* data, size_t size) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint64_t h = kDsCacheFnvOffsetBasis;
+    if (bytes == nullptr) return h;
+    for (size_t i = 0; i < size; ++i) h = FoldChecksum(h, bytes[i]);
+    return h;
+}
+
+BcPackDecodeCache& BcPackDecodeCache::Shared() {
+    static BcPackDecodeCache cache;
+    return cache;
+}
+
+void BcPackDecodeCache::SetDirectory(std::string directory) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    directory_ = std::move(directory);
+    directory_resolved_ = true;
+}
+
+std::string BcPackDecodeCache::Directory() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!directory_resolved_) {
+        directory_ = CacheDirectoryFromEnvironment();
+        directory_resolved_ = true;
+    }
+    return directory_;
+}
+
+uint64_t BcPackDecodeCache::KeyFor(uint8_t bc_format, const void* src, size_t src_size,
+                                   size_t destination_capacity) const {
+    // The decode is a function of the three, so all three are in the key: the
+    // source's own bytes, the BC number and the room the destination has (which
+    // is what states the block count of a raw stream).
+    uint64_t h = kDsCacheFnvOffsetBasis;
+    h = FoldChecksum(h, kFormatVersion);
+    h = FoldChecksum(h, bc_format);
+    h = FoldChecksum(h, static_cast<uint64_t>(destination_capacity));
+    h = FoldChecksum(h, static_cast<uint64_t>(src_size));
+    const auto* bytes = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; bytes != nullptr && i < src_size; ++i) h = FoldChecksum(h, bytes[i]);
+    // Spread the result so a change in one part cannot cancel a change in another.
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53ull;
+    h ^= h >> 33;
+    return h;
+}
+
+std::string BcPackDecodeCache::EntryPath(uint64_t key) {
+    const std::string directory = Directory();
+    if (directory.empty()) return std::string();
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "%016llx%s", static_cast<unsigned long long>(key),
+                  kEntrySuffix);
+    return (std::filesystem::path(directory) / text).string();
+}
+
+BcPackDecodeCache::Read BcPackDecodeCache::ReadEntry(const std::string& path, uint64_t key,
+                                                     uint8_t bc_format, size_t capacity,
+                                                     std::vector<uint8_t>& out) {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return Read::kMiss;
+    BcPackCacheEntryHeader header{};
+    const size_t head_read = std::fread(&header, 1, sizeof(header), file);
+    if (head_read != sizeof(header)) {
+        std::fclose(file);
+        return Read::kCorrupt;
+    }
+    bool ok = std::memcmp(header.magic, kBcPackCacheMagic, sizeof(kBcPackCacheMagic)) == 0;
+    ok = ok && header.format_version == kFormatVersion;
+    ok = ok && header.header_bytes == sizeof(BcPackCacheEntryHeader);
+    if (ok) {
+        BcPackCacheEntryHeader checksummed = header;
+        checksummed.header_checksum = 0;
+        ok = DsCacheChecksum(&checksummed, sizeof(checksummed)) == header.header_checksum;
+    }
+    // The key is repeated in the entry beside the three inputs it was made from,
+    // so a file written for another source, another format or another capacity is
+    // refused even when it is otherwise intact.
+    ok = ok && header.key == key;
+    ok = ok && header.bc_format == bc_format;
+    ok = ok && header.destination_capacity == capacity;
+    uint32_t block_bytes = 0;
+    ok = ok && DsBcPackBlockBytes(bc_format, &block_bytes);
+    // A length word past the ceiling is refused before anything is sized from it,
+    // and the file has to hold exactly the header and that many payload bytes: a
+    // truncated file and a file with anything appended are both refused.
+    ok = ok && header.payload_bytes <= kMaxEntryBytes;
+    ok = ok && header.payload_bytes <= capacity;
+    ok = ok && (block_bytes == 0 || header.payload_bytes % block_bytes == 0);
+    if (ok) {
+        std::error_code ec;
+        const auto file_bytes = std::filesystem::file_size(path, ec);
+        ok = !ec && static_cast<uint64_t>(file_bytes) ==
+                         static_cast<uint64_t>(sizeof(BcPackCacheEntryHeader)) +
+                             header.payload_bytes;
+    }
+    if (!ok) {
+        std::fclose(file);
+        return Read::kCorrupt;
+    }
+    std::vector<uint8_t> payload(static_cast<size_t>(header.payload_bytes));
+    const size_t got = payload.empty() ? 0 : std::fread(payload.data(), 1, payload.size(), file);
+    std::fclose(file);
+    if (got != payload.size()) return Read::kCorrupt;
+    if (DsCacheChecksum(payload.data(), payload.size()) != header.payload_checksum) {
+        return Read::kCorrupt;
+    }
+    out = std::move(payload);
+    return Read::kHit;
+}
+
+bool BcPackDecodeCache::StoreEntry(const std::string& path, uint64_t key, uint8_t bc_format,
+                                   size_t capacity, const std::vector<uint8_t>& payload) {
+    if (payload.size() > kMaxEntryBytes) return false;
+    BcPackCacheEntryHeader header{};
+    std::memcpy(header.magic, kBcPackCacheMagic, sizeof(kBcPackCacheMagic));
+    header.format_version = static_cast<uint32_t>(kFormatVersion);
+    header.header_bytes = sizeof(BcPackCacheEntryHeader);
+    header.key = key;
+    header.bc_format = bc_format;
+    header.destination_capacity = capacity;
+    header.payload_bytes = payload.size();
+    header.payload_checksum = DsCacheChecksum(payload.data(), payload.size());
+    header.header_checksum = 0;
+    header.header_checksum = DsCacheChecksum(&header, sizeof(header));
+
+    const std::filesystem::path final_path(path);
+    char text[64] = {};
+    std::snprintf(text, sizeof(text), "tmp-%016llx%s",
+                  static_cast<unsigned long long>(g_bcpack_cache_temp_counter.fetch_add(1)),
+                  kEntrySuffix);
+    const std::string temp_path = (final_path.parent_path() / text).string();
+    if (!WriteWholeFile(temp_path, &header, sizeof(header), payload.data(), payload.size())) {
+        std::remove(temp_path.c_str());
+        return false;
+    }
+    if (!ReplaceFileAtomically(temp_path, path)) {
+        std::remove(temp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+Status BcPackDecodeCache::Decode(uint8_t bc_format, const void* src, size_t src_size,
+                                 size_t destination_capacity, std::vector<uint8_t>& out) {
+    const std::string directory = Directory();
+    if (directory.empty()) {
+        // Off: the request is decoded exactly as the decoder decodes it.
+        return DsDecodeBcPackSource(bc_format, static_cast<const uint8_t*>(src), src_size,
+                                   destination_capacity, out);
+    }
+    const uint64_t key = KeyFor(bc_format, src, src_size, destination_capacity);
+    const std::string path = EntryPath(key);
+    const Read read = path.empty() ? Read::kMiss : ReadEntry(path, key, bc_format, destination_capacity, out);
+    if (read == Read::kHit) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.hits++;
+        return Status::Ok();
+    }
+    if (read == Read::kCorrupt) {
+        // A refused entry is deleted and healed by the decode below: the source
+        // is still the authority on what the blocks are.
+        std::remove(path.c_str());
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.corrupt_rejections++;
+    }
+    Status status = DsDecodeBcPackSource(bc_format, static_cast<const uint8_t*>(src), src_size,
+                                         destination_capacity, out);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.misses++;
+    }
+    if (!status.ok()) return status;
+    if (!path.empty() && StoreEntry(path, key, bc_format, destination_capacity, out)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.stores++;
+        stats_.bytes_written += out.size();
+    } else if (!path.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.write_failures++;
+    }
+    return status;
+}
+
+BcPackCacheStats BcPackDecodeCache::Stats() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void BcPackDecodeCache::ResetStats() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_ = BcPackCacheStats{};
+}
+
+void BcPackDecodeCache::Clear() {
+    const std::string directory = Directory();
+    if (directory.empty()) return;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (!EndsWithEntrySuffix(name)) continue;
+        std::filesystem::remove(entry.path(), ec);
+    }
 }
 
 }  // namespace blackwall::io

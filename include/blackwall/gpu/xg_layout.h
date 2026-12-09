@@ -9,9 +9,12 @@
 // 64 KB modes' mip tail and the depth pitch of a volume.
 //
 // The blocks of the families whose pattern is XOR-shaped by the GPU's pipe
-// configuration (`64KB_*_X`) are modelled in that configuration's one-pipe
-// arrangement: the inside of a block is exact for it, and the pipe bits that a
-// multi-pipe configuration XORs in from the neighbouring blocks are not carried.
+// configuration (`64KB_*_X`) carry that configuration's block XOR as well: a
+// block's position in its subresource decides which pipe and bank it lands in,
+// so the same texel sits at a different byte under a different pipe count. The
+// configuration is `SwizzlePipeConfig` below; the default is one pipe and one
+// block of interleave, which is the arrangement this file modelled before the
+// pipe bits were carried and the one a single-pipe GPU has.
 #pragma once
 
 #include <cstdint>
@@ -35,6 +38,67 @@ void ComputeTexture1DLayout(const XG_TEXTURE1D_DESC& desc, XG_RESOURCE_LAYOUT* o
 void ComputeTexture3DLayout(const XG_TEXTURE3D_DESC& desc, XG_RESOURCE_LAYOUT* out);
 // A buffer's layout: linear, one row, alignment only.
 void ComputeBufferLayout(const XG_BUFFER_DESC& desc, XG_RESOURCE_LAYOUT* out);
+
+// ---------------------------------------------------------------------------
+// Pipe and bank configuration (the `_X` swizzle families)
+// ---------------------------------------------------------------------------
+//
+// A `64KB_*_X` family's block pattern is the same inside a block as its standard
+// sibling, and its blocks are not placed one after another: the GPU spreads them
+// over its pipes and rotates the banks, so the block a linear block index lands
+// in is a permutation of the subresource's blocks. `PipeXorBlock` is that
+// permutation, and it is the equation this file states for the console's:
+//
+//   a pipe holds `pipe_interleave_blocks` consecutive blocks in a turn, so the
+//   linear block index splits into a turn and a block inside it; the turns are
+//   handed out round-robin over `pipes` slots, and each round's slot is XORed
+//   with the round's own low bits (the pipe rotation). The bank a round belongs
+//   to rotates the same way at `banks` granularity, which XORs the round's bank
+//   index with the round-of-banks' low bits.
+//
+// The map is a permutation for every accepted configuration because each round's
+// XOR partner is a constant: the blocks of one round exchange places among
+// themselves and nothing else moves. One pipe and one bank are the identity, so
+// the arrangement the earlier stages modelled is the default.
+
+struct SwizzlePipeConfig {
+    // The GPU's pipes: 1, 2, 4 or 8 (`GB_ADDR_CONFIG`'s NUM_PIPES plus one).
+    uint32_t pipes = 1;
+    // Blocks one pipe holds before the next pipe takes over: `GB_ADDR_CONFIG`'s
+    // pipe interleave in blocks (256 bytes to 4 KB of interleave for a 64 KB
+    // block).
+    uint32_t pipe_interleave_blocks = 1;
+    // The bank rotations: 1, 2 or 4.
+    uint32_t banks = 1;
+};
+
+// True when `config` is a configuration this file's equation is written for.
+bool IsValidSwizzlePipeConfig(const SwizzlePipeConfig& config);
+
+// Sets the configuration every layout's texel addressing reads. A configuration
+// `IsValidSwizzlePipeConfig` refuses is ignored, so a bad environment value
+// cannot make a layout addressable in a way no test covers.
+void SetSwizzlePipeConfig(const SwizzlePipeConfig& config);
+SwizzlePipeConfig GetSwizzlePipeConfig();
+
+// True for the four families whose block address carries the pipe bits:
+// `64KB_Z_X`, `64KB_S_X`, `64KB_D_X` and `64KB_R_X`.
+bool IsPipeXorMode(uint32_t swizzle_mode);
+
+// The block a `_X` subresource's linear block index lands in under `config`.
+// One pipe and one bank answer the index itself.
+//
+// `block_count` is how many blocks the subresource holds. The equation permutes
+// whole super-groups of `pipes * banks * pipe_interleave_blocks` blocks, so a
+// subresource that ends in a partial super-group keeps that tail's blocks where
+// they are: no block is ever moved past the end of the subresource it belongs to.
+uint64_t PipeXorBlock(uint64_t block_index, uint64_t block_count, const SwizzlePipeConfig& config);
+
+// True when this layout's blocks are permuted by the pipe configuration: its mode
+// is a `_X` family and the configuration in force is not the identity. A range of
+// such a layout's memory cannot be narrowed to one row's blocks, so the dirty
+// range resolution answers the whole subresource (see `DirtySubresources`).
+bool LayoutCarriesPipeBits(const XG_RESOURCE_LAYOUT& layout);
 
 // The block a swizzle mode is laid out in: 256, 4096 or 65536 bytes, and 0 for a
 // mode this file does not know. The block is the console's own tiling unit and
