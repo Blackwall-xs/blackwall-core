@@ -255,6 +255,39 @@ def excluded_items(subsystems: list[Subsystem]) -> list[tuple[str, str]]:
     return pairs
 
 
+@dataclass(frozen=True)
+class CapabilityCheck:
+    """A live source/header probe for an AAA title-readiness capability."""
+
+    label: str
+    rel_path: str
+    pattern: str
+    absent_pattern: str | None = None
+
+    def is_landed(self) -> bool:
+        path = ROOT / self.rel_path
+        if not path.exists():
+            return False
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if self.absent_pattern is not None and re.search(self.absent_pattern, text, re.MULTILINE):
+            return False
+        return re.search(self.pattern, text, re.MULTILINE) is not None
+
+
+def evaluate_capabilities(
+    checks: tuple[CapabilityCheck, ...],
+) -> tuple[int, int, list[str], list[str]]:
+    """Return (landed_count, total_count, landed_labels, missing_labels)."""
+    landed: list[str] = []
+    missing: list[str] = []
+    for check in checks:
+        if check.is_landed():
+            landed.append(check.label)
+        else:
+            missing.append(check.label)
+    return len(landed), len(checks), landed, missing
+
+
 def present_symbols(path: pathlib.Path, names: tuple[str, ...]) -> tuple[int, int]:
     """How many of `names` the file declares or defines, and how many were asked for.
 
@@ -443,29 +476,113 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         + curl_cnt
     )
 
-    loader_features = sum(
-        1
-        for rel in [
-            "src/loader/game_config.cpp",
-            "src/loader/pe_loader.cpp",
-            "src/loader/pe_mapper.cpp",
-            "src/loader/stub_thunk.cpp",
-            "src/loader/package_vfs.cpp",
-            "src/loader/xvd_container.cpp",
-            "src/loader/console_insn.cpp",
-        ]
-        if (ROOT / rel).exists()
+    # Live AAA capability probes against src/ and include/ rather than flat-C export counts.
+    pe64_checks = (
+        CapabilityCheck("game_config.cpp", "src/loader/game_config.cpp", r"\S"),
+        CapabilityCheck("pe_loader.cpp", "src/loader/pe_loader.cpp", r"\S"),
+        CapabilityCheck("pe_mapper.cpp", "src/loader/pe_mapper.cpp", r"\S"),
+        CapabilityCheck("stub_thunk.cpp", "src/loader/stub_thunk.cpp", r"\S"),
+        CapabilityCheck("package_vfs.cpp", "src/loader/package_vfs.cpp", r"\S"),
+        CapabilityCheck("xvd_container.cpp", "src/loader/xvd_container.cpp", r"\S"),
+        CapabilityCheck("console_insn.cpp", "src/loader/console_insn.cpp", r"\S"),
+        CapabilityCheck("tls_slot0.cpp", "src/loader/tls_slot0.cpp", r"\S"),
+        CapabilityCheck("api_set.cpp", "src/loader/api_set.cpp", r"\S"),
+        CapabilityCheck("load_config.cpp", "src/loader/load_config.cpp", r"\S"),
+        CapabilityCheck("FindExportInImage/GetProcAddress", "src/loader/guest_modules.cpp", r"\bFindExportInImage\s*\("),
+        CapabilityCheck("side-by-side MappedPeImage", "src/loader/pe_mapper.cpp", r"\bmap_title_module\b"),
+        CapabilityCheck("console_alloc.cpp", "src/runtime/console_alloc.cpp", r"\S"),
     )
+    pe64_impl, pe64_target, _, _ = evaluate_capabilities(pe64_checks)
 
-    shader_ir_ready = 1 if (ROOT / "src/gpu/shader_ir.cpp").exists() else 0
+    xsys_checks = (
+        CapabilityCheck("InitializeApiImplEx2 & QueryApiImpl", "src/shims/xgameruntime_shim.cpp", r"\bInitializeApiImplEx2\s*\("),
+        CapabilityCheck("XPackage mount/chunk/install-monitor slots (#151)", "src/shims/xgr_api_tables.cpp", r"\bXPackageMountWithUiAsync\b|\bXPackageFindChunkAvailability\b"),
+        CapabilityCheck("XNetworking full slots (#151)", "src/shims/xgr_api_tables.cpp", r"\bXNetworkingQueryPreferredLocalUdpMultiplayerPort\b"),
+        CapabilityCheck("typed XWinRT interfaces (#151)", "src/shims/xwinrt_activation.cpp", r"\bXWinRTTypedInterface\b|\bIGamepadStatics\b|\bIStorageFolder\b"),
+    )
+    xsys_impl, xsys_target, _, _ = evaluate_capabilities(xsys_checks)
 
-    # Live repo signals for the three subsystem figures that used to be hand-kept
-    # integers: the lifter's opcode coverage is the tracker's figure of record, the
-    # Vulkan backend's landed surface is what its own header declares, and the XVD
-    # decryption surface is what the container declares. Each one therefore moves
-    # with the tree instead of needing a second edit here.
-    xs2_implemented = FACTS.opcodes_tracked
-    xs2_target = max(FACTS.opcodes_tracked, FACTS.opcodes_total)
+    xmem_checks = (
+        CapabilityCheck("XMem physical pages & 64 KB/4 MB aliasing", "src/kernel/xmem_mapping.cpp", r"\bXMemRuntime\b"),
+        CapabilityCheck("XMemRuntime wired into xgameruntime/d3d12_xs", "src/shims/d3d12_xs_shim.cpp", r"\bXMemRuntime\b"),
+        CapabilityCheck("non-UAV DEFAULT buffer shadowing", "src/shims/d3d12_xs_shim.cpp", r"\bShadowDefaultBuffer\b|\bNonUavShadow\b"),
+        CapabilityCheck(">64 MiB shadow buffers (#147)", "src/shims/d3d12_xs_shim.cpp", r"kMaxShadowBufferBytes\s*=\s*(?:64|128|256|512)ull\s*<<\s*20"),
+    )
+    xmem_impl, xmem_target, _, _ = evaluate_capabilities(xmem_checks)
+
+    net_checks = (
+        CapabilityCheck("offline mock HTTP/XCurl registry", "src/shims/libhttpclient_shim.cpp", r"\bHCHttpCallCreate\b"),
+        CapabilityCheck("live TLS/HTTP socket transport", "src/shims/libhttpclient_shim.cpp", r"\bWinHttpOpen\b|\bWSAStartup\b"),
+    )
+    net_impl, net_target, _, _ = evaluate_capabilities(net_checks)
+
+    audio_checks = (
+        CapabilityCheck("host XAudio2 2.9 passthrough & silent fallback", "src/shims/xaudio2_shim.cpp", r"\bXAudio2Create\b"),
+        CapabilityCheck("xaudio2_guest XMA2 decoding (#152)", "src/shims/xaudio2_guest.cpp", r"\bDecodeXma2\b|\bxma2_decoder\b"),
+        CapabilityCheck("xaudio2_guest SetEffectChain (#152)", "src/shims/xaudio2_guest.cpp", r"\bVoiceSetEffectChain\b", absent_pattern=r"SetEffectChain\([^)]*\) -> E_NOTIMPL"),
+        CapabilityCheck("IAcpHal::SubmitCommand dispatch (#152)", "src/shims/acphal_shim.cpp", r"\bAcpSubmitCommand\b", absent_pattern=r"uint32_t /\*flags\*/, const void\* /\*data\*/, uint32_t /\*extra\*/"),
+        CapabilityCheck("real xapu Opus spectral decode (#152)", "src/shims/xapu_shim.cpp", r"\bcelt_decode\b|\bopus_decode\b|\bDecodeSpectralBands\b"),
+    )
+    audio_impl, audio_target, _, _ = evaluate_capabilities(audio_checks)
+
+    dstor_checks = (
+        CapabilityCheck("XVD container / PackageVfs", "src/loader/xvd_container.cpp", r"\S"),
+        CapabilityCheck("COM dstorage_guest wired to dstorage_codec (#149)", "src/shims/dstorage_guest.cpp", r"dstorage_codec\.h"),
+        CapabilityCheck("EnqueueSignal/CancelRequestsWithTag/RetrieveErrorRecord (#149)", "src/shims/dstorage_guest.cpp", r"\bQueueEnqueueSignal\b"),
+        CapabilityCheck("XVD hash-tree verification", "src/loader/xvd_container.cpp", r"\bVerifyHashTree\b|\bHashTree\b"),
+        CapabilityCheck("XVD mutable block mapping", "src/loader/xvd_container.cpp", r"\bMutableBlock\b|\bMapMutableBlock\b"),
+    )
+    dstor_impl, dstor_target, _, _ = evaluate_capabilities(dstor_checks)
+
+    d3d12_checks = (
+        CapabilityCheck("DXIL/DXBC shader IR parser", "src/gpu/shader_ir.cpp", r"\S"),
+        CapabilityCheck("COM PSO -> TranslateXboxShaderToPc (#139)", "src/shims/d3d12_xs_shim.cpp", r"\bTranslateXboxShaderToPc\s*\("),
+        CapabilityCheck("DescriptorMirror wired in ProxyCreateDescriptorHeap (#144)", "src/shims/d3d12_xs_shim.cpp", r"ProxyCreateDescriptorHeap[\s\S]{0,1800}DescriptorMirror"),
+        CapabilityCheck("ID3D12Device15 / byte-offset SRVs (#144)", "src/shims/d3d12_xs_shim.cpp", r"\bID3D12Device15\b"),
+        CapabilityCheck("CreatePipelineState stream desc (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bD3D12_PIPELINE_STATE_STREAM_DESC\b"),
+        CapabilityCheck("DispatchMesh (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bDispatchMesh\b"),
+        CapabilityCheck("COM CreateStateObject (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bProxyCreateStateObject\b"),
+        CapabilityCheck("ExecuteBundle (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bExecuteBundle\b"),
+        CapabilityCheck("EnhancedBarrier (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bEnhancedBarrier\b"),
+        CapabilityCheck("CreateHeap + CreatePlacedResource heapOffset aliasing (#147)", "src/shims/d3d12_xs_shim.cpp", r"pc_device->CreatePlacedResource\s*\("),
+        CapabilityCheck("per-PSO blob cache / SEH guard (#146)", "src/shims/d3d12_xs_shim.cpp", r"\b__try\b"),
+        CapabilityCheck("64KB_S/64KB_D/64KB_R_X swizzles in xg_layout.cpp (#148)", "src/gpu/xg_layout.cpp", r"\bXG_SWIZZLE_MODE_64KB_S\b"),
+    )
+    d3d12_impl, d3d12_target, _, _ = evaluate_capabilities(d3d12_checks)
+
+    dxr_checks = (
+        CapabilityCheck("ID3D12Device5 BLAS/TLAS build & rehydrate", "src/shims/xbox_bvh_builder_shim.cpp", r"\bBuildRaytracingAccelerationStructure\b"),
+        CapabilityCheck("GPU clamp_ib/copy_vb sanitization", "src/shims/xbox_bvh_builder_gpu.h", r"\S"),
+        CapabilityCheck("async caller-command-list execution (#152)", "src/shims/xbox_bvh_builder_shim.cpp", r"\bExecuteOnCallerCommandList\b", absent_pattern=r"WaitForSingleObject\(fence_event_,\s*5000\)"),
+    )
+    dxr_impl, dxr_target, _, _ = evaluate_capabilities(dxr_checks)
+
+    midw_checks = (
+        CapabilityCheck("FSR 2/3 temporal history & EASU+RCAS", "src/shims/ffx_upscaler_shim.cpp", r"\bCreateGpuBuffer\b"),
+        CapabilityCheck("real Bink 2 bitstream decode (#152)", "src/shims/bink2_scarlett_shim.cpp", r"\bDecodeRetailKb2Frame\b|\bBink2RetailBitstream\b"),
+        CapabilityCheck("ffx_upscaler_shim DX12 ID3D12Resource* ABI (#152)", "include/blackwall/middleware/ffx_abi.h", r"\bID3D12Resource\b"),
+    )
+    midw_impl, midw_target, _, _ = evaluate_capabilities(midw_checks)
+
+    present_checks = (
+        CapabilityCheck("single-plane PresentX -> DXGI FlipDiscard swapchain", "src/shims/d3d12_xs_shim.cpp", r"\bQueueProxyPresentX\b"),
+        CapabilityCheck("multi-plane HUD composition (#152)", "src/shims/d3d12_xs_shim.cpp", r"\bComposePresentPlanes\b|\bMultiPlanePresent\b"),
+        CapabilityCheck("viewport/resolution scaling (#152)", "src/shims/d3d12_xs_shim.cpp", r"\bPresentScale\b|\bScalePresentPlane\b"),
+        CapabilityCheck("HDR10 swapchain (G2084 / SetColorSpace1) (#152)", "src/shims/d3d12_xs_shim.cpp", r"\bDXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020\b"),
+    )
+    present_impl, present_target, _, _ = evaluate_capabilities(present_checks)
+
+    # Live repo signals for RDNA2 lifter milestones + opcode tracker figure of record.
+    xs2_milestone_checks = (
+        CapabilityCheck("DXBC+XDAT (#139)", "src/gpu/shader_ir.cpp", r'"XDAT"'),
+        CapabilityCheck("FSSM resource bindings (#140)", "src/gpu/rdna2_lifter.cpp", r"\bFSSM\b"),
+        CapabilityCheck("irreducible CFG / s_setpc_b64 (#142)", "src/gpu/rdna2_cfg.cpp", r"\bLowerIrreducibleCfg\b|\bResolveIndirectBranch\b"),
+        CapabilityCheck("s_wqm / Wave64->32 retry (#142)", "src/gpu/rdna2_lifter.cpp", r"\bs_wqm_b64\b|\bRetryAsWave32\b"),
+        CapabilityCheck("RayQuery traversal loop + lib_6_6 DXR (#143)", "src/gpu/rdna2_lifter.cpp", r"\blib_6_6\b"),
+    )
+    xs2_ms_impl, xs2_ms_target, _, _ = evaluate_capabilities(xs2_milestone_checks)
+    xs2_implemented = FACTS.opcodes_tracked + xs2_ms_impl
+    xs2_target = max(FACTS.opcodes_tracked, FACTS.opcodes_total) + xs2_ms_target
     xs2_stages = FACTS.stage_note("Track 1", "Stages 1-5B + Batches 1A-1G + stages B3-B6")
 
     vulkan_implemented, vulkan_target = present_symbols(vul_hdr, VULKAN_SURFACE)
@@ -474,14 +591,14 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
 
     subsystems = [
         Subsystem(
-            name="PE64 Loader, Auto-Stubs & Zen 2 VEH",
+            name="PE64 Loader, TLS & Zen 2 VEH",
             short_name="PE64",
             category="Core",
-            implemented=loader_features,
-            target=max(7, loader_features),
+            implemented=pe64_impl,
+            target=pe64_target,
             notes=(
-                "PE32+ mapping, DIR64/HIGHLOW relocs, guest TLS, named/ordinal IAT, API-sets, "
-                "x64 auto-stubs, Zen 2 VEH handling for the instructions Intel CPUs lack "
+                "PE32+ mapping, tls_slot0.cpp, api_set.cpp, load_config.cpp, FindExportInImage/GetProcAddress, "
+                "side-by-side MappedPeImage, console_alloc.cpp (#150), Zen 2 VEH "
                 "(CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ)"
             ),
         ),
@@ -490,7 +607,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             short_name="XUser",
             category="xgameruntime",
             implemented=xuser_cnt,
-            target=max(35, xuser_cnt),
+            target=xuser_cnt,
             notes=(
                 f"{xuser_cnt} exports; offline Xbox Live profile, XUID, gamertag components, gamer picture, "
                 "offline XBL3.0 tokens/signatures, privileges, UI/deferrals"
@@ -501,30 +618,29 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             short_name="XTask",
             category="xgameruntime",
             implemented=xtask_cnt + xasync_cnt,
-            target=max(24, xtask_cnt + xasync_cnt),
+            target=xtask_cnt + xasync_cnt,
             notes=f"{xtask_cnt} XTaskQueue + {xasync_cnt} XAsync exports (manual/threadpool/delayed/monitors/cancel)",
         ),
         Subsystem(
-            name="XSystem, Lifecycle & QueryApiImpl",
+            name="XSystem, XPackage & WinRT",
             short_name="XSys",
             category="xgameruntime",
-            implemented=xruntime_cnt + xsystem_cnt,
-            target=max(24, xruntime_cnt + xsystem_cnt),
+            implemented=xsys_impl,
+            target=xsys_target,
             notes=(
-                f"{xruntime_cnt + xsystem_cnt} exports (incl. InitializeApiImplEx2 & app-state notifications) + "
-                "14 QueryApiImpl runtime areas (XAsync, XNetworking, XGame, XSystem, XUser, XGameSave, XPackage, "
-                "XStore, XGameUI, XPersistentLocalStorage, XDisplay, XSpeech)"
+                f"{xruntime_cnt + xsystem_cnt} exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; "
+                "missing (#151): XPackage mount/chunk/install-monitor slots, XNetworking full slots, typed XWinRT interfaces"
             ),
         ),
         Subsystem(
-            name="XMem, Physical Pages & Threading",
+            name="XMem, Physical Pages & Coherence",
             short_name="XMem",
             category="xgameruntime",
-            implemented=xmem_cnt,
-            target=max(28, xmem_cnt),
+            implemented=xmem_impl,
+            target=xmem_target,
             notes=(
-                f"{xmem_cnt} exports (xgameruntime + xmem.dll); hooks, MEM_GRAPHICS, 64 KB/4 MB physical-virtual "
-                "aliasing, 64 KiB physical page table & scatter map, VirtualQuery, WorkingSet, TransferMemory"
+                f"{xmem_cnt} exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; "
+                "missing (#147): XMemRuntime wired into xgameruntime/d3d12_xs, non-UAV DEFAULT buffer shadowing, >64 MiB shadow buffers"
             ),
         ),
         Subsystem(
@@ -532,7 +648,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             short_name="Input",
             category="Input",
             implemented=gi_cnt,
-            target=max(16, gi_cnt),
+            target=gi_cnt,
             notes=(
                 f"{gi_cnt} exports; virtual Xbox Series controller & keyboard, raw HID DualShock 4/DualSense "
                 "reports (USB & Bluetooth), a configurable keyboard + mouse to gamepad map, reading history "
@@ -544,78 +660,85 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             short_name="Save",
             category="xgameruntime",
             implemented=xgamesave_cnt,
-            target=max(30, xgamesave_cnt),
+            target=xgamesave_cnt,
             notes=f"{xgamesave_cnt} exports; disk-backed containers, sync/async blob R/W, async quota & delete",
         ),
         Subsystem(
-            name="Networking (HTTP / XCurl — Offline)",
+            name="Networking (HTTP / XCurl)",
             short_name="Net",
             category="Networking",
-            implemented=hc_cnt + curl_cnt,
-            target=max(44, hc_cnt + curl_cnt),
+            implemented=net_impl,
+            target=net_target,
             notes=(
                 f"{hc_cnt} libHttpClient.GDK + {curl_cnt} XCurl exports; deterministic offline mock registry, "
-                "async callbacks, headers (live TLS/HTTP sockets not yet wired)"
+                "WinHTTP live transport, async callbacks, headers"
             ),
         ),
         Subsystem(
             name="Audio (XAudio2 / AcpHal / xapu / chad)",
             short_name="Audio",
             category="Media",
-            implemented=xa_cnt,
-            target=max(48, xa_cnt),
+            implemented=audio_impl,
+            target=audio_target,
             notes=(
-                f"{xa_cnt} exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough & "
-                "silent fallback, 2048-byte XMA2 MDCT decoder, Opus packet layer, partitioned block-convolution "
-                "DSP, 32-bit APU device-address heap (Opus spectral bands, effect-chain passthrough not yet wired)"
+                f"{xa_cnt} exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough landed; "
+                "missing (#152): xaudio2_guest XMA2 decoding + SetEffectChain, IAcpHal::SubmitCommand dispatch, real xapu Opus spectral decode"
             ),
         ),
         Subsystem(
             name="DirectStorage & XVD",
             short_name="DStor",
             category="Storage",
-            implemented=ds_cnt + (1 if (ROOT / "src/loader/xvd_container.cpp").exists() else 0),
-            target=max(ds_cnt + 1, 28),
+            implemented=dstor_impl,
+            target=dstor_target,
             notes=(
-                f"{ds_cnt} DStorage exports + XVD container/PackageVfs; async worker queues, GDeflate (0x04 0xFB), "
-                "full rANS BCPack with byte-exact BC1-BC7 vectors, demand-paged streaming page-fault tracking "
-                "(SXCR and GDeflate framing remain the shim's own, not the console's)"
+                f"{ds_cnt} DStorage exports + XVD container; COM dstorage_guest wired to dstorage_codec + "
+                "EnqueueSignal/CancelRequestsWithTag/RetrieveErrorRecord (#149) landed; missing: XVD hash-tree & mutable block mapping"
             ),
         ),
         Subsystem(
             name="d3d12_xs → PC D3D12 & xg_xs",
             short_name="d3d12",
             category="Graphics",
-            implemented=d3d_cnt + shader_ir_ready,
-            target=max(64, d3d_cnt + shader_ir_ready),
+            implemented=d3d12_impl,
+            target=d3d12_target,
             notes=(
-                f"{d3d_cnt} exports (d3d12_xs + xg_xs XGSuggestSwizzleMode/XGCreateTextureComputer) + DXIL/DXBC "
-                "parser; exercised by the synthetic packages only, so many AAA Xbox slots remain"
+                f"{d3d_cnt} exports; DXIL/DXBC parser + COM PSO -> TranslateXboxShaderToPc (#139) landed; "
+                "missing: DescriptorMirror/ID3D12Device15 (#144), stream PSO/DispatchMesh/StateObject/Bundle/EnhancedBarrier (#145), "
+                "PSO cache/SEH (#146), CreatePlacedResource heapOffset (#147), 64KB_S/D/R_X swizzles (#148)"
             ),
         ),
         Subsystem(
             name="DXR / XboxBvhBuilder",
             short_name="DXR",
             category="Graphics",
-            implemented=bvh_total_cnt,
-            target=max(24, bvh_total_cnt),
+            implemented=dxr_impl,
+            target=dxr_target,
             notes=(
-                f"{bvh_c_cnt} C + 16 MSVC-mangled XboxBvhBuilder exports; ID3D12Device5 BLAS/TLAS, RTPSO, SBT, "
-                "DispatchRays, inline ray-query, GPU-resident batched builds, serialized BVH rehydration, "
-                "software BVH fallback, GPU-side clamp_ib/copy_vb sanitization for geometry the CPU cannot read, "
-                "and a live BLAS/TLAS build-copy-rehydrate walk"
+                f"{bvh_c_cnt} C + 16 MSVC-mangled exports; ID3D12Device5 BLAS/TLAS & GPU clamp_ib/copy_vb landed; "
+                "missing (#152): async caller-command-list execution (still uses private-queue 5s stall)"
             ),
         ),
         Subsystem(
             name="Middleware (Bink2 / FSR)",
             short_name="Midw",
             category="Middleware",
-            implemented=bink_cnt + ffx_cnt,
-            target=max(36, bink_cnt + ffx_cnt),
+            implemented=midw_impl,
+            target=midw_target,
             notes=(
-                f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; KB2 B2BS 8x8 IDCT + Haar wavelet "
-                "video decoding, CPU+GPU FSR 2/3 temporal history (jitter sequence, motion-vector reprojection, "
-                "depth disocclusion rejection, reactive-mask blending, saturating accumulation) over EASU+RCAS"
+                f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; FSR 2/3 temporal history landed; "
+                "missing (#152): real Bink 2 bitstream decode, ffx_upscaler_shim DX12 ID3D12Resource* ABI"
+            ),
+        ),
+        Subsystem(
+            name="PresentX / Display",
+            short_name="Disp",
+            category="Graphics",
+            implemented=present_impl,
+            target=present_target,
+            notes=(
+                "Single-plane PresentX -> DXGI FlipDiscard swapchain landed; "
+                "missing (#152): multi-plane HUD composition, scaling, HDR10 swapchain"
             ),
         ),
         Subsystem(
@@ -625,9 +748,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=xs2_implemented,
             target=xs2_target,
             notes=(
-                f"{xs2_stages}: XDAT/FSPX extraction, GFX10 ISA decoder, SSA IR, LLVM 3.7 bitcode, "
-                "PSV0/ISG1/OSG1/PSG1, dxil.dll validation (SM 6.6 + WAVE_OPS + LDS), "
-                f"{TIER3_OPCODE_FIGURE_LONG} (batch list in `docs/TIER3_PROGRESS.md`)"
+                f"{xs2_stages}: {TIER3_OPCODE_FIGURE_LONG} + DXBC+XDAT (#139) & FSSM (#140) landed; "
+                "missing: irreducible CFG / s_setpc_b64 / s_wqm / Wave64->32 retry (#142), RayQuery traversal + lib_6_6 DXR (#143)"
             ),
         ),
         Subsystem(
