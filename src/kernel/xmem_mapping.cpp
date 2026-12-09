@@ -2079,6 +2079,60 @@ Status XMemPageRegistry::Register(uint64_t base, uint64_t size, uint32_t kind, b
     return Status::Ok();
 }
 
+Status XMemPageRegistry::RegisterPages(uint64_t base,
+                                       uint64_t size,
+                                       const std::vector<XMemPfn>& frames,
+                                       uint64_t frame_bytes,
+                                       uint32_t kind,
+                                       bool gpu_visible) {
+    if (size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A registered range names its bytes");
+    }
+    if (frame_bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A frame table names its frame size");
+    }
+    const uint64_t pages = (size + frame_bytes - 1) / frame_bytes;
+    if (frames.size() != pages) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A frame table covers exactly the pages of its range");
+    }
+    XMemRegisteredRange range;
+    range.base = base;
+    range.size = size;
+    range.pages = (size + kRegistryFrameBytes - 1) / kRegistryFrameBytes;
+    range.kind = kind;
+    range.gpu_visible = gpu_visible;
+    range.frame_bytes = frame_bytes;
+    range.frames = frames;
+    std::lock_guard<std::mutex> lock(mutex_);
+    ranges_[base] = std::move(range);
+    return Status::Ok();
+}
+
+XMemPfn XMemPageRegistry::PageFrame(uint64_t va) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // A range registered by address alone has no frames, and the walk goes to the
+    // range before it, because a page belongs to the last range that starts at or
+    // below it and covers it.
+    auto it = ranges_.upper_bound(va);
+    while (it != ranges_.begin()) {
+        --it;
+        const XMemRegisteredRange& range = it->second;
+        if (range.frames.empty() || range.frame_bytes == 0 || va < range.base) {
+            continue;
+        }
+        if (va - range.base >= range.size) {
+            break;
+        }
+        const uint64_t index = (va - range.base) / range.frame_bytes;
+        if (index >= range.frames.size()) {
+            break;
+        }
+        return range.frames[static_cast<size_t>(index)];
+    }
+    return kXMemInvalidPfn;
+}
+
 Status XMemPageRegistry::Unregister(uint64_t base) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (ranges_.erase(base) == 0) {
@@ -2116,6 +2170,169 @@ XMemPageRegistrySnapshot XMemPageRegistry::Snapshot() const {
         }
     }
     return snapshot;
+}
+
+// ---------------------------------------------------------------------------
+// The physical-page alias pool (stage F47)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// One shared heaps the packer builds. `frames` holds the physical frame behind
+// every page of the heap, zero for a page no placement has taken yet.
+struct AliasPoolHeapState {
+    std::vector<XMemPfn> frames;
+    uint64_t high_water_pages = 0;
+};
+
+}  // namespace
+
+Status PlanAliasPoolPacking(const XMemPageRegistry& registry,
+                            const std::vector<XMemAliasPoolResource>& resources,
+                            const XMemAliasPoolOptions& options,
+                            XMemAliasPoolPlan& out) {
+    out = XMemAliasPoolPlan{};
+    if (options.heap_bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A shared heap names its bytes");
+    }
+    if (options.page_bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "An alias pool names the page it packs in");
+    }
+    const uint64_t heap_pages = options.heap_bytes / options.page_bytes;
+    if (heap_pages == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A shared heap holds at least one page");
+    }
+
+    std::vector<AliasPoolHeapState> heaps;
+
+    // The first page-aligned offset at which every page of the resource is
+    // either free in the heap or backed by the frame the resource names.
+    auto try_place = [&](const AliasPoolHeapState& heap, uint64_t pages, uint64_t align_pages,
+                         const std::vector<XMemPfn>& frames, uint64_t& out_start,
+                         uint64_t& out_aliased_pages) -> bool {
+        if (align_pages == 0) {
+            align_pages = 1;
+        }
+        for (uint64_t start = 0; start + pages <= heap_pages; start += align_pages) {
+            bool ok = true;
+            uint64_t aliased = 0;
+            for (uint64_t p = 0; p < pages; ++p) {
+                const XMemPfn held = heap.frames[static_cast<size_t>(start + p)];
+                if (held == kXMemInvalidPfn) {
+                    continue;
+                }
+                if (frames[static_cast<size_t>(p)] == kXMemInvalidPfn ||
+                    frames[static_cast<size_t>(p)] != held) {
+                    ok = false;
+                    break;
+                }
+                ++aliased;
+            }
+            if (!ok) {
+                continue;
+            }
+            out_start = start;
+            out_aliased_pages = aliased;
+            return true;
+        }
+        return false;
+    };
+
+    for (const XMemAliasPoolResource& resource : resources) {
+        if (resource.size == 0) {
+            ++out.refused;
+            continue;
+        }
+        if (resource.alignment == 0 || (resource.alignment & (resource.alignment - 1)) != 0) {
+            ++out.refused;
+            continue;
+        }
+        const uint64_t pages = (resource.size + options.page_bytes - 1) / options.page_bytes;
+        if (pages > heap_pages) {
+            ++out.refused;
+            continue;
+        }
+        // The frames the resource's own pages name. A page the registry does not
+        // back leaves the resource unproven, and an unproven resource shares no
+        // byte with anything, so it takes a heap of its own.
+        std::vector<XMemPfn> frames(static_cast<size_t>(pages), kXMemInvalidPfn);
+        bool backed = true;
+        for (uint64_t p = 0; p < pages; ++p) {
+            const uint64_t va = resource.base + p * options.page_bytes;
+            frames[static_cast<size_t>(p)] = registry.PageFrame(va);
+            if (frames[static_cast<size_t>(p)] == kXMemInvalidPfn) {
+                backed = false;
+            }
+        }
+        // Page-aligned offsets are aligned to every smaller power of two, so an
+        // alignment under one page needs no special offset; one above a page is
+        // counted in pages.
+        uint64_t align_pages = 1;
+        if (resource.alignment > options.page_bytes) {
+            align_pages = resource.alignment / options.page_bytes;
+        }
+
+        uint64_t start = 0;
+        uint64_t aliased_pages = 0;
+        bool placed = false;
+        uint32_t heap_index = 0;
+        if (backed) {
+            for (size_t h = 0; h < heaps.size(); ++h) {
+                if (try_place(heaps[h], pages, align_pages, frames, start, aliased_pages)) {
+                    placed = true;
+                    heap_index = static_cast<uint32_t>(h);
+                    break;
+                }
+            }
+        }
+        if (!placed) {
+            if (options.max_heaps != 0 && heaps.size() >= options.max_heaps) {
+                ++out.refused;
+                continue;
+            }
+            AliasPoolHeapState fresh;
+            fresh.frames.assign(static_cast<size_t>(heap_pages), kXMemInvalidPfn);
+            heaps.push_back(std::move(fresh));
+            heap_index = static_cast<uint32_t>(heaps.size() - 1);
+            start = 0;
+            aliased_pages = 0;
+            placed = try_place(heaps.back(), pages, align_pages, frames, start, aliased_pages);
+            if (!placed) {
+                // A resource that fits an empty heap always places at offset
+                // zero; reaching here is a defect in the bound above.
+                heaps.pop_back();
+                ++out.refused;
+                continue;
+            }
+        }
+
+        AliasPoolHeapState& heap = heaps[heap_index];
+        for (uint64_t p = 0; p < pages; ++p) {
+            const XMemPfn frame = frames[static_cast<size_t>(p)];
+            if (frame != kXMemInvalidPfn) {
+                heap.frames[static_cast<size_t>(start + p)] = frame;
+            }
+        }
+        if (start + pages > heap.high_water_pages) {
+            heap.high_water_pages = start + pages;
+        }
+
+        XMemAliasPoolPlacement placement;
+        placement.id = resource.id;
+        placement.heap = heap_index;
+        placement.heap_offset = start * options.page_bytes;
+        placement.size = resource.size;
+        placement.aliased_bytes = std::min<uint64_t>(aliased_pages * options.page_bytes, resource.size);
+        out.bytes_placed += resource.size;
+        out.bytes_aliased += placement.aliased_bytes;
+        out.placements.push_back(placement);
+    }
+
+    out.heaps = static_cast<uint32_t>(heaps.size());
+    for (const AliasPoolHeapState& heap : heaps) {
+        out.heap_bytes_used += heap.high_water_pages * options.page_bytes;
+    }
+    return Status::Ok();
 }
 
 XMemPageRegistry& SharedXMemPageRegistry() {

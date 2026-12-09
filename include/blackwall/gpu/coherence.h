@@ -849,4 +849,251 @@ private:
     Stats stats_;
 };
 
+// ---------------------------------------------------------------------------
+// The COPY queue a shadow's dirty bytes are fed on (stage F47)
+// ---------------------------------------------------------------------------
+//
+// A submission used to carry its dirty pages on the title's thread: the upload
+// buffer was mapped, the copies recorded, the list executed, and the thread
+// waited on a fence before the staging buffer could be used again. One pass of
+// copies therefore cost one blocking wait, and a frame with several passes cost
+// one wait each. The console has no such stall, because its copies are queued.
+//
+// The copies now go to a queue of their own and are synchronized by fence
+// value. A pass is planned, recorded and submitted, and the value its fence
+// will reach is what the caller keeps; the staging slot the pass reads is held
+// until that value has completed, and a slot is taken back by comparing
+// completed values rather than by waiting for one. A caller that runs out of
+// slots either grows the ring or waits once for the oldest pass, and the
+// difference between the two is what the feeder counts.
+
+// One copy the copy queue records: the bytes of the resource and where they sit
+// in the staging slot the pass reads.
+struct CopyQueueCopy {
+    ShadowUploadRange range;      // the bytes of the resource
+    uint64_t staging_offset = 0;  // bytes from the start of the pass's slot
+};
+
+// One ExecuteCommandLists on the copy queue.
+struct CopyQueuePass {
+    uint32_t index = 0;         // 0-based within the plan
+    uint32_t staging_slot = 0;  // the slot the pass reads
+    uint64_t fence_value = 0;   // the value the queue signals when it has run
+    std::vector<CopyQueueCopy> copies;
+    uint64_t bytes = 0;         // bytes of the resource it copies
+    uint64_t staging_bytes = 0; // bytes of its slot it reads
+};
+
+// How the dirty bytes of one resource are fed to the copy queue.
+struct CopyQueueFeedOptions {
+    // The bytes of one staging slot, which is also the most one pass copies.
+    uint64_t staging_slot_bytes = kShadowStagingChunkBytes;
+    // The staging slots the caller owns. A pass reads one slot, so a plan over
+    // more than one slot's worth of bytes needs more than one pass.
+    uint32_t slots = 2;
+    // The most copies one pass records; zero is no bound.
+    uint32_t max_copies_per_pass = 0;
+    // The fence value the queue has already signalled.
+    uint64_t fence_base = 0;
+};
+
+struct CopyQueueFeedPlan {
+    std::vector<CopyQueuePass> passes;
+    uint64_t bytes = 0;         // the resource bytes every pass copies together
+    uint64_t fence_values = 0;  // distinct fence values the plan needs
+    uint64_t fence_first = 0;
+    uint64_t fence_last = 0;
+    uint32_t slots_used = 0;
+};
+
+// Plans the copy queue's passes over the dirty ranges of one resource.
+//
+//  - every byte of every range is carried exactly once and in order, and each
+//    range is clipped to the resource;
+//  - a pass reads one staging slot, so a pass carries no more than
+//    `staging_slot_bytes` and no more than `max_copies_per_pass` copies;
+//  - a range that does not fit in the rest of a slot starts the next pass, and
+//    the slots are used round-robin so consecutive passes do not fight over
+//    one;
+//  - the passes are numbered from zero and their fence values are
+//    `fence_base + 1`, `fence_base + 2`, and so on, which is what tells two
+//    passes apart without a wait.
+//
+// A slot size of zero, no slots, or no range is refused rather than answered
+// with a plan that copies nothing.
+Status PlanCopyQueueFeeding(
+    uint64_t resource_size,
+    const std::vector<ShadowUploadRange>& ranges,
+    const CopyQueueFeedOptions& options,
+    CopyQueueFeedPlan& out);
+
+// The staging ring a submission hands its copies to, and the fence values that
+// hold each slot.
+//
+// The feeder never blocks: `AcquireSlot` compares the completed fence value with
+// the value each slot is held by and answers false when every slot is still in
+// flight. That false is a stall the caller pays for by waiting once, which it
+// reports here, or by growing the ring, and the two are counted apart. A slot is
+// released by `CompleteThrough` alone, so a caller that mismeasures what the
+// queue finished cannot free a slot a pass still reads.
+class CopyQueueFeeder {
+public:
+    explicit CopyQueueFeeder(uint64_t staging_slot_bytes,
+                             uint32_t slots = 2);
+
+    // Reserves the next free slot for a pass of `bytes` bytes and answers the
+    // fence value that pass will signal. False when every slot is still in
+    // flight, or when `bytes` is more than one slot holds.
+    bool AcquireSlot(uint64_t bytes, uint32_t& out_slot, uint64_t& out_fence_value);
+
+    // The queue signalled `fence_value`: every slot held by a value at or below
+    // it is free again. An older value than the one already completed changes
+    // nothing.
+    void CompleteThrough(uint64_t fence_value);
+
+    // The caller waited once because every slot was in flight.
+    void ReportStall();
+    void ReportStallEnded();
+
+    // Adds `slots` slots to the ring, which is the other answer to a full ring.
+    void Grow(uint32_t slots);
+
+    uint64_t staging_slot_bytes() const { return staging_slot_bytes_; }
+    uint32_t slots() const { return static_cast<uint32_t>(slot_fences_.size()); }
+    uint32_t slots_in_flight() const;
+    uint32_t slots_free() const;
+    uint64_t completed_fence() const { return completed_fence_; }
+    // The value the next acquired slot is held by, without acquiring it.
+    uint64_t next_fence_value() const { return next_fence_value_; }
+
+    struct Stats {
+        uint64_t slots_acquired = 0;
+        uint64_t slots_released = 0;
+        uint64_t stalls = 0;
+        uint64_t stall_waits = 0;
+        uint64_t bytes_staged = 0;
+        uint32_t max_in_flight = 0;
+        uint32_t grown_slots = 0;
+    };
+
+    Stats GetStats() const;
+
+private:
+    uint64_t staging_slot_bytes_ = 0;
+    // The fence value each slot is held by; zero is a free slot.
+    std::vector<uint64_t> slot_fences_;
+    uint64_t next_fence_value_ = 1;
+    uint64_t completed_fence_ = 0;
+    bool stalled_ = false;
+    Stats stats_;
+};
+
+// ---------------------------------------------------------------------------
+// The bidirectional byte-run diff of a UAV readback (stage F47)
+// ---------------------------------------------------------------------------
+//
+// A readback copied the whole resource back and then compared it page by page on
+// one thread, so a shader that wrote 4 KiB of an 8 MiB buffer cost 8 MiB of copy
+// and 16 MiB of comparison. A UAV's writes are sparse and its readback is
+// frequent, so the comparison is now a byte-run walk that runs over the AVX2
+// kernel when the host has one, and it looks at both directions at once:
+//
+//  - a byte the resource changed and the CPU's copy did not is written back to
+//    the CPU's copy;
+//  - a byte the CPU wrote and the resource did not is uploaded to the resource;
+//  - a byte both sides changed to different values is a conflict, which is
+//    named and counted rather than resolved by overwriting one of them.
+//
+// The snapshot is what makes the three copies comparable: it is the CPU's copy
+// as it stood when the submission was recorded, so a CPU write that happened
+// while the GPU was running is told apart from a byte neither side touched.
+
+// One run of bytes a diff asks the caller to move.
+struct ByteRun {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+
+// What one bidirectional diff found, as runs in resource coordinates.
+struct UavReadbackDiff {
+    // The resource's bytes the CPU's copy is missing.
+    std::vector<ByteRun> writeback_runs;
+    // The CPU's bytes the resource is missing.
+    std::vector<ByteRun> upload_runs;
+    // The bytes both sides changed to different values. Neither run above
+    // covers them, so a caller that ignores this field writes back nothing that
+    // would clobber a CPU write it has not seen.
+    std::vector<ByteRun> conflict_runs;
+    uint64_t writeback_bytes = 0;
+    uint64_t upload_bytes = 0;
+    uint64_t conflict_bytes = 0;
+    uint64_t compared_bytes = 0;
+    // Whether the AVX2 kernel ran. False is the scalar walk, which answers the
+    // same runs and is the path every host without AVX2 takes.
+    bool vectorized = false;
+};
+
+// Whether the host can run the AVX2 kernel of the diff: an x86 CPU with AVX2
+// and an operating system that saves the wide registers.
+bool UavDiffVectorizedPathAvailable() noexcept;
+
+// "avx2" or "scalar", for a log line or a test's own output.
+const char* UavDiffPathName() noexcept;
+
+// Diffs three copies of the same `bytes` bytes: the submission's `snapshot`, the
+// CPU's copy now, and the resource's `gpu_copy`.
+//
+// `coalesce_bytes` is the gap two runs may have and still be reported as one, so
+// two changed bytes a few untouched bytes apart cost one copy rather than two.
+// `use_vector` asks for the AVX2 kernel; it is used only when the host has one,
+// and the result says which path ran.
+Status DiffUavReadback(const void* snapshot,
+                       const void* cpu_copy,
+                       const void* gpu_copy,
+                       uint64_t bytes,
+                       uint64_t coalesce_bytes,
+                       bool use_vector,
+                       UavReadbackDiff& out);
+
+// The same diff, always on the scalar walk. It is the reference the vector kernel
+// is checked against and the path a host without AVX2 takes.
+Status DiffUavReadbackScalar(const void* snapshot,
+                             const void* cpu_copy,
+                             const void* gpu_copy,
+                             uint64_t bytes,
+                             uint64_t coalesce_bytes,
+                             UavReadbackDiff& out);
+
+// Copies the bytes `runs` name from `src` to `dst`. The runs are clipped to
+// `bytes`, so a plan made against one buffer cannot read past another.
+Status CopyByteRuns(void* dst, const void* src, uint64_t bytes,
+                    const std::vector<ByteRun>& runs);
+
+// The CPU's copy as it stood when a submission was recorded.
+class UavReadbackSnapshot {
+public:
+    UavReadbackSnapshot() = default;
+
+    // Copies `bytes` bytes of the CPU's copy. A second call replaces the
+    // capture, which is what a new submission does.
+    Status Capture(const void* bytes, uint64_t size);
+
+    void Reset();
+    bool captured() const { return !bytes_.empty(); }
+    uint64_t size() const { return bytes_.size(); }
+    const void* data() const { return bytes_.empty() ? nullptr : bytes_.data(); }
+
+    // The diff of the capture against the CPU's copy now and the resource's
+    // bytes. Refused when the capture is empty, which is a readback that has no
+    // snapshot to compare against.
+    Status Diff(const void* cpu_copy,
+                const void* gpu_copy,
+                uint64_t coalesce_bytes,
+                bool use_vector,
+                UavReadbackDiff& out) const;
+
+private:
+    std::vector<uint8_t> bytes_;
+};
+
 }  // namespace blackwall::gpu
