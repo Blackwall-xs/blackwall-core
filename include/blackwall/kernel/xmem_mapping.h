@@ -776,4 +776,188 @@ XMemPageRegistry& SharedXMemPageRegistry();
 // no DXGI gets the conservative staged plan rather than an uninitialized one.
 XMemRuntime& SharedXMemRuntime();
 
+// ---------------------------------------------------------------------------
+// The 4-class DXGI VRAM budget (stage F48)
+// ---------------------------------------------------------------------------
+//
+// DXGI answers one budget per memory segment (`IDXGIAdapter3::QueryVideoMemoryInfo`),
+// and a runner that spends it first-come-first-served pages to the WDDM
+// scheduler once it is gone: the frame time falls off a cliff and a TDR is not
+// far behind. A title's allocations are not equal, so the budget is spent from
+// four classes, and the class a byte lives in decides when it is evicted.
+//
+//  - `kCache` is opportunistic: a texture streamed in ahead of the frame that
+//    reads it, or a garbage-collected staging copy. It is evicted first and it
+//    never evicts anything else.
+//  - `kPlaceable` is a resource the runner placed but the frame is not using
+//    yet; it survives a cache flush and yields to title demand.
+//  - `kTitleDemand` is a resource the title asked for and is drawing with. It is
+//    evicted only to make room for `kRequired`.
+//  - `kRequired` is a resource the frame cannot draw without. It is never
+//    evicted: a required reservation is refused rather than paid for with a
+//    required resource another frame still needs.
+//
+// A reservation of one class may evict only classes ranked strictly below it,
+// in the order above. The tracker keeps the ledger and answers an eviction plan;
+// it never frees a host resource itself, because the caller owns the GPU object
+// a reservation stands for.
+
+enum class VramBudgetClass : uint32_t {
+    kCache = 0,        // evicted first, evicts nothing
+    kPlaceable = 1,    // placed but not drawn with yet
+    kTitleDemand = 2,  // drawn with; yields only to required
+    kRequired = 3,     // never evicted
+    Count = 4,
+};
+
+const char* VramBudgetClassName(VramBudgetClass cls) noexcept;
+
+// The most of the DXGI budget the tracker may hand out, in permille. The gap is
+// left to the driver, which spends it on its own allocations and on the
+// compressor; spending the whole budget is what makes WDDM page.
+inline constexpr uint32_t kVramBudgetDefaultMarginPermille = 900;
+
+// What DXGI's `QueryVideoMemoryInfo` answered for a segment, carried as plain
+// values so a test can state a device without one. A caller on a host with no
+// DXGI leaves `budget_bytes` zero, and the tracker then falls back to
+// `VramBudgetOptions::hard_ceiling_bytes`.
+struct VramBudgetInfo {
+    uint64_t budget_bytes = 0;                     // the segment's Budget
+    uint64_t current_usage_bytes = 0;              // the segment's CurrentUsage
+    uint64_t available_for_reservation_bytes = 0;  // the segment's AvailableForReservation
+    uint64_t current_reservation_bytes = 0;        // the segment's CurrentReservation
+};
+
+struct VramBudgetOptions {
+    // The share of the budget the tracker hands out, in permille.
+    uint32_t margin_permille = kVramBudgetDefaultMarginPermille;
+    // The ceiling used when the device answered no budget at all. Zero means an
+    // unknown budget, and every reservation is then admitted untouched.
+    uint64_t hard_ceiling_bytes = 0;
+};
+
+// The bytes the tracker may hand out under `info` and `options`.
+//
+// The budget is scaled by the margin and the hard ceiling is the fallback, so a
+// device that answers no budget is bounded by the caller's own ceiling rather
+// than by nothing. A margin above one thousand is clamped to a thousand, which
+// is the whole budget; a margin of zero scales the pool to nothing, and a
+// ceiling of zero with a budget of zero is an unknown pool. Both unknown answers
+// return zero, which admits every reservation untouched.
+uint64_t VramBudgetLimit(const VramBudgetInfo& info, const VramBudgetOptions& options) noexcept;
+
+// One live reservation the tracker holds. The `id` is the caller's handle, so
+// the eviction a plan names can be turned back into the GPU object it stands
+// for.
+struct VramReservation {
+    uint64_t id = 0;
+    VramBudgetClass cls = VramBudgetClass::kCache;
+    uint64_t bytes = 0;
+};
+
+// One reservation an admitted request evicts. The caller frees the resource the
+// `id` names; the tracker has already dropped it from its ledger.
+struct VramEvictedReservation {
+    uint64_t id = 0;
+    VramBudgetClass cls = VramBudgetClass::kCache;
+    uint64_t bytes = 0;
+};
+
+// What one reservation request decided.
+struct VramBudgetPlan {
+    // The request fits: its bytes are added to the ledger and, if it was over
+    // the limit, `evicted` names what the caller has to free.
+    bool admit = false;
+    // The bytes the tracker may hand out, and the bytes the request asked for.
+    uint64_t limit_bytes = 0;
+    uint64_t requested_bytes = 0;
+    // When refused: the bytes the request would still be over the limit by after
+    // evicting every class it may evict. Zero on admit.
+    uint64_t shortfall_bytes = 0;
+    // The reservations the admitted request evicts, in eviction order.
+    std::vector<VramEvictedReservation> evicted;
+    // The bytes evicted, per class and together.
+    uint64_t evicted_by_class[static_cast<size_t>(VramBudgetClass::Count)] = {};
+    uint64_t evicted_total = 0;
+};
+
+// Plans a reservation of `request_bytes` in `request_class` without changing the
+// ledger. `held` is the live reservations in the order they were made.
+//
+//  - a request larger than the whole limit is refused instead of evicting every
+//    lower class and still not fitting;
+//  - the request evicts classes ranked strictly below `request_class`, lowest
+//    rank first and oldest reservation first within a rank; `kRequired` is never
+//    a candidate;
+//  - once the request fits, `evicted` names exactly the reservations that have
+//    to go, and `evicted_total` is their bytes;
+//  - a refused request changes nothing, and `shortfall_bytes` is the bytes that
+//    would still be missing after evicting everything it may evict.
+//
+// A limit of zero is an unknown budget: the request is admitted and nothing is
+// evicted.
+VramBudgetPlan PlanVramBudgetReservation(const VramBudgetInfo& info,
+                                         const VramBudgetOptions& options,
+                                         const std::vector<VramReservation>& held,
+                                         VramBudgetClass request_class,
+                                         uint64_t request_bytes);
+
+// The ledger and the eviction decision.
+//
+// `Reserve` is the atomic operation a frame makes: it plans against the live
+// ledger under one lock, evicts what it must from its own accounting, and adds
+// the new reservation. The plan it answers names the reservations the caller has
+// to free, because the caller owns the GPU object behind each id. `Release`
+// removes a live reservation by id and answers false for one the tracker already
+// dropped (an evicted reservation is gone whether or not the caller has freed the
+// resource yet).
+class VramBudgetTracker {
+public:
+    explicit VramBudgetTracker(VramBudgetOptions options = {});
+
+    // Rebinds the device's budget and, optionally, the options. The ledger is
+    // not cleared: a budget that shrank is paid for by the next reservation's
+    // eviction, not by silently forgetting what is held.
+    void Configure(const VramBudgetInfo& info, VramBudgetOptions options = {});
+
+    // Reserves `bytes` in `cls` under handle `id`. A zero-byte request changes
+    // nothing and is admitted. Returns the plan it applied.
+    VramBudgetPlan Reserve(VramBudgetClass cls, uint64_t id, uint64_t bytes);
+
+    // The same plan without touching the ledger, which is what a caller uses to
+    // ask first and commit later.
+    VramBudgetPlan Plan(VramBudgetClass cls, uint64_t bytes) const;
+
+    // Removes a live reservation by id. False when the id is unknown, which is
+    // also what an already-evicted reservation answers.
+    bool Release(uint64_t id);
+
+    uint64_t UsedBytes(VramBudgetClass cls) const;
+    uint64_t UsedBytes() const;
+    uint64_t LimitBytes() const;
+    VramBudgetInfo Info() const;
+    VramBudgetOptions Options() const;
+    size_t ReservationCount() const;
+
+    struct Stats {
+        uint64_t reservations = 0;
+        uint64_t releases = 0;
+        uint64_t refused = 0;
+        uint64_t refused_bytes = 0;
+        uint64_t evictions = 0;
+        uint64_t evicted_bytes = 0;
+    };
+
+    Stats GetStats() const;
+
+private:
+    mutable std::mutex mutex_;
+    VramBudgetInfo info_{};
+    VramBudgetOptions options_{};
+    // The live reservations, in the order they were made. Eviction walks this by
+    // rank and then by this order, so the oldest of a rank goes first.
+    std::vector<VramReservation> held_;
+    Stats stats_{};
+};
+
 }  // namespace blackwall

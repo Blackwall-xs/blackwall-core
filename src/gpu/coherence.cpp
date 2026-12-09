@@ -1367,4 +1367,342 @@ UavWriteTracker::Stats UavWriteTracker::GetStats() const {
     return stats_;
 }
 
+// ---------------------------------------------------------------------------
+// The multi-pool VRAM texture allocator (stage F48)
+// ---------------------------------------------------------------------------
+
+const char* TexturePoolClassName(TexturePoolClass pool) noexcept {
+    switch (pool) {
+        case TexturePoolClass::kNonRenderTarget: return "non-rt";
+        case TexturePoolClass::kRenderTargetDepth: return "rt-ds";
+        case TexturePoolClass::kSmallTexture: return "small";
+        case TexturePoolClass::Count: break;
+    }
+    return "small";
+}
+
+const char* TexturePoolOutcomeName(TexturePoolOutcome outcome) noexcept {
+    switch (outcome) {
+        case TexturePoolOutcome::Placed: return "placed";
+        case TexturePoolOutcome::Invalid: return "invalid";
+        case TexturePoolOutcome::OutOfMemory: return "out-of-memory";
+    }
+    return "invalid";
+}
+
+TexturePoolClass ClassifyTexturePool(uint64_t size,
+                                     bool render_target,
+                                     uint64_t small_max_texture_bytes) noexcept {
+    // An RT/DS texture takes the render-target pool at any size: a small
+    // resource cannot carry an RTV or a DSV on the host, so the 4 KiB placement
+    // is not available to it.
+    if (render_target) {
+        return TexturePoolClass::kRenderTargetDepth;
+    }
+    if (size != 0 && small_max_texture_bytes != 0 && size <= small_max_texture_bytes) {
+        return TexturePoolClass::kSmallTexture;
+    }
+    return TexturePoolClass::kNonRenderTarget;
+}
+
+blackwall::VramBudgetClass TexturePoolBudgetClassOf(TexturePoolClass pool) noexcept {
+    // A small texture is opportunistic cache, a sampled texture is placeable, and
+    // an RT/DS texture is what the frame is drawing with. None of the three is
+    // required: the caller owns the required class for the resources a frame
+    // cannot draw without.
+    switch (pool) {
+        case TexturePoolClass::kSmallTexture: return blackwall::VramBudgetClass::kCache;
+        case TexturePoolClass::kNonRenderTarget: return blackwall::VramBudgetClass::kPlaceable;
+        case TexturePoolClass::kRenderTargetDepth: return blackwall::VramBudgetClass::kTitleDemand;
+        case TexturePoolClass::Count: break;
+    }
+    return blackwall::VramBudgetClass::kCache;
+}
+
+TexturePoolAllocator::TexturePoolAllocator(TexturePoolConfig config) : config_(config) {}
+
+size_t TexturePoolAllocator::PoolIndex(TexturePoolClass pool) noexcept {
+    const size_t index = static_cast<size_t>(pool);
+    return index < static_cast<size_t>(TexturePoolClass::Count) ? index : 0u;
+}
+
+uint64_t TexturePoolAllocator::AlignmentOf(TexturePoolClass pool) const noexcept {
+    switch (pool) {
+        case TexturePoolClass::kRenderTargetDepth: return config_.rt_alignment;
+        case TexturePoolClass::kSmallTexture: return config_.small_alignment;
+        case TexturePoolClass::kNonRenderTarget:
+        case TexturePoolClass::Count: break;
+    }
+    return config_.non_rt_alignment;
+}
+
+uint64_t TexturePoolAllocator::BlockBytesOf(TexturePoolClass pool) const noexcept {
+    switch (pool) {
+        case TexturePoolClass::kRenderTargetDepth: return config_.rt_block_bytes;
+        case TexturePoolClass::kSmallTexture: return config_.small_block_bytes;
+        case TexturePoolClass::kNonRenderTarget:
+        case TexturePoolClass::Count: break;
+    }
+    return config_.non_rt_block_bytes;
+}
+
+namespace {
+
+uint64_t AlignUp(uint64_t value, uint64_t alignment) {
+    if (alignment <= 1) {
+        return value;
+    }
+    const uint64_t mask = alignment - 1;
+    return (value + mask) & ~mask;
+}
+
+}  // namespace
+
+bool TexturePoolAllocator::PlaceInBlock(Block& block,
+                                        uint64_t reserved,
+                                        uint64_t alignment,
+                                        uint64_t& out_offset) {
+    // First fit: the lowest aligned offset at which the whole request fits in one
+    // free extent. The extents are ascending, so the first one that fits is the
+    // lowest offset.
+    for (auto it = block.free.begin(); it != block.free.end(); ++it) {
+        const uint64_t start = AlignUp(it->offset, alignment);
+        if (start < it->offset) {
+            continue;
+        }
+        const uint64_t end_of_extent = it->offset + it->size;
+        if (start > end_of_extent || reserved > end_of_extent - start) {
+            continue;
+        }
+        const uint64_t tail_offset = start + reserved;
+        if (start > it->offset) {
+            // Keep the bytes before the aligned start as free.
+            it->size = start - it->offset;
+            Extent tail;
+            tail.offset = tail_offset;
+            tail.size = end_of_extent - tail_offset;
+            auto insert_at = it + 1;
+            if (tail.size != 0) {
+                block.free.insert(insert_at, tail);
+            }
+        } else if (tail_offset < end_of_extent) {
+            it->offset = tail_offset;
+            it->size = end_of_extent - tail_offset;
+        } else {
+            block.free.erase(it);
+        }
+        out_offset = start;
+        return true;
+    }
+    return false;
+}
+
+void TexturePoolAllocator::ReturnExtent(Block& block, uint64_t offset, uint64_t size) {
+    if (size == 0) {
+        return;
+    }
+    // Insert in ascending order, then coalesce with the neighbours so the next
+    // placement sees one extent and not two abutting ones.
+    auto it = block.free.begin();
+    while (it != block.free.end() && it->offset < offset) {
+        ++it;
+    }
+    Extent extent;
+    extent.offset = offset;
+    extent.size = size;
+    it = block.free.insert(it, extent);
+
+    if (it != block.free.begin()) {
+        auto previous = it - 1;
+        if (previous->offset + previous->size == it->offset) {
+            previous->size += it->size;
+            it = block.free.erase(it);
+            it = previous;
+        }
+    }
+    auto next = it + 1;
+    if (next != block.free.end() && it->offset + it->size == next->offset) {
+        it->size += next->size;
+        block.free.erase(next);
+    }
+}
+
+TexturePoolOutcome TexturePoolAllocator::Allocate(const TexturePoolRequest& request,
+                                                  TexturePoolAllocation& out) {
+    out = TexturePoolAllocation{};
+    if (request.size == 0) {
+        ++stats_.refused_invalid;
+        return TexturePoolOutcome::Invalid;
+    }
+
+    const TexturePoolClass pool_class =
+        ClassifyTexturePool(request.size, request.render_target, config_.small_max_texture_bytes);
+    const uint64_t alignment = AlignmentOf(pool_class);
+    const uint64_t block_bytes = BlockBytesOf(pool_class);
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        // A placement alignment that is not a power of two cannot be met.
+        ++stats_.refused_invalid;
+        return TexturePoolOutcome::Invalid;
+    }
+    const uint64_t reserved = AlignUp(request.size, alignment);
+    if (reserved == 0 || reserved > block_bytes) {
+        // A texture larger than a fixed block has no block to sit in.
+        ++stats_.refused_invalid;
+        return TexturePoolOutcome::Invalid;
+    }
+
+    Pool& pool = pools_[PoolIndex(pool_class)];
+
+    uint64_t offset = 0;
+    for (Block& block : pool.blocks) {
+        if (PlaceInBlock(block, reserved, alignment, offset)) {
+            Live live;
+            live.id = request.id;
+            live.pool = pool_class;
+            live.block = static_cast<uint32_t>(&block - pool.blocks.data());
+            live.offset = offset;
+            live.size = reserved;
+            live_.push_back(live);
+
+            pool.used_bytes += reserved;
+            if (pool.used_bytes > pool.peak_used_bytes) {
+                pool.peak_used_bytes = pool.used_bytes;
+            }
+            pool.padding_bytes += reserved - request.size;
+            ++stats_.allocations;
+
+            out.id = request.id;
+            out.pool = pool_class;
+            out.block = live.block;
+            out.offset = offset;
+            out.size = reserved;
+            out.alignment = alignment;
+            out.block_bytes = block_bytes;
+            out.padding_bytes = reserved - request.size;
+            return TexturePoolOutcome::Placed;
+        }
+    }
+
+    if (config_.max_blocks_per_pool != 0 && pool.blocks.size() >= config_.max_blocks_per_pool) {
+        ++stats_.refused_ceiling;
+        return TexturePoolOutcome::OutOfMemory;
+    }
+
+    Block fresh;
+    fresh.bytes = block_bytes;
+    Extent whole;
+    whole.offset = 0;
+    whole.size = block_bytes;
+    fresh.free.push_back(whole);
+    pool.blocks.push_back(std::move(fresh));
+
+    if (!PlaceInBlock(pool.blocks.back(), reserved, alignment, offset)) {
+        // A resource that fits an empty block always places at offset zero, so
+        // reaching here is a defect in the bound above.
+        pool.blocks.pop_back();
+        ++stats_.refused_invalid;
+        return TexturePoolOutcome::Invalid;
+    }
+    ++stats_.blocks_opened;
+
+    Live live;
+    live.id = request.id;
+    live.pool = pool_class;
+    live.block = static_cast<uint32_t>(pool.blocks.size() - 1);
+    live.offset = offset;
+    live.size = reserved;
+    live_.push_back(live);
+
+    pool.used_bytes += reserved;
+    if (pool.used_bytes > pool.peak_used_bytes) {
+        pool.peak_used_bytes = pool.used_bytes;
+    }
+    pool.padding_bytes += reserved - request.size;
+    ++stats_.allocations;
+
+    out.id = request.id;
+    out.pool = pool_class;
+    out.block = live.block;
+    out.offset = offset;
+    out.size = reserved;
+    out.alignment = alignment;
+    out.block_bytes = block_bytes;
+    out.padding_bytes = reserved - request.size;
+    return TexturePoolOutcome::Placed;
+}
+
+bool TexturePoolAllocator::Free(uint64_t id) {
+    for (auto it = live_.begin(); it != live_.end(); ++it) {
+        if (it->id != id) {
+            continue;
+        }
+        Pool& pool = pools_[PoolIndex(it->pool)];
+        if (static_cast<size_t>(it->block) < pool.blocks.size()) {
+            Block& block = pool.blocks[static_cast<size_t>(it->block)];
+            ReturnExtent(block, it->offset, it->size);
+            if (it->size <= pool.used_bytes) {
+                pool.used_bytes -= it->size;
+            } else {
+                pool.used_bytes = 0;
+            }
+        }
+        live_.erase(it);
+        ++stats_.frees;
+        return true;
+    }
+    return false;
+}
+
+void TexturePoolAllocator::Reset() {
+    for (Pool& pool : pools_) {
+        pool = Pool{};
+    }
+    live_.clear();
+}
+
+bool TexturePoolAllocator::Contains(uint64_t id) const {
+    for (const Live& live : live_) {
+        if (live.id == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t TexturePoolAllocator::AllocationCount() const { return live_.size(); }
+
+TexturePoolAllocator::PoolUsage TexturePoolAllocator::Usage(TexturePoolClass pool) const {
+    PoolUsage usage;
+    const Pool& state = pools_[PoolIndex(pool)];
+    usage.blocks = static_cast<uint32_t>(state.blocks.size());
+    usage.block_bytes = 0;
+    for (const Block& block : state.blocks) {
+        usage.block_bytes += block.bytes;
+    }
+    usage.used_bytes = state.used_bytes;
+    usage.peak_used_bytes = state.peak_used_bytes;
+    usage.padding_bytes = state.padding_bytes;
+    return usage;
+}
+
+uint64_t TexturePoolAllocator::UsedBytes() const {
+    uint64_t used = 0;
+    for (const Pool& pool : pools_) {
+        used += pool.used_bytes;
+    }
+    return used;
+}
+
+uint64_t TexturePoolAllocator::BlockBytes() const {
+    uint64_t bytes = 0;
+    for (const Pool& pool : pools_) {
+        for (const Block& block : pool.blocks) {
+            bytes += block.bytes;
+        }
+    }
+    return bytes;
+}
+
+TexturePoolAllocator::Stats TexturePoolAllocator::GetStats() const { return stats_; }
+
 }  // namespace blackwall::gpu

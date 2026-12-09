@@ -2137,4 +2137,246 @@ XMemRuntime& SharedXMemRuntime() {
     return *runtime;
 }
 
+// ---------------------------------------------------------------------------
+// The 4-class DXGI VRAM budget (stage F48)
+// ---------------------------------------------------------------------------
+
+const char* VramBudgetClassName(VramBudgetClass cls) noexcept {
+    switch (cls) {
+        case VramBudgetClass::kCache: return "cache";
+        case VramBudgetClass::kPlaceable: return "placeable";
+        case VramBudgetClass::kTitleDemand: return "title-demand";
+        case VramBudgetClass::kRequired: return "required";
+        case VramBudgetClass::Count: break;
+    }
+    return "required";
+}
+
+namespace {
+
+uint32_t VramBudgetRank(VramBudgetClass cls) noexcept {
+    // Count is not a class a reservation can hold; it is ranked last so a
+    // malformed value never becomes an eviction candidate.
+    const uint32_t rank = static_cast<uint32_t>(cls);
+    return rank < static_cast<uint32_t>(VramBudgetClass::Count) ? rank : 3u;
+}
+
+}  // namespace
+
+uint64_t VramBudgetLimit(const VramBudgetInfo& info, const VramBudgetOptions& options) noexcept {
+    const uint64_t base = info.budget_bytes != 0 ? info.budget_bytes : options.hard_ceiling_bytes;
+    if (base == 0) {
+        // A device that answered no budget and a caller with no ceiling leave the
+        // pool unknown, and an unknown pool is not a reason to refuse anything.
+        return 0;
+    }
+    uint32_t permille = options.margin_permille;
+    if (permille > 1000u) {
+        permille = 1000u;
+    }
+    // The split keeps the multiply from overflowing a byte count near the top of
+    // the range while still rounding the way a single scale would.
+    return (base / 1000ull) * permille + ((base % 1000ull) * permille) / 1000ull;
+}
+
+VramBudgetPlan PlanVramBudgetReservation(const VramBudgetInfo& info,
+                                         const VramBudgetOptions& options,
+                                         const std::vector<VramReservation>& held,
+                                         VramBudgetClass request_class,
+                                         uint64_t request_bytes) {
+    VramBudgetPlan plan;
+    plan.limit_bytes = VramBudgetLimit(info, options);
+    plan.requested_bytes = request_bytes;
+
+    if (request_bytes == 0) {
+        plan.admit = true;
+        return plan;
+    }
+
+    // A request that cannot fit even an empty pool is refused rather than paid
+    // for with the eviction of every lower class.
+    if (plan.limit_bytes != 0 && request_bytes > plan.limit_bytes) {
+        plan.shortfall_bytes = request_bytes - plan.limit_bytes;
+        return plan;
+    }
+    if (plan.limit_bytes == 0) {
+        plan.admit = true;
+        return plan;
+    }
+
+    uint64_t used_total = 0;
+    for (const VramReservation& reservation : held) {
+        used_total += reservation.bytes;
+    }
+    if (used_total + request_bytes <= plan.limit_bytes) {
+        plan.admit = true;
+        return plan;
+    }
+
+    const uint64_t over = used_total + request_bytes - plan.limit_bytes;
+    // Walk the ranks a reservation of this class may evict, lowest first, and
+    // within a rank the order the reservations were made. A reservation stands
+    // for one GPU object, so it is evicted whole: freeing part of a resource is
+    // not something the caller can do.
+    std::vector<uint64_t> evicted_bytes_by_class(static_cast<size_t>(VramBudgetClass::Count), 0);
+    uint64_t remaining = over;
+    const uint32_t request_rank = VramBudgetRank(request_class);
+    for (uint32_t rank = 0; rank < static_cast<uint32_t>(VramBudgetClass::Count) && remaining != 0;
+         ++rank) {
+        if (rank >= request_rank) {
+            break;
+        }
+        for (const VramReservation& reservation : held) {
+            if (remaining == 0) {
+                break;
+            }
+            if (VramBudgetRank(reservation.cls) != rank) {
+                continue;
+            }
+            const uint64_t freed = reservation.bytes;
+            remaining = remaining > freed ? remaining - freed : 0;
+            evicted_bytes_by_class[rank] += freed;
+            VramEvictedReservation evicted;
+            evicted.id = reservation.id;
+            evicted.cls = reservation.cls;
+            evicted.bytes = freed;
+            plan.evicted.push_back(evicted);
+            plan.evicted_total += freed;
+        }
+    }
+
+    if (remaining != 0) {
+        // Even every class this request may evict is not enough.
+        plan.evicted.clear();
+        plan.evicted_total = 0;
+        plan.shortfall_bytes = remaining;
+        return plan;
+    }
+
+    for (size_t i = 0; i < evicted_bytes_by_class.size(); ++i) {
+        plan.evicted_by_class[i] = evicted_bytes_by_class[i];
+    }
+    plan.admit = true;
+    return plan;
+}
+
+VramBudgetTracker::VramBudgetTracker(VramBudgetOptions options) : options_(options) {}
+
+void VramBudgetTracker::Configure(const VramBudgetInfo& info, VramBudgetOptions options) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    info_ = info;
+    options_ = options;
+}
+
+VramBudgetPlan VramBudgetTracker::Plan(VramBudgetClass cls, uint64_t bytes) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return PlanVramBudgetReservation(info_, options_, held_, cls, bytes);
+}
+
+VramBudgetPlan VramBudgetTracker::Reserve(VramBudgetClass cls, uint64_t id, uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    VramBudgetPlan plan = PlanVramBudgetReservation(info_, options_, held_, cls, bytes);
+    if (!plan.admit) {
+        ++stats_.refused;
+        stats_.refused_bytes += bytes;
+        return plan;
+    }
+    if (bytes == 0) {
+        return plan;
+    }
+
+    // Apply the eviction the plan named, then add the reservation. A reservation
+    // that is only partly evicted is assumed to stand for one GPU object, so the
+    // whole object is named and the whole object is dropped.
+    if (!plan.evicted.empty()) {
+        std::vector<uint64_t> evict_ids;
+        evict_ids.reserve(plan.evicted.size());
+        for (const VramEvictedReservation& evicted : plan.evicted) {
+            evict_ids.push_back(evicted.id);
+        }
+        std::vector<VramReservation> kept;
+        kept.reserve(held_.size());
+        for (const VramReservation& reservation : held_) {
+            bool drop = false;
+            for (uint64_t evict_id : evict_ids) {
+                if (reservation.id == evict_id) {
+                    drop = true;
+                    break;
+                }
+            }
+            if (!drop) {
+                kept.push_back(reservation);
+            }
+        }
+        held_.swap(kept);
+        stats_.evictions += plan.evicted.size();
+        stats_.evicted_bytes += plan.evicted_total;
+    }
+
+    VramReservation reservation;
+    reservation.id = id;
+    reservation.cls = cls;
+    reservation.bytes = bytes;
+    held_.push_back(reservation);
+    ++stats_.reservations;
+    return plan;
+}
+
+bool VramBudgetTracker::Release(uint64_t id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = held_.begin(); it != held_.end(); ++it) {
+        if (it->id == id) {
+            held_.erase(it);
+            ++stats_.releases;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t VramBudgetTracker::UsedBytes(VramBudgetClass cls) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t used = 0;
+    for (const VramReservation& reservation : held_) {
+        if (reservation.cls == cls) {
+            used += reservation.bytes;
+        }
+    }
+    return used;
+}
+
+uint64_t VramBudgetTracker::UsedBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t used = 0;
+    for (const VramReservation& reservation : held_) {
+        used += reservation.bytes;
+    }
+    return used;
+}
+
+uint64_t VramBudgetTracker::LimitBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return VramBudgetLimit(info_, options_);
+}
+
+VramBudgetInfo VramBudgetTracker::Info() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return info_;
+}
+
+VramBudgetOptions VramBudgetTracker::Options() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return options_;
+}
+
+size_t VramBudgetTracker::ReservationCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return held_.size();
+}
+
+VramBudgetTracker::Stats VramBudgetTracker::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
 }  // namespace blackwall
