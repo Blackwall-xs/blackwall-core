@@ -32,6 +32,7 @@
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/present_pacing.h"
+#include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -6996,6 +6997,26 @@ struct XboxD3D12DeviceProxy {
         if (!upload_slabs) upload_slabs = std::make_unique<UploadSlabSet>();
         return upload_slabs.get();
     }
+
+    // F22: the handle-based device this proxy was opened from, so the creation
+    // path can ask the same pipeline library the handle path uses. 0 for a proxy
+    // that was not opened from one, which then asks no library at all.
+    uint64_t owner_device_handle = 0;
+
+    // F22: the device's own lifter cache. A COM pipeline state whose console
+    // bytecode carries an RDNA2 program is lifted through it, so a program a
+    // title names in two states - or a state it asks for twice - is lifted once
+    // for the device. It is made on the first translation and kept in memory:
+    // the module a state becomes is worth not lifting again, and a run that wants
+    // it on disk answers through the pipeline library instead.
+    std::mutex lift_cache_mutex;
+    std::unique_ptr<blackwall::rdna2::LiftCache> lift_cache;
+
+    blackwall::rdna2::LiftCache& LiftCacheRef() {
+        std::lock_guard<std::mutex> lock(lift_cache_mutex);
+        if (!lift_cache) lift_cache = std::make_unique<blackwall::rdna2::LiftCache>();
+        return *lift_cache;
+    }
 #endif
 };
 
@@ -7403,6 +7424,93 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// F22: the console stages a COM pipeline state names
+// ---------------------------------------------------------------------------
+//
+// The console's own ID3D12Device::CreateGraphicsPipelineState and
+// CreateComputePipelineState are handed the title's shader bytecode as it is:
+// DXBC whose DXIL part can carry an XDAT table of native RDNA2 programs. The host
+// cannot take that module, so every stage a description names is translated
+// before the host is asked to build the state - lifted out of the table when the
+// container carries one, and passed through when the container is one the host can
+// already take. A translation is answered by the device's lift cache, so a program
+// two states share is lifted once, and by the library the device carries, so a
+// state an earlier run stored is not compiled again.
+
+#if defined(_WIN32)
+// Drops one reference on a library, deleting it when that was the last one. The
+// device's own release sits further down beside the cache it belongs to; this is
+// the same count, reachable from the creation paths above it.
+void DropLibraryReference(XboxD3D12PipelineLibraryProxy* library) {
+    if (library == nullptr) return;
+    if (library->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1u) delete library;
+}
+
+// The library attached to the handle device this COM proxy came from, with one
+// reference taken for the caller. Null when the device has none, which is every
+// run that never attached one.
+XboxD3D12PipelineLibraryProxy* ActivePipelineLibraryOf(XboxD3D12DeviceProxy* proxy) {
+    if (proxy == nullptr || proxy->owner_device_handle == 0) return nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(proxy->owner_device_handle);
+    if (it == g_devices.end()) return nullptr;
+    XboxD3D12PipelineLibraryProxy* library = it->second->active_library;
+    if (library != nullptr) library->ref_count.fetch_add(1, std::memory_order_relaxed);
+    return library;
+}
+
+// The reference one creation path takes on the library, dropped on every return
+// the path has.
+struct LibraryReference {
+    XboxD3D12PipelineLibraryProxy* library = nullptr;
+    LibraryReference() = default;
+    LibraryReference(const LibraryReference&) = delete;
+    LibraryReference& operator=(const LibraryReference&) = delete;
+    ~LibraryReference() { DropLibraryReference(library); }
+};
+
+// One stage's console bytecode, translated for the host. `translated` owns the
+// module the description is then pointed at, so it has to outlive the call.
+blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const void* bytes,
+                                          size_t size,
+                                          blackwall::ShaderTranslationResult& translated) {
+    translated = blackwall::ShaderTranslationResult{};
+    if (device == nullptr || bytes == nullptr || size == 0) return blackwall::Status::Ok();
+    const auto* begin = static_cast<const uint8_t*>(bytes);
+    const std::vector<uint8_t> console(begin, begin + size);
+    // A lift is signed against the root layout its state runs under. The console's
+    // COM description names that signature by object rather than by its bytes, so
+    // a translation made here states no contract (0); the library below validates
+    // the description it is handed, so nothing is answered for another layout.
+    return blackwall::TranslateXboxShaderToPc(console, translated, &device->LiftCacheRef(), 0);
+}
+
+// The digest a graphics state's library entry is named by: every module the state
+// names and the description's own colour and sample fields. The library validates
+// a description against what it holds, so a name two states happen to share costs
+// a refused load and a compile, never a state that is not the one that was asked
+// for.
+uint64_t ComGraphicsLibraryDigest(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                                  const blackwall::ShaderTranslationResult& vs,
+                                  const blackwall::ShaderTranslationResult& ps,
+                                  const blackwall::ShaderTranslationResult& gs,
+                                  const blackwall::ShaderTranslationResult& hs,
+                                  const blackwall::ShaderTranslationResult& ds) {
+    uint64_t digest = 0x9E3779B97F4A7C15ull;
+    for (const blackwall::ShaderTranslationResult* stage : {&vs, &ps, &gs, &hs, &ds}) {
+        digest = CacheFold(digest, stage->translated_hash);
+    }
+    digest = CacheFold(digest, desc.NumRenderTargets);
+    for (UINT i = 0; i < desc.NumRenderTargets && i < 8; ++i) {
+        digest = CacheFold(digest, static_cast<uint64_t>(desc.RTVFormats[i]));
+    }
+    digest = CacheFold(digest, static_cast<uint64_t>(desc.DSVFormat));
+    digest = CacheFold(digest, desc.SampleDesc.Count);
+    return digest;
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
@@ -7425,14 +7533,68 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(
             reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)->pc_obj);
     }
+    // F22: every stage the description names is translated before the host is
+    // asked to build the state, and the description is pointed at the modules the
+    // translation emitted.
+    blackwall::ShaderTranslationResult vs_tr{};
+    blackwall::ShaderTranslationResult ps_tr{};
+    blackwall::ShaderTranslationResult gs_tr{};
+    blackwall::ShaderTranslationResult hs_tr{};
+    blackwall::ShaderTranslationResult ds_tr{};
+    struct StageTranslation {
+        D3D12_SHADER_BYTECODE* slot;
+        blackwall::ShaderTranslationResult* translated;
+        const char* name;
+    };
+    const StageTranslation stages[5] = {
+        {&desc.VS, &vs_tr, "VS"}, {&desc.PS, &ps_tr, "PS"}, {&desc.GS, &gs_tr, "GS"},
+        {&desc.HS, &hs_tr, "HS"}, {&desc.DS, &ds_tr, "DS"},
+    };
+    for (const StageTranslation& stage : stages) {
+        if (stage.slot->pShaderBytecode == nullptr || stage.slot->BytecodeLength == 0) continue;
+        const blackwall::Status translated = TranslateComShaderStage(
+            obj, stage.slot->pShaderBytecode, stage.slot->BytecodeLength, *stage.translated);
+        if (!translated.ok()) {
+            std::cerr << "[Blackwall][d3d12_xs] CreateGraphicsPipelineState: the " << stage.name
+                      << " stage was refused: " << translated.message << "\n";
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        stage.slot->pShaderBytecode = stage.translated->pc_bytecode.data();
+        stage.slot->BytecodeLength = stage.translated->pc_bytecode.size();
+    }
+
     ID3D12PipelineState* pc_pso = nullptr;
     HRESULT hr = E_FAIL;
+    // F22: the library the device carries is asked before the driver is asked to
+    // compile, and what it does not hold is stored in it after the compile, the
+    // way the handle-based creation path does.
+    LibraryReference library;
+    library.library = ActivePipelineLibraryOf(obj);
+    const std::wstring library_name =
+        PipelineLibraryName(ComGraphicsLibraryDigest(desc, vs_tr, ps_tr, gs_tr, hs_tr, ds_tr));
+    bool answered_by_library = false;
+    if (library.library != nullptr && library.library->native != nullptr) {
+        ID3D12PipelineState* from_library = nullptr;
+        if (SUCCEEDED(library.library->native->LoadGraphicsPipeline(
+                library_name.c_str(), &desc, __uuidof(ID3D12PipelineState),
+                reinterpret_cast<void**>(&from_library))) &&
+            from_library != nullptr) {
+            pc_pso = from_library;
+            hr = S_OK;
+            answered_by_library = true;
+        }
+    }
     // F9: with a wait configured, the compile goes to the pool and is waited for
     // once. With no wait, this is the one driver call it was before.
-    if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
+    if (answered_by_library) {
+        // The library answered the state: nothing was compiled.
+    } else if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
         hr = CompileGraphicsPipelineWithPool(obj->pc_device, desc, GraphicsPipelineKey(desc),
                                              &pc_pso);
         if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr != S_OK ? hr : E_FAIL);
+        if (library.library != nullptr && library.library->native != nullptr) {
+            library.library->native->StorePipeline(library_name.c_str(), pc_pso);
+        }
         auto* pooled = new XboxD3D12SimpleObjectProxy();
         pooled->lpVtbl = kXboxSimpleObjProxyVtbl.data();
         pooled->pc_obj = pc_pso;
@@ -7446,7 +7608,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     // E_OUTOFMEMORY with the ceiling's line on stderr, rather than as a device
     // that stopped answering.
     std::uint64_t shader_bytes = 0;
-    if (ShaderHeapCeilingArmed()) {
+    if (answered_by_library) {
+        // Nothing to compile and nothing to hold against the ceiling.
+    } else if (ShaderHeapCeilingArmed()) {
         shader_bytes = GraphicsShaderBytecodeBytes(desc);
         const blackwall::Status compiled = blackwall::gpu::CompileShader(
             ShimShaderHeap(), shader_bytes,
@@ -7468,6 +7632,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         }
     } else {
         hr = obj->pc_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pc_pso));
+    }
+    if (pc_pso != nullptr && !answered_by_library && library.library != nullptr &&
+        library.library->native != nullptr) {
+        library.library->native->StorePipeline(library_name.c_str(), pc_pso);
     }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateGraphicsPipelineState("
@@ -7671,8 +7839,47 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
         desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(
             reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)->pc_obj);
     }
+    // F22: the console's compute program is translated for the host - lifted out
+    // of its XDAT table when the container carries one - before the state is
+    // built, and the description is pointed at the module the translation emitted.
+    blackwall::ShaderTranslationResult cs_tr{};
+    if (desc.CS.pShaderBytecode != nullptr && desc.CS.BytecodeLength != 0) {
+        const blackwall::Status translated = TranslateComShaderStage(
+            obj, desc.CS.pShaderBytecode, desc.CS.BytecodeLength, cs_tr);
+        if (!translated.ok()) {
+            std::cerr << "[Blackwall][d3d12_xs] CreateComputePipelineState: the CS stage was "
+                         "refused: " << translated.message << "\n";
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        desc.CS.pShaderBytecode = cs_tr.pc_bytecode.data();
+        desc.CS.BytecodeLength = cs_tr.pc_bytecode.size();
+    }
     ID3D12PipelineState* pc_pso = nullptr;
-    const HRESULT hr = obj->pc_device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pc_pso));
+    // F22: the library the device carries answers first, exactly as it does for a
+    // graphics state.
+    LibraryReference library;
+    library.library = ActivePipelineLibraryOf(obj);
+    const std::wstring library_name =
+        PipelineLibraryName(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull));
+    bool answered_by_library = false;
+    if (library.library != nullptr && library.library->native != nullptr) {
+        ID3D12PipelineState* from_library = nullptr;
+        if (SUCCEEDED(library.library->native->LoadComputePipeline(
+                library_name.c_str(), &desc, __uuidof(ID3D12PipelineState),
+                reinterpret_cast<void**>(&from_library))) &&
+            from_library != nullptr) {
+            pc_pso = from_library;
+            answered_by_library = true;
+        }
+    }
+    const HRESULT hr = pc_pso != nullptr
+                           ? S_OK
+                           : obj->pc_device->CreateComputePipelineState(
+                                 &desc, IID_PPV_ARGS(&pc_pso));
+    if (pc_pso != nullptr && !answered_by_library && library.library != nullptr &&
+        library.library->native != nullptr) {
+        library.library->native->StorePipeline(library_name.c_str(), pc_pso);
+    }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
@@ -11472,6 +11679,9 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     native->AddRef();
     proxy->pc_device = native;
     proxy->pc_adapter = nullptr;
+    // F22: the COM creation path answers from the pipeline library this handle
+    // device carries, so the proxy remembers which device it was opened from.
+    proxy->owner_device_handle = device_handle;
     *out_guest_device = proxy;
     return 0;
 #else
@@ -13370,8 +13580,7 @@ bool ReadCacheFile(const std::string& path, uint64_t adapter_luid, std::vector<u
 // Drops the device's reference on a library, without touching one the caller
 // still holds.
 void ReleaseLibraryReference(XboxD3D12PipelineLibraryProxy* library) {
-    if (!library) return;
-    if (library->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1u) delete library;
+    DropLibraryReference(library);
 }
 
 }  // namespace

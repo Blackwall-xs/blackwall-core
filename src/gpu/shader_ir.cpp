@@ -34,6 +34,23 @@ bool IsXboxPrivateFourCC(const std::string& fourcc) {
     return fourcc == "XBOX" || fourcc == "XS2M" || fourcc == "XDBG" || fourcc == "XBIN";
 }
 
+// The hardware stage a container's own stage is a program of. A domain shader is
+// the console's export shader (ES) record; a ray-tracing library holds mesh (MS)
+// and amplification (AS) programs.
+bool HwStageMatches(rdna2::HwStage hw, ShaderStage stage) {
+    switch (stage) {
+        case ShaderStage::Vertex: return hw == rdna2::HwStage::Vs;
+        case ShaderStage::Pixel: return hw == rdna2::HwStage::Ps;
+        case ShaderStage::Compute: return hw == rdna2::HwStage::Cs;
+        case ShaderStage::Geometry: return hw == rdna2::HwStage::Gs;
+        case ShaderStage::Hull: return hw == rdna2::HwStage::Hs;
+        case ShaderStage::Domain: return hw == rdna2::HwStage::Es;
+        case ShaderStage::Library: return hw == rdna2::HwStage::Ms || hw == rdna2::HwStage::As;
+        case ShaderStage::Unknown: return false;
+    }
+    return false;
+}
+
 ShaderStage DecodeDxbcProgramType(uint16_t program_type) {
     switch (program_type) {
         case 0: return ShaderStage::Pixel;
@@ -162,6 +179,10 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
                     std::memcmp(bytecode.data() + data_off + 24, "XDAT", 4) == 0) {
                     out_info.has_xdat = true;
                     out_info.has_xbox_private_chunks = true;
+                    // The table's program offsets are relative to this part, so
+                    // this is the range a lift reads them out of.
+                    out_info.xdat_part_offset = static_cast<uint32_t>(data_off);
+                    out_info.xdat_part_size = chunk_size;
                     const uint32_t xdat_count = ReadU32(bytecode.data() + data_off + 28);
                     if (xdat_count > 64u) {
                         return Status::Error(StatusCode::ShaderError, "Implausible XDAT entry count");
@@ -220,24 +241,47 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
 
 Status TranslateXboxShaderToPc(
     const std::vector<uint8_t>& xbox_bytecode,
-    ShaderTranslationResult& out_result) {
+    ShaderTranslationResult& out_result,
+    rdna2::LiftCache* lift_cache,
+    uint64_t contract_digest) {
     out_result = ShaderTranslationResult{};
     Status st = InspectShaderContainer(xbox_bytecode, out_result.source_info);
     if (!st.ok()) {
         return st;
     }
 
-    if (out_result.source_info.kind == ShaderContainerKind::ScarlettRdna2) {
+    // A container that names native RDNA2 programs - an XS2/FSPX scarlett blob, or
+    // a DXBC container whose DXIL part carries an XDAT table - is translated by
+    // lifting the program its table holds for the container's own stage. The DXIL
+    // beside an XDAT table is the console's build of the module, not a PC one, so
+    // passing it through would hand the host a container it refuses.
+    if (out_result.source_info.kind == ShaderContainerKind::ScarlettRdna2 ||
+        out_result.source_info.has_xdat) {
         std::vector<rdna2::NativeProgram> progs;
-        if (xbox_bytecode.size() >= 16 && std::memcmp(xbox_bytecode.data(), "FSPX", 4) == 0) {
-            st = rdna2::ExtractNativePrograms(xbox_bytecode.data(), xbox_bytecode.size(), progs);
+        if (out_result.source_info.kind == ShaderContainerKind::ScarlettRdna2) {
+            if (xbox_bytecode.size() >= 16 && std::memcmp(xbox_bytecode.data(), "FSPX", 4) == 0) {
+                st = rdna2::ExtractNativePrograms(xbox_bytecode.data(), xbox_bytecode.size(), progs);
+                if (!st.ok()) return st;
+            } else if (xbox_bytecode.size() >= 20 && std::memcmp(xbox_bytecode.data() + 4, "FSPX", 4) == 0) {
+                st = rdna2::ExtractNativePrograms(xbox_bytecode.data() + 4, xbox_bytecode.size() - 4, progs);
+                if (!st.ok()) return st;
+            }
+        }
+        if (progs.empty() && out_result.source_info.has_xdat) {
+            const ShaderModuleInfo& info = out_result.source_info;
+            if (static_cast<size_t>(info.xdat_part_offset) + info.xdat_part_size >
+                xbox_bytecode.size()) {
+                return Status::Error(StatusCode::ShaderError, "XDAT part out of bounds");
+            }
+            st = rdna2::ExtractNativePrograms(xbox_bytecode.data() + info.xdat_part_offset,
+                                              info.xdat_part_size, progs);
             if (!st.ok()) return st;
-        } else if (xbox_bytecode.size() >= 20 && std::memcmp(xbox_bytecode.data() + 4, "FSPX", 4) == 0) {
-            st = rdna2::ExtractNativePrograms(xbox_bytecode.data() + 4, xbox_bytecode.size() - 4, progs);
-            if (!st.ok()) return st;
-        } else if (out_result.source_info.native_code_size > 0 &&
-                   static_cast<size_t>(out_result.source_info.native_code_offset) +
-                       out_result.source_info.native_code_size <= xbox_bytecode.size()) {
+        }
+        const size_t bare_code_end =
+            static_cast<size_t>(out_result.source_info.native_code_offset) +
+            out_result.source_info.native_code_size;
+        if (progs.empty() && out_result.source_info.native_code_size > 0 &&
+            bare_code_end <= xbox_bytecode.size()) {
             rdna2::NativeProgram prog{};
             // Infer stage from code content: exp with MRT targets (0-7) implies
             // pixel shader; exp with position targets (12-15) implies vertex
@@ -265,18 +309,42 @@ Status TranslateXboxShaderToPc(
             prog.wave64 = true;
             prog.vgprs = 64;
             prog.sgprs = 64;
-            prog.code.assign(
-                xbox_bytecode.begin() + out_result.source_info.native_code_offset,
-                xbox_bytecode.begin() + out_result.source_info.native_code_offset +
-                    out_result.source_info.native_code_size);
+            prog.code.assign(xbox_bytecode.begin() + out_result.source_info.native_code_offset,
+                             xbox_bytecode.begin() + bare_code_end);
             progs.push_back(std::move(prog));
         }
         if (progs.empty()) {
-            return Status::Error(StatusCode::ShaderError, "No RDNA2 program found in Scarlett container");
+            return Status::Error(
+                StatusCode::ShaderError,
+                out_result.source_info.has_xdat
+                    ? "The container's XDAT table names no native RDNA2 program"
+                    : "No RDNA2 program found in Scarlett container");
+        }
+        // The stage the container declares is the program to lift. A table that
+        // holds one program is that program whatever its record says, which is how
+        // a container whose stage this build cannot decode is still translated.
+        const rdna2::NativeProgram* chosen = nullptr;
+        for (const auto& prog : progs) {
+            if (HwStageMatches(prog.stage, out_result.source_info.stage)) {
+                chosen = &prog;
+                break;
+            }
+        }
+        if (chosen == nullptr && progs.size() == 1) chosen = &progs[0];
+        if (chosen == nullptr) {
+            return Status::Error(StatusCode::ShaderError,
+                                 "The container's native table holds no program for its stage");
         }
         rdna2::LiftReport report{};
-        st = rdna2::LiftRdna2ToDxil(progs[0], out_result.pc_bytecode, rdna2::LiftOptions{},
-                                    &report);
+        const rdna2::LiftOptions options{};
+        if (lift_cache != nullptr) {
+            // A cache hit answers the module an earlier lift emitted, so a title
+            // that asks for the same state twice does not pay for the lift twice.
+            st = lift_cache->Lift(*chosen, options, out_result.pc_bytecode, contract_digest,
+                                   &report);
+        } else {
+            st = rdna2::LiftRdna2ToDxil(*chosen, out_result.pc_bytecode, options, &report);
+        }
         if (!st.ok()) return st;
         out_result.uses_spill_arena = report.uses_spill_arena;
         out_result.translated_hash =
