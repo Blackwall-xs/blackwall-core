@@ -208,6 +208,55 @@ BLACKWALL_GAMEINPUT_API int32_t GameInputTranslateKeyboardMouse(
 // Enables or disables the host keyboard + mouse mapper at runtime.
 BLACKWALL_GAMEINPUT_API int32_t GameInputSetKeyboardMouseEnabled(uint32_t enabled);
 
+// ---------------------------------------------------------------------------
+// HID haptics parity
+//
+// The console's rumble state carries four motors: low frequency, high frequency,
+// left trigger and right trigger. GameInputSetRumbleState takes all four whatever
+// the host pad is, and the pad underneath decides which of them it can drive:
+// the XInput path reaches the two main motors, a DualShock 4 the same two, and a
+// DualSense all four. The exports below expose that mapping and the output report
+// it becomes, so a test can check the parity without a pad attached.
+// ---------------------------------------------------------------------------
+enum GAMEINPUT_HID_TRANSPORT : uint32_t {
+    GAMEINPUT_HID_TRANSPORT_USB = 0,
+    GAMEINPUT_HID_TRANSPORT_BLUETOOTH = 1,
+};
+
+// Every output report either HID pad takes fits in this many bytes.
+#define GAMEINPUT_HID_RUMBLE_CAPACITY 78u
+
+// Which of the four console motors the pad at (vendor_id, product_id) can drive,
+// as a mask of the GAMEINPUT_RUMBLE_MOTOR_* bits.
+enum GAMEINPUT_RUMBLE_MOTOR : uint32_t {
+    GAMEINPUT_RUMBLE_MOTOR_LOW_FREQUENCY = 0x1,
+    GAMEINPUT_RUMBLE_MOTOR_HIGH_FREQUENCY = 0x2,
+    GAMEINPUT_RUMBLE_MOTOR_LEFT_TRIGGER = 0x4,
+    GAMEINPUT_RUMBLE_MOTOR_RIGHT_TRIGGER = 0x8,
+};
+
+// Writes the motor mask of the pad into `out_motor_mask`; S_FALSE for a device
+// this shim does not drive (the mask is left at zero).
+BLACKWALL_GAMEINPUT_API int32_t GameInputGetHidHaptics(
+    uint16_t vendor_id,
+    uint16_t product_id,
+    uint32_t* out_motor_mask);
+
+// Encodes a rumble state into the output report the pad takes over the given
+// transport (a GAMEINPUT_HID_TRANSPORT value), and reports how many bytes it is.
+BLACKWALL_GAMEINPUT_API int32_t GameInputEncodeHidRumble(
+    uint16_t vendor_id,
+    uint16_t product_id,
+    uint32_t transport,
+    const GAMEINPUT_RUMBLE_PARAMS* params,
+    uint8_t* out_report,
+    uint32_t capacity,
+    uint32_t* out_bytes);
+
+// Sends a rumble state to the attached HID pad, if there is one.
+// S_FALSE when no pad is attached or it has no haptics.
+BLACKWALL_GAMEINPUT_API int32_t GameInputSetHidRumble(const GAMEINPUT_RUMBLE_PARAMS* params);
+
 BLACKWALL_GAMEINPUT_API int32_t GameInputSetRumbleState(
     uint64_t game_input,
     uint64_t device_id,

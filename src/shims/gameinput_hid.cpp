@@ -170,6 +170,104 @@ bool DecodeHidReport(
 }
 
 // ---------------------------------------------------------------------------
+// HID haptics
+// ---------------------------------------------------------------------------
+
+HidHapticsCapability HapticsForPad(HidPadType type) {
+    HidHapticsCapability capability;
+    switch (type) {
+        case HidPadType::DualShock4:
+            capability.low_frequency = true;
+            capability.high_frequency = true;
+            break;
+        case HidPadType::DualSense:
+            capability.low_frequency = true;
+            capability.high_frequency = true;
+            capability.left_trigger = true;
+            capability.right_trigger = true;
+            break;
+        case HidPadType::None:
+            break;
+    }
+    return capability;
+}
+
+namespace {
+
+// A 0..1 motor value as the byte the pads take, the same scaling the XInput
+// path applies: clamped, times 255, rounded half up.
+uint8_t MotorByte(float value) {
+    const float clamped = std::clamp(value, 0.0f, 1.0f);
+    return static_cast<uint8_t>(clamped * 255.0f + 0.5f);
+}
+
+}  // namespace
+
+uint32_t EncodeHidRumbleReport(
+    HidPadType type,
+    HidTransport transport,
+    const GAMEINPUT_RUMBLE_PARAMS& params,
+    uint8_t* out,
+    uint32_t capacity) {
+    if (out == nullptr) return 0;
+    const HidHapticsCapability capability = HapticsForPad(type);
+    if (!capability.low_frequency && !capability.high_frequency && !capability.left_trigger &&
+        !capability.right_trigger) {
+        return 0;
+    }
+    const uint8_t high = capability.high_frequency ? MotorByte(params.HighFrequency) : 0u;
+    const uint8_t low = capability.low_frequency ? MotorByte(params.LowFrequency) : 0u;
+    const uint8_t right_trigger = capability.right_trigger ? MotorByte(params.RightTrigger) : 0u;
+    const uint8_t left_trigger = capability.left_trigger ? MotorByte(params.LeftTrigger) : 0u;
+
+    if (type == HidPadType::DualShock4) {
+        const uint32_t bytes =
+            transport == HidTransport::Bluetooth ? kDs4BluetoothReportBytes : kDs4UsbReportBytes;
+        if (capacity < bytes) return 0;
+        std::memset(out, 0, bytes);
+        if (transport == HidTransport::Bluetooth) {
+            out[0] = kDs4BluetoothOutputReportId;
+            out[1] = 0xC0;  // rumble and LED update flags
+        } else {
+            out[0] = kDs4UsbOutputReportId;
+            out[1] = 0xFF;  // every output field enabled
+        }
+        out[3] = high;
+        out[4] = low;
+        return bytes;
+    }
+
+    // DualSense: the trigger motors ride along with the two rumble motors.
+    if (transport == HidTransport::Bluetooth) {
+        const uint32_t bytes = kDualSenseBluetoothReportBytes;
+        if (capacity < bytes) return 0;
+        std::memset(out, 0, bytes);
+        out[0] = kDualSenseBluetoothOutputReportId;
+        out[1] = 0x10;  // sequence tag
+        // The USB report from its flags byte on, so the flags sit at [2] and the
+        // motor bytes at [3] through [6].
+        out[2] = 0x03;
+        out[3] = 0x00;
+        out[4] = high;
+        out[5] = low;
+        out[6] = right_trigger;
+        out[7] = left_trigger;
+        return bytes;
+    }
+    const uint32_t bytes = kDualSenseUsbReportBytes;
+    if (capacity < bytes) return 0;
+    std::memset(out, 0, bytes);
+    out[0] = kDualSenseUsbOutputReportId;
+    out[1] = 0x03;  // rumble and trigger feedback enabled
+    out[2] = 0x00;
+    out[3] = high;
+    out[4] = low;
+    out[5] = right_trigger;
+    out[6] = left_trigger;
+    return bytes;
+}
+
+// ---------------------------------------------------------------------------
 // Keyboard + mouse map
 // ---------------------------------------------------------------------------
 
@@ -312,6 +410,9 @@ struct HidPad {
     HidPadType type = HidPadType::None;
     uint16_t vendor_id = 0;
     uint16_t product_id = 0;
+    // How the pad is attached, learned from the report id of its input reports:
+    // the Bluetooth ids are the ones with a header byte in front of the payload.
+    HidTransport transport = HidTransport::Usb;
     ULONG report_bytes = 64;
     std::vector<uint8_t> buffer;
     OVERLAPPED overlapped{};
@@ -334,6 +435,7 @@ struct HidPad {
         read_pending = false;
         buffer.clear();
         type = HidPadType::None;
+        transport = HidTransport::Usb;
         vendor_id = 0;
         product_id = 0;
     }
@@ -441,6 +543,31 @@ ULONGLONG& NextScanTick() {
     return next;
 }
 
+// Writes one output report. The handle is opened for overlapped I/O, so the
+// write needs its own event and a bounded wait: a rumble update must never stall
+// a frame when the pad has stopped answering.
+bool WritePadReport(HidPad& pad, const uint8_t* data, uint32_t bytes) {
+    if (pad.handle == INVALID_HANDLE_VALUE || data == nullptr || bytes == 0) return false;
+    OVERLAPPED write{};
+    write.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (write.hEvent == nullptr) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(pad.handle, data, bytes, &written, &write) != FALSE;
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        ok = WaitForSingleObject(write.hEvent, 100) == WAIT_OBJECT_0 &&
+             GetOverlappedResult(pad.handle, &write, &written, FALSE) != FALSE;
+    }
+    CloseHandle(write.hEvent);
+    return ok && written == bytes;
+}
+
+// Learns the transport from the input report id: 0x11 and 0x31 are the pads'
+// Bluetooth ids, everything else is USB.
+HidTransport TransportFromReportId(uint8_t report_id) {
+    return report_id == kReportDs4Bluetooth || report_id == kReportDsBluetooth ? HidTransport::Bluetooth
+                                                                              : HidTransport::Usb;
+}
+
 // Reads one pending report without blocking. Returns false when no report is
 // ready, and closes the device when the pad has gone away.
 bool ReadPadReport(HidPad& pad, GAMEINPUT_GAMEPAD_STATE* out) {
@@ -491,7 +618,27 @@ bool PollHidPad(GAMEINPUT_GAMEPAD_STATE* out, uint16_t* out_vendor_id, uint16_t*
     }
     GAMEINPUT_GAMEPAD_STATE state{};
     if (!ReadPadReport(pad, &state)) return false;
+    pad.transport = TransportFromReportId(pad.buffer.empty() ? 0u : pad.buffer[0]);
     *out = state;
+    if (out_vendor_id) *out_vendor_id = pad.vendor_id;
+    if (out_product_id) *out_product_id = pad.product_id;
+    return true;
+}
+
+bool SendHidRumble(const GAMEINPUT_RUMBLE_PARAMS& params) {
+    std::lock_guard<std::mutex> lk(HidMutex());
+    HidPad& pad = HidDevice();
+    if (pad.handle == INVALID_HANDLE_VALUE || pad.type == HidPadType::None) return false;
+    uint8_t report[kHidRumbleCapacity]{};
+    const uint32_t bytes = EncodeHidRumbleReport(pad.type, pad.transport, params, report, sizeof(report));
+    if (bytes == 0) return false;
+    return WritePadReport(pad, report, bytes);
+}
+
+bool HidPadConnected(uint16_t* out_vendor_id, uint16_t* out_product_id) {
+    std::lock_guard<std::mutex> lk(HidMutex());
+    const HidPad& pad = HidDevice();
+    if (pad.handle == INVALID_HANDLE_VALUE) return false;
     if (out_vendor_id) *out_vendor_id = pad.vendor_id;
     if (out_product_id) *out_product_id = pad.product_id;
     return true;
@@ -507,6 +654,17 @@ void ResetHidPad() {
 
 bool PollHidPad(GAMEINPUT_GAMEPAD_STATE* out, uint16_t* out_vendor_id, uint16_t* out_product_id) {
     (void)out;
+    (void)out_vendor_id;
+    (void)out_product_id;
+    return false;
+}
+
+bool SendHidRumble(const GAMEINPUT_RUMBLE_PARAMS& params) {
+    (void)params;
+    return false;
+}
+
+bool HidPadConnected(uint16_t* out_vendor_id, uint16_t* out_product_id) {
     (void)out_vendor_id;
     (void)out_product_id;
     return false;

@@ -1,0 +1,128 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Lightweight diagnostic HUD.
+//
+// A title that misbehaves on the runner gives the person in front of the screen
+// nothing to read: the frame is drawn, the counters that explain it are in a log
+// nobody is tailing. This overlay turns the counters the runner already keeps -
+// frame time, present pacing, shader translation outcomes, where the threads
+// landed, which host input device answered - into a few lines of text over the
+// frame.
+//
+// The HUD is a CPU-only layer on purpose. It formats the lines, lays them out on
+// a 5x7 bitmap font and produces an 8-bit coverage image the present path can
+// upload as an R8 texture and composite. That keeps it off the guest's own draw
+// path, makes it cost the same on any backend (D3D12 today, Vulkan next) and
+// lets a unit test check the result without a GPU or a window.
+//
+// Coverage is one byte per pixel: 255 where a glyph pixel is lit, 0 elsewhere.
+// A compositor alpha-blends `foreground` with `background_alpha` underneath, so
+// the text stays readable over both a dark and a bright frame.
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace blackwall {
+
+// The numbers a HUD line can carry. Everything is optional: a caller fills what
+// it has and the lines adapt, so a frame with no GPU counters does not print
+// zeros it never measured.
+struct HudStats {
+    float frame_ms = 0.0f;
+    float fps = 0.0f;
+    uint32_t frame_index = 0;
+    uint32_t draw_calls = 0;
+    uint32_t presents = 0;
+
+    // Shader and pipeline outcomes: the two counters that explain a hitch.
+    uint32_t shader_translations = 0;
+    uint32_t shader_fallbacks = 0;
+    uint32_t pipeline_failures = 0;
+
+    // Where the runner's own threads landed (see blackwall/core/thread_placement.h).
+    uint32_t threads_placed = 0;
+    uint32_t p_core_threads = 0;
+    uint32_t ccds_used = 0;
+
+    // Which host device answered the last input poll, as text: "XINPUT",
+    // "HID DS5", "KBM", "NONE".
+    const char* input = nullptr;
+};
+
+struct HudStyle {
+    // Blank coverage pixels around the text, in glyph pixels.
+    uint32_t padding = 2;
+    // Blank rows between lines.
+    uint32_t line_gap = 2;
+    // Integer magnification of every glyph pixel (1 = the 5x7 font as it is).
+    uint32_t scale = 1;
+    // Clip every line to this many columns (0 = no limit).
+    uint32_t max_columns = 0;
+    // How opaque the coverage is where a glyph pixel is lit.
+    uint8_t foreground = 255;
+    // The alpha a compositor puts under the text.
+    float background_alpha = 0.55f;
+};
+
+// A rendered HUD: one coverage byte per pixel, row-major, `stride` bytes per row.
+struct HudImage {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t stride = 0;
+    std::vector<uint8_t> coverage;
+
+    bool empty() const noexcept { return width == 0 || height == 0; }
+    uint8_t At(uint32_t x, uint32_t y) const noexcept {
+        return coverage.empty() ? 0u : coverage[static_cast<size_t>(y) * stride + x];
+    }
+};
+
+// The glyph box, in pixels, before `scale`.
+inline constexpr uint32_t kHudGlyphWidth = 5;
+inline constexpr uint32_t kHudGlyphHeight = 7;
+// One blank column between glyphs, which is what makes the text readable.
+inline constexpr uint32_t kHudGlyphAdvance = kHudGlyphWidth + 1;
+
+class DiagnosticHud {
+public:
+    DiagnosticHud() = default;
+
+    void SetEnabled(bool enabled) noexcept { enabled_ = enabled; }
+    bool enabled() const noexcept { return enabled_; }
+    // The key a title binds to the overlay: one call, one toggle.
+    bool Toggle() noexcept {
+        enabled_ = !enabled_;
+        return enabled_;
+    }
+
+    void SetStyle(const HudStyle& style) noexcept { style_ = style; }
+    const HudStyle& style() const noexcept { return style_; }
+
+    // Takes a snapshot of the counters. Does nothing while the HUD is off, so a
+    // disabled overlay costs one branch per frame.
+    void Update(const HudStats& stats);
+
+    // The lines the last Update produced.
+    const std::vector<std::string>& lines() const noexcept { return lines_; }
+
+    // Lays the last Update out and returns the coverage image. An empty image
+    // when the HUD is off or nothing was updated.
+    HudImage Render() const;
+
+    // The lines the HUD builds for a snapshot, without touching this object.
+    // Exposed so a test (or a log) can check the formatting on its own.
+    static std::vector<std::string> FormatLines(const HudStats& stats);
+
+private:
+    bool enabled_ = true;
+    HudStyle style_{};
+    HudStats stats_{};
+    std::vector<std::string> lines_;
+    bool updated_ = false;
+};
+
+}  // namespace blackwall

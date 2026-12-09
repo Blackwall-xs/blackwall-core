@@ -61,6 +61,7 @@ enable_testing()
 # Core emulator static library
 add_library(blackwall_core STATIC
     src/core/status.cpp
+    src/core/thread_placement.cpp
     src/loader/game_config.cpp
     src/loader/pe_loader.cpp
     src/loader/pe_mapper.cpp
@@ -84,6 +85,7 @@ add_library(blackwall_core STATIC
     src/kernel/xstorage.cpp
     src/gpu/amd_gpu_classifier.cpp
     src/gpu/d3d12_backend.cpp
+    src/gpu/diagnostic_hud.cpp
     src/gpu/d3d12_core_probe.cpp
     src/gpu/dred_forensics.cpp
     src/gpu/d3d12x_translate.cpp
@@ -756,6 +758,10 @@ blackwall_add_test(test_d3d12_core_probe tests/test_d3d12_core_probe.cpp)
 target_include_directories(test_d3d12_core_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 blackwall_enable_warnings(test_d3d12_core_probe)
 blackwall_enable_warnings_for_source(src/gpu/d3d12_core_probe.cpp)
+blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
+blackwall_enable_warnings(test_thread_placement)
+blackwall_add_test(test_diagnostic_hud tests/test_diagnostic_hud.cpp)
+blackwall_enable_warnings(test_diagnostic_hud)
 blackwall_add_test(test_xg_layout tests/test_xg_layout.cpp)
 target_link_libraries(test_xg_layout PRIVATE xg_xs)
 blackwall_add_test(test_d3d12_guest_texture tests/test_d3d12_guest_texture.cpp)
@@ -915,6 +921,8 @@ blackwall_add_test(test_gameinput tests/test_gameinput.cpp)
 target_link_libraries(test_gameinput PRIVATE GameInput)
 blackwall_add_test(test_gameinput_hid tests/test_gameinput_hid.cpp)
 target_link_libraries(test_gameinput_hid PRIVATE GameInput)
+blackwall_add_test(test_gameinput_haptics tests/test_gameinput_haptics.cpp)
+target_link_libraries(test_gameinput_haptics PRIVATE GameInput)
 blackwall_add_test(test_xapu_opus tests/test_xapu_opus.cpp)
 target_link_libraries(test_xapu_opus PRIVATE xapu)
 # The range decoder and the spectral synthesis are compiled into the test as well

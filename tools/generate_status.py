@@ -607,6 +607,23 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     )
     present_impl, present_target, _, _ = evaluate_capabilities(present_checks)
 
+    # Phase E: what a title needs from the host around the console surface it
+    # already has - where the runner's own threads land, whether a pad's haptics
+    # arrive whatever pad it is, and a readout over the frame.
+    host_checks = (
+        CapabilityCheck("P-core/CCD thread placement plan", "src/core/thread_placement.cpp",
+                        r"\bPlanThreadPlacement\s*\("),
+        CapabilityCheck("host core class & L3-derived CCD topology", "src/core/thread_placement.cpp",
+                        r"\bRelationProcessorCore\b"),
+        CapabilityCheck("HID haptics output reports", "src/shims/gameinput_hid.cpp",
+                        r"\bEncodeHidRumbleReport\s*\("),
+        CapabilityCheck("keyboard + mouse virtual mouse device", "src/shims/gameinput_shim.cpp",
+                        r"\bkVirtualMouseId\b"),
+        CapabilityCheck("diagnostic HUD coverage render", "src/gpu/diagnostic_hud.cpp",
+                        r"\bDiagnosticHud::Render\b"),
+    )
+    host_impl, host_target, _, _ = evaluate_capabilities(host_checks)
+
     # Live repo signals for RDNA2 lifter milestones + opcode tracker figure of record.
     xs2_milestone_checks = (
         CapabilityCheck("DXBC+XDAT (#139)", "src/gpu/shader_ir.cpp", r'"XDAT"'),
@@ -693,9 +710,12 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             implemented=gi_cnt,
             target=gi_cnt,
             notes=(
-                f"{gi_cnt} exports; virtual Xbox Series controller & keyboard, raw HID DualShock 4/DualSense "
-                "reports (USB & Bluetooth), a configurable keyboard + mouse to gamepad map, reading history "
-                "(Current/Next/Previous), state injection, XInput controller & rumble forwarding"
+                f"{gi_cnt} exports; virtual Xbox Series controller, keyboard and mouse, raw HID DualShock 4/"
+                "DualSense reports (USB & Bluetooth), a configurable keyboard + mouse to gamepad map, reading "
+                "history (Current/Next/Previous), state injection, XInput controller & rumble forwarding, and "
+                "the pads' own haptics output reports: the console's four motors reach a DualSense over HID "
+                "(two on a DualShock 4, two on XInput) through the same GameInput call"
+
             ),
         ),
         Subsystem(
@@ -827,6 +847,22 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
                 "descriptor sets and barriers, live SPIR-V graphics & compute pipelines drawn into an "
                 "offscreen target and read back, and a Win32 swapchain acquired and presented "
                 "(`test_vulkan_backend`); the runner itself still presents through D3D12 on Windows"
+            ),
+        ),
+        Subsystem(
+            name="Host Bring-up (Threads, Input Parity, HUD)",
+            short_name="Host",
+            category="Platform",
+            implemented=host_impl,
+            target=host_target,
+            notes=(
+                "P-core/CCD thread placement with the plan it reports (render/RHI on primary P-core threads, "
+                "workers on SMT siblings, one CCD when it fits, the spill stated when it does not) and the "
+                "Windows affinity behind it; HID haptics parity, so the console's four rumble motors reach a "
+                "DualShock 4 (two) and a DualSense (four) through the same GameInput call as XInput, over USB "
+                "or Bluetooth; and a CPU-only diagnostic HUD that lays the frame, shader, thread and input "
+                "counters out on a 5x7 bitmap font as an R8 coverage image "
+                "(`test_thread_placement`, `test_gameinput_haptics`, `test_diagnostic_hud`)"
             ),
         ),
         Subsystem(

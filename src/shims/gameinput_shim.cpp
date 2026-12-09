@@ -40,6 +40,7 @@ bool GameInputTraceEnabled() {
 }
 
 constexpr int32_t kS_OK = 0;
+constexpr int32_t kS_FALSE = 1;
 constexpr int32_t kE_INVALIDARG = static_cast<int32_t>(0x80070057u);
 constexpr int32_t kE_HANDLE = static_cast<int32_t>(0x80070006u);
 constexpr int32_t kE_POINTER = static_cast<int32_t>(0x80004003u);
@@ -48,6 +49,7 @@ constexpr int32_t kGAMEINPUT_E_READING_NOT_FOUND = static_cast<int32_t>(0x838A00
 
 constexpr uint64_t kVirtualGamepadId = 1;
 constexpr uint64_t kVirtualKeyboardId = 2;
+constexpr uint64_t kVirtualMouseId = 3;
 
 #if defined(_WIN32)
 #define BLACKWALL_GI_CALL __stdcall
@@ -301,6 +303,7 @@ intptr_t BLACKWALL_GI_CALL DevSetRumbleState(void*, uintptr_t params, uintptr_t,
         v.high = motor(p->HighFrequency);
     }
     if (set_state) set_state(g_host_pad_slot.load(), &v);
+    if (params) blackwall::gameinput::SendHidRumble(*reinterpret_cast<const GAMEINPUT_RUMBLE_PARAMS*>(params));
 #else
     (void)params;
 #endif
@@ -771,6 +774,18 @@ int32_t GameInputCreate(uint64_t* out_game_input) {
     std::strncpy(kb.DisplayName, "Blackwall Virtual Keyboard", sizeof(kb.DisplayName) - 1);
     obj->devices.push_back(kb);
 
+    // The keyboard + mouse mapper produces one gamepad stream, so a title that
+    // enumerates GAMEINPUT_KIND_KEYBOARD | GAMEINPUT_KIND_MOUSE must see both
+    // host devices rather than the keyboard alone.
+    GAMEINPUT_DEVICE_INFO mouse{};
+    mouse.DeviceId = kVirtualMouseId;
+    mouse.VendorId = 0x045Eu;
+    mouse.ProductId = 0x0002u;
+    mouse.SupportedInput = GAMEINPUT_KIND_MOUSE;
+    mouse.SupportedRumbleMotors = 0;
+    std::strncpy(mouse.DisplayName, "Blackwall Virtual Mouse", sizeof(mouse.DisplayName) - 1);
+    obj->devices.push_back(mouse);
+
     // Seed initial neutral readings so GetCurrentReading succeeds immediately.
     ReadingEntry pad_init{};
     pad_init.device_id = kVirtualGamepadId;
@@ -978,6 +993,12 @@ int32_t GameInputSetRumbleState(
         p.RightTrigger = std::clamp(params->RightTrigger, 0.0f, 1.0f);
     }
     obj->rumble[device_id] = p;
+    // The same clamp-and-send reaches the raw HID pad when one is attached: a
+    // DualShock 4 or DualSense takes the two main motors and a DualSense takes
+    // the trigger motors too, so a title's four-motor request lands where the
+    // pad can carry it. A pad that is not there answers false and nothing else
+    // changes.
+    blackwall::gameinput::SendHidRumble(p);
     return kS_OK;
 }
 
@@ -1130,6 +1151,52 @@ int32_t GameInputTranslateKeyboardMouse(
     state.mouse_buttons = input->MouseButtons;
     blackwall::gameinput::TranslateKeyboardMouse(KbmConfigSnapshot(), state, out_state);
     return kS_OK;
+}
+
+int32_t GameInputGetHidHaptics(uint16_t vendor_id, uint16_t product_id, uint32_t* out_motor_mask) {
+    if (!out_motor_mask) return kE_INVALIDARG;
+    *out_motor_mask = 0;
+    const auto type = blackwall::gameinput::ClassifyHidPad(vendor_id, product_id);
+    if (type == blackwall::gameinput::HidPadType::None) return kS_FALSE;
+    *out_motor_mask = blackwall::gameinput::HapticsForPad(type).mask();
+    return kS_OK;
+}
+
+int32_t GameInputEncodeHidRumble(
+    uint16_t vendor_id,
+    uint16_t product_id,
+    uint32_t transport,
+    const GAMEINPUT_RUMBLE_PARAMS* params,
+    uint8_t* out_report,
+    uint32_t capacity,
+    uint32_t* out_bytes) {
+    if (!out_bytes) return kE_INVALIDARG;
+    *out_bytes = 0;
+    const auto type = blackwall::gameinput::ClassifyHidPad(vendor_id, product_id);
+    if (type == blackwall::gameinput::HidPadType::None) return kS_FALSE;
+    GAMEINPUT_RUMBLE_PARAMS p{};
+    if (params) {
+        p.LowFrequency = std::clamp(params->LowFrequency, 0.0f, 1.0f);
+        p.HighFrequency = std::clamp(params->HighFrequency, 0.0f, 1.0f);
+        p.LeftTrigger = std::clamp(params->LeftTrigger, 0.0f, 1.0f);
+        p.RightTrigger = std::clamp(params->RightTrigger, 0.0f, 1.0f);
+    }
+    const auto way = transport == GAMEINPUT_HID_TRANSPORT_BLUETOOTH
+                         ? blackwall::gameinput::HidTransport::Bluetooth
+                         : blackwall::gameinput::HidTransport::Usb;
+    *out_bytes = blackwall::gameinput::EncodeHidRumbleReport(type, way, p, out_report, capacity);
+    return *out_bytes != 0 ? kS_OK : kS_FALSE;
+}
+
+int32_t GameInputSetHidRumble(const GAMEINPUT_RUMBLE_PARAMS* params) {
+    GAMEINPUT_RUMBLE_PARAMS p{};
+    if (params) {
+        p.LowFrequency = std::clamp(params->LowFrequency, 0.0f, 1.0f);
+        p.HighFrequency = std::clamp(params->HighFrequency, 0.0f, 1.0f);
+        p.LeftTrigger = std::clamp(params->LeftTrigger, 0.0f, 1.0f);
+        p.RightTrigger = std::clamp(params->RightTrigger, 0.0f, 1.0f);
+    }
+    return blackwall::gameinput::SendHidRumble(p) ? kS_OK : kS_FALSE;
 }
 
 int32_t GameInputSetKeyboardMouseEnabled(uint32_t enabled) {
