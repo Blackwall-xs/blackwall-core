@@ -8,6 +8,8 @@
 
 #include "blackwall/gpu/d3d12x_translate.h"
 
+#include "blackwall/gpu/d3d12x_out_of_line.h"
+
 #include <algorithm>
 #include <cstring>
 
@@ -1184,6 +1186,26 @@ BottomOfPipePlan PlanBottomOfPipe(const std::vector<BottomOfPipeCommand>& comman
         plan.writes.push_back(command);
     }
     return plan;
+}
+
+// ---------------------------------------------------------------------------
+// F43: the out-of-line command-list header
+// ---------------------------------------------------------------------------
+// A console list writes a recorded command into its own packet buffer while the
+// buffer has room, and calls the vtable slot when it does not. Both halves of
+// that test are read from the proxy header, so a runner that only implements the
+// COM methods has to make sure no room is ever reported: the device says
+// commands are out of line, and the cursor has already reached the end pointer.
+//
+// A pointer that names nothing counts as no room, because a fast path that would
+// have to dereference it to learn its length cannot run either. That is the
+// state a proxy of this tree holds; the flag alone answers false first, so the
+// two conditions fail independently.
+bool InlinePacketAllowed(bool out_of_line, const std::uint8_t* put,
+                         const std::uint8_t* limit) {
+    if (out_of_line) return false;
+    if (put == nullptr || limit == nullptr) return false;
+    return put < limit;
 }
 
 }  // namespace blackwall::gpu::d3d12x
