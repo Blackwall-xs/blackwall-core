@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "blackwall/core/status.h"
@@ -24,7 +25,33 @@ enum class HwStage : uint8_t {
     // The amplification stage (stage F6): the group-wide program that dispatches
     // mesh work and hands it a payload.  DXIL knows it as `as_6_5`.
     As = 8,
+    // A DXR shader library (stage F26): the module is a `lib_6_6` container whose
+    // exports are the ray-tracing shader kinds below, not one of the pipeline
+    // stages above.  A program read as a library states which kind it is with
+    // `NativeProgram::dxr_export_kind`.
+    Library = 9,
 };
+
+// The ray-tracing shader kinds a `lib_6_6` library exports (stage F26).  The
+// numbers are DXIL's own `ShaderKind` values, which the module's
+// `dx.entryPoints` properties and the `RDAT` export record both carry, so a
+// caller can pass a kind straight through to either:
+// 7 RayGeneration, 8 Intersection, 9 AnyHit, 10 ClosestHit, 11 Miss,
+// 12 Callable.
+enum class DxrExportKind : uint8_t {
+    kRayGeneration = 7,
+    kIntersection = 8,
+    kAnyHit = 9,
+    kClosestHit = 10,
+    kMiss = 11,
+    kCallable = 12,
+};
+
+// Whether a DXR export kind is handed the ray payload and intersection
+// attributes its shader kind declares: a closest-hit, any-hit and miss export
+// takes the payload, and only the two hit kinds take the attributes.
+bool DxrExportTakesPayload(DxrExportKind kind);
+bool DxrExportTakesAttributes(DxrExportKind kind);
 
 // The root-parameter kinds the FSSM layout table records, numbered in the
 // order the D3D12 root signature uses: a descriptor table, 32-bit root
@@ -172,6 +199,19 @@ struct NativeProgram {
     // amplification program its input payload in its user data, so the dwords
     // the dispatch passes are the scalar registers from this one up.
     uint8_t as_payload_sgpr = 0;
+    // A DXR shader library's single export (stage F26).  The console's stage
+    // record has no library slot, so the caller states what the program is: the
+    // export's kind, the name the state object will look it up by, the byte size
+    // of the ray payload and intersection attributes its signature carries, and
+    // the ray query flags `dx.op.allocateRayQuery` starts the program with
+    // (0 is `RAY_FLAG_NONE`).  A program whose kind takes no payload or
+    // attribute size is emitted with the one stated here as it is, which is what
+    // lets a caller describe a callable whose payload is its own parameter.
+    DxrExportKind dxr_export_kind = DxrExportKind::kRayGeneration;
+    std::string dxr_export_name = "main";
+    uint32_t dxr_payload_bytes = 0;
+    uint32_t dxr_attribute_bytes = 0;
+    uint32_t dxr_ray_flags = 0;
     std::vector<uint8_t> code;
     std::vector<RootLayoutEntry> layout;
     std::vector<UsedResourceEntry> used;

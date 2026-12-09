@@ -44,6 +44,9 @@ uint16_t DxbcProgramTypeForStage(HwStage stage) {
         case HwStage::Ms: return 13;
         case HwStage::As: return 14;
         case HwStage::Ls: return 1;
+        // Stage F26: a DXR shader library is container program type 6, which is
+        // `lib_6_6` when the module's `dx.shaderModel` says so as well.
+        case HwStage::Library: return 6;
     }
     return 5;
 }
@@ -59,6 +62,8 @@ const char* ShaderModelTag(HwStage stage) {
         case HwStage::Ms: return "ms";
         case HwStage::As: return "as";
         case HwStage::Ls: return "vs";
+        // Stage F26: `dx.shaderModel`'s tag for a DXR shader library.
+        case HwStage::Library: return "lib";
     }
     return "cs";
 }
@@ -74,7 +79,10 @@ bool IsSm66Stage(HwStage stage) {
         case HwStage::Hs:
         case HwStage::Es:
         case HwStage::Gs:
-        case HwStage::Cs: return true;
+        case HwStage::Cs:
+        // A DXR library is `lib_6_6` (stage F26): its exports name their
+        // handles the 6.6 way, and the module states `lib` rather than a stage.
+        case HwStage::Library: return true;
         default: return false;
     }
 }
@@ -130,8 +138,18 @@ uint8_t PsvStageForHwStage(HwStage stage) {
         case HwStage::Cs: return 5;
         case HwStage::Ms: return 13;
         case HwStage::As: return 14;
+        // A library's runtime info describes its one export, so the kind the
+        // export states is the stage number it carries (stage F26).
+        case HwStage::Library: return 6;
     }
     return 5;
+}
+
+// Stage F26: the `PSVShaderKind` number of a DXR export.  The kinds are the
+// same `ShaderKind` values DXIL's entry properties carry, so a library's
+// runtime info states the export's own kind rather than a pipeline stage's.
+uint8_t PsvStageForDxrExport(DxrExportKind kind) {
+    return static_cast<uint8_t>(kind);
 }
 
 // The container's name for a tessellation factor, which the stage's
@@ -1001,9 +1019,24 @@ Status LiftRdna2ToDxil(
     const dxil::Ty i8_t = mod.Int(8);
     const dxil::Ty i32_t = mod.Int(32);
     const dxil::Ty f32_t = mod.Float();
+    // Stage F26: a DXR shader library.  Its module states `lib` at shader model
+    // 6.6, has no pipeline signature of its own, and carries one export whose
+    // kind it declares instead.
+    const bool is_library = program.stage == HwStage::Library;
     const dxil::Ty main_ty = mod.FuncTy(void_t, {});
     (void)mod.Ptr(main_ty);
-    const dxil::V main_fn = mod.Function("main", main_ty, dxil::Attr::NoUnwind, true);
+    // Stage F26: a DXR shader library's export carries the signature of the
+    // program's own code.  A payload and intersection-attribute signature
+    // declared by the state object is stated by the export's properties and its
+    // `RDAT` record (their byte sizes), not by parameters this lift synthesises:
+    // the console program's code names neither, and a validator-clean payload
+    // parameter needs the type layout of the payload aggregate, which is the
+    // next stage (see the honest gap in `docs/TIER3_PROGRESS.md`).
+    dxil::Ty entry_ty = main_ty;
+    const dxil::V main_fn = mod.Function(
+        is_library && !program.dxr_export_name.empty() ? program.dxr_export_name
+                                                      : std::string("main"),
+        entry_ty, dxil::Attr::NoUnwind, true);
 
     // A hull entry names a patch constant function, and a module's function
     // bodies are written in the order its functions are declared, so this one is
@@ -1056,8 +1089,17 @@ Status LiftRdna2ToDxil(
         void_t,
         {i32_t, i32_t, handle_ty, i32_t, i32_t, f32_t, f32_t, f32_t, f32_t, f32_t, f32_t, f32_t, f32_t});
     const dxil::Ty rq_proceed_ty = mod.FuncTy(i1_t, {i32_t, i32_t});
+    // Stage F26: the candidate commit and the committed-state getters.  DXIL
+    // names the committed scalar and vector state with the same two intrinsics
+    // dxc emits - `dx.op.rayQuery_StateScalar.i32`/`.f32` and
+    // `dx.op.rayQuery_StateVector.f32` with the component index third - and the
+    // opcode argument is the state's own number (182 commits the non-opaque
+    // triangle hit, 184 is `CommittedStatus`, 194 is
+    // `CommittedTriangleBarycentrics`, 200 is `CommittedRayT`).
+    const dxil::Ty rq_commit_ty = mod.FuncTy(void_t, {i32_t, i32_t});
     const dxil::Ty rq_status_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
     const dxil::Ty rq_rayt_ty = mod.FuncTy(f32_t, {i32_t, i32_t});
+    const dxil::Ty rq_state_vec_ty = mod.FuncTy(f32_t, {i32_t, i32_t, i8_t});
     const dxil::Ty f64_t = mod.Double();
     const dxil::Ty unary_f32_ty = mod.FuncTy(f32_t, {i32_t, f32_t});
     const dxil::Ty binary_f32_ty = mod.FuncTy(f32_t, {i32_t, f32_t, f32_t});
@@ -1177,6 +1219,13 @@ Status LiftRdna2ToDxil(
     bool use_raw_buf_store = false;
     bool use_tex_load = false;
     bool use_ray_query = false;
+    // Stage F26: the one ray query object a program's traversals share, and what
+    // the lift found about them - how many `image_bvh_intersect_ray`
+    // instructions it lowered and how many of those the console program iterated
+    // in a loop of its own.
+    std::optional<dxil::V> ray_query_handle;
+    uint32_t ray_query_traversals = 0;
+    uint32_t ray_query_console_loops = 0;
     bool use_unary_f32 = false;
     bool use_binary_f32 = false;
     bool use_unary_bits = false;
@@ -1231,6 +1280,8 @@ Status LiftRdna2ToDxil(
     dxil::V rq_proceed_fn{};
     dxil::V rq_status_fn{};
     dxil::V rq_rayt_fn{};
+    dxil::V rq_commit_fn{};
+    dxil::V rq_state_vec_fn{};
     dxil::V unary_f32_fn{};
     dxil::V binary_f32_fn{};
     dxil::V unary_bits_fn{};
@@ -1395,6 +1446,11 @@ Status LiftRdna2ToDxil(
                 "dx.op.rayQuery_StateScalar.i32", rq_status_ty, dxil::Attr::ReadOnly, false);
             rq_rayt_fn = mod.Function(
                 "dx.op.rayQuery_StateScalar.f32", rq_rayt_ty, dxil::Attr::ReadOnly, false);
+            rq_commit_fn = mod.Function(
+                "dx.op.rayQuery_CommitNonOpaqueTriangleHit", rq_commit_ty,
+                dxil::Attr::NoUnwind, false);
+            rq_state_vec_fn = mod.Function(
+                "dx.op.rayQuery_StateVector.f32", rq_state_vec_ty, dxil::Attr::ReadOnly, false);
         }
     };
     auto ensure_unary_f32 = [&]() -> dxil::V {
@@ -1902,6 +1958,32 @@ Status LiftRdna2ToDxil(
     // cascade a bounded indirect branch becomes, stage F25): the last block of
     // the predecessor's lowering, which is the block the target's phi names.
     std::map<std::pair<size_t, size_t>, size_t> edge_end;
+    // Which blocks a back edge makes a loop body (stage F26).  A block `p` that
+    // branches to a block `h` at or before it in the program's own order is a
+    // latch, and everything on a path from `p` back to `h` is the loop it closes
+    // - the same natural-loop reading the structuring of stage B3 uses, computed
+    // here on the block graph the lowering walks so an instruction can ask
+    // whether the program iterated it.  A console program's BVH traversal is
+    // exactly that shape: the ray intersection inside a loop, one candidate per
+    // iteration.
+    std::vector<uint8_t> block_in_loop(ir.blocks.size(), 0u);
+    for (size_t h = 0; h < ir.blocks.size(); ++h) {
+        for (size_t p : ir.blocks[h].preds) {
+            if (p < h) continue;
+            std::vector<size_t> work = {p};
+            while (!work.empty()) {
+                const size_t at = work.back();
+                work.pop_back();
+                if (at == h || block_in_loop[at] != 0u) continue;
+                block_in_loop[at] = 1u;
+                for (size_t q : ir.blocks[at].preds) {
+                    if (q != h) work.push_back(q);
+                }
+            }
+            // The header a latch closes over is part of the loop as well.
+            block_in_loop[h] = 1u;
+        }
+    }
 
     // --- Batch 1E helpers -------------------------------------------------
 
@@ -6121,14 +6203,48 @@ Status LiftRdna2ToDxil(
                 }
             } else if (const auto* img = std::get_if<ImageFields>(&inst.fields)) {
                 if (name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray") {
-                    // Lower RDNA2 BVH intersection to DXIL SM 6.5 inline RayQuery intrinsics.
+                    // Stage F26: the console's BVH traversal, lowered onto DXIL's
+                    // inline ray query.
+                    //
+                    // On the console this instruction steps a traversal the
+                    // program drives itself: the shader calls it inside a loop,
+                    // one candidate per iteration, and reads the hit it reported
+                    // back out of the destination registers.  DXIL owns that
+                    // traversal instead, so the loop around the instruction is
+                    // replaced by the intrinsic's own candidate loop - one
+                    // `dx.op.allocateRayQuery`, one
+                    // `dx.op.rayQuery_TraceRayInline` for the ray, then
+                    // `dx.op.rayQuery_Proceed.i1` for the next candidate and
+                    // `dx.op.rayQuery_CommitNonOpaqueTriangleHit` for the one the
+                    // program keeps - and the committed state is read once the
+                    // traversal has drained.
+                    //
+                    // A console loop left around the instruction sees the
+                    // committed, terminal status of a traversal DXIL already
+                    // finished, so it takes the one iteration its condition
+                    // describes instead of stepping candidates.  How many of
+                    // these instructions the program iterated is counted in
+                    // `LiftReport::ray_query_console_loops`, so a caller can see
+                    // the console shape the lift replaced.
                     ensure_ray_query();
                     record_descriptor_binding(4u, 16u, 0u, img->rsrc.code);
                     // The handle is already annotated with the view's
                     // properties (kind 16, no element shape), which the
                     // traversal requires.
                     const dxil::V tlas_h = make_descriptor_handle(cur, 0u, img->rsrc.code);
-                    const dxil::V rq = mod.EmitCall(cur, rq_alloc_fn, {mod.I32(178), mod.I32(0)});
+                    // One query object for the whole program, allocated in the
+                    // entry block: `dx.op.allocateRayQuery` starts the object
+                    // the later traversals reuse, and every one of them then
+                    // belongs to the entry block's dominance.  The flags are the
+                    // constant a library program declares (0 is
+                    // `RAY_FLAG_NONE`), which is what the intrinsic takes.
+                    if (!ray_query_handle.has_value()) {
+                        const size_t entry_block = dxil_blocks.empty() ? cur : dxil_blocks.front();
+                        ray_query_handle = mod.EmitCall(
+                            entry_block, rq_alloc_fn,
+                            {mod.I32(178), mod.I32(is_library ? program.dxr_ray_flags : 0u)});
+                    }
+                    const dxil::V rq = *ray_query_handle;
                     auto f32_const = [&](float f) -> dxil::V {
                         uint32_t bits = 0;
                         std::memcpy(&bits, &f, 4);
@@ -6150,18 +6266,45 @@ Status LiftRdna2ToDxil(
                     mod.EmitCall(cur, rq_trace_fn,
                                  {mod.I32(179), rq, tlas_h, mod.I32(0), mod.I32(0xFFu),
                                   ox, oy, oz, f32_const(0.001f), dx, dy, dz, tmax});
-                    (void)mod.EmitCall(cur, rq_proceed_fn, {mod.I32(180), rq});
+                    // The candidate loop: `Proceed` hands the next candidate to
+                    // the body, which commits it as the traversal's hit and asks
+                    // for the next one; the false answer is the drained traversal
+                    // and the block the rest of the program goes on in.
+                    const size_t pre = cur;
+                    const size_t candidate = mod.NewBlock();
+                    const size_t commit = mod.NewBlock();
+                    const size_t drained = mod.NewBlock();
+                    mod.Terminate(pre, dxil::Term::Br(candidate));
+                    const dxil::V more =
+                        mod.EmitCall(candidate, rq_proceed_fn, {mod.I32(180), rq});
+                    mod.Terminate(candidate, dxil::Term::CondBr(more, commit, drained));
+                    (void)mod.EmitCall(commit, rq_commit_fn, {mod.I32(182), rq});
+                    mod.Terminate(commit, dxil::Term::Br(candidate));
+                    cur = drained;
+                    // What the traversal committed: the status a program tests
+                    // (`COMMITTED_NOTHING` or `COMMITTED_TRIANGLE_HIT`), the ray
+                    // T it stopped at and the two barycentrics of the triangle it
+                    // committed.  The console's destination registers take them
+                    // in that order, which is this lowering's own stated
+                    // convention for the instruction's return value.
                     const dxil::V status = mod.EmitCall(cur, rq_status_fn, {mod.I32(184), rq});
                     const dxil::V hit_t = mod.EmitCall(cur, rq_rayt_fn, {mod.I32(200), rq});
-                    const dxil::V hit_t_bits = mod.EmitCast(cur, dxil::Cast::Bitcast, hit_t, i32_t);
+                    const dxil::V bary_u =
+                        mod.EmitCall(cur, rq_state_vec_fn, {mod.I32(194), rq, mod.I8(0)});
+                    const dxil::V bary_v =
+                        mod.EmitCall(cur, rq_state_vec_fn, {mod.I32(194), rq, mod.I8(1)});
+                    const std::array<dxil::V, 4> results = {
+                        status,
+                        mod.EmitCast(cur, dxil::Cast::Bitcast, hit_t, i32_t),
+                        mod.EmitCast(cur, dxil::Cast::Bitcast, bary_u, i32_t),
+                        mod.EmitCast(cur, dxil::Cast::Bitcast, bary_v, i32_t),
+                    };
                     for (uint8_t d = 0; d < inst.writes.size() && d < 4u; ++d) {
-                        if (d == 0) {
-                            val_map[inst.writes[d].second] = status;
-                        } else if (d == 1) {
-                            val_map[inst.writes[d].second] = hit_t_bits;
-                        } else {
-                            val_map[inst.writes[d].second] = mod.I32(0);
-                        }
+                        val_map[inst.writes[d].second] = results[d];
+                    }
+                    ++ray_query_traversals;
+                    if (b < block_in_loop.size() && block_in_loop[b] != 0u) {
+                        ++ray_query_console_loops;
                     }
                 } else {
                     // The image access: a load, a store, an atomic, a
@@ -8402,7 +8545,32 @@ Status LiftRdna2ToDxil(
     const auto cbvs = build_class_list(2);
     const auto samplers = build_class_list(3);
     const dxil::Md res_node = mod.MdNode({srvs, uavs, cbvs, samplers});
-    mod.NamedMd("dx.resources", {res_node});
+    // Stage F26: a library that names no resource states no `dx.resources` at
+    // all, which is what dxc writes beside the module.  dxil.dll derives the
+    // library's `RDAT` part from this table, and a present-but-empty one makes
+    // that derivation differ from the part the lift writes, so the module entry
+    // below names no resource table rather than four empty classes.
+    const bool has_resources =
+        srvs.has_value() || uavs.has_value() || cbvs.has_value() || samplers.has_value();
+    if (is_library && has_resources) {
+        // A library's module-level resource table is mirrored in its runtime
+        // data: every export's record names the resources it reaches, and
+        // dxil.dll refuses a part that does not match ("Container part 'Runtime
+        // Data (RDAT)' does not match expected for module").  That per-export
+        // resource record is the next stage; until it exists, a library program
+        // that names a resource is refused with the reason rather than emitted
+        // as a part the validator will not take (see `docs/TIER3_PROGRESS.md`).
+        return Status::Error(
+            StatusCode::UnsupportedFormat,
+            "a DXR library export that names a resource needs the RDAT resource record this "
+            "lifter does not build yet");
+    }
+    std::optional<dxil::Md> res_md = res_node;
+    if (!is_library || has_resources) {
+        mod.NamedMd("dx.resources", {res_node});
+    } else {
+        res_md = std::nullopt;
+    }
 
     // ---- Signature metadata ----
     // Element format: [id, name, comp(i8), kind(i8), indices, interp(i8),
@@ -8442,7 +8610,11 @@ Status LiftRdna2ToDxil(
         return mod.MdNode(std::move(list));
     };
 
-    const bool is_graphics = (program.stage != HwStage::Cs) && !is_amplification;
+    // A DXR library has no pipeline signature of its own: its exports carry
+    // their own signatures, and the container's ISG1/OSG1/PSG1 parts are the
+    // graphics stages' business (stage F26).
+    const bool is_graphics =
+        (program.stage != HwStage::Cs) && !is_amplification && !is_library;
     const auto ins_md = build_sig_md(inputs);
     const auto outs_md = build_sig_md(outputs);
     // The third signature slot is the program's third signature: a mesh
@@ -8451,6 +8623,18 @@ Status LiftRdna2ToDxil(
     // part carries.
     const auto third_md = build_sig_md(is_tess_stage ? patch_constants : prim_outputs);
     std::optional<dxil::Md> sigs_md = std::nullopt;
+    if (is_library) {
+        // Stage F26: a library states what its exported function is handed, one
+        // node per value (the return first, then the parameters), which is the
+        // `dx.typeAnnotations` dxc writes beside its own exports.  The export's
+        // single value is its return, which this lift emits as `void`.
+        const dxil::Md empty = mod.MdNode({});
+        mod.NamedMd("dx.typeAnnotations", {mod.MdNode({
+            md_i32(1),  // the function-annotation table
+            mod.MdValue(main_fn),
+            mod.MdNode({mod.MdNode({md_i32(void_t.id), empty, empty})}),
+        })});
+    }
     if (is_graphics) {
         sigs_md = mod.MdNode({ins_md, outs_md, third_md});
     }
@@ -8515,7 +8699,12 @@ Status LiftRdna2ToDxil(
         }
     }
     std::vector<std::optional<dxil::Md>> prop_entries;
-    if (shader_flags != 0) {
+    // A DXR library states its feature flags on the module's entry, not on an
+    // export's: dxc writes them there as an i64 beside the module's resource
+    // table, and dxil.dll compares them with what the whole module uses
+    // (stage F26).
+    const bool module_level_flags = is_library;
+    if (shader_flags != 0 && !module_level_flags) {
         prop_entries.push_back(md_i32(0));
         prop_entries.push_back(md_i32(static_cast<uint32_t>(shader_flags)));
     }
@@ -8591,6 +8780,29 @@ Status LiftRdna2ToDxil(
             md_i32(program.as_payload_bytes),
         }));
     }
+    if (is_library) {
+        // Stage F26: a library export's own properties, in the order dxc writes
+        // them - tag 8 is the `ShaderKind` the export is (7 RayGeneration, 8
+        // Intersection, 9 AnyHit, 10 ClosestHit, 11 Miss, 12 Callable), tag 6 the
+        // byte size of the payload its signature carries, tag 7 the byte size of
+        // its intersection attributes and tag 5 the ray flags it declares.  A
+        // kind that is handed neither (a ray generation or intersection export)
+        // states neither size.
+        prop_entries.push_back(md_i32(8));
+        prop_entries.push_back(md_i32(static_cast<uint32_t>(program.dxr_export_kind)));
+        // A size is stated only when there is one: dxil.dll refuses a payload or
+        // attribute size of zero in an export's properties.
+        if (DxrExportTakesPayload(program.dxr_export_kind) && program.dxr_payload_bytes != 0u) {
+            prop_entries.push_back(md_i32(6));
+            prop_entries.push_back(md_i32(program.dxr_payload_bytes));
+        }
+        if (DxrExportTakesAttributes(program.dxr_export_kind) && program.dxr_attribute_bytes != 0u) {
+            prop_entries.push_back(md_i32(7));
+            prop_entries.push_back(md_i32(program.dxr_attribute_bytes));
+        }
+        prop_entries.push_back(md_i32(5));
+        prop_entries.push_back(mod.MdNode({md_i32(program.dxr_ray_flags)}));
+    }
     std::optional<dxil::Md> props_md = std::nullopt;
     if (!prop_entries.empty()) {
         props_md = mod.MdNode(std::move(prop_entries));
@@ -8662,14 +8874,44 @@ Status LiftRdna2ToDxil(
     }
 
     // ---- dx.entryPoints ----
-    const dxil::Md entry = mod.MdNode({
-        mod.MdValue(main_fn),
-        mod.MdStr("main"),
-        sigs_md,
-        res_node,
-        props_md,
-    });
-    mod.NamedMd("dx.entryPoints", {entry});
+    // A DXR library (stage F26) is a list of exports, and the list starts with
+    // the module's own entry - no function, an empty name, no signatures and the
+    // module's resource table - which is what dxc writes for `lib_6_6`.  Every
+    // export that follows names its function, the name a state object looks it up
+    // by, and the properties that say which ray-tracing shader kind it is.
+    const std::string entry_name = is_library ? program.dxr_export_name : std::string("main");
+    if (is_library) {
+        std::optional<dxil::Md> module_props;
+        if (shader_flags != 0) {
+            // The flags are a 64-bit value, as dxc writes them for a library.
+            const dxil::V flags64 = mod.IntConst(mod.Int(64), static_cast<int64_t>(shader_flags));
+            module_props = mod.MdNode({md_i32(0), mod.MdValue(flags64)});
+        }
+        const dxil::Md module_entry = mod.MdNode({
+            std::nullopt,
+            mod.MdStr(""),
+            std::nullopt,
+            res_md,
+            module_props,
+        });
+        const dxil::Md export_entry = mod.MdNode({
+            mod.MdValue(main_fn),
+            mod.MdStr(entry_name),
+            std::nullopt,
+            std::nullopt,
+            props_md,
+        });
+        mod.NamedMd("dx.entryPoints", {module_entry, export_entry});
+    } else {
+        const dxil::Md entry = mod.MdNode({
+            mod.MdValue(main_fn),
+            mod.MdStr(entry_name),
+            sigs_md,
+            res_md,
+            props_md,
+        });
+        mod.NamedMd("dx.entryPoints", {entry});
+    }
 
     // ---- llvm.ident ----
     const dxil::Md ident = mod.MdNode({mod.MdStr("blackwall")});
@@ -8719,12 +8961,15 @@ Status LiftRdna2ToDxil(
                      });
 
     dxil::PsvInfo psv_info{};
-    psv_info.stage = PsvStageForHwStage(program.stage);
+    // A library's runtime info describes its export, so the stage number it
+    // carries is the export's own ray-tracing kind (stage F26).
+    psv_info.stage = is_library ? PsvStageForDxrExport(program.dxr_export_kind)
+                                : PsvStageForHwStage(program.stage);
     psv_info.inputs = inputs;
     psv_info.outputs = outputs;
     psv_info.prim_outputs = prim_outputs;
     psv_info.bindings = sorted_bindings;
-    psv_info.entry_name = "main";
+    psv_info.entry_name = entry_name;
     // Only set threads and wave_size in PSV0 for compute shaders to match DXIL entry properties.
     if (program.stage == HwStage::Cs) {
         psv_info.threads = host_threads;
@@ -8768,15 +9013,41 @@ Status LiftRdna2ToDxil(
     // A program with a third signature carries it as a signature part of its own
     // (PSG1); a program without one has no such part, which is also what
     // dxil.dll expects of it.
-    std::vector<std::pair<std::string, std::vector<uint8_t>>> container_parts = {
-        {"SFI0", sfi0},
-        {"ISG1", isg1},
-        {"OSG1", osg1},
-        {"PSV0", psv0},
-        {"DXIL", dxil_chunk},
-    };
-    if (!prim_outputs.empty() || !patch_constants.empty()) {
-        container_parts.insert(container_parts.begin() + 3, {"PSG1", psg1});
+    // A DXR library's container is not a pipeline stage's: it has no input,
+    // output or patch-constant signature of its own (its exports carry their
+    // signatures), and dxil.dll refuses those parts in a library outright
+    // ("Unknown part 'ISG1' found in DXIL container").  What it does keep is the
+    // `SFI0` feature table, the `RDAT` runtime data of the export and the `DXIL`
+    // module itself (stage F26).
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> container_parts;
+    if (is_library) {
+        // dxil.dll refuses a `PSV0` part in a program type 6 container
+        // ("Unknown part 'PSV0' found in DXIL container"), which is why dxc emits
+        // none.  A library's runtime data is the `RDAT` export table instead, and
+        // the container is refused without one ("Missing part 'Runtime Data
+        // (RDAT)' required by module"): the record says the same thing the
+        // export's `PSV0`-shaped runtime info above does - the shader kind the
+        // export is, the name it is looked up by, and the payload and attribute
+        // byte sizes its signature carries.
+        dxil::RdatExport rdat_export{};
+        rdat_export.function_name = entry_name;
+        rdat_export.export_name = entry_name;
+        rdat_export.shader_kind = static_cast<uint32_t>(program.dxr_export_kind);
+        rdat_export.payload_bytes = program.dxr_payload_bytes;
+        rdat_export.attribute_bytes = program.dxr_attribute_bytes;
+        const std::vector<uint8_t> rdat = dxil::BuildRdatPart({rdat_export});
+        container_parts = {{"SFI0", sfi0}, {"RDAT", rdat}, {"DXIL", dxil_chunk}};
+    } else {
+        container_parts = {
+            {"SFI0", sfi0},
+            {"ISG1", isg1},
+            {"OSG1", osg1},
+            {"PSV0", psv0},
+            {"DXIL", dxil_chunk},
+        };
+        if (!prim_outputs.empty() || !patch_constants.empty()) {
+            container_parts.insert(container_parts.begin() + 3, {"PSG1", psg1});
+        }
     }
     out_dxbc = dxil::BuildDxbcContainer(container_parts);
     if (report != nullptr) {
@@ -8795,6 +9066,18 @@ Status LiftRdna2ToDxil(
         // reducible is named here, so a caller can tell a program that was
         // structured as written from one that needed splitting.
         report->irreducible_splits = ir.irreducible_splits;
+        // Stage F26: the BVH traversals this lift lowered onto DXIL's inline ray
+        // query, and how many of them the console program drove in a loop.
+        report->ray_query_traversals = ray_query_traversals;
+        report->ray_query_console_loops = ray_query_console_loops;
+        // Stage F26: the export a library container carries.
+        report->is_dxr_library = is_library;
+        if (is_library) {
+            report->dxr_export_kind = program.dxr_export_kind;
+            report->dxr_export_name = entry_name;
+            report->dxr_payload_bytes = program.dxr_payload_bytes;
+            report->dxr_attribute_bytes = program.dxr_attribute_bytes;
+        }
     }
     return Status::Ok();
 }

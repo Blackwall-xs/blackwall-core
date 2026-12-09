@@ -121,6 +121,26 @@ struct LiftReport {
     // host waves, or a program's own 64-lane module when the emulation the
     // caller asked for could not serve it.
     bool wave_size_fallback = false;
+    // Stage F26: how many `image_bvh_intersect_ray` instructions the lift lowered
+    // onto DXIL's inline ray query, and how many of those the console program
+    // called inside a loop of its own.  A traversal loop is the shape the
+    // console used to step the BVH one candidate per iteration; the lift replaces
+    // it with DXIL's own candidate loop, so a caller sees how many it replaced
+    // (`ray_query_console_loops`) out of every traversal it lowered.
+    uint32_t ray_query_traversals = 0;
+    uint32_t ray_query_console_loops = 0;
+    // Stage F26: the export a DXR shader library container describes.  A
+    // `lib_6_6` container carries no `PSV0` part - dxil.dll refuses one there -
+    // so the export's kind and the payload and attribute byte sizes its
+    // signature carries are stated by the module's own `dx.entryPoints`
+    // properties, and this is the same declaration the lift worked out: a caller
+    // that has to bind the export into a state object reads it here instead of
+    // re-deriving it.  `is_dxr_library` is false for every other stage.
+    bool is_dxr_library = false;
+    DxrExportKind dxr_export_kind = DxrExportKind::kRayGeneration;
+    std::string dxr_export_name;
+    uint32_t dxr_payload_bytes = 0;
+    uint32_t dxr_attribute_bytes = 0;
     // The instructions of the program whose lowering has no DXIL form, by name,
     // sorted and deduplicated.  An empty list is a module that lowered whole;
     // a name here is an instruction that fell through to the conservative
