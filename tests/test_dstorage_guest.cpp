@@ -397,7 +397,9 @@ int main() {
     SX_CHECK(CreateDirectoryW(shim_cache_dir.c_str(), nullptr) != 0);
     SX_CHECK(CreateDirectoryW(cache_dir.c_str(), nullptr) != 0);
     SX_CHECK(_wputenv_s(L"BLACKWALL_BCPACK_CACHE_DIR", shim_cache_dir.c_str()) == 0);
-    SX_CHECK(TestBcPackDecodeCache(cache_dir) == 0);
+    // The cache's own checks run last, after every shim request has been made: they
+    // name a directory of their own, and the shim's requests have to be counted
+    // against the directory the environment named before anything moves it.
     SX_CHECK(GetTempFileNameW(dir, L"sxd", 0, path) != 0);
     {
         std::vector<uint8_t> content(kFileSize);
@@ -933,6 +935,9 @@ int main() {
     VCall<uint32_t>(factory, kRelease);
     SX_CHECK(DeleteFileW(path));
     SX_CHECK(DeleteFileW(packed_path));
+    // Now that no shim request is left to make, the cache's own directory is
+    // named and its checks run.
+    SX_CHECK(TestBcPackDecodeCache(cache_dir) == 0);
     for (const std::wstring& entry : CacheEntries(shim_cache_dir)) DeleteFileW(entry.c_str());
     RemoveDirectoryW(shim_cache_dir.c_str());
     for (const std::wstring& entry : CacheEntries(cache_dir)) DeleteFileW(entry.c_str());
