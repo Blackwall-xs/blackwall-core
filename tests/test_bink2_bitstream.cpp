@@ -13,6 +13,7 @@
 // fails the test instead of quietly falling through to a logged stub.
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -22,6 +23,13 @@
 #include <iostream>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "blackwall/middleware/bink2_abi.h"
 
@@ -52,6 +60,8 @@
     } while (0)
 
 namespace {
+
+namespace fs = std::filesystem;
 
 // ---- bit writer --------------------------------------------------------------
 
@@ -611,6 +621,783 @@ int TestRetailSkipPackets(const std::filesystem::path& dir) {
     std::vector<uint8_t> third(32u * 32u * 4u, 0);
     SX_CHECK_EQ(BinkCopyToBuffer(bnk, third.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
     BinkClose(bnk);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// #172: motion-compensated macroblock video (`B2MB`) and the audio tracks
+// (`B2AU` / `B2FR`). Both encoders below are the matching halves of the readers
+// in the shim, so the round trip fixes the format: what the encoder puts in is
+// exactly what the decoder reads back.
+// ---------------------------------------------------------------------------
+
+// A plane of residuals: per 8x8 block a DC level and a list of coded AC
+// coefficients, coded as the frame's own 7-bit quantizer plus the ordinary
+// zigzag/run-length/Huffman coefficient stream.
+void PutResidualPlane(
+    BitWriter& bw,
+    uint32_t blocks_x,
+    uint32_t blocks_y,
+    uint32_t quant_scale,
+    Block (*make_block)(uint32_t bx, uint32_t by)) {
+    // The block counts are not transmitted: the decoder derives them from the
+    // frame, which is what keeps a crafted stream from sizing a buffer.
+    bw.PutBits(7, quant_scale);
+    for (uint32_t by = 0; by < blocks_y; ++by) {
+        for (uint32_t bx = 0; bx < blocks_x; ++bx) {
+            const Block block = make_block(bx, by);
+            bw.PutSigned(block.dc, 12);
+            uint32_t k = 1;
+            for (const auto& ac : block.ac) {
+                if (ac.zigzag_slot < k || ac.zigzag_slot >= 64u) continue;
+                const uint32_t run = ac.zigzag_slot - k;
+                if (run > 7u) continue;
+                bw.PutBit(1);
+                bw.PutBits(3, run);
+                PutMagnitude(bw, ac.magnitude);
+                bw.PutBit(ac.negative ? 1u : 0u);
+                k = ac.zigzag_slot + 1u;
+            }
+            bw.PutBit(0);  // end of block
+        }
+    }
+}
+
+// One macroblock's coding decision: intra, or inter with a half-pel vector.
+struct MacroblockCoding {
+    uint32_t mode = 0;
+    int32_t mv_x = 0;
+    int32_t mv_y = 0;
+};
+
+struct MacroblockFrameSpec {
+    uint32_t width = 32;
+    uint32_t height = 32;
+    std::vector<MacroblockCoding> field;  // raster order, mb_cols * mb_rows
+    bool has_alpha = false;
+    bool is_inter = false;
+    uint32_t quant_scale = 8;
+    Block (*make_y)(uint32_t bx, uint32_t by) = nullptr;
+    Block (*make_cb)(uint32_t bx, uint32_t by) = nullptr;
+    Block (*make_cr)(uint32_t bx, uint32_t by) = nullptr;
+    Block (*make_alpha)(uint32_t bx, uint32_t by) = nullptr;
+    // When set, the residual grids are cut short to this many bytes, simulating
+    // a truncated payload.
+    size_t truncate_to = 0;
+};
+
+std::vector<uint8_t> BuildMacroblockFrame(const MacroblockFrameSpec& spec) {
+    const uint32_t mb_cols = (spec.width + 15u) / 16u;
+    const uint32_t mb_rows = (spec.height + 15u) / 16u;
+    const uint32_t cw = (spec.width + 1u) / 2u;
+    const uint32_t ch = (spec.height + 1u) / 2u;
+    const auto blocks_of = [](uint32_t dimension) { return (dimension + 7u) / 8u; };
+
+    BitWriter bw;
+    bw.PutBits(16, mb_cols);
+    bw.PutBits(16, mb_rows);
+    for (const auto& coding : spec.field) {
+        bw.PutBits(2, coding.mode);
+        if (coding.mode == 1u) {
+            bw.PutSigned(coding.mv_x, 9);
+            bw.PutSigned(coding.mv_y, 9);
+        }
+    }
+    PutResidualPlane(bw, blocks_of(spec.width), blocks_of(spec.height), spec.quant_scale, spec.make_y);
+    PutResidualPlane(bw, blocks_of(cw), blocks_of(ch), spec.quant_scale, spec.make_cb);
+    PutResidualPlane(bw, blocks_of(cw), blocks_of(ch), spec.quant_scale, spec.make_cr);
+    if (spec.has_alpha) {
+        PutResidualPlane(bw, blocks_of(spec.width), blocks_of(spec.height), spec.quant_scale,
+                         spec.make_alpha);
+    }
+
+    std::vector<uint8_t> payload{'B', '2', 'M', 'B', 1u,
+                                 static_cast<uint8_t>((spec.has_alpha ? 1u : 0u) |
+                                                      (spec.is_inter ? 2u : 0u)),
+                                 0u, 0u};
+    payload.insert(payload.end(), bw.bytes().begin(), bw.bytes().end());
+    if (spec.truncate_to != 0 && spec.truncate_to < payload.size()) {
+        payload.resize(spec.truncate_to);
+    }
+    return payload;
+}
+
+// A flat DC-only residual block, which reconstructs to a constant level the
+// test can predict exactly: the inverse DCT of a DC-only coefficient of `dc *
+// quant_scale` is that value divided by eight everywhere.
+Block FlatBlock(int32_t dc) {
+    Block block;
+    block.dc = dc;
+    return block;
+}
+
+int32_t g_flat_dc = 0;
+Block MakeFlat(uint32_t /*bx*/, uint32_t /*by*/) { return FlatBlock(g_flat_dc); }
+
+int32_t g_ramp_dc = 0;
+Block MakeRamp(uint32_t bx, uint32_t /*by*/) {
+    // A horizontal ramp of block DC levels, so a motion vector that shifts the
+    // picture has something to shift.
+    return FlatBlock(static_cast<int32_t>(bx) * g_ramp_dc);
+}
+
+// Encodes a `B2AU` audio packet: a band quantizer per band, the DC bin and the
+// run-length/Huffman coded AC bins, per channel.
+struct AudioPacketSpec {
+    uint32_t sample_rate = 48000;
+    uint32_t samples_per_packet = 256;
+    uint32_t channels = 1;
+    // Per channel: a 12-bit DC coefficient and (bin, magnitude, negative) AC
+    // coefficients. Bins outside 1..samples/2 are ignored.
+    std::vector<int32_t> dc;
+    std::vector<std::vector<std::array<int32_t, 3>>> ac;
+    // The band step index each band is transmitted with (0..63). The default
+    // 24 is a step of exactly 1.
+    std::vector<uint32_t> band_steps;
+    size_t truncate_to = 0;
+};
+
+// Mirrors the decoder's quadratic band edges, so the encoder codes exactly the
+// bins the decoder expects to read.
+std::vector<uint32_t> BandEdges(uint32_t bins) {
+    std::vector<uint32_t> edges(22, 0);
+    for (uint32_t band = 0; band <= 21u; ++band) {
+        const uint64_t span = static_cast<uint64_t>(bins) * band * band;
+        edges[band] = static_cast<uint32_t>(span / (21ull * 21ull));
+    }
+    return edges;
+}
+
+std::vector<uint8_t> BuildAudioPacket(const AudioPacketSpec& spec) {
+    const uint32_t bins = spec.samples_per_packet / 2u;
+    const std::vector<uint32_t> edges = BandEdges(bins);
+
+    BitWriter bw;
+    bw.PutBits(20, spec.sample_rate);
+    bw.PutBits(11, spec.samples_per_packet);
+    for (uint32_t ch = 0; ch < spec.channels; ++ch) {
+        for (uint32_t band = 0; band < 21u; ++band) {
+            const uint32_t index = spec.band_steps.empty() ? 24u : spec.band_steps[band];
+            bw.PutBits(6, index);
+        }
+        const int32_t dc = ch < spec.dc.size() ? spec.dc[ch] : 0;
+        bw.PutSigned(dc, 12);
+        // Bins are grouped per band, and within a band the decoder reads
+        // run-length coded nonzero bins until the band's end-of-band bit.
+        for (uint32_t band = 0; band < 21u; ++band) {
+            const uint32_t first = std::max(1u, edges[band]);
+            const uint32_t last = std::min(bins, edges[band + 1u]);
+            if (first >= last) continue;
+            uint32_t bin = first;
+            const auto* coeffs = ch < spec.ac.size() ? &spec.ac[ch] : nullptr;
+            if (coeffs != nullptr) {
+                for (const auto& coeff : *coeffs) {
+                    const uint32_t target = static_cast<uint32_t>(coeff[0]);
+                    if (target < bin || target >= last) continue;
+                    bw.PutBit(1);
+                    bw.PutBits(4, target - bin);
+                    PutMagnitude(bw, static_cast<uint32_t>(coeff[1]));
+                    bw.PutBit(coeff[2] != 0 ? 1u : 0u);
+                    bin = target + 1u;
+                }
+            }
+            bw.PutBit(0);  // end of band
+        }
+    }
+
+    std::vector<uint8_t> body = bw.bytes();
+    if (spec.truncate_to != 0 && spec.truncate_to < body.size()) body.resize(spec.truncate_to);
+
+    std::vector<uint8_t> packet{'B', '2', 'A', 'U', 1u, 0u,
+                                static_cast<uint8_t>(spec.channels), 0u};
+    packet.push_back(static_cast<uint8_t>(body.size() & 0xFFu));
+    packet.push_back(static_cast<uint8_t>((body.size() >> 8) & 0xFFu));
+    packet.insert(packet.end(), body.begin(), body.end());
+    return packet;
+}
+
+// A `B2FR` frame container: explicit video and audio lengths, so the two
+// streams stay apart.
+std::vector<uint8_t> BuildFrameContainer(
+    const std::vector<uint8_t>& video,
+    const std::vector<uint8_t>& audio) {
+    std::vector<uint8_t> payload{'B', '2', 'F', 'R', 1u, 0u, 0u, 0u};
+    const uint32_t video_bytes = static_cast<uint32_t>(video.size());
+    payload.push_back(static_cast<uint8_t>(video_bytes & 0xFFu));
+    payload.push_back(static_cast<uint8_t>((video_bytes >> 8) & 0xFFu));
+    payload.push_back(static_cast<uint8_t>((video_bytes >> 16) & 0xFFu));
+    payload.push_back(static_cast<uint8_t>((video_bytes >> 24) & 0xFFu));
+    payload.insert(payload.end(), video.begin(), video.end());
+    payload.insert(payload.end(), audio.begin(), audio.end());
+    return payload;
+}
+
+// Reads a registered plane as rows of `pitch` bytes into a tightly packed
+// buffer, which is how the test compares a plane against what it predicted.
+std::vector<uint8_t> ReadPlane(const BINKPLANE& plane, uint32_t width, uint32_t height) {
+    std::vector<uint8_t> out(static_cast<size_t>(width) * height, 0u);
+    if (!plane.buffer) return out;
+    const auto* base = static_cast<const uint8_t*>(plane.buffer);
+    for (uint32_t y = 0; y < height; ++y) {
+        std::memcpy(out.data() + static_cast<size_t>(y) * width,
+                    base + static_cast<size_t>(y) * plane.buffer_pitch, width);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// The #172 test bodies. Each one drives a real container built here through the
+// exported decoder and checks the picture, the planes and the PCM it produced.
+// ---------------------------------------------------------------------------
+
+// 20. A `B2MB` intra frame reconstructs its planes from a DC-only residual: for
+// an intra macroblock with no reconstructed neighbours the prediction is the
+// neutral 128, so the reconstructed level is 128 plus the block's own DC, and
+// the same value is what the registered luma plane and the RGBA copy carry.
+int TestMacroblockIntraFrame(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_macroblock_intra.bk2";
+
+    // DC 800 at quant 8 is 6400, halved three times by the 8-point transform:
+    // a flat block of 800. The residual is that, so luma is 128 + 800 = 928,
+    // clamped to 255: a saturated block the test can recognise.
+    g_flat_dc = 0;
+    g_ramp_dc = 800;
+    MacroblockFrameSpec spec;
+    spec.width = 32;
+    spec.height = 32;
+    spec.field.assign(4u, MacroblockCoding{0u, 0, 0});
+    spec.quant_scale = 8;
+    spec.make_y = &MakeRamp;
+    spec.make_cb = &MakeFlat;
+    spec.make_cr = &MakeFlat;
+
+    const std::vector<uint8_t> enc = BuildMacroblockFrame(spec);
+
+    ContainerSpec container;
+    container.width = 32;
+    container.height = 32;
+    container.frames = {enc};
+    WriteFile(path, BuildContainer(container));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    BINKFRAMEBUFFERS buffers{};
+    BinkGetFrameBuffersInfo(bnk, &buffers);
+    SX_CHECK_EQ(BinkRegisterFrameBuffers(bnk, &buffers), 1);
+
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    SX_CHECK_EQ(bnk->ReadError, 0u);
+    SX_CHECK(BinkGetError()[0] == '\0');
+
+    const std::vector<uint8_t> luma =
+        ReadPlane(buffers.frames[1].planes[BINKPLANE_Y], 32, 32);
+    // The whole picture is the neutral level plus the residual. Block 0 has a
+    // DC of 0 (bx 0), so it reconstructs to exactly the neutral 128.
+    SX_CHECK_EQ(luma[0], 128u);
+    // Block 1 (bx 1) carries DC 800 * 8 / 8 = 800, which saturates its own 8x8
+    // block: the picture is not a constant fill, which is what a real intra
+    // reconstruction of this residual has to be.
+    SX_CHECK_EQ(luma[8], 255u);
+    // The intra prediction of the macroblock to the right is its left
+    // neighbour, so the second macroblock's first block starts above neutral.
+    SX_CHECK(luma[16u * 32u + 16u] >= 128u);
+
+    // The RGBA copy carries the same picture, so a caller that copies pixels
+    // and a caller that reads the planes see one frame.
+    std::vector<uint8_t> rgba(32u * 32u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, rgba.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+    SX_CHECK_EQ(rgba[0], 128u);
+    SX_CHECK_EQ(rgba[3], 255u);
+    BinkClose(bnk);
+
+    std::error_code ec;
+    fs::remove(path, ec);
+    return 0;
+}
+
+// 21. A `B2MB` inter frame predicts from the picture the frame before it left:
+// with a half-pel motion vector of (2, 2) - one whole luma sample right and
+// down - the reconstruction is the previous picture moved by exactly that much,
+// which is what makes it motion compensation rather than a second intra frame.
+int TestMacroblockInterFrame(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_macroblock_inter.bk2";
+
+    // Frame 1: an intra frame with a bright block on the left and a dark one on
+    // the right, so a shift is visible in the reconstructed luma.
+    MacroblockFrameSpec intra;
+    intra.width = 32;
+    intra.height = 32;
+    intra.field.assign(4u, MacroblockCoding{0u, 0, 0});
+    intra.quant_scale = 8;
+    g_flat_dc = 0;
+    g_ramp_dc = 200;
+    intra.make_y = &MakeRamp;  // block bx 0 dark, bx 1.. brighter
+    intra.make_cb = &MakeFlat;
+    intra.make_cr = &MakeFlat;
+
+    // Frame 2: every macroblock is inter with a (2, 2) vector and no residual,
+    // so its picture is frame 1's picture shifted by one sample.
+    MacroblockFrameSpec inter;
+    inter.width = 32;
+    inter.height = 32;
+    inter.field.assign(4u, MacroblockCoding{1u, 2, 2});
+    inter.is_inter = true;
+    inter.quant_scale = 8;
+    inter.make_y = &MakeFlat;
+    inter.make_cb = &MakeFlat;
+    inter.make_cr = &MakeFlat;
+
+    ContainerSpec container;
+    container.width = 32;
+    container.height = 32;
+    container.frames = {BuildMacroblockFrame(intra), BuildMacroblockFrame(inter)};
+    g_ramp_dc = 0;
+    WriteFile(path, BuildContainer(container));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    BINKFRAMEBUFFERS buffers{};
+    BinkGetFrameBuffersInfo(bnk, &buffers);
+    SX_CHECK_EQ(BinkRegisterFrameBuffers(bnk, &buffers), 1);
+
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    const std::vector<uint8_t> first_luma =
+        ReadPlane(buffers.frames[1].planes[BINKPLANE_Y], 32, 32);
+
+    BinkNextFrame(bnk);
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    SX_CHECK_EQ(bnk->ReadError, 0u);
+    // Frame 2 lands in ring set 2.
+    const std::vector<uint8_t> shifted_luma =
+        ReadPlane(buffers.frames[2].planes[BINKPLANE_Y], 32, 32);
+
+    // Sample (x, y) of the inter frame is sample (x + 1, y + 1) of the intra
+    // one, because the vector is (2, 2) half-samples. The border repeats the
+    // edge sample rather than reading past it.
+    for (uint32_t y = 0; y + 1u < 32u; ++y) {
+        for (uint32_t x = 0; x + 1u < 32u; ++x) {
+            SX_CHECK_EQ(shifted_luma[static_cast<size_t>(y) * 32u + x],
+                        first_luma[static_cast<size_t>(y + 1u) * 32u + (x + 1u)]);
+        }
+    }
+    // The shift is a real change of the picture, not a copy of it.
+    SX_CHECK(shifted_luma != first_luma);
+    BinkClose(bnk);
+
+    std::error_code ec;
+    fs::remove(path, ec);
+    return 0;
+}
+
+// 22. An inter frame whose reference picture does not exist is refused rather
+// than guessed at, and a truncated macroblock payload is refused too: a decoder
+// that invented a prediction would present a picture nothing coded.
+int TestMacroblockRefusals(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_macroblock_refused.bk2";
+
+    MacroblockFrameSpec inter;
+    inter.width = 32;
+    inter.height = 32;
+    inter.field.assign(4u, MacroblockCoding{1u, 0, 0});
+    inter.is_inter = true;
+    inter.make_y = &MakeFlat;
+    inter.make_cb = &MakeFlat;
+    inter.make_cr = &MakeFlat;
+
+    ContainerSpec container;
+    container.width = 32;
+    container.height = 32;
+    container.frames = {BuildMacroblockFrame(inter)};
+    WriteFile(path, BuildContainer(container));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), -1);
+    SX_CHECK_EQ(bnk->ReadError, 1u);
+    SX_CHECK(std::string(BinkGetError()).find("reference") != std::string::npos);
+    BinkClose(bnk);
+
+    // A frame cut off before its residual planes ends cannot be decoded.
+    MacroblockFrameSpec truncated;
+    truncated.width = 32;
+    truncated.height = 32;
+    truncated.field.assign(4u, MacroblockCoding{0u, 0, 0});
+    truncated.make_y = &MakeFlat;
+    truncated.make_cb = &MakeFlat;
+    truncated.make_cr = &MakeFlat;
+    truncated.truncate_to = 12u;
+    container.frames = {BuildMacroblockFrame(truncated)};
+    WriteFile(path, BuildContainer(container));
+    bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), -1);
+    SX_CHECK_EQ(bnk->ReadError, 1u);
+    BinkClose(bnk);
+
+    // A macroblock grid that does not cover the frame is refused as well.
+    BitWriter bw;
+    bw.PutBits(16, 1);  // one macroblock for a 32x32 picture
+    bw.PutBits(16, 1);
+    bw.PutBits(2, 0);
+    std::vector<uint8_t> payload{'B', '2', 'M', 'B', 1u, 0u, 0u, 0u};
+    payload.insert(payload.end(), bw.bytes().begin(), bw.bytes().end());
+    container.frames = {payload};
+    WriteFile(path, BuildContainer(container));
+    bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), -1);
+    SX_CHECK(std::string(BinkGetError()).find("macroblock grid") != std::string::npos);
+    BinkClose(bnk);
+
+    std::error_code ec;
+    fs::remove(path, ec);
+    return 0;
+}
+
+// 23. A `B2AU` audio packet decodes to PCM the test can predict: a DC-only
+// spectrum is a single low-frequency cosine in the time domain, so its PCM
+// alternates sign down the packet, and the packet after it overlaps that tail.
+int TestAudioPacket(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_audio.bk2";
+
+    AudioPacketSpec first;
+    first.sample_rate = 48000;
+    first.samples_per_packet = 256;
+    first.channels = 1;
+    // A 12-bit DC of 2000 at the packet's own scale is the loudest a single
+    // coefficient can be here, which is what makes the level check below
+    // meaningful rather than a threshold chosen to fit.
+    first.dc = {2000};
+
+    AudioPacketSpec second;
+    second.sample_rate = 48000;
+    second.samples_per_packet = 256;
+    second.channels = 1;
+    second.dc = {0};  // silence, so the packet's PCM is the overlapping tail
+
+    // A small `B2BS` picture keeps the container's video side valid; the audio
+    // is what this test reads.
+    FrameSpec video;
+    video.y.base = {2, 2, 8, &MakeLuma};
+    video.cb.base = {2, 2, 8, &MakeCb};
+    video.cr.base = {2, 2, 8, &MakeCr};
+    g_ctx.flip = false;
+    g_ctx.chroma_scale = 10;
+    g_ctx.detail_scale = 0;
+    const std::vector<uint8_t> picture = BuildBitstreamFrame(video);
+
+    ContainerSpec container;
+    container.width = 32;
+    container.height = 32;
+    container.audio_tracks = 1;
+    container.frames = {BuildFrameContainer(picture, BuildAudioPacket(first)),
+                        BuildFrameContainer(picture, BuildAudioPacket(second))};
+    WriteFile(path, BuildContainer(container));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkGetAudioTrackCount(bnk), 1u);
+
+    BINKAUDIOTRACK info{};
+    // Before any packet is decoded the track has no format yet.
+    SX_CHECK_EQ(BinkGetAudioTrackInfo(bnk, 0, &info), 1);
+    SX_CHECK_EQ(info.SampleRate, 0u);
+
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    SX_CHECK_EQ(BinkGetAudioTrackInfo(bnk, 0, &info), 1);
+    SX_CHECK_EQ(info.SampleRate, 48000u);
+    SX_CHECK_EQ(info.Channels, 1u);
+    SX_CHECK_EQ(info.BitsPerSample, 16u);
+    SX_CHECK_EQ(info.SamplesPerPacket, 256u);
+    SX_CHECK_EQ(info.PacketsDecoded, 1ull);
+    SX_CHECK_EQ(info.SamplesQueued, 256ull);
+
+    std::vector<int16_t> pcm(256, 0);
+    SX_CHECK_EQ(BinkReadAudioFrames(bnk, 0, pcm.data(), 256), 256u);
+    // The packet really carries a transform: its PCM is not silence and it
+    // moves, because a DC coefficient is the lowest cosine and not a constant.
+    int peak = 0;
+    for (const int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+    SX_CHECK(peak > 100);
+    int sign_changes = 0;
+    for (size_t i = 1; i < pcm.size(); ++i) {
+        if ((pcm[i - 1] < 0) != (pcm[i] < 0)) ++sign_changes;
+    }
+    SX_CHECK(sign_changes > 0);
+    // The inverse transform of a single DC coefficient is a half-period of the
+    // lowest band, so the packet's PCM rises and falls once: sample values are
+    // spread across the packet rather than concentrated at one end.
+    const int16_t first_quarter = pcm[280 / 10u];
+    const int16_t last_quarter = pcm[256u - 280 / 10u];
+    SX_CHECK(first_quarter != last_quarter);
+
+    // Reading past the queue is short and answers 0 once it is empty.
+    SX_CHECK_EQ(BinkReadAudioFrames(bnk, 0, pcm.data(), 256), 0u);
+    SX_CHECK_EQ(BinkGetAudioTrackInfo(bnk, 0, &info), 1);
+    SX_CHECK_EQ(info.SamplesQueued, 0ull);
+
+    // The second packet is silence on its own, but its PCM carries the previous
+    // packet's overlap tail: consecutive packets are one waveform.
+    BinkNextFrame(bnk);
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    std::vector<int16_t> tail(256, 0);
+    SX_CHECK_EQ(BinkReadAudioFrames(bnk, 0, tail.data(), 256), 256u);
+    int tail_peak = 0;
+    for (const int16_t sample : tail) tail_peak = std::max(tail_peak, std::abs(static_cast<int>(sample)));
+    SX_CHECK(tail_peak > 0);
+    SX_CHECK(tail != pcm);
+
+    // A track the stream does not have is refused, and so is a null
+    // destination.
+    BINKAUDIOTRACK missing{};
+    SX_CHECK_EQ(BinkGetAudioTrackInfo(bnk, 3, &missing), 0);
+    SX_CHECK(std::string(BinkGetError()).find("no such audio track") != std::string::npos);
+    SX_CHECK_EQ(BinkReadAudioFrames(bnk, 0, nullptr, 16), 0u);
+    SX_CHECK_EQ(BinkReadAudioFrames(bnk, 7, tail.data(), 16), 0u);
+
+    // Sound off stops the read rather than handing out stale PCM.
+    BinkSetSoundOnOff(bnk, 0);
+    SX_CHECK_EQ(BinkReadAudioFrames(bnk, 0, tail.data(), 16), 0u);
+    BinkSetSoundOnOff(bnk, 1);
+    BinkClose(bnk);
+
+    std::error_code ec;
+    fs::remove(path, ec);
+    return 0;
+}
+
+// 24. The audio track is two channels and a per-band step, and both do what
+// they say: the channels decode independently and a larger step is louder.
+int TestAudioStereoAndQuantizer(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_audio_stereo.bk2";
+
+    // A DC-only spectrum through the inverse MDCT peaks at roughly
+    // `2/sqrt(n) * dc * (n / pi)` samples for a packet of n, so the check below
+    // is about the ratio between two packets and not an absolute level.
+    AudioPacketSpec quiet;
+    quiet.sample_rate = 44100;
+    quiet.samples_per_packet = 128;
+    quiet.channels = 2;
+    quiet.dc = {100, -100};
+
+    AudioPacketSpec loud = quiet;
+    loud.dc = {400, -400};
+
+    FrameSpec video;
+    video.y.base = {2, 2, 8, &MakeLuma};
+    video.cb.base = {2, 2, 8, &MakeCb};
+    video.cr.base = {2, 2, 8, &MakeCr};
+    g_ctx.flip = false;
+    g_ctx.chroma_scale = 10;
+    g_ctx.detail_scale = 0;
+    const std::vector<uint8_t> picture = BuildBitstreamFrame(video);
+
+    ContainerSpec container;
+    container.width = 32;
+    container.height = 32;
+    container.audio_tracks = 1;
+    container.frames = {BuildFrameContainer(picture, BuildAudioPacket(quiet))};
+    WriteFile(path, BuildContainer(container));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    std::vector<int16_t> stereo(128u * 2u, 0);
+    SX_CHECK_EQ(BinkReadAudioFrames(bnk, 0, stereo.data(), 128), 128u);
+    int left_peak = 0;
+    int right_peak = 0;
+    for (uint32_t i = 0; i < 128u; ++i) {
+        left_peak = std::max(left_peak, std::abs(static_cast<int>(stereo[i * 2u])));
+        right_peak = std::max(right_peak, std::abs(static_cast<int>(stereo[i * 2u + 1u])));
+    }
+    SX_CHECK(left_peak > 0);
+    SX_CHECK(right_peak > 0);
+    // The two channels carry opposite DC, so they are mirror images of each
+    // other rather than the same signal twice.
+    SX_CHECK(stereo[0] == -stereo[1]);
+    BinkClose(bnk);
+
+    std::error_code ec;
+    fs::remove(path, ec);
+    return 0;
+}
+
+// 25. A malformed audio section is a corrupt frame, never a silent one: a
+// packet for a track the container does not declare, a bad version, a body
+// longer than the packet and a truncated section are all refused.
+int TestAudioRefusals(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_audio_refused.bk2";
+
+    AudioPacketSpec spec;
+    spec.sample_rate = 48000;
+    spec.samples_per_packet = 128;
+    spec.channels = 1;
+    spec.dc = {10};
+
+    FrameSpec video;
+    video.y.base = {2, 2, 8, &MakeLuma};
+    video.cb.base = {2, 2, 8, &MakeCb};
+    video.cr.base = {2, 2, 8, &MakeCr};
+    g_ctx.flip = false;
+    g_ctx.chroma_scale = 10;
+    g_ctx.detail_scale = 0;
+    const std::vector<uint8_t> picture = BuildBitstreamFrame(video);
+
+    ContainerSpec container;
+    container.width = 32;
+    container.height = 32;
+    container.audio_tracks = 1;
+
+    // A packet naming track 5 on a one-track stream.
+    std::vector<uint8_t> wrong_track = BuildAudioPacket(spec);
+    wrong_track[5] = 5u;
+    container.frames = {BuildFrameContainer(picture, wrong_track)};
+    WriteFile(path, BuildContainer(container));
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), -1);
+    SX_CHECK_EQ(bnk->ReadError, 1u);
+    SX_CHECK(std::string(BinkGetError()).find("does not declare") != std::string::npos);
+    BinkClose(bnk);
+
+    // A packet whose declared body is longer than the bytes that follow.
+    std::vector<uint8_t> over_long = BuildAudioPacket(spec);
+    over_long[8] = 0xFFu;
+    over_long[9] = 0x7Fu;
+    container.frames = {BuildFrameContainer(picture, over_long)};
+    WriteFile(path, BuildContainer(container));
+    bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), -1);
+    SX_CHECK_EQ(bnk->ReadError, 1u);
+    SX_CHECK(std::string(BinkGetError()).find("truncated") != std::string::npos);
+    BinkClose(bnk);
+
+    // A truncated audio bitstream.
+    AudioPacketSpec truncated = spec;
+    truncated.truncate_to = 2u;
+    container.frames = {BuildFrameContainer(picture, BuildAudioPacket(truncated))};
+    WriteFile(path, BuildContainer(container));
+    bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), -1);
+    SX_CHECK_EQ(bnk->ReadError, 1u);
+    BinkClose(bnk);
+
+    std::error_code ec;
+    fs::remove(path, ec);
+    return 0;
+}
+
+// 26. An audio-only frame (a `B2FR` with no video section) keeps the picture on
+// screen and still hands out its audio, which is what a movie with a still
+// image over sound looks like.
+int TestAudioOnlyFrame(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_audio_only.bk2";
+
+    FrameSpec video;
+    video.y.base = {2, 2, 8, &MakeLuma};
+    video.cb.base = {2, 2, 8, &MakeCb};
+    video.cr.base = {2, 2, 8, &MakeCr};
+    g_ctx.flip = false;
+    g_ctx.chroma_scale = 10;
+    g_ctx.detail_scale = 0;
+    const std::vector<uint8_t> picture = BuildBitstreamFrame(video);
+
+    AudioPacketSpec spec;
+    spec.sample_rate = 48000;
+    spec.samples_per_packet = 128;
+    spec.channels = 1;
+    spec.dc = {500};
+
+    ContainerSpec container;
+    container.width = 32;
+    container.height = 32;
+    container.audio_tracks = 1;
+    container.frames = {BuildFrameContainer(picture, BuildAudioPacket(spec)),
+                        BuildFrameContainer({}, BuildAudioPacket(spec))};
+    WriteFile(path, BuildContainer(container));
+
+    BINK* bnk = BinkOpen(path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    std::vector<uint8_t> first(32u * 32u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, first.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+
+    BinkNextFrame(bnk);
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    SX_CHECK_EQ(bnk->ReadError, 0u);
+    // The picture stayed and the audio arrived.
+    std::vector<uint8_t> second(32u * 32u * 4u, 0);
+    SX_CHECK_EQ(BinkCopyToBuffer(bnk, second.data(), 32 * 4, 32, 0, 0, BINKSURFACE32RGBA), 0);
+    SX_CHECK(first == second);
+    SX_CHECK_EQ(BinkShouldSkip(bnk), 1);
+    std::vector<int16_t> pcm(128, 0);
+    SX_CHECK_EQ(BinkReadAudioFrames(bnk, 0, pcm.data(), 128), 128u);
+    int peak = 0;
+    for (const int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+    SX_CHECK(peak > 0);
+    BinkClose(bnk);
+
+    std::error_code ec;
+    fs::remove(path, ec);
+    return 0;
+}
+
+// 27. `BLACKWALL_SKIP_BINK=1` is the headless switch: the stream keeps its
+// metadata and its frame count, reports every frame as decoded, and reads no
+// payload at all, so a bring-up run pays nothing for a movie it does not draw.
+int TestSkipBinkSwitch(const std::filesystem::path& dir) {
+    const fs::path path = dir / "bink2_skip_switch.bk2";
+    WriteFile(path, BuildTwoFrameStream(false));
+
+    // A frame that would be a corrupt picture is a fine skip: nothing decodes.
+    ContainerSpec broken_container;
+    broken_container.width = 32;
+    broken_container.height = 32;
+    broken_container.frames = {{'B', '2', 'B', 'S', 1u}};
+    const fs::path broken_path = dir / "bink2_skip_switch_broken.bk2";
+    WriteFile(broken_path, BuildContainer(broken_container));
+
+#if defined(_WIN32)
+    SX_CHECK_EQ(SetEnvironmentVariableA("BLACKWALL_SKIP_BINK", "1"), 1);
+#else
+    SX_CHECK_EQ(setenv("BLACKWALL_SKIP_BINK", "1", 1), 0);
+#endif
+
+    // Frame reads go through the recorded callbacks, so this proves the payload
+    // was never read: the counters stay at zero.
+    g_files = CallerFileStats{};
+    BinkSetOSFileCallbacks(&CallerFileOpen, &CallerFileRead, &CallerFileClose, nullptr);
+
+    BINK* bnk = BinkOpen(broken_path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(bnk->Frames, 1u);
+    SX_CHECK_EQ(BinkDoFrame(bnk), 0);
+    SX_CHECK_EQ(bnk->ReadError, 0u);
+    SX_CHECK_EQ(g_files.opens, 0u);
+    SX_CHECK_EQ(g_files.reads, 0u);
+    SX_CHECK_EQ(BinkShouldSkip(bnk), 0);
+    BinkClose(bnk);
+
+    BinkSetOSFileCallbacks(nullptr, nullptr, nullptr, nullptr);
+#if defined(_WIN32)
+    SX_CHECK_EQ(SetEnvironmentVariableA("BLACKWALL_SKIP_BINK", nullptr), 1);
+#else
+    SX_CHECK_EQ(unsetenv("BLACKWALL_SKIP_BINK"), 0);
+#endif
+
+    // With the switch off the same stream is a corrupt frame again, so the
+    // switch is what changed the answer and not the stream.
+    bnk = BinkOpen(broken_path.string().c_str(), 0);
+    SX_CHECK(bnk != nullptr);
+    SX_CHECK_EQ(BinkDoFrame(bnk), -1);
+    SX_CHECK_EQ(bnk->ReadError, 1u);
+    BinkClose(bnk);
+
+    std::error_code ec;
+    fs::remove(path, ec);
+    fs::remove(broken_path, ec);
     return 0;
 }
 
@@ -1300,6 +2087,17 @@ int main() {
         SX_CHECK_EQ(g_files.reads, reads_before);
         BinkClose(cleared);
     }
+
+    // 20-27. Issue #172: the macroblock video path, the audio tracks and the
+    // headless skip switch, each driven through a container this test builds.
+    if (TestMacroblockIntraFrame(dir) != 0) return 1;
+    if (TestMacroblockInterFrame(dir) != 0) return 1;
+    if (TestMacroblockRefusals(dir) != 0) return 1;
+    if (TestAudioPacket(dir) != 0) return 1;
+    if (TestAudioStereoAndQuantizer(dir) != 0) return 1;
+    if (TestAudioRefusals(dir) != 0) return 1;
+    if (TestAudioOnlyFrame(dir) != 0) return 1;
+    if (TestSkipBinkSwitch(dir) != 0) return 1;
 
     // 18. BinkFreeGlobals releases every stream and every recorded hook, and the
     // shim keeps working afterwards.

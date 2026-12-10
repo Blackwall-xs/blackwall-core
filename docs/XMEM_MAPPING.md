@@ -221,6 +221,36 @@ counters, and attempts the rung 3 open over its own identity range. Refusal
 lines are written to the same output, so a run shows the refused ranges rather
 than only their absence.
 
+## The physical-page alias pool
+
+The console lets two placements in one heap share bytes, and the only rule that
+makes that legal is the page table's: the two virtual pages may overlap when they
+resolve to the same physical frame. `XMemPageRegistry` therefore records more
+than a range's address when the registrant knows its frames:
+`RegisterPages(base, size, frames, frame_bytes, kind, gpu_visible)` stores one
+frame per page, refuses a list that does not describe exactly the range's pages,
+and `PageFrame(va)` answers the frame behind the page that holds an address (or
+`kXMemInvalidPfn`). A range registered by address alone, which is what a host
+heap is, has no frames and aliases nothing.
+
+`PlanAliasPoolPacking(registry, resources, options, out)` is the decision layer
+over that table. It first-fits the resources, in the order given, into heaps of
+`options.heap_bytes`:
+
+- a page may be shared only when the frame the resource names and the frame the
+  heap already holds are the same nonzero frame;
+- a heap offset is a multiple of the resource's alignment, and a resource that
+  runs past the heap's end is tried in the next heap;
+- a resource the registry does not fully back shares nothing, so it takes a heap
+  of its own rather than being placed over pages it cannot prove;
+- past `options.max_heaps` the remaining resources are refused instead of
+  placed where their pages do not alias.
+
+The plan names the heap and offset of every placement, the bytes each one shares
+and the bytes the occupied heaps cover. It makes no host call: creating the
+heaps and placing the resources is the caller's work, and the shim does not do
+it yet.
+
 ## Existing-heaps probe
 
 `blackwall xmem-selftest --existing-heaps` opens a D3D12 heap over a committed
