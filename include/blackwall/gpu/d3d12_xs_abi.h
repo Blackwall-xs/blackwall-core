@@ -799,6 +799,21 @@ typedef struct D3D12XBOX_TDR_DIAGNOSTICS {
     uint32_t LastCommandListId;
     uint64_t LastPipelineStateHandle;
     uint64_t LastRootSignatureHandle;
+    // Stage F49: the rest of the DRED capture. `DredBreadcrumbContextEnabled` says
+    // whether `ID3D12DeviceRemovedExtendedDataSettings1` answered and
+    // `BLACKWALL_DRED=1` armed the per-command context capture, `DredDeviceState`
+    // is `D3D12_DRED_DEVICE_STATE` (0 when the runtime carried no second
+    // interface), and the two allocation counts are the page fault's live and
+    // recently freed allocation nodes.
+    uint32_t DredBreadcrumbContextEnabled;
+    uint32_t DredDeviceState;
+    uint32_t DredPageFaultLiveAllocations;
+    uint32_t DredPageFaultFreedAllocations;
+    // How many pixel shaders the learned-fallback table holds and how many removals
+    // this run turned into an entry. A run whose table is empty and whose counter
+    // is zero learned nothing, which is the honest state of a run with no removal.
+    uint32_t LearnedPixelShaderEntries;
+    uint32_t LearnedPixelShadersRecorded;
 } D3D12XBOX_TDR_DIAGNOSTICS;
 
 // What a device's diagnostics hold right now, captured again on this call: the
@@ -817,10 +832,13 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetCommandBreadcrumbs(
     uint32_t capacity,
     uint32_t* out_count);
 
-// The same diagnostics as one readable block, for a log or a crash report. The
-// text is always terminated when `buffer_size` is not zero; the return value is
-// the length the whole block needs, so a caller can size its buffer with one
-// call and read it with the next.
+// The same diagnostics as one readable block, for a log or a crash report: the
+// removal state, what DRED reported, the software breadcrumb ring, and, when the
+// deep capture ran, the full DRED forensics (the command each list recorded, the
+// command the GPU stopped on, and the page fault's allocations). The text is
+// always terminated when `buffer_size` is not zero; the return value is the length
+// the whole block needs, so a caller can size its buffer with one call and read it
+// with the next.
 BLACKWALL_D3D12_API int32_t D3D12XboxFormatTdrDiagnostics(
     uint64_t device_handle,
     char* out_text,

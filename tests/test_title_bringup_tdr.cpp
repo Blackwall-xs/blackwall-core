@@ -35,6 +35,18 @@
 // Part E brings up a shadowed buffer through the guest COM path: the buffer is
 // created on a heap the CPU cannot map, mapped through its CPU copy, written,
 // and its dirty pages are taken, which is what a submission copies to the device.
+//
+// Part F (stage F49) covers the DRED forensics value and its report: the op and
+// allocation names, the node the GPU stopped in, the page fault's allocations, and
+// the section the TDR block carries when a capture holds one.
+//
+// Part G covers the learned pixel-shader fallback: the table's file format, its
+// cap, a corrupt file being treated as absent, the reason a removal is blamed on,
+// and the lift options a named pixel shader earns (and a compute program does not).
+//
+// Part H covers the AMD adapter classifier: the Navi device-ID windows of RDNA 1 to
+// 4, an AMD ID no window names, another vendor, and the driver-age warning the
+// probe prints for an RDNA 3 or 4 board whose driver answers no D3D12_OPTIONS22.
 
 #include "sx_check.h"
 
@@ -42,11 +54,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/amd_gpu_classifier.h"
+#include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/dred_forensics.h"
+#include "blackwall/gpu/shader_fallback_learn.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
@@ -784,9 +802,347 @@ int TestShadowedBufferBringUp() {
 
 #endif  // defined(_WIN32)
 
+// ---------------------------------------------------------------------------
+// Part F (stage F49): the DRED forensics value and the report it renders
+// ---------------------------------------------------------------------------
+
+int TestDredForensics() {
+    using blackwall::gpu::DredAllocation;
+    using blackwall::gpu::DredBreadcrumbNode;
+    using blackwall::gpu::DredForensics;
+
+    // `BLACKWALL_DRED` arms the deep capture, and only the value 1 does.
+    SX_CHECK(!blackwall::gpu::DredEnabledFromEnvironment(nullptr));
+    SX_CHECK(!blackwall::gpu::DredEnabledFromEnvironment(""));
+    SX_CHECK(!blackwall::gpu::DredEnabledFromEnvironment("0"));
+    SX_CHECK(!blackwall::gpu::DredEnabledFromEnvironment("true"));
+    SX_CHECK(blackwall::gpu::DredEnabledFromEnvironment("1"));
+
+    // The names the report prints, and the honest answer for an op this build does
+    // not know: null, so the number is printed instead of a guess.
+    SX_CHECK_EQ(std::string(blackwall::gpu::DredBreadcrumbOpName(3)),
+                std::string("draw-instanced"));
+    SX_CHECK_EQ(std::string(blackwall::gpu::DredBreadcrumbOpName(45)),
+                std::string("barrier"));
+    SX_CHECK(blackwall::gpu::DredBreadcrumbOpName(51) == nullptr);
+    SX_CHECK_EQ(std::string(blackwall::gpu::DredAllocationTypeName(34)),
+                std::string("resource"));
+    SX_CHECK(blackwall::gpu::DredAllocationTypeName(26) == nullptr);
+    SX_CHECK_EQ(std::string(blackwall::gpu::DredDeviceStateName(3)), std::string("hung"));
+    SX_CHECK_EQ(std::string(blackwall::gpu::DredDeviceStateName(7)),
+                std::string("page-fault"));
+
+    // An empty capture holds nothing and says so.
+    const DredForensics none;
+    SX_CHECK(none.Empty());
+    SX_CHECK(none.StalledNode() == nullptr);
+    SX_CHECK_EQ(none.LastCompletedCommand(), -1);
+    const std::string empty_text = blackwall::gpu::FormatDredForensics(none);
+    SX_CHECK(empty_text.find("DRED forensics") != std::string::npos);
+    SX_CHECK(empty_text.find("nothing was captured") != std::string::npos);
+    SX_CHECK(empty_text.find("node 0") == std::string::npos);
+
+    // A capture shaped like the one a hung frame produces: a command list that got
+    // as far as its third command, with the context of the command it stopped at,
+    // a page fault address and the allocations the fault named.
+    DredForensics forensics;
+    forensics.settings = true;
+    forensics.settings1 = true;
+    forensics.breadcrumb_context = true;
+    forensics.page_fault_allocations = true;
+    forensics.device_state = 3;  // D3D12_DRED_DEVICE_STATE_HUNG
+    forensics.page_fault_va = 0x000000001234ABCDull;
+    DredBreadcrumbNode node;
+    node.command_list_name = "shadowed frame";
+    node.command_queue_name = "direct";
+    // begin-command-list, set-pipeline-state1, draw-instanced, barrier, draw-instanced.
+    node.command_history = {46u, 39u, 3u, 45u, 3u};
+    node.last_completed = 2;
+    node.contexts = {"", "pso 0x23000001", "draw 36 vertices", "", ""};
+    forensics.breadcrumbs.push_back(node);
+    DredAllocation live;
+    live.object_name = "frame target";
+    live.allocation_type = 34u;
+    forensics.existing_allocations.push_back(live);
+    DredAllocation freed;
+    freed.object_name = "transient upload";
+    freed.allocation_type = 25u;
+    forensics.recently_freed_allocations.push_back(freed);
+
+    SX_CHECK(!forensics.Empty());
+    SX_CHECK_EQ(forensics.LastCompletedCommand(), 2);
+    SX_CHECK(forensics.StalledNode() == &forensics.breadcrumbs[0]);
+
+    const std::string text = blackwall::gpu::FormatDredForensics(forensics);
+    SX_CHECK(text.find("device state: hung") != std::string::npos);
+    SX_CHECK(text.find("breadcrumb context on") != std::string::npos);
+    SX_CHECK(text.find("node 0 list \"shadowed frame\" queue \"direct\"") != std::string::npos);
+    SX_CHECK(text.find("last completed 2") != std::string::npos);
+    SX_CHECK(text.find("[2] draw-instanced  <- last completed  (draw 36 vertices)") !=
+             std::string::npos);
+    SX_CHECK(text.find("[4] draw-instanced") != std::string::npos);
+    SX_CHECK(text.find("virtual address 0x000000001234ABCD") != std::string::npos);
+    SX_CHECK(text.find("live allocations (1)") != std::string::npos);
+    SX_CHECK(text.find("\"frame target\" resource") != std::string::npos);
+    SX_CHECK(text.find("recently freed allocations (1)") != std::string::npos);
+    SX_CHECK(text.find("\"transient upload\" heap") != std::string::npos);
+
+    // A node that completed every command it recorded is not a stall, and an op
+    // this build does not name is printed as its number.
+    DredForensics finished;
+    DredBreadcrumbNode complete;
+    complete.command_history = {46u, 3u};
+    complete.last_completed = 2;
+    finished.breadcrumbs.push_back(complete);
+    SX_CHECK(finished.StalledNode() == nullptr);
+    SX_CHECK_EQ(finished.LastCompletedCommand(), 2);
+    DredForensics unknown_op;
+    DredBreadcrumbNode odd;
+    odd.command_history = {51u};
+    unknown_op.breadcrumbs.push_back(odd);
+    SX_CHECK(blackwall::gpu::FormatDredForensics(unknown_op).find("unknown (51)") !=
+             std::string::npos);
+
+    // The TDR block carries the DRED section when the capture holds something, and
+    // is exactly the block it was before this stage when there is no capture.
+    D3D12XBOX_TDR_DIAGNOSTICS diagnostics{};
+    diagnostics.DeviceRemoved = 1;
+    diagnostics.DeviceRemovedReason = static_cast<int32_t>(0x887A0006u);
+    diagnostics.DredPageFaultAddress = forensics.page_fault_va;
+    const std::string full =
+        blackwall::runtime::FormatTdrSnapshot(diagnostics, nullptr, 0, &forensics);
+    SX_CHECK(full.find("DXGI_ERROR_DEVICE_HUNG") != std::string::npos);
+    SX_CHECK(full.find("DRED forensics") != std::string::npos);
+    const std::string plain =
+        blackwall::runtime::FormatTdrSnapshot(diagnostics, nullptr, 0, nullptr);
+    SX_CHECK(plain.find("DRED forensics") == std::string::npos);
+
+    std::cout << "[test_title_bringup_tdr] F49 DRED forensics: "
+              << forensics.breadcrumbs.size() << " node(s), last completed "
+              << forensics.LastCompletedCommand() << " of "
+              << forensics.breadcrumbs[0].command_history.size()
+              << " command(s), page fault 0x" << std::hex << forensics.page_fault_va << std::dec
+              << ", " << forensics.existing_allocations.size() << " live and "
+              << forensics.recently_freed_allocations.size() << " freed allocation(s)\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Part G (stage F49): the learned pixel-shader fallback
+// ---------------------------------------------------------------------------
+
+int TestLearnedShaderFallback() {
+    using blackwall::gpu::ApplyLearnedQuadFallback;
+    using blackwall::gpu::LearnedShaderFallback;
+    using blackwall::gpu::ShaderStallReason;
+    constexpr auto kInline = blackwall::rdna2::LiftOptions::QuadHelperLanes::kInline;
+    constexpr auto kImmediateExit =
+        blackwall::rdna2::LiftOptions::QuadHelperLanes::kImmediateExit;
+
+    // The reason a removal is blamed on, over the evidence the capture holds: a page
+    // fault first, then a stall in a barrier, then the host's own hang reason.
+    SX_CHECK(blackwall::gpu::StallReasonOfRemoval(static_cast<int32_t>(0x887A0006u), 0, 3u, true) ==
+             ShaderStallReason::kDeviceHung);
+    SX_CHECK(blackwall::gpu::StallReasonOfRemoval(0, 0x1000ull, 3u, true) ==
+             ShaderStallReason::kPageFault);
+    SX_CHECK(blackwall::gpu::StallReasonOfRemoval(static_cast<int32_t>(0x887A0005u), 0, 45u,
+                                                  true) == ShaderStallReason::kBarrierStall);
+    SX_CHECK(blackwall::gpu::StallReasonOfRemoval(static_cast<int32_t>(0x887A0005u), 0, 0u,
+                                                  false) == ShaderStallReason::kDeviceRemoved);
+    SX_CHECK(blackwall::gpu::StallReasonOfRemoval(0, 0, 0u, false) == ShaderStallReason::kUnknown);
+    SX_CHECK_EQ(std::string(blackwall::gpu::ShaderStallReasonName(ShaderStallReason::kPageFault)),
+                std::string("page-fault"));
+
+    const std::filesystem::path directory =
+        std::filesystem::current_path() / "test_f49_learned_fallback";
+    std::filesystem::remove_all(directory);
+    const std::string path = (directory / "learned_fallback.bin").string();
+    const uint64_t shader = 0xABCDEF0123456789ull;
+
+    LearnedShaderFallback learned;
+    SX_CHECK_EQ(learned.Count(), 0u);
+    // A hash of 0 is what a caller that never computed one passes, so it is refused
+    // rather than recorded as an entry that would name every shader or none.
+    SX_CHECK(!learned.Record(0, ShaderStallReason::kDeviceHung));
+    SX_CHECK(learned.Record(shader, ShaderStallReason::kPageFault));
+    SX_CHECK(learned.Contains(shader));
+    SX_CHECK(learned.ReasonOf(shader) == ShaderStallReason::kPageFault);
+    SX_CHECK(!learned.Contains(0x1111ull));
+    SX_CHECK(learned.ReasonOf(0x1111ull) == ShaderStallReason::kUnknown);
+
+    // The file round trip, including the directory it creates on the way.
+    SX_CHECK(learned.Save(path));
+    SX_CHECK(std::filesystem::exists(path));
+    LearnedShaderFallback loaded;
+    SX_CHECK(loaded.Load(path));
+    SX_CHECK_EQ(loaded.Count(), 1u);
+    SX_CHECK_EQ(loaded.Entries()[0].shader_hash, shader);
+    SX_CHECK(loaded.Entries()[0].reason == ShaderStallReason::kPageFault);
+    SX_CHECK_EQ(loaded.Entries()[0].removals, 1u);
+    // A second removal of the same shader counts one more and keeps one entry.
+    SX_CHECK(loaded.Record(shader, ShaderStallReason::kDeviceHung));
+    SX_CHECK_EQ(loaded.Count(), 1u);
+    SX_CHECK_EQ(loaded.Entries()[0].removals, 2u);
+    SX_CHECK(loaded.Entries()[0].reason == ShaderStallReason::kDeviceHung);
+
+    // A file that does not validate is treated as absent, never as evidence.
+    {
+        std::ofstream broken(path, std::ios::binary | std::ios::trunc);
+        broken << "not a learned table";
+    }
+    LearnedShaderFallback refused;
+    SX_CHECK(!refused.Load(path));
+    SX_CHECK_EQ(refused.Count(), 0u);
+    SX_CHECK(!refused.Load((directory / "missing.bin").string()));
+    SX_CHECK_EQ(refused.Count(), 0u);
+    // A file whose header is right but whose length does not match its count is
+    // refused too, which is the shape a torn write would leave.
+    {
+        std::ofstream torn(path, std::ios::binary | std::ios::trunc);
+        torn.write("BWLF", 4);
+        const uint8_t header[8] = {1, 0, 0, 0, 2, 0, 0, 0};
+        torn.write(reinterpret_cast<const char*>(header), sizeof(header));
+    }
+    SX_CHECK(!refused.Load(path));
+    SX_CHECK_EQ(refused.Count(), 0u);
+
+    // The cap: the table stops at its own size and the newest evidence replaces the
+    // entry named fewest times rather than growing the file.
+    LearnedShaderFallback full;
+    for (uint32_t i = 1; i <= LearnedShaderFallback::kMaxEntries; ++i) {
+        SX_CHECK(full.Record(0x1000ull + i, ShaderStallReason::kDeviceHung));
+    }
+    SX_CHECK_EQ(full.Count(), LearnedShaderFallback::kMaxEntries);
+    SX_CHECK(full.Record(0x9999ull, ShaderStallReason::kPageFault));
+    SX_CHECK_EQ(full.Count(), LearnedShaderFallback::kMaxEntries);
+    SX_CHECK(full.Contains(0x9999ull));
+
+    // The lift policy: a named pixel shader takes the quad-helper fallback, a compute
+    // program the table also names keeps the lowering it had, and a hash the table
+    // does not name (or no table at all) changes nothing.
+    const blackwall::rdna2::LiftOptions plain_options{};
+    const blackwall::rdna2::LiftOptions pixel =
+        ApplyLearnedQuadFallback(&loaded, shader, blackwall::rdna2::HwStage::Ps, plain_options);
+    SX_CHECK(pixel.quad_helper_lanes == kImmediateExit);
+    const blackwall::rdna2::LiftOptions compute =
+        ApplyLearnedQuadFallback(&loaded, shader, blackwall::rdna2::HwStage::Cs, plain_options);
+    SX_CHECK(compute.quad_helper_lanes == kInline);
+    const blackwall::rdna2::LiftOptions other =
+        ApplyLearnedQuadFallback(&loaded, 0x1111ull, blackwall::rdna2::HwStage::Ps, plain_options);
+    SX_CHECK(other.quad_helper_lanes == kInline);
+    const blackwall::rdna2::LiftOptions no_table = ApplyLearnedQuadFallback(
+        nullptr, shader, blackwall::rdna2::HwStage::Ps, plain_options);
+    SX_CHECK(no_table.quad_helper_lanes == kInline);
+
+    // Every option the policy did not name is the caller's own.
+    blackwall::rdna2::LiftOptions custom{};
+    custom.optimize = true;
+    custom.pixel_binding_handles = true;
+    const blackwall::rdna2::LiftOptions kept =
+        ApplyLearnedQuadFallback(&loaded, shader, blackwall::rdna2::HwStage::Ps, custom);
+    SX_CHECK(kept.optimize);
+    SX_CHECK(kept.pixel_binding_handles);
+
+    std::cout << "[test_title_bringup_tdr] F49 learned fallback: " << loaded.Count()
+              << " entry (" << loaded.Entries()[0].removals << " removal(s), "
+              << blackwall::gpu::ShaderStallReasonName(loaded.Entries()[0].reason)
+              << "), a corrupt file refused and a pixel program lifted with kImmediateExit\n";
+    std::filesystem::remove_all(directory);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Part H (stage F49): the AMD RDNA 1-4 PCI-ID classifier
+// ---------------------------------------------------------------------------
+
+int TestAmdAdapterClassification() {
+    using blackwall::gpu::AmdGpuGeneration;
+    using blackwall::gpu::AmdAdapterIdentity;
+
+    const auto of = [](uint32_t vendor, uint32_t device) {
+        return blackwall::gpu::ClassifyAmdAdapter(vendor, device);
+    };
+    const auto family = [](const AmdAdapterIdentity& identity) {
+        return std::string(identity.family);
+    };
+
+    // RDNA 1: Navi 10, Navi 14 and Navi 12.
+    SX_CHECK(of(0x1002u, 0x731Fu).generation == AmdGpuGeneration::kRdna1);
+    SX_CHECK_EQ(family(of(0x1002u, 0x731Fu)), std::string("Navi 10"));
+    SX_CHECK(of(0x1002u, 0x7340u).generation == AmdGpuGeneration::kRdna1);
+    SX_CHECK_EQ(family(of(0x1002u, 0x7340u)), std::string("Navi 14"));
+    SX_CHECK_EQ(family(of(0x1002u, 0x7360u)), std::string("Navi 12"));
+    // RDNA 2, the console's own generation: Navi 21, 22 and 23.
+    SX_CHECK(of(0x1002u, 0x73BFu).generation == AmdGpuGeneration::kRdna2);
+    SX_CHECK_EQ(family(of(0x1002u, 0x73BFu)), std::string("Navi 21"));
+    SX_CHECK_EQ(family(of(0x1002u, 0x73DFu)), std::string("Navi 22"));
+    SX_CHECK_EQ(family(of(0x1002u, 0x73FFu)), std::string("Navi 23"));
+    // RDNA 3: Navi 31, 32 and 33. The one Navi 33 id outside its own window is the
+    // one the classifier has to place before the Navi 23 window ends.
+    SX_CHECK(of(0x1002u, 0x744Cu).generation == AmdGpuGeneration::kRdna3);
+    SX_CHECK_EQ(family(of(0x1002u, 0x744Cu)), std::string("Navi 31"));
+    SX_CHECK_EQ(family(of(0x1002u, 0x747Eu)), std::string("Navi 32"));
+    SX_CHECK_EQ(family(of(0x1002u, 0x7480u)), std::string("Navi 33"));
+    SX_CHECK(of(0x1002u, 0x73F0u).generation == AmdGpuGeneration::kRdna3);
+    SX_CHECK_EQ(family(of(0x1002u, 0x73F0u)), std::string("Navi 33"));
+    // RDNA 4: Navi 48 and Navi 44.
+    SX_CHECK(of(0x1002u, 0x7550u).generation == AmdGpuGeneration::kRdna4);
+    SX_CHECK_EQ(family(of(0x1002u, 0x7550u)), std::string("Navi 48"));
+    SX_CHECK(of(0x1002u, 0x7590u).generation == AmdGpuGeneration::kRdna4);
+    SX_CHECK_EQ(family(of(0x1002u, 0x7590u)), std::string("Navi 44"));
+    // An AMD id no window names is unknown with no family, and another vendor is not
+    // AMD at all: neither is guessed at.
+    SX_CHECK(of(0x1002u, 0x1234u).generation == AmdGpuGeneration::kUnknown);
+    SX_CHECK(family(of(0x1002u, 0x1234u)).empty());
+    SX_CHECK(of(0x10DEu, 0x2684u).generation == AmdGpuGeneration::kNotAmd);
+    SX_CHECK(of(0x8086u, 0x56A0u).generation == AmdGpuGeneration::kNotAmd);
+    SX_CHECK_EQ(std::string(blackwall::gpu::AmdGpuGenerationName(AmdGpuGeneration::kRdna2)),
+                std::string("RDNA 2"));
+
+    // The driver-age warning: only RDNA 3 and 4 are held to D3D12_OPTIONS22, and only
+    // a driver that does not answer it earns the warning.
+    const AmdAdapterIdentity rdna3 = of(0x1002u, 0x744Cu);
+    SX_CHECK(blackwall::gpu::AmdDriverAgeWarning(rdna3, true).empty());
+    const std::string warning = blackwall::gpu::AmdDriverAgeWarning(rdna3, false);
+    SX_CHECK(warning.find("RDNA 3") != std::string::npos);
+    SX_CHECK(warning.find("Navi 31") != std::string::npos);
+    SX_CHECK(warning.find("0x1002:0x744C") != std::string::npos);
+    SX_CHECK(warning.find("D3D12_OPTIONS22") != std::string::npos);
+    SX_CHECK(blackwall::gpu::AmdDriverAgeWarning(of(0x1002u, 0x73BFu), false).empty());
+    SX_CHECK(blackwall::gpu::AmdDriverAgeWarning(of(0x1002u, 0x731Fu), false).empty());
+    SX_CHECK(blackwall::gpu::AmdDriverAgeWarning(of(0x10DEu, 0x2684u), false).empty());
+
+    // The probe's own report path: a probed device on an RDNA 3 board whose runtime
+    // answers no D3D12_OPTIONS22 carries the warning and names the generation.
+    blackwall::D3D12CoreCapabilities caps;
+    caps.device_queried = true;
+    caps.adapter_vendor_id = 0x1002u;
+    caps.adapter_device_id = 0x744Cu;
+    caps.adapter_name = "AMD Radeon RX 7900 XTX";
+    caps.amd_identity = rdna3;
+    caps.create_byte_offset_views_supported = false;
+    caps.byte_offset_views_probed = false;
+    SX_CHECK(!blackwall::D3D12DriverAgeWarning(caps).empty());
+    const std::string report = blackwall::FormatD3D12CoreReport(caps);
+    SX_CHECK(report.find("RDNA 3 (Navi 31") != std::string::npos);
+    SX_CHECK(report.find("Warning: AMD RDNA 3 adapter") != std::string::npos);
+    // A device that was never probed is not warned about.
+    SX_CHECK(blackwall::D3D12DriverAgeWarning(blackwall::D3D12CoreCapabilities{}).empty());
+
+    std::cout << "[test_title_bringup_tdr] F49 AMD classifier: "
+              << blackwall::gpu::FormatAmdAdapterLine(rdna3) << "; the driver-age warning is "
+              << warning.size() << " bytes\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
+    // Stage F49: the three rule sets are values and decisions, so they are checked
+    // on every host, before any device is made.
+    if (TestDredForensics() != 0) return 1;
+    if (TestLearnedShaderFallback() != 0) return 1;
+    if (TestAmdAdapterClassification() != 0) return 1;
 #if defined(_WIN32)
     if (TestValidatedStageReachesTheGpu() != 0) return 1;
     if (TestSyntheticFrameBringUp() != 0) return 1;

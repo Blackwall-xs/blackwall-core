@@ -82,8 +82,10 @@ add_library(blackwall_core STATIC
     src/kernel/xmem_existing_heaps.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
+    src/gpu/amd_gpu_classifier.cpp
     src/gpu/d3d12_backend.cpp
     src/gpu/d3d12_core_probe.cpp
+    src/gpu/dred_forensics.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
@@ -102,6 +104,7 @@ add_library(blackwall_core STATIC
     src/gpu/dxil_bitcode.cpp
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
+    src/gpu/shader_fallback_learn.cpp
     src/gpu/shader_ir.cpp
     src/gpu/shader_heap.cpp
     src/gpu/descriptor_mirror.cpp
