@@ -582,6 +582,19 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     midw_checks = (
         CapabilityCheck("FSR 2/3 temporal history & EASU+RCAS", "src/shims/ffx_upscaler_shim.cpp", r"\bCreateGpuBuffer\b"),
         CapabilityCheck("real Bink 2 bitstream decode (#152)", "src/shims/bink2_scarlett_shim.cpp", r"\bDecodeRetailKb2Frame\b|\bBink2RetailBitstream\b"),
+        # #172: the macroblock video path (motion compensation, quantization and
+        # the inverse transform), the planar picture written straight into the
+        # title's planes, and the lapped-transform audio tracks. Each probe names
+        # the function that does the work, so a stage that regressed to a stub
+        # drops the capability instead of keeping the figure.
+        CapabilityCheck("intra/inter macroblocks with motion compensation (#172)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bReconstructMacroblockPlane\b"),
+        CapabilityCheck("planar YUV/alpha output into guest frame buffers (#172)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bWriteFramePlanes\b[\s\S]{0,2000}\bBINKPLANE_A\b"),
+        CapabilityCheck("Bink 2 audio track transform decode to PCM (#172)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bDecodeAudioPacket\b"),
+        CapabilityCheck("Bink 2 audio PCM handed to the caller (#172)",
+                        "include/blackwall/middleware/bink2_abi.h", r"\bBinkReadAudioFrames\b"),
         CapabilityCheck("ffx_upscaler_shim DX12 ID3D12Resource* ABI (#152)", "include/blackwall/middleware/ffx_abi.h", r"\bID3D12Resource\b"),
     )
     midw_impl, midw_target, _, _ = evaluate_capabilities(midw_checks)
@@ -768,9 +781,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=midw_target,
             notes=(
                 f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; FSR 2/3 temporal history, Bink 2 "
-                "bitstream frames whose skip packets keep the previous picture instead of failing the stream, and "
-                "an ffx_upscaler_shim dispatch with the DX12 ID3D12Resource*/ID3D12GraphicsCommandList* shape "
-                "beside the CPU RGBA path (#152)"
+                "bitstream frames whose skip packets keep the previous picture instead of failing the stream, "
+                "intra/inter macroblocks with half-pel motion compensation and dequantized DCT residuals "
+                "written as planar YUV/alpha straight into the title's frame buffers, the lapped-transform "
+                "audio tracks decoded to PCM (#172), and an ffx_upscaler_shim dispatch with the DX12 "
+                "ID3D12Resource*/ID3D12GraphicsCommandList* shape beside the CPU RGBA path (#152)"
             ),
         ),
         Subsystem(
