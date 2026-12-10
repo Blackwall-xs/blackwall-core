@@ -738,6 +738,12 @@ struct XMemRegisteredRange {
     uint64_t pages = 0;  // 64 KiB frames the range covers, rounded up
     uint32_t kind = kXMemPageRegistryKindHostPages;
     bool gpu_visible = false;
+    // F47: the physical frame behind each of the range's pages, when the
+    // registrant knows them. Empty is a range registered by address alone, which
+    // is what the heaps are; a title's physical pages are registered with their
+    // frames, and those are what the alias pool packs by.
+    uint64_t frame_bytes = kXMemPageBytes;
+    std::vector<XMemPfn> frames;
 };
 
 struct XMemPageRegistrySnapshot {
@@ -758,8 +764,25 @@ public:
     // record it had, so a heap that is made and dropped and made again at the
     // same host address is one entry and not two.
     Status Register(uint64_t base, uint64_t size, uint32_t kind, bool gpu_visible);
+
+    // Registers the same range together with the physical frame behind each of
+    // its pages, one frame per `frame_bytes`. This is the page table the alias
+    // pool reads: two virtual pages alias when the frames behind them are the
+    // same frame. A frame list that does not describe exactly the pages the
+    // range covers is refused, so a partly known range is not packed at all.
+    Status RegisterPages(uint64_t base,
+                         uint64_t size,
+                         const std::vector<XMemPfn>& frames,
+                         uint64_t frame_bytes,
+                         uint32_t kind,
+                         bool gpu_visible);
+
     Status Unregister(uint64_t base);
     void Clear();
+
+    // The physical frame behind the page that holds `va`, or
+    // `kXMemInvalidPfn` when the registry holds no frame for it.
+    XMemPfn PageFrame(uint64_t va) const;
 
     size_t Count() const;
     XMemPageRegistrySnapshot Snapshot() const;
@@ -768,6 +791,85 @@ private:
     mutable std::mutex mutex_;
     std::map<uint64_t, XMemRegisteredRange> ranges_;
 };
+
+// ---------------------------------------------------------------------------
+// The physical-page alias pool (stage F47)
+// ---------------------------------------------------------------------------
+//
+// The console lets two placements in one heap share bytes: a transient
+// resource is placed at an offset another has finished with, and the second one
+// costs no memory. The rule that decides whether that is legal is the page
+// table's, not the heap's: the two placements may overlap only where their
+// virtual pages resolve to the same physical frames. Sharing any other byte
+// would hand one resource the other's memory.
+//
+// `PlanAliasPoolPacking` walks the resources the caller wants placed, reads the
+// frame behind every page from the registry, and first-fits each resource into a
+// heap at an aligned offset where every page it covers is either free in that
+// heap or backed by the very frame the resource's page names. The plan says
+// which heap and offset each resource takes and how many of its bytes it shares,
+// so the host heap the caller makes is one heap and not one per resource.
+
+// One resource the pool has to place.
+struct XMemAliasPoolResource {
+    uint64_t id = 0;         // the caller's handle, echoed back in the plan
+    uint64_t base = 0;       // the guest virtual address of its first byte
+    uint64_t size = 0;
+    uint64_t alignment = kXMemPageBytes;  // the heap placement alignment
+};
+
+struct XMemAliasPoolOptions {
+    // The bytes one shared host heap holds.
+    uint64_t heap_bytes = 16ull * 1024ull * 1024ull;
+    // The page the frame table is read in. It has to be the frame size the
+    // ranges were registered with.
+    uint64_t page_bytes = kXMemPageBytes;
+    // The most heaps the plan may open; zero is as many as packing needs.
+    uint32_t max_heaps = 0;
+};
+
+// Where one resource ended up, and what its placement saved.
+struct XMemAliasPoolPlacement {
+    uint64_t id = 0;
+    uint32_t heap = 0;
+    uint64_t heap_offset = 0;
+    uint64_t size = 0;
+    // The bytes this placement shares with the placements already in its heap.
+    uint64_t aliased_bytes = 0;
+};
+
+struct XMemAliasPoolPlan {
+    uint32_t heaps = 0;
+    std::vector<XMemAliasPoolPlacement> placements;
+    // The resource bytes placed, the bytes of those shared with an earlier
+    // placement, and the bytes of the heaps the plan occupies.
+    uint64_t bytes_placed = 0;
+    uint64_t bytes_aliased = 0;
+    uint64_t heap_bytes_used = 0;
+    // Resources that fit in no heap the plan may open, which are left out of
+    // `placements` rather than placed where their pages do not alias.
+    uint32_t refused = 0;
+};
+
+// Packs `resources` into shared heaps, first fit, in the order given.
+//
+//  - a resource of no bytes, a zero heap or a zero page is refused and counted;
+//  - an alignment that is not a power of two is refused and counted;
+//  - a resource whose own pages the registry does not fully back is placed in a
+//    heap of its own: it cannot be shown to alias anything, so it shares nothing;
+//  - a page may be shared only when the frame the resource names and the frame
+//    the heap already holds are the same nonzero frame;
+//  - a heap offset is aligned to the resource's alignment, and a resource that
+//    runs past the heap's end is tried in the next heap;
+//  - past `max_heaps` heaps the resources that remain are refused, and no heap
+//    is opened beyond the bound.
+//
+// The function makes no host call. Creating the heaps the plan names, and placing
+// the resources at the offsets it gives, is the caller's work.
+Status PlanAliasPoolPacking(const XMemPageRegistry& registry,
+                            const std::vector<XMemAliasPoolResource>& resources,
+                            const XMemAliasPoolOptions& options,
+                            XMemAliasPoolPlan& out);
 
 // The registry the two shims and the runner share. One instance per process.
 XMemPageRegistry& SharedXMemPageRegistry();

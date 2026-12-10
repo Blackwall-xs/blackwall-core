@@ -334,38 +334,40 @@ int main() {
         SX_CHECK((denormal.mantissa & 0x7C00u) == 0x3C00u);
     }
 
-    // 4. `v_msad_u8`: the four byte distances, counted only where the mask's
-    //    byte is not zero.
+    // 4. `v_msad_u8`: the four byte distances, counted only where the second
+    //    source's byte is not zero, added to the third source (`MsadU8`).
     {
         const uint32_t a = 0x04030201u;
         const uint32_t b = 0x01020304u;
         // Every byte counted: 3 + 1 + 1 + 3.
-        SX_CHECK(MsadU8(a, b, 0xFFFFFFFFu) == 8u);
-        // Only the first byte counted.
-        SX_CHECK(MsadU8(a, b, 0x000000FFu) == 3u);
-        // Only the last byte counted.
-        SX_CHECK(MsadU8(a, b, 0xFF000000u) == 3u);
-        // An empty mask counts nothing.
-        SX_CHECK(MsadU8(a, b, 0u) == 0u);
+        SX_CHECK(MsadU8(a, b, 0u) == 8u);
+        // Only the first byte is named: |1 - 4| = 3.
+        SX_CHECK(MsadU8(a, 0x00000004u, 0u) == 3u);
+        // Only the last byte is named: |4 - 1| = 3.
+        SX_CHECK(MsadU8(a, 0x01000000u, 0u) == 3u);
+        // An all-zero query counts nothing, and the accumulator is added.
+        SX_CHECK(MsadU8(a, 0u, 0u) == 0u);
+        SX_CHECK(MsadU8(a, 0x00000004u, 0x100u) == 0x103u);
         // The negative control: the same operands with a distance that is not
         // absolute would answer a different number.
-        SX_CHECK(MsadU8(a, b, 0x000000FFu) != 0xFFFFFFFFu);
+        SX_CHECK(MsadU8(a, 0x00000004u, 0u) != 0xFFFFFFFFu);
     }
 
-    // 5. `v_qsad_pk_u16_u8`: two 16-bit sums over four distances each, added to
-    //    the 64-bit accumulator.
+    // 5. `v_qsad_pk_u16_u8`: four sliding windows of the eight-byte first source,
+    //    each summed into its own 16-bit field of the 64-bit accumulator.
     {
-        // The first source is eight bytes and the second four, so both quads
-        // are compared against the same 0x01020304.
+        // Window k is the first source's bytes k..k+3, compared against the
+        // second source's four bytes 0x01020304.
         const uint64_t a = 0x0403020108070605ull;
         const uint32_t b = 0x01020304u;
-        // Low half 1 + 3 + 5 + 7 = 16, high half 3 + 1 + 1 + 3 = 8.
-        SX_CHECK(QsadPkU16U8(a, b, 0ull) == 0x00080010ull);
-        SX_CHECK(QsadPkU16U8(a, b, 0x00010002ull) == 0x00090012ull);
+        // Windows start at bytes 0, 1, 2 and 3: sums 16, 12, 10 and 8.
+        SX_CHECK(QsadPkU16U8(a, b, 0ull) == 0x0008000A000C0010ull);
+        // The accumulator's own fields are added field by field.
+        SX_CHECK(QsadPkU16U8(a, b, 0x00010002ull) == 0x0008000A000D0012ull);
         SX_CHECK(QsadPkU16U8(0ull, 0u, 0x123456789ABCDEFull) == 0x123456789ABCDEFull);
-        // The negative control: the two halves are packed in the order the form
+        // The negative control: the fields are packed in the order the form
         // names, not the other way round.
-        SX_CHECK(QsadPkU16U8(a, b, 0ull) != 0x00100008ull);
+        SX_CHECK(QsadPkU16U8(a, b, 0ull) != 0x0010000C000A0008ull);
     }
 
     // 6. `v_lerp_u8`: `(s0.u8 * s1.u8 + (s2.u8 << 8) + 0x80) >> 8`.
@@ -788,13 +790,12 @@ int main() {
 
     // 11. The unsupported-opcode report: a form no branch lowers is named, and
     //     the strict policy refuses the program with its name in the message.
-    //     `s_swappc_b64` is one of the forms this lifter still has no DXIL
-    //     lowering for - the console's computed-address call, which the block
-    //     graph does not follow - so it is the honest example.
+    //     `s_andn1_wrexec_b32` is one of the forms this lifter still has no DXIL
+    //     lowering for, so it is the honest example.
     {
         std::vector<uint8_t> quadmask;
-        PushSop1(quadmask, 0x021u, 0u, 0u);
-        SX_CHECK(DecodedName(quadmask) == "s_swappc_b64");
+        PushSop1(quadmask, 0x046u, 9u, 0u);
+        SX_CHECK(DecodedName(quadmask) == "s_andn1_wrexec_b32");
         PushScalarSink(quadmask, 9u, 20u);
 
         const NativeProgram prog = MakeCompute(quadmask);
@@ -806,7 +807,7 @@ int main() {
         SX_CHECK(!report.unsupported_opcodes.empty());
         bool named = false;
         for (const auto& op : report.unsupported_opcodes) {
-            if (op == "s_swappc_b64") named = true;
+            if (op == "s_andn1_wrexec_b32") named = true;
         }
         SX_CHECK(named);
         // A program that lowers whole reports nothing.
@@ -829,7 +830,7 @@ int main() {
             blackwall::rdna2::LiftRdna2ToDxil(prog, rejected_dxbc, strict);
         SX_CHECK(!refused.ok());
         SX_CHECK(refused.code == StatusCode::UnsupportedFormat);
-        SX_CHECK(refused.message.find("s_swappc_b64") != std::string::npos);
+        SX_CHECK(refused.message.find("s_andn1_wrexec_b32") != std::string::npos);
         // The strict policy leaves a properly lowered program alone.
         std::vector<uint8_t> strict_ok_dxbc;
         SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(clean_prog, strict_ok_dxbc, strict).ok());

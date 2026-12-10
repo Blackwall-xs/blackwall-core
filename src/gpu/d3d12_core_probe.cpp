@@ -12,6 +12,7 @@
 #  endif
 #  include <windows.h>
 #  include <d3d12.h>
+#  include <dxgi1_6.h>
 #endif
 
 namespace blackwall {
@@ -103,6 +104,47 @@ bool ProbeCreateByteOffsetViews(ID3D12Device* device, bool& supported) {
     }
     supported = false;
     return false;
+}
+
+// Stage F49: which adapter the device was made on. The device's own LUID is the
+// only thing that maps a device to an adapter, so the LUID is asked for and the
+// factory enumerates the adapter it belongs to; the PCI identifiers that come
+// back are what the AMD classifier reads. A host that refuses any step leaves the
+// fields zero, and the report then says no adapter was identified instead of
+// naming a generation it never read.
+void ProbeAdapterIdentity(ID3D12Device* device, D3D12CoreCapabilities& out) {
+    if (!device) {
+        return;
+    }
+    const LUID luid = device->GetAdapterLuid();
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
+        !factory) {
+        return;
+    }
+    IDXGIAdapter1* adapter = nullptr;
+    // `EnumAdapterByLuid` belongs to IDXGIFactory4, which every runtime this runner
+    // targets answers; one that does not leaves the adapter unnamed.
+    IDXGIFactory4* factory4 = nullptr;
+    if (SUCCEEDED(factory->QueryInterface(__uuidof(IDXGIFactory4),
+                                          reinterpret_cast<void**>(&factory4))) &&
+        factory4) {
+        factory4->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1),
+                                   reinterpret_cast<void**>(&adapter));
+        factory4->Release();
+    }
+    factory->Release();
+    if (!adapter) {
+        return;
+    }
+    DXGI_ADAPTER_DESC1 desc{};
+    if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+        out.adapter_vendor_id = desc.VendorId;
+        out.adapter_device_id = desc.DeviceId;
+        out.adapter_name = WideToUtf8(desc.Description);
+        out.amd_identity = gpu::ClassifyAmdAdapter(desc.VendorId, desc.DeviceId);
+    }
+    adapter->Release();
 }
 
 // The module's file version, from its version resource. A module without one
@@ -212,6 +254,10 @@ Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out) {
     out.byte_offset_views_probed = ProbeCreateByteOffsetViews(
         d3d_device, out.create_byte_offset_views_supported);
 
+    // F49: the adapter behind the device, so a report can say which AMD
+    // generation a run was measured on and whether its driver is behind.
+    ProbeAdapterIdentity(d3d_device, out);
+
     out.device_queried = true;
     return Status::Ok();
 #else
@@ -300,6 +346,11 @@ std::vector<std::string> MissingD3D12Capabilities(const D3D12CoreCapabilities& c
     return missing;
 }
 
+std::string D3D12DriverAgeWarning(const D3D12CoreCapabilities& caps) {
+    if (!caps.device_queried) return std::string();
+    return gpu::AmdDriverAgeWarning(caps.amd_identity, caps.create_byte_offset_views_supported);
+}
+
 std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
                                  const D3D12CoreRequirements& requirements) {
     std::string report;
@@ -324,6 +375,16 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
         report += "Agility SDK: not announced (the executable exports no D3D12SDKVersion/D3D12SDKPath)\n";
     }
     if (caps.device_queried) {
+        if (caps.adapter_vendor_id != 0 || caps.adapter_device_id != 0) {
+            std::snprintf(line, sizeof(line), "Adapter: %s (0x%04X:0x%04X)\n",
+                          caps.adapter_name.empty() ? "unnamed" : caps.adapter_name.c_str(),
+                          caps.adapter_vendor_id, caps.adapter_device_id);
+            report += line;
+            report += gpu::FormatAmdAdapterLine(caps.amd_identity);
+            report += "\n";
+        } else {
+            report += "Adapter: not identified (the device's LUID named no adapter)\n";
+        }
         std::snprintf(line, sizeof(line),
                       "Capabilities: Shader Model %s, Resource Binding %s, DXR %s, wave lanes %u..%u\n",
                       ShaderModelName(caps.highest_shader_model).c_str(),
@@ -332,7 +393,12 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
                       caps.wave_lane_max);
         report += line;
     } else {
+        report += "Adapter: not identified (no device)\n";
         report += "Capabilities: not queried (no device)\n";
+    }
+    const std::string driver_warning = D3D12DriverAgeWarning(caps);
+    if (!driver_warning.empty()) {
+        report += "Warning: " + driver_warning + "\n";
     }
     if (caps.byte_offset_views_probed) {
         report += caps.create_byte_offset_views_supported

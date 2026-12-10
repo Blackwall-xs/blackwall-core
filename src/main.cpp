@@ -14,6 +14,7 @@
 #include "blackwall/gpu/d3d12_backend.h"
 #include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/gpu/shader_heap.h"
+#include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/gpu/rt_bvh.h"
@@ -28,10 +29,13 @@ void PrintUsage() {
               << "Usage:\n"
               << "  blackwall --version\n"
               << "  blackwall inspect <package_dir>\n"
-              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--tls-slot0-redirect] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--tls-slot0-redirect] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "    --vulkan runs the title's device on the Vulkan backend instead of D3D12, so a\n"
+              << "      synthetic bring-up title presents through the D3D12.X to Vulkan present path.\n"
               << "    --boot-trace arms the in-process start-up trace (off by default): the crash\n"
               << "      report then carries the last file the run opened, the last import it\n"
-              << "      resolved and the last call it routed into a replacement.\n"
+              << "      resolved, the last open a shim made itself, the last delay-load it bound\n"
+              << "      and the last call it routed into a replacement.\n"
               << "    --xmem-mapping turns on the N4 XMem mapping engine (off by default).\n"
               << "    --readiness-gate turns on the N6 pipeline readiness gate (off by default): input is\n"
               << "      held until the pipeline is ready, refused when it is faulted, and the boot-to-ready\n"
@@ -443,6 +447,11 @@ int main(int argc, char** argv) {
                 cfg.prefer_warp = false;
             } else if (arg == "--warp") {
                 cfg.prefer_warp = true;
+            } else if (arg == "--vulkan") {
+                // The shim reads the backend from the process environment when
+                // it creates the device, and a title reaches the shim long
+                // before it reaches this flag, so the switch is published here.
+                blackwall::gpu::PublishGpuBackendSwitch("vulkan");
             } else if (arg == "--trace") {
                 cfg.trace = true;
             } else if (arg == "--boot-trace") {

@@ -295,6 +295,21 @@ BLACKWALL_D3D12_API int32_t D3D12XboxQueryBackendInfo(
 BLACKWALL_D3D12_API int32_t D3D12XboxExecuteVulkanBufferCopy(
     uint64_t device_handle,
     uint32_t byte_size);
+// The live present path on the Vulkan backend (stage F53). The window handed
+// here is the present target; the first call creates the swap chain and the
+// bring-up pipeline on it, and every call records one D3D12.X frame on the
+// acquired image and presents it on the host's Vulkan device. `out_pixel_hash`
+// is the FNV-1a of the texels the frame left in the presented image, so a caller
+// can tell a drawn frame from a cleared one, and `out_translated_commands` says
+// how many Vulkan commands the frame's D3D12.X command list became. A device
+// created on the D3D12 backend has no such path and answers -3.
+BLACKWALL_D3D12_API int32_t D3D12XboxPresentVulkanFrame(
+    uint64_t device_handle,
+    void* window,
+    uint32_t width,
+    uint32_t height,
+    uint64_t* out_pixel_hash,
+    uint32_t* out_translated_commands);
 BLACKWALL_D3D12_API int32_t D3D12XboxSetFrameIntervalX(
     uint64_t device_handle,
     uint32_t interval,
@@ -799,6 +814,21 @@ typedef struct D3D12XBOX_TDR_DIAGNOSTICS {
     uint32_t LastCommandListId;
     uint64_t LastPipelineStateHandle;
     uint64_t LastRootSignatureHandle;
+    // Stage F49: the rest of the DRED capture. `DredBreadcrumbContextEnabled` says
+    // whether `ID3D12DeviceRemovedExtendedDataSettings1` answered and
+    // `BLACKWALL_DRED=1` armed the per-command context capture, `DredDeviceState`
+    // is `D3D12_DRED_DEVICE_STATE` (0 when the runtime carried no second
+    // interface), and the two allocation counts are the page fault's live and
+    // recently freed allocation nodes.
+    uint32_t DredBreadcrumbContextEnabled;
+    uint32_t DredDeviceState;
+    uint32_t DredPageFaultLiveAllocations;
+    uint32_t DredPageFaultFreedAllocations;
+    // How many pixel shaders the learned-fallback table holds and how many removals
+    // this run turned into an entry. A run whose table is empty and whose counter
+    // is zero learned nothing, which is the honest state of a run with no removal.
+    uint32_t LearnedPixelShaderEntries;
+    uint32_t LearnedPixelShadersRecorded;
 } D3D12XBOX_TDR_DIAGNOSTICS;
 
 // What a device's diagnostics hold right now, captured again on this call: the
@@ -817,10 +847,13 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetCommandBreadcrumbs(
     uint32_t capacity,
     uint32_t* out_count);
 
-// The same diagnostics as one readable block, for a log or a crash report. The
-// text is always terminated when `buffer_size` is not zero; the return value is
-// the length the whole block needs, so a caller can size its buffer with one
-// call and read it with the next.
+// The same diagnostics as one readable block, for a log or a crash report: the
+// removal state, what DRED reported, the software breadcrumb ring, and, when the
+// deep capture ran, the full DRED forensics (the command each list recorded, the
+// command the GPU stopped on, and the page fault's allocations). The text is
+// always terminated when `buffer_size` is not zero; the return value is the length
+// the whole block needs, so a caller can size its buffer with one call and read it
+// with the next.
 BLACKWALL_D3D12_API int32_t D3D12XboxFormatTdrDiagnostics(
     uint64_t device_handle,
     char* out_text,

@@ -9,7 +9,11 @@
 //   * a graphics pipeline built from SPIR-V, drawn into an offscreen colour
 //     target that is then read back and checked pixel by pixel;
 //   * a Win32 surface and swap chain on a hidden, non-activating window:
-//     acquire, transition, clear, transition and present.
+//     acquire, transition, clear, transition and present;
+//   * the live present path of stage F53: a D3D12.X frame (a pipeline bind and
+//     an indexed draw) translated by the bridge, recorded onto the acquired
+//     image, presented, and the presented texels read back and checked, so the
+//     hash the ABI hands out is known to be a hash of the triangle.
 //
 // The shader binaries are carried in this file as SPIR-V words, because the
 // project has no shader compiler dependency: the compute stage reads one
@@ -26,6 +30,7 @@
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/vulkan_backend.h"
+#include "blackwall/gpu/vulkan_present.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -442,7 +447,9 @@ HWND CreateHiddenWindow(HINSTANCE instance) {
     window_class.lpfnWndProc = SwapchainWindowProc;
     window_class.hInstance = instance;
     window_class.lpszClassName = kClassName;
-    if (!RegisterClassExW(&window_class)) {
+    // A second window in the same process finds the class already registered:
+    // that is the state a second stage wants, not a failure.
+    if (!RegisterClassExW(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         return nullptr;
     }
     return CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kClassName, L"", WS_POPUP, 0, 0,
@@ -539,6 +546,223 @@ void RunSwapchainStage(blackwall::VulkanBackend& vk) {
     DestroyHiddenWindow(window);
 }
 
+// A hidden window whose lifetime covers the swap chain built on its surface: a
+// local declared before the chain is destroyed after it.
+struct HiddenWindow {
+    HWND handle = nullptr;
+    HiddenWindow() : handle(CreateHiddenWindow(GetModuleHandleW(nullptr))) {}
+    ~HiddenWindow() { DestroyHiddenWindow(handle); }
+    HiddenWindow(const HiddenWindow&) = delete;
+    HiddenWindow& operator=(const HiddenWindow&) = delete;
+};
+
+// --- The live present path (stage F53) ---------------------------------------
+
+// What the presented image must hold: the clear survives only where the draw
+// did not reach, so an image that was never drawn into is the clear colour
+// everywhere and one that was drawn into is the fragment stage's green there.
+void CheckPresentedTexels(const uint8_t* pixels, uint32_t width, uint32_t height) {
+    uint32_t green = 0;
+    uint32_t blue = 0;
+    uint32_t other = 0;
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint8_t* pixel = pixels + (static_cast<uint64_t>(y) * width + x) * 4u;
+            if (pixel[0] == 0u && pixel[1] == 255u && pixel[2] == 0u) {
+                ++green;
+            } else if (pixel[0] == 0u && pixel[1] == 0u && pixel[2] == 255u) {
+                ++blue;
+            } else {
+                ++other;
+            }
+        }
+    }
+    if (other != 0 || green == 0) {
+        std::cout << "[FAIL] presented texels: green=" << green << " blue=" << blue
+                  << " other=" << other << "\n";
+    }
+    SX_REQUIRE(other == 0);
+    SX_REQUIRE(green > 0);
+}
+
+// The D3D12.X frame both halves of this stage present: the console's own two
+// calls for one triangle, translated by the bridge.
+blackwall::gpu::bridge::Translation PresentFrame(uint32_t* pipeline_id) {
+    blackwall::gpu::capture::Recorder recorder;
+    recorder.BeginFrame("live-present", 32, 32);
+    recorder.SetClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    blackwall::gpu::capture::PipelineSnapshot pipeline;
+    pipeline.topology = blackwall::gpu::vk::kPrimitiveTopologyTriangleList;
+    *pipeline_id = recorder.AddPipeline(pipeline);
+    recorder.SetPipelineState(*pipeline_id);
+    recorder.DrawIndexedInstanced(3u, 1u, 0u, 0, 0u);
+    recorder.Finish();
+    return blackwall::gpu::bridge::TranslateFrame(recorder.frame(), blackwall::gpu::bridge::Features{});
+}
+
+// The triangle pipeline the present draws with, through the backend's own path.
+void CreateBringUpPipeline(blackwall::VulkanBackend& vk, blackwall::VulkanBackend::Pipeline& out) {
+    const std::vector<blackwall::VulkanBackend::DescriptorBinding> no_bindings;
+    blackwall::VulkanBackend::DescriptorSetLayout layout;
+    SX_REQUIRE(vk.CreateDescriptorSetLayout(no_bindings, layout).ok());
+    blackwall::VulkanBackend::GraphicsPipelineDesc desc;
+    desc.vertex_spirv.assign(kVertexSpirv, kVertexSpirv + sizeof(kVertexSpirv) / sizeof(uint32_t));
+    desc.fragment_spirv.assign(kFragmentSpirv,
+                               kFragmentSpirv + sizeof(kFragmentSpirv) / sizeof(uint32_t));
+    desc.vertex_binding_count = 0;
+    desc.topology = blackwall::gpu::vk::kPrimitiveTopologyTriangleList;
+    // The present target has no depth attachment.
+    desc.depth_test = false;
+    desc.depth_write = false;
+    desc.depth_format = blackwall::gpu::vk::kFormatUndefined;
+    desc.dynamic_viewport = true;
+    desc.color_format = kFormatR8G8B8A8Unorm;
+    const blackwall::Status st = vk.CreateGraphicsPipeline(desc, layout, out);
+    if (!st.ok()) {
+        std::cout << "[FAIL] live present pipeline: " << st.message << "\n";
+        SX_REQUIRE(false);
+    }
+}
+
+// The texel half: the frame recorded onto an acquired swap chain image, then
+// copied into a readable buffer inside the same submission the present makes.
+// This is the only place the texels can be read: once the image is flipped it
+// belongs to the presentation engine.
+void RunPresentedTexelStage(blackwall::VulkanBackend& vk, uint32_t width, uint32_t height) {
+    // A surface carries one swap chain at a time, so this stage takes a window of
+    // its own rather than the presenter's.
+    HiddenWindow window;
+    SX_REQUIRE(window.handle != nullptr);
+    blackwall::VulkanBackend::SwapchainDesc chain_desc;
+    chain_desc.window = window.handle;
+    chain_desc.width = width;
+    chain_desc.height = height;
+    chain_desc.buffer_count = 2;
+    chain_desc.format = kFormatR8G8B8A8Unorm;
+    chain_desc.swap_effect = 4;
+    blackwall::VulkanBackend::Swapchain chain;
+    const blackwall::Status created = vk.CreateSwapchain(chain_desc, chain);
+    if (!created.ok()) {
+        std::cout << "[FAIL] presented texels swap chain: " << created.message << '\n';
+        SX_REQUIRE(false);
+    }
+
+    uint32_t pipeline_id = 0;
+    const blackwall::gpu::bridge::Translation translation = PresentFrame(&pipeline_id);
+    SX_REQUIRE(translation.complete);
+    SX_REQUIRE(translation.commands.size() >= 2);
+
+    blackwall::VulkanBackend::Pipeline pipeline;
+    CreateBringUpPipeline(vk, pipeline);
+
+    blackwall::VulkanBackend::BufferDesc readback_desc;
+    readback_desc.size = static_cast<uint64_t>(chain.Width()) * chain.Height() * 4u;
+    readback_desc.usage = 0;
+    readback_desc.host_visible = true;
+    readback_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer readback;
+    SX_REQUIRE(vk.CreateBuffer(readback_desc, readback).ok());
+
+    // The console's indexed draw reads this buffer, and the frame recorder binds
+    // it before the first draw.
+    blackwall::VulkanBackend::BufferDesc index_desc;
+    index_desc.size = 3u * sizeof(uint32_t);
+    index_desc.usage = 0x00000040u;  // VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+    index_desc.host_visible = true;
+    index_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer index_buffer;
+    SX_REQUIRE(vk.CreateBuffer(index_desc, index_buffer).ok());
+    const uint32_t indices[3] = {0u, 1u, 2u};
+    SX_REQUIRE(index_buffer.Write(indices, sizeof(indices)));
+
+    blackwall::VulkanBackend::FrameObjects objects;
+    objects.pipelines.emplace_back(pipeline_id, &pipeline);
+    objects.index_buffer = &index_buffer;
+    objects.index_32bit = true;
+
+    blackwall::VulkanBackend::PresentFrameDesc present;
+    present.color_format = kFormatR8G8B8A8Unorm;
+    present.clear = true;
+    present.clear_color[0] = 0.0f;
+    present.clear_color[1] = 0.0f;
+    present.clear_color[2] = 1.0f;
+    present.clear_color[3] = 1.0f;
+    present.set_viewport = true;
+    present.readback = &readback;
+
+    uint32_t image_index = 0;
+    const blackwall::Status st = vk.PresentTranslatedFrame(translation, objects, chain, present,
+                                                           &image_index);
+    if (!st.ok()) {
+        std::cout << "[FAIL] present translated frame: " << st.message << "\n";
+        SX_REQUIRE(false);
+    }
+    SX_REQUIRE(image_index < chain.ImageCount());
+
+    const auto* pixels = static_cast<const uint8_t*>(readback.Map());
+    SX_REQUIRE(pixels != nullptr);
+    if (pixels != nullptr) {
+        CheckPresentedTexels(pixels, chain.Width(), chain.Height());
+        readback.Unmap();
+    }
+    std::cout << "[PASS] presented texels: " << chain.Width() << "x" << chain.Height()
+              << " drawn into image " << image_index << " and read back before the flip\n";
+}
+
+// The presenter the shim's `D3D12XboxPresentVulkanFrame` uses, driven through the
+// ABI: one frame presented, the hash of the presented image taken, and a second
+// present repeating both. A caller far from the GPU has the hash to look at; the
+// texel stage above says what that hash is of.
+void RunLivePresentStage(blackwall::VulkanBackend& vk) {
+    if (!vk.SupportsPresentation()) {
+        std::cout << "[SKIP] live present (no VK_KHR_win32_surface or VK_KHR_swapchain)\n";
+        return;
+    }
+    if (!vk.SupportsRenderPasses()) {
+        std::cout << "[SKIP] live present (the device has no dynamic rendering)\n";
+        return;
+    }
+    HiddenWindow window;
+    SX_REQUIRE(window.handle != nullptr);
+
+    blackwall::gpu::present::BringUpFrameDesc desc;
+    desc.width = 32;
+    desc.height = 32;
+    desc.color_format = kFormatR8G8B8A8Unorm;
+    blackwall::gpu::present::BringUpPresenter presenter;
+    const blackwall::Status initialized = presenter.Initialize(vk, desc, window.handle);
+    if (!initialized.ok()) {
+        std::cout << "[FAIL] live present init: " << initialized.message << "\n";
+        SX_REQUIRE(false);
+    }
+    SX_REQUIRE(presenter.IsInitialized());
+    SX_REQUIRE(presenter.Width() > 0u && presenter.Height() > 0u);
+
+    uint64_t first_hash = 0;
+    uint32_t commands = 0;
+    const blackwall::Status first = presenter.Present(vk, &first_hash, &commands);
+    if (!first.ok()) {
+        std::cout << "[FAIL] live present: " << first.message << "\n";
+        SX_REQUIRE(false);
+    }
+    // The frame's D3D12.X calls (a pipeline bind and an indexed draw) became the
+    // bridge's own commands, and the present recorded them.
+    SX_REQUIRE(commands >= 2u);
+    SX_REQUIRE(first_hash != 0u);
+    SX_REQUIRE(presenter.FrameCount() == 1u);
+
+    // A second present of the same frame leaves the same image, so a hash that
+    // moved would mean the path drew something else.
+    uint64_t second_hash = 0;
+    SX_REQUIRE(presenter.Present(vk, &second_hash, nullptr).ok());
+    SX_REQUIRE(presenter.FrameCount() == 2u);
+    SX_REQUIRE(second_hash == first_hash);
+
+    RunPresentedTexelStage(vk, presenter.Width(), presenter.Height());
+    std::cout << "[PASS] live present: " << commands << " translated commands per frame, hash "
+              << std::hex << first_hash << std::dec << " on two presents\n";
+}
+
 #else
 
 void RunSwapchainStage(blackwall::VulkanBackend& vk) {
@@ -581,6 +805,8 @@ int main() {
     if (vk.SupportsRenderPasses()) {
         RunComputeStage(vk);
         RunGraphicsStage(vk);
+        // Stage F53: a D3D12.X frame presented on the same device.
+        RunLivePresentStage(vk);
     } else {
         std::cout << "[SKIP] live pipelines (the device has no dynamic rendering)\n";
     }
@@ -599,7 +825,58 @@ int main() {
     SX_REQUIRE(binfo.VulkanAvailable == 1u);
     SX_REQUIRE(binfo.VulkanApiVersion != 0u);
     SX_REQUIRE(D3D12XboxExecuteVulkanBufferCopy(dev, 4096u) == 0);
+    // Stage F53: a device on the D3D12 backend has no Vulkan present, and says
+    // so with the code that means exactly that rather than reporting a frame
+    // that went nowhere.
+    SX_REQUIRE(D3D12XboxPresentVulkanFrame(dev, nullptr, 32, 32, nullptr, nullptr) == -3);
     SX_REQUIRE(D3D12XboxDestroyDevice(dev) == 0);
+
+#if defined(_WIN32)
+    // The same entry point on a device the shim created for the Vulkan backend:
+    // the switch is published the way `boot --vulkan` publishes it, the device
+    // is made, and one frame is presented and hashed. Where the host has no
+    // surface the call answers the same "no present target" -3.
+    {
+        blackwall::gpu::PublishGpuBackendSwitch("vulkan");
+        uint64_t vk_dev = 0;
+        const int32_t created = D3D12XboxCreateSyntheticDevice(&params, &vk_dev);
+        blackwall::gpu::PublishGpuBackendSwitch("");
+        SX_REQUIRE(created == 0);
+        D3D12XBOX_BACKEND_INFO vk_info{};
+        SX_REQUIRE(D3D12XboxQueryBackendInfo(vk_dev, &vk_info) == 0);
+        SX_REQUIRE(vk_info.ActiveBackend == D3D12XBOX_GPU_BACKEND_VULKAN ||
+                   vk_info.ActiveBackend == D3D12XBOX_GPU_BACKEND_VKD3D_PROTON);
+
+        uint64_t pixel_hash = 0;
+        uint32_t translated = 0;
+        HWND window = CreateHiddenWindow(GetModuleHandleW(nullptr));
+        SX_REQUIRE(window != nullptr);
+        const int32_t presented =
+            D3D12XboxPresentVulkanFrame(vk_dev, window, 32, 32, &pixel_hash, &translated);
+        // A second present reuses the swap chain the first one created, which is
+        // the state a title runs in.
+        const int32_t again =
+            D3D12XboxPresentVulkanFrame(vk_dev, window, 32, 32, &pixel_hash, &translated);
+        DestroyHiddenWindow(window);
+        SX_REQUIRE(presented == 0 || presented == -3);
+        SX_REQUIRE(again == presented);
+        if (presented == 0) {
+            SX_REQUIRE(pixel_hash != 0u);
+            SX_REQUIRE(translated >= 2u);
+            D3D12XBOX_FRAME_STATISTICS stats{};
+            SX_REQUIRE(D3D12XboxGetFrameStatisticsX(vk_dev, &stats) == 0);
+            SX_REQUIRE(stats.PresentedFrameCount == 2u);
+            std::cout << "[PASS] d3d12_xs live present through the ABI: " << translated
+                      << " translated commands, hash " << std::hex << pixel_hash << std::dec
+                      << ", two frames presented\n";
+        } else {
+            std::cout << "[SKIP] d3d12_xs live present through the ABI (no surface)\n";
+        }
+        SX_REQUIRE(D3D12XboxDestroyDevice(vk_dev) == 0);
+    }
+#else
+    std::cout << "[SKIP] d3d12_xs live present through the ABI (no window system)\n";
+#endif
 
     std::cout << "[PASS] test_vulkan_backend (adapter=" << info.description
               << ", vk=" << info.api_version_major << "." << info.api_version_minor

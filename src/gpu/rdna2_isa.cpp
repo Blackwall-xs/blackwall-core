@@ -1159,35 +1159,114 @@ FrexpSplit FrexpSplitF16(uint32_t half) {
     return out;
 }
 
-uint32_t MsadU8(uint32_t a, uint32_t b, uint32_t mask) {
-    // Each of the four bytes is its own distance, and a byte of the mask that
-    // is zero leaves that distance out of the sum.
+uint32_t MsadU8(uint32_t a, uint32_t b, uint32_t addend) {
+    // Each of the four bytes is its own distance, a byte of the second source
+    // that is zero leaves that distance out of the sum, and the sum is added to
+    // the third source.
     uint32_t sum = 0;
     for (uint32_t i = 0; i < 4u; ++i) {
         const uint32_t x = (a >> (8u * i)) & 0xFFu;
         const uint32_t y = (b >> (8u * i)) & 0xFFu;
-        const uint32_t m = (mask >> (8u * i)) & 0xFFu;
-        if (m != 0u) sum += (x > y) ? (x - y) : (y - x);
+        if (y != 0u) sum += (x > y) ? (x - y) : (y - x);
+    }
+    return addend + sum;
+}
+
+namespace {
+
+// The sum of the four byte distances of one four-byte window of `a`, with the
+// masking `v_msad_u8` states: a byte where `b`'s byte is zero is left out.
+uint32_t WindowDistance(uint32_t window, uint32_t b, bool masked) {
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t x = (window >> (8u * i)) & 0xFFu;
+        const uint32_t y = (b >> (8u * i)) & 0xFFu;
+        if (masked && y == 0u) continue;
+        sum += (x > y) ? (x - y) : (y - x);
     }
     return sum;
 }
 
+}  // namespace
+
 uint64_t QsadPkU16U8(uint64_t a, uint32_t b, uint64_t addend) {
-    // The form's first source is eight bytes wide and its second four, which is
-    // what makes it a quad sum: the second quad's distances use the same four
-    // bytes again.  Each quad sums into one 16-bit half and the pair is added
-    // to the 64-bit accumulator.
-    uint32_t halves[2] = {0u, 0u};
-    for (uint32_t quad = 0; quad < 2u; ++quad) {
-        uint32_t sum = 0;
-        for (uint32_t i = 0; i < 4u; ++i) {
-            const uint32_t x = static_cast<uint32_t>((a >> (8u * (4u * quad + i))) & 0xFFu);
-            const uint32_t y = (b >> (8u * i)) & 0xFFu;
-            sum += (x > y) ? (x - y) : (y - x);
-        }
-        halves[quad] = sum & 0xFFFFu;
+    // The four windows of the eight-byte first source slide one byte at a time,
+    // so window k is bits 8k+31 down to 8k.  Each window's sum is its own 16-bit
+    // field and is added to that field of the accumulator.
+    uint64_t result = 0;
+    for (uint32_t k = 0; k < 4u; ++k) {
+        const uint32_t window = static_cast<uint32_t>((a >> (8u * k)) & 0xFFFFFFFFull);
+        const uint64_t sum = WindowDistance(window, b, false);
+        const uint64_t field = ((addend >> (16u * k)) + sum) & 0xFFFFull;
+        result |= field << (16u * k);
     }
-    return addend + static_cast<uint64_t>(halves[0] | (halves[1] << 16u));
+    return result;
+}
+
+uint64_t MqsadPkU16U8(uint64_t a, uint32_t b, uint64_t addend) {
+    uint64_t result = 0;
+    for (uint32_t k = 0; k < 4u; ++k) {
+        const uint32_t window = static_cast<uint32_t>((a >> (8u * k)) & 0xFFFFFFFFull);
+        const uint64_t sum = WindowDistance(window, b, true);
+        const uint64_t field = ((addend >> (16u * k)) + sum) & 0xFFFFull;
+        result |= field << (16u * k);
+    }
+    return result;
+}
+
+std::array<uint32_t, 4> MqsadU32U8(uint64_t a, uint32_t b,
+                                   const std::array<uint32_t, 4>& addend) {
+    std::array<uint32_t, 4> result{};
+    for (uint32_t k = 0; k < 4u; ++k) {
+        const uint32_t window = static_cast<uint32_t>((a >> (8u * k)) & 0xFFFFFFFFull);
+        result[k] = addend[k] + WindowDistance(window, b, true);
+    }
+    return result;
+}
+
+namespace {
+
+// The binary fraction of 2/pi, leading bit first: bit 1200 of the constant is
+// the first one after the point and bit 17 is the last the hardware's table
+// carries.  The 1184 bits are held as 19 words, the first word's top bit being
+// bit 1200.  Taken from the constant itself, not from any implementation of the
+// instruction: 2/pi is 0.A2F9836E4E441529FC2757D1F534DDC0... in hex.
+constexpr std::array<uint64_t, 19> kTwoOverPi = {
+    0xA2F9836E4E441529ull, 0xFC2757D1F534DDC0ull, 0xDB6295993C439041ull,
+    0xFE5163ABDEBBC561ull, 0xB7246E3A424DD2E0ull, 0x06492EEA09D1921Cull,
+    0xFE1DEB1CB129A73Eull, 0xE88235F52EBB4484ull, 0xE99C7026B45F7E41ull,
+    0x3991D639835339F4ull, 0x9C845F8BBDF9283Bull, 0x1FF897FFDE05980Full,
+    0xEF2F118B5A0A6D1Full, 0x6D367ECF27CB09B7ull, 0x4F463F669E5FEA2Dull,
+    0x7527BAC7EBE5F17Bull, 0x3D0739F78A5292EAull, 0x6BFB5FB11F8D5D08ull,
+    0x5603304600000000ull,
+};
+
+}  // namespace
+
+bool TwoOverPiBit(int index) {
+    // Bits above 1200 and below 17 are zero: the table the hardware reads ends
+    // at bit 17, so a window that reaches past it reads zeros.
+    if (index > 1200 || index < 17) return false;
+    const int i = 1200 - index;
+    return ((kTwoOverPi[static_cast<size_t>(i / 64)] >> (63 - (i % 64))) & 1ull) != 0ull;
+}
+
+uint64_t TrigPreopF64Bits(uint64_t s0_bits, uint32_t s1) {
+    const uint32_t exponent = static_cast<uint32_t>((s0_bits >> 52u) & 0x7FFu);
+    int shift = static_cast<int>(s1 & 0x1Fu) * 53;
+    if (exponent > 1077u) shift += static_cast<int>(exponent) - 1077;
+    // The 53-bit window the shift names, most significant bit first.
+    uint64_t window = 0;
+    for (int i = 0; i < 53; ++i) {
+        if (TwoOverPiBit(1200 - shift - i)) window |= (1ull << (52 - i));
+    }
+    // The window is a whole 53-bit integer and 2^(-53-shift) is a power of two,
+    // so the product is exact whenever it is representable at all.
+    double value = std::ldexp(static_cast<double>(window), -53 - shift);
+    if (exponent >= 1968u) value = std::ldexp(value, 128);
+    uint64_t out = 0;
+    std::memcpy(&out, &value, sizeof(out));
+    return out;
 }
 
 uint32_t LerpU8(uint32_t a, uint32_t b, uint32_t c) {
@@ -1597,6 +1676,24 @@ uint32_t D16StoreBits(uint32_t source, uint32_t bytes, bool high) {
     return shifted & width;
 }
 
+uint32_t DsWrapRtnB32(uint32_t old_bits, uint32_t down, uint32_t up) {
+    // The wrap rule the ISA states: at or above the subtract operand the count
+    // comes down by it, below it the add operand takes it up.  `ds_wrap_rtn_b32`
+    // is an atomic read-modify-write, so the destination is `old_bits` and this
+    // states only what the block is left holding.
+    return (old_bits >= down) ? (old_bits - down) : (old_bits + up);
+}
+
+uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append) {
+    // The counter the wave's active lanes move.  The two ends of the dword stop
+    // it rather than wrapping it, which is the same saturation the 32-bit
+    // `ds_inc_u32`/`ds_dec_u32` forms have.
+    if (append) {
+        return (active > (UINT32_MAX - old_bits)) ? UINT32_MAX : (old_bits + active);
+    }
+    return (active > old_bits) ? 0u : (old_bits - active);
+}
+
 DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
     const uint8_t lanes = (wave_size == 32) ? 1 : 2;
     const std::string_view name = inst.name ? std::string_view(inst.name) : std::string_view{};
@@ -1707,7 +1804,8 @@ DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
                 name == "ds_consume" || name == "ds_ordered_count" || name == "ds_gws_sema_v" ||
                 name == "ds_gws_sema_p" || name == "ds_gws_sema_release_all") {
                 data_count = 0;
-            } else if (pair || Contains(name, "cmpst") || Contains(name, "mskor")) {
+            } else if (pair || Contains(name, "cmpst") || Contains(name, "mskor") ||
+                       name == "ds_wrap_rtn_b32") {
                 data_count = 2;
             }
             DsFields ds{};

@@ -4,6 +4,7 @@
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
+#include "blackwall/gpu/shader_fallback_learn.h"
 
 #include <cstring>
 #include <utility>
@@ -243,7 +244,8 @@ Status TranslateXboxShaderToPc(
     const std::vector<uint8_t>& xbox_bytecode,
     ShaderTranslationResult& out_result,
     rdna2::LiftCache* lift_cache,
-    uint64_t contract_digest) {
+    uint64_t contract_digest,
+    const gpu::LearnedShaderFallback* learned_fallback) {
     out_result = ShaderTranslationResult{};
     Status st = InspectShaderContainer(xbox_bytecode, out_result.source_info);
     if (!st.ok()) {
@@ -336,7 +338,17 @@ Status TranslateXboxShaderToPc(
                                  "The container's native table holds no program for its stage");
         }
         rdna2::LiftReport report{};
-        const rdna2::LiftOptions options{};
+        // Stage F49: a pixel shader this machine has already seen stop a device is
+        // lifted with the quad-helper fallback the learned table asks for. The hash
+        // is the console container's own, so an entry that named this shader names
+        // it again on the next boot.
+        rdna2::LiftOptions options{};
+        const uint64_t container_hash = HashShaderBytes(xbox_bytecode.data(), xbox_bytecode.size());
+        const rdna2::LiftOptions learned_options =
+            gpu::ApplyLearnedQuadFallback(learned_fallback, container_hash, chosen->stage, options);
+        out_result.learned_quad_fallback =
+            learned_options.quad_helper_lanes != options.quad_helper_lanes;
+        options = learned_options;
         if (lift_cache != nullptr) {
             // A cache hit answers the module an earlier lift emitted, so a title
             // that asks for the same state twice does not pay for the lift twice.

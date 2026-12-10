@@ -35,6 +35,96 @@ std::atomic<uint64_t> g_imports_resolved{0};
 std::string g_last_file;
 std::string g_last_file_status;
 double g_last_file_ms = -1.0;
+
+// --- The two observations a shim makes --------------------------------------
+//
+// A shim is a DLL that links this module itself, so its statics are *not* the
+// runner's: a record the DirectStorage shim made in its own copy would never
+// reach the crash report the runner formats. These two fields therefore live in
+// one page every module of the process maps (a named mapping keyed by the
+// process id), and the spin lock in that page is the only lock across them. A
+// writer holds it for the length of one memcpy, so a spin is enough and a
+// faulting thread is never made to wait on a mutex another module owns.
+struct SharedTrace {
+    volatile long lock;
+    // Whether the process is tracing, so a module that was never told answers
+    // the way the module that armed the trace did.
+    volatile long armed;
+    uint64_t shim_files_opened;
+    uint64_t delay_loads_resolved;
+    double shim_file_ms;
+    double delay_load_ms;
+    char shim_file[260];
+    char shim_file_origin[32];
+    char shim_file_status[72];
+    char delay_load[260];
+    char delay_load_status[16];
+};
+
+#if defined(_WIN32)
+
+SharedTrace* SharedTracePage() {
+    static SharedTrace* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::wstring name = std::wstring(L"Local\\BlackwallBootTrace-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedTrace), name.c_str());
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedTrace));
+            if (view != nullptr) {
+                page = static_cast<SharedTrace*>(view);
+            }
+        }
+    });
+    // A host that refused the mapping still records, into this module's copy:
+    // the fields are then as local as the rest of the trace.
+    static SharedTrace local{};
+    return page != nullptr ? page : &local;
+}
+
+void LockShared(SharedTrace& shared) {
+    while (InterlockedCompareExchange(&shared.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+void UnlockShared(SharedTrace& shared) { InterlockedExchange(&shared.lock, 0); }
+
+bool SharedArmed() { return SharedTracePage()->armed != 0; }
+
+void SetSharedArmed(bool armed) { InterlockedExchange(&SharedTracePage()->armed, armed ? 1 : 0); }
+
+#else
+
+SharedTrace* SharedTracePage() {
+    static SharedTrace local{};
+    return &local;
+}
+
+void LockShared(SharedTrace&) {}
+void UnlockShared(SharedTrace&) {}
+
+bool SharedArmed() { return SharedTracePage()->armed != 0; }
+
+void SetSharedArmed(bool armed) { SharedTracePage()->armed = armed ? 1 : 0; }
+
+#endif
+
+void CopyInto(char* destination, size_t capacity, const std::string& value) {
+    const size_t count = value.size() < capacity - 1 ? value.size() : capacity - 1;
+    std::memcpy(destination, value.data(), count);
+    destination[count] = '\0';
+}
+
+std::string CopyOut(const char* source, size_t capacity) {
+    size_t length = 0;
+    while (length < capacity && source[length] != '\0') {
+        ++length;
+    }
+    return std::string(source, length);
+}
 std::string g_last_import;
 std::string g_last_import_route;
 double g_last_import_ms = -1.0;
@@ -184,6 +274,20 @@ void ResetStateLocked() {
     g_last_file.clear();
     g_last_file_status.clear();
     g_last_file_ms = -1.0;
+    {
+        SharedTrace& shared = *SharedTracePage();
+        LockShared(shared);
+        shared.shim_files_opened = 0;
+        shared.delay_loads_resolved = 0;
+        shared.shim_file_ms = -1.0;
+        shared.delay_load_ms = -1.0;
+        shared.shim_file[0] = '\0';
+        shared.shim_file_origin[0] = '\0';
+        shared.shim_file_status[0] = '\0';
+        shared.delay_load[0] = '\0';
+        shared.delay_load_status[0] = '\0';
+        UnlockShared(shared);
+    }
     g_last_import.clear();
     g_last_import_route.clear();
     g_last_import_ms = -1.0;
@@ -253,6 +357,12 @@ void AppendField(std::string* out, const char* label, uint64_t count, double ms,
 }  // namespace
 
 bool BootTraceEnabled() {
+    // The switch is the process's, not a module's: the runner arms the trace and
+    // the shims it loads record into the same page, so a module the runner never
+    // called answers what the page says.
+    if (SharedArmed()) {
+        return true;
+    }
     int state = g_enabled.load(std::memory_order_relaxed);
     if (state < 0) {
         // The one place the two spellings of the switch meet: with the flag
@@ -278,6 +388,7 @@ void SetBootTraceEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!enabled) {
         g_armed = false;
+        SetSharedArmed(false);
         ResetStateLocked();
         return;
     }
@@ -290,6 +401,8 @@ void SetBootTraceEnabled(bool enabled) {
     ResetStateLocked();
     g_armed_at = std::chrono::steady_clock::now();
     g_armed = true;
+    // Published last: a module that sees it armed finds the page already reset.
+    SetSharedArmed(true);
 }
 
 void* TraceImportResolution(const std::string& module,
@@ -348,6 +461,61 @@ void RecordBootFileOpened(const std::wstring& path, bool opened, uint32_t error)
     RecordBootFileOpened(Utf8FromWide(path), opened, error);
 }
 
+void RecordBootShimFileOpened(const std::string& origin,
+                              const std::string& path,
+                              bool opened,
+                              uint32_t error) {
+    if (!BootTraceEnabled()) {
+        return;
+    }
+    std::string status = "opened";
+    if (!opened) {
+        char text[72] = {};
+        std::snprintf(text, sizeof(text), "failed, host error %lu",
+                      static_cast<unsigned long>(error));
+        status = text;
+    }
+    // The recorder's own lock is the module's, so the shared page is the only
+    // state two modules can agree on.
+    const double ms = MsSinceArm();
+    SharedTrace& shared = *SharedTracePage();
+    LockShared(shared);
+    shared.shim_files_opened += 1;
+    shared.shim_file_ms = ms;
+    CopyInto(shared.shim_file, sizeof(shared.shim_file), path);
+    CopyInto(shared.shim_file_origin, sizeof(shared.shim_file_origin), origin);
+    CopyInto(shared.shim_file_status, sizeof(shared.shim_file_status), status);
+    UnlockShared(shared);
+}
+
+void RecordBootShimFileOpened(const std::string& origin,
+                              const std::wstring& path,
+                              bool opened,
+                              uint32_t error) {
+    if (!BootTraceEnabled()) {
+        return;
+    }
+    RecordBootShimFileOpened(origin, Utf8FromWide(path), opened, error);
+}
+
+void RecordBootDelayLoad(const std::string& module,
+                         const std::string& symbol,
+                         bool resolved) {
+    if (!BootTraceEnabled()) {
+        return;
+    }
+    const std::string name = module + "!" + symbol;
+    const double ms = MsSinceArm();
+    SharedTrace& shared = *SharedTracePage();
+    LockShared(shared);
+    shared.delay_loads_resolved += 1;
+    shared.delay_load_ms = ms;
+    CopyInto(shared.delay_load, sizeof(shared.delay_load), name);
+    CopyInto(shared.delay_load_status, sizeof(shared.delay_load_status),
+             resolved ? "resolved" : "unresolved");
+    UnlockShared(shared);
+}
+
 BootTraceSnapshot ReadBootTrace() {
     BootTraceSnapshot snapshot;
     snapshot.files_opened = g_files_opened.load(std::memory_order_relaxed);
@@ -365,12 +533,30 @@ BootTraceSnapshot ReadBootTrace() {
     snapshot.last_file = g_last_file;
     snapshot.last_file_status = g_last_file_status;
     snapshot.last_file_ms = g_last_file_ms;
+
     snapshot.last_import = g_last_import;
     snapshot.last_import_route = g_last_import_route;
     snapshot.last_import_ms = g_last_import_ms;
     const uint32_t last_id = LastCallId();
     if (last_id != 0 && static_cast<size_t>(last_id) <= g_call_names.size()) {
         snapshot.last_call = g_call_names[last_id - 1];
+    }
+    {
+        SharedTrace& shared = *SharedTracePage();
+        LockShared(shared);
+        snapshot.shim_files_opened = shared.shim_files_opened;
+        snapshot.delay_loads_resolved = shared.delay_loads_resolved;
+        snapshot.last_shim_file_ms = shared.shim_file_ms;
+        snapshot.last_delay_load_ms = shared.delay_load_ms;
+        snapshot.last_shim_file = CopyOut(shared.shim_file, sizeof(shared.shim_file));
+        snapshot.last_shim_file_origin =
+            CopyOut(shared.shim_file_origin, sizeof(shared.shim_file_origin));
+        snapshot.last_shim_file_status =
+            CopyOut(shared.shim_file_status, sizeof(shared.shim_file_status));
+        snapshot.last_delay_load = CopyOut(shared.delay_load, sizeof(shared.delay_load));
+        snapshot.last_delay_load_status =
+            CopyOut(shared.delay_load_status, sizeof(shared.delay_load_status));
+        UnlockShared(shared);
     }
     return snapshot;
 }
@@ -381,6 +567,7 @@ std::string FormatBootTrace() {
     }
     const BootTraceSnapshot snapshot = ReadBootTrace();
     if (snapshot.files_opened == 0 && snapshot.imports_resolved == 0 && snapshot.calls == 0 &&
+        snapshot.shim_files_opened == 0 && snapshot.delay_loads_resolved == 0 &&
         snapshot.last_import.empty() && snapshot.last_call.empty()) {
         return std::string();
     }
@@ -392,6 +579,13 @@ std::string FormatBootTrace() {
     }
     AppendField(&text, "files opened:", snapshot.files_opened, snapshot.last_file_ms,
                 snapshot.last_file, snapshot.last_file_status);
+    // A shim's own open carries the shim that made it as its status word, so the
+    // line answers "which shim was the run inside" without a second field.
+    AppendField(&text, "shim opens:", snapshot.shim_files_opened, snapshot.last_shim_file_ms,
+                snapshot.last_shim_file, snapshot.last_shim_file_origin);
+    AppendField(&text, "delay-loads:", snapshot.delay_loads_resolved,
+                snapshot.last_delay_load_ms, snapshot.last_delay_load,
+                snapshot.last_delay_load_status);
     AppendField(&text, "imports resolved:", snapshot.imports_resolved, snapshot.last_import_ms,
                 snapshot.last_import, snapshot.last_import_route);
     AppendField(&text, "routed calls:", snapshot.calls, -1.0, snapshot.last_call, std::string());

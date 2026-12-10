@@ -17,6 +17,10 @@ namespace rdna2 {
 class LiftCache;
 }
 
+namespace gpu {
+class LearnedShaderFallback;
+}
+
 enum class ShaderContainerKind : uint32_t {
     Unknown = 0,
     Dxbc = 1,
@@ -69,6 +73,11 @@ struct ShaderTranslationResult {
     // `scratch_*` spills name the per-draw spill arena at UAV register 1: the
     // caller has to allocate and bind that arena for the spills to reach memory.
     bool uses_spill_arena = false;
+    // Stage F49: this pixel shader was lifted with the `kImmediateExit` quad
+    // helper fallback because the learned-fallback table named it, so a run can
+    // say why a shader was lifted the way it was instead of leaving it a mystery
+    // in a driver that stopped hanging.
+    bool learned_quad_fallback = false;
 };
 
 uint64_t HashShaderBytes(const uint8_t* data, size_t size);
@@ -91,11 +100,18 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
 // a cache answers with is the module this translation emits; `contract_digest` is
 // whatever contract of the caller's the lift is signed against (a root layout),
 // and 0 for a caller that has none.
+//
+// `learned_fallback` (optional, stage F49) is the table of pixel-shader hashes an
+// earlier removal blamed. A container whose own hash the table names is lifted as
+// a pixel program with the `kImmediateExit` quad-helper fallback, and the lift
+// options are part of the cache's contract digest, so a cached module from before
+// the shader was learned is never answered for a learned one.
 Status TranslateXboxShaderToPc(
     const std::vector<uint8_t>& xbox_bytecode,
     ShaderTranslationResult& out_result,
     rdna2::LiftCache* lift_cache = nullptr,
-    uint64_t contract_digest = 0);
+    uint64_t contract_digest = 0,
+    const gpu::LearnedShaderFallback* learned_fallback = nullptr);
 
 // Compiles HLSL source to DXBC bytecode using d3dcompiler (Windows).
 // target examples: "vs_5_0", "ps_5_0", "cs_5_0".
