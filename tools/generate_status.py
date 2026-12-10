@@ -558,7 +558,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         CapabilityCheck("DispatchMesh (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bDispatchMesh\b"),
         CapabilityCheck("COM CreateStateObject (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bProxyCreateStateObject\b"),
         CapabilityCheck("ExecuteBundle (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bExecuteBundle\b"),
-        CapabilityCheck("EnhancedBarrier (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bEnhancedBarrier\b"),
+        CapabilityCheck("EnhancedBarrier (#145)", "src/shims/d3d12_xs_shim.cpp", r"\bCmdListEnhancedBarrier\b"),
         CapabilityCheck("CreateHeap + CreatePlacedResource heapOffset aliasing (#147)", "src/shims/d3d12_xs_shim.cpp", r"pc_device->CreatePlacedResource\s*\("),
         CapabilityCheck("per-PSO driver blob cache (#146)", "src/shims/d3d12_xs_shim.cpp",
                         r"\bPsoBlobCache\b"),
@@ -566,7 +566,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
                         "src/gpu/pipeline_pool.cpp", r"\bPsoResidencyTracker\b"),
         CapabilityCheck("MSVC SEH pipeline-compile guard (#146)", "src/gpu/pso_seh_guard.cpp",
                         r"\b__try\b"),
-        CapabilityCheck("64KB_S/D/R_X/Z_X swizzle blocks & mip tails in xg_layout.cpp (#148)", "src/gpu/xg_layout.cpp", r"\bXG_SWIZZLE_MODE_64KB_S\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_R_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_Z_X\b"),
+        CapabilityCheck("64KB_S/D/R_X/Z_X swizzle blocks & mip tails in xg_layout.cpp (#148)", "src/gpu/xg_layout.cpp", r"\bXG_SWIZZLE_MODE_64KB_S\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_Z_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_R_X\b|\bXG_SWIZZLE_MODE_64KB_S\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_R_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_Z_X\b|\bXG_SWIZZLE_MODE_64KB_Z_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_S\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_R_X\b|\bXG_SWIZZLE_MODE_64KB_Z_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_R_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_S\b|\bXG_SWIZZLE_MODE_64KB_R_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_S\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_Z_X\b|\bXG_SWIZZLE_MODE_64KB_R_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_Z_X\b[\s\S]{0,6000}\bXG_SWIZZLE_MODE_64KB_S\b"),
         CapabilityCheck("1D/3D/Buffer computers & layout queries (#148)", "src/shims/xg_xs_shim.cpp", r"\bXGCreateTexture3DComputer\b[\s\S]{0,4000}\bXGCreateBufferComputer\b"),
         CapabilityCheck("detile addresses the texture's own swizzle mode (#148)", "src/shims/d3d12_xs_shim.cpp", r"xd\.SwizzleMode = obj->guest_swizzle_mode;"),
     )
