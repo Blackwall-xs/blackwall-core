@@ -194,13 +194,13 @@ void TestLiveProbe() {
     SX_REQUIRE(info.shader_model == last.highest_shader_model);
     SX_REQUIRE(info.resource_binding_tier == last.resource_binding_tier);
     SX_REQUIRE(info.wave_lane_min == last.wave_lane_min);
+
     // A device the probe cannot ask is refused, and the last good probe stands.
     D3D12CoreCapabilities refused;
     const Status no_device = ProbeD3D12Capabilities(nullptr, refused);
     SX_REQUIRE(!no_device.ok());
     SX_REQUIRE(LastProbedD3D12Capabilities().device_queried);
 }
-
 
 void TestFallbackBehavior() {
     // Test that ProbeD3D12Core falls back gracefully when no colocated DLL exists.
@@ -241,6 +241,8 @@ void TestCapabilityReporting() {
     SX_REQUIRE(Contains(report, "Agility SDK: not announced"));
     SX_REQUIRE(Contains(report, "inbox runtime"));
     SX_REQUIRE(Contains(report, "no ID3D12Device15"));
+}
+
 }  // namespace
 
 int main() {
@@ -252,5 +254,4 @@ int main() {
     TestCapabilityReporting();
     std::printf("test_d3d12_core_probe: ok\n");
     return 0;
-}  // main
-}  // namespace
+}
