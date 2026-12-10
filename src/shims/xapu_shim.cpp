@@ -83,8 +83,7 @@ void RenderOpusPacket(
                     range, frame_samples, channels, blackwall::audio::opus::kOutputSampleRate, destination,
                     &gain);
             } else if (decoder != nullptr) {
-                ok = decoder->DecodeSpectralBands(range, frame_samples, written == 0 && i == 0,
-                                                 packet.stereo, destination, frame_samples);
+                ok = decoder->DecodeFrame(range, frame_samples, destination, frame_samples);
             }
             if (ok) {
                 ++info->DecodedFrames;
