@@ -6,6 +6,7 @@
 // zlib source, a GDeflate tile stream, a BCPack block source, a swizzled
 // destination, physical-memory views, and the queue's fence signals,
 // cancellation, query and error record.
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -867,9 +868,12 @@ int main() {
     // The shim runs on that scheduler: two queues carry the same backlog, and the
     // realtime one is served eight times as often. The snapshot is taken while
     // both queues still have work, so the check measures the weights rather than
-    // how fast the low queue drains once the realtime one is finished.
+    // how fast the low queue drains once the realtime one is finished. The
+    // realtime backlog reads the whole test file per request, which keeps that
+    // window open long enough to be sampled on a fast machine: with sixteen-byte
+    // requests the whole phase can end inside one timer tick.
     {
-        constexpr uint32_t kLiveBacklog = 4000;
+        constexpr uint32_t kLiveBacklog = 2048;
         QueueDesc low_desc = desc;
         low_desc.priority = -1;
         low_desc.capacity = 0x2000;
@@ -886,14 +890,15 @@ int main() {
                  rt_queue != nullptr);
 
         std::vector<uint8_t> low_backlog(kLiveBacklog * 16, 0);
-        std::vector<uint8_t> rt_backlog(kLiveBacklog * 16, 0);
+        // Every realtime request reads the same region, and the engine runs one
+        // request at a time under its single turn, so one destination is enough.
+        std::vector<uint8_t> rt_block(kFileSize, 0);
         for (uint32_t i = 0; i < kLiveBacklog; ++i) {
             Request low = FileRead(file, static_cast<uint64_t>(i) * 16,
                                    low_backlog.data() + i * 16, 16);
             low.name = "low backlog";
             VCall<void>(low_queue, kEnqueueRequest, &low);
-            Request rt = FileRead(file, static_cast<uint64_t>(i) * 16,
-                                  rt_backlog.data() + i * 16, 16);
+            Request rt = FileRead(file, 0, rt_block.data(), static_cast<uint32_t>(kFileSize));
             rt.name = "realtime backlog";
             VCall<void>(rt_queue, kEnqueueRequest, &rt);
         }
@@ -904,14 +909,16 @@ int main() {
         VCall<void>(rt_queue, kSubmit);
         VCall<void>(low_queue, kSubmit);
 
-        // Snapshot the turn counts after the realtime queue has taken a thousand
-        // turns and while it still has work of its own. Reading the counts only
-        // after it finishes would measure the low queue's drain rate instead.
+        // Snapshot the turn counts while the realtime queue still has work of its
+        // own. Reading them only after it finishes would measure the low queue's
+        // drain rate instead. The sample is taken without sleeping between reads,
+        // so the window is entered as soon as it opens.
         blackwall::io::QueueScheduleStats queues[8] = {};
         const blackwall::io::QueueScheduleStats* low_stats = nullptr;
         const blackwall::io::QueueScheduleStats* rt_stats = nullptr;
         bool observed = false;
-        for (int attempt = 0; attempt < 5000 && !observed; ++attempt) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!observed && std::chrono::steady_clock::now() < deadline) {
             const int32_t count = BlackwallDStorageGuestQueueStats(queues, 8);
             low_stats = nullptr;
             rt_stats = nullptr;
@@ -919,23 +926,27 @@ int main() {
                 if (queues[i].priority == -1) low_stats = &queues[i];
                 if (queues[i].priority == 2) rt_stats = &queues[i];
             }
-            if (low_stats && rt_stats && rt_stats->turns >= 1000 && rt_stats->depth > 0) {
-                observed = true;
-            } else {
-                Sleep(1);
-            }
+            observed = low_stats && rt_stats && rt_stats->turns >= 32 && rt_stats->depth > 0;
+            if (!observed) Sleep(0);
+        }
+        if (!observed) {
+            std::cerr << "[test_dstorage_guest] no live queue sample: rt turns="
+                      << (rt_stats ? rt_stats->turns : 0) << " depth="
+                      << (rt_stats ? rt_stats->depth : 0) << ", low turns="
+                      << (low_stats ? low_stats->turns : 0) << " depth="
+                      << (low_stats ? low_stats->depth : 0) << "\n";
         }
         SX_CHECK(observed && low_stats != nullptr && rt_stats != nullptr);
         SX_CHECK(low_stats->weight == 1 && rt_stats->weight == 8);
-        // At a thousand realtime turns the low queue has had about a hundred and
-        // twenty-five; four to one leaves room for a slow thread but not for a
-        // queue that is served at the realtime queue's rate.
+        // At thirty-two realtime turns the low queue has had about four; four to
+        // one leaves room for a slow thread but not for a queue that is served at
+        // the realtime queue's rate.
         SX_CHECK(rt_stats->turns >= 4 * low_stats->turns);
         SX_CHECK(low_stats->depth > 0);
         SX_CHECK(WaitComplete(status, 1));
         SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) == 0);
-        SX_CHECK(rt_backlog[0] == Pattern(0) &&
-                 rt_backlog[kLiveBacklog * 16 - 1] == Pattern(kLiveBacklog * 16 - 1));
+        SX_CHECK(rt_block[0] == Pattern(0) &&
+                 rt_block[kFileSize - 1] == Pattern(kFileSize - 1));
         SX_CHECK(WaitComplete(status, 0));
         SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
         for (uint32_t i = 0; i < kLiveBacklog; ++i) {
