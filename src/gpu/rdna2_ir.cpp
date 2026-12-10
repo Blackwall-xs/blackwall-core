@@ -200,6 +200,7 @@ Status ComputeEffects(
     std::string_view name,
     uint8_t lanes,
     uint16_t vgprs,
+    uint16_t sgprs,
     bool& out_dropped,
     std::vector<Reg>& out_reads,
     std::vector<Reg>& out_writes) {
@@ -224,23 +225,63 @@ Status ComputeEffects(
         !std::holds_alternative<SmemFields>(fields);
 
     if (const auto* sop = std::get_if<SopFields>(&fields)) {
-        if (StartsWith(name, "s_movrel") || StartsWith(name, "s_subvector_loop") ||
-            name == "s_rfe_b64") {
+        if (name == "s_rfe_b64") {
             return Status::Error(StatusCode::UnsupportedFormat, "Unsupported scalar control/relative instruction");
         }
-        for (const auto& s : sop->src) {
-            Status st = add_regs(s, out_reads);
+        // A relative move reaches whichever register M0 names, which the IR
+        // cannot fold: the whole range from the operand's own register to the
+        // end of the file is a read (a relative source) or a read and a write
+        // (a relative destination, which has to keep the registers it does not
+        // reach).  A base the program's own allocation does not hold is refused
+        // rather than widened over a file the program does not own.
+        const bool rel_src = name == "s_movrels_b32" || name == "s_movrels_b64" ||
+                             name == "s_movrelsd_2_b32";
+        const bool rel_dst = name == "s_movreld_b32" || name == "s_movreld_b64" ||
+                             name == "s_movrelsd_2_b32";
+        auto add_scalar_range = [&](const Operand& op, std::vector<Reg>& dst) -> Status {
+            if (op.kind != Operand::Kind::Scalar) {
+                return Status::Error(StatusCode::ShaderError, "Relative scalar base is not a scalar");
+            }
+            if (op.code >= sgprs) {
+                return Status::Error(StatusCode::UnsupportedFormat,
+                                     "A relative move names a register the program does not "
+                                     "declare in its SGPR allocation");
+            }
+            for (uint16_t r = op.code; r < sgprs; ++r) {
+                dst.push_back(Reg::S(static_cast<uint8_t>(r)));
+            }
+            return Status::Ok();
+        };
+        const bool relative = rel_src || rel_dst;
+        if (rel_src && !sop->src.empty()) {
+            Status st = add_scalar_range(sop->src[0], out_reads);
             if (!st.ok()) return st;
         }
-        if (sop->dst.has_value()) {
-            Status st = add_regs(*sop->dst, out_writes);
-            if (!st.ok()) return st;
-            if (StartsWith(name, "s_bitset") || StartsWith(name, "s_cmov") ||
-                name == "s_addk_i32" || name == "s_mulk_i32") {
-                st = add_regs(*sop->dst, out_reads);
+        if (!rel_src) {
+            for (const auto& s : sop->src) {
+                Status st = add_regs(s, out_reads);
                 if (!st.ok()) return st;
             }
         }
+        if (sop->dst.has_value()) {
+            if (rel_dst) {
+                // A relative destination keeps every register it does not
+                // reach, so the whole range is a read as well as a write.
+                Status st = add_scalar_range(*sop->dst, out_writes);
+                if (!st.ok()) return st;
+                st = add_scalar_range(*sop->dst, out_reads);
+                if (!st.ok()) return st;
+            } else {
+                Status st = add_regs(*sop->dst, out_writes);
+                if (!st.ok()) return st;
+                if (StartsWith(name, "s_bitset") || StartsWith(name, "s_cmov") ||
+                    name == "s_addk_i32" || name == "s_mulk_i32") {
+                    st = add_regs(*sop->dst, out_reads);
+                    if (!st.ok()) return st;
+                }
+            }
+        }
+        if (relative) out_reads.push_back(Reg::S(kRegM0));
         if (name == "s_addc_u32" || name == "s_subb_u32" || name == "s_cmovk_i32" ||
             StartsWith(name, "s_cselect_") || StartsWith(name, "s_cmov_")) {
             out_reads.push_back(Reg::Scc());
@@ -285,8 +326,15 @@ Status ComputeEffects(
                                   name == "v_movrelsd_2_b32" || name == "v_swaprel_b32");
         const bool dst_indexed = (name == "v_movreld_b32" || name == "v_movrelsd_b32" ||
                                   name == "v_movrelsd_2_b32" || name == "v_swaprel_b32");
+        // A relative move's base is a VGPR number whatever the decoder read the
+        // field as: the VOP source field holds 0-255 for the vector registers,
+        // and the low half of that range is the same number the scalar file
+        // carries, so an operand of either kind names the VGPR of its own code
+        // (stage F39).
         auto add_indexed = [&](const Operand& op, std::vector<Reg>& dst) -> Status {
-            if (op.kind != Operand::Kind::Vector || op.code >= vgprs) {
+            const bool vector_field = op.kind == Operand::Kind::Vector ||
+                                      op.kind == Operand::Kind::Scalar;
+            if (!vector_field || op.code >= vgprs) {
                 return Status::Error(StatusCode::ShaderError, "Relative VGPR base out of bounds");
             }
             for (uint16_t r = op.code; r < vgprs; ++r) {
@@ -306,6 +354,13 @@ Status ComputeEffects(
             Status st = dst_indexed ? add_indexed(*valu->dst, out_writes)
                                     : add_regs(*valu->dst, out_writes);
             if (!st.ok()) return st;
+            // A relative destination keeps every register the index does not
+            // reach, so the range it can write is a read of this instruction
+            // as well (stage F39).
+            if (dst_indexed) {
+                st = add_indexed(*valu->dst, out_reads);
+                if (!st.ok()) return st;
+            }
         }
         if (valu->carry.has_value()) {
             Status st = add_regs(*valu->carry, out_writes);
@@ -347,6 +402,8 @@ Status ComputeEffects(
                 if (!st.ok()) return st;
             }
         } else if (name == "v_swaprel_b32") {
+            // The two ranges trade their values, so each one is read and
+            // written: what a swap writes back is the other range's old value.
             if (!valu->src.empty()) {
                 Status st = add_indexed(valu->src[0], out_writes);
                 if (!st.ok()) return st;
@@ -1063,10 +1120,12 @@ Status BuildSsaIr(
     size_t size,
     bool wave64,
     uint16_t vgprs,
-    IrProgram& out_program) {
+    IrProgram& out_program,
+    uint16_t sgprs) {
     out_program = IrProgram{};
     out_program.wave64 = wave64;
     out_program.vgprs = vgprs;
+    out_program.sgprs = sgprs;
 
     std::vector<Instruction> list;
     Status st = DecodeProgram(code, size, list);
@@ -1150,7 +1209,7 @@ Status BuildSsaIr(
         DecodedFields fields = DecodeFields(machine, wave64 ? 64 : 32);
         bool dropped = false;
         std::vector<Reg> reads, writes;
-        st = ComputeEffects(machine, fields, name, lanes, vgprs, dropped, reads, writes);
+        st = ComputeEffects(machine, fields, name, lanes, vgprs, sgprs, dropped, reads, writes);
         if (!st.ok()) return st;
         if (!dropped) {
             IrInst ir_inst{};

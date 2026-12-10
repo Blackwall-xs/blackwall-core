@@ -473,6 +473,75 @@ uint32_t D16MergeHalf(uint32_t old_dword, uint32_t value, bool high);
 // store without the suffix takes the low half, which is the plain form.
 uint32_t D16StoreBits(uint32_t source, uint32_t bytes, bool high);
 
+// --- Stage F39: wave mode, relative indexing and the hardware registers ----
+//
+// Three families the tracker counts and the lifter used to name in
+// `LiftReport::unsupported_opcodes`: the wave-mode scalars, the relative-index
+// moves and the register-file scalars.  The rules with a bit pattern to get
+// right live here over plain integers, and `src/gpu/rdna2_lifter.cpp` repeats
+// them over DXIL values, so a test can check the rule against a hand-computed
+// answer and `dxil.dll` against the module.
+
+// `s_quadmask_b32`: one bit per quad, set when any of the four bits that quad
+// holds is set, so bit `i` answers bits `4i`..`4i+3` of the source.
+// `s_quadmask_b64` is this rule over each dword of the pair.
+uint32_t QuadMask32(uint32_t value);
+
+// `s_bitreplicate_b64_b32`: every one of the source's 32 bits repeated into a
+// 64-bit result, bit `i` landing in bits `2i` and `2i+1`.
+uint64_t BitReplicateB64B32(uint32_t value);
+
+// `s_flbit_i32`: the leading bits of the source that hold the sign bit's
+// value, reported the way the other bit scans are (`value` is -1 with `found`
+// clear when every bit holds it, which is a source of all zeros or all ones).
+BitScan FlbitI32(uint32_t value);
+
+// The hardware registers a `s_getreg_b32`/`s_setreg_b32` can name.  The console
+// has no D3D-sized equivalent for most of them, so the lifter models the ones
+// a shader can usefully read: the allocation it was launched with and the
+// mode its float operations run in.
+enum class HwReg : uint32_t {
+    kMemBases = 0,
+    kMode = 1,
+    kStatus = 2,
+    kTrapSts = 3,
+    kHwId = 4,
+    kGprAlloc = 5,
+    kLdsAlloc = 6,
+    kIbSts = 7,
+    kShMemBases = 9,
+};
+
+// The field an instruction's SIMM16 names: the register's id in the low four
+// bits, the field's offset in the next six, the field's width less one in the
+// five above those, and whether the answer is sign-extended in the top bit.
+struct HwRegField {
+    uint32_t id = 0;
+    uint32_t offset = 0;
+    uint32_t size = 1;
+    bool sign_extend = false;
+};
+
+HwRegField DecodeHwRegField(uint16_t simm);
+
+// The field `field` of the register value `reg`, shifted down and sign-extended
+// when the encoding asks for it, and the value `reg` becomes once the field is
+// written with `value`.  A field wider than the register is read as the whole
+// register, which is what the encoding's own masking states.
+uint32_t ReadHwRegField(uint32_t reg, const HwRegField& field);
+uint32_t WriteHwRegField(uint32_t reg, const HwRegField& field, uint32_t value);
+
+// The value the model starts each hardware register at, from what the program
+// declares: the allocation it was launched with, its mode register's reset
+// state, and zero for the registers the console does not state to the lifter.
+uint32_t InitialHwReg(HwReg reg, uint32_t sgprs, uint32_t vgprs, uint32_t lds_bytes);
+
+// The register number a relative move reaches: the base register the operand
+// names plus the index in M0, scaled by the form's stride (`2` for the 64-bit
+// and `_2` forms, whose index counts register pairs, and `1` otherwise).  An
+// answer at or past `regs` names nothing in the file, and the lowering answers
+// such a move with a zero rather than reads a register the program does not own.
+uint32_t RelativeRegIndex(uint32_t base, uint32_t m0, uint32_t stride, uint32_t regs);
 // --- Stage F40: the remaining group-shared forms ---------------------------
 //
 // The rules these forms state over plain integers, which `tests/test_rdna2_lds_tail`
