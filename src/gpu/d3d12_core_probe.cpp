@@ -147,10 +147,10 @@ void ProbeAdapterIdentity(ID3D12Device* device, D3D12CoreCapabilities& out) {
     adapter->Release();
 }
 
-// The module's file version, from its version resource. A module without one
-// (a dump build) leaves every part zero and the string empty, which the report
-// states rather than inventing a version.
-void ReadModuleVersion(const wchar_t* module_path, D3D12CoreCapabilities& out) {
+
+// Read the version resource of a specific module path (not necessarily loaded).
+// Returns the four version parts and the formatted string, or leaves them zero/empty on failure.
+void ReadModuleVersionAtPath(const wchar_t* module_path, D3D12CoreCapabilities& out) {
     DWORD handle = 0;
     const DWORD size = GetFileVersionInfoSizeW(module_path, &handle);
     if (size == 0) {
@@ -175,6 +175,49 @@ void ReadModuleVersion(const wchar_t* module_path, D3D12CoreCapabilities& out) {
     out.core_version = text;
 }
 
+// Probe the colocated D3D12\D3D12Core.dll (the Agility SDK runtime) for its
+// VS_FIXEDFILEINFO version. The file version follows the pattern 1.<SDK>.<patch>.0,
+// so the SDK version is the minor component. Returns true if the colocated DLL
+// was found and read, false if missing or unreadable (fallback to System32).
+bool ProbeColocatedD3D12Core(D3D12CoreCapabilities& out) {
+    wchar_t exe_path[MAX_PATH * 2] = {};
+    const DWORD exe_written = GetModuleFileNameW(nullptr, exe_path, MAX_PATH * 2);
+    if (exe_written == 0 || exe_written >= MAX_PATH * 2) {
+        return false;
+    }
+    // Find the directory containing the executable.
+    wchar_t* last_slash = wcsrchr(exe_path, L'\\');
+    if (!last_slash) {
+        return false;
+    }
+    *last_slash = L'\0';
+    // Append D3D12\D3D12Core.dll
+    wcscat_s(exe_path, L"\\D3D12\\D3D12Core.dll");
+
+    DWORD attrs = GetFileAttributesW(exe_path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+
+    ReadModuleVersionAtPath(exe_path, out);
+    if (out.core_version.empty()) {
+        return false;
+    }
+    out.core_path = WideToUtf8(exe_path);
+    // The file version is 1.<SDK>.<patch>.0, so SDK version = minor component
+    out.agility.announced = true;
+    out.agility.sdk_version = out.version_minor;
+    out.agility.sdk_path = ".\\D3D12\\";
+    return true;
+}
+
+// The module's file version, from its version resource. A module without one
+// (a dump build) leaves every part zero and the string empty, which the report
+// states rather than inventing a version.
+void ReadModuleVersion(const wchar_t* module_path, D3D12CoreCapabilities& out) {
+    ReadModuleVersionAtPath(module_path, out);
+}
+
 #endif  // _WIN32
 
 }  // namespace
@@ -187,25 +230,37 @@ Status ProbeD3D12Core(D3D12CoreCapabilities& out) {
     // will be loaded.
     out = D3D12CoreCapabilities{};
     out.agility = ReadOwnAnnouncement();
-    HMODULE core = GetModuleHandleW(L"D3D12Core.dll");
-    if (!core) {
-        return Status::Ok();
+
+    // First, probe the colocated D3D12\D3D12Core.dll (Agility SDK runtime)
+    // by reading its VS_FIXEDFILEINFO version resource directly from disk.
+    // This works before any D3D12 initialization and determines the exact
+    // D3D12SDKVersion the colocated runtime provides.
+    bool has_colocated = ProbeColocatedD3D12Core(out);
+
+    // If no colocated runtime, fall back to checking what's loaded (which
+    // happens after device creation) or the System32 inbox runtime.
+    if (!has_colocated) {
+        HMODULE core = GetModuleHandleW(L"D3D12Core.dll");
+        if (!core) {
+            // No D3D12Core.dll loaded yet - this is expected before device creation.
+            // The announcement (if any) still determines which runtime will load.
+            return Status::Ok();
+        }
+        wchar_t path[MAX_PATH * 2] = {};
+        constexpr DWORD kPathBytes = static_cast<DWORD>(MAX_PATH * 2);
+        const DWORD written = GetModuleFileNameW(core, path, kPathBytes);
+        if (written == 0 || written >= kPathBytes) {
+            return Status::Error(StatusCode::DeviceError, "The path of the loaded D3D12Core.dll could not be read");
+        }
+        out.core_path = WideToUtf8(path);
+        ReadModuleVersion(path, out);
     }
-    wchar_t path[MAX_PATH * 2] = {};
-    constexpr DWORD kPathBytes = static_cast<DWORD>(MAX_PATH * 2);
-    const DWORD written = GetModuleFileNameW(core, path, kPathBytes);
-    if (written == 0 || written >= kPathBytes) {
-        return Status::Error(StatusCode::DeviceError, "The path of the loaded D3D12Core.dll could not be read");
-    }
-    out.core_path = WideToUtf8(path);
-    ReadModuleVersion(path, out);
     return Status::Ok();
 #else
     (void)out;
     return Status::Error(StatusCode::NotImplemented, "D3D12 is a Windows API");
 #endif
 }
-
 Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out) {
 #if defined(_WIN32)
     if (!device) {
@@ -371,8 +426,19 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
         std::snprintf(line, sizeof(line), "Agility SDK: announced version %u, path \"%s\"\n",
                       caps.agility.sdk_version, caps.agility.sdk_path.c_str());
         report += line;
+        // Determine feature tier from SDK version
+        if (caps.agility.sdk_version >= 620) {
+            report += "Agility SDK feature tier: 1.620+ (ID3D12Device15, Enhanced Barriers, D3D12_OPTIONS22)\n";
+        } else if (caps.agility.sdk_version >= 614) {
+            report += "Agility SDK feature tier: 1.614+ (ID3D12Device15, Enhanced Barriers, D3D12_OPTIONS22)\n";
+        } else {
+            std::snprintf(line, sizeof(line), "Agility SDK feature tier: 1.%u (may lack ID3D12Device15, Enhanced Barriers, D3D12_OPTIONS22)\n",
+                          caps.agility.sdk_version);
+            report += line;
+        }
     } else {
         report += "Agility SDK: not announced (the executable exports no D3D12SDKVersion/D3D12SDKPath)\n";
+        report += "Agility SDK feature tier: inbox runtime (no ID3D12Device15, Enhanced Barriers, D3D12_OPTIONS22)\n";
     }
     if (caps.device_queried) {
         if (caps.adapter_vendor_id != 0 || caps.adapter_device_id != 0) {
@@ -418,7 +484,6 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
     }
     return report;
 }
-
 const D3D12CoreCapabilities& LastProbedD3D12Capabilities() {
     return g_last_probe;
 }

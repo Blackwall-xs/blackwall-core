@@ -178,6 +178,16 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
         return Status::Error(StatusCode::DeviceError, "CreateDXGIFactory1 failed");
     }
 
+    // Probe the D3D12 runtime early (before device creation) to log the
+    // colocated D3D12\D3D12Core.dll version and Agility SDK feature tier.
+    D3D12CoreCapabilities early_caps;
+    if (ProbeD3D12Core(early_caps).ok()) {
+        const std::string early_report = FormatD3D12CoreReport(early_caps);
+        std::cerr << "[Blackwall][d3d12] " << early_report;
+    } else {
+        std::cerr << "[Blackwall][d3d12] Early runtime probe failed\n";
+    }
+
     auto try_create_device = [&](IDXGIAdapter1* candidate) -> bool {
         if (!candidate) return false;
         ID3D12Device* dev = nullptr;
@@ -191,6 +201,7 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
         return false;
     };
 
+
     if (prefer_warp) {
         IDXGIAdapter1* warp = nullptr;
         if (SUCCEEDED(impl_->factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) && warp) {
@@ -199,24 +210,6 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
         }
     }
 
-    if (!impl_->device) {
-        IDXGIAdapter1* preferred = nullptr;
-        IDXGIFactory6* factory6 = nullptr;
-        if (SUCCEEDED(impl_->factory->QueryInterface(IID_PPV_ARGS(&factory6))) && factory6) {
-            factory6->EnumAdapterByGpuPreference(
-                0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&preferred));
-            factory6->Release();
-        }
-        if (preferred) {
-            DXGI_ADAPTER_DESC1 desc{};
-            const bool is_sw = SUCCEEDED(preferred->GetDesc1(&desc)) &&
-                               (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
-            if (!is_sw) {
-                try_create_device(preferred);
-            }
-            preferred->Release();
-        }
-    }
 
     if (!impl_->device) {
         for (UINT idx = 0;; ++idx) {
@@ -282,15 +275,24 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
         adapter_info_.raytracing_tier = static_cast<uint32_t>(opts5.RaytracingTier);
     }
 
-    // Which D3D12Core.dll answered this device, what version it is and whether
-    // it has the tiers a Gen9 title's feature set needs. The block is printed as
-    // one piece so a run states its host instead of discovering a missing tier
-    // at the first call that needs it.
+
+    // Probe the full capabilities (core + device) to populate the globals for tests.
     D3D12CoreCapabilities capabilities;
     if (ProbeD3D12Capabilities(impl_->device, capabilities).ok()) {
-        const std::string report = FormatD3D12CoreReport(capabilities);
-        std::cerr << "[Blackwall][d3d12] " << report;
-        if (capabilities.device_queried && capabilities.wave_lane_min > 0) {
+        // The core runtime info was already logged before device creation.
+        // Log only device capabilities here.
+        if (capabilities.device_queried) {
+            std::cerr << "[Blackwall][d3d12] Device capabilities: Shader Model "
+                      << ShaderModelName(capabilities.highest_shader_model)
+                      << ", Resource Binding " << ResourceBindingTierName(capabilities.resource_binding_tier)
+                      << ", DXR " << RaytracingTierName(capabilities.raytracing_tier)
+                      << ", wave lanes " << capabilities.wave_lane_min << ".." << capabilities.wave_lane_max;
+            if (capabilities.byte_offset_views_probed) {
+                std::cerr << ", Byte-offset buffer views: "
+                          << (capabilities.create_byte_offset_views_supported ? "supported" : "not supported")
+                          << " (D3D12_OPTIONS22)";
+            }
+            std::cerr << "\n";
             adapter_info_.wave_lane_min = capabilities.wave_lane_min;
             adapter_info_.wave_lane_max = capabilities.wave_lane_max;
             adapter_info_.shader_model = capabilities.highest_shader_model;
@@ -299,7 +301,6 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
     } else {
         std::cerr << "[Blackwall][d3d12] The host capability probe failed\n";
     }
-
     D3D12_COMMAND_QUEUE_DESC qdesc{};
     qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     qdesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
