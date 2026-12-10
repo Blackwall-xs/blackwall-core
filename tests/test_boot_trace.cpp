@@ -18,6 +18,11 @@
 //     is formatted by the filter of a process that has already faulted, so the
 //     test re-runs itself as a child, faults on purpose, and reads what the
 //     child left on stderr rather than a string it built itself.
+//
+// Stage F53 extends it to the two observations the loader cannot see: a file a
+// shim opened itself and a delay-load import resolved at run time. The shim half
+// is checked against the DirectStorage shim's own open, so what is exercised is
+// the hook at the call site and not the recorder beside it.
 
 // std::fopen on a fixed temporary path is what this test wants; the "safe"
 // variants would add a second name for the same file and no safety.
@@ -40,6 +45,7 @@
 #include <windows.h>
 #endif
 
+#include "blackwall/io/dstorage_abi.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/crash_report.h"
 
@@ -90,6 +96,12 @@ int TargetImport(int value) {
     return value + kTargetAnswer;
 }
 
+#if defined(_WIN32)
+// Defined with the crash-child helpers below; the shim-open test uses the same
+// temporary directory.
+std::string TempPath(const char* name);
+#endif
+
 // A trace that has recorded nothing: disarming it releases the thunks of the
 // previous arm, and arming it again starts the clock.
 void RearmTrace() {
@@ -102,6 +114,8 @@ void TestSwitchOffRecordsNothing() {
     CHECK(!blackwall::BootTraceEnabled());
 
     blackwall::RecordBootFileOpened(std::string("G:\\data\\block.rpf"), true, 0);
+    blackwall::RecordBootShimFileOpened("dstorage", std::string("G:\\data\\block.xvd"), true, 0u);
+    blackwall::RecordBootDelayLoad("d3d12_xs.dll", "D3D12CreateDevice", true);
     int (*target)(int) = &TargetImport;
     void* slot = blackwall::TraceImportResolution("kernel32.dll", "CreateFileW", "hle",
                                                   reinterpret_cast<void*>(target));
@@ -111,9 +125,62 @@ void TestSwitchOffRecordsNothing() {
     CHECK(snapshot.files_opened == 0);
     CHECK(snapshot.imports_resolved == 0);
     CHECK(snapshot.calls == 0);
+    CHECK(snapshot.shim_files_opened == 0);
+    CHECK(snapshot.delay_loads_resolved == 0);
     CHECK(snapshot.last_file.empty());
+    CHECK(snapshot.last_shim_file.empty());
+    CHECK(snapshot.last_delay_load.empty());
     CHECK(snapshot.last_import.empty());
     CHECK(snapshot.last_call.empty());
+    CHECK(blackwall::FormatBootTrace().empty());
+}
+
+// The two blind spots stage F53 closed: a shim's own open and a delay-load
+// resolution. Both are kept apart from the host file and static import counts,
+// because a reader needs to know which of the two a run stopped in.
+void TestShimOpenAndDelayLoadAreRecorded() {
+    RearmTrace();
+
+    blackwall::RecordBootShimFileOpened("dstorage-xvd", std::string("G:\\xvd\\megapack.xvd"),
+                                        true, 0u);
+    blackwall::RecordBootShimFileOpened("dstorage", std::wstring(L"G:\\data\\missing.pak"), false,
+                                        2u);
+    blackwall::RecordBootDelayLoad("d3d12_xs.dll", "D3D12CreateDevice", true);
+    blackwall::RecordBootDelayLoad("xgameruntime.dll", "XGameRuntimeInitialize", false);
+
+    const blackwall::BootTraceSnapshot snapshot = blackwall::ReadBootTrace();
+    CHECK(snapshot.readable);
+    CHECK(snapshot.shim_files_opened == 2);
+    CHECK(snapshot.delay_loads_resolved == 2);
+    // The last of each is what a reader sees first, and the wide overload goes
+    // through the same conversion the file hooks use.
+    CHECK(snapshot.last_shim_file == "G:\\data\\missing.pak");
+    CHECK(snapshot.last_shim_file_origin == "dstorage");
+    CHECK_CONTAINS(snapshot.last_shim_file_status, "failed");
+    CHECK(snapshot.last_shim_file_ms >= 0.0);
+    CHECK(snapshot.last_delay_load == "xgameruntime.dll!XGameRuntimeInitialize");
+    CHECK(snapshot.last_delay_load_status == "unresolved");
+    CHECK(snapshot.last_delay_load_ms >= 0.0);
+    // A shim's open is not a host open, and a delay-load is not a static
+    // import: neither is folded into the other pair of counters.
+    CHECK(snapshot.files_opened == 0);
+    CHECK(snapshot.imports_resolved == 0);
+
+    const std::string text = blackwall::FormatBootTrace();
+    CHECK_CONTAINS(text, "shim opens:");
+    CHECK_CONTAINS(text, "G:\\data\\missing.pak");
+    CHECK_CONTAINS(text, "[dstorage]");
+    CHECK_CONTAINS(text, "delay-loads:");
+    CHECK_CONTAINS(text, "xgameruntime.dll!XGameRuntimeInitialize");
+    CHECK_CONTAINS(text, "[unresolved]");
+
+    // Arming the trace again starts the new fields empty as well.
+    RearmTrace();
+    const blackwall::BootTraceSnapshot cleared = blackwall::ReadBootTrace();
+    CHECK(cleared.shim_files_opened == 0);
+    CHECK(cleared.delay_loads_resolved == 0);
+    CHECK(cleared.last_shim_file.empty());
+    CHECK(cleared.last_delay_load.empty());
     CHECK(blackwall::FormatBootTrace().empty());
 }
 
@@ -146,6 +213,49 @@ void TestRecordsTheThreeObservations() {
     CHECK_CONTAINS(failed.last_file_status, "failed");
     CHECK_CONTAINS(failed.last_file_status, "3");
 }
+
+#if defined(_WIN32)
+
+// The shim-open hook at the call site: the trace is armed and the built
+// DirectStorage shim is asked for a file that is there and one that is not. What
+// is recorded is what the shim recorded, not what this test passed to the
+// recorder.
+void TestDstorageShimOpenIsRecorded() {
+    RearmTrace();
+    uint64_t factory = 0;
+    CHECK(DStorageGetFactory(&factory) == 0);
+
+    uint64_t file = 0;
+    CHECK(DStorageOpenFile(factory, "G:\\data\\not-there.rpf", &file) != 0);
+    blackwall::BootTraceSnapshot snapshot = blackwall::ReadBootTrace();
+    CHECK(snapshot.shim_files_opened == 1);
+    CHECK(snapshot.last_shim_file == "G:\\data\\not-there.rpf");
+    CHECK(snapshot.last_shim_file_origin == "dstorage");
+    CHECK_CONTAINS(snapshot.last_shim_file_status, "failed");
+
+    // A file that is there is recorded as opened. The temporary name is the
+    // runner's own, so nothing here touches the title's data.
+    const std::string path = TempPath("blackwall_boot_trace_open.bin");
+    CHECK(!path.empty());
+    std::FILE* file_handle = std::fopen(path.c_str(), "wb");
+    CHECK(file_handle != nullptr);
+    if (file_handle) {
+        std::fclose(file_handle);
+    }
+    CHECK(DStorageOpenFile(factory, path.c_str(), &file) == 0);
+    snapshot = blackwall::ReadBootTrace();
+    CHECK(snapshot.shim_files_opened == 2);
+    CHECK(snapshot.last_shim_file == path);
+    CHECK(snapshot.last_shim_file_status == "opened");
+    if (file != 0) {
+        DStorageCloseFile(file);
+    }
+    std::remove(path.c_str());
+    DStorageDestroyFactory(factory);
+    blackwall::SetBootTraceEnabled(false);
+}
+
+#endif  // _WIN32
 
 // The thunk is only built where the loader runs: Windows x64 has the code page
 // to build it in, and the other hosts record the resolution and leave the slot
@@ -340,6 +450,10 @@ int main(int argc, char** argv) {
 #endif
     TestSwitchOffRecordsNothing();
     TestRecordsTheThreeObservations();
+    TestShimOpenAndDelayLoadAreRecorded();
+#if defined(_WIN32)
+    TestDstorageShimOpenIsRecorded();
+#endif
 #if defined(_WIN32)
     TestTracedSlotReachesTheImportAndRecordsTheCall();
     TestDifferentImportsRecordDifferentCalls();

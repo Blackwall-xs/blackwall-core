@@ -260,6 +260,162 @@ ShadowResidencyDecision DecideShadowResidency(
     uint64_t hard_ceiling_bytes);
 
 // ---------------------------------------------------------------------------
+// Pooled VRAM slabs for small and transient buffers (stage F38)
+// ---------------------------------------------------------------------------
+//
+// A title makes the same small buffers every frame: a 256-byte constant, a
+// 4 KiB vertex range, a short indirect argument list, a staging block for one
+// copy. Each of those used to be a committed resource of its own, and a
+// committed resource is not free on the host even when it is small - the
+// runtime records it, the driver backs it and, when it is released, the work of
+// undoing all that runs on a thread the title is waiting on. The console has
+// none of that cost, because its memory is one.
+//
+// The pool below is that one memory, as far as the host allows: one committed
+// slab is carved into blocks of a few power-of-two size classes, and a small
+// buffer is a block of it. A block that is released comes back to its class's
+// free list and is handed out again, so the committed resources a frame makes
+// are bounded by its peak use of each class rather than by its buffer count.
+//
+// What it is not: a slab is a single committed resource, so two blocks of it are
+// the same host allocation and a placed-resource alias between them is not a
+// real alias. Blocks are for buffers whose bytes the runner does not have to
+// place at a title-named offset; a placed resource keeps going through
+// `PlanHeapPlacement` and the host's own `CreatePlacedResource`.
+
+// The smallest and largest block a slab serves, and the slab's own size.
+inline constexpr uint64_t kVramSlabMinBlockBytes = 256;
+inline constexpr uint64_t kVramSlabMaxBlockBytes = 64ull * 1024ull;
+inline constexpr uint64_t kVramSlabBytes = 4ull * 1024ull * 1024ull;
+
+// The number of power-of-two classes between the two bounds: 256 B .. 64 KiB.
+inline constexpr uint32_t kVramSlabClassCount = 9;
+
+// The size class a request of `bytes` belongs to, or `kVramSlabClassCount` when
+// the request is too large to be pooled. The class a block of class `index` is
+// `kVramSlabMinBlockBytes << index`.
+uint32_t VramSlabClassFor(uint64_t bytes) noexcept;
+
+// The bytes a block of `size_class` holds.
+uint64_t VramSlabBlockBytes(uint32_t size_class) noexcept;
+
+// What one block of a slab is.
+struct VramSlabBlock {
+    bool valid = false;
+    uint32_t size_class = 0;
+    // The slab the block came from, and the block's index inside it. The byte
+    // offset of the block is `index * VramSlabBlockBytes(size_class)`; the
+    // size of one slab of that class is `blocks * VramSlabBlockBytes`.
+    uint32_t slab = 0;
+    uint32_t index = 0;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+};
+
+// What the pool has done, for a statistics call or a test.
+struct VramSlabPoolStats {
+    // Slabs the pool has committed, and the bytes they hold.
+    uint64_t slabs = 0;
+    uint64_t committed_bytes = 0;
+    // Blocks handed out and bytes they hold, at this moment and at the highest
+    // the pool has ever been.
+    uint64_t blocks_in_use = 0;
+    uint64_t bytes_in_use = 0;
+    uint64_t peak_bytes_in_use = 0;
+    // Allocations served, and the ones served from a block a release had
+    // already given back - the reuse the pool exists for.
+    uint64_t allocations = 0;
+    uint64_t reuses = 0;
+    // Requests the pool refused: larger than the largest class, or past the
+    // pool's byte budget.
+    uint64_t refusals = 0;
+    // Slabs released whole because every block of them was free.
+    uint64_t trimmed_slabs = 0;
+    // The bytes the requests served so far did not use, summed over every
+    // allocation the pool has made: the class's block size less the request.
+    uint64_t wasted_bytes = 0;
+};
+
+// A pool of committed slabs carved into blocks of a few power-of-two classes.
+//
+// The pool owns no host API: a slab is a record it keeps, and the caller commits
+// (and releases) the resource a slab stands for. `CommittedBytes` and `slabs`
+// are therefore what the caller has paid for, and `max_bytes` is the bound the
+// pool refuses past rather than a bound the host enforces.
+class VramSlabPool {
+public:
+    explicit VramSlabPool(uint64_t max_bytes = 0);
+    ~VramSlabPool() = default;
+    VramSlabPool(const VramSlabPool&) = delete;
+    VramSlabPool& operator=(const VramSlabPool&) = delete;
+
+    // Hands out a block of at least `bytes`. A zero request, one past the
+    // largest class, or one that would take the pool past its budget is
+    // refused, and every refusal is counted.
+    Status Allocate(uint64_t bytes, VramSlabBlock& out);
+
+    // Gives a block back. A block that is not the pool's, or one already given
+    // back, is refused and counted, and the pool's accounting does not move.
+    Status Release(const VramSlabBlock& block);
+
+    // Releases the slabs whose blocks are all free, and answers how many bytes
+    // that gave back. A pool with blocks in flight keeps their slabs.
+    uint64_t Trim();
+
+    // Drops every record. A caller that owns host resources has to release
+    // them first: the pool does not know they exist.
+    void Clear();
+
+    uint64_t max_bytes() const;
+    void set_max_bytes(uint64_t max_bytes);
+
+    VramSlabPoolStats GetStats() const;
+    // The blocks a slab of `size_class` holds.
+    uint32_t BlocksPerSlab(uint32_t size_class) const;
+    // The slab slots the pool has made. A slot index is stable for the life of
+    // the pool - a trimmed slot is marked, never reused - so a caller that keeps
+    // one host resource per slot can index it by the slot a block names.
+    size_t SlabSlots() const;
+
+private:
+    // One committed slab. `free` is the block map: a set entry is a block no
+    // caller holds, so a double release is visible and a trim knows the slab is
+    // whole.
+    struct FreeBlock {
+        uint32_t slab = 0;
+        uint32_t index = 0;
+    };
+
+    struct Slab {
+        uint32_t size_class = 0;
+        uint64_t block_bytes = 0;
+        uint32_t block_count = 0;
+        uint32_t free_count = 0;
+        bool trimmed = false;
+        std::vector<bool> free;
+        // Whether a block has ever been handed out. A block that has is a reuse
+        // when it is handed out again; a block that has not is the slab being
+        // filled for the first time.
+        std::vector<bool> used;
+    };
+
+    Slab* FindSlab(uint32_t index);
+    const Slab* FindSlab(uint32_t index) const;
+    uint32_t NewSlab(uint32_t size_class);
+
+    uint64_t max_bytes_ = 0;
+    // Slabs in creation order. A trimmed slab is marked, not erased, so the
+    // index in a block a caller still holds names the slab it named before.
+    std::vector<Slab> slabs_;
+    // Free blocks per class, as a stack: the last released is the next one out.
+    std::vector<FreeBlock> free_blocks_[kVramSlabClassCount];
+    uint64_t blocks_in_use_[kVramSlabClassCount]{};
+    uint64_t bytes_in_use_[kVramSlabClassCount]{};
+    VramSlabPoolStats stats_;
+    mutable std::mutex mutex_;
+};
+
+// ---------------------------------------------------------------------------
 // Placed resources inside one heap (stage F30)
 // ---------------------------------------------------------------------------
 //
@@ -1036,6 +1192,253 @@ private:
     Pool pools_[static_cast<size_t>(TexturePoolClass::Count)];
     std::vector<Live> live_;
     Stats stats_{};
+};
+
+// ---------------------------------------------------------------------------
+// The COPY queue a shadow's dirty bytes are fed on (stage F47)
+// ---------------------------------------------------------------------------
+//
+// A submission used to carry its dirty pages on the title's thread: the upload
+// buffer was mapped, the copies recorded, the list executed, and the thread
+// waited on a fence before the staging buffer could be used again. One pass of
+// copies therefore cost one blocking wait, and a frame with several passes cost
+// one wait each. The console has no such stall, because its copies are queued.
+//
+// The copies now go to a queue of their own and are synchronized by fence
+// value. A pass is planned, recorded and submitted, and the value its fence
+// will reach is what the caller keeps; the staging slot the pass reads is held
+// until that value has completed, and a slot is taken back by comparing
+// completed values rather than by waiting for one. A caller that runs out of
+// slots either grows the ring or waits once for the oldest pass, and the
+// difference between the two is what the feeder counts.
+
+// One copy the copy queue records: the bytes of the resource and where they sit
+// in the staging slot the pass reads.
+struct CopyQueueCopy {
+    ShadowUploadRange range;      // the bytes of the resource
+    uint64_t staging_offset = 0;  // bytes from the start of the pass's slot
+};
+
+// One ExecuteCommandLists on the copy queue.
+struct CopyQueuePass {
+    uint32_t index = 0;         // 0-based within the plan
+    uint32_t staging_slot = 0;  // the slot the pass reads
+    uint64_t fence_value = 0;   // the value the queue signals when it has run
+    std::vector<CopyQueueCopy> copies;
+    uint64_t bytes = 0;         // bytes of the resource it copies
+    uint64_t staging_bytes = 0; // bytes of its slot it reads
+};
+
+// How the dirty bytes of one resource are fed to the copy queue.
+struct CopyQueueFeedOptions {
+    // The bytes of one staging slot, which is also the most one pass copies.
+    uint64_t staging_slot_bytes = kShadowStagingChunkBytes;
+    // The staging slots the caller owns. A pass reads one slot, so a plan over
+    // more than one slot's worth of bytes needs more than one pass.
+    uint32_t slots = 2;
+    // The most copies one pass records; zero is no bound.
+    uint32_t max_copies_per_pass = 0;
+    // The fence value the queue has already signalled.
+    uint64_t fence_base = 0;
+};
+
+struct CopyQueueFeedPlan {
+    std::vector<CopyQueuePass> passes;
+    uint64_t bytes = 0;         // the resource bytes every pass copies together
+    uint64_t fence_values = 0;  // distinct fence values the plan needs
+    uint64_t fence_first = 0;
+    uint64_t fence_last = 0;
+    uint32_t slots_used = 0;
+};
+
+// Plans the copy queue's passes over the dirty ranges of one resource.
+//
+//  - every byte of every range is carried exactly once and in order, and each
+//    range is clipped to the resource;
+//  - a pass reads one staging slot, so a pass carries no more than
+//    `staging_slot_bytes` and no more than `max_copies_per_pass` copies;
+//  - a range that does not fit in the rest of a slot starts the next pass, and
+//    the slots are used round-robin so consecutive passes do not fight over
+//    one;
+//  - the passes are numbered from zero and their fence values are
+//    `fence_base + 1`, `fence_base + 2`, and so on, which is what tells two
+//    passes apart without a wait.
+//
+// A slot size of zero, no slots, or no range is refused rather than answered
+// with a plan that copies nothing.
+Status PlanCopyQueueFeeding(
+    uint64_t resource_size,
+    const std::vector<ShadowUploadRange>& ranges,
+    const CopyQueueFeedOptions& options,
+    CopyQueueFeedPlan& out);
+
+// The staging ring a submission hands its copies to, and the fence values that
+// hold each slot.
+//
+// The feeder never blocks: `AcquireSlot` compares the completed fence value with
+// the value each slot is held by and answers false when every slot is still in
+// flight. That false is a stall the caller pays for by waiting once, which it
+// reports here, or by growing the ring, and the two are counted apart. A slot is
+// released by `CompleteThrough` alone, so a caller that mismeasures what the
+// queue finished cannot free a slot a pass still reads.
+class CopyQueueFeeder {
+public:
+    explicit CopyQueueFeeder(uint64_t staging_slot_bytes,
+                             uint32_t slots = 2);
+
+    // Reserves the next free slot for a pass of `bytes` bytes and answers the
+    // fence value that pass will signal. False when every slot is still in
+    // flight, or when `bytes` is more than one slot holds.
+    bool AcquireSlot(uint64_t bytes, uint32_t& out_slot, uint64_t& out_fence_value);
+
+    // The queue signalled `fence_value`: every slot held by a value at or below
+    // it is free again. An older value than the one already completed changes
+    // nothing.
+    void CompleteThrough(uint64_t fence_value);
+
+    // The caller waited once because every slot was in flight.
+    void ReportStall();
+    void ReportStallEnded();
+
+    // Adds `slots` slots to the ring, which is the other answer to a full ring.
+    void Grow(uint32_t slots);
+
+    uint64_t staging_slot_bytes() const { return staging_slot_bytes_; }
+    uint32_t slots() const { return static_cast<uint32_t>(slot_fences_.size()); }
+    uint32_t slots_in_flight() const;
+    uint32_t slots_free() const;
+    uint64_t completed_fence() const { return completed_fence_; }
+    // The value the next acquired slot is held by, without acquiring it.
+    uint64_t next_fence_value() const { return next_fence_value_; }
+
+    struct Stats {
+        uint64_t slots_acquired = 0;
+        uint64_t slots_released = 0;
+        uint64_t stalls = 0;
+        uint64_t stall_waits = 0;
+        uint64_t bytes_staged = 0;
+        uint32_t max_in_flight = 0;
+        uint32_t grown_slots = 0;
+    };
+
+    Stats GetStats() const;
+
+private:
+    uint64_t staging_slot_bytes_ = 0;
+    // The fence value each slot is held by; zero is a free slot.
+    std::vector<uint64_t> slot_fences_;
+    uint64_t next_fence_value_ = 1;
+    uint64_t completed_fence_ = 0;
+    bool stalled_ = false;
+    Stats stats_;
+};
+
+// ---------------------------------------------------------------------------
+// The bidirectional byte-run diff of a UAV readback (stage F47)
+// ---------------------------------------------------------------------------
+//
+// A readback copied the whole resource back and then compared it page by page on
+// one thread, so a shader that wrote 4 KiB of an 8 MiB buffer cost 8 MiB of copy
+// and 16 MiB of comparison. A UAV's writes are sparse and its readback is
+// frequent, so the comparison is now a byte-run walk that runs over the AVX2
+// kernel when the host has one, and it looks at both directions at once:
+//
+//  - a byte the resource changed and the CPU's copy did not is written back to
+//    the CPU's copy;
+//  - a byte the CPU wrote and the resource did not is uploaded to the resource;
+//  - a byte both sides changed to different values is a conflict, which is
+//    named and counted rather than resolved by overwriting one of them.
+//
+// The snapshot is what makes the three copies comparable: it is the CPU's copy
+// as it stood when the submission was recorded, so a CPU write that happened
+// while the GPU was running is told apart from a byte neither side touched.
+
+// One run of bytes a diff asks the caller to move.
+struct ByteRun {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+
+// What one bidirectional diff found, as runs in resource coordinates.
+struct UavReadbackDiff {
+    // The resource's bytes the CPU's copy is missing.
+    std::vector<ByteRun> writeback_runs;
+    // The CPU's bytes the resource is missing.
+    std::vector<ByteRun> upload_runs;
+    // The bytes both sides changed to different values. Neither run above
+    // covers them, so a caller that ignores this field writes back nothing that
+    // would clobber a CPU write it has not seen.
+    std::vector<ByteRun> conflict_runs;
+    uint64_t writeback_bytes = 0;
+    uint64_t upload_bytes = 0;
+    uint64_t conflict_bytes = 0;
+    uint64_t compared_bytes = 0;
+    // Whether the AVX2 kernel ran. False is the scalar walk, which answers the
+    // same runs and is the path every host without AVX2 takes.
+    bool vectorized = false;
+};
+
+// Whether the host can run the AVX2 kernel of the diff: an x86 CPU with AVX2
+// and an operating system that saves the wide registers.
+bool UavDiffVectorizedPathAvailable() noexcept;
+
+// "avx2" or "scalar", for a log line or a test's own output.
+const char* UavDiffPathName() noexcept;
+
+// Diffs three copies of the same `bytes` bytes: the submission's `snapshot`, the
+// CPU's copy now, and the resource's `gpu_copy`.
+//
+// `coalesce_bytes` is the gap two runs may have and still be reported as one, so
+// two changed bytes a few untouched bytes apart cost one copy rather than two.
+// `use_vector` asks for the AVX2 kernel; it is used only when the host has one,
+// and the result says which path ran.
+Status DiffUavReadback(const void* snapshot,
+                       const void* cpu_copy,
+                       const void* gpu_copy,
+                       uint64_t bytes,
+                       uint64_t coalesce_bytes,
+                       bool use_vector,
+                       UavReadbackDiff& out);
+
+// The same diff, always on the scalar walk. It is the reference the vector kernel
+// is checked against and the path a host without AVX2 takes.
+Status DiffUavReadbackScalar(const void* snapshot,
+                             const void* cpu_copy,
+                             const void* gpu_copy,
+                             uint64_t bytes,
+                             uint64_t coalesce_bytes,
+                             UavReadbackDiff& out);
+
+// Copies the bytes `runs` name from `src` to `dst`. The runs are clipped to
+// `bytes`, so a plan made against one buffer cannot read past another.
+Status CopyByteRuns(void* dst, const void* src, uint64_t bytes,
+                    const std::vector<ByteRun>& runs);
+
+// The CPU's copy as it stood when a submission was recorded.
+class UavReadbackSnapshot {
+public:
+    UavReadbackSnapshot() = default;
+
+    // Copies `bytes` bytes of the CPU's copy. A second call replaces the
+    // capture, which is what a new submission does.
+    Status Capture(const void* bytes, uint64_t size);
+
+    void Reset();
+    bool captured() const { return !bytes_.empty(); }
+    uint64_t size() const { return bytes_.size(); }
+    const void* data() const { return bytes_.empty() ? nullptr : bytes_.data(); }
+
+    // The diff of the capture against the CPU's copy now and the resource's
+    // bytes. Refused when the capture is empty, which is a readback that has no
+    // snapshot to compare against.
+    Status Diff(const void* cpu_copy,
+                const void* gpu_copy,
+                uint64_t coalesce_bytes,
+                bool use_vector,
+                UavReadbackDiff& out) const;
+
+private:
+    std::vector<uint8_t> bytes_;
 };
 
 }  // namespace blackwall::gpu

@@ -338,16 +338,46 @@ struct FrexpSplit {
 FrexpSplit FrexpSplitF32(uint32_t bits);
 FrexpSplit FrexpSplitF16(uint32_t half);
 
-// The rule of `v_msad_u8`: the sum of the four byte distances, counted only
-// where the mask's byte is not zero.
-uint32_t MsadU8(uint32_t a, uint32_t b, uint32_t mask);
+// The rule of `v_msad_u8`: the third source plus the sum of the four byte
+// distances, each counted only where the second source's byte is not zero.
+// The mask is the second source, not the third, and the third is the
+// accumulator the sum is added to, which is what the ISA's own description of
+// the form states.
+uint32_t MsadU8(uint32_t a, uint32_t b, uint32_t addend);
 
 // The rule of `v_qsad_pk_u16_u8`: the form's first source is eight bytes wide
-// and its second four, so the second quad is compared against the same four
-// bytes the first one was.  Each quad's four byte distances are summed into one
-// 16-bit half and that pair is added to the 64-bit accumulator the third source
-// names.
+// and its second four, and the four windows it compares slide one byte at a
+// time from the first source's low end: window `k` is bits `8k+31` down to
+// `8k`.  Each window's four byte distances are summed into one 16-bit field and
+// added to that field of the 64-bit accumulator the third source names.
 uint64_t QsadPkU16U8(uint64_t a, uint32_t b, uint64_t addend);
+
+// The rule of `v_mqsad_pk_u16_u8`: the same four sliding windows and the same
+// 16-bit fields as `QsadPkU16U8`, with `MsadU8`'s masking - a byte whose second
+// source byte is zero is left out of its window's sum.
+uint64_t MqsadPkU16U8(uint64_t a, uint32_t b, uint64_t addend);
+
+// The rule of `v_mqsad_u32_u8`: the same four sliding windows and the same
+// masking, each sum a whole 32-bit field added to its own dword of the 128-bit
+// accumulator the third source names.
+std::array<uint32_t, 4> MqsadU32U8(uint64_t a, uint32_t b,
+                                   const std::array<uint32_t, 4>& addend);
+
+// The 2/pi table `v_trig_preop_f64` reads: bit `index` of the constant's binary
+// fraction, `index` 1200 being the leading bit and 17 the last one the table
+// carries.  A bit past either end of the table is zero, which is how the
+// hardware's own table ends.
+bool TwoOverPiBit(int index);
+
+// The rule of `v_trig_preop_f64`: the 53-bit segment of 2/pi that starts
+// `shift` bits below the constant's leading bit, scaled by 2^(-53-shift), where
+// `shift` is the second source's low five bits times 53, plus - for a first
+// source whose exponent field is above 1077 - the exponent above that.  An
+// exponent field of 1968 or above gets one more 2^128 scale, which is the
+// hardware's own statement and what keeps its window out of the denormal range.
+// Only the first source's exponent field is read: its sign, its mantissa, an
+// infinity and a NaN all take the same path.
+uint64_t TrigPreopF64Bits(uint64_t s0_bits, uint32_t s1);
 
 // The rule of `v_lerp_u8`: `(s0.u8 * s1.u8 + (s2.u8 << 8) + 0x80) >> 8`.
 uint32_t LerpU8(uint32_t a, uint32_t b, uint32_t c);
@@ -442,6 +472,92 @@ uint32_t D16MergeHalf(uint32_t old_dword, uint32_t value, bool high);
 // half of the dword, truncated to the store's width (`bytes` is 1 or 2).  A
 // store without the suffix takes the low half, which is the plain form.
 uint32_t D16StoreBits(uint32_t source, uint32_t bytes, bool high);
+
+// --- Stage F39: wave mode, relative indexing and the hardware registers ----
+//
+// Three families the tracker counts and the lifter used to name in
+// `LiftReport::unsupported_opcodes`: the wave-mode scalars, the relative-index
+// moves and the register-file scalars.  The rules with a bit pattern to get
+// right live here over plain integers, and `src/gpu/rdna2_lifter.cpp` repeats
+// them over DXIL values, so a test can check the rule against a hand-computed
+// answer and `dxil.dll` against the module.
+
+// `s_quadmask_b32`: one bit per quad, set when any of the four bits that quad
+// holds is set, so bit `i` answers bits `4i`..`4i+3` of the source.
+// `s_quadmask_b64` is this rule over each dword of the pair.
+uint32_t QuadMask32(uint32_t value);
+
+// `s_bitreplicate_b64_b32`: every one of the source's 32 bits repeated into a
+// 64-bit result, bit `i` landing in bits `2i` and `2i+1`.
+uint64_t BitReplicateB64B32(uint32_t value);
+
+// `s_flbit_i32`: the leading bits of the source that hold the sign bit's
+// value, reported the way the other bit scans are (`value` is -1 with `found`
+// clear when every bit holds it, which is a source of all zeros or all ones).
+BitScan FlbitI32(uint32_t value);
+
+// The hardware registers a `s_getreg_b32`/`s_setreg_b32` can name.  The console
+// has no D3D-sized equivalent for most of them, so the lifter models the ones
+// a shader can usefully read: the allocation it was launched with and the
+// mode its float operations run in.
+enum class HwReg : uint32_t {
+    kMemBases = 0,
+    kMode = 1,
+    kStatus = 2,
+    kTrapSts = 3,
+    kHwId = 4,
+    kGprAlloc = 5,
+    kLdsAlloc = 6,
+    kIbSts = 7,
+    kShMemBases = 9,
+};
+
+// The field an instruction's SIMM16 names: the register's id in the low four
+// bits, the field's offset in the next six, the field's width less one in the
+// five above those, and whether the answer is sign-extended in the top bit.
+struct HwRegField {
+    uint32_t id = 0;
+    uint32_t offset = 0;
+    uint32_t size = 1;
+    bool sign_extend = false;
+};
+
+HwRegField DecodeHwRegField(uint16_t simm);
+
+// The field `field` of the register value `reg`, shifted down and sign-extended
+// when the encoding asks for it, and the value `reg` becomes once the field is
+// written with `value`.  A field wider than the register is read as the whole
+// register, which is what the encoding's own masking states.
+uint32_t ReadHwRegField(uint32_t reg, const HwRegField& field);
+uint32_t WriteHwRegField(uint32_t reg, const HwRegField& field, uint32_t value);
+
+// The value the model starts each hardware register at, from what the program
+// declares: the allocation it was launched with, its mode register's reset
+// state, and zero for the registers the console does not state to the lifter.
+uint32_t InitialHwReg(HwReg reg, uint32_t sgprs, uint32_t vgprs, uint32_t lds_bytes);
+
+// The register number a relative move reaches: the base register the operand
+// names plus the index in M0, scaled by the form's stride (`2` for the 64-bit
+// and `_2` forms, whose index counts register pairs, and `1` otherwise).  An
+// answer at or past `regs` names nothing in the file, and the lowering answers
+// such a move with a zero rather than reads a register the program does not own.
+uint32_t RelativeRegIndex(uint32_t base, uint32_t m0, uint32_t stride, uint32_t regs);
+// --- Stage F40: the remaining group-shared forms ---------------------------
+//
+// The rules these forms state over plain integers, which `tests/test_rdna2_lds_tail`
+// checks against hand-computed answers before it asks `dxil.dll` to accept the
+// modules the lowering emits.
+
+// `ds_wrap_rtn_b32`: the atomic count that wraps back into range.  The value in
+// the block comes down by `down` where it is not below it and up by `up` where
+// it is, so the answer is always inside [0, down + up) once the value is.
+uint32_t DsWrapRtnB32(uint32_t old_bits, uint32_t down, uint32_t up);
+
+// `ds_append`/`ds_consume`: the queue counter moves by the number of active
+// lanes, up for `ds_append` and down for `ds_consume`.  A counter that would
+// pass either end of the dword stops there instead of wrapping.
+uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append);
+
 
 struct SopFields {
     std::optional<Operand> dst;

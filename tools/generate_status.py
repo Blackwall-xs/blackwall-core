@@ -516,7 +516,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         CapabilityCheck("shared XMem page registry (#147)", "src/kernel/xmem_mapping.cpp", r"\bSharedXMemPageRegistry\b"),
         CapabilityCheck("non-UAV DEFAULT buffer shadowing", "src/shims/d3d12_xs_shim.cpp", r"\bShadowDefaultBuffer\b|\bNonUavShadow\b"),
         CapabilityCheck(">64 MiB shadow buffers (#147)", "src/shims/d3d12_xs_shim.cpp", r"kMaxShadowBufferBytes\s*=\s*(?:64|128|256|512)ull\s*<<\s*20"),
-        CapabilityCheck("chunked shadow staging & budget eviction (#147)", "src/shims/d3d12_xs_shim.cpp", r"\bPlanChunkedShadowStaging\b[\s\S]{0,6000}\bDecideShadowResidency\b"),
+        # Both halves of F30's bounded staging are wired into the shim, and the
+        # probe asks that both are there rather than that one appears before the
+        # other: the order the two calls sit in is an accident of where the code
+        # grew, and a probe on it fails a file that has not lost either capability.
+        CapabilityCheck("chunked shadow staging & budget eviction (#147)", "src/shims/d3d12_xs_shim.cpp", r"(?=[\s\S]*\bPlanChunkedShadowStaging\b)(?=[\s\S]*\bDecideShadowResidency\b)"),
         CapabilityCheck("OpenExistingHeapFromAddress wiring (#147)", "src/shims/d3d12_xs_shim.cpp", r"\bOpenExistingHeapFromAddress\s*\("),
     )
     xmem_impl, xmem_target, _, _ = evaluate_capabilities(xmem_checks)
@@ -578,6 +582,19 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     midw_checks = (
         CapabilityCheck("FSR 2/3 temporal history & EASU+RCAS", "src/shims/ffx_upscaler_shim.cpp", r"\bCreateGpuBuffer\b"),
         CapabilityCheck("real Bink 2 bitstream decode (#152)", "src/shims/bink2_scarlett_shim.cpp", r"\bDecodeRetailKb2Frame\b|\bBink2RetailBitstream\b"),
+        # #172: the macroblock video path (motion compensation, quantization and
+        # the inverse transform), the planar picture written straight into the
+        # title's planes, and the lapped-transform audio tracks. Each probe names
+        # the function that does the work, so a stage that regressed to a stub
+        # drops the capability instead of keeping the figure.
+        CapabilityCheck("intra/inter macroblocks with motion compensation (#172)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bReconstructMacroblockPlane\b"),
+        CapabilityCheck("planar YUV/alpha output into guest frame buffers (#172)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bWriteFramePlanes\b[\s\S]{0,2000}\bBINKPLANE_A\b"),
+        CapabilityCheck("Bink 2 audio track transform decode to PCM (#172)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bDecodeAudioPacket\b"),
+        CapabilityCheck("Bink 2 audio PCM handed to the caller (#172)",
+                        "include/blackwall/middleware/bink2_abi.h", r"\bBinkReadAudioFrames\b"),
         CapabilityCheck("ffx_upscaler_shim DX12 ID3D12Resource* ABI (#152)", "include/blackwall/middleware/ffx_abi.h", r"\bID3D12Resource\b"),
     )
     midw_impl, midw_target, _, _ = evaluate_capabilities(midw_checks)
@@ -665,7 +682,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
                 f"{xmem_cnt} exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; the XMemRuntime and the "
                 "shared physical-page registry are wired into xgameruntime and d3d12_xs, non-UAV DEFAULT buffers are "
                 "shadowed on Map, real host heaps back CreateHeap/CreatePlacedResource placements with heapOffset "
-                "aliasing, and the shadow pool is chunk-staged under the DXGI budget (#147)"
+                "aliasing, the shadow pool is chunk-staged under the DXGI budget (#147), and the pooled VRAM slabs "
+                "and the 40-bit GPU address to copy page directory answer small transient buffers and raw accesses (#168)"
             ),
         ),
         Subsystem(
@@ -763,9 +781,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=midw_target,
             notes=(
                 f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; FSR 2/3 temporal history, Bink 2 "
-                "bitstream frames whose skip packets keep the previous picture instead of failing the stream, and "
-                "an ffx_upscaler_shim dispatch with the DX12 ID3D12Resource*/ID3D12GraphicsCommandList* shape "
-                "beside the CPU RGBA path (#152)"
+                "bitstream frames whose skip packets keep the previous picture instead of failing the stream, "
+                "intra/inter macroblocks with half-pel motion compensation and dequantized DCT residuals "
+                "written as planar YUV/alpha straight into the title's frame buffers, the lapped-transform "
+                "audio tracks decoded to PCM (#172), and an ffx_upscaler_shim dispatch with the DX12 "
+                "ID3D12Resource*/ID3D12GraphicsCommandList* shape beside the CPU RGBA path (#152)"
             ),
         ),
         Subsystem(
@@ -789,9 +809,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             notes=(
                 f"{xs2_stages}: {TIER3_OPCODE_FIGURE_LONG} + DXBC+XDAT (#139) & FSSM (#140) landed; "
                 "stages F25 (#142: irreducible CFG, bounded s_setpc_b64, s_wqm/discard, Wave64->32 retry, pixel heap-index "
-                "scalarization) and F26 (#143: the inline RayQuery traversal loop, the lib_6_6 DXR library stage with its "
-                "export kinds and its RDAT export record) landed; missing: the payload/attribute signature of a hit or "
-                "miss export and its per-export RDAT resource record"
+                "scalarization), F26 (#143: the inline RayQuery traversal loop, the lib_6_6 DXR library stage with its "
+                "export kinds and its RDAT export record) and F41 (#171: the quad SAD family, the 2/pi reduction, the "
+                "wave-mode and register-file scalars, the cube-map helpers and the 64-bit and _src2 group-shared "
+                "forms) landed; missing: the payload/attribute signature of a hit or miss export and its per-export "
+                "RDAT resource record"
             ),
         ),
         Subsystem(

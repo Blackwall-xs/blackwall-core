@@ -29,6 +29,7 @@
 #include "blackwall/core/status.h"
 #include "blackwall/gpu/xg_layout.h"
 #include "blackwall/io/dstorage_codec.h"
+#include "blackwall/runtime/boot_trace.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -753,9 +754,15 @@ int32_t WINAPI FactoryOpenFile(Object* /*self*/, const wchar_t* path, const void
         CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         const int32_t hr = HresultFromWin32(GetLastError());
+        // The guest's own OpenFile reaches the host's CreateFileW directly, so
+        // the runner's file hooks never see it. A title whose first streaming
+        // read stalls is usually here, and this is the only record of it.
+        blackwall::RecordBootShimFileOpened("dstorage-guest", std::wstring(path), false,
+                                            static_cast<uint32_t>(hr));
         DS_LOG("OpenFile failed: %ls hr=0x%08X", path, static_cast<unsigned>(hr));
         return hr;
     }
+    blackwall::RecordBootShimFileOpened("dstorage-guest", std::wstring(path), true, 0);
     auto* file = new (std::nothrow) File();
     if (!file) {
         CloseHandle(handle);

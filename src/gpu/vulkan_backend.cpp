@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #if defined(_WIN32)
@@ -21,6 +23,19 @@
 #endif
 
 namespace blackwall {
+
+namespace gpu {
+
+void PublishGpuBackendSwitch(const char* backend) {
+    const std::string value = backend ? backend : "";
+#if defined(_WIN32)
+    _putenv_s(kGpuBackendEnvVar, value.c_str());
+#else
+    setenv(kGpuBackendEnvVar, value.c_str(), 1);
+#endif
+}
+
+}  // namespace gpu
 
 namespace {
 
@@ -3002,6 +3017,7 @@ Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
     };
 
     const Pipeline* bound = nullptr;
+    bool index_bound = objects.index_buffer == nullptr;
     for (const gpu::bridge::Command& command : translation.commands) {
         switch (command.op) {
             case gpu::bridge::Op::kBindPipeline: {
@@ -3048,6 +3064,13 @@ Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
                 break;
             }
             case gpu::bridge::Op::kDrawIndexed:
+                // The console's indexed draw reads the index buffer the title
+                // bound before it; a frame recorded from nothing names it here.
+                if (!index_bound) {
+                    CmdBindIndexBuffer(list, *objects.index_buffer, objects.index_offset,
+                                       objects.index_32bit);
+                    index_bound = true;
+                }
                 CmdDrawIndexed(list, command.index_count, command.instance_count,
                                command.first_index, command.base_vertex, command.first_instance);
                 break;
@@ -3081,6 +3104,11 @@ Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
                     return Status::Error(
                         StatusCode::InvalidArgument,
                         "the frame draws indirectly from a buffer it does not carry");
+                }
+                if (!index_bound) {
+                    CmdBindIndexBuffer(list, *objects.index_buffer, objects.index_offset,
+                                       objects.index_32bit);
+                    index_bound = true;
                 }
                 CmdDrawIndexedIndirect(list, *arguments, command.offset, command.draw_count,
                                        command.stride);
@@ -3230,6 +3258,34 @@ void VulkanBackend::CmdCopyImageToBuffer(CommandList& list, const Image& image,
                                   gpu::vk::TranslateImageLayout(state, false),
                                   static_cast<VkBuffer>(destination.NativeHandle()), 1u,
                                   &region);
+}
+
+void VulkanBackend::CmdCopySwapchainImageToBuffer(CommandList& list, const Swapchain& chain,
+                                                  uint32_t index, const Buffer& destination,
+                                                  gpu::vk::ResourceState state) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_copy_image_to_buffer || !list.handle_ || index >= chain.images_.size() ||
+        !destination.NativeHandle()) {
+        return;
+    }
+    const VkImage image = static_cast<VkImage>(chain.images_[index]);
+    if (!image) {
+        return;
+    }
+    VkBufferImageCopy region{};
+    region.bufferOffset = 0;
+    // Zero means tightly packed: one row after the other, no padding.
+    region.bufferRowLength = 0;
+    region.bufferImageHeight = 0;
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel = 0;
+    region.imageSubresource.baseArrayLayer = 0;
+    region.imageSubresource.layerCount = 1;
+    region.imageOffset = VkOffset3D{0, 0, 0};
+    region.imageExtent = VkExtent3D{chain.Width(), chain.Height(), 1};
+    impl.cmd_copy_image_to_buffer(static_cast<VkCommandBuffer>(list.handle_), image,
+                                  gpu::vk::TranslateImageLayout(state, false),
+                                  static_cast<VkBuffer>(destination.NativeHandle()), 1u, &region);
 }
 
 void VulkanBackend::CmdBindPipeline(CommandList& list, const Pipeline& pipeline) {
@@ -3901,6 +3957,100 @@ Status VulkanBackend::Present(Swapchain& chain, uint32_t image_index) {
     }
     return vr == VK_SUCCESS ? Status::Ok()
                             : Status::Error(StatusCode::DeviceError, "vkQueuePresentKHR failed");
+}
+
+Status VulkanBackend::PresentTranslatedFrame(const gpu::bridge::Translation& translation,
+                                             const FrameObjects& objects, Swapchain& chain,
+                                             const PresentFrameDesc& desc,
+                                             uint32_t* out_image_index) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    if (!SupportsPresentation()) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the host has no swap chain extension to present with");
+    }
+    if (!chain.NativeHandle()) {
+        return Status::Error(StatusCode::InvalidArgument, "the swap chain was not created");
+    }
+    // The frame is refused before an image is taken: a present that consumed an
+    // image and recorded half a frame would leave the chain one image short.
+    if (!translation.complete) {
+        std::string note = "the frame names " +
+                           std::to_string(translation.unsupported.size()) +
+                           " commands this device cannot record";
+        if (!translation.unsupported.empty()) note += ": " + translation.unsupported.front();
+        return Status::Error(StatusCode::DeviceError, note);
+    }
+
+    uint32_t image_index = 0;
+    Status st = AcquireNextImage(chain, &image_index);
+    if (!st.ok()) {
+        return st;
+    }
+
+    CommandList list;
+    st = BeginCommandList(list);
+    if (!st.ok()) {
+        return st;
+    }
+
+    // The acquired image's contents are discarded on its first use, exactly as
+    // a console present's are.
+    CmdTransitionSwapchainImage(list, chain, image_index, gpu::vk::ResourceState::kCommon,
+                                gpu::vk::ResourceState::kCommon, true);
+
+    RenderingDesc rendering;
+    rendering.width = chain.Width();
+    rendering.height = chain.Height();
+    rendering.color_count = 1;
+    rendering.colors[0].view = chain.ImageView(image_index);
+    rendering.colors[0].layout = gpu::vk::kImageLayoutColorAttachmentOptimal;
+    rendering.colors[0].clear = desc.clear;
+    for (uint32_t component = 0; component < 4; ++component) {
+        rendering.colors[0].clear_color[component] = desc.clear_color[component];
+    }
+    rendering.color_format = desc.color_format;
+
+    CmdBeginRendering(list, rendering);
+    if (desc.set_viewport) {
+        CmdSetViewport(list, 0.0f, 0.0f, static_cast<float>(chain.Width()),
+                       static_cast<float>(chain.Height()), 0.0f, 1.0f);
+        CmdSetScissor(list, 0, 0, chain.Width(), chain.Height());
+    }
+    // The frame itself: the same recording a caller would get from
+    // `RecordTranslatedFrame`, inside the pass over the presented image.
+    st = RecordTranslatedFrame(list, translation, objects);
+    CmdEndRendering(list);
+
+    // The frame is left in the image even when its recording failed: the pass
+    // held a clear the driver has already recorded, and a present that skipped
+    // the submission would leave the chain waiting on an image nothing signals.
+    if (desc.readback != nullptr && st.ok()) {
+        CmdTransitionSwapchainImage(list, chain, image_index, gpu::vk::ResourceState::kCommon,
+                                    gpu::vk::ResourceState::kCopySource, false);
+        CmdCopySwapchainImageToBuffer(list, chain, image_index, *desc.readback,
+                                      gpu::vk::ResourceState::kCopySource);
+        CmdTransitionSwapchainImage(list, chain, image_index, gpu::vk::ResourceState::kCopySource,
+                                    gpu::vk::ResourceState::kPresent, false);
+    } else {
+        CmdTransitionSwapchainImage(list, chain, image_index, gpu::vk::ResourceState::kCommon,
+                                    gpu::vk::ResourceState::kPresent, false);
+    }
+
+    const Status ended = EndCommandList(list);
+    const Status submitted = ended.ok() ? SubmitAndWaitForSwapchain(list, chain) : ended;
+    const Status presented = submitted.ok() ? Present(chain, image_index) : submitted;
+    if (out_image_index != nullptr) {
+        *out_image_index = image_index;
+    }
+    if (!st.ok()) {
+        return st;
+    }
+    if (!presented.ok()) {
+        return presented;
+    }
+    return Status::Ok();
 }
 
 }  // namespace blackwall

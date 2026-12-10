@@ -33,14 +33,17 @@
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/descriptor_mirror.h"
+#include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rt_bvh.h"
+#include "blackwall/gpu/shader_fallback_learn.h"
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/vulkan_backend.h"
+#include "blackwall/gpu/vulkan_present.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
 
@@ -333,6 +336,48 @@ struct TdrTracker {
     uint32_t dred_nodes = 0;
     int32_t dred_last_completed = -1;
     uint64_t dred_page_fault_address = 0;
+    // Stage F49: the DRED capture as a value. It is filled only once the device is
+    // removed, because that is when the runtime fills its own structures in, and it
+    // is what the formatted report and the learned-fallback table both read.
+    blackwall::gpu::DredForensics dred;
+    // Stage F49: the pixel shader each graphics pipeline state was built from, by
+    // the console container's own hash. A removal names a state, and the state
+    // names the shader, which is the entry the next boot lifts differently. The
+    // map is this process's, because a state handle means nothing across runs.
+    std::unordered_map<uint64_t, uint64_t> pixel_shader_of_pso;
+    // How many removals this run turned into a learned entry.
+    uint32_t learned_recorded = 0;
+
+    // Stage F49: which pixel shader a state was built from, recorded where the
+    // state is made so a removal that stops in it can name the shader.
+    void RecordPixelShader(uint64_t pso, uint64_t shader_hash) {
+        if (pso == 0 || shader_hash == 0) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (pixel_shader_of_pso.size() >= 4096) pixel_shader_of_pso.clear();
+        pixel_shader_of_pso[pso] = shader_hash;
+    }
+
+    // The hash of the pixel shader behind the newest command that bound or drew
+    // with a state this device built, or 0 when the ring names none. The ring is
+    // the record of what the GPU was last asked to run, so its newest matching
+    // entry is the shader a stall is blamed on.
+    uint64_t LastPixelShaderHash() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        const uint64_t held = recorded < ring.size() ? recorded : ring.size();
+        for (uint64_t age = 0; age < held; ++age) {
+            const uint64_t index = (ring_write + ring.size() - 1 - age) % ring.size();
+            const CommandBreadcrumbRecord& record = ring[index];
+            if (record.kind != D3D12XBOX_COMMAND_KIND_DRAW_INSTANCED &&
+                record.kind != D3D12XBOX_COMMAND_KIND_DRAW_INDEXED_INSTANCED &&
+                record.kind != D3D12XBOX_COMMAND_KIND_SET_PIPELINE_STATE &&
+                record.kind != D3D12XBOX_COMMAND_KIND_DISPATCH) {
+                continue;
+            }
+            auto it = pixel_shader_of_pso.find(record.pipeline_state_handle);
+            if (it != pixel_shader_of_pso.end()) return it->second;
+        }
+        return 0;
+    }
 
     // The id a command list carries in its breadcrumbs. A list made through the
     // guest COM path asks for one when it is created; the harness path records
@@ -404,11 +449,13 @@ struct TdrTracker {
         dred_nodes = 0;
         dred_last_completed = -1;
         dred_page_fault_address = 0;
+        dred = blackwall::gpu::DredForensics{};
+        pixel_shader_of_pso.clear();
+        learned_recorded = 0;
     }
 };
 
 // What a device's diagnostics hold when the host offers DRED.
-//
 //
 // The DRED settings object is read by the host at device-creation time, so it has
 // to be set before the device is made: auto-breadcrumbs and page-fault reporting
@@ -416,22 +463,65 @@ struct TdrTracker {
 // diagnostics they produce. `ID3D12DeviceRemovedExtendedData` is then asked for
 // its output only once the device has been removed, because that is when the
 // host fills it in.
+//
+// Stage F49 arms one more switch when the run asks for it. The Settings1 object
+// carries `SetBreadcrumbContextEnablement`, which makes the runtime remember the
+// debug name of what each recorded command was for; that costs memory and a little
+// time on every submission, so it is off unless `BLACKWALL_DRED=1` names the deep
+// capture. The base capture stage CORE-E3 turned on is left exactly as it was.
+struct DredSettingsApplied {
+    uint32_t settings = 0;
+    uint32_t settings1 = 0;
+    uint32_t auto_breadcrumbs = 0;
+    uint32_t page_fault = 0;
+    uint32_t breadcrumb_context = 0;
+};
+
+// F49: a removal teaches the learned-fallback table, which is defined with the
+// device map further down this file.
+void LearnFromTdrRemoval(TdrTracker& tdr);
+
 #if defined(_WIN32)
-void EnableDredSettings(uint32_t* out_auto_breadcrumbs, uint32_t* out_page_fault) {
-    if (out_auto_breadcrumbs) *out_auto_breadcrumbs = 0;
-    if (out_page_fault) *out_page_fault = 0;
+// The debug name the runtime recorded for an object, from whichever of the two
+// forms it filled in: the ASCII one is what a runtime writes when the application
+// named the object, and the wide one is read only when it is all there is.
+std::string NarrowObjectName(const char* narrow, const wchar_t* wide) {
+    if (narrow != nullptr && narrow[0] != '\0') return std::string(narrow);
+    if (wide == nullptr || wide[0] == L'\0') return std::string();
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return std::string();
+    std::string out(static_cast<size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, out.data(), bytes, nullptr, nullptr);
+    return out;
+}
+
+DredSettingsApplied EnableDredSettings() {
+    DredSettingsApplied applied;
     ID3D12DeviceRemovedExtendedDataSettings* settings = nullptr;
     if (FAILED(CallSystemD3D12GetDebugInterface(
             __uuidof(ID3D12DeviceRemovedExtendedDataSettings),
             reinterpret_cast<void**>(&settings))) ||
         !settings) {
-        return;
+        return applied;
     }
+    applied.settings = 1;
     settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
     settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-    if (out_auto_breadcrumbs) *out_auto_breadcrumbs = 1;
-    if (out_page_fault) *out_page_fault = 1;
+    applied.auto_breadcrumbs = 1;
+    applied.page_fault = 1;
+    ID3D12DeviceRemovedExtendedDataSettings1* settings1 = nullptr;
+    if (SUCCEEDED(settings->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedDataSettings1),
+                                          reinterpret_cast<void**>(&settings1))) &&
+        settings1 != nullptr) {
+        applied.settings1 = 1;
+        if (blackwall::gpu::DredEnabled()) {
+            settings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            applied.breadcrumb_context = 1;
+        }
+        settings1->Release();
+    }
     settings->Release();
+    return applied;
 }
 
 // Asks the device whether it carries the DRED interface at all, so a report can
@@ -451,45 +541,145 @@ void ProbeDredSupport(ID3D12Device* device, TdrTracker& tdr) {
     dred->Release();
 }
 
-// Reads DRED's own auto-breadcrumb and page-fault output. It is called after the
-// host reports the device removed, and never before: on a healthy device the
-// output structures are not filled in.
-void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
-    if (!device) return;
-    ID3D12DeviceRemovedExtendedData* dred = nullptr;
-    if (FAILED(device->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData),
-                                      reinterpret_cast<void**>(&dred))) ||
-        !dred) {
-        return;
+// F49: one node of either breadth-first list, flattened into the value the report
+// and the learned table read. `Node1` is `D3D12_AUTO_BREADCRUMB_NODE1`, whose extra
+// fields are the breadcrumb contexts; the base node answers none of them, so the
+// same walk reads both.
+template <typename Node>
+void CaptureBreadcrumbNode(const Node* node, blackwall::gpu::DredForensics& forensics) {
+    blackwall::gpu::DredBreadcrumbNode captured;
+    captured.command_list_name = NarrowObjectName(node->pCommandListDebugNameA,
+                                                  node->pCommandListDebugNameW);
+    captured.command_queue_name = NarrowObjectName(node->pCommandQueueDebugNameA,
+                                                   node->pCommandQueueDebugNameW);
+    for (UINT i = 0; i < node->BreadcrumbCount && node->pCommandHistory != nullptr; ++i) {
+        captured.command_history.push_back(static_cast<uint32_t>(node->pCommandHistory[i]));
     }
-    uint32_t nodes = 0;
-    int32_t last_completed = -1;
-    uint64_t page_fault_address = 0;
-    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
-    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs)) &&
-        breadcrumbs.pHeadAutoBreadcrumbNode) {
-        const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode;
-        while (node && nodes < 64) {
-            ++nodes;
-            if (node->pLastBreadcrumbValue && node->BreadcrumbCount > 0) {
-                const uint32_t completed = *node->pLastBreadcrumbValue;
-                if (completed != 0xFFFFFFFFu) {
-                    last_completed = static_cast<int32_t>(completed);
-                }
+    if (node->pLastBreadcrumbValue != nullptr && node->BreadcrumbCount > 0) {
+        const uint32_t completed = *node->pLastBreadcrumbValue;
+        // `0xFFFFFFFF` is the runtime saying it did not record how far the GPU got.
+        if (completed != 0xFFFFFFFFu) captured.last_completed = static_cast<int32_t>(completed);
+    }
+    captured.contexts.assign(captured.command_history.size(), std::string());
+    if constexpr (std::is_same_v<Node, D3D12_AUTO_BREADCRUMB_NODE1>) {
+        for (UINT c = 0; c < node->BreadcrumbContextsCount; ++c) {
+            const D3D12_DRED_BREADCRUMB_CONTEXT& context = node->pBreadcrumbContexts[c];
+            if (context.BreadcrumbIndex < captured.contexts.size()) {
+                captured.contexts[context.BreadcrumbIndex] =
+                    NarrowObjectName(nullptr, context.pContextString);
             }
-            node = node->pNext;
         }
     }
-    D3D12_DRED_PAGE_FAULT_OUTPUT page_fault{};
-    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault))) {
-        page_fault_address = static_cast<uint64_t>(page_fault.PageFaultVA);
+    forensics.breadcrumbs.push_back(std::move(captured));
+}
+
+// F49: one allocation list. The live and the recently freed list are walked by the
+// same reader, which is what lets a use-after-free be told from an out-of-bounds
+// write: the diagnostics name both the allocations that were there and the ones
+// that had just gone.
+template <typename Node>
+void CaptureAllocationList(const Node* head, std::vector<blackwall::gpu::DredAllocation>& out) {
+    uint32_t count = 0;
+    for (const Node* node = head; node != nullptr && count < 64; node = node->pNext, ++count) {
+        blackwall::gpu::DredAllocation allocation;
+        allocation.object_name = NarrowObjectName(node->ObjectNameA, node->ObjectNameW);
+        allocation.allocation_type = static_cast<uint32_t>(node->AllocationType);
+        out.push_back(std::move(allocation));
     }
-    dred->Release();
-    std::lock_guard<std::mutex> lock(tdr.mutex);
-    tdr.dred_supported = 1;
-    tdr.dred_nodes = nodes;
-    tdr.dred_last_completed = last_completed;
-    tdr.dred_page_fault_address = page_fault_address;
+}
+
+// Reads DRED's own auto-breadcrumb and page-fault output. It is called after the
+// host reports the device removed, and never before: on a healthy device the
+// output structures are not filled in. The `1` interfaces are asked for first
+// because they carry the breadcrumb contexts the deep capture records; a host that
+// only has the base interface is read through its own structures.
+void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
+    if (!device) return;
+    blackwall::gpu::DredForensics forensics;
+    {
+        std::lock_guard<std::mutex> lock(tdr.mutex);
+        forensics.settings = tdr.dred.settings;
+        forensics.settings1 = tdr.dred.settings1;
+        forensics.breadcrumb_context = tdr.dred.breadcrumb_context;
+    }
+    int32_t last_completed = -1;
+    uint64_t page_fault_address = 0;
+    bool captured = false;
+
+    ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
+    if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData1),
+                                          reinterpret_cast<void**>(&dred1))) &&
+        dred1 != nullptr) {
+        captured = true;
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 breadcrumbs{};
+        if (SUCCEEDED(dred1->GetAutoBreadcrumbsOutput1(&breadcrumbs))) {
+            uint32_t nodes = 0;
+            for (const D3D12_AUTO_BREADCRUMB_NODE1* node = breadcrumbs.pHeadAutoBreadcrumbNode;
+                 node != nullptr && nodes < 64; node = node->pNext, ++nodes) {
+                CaptureBreadcrumbNode(node, forensics);
+            }
+        }
+        D3D12_DRED_PAGE_FAULT_OUTPUT1 page_fault{};
+        if (SUCCEEDED(dred1->GetPageFaultAllocationOutput1(&page_fault))) {
+            forensics.page_fault_allocations = true;
+            page_fault_address = static_cast<uint64_t>(page_fault.PageFaultVA);
+            CaptureAllocationList(page_fault.pHeadExistingAllocationNode,
+                                  forensics.existing_allocations);
+            CaptureAllocationList(page_fault.pHeadRecentFreedAllocationNode,
+                                  forensics.recently_freed_allocations);
+        }
+        dred1->Release();
+    } else {
+        ID3D12DeviceRemovedExtendedData* dred = nullptr;
+        if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData),
+                                             reinterpret_cast<void**>(&dred))) &&
+            dred != nullptr) {
+            captured = true;
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
+            if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
+                uint32_t nodes = 0;
+                for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode;
+                     node != nullptr && nodes < 64; node = node->pNext, ++nodes) {
+                    CaptureBreadcrumbNode(node, forensics);
+                }
+            }
+            D3D12_DRED_PAGE_FAULT_OUTPUT page_fault{};
+            if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault))) {
+                forensics.page_fault_allocations = true;
+                page_fault_address = static_cast<uint64_t>(page_fault.PageFaultVA);
+                CaptureAllocationList(page_fault.pHeadExistingAllocationNode,
+                                      forensics.existing_allocations);
+                CaptureAllocationList(page_fault.pHeadRecentFreedAllocationNode,
+                                      forensics.recently_freed_allocations);
+            }
+            dred->Release();
+        }
+    }
+    if (!captured) return;
+    // The state the runtime saw the device in (hung, fault, page fault) is only on
+    // the second interface.
+    ID3D12DeviceRemovedExtendedData2* dred2 = nullptr;
+    if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData2),
+                                          reinterpret_cast<void**>(&dred2))) &&
+        dred2 != nullptr) {
+        forensics.device_state = static_cast<uint32_t>(dred2->GetDeviceState());
+        dred2->Release();
+    }
+    forensics.page_fault_va = page_fault_address;
+    for (const blackwall::gpu::DredBreadcrumbNode& node : forensics.breadcrumbs) {
+        if (node.last_completed > last_completed) last_completed = node.last_completed;
+    }
+    {
+        std::lock_guard<std::mutex> lock(tdr.mutex);
+        tdr.dred_supported = 1;
+        tdr.dred_nodes = static_cast<uint32_t>(forensics.breadcrumbs.size());
+        tdr.dred_last_completed = last_completed;
+        tdr.dred_page_fault_address = page_fault_address;
+        tdr.dred = forensics;
+    }
+    // F49: the evidence is what a learned fallback is made of, so the capture ends
+    // by turning it into one entry.
+    LearnFromTdrRemoval(tdr);
 }
 #endif  // defined(_WIN32)
 
@@ -536,6 +726,12 @@ uint32_t ShimPsoResidentCeiling();
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
     std::unique_ptr<blackwall::VulkanBackend> vk_backend;
+    // Stage F53: the live present path on the Vulkan backend. The presenter
+    // holds objects of `vk_backend`, so it is declared after it and is
+    // destroyed before it.
+    std::unique_ptr<blackwall::gpu::present::BringUpPresenter> vulkan_presenter;
+    uint32_t vulkan_present_width = 0;
+    uint32_t vulkan_present_height = 0;
     // Stage CORE-E3: this device's removal state and breadcrumb ring.
     TdrTracker tdr;
     bool use_vulkan = false;
@@ -662,6 +858,91 @@ std::mutex g_mutex;
 uint64_t g_next_handle = 0x12000001ull;
 std::unordered_map<uint64_t, std::unique_ptr<D3D12XsDeviceState>> g_devices;
 std::atomic<uint32_t> g_process_debug_flags{0};
+
+// ---------------------------------------------------------------------------
+// F49: the learned pixel-shader fallback
+//
+// The table is one file per machine, because the evidence in it is about the
+// driver on this machine and not about the title, so it is one table per process
+// rather than one per device. It is loaded the first time a translation asks for
+// it and replaced, never edited in place, when a removal teaches it something: a
+// lift that is already running keeps the table it started with, and a reader never
+// sees a half-written vector.
+// ---------------------------------------------------------------------------
+std::mutex g_learned_mutex;
+std::shared_ptr<const blackwall::gpu::LearnedShaderFallback> g_learned;
+bool g_learned_loaded = false;
+
+// Where this run learns. `BLACKWALL_LEARNED_FALLBACK` names a file a test can put
+// in its own directory; otherwise the table lives under the user's local
+// application data.
+const std::string& LearnedFallbackPath() {
+    static const std::string path = blackwall::gpu::LearnedShaderFallback::DefaultPath();
+    return path;
+}
+
+std::shared_ptr<const blackwall::gpu::LearnedShaderFallback> LearnedFallbackTable() {
+    std::lock_guard<std::mutex> lock(g_learned_mutex);
+    if (!g_learned_loaded) {
+        g_learned_loaded = true;
+        // A file an earlier run wrote is honoured whether or not this run asked for
+        // the deep capture: `BLACKWALL_DRED` names the capture, not the fallback the
+        // capture already earned. Only recording a new entry is gated on it.
+        auto table = std::make_shared<blackwall::gpu::LearnedShaderFallback>();
+        table->Load(LearnedFallbackPath());
+        g_learned = table;
+    }
+    return g_learned;
+}
+
+// F49: the tracker of a device handle, or null when the device is gone. A caller
+// that already holds `g_mutex` reaches the state it looked up instead of calling
+// this, because the mutex is not recursive.
+TdrTracker* TdrOfDeviceHandle(uint64_t device_handle) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) return nullptr;
+    return &it->second->tdr;
+}
+
+// Turns a removal into one learned entry. The shader is named by the newest
+// command the breadcrumb ring recorded that used a state built from a pixel
+// shader, and the reason is whatever the capture blamed the removal on. A removal
+// that names no shader learns nothing, which is the honest answer when the ring
+// holds no draw.
+void LearnFromTdrRemoval(TdrTracker& tdr) {
+    const uint64_t shader_hash = tdr.LastPixelShaderHash();
+    if (shader_hash == 0) return;
+    if (!blackwall::gpu::DredEnabled()) return;
+    int32_t removal_reason = 0;
+    uint64_t page_fault_va = 0;
+    uint32_t stalled_op = 0;
+    bool stalled_op_known = false;
+    {
+        std::lock_guard<std::mutex> lock(tdr.mutex);
+        removal_reason = tdr.removed_reason;
+        page_fault_va = tdr.dred.page_fault_va;
+        const blackwall::gpu::DredBreadcrumbNode* stalled = tdr.dred.StalledNode();
+        if (stalled != nullptr && stalled->last_completed >= 0 &&
+            static_cast<size_t>(stalled->last_completed) < stalled->command_history.size()) {
+            stalled_op = stalled->command_history[static_cast<size_t>(stalled->last_completed)];
+            stalled_op_known = true;
+        }
+    }
+    const blackwall::gpu::ShaderStallReason reason =
+        blackwall::gpu::StallReasonOfRemoval(removal_reason, page_fault_va, stalled_op,
+                                            stalled_op_known);
+    std::lock_guard<std::mutex> lock(g_learned_mutex);
+    const auto current = g_learned ? g_learned
+                                   : std::make_shared<blackwall::gpu::LearnedShaderFallback>();
+    auto updated = std::make_shared<blackwall::gpu::LearnedShaderFallback>(*current);
+    if (!updated->Record(shader_hash, reason)) return;
+    updated->Save(LearnedFallbackPath());
+    g_learned = updated;
+    g_learned_loaded = true;
+    std::lock_guard<std::mutex> tracker_lock(tdr.mutex);
+    ++tdr.learned_recorded;
+}
 
 bool TraceEnabled() {
     static const bool enabled = []() {
@@ -3098,7 +3379,7 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
         if (obj->opened_from_xmem && obj->xmem_range != nullptr) {
             blackwall::SharedXMemPageRegistry().Unregister(
                 reinterpret_cast<uint64_t>(obj->xmem_range));
-            auto& runtime = blackwall::SharedXMemRuntime();
+            blackwall::XMemRuntime& runtime = blackwall::SharedXMemRuntime();
             runtime.Allocator().Release(obj->xmem_range,
                                         static_cast<size_t>(obj->xmem_range_bytes));
         } else if (obj->pc_heap) {
@@ -3857,6 +4138,93 @@ std::atomic<uint64_t> g_writeback_us{0};
 std::atomic<uint64_t> g_uav_tables_bound{0};
 
 
+// ---------------------------------------------------------------------------
+// F38: the pooled slab small GPU buffers come out of
+// ---------------------------------------------------------------------------
+// A shadow's staging buffer is a committed upload resource of its own, and so is
+// the packed buffer a readback stages through - one committed resource per
+// buffer, however small the buffer is. Those are the transient small allocations
+// the pool exists for: one committed slab is carved into blocks, and a block is
+// the staging a submission copies through. The pool is off by default because it
+// changes nothing a title can observe until a run says so; `BLACKWALL_VRAM_SLABS`
+// is that statement.
+bool VramSlabsEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_VRAM_SLABS");
+        if (!v || v[0] == 0) {
+            return false;
+        }
+        return !(v[0] == '0' && v[1] == 0);
+    }();
+    return enabled;
+}
+
+struct PooledStagingSlab {
+    ID3D12Resource* resource = nullptr;
+    void* mapped = nullptr;
+    uint64_t bytes = 0;
+};
+
+struct VramSlabArena {
+    std::mutex mutex;
+    blackwall::gpu::VramSlabPool pool;
+    // One committed upload resource per slab slot the pool made. The slot index a
+    // block names is stable for the pool's life, so this vector is indexed by it.
+    std::vector<PooledStagingSlab> slabs;
+
+};
+
+// Deliberately never destroyed: a slab's ID3D12Resource belongs to a device the
+// title made, and the device is gone by the time a static object's destructor
+// would run. Releasing it then is a use of a destroyed device, which the debug
+// layer reports as the run ending in a fail-fast rather than as a leak.
+VramSlabArena& SharedVramSlabs() {
+    static VramSlabArena* arena = new VramSlabArena();
+    return *arena;
+}
+
+// Makes the committed upload resource a slab slot stands for, and answers false
+// when the host refused it. The slab is the pool's own four mebibytes, mapped
+// once, and a block of it is an offset into this resource.
+bool EnsureVramSlabLocked(ID3D12Device* device, size_t slot) {
+    while (SharedVramSlabs().slabs.size() <= slot) {
+        PooledStagingSlab slab;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = blackwall::gpu::kVramSlabBytes;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&slab.resource)))) {
+            return false;
+        }
+        D3D12_RANGE no_read = {0, 0};
+        if (FAILED(slab.resource->Map(0, &no_read, &slab.mapped)) || !slab.mapped) {
+            slab.resource->Release();
+            return false;
+        }
+        slab.bytes = blackwall::gpu::kVramSlabBytes;
+        SharedVramSlabs().slabs.push_back(slab);
+    }
+    return true;
+}
+
+// The staging bytes a shadow copies through, and the pool block they are. A
+// buffer that fits the pool takes a block and copies through the slab; the
+// staging a shadow needs past the largest class is the committed resource it
+// always was.
+struct PooledStaging {
+    ID3D12Resource* resource = nullptr;
+    uint64_t offset = 0;
+    blackwall::gpu::VramSlabBlock block;
+};
+
 struct GuestBufferShadow {
     // The CPU's copy of the resource's bytes, watched page by page.
     blackwall::gpu::WriteWatch watch;
@@ -3872,6 +4240,11 @@ struct GuestBufferShadow {
     // and a submission that has more to copy than that stages it in passes.
     ID3D12Resource* upload = nullptr;
     uint64_t upload_bytes = 0;
+    // F38: the pool block this shadow's staging is, when it came from the pool.
+    // `upload_offset` is where the staging begins inside the slab resource.
+    bool upload_pooled = false;
+    uint64_t upload_offset = 0;
+    blackwall::gpu::VramSlabBlock upload_block;
     ID3D12Fence* upload_fence = nullptr;
     UINT64 upload_value = 0;
     // F30: when the title last touched the buffer, which is what orders the
@@ -3891,7 +4264,68 @@ struct GuestBufferShadow {
     // the resource's bytes as of the last pass, so a pass reports exactly the
     // pages that changed after it.
     std::unique_ptr<blackwall::gpu::GpuPageDiffer> differ;
+    // F38: whether this shadow's guest address range is in the process-wide
+    // 40-bit GPU address directory, so it is dropped exactly once.
+    bool in_gpu_va_directory = false;
 };
+
+// ---------------------------------------------------------------------------
+// F38: the 40-bit GPU address directory the shim keeps for its shadows
+// ---------------------------------------------------------------------------
+// A raw GPU address a command buffer carries names bytes, not a resource, and
+// the runner has to find the CPU's copy of those bytes. `ShadowBuffers` answers
+// that by scanning the shadows it holds, which is linear in the buffers a title
+// has; the directory answers it from the address's own page index. Both are
+// registered: the scan is what a title with one buffer pays, and the directory is
+// what a title with thousands pays. The directory stores the host address of the
+// copy page, because that is what the shim already holds for a shadow.
+blackwall::XMemGpuVaPageDirectory g_gpu_va_directory;
+
+// The shadow whose copy begins at a page the directory answers with. A copy's
+// bytes start at the shadow's own watch allocation, so the page handle is the
+// host address of that allocation and one probe names the shadow that owns it -
+// which is what turns a raw address into the buffer it falls in without a scan.
+// The map is guarded by `g_buffer_shadows_mutex`, the lock a shadow's whole
+// lifecycle already runs under: two locks would mean an order, and the release
+// path reaches this one from inside the other. The two helpers below are called
+// with that lock held, which is why they take none of their own.
+std::unordered_map<uint64_t, GuestBufferShadow*> g_gpu_va_owners;
+
+// The directory's page handle for a host address: the address of the 64 KiB page
+// the bytes live in, which is what `Resolve` hands back for a run.
+blackwall::XMemCopyPage CopyPageOf(const void* host_address) {
+    return static_cast<blackwall::XMemCopyPage>(reinterpret_cast<uintptr_t>(host_address)) >>
+           blackwall::kXMemGpuVaPageShift;
+}
+
+// Registers a shadow's guest address range in the directory under its host copy.
+// A range the directory refuses (one that leaves the 40-bit space, which a
+// shadow's own size can put it on the edge of) is left out and the shadow relies
+// on the scan, exactly as it did before this stage.
+void RegisterShadowInGpuVaDirectory(GuestBufferShadow* shadow) {
+    if (!shadow || shadow->guest_va == 0 || shadow->size == 0 || !shadow->watch.base()) {
+        return;
+    }
+    const auto status = g_gpu_va_directory.Map(
+        shadow->guest_va, shadow->size, CopyPageOf(shadow->watch.base()));
+    if (!status.ok()) {
+        return;
+    }
+    g_gpu_va_owners[CopyPageOf(shadow->watch.base())] = shadow;
+    shadow->in_gpu_va_directory = true;
+}
+
+void ForgetShadowInGpuVaDirectory(GuestBufferShadow* shadow) {
+    if (!shadow || !shadow->in_gpu_va_directory) {
+        return;
+    }
+    g_gpu_va_directory.Unmap(shadow->guest_va, shadow->size);
+    auto it = g_gpu_va_owners.find(CopyPageOf(shadow->watch.base()));
+    if (it != g_gpu_va_owners.end() && it->second == shadow) {
+        g_gpu_va_owners.erase(it);
+    }
+    shadow->in_gpu_va_directory = false;
+}
 
 // ---------------------------------------------------------------------------
 // F30: the shadow pool's budget, its eviction order and the non-UAV buffers
@@ -4053,6 +4487,9 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     shadow->last_used = g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
     obj->buffer_shadow = shadow.release();
     g_buffer_shadows[va] = obj;
+    // F38: the shadow's guest range is now one the directory can answer for, so a
+    // raw address in it resolves without the scan.
+    RegisterShadowInGpuVaDirectory(obj->buffer_shadow);
     // F10: a fresh shadow has nothing a shader wrote before it existed.
     g_uav_writes.Forget(va);
     g_shadow_bytes.fetch_add(size, std::memory_order_relaxed);
@@ -4108,9 +4545,24 @@ void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj) {
         return;
     }
     g_buffer_shadows.erase(shadow->guest_va);
+    // F38: the directory's entry goes with the shadow, so a later shadow of the
+    // same address records itself rather than finding a copy that is gone.
+    ForgetShadowInGpuVaDirectory(shadow);
     // F10: the bindings reported for the resource go with it, so a buffer created
     // at the same address later does not inherit a writeback nobody asked for.
     g_uav_writes.Forget(shadow->guest_va);
+    // F38: a pooled block goes back to the pool rather than the slab resource
+    // being released - the slab is shared with other shadows and outlives them.
+    if (shadow->upload_pooled) {
+        {
+            std::lock_guard<std::mutex> lock(SharedVramSlabs().mutex);
+            SharedVramSlabs().pool.Release(shadow->upload_block);
+        }
+        shadow->upload = nullptr;
+        shadow->upload_pooled = false;
+        shadow->upload_block = blackwall::gpu::VramSlabBlock{};
+        shadow->upload_offset = 0;
+    }
     if (shadow->upload) shadow->upload->Release();
     if (shadow->upload_fence) shadow->upload_fence->Release();
     if (shadow->readback) shadow->readback->Release();
@@ -4140,7 +4592,21 @@ void NoteUavBindingAddress(uint64_t va) {
     if (!UavWritebackEnabled() || va == 0) {
         return;
     }
+    // F38: the directory answers which page of which copy the address names in one
+    // probe, and the page names the shadow that owns the copy. An address the
+    // directory has no page for is not one any registered shadow covers, so the
+    // scan below is the fallback for a title whose shadow was not registered (one
+    // whose range does not fit the 40-bit space) rather than the rule.
+    blackwall::XMemGpuVaPage page;
+    const bool mapped = g_gpu_va_directory.Lookup(va, page) == blackwall::XMemGpuVaLookup::Mapped;
     std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+    if (mapped) {
+        auto it = g_gpu_va_owners.find(page.copy_page);
+        if (it != g_gpu_va_owners.end() && it->second) {
+            g_uav_writes.NoteBinding(it->second->guest_va);
+            return;
+        }
+    }
     for (const auto& entry : g_buffer_shadows) {
         XboxD3D12ResourceProxy* owner = entry.second;
         GuestBufferShadow* shadow = owner ? owner->buffer_shadow : nullptr;
@@ -4169,6 +4635,28 @@ bool EnsureShadowStaging(GuestBufferShadow* shadow, ID3D12Device* device) {
         std::min<uint64_t>(shadow->size, blackwall::gpu::kShadowStagingChunkBytes);
     if (staging == 0) {
         return false;
+    }
+    // F38: a staging need that fits a pooled class is a block of a shared slab
+    // rather than a committed resource of its own. A title with many small
+    // buffers then pays for the slabs its peak use of each class needs, not one
+    // resource per buffer.
+    if (VramSlabsEnabled() && staging <= blackwall::gpu::kVramSlabMaxBlockBytes) {
+        std::lock_guard<std::mutex> lock(SharedVramSlabs().mutex);
+        blackwall::gpu::VramSlabBlock block;
+        if (SharedVramSlabs().pool.Allocate(staging, block).ok() &&
+            EnsureVramSlabLocked(device, block.slab)) {
+            shadow->upload = SharedVramSlabs().slabs[block.slab].resource;
+            shadow->upload_pooled = true;
+            shadow->upload_block = block;
+            shadow->upload_offset = block.offset;
+            shadow->upload_bytes = staging;
+            return true;
+        }
+        // A pool that refused the request leaves the shadow to the committed path
+        // below, which is the same resource it would have had before this stage.
+        if (block.valid) {
+            SharedVramSlabs().pool.Release(block);
+        }
     }
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -4228,19 +4716,28 @@ ID3D12Resource* StageShadowCopies(GuestBufferShadow* shadow, ID3D12Device* devic
     uint64_t last = 0;
     bool any = false;
     for (const auto& copy : copies) {
-        if (copy.staging_offset + copy.range.size > shadow->upload_bytes ||
-            copy.range.offset + copy.range.size > shadow->size) {
+        // The staging extent is the block the shadow was given, and the copy has
+        // to fit inside the bytes the resource actually holds: a pooled block is
+        // inside one four-mebibyte slab, and a committed staging buffer is
+        // exactly its own size.
+        const bool out_of_staging =
+            shadow->upload_pooled
+                ? shadow->upload_offset + copy.staging_offset + copy.range.size >
+                      blackwall::gpu::kVramSlabBytes
+                : copy.staging_offset + copy.range.size > shadow->upload_bytes;
+        if (out_of_staging || copy.range.offset + copy.range.size > shadow->size) {
             shadow->upload->Unmap(0, nullptr);
             return nullptr;
         }
-        std::memcpy(static_cast<uint8_t*>(mapped) + copy.staging_offset,
+        std::memcpy(static_cast<uint8_t*>(mapped) + shadow->upload_offset + copy.staging_offset,
                     static_cast<const uint8_t*>(shadow->watch.base()) + copy.range.offset,
                     static_cast<size_t>(copy.range.size));
         if (!any) {
-            first = copy.staging_offset;
+            first = shadow->upload_offset + copy.staging_offset;
             any = true;
         }
-        last = std::max<uint64_t>(last, copy.staging_offset + copy.range.size);
+        last = std::max<uint64_t>(last,
+                                  shadow->upload_offset + copy.staging_offset + copy.range.size);
     }
     const D3D12_RANGE written{static_cast<SIZE_T>(first), static_cast<SIZE_T>(last)};
     shadow->upload->Unmap(0, &written);
@@ -4531,8 +5028,10 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
                 list->ResourceBarrier(1, &b);
             }
             for (const auto& copy : copies) {
-                list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset, shadow->upload,
-                                       copy.staging_offset, copy.range.size);
+                list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset,
+                                       shadow->upload,
+                                       shadow->upload_offset + copy.staging_offset,
+                                       copy.range.size);
                 recorded_bytes += copy.range.size;
                 recorded_ranges += 1;
             }
@@ -9336,7 +9835,10 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
         return nullptr;
     }
-    auto& runtime = blackwall::SharedXMemRuntime();
+    // F38: named as the type it is rather than `auto`, because the pages this
+    // range is reserved from are the runtime's own page store and the
+    // reservation has to be the one the rest of the memory layer sees.
+    blackwall::XMemRuntime& runtime = blackwall::SharedXMemRuntime();
     const uint64_t aligned = (size + blackwall::kXMemClusterBytes - 1) /
                              blackwall::kXMemClusterBytes * blackwall::kXMemClusterBytes;
     void* range = nullptr;
@@ -9982,7 +10484,14 @@ blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const vo
     // COM description names that signature by object rather than by its bytes, so
     // a translation made here states no contract (0); the library below validates
     // the description it is handed, so nothing is answered for another layout.
-    return blackwall::TranslateXboxShaderToPc(console, translated, &device->LiftCacheRef(), 0);
+    //
+    // F49: the learned-fallback table is handed over, so a pixel shader an earlier
+    // removal blamed is lifted with the quad-helper fallback this time. The table is
+    // held for the whole call, so a record made on another thread cannot free it
+    // underneath the lift.
+    const auto learned = LearnedFallbackTable();
+    return blackwall::TranslateXboxShaderToPc(console, translated, &device->LiftCacheRef(), 0,
+                                              learned.get());
 }
 
 // The digest a graphics state's library entry is named by: every module the state
@@ -10040,6 +10549,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     blackwall::ShaderTranslationResult gs_tr{};
     blackwall::ShaderTranslationResult hs_tr{};
     blackwall::ShaderTranslationResult ds_tr{};
+    // F49: the pixel shader this state is built from, by the console container's own
+    // hash, read before the description is pointed at the translated modules. It is
+    // what a removal that stops in this state names in the learned-fallback table.
+    const uint64_t pixel_shader_hash =
+        desc.PS.pShaderBytecode != nullptr && desc.PS.BytecodeLength != 0
+            ? blackwall::HashShaderBytes(
+                  static_cast<const uint8_t*>(desc.PS.pShaderBytecode), desc.PS.BytecodeLength)
+            : 0;
     struct StageTranslation {
         D3D12_SHADER_BYTECODE* slot;
         blackwall::ShaderTranslationResult* translated;
@@ -10138,6 +10655,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         pooled->pso_cache_digest = state_digest;
         pooled->owner_device_handle = obj->owner_device_handle;
         *out = pooled;
+        if (TdrTracker* tracker = TdrOfDeviceHandle(obj->owner_device_handle)) {
+            tracker->RecordPixelShader(reinterpret_cast<uint64_t>(pooled), pixel_shader_hash);
+        }
         return 0;
     }
     // N7: with the switch off this is one driver call and nothing else, exactly
@@ -10202,6 +10722,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     // F8: what a derived state or a masked variant of this one is rebuilt from.
     proxy->graphics_state = std::move(kept_state);
     *out = proxy;
+    if (TdrTracker* tracker = TdrOfDeviceHandle(obj->owner_device_handle)) {
+        tracker->RecordPixelShader(reinterpret_cast<uint64_t>(proxy), pixel_shader_hash);
+    }
     return 0;
 #else
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
@@ -12074,10 +12597,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     // Stage CORE-E3: DRED is configured before any device is made, because the
     // host reads the settings object at creation time. Auto-breadcrumbs and page
     // fault reporting are forced on when the host exposes the settings object;
-    // a host without it leaves the capture unavailable and says so.
-    uint32_t dred_auto_breadcrumbs = 0;
-    uint32_t dred_page_fault = 0;
-    EnableDredSettings(&dred_auto_breadcrumbs, &dred_page_fault);
+    // a host without it leaves the capture unavailable and says so. Stage F49 adds
+    // the breadcrumb context behind `BLACKWALL_DRED=1`.
+    const DredSettingsApplied dred = EnableDredSettings();
 
     IDXGIFactory4* factory = nullptr;
     HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory));
@@ -12150,8 +12672,11 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         proxy->sdk_version = pParameters ? pParameters->Version : 0;
         proxy->pc_device = pc_dev;
         proxy->pc_adapter = adapter;  // transfers ownership
-        proxy->tdr.dred_auto_breadcrumbs = dred_auto_breadcrumbs;
-        proxy->tdr.dred_page_fault = dred_page_fault;
+        proxy->tdr.dred_auto_breadcrumbs = dred.auto_breadcrumbs;
+        proxy->tdr.dred_page_fault = dred.page_fault;
+        proxy->tdr.dred.settings = dred.settings != 0;
+        proxy->tdr.dred.settings1 = dred.settings1 != 0;
+        proxy->tdr.dred.breadcrumb_context = dred.breadcrumb_context != 0;
         ProbeDredSupport(pc_dev, proxy->tdr);
         *ppvDevice = proxy;
         return S_OK;
@@ -12385,8 +12910,15 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
 
     auto state = std::make_unique<D3D12XsDeviceState>();
     // Stage CORE-E3: the DRED settings are read by the host when it makes the
-    // device, so they are set before the backend creates one.
-    EnableDredSettings(&state->tdr.dred_auto_breadcrumbs, &state->tdr.dred_page_fault);
+    // device, so they are set before the backend creates one. Stage F49 records
+    // which of the two settings interfaces answered, because the report says
+    // whether the deep capture was even available.
+    const DredSettingsApplied dred = EnableDredSettings();
+    state->tdr.dred_auto_breadcrumbs = dred.auto_breadcrumbs;
+    state->tdr.dred_page_fault = dred.page_fault;
+    state->tdr.dred.settings = dred.settings != 0;
+    state->tdr.dred.settings1 = dred.settings1 != 0;
+    state->tdr.dred.breadcrumb_context = dred.breadcrumb_context != 0;
     if (want_vulkan) {
         state->vk_backend = std::make_unique<blackwall::VulkanBackend>();
         auto vst = state->vk_backend->Initialize();
@@ -12558,6 +13090,72 @@ int32_t D3D12XboxExecuteVulkanBufferCopy(uint64_t device_handle, uint32_t byte_s
     }
     auto st = dev.vk_backend->VerifyBufferRoundTrip(byte_size);
     return st.ok() ? 0 : static_cast<int32_t>(st.code);
+}
+
+// Stage F53: one D3D12.X frame presented on the Vulkan backend, which is the
+// present path a synthetic bring-up title takes with --vulkan. The frame's
+// console calls are recorded by the presenter, translated by the bridge and
+// recorded onto the swap chain image the present acquired, so what this proves
+// is the whole path and not a buffer round trip beside it.
+int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
+                                    void* window,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint64_t* out_pixel_hash,
+                                    uint32_t* out_translated_commands) {
+    if (out_pixel_hash) *out_pixel_hash = 0;
+    if (out_translated_commands) *out_translated_commands = 0;
+    if (width == 0 || height == 0) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    if (!dev.use_vulkan || !dev.vk_backend) {
+        // A device on the D3D12 backend has no Vulkan present. The call says
+        // which device it was given instead of reporting a frame that went
+        // nowhere.
+        return -3;
+    }
+#if !defined(_WIN32)
+    // The swap chain needs the platform's surface extension, which this build
+    // does not carry, so the answer is the same "no present target" a D3D12
+    // device gives.
+    (void)window;
+    return -3;
+#else
+    if (!dev.vk_backend->SupportsPresentation()) {
+        return -3;
+    }
+    if (!dev.vulkan_presenter || dev.vulkan_present_width != width ||
+        dev.vulkan_present_height != height) {
+        auto presenter = std::make_unique<blackwall::gpu::present::BringUpPresenter>();
+        blackwall::gpu::present::BringUpFrameDesc desc;
+        desc.width = width;
+        desc.height = height;
+        auto st = presenter->Initialize(*dev.vk_backend, desc, window);
+        if (!st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
+        dev.vulkan_presenter = std::move(presenter);
+        dev.vulkan_present_width = width;
+        dev.vulkan_present_height = height;
+    }
+    auto st = dev.vulkan_presenter->Present(*dev.vk_backend, out_pixel_hash,
+                                            out_translated_commands);
+    if (!st.ok()) {
+        return static_cast<int32_t>(st.code);
+    }
+    // The frame statistics a title reads see this present, exactly as they see
+    // the one `PresentX` records.
+    dev.last_presented_token = dev.next_frame_token++;
+    dev.last_present_time = std::chrono::steady_clock::now();
+    dev.presented_frame_count++;
+    return 0;
+#endif
 }
 
 int32_t D3D12XboxSetFrameIntervalX(uint64_t device_handle, uint32_t interval, uint32_t flags) {
@@ -13571,6 +14169,26 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
     out_stats->XMemHeaps = registry.heap_ranges;
     out_stats->XMemBytes = registry.bytes;
     out_stats->XMemPages = registry.pages;
+#if defined(_WIN32)
+    // F38: the pool's own counters and the address directory's. Both are read
+    // under their own locks, so a run that reports while a frame is in flight
+    // gets one consistent answer per structure and not a torn one.
+    VramSlabArena& arena = SharedVramSlabs();
+    {
+        std::lock_guard<std::mutex> lock(arena.mutex);
+        const blackwall::gpu::VramSlabPoolStats pool = arena.pool.GetStats();
+        out_stats->VramSlabs = pool.slabs;
+        out_stats->VramSlabBytes = pool.committed_bytes;
+        out_stats->VramSlabBlocks = pool.blocks_in_use;
+        out_stats->VramSlabUsableBytes = pool.bytes_in_use;
+        out_stats->VramSlabReuses = pool.reuses;
+        out_stats->VramSlabRefusals = pool.refusals;
+    }
+    const blackwall::XMemGpuVaDirectoryStats directory = g_gpu_va_directory.GetStats();
+    out_stats->GpuVaPages = directory.pages;
+    out_stats->GpuVaDirectories = directory.directories;
+    out_stats->GpuVaLookups = directory.mapped + directory.unmapped + directory.out_of_space;
+#endif
     return 0;
 }
 
@@ -15641,10 +16259,15 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
 
     blackwall::ShaderTranslationResult vs_tr{};
     blackwall::ShaderTranslationResult ps_tr{};
+    // F49: the pixel shader this state is built from, by the console container's own
+    // hash, and the learned-fallback table its lift is answered from.
+    const uint64_t pixel_shader_hash = blackwall::HashShaderBytes(ps_in.data(), ps_in.size());
+    const auto learned = LearnedFallbackTable();
     if (auto st = blackwall::TranslateXboxShaderToPc(vs_in, vs_tr); !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
-    if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr); !st.ok()) {
+    if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr, nullptr, 0, learned.get());
+        !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
 
@@ -15816,6 +16439,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     const uint64_t handle = dev.next_pso_handle++;
     dev.psos[handle] = std::move(entry);
     *out_pso_handle = handle;
+    // F49: the state names the pixel shader it was built from, so a removal that
+    // stops in a draw with this state can learn that shader. This path holds
+    // `g_mutex`, so the device state it already has is used directly.
+    dev.tdr.RecordPixelShader(handle, pixel_shader_hash);
     // F29: a run that streams meets a sweep every so often rather than on every
     // state it builds, so walking the table stays off the frame.
     if (PsoEvictionArmed()) {
@@ -17284,6 +17911,13 @@ void FillTdrCounters(TdrTracker& tdr, D3D12XBOX_TDR_DIAGNOSTICS* out) {
     out->DredAutoBreadcrumbNodes = tdr.dred_nodes;
     out->DredGpuCompletedCommands = tdr.dred_last_completed;
     out->DredPageFaultAddress = tdr.dred_page_fault_address;
+    out->DredBreadcrumbContextEnabled = tdr.dred.breadcrumb_context ? 1u : 0u;
+    out->DredDeviceState = tdr.dred.device_state;
+    out->DredPageFaultLiveAllocations =
+        static_cast<uint32_t>(tdr.dred.existing_allocations.size());
+    out->DredPageFaultFreedAllocations =
+        static_cast<uint32_t>(tdr.dred.recently_freed_allocations.size());
+    out->LearnedPixelShadersRecorded = tdr.learned_recorded;
     out->BreadcrumbsRecorded = tdr.recorded;
     out->BreadcrumbRingCount = tdr.recorded < tdr.ring.size() ? tdr.recorded : tdr.ring.size();
     out->Submissions = tdr.submissions;
@@ -17373,8 +18007,22 @@ int32_t D3D12XboxFormatTdrDiagnostics(uint64_t device_handle, char* out_text,
     uint32_t breadcrumb_count = 0;
     D3D12XboxGetCommandBreadcrumbs(device_handle, breadcrumbs.data(),
                                    static_cast<uint32_t>(breadcrumbs.size()), &breadcrumb_count);
+    // F49: the DRED capture goes into the block when there is one, so the text a
+    // crash report carries is the same evidence the counters name.
+    blackwall::gpu::DredForensics forensics;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(device_handle);
+        if (it != g_devices.end()) {
+            std::lock_guard<std::mutex> tracker_lock(it->second->tdr.mutex);
+            forensics = it->second->tdr.dred;
+        }
+    }
+    if (const auto learned = LearnedFallbackTable()) {
+        diagnostics.LearnedPixelShaderEntries = learned->Count();
+    }
     const std::string text = blackwall::runtime::FormatTdrSnapshot(
-        diagnostics, breadcrumbs.data(), breadcrumb_count);
+        diagnostics, breadcrumbs.data(), breadcrumb_count, &forensics);
     if (out_text && buffer_size != 0) {
         const size_t copied = text.size() < buffer_size - 1u ? text.size() : buffer_size - 1u;
         std::memcpy(out_text, text.data(), copied);

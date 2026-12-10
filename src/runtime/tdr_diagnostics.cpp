@@ -68,7 +68,7 @@ const char* DeviceRemovalReasonName(int32_t hresult) {
 
 std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
                               const D3D12XBOX_COMMAND_BREADCRUMB* breadcrumbs,
-                              uint32_t breadcrumb_count) {
+                              uint32_t breadcrumb_count, const gpu::DredForensics* forensics) {
     std::ostringstream out;
     out << "Blackwall TDR diagnostics\n";
     out << "  device removed: " << (diagnostics.DeviceRemoved ? "yes" : "no") << "\n";
@@ -115,6 +115,12 @@ std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
             << Hex64(crumb.RootSignatureHandle) << " count " << crumb.ArgumentCount << "\n";
     }
     if (count == 0) out << "    (empty)\n";
+    // Stage F49: the deep capture, when there is one, is the evidence the software
+    // ring cannot carry - the runtime's own view of which command the GPU stopped
+    // on and which allocations were live at the fault.
+    if (forensics != nullptr && !forensics->Empty()) {
+        out << "\n" << gpu::FormatDredForensics(*forensics) << "\n";
+    }
     std::string text = out.str();
     // One trailing newline is stripped so the caller decides where the block ends.
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();

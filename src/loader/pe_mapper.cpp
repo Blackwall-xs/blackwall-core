@@ -1238,6 +1238,16 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                     Unmap();
                     return st;
                 }
+                // This is the runner's `__delayLoadHelper2`: the resolution the
+                // runner just made is recorded, with the symbol the guest will
+                // call through, so a lazy import that bound nothing (or bound a
+                // logged stub) is visible in the trace instead of only in the
+                // import router's JSON report.
+                if (blackwall::BootTraceEnabled()) {
+                    blackwall::RecordBootDelayLoad(
+                        guest_dll, by_ordinal ? "#" + std::to_string(ordinal) : sym_name,
+                        iat_thunk->u1.Function != 0);
+                }
                 ++delay_load_imports_;
                 ++orig_thunk;
                 ++iat_thunk;

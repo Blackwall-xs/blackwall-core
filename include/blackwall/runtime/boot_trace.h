@@ -17,6 +17,21 @@
 //   * the last call routed into a replacement (a shim DLL export, an HLE
 //     override or a logged stub thunk).
 //
+// Two narrower blind spots are recorded beside them, because a title that
+// stalls before its first present is most often in one of the two and neither
+// is visible from the loader's side:
+//
+//   * a file open a *shim* made on the title's behalf (`DStorageOpenXvdFile`,
+//     the DirectStorage guest factory's own `CreateFileW`), which never passes
+//     through the runner's file hooks and so left no trace at all,
+//   * a delay-load import the runner resolved for a descriptor the title only
+//     reaches at run time, which a static import walk does not see.
+//
+// Those last two are kept in one page every module of the process maps, because
+// the shim that makes the open is a DLL with its own copy of this recorder: a
+// record it made in its own statics would never reach the block the runner
+// prints. The loader-side fields stay per-module, which is the runner's own.
+//
 // The third one is not a logger bolted onto 20 shims. Every IAT slot the loader
 // patches while the trace is armed is bound to a generated tracing thunk: two
 // instructions that store the import's id in this trace's one cell and jump to
@@ -39,6 +54,18 @@ struct BootTraceSnapshot {
     uint64_t files_opened = 0;
     uint64_t imports_resolved = 0;
     uint64_t calls = 0;
+    // The two narrower observations above: a shim's own open and a delay-load
+    // resolution. Both are counted separately from the fields above, so a run
+    // can say which of the two it was stuck in.
+    uint64_t shim_files_opened = 0;
+    uint64_t delay_loads_resolved = 0;
+    std::string last_shim_file;  // the path the shim asked the host for
+    std::string last_shim_file_origin;  // the shim that asked: "dstorage"
+    std::string last_shim_file_status;  // "opened", or "failed, host error N"
+    double last_shim_file_ms = -1.0;
+    std::string last_delay_load;  // `module!symbol`
+    std::string last_delay_load_status;  // "resolved" or "unresolved"
+    double last_delay_load_ms = -1.0;
     std::string last_file;
     std::string last_file_status;  // "opened", or "failed (host error N)"
     double last_file_ms = -1.0;
@@ -72,6 +99,26 @@ void* TraceImportResolution(const std::string& module,
 // when the open failed and `error` then carries the host's error code.
 void RecordBootFileOpened(const std::string& path, bool opened, uint32_t error);
 void RecordBootFileOpened(const std::wstring& path, bool opened, uint32_t error);
+
+// Records one file open a shim made itself, which never reaches
+// `RecordBootFileOpened` above because the shim talks to the host directly.
+// `origin` names the shim ("dstorage" today) and is what tells a DirectStorage
+// open apart from a host open in the formatted block.
+void RecordBootShimFileOpened(const std::string& origin,
+                              const std::string& path,
+                              bool opened,
+                              uint32_t error);
+void RecordBootShimFileOpened(const std::string& origin,
+                              const std::wstring& path,
+                              bool opened,
+                              uint32_t error);
+
+// Records one delay-load import the runner resolved while the trace was armed.
+// `resolved` is false when the import bound nothing, which is the case that
+// leaves a title's lazy call with a null pointer.
+void RecordBootDelayLoad(const std::string& module,
+                         const std::string& symbol,
+                         bool resolved);
 
 BootTraceSnapshot ReadBootTrace();
 
