@@ -1,0 +1,1024 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "blackwall/core/thread_placement.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdarg>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace blackwall {
+namespace {
+
+// Rank a core class for the candidate order: with the preference on, a
+// performance core always beats an efficiency core, and a host that reports one
+// class at all (Unknown) sorts with the performance cores.
+int ClassRank(CoreClass core_class) {
+    switch (core_class) {
+        case CoreClass::Performance: return 0;
+        case CoreClass::Unknown: return 1;
+        case CoreClass::Efficiency: return 2;
+    }
+    return 1;
+}
+
+struct Candidate {
+    LogicalProcessor processor;
+    uint32_t core_candidates_left = 0;  // free threads on the same core, filled while planning
+};
+
+std::string Format(const char* format, ...) {
+    char buffer[512];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    return std::string(buffer);
+}
+
+std::string TrimLower(std::string_view spec) {
+    size_t begin = 0;
+    size_t end = spec.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(spec[begin])) != 0) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(spec[end - 1])) != 0) --end;
+    std::string text(spec.substr(begin, end - begin));
+    for (char& c : text) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return text;
+}
+
+// A plain decimal number: digits only, no sign, no overflow past 32 bits.
+bool ParseU32(std::string_view token, uint32_t* out) {
+    if (token.empty() || token.size() > 10) return false;
+    uint64_t value = 0;
+    for (const char c : token) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10u + static_cast<uint64_t>(c - '0');
+        if (value > 0xFFFFFFFFull) return false;
+    }
+    *out = static_cast<uint32_t>(value);
+    return true;
+}
+
+}  // namespace
+
+const char* CoreClassName(CoreClass core_class) {
+    switch (core_class) {
+        case CoreClass::Performance: return "P-core";
+        case CoreClass::Efficiency: return "E-core";
+        case CoreClass::Unknown: return "core";
+    }
+    return "core";
+}
+
+const char* ThreadRoleName(ThreadRole role) {
+    switch (role) {
+        case ThreadRole::Render: return "render";
+        case ThreadRole::Rhi: return "rhi";
+        case ThreadRole::JobWorker: return "worker";
+        case ThreadRole::AsyncIo: return "async-io";
+        case ThreadRole::Audio: return "audio";
+        case ThreadRole::Background: return "background";
+        case ThreadRole::Count: break;
+    }
+    return "unknown";
+}
+
+std::string CoreSelection::Describe() const {
+    switch (mode) {
+        case CoreSelectionMode::None:
+            return "core selection: off (the host schedules every thread)";
+        case CoreSelectionMode::Count:
+            return Format("core selection: the first %u processor(s), P-core primary threads first", count);
+        case CoreSelectionMode::Explicit: {
+            std::string list;
+            for (size_t i = 0; i < processors.size(); ++i) {
+                if (i != 0) list += ",";
+                list += std::to_string(processors[i]);
+            }
+            return Format("core selection: %zu listed processor(s) [%s]", processors.size(), list.c_str());
+        }
+        case CoreSelectionMode::Automatic:
+            break;
+    }
+    return "core selection: automatic (every logical processor the host reports)";
+}
+
+CoreSelection ParseCoreSelection(std::string_view spec) {
+    CoreSelection selection;
+    const std::string text = TrimLower(spec);
+    if (text.empty() || text == "auto" || text == "automatic" || text == "default") {
+        return selection;
+    }
+    if (text == "off" || text == "none" || text == "disable" || text == "disabled" || text == "0") {
+        selection.mode = CoreSelectionMode::None;
+        return selection;
+    }
+    // A single number is a count; a list (with commas or ranges) is explicit.
+    if (text.find(',') == std::string::npos && text.find('-') == std::string::npos) {
+        uint32_t count = 0;
+        if (!ParseU32(text, &count)) {
+            selection.valid = false;
+            return selection;
+        }
+        if (count == 0) {
+            selection.mode = CoreSelectionMode::None;
+        } else {
+            selection.mode = CoreSelectionMode::Count;
+            selection.count = count;
+        }
+        return selection;
+    }
+
+    CoreSelection explicit_list;
+    explicit_list.mode = CoreSelectionMode::Explicit;
+    size_t at = 0;
+    while (at <= text.size()) {
+        const size_t comma = text.find(',', at);
+        const size_t stop = comma == std::string::npos ? text.size() : comma;
+        const std::string_view token(text.data() + at, stop - at);
+        if (token.empty()) {
+            explicit_list.valid = false;
+            explicit_list.mode = CoreSelectionMode::Automatic;
+            explicit_list.processors.clear();
+            return explicit_list;
+        }
+        const size_t dash = token.find('-');
+        if (dash == std::string_view::npos) {
+            uint32_t index = 0;
+            if (!ParseU32(token, &index) || index >= 64u * 64u) {
+                explicit_list.valid = false;
+                explicit_list.mode = CoreSelectionMode::Automatic;
+                explicit_list.processors.clear();
+                return explicit_list;
+            }
+            explicit_list.processors.push_back(index);
+        } else {
+            uint32_t first = 0;
+            uint32_t last = 0;
+            if (!ParseU32(token.substr(0, dash), &first) || !ParseU32(token.substr(dash + 1), &last) ||
+                first > last || last - first > 4096u) {
+                explicit_list.valid = false;
+                explicit_list.mode = CoreSelectionMode::Automatic;
+                explicit_list.processors.clear();
+                return explicit_list;
+            }
+            for (uint32_t index = first; index <= last; ++index) {
+                explicit_list.processors.push_back(index);
+            }
+        }
+        at = stop + 1;
+    }
+    std::sort(explicit_list.processors.begin(), explicit_list.processors.end());
+    explicit_list.processors.erase(
+        std::unique(explicit_list.processors.begin(), explicit_list.processors.end()),
+        explicit_list.processors.end());
+    if (explicit_list.processors.empty()) explicit_list.mode = CoreSelectionMode::Automatic;
+    return explicit_list;
+}
+
+CpuTopology ApplyCoreSelection(const CpuTopology& topology, const CoreSelection& selection) {
+    if (!selection.valid || selection.mode == CoreSelectionMode::Automatic) return topology;
+    if (selection.mode == CoreSelectionMode::None) return CpuTopology{};
+
+    std::vector<LogicalProcessor> chosen;
+    if (selection.mode == CoreSelectionMode::Count) {
+        if (selection.count == 0) return CpuTopology{};
+        std::vector<LogicalProcessor> ordered = topology.processors();
+        std::stable_sort(ordered.begin(), ordered.end(), [](const LogicalProcessor& a, const LogicalProcessor& b) {
+            const int rank_a = ClassRank(a.core_class);
+            const int rank_b = ClassRank(b.core_class);
+            if (rank_a != rank_b) return rank_a < rank_b;
+            if (a.smt_index != b.smt_index) return a.smt_index < b.smt_index;
+            if (a.ccd != b.ccd) return a.ccd < b.ccd;
+            return a.index < b.index;
+        });
+        const size_t take = std::min<size_t>(ordered.size(), selection.count);
+        chosen.assign(ordered.begin(), ordered.begin() + static_cast<std::ptrdiff_t>(take));
+    } else {
+        for (const LogicalProcessor& processor : topology.processors()) {
+            if (std::find(selection.processors.begin(), selection.processors.end(), processor.index) !=
+                selection.processors.end()) {
+                chosen.push_back(processor);
+            }
+        }
+    }
+    return CpuTopology::FromProcessors(std::move(chosen));
+}
+
+CpuTopology CpuTopology::FromCores(const std::vector<CoreDescriptor>& cores) {
+    std::vector<LogicalProcessor> processors;
+    processors.reserve(cores.size() * 2);
+
+    // The bits the descriptors named themselves, so a packed slot never lands on
+    // one of them even when a caller mixes explicit and derived cores.
+    std::vector<std::pair<uint32_t, uint64_t>> group_used;  // (group, used bits)
+    const auto used_bits = [&](uint32_t group) -> uint64_t& {
+        for (auto& entry : group_used) {
+            if (entry.first == group) return entry.second;
+        }
+        group_used.emplace_back(group, 0ull);
+        return group_used.back().second;
+    };
+    for (const CoreDescriptor& core : cores) {
+        for (const CoreThreadSlot& slot : core.thread_slots) {
+            if (slot.bit < 64) used_bits(slot.group) |= 1ull << slot.bit;
+        }
+    }
+
+    // The bit a derived logical processor takes inside its group's affinity mask:
+    // each group is packed from bit 0 in core order, primary threads first.
+    std::vector<std::pair<uint32_t, uint32_t>> group_next_bit;  // (group, next free bit)
+    for (const CoreDescriptor& core : cores) {
+        if (!core.thread_slots.empty()) {
+            for (size_t slot = 0; slot < core.thread_slots.size(); ++slot) {
+                const CoreThreadSlot& host_slot = core.thread_slots[slot];
+                LogicalProcessor processor;
+                processor.index = host_slot.group * 64u + host_slot.bit;
+                processor.group = host_slot.group;
+                processor.bit = host_slot.bit;
+                processor.core_id = core.core_id;
+                processor.smt_index = static_cast<uint32_t>(slot);
+                processor.core_class = core.core_class;
+                processor.ccd = core.ccd;
+                processors.push_back(processor);
+            }
+            continue;
+        }
+        const uint32_t width = std::max<uint32_t>(1, core.smt_width);
+        uint32_t* next_bit = nullptr;
+        for (auto& entry : group_next_bit) {
+            if (entry.first == core.group) next_bit = &entry.second;
+        }
+        if (next_bit == nullptr) {
+            group_next_bit.emplace_back(core.group, 0u);
+            next_bit = &group_next_bit.back().second;
+        }
+        uint64_t& used = used_bits(core.group);
+        for (uint32_t slot = 0; slot < width; ++slot) {
+            // A named slot is never handed out twice; the search runs forward
+            // from the group's cursor and wraps once for a full group.
+            uint32_t bit = *next_bit % 64u;
+            for (uint32_t attempt = 0; attempt < 64u; ++attempt) {
+                if ((used & (1ull << bit)) == 0) break;
+                bit = (bit + 1u) % 64u;
+            }
+            used |= 1ull << bit;
+            *next_bit = (bit + 1u) % 64u;
+            LogicalProcessor processor;
+            processor.index = core.group * 64u + bit;
+            processor.group = core.group;
+            processor.bit = static_cast<uint8_t>(bit);
+            processor.core_id = core.core_id;
+            processor.smt_index = slot;
+            processor.core_class = core.core_class;
+            processor.ccd = core.ccd;
+            processors.push_back(processor);
+        }
+    }
+    return FromProcessors(std::move(processors));
+}
+
+CpuTopology CpuTopology::FromProcessors(std::vector<LogicalProcessor> processors) {
+    CpuTopology topology;
+    topology.processors_ = std::move(processors);
+
+    struct SeenCore {
+        uint32_t group = 0;
+        uint32_t core_id = 0;
+        uint32_t threads = 0;
+        CoreClass core_class = CoreClass::Unknown;
+    };
+    std::vector<SeenCore> cores;
+    uint32_t max_ccd = 0;
+    for (const LogicalProcessor& processor : topology.processors_) {
+        SeenCore* seen = nullptr;
+        for (SeenCore& core : cores) {
+            if (core.group == processor.group && core.core_id == processor.core_id) {
+                seen = &core;
+                break;
+            }
+        }
+        if (seen == nullptr) {
+            cores.push_back(SeenCore{processor.group, processor.core_id, 0, processor.core_class});
+            seen = &cores.back();
+        }
+        ++seen->threads;
+        max_ccd = std::max(max_ccd, processor.ccd);
+    }
+    topology.physical_cores_ = static_cast<uint32_t>(cores.size());
+    for (const SeenCore& core : cores) {
+        if (core.core_class == CoreClass::Performance) ++topology.performance_cores_;
+        if (core.core_class == CoreClass::Efficiency) ++topology.efficiency_cores_;
+        topology.max_smt_width_ = std::max(topology.max_smt_width_, core.threads);
+    }
+    topology.ccds_ = topology.processors_.empty() ? 0u : max_ccd + 1u;
+    topology.heterogeneous_ = topology.performance_cores_ > 0 && topology.efficiency_cores_ > 0;
+    return topology;
+}
+
+std::string CpuTopology::Describe() const {
+    if (processors_.empty()) return "topology: no logical processors reported";
+    const char* classes =
+        heterogeneous() ? (performance_core_count() > 0 ? "mixed P/E" : "one class") : "one class";
+    return Format(
+        "topology: %zu logical processors, %u physical cores (%s %u P + %u E), %u CCD(s), SMT %u",
+        processors_.size(), physical_cores_, classes, performance_core_count(),
+        efficiency_core_count(), ccd_count(), max_smt_width());
+}
+
+std::string PlacementPlan::Summary() const {
+    return Format(
+        "thread placement: %u placed of %u (%u P-core, %u SMT sibling), %u CCD(s)",
+        placed, requested, on_performance_cores, on_smt_siblings, ccds_used);
+}
+
+PlacementPlan PlanThreadPlacement(
+    const CpuTopology& topology,
+    const std::vector<ThreadRequest>& requests,
+    const PlacementPolicy& policy) {
+    PlacementPlan plan;
+    plan.notes.push_back(topology.Describe());
+
+    std::vector<ThreadPlacement> requested_slots;
+    for (const ThreadRequest& request : requests) {
+        plan.requested += request.count;
+        for (uint32_t slot = 0; slot < request.count; ++slot) {
+            ThreadPlacement placement;
+            placement.role = request.role;
+            placement.slot = slot;
+            requested_slots.push_back(placement);
+        }
+    }
+    if (plan.requested == 0) {
+        plan.notes.push_back("no threads requested");
+        return plan;
+    }
+    if (topology.empty()) {
+        plan.notes.push_back("no placement is possible: the topology is empty");
+        return plan;
+    }
+
+    // Candidate order. The CCD order is decided before it is used: with packing
+    // on, the CCD that holds the most primary performance-core threads becomes
+    // the home CCD so the widest part of the plan stays in one last-level cache.
+    std::vector<uint32_t> ccd_ids;
+    for (const LogicalProcessor& processor : topology.processors()) {
+        if (std::find(ccd_ids.begin(), ccd_ids.end(), processor.ccd) == ccd_ids.end()) {
+            ccd_ids.push_back(processor.ccd);
+        }
+    }
+    std::sort(ccd_ids.begin(), ccd_ids.end());
+
+    uint32_t home_ccd = ccd_ids.front();
+    if (policy.pack_onto_one_ccd) {
+        size_t best = 0;
+        for (const uint32_t ccd : ccd_ids) {
+            size_t primary = 0;
+            for (const LogicalProcessor& processor : topology.processors()) {
+                if (processor.ccd != ccd || processor.smt_index != 0) continue;
+                // A performance core counts for more than an efficiency core here.
+                primary += processor.core_class == CoreClass::Efficiency ? 1u : 2u;
+            }
+            if (primary > best) {
+                best = primary;
+                home_ccd = ccd;
+            }
+        }
+    }
+
+    std::vector<uint32_t> allowed_ccds = ccd_ids;
+    if (policy.max_ccds > 0 && allowed_ccds.size() > policy.max_ccds) {
+        allowed_ccds.resize(policy.max_ccds);
+        plan.notes.push_back(Format(
+            "the plan is limited to %u CCD(s) by policy; %zu CCD(s) are left unused",
+            policy.max_ccds, ccd_ids.size() - allowed_ccds.size()));
+    }
+
+    std::vector<Candidate> candidates;
+    for (const LogicalProcessor& processor : topology.processors()) {
+        const bool allowed =
+            std::find(allowed_ccds.begin(), allowed_ccds.end(), processor.ccd) != allowed_ccds.end();
+        if (allowed) candidates.push_back(Candidate{processor, 0});
+    }
+    if (candidates.empty()) {
+        plan.notes.push_back("no placement is possible: the policy excludes every CCD");
+        return plan;
+    }
+
+    std::stable_sort(candidates.begin(), candidates.end(), [&](const Candidate& a, const Candidate& b) {
+        if (policy.prefer_performance_cores && topology.heterogeneous()) {
+            const int rank_a = ClassRank(a.processor.core_class);
+            const int rank_b = ClassRank(b.processor.core_class);
+            if (rank_a != rank_b) return rank_a < rank_b;
+        }
+        if (policy.pack_onto_one_ccd) {
+            const bool home_a = a.processor.ccd == home_ccd;
+            const bool home_b = b.processor.ccd == home_ccd;
+            if (home_a != home_b) return home_a;
+        }
+        if (policy.use_smt_siblings && a.processor.smt_index != b.processor.smt_index) {
+            return a.processor.smt_index < b.processor.smt_index;
+        }
+        if (a.processor.ccd != b.processor.ccd) return a.processor.ccd < b.processor.ccd;
+        return a.processor.index < b.processor.index;
+    });
+
+    std::vector<bool> used(candidates.size(), false);
+    uint32_t ccds_spilled_to = 0;
+    bool used_efficiency_core = false;
+    bool used_primary_only_fallback = false;
+
+    // Assign by role priority; the placements vector keeps the request order.
+    for (uint32_t priority = 0; priority < static_cast<uint32_t>(ThreadRole::Count); ++priority) {
+        const ThreadRole role = static_cast<ThreadRole>(priority);
+        const bool primary_only =
+            policy.keep_render_threads_on_primary_threads &&
+            (role == ThreadRole::Render || role == ThreadRole::Rhi);
+        for (size_t slot = 0; slot < requested_slots.size(); ++slot) {
+            if (requested_slots[slot].role != role) continue;
+
+            long chosen = -1;
+            for (size_t i = 0; i < candidates.size() && chosen < 0; ++i) {
+                if (used[i]) continue;
+                if (!policy.use_smt_siblings && candidates[i].processor.smt_index != 0) continue;
+                if (primary_only && candidates[i].processor.smt_index != 0) continue;
+                chosen = static_cast<long>(i);
+            }
+            // A render thread on a sibling is still better than no render
+            // thread at all, but the plan says so.
+            if (chosen < 0 && primary_only && policy.use_smt_siblings) {
+                for (size_t i = 0; i < candidates.size() && chosen < 0; ++i) {
+                    if (used[i]) continue;
+                    if (candidates[i].processor.ccd != home_ccd) continue;
+                    chosen = static_cast<long>(i);
+                    used_primary_only_fallback = true;
+                }
+                for (size_t i = 0; i < candidates.size() && chosen < 0; ++i) {
+                    if (used[i]) continue;
+                    chosen = static_cast<long>(i);
+                    used_primary_only_fallback = true;
+                }
+            }
+            if (chosen < 0) continue;  // left unplaced
+
+            used[static_cast<size_t>(chosen)] = true;
+            const LogicalProcessor& processor = candidates[static_cast<size_t>(chosen)].processor;
+            ThreadPlacement& placement = requested_slots[slot];
+            placement.logical_processor = processor.index;
+            placement.group = processor.group;
+            placement.core_id = processor.core_id;
+            placement.ccd = processor.ccd;
+            placement.smt_index = processor.smt_index;
+            placement.core_class = processor.core_class;
+            placement.smt_sibling = processor.smt_index != 0;
+            placement.placed = true;
+
+            if (processor.ccd != home_ccd) ++ccds_spilled_to;
+            if (processor.core_class == CoreClass::Efficiency) used_efficiency_core = true;
+        }
+    }
+
+    std::vector<uint32_t> ccds_in_use;
+    for (const ThreadPlacement& placement : requested_slots) {
+        if (!placement.placed) continue;
+        ++plan.placed;
+        if (placement.core_class == CoreClass::Performance) ++plan.on_performance_cores;
+        if (placement.smt_sibling) ++plan.on_smt_siblings;
+        if (std::find(ccds_in_use.begin(), ccds_in_use.end(), placement.ccd) == ccds_in_use.end()) {
+            ccds_in_use.push_back(placement.ccd);
+        }
+    }
+    plan.placements = requested_slots;
+    plan.ccds_used = static_cast<uint32_t>(ccds_in_use.size());
+
+    if (policy.pack_onto_one_ccd && plan.placed > 0) {
+        if (plan.ccds_used == 1) {
+            plan.notes.push_back(Format("every thread fits in CCD %u", home_ccd));
+        } else {
+            plan.notes.push_back(Format(
+                "%u threads spill out of the home CCD %u across %u CCD(s) in use", ccds_spilled_to,
+                home_ccd, plan.ccds_used));
+        }
+    }
+    if (used_efficiency_core) {
+        plan.notes.push_back("efficiency cores are in use because the performance cores ran out");
+    }
+    if (used_primary_only_fallback) {
+        plan.notes.push_back(
+            "the render threads fell back to an SMT sibling: no free primary performance thread was left");
+    }
+    if (!policy.use_smt_siblings) {
+        plan.notes.push_back("SMT siblings are excluded by policy");
+    }
+    if (!topology.heterogeneous() && policy.prefer_performance_cores) {
+        plan.notes.push_back("the host reports one core class, so the preference picks any core");
+    }
+    if (!plan.complete()) {
+        plan.notes.push_back(Format(
+            "%u of %u threads could not be placed: the topology ran out after %u thread(s)",
+            plan.requested - plan.placed, plan.requested, plan.placed));
+    }
+    plan.notes.push_back(plan.Summary());
+    return plan;
+}
+
+AffinityRemap RemapConsoleAffinity(
+    const CpuTopology& topology,
+    uint64_t console_mask,
+    const PlacementPolicy& policy) {
+    AffinityRemap remap;
+    uint64_t bits = console_mask;
+    while (bits != 0) {
+        remap.requested += static_cast<uint32_t>(bits & 1ull);
+        bits >>= 1;
+    }
+    if (remap.requested == 0) {
+        remap.note = "thread placement: the console affinity mask names no thread";
+        return remap;
+    }
+
+    // Every remapped console thread is planned as a render thread: that is the
+    // policy that keeps a mask's threads off SMT siblings while primary
+    // performance-core threads are free, which is the whole point of the remap.
+    const PlacementPlan plan = PlanThreadPlacement(
+        topology, {{ThreadRole::Render, remap.requested}}, policy);
+
+    long first_group = -1;
+    std::set<uint32_t> ccds;
+    for (const ThreadPlacement& placement : plan.placements) {
+        if (!placement.placed) continue;
+        // A SetThreadAffinityMask mask lives in one processor group. Threads the
+        // plan put in another group cannot be named by it; a host with more than
+        // 64 processors is rare and its mask is applied per group anyway.
+        if (first_group < 0) first_group = static_cast<long>(placement.group);
+        if (static_cast<uint32_t>(first_group) != placement.group) continue;
+        remap.placements.push_back(placement);
+        remap.mask |= 1ull << (placement.logical_processor & 63u);
+        ++remap.remapped;
+        if (placement.smt_sibling) {
+            ++remap.smt_siblings;
+        } else {
+            ++remap.primary_threads;
+        }
+        ccds.insert(placement.ccd);
+    }
+    remap.group = first_group < 0 ? 0u : static_cast<uint32_t>(first_group);
+    remap.ccds_used = static_cast<uint32_t>(ccds.size());
+
+    if (remap.applied()) {
+        remap.note = Format(
+            "thread placement: console mask 0x%llX -> group %u mask 0x%llX (%u primary, %u sibling, %u CCD(s))",
+            static_cast<unsigned long long>(console_mask), remap.group,
+            static_cast<unsigned long long>(remap.mask), remap.primary_threads, remap.smt_siblings,
+            remap.ccds_used);
+        if (remap.remapped < remap.requested) {
+            remap.note += Format("; %u console thread(s) were not placed: the topology ran out",
+                                 remap.requested - remap.remapped);
+        }
+    } else {
+        remap.note = Format(
+            "thread placement: console mask 0x%llX could not be remapped (topology empty or too small)",
+            static_cast<unsigned long long>(console_mask));
+    }
+    return remap;
+}
+
+#if defined(_WIN32)
+
+namespace {
+
+template <typename Record>
+Record* NextRecord(std::vector<uint8_t>& buffer, DWORD* offset) {
+    if (*offset >= buffer.size()) return nullptr;
+    auto* record = reinterpret_cast<Record*>(buffer.data() + *offset);
+    if (record->Size == 0) return nullptr;
+    *offset += record->Size;
+    return record;
+}
+
+CpuTopology FlatTopology(uint32_t logical_processors) {
+    std::vector<CoreDescriptor> cores;
+    for (uint32_t i = 0; i < std::max<uint32_t>(1, logical_processors); ++i) {
+        CoreDescriptor core;
+        core.core_id = i;
+        core.core_class = CoreClass::Unknown;
+        core.smt_width = 1;
+        cores.push_back(core);
+    }
+    return CpuTopology::FromCores(cores);
+}
+
+// The host's own CPU set records, laid out as SYSTEM_CPU_SET_INFORMATION
+// describes them. The struct is spelled out rather than taken from the SDK so a
+// build against an older SDK still reads the same bytes the kernel writes; the
+// size field is what a walk steps by.
+struct HostCpuSetRecord {
+    DWORD size;
+    DWORD type;  // CpuSetInformation is 0
+    DWORD id;
+    WORD group;
+    BYTE logical_processor_index;
+    BYTE core_index;
+    BYTE last_level_cache_index;
+    BYTE numa_node_index;
+    BYTE efficiency_class;
+    BYTE all_flags;
+    DWORD reserved;
+};
+static_assert(sizeof(HostCpuSetRecord) == 24, "SYSTEM_CPU_SET_INFORMATION layout");
+
+using GetSystemCpuSetInformationFn = BOOL(WINAPI*)(void*, ULONG, PULONG, HANDLE, ULONG);
+
+std::vector<CoreDescriptor> BuildCoresFromCpuSets(const std::vector<uint8_t>& buffer, ULONG written) {
+    struct Entry {
+        uint32_t group;
+        uint8_t bit;
+        uint8_t core;
+        uint8_t last_level_cache;
+        uint8_t efficiency_class;
+    };
+    std::vector<Entry> entries;
+    uint8_t highest_class = 0;
+    uint8_t lowest_class = 0xFF;
+    ULONG offset = 0;
+    while (offset + sizeof(HostCpuSetRecord) <= written && offset + sizeof(HostCpuSetRecord) <= buffer.size()) {
+        const auto* record = reinterpret_cast<const HostCpuSetRecord*>(buffer.data() + offset);
+        if (record->size < sizeof(HostCpuSetRecord) || offset + record->size > written) break;
+        if (record->type == 0 && record->logical_processor_index < 64) {
+            entries.push_back(Entry{record->group, record->logical_processor_index, record->core_index,
+                                    record->last_level_cache_index, record->efficiency_class});
+            highest_class = std::max(highest_class, static_cast<uint8_t>(record->efficiency_class));
+            lowest_class = std::min(lowest_class, static_cast<uint8_t>(record->efficiency_class));
+        }
+        offset += record->size;
+    }
+    if (entries.empty()) return {};
+    // Two or more distinct efficiency classes mean the host mixes core kinds;
+    // the highest class is the performance core, everything under it is not.
+    const bool mixed = highest_class != lowest_class;
+
+    std::vector<CoreDescriptor> cores;
+    for (const Entry& entry : entries) {
+        CoreDescriptor* core = nullptr;
+        for (CoreDescriptor& candidate : cores) {
+            if (candidate.group == entry.group && candidate.core_id == entry.core) {
+                core = &candidate;
+                break;
+            }
+        }
+        if (core == nullptr) {
+            CoreDescriptor descriptor;
+            // The host's core index is unique inside a processor group, which is
+            // exactly the pair the topology and the planner key a core on.
+            descriptor.core_id = entry.core;
+            descriptor.group = entry.group;
+            descriptor.ccd = entry.last_level_cache;
+            descriptor.efficiency_class = entry.efficiency_class;
+            descriptor.smt_width = 0;
+            descriptor.core_class = !mixed
+                                        ? CoreClass::Unknown
+                                        : (entry.efficiency_class == highest_class
+                                               ? CoreClass::Performance
+                                               : CoreClass::Efficiency);
+            cores.push_back(descriptor);
+            core = &cores.back();
+        }
+        core->thread_slots.push_back(CoreThreadSlot{entry.group, entry.bit});
+        ++core->smt_width;
+    }
+    return cores;
+}
+
+// GetSystemCpuSetInformation answers with one record per logical processor and
+// names each one's core, last-level cache and efficiency class in the host's own
+// numbering. It is the primary query; the processor-information table below is
+// the fallback for a host or SDK where the call is unavailable.
+std::vector<CoreDescriptor> QueryCpuSetCores() {
+    const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (kernel32 == nullptr) return {};
+    const auto query = reinterpret_cast<GetSystemCpuSetInformationFn>(
+        GetProcAddress(kernel32, "GetSystemCpuSetInformation"));
+    if (query == nullptr) return {};
+
+    ULONG length = 0;
+    query(nullptr, 0, &length, nullptr, 0);
+    if (length == 0) return {};
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::vector<uint8_t> buffer(static_cast<size_t>(length) + sizeof(HostCpuSetRecord));
+        ULONG written = 0;
+        if (query(buffer.data(), static_cast<ULONG>(buffer.size()), &written, nullptr, 0)) {
+            return BuildCoresFromCpuSets(buffer, written);
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return {};
+        // The processor set can grow between the sizing call and the query, so a
+        // short buffer is retried with what the failed call reported it needs.
+        length = written > length ? written : length * 2u;
+    }
+    return {};
+}
+
+std::vector<uint8_t> QueryRelation(LOGICAL_PROCESSOR_RELATIONSHIP relation) {
+    DWORD length = 0;
+    if (!GetLogicalProcessorInformationEx(relation, nullptr, &length)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return {};
+    }
+    if (length == 0) return {};
+    std::vector<uint8_t> buffer(length);
+    if (!GetLogicalProcessorInformationEx(
+            relation,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &length)) {
+        return {};
+    }
+    buffer.resize(length);
+    return buffer;
+}
+
+}  // namespace
+
+CpuTopology QueryHostTopology() {
+    const uint32_t reported = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+
+    {
+        const std::vector<CoreDescriptor> cpu_set_cores = QueryCpuSetCores();
+        if (!cpu_set_cores.empty()) {
+            CpuTopology topology = CpuTopology::FromCores(cpu_set_cores);
+            if (!topology.empty()) return topology;
+        }
+    }
+
+    std::vector<uint8_t> core_buffer = QueryRelation(RelationProcessorCore);
+    if (core_buffer.empty()) return FlatTopology(reported);
+
+    struct RawCore {
+        CoreDescriptor descriptor;
+        std::vector<std::pair<uint32_t, uint8_t>> threads;  // (group, bit)
+    };
+    std::vector<RawCore> cores;
+    uint8_t highest_class = 0;
+    DWORD offset = 0;
+    while (auto* record = NextRecord<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(core_buffer, &offset)) {
+        if (record->Relationship != RelationProcessorCore) continue;
+        RawCore core;
+        core.descriptor.core_id = static_cast<uint32_t>(cores.size());
+        core.descriptor.efficiency_class = record->Processor.EfficiencyClass;
+        highest_class = std::max<uint8_t>(highest_class, static_cast<uint8_t>(record->Processor.EfficiencyClass));
+        for (WORD group = 0; group < record->Processor.GroupCount; ++group) {
+            const GROUP_AFFINITY& group_mask = record->Processor.GroupMask[group];
+            core.descriptor.group = group_mask.Group;
+            for (uint8_t bit = 0; bit < 64; ++bit) {
+                if ((static_cast<uint64_t>(group_mask.Mask) >> bit) & 1ull) {
+                    core.threads.emplace_back(group_mask.Group, bit);
+                }
+            }
+        }
+        if (core.threads.empty()) continue;
+        core.descriptor.smt_width = static_cast<uint32_t>(core.threads.size());
+        core.descriptor.thread_slots.reserve(core.threads.size());
+        for (const auto& thread : core.threads) {
+            core.descriptor.thread_slots.push_back(CoreThreadSlot{thread.first, thread.second});
+        }
+        cores.push_back(std::move(core));
+    }
+    if (cores.empty()) return FlatTopology(reported);
+
+    // Two or more distinct efficiency classes mean the host mixes core kinds:
+    // the highest class is the performance core, everything under it is not.
+    uint8_t lowest_class = highest_class;
+    for (const RawCore& core : cores) {
+        lowest_class = std::min<uint8_t>(lowest_class, core.descriptor.efficiency_class);
+    }
+    for (RawCore& core : cores) {
+        if (highest_class == lowest_class) {
+            core.descriptor.core_class = CoreClass::Unknown;
+        } else {
+            core.descriptor.core_class = core.descriptor.efficiency_class == highest_class
+                                             ? CoreClass::Performance
+                                             : CoreClass::Efficiency;
+        }
+    }
+
+    // The level-3 cache a core sits in is the CCD/CCX the host exposes: on a
+    // Ryzen part each CCD has its own 32 MB L3, and no Windows API names the
+    // CCD directly. Cores with no L3 record share CCD 0.
+    std::vector<uint8_t> cache_buffer = QueryRelation(RelationCache);
+    if (!cache_buffer.empty()) {
+        struct L3Group {
+            std::vector<std::pair<uint32_t, uint8_t>> threads;
+        };
+        std::vector<L3Group> groups;
+        DWORD cache_offset = 0;
+        while (auto* record =
+                   NextRecord<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cache_buffer, &cache_offset)) {
+            if (record->Relationship != RelationCache) continue;
+            if (record->Cache.Level != 3) continue;
+            L3Group group;
+            // A cache record carries one group affinity per processor group and
+            // its GroupCount says how many; a record that reports none still
+            // belongs to the first group.
+            const WORD cache_groups = record->Cache.GroupCount == 0 ? 1 : record->Cache.GroupCount;
+            for (WORD i = 0; i < cache_groups; ++i) {
+                const GROUP_AFFINITY& cache_group = record->Cache.GroupMasks[i];
+                for (uint8_t bit = 0; bit < 64; ++bit) {
+                    if ((static_cast<uint64_t>(cache_group.Mask) >> bit) & 1ull) {
+                        group.threads.emplace_back(cache_group.Group, bit);
+                    }
+                }
+            }
+            if (!group.threads.empty()) groups.push_back(std::move(group));
+        }
+        for (RawCore& core : cores) {
+            const auto& first = core.threads.front();
+            for (size_t group = 0; group < groups.size(); ++group) {
+                const auto& threads = groups[group].threads;
+                if (std::find(threads.begin(), threads.end(), first) != threads.end()) {
+                    core.descriptor.ccd = static_cast<uint32_t>(group);
+                    break;
+                }
+            }
+        }
+    }
+
+    std::vector<CoreDescriptor> descriptors;
+    descriptors.reserve(cores.size());
+    for (const RawCore& core : cores) descriptors.push_back(core.descriptor);
+    CpuTopology topology = CpuTopology::FromCores(descriptors);
+    if (topology.empty()) return FlatTopology(reported);
+    return topology;
+}
+
+bool ApplyAffinityMask(uint32_t group, uint64_t mask, void* thread_handle) {
+    if (mask == 0) return false;
+    const HANDLE handle = thread_handle != nullptr ? static_cast<HANDLE>(thread_handle) : GetCurrentThread();
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return false;
+    GROUP_AFFINITY affinity{};
+    affinity.Group = static_cast<WORD>(group);
+    affinity.Mask = mask;
+    return SetThreadGroupAffinity(handle, &affinity, nullptr) != FALSE;
+}
+
+bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle) {
+    if (!placement.placed) return false;
+    return ApplyAffinityMask(
+        placement.group, 1ull << (placement.logical_processor & 63u), thread_handle);
+}
+
+#else
+
+CpuTopology QueryHostTopology() {
+    // No portable affinity API and no portable core-class query: the topology is
+    // a flat list of the logical processors the runtime reports.
+    const uint32_t reported = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+    std::vector<CoreDescriptor> cores;
+    for (uint32_t i = 0; i < reported; ++i) {
+        CoreDescriptor core;
+        core.core_id = i;
+        core.core_class = CoreClass::Unknown;
+        core.smt_width = 1;
+        cores.push_back(core);
+    }
+    return CpuTopology::FromCores(cores);
+}
+
+bool ApplyAffinityMask(uint32_t group, uint64_t mask, void* thread_handle) {
+    (void)group;
+    (void)mask;
+    (void)thread_handle;
+    return false;
+}
+
+bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle) {
+    (void)placement;
+    (void)thread_handle;
+    return false;
+}
+
+#endif
+
+// The process-wide state. Everything below only reads the pieces above, so the
+// HLE affinity path and the runner's own thread placement share one answer.
+ThreadPlacementService& ThreadPlacementService::Instance() {
+    static ThreadPlacementService service;
+    return service;
+}
+
+void ThreadPlacementService::Configure(bool enabled, std::string_view core_selection) {
+    const CoreSelection selection = ParseCoreSelection(core_selection);
+    std::lock_guard<std::mutex> lock(mu_);
+    selection_ = selection;
+    // A selection of "off" overrides the switch: the operator asked the runner
+    // to keep the host's own scheduling. An unreadable setting leaves the switch
+    // as the caller asked and the selection at Automatic.
+    enabled_ = enabled && selection.mode != CoreSelectionMode::None;
+    // The restriction changes with the selection, so the cached topology is
+    // stale even though the host's cores have not changed.
+    topology_loaded_ = false;
+}
+
+bool ThreadPlacementService::enabled() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return enabled_;
+}
+
+CoreSelection ThreadPlacementService::selection() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return selection_;
+}
+
+CpuTopology ThreadPlacementService::LoadTopologyLocked() const {
+    if (!topology_loaded_) {
+        topology_ = ApplyCoreSelection(QueryHostTopology(), selection_);
+        topology_loaded_ = true;
+    }
+    return topology_;
+}
+
+CpuTopology ThreadPlacementService::Topology() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return LoadTopologyLocked();
+}
+
+PlacementPlan ThreadPlacementService::Plan(const std::vector<ThreadRequest>& requests) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_) {
+        PlacementPlan plan;
+        for (const ThreadRequest& request : requests) {
+            plan.requested += request.count;
+            for (uint32_t slot = 0; slot < request.count; ++slot) {
+                ThreadPlacement placement;
+                placement.role = request.role;
+                placement.slot = slot;
+                placement.placed = false;
+                plan.placements.push_back(placement);
+            }
+        }
+        plan.notes.push_back("thread placement: off; the host schedules every thread");
+        return plan;
+    }
+    return PlanThreadPlacement(LoadTopologyLocked(), requests);
+}
+
+AffinityRemap ThreadPlacementService::Remap(uint64_t console_mask) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_) {
+        AffinityRemap remap;
+        remap.note = "thread placement: off; the console affinity mask passes through";
+        return remap;
+    }
+    return RemapConsoleAffinity(LoadTopologyLocked(), console_mask);
+}
+
+void ThreadPlacementService::RecordRemap(bool applied) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (applied) {
+        ++remaps_;
+    } else {
+        ++remap_failures_;
+    }
+}
+
+uint32_t ThreadPlacementService::remaps() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return remaps_;
+}
+
+uint32_t ThreadPlacementService::remap_failures() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return remap_failures_;
+}
+
+std::string ThreadPlacementService::Summary() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_) {
+        return Format("thread placement: off (%s)", selection_.Describe().c_str());
+    }
+    std::string summary = "thread placement: on; " + selection_.Describe();
+    if (!selection_.valid) summary += " (the setting could not be read; using the automatic selection)";
+    summary += "; " + LoadTopologyLocked().Describe();
+    summary += Format("; %u remap(s), %u failure(s)", remaps_, remap_failures_);
+    return summary;
+}
+
+void ThreadPlacementService::SetTopologyForTest(CpuTopology topology) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    topology_ = std::move(topology);
+    topology_loaded_ = true;
+}
+
+}  // namespace blackwall

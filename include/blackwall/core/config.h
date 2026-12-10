@@ -62,6 +62,14 @@ struct EmulatorConfig {
     std::string in_process_entry = "ScarlettGuestMain";
     std::string rt_dump_path;
     std::string raster_dump_path;
+    // F52 host CPU placement switch (--thread-placement). Off by default: with
+    // the switch off a console affinity mask is the host call it always was and
+    // the runner's own threads are scheduled by the host.
+    bool enable_thread_placement = false;
+    // The BLACKWALL_CORES setting: empty = automatic, "off" = no placement, a
+    // number = that many processors, a list (for example "0-7,16-23") = exactly
+    // those. Only names which processors placement may use.
+    std::string core_selection;
 };
 
 }  // namespace blackwall

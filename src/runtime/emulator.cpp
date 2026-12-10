@@ -208,6 +208,15 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 std::filesystem::absolute(config_.raster_dump_path).string().c_str());
     }
 
+    // F52: the thread-placement switch and the BLACKWALL_CORES selection are
+    // published before the package boots, so the HLE affinity remap and the
+    // runner's own thread placement read one answer.
+    set_env("BLACKWALL_THREAD_PLACEMENT",
+            config_.enable_thread_placement ? "on" : "off");
+    if (!config_.core_selection.empty()) {
+        set_env("BLACKWALL_CORES", config_.core_selection.c_str());
+    }
+
     if (config_.in_process) {
         // N12: the start-up trace is armed before the image is mapped, so the
         // import resolutions and the package's own opens are part of what it

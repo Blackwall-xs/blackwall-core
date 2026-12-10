@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "blackwall/runtime/hle_api.h"
+#include "blackwall/core/thread_placement.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/console_alloc.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +53,11 @@ std::vector<MountedDrive>& Drives() {
 }
 
 bool g_series_x = true;
+
+// Set once a caller in this process armed the affinity remap explicitly, so the
+// environment (which belongs to the runner that spawned the shim) does not
+// overwrite that choice.
+std::atomic<bool> g_placement_configured{false};
 
 bool IsSeparator(wchar_t c) { return c == L'\\' || c == L'/'; }
 
@@ -1948,6 +1955,90 @@ extern "C" int WINAPI HleRpcStringFreeW(wchar_t** string) {
     return kRpcOk;
 }
 
+// ---------------------------------------------------------------------------
+// The console's thread affinity calls
+// ---------------------------------------------------------------------------
+
+// A console title sets an affinity mask over the console's own cores and
+// hardware threads. The host numbers its processors differently and may mix
+// performance and efficiency cores, so the mask is counted and re-planned onto
+// the host's performance cores rather than used as written. The switch and the
+// core selection arrive through the environment when the title runs out of
+// process: the shim is a separate DLL with its own copy of the library, so a
+// process variable is the only shared state.
+void ConfigurePlacementFromEnvironment() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (g_placement_configured.load(std::memory_order_relaxed)) return;
+        const char* enabled = std::getenv("BLACKWALL_THREAD_PLACEMENT");
+        const bool on = enabled != nullptr &&
+                        (std::strcmp(enabled, "1") == 0 || std::strcmp(enabled, "on") == 0 ||
+                         std::strcmp(enabled, "true") == 0);
+        const char* cores = std::getenv("BLACKWALL_CORES");
+        ThreadPlacementService::Instance().Configure(on, cores != nullptr ? cores : "");
+    });
+}
+
+// The console mask the calling thread last asked for. A title that sets a mask,
+// reads it back through its own bookkeeping and sets it again sees the mask it
+// set, not a host mask that would mean nothing to it. Series X exposes sixteen
+// hardware threads, which is the mask a title that never calls this sees.
+thread_local uint64_t t_console_mask = 0xFFFFull;
+
+extern "C" DWORD_PTR WINAPI HleSetThreadAffinityMask(HANDLE thread, DWORD_PTR console_mask) {
+    ConfigurePlacementFromEnvironment();
+    ThreadPlacementService& service = ThreadPlacementService::Instance();
+    using Fn = DWORD_PTR(WINAPI*)(HANDLE, DWORD_PTR);
+    static Fn real = Proc<Fn>("kernel32.dll", "SetThreadAffinityMask");
+    if (!service.enabled()) {
+        return real != nullptr ? real(thread, console_mask) : 0;
+    }
+    const uint64_t previous = t_console_mask;
+    t_console_mask = static_cast<uint64_t>(console_mask);
+    const AffinityRemap remap = service.Remap(t_console_mask);
+    if (!remap.applied()) {
+        // A mask that names nothing, or a topology that cannot take it: the
+        // host's own scheduling is better than stranding the thread, and the
+        // failure is counted so a report can say the remap did not happen.
+        service.RecordRemap(false);
+        return real != nullptr ? real(thread, console_mask) : 0;
+    }
+    const bool applied = ApplyAffinityMask(remap.group, remap.mask, thread);
+    service.RecordRemap(applied);
+    // The function answers with the thread's previous affinity. That is the
+    // console mask this hook remembers, in the console's own terms.
+    return applied ? static_cast<DWORD_PTR>(previous) : 0;
+}
+
+extern "C" BOOL WINAPI HleSetThreadGroupAffinity(
+    HANDLE thread,
+    const GROUP_AFFINITY* group_affinity,
+    GROUP_AFFINITY* previous_group_affinity) {
+    ConfigurePlacementFromEnvironment();
+    ThreadPlacementService& service = ThreadPlacementService::Instance();
+    using Fn = BOOL(WINAPI*)(HANDLE, const GROUP_AFFINITY*, GROUP_AFFINITY*);
+    static Fn real = Proc<Fn>("kernel32.dll", "SetThreadGroupAffinity");
+    if (!service.enabled() || group_affinity == nullptr) {
+        return real != nullptr ? real(thread, group_affinity, previous_group_affinity) : FALSE;
+    }
+    // The group a console title names is the console's single group; only the
+    // mask carries meaning, and it is counted like SetThreadAffinityMask's.
+    const uint64_t previous = t_console_mask;
+    t_console_mask = static_cast<uint64_t>(group_affinity->Mask);
+    const AffinityRemap remap = service.Remap(t_console_mask);
+    if (!remap.applied()) {
+        service.RecordRemap(false);
+        return real != nullptr ? real(thread, group_affinity, previous_group_affinity) : FALSE;
+    }
+    const bool applied = ApplyAffinityMask(remap.group, remap.mask, thread);
+    service.RecordRemap(applied);
+    if (applied && previous_group_affinity != nullptr) {
+        previous_group_affinity->Group = 0;
+        previous_group_affinity->Mask = static_cast<KAFFINITY>(previous);
+    }
+    return applied ? TRUE : FALSE;
+}
+
 #endif  // _WIN32
 
 // ---------------------------------------------------------------------------
@@ -1983,6 +2074,11 @@ const Entry* Entries(size_t* count) {
 #if defined(_WIN32)
         // The console's allocation types and its low-address habit.
         {"kernel32.dll", "VirtualAlloc", reinterpret_cast<void*>(&HleVirtualAlloc)},
+        // The console's thread affinity masks, re-planned onto the host's cores.
+        {"kernel32.dll", "SetThreadAffinityMask",
+         reinterpret_cast<void*>(&HleSetThreadAffinityMask)},
+        {"kernel32.dll", "SetThreadGroupAffinity",
+         reinterpret_cast<void*>(&HleSetThreadGroupAffinity)},
 #endif
         {"ucrtbase.dll", "_wfopen", reinterpret_cast<void*>(&HleWfopen)},
         {"ucrtbase.dll", "_wfopen_s", reinterpret_cast<void*>(&HleWfopenS)},
@@ -2103,6 +2199,13 @@ void* LookupOverride(
 void SetSeriesX(bool series_x) { g_series_x = series_x; }
 
 bool IsSeriesX() { return g_series_x; }
+
+void SetThreadPlacementEnabled(bool enabled, const std::string& core_selection) {
+    g_placement_configured.store(true, std::memory_order_relaxed);
+    ThreadPlacementService::Instance().Configure(enabled, core_selection);
+}
+
+bool ThreadPlacementEnabled() { return ThreadPlacementService::Instance().enabled(); }
 
 bool MountDrive(char letter, const std::wstring& root) {
     if (letter < 'A' || letter > 'Z' || root.empty()) {

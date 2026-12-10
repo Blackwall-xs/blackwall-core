@@ -20,6 +20,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "blackwall/core/thread_placement.h"
+
 #if defined(_WIN32)
 #include <windows.h>
 #endif
@@ -136,8 +138,21 @@ struct PipelineWorkerPool::Impl {
     Impl(uint32_t workers, uint32_t wait, uint64_t slow, uint32_t strikes)
         : wait_ms(wait), slow_micros(slow), bad_strikes(strikes == 0 ? 1u : strikes) {
         const uint32_t count = std::min(std::max(workers, 1u), kMaxPipelineWorkers);
+        // F52: the pool's workers are the runner's own long-lived threads, so the
+        // placement switch has a production consumer here. With placement off
+        // the service answers unplaced entries and ApplyThreadPlacement asks the
+        // OS for nothing, so the pool is the pool it was.
+        const PlacementPlan plan =
+            ThreadPlacementService::Instance().Plan({ThreadRequest{ThreadRole::JobWorker, count}});
         for (uint32_t i = 0; i < count; ++i) {
-            threads.emplace_back([this]() { WorkerLoop(); });
+            const ThreadPlacement placement =
+                i < plan.placements.size() ? plan.placements[i] : ThreadPlacement{};
+            threads.emplace_back([this, placement]() {
+                // A null handle places the calling thread, which is this worker
+                // for its whole life.
+                ApplyThreadPlacement(placement);
+                WorkerLoop();
+            });
         }
     }
 

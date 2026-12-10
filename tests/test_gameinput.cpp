@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <string>
 
 #include "blackwall/input/gameinput_abi.h"
@@ -59,6 +60,7 @@ const Guid kIidUnrelated = {0x12345678u, 0x1234u, 0x5678u, {1, 2, 3, 4, 5, 6, 7,
 
 struct DeviceEvents {
     int count = 0;
+    void* devices[8] = {};
     uint64_t token = 0;
     void* device = nullptr;
     uint64_t timestamp = 0;
@@ -69,6 +71,9 @@ struct DeviceEvents {
 void GI_CALL OnDevice(uint64_t token, void* context, void* device, uint64_t timestamp, uint32_t current_status,
                       uint32_t previous_status) {
     auto* events = static_cast<DeviceEvents*>(context);
+    if (events->count < static_cast<int>(std::size(events->devices))) {
+        events->devices[events->count] = device;
+    }
     ++events->count;
     events->token = token;
     events->device = device;
@@ -86,9 +91,13 @@ constexpr int kReadGetInputKind = 3;
 constexpr int kReadGetSequenceNumber = 4;
 constexpr int kReadGetTimestamp = 5;
 constexpr int kReadGetDevice = 6;
+constexpr int kReadGetKeyCount = 14;
+constexpr int kReadGetKeyState = 15;
+constexpr int kReadGetMouseState = 16;
 constexpr int kReadGetGamepadState = 22;
 constexpr uint32_t kKindGamepad = 0x00040000u;  // the bit the test title checks
 constexpr uint32_t kKindKeyboard = 0x00000010u;
+constexpr uint32_t kKindMouse = 0x00000020u;
 constexpr intptr_t kReadingNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0002u));
 constexpr intptr_t kNoInterface = static_cast<intptr_t>(static_cast<int32_t>(0x80004002u));
 
@@ -170,33 +179,68 @@ int main() {
     SX_CHECK_EQ(nkeys, 2u);
     SX_CHECK_EQ(read_keys[0].VirtualKey, 'W');
 
-    // 5. The same object through its vtable, as a title calls it.
+    // A reading of zero asks for the live host keyboard, not a snapshot. With
+    // no capacity it reports nothing whatever the host has held down.
+    SX_CHECK_EQ(GameInputGetKeyState(gi, 0, 0, nullptr), 0u);
+
+    // 6. Mouse injection & reading
+    GAMEINPUT_MOUSE_STATE injected_mouse{};
+    injected_mouse.Buttons = GAMEINPUT_MOUSE_LEFT | GAMEINPUT_MOUSE_BUTTON5 | 0xFFFFFF80u;
+    injected_mouse.PositionX = 960;
+    injected_mouse.PositionY = 540;
+    injected_mouse.WheelX = -1;
+    injected_mouse.WheelY = 2;
+    SX_CHECK_EQ(GameInputInjectMouseState(gi, 0, &injected_mouse), 0);
+
+    uint64_t rmouse = 0;
+    SX_CHECK_EQ(GameInputGetCurrentReading(gi, GAMEINPUT_KIND_MOUSE, 0, &rmouse), 0);
+    SX_CHECK(rmouse != 0 && rmouse != rkb);
+    GAMEINPUT_MOUSE_STATE read_mouse{};
+    SX_CHECK_EQ(GameInputGetMouseState(gi, rmouse, &read_mouse), 0);
+    // The bits the public enum does not define are dropped.
+    SX_CHECK_EQ(read_mouse.Buttons,
+                static_cast<uint32_t>(GAMEINPUT_MOUSE_LEFT | GAMEINPUT_MOUSE_BUTTON5));
+    SX_CHECK_EQ(read_mouse.PositionX, int64_t{960});
+    SX_CHECK_EQ(read_mouse.PositionY, int64_t{540});
+    SX_CHECK_EQ(read_mouse.WheelX, int64_t{-1});
+    SX_CHECK_EQ(read_mouse.WheelY, int64_t{2});
+    // A keyboard reading carries no mouse state, and vice versa.
+    SX_CHECK(GameInputGetMouseState(gi, rkb, &read_mouse) != 0);
+    SX_CHECK_EQ(GameInputGetKeyState(gi, rmouse, 4, read_keys), 0u);
+    SX_CHECK(GameInputGetMouseState(gi, 0, nullptr) != 0);
+
+    // 7. The same object through its vtable, as a title calls it.
     {
         void* input = reinterpret_cast<void*>(gi);
 
-        // A blocking-enumeration registration reports the gamepad before it
-        // returns (values as the test title passes them).
+        // A blocking-enumeration registration reports every connected device
+        // before it returns: the gamepad, the keyboard and the mouse (values as
+        // the test title passes them).
         DeviceEvents events;
         uint64_t token = 0;
         SX_CHECK_EQ(Call(input, kGiRegisterDeviceCallback, static_cast<void*>(nullptr), uintptr_t{0x0FFFFFFF},
                          uintptr_t{0x00FFFFFF}, uintptr_t{0x100000002ull}, static_cast<void*>(&events), &OnDevice,
                          &token),
                     intptr_t{0});
-        SX_CHECK_EQ(events.count, 1);
+        SX_CHECK_EQ(events.count, 3);
         SX_CHECK(token != 0 && events.token == token);
         SX_CHECK(events.device != nullptr);
         SX_CHECK_EQ(events.current_status & 3u, 3u);
         SX_CHECK_EQ(events.previous_status, 0u);
+        SX_CHECK(events.devices[0] != nullptr && events.devices[1] != nullptr && events.devices[2] != nullptr);
+        SX_CHECK(events.devices[0] != events.devices[1] && events.devices[1] != events.devices[2] &&
+                 events.devices[0] != events.devices[2]);
 
-        // A keyboard-only registration does not report the gamepad.
+        // A keyboard-only registration reports the keyboard and nothing else.
         DeviceEvents keyboard_events;
         SX_CHECK_EQ(Call(input, kGiRegisterDeviceCallback, static_cast<void*>(nullptr), uintptr_t{kKindKeyboard},
                          uintptr_t{0x00FFFFFF}, uintptr_t{2}, static_cast<void*>(&keyboard_events), &OnDevice,
                          &token),
                     intptr_t{0});
-        SX_CHECK_EQ(keyboard_events.count, 0);
+        SX_CHECK_EQ(keyboard_events.count, 1);
+        SX_CHECK(keyboard_events.device != nullptr && keyboard_events.device != events.devices[0]);
 
-        void* device = events.device;
+        void* device = events.devices[0];
         void* same = nullptr;
         SX_CHECK_EQ(Call(device, 0, &kIidUnrelated, &same), kNoInterface);
         SX_CHECK(same == nullptr);
@@ -268,11 +312,49 @@ int main() {
         SX_CHECK_EQ(got.Buttons, static_cast<uint32_t>(GAMEINPUT_GAMEPAD_B));
         Call(reading, 2);
 
-        // There are no keyboard readings on this path, and no readings for
-        // an object that is not the gamepad.
+        // A keyboard reading names the keyboard device, counts its keys in
+        // slot 14 and copies them in slot 15; a mouse reading carries the
+        // 40-byte state in slot 16 and has no keys at all.
+        void* keyboard_reading = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindKeyboard}, static_cast<void*>(nullptr),
+                         &keyboard_reading),
+                    intptr_t{0});
+        SX_CHECK(keyboard_reading != nullptr);
+        SX_CHECK_EQ(static_cast<uint32_t>(Call(keyboard_reading, kReadGetInputKind)), kKindKeyboard);
+        const intptr_t key_count = Call(keyboard_reading, kReadGetKeyCount);
+        SX_CHECK(key_count >= 0);
+        GAMEINPUT_KEY_STATE key_buffer[16]{};
+        SX_CHECK_EQ(Call(keyboard_reading, kReadGetKeyState, uintptr_t{16}, key_buffer), key_count);
+        SX_CHECK_EQ(Call(keyboard_reading, kReadGetKeyState, uintptr_t{0}, static_cast<void*>(nullptr)), intptr_t{0});
+        GAMEINPUT_MOUSE_STATE not_a_mouse{};
+        SX_CHECK_EQ(Call(keyboard_reading, kReadGetMouseState, &not_a_mouse), intptr_t{0});
+        void* keyboard_device = nullptr;
+        Call(keyboard_reading, kReadGetDevice, &keyboard_device);
+        SX_CHECK(keyboard_device != nullptr && keyboard_device != device);
+        const auto* keyboard_info = reinterpret_cast<const uint8_t*>(Call(keyboard_device, kDevGetDeviceInfo));
+        SX_CHECK(keyboard_info != nullptr);
+        uint32_t keyboard_supported = 0;
+        std::memcpy(&keyboard_supported, keyboard_info + 0x68, sizeof(keyboard_supported));
+        SX_CHECK_EQ(keyboard_supported & kKindKeyboard, kKindKeyboard);
+        SX_CHECK_EQ(Call(keyboard_device, kDevGetDeviceStatus) & 3, intptr_t{3});
+        Call(keyboard_device, 2);
+        Call(keyboard_reading, 2);
+
+        void* mouse_reading = nullptr;
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindMouse}, static_cast<void*>(nullptr),
+                         &mouse_reading),
+                    intptr_t{0});
+        SX_CHECK(mouse_reading != nullptr);
+        SX_CHECK_EQ(static_cast<uint32_t>(Call(mouse_reading, kReadGetInputKind)), kKindMouse);
+        GAMEINPUT_MOUSE_STATE mouse_now{};
+        SX_CHECK_EQ(Call(mouse_reading, kReadGetMouseState, &mouse_now) & 0xFF, intptr_t{1});
+        SX_CHECK_EQ(mouse_now.Buttons & ~uint32_t{0x7F}, 0u);
+        SX_CHECK_EQ(Call(mouse_reading, kReadGetKeyCount), intptr_t{0});
+        Call(mouse_reading, 2);
+
+        // A kind the named device does not carry is not a reading.
         reading = input;
-        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindKeyboard}, static_cast<void*>(nullptr), &reading),
-                    kReadingNotFound);
+        SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindKeyboard}, device, &reading), kReadingNotFound);
         SX_CHECK(reading == nullptr);
         SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, input, &reading), kReadingNotFound);
     }

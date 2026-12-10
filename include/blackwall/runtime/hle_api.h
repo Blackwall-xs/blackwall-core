@@ -46,4 +46,14 @@ void UnmountAll();
 // unchanged when it is on none.
 std::wstring TranslatePath(const wchar_t* path);
 
+// The console affinity remap: whether a console mask is re-planned onto the
+// host's performance cores, and which processors the remap may use (the
+// BLACKWALL_CORES setting: empty = automatic, "off" = no placement, a number =
+// that many processors, a list such as "0-7,16-23" = exactly those). The runner
+// arms it before the title boots; a title running out of process gets it
+// through BLACKWALL_THREAD_PLACEMENT and BLACKWALL_CORES, because the shim is a
+// separate DLL with its own copy of the library.
+void SetThreadPlacementEnabled(bool enabled, const std::string& core_selection);
+bool ThreadPlacementEnabled();
+
 }  // namespace blackwall::hle
