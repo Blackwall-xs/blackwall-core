@@ -194,7 +194,6 @@ void TestLiveProbe() {
     SX_REQUIRE(info.shader_model == last.highest_shader_model);
     SX_REQUIRE(info.resource_binding_tier == last.resource_binding_tier);
     SX_REQUIRE(info.wave_lane_min == last.wave_lane_min);
-
     // A device the probe cannot ask is refused, and the last good probe stands.
     D3D12CoreCapabilities refused;
     const Status no_device = ProbeD3D12Capabilities(nullptr, refused);
@@ -202,6 +201,46 @@ void TestLiveProbe() {
     SX_REQUIRE(LastProbedD3D12Capabilities().device_queried);
 }
 
+
+void TestFallbackBehavior() {
+    // Test that ProbeD3D12Core falls back gracefully when no colocated DLL exists.
+    D3D12CoreCapabilities caps;
+    SX_REQUIRE(ProbeD3D12Core(caps).ok());
+    // Without colocated DLL and without loaded module, core_path should be empty.
+    // The announcement should reflect the build configuration.
+    SX_REQUIRE(caps.agility.announced == (caps.agility.sdk_version > 0));
+}
+
+void TestCapabilityReporting() {
+    // Test that the formatted report includes feature tier information.
+    D3D12CoreCapabilities caps = GoodHost();
+    caps.core_path = "C:\\Windows\\System32\\D3D12Core.dll";
+    caps.core_version = "6.2.22621.5415";
+    caps.version_major = 6;
+    caps.version_minor = 2;
+    caps.version_build = 22621;
+    caps.version_revision = 5415;
+    caps.agility.announced = true;
+    caps.agility.sdk_version = 614;
+    caps.agility.sdk_path = ".\\D3D12\\";
+    std::string report = FormatD3D12CoreReport(caps);
+    SX_REQUIRE(Contains(report, "D3D12Core.dll"));
+    SX_REQUIRE(Contains(report, "6.2.22621.5415"));
+    SX_REQUIRE(Contains(report, "Agility SDK: announced version 614"));
+    SX_REQUIRE(Contains(report, "Agility SDK feature tier: 1.614+"));
+    SX_REQUIRE(Contains(report, "ID3D12Device15"));
+    SX_REQUIRE(Contains(report, "Enhanced Barriers"));
+    SX_REQUIRE(Contains(report, "D3D12_OPTIONS22"));
+
+    // Test inbox runtime report
+    D3D12CoreCapabilities inbox = GoodHost();
+    inbox.core_path = "C:\\Windows\\System32\\D3D12Core.dll";
+    inbox.core_version = "10.0.22621.1";
+    inbox.agility.announced = false;
+    report = FormatD3D12CoreReport(inbox);
+    SX_REQUIRE(Contains(report, "Agility SDK: not announced"));
+    SX_REQUIRE(Contains(report, "inbox runtime"));
+    SX_REQUIRE(Contains(report, "no ID3D12Device15"));
 }  // namespace
 
 int main() {
@@ -209,6 +248,9 @@ int main() {
     TestMissingRequirements();
     TestReport();
     TestLiveProbe();
+    TestFallbackBehavior();
+    TestCapabilityReporting();
     std::printf("test_d3d12_core_probe: ok\n");
     return 0;
-}
+}  // main
+}  // namespace

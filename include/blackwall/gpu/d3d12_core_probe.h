@@ -93,7 +93,6 @@ struct D3D12CoreRequirements {
 // announcement. The module half needs no device, so it can be read before one
 // is created (which is when the announced path matters).
 Status ProbeD3D12Core(D3D12CoreCapabilities& out);
-
 // Fills the device-dependent half from a live `ID3D12Device*`, handed over as
 // `void*` so d3d12.h stays out of this header. `device` null is refused.
 Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out);
