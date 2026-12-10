@@ -22,10 +22,15 @@ using gpu::ShadowUploadRange;
 using gpu::UavReadbackDiff;
 using gpu::UavReadbackSnapshot;
 using gpu::kShadowStagingChunkBytes;
-using gpu::kShadowCoalesceBytes;
-using gpu::kMaxShadowRangesPerSubmit;
 
 constexpr uint64_t kPage = kXMemPageBytes;  // 64 KiB
+
+// The two bounds the runner plans a shadowed buffer's copies with. They are the
+// shim's own per-buffer numbers (src/shims/d3d12_xs_shim.cpp), not library
+// constants, so the test states them here: a gap of one 4 KiB page is copied as
+// one range, and one submission records at most 64 copies for one buffer.
+constexpr uint64_t kShadowCoalesceBytes = 4096;
+constexpr size_t kMaxShadowRangesPerSubmit = 64;
 
 // Test COPY queue feeder with fence handoff before graphics/compute consumption.
 void TestCopyQueueFeederFenceHandoff() {
@@ -79,7 +84,10 @@ void TestCopyQueueFeederFenceHandoff() {
     feeder.CompleteThrough(100);
     SX_REQUIRE(feeder.slots_in_flight() == 0);
     SX_REQUIRE(feeder.slots_free() == 4);
-    SX_REQUIRE(feeder.GetStats().slots_released == 4);
+    // `slots_released` counts releases, not acquisitions: slots 0 and 1 came
+    // back at fence 2, slot 0 came back a second time at fence 100, and slots 2
+    // and 3 came back at fence 100 as well, so five releases over four slots.
+    SX_REQUIRE(feeder.GetStats().slots_released == 5);
     feeder.ReportStallEnded();
     SX_REQUIRE(feeder.GetStats().stall_waits == 1);
 }
@@ -224,8 +232,11 @@ void TestWriteWatchCoalescing() {
     std::vector<ShadowUploadRange> plan;
     SX_REQUIRE(gpu::PlanShadowUpload(64 * 1024, dirty, kShadowCoalesceBytes, kMaxShadowRangesPerSubmit, plan).ok());
 
-    // With default 4 KiB coalesce, these should be separate
-    SX_REQUIRE(plan.size() == 2);
+    // The coalescing rule joins two ranges whose gap is no larger than the
+    // coalescing distance, so a 4 KiB gap is one range at the default setting.
+    SX_REQUIRE(plan.size() == 1);
+    SX_REQUIRE(plan[0].offset == 0);
+    SX_REQUIRE(plan[0].size == 12288);
 
     // With 8 MiB coalesce, they should be merged
     std::vector<ShadowUploadRange> plan_coalesced;
