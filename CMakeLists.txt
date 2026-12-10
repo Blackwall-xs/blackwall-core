@@ -82,8 +82,10 @@ add_library(blackwall_core STATIC
     src/kernel/xmem_existing_heaps.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
+    src/gpu/amd_gpu_classifier.cpp
     src/gpu/d3d12_backend.cpp
     src/gpu/d3d12_core_probe.cpp
+    src/gpu/dred_forensics.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
@@ -103,6 +105,7 @@ add_library(blackwall_core STATIC
     src/gpu/dxil_bitcode.cpp
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
+    src/gpu/shader_fallback_learn.cpp
     src/gpu/shader_ir.cpp
     src/gpu/shader_heap.cpp
     src/gpu/descriptor_mirror.cpp
@@ -665,6 +668,12 @@ blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
+# F47: the COPY queue's passes and their fence-held staging ring, the
+# bidirectional UAV readback diff (AVX2 and its scalar reference), and the
+# physical-page alias pool's packing. No device and no host API behind any of
+# it, so the same test runs wherever the library builds.
+blackwall_add_test(test_f47_async_copy_alias_pool tests/test_f47_async_copy_alias_pool.cpp)
+blackwall_enable_warnings(test_f47_async_copy_alias_pool)
 
 # N6 readiness gate: the synthetic pipeline test drives the gate on its own
 # clock, so boot-to-ready is measured without a title and without sleeping.
@@ -920,6 +929,11 @@ blackwall_enable_warnings(test_rdna2_i64_tail)
 blackwall_add_test(test_rdna2_alu_parity tests/test_rdna2_alu_parity.cpp)
 blackwall_add_test(test_rdna2_f41_final tests/test_rdna2_f41_final.cpp)
 blackwall_enable_warnings(test_rdna2_f41_final)
+# F40 (#170): the group-shared forms F41 left at the fallback - the wrapping
+# counter, the wave counters and the six device-scope GDS semaphores - beside a
+# regression check for the 64-bit and `_src2` families.
+blackwall_add_test(test_rdna2_lds_tail tests/test_rdna2_lds_tail.cpp)
+blackwall_enable_warnings(test_rdna2_lds_tail)
 blackwall_enable_warnings(test_rdna2_alu_parity)
 blackwall_add_test(test_rdna2_f64_softops tests/test_rdna2_f64_softops.cpp)
 blackwall_enable_warnings(test_rdna2_f64_softops)

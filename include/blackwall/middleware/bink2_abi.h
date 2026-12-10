@@ -139,6 +139,24 @@ typedef struct BINKFRAMEBUFFERS {
     BINKFRAMEPLANESET frames[BINKFRAMEBUFFER_SETS];
 } BINKFRAMEBUFFERS;
 
+// One audio track of a movie, as the container describes it and this decoder
+// produces it.
+//
+// A track is a lapped transform codec: consecutive packets overlap, so the PCM
+// BinkReadAudioFrames hands out is one continuous waveform and never a spliced
+// run of blocks. `sample_rate` and `channels` are the format the track decodes
+// to; `samples_per_packet` is how many samples each packet adds to it. All
+// fields are written by BinkGetAudioTrackInfo.
+typedef struct BINKAUDIOTRACK {
+    uint32_t SampleRate;
+    uint32_t Channels;
+    uint32_t BitsPerSample;
+    uint32_t SamplesPerPacket;
+    // Packets decoded so far, and samples decoded but not yet read.
+    uint64_t PacketsDecoded;
+    uint64_t SamplesQueued;
+} BINKAUDIOTRACK;
+
 // What BinkGetPlatformInfo reports about a stream: the geometry the decoder
 // produces, the planes the title registered, and the async thread pool state.
 typedef struct BINKPLATFORMINFO {
@@ -260,6 +278,27 @@ BLACKWALL_BINK2_API void BinkRequestStopAsyncThreadsMulti(
     uint32_t thread_num,
     uint32_t thread_count);
 BLACKWALL_BINK2_API void BinkWaitStopAsyncThreadsMulti(uint32_t thread_num, uint32_t thread_count);
+
+// The audio tracks the container declares, and one track's format. The count
+// answers 0 for a movie with no audio; the info call answers 0 for a track the
+// stream does not have.
+BLACKWALL_BINK2_API uint32_t BinkGetAudioTrackCount(BINK* bnk);
+BLACKWALL_BINK2_API int32_t BinkGetAudioTrackInfo(
+    BINK* bnk,
+    uint32_t track,
+    BINKAUDIOTRACK* info);
+
+// Read decoded PCM from a track. `dest` receives interleaved signed 16-bit
+// samples, and the answer is how many frames (one sample per channel) were
+// written, which is short when the queue holds less than was asked for and 0
+// when it holds nothing. Decoding happens as frames are fetched; nothing is
+// mixed and nothing reaches a host audio device from here, because this shim
+// has no device: the caller owns the PCM once it has it.
+BLACKWALL_BINK2_API uint32_t BinkReadAudioFrames(
+    BINK* bnk,
+    uint32_t track,
+    void* dest,
+    uint32_t frames);
 
 // Release every stream and every recorded hook this shim holds. A BINK handle
 // obtained before the call is no longer valid afterwards.

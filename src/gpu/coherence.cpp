@@ -9,6 +9,20 @@
 #include <cstring>
 #include <limits>
 
+// The bidirectional UAV diff runs its inner loop over AVX2 when the host has
+// it. MSVC exposes the intrinsics without `/arch:AVX2`, which is what makes the
+// runtime check below the only thing that decides; the other compilers are
+// taken at their word, so a build that did not ask for AVX2 uses the scalar
+// walk.
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#  define BLACKWALL_AVX2_INTRINSICS 1
+#  include <immintrin.h>
+#  include <intrin.h>
+#elif (defined(__x86_64__) || defined(__i386__)) && defined(__AVX2__)
+#  define BLACKWALL_AVX2_INTRINSICS 1
+#  include <immintrin.h>
+#endif
+
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -1598,6 +1612,456 @@ bool UavWriteTracker::bound(uint64_t guest_va) const {
 UavWriteTracker::Stats UavWriteTracker::GetStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+// ---------------------------------------------------------------------------
+// The COPY queue feeding (stage F47)
+// ---------------------------------------------------------------------------
+
+Status PlanCopyQueueFeeding(
+    uint64_t resource_size,
+    const std::vector<ShadowUploadRange>& ranges,
+    const CopyQueueFeedOptions& options,
+    CopyQueueFeedPlan& out) {
+    out = CopyQueueFeedPlan{};
+    if (resource_size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "A shadowed resource has a size");
+    }
+    if (options.staging_slot_bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A staging slot holds at least one byte");
+    }
+    if (options.slots == 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "The copy queue needs at least one staging slot");
+    }
+
+    // The ranges are the plan a submission already made, so they are kept in
+    // their own order and only clipped to the resource. A range that starts
+    // inside the one before it is folded into it, because the same byte staged
+    // twice is a copy the queue does not need.
+    std::vector<ShadowUploadRange> clipped;
+    for (const ShadowUploadRange& range : ranges) {
+        if (range.size == 0 || range.offset >= resource_size) {
+            continue;
+        }
+        ShadowUploadRange piece{range.offset,
+                                std::min(range.size, resource_size - range.offset)};
+        if (!clipped.empty()) {
+            ShadowUploadRange& last = clipped.back();
+            const uint64_t last_end = last.offset + last.size;
+            if (piece.offset <= last_end) {
+                const uint64_t end = piece.offset + piece.size;
+                if (end > last_end) {
+                    last.size = end - last.offset;
+                }
+                continue;
+            }
+        }
+        clipped.push_back(piece);
+    }
+    if (clipped.empty()) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "The ranges name no byte of the resource");
+    }
+
+    const size_t max_copies = options.max_copies_per_pass;
+    CopyQueuePass pass;
+    auto begin_pass = [&]() {
+        pass = CopyQueuePass{};
+        pass.index = static_cast<uint32_t>(out.passes.size());
+        pass.staging_slot = pass.index % options.slots;
+        pass.fence_value = options.fence_base + pass.index + 1;
+    };
+    auto flush_pass = [&]() {
+        if (pass.copies.empty()) {
+            return;
+        }
+        out.bytes += pass.bytes;
+        out.passes.push_back(std::move(pass));
+        begin_pass();
+    };
+
+    begin_pass();
+    for (const ShadowUploadRange& range : clipped) {
+        uint64_t offset = range.offset;
+        uint64_t remaining = range.size;
+        while (remaining > 0) {
+            const bool full = pass.bytes == options.staging_slot_bytes;
+            const bool too_many = max_copies != 0 && pass.copies.size() >= max_copies;
+            if (full || too_many) {
+                flush_pass();
+            }
+            const uint64_t piece =
+                std::min<uint64_t>(remaining, options.staging_slot_bytes - pass.bytes);
+            CopyQueueCopy copy;
+            copy.range.offset = offset;
+            copy.range.size = piece;
+            copy.staging_offset = pass.bytes;
+            pass.copies.push_back(copy);
+            pass.bytes += piece;
+            pass.staging_bytes += piece;
+            offset += piece;
+            remaining -= piece;
+        }
+    }
+    flush_pass();
+
+    if (out.passes.empty()) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "The ranges name no byte of the resource");
+    }
+    out.fence_first = out.passes.front().fence_value;
+    out.fence_last = out.passes.back().fence_value;
+    out.fence_values = out.passes.size();
+    out.slots_used = static_cast<uint32_t>(
+        std::min<size_t>(options.slots, out.passes.size()));
+    return Status::Ok();
+}
+
+CopyQueueFeeder::CopyQueueFeeder(uint64_t staging_slot_bytes, uint32_t slots)
+    : staging_slot_bytes_(staging_slot_bytes) {
+    slot_fences_.assign(slots == 0 ? 1u : slots, 0);
+}
+
+bool CopyQueueFeeder::AcquireSlot(uint64_t bytes,
+                                  uint32_t& out_slot,
+                                  uint64_t& out_fence_value) {
+    out_slot = 0;
+    out_fence_value = 0;
+    if (bytes == 0 || bytes > staging_slot_bytes_) {
+        return false;
+    }
+    for (size_t i = 0; i < slot_fences_.size(); ++i) {
+        if (slot_fences_[i] != 0) {
+            continue;
+        }
+        out_slot = static_cast<uint32_t>(i);
+        out_fence_value = next_fence_value_++;
+        slot_fences_[i] = out_fence_value;
+        ++stats_.slots_acquired;
+        stats_.bytes_staged += bytes;
+        const uint32_t in_flight = slots_in_flight();
+        if (in_flight > stats_.max_in_flight) {
+            stats_.max_in_flight = in_flight;
+        }
+        return true;
+    }
+    return false;
+}
+
+void CopyQueueFeeder::CompleteThrough(uint64_t fence_value) {
+    if (fence_value > completed_fence_) {
+        completed_fence_ = fence_value;
+    }
+    for (uint64_t& slot : slot_fences_) {
+        if (slot != 0 && slot <= completed_fence_) {
+            slot = 0;
+            ++stats_.slots_released;
+        }
+    }
+}
+
+void CopyQueueFeeder::ReportStall() {
+    ++stats_.stalls;
+    stalled_ = true;
+}
+
+void CopyQueueFeeder::ReportStallEnded() {
+    if (stalled_) {
+        stalled_ = false;
+        ++stats_.stall_waits;
+    }
+}
+
+void CopyQueueFeeder::Grow(uint32_t slots) {
+    if (slots == 0) {
+        return;
+    }
+    slot_fences_.insert(slot_fences_.end(), slots, 0);
+    stats_.grown_slots += slots;
+}
+
+uint32_t CopyQueueFeeder::slots_in_flight() const {
+    uint32_t busy = 0;
+    for (uint64_t slot : slot_fences_) {
+        if (slot != 0) {
+            ++busy;
+        }
+    }
+    return busy;
+}
+
+uint32_t CopyQueueFeeder::slots_free() const {
+    return static_cast<uint32_t>(slot_fences_.size()) - slots_in_flight();
+}
+
+CopyQueueFeeder::Stats CopyQueueFeeder::GetStats() const {
+    return stats_;
+}
+
+// ---------------------------------------------------------------------------
+// The bidirectional byte-run diff (stage F47)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint8_t kDiffWriteback = 1u << 0;
+constexpr uint8_t kDiffUpload = 1u << 1;
+constexpr uint8_t kDiffConflict = 1u << 2;
+
+void FillDiffFlags(const uint8_t* snapshot,
+                   const uint8_t* cpu_copy,
+                   const uint8_t* gpu_copy,
+                   uint64_t bytes,
+                   uint8_t* flags) {
+    for (uint64_t i = 0; i < bytes; ++i) {
+        const uint8_t before = snapshot[i];
+        const uint8_t cpu = cpu_copy[i];
+        const uint8_t gpu = gpu_copy[i];
+        if (gpu != before) {
+            if (cpu == before) {
+                flags[i] = kDiffWriteback;
+            } else if (cpu != gpu) {
+                // Both sides moved the byte and to different values. Neither
+                // copy is the authored one, so it is named and left alone.
+                flags[i] = kDiffConflict;
+            }
+            continue;
+        }
+        if (cpu != before) {
+            flags[i] = kDiffUpload;
+        }
+    }
+}
+
+#if defined(BLACKWALL_AVX2_INTRINSICS)
+void FillDiffFlagsAvx2(const uint8_t* snapshot,
+                       const uint8_t* cpu_copy,
+                       const uint8_t* gpu_copy,
+                       uint64_t bytes,
+                       uint8_t* flags) {
+    uint64_t i = 0;
+    for (; i + 32 <= bytes; i += 32) {
+        const __m256i before =
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(snapshot + i));
+        const __m256i cpu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cpu_copy + i));
+        const __m256i gpu = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(gpu_copy + i));
+        const uint32_t gpu_unchanged = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(gpu, before)));
+        const uint32_t cpu_unchanged = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(cpu, before)));
+        const uint32_t gpu_equals_cpu =
+            static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(gpu, cpu)));
+        for (uint32_t b = 0; b < 32; ++b) {
+            const uint32_t bit = 1u << b;
+            const bool gpu_same = (gpu_unchanged & bit) != 0;
+            const bool cpu_same = (cpu_unchanged & bit) != 0;
+            if (!gpu_same) {
+                if (cpu_same) {
+                    flags[i + b] = kDiffWriteback;
+                } else if ((gpu_equals_cpu & bit) == 0) {
+                    flags[i + b] = kDiffConflict;
+                }
+                continue;
+            }
+            if (!cpu_same) {
+                flags[i + b] = kDiffUpload;
+            }
+        }
+    }
+    FillDiffFlags(snapshot + i, cpu_copy + i, gpu_copy + i, bytes - i, flags + i);
+}
+#endif  // BLACKWALL_AVX2_INTRINSICS
+
+// The runs of the bytes whose flags carry `mask`, joined where the untouched gap
+// between two of them is no wider than `coalesce_bytes`.
+void AppendFlagRuns(const std::vector<uint8_t>& flags,
+                    uint8_t mask,
+                    uint64_t coalesce_bytes,
+                    std::vector<ByteRun>& out) {
+    out.clear();
+    bool open = false;
+    uint64_t start = 0;
+    uint64_t last = 0;
+    for (uint64_t i = 0; i < flags.size(); ++i) {
+        if ((flags[i] & mask) == 0) {
+            continue;
+        }
+        if (!open) {
+            start = i;
+            last = i;
+            open = true;
+            continue;
+        }
+        if (i - last - 1 <= coalesce_bytes) {
+            last = i;
+            continue;
+        }
+        out.push_back(ByteRun{start, last + 1 - start});
+        start = i;
+        last = i;
+    }
+    if (open) {
+        out.push_back(ByteRun{start, last + 1 - start});
+    }
+}
+
+Status DiffWith(const void* snapshot,
+                const void* cpu_copy,
+                const void* gpu_copy,
+                uint64_t bytes,
+                uint64_t coalesce_bytes,
+                bool vectorized,
+                UavReadbackDiff& out) {
+    out = UavReadbackDiff{};
+    if (bytes == 0) {
+        return Status::Ok();
+    }
+    if (!snapshot || !cpu_copy || !gpu_copy) {
+        return Status::Error(StatusCode::InvalidArgument, "A diff compares three copies of the bytes");
+    }
+    std::vector<uint8_t> flags(static_cast<size_t>(bytes), 0);
+#if defined(BLACKWALL_AVX2_INTRINSICS)
+    if (vectorized) {
+        FillDiffFlagsAvx2(static_cast<const uint8_t*>(snapshot), static_cast<const uint8_t*>(cpu_copy),
+                          static_cast<const uint8_t*>(gpu_copy), bytes, flags.data());
+        out.vectorized = true;
+    } else
+#endif
+    {
+        FillDiffFlags(static_cast<const uint8_t*>(snapshot), static_cast<const uint8_t*>(cpu_copy),
+                      static_cast<const uint8_t*>(gpu_copy), bytes, flags.data());
+    }
+    AppendFlagRuns(flags, kDiffWriteback, coalesce_bytes, out.writeback_runs);
+    AppendFlagRuns(flags, kDiffUpload, coalesce_bytes, out.upload_runs);
+    AppendFlagRuns(flags, kDiffConflict, coalesce_bytes, out.conflict_runs);
+    for (const ByteRun& run : out.writeback_runs) {
+        out.writeback_bytes += run.size;
+    }
+    for (const ByteRun& run : out.upload_runs) {
+        out.upload_bytes += run.size;
+    }
+    for (const ByteRun& run : out.conflict_runs) {
+        out.conflict_bytes += run.size;
+    }
+    out.compared_bytes = bytes;
+    return Status::Ok();
+}
+
+}  // namespace
+
+bool UavDiffVectorizedPathAvailable() noexcept {
+#if defined(BLACKWALL_AVX2_INTRINSICS)
+#  if defined(_MSC_VER)
+    static const bool available = []() {
+        int info[4] = {0, 0, 0, 0};
+        __cpuid(info, 0);
+        if (info[0] < 7) {
+            return false;
+        }
+        __cpuid(info, 1);
+        const bool osxsave = (info[2] & (1 << 27)) != 0;
+        const bool avx = (info[2] & (1 << 28)) != 0;
+        if (!osxsave || !avx) {
+            return false;
+        }
+        // The wide registers are only saved by the system when the OS sets both
+        // halves of XCR0, which is the one thing a CPUID bit does not say.
+        if ((_xgetbv(0) & 0x6u) != 0x6u) {
+            return false;
+        }
+        __cpuidex(info, 7, 0);
+        return (info[1] & (1 << 5)) != 0;
+    }();
+    return available;
+#  else
+    return true;
+#  endif
+#else
+    return false;
+#endif
+}
+
+const char* UavDiffPathName() noexcept {
+    return UavDiffVectorizedPathAvailable() ? "avx2" : "scalar";
+}
+
+Status DiffUavReadback(const void* snapshot,
+                       const void* cpu_copy,
+                       const void* gpu_copy,
+                       uint64_t bytes,
+                       uint64_t coalesce_bytes,
+                       bool use_vector,
+                       UavReadbackDiff& out) {
+    return DiffWith(snapshot, cpu_copy, gpu_copy, bytes, coalesce_bytes,
+                    use_vector && UavDiffVectorizedPathAvailable(), out);
+}
+
+Status DiffUavReadbackScalar(const void* snapshot,
+                             const void* cpu_copy,
+                             const void* gpu_copy,
+                             uint64_t bytes,
+                             uint64_t coalesce_bytes,
+                             UavReadbackDiff& out) {
+    return DiffWith(snapshot, cpu_copy, gpu_copy, bytes, coalesce_bytes, false, out);
+}
+
+Status CopyByteRuns(void* dst, const void* src, uint64_t bytes,
+                    const std::vector<ByteRun>& runs) {
+    if (bytes == 0 || runs.empty()) {
+        return Status::Ok();
+    }
+    if (!dst || !src) {
+        return Status::Error(StatusCode::InvalidArgument, "A byte-run copy needs both copies");
+    }
+    for (const ByteRun& run : runs) {
+        if (run.size == 0) {
+            continue;
+        }
+        if (run.offset >= bytes) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "A byte-run copy starts past the buffer");
+        }
+        const uint64_t size = std::min<uint64_t>(run.size, bytes - run.offset);
+        std::memcpy(static_cast<uint8_t*>(dst) + run.offset,
+                    static_cast<const uint8_t*>(src) + run.offset, static_cast<size_t>(size));
+    }
+    return Status::Ok();
+}
+
+Status UavReadbackSnapshot::Capture(const void* bytes, uint64_t size) {
+    bytes_.clear();
+    if (size == 0) {
+        return Status::Ok();
+    }
+    if (!bytes) {
+        return Status::Error(StatusCode::InvalidArgument, "A snapshot copies the bytes it is given");
+    }
+    if (size > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        return Status::Error(StatusCode::OutOfMemory, "The snapshot is larger than this host addresses");
+    }
+    bytes_.assign(static_cast<const uint8_t*>(bytes),
+                  static_cast<const uint8_t*>(bytes) + static_cast<size_t>(size));
+    return Status::Ok();
+}
+
+void UavReadbackSnapshot::Reset() {
+    bytes_.clear();
+}
+
+Status UavReadbackSnapshot::Diff(const void* cpu_copy,
+                                 const void* gpu_copy,
+                                 uint64_t coalesce_bytes,
+                                 bool use_vector,
+                                 UavReadbackDiff& out) const {
+    out = UavReadbackDiff{};
+    if (bytes_.empty()) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A readback diff needs a snapshot taken before the submission");
+    }
+    return DiffUavReadback(bytes_.data(), cpu_copy, gpu_copy, bytes_.size(), coalesce_bytes,
+                           use_vector, out);
 }
 
 }  // namespace blackwall::gpu

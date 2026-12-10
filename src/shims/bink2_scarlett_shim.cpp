@@ -15,6 +15,13 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 // Async decode threads are process-wide in the Bink 2 API (none of the three
@@ -25,6 +32,50 @@ constexpr uint32_t kMaxAsyncThreads = 8u;
 // The frame buffer ring the title registers: frame `n` decodes into set
 // `n % BINKFRAMEBUFFER_SETS`.
 constexpr uint32_t kFrameBufferSets = BINKFRAMEBUFFER_SETS;
+
+// ---------------------------------------------------------------------------
+// Audio track state
+// ---------------------------------------------------------------------------
+//
+// A stream's audio is a transform codec: each packet carries the quantization
+// step of every band, a DC coefficient and run-length/Huffman coded AC
+// coefficients per channel, and the packet's PCM is the inverse MDCT of that
+// spectrum, windowed and overlap-added onto the tail of the packet before it.
+// The track keeps the tail (the overlap) and the PCM decoded but not yet
+// handed to the caller, so consecutive packets are one continuous waveform.
+
+constexpr uint32_t kAudioBandCount = 21u;
+constexpr uint32_t kAudioMaxPacketSamples = 2048u;
+constexpr uint32_t kAudioMaxChannels = 2u;
+// A decoded-but-unread audio buffer is bounded so a title that never reads its
+// audio cannot grow one packet at a time without end.
+constexpr size_t kAudioMaxQueuedSamples = 1ull << 20;
+
+// A decoded picture in the form the decoder produces it: planes at their own
+// resolutions, never converted through RGB.
+struct DecodedPicture {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool has_alpha = false;
+    bool valid = false;
+    std::vector<uint8_t> y;
+    std::vector<uint8_t> cb;
+    std::vector<uint8_t> cr;
+    std::vector<uint8_t> a;
+};
+
+struct AudioTrackState {
+    uint32_t sample_rate = 0;
+    uint32_t channels = 0;
+    uint32_t bits_per_sample = 16;
+    // Overlap tail of each channel, `samples_per_packet` long.
+    std::vector<std::vector<float>> overlap;
+    uint32_t samples_per_packet = 0;
+    uint64_t packets = 0;
+    // Interleaved 16-bit PCM decoded and waiting to be read.
+    std::vector<int16_t> pcm;
+    size_t pcm_read = 0;
+};
 
 struct BinkStreamState {
     BINK pub{};
@@ -40,6 +91,20 @@ struct BinkStreamState {
     std::vector<uint32_t> frame_offsets;  // Bit 0 = keyframe, bits [31:1] << 1 = byte offset
     bool has_file_frames = false;
     bool loop_enabled = false;
+    // Set when the caller asked for a headless run: frames are still numbered
+    // and paced, but no payload is read.
+    bool skip_decode = false;
+
+    // The picture the current frame decoded to, in the decoder's own planes,
+    // and the one the frame before it left behind. A payload that decodes to
+    // planes (a macroblock frame) sets `picture`, so the registered frame
+    // buffers receive those planes directly rather than a value derived back
+    // out of the RGBA copy, and an inter frame predicts from `reference_picture`.
+    DecodedPicture picture;
+    DecodedPicture reference_picture;
+
+    // One entry per audio track the container declares.
+    std::vector<AudioTrackState> tracks;
 
     // The frame buffers the title registered with BinkRegisterFrameBuffers.
     BINKFRAMEBUFFERS* frame_buffers = nullptr;
@@ -59,6 +124,28 @@ struct BinkStreamState {
     uint32_t async_frames_in_flight = 0;
     bool async_wait_expired = false;
 };
+
+// A headless bring-up run still opens, seeks and presents the movie; what it
+// does not need is the pixel work. `BLACKWALL_SKIP_BINK=1` says so: the stream
+// keeps its container metadata and its timing, reports every frame as decoded,
+// and never reads a frame payload. The picture stays whatever the shim has, so
+// a caller that draws it draws the neutral frame rather than a black hole.
+bool SkipBinkFromEnvironment() {
+    // The host's own environment read: the shim builds with the host CRT's
+    // deprecation warnings turned into errors, so it asks Windows directly on
+    // Windows and the C library everywhere else.
+    char buffer[16] = {};
+#if defined(_WIN32)
+    const unsigned long read =
+        GetEnvironmentVariableA("BLACKWALL_SKIP_BINK", buffer, sizeof(buffer));
+    if (read == 0ul || read >= sizeof(buffer)) return false;
+#else
+    const char* value = std::getenv("BLACKWALL_SKIP_BINK");
+    if (value == nullptr) return false;
+    std::strncpy(buffer, value, sizeof(buffer) - 1u);
+#endif
+    return !(buffer[0] == '0' && buffer[1] == '\0');
+}
 
 std::mutex g_mutex;
 uint64_t g_next_id = 1;
@@ -83,6 +170,14 @@ uint32_t ReadLe32(const uint8_t* p) {
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint32_t ReadLe16(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+}
+
+uint8_t ClampSample(int32_t value) {
+    return static_cast<uint8_t>(std::clamp(value, 0, 255));
 }
 
 void DecodeYCbCr420ToRgba(
@@ -343,6 +438,31 @@ uint32_t MaxPlaneGridExtent(uint32_t dimension, uint32_t levels) {
     return std::min<uint32_t>(blocks, kMaxBinkBlocksPerAxis) * 8u;
 }
 
+// The AC tail of one 8x8 block: a zero-run length plus a Huffman-coded
+// magnitude and a sign, repeated until the block's end-of-block bit. This is
+// the one coefficient reader the video transform and the audio transform both
+// use, so a coefficient stream means the same thing in either.
+bool DecodeAcCoefficients(BitReader& br, float* coeffs, float quant_scale) {
+    uint32_t k = 1;
+    while (k < 64u) {
+        uint32_t nonzero = 0;
+        if (!br.ReadBit(nonzero)) return false;
+        if (!nonzero) break;
+        uint32_t run = 0;
+        if (!br.ReadBits(3, run)) return false;
+        k += run;
+        if (k >= 64u) return false;
+        uint32_t magnitude = 0;
+        if (!DecodeMagnitude(br, magnitude)) return false;
+        uint32_t sign = 0;
+        if (!br.ReadBit(sign)) return false;
+        const float value = static_cast<float>(magnitude) * quant_scale * DequantWeight(k);
+        coeffs[kZigzag[k]] = sign ? -value : value;
+        ++k;
+    }
+    return true;
+}
+
 // One quantized block grid: DC as a fixed-width signed value, AC coefficients
 // as a zero-run length plus a Huffman-coded magnitude and a sign. `max_width`
 // and `max_height` are the largest grid the calling plane can use, so the
@@ -377,24 +497,7 @@ bool DecodeBlockGrid(BitReader& br, uint32_t max_width, uint32_t max_height, Pla
             if (!br.ReadSigned(12, dc)) return false;
             coeffs[0] = static_cast<float>(dc) * static_cast<float>(quant_scale);
 
-            uint32_t k = 1;
-            while (k < 64u) {
-                uint32_t nonzero = 0;
-                if (!br.ReadBit(nonzero)) return false;
-                if (!nonzero) break;
-                uint32_t run = 0;
-                if (!br.ReadBits(3, run)) return false;
-                k += run;
-                if (k >= 64u) return false;
-                uint32_t magnitude = 0;
-                if (!DecodeMagnitude(br, magnitude)) return false;
-                uint32_t sign = 0;
-                if (!br.ReadBit(sign)) return false;
-                const float value = static_cast<float>(magnitude) * static_cast<float>(quant_scale) *
-                                    DequantWeight(k);
-                coeffs[kZigzag[k]] = sign ? -value : value;
-                ++k;
-            }
+            if (!DecodeAcCoefficients(br, coeffs, static_cast<float>(quant_scale))) return false;
 
             Idct8x8(coeffs, pixels);
             for (uint32_t y = 0; y < 8; ++y) {
@@ -573,6 +676,677 @@ bool DecodeBink2BitstreamFrame(
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Motion-compensated macroblock video (`B2MB`)
+// ---------------------------------------------------------------------------
+//
+// The `B2BS` payload above codes three independent planes. A `B2MB` payload is
+// the same transform codec with prediction in front of it: the picture is cut
+// into 16x16 luma macroblocks, each one states whether it is coded on its own
+// (intra) or predicted from the picture before it (inter) with a motion vector
+// transmitted in half-pel units, and the residual of every 8x8 block is then
+// the ordinary zigzag/Huffman/DCT block the `B2BS` path already reads. The
+// reconstruction is planar - luma, both chroma planes and an optional alpha
+// plane at their own resolutions - and that is what the registered frame
+// buffers receive, so a title's own YUV shader reads the decoder's planes
+// rather than a value derived back out of an RGBA copy.
+
+// One plane of quantized residuals. The samples are signed corrections around
+// zero (the caller adds them to the prediction), so this is the block reader of
+// `DecodeBlockGrid` without the 128 level shift and without the byte clamp.
+struct ResidualPlane {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<int16_t> samples;
+};
+
+bool DecodeResidualGrid(BitReader& br, uint32_t blocks_x, uint32_t blocks_y, ResidualPlane& out) {
+    if (blocks_x == 0u || blocks_y == 0u) return false;
+    if (blocks_x > kMaxBinkBlocksPerAxis || blocks_y > kMaxBinkBlocksPerAxis) return false;
+    const uint32_t grid_width = blocks_x * 8u;
+    const uint32_t grid_height = blocks_y * 8u;
+    const size_t grid_samples = static_cast<size_t>(grid_width) * grid_height;
+    if (grid_samples > kMaxBinkPlaneSamples) return false;
+
+    uint32_t quant_scale = 0;
+    if (!br.ReadBits(7, quant_scale)) return false;
+    if (quant_scale == 0u) quant_scale = 1u;
+
+    out.width = grid_width;
+    out.height = grid_height;
+    out.samples.assign(grid_samples, 0);
+
+    float coeffs[64];
+    float pixels[64];
+    for (uint32_t by = 0; by < blocks_y; ++by) {
+        for (uint32_t bx = 0; bx < blocks_x; ++bx) {
+            for (float& c : coeffs) c = 0.0f;
+            int32_t dc = 0;
+            if (!br.ReadSigned(12, dc)) return false;
+            coeffs[0] = static_cast<float>(dc) * static_cast<float>(quant_scale);
+            if (!DecodeAcCoefficients(br, coeffs, static_cast<float>(quant_scale))) return false;
+            Idct8x8(coeffs, pixels);
+            for (uint32_t y = 0; y < 8; ++y) {
+                for (uint32_t x = 0; x < 8; ++x) {
+                    const long rounded = std::lround(pixels[static_cast<size_t>(y) * 8u + x]);
+                    out.samples[static_cast<size_t>(by * 8u + y) * grid_width + (bx * 8u + x)] =
+                        static_cast<int16_t>(std::clamp<long>(rounded, -4096, 4096));
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Bilinear sample of one plane at a half-sample coordinate. `x_half`/`y_half`
+// are in half-sample units, so `2 * x` is the centre of sample `x`; a plane
+// edge repeats its last sample rather than reading past it, which is what a
+// motion vector pointing off the picture has to mean.
+uint8_t BilinearSample(
+    const std::vector<uint8_t>& plane,
+    uint32_t pitch,
+    uint32_t plane_w,
+    uint32_t plane_h,
+    int32_t x_half,
+    int32_t y_half) {
+    if (plane.empty() || pitch == 0u || plane_w == 0u || plane_h == 0u) return 128u;
+    const int32_t x0 = x_half >> 1;
+    const int32_t y0 = y_half >> 1;
+    const uint32_t fx = static_cast<uint32_t>(x_half & 1);
+    const uint32_t fy = static_cast<uint32_t>(y_half & 1);
+    const auto clamp_x = [plane_w](int32_t v) {
+        return static_cast<uint32_t>(std::clamp<int32_t>(v, 0, static_cast<int32_t>(plane_w) - 1));
+    };
+    const auto clamp_y = [plane_h](int32_t v) {
+        return static_cast<uint32_t>(std::clamp<int32_t>(v, 0, static_cast<int32_t>(plane_h) - 1));
+    };
+    const auto at = [&](uint32_t x, uint32_t y) -> uint32_t {
+        return plane[static_cast<size_t>(y) * pitch + x];
+    };
+    const uint32_t xa = clamp_x(x0);
+    const uint32_t xb = clamp_x(x0 + 1);
+    const uint32_t ya = clamp_y(y0);
+    const uint32_t yb = clamp_y(y0 + 1);
+    const uint32_t top = at(xa, ya) * (2u - fx) + at(xb, ya) * fx;
+    const uint32_t bottom = at(xa, yb) * (2u - fx) + at(xb, yb) * fx;
+    const uint32_t value = top * (2u - fy) + bottom * fy;
+    return static_cast<uint8_t>((value + 2u) / 4u);
+}
+
+// Intra prediction for one macroblock: the mean of the column to its left and
+// the row above it, which are already reconstructed because macroblocks are
+// coded in raster order. The first macroblock has neither and predicts the
+// neutral level.
+int32_t IntraMacroblockPrediction(
+    const std::vector<uint8_t>& plane,
+    uint32_t pitch,
+    uint32_t plane_w,
+    uint32_t plane_h,
+    uint32_t x,
+    uint32_t y,
+    uint32_t size) {
+    int64_t sum = 0;
+    int64_t count = 0;
+    if (x > 0u) {
+        for (uint32_t r = 0; r < size && y + r < plane_h; ++r) {
+            sum += plane[static_cast<size_t>(y + r) * pitch + (x - 1u)];
+            ++count;
+        }
+    }
+    if (y > 0u) {
+        for (uint32_t c = 0; c < size && x + c < plane_w; ++c) {
+            sum += plane[static_cast<size_t>(y - 1u) * pitch + (x + c)];
+            ++count;
+        }
+    }
+    if (count == 0) return 128;
+    return static_cast<int32_t>(sum / count);
+}
+
+// One macroblock row or column of the motion field.
+struct MacroblockCoding {
+    uint32_t mode = 0u;  // 0 = intra, 1 = inter with a motion vector
+    int32_t mv_x = 0;    // half-pel units of the luma plane
+    int32_t mv_y = 0;
+};
+
+constexpr uint32_t kVideoMacroblockSize = 16u;
+// Ceiling on a macroblock grid, so a crafted frame cannot drive an allocation
+// through its macroblock counts any more than through its block counts.
+constexpr uint32_t kMaxBinkMacroblocksPerAxis = 512u;
+
+template <typename PlaneFn>
+void ReconstructMacroblockPlane(
+    const std::vector<MacroblockCoding>& field,
+    uint32_t mb_cols,
+    uint32_t mb_rows,
+    uint32_t plane_w,
+    uint32_t plane_h,
+    uint32_t plane_pitch,
+    const ResidualPlane& residual,
+    const std::vector<uint8_t>* reference,
+    uint32_t reference_pitch,
+    std::vector<uint8_t>& out,
+    PlaneFn&& motion_scale_x) {
+    out.assign(static_cast<size_t>(plane_pitch) * plane_h, 128u);
+    for (uint32_t my = 0; my < mb_rows; ++my) {
+        for (uint32_t mx = 0; mx < mb_cols; ++mx) {
+            const MacroblockCoding& coding = field[static_cast<size_t>(my) * mb_cols + mx];
+            const uint32_t x0 = mx * kVideoMacroblockSize;
+            const uint32_t y0 = my * kVideoMacroblockSize;
+            if (x0 >= plane_w || y0 >= plane_h) continue;
+            const uint32_t x_end = std::min(x0 + kVideoMacroblockSize, plane_w);
+            const uint32_t y_end = std::min(y0 + kVideoMacroblockSize, plane_h);
+
+            if (coding.mode == 0u) {
+                const int32_t dc = IntraMacroblockPrediction(out, plane_pitch, plane_w, plane_h, x0, y0,
+                                                            kVideoMacroblockSize);
+                for (uint32_t y = y0; y < y_end; ++y) {
+                    for (uint32_t x = x0; x < x_end; ++x) {
+                        const int16_t r = (residual.width != 0u && x < residual.width && y < residual.height)
+                                              ? residual.samples[static_cast<size_t>(y) * residual.width + x]
+                                              : static_cast<int16_t>(0);
+                        out[static_cast<size_t>(y) * plane_pitch + x] = ClampSample(dc + r);
+                    }
+                }
+                continue;
+            }
+
+            if (reference == nullptr || reference->empty()) continue;
+            // The luma vector is in half-pel luma units; a subsampled plane
+            // moves by half of it in its own half-pel units, which is the same
+            // picture displacement one plane down.
+            const int32_t plane_mv_x = motion_scale_x(coding.mv_x);
+            const int32_t plane_mv_y = motion_scale_x(coding.mv_y);
+            for (uint32_t y = y0; y < y_end; ++y) {
+                for (uint32_t x = x0; x < x_end; ++x) {
+                    const int32_t sx_half = static_cast<int32_t>(2u * x) + plane_mv_x;
+                    const int32_t sy_half = static_cast<int32_t>(2u * y) + plane_mv_y;
+                    const uint8_t predicted = BilinearSample(*reference, reference_pitch, plane_w, plane_h,
+                                                             sx_half, sy_half);
+                    const int16_t r = (residual.width != 0u && x < residual.width && y < residual.height)
+                                          ? residual.samples[static_cast<size_t>(y) * residual.width + x]
+                                          : static_cast<int16_t>(0);
+                    out[static_cast<size_t>(y) * plane_pitch + x] =
+                        ClampSample(static_cast<int32_t>(predicted) + r);
+                }
+            }
+        }
+    }
+}
+
+// Builds the planar picture a `B2MB` payload describes. `reference` is the
+// picture the previous frame decoded to, or null when there is none (an inter
+// macroblock then has nothing to predict from, which is refused rather than
+// guessed at).
+bool DecodeMacroblockFrame(
+    const std::vector<uint8_t>& payload,
+    uint32_t w,
+    uint32_t h,
+    const DecodedPicture* reference,
+    DecodedPicture& out,
+    std::string& error) {
+    if (payload.size() < kBitstreamFrameHeaderBytes) {
+        error = "Bink 2 macroblock frame is truncated";
+        return false;
+    }
+    if (payload[4] != 1u) {
+        error = "Bink 2 macroblock frame version is not supported";
+        return false;
+    }
+    const uint8_t flags = payload[5];
+    if (payload[6] != 0u || payload[7] != 0u) {
+        error = "Bink 2 macroblock frame reserved bytes are not zero";
+        return false;
+    }
+    if (w == 0u || h == 0u || w > kMaxBinkDimension || h > kMaxBinkDimension) {
+        error = "Bink 2 macroblock frame dimensions are out of range";
+        return false;
+    }
+    const bool has_alpha = (flags & 1u) != 0u;
+    const bool is_inter = (flags & 2u) != 0u;
+    if (is_inter && (reference == nullptr || !reference->valid || reference->width != w ||
+                     reference->height != h)) {
+        error = "Bink 2 inter frame has no reference picture";
+        return false;
+    }
+
+    BitReader br(payload.data() + kBitstreamFrameHeaderBytes, payload.size() - kBitstreamFrameHeaderBytes);
+    uint32_t mb_cols = 0;
+    uint32_t mb_rows = 0;
+    if (!br.ReadBits(16, mb_cols) || !br.ReadBits(16, mb_rows)) {
+        error = "Bink 2 macroblock frame is truncated";
+        return false;
+    }
+    const uint32_t expected_cols = (w + kVideoMacroblockSize - 1u) / kVideoMacroblockSize;
+    const uint32_t expected_rows = (h + kVideoMacroblockSize - 1u) / kVideoMacroblockSize;
+    if (mb_cols == 0u || mb_rows == 0u || mb_cols > kMaxBinkMacroblocksPerAxis ||
+        mb_rows > kMaxBinkMacroblocksPerAxis) {
+        error = "Bink 2 macroblock grid is out of range";
+        return false;
+    }
+    if (mb_cols != expected_cols || mb_rows != expected_rows) {
+        error = "Bink 2 macroblock grid does not cover the frame";
+        return false;
+    }
+
+    std::vector<MacroblockCoding> field(static_cast<size_t>(mb_cols) * mb_rows);
+    for (auto& coding : field) {
+        uint32_t mode = 0;
+        if (!br.ReadBits(2, mode)) {
+            error = "Bink 2 macroblock frame is truncated";
+            return false;
+        }
+        if (mode > 1u) {
+            error = "Bink 2 macroblock coding mode is not supported";
+            return false;
+        }
+        coding.mode = mode;
+        if (mode == 1u) {
+            int32_t mv_x = 0;
+            int32_t mv_y = 0;
+            if (!br.ReadSigned(9, mv_x) || !br.ReadSigned(9, mv_y)) {
+                error = "Bink 2 macroblock motion vector is truncated";
+                return false;
+            }
+            coding.mv_x = mv_x;
+            coding.mv_y = mv_y;
+        }
+    }
+
+    const uint32_t cw = (w + 1u) / 2u;
+    const uint32_t ch = (h + 1u) / 2u;
+    const auto blocks_of = [](uint32_t dimension) { return (dimension + 7u) / 8u; };
+
+    ResidualPlane residual_y;
+    ResidualPlane residual_cb;
+    ResidualPlane residual_cr;
+    ResidualPlane residual_a;
+    if (!DecodeResidualGrid(br, blocks_of(w), blocks_of(h), residual_y) ||
+        !DecodeResidualGrid(br, blocks_of(cw), blocks_of(ch), residual_cb) ||
+        !DecodeResidualGrid(br, blocks_of(cw), blocks_of(ch), residual_cr)) {
+        error = "Bink 2 macroblock residual is malformed or truncated";
+        return false;
+    }
+    if (has_alpha && !DecodeResidualGrid(br, blocks_of(w), blocks_of(h), residual_a)) {
+        error = "Bink 2 macroblock alpha residual is malformed or truncated";
+        return false;
+    }
+    if (!br.ok()) {
+        error = "Bink 2 macroblock frame is truncated";
+        return false;
+    }
+
+    const std::vector<uint8_t>* reference_y = is_inter ? &reference->y : nullptr;
+    const std::vector<uint8_t>* reference_cb = is_inter ? &reference->cb : nullptr;
+    const std::vector<uint8_t>* reference_cr = is_inter ? &reference->cr : nullptr;
+    const uint32_t reference_pitch = is_inter ? reference->width : 0u;
+    const uint32_t reference_chroma_pitch = is_inter ? (reference->width + 1u) / 2u : 0u;
+
+    DecodedPicture picture;
+    picture.width = w;
+    picture.height = h;
+    picture.has_alpha = has_alpha;
+
+    ReconstructMacroblockPlane(field, mb_cols, mb_rows, w, h, w, residual_y, reference_y,
+                               reference_pitch, picture.y, [](int32_t mv) { return mv; });
+    const auto chroma_motion = [](int32_t mv) {
+        // One plane down, the same picture displacement is half as many
+        // half-samples: the division truncates toward zero on purpose, so both
+        // signs of a vector resolve the same way.
+        return mv / 2;
+    };
+    ReconstructMacroblockPlane(field, mb_cols, mb_rows, cw, ch, cw, residual_cb, reference_cb,
+                               reference_chroma_pitch, picture.cb, chroma_motion);
+    ReconstructMacroblockPlane(field, mb_cols, mb_rows, cw, ch, cw, residual_cr, reference_cr,
+                               reference_chroma_pitch, picture.cr, chroma_motion);
+    if (has_alpha) {
+        ReconstructMacroblockPlane(field, mb_cols, mb_rows, w, h, w, residual_a,
+                                   is_inter ? &reference->a : nullptr, reference_pitch, picture.a,
+                                   [](int32_t mv) { return mv; });
+    }
+
+    picture.valid = true;
+    out = std::move(picture);
+    return true;
+}
+
+// The planar picture an RGBA buffer stands for, in the same BT.601 conversion
+// `WriteFramePlanes` uses. The pixel path keeps this so an inter frame can
+// predict from whatever the previous frame left behind, whichever payload
+// coded it.
+DecodedPicture PictureFromRgba(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, bool has_alpha);
+
+void RgbaFromPicture(const DecodedPicture& picture, std::vector<uint8_t>& out_rgba) {
+    DecodeYCbCr420ToRgba(picture.y.data(), picture.cb.data(), picture.cr.data(), picture.width,
+                         picture.height, out_rgba);
+    if (picture.has_alpha && !picture.a.empty()) {
+        for (size_t i = 0; i < static_cast<size_t>(picture.width) * picture.height; ++i) {
+            out_rgba[i * 4u + 3u] = picture.a[i];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bink 2 style audio tracks (`B2AU`)
+// ---------------------------------------------------------------------------
+//
+// The audio is a lapped transform codec, the same shape a Bink audio track has:
+// one packet carries a band quantizer per band, the DC bin, and run-length plus
+// Huffman coded AC bins per channel; the packet's PCM is the windowed inverse
+// MDCT of that spectrum overlap-added onto the tail of the packet before it, so
+// consecutive packets are one continuous waveform rather than spliced blocks.
+//
+// Band edges are quadratic over the first half of the spectrum, which is the
+// band layout a transform codec of this shape uses (narrow bands where the ear
+// resolves pitch, wide ones at the top). The layout is derived from the packet
+// length alone, so no table is stored and nothing is hard coded per stream.
+
+// Bin `b` of the spectrum is scaled by `2^((index - 24)/4)`, so the transmitted
+// six-bit index names a step from 1/256 to 16 in quarter-octave steps.
+float BandStep(uint32_t index) {
+    // Quarter-octave steps, so the transmitted index names 2^(index - 24)/4.
+    return std::exp2((static_cast<float>(index) - 24.0f) * 0.25f);
+}
+
+uint32_t AudioBandEdge(uint32_t band, uint32_t bins) {
+    // Quadratic edges: band `b` starts at bins * (b/bands)^2, so the lowest
+    // band is the narrowest and the last one reaches the top of the spectrum.
+    const uint64_t span = static_cast<uint64_t>(bins) * band * band;
+    const uint64_t total = static_cast<uint64_t>(kAudioBandCount) * kAudioBandCount;
+    return static_cast<uint32_t>(span / (total == 0 ? 1 : total));
+}
+
+// Reads one channel's AC bins with the shared zero-run/Huffman coefficient
+// reader, and leaves `spectrum` holding the dequantized coefficients.
+bool DecodeSpectrumBand(
+    BitReader& br,
+    float* spectrum,
+    uint32_t first_bin,
+    uint32_t last_bin,
+    float step) {
+    uint32_t bin = first_bin;
+    while (bin < last_bin) {
+        uint32_t nonzero = 0;
+        if (!br.ReadBit(nonzero)) return false;
+        if (!nonzero) break;
+        uint32_t run = 0;
+        if (!br.ReadBits(4, run)) return false;
+        bin += run;
+        if (bin >= last_bin) return false;
+        uint32_t magnitude = 0;
+        if (!DecodeMagnitude(br, magnitude)) return false;
+        uint32_t sign = 0;
+        if (!br.ReadBit(sign)) return false;
+        const float value = static_cast<float>(magnitude) * step;
+        spectrum[bin] = sign ? -value : value;
+        ++bin;
+    }
+    return true;
+}
+
+// The cosine table the inverse MDCT of `length` coefficients needs. It depends
+// only on `length`, so it is built once per distinct packet size.
+const std::vector<float>& InverseMdctCosines(uint32_t length);
+
+// Windowed inverse MDCT: `length` coefficients in, `2 * length` windowed
+// samples out, 50% overlap-add ready. The scale keeps the transform's gain
+// independent of the packet size, so a coefficient means the same amplitude at
+// any packet length.
+void InverseMdct(const float* coeffs, uint32_t length, float* out, float scale) {
+    const std::vector<float>& cosines = InverseMdctCosines(length);
+    const uint32_t n = length;
+    for (uint32_t i = 0; i < 2u * n; ++i) {
+        const float* row = cosines.data() + static_cast<size_t>(i) * n;
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < n; ++k) sum += row[k] * coeffs[k];
+        out[i] = sum * scale;
+    }
+}
+
+void ApplySineWindow(float* samples, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        samples[i] *= std::sin(kPi * (static_cast<float>(i) + 0.5f) / static_cast<float>(count));
+    }
+}
+
+int16_t ClampPcm(float sample) {
+    const float scaled = sample;
+    if (scaled <= -32768.0f) return static_cast<int16_t>(-32768);
+    if (scaled >= 32767.0f) return static_cast<int16_t>(32767);
+    return static_cast<int16_t>(std::lround(scaled));
+}
+
+// One `B2AU` packet: a four byte tag, its version, the track it belongs to,
+// its channel count, the length of the bitstream that follows and then that
+// bitstream. The length keeps each packet self-framing, so a frame carries as
+// many packets as it has tracks and no reader has to guess where one ends.
+constexpr size_t kAudioPacketHeaderBytes = 10u;
+
+// Decodes one `B2AU` packet's bitstream into `track`. A packet that decodes is
+// appended to the track's PCM queue after its window is overlap-added onto the
+// previous packet's tail, so consecutive packets are one continuous waveform.
+bool DecodeAudioPacket(const uint8_t* packet, size_t bytes, AudioTrackState& track, std::string& error) {
+    if (packet == nullptr || bytes < kAudioPacketHeaderBytes) {
+        error = "Bink 2 audio packet is truncated";
+        return false;
+    }
+    if (packet[4] != 1u) {
+        error = "Bink 2 audio packet version is not supported";
+        return false;
+    }
+    const uint32_t channels = packet[6];
+    if (channels < 1u || channels > kAudioMaxChannels) {
+        error = "Bink 2 audio packet channel count is out of range";
+        return false;
+    }
+    if (packet[7] != 0u) {
+        error = "Bink 2 audio packet reserved byte is not zero";
+        return false;
+    }
+    const size_t body_bytes = ReadLe16(packet + 8);
+    if (body_bytes > bytes - kAudioPacketHeaderBytes) {
+        error = "Bink 2 audio packet states more bitstream than it carries";
+        return false;
+    }
+
+    BitReader br(packet + kAudioPacketHeaderBytes, body_bytes);
+    uint32_t sample_rate = 0;
+    uint32_t samples_per_packet = 0;
+    if (!br.ReadBits(20, sample_rate) || !br.ReadBits(11, samples_per_packet)) {
+        error = "Bink 2 audio packet is truncated";
+        return false;
+    }
+    if (sample_rate == 0u || sample_rate > 192000u) {
+        error = "Bink 2 audio sample rate is out of range";
+        return false;
+    }
+    if (samples_per_packet < 64u || samples_per_packet > kAudioMaxPacketSamples ||
+        (samples_per_packet & 1u) != 0u) {
+        error = "Bink 2 audio packet length is out of range";
+        return false;
+    }
+
+    if (track.sample_rate != sample_rate || track.channels != channels ||
+        track.samples_per_packet != samples_per_packet) {
+        if (track.samples_per_packet != 0u) {
+            error = "Bink 2 audio packet format changed mid-stream";
+            return false;
+        }
+        track.sample_rate = sample_rate;
+        track.channels = channels;
+        track.samples_per_packet = samples_per_packet;
+        track.overlap.assign(channels, std::vector<float>(samples_per_packet, 0.0f));
+    }
+
+    const uint32_t n = samples_per_packet;
+    const uint32_t bins = n / 2u;
+    std::vector<float> spectrum(n, 0.0f);
+    std::vector<float> windowed(static_cast<size_t>(n) * 2u, 0.0f);
+    const uint32_t half = n / 2u;
+
+    // A packet decodes whole or not at all: the PCM and the overlap tail of a
+    // half-read packet are built here and only reach the track once every
+    // channel of the packet has been read, so a truncated packet cannot leave
+    // a partly decoded run behind for the next one to overlap onto.
+    std::vector<int16_t> decoded(static_cast<size_t>(n) * channels, 0);
+    std::vector<std::vector<float>> tails = track.overlap;
+    for (uint32_t ch = 0; ch < channels; ++ch) {
+        std::vector<float> steps(kAudioBandCount, 1.0f);
+        for (uint32_t band = 0; band < kAudioBandCount; ++band) {
+            uint32_t index = 0;
+            if (!br.ReadBits(6, index)) {
+                error = "Bink 2 audio packet is truncated";
+                return false;
+            }
+            steps[band] = BandStep(index);
+        }
+        int32_t dc = 0;
+        if (!br.ReadSigned(12, dc)) {
+            error = "Bink 2 audio packet is truncated";
+            return false;
+        }
+        for (float& value : spectrum) value = 0.0f;
+        spectrum[0] = static_cast<float>(dc) * steps[0];
+        for (uint32_t band = 0; band < kAudioBandCount; ++band) {
+            const uint32_t first = std::max(1u, AudioBandEdge(band, half));
+            const uint32_t last = std::min(bins, AudioBandEdge(band + 1u, half));
+            if (first >= last) continue;
+            if (!DecodeSpectrumBand(br, spectrum.data(), first, last, steps[band])) {
+                error = "Bink 2 audio coefficient stream is malformed or truncated";
+                return false;
+            }
+        }
+
+        const float scale = 2.0f / std::sqrt(static_cast<float>(n));
+        InverseMdct(spectrum.data(), n, windowed.data(), scale);
+        ApplySineWindow(windowed.data(), 2u * n);
+
+        std::vector<float>& tail = tails[ch];
+        for (uint32_t i = 0; i < n; ++i) {
+            decoded[static_cast<size_t>(i) * channels + ch] = ClampPcm(windowed[i] + tail[i]);
+            tail[i] = windowed[n + i];
+        }
+    }
+    if (!br.ok()) {
+        error = "Bink 2 audio packet is truncated";
+        return false;
+    }
+    track.overlap = std::move(tails);
+    track.pcm.insert(track.pcm.end(), decoded.begin(), decoded.end());
+    ++track.packets;
+    return true;
+}
+
+// A `B2FR` payload carries one frame's video and audio together: explicit byte
+// lengths keep the two streams apart, so the video bit reader never has to know
+// where the audio starts. A payload with a zero `video_bytes` is an audio-only
+// frame (the picture on screen stays) and one with a zero `audio_bytes` is a
+// picture with no audio.
+constexpr size_t kFrameContainerHeaderBytes = 12u;
+
+struct FramePacketContents {
+    const uint8_t* video = nullptr;
+    size_t video_bytes = 0;
+    const uint8_t* audio = nullptr;
+    size_t audio_bytes = 0;
+};
+
+bool SplitFrameContainer(const std::vector<uint8_t>& payload, FramePacketContents& out, std::string& error) {
+    if (payload.size() < kFrameContainerHeaderBytes) {
+        error = "Bink 2 frame container is truncated";
+        return false;
+    }
+    if (payload[4] != 1u) {
+        error = "Bink 2 frame container version is not supported";
+        return false;
+    }
+    if (payload[6] != 0u || payload[7] != 0u) {
+        error = "Bink 2 frame container reserved bytes are not zero";
+        return false;
+    }
+    const uint32_t video_bytes = ReadLe32(payload.data() + 8);
+    const uint64_t audio_start = static_cast<uint64_t>(kFrameContainerHeaderBytes) + video_bytes;
+    if (audio_start > payload.size()) {
+        error = "Bink 2 frame container states more video than it carries";
+        return false;
+    }
+    out.video = payload.data() + kFrameContainerHeaderBytes;
+    out.video_bytes = video_bytes;
+    out.audio = payload.data() + audio_start;
+    out.audio_bytes = payload.size() - static_cast<size_t>(audio_start);
+    return true;
+}
+
+// Walks a frame's audio section and decodes every `B2AU` packet in it into the
+// track the packet names. A packet for a track the container never declared, or
+// a packet that is not this format, is a malformed frame rather than a silent
+// one.
+bool DecodeAudioSection(BinkStreamState& s, const uint8_t* data, size_t bytes, std::string& error) {
+    size_t offset = 0;
+    while (offset < bytes) {
+        // The container pads a frame to an even byte count, so the last one or
+        // two bytes of a payload can be alignment rather than a packet. Zero
+        // padding that cannot hold a header ends the section; anything else is
+        // a truncation.
+        if (bytes - offset < kAudioPacketHeaderBytes) {
+            bool padding = true;
+            for (size_t i = offset; i < bytes; ++i) {
+                if (data[i] != 0u) padding = false;
+            }
+            if (padding) return true;
+            error = "Bink 2 audio section is truncated";
+            return false;
+        }
+        if (std::memcmp(data + offset, "B2AU", 4) != 0) {
+            error = "Bink 2 audio section holds a packet this decoder does not read";
+            return false;
+        }
+        const uint32_t track_id = data[offset + 5];
+        const size_t body = ReadLe16(data + offset + 8);
+        const size_t packet_bytes = kAudioPacketHeaderBytes + body;
+        if (packet_bytes > bytes - offset) {
+            error = "Bink 2 audio section is truncated";
+            return false;
+        }
+        if (track_id >= s.tracks.size()) {
+            error = "Bink 2 audio packet names a track the container does not declare";
+            return false;
+        }
+        AudioTrackState& track = s.tracks[track_id];
+        if (track.pcm.size() > kAudioMaxQueuedSamples) {
+            error = "Bink 2 audio track has more decoded audio queued than it can hold";
+            return false;
+        }
+        if (!DecodeAudioPacket(data + offset, packet_bytes, track, error)) return false;
+        offset += packet_bytes;
+    }
+    return true;
+}
+
+// The cosine table the inverse MDCT of a given length needs: a 2n x n block of
+// cos(pi/n * (i + 0.5 + n/2) * (k + 0.5)). Built on first use and kept, because
+// every packet of a track is the same length.
+const std::vector<float>& InverseMdctCosines(uint32_t length) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<uint32_t, std::vector<float>> cache;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto it = cache.find(length);
+    if (it != cache.end()) return it->second;
+    std::vector<float> table(static_cast<size_t>(length) * 2u * length);
+    const double n = static_cast<double>(length);
+    for (uint32_t i = 0; i < 2u * length; ++i) {
+        for (uint32_t k = 0; k < length; ++k) {
+            const double angle = 3.14159265358979323846 / n *
+                                 (static_cast<double>(i) + 0.5 + n / 2.0) *
+                                 (static_cast<double>(k) + 0.5);
+            table[static_cast<size_t>(i) * length + k] = static_cast<float>(std::cos(angle));
+        }
+    }
+    auto inserted = cache.emplace(length, std::move(table));
+    return inserted.first->second;
+}
+
 enum class FrameResult {
     kNoFileData,  // nothing to decode from disk; the caller synthesises
     kDecoded,     // a file frame was decoded into frame_rgba
@@ -681,6 +1455,110 @@ RetailFrameResult DecodeRetailKb2Frame(
     return RetailFrameResult::kDecoded;
 }
 
+// Decodes one frame payload this shim reads itself: a planar macroblock frame
+// (`B2MB`), a frame container that carries video and audio together (`B2FR`),
+// the independent-plane bitstream (`B2BS`) or one of the raw pixel layouts.
+// Whatever the payload is, the decoder that owns it answers: a payload this
+// shim cannot read is a corrupt frame, never a silently invented picture.
+FrameResult DecodeFramePayload(BinkStreamState& s, const std::vector<uint8_t>& payload) {
+    if (payload.size() < kBinkFrameTagBytes) {
+        s.pub.ReadError = 1u;
+        g_last_error = "Bink 2 frame payload is truncated";
+        return FrameResult::kCorrupt;
+    }
+    const uint32_t w = s.pub.Width;
+    const uint32_t h = s.pub.Height;
+    std::string error;
+
+    if (std::memcmp(payload.data(), "B2MB", 4) == 0) {
+        DecodedPicture picture;
+        const DecodedPicture* reference = s.reference_picture.valid ? &s.reference_picture : nullptr;
+        if (!DecodeMacroblockFrame(payload, w, h, reference, picture, error)) {
+            s.pub.ReadError = 1u;
+            g_last_error = error;
+            return FrameResult::kCorrupt;
+        }
+        RgbaFromPicture(picture, s.frame_rgba);
+        s.reference_picture = picture;
+        s.picture = std::move(picture);
+        return FrameResult::kDecoded;
+    }
+
+    if (std::memcmp(payload.data(), "B2FR", 4) == 0) {
+        FramePacketContents contents;
+        if (!SplitFrameContainer(payload, contents, error)) {
+            s.pub.ReadError = 1u;
+            g_last_error = error;
+            return FrameResult::kCorrupt;
+        }
+        // The audio is decoded first and independently of the picture, so a
+        // frame whose picture is a skip still hands its audio to the caller.
+        if (contents.audio_bytes != 0u &&
+            !DecodeAudioSection(s, contents.audio, contents.audio_bytes, error)) {
+            s.pub.ReadError = 1u;
+            g_last_error = error;
+            return FrameResult::kCorrupt;
+        }
+        if (contents.video_bytes == 0u) {
+            // An audio-only frame: the picture on screen is still this frame's
+            // picture, exactly like the encoder's own skip packet.
+            return FrameResult::kSkipped;
+        }
+        if (contents.video_bytes < kBinkFrameTagBytes) {
+            s.pub.ReadError = 1u;
+            g_last_error = "Bink 2 frame container video section is truncated";
+            return FrameResult::kCorrupt;
+        }
+        const std::vector<uint8_t> video(contents.video, contents.video + contents.video_bytes);
+        return DecodeFramePayload(s, video);
+    }
+
+    if (std::memcmp(payload.data(), "B2BS", 4) == 0) {
+        if (!DecodeBink2BitstreamFrame(payload, w, h, s.frame_rgba, error)) {
+            s.pub.ReadError = 1u;
+            g_last_error = error;
+            return FrameResult::kCorrupt;
+        }
+        s.picture = DecodedPicture{};
+        s.reference_picture = PictureFromRgba(s.frame_rgba, w, h, (s.video_flags & 1u) != 0u);
+        return FrameResult::kDecoded;
+    }
+
+    if (std::memcmp(payload.data(), "RGBA", 4) == 0) {
+        const size_t rgba_bytes = static_cast<size_t>(w) * h * 4ull;
+        if (payload.size() < kBinkFrameTagBytes + rgba_bytes) {
+            s.pub.ReadError = 1u;
+            g_last_error = "Bink 2 raw frame is truncated";
+            return FrameResult::kCorrupt;
+        }
+        s.frame_rgba.assign(payload.begin() + kBinkFrameTagBytes,
+                            payload.begin() + kBinkFrameTagBytes + static_cast<long>(rgba_bytes));
+        s.picture = DecodedPicture{};
+        s.reference_picture = PictureFromRgba(s.frame_rgba, w, h, (s.video_flags & 1u) != 0u);
+        return FrameResult::kDecoded;
+    }
+
+    // Any other payload belongs to the stream's own container reader, which
+    // answers a skip packet as a skip and a picture packet as a picture.
+    Bink2RetailBitstream stream;
+    stream.width = w;
+    stream.height = h;
+    stream.has_alpha = (s.video_flags & 1u) != 0u;
+    switch (DecodeRetailKb2Frame(stream, payload.data(), payload.size(), s.frame_rgba, error)) {
+        case RetailFrameResult::kDecoded:
+            s.picture = DecodedPicture{};
+            s.reference_picture = PictureFromRgba(s.frame_rgba, w, h, stream.has_alpha);
+            return FrameResult::kDecoded;
+        case RetailFrameResult::kSkipped:
+            return FrameResult::kSkipped;
+        case RetailFrameResult::kCorrupt:
+            break;
+    }
+    s.pub.ReadError = 1u;
+    g_last_error = error;
+    return FrameResult::kCorrupt;
+}
+
 // The bytes of one stream, read either through the file callbacks the caller
 // recorded with BinkSetOSFileCallbacks or through the runner's own file I/O.
 // Every read names an absolute offset, so no read depends on where the previous
@@ -737,6 +1615,10 @@ private:
 };
 
 FrameResult TryDecodeFileFrame(BinkStreamState& s) {
+    // The planar picture belongs to the frame about to be decoded. A payload
+    // that does not produce one leaves it empty, so the plane write falls back
+    // to the RGBA derivation instead of repeating the previous frame's planes.
+    s.picture = DecodedPicture{};
     if (!s.has_file_frames || s.pub.FrameNum == 0 || s.pub.FrameNum > s.frame_offsets.size()) {
         return FrameResult::kNoFileData;
     }
@@ -794,30 +1676,28 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
     const size_t y_bytes = static_cast<size_t>(y_bytes64);
     const size_t c_bytes = static_cast<size_t>(c_bytes64);
 
-    if (std::memcmp(tag, "B2BS", 4) == 0) {
-        if (frame_bytes > kMaxBinkFramePayloadBytes) {
+    // `B2BS`, `B2MB`, `B2FR` and the packet kinds the stream's own container
+    // reader names all read their body the same way: the whole frame range,
+    // clamped to the payload ceiling, then their own decoder. A short read
+    // leaves only the bytes that arrived, so a truncated payload is refused by
+    // the decoder that owns it rather than by a copy of the missing bytes.
+    const bool whole_frame_payload =
+        std::memcmp(tag, "B2BS", 4) == 0 || std::memcmp(tag, "B2MB", 4) == 0 ||
+        std::memcmp(tag, "B2FR", 4) == 0;
+    if (whole_frame_payload) {
+        if (frame_bytes < kBinkFrameTagBytes || frame_bytes > kMaxBinkFramePayloadBytes) {
             s.pub.ReadError = 1u;
-            g_last_error = "Bink 2 bitstream frame payload is implausibly large";
+            g_last_error = "Bink 2 frame payload is implausibly large";
             return FrameResult::kCorrupt;
         }
         const size_t payload_size = static_cast<size_t>(frame_bytes);
         std::vector<uint8_t> payload(payload_size);
         std::memcpy(payload.data(), tag, kBinkFrameTagBytes);
-        // `frame_bytes >= kBinkFrameTagBytes` was established above, so the
-        // body length can never wrap. Only the bytes actually read are kept.
         const size_t body_bytes = payload_size - kBinkFrameTagBytes;
         const size_t read_bytes = file.ReadAt(raw_off + kBinkFrameTagBytes,
                                               payload.data() + kBinkFrameTagBytes, body_bytes);
-        if (read_bytes != body_bytes) {
-            payload.resize(kBinkFrameTagBytes + read_bytes);
-        }
-        std::string error;
-        if (!DecodeBink2BitstreamFrame(payload, w, h, s.frame_rgba, error)) {
-            s.pub.ReadError = 1u;
-            g_last_error = error;
-            return FrameResult::kCorrupt;
-        }
-        return FrameResult::kDecoded;
+        if (read_bytes != body_bytes) payload.resize(kBinkFrameTagBytes + read_bytes);
+        return DecodeFramePayload(s, payload);
     }
 
     if (std::memcmp(tag, "Y420", 4) == 0) {
@@ -851,6 +1731,7 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
         if (file.ReadAt(raw_off + kBinkFrameTagBytes + 4u, comp.data(), comp.size()) != comp.size()) {
             return FrameResult::kNoFileData;
         }
+        // `comp` is ours from here on.
         const size_t need = y_bytes + 2u * c_bytes;
         std::vector<uint8_t> raw;
         raw.reserve(need);
@@ -896,26 +1777,13 @@ FrameResult TryDecodeFileFrame(BinkStreamState& s) {
                                        packet_body);
         packet.resize(kBinkFrameTagBytes + got);
     }
-    Bink2RetailBitstream stream;
-    stream.width = w;
-    stream.height = h;
-    stream.has_alpha = (s.video_flags & 1u) != 0u;
-    std::string error;
-    switch (DecodeRetailKb2Frame(stream, packet.data(), packet.size(), s.frame_rgba, error)) {
-        case RetailFrameResult::kDecoded:
-            return FrameResult::kDecoded;
-        case RetailFrameResult::kSkipped:
-            return FrameResult::kSkipped;
-        case RetailFrameResult::kCorrupt:
-            break;
-    }
-    g_last_error = error;
-    return FrameResult::kNoFileData;
+    return DecodeFramePayload(s, packet);
 }
 
 void SynthesizeFrame(BinkStreamState& s) {
     const uint32_t w = s.pub.Width;
     const uint32_t h = s.pub.Height;
+    s.picture = DecodedPicture{};
     s.frame_rgba.resize(static_cast<size_t>(w) * h * 4ull);
     const uint32_t f = s.pub.FrameNum;
     for (uint32_t y = 0; y < h; ++y) {
@@ -973,61 +1841,89 @@ uint8_t ChromaBlueOf(const uint8_t* rgba) {
     return static_cast<uint8_t>(std::clamp(cb, 0, 255));
 }
 
+// The planar picture an RGBA buffer stands for. A payload that codes planes
+// sets the decoder's own picture directly; a payload that codes pixels (a raw
+// frame, the legacy layouts, the `B2BS` plane bitstream) leaves only this
+// derivation, and an inter frame predicting from it starts from the same values
+// the planes would carry.
+DecodedPicture PictureFromRgba(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, bool has_alpha) {
+    DecodedPicture picture;
+    picture.width = w;
+    picture.height = h;
+    picture.has_alpha = has_alpha;
+    if (w == 0u || h == 0u || rgba.size() < static_cast<size_t>(w) * h * 4ull) return picture;
+    const uint32_t cw = (w + 1u) / 2u;
+    const uint32_t ch = (h + 1u) / 2u;
+    picture.y.assign(static_cast<size_t>(w) * h, 0u);
+    picture.cb.assign(static_cast<size_t>(cw) * ch, 128u);
+    picture.cr.assign(static_cast<size_t>(cw) * ch, 128u);
+    picture.a.assign(static_cast<size_t>(w) * h, 255u);
+    const auto at = [&](uint32_t x, uint32_t y) {
+        return rgba.data() + (static_cast<size_t>(y) * w + x) * 4ull;
+    };
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t* pixel = at(x, y);
+            picture.y[static_cast<size_t>(y) * w + x] = LumaOf(pixel);
+            picture.a[static_cast<size_t>(y) * w + x] = pixel[3];
+        }
+    }
+    for (uint32_t y = 0; y < ch; ++y) {
+        for (uint32_t x = 0; x < cw; ++x) {
+            const uint8_t* pixel = at(std::min(x * 2u, w - 1u), std::min(y * 2u, h - 1u));
+            picture.cr[static_cast<size_t>(y) * cw + x] = ChromaRedOf(pixel);
+            picture.cb[static_cast<size_t>(y) * cw + x] = ChromaBlueOf(pixel);
+        }
+    }
+    picture.valid = true;
+    return picture;
+}
+
+// Copies one plane of the decoded picture into the plane the title registered,
+// row by row at the title's pitch. A plane the title left without a buffer is
+// skipped rather than invented, and a row shorter than the picture's width is
+// written only as far as the pitch allows.
+void WritePlane(const std::vector<uint8_t>& source, uint32_t source_pitch, uint32_t width,
+                uint32_t height, BINKPLANE& plane) {
+    if (!plane.buffer || plane.buffer_pitch < width) return;
+    // A picture with no alpha plane has nothing to write there, so the plane the
+    // title registered stays as it was rather than being read past the end of
+    // an absent source.
+    if (source.size() < static_cast<size_t>(source_pitch) * height) return;
+    auto* base = static_cast<uint8_t*>(plane.buffer);
+    for (uint32_t y = 0; y < height; ++y) {
+        std::memcpy(base + static_cast<size_t>(y) * plane.buffer_pitch,
+                    source.data() + static_cast<size_t>(y) * source_pitch, width);
+    }
+}
+
 // Copies the decoded picture into the plane ring the title registered: full
 // size luma and alpha, half size chroma, each row written at the pitch the
-// title set. Frame `n` lands in set `n % total_frames`, and a plane the title
-// left without a buffer is skipped rather than invented.
+// title set. Frame `n` lands in set `n % total_frames`.
+//
+// A picture the decoder produced as planes is written from those planes, which
+// is what a title's own YUV shader expects: the values are the decoder's, not a
+// value derived back out of the RGBA copy. A payload that only produced pixels
+// goes through `PictureFromRgba`, so both paths write real planes.
 void WriteFramePlanes(BinkStreamState& s) {
     const uint32_t sets = FrameBufferSetCount(s);
     if (sets == 0u) return;
     const uint32_t w = s.pub.Width;
     const uint32_t h = s.pub.Height;
     if (w == 0u || h == 0u) return;
-    if (s.frame_rgba.size() < static_cast<size_t>(w) * h * 4ull) return;
-
-    BINKFRAMEPLANESET& set = s.frame_buffers->frames[s.pub.FrameNum % sets];
     const uint32_t cw = (w + 1u) / 2u;
     const uint32_t ch = (h + 1u) / 2u;
 
-    const auto plane_row = [](BINKPLANE& plane, uint32_t row) -> uint8_t* {
-        return static_cast<uint8_t*>(plane.buffer) + static_cast<size_t>(row) * plane.buffer_pitch;
-    };
-    const auto sample = [&](uint32_t x, uint32_t y) -> const uint8_t* {
-        return s.frame_rgba.data() + (static_cast<size_t>(y) * w + x) * 4ull;
-    };
+    const DecodedPicture picture = (s.picture.valid && s.picture.width == w && s.picture.height == h)
+                                       ? s.picture
+                                       : PictureFromRgba(s.frame_rgba, w, h, (s.video_flags & 1u) != 0u);
+    if (!picture.valid) return;
 
-    BINKPLANE& luma = set.planes[BINKPLANE_Y];
-    if (luma.buffer && luma.buffer_pitch >= w) {
-        for (uint32_t y = 0; y < h; ++y) {
-            uint8_t* row = plane_row(luma, y);
-            for (uint32_t x = 0; x < w; ++x) row[x] = LumaOf(sample(x, y));
-        }
-    }
-    BINKPLANE& chroma_red = set.planes[BINKPLANE_CR];
-    if (chroma_red.buffer && chroma_red.buffer_pitch >= cw) {
-        for (uint32_t y = 0; y < ch; ++y) {
-            uint8_t* row = plane_row(chroma_red, y);
-            for (uint32_t x = 0; x < cw; ++x) {
-                row[x] = ChromaRedOf(sample(std::min(x * 2u, w - 1u), std::min(y * 2u, h - 1u)));
-            }
-        }
-    }
-    BINKPLANE& chroma_blue = set.planes[BINKPLANE_CB];
-    if (chroma_blue.buffer && chroma_blue.buffer_pitch >= cw) {
-        for (uint32_t y = 0; y < ch; ++y) {
-            uint8_t* row = plane_row(chroma_blue, y);
-            for (uint32_t x = 0; x < cw; ++x) {
-                row[x] = ChromaBlueOf(sample(std::min(x * 2u, w - 1u), std::min(y * 2u, h - 1u)));
-            }
-        }
-    }
-    BINKPLANE& alpha = set.planes[BINKPLANE_A];
-    if (alpha.buffer && alpha.buffer_pitch >= w) {
-        for (uint32_t y = 0; y < h; ++y) {
-            uint8_t* row = plane_row(alpha, y);
-            for (uint32_t x = 0; x < w; ++x) row[x] = sample(x, y)[3];
-        }
-    }
+    BINKFRAMEPLANESET& set = s.frame_buffers->frames[s.pub.FrameNum % sets];
+    WritePlane(picture.y, w, w, h, set.planes[BINKPLANE_Y]);
+    WritePlane(picture.cr, cw, cw, ch, set.planes[BINKPLANE_CR]);
+    WritePlane(picture.cb, cw, cw, ch, set.planes[BINKPLANE_CB]);
+    if (picture.has_alpha) WritePlane(picture.a, w, w, h, set.planes[BINKPLANE_A]);
 }
 
 // Decodes the stream's current frame into the RGBA picture and, when the title
@@ -1035,6 +1931,15 @@ void WriteFramePlanes(BinkStreamState& s) {
 // present but undecodable, so the caller keeps the previous picture and reports
 // the failure instead of inventing one.
 bool DecodeCurrentFrame(BinkStreamState& s) {
+    if (s.skip_decode) {
+        // The movie is being skipped on purpose: keep the picture the stream
+        // last handed out, count the frame and report it as decoded.
+        s.pub.ReadError = 0u;
+        s.last_frame_was_skip = false;
+        s.pub.LastFrameNum = s.pub.FrameNum;
+        ++s.played_frames;
+        return true;
+    }
     switch (TryDecodeFileFrame(s)) {
         case FrameResult::kDecoded:
             s.pub.ReadError = 0u;
@@ -1092,6 +1997,7 @@ BINK* BinkOpen(const char* name, uint32_t flags) {
 
     auto state = std::make_unique<BinkStreamState>();
     state->path = name;
+    state->skip_decode = SkipBinkFromEnvironment();
     state->pub.Width = 320;
     state->pub.Height = 180;
     state->pub.Frames = 60;
@@ -1160,6 +2066,11 @@ BINK* BinkOpen(const char* name, uint32_t flags) {
             }
         }
     }
+
+    // One state per declared audio track. A stream whose header names no track
+    // has none, and a declared track carries no format until its first packet
+    // arrives, which is why a track answers zeros before it has decoded one.
+    state->tracks.resize(std::min<uint32_t>(state->audio_tracks, 64u));
 
     state->pub.InternalId = g_next_id++;
     SynthesizeFrame(*state);
@@ -1665,6 +2576,65 @@ void BinkWaitStopAsyncThreadsMulti(uint32_t thread_num, uint32_t thread_count) {
         g_async_threads_running &= ~bit;
         g_async_threads_stopping &= ~bit;
     }
+}
+
+uint32_t BinkGetAudioTrackCount(BINK* bnk) {
+    if (!bnk) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return 0;
+    return static_cast<uint32_t>(it->second->tracks.size());
+}
+
+int32_t BinkGetAudioTrackInfo(BINK* bnk, uint32_t track, BINKAUDIOTRACK* info) {
+    if (!bnk || !info) return 0;
+    std::memset(info, 0, sizeof(*info));
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return 0;
+    const auto& tracks = it->second->tracks;
+    if (track >= tracks.size()) {
+        g_last_error = "BinkGetAudioTrackInfo: the stream has no such audio track";
+        return 0;
+    }
+    const AudioTrackState& state = tracks[track];
+    info->SampleRate = state.sample_rate;
+    info->Channels = state.channels;
+    info->BitsPerSample = state.bits_per_sample;
+    info->SamplesPerPacket = state.samples_per_packet;
+    info->PacketsDecoded = state.packets;
+    info->SamplesQueued =
+        static_cast<uint64_t>(state.pcm.size() - state.pcm_read) /
+        std::max<uint32_t>(state.channels, 1u);
+    return 1;
+}
+
+uint32_t BinkReadAudioFrames(BINK* bnk, uint32_t track, void* dest, uint32_t frames) {
+    if (!bnk || !dest || frames == 0u) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_streams.find(bnk->InternalId);
+    if (it == g_streams.end()) return 0;
+    auto& tracks = it->second->tracks;
+    if (track >= tracks.size()) {
+        g_last_error = "BinkReadAudioFrames: the stream has no such audio track";
+        return 0;
+    }
+    AudioTrackState& state = tracks[track];
+    if (!it->second->pub.SoundOn) return 0;
+    const uint32_t channels = std::max<uint32_t>(state.channels, 1u);
+    const size_t available = (state.pcm.size() - state.pcm_read) / channels;
+    const size_t take = std::min<size_t>(frames, available);
+    if (take == 0u) return 0;
+    auto* out = static_cast<int16_t*>(dest);
+    std::memcpy(out, state.pcm.data() + state.pcm_read, take * channels * sizeof(int16_t));
+    state.pcm_read += take * channels;
+    // Compaction keeps the queue from growing without end over a long movie:
+    // once the unread tail is small, the buffer is reset to the tail alone.
+    if (state.pcm_read >= state.pcm.size() || state.pcm_read * 2u >= state.pcm.size()) {
+        state.pcm.erase(state.pcm.begin(), state.pcm.begin() + static_cast<long>(state.pcm_read));
+        state.pcm_read = 0;
+    }
+    return static_cast<uint32_t>(take);
 }
 
 void BinkFreeGlobals(void) {

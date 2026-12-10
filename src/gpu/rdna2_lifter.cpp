@@ -8333,6 +8333,15 @@ Status LiftRdna2ToDxil(
                                 b,
                                 mod.EmitCmp(b, dxil::pred::kEq, low_old, low_data), operand,
                                 old);
+                        } else if (op == "wrap") {
+                            // `ds_wrap_rtn_b32`: the count comes down by the
+                            // subtract operand where it is not below it and up
+                            // by the add operand where it is, which is the rule
+                            // `DsWrapRtnB32` states over plain integers.
+                            next = mod.EmitSelect(
+                                b, mod.EmitCmp(b, dxil::pred::kUgeI, old, data),
+                                mod.EmitBin(b, dxil::Bin::Sub, old, data),
+                                mod.EmitBin(b, dxil::Bin::Add, old, operand));
                         } else if (op == "min" || op == "max") {
                             const bool want_max = op == "max";
                             if (is_float) {
@@ -8630,6 +8639,95 @@ Status LiftRdna2ToDxil(
                             assign_first_write(inst, value);
                         }
                     }
+                } else if (name == "ds_wrap_rtn_b32") {
+                    // The count that wraps back into range, atomically: the
+                    // dword comes down by the first data operand where it is not
+                    // below it and up by the second where it is, and the
+                    // destination is the value that was there before, which is
+                    // the rule `DsWrapRtnB32` states over plain integers.
+                    dxil::V written{};
+                    const dxil::V down = ds->data.empty() ? mod.I32(0u)
+                                                          : read_op(cur, inst, ds->data[0]);
+                    const dxil::V up = ds->data.size() < 2u
+                                           ? mod.I32(0u)
+                                           : read_op(cur, inst, ds->data[1]);
+                    assign_first_write(
+                        inst, rmw_loop(ds_byte_off, false, down, "wrap", up, false, false,
+                                      written));
+                } else if (name == "ds_append" || name == "ds_consume" ||
+                           name == "ds_ordered_count") {
+                    // The group-shared queue counters are scalar operations: one
+                    // exchange for the wave, at the byte the form's own offset
+                    // names (these forms carry no address register), and every
+                    // lane reads the value the wave found.  Only the wave's
+                    // first active lane hands the compare-exchange a non-zero
+                    // amount, so it is the only lane that moves the counter and
+                    // its answer is the value that was there before, which is
+                    // the `DsAppendCount` rule.  `ds_append` counts the wave's
+                    // active lanes onto the counter and `ds_consume` takes them
+                    // off; `ds_ordered_count` is the ordered increment whose
+                    // GDS ordering has no DXIL form and is not modelled.
+                    const dxil::V lane = host_lane_at(cur);
+                    const dxil::V first =
+                        mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), lane});
+                    const dxil::V is_first =
+                        mod.EmitCmp(cur, dxil::pred::kEq, lane, first);
+                    dxil::V delta = mod.I32(1u);
+                    if (name != "ds_ordered_count") {
+                        const dxil::V ballot = mod.EmitCall(
+                            cur, ensure_wave_ballot(), {mod.I32(116u), mod.Bool(true)});
+                        const dxil::V lo = mod.EmitExtract(cur, ballot, 0u);
+                        const dxil::V hi = mod.EmitExtract(cur, ballot, 1u);
+                        const dxil::V active = mod.EmitBin(
+                            cur, dxil::Bin::Add,
+                            mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(31u), lo}),
+                            mod.EmitCall(cur, ensure_unary_bits(), {mod.I32(31u), hi}));
+                        delta = name == "ds_consume"
+                                    ? mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(0u), active)
+                                    : active;
+                    }
+                    const dxil::V amount =
+                        mod.EmitSelect(cur, is_first, delta, mod.I32(0u));
+                    dxil::V written{};
+                    const dxil::V old = rmw_loop(ds_byte_off & ~3u, false, amount, "add",
+                                                 mod.I32(0u), false, false, written);
+                    assign_first_write(
+                        inst, mod.EmitCall(cur, ensure_wave_read_first(), {mod.I32(118u), old}));
+                } else if (name.rfind("ds_gws", 0) == 0) {
+                    // The device-wide GDS semaphores and barrier.  DXIL has no
+                    // device-wide wave sync and the runner allocates no GDS, so
+                    // these are modelled over the workgroup's own block at the
+                    // byte the form's offset names: `ds_gws_init` and
+                    // `ds_gws_sema_release_all` clear the counter, the two
+                    // signal forms add one or the data operand, `ds_gws_sema_p`
+                    // takes one off without blocking and `ds_gws_barrier` is the
+                    // group's own barrier.  The device-wide scope and the
+                    // blocking wait are the stated gap `docs/TIER3_PROGRESS.md`
+                    // names, not something this lowering can express.
+                    if (name == "ds_gws_init" || name == "ds_gws_sema_release_all") {
+                        const dxil::V init = ds->data.empty()
+                                                 ? mod.I32(0u)
+                                                 : read_op(cur, inst, ds->data[0]);
+                        mod.EmitStore(cur, lds_ptr(ds_byte_off & ~3u), init);
+                    } else if (name == "ds_gws_sema_v" || name == "ds_gws_sema_br" ||
+                               name == "ds_gws_sema_p") {
+                        dxil::V delta = mod.I32(1u);
+                        if (name == "ds_gws_sema_br" && !ds->data.empty()) {
+                            delta = read_op(cur, inst, ds->data[0]);
+                        } else if (name == "ds_gws_sema_p") {
+                            delta = mod.I32(UINT32_MAX);
+                        }
+                        dxil::V written{};
+                        rmw_loop(ds_byte_off & ~3u, false, delta, "add", mod.I32(0u), false,
+                                 false, written);
+                    }
+                    // GroupMemoryBarrierWithGroupSync: a thread-group sync with
+                    // the group-shared memory fence.  The barriers these forms
+                    // stand for are device-wide on the hardware; DXIL has no
+                    // device-wide wave sync, and the group fence is the closest
+                    // thing it can express (the stated gap in
+                    // `docs/TIER3_PROGRESS.md`).
+                    mod.EmitCall(cur, ensure_barrier(), {mod.I32(80u), mod.I32(0x09u)});
                 } else if (!ds->data.empty()) {
                     const dxil::V ptr = lds_ptr(ds_byte_off);
                     const dxil::V v0 = read_op(cur, inst, ds->data[0]);

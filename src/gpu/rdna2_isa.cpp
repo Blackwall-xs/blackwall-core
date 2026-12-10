@@ -1568,6 +1568,24 @@ uint32_t D16StoreBits(uint32_t source, uint32_t bytes, bool high) {
     return shifted & width;
 }
 
+uint32_t DsWrapRtnB32(uint32_t old_bits, uint32_t down, uint32_t up) {
+    // The wrap rule the ISA states: at or above the subtract operand the count
+    // comes down by it, below it the add operand takes it up.  `ds_wrap_rtn_b32`
+    // is an atomic read-modify-write, so the destination is `old_bits` and this
+    // states only what the block is left holding.
+    return (old_bits >= down) ? (old_bits - down) : (old_bits + up);
+}
+
+uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append) {
+    // The counter the wave's active lanes move.  The two ends of the dword stop
+    // it rather than wrapping it, which is the same saturation the 32-bit
+    // `ds_inc_u32`/`ds_dec_u32` forms have.
+    if (append) {
+        return (active > (UINT32_MAX - old_bits)) ? UINT32_MAX : (old_bits + active);
+    }
+    return (active > old_bits) ? 0u : (old_bits - active);
+}
+
 DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
     const uint8_t lanes = (wave_size == 32) ? 1 : 2;
     const std::string_view name = inst.name ? std::string_view(inst.name) : std::string_view{};
@@ -1678,7 +1696,8 @@ DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
                 name == "ds_consume" || name == "ds_ordered_count" || name == "ds_gws_sema_v" ||
                 name == "ds_gws_sema_p" || name == "ds_gws_sema_release_all") {
                 data_count = 0;
-            } else if (pair || Contains(name, "cmpst") || Contains(name, "mskor")) {
+            } else if (pair || Contains(name, "cmpst") || Contains(name, "mskor") ||
+                       name == "ds_wrap_rtn_b32") {
                 data_count = 2;
             }
             DsFields ds{};
