@@ -682,6 +682,10 @@ blackwall_enable_warnings(test_f47_async_copy_alias_pool)
 blackwall_add_test(test_f48_vram_multi_pool_allocator tests/test_f48_vram_multi_pool_allocator.cpp)
 blackwall_enable_warnings(test_f48_vram_multi_pool_allocator)
 
+# F55: Wire F47 COPY-queue feeding, async relay AVX2 UAV diffing, GPU-owned alias pools, and 8 MiB write-watch coalescing.
+# No device and no host API behind any of it, so the same test runs wherever the library builds.
+blackwall_add_test(test_f55_copyqueue_async_alias_writewatch tests/test_f55_copyqueue_async_alias_writewatch.cpp)
+blackwall_enable_warnings(test_f55_copyqueue_async_alias_writewatch)
 # N6 readiness gate: the synthetic pipeline test drives the gate on its own
 # clock, so boot-to-ready is measured without a title and without sleeping.
 blackwall_add_test(test_readiness_gate tests/test_readiness_gate.cpp)

@@ -114,10 +114,18 @@ Status WriteWatch::TakeDirtyRanges(std::vector<DirtyRange>& out) {
     uint64_t first = 0;
     uint64_t last = 0;
     bool open = false;
+    // F55: 8 MiB gap coalescing (ask_ahead) for GetWriteWatch dirty-page queries.
+    // Merge adjacent dirty-page watch ranges within an 8 MiB gap into single ranges.
+    constexpr uint64_t kAskAheadGap = 8ull * 1024ull * 1024ull;
     for (ULONG i = 0; i < count; ++i) {
         const auto* address = static_cast<const uint8_t*>(addresses[i]);
         const uint64_t offset = static_cast<uint64_t>(address - static_cast<const uint8_t*>(base_));
         if (open && offset == last) {
+            last = offset + granularity;
+            continue;
+        }
+        if (open && offset <= last + kAskAheadGap) {
+            // Gap is within 8 MiB: merge into current range.
             last = offset + granularity;
             continue;
         }
@@ -136,6 +144,21 @@ Status WriteWatch::TakeDirtyRanges(std::vector<DirtyRange>& out) {
         if (range.offset + range.size > size_) {
             range.size = size_ > range.offset ? size_ - range.offset : 0;
         }
+    }
+    // F55: Final coalescing pass to merge any remaining adjacent ranges within 8 MiB.
+    if (out.size() > 1) {
+        std::vector<DirtyRange> coalesced;
+        coalesced.push_back(out[0]);
+        for (size_t i = 1; i < out.size(); ++i) {
+            DirtyRange& last_range = coalesced.back();
+            const DirtyRange& curr = out[i];
+            if (curr.offset <= last_range.offset + last_range.size + kAskAheadGap) {
+                last_range.size = curr.offset + curr.size - last_range.offset;
+            } else {
+                coalesced.push_back(curr);
+            }
+        }
+        out = std::move(coalesced);
     }
     return Status::Ok();
 #else

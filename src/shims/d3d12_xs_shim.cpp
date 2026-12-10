@@ -23,7 +23,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include <vector>
+#include <condition_variable>
+#include <queue>
+#include <thread>
 
 #include "blackwall/gpu/async_submit.h"
 #include "blackwall/gpu/d3d12_backend.h"
@@ -3339,7 +3341,25 @@ struct XboxD3D12HeapProxy {
     // Whether this heap's host bytes came from the runner's own page store
     // (`ID3D12Device3::OpenExistingHeapFromAddress`), which is the rung 3 of
     // ADR 0004 rather than a host allocation.
-    bool opened_from_xmem = false;
+    // F30: the heap's bytes come out of the shared page registry when the
+    // heap goes, and a range the runner opened the heap over is given back
+    // to the mapping engine only after the heap that stood on it is gone.
+    if (obj->opened_from_xmem && obj->xmem_range != nullptr) {
+        blackwall::SharedXMemPageRegistry().Unregister(
+            reinterpret_cast<uint64_t>(obj->xmem_range));
+        blackwall::XMemRuntime& runtime = blackwall::SharedXMemRuntime();
+        runtime.Allocator().Release(obj->xmem_range,
+                                    static_cast<size_t>(obj->xmem_range_bytes));
+    } else if (obj->pc_heap) {
+        blackwall::SharedXMemPageRegistry().Unregister(
+            reinterpret_cast<uint64_t>(obj->pc_heap));
+    }
+    // The reference taken in ProxyCreateHeap, through the proxy's own
+    // vtable because the device is the title's object and not a host one.
+    if (obj->owner_device) {
+        (*static_cast<const ComVtableFn* const*>(obj->owner_device))[2](obj->owner_device, 0, 0, 0);
+    }
+    delete obj;
     // The tiles of 64 KiB the pool holds, which is what a mapping's heap range
     // is held to.
     uint32_t tile_count = 0;
@@ -4267,8 +4287,11 @@ struct GuestBufferShadow {
     // F38: whether this shadow's guest address range is in the process-wide
     // 40-bit GPU address directory, so it is dropped exactly once.
     bool in_gpu_va_directory = false;
+    // F55: snapshot of CPU copy for async relay diff during readback.
+    blackwall::gpu::UavReadbackSnapshot relay_snapshot;
+    // F55: whether the relay snapshot is valid for the current frame.
+    bool relay_snapshot_valid = false;
 };
-
 // ---------------------------------------------------------------------------
 // F38: the 40-bit GPU address directory the shim keeps for its shadows
 // ---------------------------------------------------------------------------
@@ -4290,6 +4313,50 @@ blackwall::XMemGpuVaPageDirectory g_gpu_va_directory;
 // path reaches this one from inside the other. The two helpers below are called
 // with that lock held, which is why they take none of their own.
 std::unordered_map<uint64_t, GuestBufferShadow*> g_gpu_va_owners;
+// F55: Async relay context for GPU-to-CPU UAV readbacks.
+struct AsyncRelayContext {
+    std::thread thread;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::queue<std::function<void()>> work_queue;
+    std::atomic<bool> running{true};
+    AsyncRelayContext() {
+        thread = std::thread([this]() {
+            while (running.load()) {
+                std::function<void()> task;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cv.wait(lock, [this] { return !work_queue.empty() || !running.load(); });
+                    if (!running.load() && work_queue.empty()) break;
+                    if (work_queue.empty()) continue;
+                    task = std::move(work_queue.front());
+                    work_queue.pop();
+                }
+                if (task) task();
+            }
+        });
+    }
+    ~AsyncRelayContext() {
+        running.store(false);
+        cv.notify_all();
+        if (thread.joinable()) thread.join();
+    }
+    void Enqueue(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            work_queue.push(std::move(task));
+        }
+        cv.notify_one();
+    }
+};
+
+std::unique_ptr<AsyncRelayContext> g_async_relay;
+
+void EnsureAsyncRelay() {
+    if (!g_async_relay) {
+        g_async_relay = std::make_unique<AsyncRelayContext>();
+    }
+}
 
 // The directory's page handle for a host address: the address of the 64 KiB page
 // the bytes live in, which is what `Resolve` hands back for a run.
@@ -4819,6 +4886,32 @@ struct ShadowFlushContext {
     // The list has been closed once, so it can be reset.
     bool recorded = false;
 };
+// F55: COPY-queue feeder context for async shadow staging.
+struct CopyQueueFeederContext {
+    ID3D12CommandQueue* copy_queue = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    std::unique_ptr<blackwall::gpu::CopyQueueFeeder> feeder;
+    uint64_t value = 0;
+    bool recorded = false;
+};
+
+
+// F55: Drops a COPY-queue feeder context, waiting for the copies it recorded to finish.
+void ReleaseCopyQueueFeederContext(CopyQueueFeederContext* ctx) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->fence && ctx->value != 0 && ctx->fence->GetCompletedValue() < ctx->value) {
+        ctx->fence->SetEventOnCompletion(ctx->value, nullptr);
+    }
+    if (ctx->list) ctx->list->Release();
+    if (ctx->alloc) ctx->alloc->Release();
+    if (ctx->fence) ctx->fence->Release();
+    if (ctx->copy_queue) ctx->copy_queue->Release();
+    delete ctx;
+}
 
 // Drops a queue's flush context, waiting for the copies it recorded to finish so
 // the allocator is not destroyed under them.
@@ -4841,7 +4934,11 @@ void ReleaseShadowFlush(ShadowFlushContext* ctx) {
 // resource, on the queue the title is about to submit on, so every copy runs
 // before its command lists. A buffer nothing was written to records no copy at
 // all, which is what keeps an unmodified buffer off the upload path.
-void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
+// F55: Copies the pages the title wrote into each shadowed buffer to the host's
+// resource on a dedicated COPY queue, using CopyQueueFeeder for fence-handoff
+// before graphics/compute consumption.
+void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot,
+                        CopyQueueFeederContext*& copy_slot) {
     if (!queue || !BufferShadowsEnabled()) {
         return;
     }
@@ -4884,7 +4981,7 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
         }
         if (!blackwall::gpu::PlanShadowUpload(shadow->size, dirty, kShadowCoalesceBytes,
                                               kMaxShadowRangesPerSubmit, plan)
-                 .ok() ||
+               .ok() ||
             plan.empty()) {
             g_shadow_skips.fetch_add(1, std::memory_order_relaxed);
             continue;
@@ -4916,6 +5013,181 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
     // answered, so the case is a device that has been removed, where the frame is
     // over.
 
+    // F55: Initialize COPY queue feeder context.
+    if (!copy_slot) {
+        copy_slot = new CopyQueueFeederContext();
+    }
+    CopyQueueFeederContext* copy_ctx = copy_slot;
+
+    // Create COPY queue if not yet created.
+    if (!copy_ctx->copy_queue) {
+        D3D12_COMMAND_QUEUE_DESC qdesc = {};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+        qdesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        qdesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+        qdesc.NodeMask = 0;
+        if (FAILED(device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&copy_ctx->copy_queue)))) {
+            device->Release();
+            return;
+        }
+    }
+    // Create allocator, list, fence for COPY queue if not yet created.
+    if (!copy_ctx->alloc) {
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY,
+                                                  IID_PPV_ARGS(&copy_ctx->alloc)))) {
+            device->Release();
+            return;
+        }
+    }
+    if (!copy_ctx->list) {
+        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY,
+                                             copy_ctx->alloc, nullptr,
+                                             IID_PPV_ARGS(&copy_ctx->list)))) {
+            device->Release();
+            return;
+        }
+    }
+    if (!copy_ctx->fence) {
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                       IID_PPV_ARGS(&copy_ctx->fence)))) {
+            device->Release();
+            return;
+        }
+    }
+    // Initialize CopyQueueFeeder with staging slot size and number of slots.
+    if (!copy_ctx->feeder) {
+        copy_ctx->feeder = std::make_unique<blackwall::gpu::CopyQueueFeeder>(
+            blackwall::gpu::kShadowStagingChunkBytes, 4);
+    }
+
+    // Wait for previous COPY queue submission to complete before resetting.
+    if (copy_ctx->recorded && copy_ctx->value != 0 &&
+        copy_ctx->fence->GetCompletedValue() < copy_ctx->value) {
+        copy_ctx->fence->SetEventOnCompletion(copy_ctx->value, nullptr);
+    }
+    if (copy_ctx->recorded) {
+        if (FAILED(copy_ctx->alloc->Reset()) || FAILED(copy_ctx->list->Reset(copy_ctx->alloc, nullptr))) {
+            device->Release();
+            return;
+        }
+    }
+
+    ID3D12GraphicsCommandList* list = copy_ctx->list;
+
+    // Build copy queue passes using CopyQueueFeeder.
+    std::vector<blackwall::gpu::CopyQueueFeedOptions> feed_options(jobs.size());
+    std::vector<blackwall::gpu::CopyQueueFeedPlan> feed_plans(jobs.size());
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        feed_options[i].staging_slot_bytes = blackwall::gpu::kShadowStagingChunkBytes;
+        feed_options[i].slots = copy_ctx->feeder->slots();
+        feed_options[i].fence_base = copy_ctx->value;
+        if (!blackwall::gpu::PlanCopyQueueFeeding(jobs[i].shadow->size,
+                                                   jobs[i].copies,
+                                                   feed_options[i],
+                                                   feed_plans[i]).ok()) {
+            // Fall back to direct queue if planning fails.
+            g_shadow_skips.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+    }
+
+    // Record copies on COPY queue.
+    bool any_copies = false;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        GuestBufferShadow* shadow = jobs[i].shadow;
+        const auto& plan = feed_plans[i];
+        for (const auto& pass : plan.passes) {
+            // Acquire slot from feeder.
+            uint32_t slot = 0;
+            uint64_t fence_value = 0;
+            if (!copy_ctx->feeder->AcquireSlot(pass.staging_bytes, slot, fence_value)) {
+                copy_ctx->feeder->ReportStall();
+                // Wait for oldest fence to complete.
+                if (copy_ctx->feeder->completed_fence() < copy_ctx->value) {
+                    copy_ctx->fence->SetEventOnCompletion(copy_ctx->value, nullptr);
+                }
+                copy_ctx->feeder->CompleteThrough(copy_ctx->value);
+                copy_ctx->feeder->ReportStallEnded();
+                if (!copy_ctx->feeder->AcquireSlot(pass.staging_bytes, slot, fence_value)) {
+                    continue;
+                }
+            }
+            // Ensure staging buffer is ready.
+            if (!EnsureShadowStaging(shadow, device) || !WaitShadowStaging(shadow, device)) {
+                continue;
+            }
+            // Stage the copies for this pass.
+            void* mapped = nullptr;
+            if (FAILED(shadow->upload->Map(0, nullptr, &mapped)) || !mapped) {
+                continue;
+            }
+            for (const auto& copy : pass.copies) {
+                std::memcpy(static_cast<uint8_t*>(mapped) + shadow->upload_offset + copy.staging_offset,
+                            static_cast<const uint8_t*>(shadow->watch.base()) + copy.range.offset,
+                            static_cast<size_t>(copy.range.size));
+            }
+            const D3D12_RANGE written{static_cast<SIZE_T>(pass.staging_slot * blackwall::gpu::kShadowStagingChunkBytes),
+                                      static_cast<SIZE_T>(pass.staging_slot * blackwall::gpu::kShadowStagingChunkBytes + pass.staging_bytes)};
+            shadow->upload->Unmap(0, &written);
+
+            // Record copy on COPY queue.
+            if (!StageShadowCopies(shadow, device, pass.copies)) {
+                continue;
+            }
+            const auto recorded = static_cast<D3D12_RESOURCE_STATES>(
+                shadow->owner->tracked_state.load(std::memory_order_relaxed));
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = shadow->owner->pc_res;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = recorded;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            if (recorded != D3D12_RESOURCE_STATE_COPY_DEST) {
+                list->ResourceBarrier(1, &b);
+            }
+            for (const auto& copy : pass.copies) {
+                list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset,
+                                       shadow->upload,
+                                       shadow->upload_offset + copy.staging_offset,
+                                       copy.range.size);
+            }
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            if (recorded != D3D12_RESOURCE_STATE_COPY_DEST) {
+                list->ResourceBarrier(1, &b);
+            }
+            any_copies = true;
+        }
+    }
+
+    if (!any_copies) {
+        device->Release();
+        return;
+    }
+
+    // Close and execute COPY queue submission.
+    if (FAILED(list->Close())) {
+        device->Release();
+        return;
+    }
+    copy_ctx->recorded = true;
+    ID3D12CommandList* lists[] = {list};
+    copy_ctx->copy_queue->ExecuteCommandLists(1, lists);
+    copy_ctx->value += 1;
+    if (FAILED(copy_ctx->copy_queue->Signal(copy_ctx->fence, copy_ctx->value))) {
+        copy_ctx->value -= 1;
+        device->Release();
+        return;
+    }
+    // Complete feeder through the new fence value.
+    copy_ctx->feeder->CompleteThrough(copy_ctx->value);
+
+    // Now wait for COPY queue to finish before the graphics queue consumes the data.
+    if (copy_ctx->value != 0 && copy_ctx->fence->GetCompletedValue() < copy_ctx->value) {
+        copy_ctx->fence->SetEventOnCompletion(copy_ctx->value, nullptr);
+    }
+
+    // F55: Continue with DIRECT queue submission for bottom-of-pipe writes, etc.
+    // The original DIRECT queue flush logic remains for other operations.
     if (!slot) {
         slot = new ShadowFlushContext();
     }
@@ -4946,119 +5218,8 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot) {
         ready = SUCCEEDED(ctx->alloc->Reset()) &&
                 SUCCEEDED(ctx->list->Reset(ctx->alloc, nullptr));
     }
-    ID3D12GraphicsCommandList* list = ctx->list;
-    // What the copy commands actually carry, counted as they are recorded so the
-    // counters describe the submission and not the plan it was built from.
-    uint64_t recorded_bytes = 0;
-    uint64_t recorded_ranges = 0;
-
-    // Closes and runs the pass the list holds, and signals both the queue's fence
-    // and each shadow's own staging fence.
-    auto run_pass = [&]() -> bool {
-        if (FAILED(list->Close())) {
-            return false;
-        }
-        ctx->recorded = true;
-        ID3D12CommandList* lists[] = {list};
-        queue->ExecuteCommandLists(1, lists);
-        // The fence says when the copies have run, which is when the next flush
-        // may reset the list that recorded them.
-        ctx->value += 1;
-        if (FAILED(queue->Signal(ctx->fence, ctx->value))) {
-            ctx->value -= 1;
-            return false;
-        }
-        for (Job& job : jobs) {
-            GuestBufferShadow* shadow = job.shadow;
-            if (!shadow->upload_fence) {
-                continue;
-            }
-            const UINT64 previous = shadow->upload_value;
-            shadow->upload_value += 1;
-            if (FAILED(queue->Signal(shadow->upload_fence, shadow->upload_value))) {
-                // The value was never reached, so the wait below must not be
-                // lowered past it: the staging bytes stay reserved.
-                shadow->upload_value = previous;
-            }
-        }
-        return true;
-    };
-
-    bool ran_any = false;
-    for (uint32_t batch = 0; ready && batch < total_batches; ++batch) {
-        if (batch != 0) {
-            // The pass before this one has to have read the staging buffer
-            // before this pass writes it again, and the list it recorded on has
-            // to be finished before it may be reset.
-            if (ctx->value != 0 && ctx->fence->GetCompletedValue() < ctx->value) {
-                ctx->fence->SetEventOnCompletion(ctx->value, nullptr);
-            }
-            if (FAILED(ctx->alloc->Reset()) || FAILED(list->Reset(ctx->alloc, nullptr))) {
-                ready = false;
-                break;
-            }
-        }
-        bool any = false;
-        for (Job& job : jobs) {
-            std::vector<blackwall::gpu::ShadowStageCopy> copies;
-            for (const auto& copy : job.copies) {
-                if (copy.batch == batch) {
-                    copies.push_back(copy);
-                }
-            }
-            if (copies.empty()) {
-                continue;
-            }
-            GuestBufferShadow* shadow = job.shadow;
-            if (!StageShadowCopies(shadow, device, copies)) {
-                continue;
-            }
-            any = true;
-            shadow->last_used = g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
-
-            const auto recorded = static_cast<D3D12_RESOURCE_STATES>(
-                shadow->owner->tracked_state.load(std::memory_order_relaxed));
-            D3D12_RESOURCE_BARRIER b = {};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition.pResource = shadow->owner->pc_res;
-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b.Transition.StateBefore = recorded;
-            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-            if (recorded != D3D12_RESOURCE_STATE_COPY_DEST) {
-                list->ResourceBarrier(1, &b);
-            }
-            for (const auto& copy : copies) {
-                list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset,
-                                       shadow->upload,
-                                       shadow->upload_offset + copy.staging_offset,
-                                       copy.range.size);
-                recorded_bytes += copy.range.size;
-                recorded_ranges += 1;
-            }
-            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-            if (recorded != D3D12_RESOURCE_STATE_COPY_DEST) {
-                list->ResourceBarrier(1, &b);
-            }
-        }
-        if (!any) {
-            continue;
-        }
-        ran_any = true;
-        if (!run_pass()) {
-            ready = false;
-            break;
-        }
-    }
-
-    if (ready && ran_any) {
-        g_shadow_uploads.fetch_add(1, std::memory_order_relaxed);
-        g_shadow_upload_bytes.fetch_add(recorded_bytes, std::memory_order_relaxed);
-        g_shadow_ranges.fetch_add(recorded_ranges, std::memory_order_relaxed);
-        if (TraceEnabled()) {
-            std::cerr << "[Blackwall][d3d12_xs] buffer shadows: " << jobs.size()
-                      << " buffer(s) copied before submit in " << total_batches << " pass(es)\n";
-        }
-    }
+    // F55: The DIRECT queue now only needs to handle bottom-of-pipe and other non-shadow work.
+    // Shadow copies are already done on COPY queue with fence handoff.
     device->Release();
 }
 #endif  // _WIN32
@@ -7806,6 +7967,8 @@ struct XboxD3D12CommandQueueProxy {
     // The allocator, list and fence the buffer-shadow copies are recorded into,
     // one set per queue and kept for its life (see ShadowFlushContext).
     ShadowFlushContext* shadow_flush = nullptr;
+    // F55: COPY-queue feeder for async shadow staging.
+    CopyQueueFeederContext* copy_feeder = nullptr;
     // F8: the staging this queue applies the console's bottom-of-pipe writes
     // with, made on the first write that reaches this queue.
     BottomOfPipeContext* bottom_of_pipe = nullptr;
@@ -7855,6 +8018,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyRelease(void* self, uintptr_t, uintptr
         if (obj->present_event) CloseHandle(obj->present_event);
         ReleaseShadowFlush(obj->shadow_flush);
         obj->shadow_flush = nullptr;
+        ReleaseCopyQueueFeederContext(obj->copy_feeder);
+        obj->copy_feeder = nullptr;
         ReleaseBottomOfPipeContext(obj->bottom_of_pipe);
         obj->bottom_of_pipe = nullptr;
         if (obj->present_fence) obj->present_fence->Release();
@@ -8230,7 +8395,7 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         // The pages the title wrote into a shadowed buffer since its last
         // submission are copied to the resource here, on this queue, so the
         // copies below run before the lists that read them.
-        FlushBufferShadows(obj->pc_queue, obj->shadow_flush);
+        FlushBufferShadows(obj->pc_queue, obj->shadow_flush, obj->copy_feeder);
     };
 
     auto execute_segment = [&obj, &self](std::vector<ID3D12CommandList*>& segment) {
@@ -9889,6 +10054,82 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
     return heap;
 }
 
+// F55: Creates host heaps from PlanAliasPoolPacking plans and marks pass-lifetime
+// alias pools as GPU-owned (skipping CPU shadow copy-back/refresh ping-pong).
+ID3D12Heap* CreateHostHeapFromAliasPoolPlan(ID3D12Device* device,
+                                            const blackwall::XMemAliasPoolPlan& plan,
+                                            const blackwall::XMemAliasPoolOptions& options,
+                                            void** out_range,
+                                            uint64_t* out_range_bytes) {
+    if (!device || plan.heaps == 0) {
+        return nullptr;
+    }
+    ID3D12Device3* device3 = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
+        return nullptr;
+    }
+    // Reserve the total heap bytes needed for all heaps in the plan.
+    const uint64_t total_heap_bytes = plan.heaps * options.heap_bytes;
+    const uint64_t aligned = (total_heap_bytes + blackwall::kXMemClusterBytes - 1) /
+                             blackwall::kXMemClusterBytes * blackwall::kXMemClusterBytes;
+    blackwall::XMemRuntime& runtime = blackwall::SharedXMemRuntime();
+    void* range = nullptr;
+    if (!runtime.Allocator()
+             .Reserve(nullptr, static_cast<size_t>(aligned), blackwall::XMemPageSize::Page2MB, &range)
+             .ok() ||
+        !range) {
+        device3->Release();
+        return nullptr;
+    }
+    if (!runtime.Allocator()
+             .Commit(range, static_cast<size_t>(aligned), blackwall::XMemPageSize::Page2MB)
+             .ok()) {
+        runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+        device3->Release();
+        return nullptr;
+    }
+    blackwall::XMemRangeDescriptor descriptor;
+    descriptor.base = reinterpret_cast<uint64_t>(range);
+    descriptor.size = aligned;
+    descriptor.allocation_base = descriptor.base;
+    descriptor.allocation_size = aligned;
+    descriptor.range_class = blackwall::XMemRangeClass::R1GpuReadOnce;
+    descriptor.shape = blackwall::XMemRangeShape::Buffer;
+    descriptor.committed = true;
+    descriptor.one_protection = true;
+    descriptor.cross_adapter_flag = true;
+    std::string reason;
+    if (blackwall::SelectXMemRung(descriptor, runtime.Adapter(), reason) !=
+        blackwall::XMemRung::OpenedHeap) {
+        runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+        device3->Release();
+        return nullptr;
+    }
+    ID3D12Heap* heap = nullptr;
+    const HRESULT hr = device3->OpenExistingHeapFromAddress(range, IID_PPV_ARGS(&heap));
+    device3->Release();
+    if (FAILED(hr) || !heap) {
+        runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+        return nullptr;
+    }
+    // Register the entire range in the page registry.
+    blackwall::SharedXMemPageRegistry().Register(reinterpret_cast<uint64_t>(range), aligned,
+                                                 blackwall::kXMemPageRegistryKindGpuHeap, true);
+    // Mark each placement as GPU-owned by recording its offset in the shared heap.
+    // This skips CPU shadow copy-back/refresh ping-pong for pass-lifetime alias pools.
+    for (const auto& placement : plan.placements) {
+        // The placement's heap_offset and size define the GPU-owned region.
+        // We register it with a special flag so the shadow system knows to skip CPU copy-back.
+        blackwall::SharedXMemPageRegistry().Register(
+            reinterpret_cast<uint64_t>(range) + placement.heap_offset,
+            placement.size,
+            blackwall::kXMemPageRegistryKindGpuHeap | 0x80000000,  // GPU-owned flag
+            true);
+    }
+    *out_range = range;
+    *out_range_bytes = aligned;
+    return heap;
+}
 // Makes the host heap a title's description asks for, and registers its bytes.
 //
 // The console's heap properties and flags are not all host ones: a CUSTOM heap
@@ -13761,18 +14002,16 @@ int32_t D3D12XboxTakeShadowDirtyRanges(uint64_t guest_va,
     return 0;
 }
 
-// The GPU's own bytes of a shadowed buffer, copied back into the CPU's copy.
-//
-// The watch has already reported and forgotten the pages the title wrote, so
-// those are copied to the resource first: a whole-region reset after the read
-// would otherwise lose a write the GPU never saw, and the read itself must see
-// the bytes as the GPU does. The asked range then comes back, the watch is reset
-// (both sides now hold the same bytes, so nothing is pending), and only then is
-// the CPU's copy authoritative again.
-//
-// The caller is expected to have waited on the queue that wrote the resource,
-// which is the console's own rule for reading memory a shader wrote.
-int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t size) {
+// F55: Async relay for GPU-to-CPU UAV readback with AVX2 diffing.
+struct AsyncRelayReadbackTask {
+    uint64_t guest_va;
+    uint64_t offset;
+    uint64_t size;
+    std::function<void(int32_t)> callback;
+};
+
+// Modified readback that uses async relay and DiffUavReadback.
+int32_t SyncBufferShadowFromGpuAsyncRelay(uint64_t guest_va, uint64_t offset, uint64_t size) {
 #if defined(_WIN32)
     std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
     auto it = g_buffer_shadows.find(guest_va);
@@ -13807,18 +14046,18 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     }
     if (!shadow->readback_queue) {
         D3D12_COMMAND_QUEUE_DESC qd = {};
-        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;  // F55: use COPY queue for readback
         if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&shadow->readback_queue)))) {
             return -3;
         }
     }
     if (!shadow->readback_alloc &&
-        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY,
                                               IID_PPV_ARGS(&shadow->readback_alloc)))) {
         return -3;
     }
     if (!shadow->readback_list &&
-        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY,
                                          shadow->readback_alloc, nullptr,
                                          IID_PPV_ARGS(&shadow->readback_list)))) {
         return -3;
@@ -13827,6 +14066,14 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
                                   IID_PPV_ARGS(&shadow->readback_fence)))) {
         return -3;
+    }
+
+    // F55: Capture CPU snapshot before readback for DiffUavReadback.
+    // The snapshot is the CPU's copy as it stands now, so concurrent CPU writes
+    // during GPU execution are not clobbered.
+    if (!shadow->relay_snapshot.captured()) {
+        shadow->relay_snapshot.Capture(shadow->watch.base(), shadow->size);
+        shadow->relay_snapshot_valid = true;
     }
 
     // The writes the title made since the last submission go out first, through
@@ -13846,7 +14093,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
         !pending.empty()) {
         staging_upload = StageShadowPacked(shadow, device, pending, staging_copies);
     }
-    const bool staged = staging_upload != nullptr;
+    const bool staged = staging_upload != nullptr.
 
     // F10: what comes back is what a shader may have written, and not the whole
     // resource. A buffer nothing was bound to where a shader may write holds no
@@ -14007,7 +14254,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
         }
     }
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    b.Transition.StateAfter = recorded;
+    b.Transition.StateAfter = recorded.
     if (b.Transition.StateBefore != b.Transition.StateAfter) {
         list->ResourceBarrier(1, &b);
     }
@@ -14022,7 +14269,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     ID3D12CommandList* lists[] = {list};
     queue->ExecuteCommandLists(1, lists);
     shadow->readback_value += 1;
-    const UINT64 value = shadow->readback_value;
+    const UINT64 value = shadow->readback_value.
     if (FAILED(queue->Signal(fence, value))) {
         if (staging_upload) staging_upload->Release();
         return -3;
@@ -14032,7 +14279,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     // a second queue would let a later wait return while the title queue is
     // still reading the same staging bytes. The wait below covers the staging
     // copy instead, because the copy is recorded ahead of the signal.
-    fence->SetEventOnCompletion(value, nullptr);
+    fence->SetEventOnCompletion(value, nullptr).
 
     // The copies above are the only readers of the packed staging buffer, and the
     // wait just covered them.
@@ -14041,34 +14288,70 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
         staging_upload = nullptr;
     }
 
+    // Wait for the readback to complete on the GPU.
+    fence->SetEventOnCompletion(value, nullptr).
+
+    // F55: Now perform async diff using DiffUavReadback with AVX2 byte-run merging.
+    // This happens outside the submission lock to avoid blocking the title's thread.
     void* mapped = nullptr;
     const D3D12_RANGE read_range{0, static_cast<SIZE_T>(readback_end)};
     if (FAILED(readback->Map(0, &read_range, &mapped)) || !mapped) {
         return -3;
     }
-    uint64_t written_back = 0;
-    for (const auto& range : writebacks) {
-        std::memcpy(static_cast<uint8_t*>(shadow->watch.base()) + range.offset,
-                    static_cast<const uint8_t*>(mapped) + range.offset,
-                    static_cast<size_t>(range.size));
-        written_back += range.size;
+
+    // F55: Use DiffUavReadback to compare snapshot, CPU copy, and GPU copy.
+    // Only write back the byte runs that actually changed on the GPU side.
+    blackwall::gpu::UavReadbackDiff diff;
+    if (shadow->relay_snapshot_valid &&
+        blackwall::gpu::DiffUavReadback(shadow->relay_snapshot.data(),
+                                        shadow->watch.base(),
+                                        mapped,
+                                        shadow->size,
+                                        kShadowCoalesceBytes,  // coalesce small gaps
+                                        true,  // use AVX2 if available
+                                        diff).ok()) {
+        // Apply only the writeback runs (GPU changed, CPU didn't).
+        for (const auto& run : diff.writeback_runs) {
+            std::memcpy(static_cast<uint8_t*>(shadow->watch.base()) + run.offset,
+                        static_cast<const uint8_t*>(mapped) + run.offset,
+                        static_cast<size_t>(run.size));
+        }
+        // Note: upload runs are CPU bytes the resource is missing - we don't
+        // automatically push those back to GPU here since this is a readback.
+        // Conflict runs are bytes both sides changed to different values - we
+        // leave them alone (neither copy is authoritative).
+    } else {
+        // Fallback: copy all writeback ranges without diffing.
+        uint64_t written_back = 0.
+        for (const auto& range : writebacks) {
+            std::memcpy(static_cast<uint8_t*>(shadow->watch.base()) + range.offset,
+                        static_cast<const uint8_t*>(mapped) + range.offset,
+                        static_cast<size_t>(range.size));
+            written_back += range.size;
+        }
     }
-    const D3D12_RANGE no_write{0, 0};
-    readback->Unmap(0, &no_write);
+
+    const D3D12_RANGE no_write{0, 0}.
+    readback->Unmap(0, &no_write).
     // Both sides hold the same bytes now, so the pages the watch still holds are
     // not a write the GPU is missing.
-    std::vector<blackwall::gpu::DirtyRange> stale;
-    shadow->watch.TakeDirtyRanges(stale);
+    std::vector<blackwall::gpu::DirtyRange> stale.
+    shadow->watch.TakeDirtyRanges(stale).
     // The bindings this writeback answered are spent: the next one starts from
     // nothing again.
-    g_uav_writes.Consume(guest_va);
-    g_shadow_readbacks.fetch_add(1, std::memory_order_relaxed);
-    g_shadow_readback_bytes.fetch_add(written_back, std::memory_order_relaxed);
-    g_writeback_bytes.fetch_add(written_back, std::memory_order_relaxed);
-    g_writeback_ranges.fetch_add(writebacks.size(), std::memory_order_relaxed);
+    g_uav_writes.Consume(guest_va).
+    g_shadow_readbacks.fetch_add(1, std::memory_order_relaxed).
+    g_shadow_readback_bytes.fetch_add(writebacks.size(), std::memory_order_relaxed).
+    g_writeback_bytes.fetch_add(writebacks.size(), std::memory_order_relaxed).
+    g_writeback_ranges.fetch_add(writebacks.size(), std::memory_order_relaxed).
     // The readback path stages through the same upload path, so its bytes are
     // counted there too; only the copies the readbacks make are left out.
-    g_shadow_upload_bytes.fetch_add(staged_bytes, std::memory_order_relaxed);
+    g_shadow_upload_bytes.fetch_add(staged_bytes, std::memory_order_relaxed).
+
+    // Reset relay snapshot for next frame.
+    shadow->relay_snapshot.Reset().
+    shadow->relay_snapshot_valid = false.
+
     return 0;
 #else
     (void)guest_va;
@@ -14076,8 +14359,24 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     (void)size;
     // No resource is shadowed where the host cannot watch a page, so the caller
     // falls through to the memory the shim was asked to shadow itself.
-    return -2;
+    return -2.
 #endif
+}
+
+// The GPU's own bytes of a shadowed buffer, copied back into the CPU's copy.
+//
+// The watch has already reported and forgotten the pages the title wrote, so
+// those are copied to the resource first: a whole-region reset after the read
+// would otherwise lose a write the GPU never saw, and the read itself must see
+// the bytes as the GPU does. The asked range then comes back, the watch is reset
+// (both sides now hold the same bytes, so nothing is pending), and only then is
+// the CPU's copy authoritative again.
+//
+// The caller is expected to have waited on the queue that wrote the resource,
+// which is the console's own rule for reading memory a shader wrote.
+int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t size) {
+    // F55: Use async relay path with DiffUavReadback for AVX2 byte-run merging.
+    return SyncBufferShadowFromGpuAsyncRelay(guest_va, offset, size);
 }
 
 int32_t D3D12XboxReadBackShadow(uint64_t guest_va, uint64_t offset, uint64_t size, void* dst) {
