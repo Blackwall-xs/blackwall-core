@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.7%` (678 of 680 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `549` · **Tests:** `93/93` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (679 of 680 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `549` · **Tests:** `94/95` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -33,7 +33,7 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **PresentX / Display** | `Graphics` | `4 of 4` | `100%` | Single-plane PresentX -> DXGI FlipDiscard swapchain, multi-plane HUD composition with per-plane scaling drawn on the present list, and an HDR10 (PQ over Rec.2020) colour space on a 10-bit chain (#152) |
 | **DXR / XboxBvhBuilder** | `Graphics` | `3 of 3` | `100%` | 8 C + 16 MSVC-mangled exports; ID3D12Device5 BLAS/TLAS & GPU clamp_ib/copy_vb; a build carrying the title's own command list records onto it and submits nothing, so no frame waits on a private-queue fence (#152) |
 | **Networking (HTTP / XCurl)** | `Networking` | `2 of 2` | `100%` | 44 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, WinHTTP live transport, async callbacks, headers |
-| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `14 of 16` | `88%` | 106 exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139), the COM descriptor heap mirror with byte-offset buffer SRVs (#144), and 64KB_S/D/R_X/Z_X swizzles, 1D/3D/buffer computers and detile in the texture's own swizzle mode (#148) landed; the device, command-list, queue V4 and resource COM vtable parity of #145 (stream PSO, DispatchMesh, CreateStateObject, ExecuteBundle, enhanced Barrier, DXR and render-pass slots) landed; the real host heap and CreatePlacedResource heapOffset aliasing (#147) and per-PSO blob cache/SEH (#146) landed |
+| **d3d12_xs → PC D3D12 & xg_xs** | `Graphics` | `15 of 16` | `94%` | 106 exports; DXIL/DXBC parser, COM PSO -> TranslateXboxShaderToPc (#139), the COM descriptor heap mirror with byte-offset buffer SRVs (#144), and 64KB_S/D/R_X/Z_X swizzles, 1D/3D/buffer computers and detile in the texture's own swizzle mode (#148) landed; the device, command-list, queue V4 and resource COM vtable parity of #145 (stream PSO, DispatchMesh, CreateStateObject, ExecuteBundle, enhanced Barrier, DXR and render-pass slots) landed; the real host heap and CreatePlacedResource heapOffset aliasing (#147) and per-PSO blob cache/SEH (#146) landed |
 
 > **Out of scope (ADR 0003, not counted in coverage):** retail XVC/XVD key and licence acquisition, and live Xbox Live sign-in, matchmaking and WinRT activation factories. The runner decrypts content for keys the caller already holds and answers XSAPI offline; nothing here acquires a retail key or opens a live service session.
 
