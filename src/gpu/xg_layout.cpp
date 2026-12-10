@@ -3,6 +3,7 @@
 #include "blackwall/gpu/xg_layout.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <vector>
 
@@ -13,6 +14,13 @@ constexpr uint32_t kBlockBytes = 4096;
 constexpr uint32_t kMaxMips = 15;
 // A buffer has no block pattern of its own, so it is only ever aligned.
 constexpr uint64_t kBufferAlignmentBytes = 65536;
+
+// The pipe and bank configuration the `_X` families' block XOR reads. One pipe,
+// one block of interleave and one bank are the identity, which is the
+// arrangement this file modelled before the pipe bits were carried.
+std::atomic<uint32_t> g_sPipeCounts{1};
+std::atomic<uint32_t> g_sPipeInterleave{1};
+std::atomic<uint32_t> g_sBankCounts{1};
 
 // One address bit of a swizzle block. The console's block patterns are sets of
 // bit equations: address bit `i` of a block carries the coordinate bit this
@@ -220,6 +228,52 @@ uint32_t TailMipOffset(uint32_t slot, uint32_t max_mips) {
     return (m > 6) ? (16u << m) : (m << 8);
 }
 
+// The pipe and bank configuration in force, copied once per view so an address
+// is computed against one configuration even if another thread sets one.
+SwizzlePipeConfig CurrentPipeConfig() {
+    SwizzlePipeConfig config;
+    config.pipes = g_sPipeCounts.load(std::memory_order_relaxed);
+    config.pipe_interleave_blocks = g_sPipeInterleave.load(std::memory_order_relaxed);
+    config.banks = g_sBankCounts.load(std::memory_order_relaxed);
+    return config;
+}
+
+bool IsIdentityPipeConfig(const SwizzlePipeConfig& config) {
+    return config.pipes == 1 && config.pipe_interleave_blocks == 1 && config.banks == 1;
+}
+
+// The four families whose block address carries the pipe bits.
+bool IsPipeXorFamily(uint32_t swizzle_mode) {
+    return swizzle_mode == XG_SWIZZLE_MODE_64KB_Z_X || swizzle_mode == XG_SWIZZLE_MODE_64KB_S_X ||
+           swizzle_mode == XG_SWIZZLE_MODE_64KB_D_X || swizzle_mode == XG_SWIZZLE_MODE_64KB_R_X;
+}
+
+// The pipe and bank equation itself. `block_count` bounds the permutation to the
+// super-groups the subresource holds whole, so the tail keeps its own place.
+uint64_t PipeXorBlockIndex(uint64_t block_index, uint64_t block_count,
+                           const SwizzlePipeConfig& config) {
+    const uint64_t interleave = config.pipe_interleave_blocks;
+    const uint64_t pipes = config.pipes;
+    const uint64_t banks = config.banks;
+    if (pipes == 1 && banks == 1 && interleave == 1) return block_index;
+    const uint64_t super_group = pipes * banks * interleave;
+    if (block_count < super_group) return block_index;
+    // Everything from the first partial super-group on is left where it is.
+    if (block_index >= (block_count / super_group) * super_group) return block_index;
+    const uint64_t turn = block_index / interleave;   // the turn of blocks it is in
+    const uint64_t inside = block_index % interleave; // the block inside its turn
+    const uint64_t slot = turn % pipes;               // the pipe the turn went to
+    const uint64_t round = turn / pipes;              // the round of turns it is in
+    const uint64_t bank = round % banks;              // the bank that round belongs to
+    const uint64_t bank_round = round / banks;        // the rotation of banks
+    // The bank rotation XORs a round's bank index with the rotation's own low
+    // bits, and the pipe rotation XORs a turn's pipe slot with its round's.
+    const uint64_t placed_round =
+        bank_round * banks + (bank ^ (bank_round & (banks - 1)));
+    const uint64_t placed_turn = placed_round * pipes + (slot ^ (placed_round & (pipes - 1)));
+    return placed_turn * interleave + inside;
+}
+
 struct MipView {
     const XG_MIPLEVEL_LAYOUT* ml = nullptr;
     BlockPattern pattern;
@@ -227,6 +281,11 @@ struct MipView {
     uint32_t origin_x = 0, origin_y = 0;  // position inside the tail block
     uint32_t pitch_blocks = 0;
     uint64_t base = 0;
+    // The mode's family carries the pipe bits and the configuration in force
+    // permutes the blocks, so a block's address is not its own index.
+    bool pipe_xor = false;
+    uint64_t block_count = 0;  // blocks the subresource holds
+    SwizzlePipeConfig config;
 };
 
 bool ViewMip(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice, MipView* view) {
@@ -249,6 +308,10 @@ bool ViewMip(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice, Mip
     }
     if (!PatternFor(mode, plane.BytesPerElement, &view->pattern)) return false;
     view->ml = &ml;
+    view->config = CurrentPipeConfig();
+    view->block_count = ml.SizeBytes / view->pattern.bytes;
+    view->pipe_xor = IsPipeXorFamily(mode) && !IsIdentityPipeConfig(view->config) &&
+                     !ml.Reserved64 && view->block_count != 0;
     view->block_w = 1u << view->pattern.x_bits;
     view->block_h = 1u << view->pattern.y_bits;
     view->base = static_cast<uint64_t>(slice) * plane.Reserved10;
@@ -266,15 +329,23 @@ bool ViewMip(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice, Mip
     return true;
 }
 
-uint64_t XOffset(const MipView& v, uint32_t x) {
-    x += v.origin_x;
-    return static_cast<uint64_t>(x / v.block_w) * v.pattern.bytes +
-           AxisOffset(v.pattern, kAxisX, x % v.block_w);
+// The byte a block of the subresource starts at. Without the pipe bits a block
+// follows the one before it; with them the block's linear index is permuted over
+// the subresource's blocks, so the block is wherever the equation puts it.
+uint64_t BlockOffset(const MipView& v, uint64_t x_block, uint64_t y_block) {
+    const uint64_t index = y_block * v.pitch_blocks + x_block;
+    const uint64_t block =
+        v.pipe_xor ? PipeXorBlockIndex(index, v.block_count, v.config) : index;
+    return block * v.pattern.bytes;
 }
-uint64_t YOffset(const MipView& v, uint32_t y) {
-    y += v.origin_y;
-    return static_cast<uint64_t>(y / v.block_h) * v.pitch_blocks * v.pattern.bytes +
-           AxisOffset(v.pattern, kAxisY, y % v.block_h);
+
+// The byte a texel of the subresource starts at, in the layout's own memory.
+uint64_t ElementAddress(const MipView& v, uint32_t x, uint32_t y) {
+    const uint32_t xx = x + v.origin_x;
+    const uint32_t yy = y + v.origin_y;
+    return v.base + BlockOffset(v, xx / v.block_w, yy / v.block_h) +
+           AxisOffset(v.pattern, kAxisX, xx % v.block_w) +
+           AxisOffset(v.pattern, kAxisY, yy % v.block_h);
 }
 
 // The byte range one row of a subresource touches, in whole blocks. A row's
@@ -284,8 +355,18 @@ uint64_t YOffset(const MipView& v, uint32_t y) {
 // is exactly the blocks the row crosses: erring inward would lose a write, and
 // erring outward by a whole block would make a write to one block look like a
 // write to the next one.
+//
+// A subresource whose blocks the pipe configuration permutes has no such range:
+// its rows' blocks are scattered over the whole subresource, so the span is the
+// subresource itself and a caller cannot narrow it further. That is the precision
+// the pipe bits cost, and it errs outward rather than losing a write.
 bool RowByteSpan(const MipView& v, uint32_t y, uint64_t* begin, uint64_t* end) {
     if (!begin || !end || y >= v.ml->HeightElements || v.ml->WidthElements == 0) return false;
+    if (v.pipe_xor) {
+        *begin = v.base;
+        *end = v.base + std::max<uint64_t>(v.pattern.bytes, v.ml->SizeBytes);
+        return true;
+    }
     const uint32_t yy = y + v.origin_y;
     const uint64_t block_row =
         static_cast<uint64_t>(yy / v.block_h) * v.pitch_blocks * v.pattern.bytes;
@@ -513,8 +594,42 @@ bool TexelElementOffset(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t
                         uint32_t x, uint32_t y, uint64_t* offset) {
     MipView v;
     if (!offset || !ViewMip(layout, mip, slice, &v)) return false;
-    *offset = v.base + XOffset(v, x) + YOffset(v, y);
+    *offset = ElementAddress(v, x, y);
     return true;
+}
+
+bool IsValidSwizzlePipeConfig(const SwizzlePipeConfig& config) {
+    const bool pipes = config.pipes == 1 || config.pipes == 2 || config.pipes == 4 ||
+                       config.pipes == 8;
+    const bool banks = config.banks == 1 || config.banks == 2 || config.banks == 4;
+    const bool interleave = config.pipe_interleave_blocks >= 1 &&
+                            config.pipe_interleave_blocks <= 16 &&
+                            (config.pipe_interleave_blocks &
+                             (config.pipe_interleave_blocks - 1)) == 0;
+    return pipes && banks && interleave;
+}
+
+void SetSwizzlePipeConfig(const SwizzlePipeConfig& config) {
+    if (!IsValidSwizzlePipeConfig(config)) return;
+    g_sPipeCounts.store(config.pipes, std::memory_order_relaxed);
+    g_sPipeInterleave.store(config.pipe_interleave_blocks, std::memory_order_relaxed);
+    g_sBankCounts.store(config.banks, std::memory_order_relaxed);
+}
+
+SwizzlePipeConfig GetSwizzlePipeConfig() { return CurrentPipeConfig(); }
+
+bool IsPipeXorMode(uint32_t swizzle_mode) { return IsPipeXorFamily(swizzle_mode); }
+
+uint64_t PipeXorBlock(uint64_t block_index, uint64_t block_count,
+                      const SwizzlePipeConfig& config) {
+    if (!IsValidSwizzlePipeConfig(config)) return block_index;
+    return PipeXorBlockIndex(block_index, block_count, config);
+}
+
+bool LayoutCarriesPipeBits(const XG_RESOURCE_LAYOUT& layout) {
+    if (layout.Planes != 1 || layout.MipLevels == 0) return false;
+    if (!IsPipeXorFamily(layout.Plane[0].MipLayout[0].SwizzleMode)) return false;
+    return !IsIdentityPipeConfig(CurrentPipeConfig());
 }
 
 bool SubresourceRange(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice,
@@ -596,14 +711,11 @@ bool CopyRowsIntoSubresource(const XG_RESOURCE_LAYOUT& layout, void* resource_ba
     const uint32_t bpe = layout.Plane[0].BytesPerElement;
     auto* dst = static_cast<uint8_t*>(resource_base);
     const auto* src_bytes = static_cast<const uint8_t*>(src);
-    std::vector<uint64_t> xoff(w);
-    for (uint32_t x = 0; x < w; ++x) xoff[x] = XOffset(v, x);
     for (uint32_t i = 0; i < rows; ++i) {
-        const uint64_t row = v.base + YOffset(v, first_row + i);
-        const uint8_t* srow =
-            src_bytes + static_cast<uint64_t>(first_row + i) * src_row_pitch;
+        const uint32_t y = first_row + i;
+        const uint8_t* srow = src_bytes + static_cast<uint64_t>(y) * src_row_pitch;
         for (uint32_t x = 0; x < w; ++x) {
-            std::memcpy(dst + row + xoff[x], srow + static_cast<uint64_t>(x) * bpe, bpe);
+            std::memcpy(dst + ElementAddress(v, x, y), srow + static_cast<uint64_t>(x) * bpe, bpe);
         }
     }
     return true;
@@ -623,13 +735,11 @@ bool CopyRowsFromSubresource(const XG_RESOURCE_LAYOUT& layout, const void* resou
     const uint32_t bpe = layout.Plane[0].BytesPerElement;
     const auto* src_bytes = static_cast<const uint8_t*>(resource_base);
     auto* out = static_cast<uint8_t*>(dst);
-    std::vector<uint64_t> xoff(w);
-    for (uint32_t x = 0; x < w; ++x) xoff[x] = XOffset(v, x);
     for (uint32_t i = 0; i < rows; ++i) {
-        const uint64_t row = v.base + YOffset(v, first_row + i);
-        uint8_t* drow = out + static_cast<uint64_t>(first_row + i) * dst_row_pitch;
+        const uint32_t y = first_row + i;
+        uint8_t* drow = out + static_cast<uint64_t>(y) * dst_row_pitch;
         for (uint32_t x = 0; x < w; ++x) {
-            std::memcpy(drow + static_cast<uint64_t>(x) * bpe, src_bytes + row + xoff[x], bpe);
+            std::memcpy(drow + static_cast<uint64_t>(x) * bpe, src_bytes + ElementAddress(v, x, y), bpe);
         }
     }
     return true;

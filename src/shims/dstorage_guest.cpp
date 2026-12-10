@@ -4,10 +4,20 @@
 // A title imports a single function, XCRDAPI.dll!DStorageGetFactory, and
 // drives everything else through COM-style objects: the factory, queues,
 // files and status arrays. Requests are read from host files or from memory on
-// one worker thread per queue, in the order they were enqueued, and a request
-// that names a compression, a swizzled destination or physical memory is
-// decoded and placed by the same code the handle-based shim uses
-// (`blackwall/io/dstorage_codec.h`, `blackwall/gpu/xg_layout.h`).
+// one worker thread per queue, in the order they were enqueued on that queue,
+// and a request that names a
+// compression, a swizzled destination or physical memory is decoded and placed
+// by the same code the handle-based shim uses (`blackwall/io/dstorage_codec.h`,
+// `blackwall/gpu/xg_layout.h`).
+//
+// The process runs one request engine, as the console does: a queue's worker
+// holds the engine's turn while it runs one entry, and the turn moves by the
+// weighted round robin of `blackwall/io/dstorage_scheduler.h` over the queues
+// that have work, so `DSTORAGE_QUEUE_DESC::Priority` decides how much of the
+// engine a queue gets instead of the order the submissions happened to arrive
+// in. A BCPack decode goes through the content-addressed disk cache
+// `blackwall/io/dstorage_codec.h` names, which is off unless
+// `BLACKWALL_BCPACK_CACHE_DIR` points at a directory.
 //
 // Structure layouts follow the public GDK reference for dstorage_xs.h and
 // match what a title builds. A vtable slot has a name here only if a title's
@@ -29,6 +39,7 @@
 #include "blackwall/core/status.h"
 #include "blackwall/gpu/xg_layout.h"
 #include "blackwall/io/dstorage_codec.h"
+#include "blackwall/io/dstorage_scheduler.h"
 #include "blackwall/runtime/boot_trace.h"
 
 #if defined(_WIN32)
@@ -303,7 +314,14 @@ struct Queue : Object {
     std::vector<Entry> pending;    // enqueued, not yet submitted
     std::deque<Entry> submitted;
     std::thread worker;
-    bool stop = false;
+    std::atomic<bool> stopping{false};
+    // The scheduler slot this queue holds, and the turns its worker has been
+    // served: the weight its priority buys is spent one turn at a time.
+    int schedule_slot = -1;
+    uint64_t turns = 0;
+    // Entries submitted and not yet run, kept as one word so a caller reading the
+    // scheduler stats does not have to take this queue's lock.
+    std::atomic<uint32_t> queued_depth{0};
     int32_t first_failure = kOk;   // since the last status write; worker thread only
     // The queue's error record, written by the worker and drained by
     // RetrieveErrorRecord.  Both are under `mu`.
@@ -312,6 +330,108 @@ struct Queue : Object {
     uint64_t requests_completed = 0;
     uint64_t requests_failed = 0;
 };
+
+// ---- scheduling: one request engine, weighted round robin over the queues ----
+//
+// The console's DirectStorage engine is one engine, and a queue's priority is how
+// much of it that queue may have.  This shim models that with one process-wide
+// turn: a request runs only while its queue holds the turn, and the turn moves by
+// the weighted round robin in `blackwall/io/dstorage_scheduler.h`, over exactly
+// the queues that have work.  A queue that has submitted work is ready, whatever
+// its worker thread is doing at that instant, so the decision is a function of
+// what was submitted and not of which thread woke first.
+struct Arbiter {
+    std::mutex mu;
+    std::condition_variable cv;
+    blackwall::io::WeightedRoundRobin wheels;
+    std::vector<uint8_t> ready;  // one flag per slot
+    std::vector<Queue*> queues;  // one entry per slot, for the stats reader
+    int holder = -1;             // the slot holding the turn, -1 when free
+};
+
+Arbiter& TheArbiter() {
+    static Arbiter arbiter;
+    return arbiter;
+}
+
+int ArbiterAddQueue(Queue* queue) {
+    Arbiter& arbiter = TheArbiter();
+    std::lock_guard<std::mutex> lock(arbiter.mu);
+    const int slot = arbiter.wheels.Add(queue->priority);
+    if (slot < 0) return -1;
+    const size_t at = static_cast<size_t>(slot);
+    if (arbiter.ready.size() <= at) arbiter.ready.resize(at + 1, 0);
+    if (arbiter.queues.size() <= at) arbiter.queues.resize(at + 1, nullptr);
+    arbiter.ready[at] = 0;
+    arbiter.queues[at] = queue;
+    return slot;
+}
+
+void ArbiterRemoveQueue(int slot) {
+    if (slot < 0) return;
+    Arbiter& arbiter = TheArbiter();
+    std::lock_guard<std::mutex> lock(arbiter.mu);
+    const size_t at = static_cast<size_t>(slot);
+    if (at < arbiter.queues.size()) arbiter.queues[at] = nullptr;
+    if (at < arbiter.ready.size()) arbiter.ready[at] = 0;
+    if (arbiter.holder == slot) arbiter.holder = -1;
+    arbiter.wheels.Remove(slot);
+    arbiter.cv.notify_all();
+}
+
+// A queue that has just submitted work is ready to be served. Announcing it here,
+// rather than when its worker thread next runs, is what makes the order the
+// scheduler answers a function of the submissions alone.
+void ArbiterNoteWork(int slot) {
+    if (slot < 0) return;
+    Arbiter& arbiter = TheArbiter();
+    std::lock_guard<std::mutex> lock(arbiter.mu);
+    if (static_cast<size_t>(slot) >= arbiter.ready.size()) return;
+    arbiter.ready[static_cast<size_t>(slot)] = 1;
+    arbiter.cv.notify_all();
+}
+
+// Blocks until this queue holds the turn, answering false when the queue is being
+// destroyed instead. Exactly one grant is made per turn, so the weights are spent
+// on requests that actually run.
+bool ArbiterWaitTurn(Queue* queue) {
+    Arbiter& arbiter = TheArbiter();
+    const int slot = queue->schedule_slot;
+    if (slot < 0) return true;
+    std::unique_lock<std::mutex> lock(arbiter.mu);
+    arbiter.ready[static_cast<size_t>(slot)] = 1;
+    for (;;) {
+        if (queue->stopping.load()) return false;
+        if (arbiter.holder == slot) {
+            ++queue->turns;
+            return true;
+        }
+        if (arbiter.holder == -1) {
+            const int pick = arbiter.wheels.Next(arbiter.ready);
+            if (pick >= 0) {
+                arbiter.holder = pick;
+                arbiter.cv.notify_all();
+                if (pick == slot) {
+                    ++queue->turns;
+                    return true;
+                }
+            }
+        }
+        arbiter.cv.wait(lock);
+    }
+}
+
+void ArbiterDropTurn(Queue* queue, bool more_waiting) {
+    Arbiter& arbiter = TheArbiter();
+    const int slot = queue->schedule_slot;
+    if (slot < 0) return;
+    std::lock_guard<std::mutex> lock(arbiter.mu);
+    arbiter.holder = -1;
+    if (!more_waiting && static_cast<size_t>(slot) < arbiter.ready.size()) {
+        arbiter.ready[static_cast<size_t>(slot)] = 0;
+    }
+    arbiter.cv.notify_all();
+}
 
 uint32_t BcFormatOf(uint64_t options) {
     return static_cast<uint32_t>((options & kOptBcFormat) >> kBcFormatShift);
@@ -483,72 +603,92 @@ int32_t SignalFence(void* fence, uint64_t value) {
     return reinterpret_cast<SignalFn>(vtable[5])(fence, value);
 }
 
-void QueueRun(Queue* queue) {
-    std::unique_lock<std::mutex> lock(queue->mu);
-    for (;;) {
-        queue->wake.wait(lock, [queue] { return queue->stop || !queue->submitted.empty(); });
-        if (queue->stop) return;
-        const Entry entry = queue->submitted.front();
-        queue->submitted.pop_front();
-        lock.unlock();
+// Runs one entry of a queue that holds the engine's turn.
+void RunEntry(Queue* queue, const Entry& entry) {
+    int32_t hr = kOk;
+    bool counted = true;  // a request or a signal is what the counters count
+    if (entry.kind == EntryKind::kStatus) {
+        counted = false;
+        StatusEntry& slot = entry.status->entries[entry.index];
+        slot.hr.store(queue->first_failure);
+        slot.complete.store(true);
+        queue->first_failure = kOk;
+    } else if (entry.kind == EntryKind::kSignal) {
+        hr = SignalFence(entry.fence, entry.fence_value);
+    } else if (entry.cancelled) {
+        // A cancelled request retires in queue order without running and
+        // without counting as a failure.
+        hr = kOk;
+    } else {
+        hr = RunRequest(queue, entry);
+    }
 
-        int32_t hr = kOk;
-        bool counted = true;  // a request or a signal is what the counters count
-        if (entry.kind == EntryKind::kStatus) {
-            counted = false;
-            StatusEntry& slot = entry.status->entries[entry.index];
-            slot.hr.store(queue->first_failure);
-            slot.complete.store(true);
-            queue->first_failure = kOk;
-        } else if (entry.kind == EntryKind::kSignal) {
-            hr = SignalFence(entry.fence, entry.fence_value);
-        } else if (entry.cancelled) {
-            // A cancelled request retires in queue order without running and
-            // without counting as a failure.
-            hr = kOk;
+    if (counted) {
+        std::lock_guard<std::mutex> relock(queue->mu);
+        if (hr >= 0) {
+            queue->requests_completed++;
+            if (entry.kind == EntryKind::kRequest) {
+                queue->bytes_completed += entry.request.source_size;
+            }
         } else {
-            hr = RunRequest(queue, entry);
+            queue->requests_failed++;
+            if (entry.kind == EntryKind::kRequest && queue->record.failure_count == 0) {
+                queue->record.first_failure = hr;
+                queue->record.command_type = 1;  // a read followed by a decode
+                queue->record.reserved = 0;
+                std::memset(queue->record.failed_request_name, 0,
+                            sizeof(queue->record.failed_request_name));
+                if (entry.request.name) {
+                    std::strncpy(queue->record.failed_request_name, entry.request.name,
+                                 sizeof(queue->record.failed_request_name) - 1);
+                }
+            }
+            if (entry.kind == EntryKind::kRequest) {
+                queue->record.failure_count++;
+                if (queue->first_failure >= 0) queue->first_failure = hr;
+            }
         }
+    }
+    if (hr < 0) {
+        static std::atomic<int> reported{0};
+        if (reported.fetch_add(1) < 16) {
+            DS_LOG("%s failed: hr=0x%08X options=0x%llx offset=%llu size=%u",
+                   entry.kind == EntryKind::kSignal ? "EnqueueSignal" : "request",
+                   static_cast<unsigned>(hr),
+                   static_cast<unsigned long long>(entry.request.options),
+                   static_cast<unsigned long long>(entry.request.file_offset),
+                   entry.request.source_size);
+        }
+    }
+    ReleaseEntry(entry);
+}
 
-        if (counted) {
-            std::lock_guard<std::mutex> relock(queue->mu);
-            if (hr >= 0) {
-                queue->requests_completed++;
-                if (entry.kind == EntryKind::kRequest) {
-                    queue->bytes_completed += entry.request.source_size;
-                }
-            } else {
-                queue->requests_failed++;
-                if (entry.kind == EntryKind::kRequest && queue->record.failure_count == 0) {
-                    queue->record.first_failure = hr;
-                    queue->record.command_type = 1;  // a read followed by a decode
-                    queue->record.reserved = 0;
-                    std::memset(queue->record.failed_request_name, 0,
-                                sizeof(queue->record.failed_request_name));
-                    if (entry.request.name) {
-                        std::strncpy(queue->record.failed_request_name, entry.request.name,
-                                     sizeof(queue->record.failed_request_name) - 1);
-                    }
-                }
-                if (entry.kind == EntryKind::kRequest) {
-                    queue->record.failure_count++;
-                    if (queue->first_failure >= 0) queue->first_failure = hr;
-                }
-            }
+void QueueRun(Queue* queue) {
+    for (;;) {
+        Entry entry;
+        bool more_waiting = false;
+        {
+            std::unique_lock<std::mutex> lock(queue->mu);
+            queue->wake.wait(lock, [queue] {
+                return queue->stopping.load() || !queue->submitted.empty();
+            });
+            if (queue->stopping.load()) return;
+            entry = std::move(queue->submitted.front());
+            queue->submitted.pop_front();
+            more_waiting = !queue->submitted.empty();
+            queue->queued_depth.store(static_cast<uint32_t>(queue->submitted.size()));
         }
-        if (hr < 0) {
-            static std::atomic<int> reported{0};
-            if (reported.fetch_add(1) < 16) {
-                DS_LOG("%s failed: hr=0x%08X options=0x%llx offset=%llu size=%u",
-                       entry.kind == EntryKind::kSignal ? "EnqueueSignal" : "request",
-                       static_cast<unsigned>(hr),
-                       static_cast<unsigned long long>(entry.request.options),
-                       static_cast<unsigned long long>(entry.request.file_offset),
-                       entry.request.source_size);
-            }
+        // Only one request runs at a time process-wide, under the turn the
+        // scheduler grants by priority: a realtime queue's request does not wait
+        // behind a low queue's backlog.
+        const bool holds_turn = ArbiterWaitTurn(queue);
+        if (!holds_turn || queue->stopping.load()) {
+            ReleaseEntry(entry);
+            if (holds_turn) ArbiterDropTurn(queue, false);
+            return;
         }
-        ReleaseEntry(entry);
-        lock.lock();
+        RunEntry(queue, entry);
+        ArbiterDropTurn(queue, more_waiting);
     }
 }
 
@@ -557,7 +697,9 @@ void SubmitLocked(Queue* queue) {
     if (queue->pending.empty()) return;
     queue->submitted.insert(queue->submitted.end(), queue->pending.begin(), queue->pending.end());
     queue->pending.clear();
+    queue->queued_depth.store(static_cast<uint32_t>(queue->submitted.size()));
     if (!queue->worker.joinable()) queue->worker = std::thread(&QueueRun, queue);
+    ArbiterNoteWork(queue->schedule_slot);
     queue->wake.notify_one();
 }
 
@@ -572,10 +714,15 @@ void DestroyQueue(Object* self) {
     auto* queue = static_cast<Queue*>(self);
     {
         std::lock_guard<std::mutex> lock(queue->mu);
-        queue->stop = true;
+        queue->stopping.store(true);
     }
+    // The scheduler's slot goes first: a worker waiting for its turn is woken by
+    // the removal and leaves, rather than holding a turn for a queue that is
+    // going away.
+    ArbiterRemoveQueue(queue->schedule_slot);
     queue->wake.notify_all();
     if (queue->worker.joinable()) queue->worker.join();
+    queue->queued_depth.store(0);
     for (const Entry& entry : queue->pending) ReleaseEntry(entry);
     for (const Entry& entry : queue->submitted) ReleaseEntry(entry);
     delete queue;
@@ -739,6 +886,7 @@ int32_t WINAPI FactoryCreateQueue(Object* /*self*/, const QueueDesc* desc, const
     queue->source_type = desc->source_type;
     queue->capacity = desc->capacity;
     queue->priority = desc->priority;
+    queue->schedule_slot = ArbiterAddQueue(queue);
     if (desc->name) queue->name = desc->name;
     DS_TRACE(8, "CreateQueue source=%llu capacity=%u name=%s -> %p", static_cast<unsigned long long>(desc->source_type),
              desc->capacity, desc->name ? desc->name : "", static_cast<void*>(queue));
@@ -810,6 +958,41 @@ void* const kFactoryVtbl[] = {
 Object g_factory{kFactoryVtbl};
 
 }  // namespace
+
+// The scheduling of the factory's queues, one entry per live queue: the priority
+// each was made with, the weight that buys, the turns served and the entries
+// still waiting. Answers the number of queues, which may exceed `capacity`, so a
+// caller with no buffer learns how many there are.
+extern "C" __declspec(dllexport) int32_t WINAPI BlackwallDStorageGuestQueueStats(
+    blackwall::io::QueueScheduleStats* out, uint32_t capacity) {
+    if (!out && capacity != 0) return kPointer;
+    Arbiter& arbiter = TheArbiter();
+    std::lock_guard<std::mutex> lock(arbiter.mu);
+    uint32_t written = 0;
+    for (size_t slot = 0; slot < arbiter.queues.size(); ++slot) {
+        Queue* queue = arbiter.queues[slot];
+        if (!queue) continue;
+        if (written < capacity && out) {
+            blackwall::io::QueueScheduleStats& stats = out[written];
+            stats.priority = queue->priority;
+            stats.weight = arbiter.wheels.Weight(static_cast<int>(slot));
+            stats.turns = queue->turns;
+            stats.depth = queue->queued_depth.load();
+            stats.slot = static_cast<uint32_t>(slot);
+        }
+        ++written;
+    }
+    return static_cast<int32_t>(written);
+}
+
+// The decoded BCPack disk cache's counters, so a run can see that a decode was
+// answered from the disk instead of being run again.
+extern "C" __declspec(dllexport) int32_t WINAPI BlackwallDStorageGuestBcPackCacheStats(
+    blackwall::io::BcPackCacheStats* out) {
+    if (!out) return kPointer;
+    *out = blackwall::io::BcPackDecodeCache::Shared().Stats();
+    return kOk;
+}
 
 extern "C" __declspec(dllexport) int32_t WINAPI DStorageGetFactory(const void* riid, void** out) {
     if (!out) return kPointer;

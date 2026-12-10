@@ -117,6 +117,7 @@ add_library(blackwall_core STATIC
     src/io/bcpack.cpp
     src/io/bcpack_rans.cpp
     src/io/dstorage_codec.cpp
+    src/io/dstorage_scheduler.cpp
     src/io/streaming_pagefault.cpp
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp

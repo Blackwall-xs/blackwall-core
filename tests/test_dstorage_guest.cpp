@@ -6,6 +6,7 @@
 // zlib source, a GDeflate tile stream, a BCPack block source, a swizzled
 // destination, physical-memory views, and the queue's fence signals,
 // cancellation, query and error record.
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -18,8 +19,15 @@
 
 #include "blackwall/gpu/xg_layout.h"
 #include "blackwall/io/dstorage_codec.h"
+#include "blackwall/io/dstorage_scheduler.h"
 
 extern "C" __declspec(dllimport) int32_t WINAPI DStorageGetFactory(const void* riid, void** out);
+// The shim's own scheduling and BCPack cache counters, so this test drives the
+// policy rather than guessing at it from timings.
+extern "C" __declspec(dllimport) int32_t WINAPI BlackwallDStorageGuestQueueStats(
+    blackwall::io::QueueScheduleStats* out, uint32_t capacity);
+extern "C" __declspec(dllimport) int32_t WINAPI BlackwallDStorageGuestBcPackCacheStats(
+    blackwall::io::BcPackCacheStats* out);
 
 #define SX_CHECK(...)                                                           \
     do {                                                                        \
@@ -224,6 +232,138 @@ std::vector<uint8_t> BcPackContainer(const std::vector<uint8_t>& blocks, uint32_
     return out;
 }
 
+// ---- the decoded BCPack disk cache -------------------------------------------
+
+std::string Narrow(const std::wstring& text) {
+    char buffer[MAX_PATH * 4] = {};
+    const int written = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, buffer,
+                                            static_cast<int>(sizeof(buffer)), nullptr, nullptr);
+    return written > 0 ? std::string(buffer) : std::string();
+}
+
+std::vector<std::wstring> CacheEntries(const std::wstring& directory) {
+    std::vector<std::wstring> out;
+    WIN32_FIND_DATAW found{};
+    const std::wstring pattern = directory + L"\\*.bcpack";
+    HANDLE search = FindFirstFileW(pattern.c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return out;
+    do {
+        if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            out.push_back(directory + L"\\" + found.cFileName);
+        }
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
+    return out;
+}
+
+std::vector<uint8_t> ReadWhole(const std::wstring& path) {
+    std::vector<uint8_t> bytes;
+    const HANDLE handle =
+        CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return bytes;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(handle, &size)) {
+        bytes.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        if (!bytes.empty() &&
+            (!ReadFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) ||
+             read != bytes.size())) {
+            bytes.clear();
+        }
+    }
+    CloseHandle(handle);
+    return bytes;
+}
+
+bool WriteWhole(const std::wstring& path, const std::vector<uint8_t>& bytes) {
+    const HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = bytes.empty() ||
+                    (WriteFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &written,
+                               nullptr) &&
+                     written == bytes.size());
+    CloseHandle(handle);
+    return ok;
+}
+
+// The cache in its own directory: the three inputs name the entry, a corrupt
+// entry is refused and healed, and a directory that is not set turns it off.
+int TestBcPackDecodeCache(const std::wstring& directory) {
+    namespace bwd = blackwall::io;
+    bwd::BcPackDecodeCache& cache = bwd::BcPackDecodeCache::Shared();
+    std::vector<uint8_t> blocks(4096);
+    for (size_t i = 0; i < blocks.size(); ++i) blocks[i] = Pattern(i + 11);
+    const std::vector<uint8_t> container = BcPackContainer(blocks, 8);
+    SX_CHECK(!container.empty());
+
+    cache.SetDirectory(Narrow(directory));
+    cache.Clear();
+    cache.ResetStats();
+
+    std::vector<uint8_t> out;
+    SX_CHECK(cache.Decode(1, container.data(), container.size(), blocks.size(), out).ok());
+    SX_CHECK(out == blocks);
+    bwd::BcPackCacheStats stats = cache.Stats();
+    SX_CHECK(stats.misses == 1 && stats.stores == 1 && stats.hits == 0 && stats.bytes_written == blocks.size());
+    SX_CHECK(CacheEntries(directory).size() == 1);
+
+    // The same source, format and room are answered from the disk; a different
+    // room is a different decode and its own entry.
+    out.clear();
+    SX_CHECK(cache.Decode(1, container.data(), container.size(), blocks.size(), out).ok());
+    SX_CHECK(out == blocks);
+    stats = cache.Stats();
+    SX_CHECK(stats.hits == 1 && stats.stores == 1 && stats.misses == 1);
+    out.clear();
+    SX_CHECK(cache.Decode(1, container.data(), container.size(), blocks.size() + 64, out).ok());
+    SX_CHECK(out == blocks);
+    stats = cache.Stats();
+    SX_CHECK(stats.hits == 1 && stats.stores == 2 && stats.misses == 2);
+    SX_CHECK(CacheEntries(directory).size() == 2);
+
+    // An entry a hand or a torn write damaged is refused, deleted and rebuilt
+    // from the source: the blocks are still the source's answer, not the file's.
+    for (const std::wstring& entry : CacheEntries(directory)) {
+        std::vector<uint8_t> bytes = ReadWhole(entry);
+        SX_CHECK(bytes.size() > 80);
+        bytes[72] = static_cast<uint8_t>(bytes[72] ^ 0x5A);
+        SX_CHECK(WriteWhole(entry, bytes));
+    }
+    out.clear();
+    SX_CHECK(cache.Decode(1, container.data(), container.size(), blocks.size(), out).ok());
+    SX_CHECK(out == blocks);
+    out.clear();
+    SX_CHECK(cache.Decode(1, container.data(), container.size(), blocks.size() + 64, out).ok());
+    SX_CHECK(out == blocks);
+    stats = cache.Stats();
+    SX_CHECK(stats.corrupt_rejections == 2 && stats.stores == 4 && stats.misses == 4 && stats.hits == 1);
+    // ... and the healed entries are readable again.
+    out.clear();
+    SX_CHECK(cache.Decode(1, container.data(), container.size(), blocks.size(), out).ok());
+    SX_CHECK(out == blocks && cache.Stats().hits == 2);
+
+    // A source the decoder refuses is reported as a miss and stores nothing.
+    std::vector<uint8_t> odd(4000, 0);
+    out.clear();
+    SX_CHECK(!cache.Decode(1, container.data(), container.size(), odd.size(), out).ok());
+    SX_CHECK(cache.Stats().stores == 4);
+
+    // An empty directory turns the cache off: no counters move and no entry is
+    // written.
+    cache.SetDirectory(std::string());
+    const bwd::BcPackCacheStats before = cache.Stats();
+    out.clear();
+    SX_CHECK(cache.Decode(1, container.data(), container.size(), blocks.size(), out).ok());
+    SX_CHECK(out == blocks);
+    stats = cache.Stats();
+    SX_CHECK(stats.misses == before.misses && stats.stores == before.stores &&
+             stats.hits == before.hits);
+    return 0;
+}
+
 // A fence shaped the way a title's is: an object whose first word is its
 // vtable, with ID3D12Fence's Signal in slot 5.
 struct StubFence {
@@ -248,6 +388,19 @@ int main() {
     constexpr size_t kFileSize = 200000;
     wchar_t dir[MAX_PATH], path[MAX_PATH], packed_path[MAX_PATH];
     SX_CHECK(GetTempPathW(MAX_PATH, dir) != 0);
+    // The shim's BCPack cache is opted into before its first decode: one
+    // directory for the requests that go through the shim and one for the cache's
+    // own checks, so neither counts the other's entries.
+    const std::wstring shim_cache_dir = std::wstring(dir) + L"bwbcpack-shim-" +
+                                        std::to_wstring(GetCurrentProcessId());
+    const std::wstring cache_dir = std::wstring(dir) + L"bwbcpack-own-" +
+                                   std::to_wstring(GetCurrentProcessId());
+    SX_CHECK(CreateDirectoryW(shim_cache_dir.c_str(), nullptr) != 0);
+    SX_CHECK(CreateDirectoryW(cache_dir.c_str(), nullptr) != 0);
+    SX_CHECK(_wputenv_s(L"BLACKWALL_BCPACK_CACHE_DIR", shim_cache_dir.c_str()) == 0);
+    // The cache's own checks run last, after every shim request has been made: they
+    // name a directory of their own, and the shim's requests have to be counted
+    // against the directory the environment named before anything moves it.
     SX_CHECK(GetTempFileNameW(dir, L"sxd", 0, path) != 0);
     {
         std::vector<uint8_t> content(kFileSize);
@@ -490,6 +643,25 @@ int main() {
         VCall<void>(mem_queue, kSubmit);
         SX_CHECK(WaitComplete(status, 0));
         SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) < 0);
+
+        // The shim's decode went through the decoded BCPack disk cache: one entry
+        // was written for the request that decoded, and the same request again is
+        // answered from the disk without decoding.
+        {
+            std::vector<uint8_t> again(4096, 0);
+            Request rsame = rbc;
+            rsame.destination = again.data();
+            VCall<void>(mem_queue, kEnqueueRequest, &rsame);
+            VCall<void>(mem_queue, kEnqueueStatus, status, 0u);
+            VCall<void>(mem_queue, kSubmit);
+            SX_CHECK(WaitComplete(status, 0));
+            SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
+            SX_CHECK(again == blocks);
+            blackwall::io::BcPackCacheStats cache_stats{};
+            SX_CHECK(BlackwallDStorageGuestBcPackCacheStats(&cache_stats) == 0);
+            SX_CHECK(cache_stats.stores == 1 && cache_stats.hits == 1);
+            SX_CHECK(CacheEntries(shim_cache_dir).size() == 1);
+        }
     }
 
     // A swizzled destination is a texture's resource memory: the request's BC
@@ -651,6 +823,139 @@ int main() {
         SX_CHECK(drop[0] == 0x5A && keep[0] == Pattern(0));
     }
 
+    // The scheduler's policy on its own: a priority is a weight, and the
+    // weighted round robin serves the queues that have work in that proportion.
+    {
+        using blackwall::io::PriorityWeight;
+        using blackwall::io::WeightedRoundRobin;
+        SX_CHECK(PriorityWeight(-1) == 1);
+        SX_CHECK(PriorityWeight(0) == 2);
+        SX_CHECK(PriorityWeight(1) == 4);
+        SX_CHECK(PriorityWeight(2) == 8);
+        // A priority outside the SDK's range is held to the nearest end of it.
+        SX_CHECK(PriorityWeight(-5) == 1 && PriorityWeight(9) == 8);
+
+        WeightedRoundRobin rr;
+        const int normal = rr.Add(0), realtime = rr.Add(2), low = rr.Add(-1);
+        SX_CHECK(normal == 0 && realtime == 1 && low == 2);
+        SX_CHECK(rr.Weight(normal) == 2 && rr.Weight(realtime) == 8 && rr.Weight(low) == 1);
+        std::vector<uint8_t> ready(3, 1);
+        uint32_t served[3] = {0, 0, 0};
+        for (int i = 0; i < 22; ++i) {  // two whole rounds of the eleven weights
+            const int pick = rr.Next(ready);
+            SX_CHECK(pick >= 0 && pick < 3);
+            ++served[pick];
+        }
+        SX_CHECK(served[normal] == 4 && served[realtime] == 16 && served[low] == 2);
+        // A queue with nothing waiting is not served, and its credit restarts.
+        ready[realtime] = 0;
+        served[0] = served[1] = served[2] = 0;
+        for (int i = 0; i < 3; ++i) {
+            const int pick = rr.Next(ready);
+            SX_CHECK(pick >= 0 && pick != realtime);
+            ++served[pick];
+        }
+        SX_CHECK(served[normal] == 2 && served[low] == 1);
+        for (uint8_t& flag : ready) flag = 0;
+        SX_CHECK(rr.Next(ready) == -1);
+        ready[low] = 1;
+        rr.Remove(normal);
+        SX_CHECK(!rr.Has(normal) && rr.Weight(normal) == 0);
+        for (int i = 0; i < 3; ++i) SX_CHECK(rr.Next(ready) == low);
+        SX_CHECK(rr.SetPriority(low, 2) && rr.Weight(low) == 8 && rr.Priority(low) == 2);
+    }
+
+    // The shim runs on that scheduler: two queues carry the same backlog, and the
+    // realtime one is served eight times as often. The snapshot is taken while
+    // both queues still have work, so the check measures the weights rather than
+    // how fast the low queue drains once the realtime one is finished. The
+    // realtime backlog reads the whole test file per request, which keeps that
+    // window open long enough to be sampled on a fast machine: with sixteen-byte
+    // requests the whole phase can end inside one timer tick.
+    {
+        constexpr uint32_t kLiveBacklog = 2048;
+        QueueDesc low_desc = desc;
+        low_desc.priority = -1;
+        low_desc.capacity = 0x2000;
+        low_desc.name = "low priority queue";
+        void* low_queue = nullptr;
+        SX_CHECK(VCall<int32_t>(factory, kCreateQueue, &low_desc, &kAnyIid, &low_queue) == 0 &&
+                 low_queue != nullptr);
+        QueueDesc rt_desc = desc;
+        rt_desc.priority = 2;
+        rt_desc.capacity = 0x2000;
+        rt_desc.name = "realtime queue";
+        void* rt_queue = nullptr;
+        SX_CHECK(VCall<int32_t>(factory, kCreateQueue, &rt_desc, &kAnyIid, &rt_queue) == 0 &&
+                 rt_queue != nullptr);
+
+        std::vector<uint8_t> low_backlog(kLiveBacklog * 16, 0);
+        // Every realtime request reads the same region, and the engine runs one
+        // request at a time under its single turn, so one destination is enough.
+        std::vector<uint8_t> rt_block(kFileSize, 0);
+        for (uint32_t i = 0; i < kLiveBacklog; ++i) {
+            Request low = FileRead(file, static_cast<uint64_t>(i) * 16,
+                                   low_backlog.data() + i * 16, 16);
+            low.name = "low backlog";
+            VCall<void>(low_queue, kEnqueueRequest, &low);
+            Request rt = FileRead(file, 0, rt_block.data(), static_cast<uint32_t>(kFileSize));
+            rt.name = "realtime backlog";
+            VCall<void>(rt_queue, kEnqueueRequest, &rt);
+        }
+        VCall<void>(low_queue, kEnqueueStatus, status, 0u);
+        VCall<void>(rt_queue, kEnqueueStatus, status, 1u);
+        // The realtime queue is submitted first: the check must not credit it a
+        // head start that hides a queue that was starved.
+        VCall<void>(rt_queue, kSubmit);
+        VCall<void>(low_queue, kSubmit);
+
+        // Snapshot the turn counts while the realtime queue still has work of its
+        // own. Reading them only after it finishes would measure the low queue's
+        // drain rate instead. The sample is taken without sleeping between reads,
+        // so the window is entered as soon as it opens.
+        blackwall::io::QueueScheduleStats queues[8] = {};
+        const blackwall::io::QueueScheduleStats* low_stats = nullptr;
+        const blackwall::io::QueueScheduleStats* rt_stats = nullptr;
+        bool observed = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!observed && std::chrono::steady_clock::now() < deadline) {
+            const int32_t count = BlackwallDStorageGuestQueueStats(queues, 8);
+            low_stats = nullptr;
+            rt_stats = nullptr;
+            for (int32_t i = 0; i < count && i < 8; ++i) {
+                if (queues[i].priority == -1) low_stats = &queues[i];
+                if (queues[i].priority == 2) rt_stats = &queues[i];
+            }
+            observed = low_stats && rt_stats && rt_stats->turns >= 32 && rt_stats->depth > 0;
+            if (!observed) Sleep(0);
+        }
+        if (!observed) {
+            std::cerr << "[test_dstorage_guest] no live queue sample: rt turns="
+                      << (rt_stats ? rt_stats->turns : 0) << " depth="
+                      << (rt_stats ? rt_stats->depth : 0) << ", low turns="
+                      << (low_stats ? low_stats->turns : 0) << " depth="
+                      << (low_stats ? low_stats->depth : 0) << "\n";
+        }
+        SX_CHECK(observed && low_stats != nullptr && rt_stats != nullptr);
+        SX_CHECK(low_stats->weight == 1 && rt_stats->weight == 8);
+        // At thirty-two realtime turns the low queue has had about four; four to
+        // one leaves room for a slow thread but not for a queue that is served at
+        // the realtime queue's rate.
+        SX_CHECK(rt_stats->turns >= 4 * low_stats->turns);
+        SX_CHECK(low_stats->depth > 0);
+        SX_CHECK(WaitComplete(status, 1));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) == 0);
+        SX_CHECK(rt_block[0] == Pattern(0) &&
+                 rt_block[kFileSize - 1] == Pattern(kFileSize - 1));
+        SX_CHECK(WaitComplete(status, 0));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
+        for (uint32_t i = 0; i < kLiveBacklog; ++i) {
+            SX_CHECK(low_backlog[i * 16] == Pattern(i * 16));
+        }
+        SX_CHECK(VCall<uint32_t>(low_queue, kRelease) == 0);
+        SX_CHECK(VCall<uint32_t>(rt_queue, kRelease) == 0);
+    }
+
     // A request still queued keeps its file alive; a closed file fails its reads.
     VCall<void>(file, kFileClose);
     VCall<void>(queue, kEnqueueRequest, &rd);
@@ -666,9 +971,17 @@ int main() {
     VCall<uint32_t>(factory, kRelease);
     SX_CHECK(DeleteFileW(path));
     SX_CHECK(DeleteFileW(packed_path));
+    // Now that no shim request is left to make, the cache's own directory is
+    // named and its checks run.
+    SX_CHECK(TestBcPackDecodeCache(cache_dir) == 0);
+    for (const std::wstring& entry : CacheEntries(shim_cache_dir)) DeleteFileW(entry.c_str());
+    RemoveDirectoryW(shim_cache_dir.c_str());
+    for (const std::wstring& entry : CacheEntries(cache_dir)) DeleteFileW(entry.c_str());
+    RemoveDirectoryW(cache_dir.c_str());
 
     std::cout << "[PASS] test_dstorage_guest (factory, file, queues, status array, zlib, GDeflate, "
-                 "BCPack, swizzle, physical views, signals, cancel, query, error record)\n";
+                 "BCPack, decoded BCPack disk cache, priority scheduling, swizzle, physical views, "
+                 "signals, cancel, query, error record)\n";
     return 0;
 }
 
