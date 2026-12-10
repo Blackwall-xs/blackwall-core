@@ -473,6 +473,23 @@ uint32_t D16MergeHalf(uint32_t old_dword, uint32_t value, bool high);
 // store without the suffix takes the low half, which is the plain form.
 uint32_t D16StoreBits(uint32_t source, uint32_t bytes, bool high);
 
+// --- Stage F40: the remaining group-shared forms ---------------------------
+//
+// The rules these forms state over plain integers, which `tests/test_rdna2_lds_tail`
+// checks against hand-computed answers before it asks `dxil.dll` to accept the
+// modules the lowering emits.
+
+// `ds_wrap_rtn_b32`: the atomic count that wraps back into range.  The value in
+// the block comes down by `down` where it is not below it and up by `up` where
+// it is, so the answer is always inside [0, down + up) once the value is.
+uint32_t DsWrapRtnB32(uint32_t old_bits, uint32_t down, uint32_t up);
+
+// `ds_append`/`ds_consume`: the queue counter moves by the number of active
+// lanes, up for `ds_append` and down for `ds_consume`.  A counter that would
+// pass either end of the dword stops there instead of wrapping.
+uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append);
+
+
 struct SopFields {
     std::optional<Operand> dst;
     std::vector<Operand> src;
