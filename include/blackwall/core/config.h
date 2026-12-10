@@ -70,11 +70,6 @@ struct EmulatorConfig {
     // number = that many processors, a list (for example "0-7,16-23") = exactly
     // those. Only names which processors placement may use.
     std::string core_selection;
-    // F52 diagnostic overlay switch (--hud). Off by default: with the switch
-    // off nothing is formatted, drawn or dumped, and no surface is touched.
-    bool hud = false;
-    // The overlay's PPM dump (--hud-dump). Written only when asked for.
-    std::string hud_dump_path;
 };
 
 }  // namespace blackwall

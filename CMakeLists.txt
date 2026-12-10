@@ -8,6 +8,16 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Every target in this tree uses C++ exceptions: the standard library streams
+# and containers rely on them, and the loader and GPU paths catch them
+# explicitly. MSVC enables no exception model by default, so without /EHsc it
+# emits no unwind tables and warns C4530, which the CI /WX configure turns into
+# a hard error inside <chrono>. Set the model once for the whole tree rather
+# than per target so a new target cannot silently miss it.
+if(MSVC)
+    add_compile_options(/EHsc)
+endif()
+
 # ---------------------------------------------------------------------------
 # Warnings
 #

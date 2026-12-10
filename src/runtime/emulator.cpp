@@ -208,18 +208,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 std::filesystem::absolute(config_.raster_dump_path).string().c_str());
     }
 
-    // F52: the thread-placement switch, the BLACKWALL_CORES selection, the HUD
-    // switch and its dump path are published before the package boots, so the
-    // HLE affinity remap and the runner's own thread placement read one answer.
+    // F52: the thread-placement switch and the BLACKWALL_CORES selection are
+    // published before the package boots, so the HLE affinity remap and the
+    // runner's own thread placement read one answer.
     set_env("BLACKWALL_THREAD_PLACEMENT",
             config_.enable_thread_placement ? "on" : "off");
     if (!config_.core_selection.empty()) {
         set_env("BLACKWALL_CORES", config_.core_selection.c_str());
-    }
-    set_env("BLACKWALL_HUD", config_.hud ? "1" : "0");
-    if (!config_.hud_dump_path.empty()) {
-        set_env("BLACKWALL_HUD_DUMP",
-                std::filesystem::absolute(config_.hud_dump_path).string().c_str());
     }
 
     if (config_.in_process) {

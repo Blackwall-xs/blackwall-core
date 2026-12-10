@@ -16,8 +16,8 @@
 // from the host, and `ApplyThreadPlacement` asks the OS for the affinity.
 //
 // Nothing here claims a placed thread makes a title faster: the plan is written,
-// reported in the diagnostic HUD and applied, and the placement is what the
-// topology allows.
+// summarized as one line a log carries and applied, and the placement is what
+// the topology allows.
 
 #pragma once
 
@@ -201,7 +201,7 @@ struct PlacementPlan {
     uint32_t ccds_used = 0;
 
     bool complete() const noexcept { return requested == placed; }
-    // One line a log or the diagnostic HUD can carry, e.g.
+    // One line a log can carry, e.g.
     // "thread placement: 12 placed of 12 (10 P-core, 2 SMT sibling), 1 CCD".
     std::string Summary() const;
 };
@@ -261,8 +261,8 @@ AffinityRemap RemapConsoleAffinity(
 bool ApplyAffinityMask(uint32_t group, uint64_t mask, void* thread_handle = nullptr);
 
 // The process-wide placement state: the switch, the parsed BLACKWALL_CORES
-// selection, the host topology (queried once) and the counters a log or the HUD
-// reads. The HLE affinity remap and the runner's own thread placement both ask
+// selection, the host topology (queried once) and the counters a log reads. The
+// HLE affinity remap and the pipeline worker pool's own thread placement both ask
 // this one object, so the answer cannot differ between them.
 class ThreadPlacementService {
 public:
