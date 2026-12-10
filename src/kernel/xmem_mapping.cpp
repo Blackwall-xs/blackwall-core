@@ -2340,6 +2340,243 @@ XMemPageRegistry& SharedXMemPageRegistry() {
     return registry;
 }
 
+// ---------------------------------------------------------------------------
+// The 40-bit GPU virtual address to copy page directory (stage F38)
+// ---------------------------------------------------------------------------
+//
+// One directory holds the page indices whose high bits select it: the space's
+// 2^24 pages are split into 256 directories of 2^16, and each directory is a map
+// from the low 16 bits of the page index to the frame the page resolves to. A
+// directory is made when a page in it is first mapped, so a title that uses one
+// end of a 1 TiB space pays for one directory and not for 256.
+
+constexpr uint32_t kGpuVaDirectoryBits = 8;
+constexpr uint32_t kGpuVaDirectoryCount = 1u << kGpuVaDirectoryBits;
+constexpr uint32_t kGpuVaPageBitsPerDirectory =
+    static_cast<uint32_t>(kXMemGpuVaBits - kXMemGpuVaPageShift) - kGpuVaDirectoryBits;
+static_assert(kGpuVaPageBitsPerDirectory == 16,
+              "the directory split assumes 16 page-index bits per directory");
+static_assert(kGpuVaDirectoryCount * (1u << kGpuVaPageBitsPerDirectory) == kXMemGpuVaPageCount,
+              "the directories have to cover the whole space");
+
+const char* XMemGpuVaLookupName(XMemGpuVaLookup lookup) noexcept {
+    switch (lookup) {
+        case XMemGpuVaLookup::Mapped: return "mapped";
+        case XMemGpuVaLookup::Unmapped: return "unmapped";
+        case XMemGpuVaLookup::OutOfSpace: return "out-of-space";
+    }
+    return "unknown";
+}
+
+bool XMemGpuVaPageDirectory::PageIndexOf(uint64_t gpu_va, uint64_t& out_index) noexcept {
+    if (gpu_va >= kXMemGpuVaSpaceBytes) {
+        return false;
+    }
+    out_index = gpu_va >> kXMemGpuVaPageShift;
+    return true;
+}
+
+Status XMemGpuVaPageDirectory::Map(uint64_t gpu_va, uint64_t bytes,
+                                   XMemCopyPage first_copy_page) {
+    if (bytes == 0 || first_copy_page == kXMemInvalidCopyPage) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.refused += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "gpu va directory: a zero-length range or an invalid copy frame");
+    }
+    // A range that would run off the end of the space is refused whole: mapping
+    // the part that fits would answer some of the addresses a title meant and
+    // silently drop the rest.
+    const uint64_t first_page = gpu_va >> kXMemGpuVaPageShift;
+    const uint64_t last_byte = gpu_va + bytes - 1;
+    if (last_byte < gpu_va || last_byte >= kXMemGpuVaSpaceBytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.refused += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "gpu va directory: the range leaves the 40-bit space");
+    }
+    const uint64_t last_page = last_byte >> kXMemGpuVaPageShift;
+    const uint64_t page_count = last_page - first_page + 1;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (uint64_t page = 0; page < page_count; ++page) {
+        const uint64_t index = first_page + page;
+        const uint32_t directory_index = static_cast<uint32_t>(index >> kGpuVaPageBitsPerDirectory);
+        const uint32_t page_in_directory =
+            static_cast<uint32_t>(index & ((1ull << kGpuVaPageBitsPerDirectory) - 1));
+        // The frame of a page is the frame of the byte it starts at: a range
+        // that begins mid-page starts the copy at the frame the caller named, and
+        // every page after it takes the next frame.
+        const XMemCopyPage copy_page = first_copy_page + page;
+        auto [it, inserted] = directories_.try_emplace(directory_index);
+        auto& pages = it->second.pages;
+        auto existing = pages.find(page_in_directory);
+        if (existing != pages.end()) {
+            stats_.remaps += 1;
+            existing->second = copy_page;
+        } else {
+            pages.emplace(page_in_directory, copy_page);
+            stats_.pages += 1;
+            if (inserted) {
+                stats_.directories += 1;
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+Status XMemGpuVaPageDirectory::Unmap(uint64_t gpu_va, uint64_t bytes) {
+    if (bytes == 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.refused += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "gpu va directory: a zero-length range");
+    }
+    const uint64_t last_byte = gpu_va + bytes - 1;
+    if (last_byte < gpu_va || last_byte >= kXMemGpuVaSpaceBytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.refused += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "gpu va directory: the range leaves the 40-bit space");
+    }
+    // A page nothing was mapped for is not an error: a title unmaps the range it
+    // holds, and a page of it that was never mapped is simply not there.
+    const uint64_t first_page = gpu_va >> kXMemGpuVaPageShift;
+    const uint64_t last_page = last_byte >> kXMemGpuVaPageShift;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (uint64_t index = first_page; index <= last_page; ++index) {
+        const uint32_t directory_index = static_cast<uint32_t>(index >> kGpuVaPageBitsPerDirectory);
+        auto it = directories_.find(directory_index);
+        if (it == directories_.end()) {
+            continue;
+        }
+        const uint32_t page_in_directory =
+            static_cast<uint32_t>(index & ((1ull << kGpuVaPageBitsPerDirectory) - 1));
+        if (it->second.pages.erase(page_in_directory) != 0) {
+            stats_.pages -= 1;
+        }
+        if (it->second.pages.empty()) {
+            directories_.erase(it);
+            stats_.directories -= 1;
+        }
+    }
+    return Status::Ok();
+}
+
+XMemGpuVaLookup XMemGpuVaPageDirectory::Lookup(uint64_t gpu_va, XMemGpuVaPage& out) const {
+    out = XMemGpuVaPage{};
+    uint64_t index = 0;
+    if (!PageIndexOf(gpu_va, index)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.out_of_space += 1;
+        return XMemGpuVaLookup::OutOfSpace;
+    }
+    const uint32_t directory_index = static_cast<uint32_t>(index >> kGpuVaPageBitsPerDirectory);
+    const uint32_t page_in_directory =
+        static_cast<uint32_t>(index & ((1ull << kGpuVaPageBitsPerDirectory) - 1));
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = directories_.find(directory_index);
+    if (it == directories_.end()) {
+        stats_.unmapped += 1;
+        return XMemGpuVaLookup::Unmapped;
+    }
+    auto page = it->second.pages.find(page_in_directory);
+    if (page == it->second.pages.end()) {
+        stats_.unmapped += 1;
+        return XMemGpuVaLookup::Unmapped;
+    }
+    out.copy_page = page->second;
+    out.gpu_va = index << kXMemGpuVaPageShift;
+    stats_.mapped += 1;
+    return XMemGpuVaLookup::Mapped;
+}
+
+Status XMemGpuVaPageDirectory::Resolve(uint64_t gpu_va, uint64_t bytes,
+                                      std::vector<CopyRun>& out) const {
+    out.clear();
+    if (bytes == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "gpu va directory: a zero-length range");
+    }
+    const uint64_t last_byte = gpu_va + bytes - 1;
+    if (last_byte < gpu_va || last_byte >= kXMemGpuVaSpaceBytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.refused += 1;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "gpu va directory: the range leaves the 40-bit space");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    // One pass under one lock. `Lookup` takes the same lock, so the page table is
+    // read directly: an access that straddles two pages of one run comes back as
+    // one entry rather than one entry per page.
+    auto frame_of = [this](uint64_t page_index, XMemCopyPage& out_page) -> bool {
+        const uint32_t directory_index =
+            static_cast<uint32_t>(page_index >> kGpuVaPageBitsPerDirectory);
+        auto it = directories_.find(directory_index);
+        if (it == directories_.end()) {
+            return false;
+        }
+        const uint32_t page_in_directory =
+            static_cast<uint32_t>(page_index & ((1ull << kGpuVaPageBitsPerDirectory) - 1));
+        auto found = it->second.pages.find(page_in_directory);
+        if (found == it->second.pages.end()) {
+            return false;
+        }
+        out_page = found->second;
+        return true;
+    };
+    uint64_t cursor = gpu_va;
+    while (cursor <= last_byte) {
+        const uint64_t page_index = cursor >> kXMemGpuVaPageShift;
+        XMemCopyPage first_page = kXMemInvalidCopyPage;
+        if (!frame_of(page_index, first_page)) {
+            stats_.unmapped += 1;
+            out.clear();
+            return Status::Error(StatusCode::NotFound,
+                                 "gpu va directory: the range names a page nothing is mapped for");
+        }
+        const uint64_t page_base = page_index << kXMemGpuVaPageShift;
+        uint64_t run_end = std::min<uint64_t>(page_base + kXMemGpuVaPageBytes, last_byte + 1);
+        // The run continues for as long as the next page resolves to the next
+        // frame: a contiguous copy is one command and not one per page.
+        while (run_end <= last_byte) {
+            const uint64_t next_index = run_end >> kXMemGpuVaPageShift;
+            XMemCopyPage next_page = kXMemInvalidCopyPage;
+            if (!frame_of(next_index, next_page)) {
+                break;
+            }
+            const uint64_t expected = first_page + (next_index - page_index);
+            if (next_page != expected) {
+                break;
+            }
+            run_end = std::min<uint64_t>((next_index << kXMemGpuVaPageShift) + kXMemGpuVaPageBytes,
+                                         last_byte + 1);
+        }
+        stats_.mapped += 1;
+        CopyRun run;
+        run.gpu_va = cursor;
+        run.copy_offset = first_page * kXMemGpuVaPageBytes + (cursor - page_base);
+        run.bytes = run_end - cursor;
+        out.push_back(run);
+        cursor = run_end;
+    }
+    return Status::Ok();
+}
+
+void XMemGpuVaPageDirectory::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    directories_.clear();
+    stats_ = XMemGpuVaDirectoryStats{};
+}
+
+size_t XMemGpuVaPageDirectory::PageCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<size_t>(stats_.pages);
+}
+
+XMemGpuVaDirectoryStats XMemGpuVaPageDirectory::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
 XMemRuntime& SharedXMemRuntime() {
     // Initialized once, under the language's own guard, so two threads that reach
     // this at the same time get one runtime and a title's device creation cannot

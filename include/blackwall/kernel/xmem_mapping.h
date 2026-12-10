@@ -7,6 +7,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "blackwall/core/status.h"
@@ -872,6 +873,144 @@ Status PlanAliasPoolPacking(const XMemPageRegistry& registry,
 
 // The registry the two shims and the runner share. One instance per process.
 XMemPageRegistry& SharedXMemPageRegistry();
+
+// ---------------------------------------------------------------------------
+// The 40-bit GPU virtual address to copy page directory (stage F38)
+// ---------------------------------------------------------------------------
+//
+// The console's GPU virtual address space is 40 bits wide, and a command buffer
+// carries those addresses raw: an indirect argument, a dispatch's thread-group
+// count, a shader's UAV, a DMA copy's source and destination. None of those name
+// a resource - they name an address - so the runner cannot answer them from the
+// resource it made. It has to answer them from the CPU's copy of the memory that
+// address falls in, which means a lookup from the address to the page of that
+// copy.
+//
+// `ShadowBuffers` already does that lookup by scanning the shadows it holds, and
+// for one submission's handful of buffers that is the right shape. It stops
+// being the right shape when a title hands out thousands of addresses: a scan is
+// linear in the shadows a title holds and the list is walked once per access.
+// The directory below is the other shape: the address's page index selects a leaf
+// directly, so an access costs one hash probe rather than a scan.
+//
+// The directory is portable on purpose: it is a map plus arithmetic, so the Linux
+// `test_xmem_mapping_host` target compiles and passes it with no host API behind
+// it.
+
+// The width of the console's GPU virtual address, in bits.
+inline constexpr uint32_t kXMemGpuVaBits = 40;
+// The largest address the space holds, one past the last byte it names.
+inline constexpr uint64_t kXMemGpuVaSpaceBytes = 1ull << kXMemGpuVaBits;
+// The low bits of an address that select a byte inside its page. The console's
+// page is the same 64 KiB frame the physical store hands out, so the two agree on
+// what a page is.
+inline constexpr uint32_t kXMemGpuVaPageShift = 16;
+inline constexpr uint64_t kXMemGpuVaPageBytes = 1ull << kXMemGpuVaPageShift;
+// The number of page indices the space holds: 2^24 for 40-bit addresses over
+// 64 KiB pages.
+inline constexpr uint64_t kXMemGpuVaPageCount = kXMemGpuVaSpaceBytes >> kXMemGpuVaPageShift;
+
+// One page of the CPU's copy, as the directory holds it. A physical frame (the
+// kernel's `XMemPfn`) and the host address of a page of a shadow buffer are both
+// pages of a copy, and a caller that holds one or the other states which by what
+// it stores here. Zero is "nothing maps this page", so a frame number has to be
+// offset by one - which is what `kXMemInvalidPfn` already means: no frame is
+// frame 0.
+using XMemCopyPage = uint64_t;
+inline constexpr XMemCopyPage kXMemInvalidCopyPage = 0;
+
+// What one page of a GPU address resolves to.
+struct XMemGpuVaPage {
+    XMemCopyPage copy_page = kXMemInvalidCopyPage;
+    // The page's own base address, so a caller can tell two mappings of one page
+    // apart - the console's aliasing.
+    uint64_t gpu_va = 0;
+};
+
+// What a directory lookup answered.
+enum class XMemGpuVaLookup : uint32_t {
+    Mapped = 0,   // the page resolved to a frame of the copy
+    Unmapped,     // the page is inside the space and nothing was mapped for it
+    OutOfSpace,   // the address is not a 40-bit GPU virtual address
+};
+
+const char* XMemGpuVaLookupName(XMemGpuVaLookup lookup) noexcept;
+
+struct XMemGpuVaDirectoryStats {
+    // Pages mapped and the directories that hold them.
+    uint64_t pages = 0;
+    uint64_t directories = 0;
+    // Lookups answered, and how they were answered.
+    uint64_t mapped = 0;
+    uint64_t unmapped = 0;
+    uint64_t out_of_space = 0;
+    // Ranges refused because they straddled the end of the space, and maps
+    // refused because the page was already mapped.
+    uint64_t refused = 0;
+    uint64_t remaps = 0;
+};
+
+// Maps a 40-bit GPU virtual address range to the CPU copy's frames.
+//
+// The range is mapped page by page from `first_copy_pfn`, so two addresses that
+// name one frame are told apart by which page they fall in and not by the frame
+// they share. A map over a page that already answers replaces it and is counted
+// as a remap, which is what a title reusing a range expects. A range whose end
+// would leave the space, or one of no bytes, is refused and changes nothing.
+class XMemGpuVaPageDirectory {
+public:
+    XMemGpuVaPageDirectory() = default;
+    ~XMemGpuVaPageDirectory() = default;
+    XMemGpuVaPageDirectory(const XMemGpuVaPageDirectory&) = delete;
+    XMemGpuVaPageDirectory& operator=(const XMemGpuVaPageDirectory&) = delete;
+
+    // Maps `bytes` from `gpu_va`, page by page, to the frames that begin at
+    // `first_copy_page`. The pages are the caller's: the directory records them
+    // and never frees one.
+    Status Map(uint64_t gpu_va, uint64_t bytes, XMemCopyPage first_copy_page);
+
+    // Drops the pages of the range. A range that names a page the directory does
+    // not hold leaves that page alone and counts it as unmapped.
+    Status Unmap(uint64_t gpu_va, uint64_t bytes);
+
+    // Answers for one address: the page it falls in and its frame.
+    XMemGpuVaLookup Lookup(uint64_t gpu_va, XMemGpuVaPage& out) const;
+
+    // The byte range of the copy `bytes` from `gpu_va` names, as one run per
+    // contiguous frame run: an access that straddles two pages of one run comes
+    // back as a single entry. `out` is cleared first; a range with a page nothing
+    // answered for is refused and *out is left empty.
+    struct CopyRun {
+        uint64_t gpu_va = 0;
+        uint64_t copy_offset = 0;  // bytes from the start of the run's first frame
+        uint64_t bytes = 0;
+    };
+    Status Resolve(uint64_t gpu_va, uint64_t bytes, std::vector<CopyRun>& out) const;
+
+    void Clear();
+    size_t PageCount() const;
+    XMemGpuVaDirectoryStats GetStats() const;
+
+    // The page index of an address, and whether the address is inside the space.
+    static bool PageIndexOf(uint64_t gpu_va, uint64_t& out_index) noexcept;
+
+private:
+    // One directory's pages: the low 16 bits of a page index select the copy
+    // page, and the directory is made when the first page of it is mapped.
+    struct Directory {
+        std::map<uint32_t, XMemCopyPage> pages;
+    };
+
+    mutable std::mutex mutex_;
+    // One directory per 2^16 page indices: 256 directories hold the space's 2^24
+    // pages, and a directory is made when a page in it is first mapped, so a
+    // title that uses one end of the space pays for one directory.
+    std::unordered_map<uint32_t, Directory> directories_;
+    // `Lookup` and `Resolve` are const because they answer a question and change
+    // nothing a caller can see; the counters they bump are a record of what was
+    // asked, which is why they are mutable.
+    mutable XMemGpuVaDirectoryStats stats_;
+};
 
 // The runtime the shims announce their heaps and pages to. It is initialized
 // from `QueryXMemAdapterMemoryInfo()` on first use, so a caller on a host with
