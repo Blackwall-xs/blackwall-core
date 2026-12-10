@@ -675,6 +675,12 @@ blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
 blackwall_add_test(test_f47_async_copy_alias_pool tests/test_f47_async_copy_alias_pool.cpp)
 blackwall_enable_warnings(test_f47_async_copy_alias_pool)
 
+# F48: the multi-pool VRAM texture allocator (64 MiB non-RT/DS, 64 MiB RT/DS and
+# 4 KiB small-texture pools) and the 4-class DXGI VRAM budget. No device and no
+# host API behind any of it, so the same test runs wherever the library builds.
+blackwall_add_test(test_f48_vram_multi_pool_allocator tests/test_f48_vram_multi_pool_allocator.cpp)
+blackwall_enable_warnings(test_f48_vram_multi_pool_allocator)
+
 # N6 readiness gate: the synthetic pipeline test drives the gate on its own
 # clock, so boot-to-ready is measured without a title and without sleeping.
 blackwall_add_test(test_readiness_gate tests/test_readiness_gate.cpp)

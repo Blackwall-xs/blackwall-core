@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/kernel/xmem_mapping.h"
 
 namespace blackwall {
 class UnifiedMemoryManager;
@@ -1003,6 +1004,194 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, Entry> entries_;
     Stats stats_;
+};
+
+// ---------------------------------------------------------------------------
+// The multi-pool VRAM texture allocator (stage F48)
+// ---------------------------------------------------------------------------
+//
+// A texture is a placed resource inside a heap, and a heap per texture pays the
+// placement alignment on every texture: a 100 KiB texture rounds up to 128 KiB,
+// a 40 KiB texture to 64 KiB, and a streamed set of a thousand of them wastes
+// more VRAM than the textures hold. The console places a title's textures in a
+// small number of large heaps instead, and the allocator below is that shape on
+// the host: three pools of fixed blocks, and every texture suballocated inside a
+// block at the alignment its pool states.
+//
+//  - the non-render-target pool holds a texture with no RTV and no DSV: a
+//    sampled, a copy source, a UAV-only resource. Blocks are
+//    `kTexturePoolBlockBytes` (64 MiB) and placement is
+//    `kTexturePlacementAlignment` (64 KiB, the host's
+//    `D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`);
+//  - the render-target pool holds a texture with an RTV or a DSV. The consoles
+//    keep these apart from sampled textures because the memory's own flags
+//    differ, and so does the host: the two pools are separate blocks and a
+//    texture cannot alias across them;
+//  - the small-texture pool holds a texture whose footprint is at most
+//    `kSmallTextureMaxBytes` (128 KiB). Its placement is
+//    `kSmallTexturePlacementAlignment` (4 KiB, the host's
+//    `D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`), so a run of small textures
+//    packs sixteen to a 64 KiB run instead of one, which is the whole point of
+//    the third pool.
+//
+// The allocator is a decision layer: it hands out a block index and a byte range
+// inside it, and makes no host call. The caller creates the host heap a block
+// names and places the resource at the offset it answers.
+
+inline constexpr uint64_t kTexturePoolBlockBytes = 64ull * 1024ull * 1024ull;
+inline constexpr uint64_t kTexturePlacementAlignment = 64ull * 1024ull;
+inline constexpr uint64_t kSmallTexturePlacementAlignment = 4ull * 1024ull;
+inline constexpr uint64_t kSmallTextureMaxBytes = 128ull * 1024ull;
+
+enum class TexturePoolClass : uint32_t {
+    kNonRenderTarget = 0,    // sampled or UAV-only: 64 MiB blocks, 64 KiB placement
+    kRenderTargetDepth = 1,  // an RTV or a DSV: 64 MiB blocks, 64 KiB placement
+    kSmallTexture = 2,       // at most 128 KiB: 4 KiB placement
+    Count = 3,
+};
+
+const char* TexturePoolClassName(TexturePoolClass pool) noexcept;
+
+// The pool a texture belongs to. An RT/DS texture takes the render-target pool
+// whatever its size (a small resource cannot carry an RTV or a DSV on the host),
+// a texture of at most `small_max_texture_bytes` takes the small-texture pool,
+// and everything else takes the non-render-target pool.
+TexturePoolClass ClassifyTexturePool(uint64_t size,
+                                     bool render_target,
+                                     uint64_t small_max_texture_bytes = kSmallTextureMaxBytes) noexcept;
+
+// The 4-class budget class a pool's bytes are charged to, so a caller that holds
+// a `blackwall::VramBudgetTracker` (`xmem_mapping.h`) spends the right class: a
+// small texture is opportunistic cache, a sampled texture is placeable, and an
+// RT/DS texture is title demand. A required reservation is the caller's own, for
+// a resource the frame cannot draw without; the pools never make one.
+blackwall::VramBudgetClass TexturePoolBudgetClassOf(TexturePoolClass pool) noexcept;
+
+struct TexturePoolConfig {
+    uint64_t non_rt_block_bytes = kTexturePoolBlockBytes;
+    uint64_t rt_block_bytes = kTexturePoolBlockBytes;
+    uint64_t small_block_bytes = kTexturePoolBlockBytes;
+    uint64_t non_rt_alignment = kTexturePlacementAlignment;
+    uint64_t rt_alignment = kTexturePlacementAlignment;
+    uint64_t small_alignment = kSmallTexturePlacementAlignment;
+    uint64_t small_max_texture_bytes = kSmallTextureMaxBytes;
+    // The blocks one pool may open; zero is as many as the requests need. A
+    // bounded pool refuses a request it cannot place rather than growing.
+    uint32_t max_blocks_per_pool = 0;
+};
+
+// One texture the allocator has to place. `size` is the texture's whole
+// footprint (every subresource), not one row.
+struct TexturePoolRequest {
+    uint64_t id = 0;
+    uint64_t size = 0;
+    bool render_target = false;
+};
+
+enum class TexturePoolOutcome : uint32_t {
+    Placed = 0,
+    Invalid = 1,      // no bytes, or a texture larger than its pool's block
+    OutOfMemory = 2,  // the pool's block ceiling was reached
+};
+
+const char* TexturePoolOutcomeName(TexturePoolOutcome outcome) noexcept;
+
+// Where a texture sits. `block` is the pool's own block index, and `offset` is
+// the byte the texture starts at inside that block.
+struct TexturePoolAllocation {
+    uint64_t id = 0;
+    TexturePoolClass pool = TexturePoolClass::kNonRenderTarget;
+    uint32_t block = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;       // the bytes reserved (the request rounded to alignment)
+    uint64_t alignment = 0;
+    uint64_t block_bytes = 0;
+    uint64_t padding_bytes = 0;  // the alignment rounding the placement paid
+};
+
+// Three fixed-block pools of placed textures, suballocated with a first-fit hole
+// walk per block.
+//
+// The allocator never moves a texture: a free extent goes back to its block and
+// is coalesced with its neighbours, and the next placement of the same size finds
+// it. A block is opened only when no existing block holds a hole large enough, so
+// a pool of small textures stays in one block until it is genuinely full instead
+// of opening a block per texture.
+class TexturePoolAllocator {
+public:
+    explicit TexturePoolAllocator(TexturePoolConfig config = {});
+    TexturePoolAllocator(const TexturePoolAllocator&) = delete;
+    TexturePoolAllocator& operator=(const TexturePoolAllocator&) = delete;
+
+    // Places the texture. On `Placed` the allocation is filled; on a refusal it
+    // is zeroed and nothing is changed in the pool.
+    TexturePoolOutcome Allocate(const TexturePoolRequest& request, TexturePoolAllocation& out);
+
+    // Frees the placement with `id`. False when no live placement has that id.
+    bool Free(uint64_t id);
+
+    // Drops every placement and every block.
+    void Reset();
+
+    const TexturePoolConfig& Config() const noexcept { return config_; }
+    bool Contains(uint64_t id) const;
+    size_t AllocationCount() const;
+
+    struct PoolUsage {
+        uint32_t blocks = 0;
+        uint64_t block_bytes = 0;  // the bytes the blocks hold
+        uint64_t used_bytes = 0;   // the bytes the placements hold
+        uint64_t peak_used_bytes = 0;
+        // The bytes a hole walk loses to alignment between placements.
+        uint64_t padding_bytes = 0;
+    };
+    PoolUsage Usage(TexturePoolClass pool) const;
+    uint64_t UsedBytes() const;
+    uint64_t BlockBytes() const;
+
+    struct Stats {
+        uint64_t allocations = 0;
+        uint64_t frees = 0;
+        uint64_t refused_invalid = 0;
+        uint64_t refused_ceiling = 0;
+        uint64_t blocks_opened = 0;
+    };
+    Stats GetStats() const;
+
+private:
+    struct Extent {
+        uint64_t offset = 0;
+        uint64_t size = 0;
+    };
+    struct Block {
+        uint64_t bytes = 0;
+        // The free extents, ascending and coalesced, that no placement holds.
+        std::vector<Extent> free;
+    };
+    struct Pool {
+        std::vector<Block> blocks;
+        uint64_t used_bytes = 0;
+        uint64_t peak_used_bytes = 0;
+        uint64_t padding_bytes = 0;
+    };
+    struct Live {
+        uint64_t id = 0;
+        TexturePoolClass pool = TexturePoolClass::kNonRenderTarget;
+        uint32_t block = 0;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+    };
+
+    static size_t PoolIndex(TexturePoolClass pool) noexcept;
+    uint64_t AlignmentOf(TexturePoolClass pool) const noexcept;
+    uint64_t BlockBytesOf(TexturePoolClass pool) const noexcept;
+    bool PlaceInBlock(Block& block, uint64_t reserved, uint64_t alignment, uint64_t& out_offset);
+    void ReturnExtent(Block& block, uint64_t offset, uint64_t size);
+
+    TexturePoolConfig config_{};
+    Pool pools_[static_cast<size_t>(TexturePoolClass::Count)];
+    std::vector<Live> live_;
+    Stats stats_{};
 };
 
 // ---------------------------------------------------------------------------
