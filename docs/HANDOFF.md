@@ -5,7 +5,7 @@ Updated: 2026-12-07
 > **Snapshot, not live state.** The commit, PR numbers and percentages below
 > are what the tree looked like at this update. Check `origin/main`, its CI run
 > and [`../README.md`](../README.md) for the current state before relying on
-> any of them. CTest baseline: **91/92** on branch `n/f41-rdna2-final-468-opcodes` merged with `origin/main` (the one failure is the host iGPU's
+> any of them. CTest baseline: **92/93** on stage F40 over `origin/main` at `776d652` (the one failure is the host iGPU's
 > `test_d3d12_spill_arena`, which fails on `origin/main` too; 91/91 on `origin/main`'s branch `n/f37-xvd-hashtree-and-mutable-blocks`,
 > 90/90 on the merge of `origin/main` `7e5c4dc`, and 89/89 on the merge of `origin/main`
 > `67c1082` plus the N12 `test_boot_trace` (Release MSVC 14.44 + Ninja,
