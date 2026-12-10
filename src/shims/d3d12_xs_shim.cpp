@@ -43,6 +43,7 @@
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/vulkan_backend.h"
+#include "blackwall/gpu/vulkan_present.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
 
@@ -725,6 +726,12 @@ uint32_t ShimPsoResidentCeiling();
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
     std::unique_ptr<blackwall::VulkanBackend> vk_backend;
+    // Stage F53: the live present path on the Vulkan backend. The presenter
+    // holds objects of `vk_backend`, so it is declared after it and is
+    // destroyed before it.
+    std::unique_ptr<blackwall::gpu::present::BringUpPresenter> vulkan_presenter;
+    uint32_t vulkan_present_width = 0;
+    uint32_t vulkan_present_height = 0;
     // Stage CORE-E3: this device's removal state and breadcrumb ring.
     TdrTracker tdr;
     bool use_vulkan = false;
@@ -13083,6 +13090,72 @@ int32_t D3D12XboxExecuteVulkanBufferCopy(uint64_t device_handle, uint32_t byte_s
     }
     auto st = dev.vk_backend->VerifyBufferRoundTrip(byte_size);
     return st.ok() ? 0 : static_cast<int32_t>(st.code);
+}
+
+// Stage F53: one D3D12.X frame presented on the Vulkan backend, which is the
+// present path a synthetic bring-up title takes with --vulkan. The frame's
+// console calls are recorded by the presenter, translated by the bridge and
+// recorded onto the swap chain image the present acquired, so what this proves
+// is the whole path and not a buffer round trip beside it.
+int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
+                                    void* window,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint64_t* out_pixel_hash,
+                                    uint32_t* out_translated_commands) {
+    if (out_pixel_hash) *out_pixel_hash = 0;
+    if (out_translated_commands) *out_translated_commands = 0;
+    if (width == 0 || height == 0) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_devices.find(device_handle);
+    if (it == g_devices.end()) {
+        return -2;
+    }
+    auto& dev = *it->second;
+    if (!dev.use_vulkan || !dev.vk_backend) {
+        // A device on the D3D12 backend has no Vulkan present. The call says
+        // which device it was given instead of reporting a frame that went
+        // nowhere.
+        return -3;
+    }
+#if !defined(_WIN32)
+    // The swap chain needs the platform's surface extension, which this build
+    // does not carry, so the answer is the same "no present target" a D3D12
+    // device gives.
+    (void)window;
+    return -3;
+#else
+    if (!dev.vk_backend->SupportsPresentation()) {
+        return -3;
+    }
+    if (!dev.vulkan_presenter || dev.vulkan_present_width != width ||
+        dev.vulkan_present_height != height) {
+        auto presenter = std::make_unique<blackwall::gpu::present::BringUpPresenter>();
+        blackwall::gpu::present::BringUpFrameDesc desc;
+        desc.width = width;
+        desc.height = height;
+        auto st = presenter->Initialize(*dev.vk_backend, desc, window);
+        if (!st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
+        dev.vulkan_presenter = std::move(presenter);
+        dev.vulkan_present_width = width;
+        dev.vulkan_present_height = height;
+    }
+    auto st = dev.vulkan_presenter->Present(*dev.vk_backend, out_pixel_hash,
+                                            out_translated_commands);
+    if (!st.ok()) {
+        return static_cast<int32_t>(st.code);
+    }
+    // The frame statistics a title reads see this present, exactly as they see
+    // the one `PresentX` records.
+    dev.last_presented_token = dev.next_frame_token++;
+    dev.last_present_time = std::chrono::steady_clock::now();
+    dev.presented_frame_count++;
+    return 0;
+#endif
 }
 
 int32_t D3D12XboxSetFrameIntervalX(uint64_t device_handle, uint32_t interval, uint32_t flags) {

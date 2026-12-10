@@ -518,6 +518,11 @@ public:
     // a render target).
     void CmdCopyImageToBuffer(CommandList& list, const Image& image, const Buffer& destination,
                               gpu::vk::ResourceState state);
+    // Copies one of the swap chain's images into a buffer. The image has to be
+    // in the copy source layout, which the caller transitions it to (and back
+    // out of) itself.
+    void CmdCopySwapchainImageToBuffer(CommandList& list, const Swapchain& chain, uint32_t index,
+                                       const Buffer& destination, gpu::vk::ResourceState state);
 
     // --- The translated frame --------------------------------------------------
     //
@@ -533,6 +538,14 @@ public:
         // The console's set-0 table and the layout it was allocated from.
         const DescriptorSet* set = nullptr;
         const DescriptorSetLayout* layout = nullptr;
+        // The index buffer an indexed draw reads. A capture names the
+        // resource but the bind is not one of the recorded call kinds, so a
+        // caller that records a whole frame from nothing (the present path)
+        // hands it here and the recorder binds it before the first indexed
+        // draw. Null when the caller bound it itself.
+        const Buffer* index_buffer = nullptr;
+        uint32_t index_offset = 0;
+        bool index_32bit = true;
     };
 
     // Records the command list a translated frame becomes. The list has to
@@ -548,6 +561,37 @@ public:
     void CmdBarrierBuffer(CommandList& list, const Buffer& buffer, uint32_t src_stage,
                           uint32_t src_access, uint32_t dst_stage, uint32_t dst_access);
 
+    // --- The live present path ------------------------------------------------
+    //
+    // A translated D3D12.X frame presented on the swap chain, which is the whole
+    // of a console present on Vulkan: take the next image, record the frame's
+    // commands inside a dynamic rendering pass over it, submit, and flip it.
+    // The frame is refused before an image is taken when its translation is
+    // incomplete, so a refused present does not consume a swap chain image.
+
+    struct PresentFrameDesc {
+        // The VkFormat of the swap chain's images; the pipeline's own
+        // color_format has to agree with it.
+        uint32_t color_format = gpu::vk::kFormatR8G8B8A8Unorm;
+        bool clear = true;
+        float clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        // Whether the whole image is set as the viewport and the scissor. A
+        // console frame states neither for its first draw, so the present gives
+        // it the render area; a caller that recorded its own states clears it.
+        bool set_viewport = true;
+        // A host visible buffer the presented image is copied into before the
+        // flip, or null. This is how the texels a frame actually left in the
+        // swap chain can be checked: the copy is recorded in the same submission
+        // as the frame, against the image the present is about to show.
+        const Buffer* readback = nullptr;
+    };
+
+    // Records and presents one translated frame. `out_image_index` is the swap
+    // chain image it landed in (optional).
+    Status PresentTranslatedFrame(const gpu::bridge::Translation& translation,
+                                  const FrameObjects& objects, Swapchain& chain,
+                                  const PresentFrameDesc& desc, uint32_t* out_image_index);
+
     // Whether the swap chain presentation is available (the surface
     // extensions of the host).
     bool SupportsPresentation() const noexcept { return presentation_supported_; }
@@ -558,5 +602,21 @@ private:
     VulkanAdapterInfo adapter_info_{};
     bool presentation_supported_ = false;
 };
+
+namespace gpu {
+
+// The name of the variable the shim reads to choose its GPU backend when it
+// creates a device ("vulkan" or "vkd3d" selects the Vulkan backend, anything
+// else D3D12).
+constexpr const char* kGpuBackendEnvVar = "BLACKWALL_GPU_BACKEND";
+
+// Writes that switch into this process's environment. The runner calls it from
+// `boot --vulkan` before the package is opened, because the title's device is
+// created inside a shim that cannot see the runner's options; nothing else
+// writes the variable, so the value published and the value read are one pair a
+// test can check.
+void PublishGpuBackendSwitch(const char* backend);
+
+}  // namespace gpu
 
 }  // namespace blackwall

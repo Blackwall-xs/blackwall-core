@@ -33,7 +33,7 @@
     <rect x="173" y="82" width="59" height="20" fill="#555555"/>
     <rect x="232" y="82" width="33" height="20" fill="#007ec6"/>
     <text class="badge-txt" x="202.5" y="96" text-anchor="middle">exports</text>
-    <text class="badge-txt" x="248.5" y="96" text-anchor="middle">548</text>
+    <text class="badge-txt" x="248.5" y="96" text-anchor="middle">549</text>
   </g>
   <clipPath id="bclip2"><rect x="271" y="82" width="143" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip2)">

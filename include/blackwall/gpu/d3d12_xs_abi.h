@@ -295,6 +295,21 @@ BLACKWALL_D3D12_API int32_t D3D12XboxQueryBackendInfo(
 BLACKWALL_D3D12_API int32_t D3D12XboxExecuteVulkanBufferCopy(
     uint64_t device_handle,
     uint32_t byte_size);
+// The live present path on the Vulkan backend (stage F53). The window handed
+// here is the present target; the first call creates the swap chain and the
+// bring-up pipeline on it, and every call records one D3D12.X frame on the
+// acquired image and presents it on the host's Vulkan device. `out_pixel_hash`
+// is the FNV-1a of the texels the frame left in the presented image, so a caller
+// can tell a drawn frame from a cleared one, and `out_translated_commands` says
+// how many Vulkan commands the frame's D3D12.X command list became. A device
+// created on the D3D12 backend has no such path and answers -3.
+BLACKWALL_D3D12_API int32_t D3D12XboxPresentVulkanFrame(
+    uint64_t device_handle,
+    void* window,
+    uint32_t width,
+    uint32_t height,
+    uint64_t* out_pixel_hash,
+    uint32_t* out_translated_commands);
 BLACKWALL_D3D12_API int32_t D3D12XboxSetFrameIntervalX(
     uint64_t device_handle,
     uint32_t interval,

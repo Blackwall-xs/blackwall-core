@@ -93,6 +93,7 @@ add_library(blackwall_core STATIC
     src/gpu/vulkan_backend.cpp
     src/gpu/vulkan_translate.cpp
     src/gpu/vulkan_bridge.cpp
+    src/gpu/vulkan_present.cpp
     src/gpu/frame_capture.cpp
     src/gpu/frame_replay.cpp
     src/gpu/rt_bvh.cpp
@@ -397,6 +398,7 @@ add_executable(blackwall_frame_capture src/bench/frame_replay_main.cpp)
 target_link_libraries(blackwall_frame_capture PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_frame_capture)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
+blackwall_enable_warnings_for_source(src/gpu/vulkan_present.cpp)
 blackwall_enable_warnings_for_source(src/gpu/frame_capture.cpp)
 blackwall_enable_warnings_for_source(src/gpu/frame_replay.cpp)
 
@@ -654,6 +656,10 @@ if(WIN32)
     # calls through one generated tracing thunk to prove it reaches the import
     # it was built for and records the call.
     blackwall_add_test(test_boot_trace tests/test_boot_trace.cpp)
+    # F53: the shim-open half of the trace is checked against the DirectStorage
+    # shim's own open, not against the recorder, so the test calls the real
+    # `DStorageOpenFile` / `DStorageOpenXvdFile` of the built DLL.
+    target_link_libraries(test_boot_trace PRIVATE dstorage)
     blackwall_enable_warnings(test_boot_trace)
 endif()
 

@@ -22,6 +22,7 @@
 #include "blackwall/loader/xvd_container.h"
 #include "blackwall/io/dstorage_codec.h"
 #include "blackwall/io/streaming_pagefault.h"
+#include "blackwall/runtime/boot_trace.h"
 
 namespace {
 
@@ -360,9 +361,18 @@ int32_t DStorageOpenFile(uint64_t factory, const char* path, uint64_t* out_file)
     }
 
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) return kE_DSTORAGE_FILE_NOT_FOUND;
+    if (!ifs) {
+        // The shim opened this one itself, so the runner's own file hooks never
+        // saw it: the trace records it here or not at all.
+        blackwall::RecordBootShimFileOpened("dstorage", path, false, kE_DSTORAGE_FILE_NOT_FOUND);
+        return kE_DSTORAGE_FILE_NOT_FOUND;
+    }
     const auto end_pos = ifs.tellg();
-    if (end_pos < 0) return kE_FAIL;
+    if (end_pos < 0) {
+        blackwall::RecordBootShimFileOpened("dstorage", path, false, kE_FAIL);
+        return kE_FAIL;
+    }
+    blackwall::RecordBootShimFileOpened("dstorage", path, true, 0);
 
     auto obj = std::make_shared<FileObject>();
     obj->is_xvd = false;
@@ -392,6 +402,11 @@ int32_t DStorageOpenXvdFile(uint64_t factory, const char* xvd_path, uint64_t* ou
     obj->path = xvd_path;
     obj->factory = factory;
     auto st = obj->xvd.OpenFile(xvd_path);
+    // The XVD open is the first thing a title's streaming layer does and it is
+    // invisible to the loader: an XVD that is missing or whose header is refused
+    // stalls bring-up with nothing on the trace unless it is recorded here.
+    blackwall::RecordBootShimFileOpened("dstorage-xvd", xvd_path, st.ok(),
+                                        st.ok() ? 0u : kE_FAIL);
     if (!st.ok()) return kE_FAIL;
     if (obj->xvd.Header().is_encrypted) return kE_NOTIMPL;
     obj->size = obj->xvd.Header().user_data_length;
