@@ -66,6 +66,7 @@ struct ReadingEntry {
     uint64_t timestamp_us = 0;
     GAMEINPUT_GAMEPAD_STATE gamepad{};
     std::vector<GAMEINPUT_KEY_STATE> keys;
+    GAMEINPUT_MOUSE_STATE mouse{};
 };
 
 struct GameInputObject {
@@ -87,6 +88,13 @@ struct GameInputObject {
     GAMEINPUT_GAMEPAD_STATE injected_gamepad{};
     GAMEINPUT_GAMEPAD_STATE last_gamepad{};
     uint64_t gamepad_sequence = 1;
+
+    // The keyboard and mouse readings advance their sequence only when the key
+    // set or the mouse state changes, the same way the gamepad reading does.
+    std::vector<GAMEINPUT_KEY_STATE> last_keys;
+    GAMEINPUT_MOUSE_STATE last_mouse{};
+    uint64_t keyboard_sequence = 1;
+    uint64_t mouse_sequence = 1;
 
     uint64_t NowUs() const {
         const auto elapsed = std::chrono::steady_clock::now() - start_time;
@@ -161,9 +169,11 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentTimestamp(void* self, uintptr_t, uintptr_
 // test title's device callback, not from this repository's flat API:
 //  - device: slot 3 returns a pointer to the device information, slot 4 the
 //    status bits, slot 5 fills a 20-byte battery state; 18 methods in all.
-//  - reading: slots 3..24 follow the public GameInput.h order (slot 22 copies
-//    the 28-byte gamepad state and returns true); slots 25..28 exist on the
-//    console only and are not identified.
+//  - reading: slots 3..24 follow the public GameInput.h order: slot 14 counts
+//    the keys a keyboard reading carries, slot 15 copies them, slot 16 copies
+//    the 40-byte mouse state, and slot 22 copies the 28-byte gamepad state and
+//    returns true. Slots 25..28 exist on the console only and are not
+//    identified.
 //  - the title reads three things from the device information: the 32-byte
 //    device id at +0x20, the supported input kinds at +0x68 (it tests the
 //    gamepad bit, 0x40000) and at +0x130 a pointer to a string whose
@@ -218,14 +228,20 @@ struct GiReadingProxy {
     const GiComFn* lpVtbl = nullptr;
     std::atomic<uint32_t> ref_count{1};
     uint32_t input_kind = 0;
+    uint64_t device_id = 0;
     uint64_t sequence = 0;
     uint64_t timestamp = 0;
     GAMEINPUT_GAMEPAD_STATE gamepad{};
+    std::vector<GAMEINPUT_KEY_STATE> keys;
+    GAMEINPUT_MOUSE_STATE mouse{};
 };
 
 static_assert(sizeof(GAMEINPUT_GAMEPAD_STATE) == 0x1c, "the console copies 28 bytes of gamepad state");
+static_assert(sizeof(GAMEINPUT_MOUSE_STATE) == 40, "the console copies 40 bytes of mouse state");
 
 GiDeviceProxy& VirtualGamepad();
+GiDeviceProxy& VirtualKeyboard();
+GiDeviceProxy& VirtualMouse();
 
 intptr_t BLACKWALL_GI_CALL DevQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
@@ -335,27 +351,54 @@ std::array<GiComFn, 21> BuildDeviceVtable() {
 
 const auto kGiDeviceVtbl = BuildDeviceVtable();
 
+// One device information block, laid out the way the console writes it: the
+// 32-byte device id at +0x20, the supported input kinds at +0x68 and, at
+// +0x130, a pointer to the length-prefixed name this proxy also owns.
+GiDeviceProxy* MakeVirtualDevice(
+    const char* name, const char* id, uint16_t vendor, uint16_t product, uint32_t supported) {
+    auto* d = new GiDeviceProxy();
+    d->lpVtbl = kGiDeviceVtbl.data();
+    const size_t name_len = std::strlen(name);
+    d->name.size_in_bytes = static_cast<uint32_t>(name_len);
+    d->name.code_point_count = static_cast<uint32_t>(name_len);
+    d->name.data = name;
+    std::memcpy(d->info + kInfoOffVendorId, &vendor, sizeof(vendor));
+    std::memcpy(d->info + kInfoOffProductId, &product, sizeof(product));
+    std::memcpy(d->info + kInfoOffDeviceId, id, std::min<size_t>(std::strlen(id), 32));
+    std::memcpy(d->info + kInfoOffSupportedInput, &supported, sizeof(supported));
+    const GiString* name_ptr = &d->name;
+    std::memcpy(d->info + kInfoOffName, &name_ptr, sizeof(name_ptr));
+    return d;
+}
+
 GiDeviceProxy& VirtualGamepad() {
-    static GiDeviceProxy* const device = [] {
-        static const char kName[] = "Blackwall Virtual Gamepad";
-        static const char kId[32] = "Blackwall.VirtualGamepad.0";
-        auto* d = new GiDeviceProxy();
-        d->lpVtbl = kGiDeviceVtbl.data();
-        d->name.size_in_bytes = static_cast<uint32_t>(sizeof(kName) - 1);
-        d->name.code_point_count = static_cast<uint32_t>(sizeof(kName) - 1);
-        d->name.data = kName;
-        const uint16_t vendor = 0x045Eu;
-        const uint16_t product = 0x0B12u;
-        const uint32_t supported = kPadSupportedInput;
-        const GiString* name = &d->name;
-        std::memcpy(d->info + kInfoOffVendorId, &vendor, sizeof(vendor));
-        std::memcpy(d->info + kInfoOffProductId, &product, sizeof(product));
-        std::memcpy(d->info + kInfoOffDeviceId, kId, sizeof(kId));
-        std::memcpy(d->info + kInfoOffSupportedInput, &supported, sizeof(supported));
-        std::memcpy(d->info + kInfoOffName, &name, sizeof(name));
-        return d;
-    }();
+    static GiDeviceProxy* const device =
+        MakeVirtualDevice("Blackwall Virtual Gamepad", "Blackwall.VirtualGamepad.0", 0x045Eu, 0x0B12u,
+                          kPadSupportedInput);
     return *device;
+}
+
+// The keyboard and mouse are their own devices on the console, and a title that
+// asks GetCurrentReading for one of those kinds reads the state through that
+// device. They carry the same vendor and product ids the flat device table
+// reports.
+GiDeviceProxy& VirtualKeyboard() {
+    static GiDeviceProxy* const device = MakeVirtualDevice(
+        "Blackwall Virtual Keyboard", "Blackwall.VirtualKeyboard.0", 0x045Eu, 0x0001u, GAMEINPUT_KIND_KEYBOARD);
+    return *device;
+}
+
+GiDeviceProxy& VirtualMouse() {
+    static GiDeviceProxy* const device =
+        MakeVirtualDevice("Blackwall Virtual Mouse", "Blackwall.VirtualMouse.0", 0x045Eu, 0x0002u,
+                          GAMEINPUT_KIND_MOUSE);
+    return *device;
+}
+
+GiDeviceProxy& VirtualDeviceFor(uint64_t device_id) {
+    if (device_id == kVirtualKeyboardId) return VirtualKeyboard();
+    if (device_id == kVirtualMouseId) return VirtualMouse();
+    return VirtualGamepad();
 }
 
 intptr_t BLACKWALL_GI_CALL ReadQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
@@ -396,13 +439,37 @@ intptr_t BLACKWALL_GI_CALL ReadGetTimestamp(void* self, uintptr_t, uintptr_t, ui
     return static_cast<intptr_t>(static_cast<GiReadingProxy*>(self)->timestamp);
 }
 
-intptr_t BLACKWALL_GI_CALL ReadGetDevice(void*, uintptr_t out_device, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL ReadGetDevice(void* self, uintptr_t out_device, uintptr_t, uintptr_t) {
     if (out_device) {
-        GiDeviceProxy& pad = VirtualGamepad();
-        pad.ref_count.fetch_add(1, std::memory_order_relaxed);
-        *reinterpret_cast<void**>(out_device) = &pad;
+        GiDeviceProxy& device = VirtualDeviceFor(static_cast<GiReadingProxy*>(self)->device_id);
+        device.ref_count.fetch_add(1, std::memory_order_relaxed);
+        *reinterpret_cast<void**>(out_device) = &device;
     }
     return 0;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetKeyCount(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return static_cast<intptr_t>(static_cast<GiReadingProxy*>(self)->keys.size());
+}
+
+// GetKeyState(count, array): copies at most `count` key states and returns how
+// many it wrote, which is what the public reading does.
+intptr_t BLACKWALL_GI_CALL ReadGetKeyState(void* self, uintptr_t count, uintptr_t array, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    const size_t n = std::min<size_t>(count, reading->keys.size());
+    if (array && n > 0) {
+        std::memcpy(reinterpret_cast<void*>(array), reading->keys.data(), n * sizeof(GAMEINPUT_KEY_STATE));
+    }
+    return static_cast<intptr_t>(n);
+}
+
+// GetMouseState(state): true only for a mouse reading, which is the only kind
+// that carries the 40-byte state.
+intptr_t BLACKWALL_GI_CALL ReadGetMouseState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (!out_state || (reading->input_kind & GAMEINPUT_KIND_MOUSE) == 0) return 0;
+    std::memcpy(reinterpret_cast<void*>(out_state), &reading->mouse, sizeof(GAMEINPUT_MOUSE_STATE));
+    return 1;
 }
 
 intptr_t BLACKWALL_GI_CALL ReadGetGamepadState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
@@ -434,6 +501,9 @@ std::array<GiComFn, 29> BuildReadingVtable() {
     vtbl[4] = &ReadGetSequenceNumber;
     vtbl[5] = &ReadGetTimestamp;
     vtbl[6] = &ReadGetDevice;
+    vtbl[14] = &ReadGetKeyCount;
+    vtbl[15] = &ReadGetKeyState;
+    vtbl[16] = &ReadGetMouseState;
     vtbl[22] = &ReadGetGamepadState;
     return vtbl;
 }
@@ -467,6 +537,65 @@ blackwall::gameinput::KbmConfig& KbmConfig() {
 blackwall::gameinput::KbmConfig KbmConfigSnapshot() {
     std::lock_guard<std::mutex> lk(KbmMutex());
     return KbmConfig();
+}
+
+// The host answers input only while one of this process's windows has focus.
+// The gamepad map and the keyboard/mouse readings share the test, so a title in
+// the background never sees the desktop's typing.
+bool HostWindowFocused() {
+#if defined(_WIN32)
+    DWORD focused_process = 0;
+    const HWND foreground = GetForegroundWindow();
+    if (foreground) GetWindowThreadProcessId(foreground, &focused_process);
+    return focused_process == GetCurrentProcessId();
+#else
+    return false;
+#endif
+}
+
+// A snapshot of the host keyboard and mouse in the shape a GameInput reading
+// carries. Keys come from the thread's keyboard state, skipping the six
+// mouse-button entries at the bottom of that array; the mouse position is the
+// cursor in screen coordinates. The wheel axes stay zero: wheel deltas arrive
+// in window messages, which this shim does not hook.
+void SampleHostKeyboardMouse(std::vector<GAMEINPUT_KEY_STATE>* keys, GAMEINPUT_MOUSE_STATE* mouse) {
+    keys->clear();
+    *mouse = GAMEINPUT_MOUSE_STATE{};
+#if defined(_WIN32)
+    if (!HostWindowFocused()) return;
+    std::array<uint8_t, 256> keyboard{};
+    const bool have_state = GetKeyboardState(keyboard.data()) != FALSE;
+    for (uint32_t vk = VK_XBUTTON2 + 1; vk < 256; ++vk) {
+        const bool down = have_state ? (keyboard[vk] & 0x80) != 0
+                                     : (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+        if (!down) continue;
+        GAMEINPUT_KEY_STATE key{};
+        key.VirtualKey = static_cast<uint8_t>(vk);
+        key.ScanCode = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        const UINT mapped = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR);
+        key.CodePoint = mapped & 0x7FFFFFFFu;
+        key.IsDeadKey = ((mapped & 0x80000000u) != 0) ? 1 : 0;
+        keys->push_back(key);
+    }
+    POINT cursor{};
+    if (GetCursorPos(&cursor)) {
+        mouse->PositionX = cursor.x;
+        mouse->PositionY = cursor.y;
+    }
+    const auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+    if (down(VK_LBUTTON)) mouse->Buttons |= GAMEINPUT_MOUSE_LEFT;
+    if (down(VK_RBUTTON)) mouse->Buttons |= GAMEINPUT_MOUSE_RIGHT;
+    if (down(VK_MBUTTON)) mouse->Buttons |= GAMEINPUT_MOUSE_MIDDLE;
+    if (down(VK_XBUTTON1)) mouse->Buttons |= GAMEINPUT_MOUSE_BUTTON4;
+    if (down(VK_XBUTTON2)) mouse->Buttons |= GAMEINPUT_MOUSE_BUTTON5;
+#endif
+}
+
+bool SameKeyState(const std::vector<GAMEINPUT_KEY_STATE>& left,
+                  const std::vector<GAMEINPUT_KEY_STATE>& right) {
+    if (left.size() != right.size()) return false;
+    if (left.empty()) return true;
+    return std::memcmp(left.data(), right.data(), left.size() * sizeof(GAMEINPUT_KEY_STATE)) == 0;
 }
 
 void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out) {
@@ -537,15 +666,12 @@ void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out) {
         }
     }
 
-    DWORD focused_process = 0;
-    const HWND foreground = GetForegroundWindow();
-    if (foreground) GetWindowThreadProcessId(foreground, &focused_process);
     // The pointer is only tracked while one of our windows has focus; dropping
     // the last position here keeps the first frame after refocusing from
     // reporting the whole jump as one look movement.
     static POINT last_cursor{};
     static bool have_cursor = false;
-    if (focused_process != GetCurrentProcessId()) {
+    if (!HostWindowFocused()) {
         have_cursor = false;
         return;
     }
@@ -607,16 +733,26 @@ void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out) {
 }
 
 // IGameInput::GetCurrentReading (vtable[4]): a snapshot of the virtual
-// gamepad. The sequence number advances only when the state changes.
+// gamepad, keyboard or mouse - whichever of the requested kinds resolves first,
+// with the pad taking precedence because the console combines those kinds into
+// one controller. The sequence number advances only when the state changes.
 intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
     void* self, uintptr_t input_kind, uintptr_t device, uintptr_t ppReading) {
     auto* obj = static_cast<GameInputObject*>(self);
     auto** out = reinterpret_cast<void**>(ppReading);
     if (!obj || !out) return kE_INVALIDARG;
     *out = nullptr;
-    const bool wanted = (static_cast<uint32_t>(input_kind) & GAMEINPUT_KIND_GAMEPAD) != 0 &&
-                        (device == 0 || device == reinterpret_cast<uintptr_t>(&VirtualGamepad()));
-    if (!wanted) {
+    const uint32_t kind = static_cast<uint32_t>(input_kind);
+    const uintptr_t pad_ptr = reinterpret_cast<uintptr_t>(&VirtualGamepad());
+    const uintptr_t keyboard_ptr = reinterpret_cast<uintptr_t>(&VirtualKeyboard());
+    const uintptr_t mouse_ptr = reinterpret_cast<uintptr_t>(&VirtualMouse());
+    const bool wants_gamepad =
+        (kind & GAMEINPUT_KIND_GAMEPAD) != 0 && (device == 0 || device == pad_ptr);
+    const bool wants_keyboard = !wants_gamepad && (kind & GAMEINPUT_KIND_KEYBOARD) != 0 &&
+                                (device == 0 || device == keyboard_ptr);
+    const bool wants_mouse = !wants_gamepad && !wants_keyboard && (kind & GAMEINPUT_KIND_MOUSE) != 0 &&
+                             (device == 0 || device == mouse_ptr);
+    if (!wants_gamepad && !wants_keyboard && !wants_mouse) {
         if (GameInputTraceEnabled()) {
             std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading(kind=0x" << std::hex << input_kind
                       << ", device=0x" << device << std::dec << ") -> GAMEINPUT_E_READING_NOT_FOUND\n";
@@ -626,11 +762,12 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
     auto* reading = new (std::nothrow) GiReadingProxy();
     if (!reading) return kE_OUTOFMEMORY;
     reading->lpVtbl = kGiReadingVtbl.data();
-    reading->input_kind = GAMEINPUT_KIND_GAMEPAD;
     // Polls are frequent: trace the first one and every change of state.
     static std::atomic<bool> first_poll{true};
     bool changed = first_poll.exchange(false, std::memory_order_relaxed);
-    {
+    if (wants_gamepad) {
+        reading->input_kind = GAMEINPUT_KIND_GAMEPAD;
+        reading->device_id = kVirtualGamepadId;
         std::lock_guard<std::mutex> lk(obj->mu);
         GAMEINPUT_GAMEPAD_STATE now{};
         if (obj->gamepad_injected) {
@@ -646,10 +783,44 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
         reading->gamepad = now;
         reading->sequence = obj->gamepad_sequence;
         reading->timestamp = obj->NowUs();
-    }
-    if (changed && GameInputTraceEnabled()) {
-        std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading: gamepad buttons=0x" << std::hex
-                  << reading->gamepad.Buttons << std::dec << " seq=" << reading->sequence << "\n";
+        if (changed && GameInputTraceEnabled()) {
+            std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading: gamepad buttons=0x" << std::hex
+                      << reading->gamepad.Buttons << std::dec << " seq=" << reading->sequence << "\n";
+        }
+    } else if (wants_keyboard) {
+        reading->input_kind = GAMEINPUT_KIND_KEYBOARD;
+        reading->device_id = kVirtualKeyboardId;
+        SampleHostKeyboardMouse(&reading->keys, &reading->mouse);
+        std::lock_guard<std::mutex> lk(obj->mu);
+        if (!SameKeyState(reading->keys, obj->last_keys)) {
+            obj->last_keys = reading->keys;
+            ++obj->keyboard_sequence;
+            changed = true;
+        }
+        reading->sequence = obj->keyboard_sequence;
+        reading->timestamp = obj->NowUs();
+        if (changed && GameInputTraceEnabled()) {
+            std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading: keyboard keys="
+                      << reading->keys.size() << " seq=" << reading->sequence << "\n";
+        }
+    } else {
+        reading->input_kind = GAMEINPUT_KIND_MOUSE;
+        reading->device_id = kVirtualMouseId;
+        std::vector<GAMEINPUT_KEY_STATE> unused_keys;
+        SampleHostKeyboardMouse(&unused_keys, &reading->mouse);
+        std::lock_guard<std::mutex> lk(obj->mu);
+        if (std::memcmp(&reading->mouse, &obj->last_mouse, sizeof(GAMEINPUT_MOUSE_STATE)) != 0) {
+            obj->last_mouse = reading->mouse;
+            ++obj->mouse_sequence;
+            changed = true;
+        }
+        reading->sequence = obj->mouse_sequence;
+        reading->timestamp = obj->NowUs();
+        if (changed && GameInputTraceEnabled()) {
+            std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading: mouse buttons=0x" << std::hex
+                      << reading->mouse.Buttons << std::dec << " pos=" << reading->mouse.PositionX << ","
+                      << reading->mouse.PositionY << " seq=" << reading->sequence << "\n";
+        }
     }
     *out = reading;
     return kS_OK;
@@ -675,18 +846,23 @@ intptr_t BLACKWALL_GI_CALL GiRegisterDeviceCallback(
                   << ", enum=" << std::dec << static_cast<uint32_t>(enum_kind) << ", context=0x" << std::hex
                   << context << ", callback=0x" << callback_fn << std::dec << ") -> S_OK (tok=" << tok << ")\n";
     }
-    // The virtual gamepad is always connected, so an enumerating
-    // registration reports it once, before returning (the title asks for
-    // blocking enumeration). It never disconnects: nothing is kept for later.
+    // Every virtual device is always connected, so an enumerating registration
+    // reports each one the filter matches, before returning (the title asks for
+    // blocking enumeration). None of them ever disconnects: nothing is kept for
+    // later.
     using DeviceCallback = void (BLACKWALL_GI_CALL*)(uint64_t token, void* context, void* device, uint64_t timestamp,
                                                      uint32_t current_status, uint32_t previous_status);
-    GiDeviceProxy& pad = VirtualGamepad();
-    const bool matches = (device == 0 || device == reinterpret_cast<uintptr_t>(&pad)) &&
-                         (static_cast<uint32_t>(input_filter) & kPadSupportedInput) != 0 &&
-                         (static_cast<uint32_t>(status_filter) & kPadStatus) != 0;
-    if (callback_fn && static_cast<uint32_t>(enum_kind) != 0 && matches) {
-        reinterpret_cast<DeviceCallback>(callback_fn)(tok, reinterpret_cast<void*>(context), &pad,
-                                                      obj ? obj->NowUs() : 0, kPadStatus, 0);
+    const uint32_t filter_kind = static_cast<uint32_t>(input_filter);
+    GiDeviceProxy* const devices[] = {&VirtualGamepad(), &VirtualKeyboard(), &VirtualMouse()};
+    const uint32_t supported[] = {kPadSupportedInput, GAMEINPUT_KIND_KEYBOARD, GAMEINPUT_KIND_MOUSE};
+    if (callback_fn && static_cast<uint32_t>(enum_kind) != 0 &&
+        (static_cast<uint32_t>(status_filter) & kPadStatus) != 0) {
+        for (size_t i = 0; i < std::size(devices); ++i) {
+            if (device != 0 && device != reinterpret_cast<uintptr_t>(devices[i])) continue;
+            if ((filter_kind & supported[i]) == 0) continue;
+            reinterpret_cast<DeviceCallback>(callback_fn)(tok, reinterpret_cast<void*>(context), devices[i],
+                                                          obj ? obj->NowUs() : 0, kPadStatus, 0);
+        }
     }
     return kS_OK;
 }
@@ -796,6 +972,11 @@ int32_t GameInputCreate(uint64_t* out_game_input) {
     kb_init.device_id = kVirtualKeyboardId;
     kb_init.input_kind = GAMEINPUT_KIND_KEYBOARD;
     obj->PushReading(std::move(kb_init));
+
+    ReadingEntry mouse_init{};
+    mouse_init.device_id = kVirtualMouseId;
+    mouse_init.input_kind = GAMEINPUT_KIND_MOUSE;
+    obj->PushReading(std::move(mouse_init));
 
     const uint64_t h = reinterpret_cast<uint64_t>(obj.get());
     {
@@ -965,6 +1146,19 @@ uint32_t GameInputGetKeyState(
     GAMEINPUT_KEY_STATE* out_keys) {
     auto obj = GetInstance(game_input);
     if (!obj) return 0;
+    if (reading == 0) {
+        // No reading named: the host keyboard right now, in the same shape. A
+        // convenience for a script that wants live state; a real reading is
+        // still a snapshot and never changes.
+        std::vector<GAMEINPUT_KEY_STATE> live;
+        GAMEINPUT_MOUSE_STATE unused_mouse{};
+        SampleHostKeyboardMouse(&live, &unused_mouse);
+        const uint32_t n = std::min<uint32_t>(max_keys, static_cast<uint32_t>(live.size()));
+        if (out_keys && n > 0) {
+            std::memcpy(out_keys, live.data(), n * sizeof(GAMEINPUT_KEY_STATE));
+        }
+        return n;
+    }
     std::lock_guard<std::mutex> lk(obj->mu);
     for (const auto& e : obj->history) {
         if (e.handle == reading && e.input_kind == GAMEINPUT_KIND_KEYBOARD) {
@@ -976,6 +1170,28 @@ uint32_t GameInputGetKeyState(
         }
     }
     return 0;
+}
+
+int32_t GameInputGetMouseState(
+    uint64_t game_input,
+    uint64_t reading,
+    GAMEINPUT_MOUSE_STATE* out_state) {
+    if (!out_state) return kE_INVALIDARG;
+    auto obj = GetInstance(game_input);
+    if (!obj) return kE_HANDLE;
+    if (reading == 0) {
+        std::vector<GAMEINPUT_KEY_STATE> unused_keys;
+        SampleHostKeyboardMouse(&unused_keys, out_state);
+        return kS_OK;
+    }
+    std::lock_guard<std::mutex> lk(obj->mu);
+    for (const auto& e : obj->history) {
+        if (e.handle == reading && e.input_kind == GAMEINPUT_KIND_MOUSE) {
+            *out_state = e.mouse;
+            return kS_OK;
+        }
+    }
+    return kGAMEINPUT_E_READING_NOT_FOUND;
 }
 
 int32_t GameInputSetRumbleState(
@@ -1059,6 +1275,28 @@ int32_t GameInputInjectKeyState(
     if (keys && key_count > 0) {
         entry.keys.assign(keys, keys + key_count);
     }
+
+    std::lock_guard<std::mutex> lk(obj->mu);
+    obj->PushReading(std::move(entry));
+    return kS_OK;
+}
+
+int32_t GameInputInjectMouseState(
+    uint64_t game_input,
+    uint64_t device_id,
+    const GAMEINPUT_MOUSE_STATE* state) {
+    if (!state) return kE_INVALIDARG;
+    auto obj = GetInstance(game_input);
+    if (!obj) return kE_HANDLE;
+
+    ReadingEntry entry{};
+    entry.device_id = device_id == 0 ? kVirtualMouseId : device_id;
+    entry.input_kind = GAMEINPUT_KIND_MOUSE;
+    entry.mouse = *state;
+    // Only the seven button bits the public enum defines are kept.
+    entry.mouse.Buttons &=
+        GAMEINPUT_MOUSE_LEFT | GAMEINPUT_MOUSE_RIGHT | GAMEINPUT_MOUSE_MIDDLE | GAMEINPUT_MOUSE_BUTTON4 |
+        GAMEINPUT_MOUSE_BUTTON5 | GAMEINPUT_MOUSE_WHEEL_TILT_LEFT | GAMEINPUT_MOUSE_WHEEL_TILT_RIGHT;
 
     std::lock_guard<std::mutex> lk(obj->mu);
     obj->PushReading(std::move(entry));

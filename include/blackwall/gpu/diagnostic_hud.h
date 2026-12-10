@@ -43,6 +43,16 @@ struct HudStats {
     uint32_t shader_fallbacks = 0;
     uint32_t pipeline_failures = 0;
 
+    // Video memory the run holds against the budget it was given, in bytes.
+    // Both zero when the backend reported neither.
+    uint64_t vram_used_bytes = 0;
+    uint64_t vram_budget_bytes = 0;
+
+    // Pipeline state warm-up: how many of the book's pipelines were translated
+    // before the first present. Zero total means warm-up did not run.
+    uint32_t pso_warmup_done = 0;
+    uint32_t pso_warmup_total = 0;
+
     // Where the runner's own threads landed (see blackwall/core/thread_placement.h).
     uint32_t threads_placed = 0;
     uint32_t p_core_threads = 0;
@@ -124,5 +134,25 @@ private:
     std::vector<std::string> lines_;
     bool updated_ = false;
 };
+
+// A software blit of a rendered HUD into an 8-bit-per-channel colour target,
+// for a present path that uploads a CPU-side texture rather than drawing a
+// quad. A pixel where no glyph is lit is left untouched; a lit pixel is the
+// foreground blended over the background by that pixel's coverage.
+struct HudBlitOptions {
+    uint32_t x = 0;
+    uint32_t y = 0;
+    // Channels are (red, green, blue, alpha) whatever order the target uses.
+    uint8_t foreground[4] = {255, 255, 255, 255};
+    uint8_t background[4] = {0, 0, 0, 0};
+    // Write the bytes in blue, green, red, alpha order instead.
+    bool bgra = false;
+};
+
+// Blits `image` into `target` (`target_width * target_height * 4` bytes), its
+// top-left corner at (options.x, options.y), clipped to the target. False when
+// the image is empty, the target is null, or a dimension is zero.
+bool BlitHud(const HudImage& image, uint8_t* target, uint32_t target_width,
+             uint32_t target_height, const HudBlitOptions& options);
 
 }  // namespace blackwall

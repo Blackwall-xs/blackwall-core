@@ -29,7 +29,7 @@ void PrintUsage() {
               << "Usage:\n"
               << "  blackwall --version\n"
               << "  blackwall inspect <package_dir>\n"
-              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--tls-slot0-redirect] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--tls-slot0-redirect] [--thread-placement] [--cores spec] [--hud] [--hud-dump path] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
               << "    --vulkan runs the title's device on the Vulkan backend instead of D3D12, so a\n"
               << "      synthetic bring-up title presents through the D3D12.X to Vulkan present path.\n"
               << "    --boot-trace arms the in-process start-up trace (off by default): the crash\n"
@@ -46,6 +46,13 @@ void PrintUsage() {
               << "    --import-routing classifies every import into the E1 routing buckets (off by default);\n"
               << "    --tls-slot0-redirect rewrites the title's gs:[0x58] TLS loads to a per-thread\n"
               << "      guest array instead of shadowing host TLS slot 0 (off by default);\n"
+              << "    --thread-placement turns on F52 CPU P-core/CCD placement for the runner's\n"
+              << "      own threads and for console affinity masks remapped by the HLE shims.\n"
+              << "    --cores spec applies BLACKWALL_CORES: empty/auto = every processor, off = no\n"
+              << "      placement, a number = that many processors (P-core primaries first), a list\n"
+              << "      such as 0-7,16-23 = exactly those processor indices.\n"
+              << "    --hud turns on the lightweight diagnostic overlay (off by default).\n"
+              << "    --hud-dump path writes the last rendered HUD as a PPM coverage image.\n"
               << "    --report writes the route and stub report of an --import-routing in-process run.\n"
               << "  blackwall diag\n"
               << "  blackwall warm-pipeline-cache <book_dir> [--workers N] [--wait-ms N]\n"
@@ -486,6 +493,14 @@ int main(int argc, char** argv) {
                 cfg.import_routing = true;
             } else if (arg == "--tls-slot0-redirect") {
                 cfg.tls_slot0_redirect = true;
+            } else if (arg == "--thread-placement") {
+                cfg.enable_thread_placement = true;
+            } else if (arg == "--cores" && i + 1 < argc) {
+                cfg.core_selection = argv[++i];
+            } else if (arg == "--hud") {
+                cfg.hud = true;
+            } else if (arg == "--hud-dump" && i + 1 < argc) {
+                cfg.hud_dump_path = argv[++i];
             } else if (arg == "--report" && i + 1 < argc) {
                 cfg.report_path = argv[++i];
             } else if (arg == "--rt-dump" && i + 1 < argc) {

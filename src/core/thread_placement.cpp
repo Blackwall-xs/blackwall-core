@@ -4,8 +4,10 @@
 #include "blackwall/core/thread_placement.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -49,6 +51,31 @@ std::string Format(const char* format, ...) {
     return std::string(buffer);
 }
 
+std::string TrimLower(std::string_view spec) {
+    size_t begin = 0;
+    size_t end = spec.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(spec[begin])) != 0) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(spec[end - 1])) != 0) --end;
+    std::string text(spec.substr(begin, end - begin));
+    for (char& c : text) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return text;
+}
+
+// A plain decimal number: digits only, no sign, no overflow past 32 bits.
+bool ParseU32(std::string_view token, uint32_t* out) {
+    if (token.empty() || token.size() > 10) return false;
+    uint64_t value = 0;
+    for (const char c : token) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10u + static_cast<uint64_t>(c - '0');
+        if (value > 0xFFFFFFFFull) return false;
+    }
+    *out = static_cast<uint32_t>(value);
+    return true;
+}
+
 }  // namespace
 
 const char* CoreClassName(CoreClass core_class) {
@@ -73,13 +100,167 @@ const char* ThreadRoleName(ThreadRole role) {
     return "unknown";
 }
 
+std::string CoreSelection::Describe() const {
+    switch (mode) {
+        case CoreSelectionMode::None:
+            return "core selection: off (the host schedules every thread)";
+        case CoreSelectionMode::Count:
+            return Format("core selection: the first %u processor(s), P-core primary threads first", count);
+        case CoreSelectionMode::Explicit: {
+            std::string list;
+            for (size_t i = 0; i < processors.size(); ++i) {
+                if (i != 0) list += ",";
+                list += std::to_string(processors[i]);
+            }
+            return Format("core selection: %zu listed processor(s) [%s]", processors.size(), list.c_str());
+        }
+        case CoreSelectionMode::Automatic:
+            break;
+    }
+    return "core selection: automatic (every logical processor the host reports)";
+}
+
+CoreSelection ParseCoreSelection(std::string_view spec) {
+    CoreSelection selection;
+    const std::string text = TrimLower(spec);
+    if (text.empty() || text == "auto" || text == "automatic" || text == "default") {
+        return selection;
+    }
+    if (text == "off" || text == "none" || text == "disable" || text == "disabled" || text == "0") {
+        selection.mode = CoreSelectionMode::None;
+        return selection;
+    }
+    // A single number is a count; a list (with commas or ranges) is explicit.
+    if (text.find(',') == std::string::npos && text.find('-') == std::string::npos) {
+        uint32_t count = 0;
+        if (!ParseU32(text, &count)) {
+            selection.valid = false;
+            return selection;
+        }
+        if (count == 0) {
+            selection.mode = CoreSelectionMode::None;
+        } else {
+            selection.mode = CoreSelectionMode::Count;
+            selection.count = count;
+        }
+        return selection;
+    }
+
+    CoreSelection explicit_list;
+    explicit_list.mode = CoreSelectionMode::Explicit;
+    size_t at = 0;
+    while (at <= text.size()) {
+        const size_t comma = text.find(',', at);
+        const size_t stop = comma == std::string::npos ? text.size() : comma;
+        const std::string_view token(text.data() + at, stop - at);
+        if (token.empty()) {
+            explicit_list.valid = false;
+            explicit_list.mode = CoreSelectionMode::Automatic;
+            explicit_list.processors.clear();
+            return explicit_list;
+        }
+        const size_t dash = token.find('-');
+        if (dash == std::string_view::npos) {
+            uint32_t index = 0;
+            if (!ParseU32(token, &index) || index >= 64u * 64u) {
+                explicit_list.valid = false;
+                explicit_list.mode = CoreSelectionMode::Automatic;
+                explicit_list.processors.clear();
+                return explicit_list;
+            }
+            explicit_list.processors.push_back(index);
+        } else {
+            uint32_t first = 0;
+            uint32_t last = 0;
+            if (!ParseU32(token.substr(0, dash), &first) || !ParseU32(token.substr(dash + 1), &last) ||
+                first > last || last - first > 4096u) {
+                explicit_list.valid = false;
+                explicit_list.mode = CoreSelectionMode::Automatic;
+                explicit_list.processors.clear();
+                return explicit_list;
+            }
+            for (uint32_t index = first; index <= last; ++index) {
+                explicit_list.processors.push_back(index);
+            }
+        }
+        at = stop + 1;
+    }
+    std::sort(explicit_list.processors.begin(), explicit_list.processors.end());
+    explicit_list.processors.erase(
+        std::unique(explicit_list.processors.begin(), explicit_list.processors.end()),
+        explicit_list.processors.end());
+    if (explicit_list.processors.empty()) explicit_list.mode = CoreSelectionMode::Automatic;
+    return explicit_list;
+}
+
+CpuTopology ApplyCoreSelection(const CpuTopology& topology, const CoreSelection& selection) {
+    if (!selection.valid || selection.mode == CoreSelectionMode::Automatic) return topology;
+    if (selection.mode == CoreSelectionMode::None) return CpuTopology{};
+
+    std::vector<LogicalProcessor> chosen;
+    if (selection.mode == CoreSelectionMode::Count) {
+        if (selection.count == 0) return CpuTopology{};
+        std::vector<LogicalProcessor> ordered = topology.processors();
+        std::stable_sort(ordered.begin(), ordered.end(), [](const LogicalProcessor& a, const LogicalProcessor& b) {
+            const int rank_a = ClassRank(a.core_class);
+            const int rank_b = ClassRank(b.core_class);
+            if (rank_a != rank_b) return rank_a < rank_b;
+            if (a.smt_index != b.smt_index) return a.smt_index < b.smt_index;
+            if (a.ccd != b.ccd) return a.ccd < b.ccd;
+            return a.index < b.index;
+        });
+        const size_t take = std::min<size_t>(ordered.size(), selection.count);
+        chosen.assign(ordered.begin(), ordered.begin() + static_cast<std::ptrdiff_t>(take));
+    } else {
+        for (const LogicalProcessor& processor : topology.processors()) {
+            if (std::find(selection.processors.begin(), selection.processors.end(), processor.index) !=
+                selection.processors.end()) {
+                chosen.push_back(processor);
+            }
+        }
+    }
+    return CpuTopology::FromProcessors(std::move(chosen));
+}
+
 CpuTopology CpuTopology::FromCores(const std::vector<CoreDescriptor>& cores) {
-    CpuTopology topology;
-    topology.processors_.reserve(cores.size() * 2);
-    // The bit a logical processor takes inside its group's affinity mask: each
-    // group is packed from bit 0 in core order, primary threads first.
+    std::vector<LogicalProcessor> processors;
+    processors.reserve(cores.size() * 2);
+
+    // The bits the descriptors named themselves, so a packed slot never lands on
+    // one of them even when a caller mixes explicit and derived cores.
+    std::vector<std::pair<uint32_t, uint64_t>> group_used;  // (group, used bits)
+    const auto used_bits = [&](uint32_t group) -> uint64_t& {
+        for (auto& entry : group_used) {
+            if (entry.first == group) return entry.second;
+        }
+        group_used.emplace_back(group, 0ull);
+        return group_used.back().second;
+    };
+    for (const CoreDescriptor& core : cores) {
+        for (const CoreThreadSlot& slot : core.thread_slots) {
+            if (slot.bit < 64) used_bits(slot.group) |= 1ull << slot.bit;
+        }
+    }
+
+    // The bit a derived logical processor takes inside its group's affinity mask:
+    // each group is packed from bit 0 in core order, primary threads first.
     std::vector<std::pair<uint32_t, uint32_t>> group_next_bit;  // (group, next free bit)
     for (const CoreDescriptor& core : cores) {
+        if (!core.thread_slots.empty()) {
+            for (size_t slot = 0; slot < core.thread_slots.size(); ++slot) {
+                const CoreThreadSlot& host_slot = core.thread_slots[slot];
+                LogicalProcessor processor;
+                processor.index = host_slot.group * 64u + host_slot.bit;
+                processor.group = host_slot.group;
+                processor.bit = host_slot.bit;
+                processor.core_id = core.core_id;
+                processor.smt_index = static_cast<uint32_t>(slot);
+                processor.core_class = core.core_class;
+                processor.ccd = core.ccd;
+                processors.push_back(processor);
+            }
+            continue;
+        }
         const uint32_t width = std::max<uint32_t>(1, core.smt_width);
         uint32_t* next_bit = nullptr;
         for (auto& entry : group_next_bit) {
@@ -89,9 +270,18 @@ CpuTopology CpuTopology::FromCores(const std::vector<CoreDescriptor>& cores) {
             group_next_bit.emplace_back(core.group, 0u);
             next_bit = &group_next_bit.back().second;
         }
+        uint64_t& used = used_bits(core.group);
         for (uint32_t slot = 0; slot < width; ++slot) {
+            // A named slot is never handed out twice; the search runs forward
+            // from the group's cursor and wraps once for a full group.
+            uint32_t bit = *next_bit % 64u;
+            for (uint32_t attempt = 0; attempt < 64u; ++attempt) {
+                if ((used & (1ull << bit)) == 0) break;
+                bit = (bit + 1u) % 64u;
+            }
+            used |= 1ull << bit;
+            *next_bit = (bit + 1u) % 64u;
             LogicalProcessor processor;
-            const uint32_t bit = (*next_bit)++ % 64u;
             processor.index = core.group * 64u + bit;
             processor.group = core.group;
             processor.bit = static_cast<uint8_t>(bit);
@@ -99,14 +289,46 @@ CpuTopology CpuTopology::FromCores(const std::vector<CoreDescriptor>& cores) {
             processor.smt_index = slot;
             processor.core_class = core.core_class;
             processor.ccd = core.ccd;
-            topology.processors_.push_back(processor);
+            processors.push_back(processor);
         }
-        ++topology.physical_cores_;
+    }
+    return FromProcessors(std::move(processors));
+}
+
+CpuTopology CpuTopology::FromProcessors(std::vector<LogicalProcessor> processors) {
+    CpuTopology topology;
+    topology.processors_ = std::move(processors);
+
+    struct SeenCore {
+        uint32_t group = 0;
+        uint32_t core_id = 0;
+        uint32_t threads = 0;
+        CoreClass core_class = CoreClass::Unknown;
+    };
+    std::vector<SeenCore> cores;
+    uint32_t max_ccd = 0;
+    for (const LogicalProcessor& processor : topology.processors_) {
+        SeenCore* seen = nullptr;
+        for (SeenCore& core : cores) {
+            if (core.group == processor.group && core.core_id == processor.core_id) {
+                seen = &core;
+                break;
+            }
+        }
+        if (seen == nullptr) {
+            cores.push_back(SeenCore{processor.group, processor.core_id, 0, processor.core_class});
+            seen = &cores.back();
+        }
+        ++seen->threads;
+        max_ccd = std::max(max_ccd, processor.ccd);
+    }
+    topology.physical_cores_ = static_cast<uint32_t>(cores.size());
+    for (const SeenCore& core : cores) {
         if (core.core_class == CoreClass::Performance) ++topology.performance_cores_;
         if (core.core_class == CoreClass::Efficiency) ++topology.efficiency_cores_;
-        topology.max_smt_width_ = std::max(topology.max_smt_width_, width);
-        topology.ccds_ = std::max(topology.ccds_, core.ccd + 1);
+        topology.max_smt_width_ = std::max(topology.max_smt_width_, core.threads);
     }
+    topology.ccds_ = topology.processors_.empty() ? 0u : max_ccd + 1u;
     topology.heterogeneous_ = topology.performance_cores_ > 0 && topology.efficiency_cores_ > 0;
     return topology;
 }
@@ -317,6 +539,67 @@ PlacementPlan PlanThreadPlacement(
     return plan;
 }
 
+AffinityRemap RemapConsoleAffinity(
+    const CpuTopology& topology,
+    uint64_t console_mask,
+    const PlacementPolicy& policy) {
+    AffinityRemap remap;
+    uint64_t bits = console_mask;
+    while (bits != 0) {
+        remap.requested += static_cast<uint32_t>(bits & 1ull);
+        bits >>= 1;
+    }
+    if (remap.requested == 0) {
+        remap.note = "thread placement: the console affinity mask names no thread";
+        return remap;
+    }
+
+    // Every remapped console thread is planned as a render thread: that is the
+    // policy that keeps a mask's threads off SMT siblings while primary
+    // performance-core threads are free, which is the whole point of the remap.
+    const PlacementPlan plan = PlanThreadPlacement(
+        topology, {{ThreadRole::Render, remap.requested}}, policy);
+
+    long first_group = -1;
+    std::set<uint32_t> ccds;
+    for (const ThreadPlacement& placement : plan.placements) {
+        if (!placement.placed) continue;
+        // A SetThreadAffinityMask mask lives in one processor group. Threads the
+        // plan put in another group cannot be named by it; a host with more than
+        // 64 processors is rare and its mask is applied per group anyway.
+        if (first_group < 0) first_group = static_cast<long>(placement.group);
+        if (static_cast<uint32_t>(first_group) != placement.group) continue;
+        remap.placements.push_back(placement);
+        remap.mask |= 1ull << (placement.logical_processor & 63u);
+        ++remap.remapped;
+        if (placement.smt_sibling) {
+            ++remap.smt_siblings;
+        } else {
+            ++remap.primary_threads;
+        }
+        ccds.insert(placement.ccd);
+    }
+    remap.group = first_group < 0 ? 0u : static_cast<uint32_t>(first_group);
+    remap.ccds_used = static_cast<uint32_t>(ccds.size());
+
+    if (remap.applied()) {
+        remap.note = Format(
+            "thread placement: console mask 0x%llX -> group %u mask 0x%llX (%u primary, %u sibling, %u CCD(s))",
+            static_cast<unsigned long long>(console_mask), remap.group,
+            static_cast<unsigned long long>(remap.mask), remap.primary_threads, remap.smt_siblings,
+            remap.ccds_used);
+        if (remap.remapped < remap.requested) {
+            remap.note += Format("; %u console thread(s) were not placed: the topology ran out",
+                                 remap.requested - remap.remapped);
+        }
+    } else {
+        remap.note = Format(
+            "thread placement: console mask 0x%llX could not be remapped (topology empty or too small)",
+            static_cast<unsigned long long>(console_mask));
+    }
+    return remap;
+}
+
 #if defined(_WIN32)
 
 namespace {
@@ -342,6 +625,115 @@ CpuTopology FlatTopology(uint32_t logical_processors) {
     return CpuTopology::FromCores(cores);
 }
 
+// The host's own CPU set records, laid out as SYSTEM_CPU_SET_INFORMATION
+// describes them. The struct is spelled out rather than taken from the SDK so a
+// build against an older SDK still reads the same bytes the kernel writes; the
+// size field is what a walk steps by.
+struct HostCpuSetRecord {
+    DWORD size;
+    DWORD type;  // CpuSetInformation is 0
+    DWORD id;
+    WORD group;
+    BYTE logical_processor_index;
+    BYTE core_index;
+    BYTE last_level_cache_index;
+    BYTE numa_node_index;
+    BYTE efficiency_class;
+    BYTE all_flags;
+    DWORD reserved;
+};
+static_assert(sizeof(HostCpuSetRecord) == 24, "SYSTEM_CPU_SET_INFORMATION layout");
+
+using GetSystemCpuSetInformationFn = BOOL(WINAPI*)(void*, ULONG, PULONG, HANDLE, ULONG);
+
+std::vector<CoreDescriptor> BuildCoresFromCpuSets(const std::vector<uint8_t>& buffer, ULONG written) {
+    struct Entry {
+        uint32_t group;
+        uint8_t bit;
+        uint8_t core;
+        uint8_t last_level_cache;
+        uint8_t efficiency_class;
+    };
+    std::vector<Entry> entries;
+    uint8_t highest_class = 0;
+    uint8_t lowest_class = 0xFF;
+    ULONG offset = 0;
+    while (offset + sizeof(HostCpuSetRecord) <= written && offset + sizeof(HostCpuSetRecord) <= buffer.size()) {
+        const auto* record = reinterpret_cast<const HostCpuSetRecord*>(buffer.data() + offset);
+        if (record->size < sizeof(HostCpuSetRecord) || offset + record->size > written) break;
+        if (record->type == 0 && record->logical_processor_index < 64) {
+            entries.push_back(Entry{record->group, record->logical_processor_index, record->core_index,
+                                    record->last_level_cache_index, record->efficiency_class});
+            highest_class = std::max(highest_class, static_cast<uint8_t>(record->efficiency_class));
+            lowest_class = std::min(lowest_class, static_cast<uint8_t>(record->efficiency_class));
+        }
+        offset += record->size;
+    }
+    if (entries.empty()) return {};
+    // Two or more distinct efficiency classes mean the host mixes core kinds;
+    // the highest class is the performance core, everything under it is not.
+    const bool mixed = highest_class != lowest_class;
+
+    std::vector<CoreDescriptor> cores;
+    for (const Entry& entry : entries) {
+        CoreDescriptor* core = nullptr;
+        for (CoreDescriptor& candidate : cores) {
+            if (candidate.group == entry.group && candidate.core_id == entry.core) {
+                core = &candidate;
+                break;
+            }
+        }
+        if (core == nullptr) {
+            CoreDescriptor descriptor;
+            // The host's core index is unique inside a processor group, which is
+            // exactly the pair the topology and the planner key a core on.
+            descriptor.core_id = entry.core;
+            descriptor.group = entry.group;
+            descriptor.ccd = entry.last_level_cache;
+            descriptor.efficiency_class = entry.efficiency_class;
+            descriptor.smt_width = 0;
+            descriptor.core_class = !mixed
+                                        ? CoreClass::Unknown
+                                        : (entry.efficiency_class == highest_class
+                                               ? CoreClass::Performance
+                                               : CoreClass::Efficiency);
+            cores.push_back(descriptor);
+            core = &cores.back();
+        }
+        core->thread_slots.push_back(CoreThreadSlot{entry.group, entry.bit});
+        ++core->smt_width;
+    }
+    return cores;
+}
+
+// GetSystemCpuSetInformation answers with one record per logical processor and
+// names each one's core, last-level cache and efficiency class in the host's own
+// numbering. It is the primary query; the processor-information table below is
+// the fallback for a host or SDK where the call is unavailable.
+std::vector<CoreDescriptor> QueryCpuSetCores() {
+    const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (kernel32 == nullptr) return {};
+    const auto query = reinterpret_cast<GetSystemCpuSetInformationFn>(
+        GetProcAddress(kernel32, "GetSystemCpuSetInformation"));
+    if (query == nullptr) return {};
+
+    ULONG length = 0;
+    query(nullptr, 0, &length, nullptr, 0);
+    if (length == 0) return {};
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::vector<uint8_t> buffer(static_cast<size_t>(length) + sizeof(HostCpuSetRecord));
+        ULONG written = 0;
+        if (query(buffer.data(), static_cast<ULONG>(buffer.size()), &written, nullptr, 0)) {
+            return BuildCoresFromCpuSets(buffer, written);
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return {};
+        // The processor set can grow between the sizing call and the query, so a
+        // short buffer is retried with what the failed call reported it needs.
+        length = written > length ? written : length * 2u;
+    }
+    return {};
+}
+
 std::vector<uint8_t> QueryRelation(LOGICAL_PROCESSOR_RELATIONSHIP relation) {
     DWORD length = 0;
     if (!GetLogicalProcessorInformationEx(relation, nullptr, &length)) {
@@ -362,6 +754,14 @@ std::vector<uint8_t> QueryRelation(LOGICAL_PROCESSOR_RELATIONSHIP relation) {
 
 CpuTopology QueryHostTopology() {
     const uint32_t reported = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+
+    {
+        const std::vector<CoreDescriptor> cpu_set_cores = QueryCpuSetCores();
+        if (!cpu_set_cores.empty()) {
+            CpuTopology topology = CpuTopology::FromCores(cpu_set_cores);
+            if (!topology.empty()) return topology;
+        }
+    }
 
     std::vector<uint8_t> core_buffer = QueryRelation(RelationProcessorCore);
     if (core_buffer.empty()) return FlatTopology(reported);
@@ -390,6 +790,10 @@ CpuTopology QueryHostTopology() {
         }
         if (core.threads.empty()) continue;
         core.descriptor.smt_width = static_cast<uint32_t>(core.threads.size());
+        core.descriptor.thread_slots.reserve(core.threads.size());
+        for (const auto& thread : core.threads) {
+            core.descriptor.thread_slots.push_back(CoreThreadSlot{thread.first, thread.second});
+        }
         cores.push_back(std::move(core));
     }
     if (cores.empty()) return FlatTopology(reported);
@@ -459,14 +863,20 @@ CpuTopology QueryHostTopology() {
     return topology;
 }
 
-bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle) {
-    if (!placement.placed) return false;
+bool ApplyAffinityMask(uint32_t group, uint64_t mask, void* thread_handle) {
+    if (mask == 0) return false;
     const HANDLE handle = thread_handle != nullptr ? static_cast<HANDLE>(thread_handle) : GetCurrentThread();
     if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return false;
     GROUP_AFFINITY affinity{};
-    affinity.Group = static_cast<WORD>(placement.group);
-    affinity.Mask = 1ull << (placement.logical_processor & 63u);
+    affinity.Group = static_cast<WORD>(group);
+    affinity.Mask = mask;
     return SetThreadGroupAffinity(handle, &affinity, nullptr) != FALSE;
+}
+
+bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle) {
+    if (!placement.placed) return false;
+    return ApplyAffinityMask(
+        placement.group, 1ull << (placement.logical_processor & 63u), thread_handle);
 }
 
 #else
@@ -486,6 +896,13 @@ CpuTopology QueryHostTopology() {
     return CpuTopology::FromCores(cores);
 }
 
+bool ApplyAffinityMask(uint32_t group, uint64_t mask, void* thread_handle) {
+    (void)group;
+    (void)mask;
+    (void)thread_handle;
+    return false;
+}
+
 bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle) {
     (void)placement;
     (void)thread_handle;
@@ -493,5 +910,115 @@ bool ApplyThreadPlacement(const ThreadPlacement& placement, void* thread_handle)
 }
 
 #endif
+
+// The process-wide state. Everything below only reads the pieces above, so the
+// HLE affinity path and the runner's own thread placement share one answer.
+ThreadPlacementService& ThreadPlacementService::Instance() {
+    static ThreadPlacementService service;
+    return service;
+}
+
+void ThreadPlacementService::Configure(bool enabled, std::string_view core_selection) {
+    const CoreSelection selection = ParseCoreSelection(core_selection);
+    std::lock_guard<std::mutex> lock(mu_);
+    selection_ = selection;
+    // A selection of "off" overrides the switch: the operator asked the runner
+    // to keep the host's own scheduling. An unreadable setting leaves the switch
+    // as the caller asked and the selection at Automatic.
+    enabled_ = enabled && selection.mode != CoreSelectionMode::None;
+    // The restriction changes with the selection, so the cached topology is
+    // stale even though the host's cores have not changed.
+    topology_loaded_ = false;
+}
+
+bool ThreadPlacementService::enabled() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return enabled_;
+}
+
+CoreSelection ThreadPlacementService::selection() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return selection_;
+}
+
+CpuTopology ThreadPlacementService::LoadTopologyLocked() const {
+    if (!topology_loaded_) {
+        topology_ = ApplyCoreSelection(QueryHostTopology(), selection_);
+        topology_loaded_ = true;
+    }
+    return topology_;
+}
+
+CpuTopology ThreadPlacementService::Topology() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return LoadTopologyLocked();
+}
+
+PlacementPlan ThreadPlacementService::Plan(const std::vector<ThreadRequest>& requests) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_) {
+        PlacementPlan plan;
+        for (const ThreadRequest& request : requests) {
+            plan.requested += request.count;
+            for (uint32_t slot = 0; slot < request.count; ++slot) {
+                ThreadPlacement placement;
+                placement.role = request.role;
+                placement.slot = slot;
+                placement.placed = false;
+                plan.placements.push_back(placement);
+            }
+        }
+        plan.notes.push_back("thread placement: off; the host schedules every thread");
+        return plan;
+    }
+    return PlanThreadPlacement(LoadTopologyLocked(), requests);
+}
+
+AffinityRemap ThreadPlacementService::Remap(uint64_t console_mask) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_) {
+        AffinityRemap remap;
+        remap.note = "thread placement: off; the console affinity mask passes through";
+        return remap;
+    }
+    return RemapConsoleAffinity(LoadTopologyLocked(), console_mask);
+}
+
+void ThreadPlacementService::RecordRemap(bool applied) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (applied) {
+        ++remaps_;
+    } else {
+        ++remap_failures_;
+    }
+}
+
+uint32_t ThreadPlacementService::remaps() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return remaps_;
+}
+
+uint32_t ThreadPlacementService::remap_failures() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return remap_failures_;
+}
+
+std::string ThreadPlacementService::Summary() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_) {
+        return Format("thread placement: off (%s)", selection_.Describe().c_str());
+    }
+    std::string summary = "thread placement: on; " + selection_.Describe();
+    if (!selection_.valid) summary += " (the setting could not be read; using the automatic selection)";
+    summary += "; " + LoadTopologyLocked().Describe();
+    summary += Format("; %u remap(s), %u failure(s)", remaps_, remap_failures_);
+    return summary;
+}
+
+void ThreadPlacementService::SetTopologyForTest(CpuTopology topology) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    topology_ = std::move(topology);
+    topology_loaded_ = true;
+}
 
 }  // namespace blackwall

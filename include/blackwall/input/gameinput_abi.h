@@ -73,6 +73,30 @@ struct GAMEINPUT_KEY_STATE {
     uint16_t Reserved;
 };
 
+// GameInputMouseButtons, in the public header's bit order.
+enum GAMEINPUT_MOUSE_BUTTONS : uint32_t {
+    GAMEINPUT_MOUSE_NONE = 0x00000000,
+    GAMEINPUT_MOUSE_LEFT = 0x00000001,
+    GAMEINPUT_MOUSE_RIGHT = 0x00000002,
+    GAMEINPUT_MOUSE_MIDDLE = 0x00000004,
+    GAMEINPUT_MOUSE_BUTTON4 = 0x00000008,
+    GAMEINPUT_MOUSE_BUTTON5 = 0x00000010,
+    GAMEINPUT_MOUSE_WHEEL_TILT_LEFT = 0x00000020,
+    GAMEINPUT_MOUSE_WHEEL_TILT_RIGHT = 0x00000040,
+};
+
+// GameInputMouseState. The console struct is 40 bytes: the 32-bit button mask,
+// four bytes of padding, then the four 64-bit position and wheel fields. The
+// padding is named so the layout does not depend on the compiler.
+struct GAMEINPUT_MOUSE_STATE {
+    uint32_t Buttons;
+    uint32_t Reserved;
+    int64_t PositionX;
+    int64_t PositionY;
+    int64_t WheelX;
+    int64_t WheelY;
+};
+
 struct GAMEINPUT_RUMBLE_PARAMS {
     float LowFrequency;
     float HighFrequency;
@@ -124,6 +148,13 @@ BLACKWALL_GAMEINPUT_API uint32_t GameInputGetKeyState(
     uint64_t reading,
     uint32_t max_keys,
     GAMEINPUT_KEY_STATE* out_keys);
+// The mouse half of a reading. S_OK and the state for a mouse reading; the
+// reading-not-found code for any other reading. A `reading` of zero reads the
+// host mouse right now instead of a snapshot.
+BLACKWALL_GAMEINPUT_API int32_t GameInputGetMouseState(
+    uint64_t game_input,
+    uint64_t reading,
+    GAMEINPUT_MOUSE_STATE* out_state);
 
 // ---------------------------------------------------------------------------
 // Raw HID gamepads and the keyboard + mouse mapper
@@ -276,5 +307,9 @@ BLACKWALL_GAMEINPUT_API int32_t GameInputInjectKeyState(
     uint64_t device_id,
     const GAMEINPUT_KEY_STATE* keys,
     uint32_t key_count);
+BLACKWALL_GAMEINPUT_API int32_t GameInputInjectMouseState(
+    uint64_t game_input,
+    uint64_t device_id,
+    const GAMEINPUT_MOUSE_STATE* state);
 
 }  // extern "C"

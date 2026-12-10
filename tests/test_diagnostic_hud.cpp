@@ -55,13 +55,17 @@ blackwall::HudStats FullStats() {
     stats.threads_placed = 12;
     stats.p_core_threads = 10;
     stats.ccds_used = 1;
+    stats.vram_used_bytes = 3ull * 1024ull * 1024ull * 1024ull;   // 3 GiB used
+    stats.vram_budget_bytes = 8ull * 1024ull * 1024ull * 1024ull;  // 8 GiB budget
+    stats.pso_warmup_done = 247;
+    stats.pso_warmup_total = 512;
     stats.input = "hid ds5";  // lowercase on purpose: the font is uppercase
     return stats;
 }
 
 void TestLines() {
     const std::vector<std::string> lines = blackwall::DiagnosticHud::FormatLines(FullStats());
-    CHECK_EQ(lines.size(), 5u);
+    CHECK_EQ(lines.size(), 7u);
     CHECK(Contains(lines[0], "F1234"));
     CHECK(Contains(lines[0], "16.7MS"));
     CHECK(Contains(lines[0], "59.9FPS"));
@@ -70,10 +74,10 @@ void TestLines() {
     CHECK(Contains(lines[2], "SHADERS 128"));
     CHECK(Contains(lines[2], "FALLBACKS 2"));
     CHECK(Contains(lines[2], "FAILED 1"));
-    CHECK(Contains(lines[3], "CPU 12T"));
-    CHECK(Contains(lines[3], "10P"));
-    CHECK(Contains(lines[3], "1CCD"));
-    CHECK_EQ(lines[4], std::string("IN HID DS5"));
+    CHECK(Contains(lines[3], "VRAM 3072/8192MB"));
+    CHECK(Contains(lines[4], "PSO 247/512"));
+    CHECK_EQ(lines[5], std::string("CPU 12T 10P 1CCD"));
+    CHECK_EQ(lines[6], std::string("IN HID DS5"));
 
     // A snapshot with only frame timing produces one line: the HUD does not
     // print counters a caller never measured.
@@ -228,6 +232,125 @@ void TestDeterminismAndBounds() {
     CHECK_EQ(blackwall::DiagnosticHud::FormatLines(absent).size(), 1u);
 }
 
+void TestBlitHud() {
+    blackwall::DiagnosticHud hud;
+    blackwall::HudStats stats;
+    stats.frame_index = 1;
+    stats.frame_ms = 16.7f;
+    stats.fps = 60.0f;
+    hud.Update(stats);
+    const blackwall::HudImage image = hud.Render();
+    CHECK(!image.empty());
+    CHECK_EQ(image.stride, image.width);
+
+    // Default options: white-on-black, RGB order, top-left corner.
+    std::vector<uint8_t> target(image.width * image.height * 4, 0);
+    blackwall::HudBlitOptions options;
+    options.x = 0;
+    options.y = 0;
+    CHECK(blackwall::BlitHud(image, target.data(), image.width, image.height, options));
+    size_t lit_pixels = 0;
+    size_t lit_in_target = 0;
+    for (const uint8_t value : image.coverage) {
+        if (value != 0) ++lit_pixels;
+    }
+    for (size_t i = 0; i < target.size(); i += 4) {
+        if (target[i + 3] != 0) ++lit_in_target;
+    }
+    CHECK_EQ(lit_in_target, lit_pixels);
+    // A lit pixel is foreground white blended over black: where coverage is full,
+    // the channel equals the foreground.
+    size_t full_rows = 0;
+    for (size_t i = 0; i + 3 < target.size(); i += 4) {
+        if (target[i] == 255 && target[i + 1] == 255 && target[i + 2] == 255 &&
+            target[i + 3] == 255) {
+            ++full_rows;
+        }
+    }
+    CHECK(full_rows > 0u);
+
+    // BGR order swaps red and blue while green and alpha stay put. A pure-red
+    // foreground writes (255,0,0,255) in RGB order and (0,0,255,255) in BGR.
+    blackwall::HudBlitOptions bgra = options;
+    bgra.bgra = true;
+    bgra.foreground[0] = 255;
+    bgra.foreground[1] = 0;
+    bgra.foreground[2] = 0;
+    bgra.foreground[3] = 255;
+    std::vector<uint8_t> bgra_target(image.width * image.height * 4, 0);
+    CHECK(blackwall::BlitHud(image, bgra_target.data(), image.width, image.height, bgra));
+    size_t swapped = 0;
+    for (size_t i = 0; i + 3 < bgra_target.size(); i += 4) {
+        if (bgra_target[i] == 0 && bgra_target[i + 2] == 255 &&
+            bgra_target[i + 1] == 0 && bgra_target[i + 3] == 255) {
+            ++swapped;
+        }
+    }
+    CHECK(swapped > 0u);
+
+    // Full coverage over a grey background replaces it with the foreground:
+    // lit pixels are foreground white, not the grey background.
+    std::vector<uint8_t> grey(image.width * image.height * 4, 128);
+    blackwall::HudBlitOptions over_grey = options;
+    over_grey.background[0] = 128;
+    over_grey.background[1] = 128;
+    over_grey.background[2] = 128;
+    over_grey.background[3] = 128;
+    CHECK(blackwall::BlitHud(image, grey.data(), image.width, image.height, over_grey));
+    size_t replaced = 0;
+    for (size_t i = 0; i + 3 < grey.size(); i += 4) {
+        if (grey[i] == 255 && grey[i + 1] == 255 && grey[i + 2] == 255 &&
+            grey[i + 3] == 255) {
+            ++replaced;
+        }
+    }
+    CHECK_EQ(replaced, lit_pixels);
+
+    // Clipping: blitting wholly outside the target leaves pixels untouched and
+    // still reports success.
+    std::vector<uint8_t> small(target.size(), 0);
+    blackwall::HudBlitOptions far_away = options;
+    far_away.x = image.width * 2;
+    far_away.y = image.height * 2;
+    CHECK(blackwall::BlitHud(image, small.data(), image.width, image.height, far_away));
+    size_t untouched = 0;
+    for (size_t i = 0; i < small.size(); ++i) {
+        if (small[i] == 0) ++untouched;
+    }
+    CHECK_EQ(untouched, small.size());
+
+    // Blitting at an offset inside an over-sized target paints every lit pixel
+    // where it lands, with nothing clipped.
+    const uint32_t stride = image.width + 8;
+    const uint32_t height = image.height + 8;
+    std::vector<uint8_t> padded(stride * height * 4, 0);
+    blackwall::HudBlitOptions offset = options;
+    offset.x = 4;
+    offset.y = 2;
+    CHECK(blackwall::BlitHud(image, padded.data(), stride, height, offset));
+    size_t painted = 0;
+    for (size_t i = 0; i + 3 < padded.size(); i += 4) {
+        if (padded[i + 3] != 0) ++painted;
+    }
+    CHECK_EQ(painted, lit_pixels);
+
+    // Zero-coverage pixels are left untouched: background shows through.
+    std::vector<uint8_t> untouched_target(target.size(), 42);
+    CHECK(blackwall::BlitHud(image, untouched_target.data(), image.width, image.height, options));
+    size_t background_left = 0;
+    for (size_t i = 3; i < untouched_target.size(); i += 4) {
+        if (untouched_target[i] == 42) ++background_left;
+    }
+    CHECK_EQ(background_left, target.size() / 4 - lit_pixels);
+
+    // Failure cases: null target, empty image, zero dimensions.
+    CHECK(!blackwall::BlitHud(image, nullptr, image.width, image.height, options));
+    blackwall::HudImage empty_image;
+    CHECK(!blackwall::BlitHud(empty_image, target.data(), image.width, image.height, options));
+    CHECK(!blackwall::BlitHud(image, target.data(), 0, image.height, options));
+    CHECK(!blackwall::BlitHud(image, target.data(), image.width, 0, options));
+}
+
 }  // namespace
 
 int main() {
@@ -236,6 +359,7 @@ int main() {
     TestToggle();
     TestClippingAndScaling();
     TestDeterminismAndBounds();
+    TestBlitHud();
 
     if (g_failures == 0) {
         std::cout << "[test_diagnostic_hud] all checks passed\n";

@@ -117,6 +117,21 @@ std::vector<std::string> DiagnosticHud::FormatLines(const HudStats& stats) {
             "SHADERS %u FALLBACKS %u FAILED %u", stats.shader_translations, stats.shader_fallbacks,
             stats.pipeline_failures));
     }
+    if (stats.vram_used_bytes != 0 || stats.vram_budget_bytes != 0) {
+        // Whole megabytes, rounded: a frame line does not need byte precision,
+        // and the budget may be above 4 GiB.
+        const auto to_mb = [](uint64_t bytes) {
+            return static_cast<unsigned long long>((bytes + 524288ull) / 1048576ull);
+        };
+        lines.push_back(Format("VRAM %llu/%lluMB", to_mb(stats.vram_used_bytes),
+                               to_mb(stats.vram_budget_bytes)));
+    }
+    if (stats.pso_warmup_total != 0) {
+        const uint32_t done = std::min(stats.pso_warmup_done, stats.pso_warmup_total);
+        const uint32_t percent =
+            static_cast<uint32_t>(static_cast<uint64_t>(done) * 100u / stats.pso_warmup_total);
+        lines.push_back(Format("PSO %u/%u %u%%", done, stats.pso_warmup_total, percent));
+    }
     if (stats.threads_placed != 0) {
         lines.push_back(Format(
             "CPU %uT %uP %uCCD", stats.threads_placed, stats.p_core_threads, stats.ccds_used));
@@ -191,6 +206,40 @@ HudImage DiagnosticHud::Render() const {
         }
     }
     return image;
+}
+
+bool BlitHud(const HudImage& image, uint8_t* target, uint32_t target_width,
+             uint32_t target_height, const HudBlitOptions& options) {
+    if (target == nullptr || image.empty() || target_width == 0 || target_height == 0) {
+        return false;
+    }
+    const auto blend = [](uint8_t foreground, uint8_t background, uint32_t coverage) {
+        return static_cast<uint8_t>(
+            (static_cast<uint32_t>(foreground) * coverage +
+             static_cast<uint32_t>(background) * (255u - coverage)) /
+            255u);
+    };
+    for (uint32_t y = 0; y < image.height; ++y) {
+        const uint64_t target_y = static_cast<uint64_t>(options.y) + y;
+        if (target_y >= target_height) break;
+        for (uint32_t x = 0; x < image.width; ++x) {
+            const uint64_t target_x = static_cast<uint64_t>(options.x) + x;
+            if (target_x >= target_width) break;
+            const uint32_t coverage = image.At(x, y);
+            if (coverage == 0) continue;
+            uint8_t* pixel = target + (static_cast<size_t>(target_y) * target_width +
+                                       static_cast<size_t>(target_x)) * 4u;
+            const uint8_t red = blend(options.foreground[0], options.background[0], coverage);
+            const uint8_t green = blend(options.foreground[1], options.background[1], coverage);
+            const uint8_t blue = blend(options.foreground[2], options.background[2], coverage);
+            const uint8_t alpha = blend(options.foreground[3], options.background[3], coverage);
+            pixel[0] = options.bgra ? blue : red;
+            pixel[1] = green;
+            pixel[2] = options.bgra ? red : blue;
+            pixel[3] = alpha;
+        }
+    }
+    return true;
 }
 
 }  // namespace blackwall
