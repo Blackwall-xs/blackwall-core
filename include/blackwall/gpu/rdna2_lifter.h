@@ -141,6 +141,28 @@ struct LiftReport {
     std::string dxr_export_name;
     uint32_t dxr_payload_bytes = 0;
     uint32_t dxr_attribute_bytes = 0;
+    // Stage F45: what the lift decided about the program's lane predicates and
+    // its loops before any wave ran them.
+    //
+    // `mask_branches_proven` is how many `s_cbranch_execz`/`s_cbranch_execnz`
+    // instructions the canonical mask table decided: the tested mask was proved
+    // to be the whole wave or to be no lane at all, so no per-lane mask test was
+    // emitted for one.  `mask_writes_elided` is how many mask writes set the
+    // mask they found, which is a write and a branch the console did not need.
+    // Both are facts about the program's own statements, not about a device.
+    uint32_t mask_branches_proven = 0;
+    uint32_t mask_writes_elided = 0;
+    // How many `s_barrier` instructions sat in a loop whose lanes are independent
+    // of each other and were therefore not emitted: a wave64 program emulated as
+    // two 32-lane host waves orders nothing with them, and a loop that touches
+    // neither local memory nor another lane's value has nothing for a barrier to
+    // separate.
+    uint32_t barriers_elided = 0;
+    // How many loops the lift lowered onto `dx.op.waveActiveOp`/
+    // `waveActiveBit` instead of iterating: the console's whole-wave reduction
+    // loops.  A loop the recovery left alone - a prefix scan, or a wave reduced
+    // by something other than one of those operations - is not counted.
+    uint32_t wave_reductions = 0;
     // The instructions of the program whose lowering has no DXIL form, by name,
     // sorted and deduplicated.  An empty list is a module that lowered whole;
     // a name here is an instruction that fell through to the conservative

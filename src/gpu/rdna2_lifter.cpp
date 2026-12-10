@@ -24,9 +24,11 @@
 
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/rdna2_bdd.h"
 #include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
 #include "blackwall/gpu/rdna2_isa.h"
+#include "blackwall/gpu/rdna2_wave.h"
 #include "blackwall/gpu/rdna2_waterfall.h"
 
 namespace blackwall::rdna2 {
@@ -1003,6 +1005,23 @@ Status LiftRdna2ToDxil(
         if (!st.ok()) return st;
     }
 
+    // Stage F45: the program's lane-predicate masks as canonical boolean
+    // functions, and the loops it wrote as whole-wave reductions.  Both are
+    // decided on the IR before a block is lowered, so a mask test the table
+    // proves and a reduction the recovery names are decisions the emission
+    // simply follows.  Neither depends on the wave model the program is being
+    // lowered for; whether a recovery is applied does, and that is decided where
+    // the loop's header is emitted.
+    MaskStructurisation masks;
+    st = StructuriseMasks(ir, control_flow, masks);
+    if (!st.ok()) return st;
+    WaveReductionReport wave_reductions;
+    st = RecoverWaveReductions(ir, control_flow, masks, wave_reductions);
+    if (!st.ok()) return st;
+    LaneIndependenceReport lane_independence;
+    st = AnalyzeLaneIndependence(ir, control_flow, lane_independence);
+    if (!st.ok()) return st;
+
     // Stage F23: what the program's own FSSM root layout and used-resource
     // table say about the descriptors it names.  The resolution follows the
     // operands through the same IR the lowering walks, so the handles the
@@ -1143,6 +1162,15 @@ Status LiftRdna2ToDxil(
     // dx.op.discard(i1): ends this lane's pixel shader invocation (stage F25).
     const dxil::Ty discard_ty = mod.FuncTy(void_t, {i32_t, i1_t});
     const dxil::Ty wave_read_first_ty = mod.FuncTy(i32_t, {i32_t, i32_t});
+    // Stage F45: the whole-wave reductions a console program writes as loops.
+    // dx.op.waveActiveOp.{i32,f32}(opcode, value, kind, sign) reduces the value
+    // across the wave, dx.op.waveActiveBit.i32(opcode, value, kind) is the bit
+    // family (and, or, xor) of the same statement, and dx.op.wavePrefixOp is the
+    // scan.  `kind` and `sign` are the DXIL enumerations: Sum 0, Product 1,
+    // Min 2, Max 3; And 0, Or 1, Xor 2; Signed 0, Unsigned 1.
+    const dxil::Ty wave_active_op_ty = mod.FuncTy(i32_t, {i32_t, i32_t, i8_t, i8_t});
+    const dxil::Ty wave_active_op_f32_ty = mod.FuncTy(f32_t, {i32_t, f32_t, i8_t, i8_t});
+    const dxil::Ty wave_active_bit_ty = mod.FuncTy(i32_t, {i32_t, i32_t, i8_t});
     const dxil::Ty wave_read_at_ty = mod.FuncTy(i32_t, {i32_t, i32_t, i32_t});
     // dx.op.waveActiveBallot(i1) -> the wave's active lanes as four dwords,
     // which is what says whether a lane a modifier names may be read at all.
@@ -1246,6 +1274,9 @@ Status LiftRdna2ToDxil(
     bool use_wave_read_first = false;
     bool use_wave_read_at = false;
     bool use_wave_ballot = false;
+    bool use_wave_active_op = false;
+    bool use_wave_active_op_f32 = false;
+    bool use_wave_active_bit = false;
     bool use_output_cp_id = false;
     bool use_store_patch_constant = false;
     bool use_lds = false;
@@ -1313,6 +1344,9 @@ Status LiftRdna2ToDxil(
     dxil::V wave_read_first_fn{};
     dxil::V wave_read_at_fn{};
     dxil::V wave_ballot_fn{};
+    dxil::V wave_active_op_fn{};
+    dxil::V wave_active_op_f32_fn{};
+    dxil::V wave_active_bit_fn{};
     dxil::V lds_global{};
     dxil::V atomic_binop_fn{};
     dxil::V atomic_cmpxchg_fn{};
@@ -1594,6 +1628,31 @@ Status LiftRdna2ToDxil(
             wave_ballot_fn = mod.Function("dx.op.waveActiveBallot", wave_ballot_ty, dxil::Attr::ReadNone, false);
         }
         return wave_ballot_fn;
+    };
+    auto ensure_wave_active_op = [&]() -> dxil::V {
+        if (!use_wave_active_op) {
+            use_wave_active_op = true;
+            wave_active_op_fn = mod.Function("dx.op.waveActiveOp.i32", wave_active_op_ty,
+                                             dxil::Attr::ReadNone, false);
+        }
+        return wave_active_op_fn;
+    };
+    auto ensure_wave_active_op_f32 = [&]() -> dxil::V {
+        if (!use_wave_active_op_f32) {
+            use_wave_active_op_f32 = true;
+            wave_active_op_f32_fn = mod.Function("dx.op.waveActiveOp.f32",
+                                                 wave_active_op_f32_ty, dxil::Attr::ReadNone,
+                                                 false);
+        }
+        return wave_active_op_f32_fn;
+    };
+    auto ensure_wave_active_bit = [&]() -> dxil::V {
+        if (!use_wave_active_bit) {
+            use_wave_active_bit = true;
+            wave_active_bit_fn = mod.Function("dx.op.waveActiveBit.i32", wave_active_bit_ty,
+                                              dxil::Attr::ReadNone, false);
+        }
+        return wave_active_bit_fn;
     };
     auto ensure_atomic_binop = [&]() -> dxil::V {
         if (!use_atomic_binop) {
@@ -2033,6 +2092,24 @@ Status LiftRdna2ToDxil(
             unsupported_opcodes.push_back(text);
         }
     };
+
+    // Stage F45: what the lift decided about the program's lane predicates and
+    // its loops, counted as it emits them.
+    uint32_t mask_branches_proven = 0;
+    uint32_t mask_writes_elided = static_cast<uint32_t>(masks.writes_elided);
+    uint32_t barriers_elided = 0;
+    uint32_t wave_reductions_applied = 0;
+    // The value a recovered reduction computes, by the block its header ends, so
+    // the exit block's phi can be wired to it once every block is lowered.
+    std::map<size_t, std::pair<dxil::V, size_t>> reduction_results;
+    // A whole-wave reduction is a statement about the guest wave the loop runs.
+    // DXIL's `waveActiveOp` reduces over the host wave's own lanes, so the
+    // recovery is applied only where one host wave is one guest wave and the
+    // loop runs every lane: a Wave64 program emulated as two 32-lane host waves
+    // would reduce each half on its own and answer half of the wave, which is a
+    // wrong program rather than an optimisation.  Such a program keeps the loop
+    // it wrote.
+    const bool collapse_reductions = !emulate_wave64;
 
     // The values the instruction writes, in order.
     auto write_results = [&](const IrInst& inst, const std::vector<dxil::V>& vals) {
@@ -9056,13 +9133,25 @@ Status LiftRdna2ToDxil(
                 // chain does not name is named in the report below, so a
                 // program-control instruction never disappears silently.
                 if (name == "s_barrier") {
-                    // The group barrier every lane of the group waits at.  It
-                    // orders every UAV write made before it and holds the group's
-                    // waves at the barrier, which is DXIL's thread-group and
-                    // UAV-global pair (0x1 | 0x4).  The group-shared flag cannot be
-                    // named beside the UAV one - the validator takes the wider of
-                    // the two - so the write is the UAV global alone (stage F39).
-                    mod.EmitCall(cur, ensure_barrier(), {mod.I32(80u), mod.I32(0x5u)});
+                    if (emulate_wave64 && lane_independence.BarrierIsElidable(b)) {
+                        // Stage F45: a 64-lane program emulated as two 32-lane
+                        // host waves needs no barrier inside a loop whose body
+                        // touches neither the group's shared block nor another
+                        // lane's value.  A program that is not being emulated
+                        // keeps every barrier it wrote, because the console
+                        // itself may need it to hold the group's waves together.
+                        ++barriers_elided;
+                    } else {
+                        // The group barrier every lane of the group waits at.
+                        // It orders every UAV write made before it and holds
+                        // the group's waves at the barrier, which is DXIL's
+                        // thread-group and UAV-global pair (0x1 | 0x4).  The
+                        // group-shared flag cannot be named beside the UAV one
+                        // - the validator takes the wider of the two - so the
+                        // write is the UAV global alone (stage F39).
+                        mod.EmitCall(cur, ensure_barrier(),
+                                     {mod.I32(80u), mod.I32(0x5u)});
+                    }
                 } else if (name == "s_wakeup" || name == "s_icache_inv" ||
                            name == "s_version" || name == "s_subvector_loop_begin" ||
                            name == "s_subvector_loop_end") {
@@ -9334,9 +9423,54 @@ Status LiftRdna2ToDxil(
         }
         val_map.half = 0;
 
+        // Stage F45: a recovered whole-wave reduction is one intrinsic, not a
+        // loop.  The value the accumulator enters the header with is reduced
+        // across the wave here, and the back edge the latch would have taken is
+        // never taken, so the loop body runs at most once and the intrinsic's
+        // answer - not the body's own accumulation - is what the exit block's phi
+        // carries out.  The body is still lowered: its blocks stay reachable from
+        // the header the program wrote, so the module keeps the shape the IR
+        // named and no value is left without a block that defines it.
+        const WaveReduction* reduction =
+            collapse_reductions ? wave_reductions.ReductionOfHeader(b) : nullptr;
+        if (reduction != nullptr && !block_ended &&
+            reduction->shape == WaveReductionShape::kWholeWave) {
+            const dxil::V carried = get_val(reduction->carried, i32_t);
+            const bool bits_form = reduction->kind == WaveReductionKind::kBitAnd ||
+                                   reduction->kind == WaveReductionKind::kBitOr ||
+                                   reduction->kind == WaveReductionKind::kBitXor;
+            const uint32_t kind_value =
+                static_cast<uint32_t>(reduction->kind) -
+                (bits_form ? static_cast<uint32_t>(WaveReductionKind::kBitAnd) : 0u);
+            const uint32_t sign_value = reduction->is_signed ? 0u : 1u;
+            dxil::V reduced{};
+            if (bits_form) {
+                reduced = mod.EmitCall(cur, ensure_wave_active_bit(),
+                                       {mod.I32(120u), carried, mod.I8(kind_value)});
+            } else if (reduction->is_float) {
+                const dxil::V as_float = mod.EmitCast(cur, dxil::Cast::Bitcast, carried, f32_t);
+                const dxil::V across = mod.EmitCall(
+                    cur, ensure_wave_active_op_f32(),
+                    {mod.I32(119u), as_float, mod.I8(kind_value), mod.I8(0u)});
+                reduced = mod.EmitCast(cur, dxil::Cast::Bitcast, across, i32_t);
+            } else {
+                reduced = mod.EmitCall(
+                    cur, ensure_wave_active_op(),
+                    {mod.I32(119u), carried, mod.I8(kind_value), mod.I8(sign_value)});
+            }
+            ++wave_reductions_applied;
+            reduction_results[reduction->exit] = {reduced, b};
+        }
+
         if (block_ended) {
             // The block ended inside an instruction; its terminator is already
             // written.
+        } else if (reduction != nullptr && reduction->latch == b) {
+            // The back edge of a recovered reduction is never taken: the
+            // intrinsic already answered what the loop would have accumulated.
+            mod.Terminate(cur, dxil::Term::CondBr(mod.Bool(false),
+                                                 dxil_blocks[block.exit.taken],
+                                                 dxil_blocks[block.exit.not_taken]));
         } else if (block.exit.kind == Exit::Kind::Jump) {
             mod.Terminate(cur, dxil::Term::Br(dxil_blocks[block.exit.taken]));
         } else if (ring != nullptr && ring->latch == b) {
@@ -9395,10 +9529,20 @@ Status LiftRdna2ToDxil(
                 const std::string_view nm =
                     last.machine.name ? std::string_view(last.machine.name) : std::string_view{};
                 if (nm == "s_cbranch_execz" || nm == "s_cbranch_execnz") {
-                    // A branch tests the whole 64-lane wave, both halves of a
-                    // paired one included: a lane left enabled in either half
-                    // is a lane left enabled.
-                    cond = any_half(cur, [&]() { return exec_active(cur, last); });
+                    const MaskBranchProof* proof = masks.BranchOf(b);
+                    if (proof != nullptr) {
+                        // Stage F45: the canonical mask table proved what the
+                        // tested mask is for every wave, so the test is the
+                        // constant it proved and no per-lane mask arithmetic is
+                        // emitted for it.
+                        cond = mod.Bool(proof->always_active);
+                        ++mask_branches_proven;
+                    } else {
+                        // A branch tests the whole 64-lane wave, both halves of
+                        // a paired one included: a lane left enabled in either
+                        // half is a lane left enabled.
+                        cond = any_half(cur, [&]() { return exec_active(cur, last); });
+                    }
                     invert = (nm == "s_cbranch_execz");
                 } else if (nm == "s_cbranch_vccz" || nm == "s_cbranch_vccnz") {
                     // `vcc` holds a compare's outcome across the wave: a lane
@@ -9475,6 +9619,19 @@ Status LiftRdna2ToDxil(
                     inc.emplace_back(get_val(phi.args[k], pty),
                                      edge != edge_end.end() ? edge->second
                                                             : block_end[pred]);
+                }
+                // Stage F45: the exit block's phi for a recovered reduction's
+                // accumulator takes the reduced value down every edge, because
+                // the header leaves for the exit with the intrinsic's answer and
+                // the back edge is never taken.  The edges themselves stay the
+                // ones the IR named, so the phi keeps one entry per predecessor.
+                const auto reduced = reduction_results.find(b);
+                if (reduced != reduction_results.end()) {
+                    const WaveReduction* recovered =
+                        wave_reductions.ReductionOfHeader(reduced->second.second);
+                    if (recovered != nullptr && phi.reg == recovered->accumulator) {
+                        for (auto& incoming : inc) incoming.first = reduced->second.first;
+                    }
                 }
                 mod.SetPhi(block_phis[b][half][pi], std::move(inc));
             }
@@ -9835,7 +9992,8 @@ Status LiftRdna2ToDxil(
     // adds and multiplies doubles that declare it is refused.
     const bool module_double_extension = module_doubles && mod.UsesDoubleExtensions();
     uint64_t shader_flags = 0;
-    if (use_wave_lane_idx || use_wave_read_first || use_wave_read_at || use_wave_ballot) {
+    if (use_wave_lane_idx || use_wave_read_first || use_wave_read_at || use_wave_ballot ||
+        use_wave_active_op || use_wave_active_op_f32 || use_wave_active_bit) {
         shader_flags |= (1ull << 19);  // WAVE_OPS (524288)
     }
     if (module_int64) {
@@ -10248,6 +10406,13 @@ Status LiftRdna2ToDxil(
         // query, and how many of them the console program drove in a loop.
         report->ray_query_traversals = ray_query_traversals;
         report->ray_query_console_loops = ray_query_console_loops;
+        // Stage F45: the mask tests the canonical table decided, the mask writes
+        // it found redundant, the barriers a lane-local loop did not need, and
+        // the whole-wave reductions lowered onto DXIL's own intrinsic.
+        report->mask_branches_proven = mask_branches_proven;
+        report->mask_writes_elided = mask_writes_elided;
+        report->barriers_elided = barriers_elided;
+        report->wave_reductions = wave_reductions_applied;
         // Stage F26: the export a library container carries.
         report->is_dxr_library = is_library;
         if (is_library) {
