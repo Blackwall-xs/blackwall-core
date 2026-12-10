@@ -865,13 +865,11 @@ int main() {
     }
 
     // The shim runs on that scheduler: two queues carry the same backlog, and the
-    // realtime one is served eight times as often, so it finishes its whole batch
-    // while the low queue still has most of its own waiting. Both backlogs are the
-    // same length, which keeps the check a function of the weights rather than of
-    // which worker thread the OS started first, and the stats say which weight
-    // each queue was given.
+    // realtime one is served eight times as often. The snapshot is taken while
+    // both queues still have work, so the check measures the weights rather than
+    // how fast the low queue drains once the realtime one is finished.
     {
-        constexpr uint32_t kLiveBacklog = 2000;
+        constexpr uint32_t kLiveBacklog = 4000;
         QueueDesc low_desc = desc;
         low_desc.priority = -1;
         low_desc.capacity = 0x2000;
@@ -905,26 +903,39 @@ int main() {
         // head start that hides a queue that was starved.
         VCall<void>(rt_queue, kSubmit);
         VCall<void>(low_queue, kSubmit);
-        SX_CHECK(WaitComplete(status, 1));
-        SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) == 0);
-        SX_CHECK(rt_backlog[0] == Pattern(0) && rt_backlog[kLiveBacklog * 16 - 1] ==
-                 Pattern(kLiveBacklog * 16 - 1));
 
+        // Snapshot the turn counts after the realtime queue has taken a thousand
+        // turns and while it still has work of its own. Reading the counts only
+        // after it finishes would measure the low queue's drain rate instead.
         blackwall::io::QueueScheduleStats queues[8] = {};
-        const int32_t count = BlackwallDStorageGuestQueueStats(queues, 8);
-        SX_CHECK(count >= 2);
         const blackwall::io::QueueScheduleStats* low_stats = nullptr;
         const blackwall::io::QueueScheduleStats* rt_stats = nullptr;
-        for (int32_t i = 0; i < count && i < 8; ++i) {
-            if (queues[i].priority == -1) low_stats = &queues[i];
-            if (queues[i].priority == 2) rt_stats = &queues[i];
+        bool observed = false;
+        for (int attempt = 0; attempt < 5000 && !observed; ++attempt) {
+            const int32_t count = BlackwallDStorageGuestQueueStats(queues, 8);
+            low_stats = nullptr;
+            rt_stats = nullptr;
+            for (int32_t i = 0; i < count && i < 8; ++i) {
+                if (queues[i].priority == -1) low_stats = &queues[i];
+                if (queues[i].priority == 2) rt_stats = &queues[i];
+            }
+            if (low_stats && rt_stats && rt_stats->turns >= 1000 && rt_stats->depth > 0) {
+                observed = true;
+            } else {
+                Sleep(1);
+            }
         }
-        SX_CHECK(low_stats != nullptr && rt_stats != nullptr);
+        SX_CHECK(observed && low_stats != nullptr && rt_stats != nullptr);
         SX_CHECK(low_stats->weight == 1 && rt_stats->weight == 8);
-        // The realtime queue drained its whole batch while the low queue still had
-        // more than half of the same-sized one waiting.
-        SX_CHECK(rt_stats->turns >= kLiveBacklog && rt_stats->depth == 0);
-        SX_CHECK(low_stats->depth > kLiveBacklog / 2);
+        // At a thousand realtime turns the low queue has had about a hundred and
+        // twenty-five; four to one leaves room for a slow thread but not for a
+        // queue that is served at the realtime queue's rate.
+        SX_CHECK(rt_stats->turns >= 4 * low_stats->turns);
+        SX_CHECK(low_stats->depth > 0);
+        SX_CHECK(WaitComplete(status, 1));
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) == 0);
+        SX_CHECK(rt_backlog[0] == Pattern(0) &&
+                 rt_backlog[kLiveBacklog * 16 - 1] == Pattern(kLiveBacklog * 16 - 1));
         SX_CHECK(WaitComplete(status, 0));
         SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
         for (uint32_t i = 0; i < kLiveBacklog; ++i) {
