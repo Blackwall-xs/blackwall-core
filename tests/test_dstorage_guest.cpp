@@ -864,10 +864,14 @@ int main() {
         SX_CHECK(rr.SetPriority(low, 2) && rr.Weight(low) == 8 && rr.Priority(low) == 2);
     }
 
-    // The shim runs on that scheduler: a realtime queue is not made to wait
-    // behind a low queue's backlog, and the queue stats say which weight each
-    // queue was given.
+    // The shim runs on that scheduler: two queues carry the same backlog, and the
+    // realtime one is served eight times as often, so it finishes its whole batch
+    // while the low queue still has most of its own waiting. Both backlogs are the
+    // same length, which keeps the check a function of the weights rather than of
+    // which worker thread the OS started first, and the stats say which weight
+    // each queue was given.
     {
+        constexpr uint32_t kLiveBacklog = 2000;
         QueueDesc low_desc = desc;
         low_desc.priority = -1;
         low_desc.capacity = 0x2000;
@@ -877,28 +881,34 @@ int main() {
                  low_queue != nullptr);
         QueueDesc rt_desc = desc;
         rt_desc.priority = 2;
+        rt_desc.capacity = 0x2000;
         rt_desc.name = "realtime queue";
         void* rt_queue = nullptr;
         SX_CHECK(VCall<int32_t>(factory, kCreateQueue, &rt_desc, &kAnyIid, &rt_queue) == 0 &&
                  rt_queue != nullptr);
 
-        std::vector<uint8_t> backlog(2000 * 16, 0);
-        for (uint32_t i = 0; i < 2000; ++i) {
-            Request r = FileRead(file, static_cast<uint64_t>(i) * 16, backlog.data() + i * 16, 16);
-            r.name = "backlog";
-            VCall<void>(low_queue, kEnqueueRequest, &r);
+        std::vector<uint8_t> low_backlog(kLiveBacklog * 16, 0);
+        std::vector<uint8_t> rt_backlog(kLiveBacklog * 16, 0);
+        for (uint32_t i = 0; i < kLiveBacklog; ++i) {
+            Request low = FileRead(file, static_cast<uint64_t>(i) * 16,
+                                   low_backlog.data() + i * 16, 16);
+            low.name = "low backlog";
+            VCall<void>(low_queue, kEnqueueRequest, &low);
+            Request rt = FileRead(file, static_cast<uint64_t>(i) * 16,
+                                  rt_backlog.data() + i * 16, 16);
+            rt.name = "realtime backlog";
+            VCall<void>(rt_queue, kEnqueueRequest, &rt);
         }
         VCall<void>(low_queue, kEnqueueStatus, status, 0u);
-        std::vector<uint8_t> foreground(16, 0);
-        Request rrt = FileRead(file, 4096, foreground.data(), 16);
-        rrt.name = "realtime";
-        VCall<void>(rt_queue, kEnqueueRequest, &rrt);
         VCall<void>(rt_queue, kEnqueueStatus, status, 1u);
-        VCall<void>(low_queue, kSubmit);
+        // The realtime queue is submitted first: the check must not credit it a
+        // head start that hides a queue that was starved.
         VCall<void>(rt_queue, kSubmit);
+        VCall<void>(low_queue, kSubmit);
         SX_CHECK(WaitComplete(status, 1));
         SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) == 0);
-        SX_CHECK(Matches(foreground, 4096));
+        SX_CHECK(rt_backlog[0] == Pattern(0) && rt_backlog[kLiveBacklog * 16 - 1] ==
+                 Pattern(kLiveBacklog * 16 - 1));
 
         blackwall::io::QueueScheduleStats queues[8] = {};
         const int32_t count = BlackwallDStorageGuestQueueStats(queues, 8);
@@ -911,11 +921,15 @@ int main() {
         }
         SX_CHECK(low_stats != nullptr && rt_stats != nullptr);
         SX_CHECK(low_stats->weight == 1 && rt_stats->weight == 8);
-        // The realtime request ran while the low queue still had its backlog.
-        SX_CHECK(rt_stats->turns >= 1 && rt_stats->depth == 0);
-        SX_CHECK(low_stats->depth > 0);
+        // The realtime queue drained its whole batch while the low queue still had
+        // more than half of the same-sized one waiting.
+        SX_CHECK(rt_stats->turns >= kLiveBacklog && rt_stats->depth == 0);
+        SX_CHECK(low_stats->depth > kLiveBacklog / 2);
         SX_CHECK(WaitComplete(status, 0));
         SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
+        for (uint32_t i = 0; i < kLiveBacklog; ++i) {
+            SX_CHECK(low_backlog[i * 16] == Pattern(i * 16));
+        }
         SX_CHECK(VCall<uint32_t>(low_queue, kRelease) == 0);
         SX_CHECK(VCall<uint32_t>(rt_queue, kRelease) == 0);
     }
