@@ -659,6 +659,12 @@ blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
+# F47: the COPY queue's passes and their fence-held staging ring, the
+# bidirectional UAV readback diff (AVX2 and its scalar reference), and the
+# physical-page alias pool's packing. No device and no host API behind any of
+# it, so the same test runs wherever the library builds.
+blackwall_add_test(test_f47_async_copy_alias_pool tests/test_f47_async_copy_alias_pool.cpp)
+blackwall_enable_warnings(test_f47_async_copy_alias_pool)
 
 # N6 readiness gate: the synthetic pipeline test drives the gate on its own
 # clock, so boot-to-ready is measured without a title and without sleeping.
