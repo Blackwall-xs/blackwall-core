@@ -721,6 +721,13 @@ typedef struct D3D12XBOX_DESCRIPTOR_MIRROR_STATS {
     // The highest number of host slots in use at once, and the number in use now.
     uint64_t PeakHostSlots;
     uint64_t HostSlotsInUse;
+    // F56: resource tokens the mirror kept and released.
+    uint64_t ResourcesRetained;
+    uint64_t ResourcesReleased;
+    // Host slots recycled only after the fence that named them had completed.
+    uint64_t SlotsRetired;
+    // Evictions refused because the candidate slot was still in flight.
+    uint64_t DelayedRecycles;
 } D3D12XBOX_DESCRIPTOR_MIRROR_STATS;
 
 // The counters of the mirrored COM descriptor heap `guest_heap` is, or -1 when
