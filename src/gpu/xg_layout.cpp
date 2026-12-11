@@ -4,7 +4,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstring>
+#include <execution>
+#include <numeric>
 #include <vector>
 
 namespace blackwall::gpu::xg {
@@ -948,6 +951,30 @@ void ComputeBufferLayout(const XG_BUFFER_DESC& desc, XG_RESOURCE_LAYOUT* out_ptr
     ml.SampleCount = 1;
     ml.SwizzleMode = XG_SWIZZLE_MODE_LINEAR;
     ml.Reserved60 = 1;
+}
+
+size_t CopyRowsFromSubresourcesParallel(const XG_RESOURCE_LAYOUT& layout,
+                                        const void* resource_base,
+                                        const DirtyCopyRequest* requests, size_t count) {
+    if (!requests || count == 0) {
+        return 0;
+    }
+    // One copied flag per request: the parallel walk writes disjoint staging
+    // ranges and reads one read-only layout, so nothing else is shared.
+    std::vector<uint32_t> indices(count);
+    std::iota(indices.begin(), indices.end(), 0u);
+    std::atomic<size_t> copied{0};
+    std::for_each(std::execution::par, indices.begin(), indices.end(),
+                  [&](uint32_t index) {
+                      const DirtyCopyRequest& request = requests[index];
+                      if (CopyRowsFromSubresource(layout, resource_base, request.mip,
+                                                  request.slice, request.first_row,
+                                                  request.row_count, request.dst,
+                                                  request.dst_row_pitch)) {
+                          copied.fetch_add(1, std::memory_order_relaxed);
+                      }
+                  });
+    return copied.load(std::memory_order_relaxed);
 }
 
 }  // namespace blackwall::gpu::xg
