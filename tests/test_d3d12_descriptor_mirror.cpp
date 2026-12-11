@@ -260,6 +260,175 @@ void MoreThanAMillionSlotsUnderConcurrentWrites() {
     }
 }
 
+// F56: a slot keeps the token of the resource it names until the slot stops
+// naming it, and the caller is told exactly once which tokens it may release.
+void RetainedResourcesFollowTheSlot() {
+    DescriptorMirror mirror(16, 4, 1);
+    const uint64_t kFirst = 0x1111ull;
+    const uint64_t kSecond = 0x2222ull;
+
+    const DescriptorMirror::WriteTarget first = mirror.BeginWrite(3);
+    SX_REQUIRE(first.host_slot != kInvalidDescriptorSlot);
+    mirror.NoteBinding(3, kFirst, DescriptorUavKind::Float);
+    mirror.CommitWrite(3);
+    SX_REQUIRE(mirror.ResourceToken(3) == kFirst);
+    SX_REQUIRE(mirror.NullKind(3) == DescriptorUavKind::Float);
+    SX_REQUIRE(mirror.Stats().resources_retained == 1u);
+
+    // The same resource again retains nothing new and releases nothing.
+    mirror.NoteBinding(3, kFirst, DescriptorUavKind::Float);
+    SX_REQUIRE(mirror.Stats().resources_retained == 1u);
+    SX_REQUIRE(mirror.TakeReleasedResources().empty());
+
+    // Overwriting the slot with another resource hands the first token back.
+    mirror.NoteBinding(3, kSecond, DescriptorUavKind::Uint);
+    SX_REQUIRE(mirror.ResourceToken(3) == kSecond);
+    SX_REQUIRE(mirror.NullKind(3) == DescriptorUavKind::Uint);
+    SX_REQUIRE(mirror.Stats().resources_retained == 2u);
+    SX_REQUIRE(mirror.Stats().resources_released == 1u);
+    const std::vector<uint64_t> released = mirror.TakeReleasedResources();
+    SX_REQUIRE(released.size() == 1u);
+    SX_REQUIRE(released[0] == kFirst);
+
+    // Filling the pool of four and writing once more recycles the least
+    // recently used slot, and the token it still named is reported for
+    // release at the moment the descriptor stops naming it.
+    const uint32_t first_host = mirror.HostSlot(3);
+    SX_REQUIRE(first_host != kInvalidDescriptorSlot);
+    for (uint32_t slot = 7; slot <= 15; slot += 4) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        mirror.NoteBinding(slot, 0x9000ull + slot, DescriptorUavKind::None);
+        mirror.CommitWrite(slot);
+    }
+    const DescriptorMirror::WriteTarget fifth = mirror.BeginWrite(1);
+    SX_REQUIRE(fifth.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(fifth.host_slot == first_host);  // the pool's oldest slot
+    mirror.NoteBinding(1, 0x9001ull, DescriptorUavKind::None);
+    mirror.CommitWrite(1);
+    const std::vector<uint64_t> evicted = mirror.TakeReleasedResources();
+    SX_REQUIRE(evicted.size() == 1u);
+    SX_REQUIRE(evicted[0] == kSecond);
+    SX_REQUIRE(mirror.ResourceToken(3) == kNoKeptDescriptorResource);
+    SX_REQUIRE(mirror.NullKind(3) == DescriptorUavKind::None);
+}
+
+// F56: the typed null form a slot is cleared with is the kind the slot held,
+// and a recycled slot starts from the untyped form again.
+void TypedNullKindsAreKeptAndCleared() {
+    DescriptorMirror mirror(16, 4, 1);
+    const DescriptorUavKind kinds[4] = {
+        DescriptorUavKind::Float, DescriptorUavKind::Uint,
+        DescriptorUavKind::RawBuffer, DescriptorUavKind::None};
+    for (uint32_t i = 0; i < 4; ++i) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(i);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        mirror.NoteBinding(i, 0x100ull + i, kinds[i]);
+        mirror.CommitWrite(i);
+        SX_REQUIRE(mirror.NullKind(i) == kinds[i]);
+        SX_REQUIRE(mirror.NullKindForHostSlot(target.host_slot) == kinds[i]);
+    }
+
+    const DescriptorMirror::WriteTarget fifth = mirror.BeginWrite(8);
+    SX_REQUIRE(fifth.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(fifth.recycled);  // the pool of four was full
+    mirror.CommitWrite(8);
+    // The recycled host slot is cleared back to the untyped form until a new
+    // view names a kind again.
+    SX_REQUIRE(mirror.NullKindForHostSlot(fifth.host_slot) == DescriptorUavKind::None);
+    SX_REQUIRE(!mirror.TakeReleasedResources().empty());
+}
+
+// F56: a host slot the GPU is still naming is not recycled until the fence
+// that named it has completed, and a completion behind the last one never
+// moves the mirror's point backwards.
+void ASlotInFlightIsRecycledOnlyAfterTheFencePasses() {
+    DescriptorMirror mirror(16, 2, 1);
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        mirror.NoteBinding(slot, 0x50ull + slot, DescriptorUavKind::Uint);
+        mirror.CommitWrite(slot);
+    }
+    SX_REQUIRE(mirror.pending_retirements() == 0u);
+
+    // The submission names every resident slot; until its fence completes,
+    // neither slot may be recycled and the pool answers exhausted.
+    mirror.MarkAllInFlight(5);
+    SX_REQUIRE(mirror.pending_retirements() == 2u);
+    const DescriptorMirror::WriteTarget blocked = mirror.BeginWrite(4);
+    SX_REQUIRE(blocked.host_slot == kInvalidDescriptorSlot);
+    const DescriptorMirrorStats blocked_stats = mirror.Stats();
+    SX_REQUIRE(blocked_stats.delayed_recycles == 2u);
+    SX_REQUIRE(blocked_stats.evictions == 0u);
+
+    // One slot alone can be named, to a value ahead of the batch's own.
+    mirror.MarkSlotInFlight(1, 7);
+    mirror.AdvanceFence(5);
+    SX_REQUIRE(mirror.completed_fence() == 5u);
+    // Slot 0's fence completed, slot 1's (7) is still ahead of the point.
+    SX_REQUIRE(mirror.pending_retirements() == 1u);
+    const DescriptorMirror::WriteTarget partial = mirror.BeginWrite(4);
+    SX_REQUIRE(partial.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(partial.recycled);
+    mirror.NoteBinding(4, 0x60ull, DescriptorUavKind::Float);
+    mirror.CommitWrite(4);
+    const DescriptorMirrorStats retired_stats = mirror.Stats();
+    SX_REQUIRE(retired_stats.evictions == 1u);
+    SX_REQUIRE(retired_stats.slots_retired == 1u);
+
+    // A completion behind the last one is ignored, not a rewind.
+    mirror.AdvanceFence(1);
+    SX_REQUIRE(mirror.completed_fence() == 5u);
+    mirror.AdvanceFence(7);
+    SX_REQUIRE(mirror.completed_fence() == 7u);
+    SX_REQUIRE(mirror.pending_retirements() == 0u);
+    const DescriptorMirror::WriteTarget next = mirror.BeginWrite(9);
+    SX_REQUIRE(next.host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(9);
+    SX_REQUIRE(mirror.Stats().slots_retired == 2u);
+}
+
+// F56: the device-free arithmetic behind the shim's per-thread RTV/DSV staging
+// heaps. One ring per thread and per heap type, so `Allocate` never races
+// another thread's cursor; these checks pin the wrap and the counters.
+void TheStagingRingWrapsAndCounts() {
+    DescriptorStagingRing ring;
+    SX_REQUIRE(ring.capacity() == 0u);
+    const DescriptorStagingRing::Run empty = ring.Allocate(3);
+    SX_REQUIRE(empty.count == 0u);
+
+    ring.Resize(8);
+    SX_REQUIRE(ring.capacity() == 8u);
+    const DescriptorStagingRing::Run first = ring.Allocate(3);
+    SX_REQUIRE(first.first_slot == 0u);
+    SX_REQUIRE(first.count == 3u);
+    SX_REQUIRE(!first.wrapped);
+    const DescriptorStagingRing::Run second = ring.Allocate(4);
+    SX_REQUIRE(second.first_slot == 3u);
+    SX_REQUIRE(second.count == 4u);
+    SX_REQUIRE(!second.wrapped);
+    // The tail holds one slot; a run of six wraps to the front and the cursor
+    // lands on the slots the front now holds.
+    const DescriptorStagingRing::Run third = ring.Allocate(6);
+    SX_REQUIRE(third.first_slot == 7u);
+    SX_REQUIRE(third.count == 6u);
+    SX_REQUIRE(third.wrapped);
+    SX_REQUIRE(ring.cursor() == 5u);
+    SX_REQUIRE(ring.allocations() == 3u);
+    SX_REQUIRE(ring.wraps() == 1u);
+    // A run larger than the ring is clamped to it, and still wraps.
+    const DescriptorStagingRing::Run whole = ring.Allocate(99);
+    SX_REQUIRE(whole.count == 8u);
+    SX_REQUIRE(whole.wrapped);
+    SX_REQUIRE(ring.allocations() == 4u);
+    SX_REQUIRE(ring.wraps() == 2u);
+    // A run of none is an empty run that is not counted.
+    const DescriptorStagingRing::Run none = ring.Allocate(0);
+    SX_REQUIRE(none.count == 0u);
+    SX_REQUIRE(ring.allocations() == 4u);
+}
+
 }  // namespace
 
 int main() {
@@ -272,6 +441,10 @@ int main() {
     AWindowIsContiguousAndPinned();
     AnOversizedWindowIsRefused();
     MoreThanAMillionSlotsUnderConcurrentWrites();
+    RetainedResourcesFollowTheSlot();
+    TypedNullKindsAreKeptAndCleared();
+    ASlotInFlightIsRecycledOnlyAfterTheFencePasses();
+    TheStagingRingWrapsAndCounts();
     std::cout << "[test_d3d12_descriptor_mirror] all checks passed\n";
     return 0;
 }

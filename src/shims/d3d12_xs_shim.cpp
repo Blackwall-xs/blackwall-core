@@ -6141,27 +6141,11 @@ static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, ref_count) ==
               blackwall::gpu::d3d12x::kCmdListInlineEnd);
 
 #if defined(_WIN32)
-uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
-                           RootSignatureEntry& rs,
-                           ID3D12GraphicsCommandList* cmd,
-                           bool compute);
-static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute) {
-    const uint64_t device_handle =
-        compute ? obj->bindless_compute_device : obj->bindless_graphics_device;
-    const uint64_t rs_handle = compute ? obj->bindless_compute_rs : obj->bindless_graphics_rs;
-    if (device_handle == 0u || rs_handle == 0u) return 0;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) return 0;
-    auto& dev = *dev_it->second;
-    auto rs_it = dev.root_signatures.find(rs_handle);
-    if (rs_it == dev.root_signatures.end()) return 0;
-    if (!dev.backend || !obj->pc_device ||
-        static_cast<ID3D12Device*>(dev.backend->NativeDevice()) != obj->pc_device) return 0;
-    return ApplyRootBindings(dev, *rs_it->second, obj->pc_list, compute);
-}
+// Publishes the bindings of the bindless signature the guest set on `obj`,
+// immediately before the draw or the dispatch that reads them. Defined with the
+// binding machinery itself, further down the file.
+static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute);
 #endif
-
 
 #if defined(_WIN32)
 static void RecordPendingRootTable(XboxD3D12GraphicsCommandListProxy* obj,
@@ -7649,16 +7633,29 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetRenderTargets(
 
         D3D12_CPU_DESCRIPTOR_HANDLE* dst_rtvs = nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE dst_dsv = {};
+        bool dsv_staged = false;
 
-        if (src_rtvs && numRTVs > 0) {
+        if (src_rtvs) {
             auto& rtv_ring = GetThreadRTVRing(512, obj->pc_device);
-            if (rtv_ring.capacity() > 0) {
+            const uint32_t capacity = rtv_ring.capacity();
+            if (capacity > 0) {
                 auto run = rtv_ring.Allocate(static_cast<uint32_t>(numRTVs));
-                dst_rtvs = new D3D12_CPU_DESCRIPTOR_HANDLE[run.count];
-                for (uint32_t i = 0; i < run.count; ++i) {
-                    dst_rtvs[i] = g_thread_rtv_start;
-                    dst_rtvs[i].ptr += static_cast<SIZE_T>(run.first_slot + i) * obj->pc_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-                    obj->pc_device->CopyDescriptorsSimple(1, dst_rtvs[i], src_rtvs[i], D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+                // Stage only a run that served every target: a run the ring could
+                // not serve in full would hand the list fewer targets than the
+                // title asked for, so the originals go through untouched instead.
+                if (run.count == static_cast<uint32_t>(numRTVs)) {
+                    dst_rtvs = new D3D12_CPU_DESCRIPTOR_HANDLE[run.count];
+                    const SIZE_T increment =
+                        obj->pc_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+                    for (uint32_t i = 0; i < run.count; ++i) {
+                        // A run that wrapped is two stretches of the ring, so each
+                        // handle is placed by its own slot index, not by a base
+                        // plus i that would run past the heap's end.
+                        const uint32_t slot = (run.first_slot + i) % capacity;
+                        dst_rtvs[i] = g_thread_rtv_start;
+                        dst_rtvs[i].ptr += static_cast<SIZE_T>(slot) * increment;
+                        obj->pc_device->CopyDescriptorsSimple(1, dst_rtvs[i], src_rtvs[i], D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+                    }
                 }
             }
         }
@@ -7666,19 +7663,20 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetRenderTargets(
             auto& dsv_ring = GetThreadDSVRing(128, obj->pc_device);
             if (dsv_ring.capacity() > 0) {
                 auto run = dsv_ring.Allocate(1);
-                dst_dsv = g_thread_dsv_start;
-                dst_dsv.ptr += static_cast<SIZE_T>(run.first_slot) * obj->pc_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-                obj->pc_device->CopyDescriptorsSimple(1, dst_dsv, *src_dsv, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+                if (run.count == 1) {
+                    dst_dsv = g_thread_dsv_start;
+                    dst_dsv.ptr += static_cast<SIZE_T>(run.first_slot) * obj->pc_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+                    obj->pc_device->CopyDescriptorsSimple(1, dst_dsv, *src_dsv, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+                    dsv_staged = true;
+                }
             }
         }
 
-        if (obj->pc_list) {
-            obj->pc_list->OMSetRenderTargets(
-                static_cast<UINT>(numRTVs),
-                dst_rtvs,
-                static_cast<BOOL>(singleHandle != 0),
-                src_dsv ? &dst_dsv : nullptr);
-        }
+        obj->pc_list->OMSetRenderTargets(
+            static_cast<UINT>(numRTVs),
+            dst_rtvs ? dst_rtvs : src_rtvs,
+            static_cast<BOOL>(singleHandle != 0),
+            src_dsv ? (dsv_staged ? &dst_dsv : src_dsv) : nullptr);
 
         delete[] dst_rtvs;
     }
@@ -16725,10 +16723,11 @@ int32_t D3D12XboxSetRootDescriptor(uint64_t device_handle,
 // its command list reaches a draw or a dispatch. A table whose heap moved since
 // it was bound is resolved again here, so a stale window never reaches the
 // driver. Returns how many parameters were published.
-uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
-                           RootSignatureEntry& rs,
-                           ID3D12GraphicsCommandList* cmd,
-                           bool compute) {
+static uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
+                                  RootSignatureEntry& rs,
+                                  ID3D12GraphicsCommandList* cmd,
+                                  bool compute) {
+#if defined(_WIN32)
     if (!rs.bindless || !cmd) {
         return 0;
     }
@@ -16855,6 +16854,13 @@ uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
         dev.root_binding_stats.DrawsApplied += 1;
     }
     return published;
+#else
+    (void)dev;
+    (void)rs;
+    (void)cmd;
+    (void)compute;
+    return 0;
+#endif
 }
 
 int32_t D3D12XboxGetRootBindingInfo(uint64_t device_handle,
@@ -19614,6 +19620,9 @@ int32_t D3D12XboxResetTdrDiagnostics(uint64_t device_handle) {
     it->second->tdr.ResetCounters();
     return 0;
 }
+
+}  // extern "C"
+
 // Publishes the bindless signature a guest set on this command list, from the
 // list's own draw and dispatch paths. The bindings live on the signature, under
 // the device that owns it, so they are resolved here rather than kept on the
@@ -19621,12 +19630,33 @@ int32_t D3D12XboxResetTdrDiagnostics(uint64_t device_handle) {
 // as it stands at the draw that reads it. Nothing is published when the list was
 // never given a bindless signature object, and nothing is published onto a list
 // of another host device, whose heaps are not this signature's heaps.
+namespace {
 #if defined(_WIN32)
-uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
-                           RootSignatureEntry& rs,
-                           ID3D12GraphicsCommandList* cmd,
-                           bool compute);
+static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute) {
+    if (!obj->pc_list) {
+        return 0;
+    }
+    const uint64_t device_handle =
+        compute ? obj->bindless_compute_device : obj->bindless_graphics_device;
+    const uint64_t rs_handle = compute ? obj->bindless_compute_rs : obj->bindless_graphics_rs;
+    if (device_handle == 0u || rs_handle == 0u) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto dev_it = g_devices.find(device_handle);
+    if (dev_it == g_devices.end()) {
+        return 0;
+    }
+    auto& dev = *dev_it->second;
+    auto rs_it = dev.root_signatures.find(rs_handle);
+    if (rs_it == dev.root_signatures.end()) {
+        return 0;
+    }
+    if (!dev.backend || !obj->pc_device ||
+        static_cast<ID3D12Device*>(dev.backend->NativeDevice()) != obj->pc_device) {
+        return 0;
+    }
+    return ApplyRootBindings(dev, *rs_it->second, obj->pc_list, compute);
+}
 #endif
 }  // namespace
-
-}  // extern "C"
