@@ -410,6 +410,111 @@ int RunXma2VoiceAndEffects() {
     return 0;
 }
 
+// The spatial fallback: a title asks for a multichannel (spatial) mastering
+// voice on a host whose audio stack cannot give it one. The shim must hand back
+// a working stereo voice at the same rate rather than fail the call, and the
+// voice must report the channel count actually in use.
+int RunSpatialFallback() {
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "0");
+    void* engine = nullptr;
+    SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+
+    // 8 channels is the console's spatial layout; a host with no spatial endpoint
+    // refuses it and the stereo retry is what the title ends up on.
+    void* mastering = nullptr;
+    const int32_t hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*,
+                               uint32_t>(engine, 7, &mastering, 8u, 48000u, 0u, nullptr, nullptr, 6u);
+    SX_CHECK(hr == 0);
+    SX_CHECK(mastering != nullptr);
+
+    // The voice answers for the channel count that is really in use.
+    VoiceDetails details{};
+    VCall<void, VoiceDetails*>(mastering, 0, &details);
+    SX_CHECK(details.rate == 48000u);
+    SX_CHECK(details.channels == 2u || details.channels == 8u);
+
+    VCall<void>(mastering, 18);
+    SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+    return 0;
+}
+
+// The effect chain a title installs reaches the host: the voice keeps the
+// chain's slots addressable and its state answers, whether the host runs the
+// effects or the shim keeps them.
+int RunEffectChainForwarding() {
+    // The effect objects here are placeholders, not real IXAPO implementations,
+    // so this drives the silent engine: a real host would call them as COM
+    // objects and fault. What is checked is the chain contract a title relies
+    // on (slots, initial state, enable/disable, parameters, ceiling), which the
+    // silent engine answers exactly as a real host does.
+    {
+        _putenv_s("BLACKWALL_XAUDIO2_SILENT", "1");
+        void* engine = nullptr;
+        SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+        void* mastering = nullptr;
+        SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                     engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+
+        const WaveFormat format = {1, 2, 48000, 48000 * 4, 4, 16, 0};
+        VoiceCallback cb{kVoiceCallbackVtbl};
+        void* source = nullptr;
+        SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                     engine, 5, &source, &format, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+
+#pragma pack(push, 1)
+        struct EffectDesc {
+            void* effect;
+            int32_t initial_state;
+            uint32_t output_channels;
+        };
+        struct EffectChainLocal {
+            uint32_t count;
+            void* descriptors;
+        };
+#pragma pack(pop)
+        uint8_t effect_a = 0, effect_b = 0;
+        const EffectDesc descs[2] = {{&effect_a, 1, 2}, {&effect_b, 0, 2}};
+        const EffectChainLocal chain = {2, const_cast<EffectDesc*>(descs)};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &chain) == 0);
+
+        // The chain's slots answer: the first effect starts enabled, the second
+        // does not, exactly as the descriptor table said.
+        int32_t state = -1;
+        VCall<void, uint32_t, int32_t*>(source, 5, 0u, &state);
+        SX_CHECK(state == 1);
+        VCall<void, uint32_t, int32_t*>(source, 5, 1u, &state);
+        SX_CHECK(state == 0);
+
+        // Disable then enable round-trips, and the parameters written to a slot
+        // come back from it.
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 4, 0u, 0u) == 0);
+        VCall<void, uint32_t, int32_t*>(source, 5, 0u, &state);
+        SX_CHECK(state == 0);
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 3, 0u, 0u) == 0);
+        VCall<void, uint32_t, int32_t*>(source, 5, 0u, &state);
+        SX_CHECK(state == 1);
+
+        const uint8_t params[4] = {1, 2, 3, 4};
+        SX_CHECK(VCall<int32_t, uint32_t, const void*, uint32_t, uint32_t>(source, 6, 0u, params, 4u, 0u) == 0);
+        uint8_t readback[4] = {};
+        SX_CHECK(VCall<int32_t, uint32_t, void*, uint32_t>(source, 7, 0u, readback, 4u) == 0);
+        for (int i = 0; i < 4; ++i) SX_CHECK(readback[i] == params[i]);
+
+        // A chain wider than the console ceiling is still refused.
+        EffectDesc wide_descs[9];
+        for (EffectDesc& d : wide_descs) d = EffectDesc{&effect_a, 1, 2};
+        const EffectChainLocal wide = {9, wide_descs};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &wide) ==
+                 static_cast<int32_t>(0x80070057u));
+
+        VCall<void>(source, 18);
+        VCall<void>(mastering, 18);
+        SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+    }
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -417,6 +522,8 @@ int main() {
     if (RunXma2VoiceAndEffects() != 0) return 1;
     if (RunEngine(false) != 0) return 1;  // host output if there is a device, else the fallback
     if (RunEngine(true) != 0) return 1;   // silent output
+    if (RunSpatialFallback() != 0) return 1;
+    if (RunEffectChainForwarding() != 0) return 1;
     std::cout << "[test_xaudio2_guest] All guest-facing XAudio2 checks passed.\n";
     return 0;
 }

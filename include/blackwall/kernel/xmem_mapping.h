@@ -1143,6 +1143,26 @@ VramBudgetPlan PlanVramBudgetReservation(const VramBudgetInfo& info,
                                          VramBudgetClass request_class,
                                          uint64_t request_bytes);
 
+// Plans the eviction a budget that shrank needs, with no new request.
+//
+// This is the plan a frame makes when `QueryVideoMemoryInfo` reports a smaller
+// Budget than the ledger holds - the window lost focus, another process took the
+// memory, or the driver lowered the segment - and when the title is asked to give
+// VRAM back on suspend. Nothing is requested: the ledger is walked from the
+// lowest rank strictly below `highest_evictable`, oldest reservation first within
+// a rank, until the held bytes are back under the limit.
+//
+// Unlike `PlanVramBudgetReservation` a reclaim admits whatever it could free even
+// when that is not enough, because a partial return is better than none and the
+// caller has to act on it either way; `shortfall_bytes` then names the bytes the
+// remaining classes would not give up. `requested_bytes` is zero, and an
+// `highest_evictable` of `kCache` evicts nothing, so a caller can ask for a plan
+// that only reports the pressure.
+VramBudgetPlan PlanVramBudgetReclaim(const VramBudgetInfo& info,
+                                     const VramBudgetOptions& options,
+                                     const std::vector<VramReservation>& held,
+                                     VramBudgetClass highest_evictable);
+
 // The ledger and the eviction decision.
 //
 // `Reserve` is the atomic operation a frame makes: it plans against the live
@@ -1162,12 +1182,25 @@ public:
     void Configure(const VramBudgetInfo& info, VramBudgetOptions options = {});
 
     // Reserves `bytes` in `cls` under handle `id`. A zero-byte request changes
-    // nothing and is admitted. Returns the plan it applied.
+    // nothing and is admitted. An id that is already live is replaced, not added
+    // a second time: the old reservation's bytes leave the ledger before the plan
+    // is made, so re-reserving the same resource at a new size neither double
+    // counts it nor evicts the resource it is replacing. Returns the plan it
+    // applied.
     VramBudgetPlan Reserve(VramBudgetClass cls, uint64_t id, uint64_t bytes);
 
     // The same plan without touching the ledger, which is what a caller uses to
     // ask first and commit later.
     VramBudgetPlan Plan(VramBudgetClass cls, uint64_t bytes) const;
+
+    // Plans the eviction a shrunk budget needs, without a request and without
+    // touching the ledger (`PlanVramBudgetReclaim` above).
+    VramBudgetPlan PlanReclaim(VramBudgetClass highest_evictable) const;
+
+    // Applies that plan: the reservations it names leave the ledger and the
+    // answer names them so the caller can free the GPU objects. Answers the plan
+    // it applied, admitted whenever it freed anything or nothing had to go.
+    VramBudgetPlan Reclaim(VramBudgetClass highest_evictable);
 
     // Removes a live reservation by id. False when the id is unknown, which is
     // also what an already-evicted reservation answers.
@@ -1187,6 +1220,10 @@ public:
         uint64_t refused_bytes = 0;
         uint64_t evictions = 0;
         uint64_t evicted_bytes = 0;
+        // A reservation that took over an id that was already live.
+        uint64_t replaced = 0;
+        uint64_t reclaims = 0;
+        uint64_t reclaimed_bytes = 0;
     };
 
     Stats GetStats() const;

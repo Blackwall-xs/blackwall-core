@@ -1656,6 +1656,7 @@ const char* TexturePoolOutcomeName(TexturePoolOutcome outcome) noexcept {
         case TexturePoolOutcome::Placed: return "placed";
         case TexturePoolOutcome::Invalid: return "invalid";
         case TexturePoolOutcome::OutOfMemory: return "out-of-memory";
+        case TexturePoolOutcome::DuplicateId: return "duplicate-id";
     }
     return "invalid";
 }
@@ -2136,10 +2137,23 @@ void TexturePoolAllocator::ReturnExtent(Block& block, uint64_t offset, uint64_t 
 
 TexturePoolOutcome TexturePoolAllocator::Allocate(const TexturePoolRequest& request,
                                                   TexturePoolAllocation& out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return AllocateLocked(request, out);
+}
+
+TexturePoolOutcome TexturePoolAllocator::AllocateLocked(const TexturePoolRequest& request,
+                                                        TexturePoolAllocation& out) {
     out = TexturePoolAllocation{};
     if (request.size == 0) {
         ++stats_.refused_invalid;
         return TexturePoolOutcome::Invalid;
+    }
+    // An id names one placement. A second one with the same id would make `Free`
+    // ambiguous and leave the first placement's bytes held with no way to name
+    // them, so it is refused before the pool is touched.
+    if (ContainsLocked(request.id)) {
+        ++stats_.refused_duplicate;
+        return TexturePoolOutcome::DuplicateId;
     }
 
     const TexturePoolClass pool_class =
@@ -2239,6 +2253,12 @@ TexturePoolOutcome TexturePoolAllocator::Allocate(const TexturePoolRequest& requ
 }
 
 bool TexturePoolAllocator::Free(uint64_t id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t freed = 0;
+    return FreeLocked(id, freed);
+}
+
+bool TexturePoolAllocator::FreeLocked(uint64_t id, uint64_t& out_bytes) {
     for (auto it = live_.begin(); it != live_.end(); ++it) {
         if (it->id != id) {
             continue;
@@ -2253,21 +2273,86 @@ bool TexturePoolAllocator::Free(uint64_t id) {
                 pool.used_bytes = 0;
             }
         }
+        out_bytes = it->size;
         live_.erase(it);
         ++stats_.frees;
         return true;
     }
+    out_bytes = 0;
     return false;
 }
 
+uint64_t TexturePoolAllocator::Evict(const blackwall::VramBudgetPlan& plan,
+                                     TexturePoolTrimStats* trimmed) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t freed = 0;
+    for (const blackwall::VramEvictedReservation& evicted : plan.evicted) {
+        uint64_t bytes = 0;
+        if (FreeLocked(evicted.id, bytes)) {
+            freed += bytes;
+        }
+    }
+    const TexturePoolTrimStats released = TrimLocked();
+    if (trimmed != nullptr) {
+        *trimmed = released;
+    }
+    return freed;
+}
+
+TexturePoolTrimStats TexturePoolAllocator::Trim() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return TrimLocked();
+}
+
+TexturePoolTrimStats TexturePoolAllocator::TrimLocked() {
+    TexturePoolTrimStats released;
+    for (size_t pool_index = 0; pool_index < static_cast<size_t>(TexturePoolClass::Count);
+         ++pool_index) {
+        const TexturePoolClass pool_class = static_cast<TexturePoolClass>(pool_index);
+        Pool& pool = pools_[pool_index];
+        std::vector<Block> kept;
+        kept.reserve(pool.blocks.size());
+        // The old index of each kept block, so the placements of this pool can be
+        // pointed at the block they still sit in.
+        std::vector<uint32_t> renumbered(pool.blocks.size(), 0);
+        for (size_t old_index = 0; old_index < pool.blocks.size(); ++old_index) {
+            const Block& block = pool.blocks[old_index];
+            if (block.idle()) {
+                ++released.blocks_released;
+                released.bytes_released += block.bytes;
+                ++stats_.blocks_trimmed;
+                stats_.trimmed_bytes += block.bytes;
+                continue;
+            }
+            renumbered[old_index] = static_cast<uint32_t>(kept.size());
+            kept.push_back(block);
+        }
+        if (kept.size() == pool.blocks.size()) {
+            continue;
+        }
+        pool.blocks.swap(kept);
+        for (Live& live : live_) {
+            if (live.pool != pool_class) {
+                continue;
+            }
+            if (static_cast<size_t>(live.block) >= renumbered.size()) {
+                continue;
+            }
+            live.block = renumbered[static_cast<size_t>(live.block)];
+        }
+    }
+    return released;
+}
+
 void TexturePoolAllocator::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
     for (Pool& pool : pools_) {
         pool = Pool{};
     }
     live_.clear();
 }
 
-bool TexturePoolAllocator::Contains(uint64_t id) const {
+bool TexturePoolAllocator::ContainsLocked(uint64_t id) const {
     for (const Live& live : live_) {
         if (live.id == id) {
             return true;
@@ -2276,9 +2361,18 @@ bool TexturePoolAllocator::Contains(uint64_t id) const {
     return false;
 }
 
-size_t TexturePoolAllocator::AllocationCount() const { return live_.size(); }
+bool TexturePoolAllocator::Contains(uint64_t id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ContainsLocked(id);
+}
+
+size_t TexturePoolAllocator::AllocationCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return live_.size();
+}
 
 TexturePoolAllocator::PoolUsage TexturePoolAllocator::Usage(TexturePoolClass pool) const {
+    std::lock_guard<std::mutex> lock(mutex_);
     PoolUsage usage;
     const Pool& state = pools_[PoolIndex(pool)];
     usage.blocks = static_cast<uint32_t>(state.blocks.size());
@@ -2292,7 +2386,32 @@ TexturePoolAllocator::PoolUsage TexturePoolAllocator::Usage(TexturePoolClass poo
     return usage;
 }
 
+uint64_t TexturePoolAllocator::IdleBlockBytes(TexturePoolClass pool) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t bytes = 0;
+    for (const Block& block : pools_[PoolIndex(pool)].blocks) {
+        if (block.idle()) {
+            bytes += block.bytes;
+        }
+    }
+    return bytes;
+}
+
+uint64_t TexturePoolAllocator::IdleBlockBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t bytes = 0;
+    for (const Pool& pool : pools_) {
+        for (const Block& block : pool.blocks) {
+            if (block.idle()) {
+                bytes += block.bytes;
+            }
+        }
+    }
+    return bytes;
+}
+
 uint64_t TexturePoolAllocator::UsedBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     uint64_t used = 0;
     for (const Pool& pool : pools_) {
         used += pool.used_bytes;
@@ -2301,6 +2420,7 @@ uint64_t TexturePoolAllocator::UsedBytes() const {
 }
 
 uint64_t TexturePoolAllocator::BlockBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     uint64_t bytes = 0;
     for (const Pool& pool : pools_) {
         for (const Block& block : pool.blocks) {
@@ -2310,7 +2430,10 @@ uint64_t TexturePoolAllocator::BlockBytes() const {
     return bytes;
 }
 
-TexturePoolAllocator::Stats TexturePoolAllocator::GetStats() const { return stats_; }
+TexturePoolAllocator::Stats TexturePoolAllocator::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
 
 bool UavDiffVectorizedPathAvailable() noexcept {
 #if defined(BLACKWALL_AVX2_INTRINSICS)

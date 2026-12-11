@@ -79,7 +79,10 @@ void TestCopyQueueFeederFenceHandoff() {
     feeder.CompleteThrough(100);
     SX_REQUIRE(feeder.slots_in_flight() == 0);
     SX_REQUIRE(feeder.slots_free() == 4);
-    SX_REQUIRE(feeder.GetStats().slots_released == 4);
+    // The stat counts every slot ever released: the two CompleteThrough(2) freed,
+    // then the three this call freed (the slot re-acquired as fence 5 and the two
+    // that were still in flight).
+    SX_REQUIRE(feeder.GetStats().slots_released == 5);
     feeder.ReportStallEnded();
     SX_REQUIRE(feeder.GetStats().stall_waits == 1);
 }
@@ -224,8 +227,18 @@ void TestWriteWatchCoalescing() {
     std::vector<ShadowUploadRange> plan;
     SX_REQUIRE(gpu::PlanShadowUpload(64 * 1024, dirty, kShadowCoalesceBytes, kMaxShadowRangesPerSubmit, plan).ok());
 
-    // With default 4 KiB coalesce, these should be separate
-    SX_REQUIRE(plan.size() == 2);
+    // The gap is inclusive: a 4 KiB hole is bridged at the default 4 KiB gap, so
+    // the two pages are one copy. One byte wider and they stay two.
+    SX_REQUIRE(plan.size() == 1);
+    SX_REQUIRE(plan[0].offset == 0);
+    SX_REQUIRE(plan[0].size == 12288);
+    std::vector<gpu::DirtyRange> just_apart;
+    just_apart.push_back({0, 4096});
+    just_apart.push_back({8193, 4096});
+    std::vector<ShadowUploadRange> plan_apart;
+    SX_REQUIRE(gpu::PlanShadowUpload(64 * 1024, just_apart, kShadowCoalesceBytes,
+                                     kMaxShadowRangesPerSubmit, plan_apart).ok());
+    SX_REQUIRE(plan_apart.size() == 2);
 
     // With 8 MiB coalesce, they should be merged
     std::vector<ShadowUploadRange> plan_coalesced;

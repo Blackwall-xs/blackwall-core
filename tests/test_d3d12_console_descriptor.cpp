@@ -764,12 +764,134 @@ constexpr int kDeviceSlotCreateDescriptorHeap = 14;
 constexpr int kDeviceSlotGetDescriptorIncrement = 15;
 constexpr int kDeviceSlotCreateShaderResourceView = 18;
 constexpr int kDeviceSlotGetDeviceRemovedReason = 37;
+constexpr int kDeviceSlotCopyDescriptors = 23;
+constexpr int kDeviceSlotCopyDescriptorsSimple = 24;
 constexpr int kHeapSlotGetDevice = 7;
 constexpr int kHeapSlotGetDesc = 8;
 constexpr int kHeapSlotGetCPUStart = 9;
 constexpr int kComSlotRelease = 2;
 
 }  // namespace
+
+// F44: a bulk copy through a mirrored heap is staged descriptor by descriptor,
+// because two console slots of a pooled heap are not two consecutive host slots.
+// What the test can see is the mirror's own accounting: every descriptor of a
+// staged run is placed by the mirror, so the write count grows by exactly the
+// run's length, and a run the plan cannot account for is refused instead of
+// copied.
+int TestBulkDescriptorCopyThroughMirror() {
+    uint64_t device = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &device), 0);
+    SX_CHECK(device != 0);
+
+    void* guest_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest_device), 0);
+    SX_CHECK(guest_device != nullptr);
+
+    D3D12_DESCRIPTOR_HEAP_DESC desc{};
+    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    desc.NumDescriptors = 200;
+    desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* heap = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateDescriptorHeap,
+                            reinterpret_cast<uintptr_t>(&desc), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&heap)),
+                0);
+    SX_CHECK(heap != nullptr);
+
+    D3D12XBOX_DESCRIPTOR_MIRROR_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.Mirrored, 1u);
+
+    const uintptr_t cpu_start = static_cast<uintptr_t>(CallComSlot(heap, kHeapSlotGetCPUStart));
+    SX_CHECK(cpu_start != 0);
+    const uintptr_t increment = static_cast<uintptr_t>(CallComSlot(
+        guest_device, kDeviceSlotGetDescriptorIncrement,
+        static_cast<uintptr_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)));
+    SX_CHECK(increment != 0);
+
+    // One descriptor at console slot 100, which the host pool does not have.
+    D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{};
+    null_srv.Format = DXGI_FORMAT_R32_UINT;
+    null_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    null_srv.Buffer.NumElements = 0;
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateShaderResourceView, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&null_srv),
+                            cpu_start + 100 * increment),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    const uint64_t writes_after_one = stats.Writes;
+    SX_CHECK_EQ(writes_after_one, 1ull);
+
+    // A run of eight, copied whole by the title. Both ends name the mirrored
+    // heap, so the copy is staged one descriptor at a time and the mirror places
+    // each descriptor twice - once as a destination slot and once as a source
+    // slot - which is sixteen placements for a run of eight.
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCopyDescriptorsSimple,
+                            static_cast<uintptr_t>(8),
+                            static_cast<uintptr_t>(cpu_start + 120 * increment),
+                            static_cast<uintptr_t>(cpu_start + 100 * increment),
+                            static_cast<uintptr_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+    SX_CHECK_EQ(stats.Writes, writes_after_one + 16ull);
+    SX_CHECK_EQ(stats.PoolExhaustions, 0ull);
+
+    // The same through the ranged call: one destination run of four, one source
+    // run of four, again staged descriptor by descriptor.
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst{};
+        dst.ptr = cpu_start + 150 * increment;
+        D3D12_CPU_DESCRIPTOR_HANDLE src{};
+        src.ptr = cpu_start + 20 * increment;
+        UINT count = 4;
+        SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCopyDescriptors,
+                                static_cast<uintptr_t>(1),
+                                reinterpret_cast<uintptr_t>(&dst),
+                                reinterpret_cast<uintptr_t>(&count),
+                                static_cast<uintptr_t>(1),
+                                reinterpret_cast<uintptr_t>(&src),
+                                reinterpret_cast<uintptr_t>(&count),
+                                static_cast<uintptr_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
+                    0);
+        SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+        SX_CHECK_EQ(stats.Writes, writes_after_one + 24ull);
+    }
+
+    // A run that starts at the heap's last slot and asks for four is refused:
+    // the descriptors past the end are not ones the mirror placed, so the copy
+    // is refused whole and places nothing.
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst{};
+        dst.ptr = cpu_start + 199 * increment;
+        D3D12_CPU_DESCRIPTOR_HANDLE src{};
+        src.ptr = cpu_start + 40 * increment;
+        UINT count = 4;
+        SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCopyDescriptors,
+                                static_cast<uintptr_t>(1),
+                                reinterpret_cast<uintptr_t>(&dst),
+                                reinterpret_cast<uintptr_t>(&count),
+                                static_cast<uintptr_t>(1),
+                                reinterpret_cast<uintptr_t>(&src),
+                                reinterpret_cast<uintptr_t>(&count),
+                                static_cast<uintptr_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
+                    0);
+        SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
+        SX_CHECK_EQ(stats.Writes, writes_after_one + 24ull);
+    }
+
+    // Nothing above wrote past the host heap, so the device is still there.
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotGetDeviceRemovedReason),
+                static_cast<intptr_t>(0));
+
+    SX_CHECK_EQ(CallComSlot(heap, kComSlotRelease), 0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kComSlotRelease), 0);
+    return 0;
+}
 
 // A console heap larger than the host's pool is made at the pool and served
 // through a mirror: the description it answers is still the console's own, the
@@ -982,6 +1104,7 @@ int main() {
     if (TestBufferSrvPlan() != 0) return 1;
     if (TestLiveHeapWrites() != 0) return 1;
     if (TestMirroredComDescriptorHeap() != 0) return 1;
+    if (TestBulkDescriptorCopyThroughMirror() != 0) return 1;
     if (TestOversizedBufferSrvIsSanitized() != 0) return 1;
 
     std::cout << "[PASS] test_d3d12_console_descriptor\n";

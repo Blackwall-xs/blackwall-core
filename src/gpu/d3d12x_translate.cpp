@@ -1209,147 +1209,208 @@ bool InlinePacketAllowed(bool out_of_line, const std::uint8_t* put,
 }
 
 // ---------------------------------------------------------------------------
-// F44: SM 6.6 bindless descriptor staging, table indirection and bulk
-// CopyDescriptors translation.
+// F44: bulk descriptor copies through the mirror, and table indirection
 // ---------------------------------------------------------------------------
+
+std::string_view CopyRunRuleName(CopyRunRule rule) {
+    switch (rule) {
+        case CopyRunRule::Direct: return "direct";
+        case CopyRunRule::StagePerDescriptor: return "stage-per-descriptor";
+        case CopyRunRule::Refused: return "refused";
+    }
+    return "refused";
+}
 
 namespace {
 
-// The heap region a console CPU handle address falls inside, or
-// `kInvalidRegion` when it names no region the runner knows. A region holds
-// a base address, a size in bytes, the console's own increment between two
-// descriptors and whether the region is a heap object the runner created.
-std::size_t FindRegion(std::uint64_t address,
-                       const std::vector<HeapRegion>& regions) {
-    for (std::size_t r = 0; r < regions.size(); ++r) {
-        const HeapRegion& region = regions[r];
-        if (region.console_increment == 0u) continue;
-        const std::uint64_t end = region.base + region.size;
-        if (address >= region.base && address < end) {
-            return r;
-        }
+// The span a console handle address falls inside, or kInvalidSpan. A span with
+// no console increment names no descriptor at all, so it is skipped rather than
+// divided by.
+std::size_t FindSpan(std::uint64_t address, const std::vector<DescriptorHeapSpan>& spans) {
+    for (std::size_t i = 0; i < spans.size(); ++i) {
+        const DescriptorHeapSpan& span = spans[i];
+        if (span.console_increment == 0u || span.size == 0u) continue;
+        if (address >= span.base && address < span.base + span.size) return i;
     }
-    return kInvalidRegion;
+    return kInvalidSpan;
 }
 
-// Resolves one copy run: the region it names, the console slot it starts
-// at and how many descriptors it spans, refused when it does not fit the
-// region or names no region at all.
-ResolvedRange ResolveCopyRun(std::uint64_t start,
-                             std::uint64_t count,
-                             const std::vector<HeapRegion>& regions) {
-    ResolvedRange range;
-    range.count = count;
-    if (count == 0u) {
-        range.rule = CopyRangeRule::Refused;
-        range.diagnostic = "a copy run of zero descriptors names nothing";
-        return range;
+// Resolves one run against the spans. A run that runs past the end of a
+// mirrored span is refused, because the descriptors past the end are not ones
+// the mirror placed and copying them would read host memory the title never
+// wrote. A run of no descriptors names nothing and is not a refusal: D3D12
+// copies nothing for it, and the stream walk below produces no segment for it.
+CopyRunPlan ResolveCopyRun(std::uint64_t start, std::uint32_t count,
+                           const std::vector<DescriptorHeapSpan>& spans) {
+    CopyRunPlan run;
+    run.count = count;
+    const std::size_t span = FindSpan(start, spans);
+    if (span == kInvalidSpan) {
+        // Host memory: a heap the host made whole hands the title its own CPU
+        // start, so this handle is already the address the copy writes.
+        run.rule = CopyRunRule::Direct;
+        return run;
     }
-    const std::size_t r = FindRegion(start, regions);
-    if (r == kInvalidRegion) {
-        range.rule = CopyRangeRule::Refused;
-        range.diagnostic = "the run's handle names no known heap region";
-        return range;
+    const DescriptorHeapSpan& s = spans[span];
+    const std::uint64_t first_slot = (start - s.base) / s.console_increment;
+    const std::uint64_t slots = s.size / s.console_increment;
+    if (first_slot + count > slots) {
+        run.rule = CopyRunRule::Refused;
+        run.span = span;
+        run.first_slot = first_slot;
+        run.diagnostic = "the run of " + std::to_string(count) +
+                         " descriptors starts at slot " + std::to_string(first_slot) +
+                         " but its span holds " + std::to_string(slots);
+        return run;
     }
-    const HeapRegion& region = regions[r];
-    const std::uint64_t offset = start - region.base;
-    const std::uint64_t index = offset / region.console_increment;
-    const std::uint64_t slot_count =
-        region.size / region.console_increment;
-    if (index + count > slot_count) {
-        range.rule = CopyRangeRule::Refused;
-        range.diagnostic = "the run of " + std::to_string(count) +
-                           " descriptors starts at slot " +
-                           std::to_string(index) +
-                           " but the region holds " +
-                           std::to_string(slot_count);
-        return range;
-    }
-    range.region = r;
-    range.first_slot = index;
-    if (region.heap_object) {
-        // A mirrored heap object: every slot is translated through the
-        // mirror, which decides the host slot at write time. The run is
-        // staged window by window by the shim; the mirror reports the host
-        // slots it recycled and those must be cleared first.
-        range.rule = CopyRangeRule::TranslateThroughMirror;
-    } else {
-        // Title memory holding a hand-built table: the indices are
-        // arithmetic and need no mirror, but the entries still reach the
-        // host one window at a time.
-        range.rule = CopyRangeRule::StageHandBuiltTable;
-    }
-    return range;
+    run.span = span;
+    run.first_slot = first_slot;
+    // A mirrored heap's host slots are not the console's order, so a run from it
+    // is placed by the mirror descriptor by descriptor; a run of host memory is
+    // the host's own order and goes to the copy whole.
+    run.rule = s.mirrored ? CopyRunRule::StagePerDescriptor : CopyRunRule::Direct;
+    return run;
 }
 
 }  // namespace
 
-DescriptorCopyPlan PlanDescriptorCopy(
-    std::uint32_t num_dst_ranges,
-    const std::uint64_t* dst_starts,
-    const std::uint32_t* dst_sizes,
-    std::uint32_t num_src_ranges,
-    const std::uint64_t* src_starts,
-    const std::uint32_t* src_sizes,
-    std::uint32_t type_raw,
-    const std::vector<HeapRegion>& regions) {
-    DescriptorCopyPlan plan;
-    // The console's copy type names nothing the host knows past its three
-    // heap types, so a value of four or more clamps to CBV_SRV_UAV - the
-    // same clamp the shim already applies to every CopyDescriptors call.
+BulkCopyPlan PlanBulkDescriptorCopy(std::uint32_t num_dst_runs,
+                                    const std::uint64_t* dst_starts,
+                                    const std::uint32_t* dst_sizes,
+                                    std::uint32_t num_src_runs,
+                                    const std::uint64_t* src_starts,
+                                    const std::uint32_t* src_sizes,
+                                    std::uint32_t type_raw,
+                                    const std::vector<DescriptorHeapSpan>& spans) {
+    BulkCopyPlan plan;
+    // The console's copy type names nothing the host knows past its three heap
+    // types, so a value of four or more is CBV_SRV_UAV, which is the clamp the
+    // shim applies to every heap type it is handed.
     plan.host_type = type_raw >= 4u ? 0u : type_raw;
 
-    const auto plan_side = [&](std::uint32_t num_ranges,
-                               const std::uint64_t* starts,
-                               const std::uint32_t* sizes,
-                               std::vector<ResolvedRange>& out) {
-        out.clear();
-        out.reserve(num_ranges);
-        for (std::uint32_t i = 0; i < num_ranges; ++i) {
-            const ResolvedRange range =
-                ResolveCopyRun(starts[i], sizes[i], regions);
-            if (range.rule == CopyRangeRule::Refused) {
-                plan.any_refused = true;
-            }
-            if (range.rule == CopyRangeRule::StageHandBuiltTable) {
-                plan.needs_staging = true;
-            }
-            out.push_back(range);
-        }
+    // A null size array names one descriptor per run, which is what D3D12 reads
+    // it as.
+    const auto run_size = [](const std::uint32_t* sizes, std::uint32_t index) {
+        return sizes ? sizes[index] : 1u;
     };
 
-    plan_side(num_dst_ranges, dst_starts, dst_sizes, plan.dst);
-    plan_side(num_src_ranges, src_starts, src_sizes, plan.src);
+    // D3D12 reads the destination runs as one stream of descriptors and the
+    // source runs as another, then copies the two against each other: the run
+    // counts need not match, only the total number of descriptors on each side.
+    std::uint64_t dst_total = 0;
+    std::uint64_t src_total = 0;
+    for (std::uint32_t i = 0; i < num_dst_runs; ++i) dst_total += run_size(dst_sizes, i);
+    for (std::uint32_t i = 0; i < num_src_runs; ++i) src_total += run_size(src_sizes, i);
+    if (dst_total != src_total) {
+        plan.any_refused = true;
+        plan.diagnostic = "the copy names " + std::to_string(dst_total) +
+                          " destination descriptors and " + std::to_string(src_total) +
+                          " source descriptors, and a bulk copy moves as many of one as of the other";
+        return plan;
+    }
 
+    // Every run is resolved before any of it is copied: a call one run cannot be
+    // answered for is refused whole rather than half translated.
+    std::vector<CopyRunPlan> dst_runs;
+    std::vector<CopyRunPlan> src_runs;
+    dst_runs.reserve(num_dst_runs);
+    src_runs.reserve(num_src_runs);
+    for (std::uint32_t i = 0; i < num_dst_runs; ++i) {
+        dst_runs.push_back(ResolveCopyRun(dst_starts ? dst_starts[i] : 0u,
+                                          run_size(dst_sizes, i), spans));
+        if (dst_runs.back().rule == CopyRunRule::Refused) {
+            plan.any_refused = true;
+            plan.diagnostic = dst_runs.back().diagnostic;
+        }
+    }
+    for (std::uint32_t i = 0; i < num_src_runs; ++i) {
+        src_runs.push_back(ResolveCopyRun(src_starts ? src_starts[i] : 0u,
+                                          run_size(src_sizes, i), spans));
+        if (src_runs.back().rule == CopyRunRule::Refused) {
+            plan.any_refused = true;
+            if (plan.diagnostic.empty()) plan.diagnostic = src_runs.back().diagnostic;
+        }
+    }
     if (plan.any_refused) {
-        plan.diagnostic =
-            "at least one copy range was refused, so the whole copy is refused";
+        plan.diagnostic += "\nthe whole copy is refused: a partly translated copy leaves half a heap written";
+        return plan;
+    }
+
+    // Walk the two streams together, one segment per stretch where they line up.
+    std::size_t di = 0;
+    std::size_t si = 0;
+    std::uint64_t dst_used = 0;
+    std::uint64_t src_used = 0;
+    while (di < dst_runs.size() && si < src_runs.size()) {
+        const std::uint64_t dst_left = dst_runs[di].count - dst_used;
+        const std::uint64_t src_left = src_runs[si].count - src_used;
+        // A run of no descriptors takes part in nothing, so it is stepped over
+        // rather than being refused: D3D12 copies nothing for it.
+        if (dst_left == 0u) {
+            ++di;
+            dst_used = 0;
+            continue;
+        }
+        if (src_left == 0u) {
+            ++si;
+            src_used = 0;
+            continue;
+        }
+        const std::uint64_t count = dst_left < src_left ? dst_left : src_left;
+        CopySegment segment;
+        segment.dst_run = di;
+        segment.src_run = si;
+        segment.dst_offset = dst_used;
+        segment.src_offset = src_used;
+        segment.count = count;
+        segment.dst_rule = dst_runs[di].rule;
+        segment.src_rule = src_runs[si].rule;
+        segment.dst_span = dst_runs[di].span;
+        segment.src_span = src_runs[si].span;
+        if (segment.staged()) plan.needs_staging = true;
+        plan.segments.push_back(segment);
+        dst_used += count;
+        src_used += count;
+        if (dst_used == dst_runs[di].count) {
+            ++di;
+            dst_used = 0;
+        }
+        if (src_used == src_runs[si].count) {
+            ++si;
+            src_used = 0;
+        }
     }
     return plan;
 }
 
-TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count,
-                                          std::uint32_t slot_bytes) {
+TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_t slot_bytes) {
     TableIndirectionPlan plan;
-    plan.ok = slot_count > 0u;
-    if (!plan.ok) {
+    if (slot_count == 0u) {
         plan.diagnostic = "a bindless table of no slots has no indirection";
         return plan;
     }
-    // The alignment a table's entries are placed at, stated as a shift:
-    // 32-byte descriptors align to 32 bytes (shift 5) and 64-byte ones to
-    // 64 bytes (shift 6); anything else states no shift.
-    const std::uint32_t alignment_shift =
-        slot_bytes == 64u ? 6u : (slot_bytes == 32u ? 5u : 0u);
-    // The stride between two consecutive entries the shader indexes is the
-    // descriptor's own byte size, and a slot names an acceleration
-    // structure only when the table was built to name one; nothing here
-    // guesses that, so every slot starts clear of the RTAS structure marker.
+    // The two descriptor sizes a console table is built from. Anything else is
+    // not a table this metadata describes, and stating a shift for it would tell
+    // a shader to index memory that is not there.
+    if (slot_bytes != 32u && slot_bytes != 64u) {
+        plan.diagnostic = "a table of " + std::to_string(slot_bytes) +
+                          "-byte descriptors names no descriptor size the runner knows";
+        return plan;
+    }
+    const std::uint32_t alignment_shift = slot_bytes == 64u ? 6u : 5u;
     plan.slots.reserve(slot_count);
     for (std::uint32_t i = 0; i < slot_count; ++i) {
-        plan.slots.push_back(TableSlotMetadata{alignment_shift, slot_bytes,
-                                               false});
+        TableSlotMetadata slot;
+        slot.alignment_shift = alignment_shift;
+        // A shader indexes a table by descriptor, so two entries are one
+        // descriptor apart. Nothing here names an acceleration structure: which
+        // slot does is a property of the table the title built, not of the
+        // metadata, so every slot starts clear of that marker.
+        slot.stride = slot_bytes;
+        slot.rtas_structure_marker = false;
+        plan.slots.push_back(slot);
     }
+    plan.ok = true;
     return plan;
 }
 

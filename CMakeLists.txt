@@ -113,6 +113,8 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_native.cpp
     src/gpu/rdna2_ir.cpp
     src/gpu/rdna2_cfg.cpp
+    src/gpu/rdna2_bdd.cpp
+    src/gpu/rdna2_wave.cpp
     src/gpu/rdna2_waterfall.cpp
     src/gpu/dxil_bitcode.cpp
     src/gpu/rdna2_lifter.cpp
@@ -219,6 +221,8 @@ target_compile_definitions(AcpHal PRIVATE BLACKWALL_BUILDING_ACPHAL=1)
 add_library(xapu SHARED
     src/shims/xapu_shim.cpp
     src/shims/opus_packet.cpp
+    src/shims/opus_range.cpp
+    src/shims/opus_celt_tables.cpp
     src/shims/opus_celt.cpp
     src/shims/xma2_decoder.cpp)
 set_target_properties(xapu PROPERTIES PREFIX "" OUTPUT_NAME "xapu")
@@ -938,7 +942,8 @@ target_link_libraries(test_xapu_opus PRIVATE xapu)
 # The range decoder and the spectral synthesis are compiled into the test as well
 # as into the shim: the test drives the decoder's own classes (the encoder that
 # pins the arithmetic down lives in the test), which a DLL does not export.
-target_sources(test_xapu_opus PRIVATE src/shims/opus_celt.cpp)
+target_sources(test_xapu_opus PRIVATE src/shims/opus_celt.cpp src/shims/opus_celt_tables.cpp
+                                     src/shims/opus_range.cpp)
 blackwall_add_test(test_chad_convolve tests/test_chad_convolve.cpp)
 target_link_libraries(test_chad_convolve PRIVATE chad)
 blackwall_add_test(test_acphal_heap tests/test_acphal_heap.cpp)
@@ -972,6 +977,8 @@ blackwall_add_test(test_rdna2_as_mesh_flat tests/test_rdna2_as_mesh_flat.cpp)
 blackwall_enable_warnings(test_rdna2_as_mesh_flat)
 blackwall_add_test(test_rdna2_stages tests/test_rdna2_stages.cpp)
 blackwall_enable_warnings(test_rdna2_stages)
+blackwall_add_test(test_rdna2_bdd_wave tests/test_rdna2_bdd_wave.cpp)
+blackwall_enable_warnings(test_rdna2_bdd_wave)
 
 blackwall_add_test(test_ffx_fsr_temporal tests/test_ffx_fsr_temporal.cpp)
 blackwall_enable_warnings(test_ffx_fsr_temporal)
