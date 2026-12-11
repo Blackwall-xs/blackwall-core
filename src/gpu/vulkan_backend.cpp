@@ -10,6 +10,9 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/vulkan_quirks.h"
+#include "blackwall/gpu/vulkan_descriptor_heap.h"
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -164,6 +167,75 @@ struct VkPhysicalDeviceDynamicRenderingFeatures {
     VkBool32 dynamicRendering;
 };
 
+// Stage F60: the feature structs of the modern paths, chained at device
+// creation. Zero external SDK header dependency, as the rest of the file.
+struct VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 graphicsPipelineLibrary;
+};
+
+struct VkPhysicalDeviceMeshShaderFeaturesEXT {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 taskShader;
+    VkBool32 meshShader;
+};
+
+struct VkPhysicalDeviceDescriptorHeapFeaturesEXT {
+    uint32_t sType;
+    void* pNext;
+    VkBool32 descriptorHeap;
+    VkBool32 descriptorHeapCaptureReplay;
+};
+
+// VK_EXT_graphics_pipeline_library. The library subsets a pipeline provides.
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT =
+    1000320000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT = 1000320002u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR = 1000290000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT = 1000328000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT = 1000135009u;
+constexpr uint32_t kGraphicsPipelineLibraryVertexInputInterfaceBit = 0x00000001u;
+constexpr uint32_t kGraphicsPipelineLibraryPreRasterizationShadersBit = 0x00000002u;
+constexpr uint32_t kGraphicsPipelineLibraryFragmentShaderBit = 0x00000004u;
+constexpr uint32_t kGraphicsPipelineLibraryFragmentOutputInterfaceBit = 0x00000008u;
+// VK_PIPELINE_CREATE_LIBRARY_BIT_KHR and VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT.
+constexpr uint32_t kPipelineCreateLibraryBit = 0x00000800u;
+constexpr uint32_t kPipelineCreateLinkTimeOptimizationBit = 0x00000400u;
+
+struct VkGraphicsPipelineLibraryCreateInfoEXT {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t flags;
+};
+
+struct VkPipelineLibraryCreateInfoKHR {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t libraryCount;
+    void* const* pLibraries;
+};
+
+// Stage F60: the dma-buf import (VK_EXT_external_memory_dma_buf), the
+// consumer of the /dev/udmabuf guest regions.
+constexpr uint32_t VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR = 1000074000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR = 1000074001u;
+constexpr uint32_t VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT = 0x00000200u;
+
+struct VkImportMemoryFdInfoKHR {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t handleType;
+    int fd;
+};
+
+struct VkMemoryFdPropertiesKHR {
+    uint32_t sType;
+    void* pNext;
+    uint32_t memoryTypeBits;
+};
+
 struct VkPipelineRenderingCreateInfo {
     uint32_t sType;
     const void* pNext;
@@ -267,7 +339,10 @@ struct VkBufferCopy {
 #define VKAPI_PTR
 #endif
 
+using PFN_vkCmdDrawMeshTasksEXT = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 using PFN_vkVoidFunction = void(VKAPI_PTR*)(void);
+using PFN_vkGetMemoryFdPropertiesKHR = VkResult(VKAPI_PTR*)(VkDevice, uint32_t, int,
+                                                            VkMemoryFdPropertiesKHR*);
 using PFN_vkGetInstanceProcAddr = PFN_vkVoidFunction(VKAPI_PTR*)(VkInstance, const char*);
 using PFN_vkEnumerateInstanceVersion = VkResult(VKAPI_PTR*)(uint32_t*);
 using PFN_vkCreateInstance = VkResult(VKAPI_PTR*)(const VkInstanceCreateInfo*, const void*, VkInstance*);
@@ -1181,6 +1256,10 @@ struct VulkanBackend::Impl {
     PFN_vkCmdBeginRendering cmd_begin_rendering = nullptr;
     PFN_vkCmdEndRendering cmd_end_rendering = nullptr;
     PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
+    // Stage F60: the mesh dispatch command, from VK_EXT_mesh_shader.
+    PFN_vkCmdDrawMeshTasksEXT cmd_draw_mesh_tasks = nullptr;
+    // Stage F60: the dma-buf memory query, from VK_KHR_external_memory_fd.
+    PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR get_surface_support = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR get_surface_capabilities = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR get_surface_formats = nullptr;
@@ -1407,10 +1486,18 @@ Status VulkanBackend::Initialize() {
     adapter_info_.vendor_id = props.vendorID;
     adapter_info_.device_id = props.deviceID;
     adapter_info_.device_type = props.deviceType;
+    adapter_info_.driver_version = props.driverVersion;
 
     bool has_swapchain_ext = false;
     bool has_create_renderpass2_ext = false;
     bool has_depth_stencil_resolve_ext = false;
+    // Stage F60: the modern-path extensions, probed before the quirk table
+    // speaks. The adapter's driver version feeds the ban lookup.
+    bool has_mesh_shader_ext = false;
+    bool has_graphics_pipeline_library_ext = false;
+    bool has_descriptor_heap_ext = false;
+    bool has_extended_dynamic_state3_ext = false;
+    bool has_dma_buf_ext = false;
     if (enum_exts) {
         uint32_t ext_count = 0;
         if (enum_exts(impl_->physical_device, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -1431,10 +1518,43 @@ Status VulkanBackend::Initialize() {
                     has_create_renderpass2_ext = true;
                 } else if (std::strcmp(ext.extensionName, "VK_KHR_depth_stencil_resolve") == 0) {
                     has_depth_stencil_resolve_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_EXT_mesh_shader") == 0) {
+                    has_mesh_shader_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_EXT_graphics_pipeline_library") == 0) {
+                    has_graphics_pipeline_library_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_EXT_descriptor_heap") == 0) {
+                    has_descriptor_heap_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_EXT_extended_dynamic_state3") == 0) {
+                    has_extended_dynamic_state3_ext = true;
+                } else if (std::strcmp(ext.extensionName, "VK_EXT_external_memory_dma_buf") == 0) {
+                    has_dma_buf_ext = true;
                 }
             }
         }
     }
+
+    // Stage F60: the quirk table has the last word on the modern-path
+    // extensions. An extension the device reports but a ban row covers is
+    // probed and recorded, and still never enabled.
+    adapter_info_.supports_mesh_shader = has_mesh_shader_ext;
+    adapter_info_.supports_graphics_pipeline_library = has_graphics_pipeline_library_ext;
+    adapter_info_.supports_descriptor_heap = has_descriptor_heap_ext;
+    adapter_info_.supports_extended_dynamic_state3 = has_extended_dynamic_state3_ext;
+    const uint32_t vendor = adapter_info_.vendor_id;
+    const uint32_t driver = adapter_info_.driver_version;
+    adapter_info_.mesh_shader_enabled =
+        has_mesh_shader_ext && !gpu::ExtensionBanned("VK_EXT_mesh_shader", vendor, driver);
+    adapter_info_.graphics_pipeline_library_enabled =
+        has_graphics_pipeline_library_ext &&
+        !gpu::ExtensionBanned("VK_EXT_graphics_pipeline_library", vendor, driver);
+    // The descriptor-heap gate is the desc_heap module's own: one decision
+    // path for the backend and the tests, over the same quirk table.
+    adapter_info_.descriptor_heap_enabled =
+        gpu::desc_heap::GateDescriptorHeap(has_descriptor_heap_ext, vendor, driver)
+            .enabled;
+    adapter_info_.extended_dynamic_state3_enabled =
+        has_extended_dynamic_state3_ext &&
+        !gpu::ExtensionBanned("VK_EXT_extended_dynamic_state3", vendor, driver);
 
     // Presentation requires both instance surface extensions and device swapchain extension.
 #if defined(_WIN32)
@@ -1503,9 +1623,41 @@ Status VulkanBackend::Initialize() {
     if (has_swapchain_ext) {
         enabled_dev_exts.push_back("VK_KHR_swapchain");
     }
+    // Stage F60: the modern-path extensions join the enabled set only when
+    // the quirk table left them on, and each feature struct is chained in.
+    if (adapter_info_.graphics_pipeline_library_enabled) {
+        enabled_dev_exts.push_back("VK_EXT_graphics_pipeline_library");
+    }
+    if (adapter_info_.mesh_shader_enabled) {
+        enabled_dev_exts.push_back("VK_EXT_mesh_shader");
+    }
+    if (adapter_info_.descriptor_heap_enabled) {
+        enabled_dev_exts.push_back("VK_EXT_descriptor_heap");
+    }
+#if !defined(_WIN32)
+    // Stage F60: the dma-buf import the /dev/udmabuf guest regions feed. The
+    // external-memory handle types are core in 1.1; the dma-buf one is the
+    // extension's.
+    if (has_dma_buf_ext) {
+        enabled_dev_exts.push_back("VK_EXT_external_memory_dma_buf");
+    }
+#endif
+    // VK_EXT_extended_dynamic_state3 is probed and ban-filtered but not
+    // enabled: nothing in this stage records through it, and an extension
+    // nothing uses is surface area, not a feature.
     VkPhysicalDeviceDynamicRenderingFeatures dyn_rendering{};
     dyn_rendering.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
     dyn_rendering.dynamicRendering = 1u;
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features{};
+    gpl_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+    gpl_features.graphicsPipelineLibrary = 1u;
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features{};
+    mesh_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+    mesh_features.taskShader = 1u;
+    mesh_features.meshShader = 1u;
+    VkPhysicalDeviceDescriptorHeapFeaturesEXT heap_features{};
+    heap_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT;
+    heap_features.descriptorHeap = 1u;
 
     // VK_KHR_dynamic_rendering is an extension of Vulkan 1.1 that builds on
     // the render pass 2 and the depth stencil resolve extensions, so they are
@@ -1523,17 +1675,81 @@ Status VulkanBackend::Initialize() {
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    // The feature chain: dynamic rendering first (the present path records
+    // into it), then the F60 features behind it.
+    void* feature_chain = nullptr;
+    if (adapter_info_.descriptor_heap_enabled) {
+        heap_features.pNext = feature_chain;
+        feature_chain = &heap_features;
+    }
+    if (adapter_info_.mesh_shader_enabled) {
+        mesh_features.pNext = feature_chain;
+        feature_chain = &mesh_features;
+    }
+    if (adapter_info_.graphics_pipeline_library_enabled) {
+        gpl_features.pNext = feature_chain;
+        feature_chain = &gpl_features;
+    }
+    if (adapter_info_.supports_dynamic_rendering) {
+        dyn_rendering.pNext = feature_chain;
+        feature_chain = &dyn_rendering;
+    }
     if (adapter_info_.supports_dynamic_rendering) {
         enabled_dev_exts.push_back("VK_KHR_dynamic_rendering");
-        dci.pNext = &dyn_rendering;
     }
+    dci.pNext = feature_chain;
     dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
     dci.ppEnabledExtensionNames =
         enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
 
     vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
     if ((vr != VK_SUCCESS || !impl_->device) && dci.pNext != nullptr) {
-        // Fallback without VK_KHR_dynamic_rendering if the ICD rejects the feature chain.
+        // Graded fallback, first step: the ICD rejected the chained request,
+        // but the rejection may be about the F60 feature surface rather than
+        // the present path. Retry with the dynamic rendering feature alone:
+        // the present path keeps recording, and every F60 feature gates off
+        // through its own flag, exactly as if the extension had probed
+        // absent.
+        enabled_dev_exts.erase(
+            std::remove_if(enabled_dev_exts.begin(), enabled_dev_exts.end(),
+                           [](const char* e) {
+                               return std::strcmp(e, "VK_EXT_mesh_shader") == 0 ||
+                                      std::strcmp(e, "VK_EXT_graphics_pipeline_library") == 0 ||
+                                      std::strcmp(e, "VK_EXT_descriptor_heap") == 0 ||
+                                      std::strcmp(e, "VK_EXT_extended_dynamic_state3") == 0;
+                           }),
+            enabled_dev_exts.end());
+        mesh_features.pNext = nullptr;
+        gpl_features.pNext = nullptr;
+        heap_features.pNext = nullptr;
+        dyn_rendering.pNext = nullptr;
+        // The first retry keeps the dynamic rendering feature only when its
+        // extension was probed and stays enabled: a feature struct for an
+        // extension the request does not enable is an invalid
+        // VkDeviceCreateInfo, and the ICD would be right to reject it again.
+        // Without that support the retry is the chain-free request, and the
+        // second step below must not run after it.
+        if (adapter_info_.supports_dynamic_rendering) {
+            dci.pNext = &dyn_rendering;
+        } else {
+            dci.pNext = nullptr;
+        }
+        adapter_info_.mesh_shader_enabled = false;
+        adapter_info_.graphics_pipeline_library_enabled = false;
+        adapter_info_.descriptor_heap_enabled = false;
+        adapter_info_.extended_dynamic_state3_enabled = false;
+        dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
+        dci.ppEnabledExtensionNames =
+            enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
+        vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
+    }
+    if ((vr != VK_SUCCESS || !impl_->device) && dci.pNext != nullptr) {
+        // Graded fallback, second step: the ICD rejects even the dynamic
+        // rendering feature, so the device is made without the feature chain
+        // at all: no dynamic rendering and no F60 feature either, because
+        // none of them was enabled by the device that was made. The present
+        // path answers its own "no dynamic rendering" status through the
+        // flags this clears.
         dci.pNext = nullptr;
         enabled_dev_exts.clear();
         if (has_swapchain_ext) {
@@ -1543,6 +1759,10 @@ Status VulkanBackend::Initialize() {
         dci.ppEnabledExtensionNames =
             enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
         adapter_info_.supports_dynamic_rendering = false;
+        adapter_info_.mesh_shader_enabled = false;
+        adapter_info_.graphics_pipeline_library_enabled = false;
+        adapter_info_.descriptor_heap_enabled = false;
+        adapter_info_.extended_dynamic_state3_enabled = false;
         vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
     }
     if (vr != VK_SUCCESS || !impl_->device) {
@@ -1660,6 +1880,23 @@ Status VulkanBackend::Initialize() {
             impl_->cmd_end_rendering =
                 reinterpret_cast<PFN_vkCmdEndRendering>(load_device("vkCmdEndRendering"));
         }
+        // Stage F60: the mesh dispatch command. The device-level entry point
+        // only exists when VK_EXT_mesh_shader was enabled at device creation.
+        if (adapter_info_.mesh_shader_enabled) {
+            impl_->cmd_draw_mesh_tasks = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
+                load_device("vkCmdDrawMeshTasksEXT"));
+            if (!impl_->cmd_draw_mesh_tasks) {
+                // A driver that enabled the extension but does not serve the
+                // command loses the path, the same way a refused feature does.
+                adapter_info_.mesh_shader_enabled = false;
+            }
+        }
+#if !defined(_WIN32)
+        if (has_dma_buf_ext) {
+            impl_->get_memory_fd_props = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+                load_device("vkGetMemoryFdPropertiesKHR"));
+        }
+#endif
     }
 
     return Status::Ok();
@@ -2101,6 +2338,88 @@ Status VulkanBackend::CreateBuffer(const BufferDesc& desc, Buffer& out) {
     out.owner_ = this;
     return Status::Ok();
 }
+
+#if defined(__linux__)
+// Stage F60: a guest region's dma-buf (a /dev/udmabuf creation) becomes the
+// memory of a buffer. The pages are the guest's own, so a recording thread
+// writes through its mapping and the GPU reads the same bytes, with no
+// user-pinning round trip on the way in. On a failed import the fd stays the
+// caller's; on a successful one the device owns it.
+Status VulkanBackend::CreateBufferFromDmaBuf(const BufferDesc& desc, int fd, Buffer& out) {
+    if (!IsInitialized()) {
+        return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
+    }
+    if (fd < 0) {
+        return Status::Error(StatusCode::InvalidArgument, "the dma-buf fd is not open");
+    }
+    if (desc.size == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "the buffer has no size");
+    }
+    Impl& impl = *impl_;
+    if (!impl.create_buffer || !impl.get_buf_mem_reqs || !impl.alloc_mem ||
+        !impl.bind_buf_mem || !impl.get_memory_fd_props) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device has no dma-buf import to allocate from");
+    }
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = desc.size;
+    bci.usage = desc.usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buffer = nullptr;
+    if (impl.create_buffer(impl.device, &bci, nullptr, &buffer) != VK_SUCCESS || !buffer) {
+        return Status::Error(StatusCode::DeviceError, "vkCreateBuffer failed");
+    }
+
+    VkMemoryRequirements reqs{};
+    impl.get_buf_mem_reqs(impl.device, buffer, &reqs);
+    VkMemoryFdPropertiesKHR fd_props{};
+    fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+    if (impl.get_memory_fd_props(impl.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd,
+                                 &fd_props) != VK_SUCCESS) {
+        impl.destroy_buffer(impl.device, buffer, nullptr);
+        return Status::Error(StatusCode::DeviceError,
+                             "the dma-buf fd is not one this device imports");
+    }
+    // The memory type has to be one the fd offers and the buffer accepts; the
+    // guest memory is written by the CPU, so coherence is required, and on a
+    // UMA host the same pages are device local too.
+    const uint32_t type_bits = reqs.memoryTypeBits & fd_props.memoryTypeBits;
+    const int32_t mtype = FindMemoryType(
+        impl.physical_device, impl.get_mem_props, type_bits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        desc.device_local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0u);
+    if (mtype < 0) {
+        impl.destroy_buffer(impl.device, buffer, nullptr);
+        return Status::Error(StatusCode::DeviceError,
+                             "no memory type serves both the buffer and the dma-buf");
+    }
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = reqs.size;
+    mai.memoryTypeIndex = static_cast<uint32_t>(mtype);
+    VkImportMemoryFdInfoKHR import{};
+    import.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+    import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    import.fd = fd;
+    mai.pNext = &import;
+    VkDeviceMemory memory = nullptr;
+    if (impl.alloc_mem(impl.device, &mai, nullptr, &memory) != VK_SUCCESS || !memory) {
+        impl.destroy_buffer(impl.device, buffer, nullptr);
+        return Status::Error(StatusCode::DeviceError, "the dma-buf import failed to allocate");
+    }
+    if (impl.bind_buf_mem(impl.device, buffer, memory, 0) != VK_SUCCESS) {
+        impl.free_mem(impl.device, memory, nullptr);
+        impl.destroy_buffer(impl.device, buffer, nullptr);
+        return Status::Error(StatusCode::DeviceError, "vkBindBufferMemory failed");
+    }
+    out.handle_ = buffer;
+    out.memory_ = memory;
+    out.size_ = desc.size;
+    out.owner_ = this;
+    return Status::Ok();
+}
+#endif  // defined(__linux__)
 
 Status VulkanBackend::CreateImage(const ImageDesc& desc, Image& out) {
     if (!IsInitialized()) {
@@ -2561,7 +2880,13 @@ Status VulkanBackend::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc,
     if (!IsInitialized()) {
         return Status::Error(StatusCode::DeviceError, "VulkanBackend not initialized");
     }
-    if (desc.vertex_spirv.empty() || desc.fragment_spirv.empty()) {
+    // Stage F60: a mesh pipeline carries the mesh stage instead of the vertex
+    // one, and its fragment stage is optional (a depth-only mesh pass has
+    // none). A vertex pipeline keeps the old contract: both stages, always.
+    const bool mesh_pipeline = !desc.mesh_spirv.empty();
+    const bool vertex_present = mesh_pipeline || !desc.vertex_spirv.empty();
+    const bool fragment_present = mesh_pipeline || !desc.fragment_spirv.empty();
+    if (!vertex_present || !fragment_present) {
         return Status::Error(StatusCode::InvalidArgument, "the pipeline has no shaders");
     }
     Impl& impl = *impl_;
@@ -2597,29 +2922,35 @@ Status VulkanBackend::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc,
     VkShaderModule fragment_module = nullptr;
     VkShaderModuleCreateInfo smci{};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize = desc.vertex_spirv.size() * sizeof(uint32_t);
-    smci.pCode = desc.vertex_spirv.data();
+    // Stage F60: on the mesh path the first module is the mesh stage's, built
+    // from the mesh SPIR-V; the vertex SPIR-V stays empty there.
+    const std::vector<uint32_t>& first_stage_spirv = mesh_pipeline ? desc.mesh_spirv : desc.vertex_spirv;
+    smci.codeSize = first_stage_spirv.size() * sizeof(uint32_t);
+    smci.pCode = first_stage_spirv.data();
     if (impl.create_shader_module(impl.device, &smci, nullptr, &vertex_module) != VK_SUCCESS) {
         impl.destroy_pipeline_layout(impl.device, pipeline_layout, nullptr);
         return Status::Error(StatusCode::DeviceError, "vkCreateShaderModule(vertex) failed");
     }
-    smci.codeSize = desc.fragment_spirv.size() * sizeof(uint32_t);
-    smci.pCode = desc.fragment_spirv.data();
-    if (impl.create_shader_module(impl.device, &smci, nullptr, &fragment_module) != VK_SUCCESS) {
-        impl.destroy_shader_module(impl.device, vertex_module, nullptr);
-        impl.destroy_pipeline_layout(impl.device, pipeline_layout, nullptr);
-        return Status::Error(StatusCode::DeviceError, "vkCreateShaderModule(fragment) failed");
+    if (!desc.fragment_spirv.empty()) {
+        smci.codeSize = desc.fragment_spirv.size() * sizeof(uint32_t);
+        smci.pCode = desc.fragment_spirv.data();
+        if (impl.create_shader_module(impl.device, &smci, nullptr, &fragment_module) != VK_SUCCESS) {
+            impl.destroy_shader_module(impl.device, vertex_module, nullptr);
+            impl.destroy_pipeline_layout(impl.device, pipeline_layout, nullptr);
+            return Status::Error(StatusCode::DeviceError, "vkCreateShaderModule(fragment) failed");
+        }
     }
 
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = gpu::vk::kShaderStageVertexBit;
+    stages[0].stage = mesh_pipeline ? gpu::vk::kShaderStageMeshBit : gpu::vk::kShaderStageVertexBit;
     stages[0].module = vertex_module;
     stages[0].pName = "main";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = gpu::vk::kShaderStageFragmentBit;
     stages[1].module = fragment_module;
     stages[1].pName = "main";
+    uint32_t stage_count = desc.fragment_spirv.empty() ? 1u : 2u;
 
     // The vertex input (the console's input layout).
     std::vector<VkVertexInputBindingDescription> binding_descriptions;
@@ -2736,12 +3067,163 @@ Status VulkanBackend::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc,
     rendering_info.depthAttachmentFormat = desc.depth_format;
     rendering_info.stencilAttachmentFormat = 0;
 
+    // Stage F60, the mesh path: a mesh pipeline takes the mesh stage instead
+    // of the vertex one (the vertex input and the input assembly states stay
+    // in the create info; the specification ignores them for a mesh stage),
+    // and the fragment stage stays optional for a depth-only pass.
+    if (mesh_pipeline && !adapter_info_.mesh_shader_enabled) {
+        return Status::Error(StatusCode::DeviceError,
+                             "the device has no VK_EXT_mesh_shader to build a mesh pipeline with");
+    }
+
+    // Stage F60, the split path: two VK_EXT_graphics_pipeline_library
+    // libraries (vertex input plus pre-rasterization shaders, fragment
+    // shader plus fragment output interface) linked into one pipeline.
+    if (desc.library_split) {
+        if (!adapter_info_.graphics_pipeline_library_enabled) {
+            return Status::Error(
+                StatusCode::DeviceError,
+                "the device has no usable VK_EXT_graphics_pipeline_library for a split pipeline");
+        }
+        if (mesh_pipeline) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "a mesh pipeline is not split across libraries in this stage");
+        }
+
+        VkShaderModuleCreateInfo smci_library{};
+        smci_library.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smci_library.codeSize = desc.vertex_spirv.size() * sizeof(uint32_t);
+        smci_library.pCode = desc.vertex_spirv.data();
+        VkShaderModule vertex_module_library = nullptr;
+        if (impl.create_shader_module(impl.device, &smci_library, nullptr,
+                                      &vertex_module_library) != VK_SUCCESS) {
+            impl.destroy_pipeline_layout(impl.device, pipeline_layout, nullptr);
+            return Status::Error(StatusCode::DeviceError, "vkCreateShaderModule(vertex) failed");
+        }
+        smci_library.codeSize = desc.fragment_spirv.size() * sizeof(uint32_t);
+        smci_library.pCode = desc.fragment_spirv.data();
+        VkShaderModule fragment_module_library = nullptr;
+        if (impl.create_shader_module(impl.device, &smci_library, nullptr,
+                                      &fragment_module_library) != VK_SUCCESS) {
+            impl.destroy_shader_module(impl.device, vertex_module_library, nullptr);
+            impl.destroy_pipeline_layout(impl.device, pipeline_layout, nullptr);
+            return Status::Error(StatusCode::DeviceError, "vkCreateShaderModule(fragment) failed");
+        }
+
+        VkPipelineShaderStageCreateInfo library_stages[2]{};
+        library_stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        library_stages[0].stage = gpu::vk::kShaderStageVertexBit;
+        library_stages[0].module = vertex_module_library;
+        library_stages[0].pName = "main";
+        library_stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        library_stages[1].stage = gpu::vk::kShaderStageFragmentBit;
+        library_stages[1].module = fragment_module_library;
+        library_stages[1].pName = "main";
+
+        // Library one: the vertex input interface and the pre-rasterization
+        // shaders (the vertex stage, the vertex input, the input assembly, the
+        // viewport and the rasterization, with the dynamic states the state
+        // owns).
+        VkGraphicsPipelineLibraryCreateInfoEXT pre_raster_subset{};
+        pre_raster_subset.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+        pre_raster_subset.flags = kGraphicsPipelineLibraryVertexInputInterfaceBit |
+                                  kGraphicsPipelineLibraryPreRasterizationShadersBit;
+        VkGraphicsPipelineCreateInfo pre_raster{};
+        pre_raster.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pre_raster.pNext = &pre_raster_subset;
+        pre_raster.flags = kPipelineCreateLibraryBit;
+        pre_raster.stageCount = 1;
+        pre_raster.pStages = &library_stages[0];
+        pre_raster.pVertexInputState = &vertex_input;
+        pre_raster.pInputAssemblyState = &assembly;
+        pre_raster.pViewportState = &viewport_state;
+        pre_raster.pRasterizationState = &rasterization;
+        pre_raster.pDynamicState = &dynamic_state;
+        pre_raster.layout = pipeline_layout;
+        VkPipeline pre_raster_library = nullptr;
+        VkResult vr_library = impl.create_graphics_pipelines(impl.device, nullptr, 1, &pre_raster,
+                                                             nullptr, &pre_raster_library);
+        if (vr_library != VK_SUCCESS || !pre_raster_library) {
+            impl.destroy_shader_module(impl.device, fragment_module_library, nullptr);
+            impl.destroy_shader_module(impl.device, vertex_module_library, nullptr);
+            impl.destroy_pipeline_layout(impl.device, pipeline_layout, nullptr);
+            return Status::Error(StatusCode::DeviceError,
+                                 "the pre-rasterization pipeline library failed to compile");
+        }
+
+        // Library two: the fragment shader and the fragment output interface
+        // (the fragment stage, the depth stencil, the colour blend and the
+        // multisample state, with the rendering formats the output interface
+        // needs).
+        VkGraphicsPipelineLibraryCreateInfoEXT fragment_subset{};
+        fragment_subset.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+        fragment_subset.flags = kGraphicsPipelineLibraryFragmentShaderBit |
+                                kGraphicsPipelineLibraryFragmentOutputInterfaceBit;
+        VkGraphicsPipelineCreateInfo fragment_library_info{};
+        fragment_library_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        fragment_library_info.pNext = &fragment_subset;
+        fragment_library_info.flags = kPipelineCreateLibraryBit;
+        fragment_library_info.stageCount = 1;
+        fragment_library_info.pStages = &library_stages[1];
+        fragment_library_info.pMultisampleState = &multisample;
+        fragment_library_info.pDepthStencilState = &depth_stencil;
+        fragment_library_info.pColorBlendState = &color_blend;
+        // The subset declaration is always attached; the rendering formats
+        // join it when the device records into dynamic rendering.
+        rendering_info.pNext = nullptr;
+        fragment_subset.pNext = adapter_info_.supports_dynamic_rendering ? &rendering_info : nullptr;
+        fragment_library_info.pNext = &fragment_subset;
+        fragment_library_info.layout = pipeline_layout;
+        VkPipeline fragment_library = nullptr;
+        vr_library = impl.create_graphics_pipelines(impl.device, nullptr, 1, &fragment_library_info,
+                                                    nullptr, &fragment_library);
+        if (vr_library != VK_SUCCESS || !fragment_library) {
+            impl.destroy_pipeline(impl.device, pre_raster_library, nullptr);
+            impl.destroy_shader_module(impl.device, fragment_module_library, nullptr);
+            impl.destroy_shader_module(impl.device, vertex_module_library, nullptr);
+            impl.destroy_pipeline_layout(impl.device, pipeline_layout, nullptr);
+            return Status::Error(StatusCode::DeviceError,
+                                 "the fragment pipeline library failed to compile");
+        }
+
+        // The link: both libraries in, link-time optimization on, no state of
+        // its own (the four subsets are all carried by the libraries).
+        void* libraries[2] = {pre_raster_library, fragment_library};
+        VkPipelineLibraryCreateInfoKHR library_link{};
+        library_link.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
+        library_link.libraryCount = 2;
+        library_link.pLibraries = libraries;
+        VkGraphicsPipelineCreateInfo linked{};
+        linked.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        linked.pNext = &library_link;
+        linked.flags = kPipelineCreateLinkTimeOptimizationBit;
+        linked.layout = pipeline_layout;
+        VkPipeline linked_pipeline = nullptr;
+        const VkResult vr_linked =
+            impl.create_graphics_pipelines(impl.device, nullptr, 1, &linked, nullptr, &linked_pipeline);
+        impl.destroy_pipeline(impl.device, fragment_library, nullptr);
+        impl.destroy_pipeline(impl.device, pre_raster_library, nullptr);
+        impl.destroy_shader_module(impl.device, fragment_module_library, nullptr);
+        impl.destroy_shader_module(impl.device, vertex_module_library, nullptr);
+        if (vr_linked != VK_SUCCESS || !linked_pipeline) {
+            impl.destroy_pipeline_layout(impl.device, pipeline_layout, nullptr);
+            return Status::Error(StatusCode::DeviceError,
+                                 "the pipeline libraries failed to link");
+        }
+        out.handle_ = linked_pipeline;
+        out.layout_ = pipeline_layout;
+        out.shader_module_ = nullptr;
+        out.compute_ = false;
+        out.owner_ = this;
+        return Status::Ok();
+    }
+
     VkGraphicsPipelineCreateInfo gpci{};
     gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     if (adapter_info_.supports_dynamic_rendering) {
         gpci.pNext = &rendering_info;
     }
-    gpci.stageCount = 2;
+    gpci.stageCount = stage_count;
     gpci.pStages = stages;
     gpci.pVertexInputState = &vertex_input;
     gpci.pInputAssemblyState = &assembly;
@@ -2757,7 +3239,9 @@ Status VulkanBackend::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc,
     VkPipeline pipeline = nullptr;
     const VkResult vr =
         impl.create_graphics_pipelines(impl.device, nullptr, 1, &gpci, nullptr, &pipeline);
-    impl.destroy_shader_module(impl.device, fragment_module, nullptr);
+    if (fragment_module) {
+        impl.destroy_shader_module(impl.device, fragment_module, nullptr);
+    }
     impl.destroy_shader_module(impl.device, vertex_module, nullptr);
     if (vr != VK_SUCCESS || !pipeline) {
         impl.destroy_pipeline_layout(impl.device, pipeline_layout, nullptr);
@@ -3115,9 +3599,16 @@ Status VulkanBackend::RecordTranslatedFrame(CommandList& list,
                 break;
             }
             case gpu::bridge::Op::kDrawMeshTasks:
-                return Status::Error(
-                    StatusCode::DeviceError,
-                    "mesh tasks need VK_EXT_mesh_shader, which this backend does not record");
+                // Stage F60: the mesh dispatch records when the device took
+                // VK_EXT_mesh_shader; the refusal stays a whole-frame one
+                // where it does not, so a title sees the gap by name.
+                if (!adapter_info_.mesh_shader_enabled) {
+                    return Status::Error(
+                        StatusCode::DeviceError,
+                        "mesh tasks need VK_EXT_mesh_shader, which this device does not enable");
+                }
+                CmdDrawMeshTasks(list, command.groups[0], command.groups[1], command.groups[2]);
+                break;
             case gpu::bridge::Op::kCopyBuffer: {
                 const Buffer* source = find_buffer(command.resource);
                 const Buffer* destination = find_buffer(command.resource_destination);
@@ -3396,6 +3887,19 @@ void VulkanBackend::CmdDispatch(CommandList& list, uint32_t groups_x, uint32_t g
         return;
     }
     impl.cmd_dispatch(static_cast<VkCommandBuffer>(list.handle_), groups_x, groups_y, groups_z);
+}
+
+// Stage F60: the mesh dispatch (vkCmdDrawMeshTasksEXT). A silent no-op on a
+// host without the extension, the same contract the other Cmd* entries keep:
+// the frame-level path refuses instead, so a title sees the gap by name.
+void VulkanBackend::CmdDrawMeshTasks(CommandList& list, uint32_t groups_x, uint32_t groups_y,
+                                     uint32_t groups_z) {
+    Impl& impl = *impl_;
+    if (!impl.cmd_draw_mesh_tasks || !list.handle_) {
+        return;
+    }
+    impl.cmd_draw_mesh_tasks(static_cast<VkCommandBuffer>(list.handle_), groups_x, groups_y,
+                             groups_z);
 }
 
 void VulkanBackend::CmdPushConstants(CommandList& list, const Pipeline& pipeline,
