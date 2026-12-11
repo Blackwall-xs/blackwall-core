@@ -171,6 +171,15 @@ struct NativeProgram {
     // computed from its own control points is not read yet (see
     // docs/TIER3_PROGRESS.md), so the patch the lowering emits carries these.
     std::array<float, 4> patch_constant_factors = {2.0f, 2.0f, 2.0f, 2.0f};
+    // F46, issue #176: set when the patch constant factors are computed from
+    // the program's own control points rather than declared.  The lowering
+    // then declares one `SV_Position` input element spanning the control
+    // points as its rows, and the patch constant function reads one control
+    // point per factor through `dx.op.loadInput.f32` (the control point index
+    // names the row of that element the read takes) instead of emitting the
+    // values above.  A program that leaves this unset keeps the declared
+    // factors, so nothing about the earlier stages changes.
+    bool hs_patch_constants_from_control_points = false;
     // A domain program's input control point count and tessellator domain, which
     // has to agree with the hull program that feeds it.
     uint32_t ds_input_control_points = 3;

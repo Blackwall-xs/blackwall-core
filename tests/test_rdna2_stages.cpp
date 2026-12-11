@@ -42,7 +42,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <cstring>
 #include <fstream>
@@ -638,7 +640,161 @@ int main() {
         if (vr2.available) SX_CHECK(!vr2.passed);
     }
 
+    // 7. F46, issue #176: a vertex module says OutputPositionPresent when it
+    //    writes the position, and dxil.dll takes the module with the bit set.
+    {
+        const LiftResult r = Lift(BaseProgram(blackwall::rdna2::HwStage::Ls));
+        SX_CHECK(r.ok);
+        const Parts parts = SplitContainer(r.dxbc);
+        const Psv0View psv = ReadPsv0(parts);
+        SX_CHECK(psv.ok());
+        SX_CHECK(psv.Byte(24) == 1u);  // PSVShaderKind::Vertex
+        SX_CHECK(psv.Byte(0) == 1u);   // OutputPositionPresent
+        const blackwall::dxil::DxilValidationResult vr = Validate(r.dxbc);
+        if (vr.available && !vr.passed) {
+            std::cerr << "[test_rdna2_stages] dxil.dll refused the vertex shader: "
+                      << vr.error << "\n";
+        }
+        if (vr.available) SX_CHECK(vr.passed);
+
+        // The same program with its position export pointed at a parameter
+        // target instead writes no SV_Position, and the byte says nothing.
+        blackwall::rdna2::NativeProgram attr_only = BaseProgram(blackwall::rdna2::HwStage::Ls);
+        SX_CHECK(attr_only.code.size() == 10u * 4u);
+        uint32_t* words = reinterpret_cast<uint32_t*>(attr_only.code.data());
+        SX_CHECK(words[7] == ((0x3Eu << 26) | (12u << 4) | 0xFu));  // exp pos3
+        words[7] = (0x3Eu << 26) | (5u << 4) | 0xFu;                // exp param5
+        const LiftResult r2 = Lift(attr_only);
+        SX_CHECK(r2.ok);
+        const Parts parts2 = SplitContainer(r2.dxbc);
+        const Psv0View psv2 = ReadPsv0(parts2);
+        SX_CHECK(psv2.ok());
+        SX_CHECK(psv2.Byte(0) == 0u);
+    }
+
+    // 8. F46, issue #176: a hull program whose factors come from its own
+    //    control points declares one input element for them and reads one
+    //    control point per factor through loadInput in the patch constant
+    //    function; dxil.dll decides whether the reads are spelled right.
+    {
+        blackwall::rdna2::NativeProgram prog = BaseProgram(blackwall::rdna2::HwStage::Hs);
+        prog.hs_patch_constants_from_control_points = true;
+        prog.hs_input_control_points = 4u;
+        const LiftResult r = Lift(prog);
+        SX_CHECK(r.ok);
+        const Parts parts = SplitContainer(r.dxbc);
+        const Psv0View psv = ReadPsv0(parts);
+        SX_CHECK(psv.ok());
+        SX_CHECK(psv.Byte(24) == 3u);  // PSVShaderKind::Hull
+        SX_CHECK(psv.U32(0) == 4u);    // the declared control point count
+        SX_CHECK(psv.Byte(28) == 4u);  // one input element per control point
+        const std::vector<uint8_t>* psg1 = FindPart(parts, "PSG1");
+        SX_CHECK(psg1 != nullptr);
+        SX_CHECK(ReadU32(*psg1, 0) == 4u);  // three edges and one inside factor
+
+        // The factors are reads now, not the declared constants: the module
+        // differs from the same program lifted without the flag.
+        blackwall::rdna2::NativeProgram declared = BaseProgram(blackwall::rdna2::HwStage::Hs);
+        declared.hs_input_control_points = 4u;
+        const LiftResult declared_r = Lift(declared);
+        SX_CHECK(declared_r.ok);
+        SX_CHECK(declared_r.dxbc != r.dxbc);
+
+        const blackwall::dxil::DxilValidationResult vr = Validate(r.dxbc);
+        if (vr.available && !vr.passed) {
+            std::cerr << "[test_rdna2_stages] dxil.dll refused the hull control-point "
+                         "reads: " << vr.error << "\n";
+        }
+        if (vr.available) SX_CHECK(vr.passed);
+    }
+
+    // 9. F46, issue #176: the per-hash override loader.  A file named by the
+    //    container's own hash replaces the translation; a file for another
+    //    stage, or a torn one, is refused rather than skipped; no file, and no
+    //    directory, translate exactly as before.
+    {
+        const LiftResult vs = Lift(BaseProgram(blackwall::rdna2::HwStage::Ls));
+        SX_CHECK(vs.ok);
+        // The lifted container is a plain DXBC container with no Xbox-private
+        // chunk, so its own translation passes it through unchanged.
+        blackwall::ShaderTranslationResult plain{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(vs.dxbc, plain).ok());
+        SX_CHECK(plain.pc_bytecode == vs.dxbc);
+        SX_CHECK(plain.source_info.stage == blackwall::ShaderStage::Vertex);
+
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / "blackwall-f46-override-test";
+        std::filesystem::create_directories(dir);
+        char name[32];
+        std::snprintf(name, sizeof(name), "%016llx.dxil",
+                      static_cast<unsigned long long>(plain.source_info.content_hash));
+        const std::filesystem::path file = dir / name;
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+
+        _putenv_s("BLACKWALL_SHADER_OVERRIDE_DIR", dir.string().c_str());
+        // No file for the hash: the translation is the module itself.
+        blackwall::ShaderTranslationResult none{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(vs.dxbc, none).ok());
+        SX_CHECK(none.pc_bytecode == vs.dxbc);
+
+        // An override for the hash: the translation answers it, and the
+        // translation's own hash is the override's.  The override is another
+        // vertex module - the one whose position export was pointed at a
+        // parameter - so it passes the stage check.
+        blackwall::rdna2::NativeProgram attr_prog = BaseProgram(blackwall::rdna2::HwStage::Ls);
+        uint32_t* attr_words = reinterpret_cast<uint32_t*>(attr_prog.code.data());
+        attr_words[7] = (0x3Eu << 26) | (5u << 4) | 0xFu;  // exp param5, not pos3
+        const LiftResult other = Lift(attr_prog);
+        SX_CHECK(other.ok);
+        SX_CHECK(other.dxbc != vs.dxbc);
+        {
+            std::ofstream out(file, std::ios::binary);
+            SX_CHECK(out.good());
+            out.write(reinterpret_cast<const char*>(other.dxbc.data()),
+                      static_cast<std::streamsize>(other.dxbc.size()));
+        }
+        blackwall::ShaderTranslationResult swapped{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(vs.dxbc, swapped).ok());
+        SX_CHECK(swapped.pc_bytecode == other.dxbc);
+        SX_CHECK(swapped.translated_hash ==
+                 blackwall::HashShaderBytes(other.dxbc.data(), other.dxbc.size()));
+
+        // An override written for another stage is refused, not skipped: the
+        // file is now a hull module standing in for a vertex hash.
+        {
+            std::ofstream out(file, std::ios::binary);
+            SX_CHECK(out.good());
+            const LiftResult hull = Lift(BaseProgram(blackwall::rdna2::HwStage::Hs));
+            SX_CHECK(hull.ok);
+            out.write(reinterpret_cast<const char*>(hull.dxbc.data()),
+                      static_cast<std::streamsize>(hull.dxbc.size()));
+        }
+        blackwall::ShaderTranslationResult wrong_stage{};
+        SX_CHECK(!blackwall::TranslateXboxShaderToPc(vs.dxbc, wrong_stage).ok());
+
+        // A torn override is refused too.
+        {
+            std::ofstream out(file, std::ios::binary);
+            SX_CHECK(out.good());
+            out.write(reinterpret_cast<const char*>(other.dxbc.data()),
+                      static_cast<std::streamsize>(other.dxbc.size() / 2u));
+        }
+        blackwall::ShaderTranslationResult torn{};
+        SX_CHECK(!blackwall::TranslateXboxShaderToPc(vs.dxbc, torn).ok());
+
+        // Without the variable the translation is the module itself again.
+        _putenv_s("BLACKWALL_SHADER_OVERRIDE_DIR", "");
+        blackwall::ShaderTranslationResult cleared{};
+        SX_CHECK(blackwall::TranslateXboxShaderToPc(vs.dxbc, cleared).ok());
+        SX_CHECK(cleared.pc_bytecode == vs.dxbc);
+
+        std::filesystem::remove_all(dir, ec);
+    }
+
     std::cout << "[PASS] test_rdna2_stages (hull, domain and geometry stages; SM 6.6 sampler "
-                 "binding; lib_6_6 DXR exports and the inline RayQuery traversal loop)\n";
+                 "binding; lib_6_6 DXR exports and the inline RayQuery traversal loop; "
+                 "F46 vertex OutputPositionPresent, hull control-point reads and the "
+                 "shader override loader)\n";
     return 0;
 }
