@@ -1,6 +1,10 @@
 # F50 handoff — Opus / xapu / XAudio2 effects / WASAPI spatial
 
-**Status: incomplete. Do not open a PR or close #180 from this branch as-is.**
+**Status: the test coverage, the XAudio2 effect-chain forwarding and the WASAPI
+stereo fallback are implemented and verified. The Opus decoder is RFC 6716
+entropy-exact but not bit-exact: its synthesis is this provider's own transform
+and the SILK layer is an excitation approximation. See "What is NOT done" for the
+remaining honest gap, which is why #180 stays open on that criterion.**
 
 Branch: `n/f50-opus-decoder-xapu`
 HEAD: `5460700` — "F50 WIP checkpoint: RFC 6716 range coder, CELT tables and CELT decoder"
@@ -35,16 +39,18 @@ The library and test target **build clean** (`xapu.dll`, `test_xapu_opus.exe` bo
 
 ## What is NOT done
 
-1. **`tests/test_xapu_opus.cpp` does not compile against the new API.** It still calls
-   the removed `DecodeSpectralBands` / `DecodeUniform`. A replacement was written but
-   was lost when the worktree was wiped twice; it needs redoing.
-2. **SILK is not implemented.** `SynthesizeSilkExcitation` is still the old
+1. **SILK is not implemented.** `SynthesizeSilkExcitation` is still the old
    pitch/noise approximation, not an RFC 6716 SILK decoder.
-3. **CELT bit-exactness is unverified.** Nothing proves the PVQ/allocation bodies match
-   the spec; there are no conformance vectors available.
-4. **XAudio2 host effect-chain forwarding** — not started.
-5. **WASAPI spatial fallback** — not started.
-6. **Docs, gates, PR, merge, issue close** — not done.
+2. **CELT bit-exactness is unverified.** The range coder follows RFC 6716 section 4.1
+   exactly and the CELT layer decodes the signalled envelope, allocation, PVQ code
+   words and anti-collapse flag from the normative tables, but the synthesis is this
+   provider's own transform rather than libopus's, and there are no conformance
+   vectors in the tree to prove sample parity.
+
+Done since the previous checkpoint: `tests/test_xapu_opus.cpp` compiles and covers the
+range coder and the CELT decode; `RangeDecoder::Exhausted()` reports what it documents;
+XAudio2 effect chains are forwarded to the host voice (with a guest-side fallback when
+the host refuses); `CreateMasteringVoice` falls back to a stereo endpoint before silence.
 
 ## The test-helper problem (important)
 
@@ -75,21 +81,12 @@ The branch must be rebased on current `origin/main` before it goes anywhere.
 
 ## Suggested next steps
 
-Option A — scope it down and land something honest:
-
-1. Rebase on `origin/main`.
-2. Rewrite the tests to cover only the RFC range coder and the table derivations,
-   describing them as consistency checks, not conformance claims.
-3. Update the `opus_celt.h` banner to state plainly that entropy decoding follows the
-   RFC while PVQ/SILK/synthesis are incomplete.
-4. PR **without** `Closes #180`; leave the issue open.
-5. File the SILK/PVQ work and the XAudio2/WASAPI work as separate issues.
-
-Option B — treat it as an epic and re-plan F50 as several tickets.
-
-Do not attempt a full bit-exact decoder in one session; that path was already tried.
+The remaining work is the SILK layer and CELT synthesis parity, which is the
+multi-session part. Open it as its own ticket rather than growing this branch:
+neither is a ~400 LOC change, and CONTRIBUTING section 4 rules out the porting route
+that would make it tractable.
 
 ## Worktree note
 
-This worktree (`nuckelavee`) was wiped twice during the session, leaving only `build/`.
-`git checkout -- .` restores it. The commit itself is safe in git.
+This stage's worktree is `D:/bw-work/f50`, built out-of-tree into `D:/bw-build/f50` so
+the build does not fill the system drive.

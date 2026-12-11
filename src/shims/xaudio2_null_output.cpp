@@ -75,6 +75,14 @@ struct NullVoice {
     uint64_t front_pos = 0;      // next frame of the front buffer
     uint32_t front_loops_left = 0;
     uint64_t samples_played = 0;
+    // Effect-chain state, so the guest-facing proxy sees the same answers from
+    // the silent engine as from a real host: one entry per chain slot with the
+    // enable flag and the parameter bytes the title last wrote.
+    struct EffectSlot {
+        bool enabled = true;
+        std::vector<uint8_t> parameters;
+    };
+    std::vector<EffectSlot> effects;
 };
 
 struct NullEngine {
@@ -181,8 +189,76 @@ int32_t WINAPI VoiceOk2(NullVoice*, uintptr_t, uintptr_t) { return kOk; }
 int32_t WINAPI VoiceOk3(NullVoice*, uintptr_t, uintptr_t, uintptr_t) { return kOk; }
 int32_t WINAPI VoiceOk4(NullVoice*, uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return kOk; }
 int32_t WINAPI VoiceOk5(NullVoice*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return kOk; }
-void WINAPI VoiceGetEffectState(NullVoice*, uint32_t, int32_t* enabled) { if (enabled) *enabled = 0; }
-int32_t WINAPI VoiceNoEffect(NullVoice*, uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return kInvalidArg; }
+
+// Effect chain of the silent engine. The shapes match XAudio2 2.9, so the
+// guest-facing proxy forwards a title's chain here exactly as it would to a
+// real host, and a run without an audio device still sees its own effects as
+// installed and enabled instead of having the calls refused.
+#pragma pack(push, 1)
+struct NullEffectDescriptor {
+    void* effect;
+    int32_t initial_state;
+    uint32_t output_channels;
+};
+struct NullEffectChain {
+    uint32_t effect_count;
+    void* effect_descriptors;
+};
+#pragma pack(pop)
+
+int32_t WINAPI VoiceSetEffectChain(NullVoice* v, const NullEffectChain* chain) {
+    if (!chain) {
+        v->effects.clear();
+        return kOk;
+    }
+    if (chain->effect_count != 0 && !chain->effect_descriptors) return kInvalidArg;
+    if (chain->effect_count > 8) return kInvalidArg;  // the console engine's ceiling
+    const auto* descs = static_cast<const NullEffectDescriptor*>(chain->effect_descriptors);
+    std::vector<NullVoice::EffectSlot> next(chain->effect_count);
+    for (uint32_t i = 0; i < chain->effect_count; ++i) {
+        if (descs[i].effect == nullptr) return kInvalidArg;
+        next[i].enabled = descs[i].initial_state != 0;
+    }
+    v->effects = std::move(next);
+    return kOk;
+}
+
+int32_t WINAPI VoiceEnableEffect(NullVoice* v, uintptr_t slot, uintptr_t) {
+    if (slot >= v->effects.size()) return kInvalidArg;
+    v->effects[slot].enabled = true;
+    return kOk;
+}
+
+int32_t WINAPI VoiceDisableEffect(NullVoice* v, uintptr_t slot, uintptr_t) {
+    if (slot >= v->effects.size()) return kInvalidArg;
+    v->effects[slot].enabled = false;
+    return kOk;
+}
+
+void WINAPI VoiceGetEffectState(NullVoice* v, uint32_t slot, int32_t* enabled) {
+    if (!enabled) return;
+    *enabled = slot < v->effects.size() && v->effects[slot].enabled ? 1 : 0;
+}
+
+int32_t WINAPI VoiceSetEffectParameters(NullVoice* v, uintptr_t slot, const void* params, uintptr_t bytes,
+                                        uintptr_t) {
+    if (slot >= v->effects.size()) return kInvalidArg;
+    if (bytes != 0 && !params) return kInvalidArg;
+    const auto* bytes_in = static_cast<const uint8_t*>(params);
+    v->effects[slot].parameters.assign(bytes_in, bytes_in + bytes);
+    return kOk;
+}
+
+int32_t WINAPI VoiceGetEffectParameters(NullVoice* v, uintptr_t slot, void* params, uintptr_t bytes) {
+    if (slot >= v->effects.size()) return kInvalidArg;
+    if (bytes != 0 && !params) return kInvalidArg;
+    const std::vector<uint8_t>& stored = v->effects[slot].parameters;
+    auto* out = static_cast<uint8_t*>(params);
+    const size_t copy = stored.size() < bytes ? stored.size() : static_cast<size_t>(bytes);
+    if (copy != 0) std::memcpy(out, stored.data(), copy);
+    if (copy < bytes) std::memset(out + copy, 0, static_cast<size_t>(bytes) - copy);
+    return kOk;
+}
 void WINAPI VoiceGetNothing1(NullVoice*, uintptr_t) {}
 void WINAPI VoiceGetNothing2(NullVoice*, uintptr_t, uintptr_t) {}
 int32_t WINAPI VoiceSetVolume(NullVoice* v, float volume, uint32_t) { v->volume = volume; return kOk; }
@@ -279,12 +355,12 @@ int32_t WINAPI MasteringGetChannelMask(NullVoice* v, uint32_t* mask) {
 #define NULL_VOICE_COMMON                                                   \
     NULL_FN(VoiceGetDetails),        /* 0 GetVoiceDetails */                \
     NULL_FN(VoiceOk1),               /* 1 SetOutputVoices */                \
-    NULL_FN(VoiceOk1),               /* 2 SetEffectChain */                 \
-    NULL_FN(VoiceOk2),               /* 3 EnableEffect */                   \
-    NULL_FN(VoiceOk2),               /* 4 DisableEffect */                  \
+    NULL_FN(VoiceSetEffectChain),               /* 2 SetEffectChain */                 \
+    NULL_FN(VoiceEnableEffect),               /* 3 EnableEffect */                   \
+    NULL_FN(VoiceDisableEffect),               /* 4 DisableEffect */                  \
     NULL_FN(VoiceGetEffectState),    /* 5 GetEffectState */                 \
-    NULL_FN(VoiceNoEffect),          /* 6 SetEffectParameters */            \
-    NULL_FN(VoiceNoEffect),          /* 7 GetEffectParameters */            \
+    NULL_FN(VoiceSetEffectParameters),          /* 6 SetEffectParameters */            \
+    NULL_FN(VoiceGetEffectParameters),          /* 7 GetEffectParameters */            \
     NULL_FN(VoiceOk2),               /* 8 SetFilterParameters */            \
     NULL_FN(VoiceGetNothing1),       /* 9 GetFilterParameters */            \
     NULL_FN(VoiceOk3),               /* 10 SetOutputFilterParameters */     \
