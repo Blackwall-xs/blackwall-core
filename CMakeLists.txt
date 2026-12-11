@@ -103,6 +103,9 @@ add_library(blackwall_core STATIC
     src/gpu/async_submit.cpp
     src/gpu/dirty_diff.cpp
     src/gpu/vulkan_backend.cpp
+    src/gpu/vulkan_quirks.cpp
+    src/gpu/vulkan_descriptor_heap.cpp
+    src/gpu/udmabuf.cpp
     src/gpu/vulkan_translate.cpp
     src/gpu/vulkan_bridge.cpp
     src/gpu/vulkan_present.cpp
@@ -910,6 +913,19 @@ target_include_directories(test_dxr_rt_cache PRIVATE
 )
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
 target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
+# F60, scope item 4: the extension quirk table. Pure table logic: no device,
+# no loader, no Vulkan, so the same test runs wherever the library builds.
+blackwall_add_test(test_vulkan_quirks tests/test_vulkan_quirks.cpp)
+blackwall_enable_warnings(test_vulkan_quirks)
+# F60, scope item 3: the /dev/udmabuf guest-memory path. The plan and the
+# budget are pure and run everywhere; the live memfd-plus-ioctl path compiles
+# on Linux, where the CI job builds it.
+blackwall_add_test(test_udmabuf tests/test_udmabuf.cpp)
+blackwall_enable_warnings(test_udmabuf)
+# F60, scope item 5: the descriptor-heap path's gate and heaps. Pure logic
+# over the quirk table and the slot accounting: no device behind it.
+blackwall_add_test(test_vulkan_descriptor_heap tests/test_vulkan_descriptor_heap.cpp)
+blackwall_enable_warnings(test_vulkan_descriptor_heap)
 # The command bridge: the whole-list translation of a recorded frame (pure,
 # always runs) and the same translated list on the host's own device (skipped
 # when the host has no Vulkan).
