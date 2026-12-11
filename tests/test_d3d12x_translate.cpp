@@ -1222,6 +1222,197 @@ void TestPresentComposition() {
     SX_REQUIRE(!not_hdr.diagnostics.empty());
 }
 
+// --- F71: cross-dimension SRVs, console formats and the upload debounce ---
+
+void TestSrvTranslation() {
+    // A matching 2D view of a 2D resource forwards untouched.
+    SrvTranslationRequest plain;
+    plain.resource_dimension = ResourceDimension::Texture2D;
+    plain.resource_format = kFormatB5G6R5Unorm;
+    plain.view_dimension = SrvDimension::Texture2D;
+    plain.view_format = kFormatB5G6R5Unorm;
+    SrvTranslationPlan plan = PlanSrvTranslation(plain);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Translate);
+    SX_REQUIRE(plan.view_dimension == SrvDimension::Texture2D);
+    SX_REQUIRE(plan.view_format == kFormatB5G6R5Unorm);
+    // The console's B5G6R5 reads alpha as 1; the desktop's has no fourth
+    // channel, so the fourth component is pinned.
+    SX_REQUIRE(plan.component_mapping[3] == SrvComponentMapping::ForceValue1);
+    SX_REQUIRE(plan.component_mapping[0] == SrvComponentMapping::FromMemory0);
+    SX_REQUIRE(EncodeSrvComponentMapping(plan.component_mapping) == 0x1A88u);
+    // The encoding of the default mapping, for the rule to be checkable.
+    SrvTranslationRequest default_mapping = plain;
+    default_mapping.view_format = 32;  // DXGI_FORMAT_R8G8B8A8_UNORM
+    plan = PlanSrvTranslation(default_mapping);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Forward);
+
+    // A 3D resource viewed as a 2D array: the slice named becomes the W
+    // offset, one slice deep.
+    SrvTranslationRequest cube_slice;
+    cube_slice.resource_dimension = ResourceDimension::Texture3D;
+    cube_slice.resource_depth_or_array_size = 6;
+    cube_slice.view_dimension = SrvDimension::Texture2DArray;
+    cube_slice.view_mip_slice = 2;
+    cube_slice.view_array_slice = 4;
+    cube_slice.view_array_size = 1;
+    cube_slice.view_format = 32;
+    plan = PlanSrvTranslation(cube_slice);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Translate);
+    SX_REQUIRE(plan.view_dimension == SrvDimension::Texture3D);
+    SX_REQUIRE(plan.mip_slice == 2);
+    SX_REQUIRE(plan.first_w_slice == 4);
+    SX_REQUIRE(plan.w_size == 1);
+
+    // A plain 2D view of a 3D resource is the top slice, one deep.
+    SrvTranslationRequest plain_2d_of_3d = cube_slice;
+    plain_2d_of_3d.view_dimension = SrvDimension::Texture2D;
+    plain_2d_of_3d.view_array_slice = 0;
+    plan = PlanSrvTranslation(plain_2d_of_3d);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Translate);
+    SX_REQUIRE(plan.view_dimension == SrvDimension::Texture3D);
+    SX_REQUIRE(plan.first_w_slice == 0);
+    SX_REQUIRE(plan.w_size == 1);
+
+    // A 2DArray span running past the depth is clamped to what is there.
+    SrvTranslationRequest over_run = cube_slice;
+    over_run.view_array_slice = 4;
+    over_run.view_array_size = 4;
+    plan = PlanSrvTranslation(over_run);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Translate);
+    SX_REQUIRE(plan.first_w_slice == 4);
+    SX_REQUIRE(plan.w_size == 2);
+    SX_REQUIRE(plan.note.find("clamped") != std::string::npos);
+
+    // A slice past the depth is refused whole: there is nothing to view.
+    SrvTranslationRequest past_end = cube_slice;
+    past_end.view_array_slice = 6;
+    plan = PlanSrvTranslation(past_end);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Refuse);
+    SX_REQUIRE(!plan.note.empty());
+
+    // A 2D resource viewed as 1D keeps its mip range in the 2D form.
+    SrvTranslationRequest one_d_of_2d;
+    one_d_of_2d.resource_dimension = ResourceDimension::Texture2D;
+    one_d_of_2d.view_dimension = SrvDimension::Texture1D;
+    one_d_of_2d.view_mip_slice = 3;
+    one_d_of_2d.view_format = 32;
+    plan = PlanSrvTranslation(one_d_of_2d);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Translate);
+    SX_REQUIRE(plan.view_dimension == SrvDimension::Texture2D);
+    SX_REQUIRE(plan.mip_slice == 3);
+
+    // A view whose dimension has no equivalent on its resource is refused
+    // with the reason, which is what keeps a device removal from forming. A
+    // cube view of a 1D resource is the shape the host cannot serve; a cube
+    // view of a 2D resource, by contrast, is the host's own cubemap form and
+    // is forwarded untouched above.
+    SrvTranslationRequest cube_of_1d;
+    cube_of_1d.resource_dimension = ResourceDimension::Texture1D;
+    cube_of_1d.view_dimension = SrvDimension::TextureCube;
+    plan = PlanSrvTranslation(cube_of_1d);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Refuse);
+
+    // A cube view of a 2D resource is the host's own cubemap form: forwarded.
+    SrvTranslationRequest cube_of_2d;
+    cube_of_2d.resource_dimension = ResourceDimension::Texture2D;
+    cube_of_2d.view_dimension = SrvDimension::TextureCube;
+    plan = PlanSrvTranslation(cube_of_2d);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Forward);
+
+    // A buffer is only ever a buffer view: a 2D view of one is refused rather
+    // than forwarded to a host that would remove the device over it.
+    SrvTranslationRequest buffer_as_2d;
+    buffer_as_2d.resource_dimension = ResourceDimension::Buffer;
+    buffer_as_2d.view_dimension = SrvDimension::Texture2D;
+    plan = PlanSrvTranslation(buffer_as_2d);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Refuse);
+
+    // A buffer view of a buffer is forwarded untouched.
+    SrvTranslationRequest buffer_as_buffer;
+    buffer_as_buffer.resource_dimension = ResourceDimension::Buffer;
+    buffer_as_buffer.view_dimension = SrvDimension::Buffer;
+    plan = PlanSrvTranslation(buffer_as_buffer);
+    SX_REQUIRE(plan.action == SrvTranslationAction::Forward);
+}
+
+void TestStencilPlaneSrvFormat() {
+    // Plane 0 is not the stencil plane's business.
+    StencilPlanePlan plan = PlanStencilPlaneSrvFormat(kFormatD32FloatS8X24Uint, 21, 0);
+    SX_REQUIRE(!plan.apply);
+
+    // The stencil plane of a D32S8 resource is viewed as its X-typeless form.
+    plan = PlanStencilPlaneSrvFormat(kFormatD32FloatS8X24Uint, 20, 1);
+    SX_REQUIRE(plan.apply);
+    SX_REQUIRE(plan.view_format == kFormatX32TypelessG8X24Uint);
+
+    // A view that already names the stencil format passes untouched.
+    plan = PlanStencilPlaneSrvFormat(kFormatD32FloatS8X24Uint, kFormatX32TypelessG8X24Uint, 1);
+    SX_REQUIRE(!plan.apply);
+
+    // The D24S8 family answers the same way with its own formats.
+    plan = PlanStencilPlaneSrvFormat(kFormatD24UnormS8Uint, 45, 1);
+    SX_REQUIRE(plan.apply);
+    SX_REQUIRE(plan.view_format == kFormatX24TypelessG8Uint);
+
+    // A resource that has no stencil plane is left alone.
+    plan = PlanStencilPlaneSrvFormat(32, 32, 1);
+    SX_REQUIRE(!plan.apply);
+}
+
+void TestRenderTargetStandIn() {
+    std::string note;
+    const std::uint32_t standin = PlanRenderTargetResourceFormat(kFormatR9G9B9E5SharedExp, note);
+    SX_REQUIRE(standin == kFormatR11G11B10Float);
+    SX_REQUIRE(note.find("R11G11B10") != std::string::npos);
+
+    // Every other format is created as it was named.
+    note.clear();
+    SX_REQUIRE(PlanRenderTargetResourceFormat(32, note) == 32);
+    SX_REQUIRE(note.empty());
+}
+
+void TestTextureUploadTiming() {
+    // Nothing pending, nothing to decide.
+    TextureUploadTimingRequest request;
+    request.pending_ns = ~0ull;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::None);
+
+    // A fresh streamed write waits out the debounce.
+    request.pending_ns = 0;
+    request.dirty_row_fraction = 0.1;
+    request.debounce_ns = kDefaultTextureUploadDebounceNs;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::KeepWaiting);
+    request.pending_ns = kDefaultTextureUploadDebounceNs - 1;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::KeepWaiting);
+
+    // Past the debounce it uploads.
+    request.pending_ns = kDefaultTextureUploadDebounceNs;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::UploadNow);
+    request.pending_ns = kDefaultTextureUploadDebounceNs * 4;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::UploadNow);
+
+    // A CPU-written video frame - one write that covers most of the rows -
+    // uploads at once whatever the clock says.
+    request.pending_ns = 0;
+    request.dirty_row_fraction = kVideoFrameDirtyFraction;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::UploadNow);
+    request.dirty_row_fraction = 1.0;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::UploadNow);
+
+    // A run that named its own debounce is served by it.
+    request.dirty_row_fraction = 0.0;
+    request.pending_ns = 1000;
+    request.debounce_ns = 999;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::UploadNow);
+    request.debounce_ns = 1001;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::KeepWaiting);
+
+    // A debounce of zero is no debounce: the next flush uploads.
+    request.pending_ns = 0;
+    request.debounce_ns = 0;
+    SX_REQUIRE(PlanTextureUploadTiming(request) == TextureUploadTiming::UploadNow);
+}
+
 int main() {
     TestDeviceRoleMapFollowsAnchors();
     TestDeviceRoleMapReportsASegmentThatDisagrees();
@@ -1260,6 +1451,10 @@ int main() {
     TestBulkCopyAcceptsRunsOfNothing();
     TestBulkCopyRefusesWhatItCannotAccount();
     TestTableIndirectionMetadata();
+    TestSrvTranslation();
+    TestStencilPlaneSrvFormat();
+    TestRenderTargetStandIn();
+    TestTextureUploadTiming();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;

@@ -152,6 +152,29 @@ bool CopyRowsFromSubresource(const XG_RESOURCE_LAYOUT& layout, const void* resou
                              uint32_t mip, uint32_t slice, uint32_t first_row,
                              uint32_t row_count, void* dst, uint32_t dst_row_pitch);
 
+// F71: one subresource's rows to convert, the unit the parallel detile runs
+// over. `dst` is the staging rows for this subresource alone, so two requests
+// of one call never write the same byte - that disjointness is the caller's
+// contract, and it is what makes the conversion safe to run in parallel.
+struct DirtyCopyRequest {
+    uint32_t mip = 0;
+    uint32_t slice = 0;
+    uint32_t first_row = 0;
+    uint32_t row_count = 0;
+    void* dst = nullptr;
+    uint32_t dst_row_pitch = 0;
+};
+
+// Runs `CopyRowsFromSubresource` over every request at once. The requests
+// write disjoint destinations, so the parallel walk orders nothing and shares
+// nothing; the source layout and its bytes are read-only for the whole call.
+// A request whose box is invalid is skipped and counted, not fatal: one
+// malformed box must not stop the other subresources' bytes from reaching the
+// staging buffer. Returns the number of requests copied.
+size_t CopyRowsFromSubresourcesParallel(const XG_RESOURCE_LAYOUT& layout,
+                                        const void* resource_base,
+                                        const DirtyCopyRequest* requests, size_t count);
+
 // The 4 KB block a texel sits in, and the size of one block of the layout's own
 // swizzle mode. A block is what a tiled resource maps as one tile, so these are
 // the units a tile mapping is counted in.

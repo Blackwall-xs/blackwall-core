@@ -90,6 +90,7 @@ add_library(blackwall_core STATIC
     src/kernel/xmem_mapping.cpp
     src/kernel/xmem_sections.cpp
     src/kernel/xmem_dirty_watch.cpp
+    src/kernel/xmem_section_promotion.cpp
     src/kernel/xmem_existing_heaps.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
@@ -100,6 +101,7 @@ add_library(blackwall_core STATIC
     src/gpu/d3d12_core_probe.cpp
     src/gpu/dred_forensics.cpp
     src/gpu/d3d12x_translate.cpp
+    src/gpu/d3d12x_pso_store.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
     src/gpu/dirty_diff.cpp
@@ -715,6 +717,7 @@ blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
+blackwall_add_test(test_xmem_section_promotion tests/test_xmem_section_promotion.cpp)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
 # F47: the COPY queue's passes and their fence-held staging ring, the
 # bidirectional UAV readback diff (AVX2 and its scalar reference), and the
@@ -770,6 +773,7 @@ blackwall_enable_warnings(test_xmem_filebacked_veh)
 blackwall_enable_warnings(test_xmem_gpu_sync)
 blackwall_enable_warnings_for_source(src/kernel/xmem_sections.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_dirty_watch.cpp)
+blackwall_enable_warnings_for_source(src/kernel/xmem_section_promotion.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
 if(NOT WIN32)
     # The runner target is Windows-only, but the mapping engine and its tests
@@ -785,6 +789,7 @@ if(NOT WIN32)
         src/kernel/xmem_mapping.cpp
         src/kernel/xmem_sections.cpp
         src/kernel/xmem_dirty_watch.cpp
+        src/kernel/xmem_section_promotion.cpp
         src/core/status.cpp
     )
     target_include_directories(test_xmem_mapping_host PRIVATE
@@ -894,6 +899,10 @@ target_link_libraries(test_d3d12_pipeline_library PRIVATE d3d12_xs)
 blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
 target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
+# F71: the retained pipeline descriptor store and the derived-state plan,
+# proven without a device.
+blackwall_add_test(test_d3d12x_pso_store tests/test_d3d12x_pso_store.cpp)
+blackwall_enable_warnings(test_d3d12x_pso_store)
 # F8: the console's extended device and command-list slots. The rules are decided
 # in `src/gpu/d3d12x_translate.cpp` and checked without a device in the test
 # above; this one drives the guest COM path with the switch on, so a derived

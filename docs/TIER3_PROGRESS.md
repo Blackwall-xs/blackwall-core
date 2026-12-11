@@ -12,16 +12,20 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published (ADR 0003 in
-> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **122/122** on this
+> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **124/124** on this
 > tree's branch `n/f60-vulkan-parity` merged with `origin/main` (this stage
 > adds `test_vulkan_quirks`, `test_vulkan_descriptor_heap` and `test_udmabuf`
-> as three new targets on top of the three F70 targets main had added as
-> targets 117-119; the merged F73 brings the five `test_f73_*` forensics
-> targets; the whole set passes with `BLACKWALL_PREFER_WARP=1`).
-> **119/119** on `n/f70-torture-fuzz` merged with `origin/main` (stage F70
-> adds the three F70 targets as targets 117-119, and the whole set passes
-> with `BLACKWALL_PREFER_WARP=1`). **116/116** on `n/f73-bringup-forensics` rebased onto
-> `origin/main` at F61
+> as three new targets on top of the targets main had added for F70 and F71;
+> the whole set passes with `BLACKWALL_PREFER_WARP=1`).
+> **121/121** on `n/f71-xmem-promotion-detile-srv` rebased onto `origin/main`
+> (F70's `n/f70-torture-fuzz` stage at `119/119` with its three torture,
+> validation-matrix and fuzz targets as targets 117-119; F71 adds
+> `test_xmem_section_promotion` and `test_d3d12x_pso_store`, and the whole
+> set passes with `BLACKWALL_PREFER_WARP=1`). **119/119** on
+> `n/f70-torture-fuzz` merged with `origin/main` (that stage adds the three
+> F70 targets as targets 117-119, and the whole set passes with
+> `BLACKWALL_PREFER_WARP=1`). **116/116** on
+> `n/f73-bringup-forensics` rebased onto `origin/main` at F61
 > (F73 adds the five `test_f73_*` forensics targets as targets 112-116, and
 > the whole set passes with `BLACKWALL_PREFER_WARP=1`; the pre-existing
 > `test_d3d12_spill_arena` AMD driver fault passes under the same switch,
