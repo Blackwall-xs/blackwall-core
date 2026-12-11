@@ -4,9 +4,11 @@
 #include "blackwall/kernel/xmem_dirty_watch.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <vector>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -26,6 +28,15 @@ namespace {
 // asks for its own page size and the watch answers per protection page.
 constexpr size_t kWatchPageBytes = 4096;
 
+// F80: the watch is striped over 64 address shards of 64 MiB each, the same
+// striping the GPU side's dirty journal uses. Every shard keeps its own mutex
+// and its own journal of watched pages, so two threads writing two stripes
+// apart take two locks and never meet, and the exception handler takes only
+// the lock of the page it answers. The shard of a page is its address divided
+// by 64 MiB, modulo the shard count.
+constexpr uint32_t kWatchShardCount = 64;
+constexpr uintptr_t kWatchShardBytes = 64ull * 1024ull * 1024ull;
+
 struct WatchedPage {
     uint64_t token = 0;
     uint32_t index = 0;
@@ -33,17 +44,28 @@ struct WatchedPage {
     bool dirty = false;
 };
 
-// The pages being watched, by the address of the protection page they start
-// at. A page is one entry: watching the same page twice replaces the entry,
-// which is what a caller re-mapping a view over the same address asks for.
-std::mutex& WatchMutex() {
-    static std::mutex mutex;
-    return mutex;
+// One address shard: the lock and the journal of the watched pages whose
+// first byte lies in the shard's own 64 MiB.
+struct WatchShard {
+    std::mutex mutex;
+    std::map<uintptr_t, WatchedPage> pages;
+};
+
+std::array<WatchShard, kWatchShardCount>& WatchShards() {
+    static std::array<WatchShard, kWatchShardCount> shards;
+    return shards;
 }
 
-std::map<uintptr_t, WatchedPage>& WatchedPages() {
-    static std::map<uintptr_t, WatchedPage> pages;
-    return pages;
+uint32_t ShardIndexOf(uintptr_t page) {
+    return static_cast<uint32_t>((page / kWatchShardBytes) % kWatchShardCount);
+}
+
+// The installation of the exception handler is once for the process, and it
+// is guarded by its own lock so a `Watch` inside one shard does not hold
+// every shard's lock while it installs.
+std::mutex& HandlerMutex() {
+    static std::mutex mutex;
+    return mutex;
 }
 
 std::atomic<uint64_t>& Faults() {
@@ -68,7 +90,8 @@ uintptr_t PageBase(uintptr_t address) {
 // The handler answers a write to a page the watch holds: the page is marked,
 // made writable for the thread that faulted, and the instruction retried.
 // Every other fault is passed on untouched, so the runner's own crash paths
-// still see theirs.
+// still see theirs. The lock it takes is the one shard the faulting page
+// belongs to, and no other.
 LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
     if (!info || !info->ExceptionRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -83,11 +106,12 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const uintptr_t page = PageBase(static_cast<uintptr_t>(record->ExceptionInformation[1]));
+    WatchShard& shard = WatchShards()[ShardIndexOf(page)];
     DWORD previous = 0;
     {
-        std::lock_guard<std::mutex> lock(WatchMutex());
-        auto it = WatchedPages().find(page);
-        if (it == WatchedPages().end()) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.pages.find(page);
+        if (it == shard.pages.end()) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         it->second.dirty = true;
@@ -108,8 +132,8 @@ std::atomic<bool>& HandlerInstalled() {
     return installed;
 }
 
-// Installs the handler once. The lock is the watch's own, so `Watch` holds it
-// and the handler is never added twice.
+// Installs the handler once. The caller holds `HandlerMutex`, so the handler
+// is never added twice.
 bool InstallHandlerLocked() {
     if (HandlerInstalled().load(std::memory_order_acquire)) {
         return true;
@@ -145,33 +169,48 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
     }
     const uintptr_t first = PageBase(reinterpret_cast<uintptr_t>(address));
     const uintptr_t last = PageBase(reinterpret_cast<uintptr_t>(address) + bytes - 1) + kWatchPageBytes;
-    std::lock_guard<std::mutex> lock(WatchMutex());
-    if (!InstallHandlerLocked()) {
-        return Status::Error(StatusCode::DeviceError, "The dirty-page exception handler could not be installed");
+    // The pages of the range are grouped by the shard they belong to, so each
+    // shard's lock is taken once and only over its own pages.
+    std::array<std::vector<uintptr_t>, kWatchShardCount> per_shard;
+    for (uintptr_t page = first; page < last; page += kWatchPageBytes) {
+        per_shard[ShardIndexOf(page)].push_back(page);
+    }
+    {
+        std::lock_guard<std::mutex> lock(HandlerMutex());
+        if (!InstallHandlerLocked()) {
+            return Status::Error(StatusCode::DeviceError, "The dirty-page exception handler could not be installed");
+        }
     }
     // Protected first, recorded second: a page that cannot be protected never
-    // becomes an entry, and an entry is never left on an unprotected page.
+    // becomes an entry, and an entry is never left on an unprotected page. A
+    // failure rolls the whole call back - the pages every shard already
+    // protected go back to the protection they had, and no entry is recorded.
     std::vector<std::pair<uintptr_t, DWORD>> done;
     done.reserve((last - first) / kWatchPageBytes);
-    for (uintptr_t page = first; page < last; page += kWatchPageBytes) {
-        DWORD previous = 0;
-        if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READONLY, &previous)) {
-            // Roll the range back: the pages this call already protected go
-            // back to the protection they had, and no entry is recorded.
-            for (const auto& [done_page, done_protection] : done) {
-                DWORD ignored = 0;
-                VirtualProtect(reinterpret_cast<void*>(done_page), kWatchPageBytes, done_protection,
-                               &ignored);
-            }
-            PageFailures().fetch_add(1, std::memory_order_relaxed);
-            return Status::Error(StatusCode::DeviceError, "A page of the watched range could not be protected");
+    for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
+        if (per_shard[shard_index].empty()) {
+            continue;
         }
-        done.emplace_back(page, previous);
-        WatchedPage& entry = WatchedPages()[page];
-        entry.token = token;
-        entry.index = index;
-        entry.original_protection = previous;
-        entry.dirty = false;
+        WatchShard& shard = WatchShards()[shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (uintptr_t page : per_shard[shard_index]) {
+            DWORD previous = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READONLY, &previous)) {
+                for (const auto& [done_page, done_protection] : done) {
+                    DWORD ignored = 0;
+                    VirtualProtect(reinterpret_cast<void*>(done_page), kWatchPageBytes, done_protection,
+                                   &ignored);
+                }
+                PageFailures().fetch_add(1, std::memory_order_relaxed);
+                return Status::Error(StatusCode::DeviceError, "A page of the watched range could not be protected");
+            }
+            done.emplace_back(page, previous);
+            WatchedPage& entry = shard.pages[page];
+            entry.token = token;
+            entry.index = index;
+            entry.original_protection = previous;
+            entry.dirty = false;
+        }
     }
     return Status::Ok();
 #else
@@ -190,13 +229,28 @@ void XMemDirtyPageWatch::Unwatch(void* address, size_t bytes) noexcept {
     }
     const uintptr_t first = PageBase(reinterpret_cast<uintptr_t>(address));
     const uintptr_t last = PageBase(reinterpret_cast<uintptr_t>(address) + bytes - 1) + kWatchPageBytes;
-    std::lock_guard<std::mutex> lock(WatchMutex());
-    auto it = WatchedPages().lower_bound(first);
-    while (it != WatchedPages().end() && it->first < last) {
-        DWORD ignored = 0;
-        VirtualProtect(reinterpret_cast<void*>(it->first), kWatchPageBytes, it->second.original_protection,
-                       &ignored);
-        it = WatchedPages().erase(it);
+    // The pages of the range are grouped by shard, so each shard's lock is
+    // taken once and only over its own pages.
+    std::array<std::vector<uintptr_t>, kWatchShardCount> per_shard;
+    for (uintptr_t page = first; page < last; page += kWatchPageBytes) {
+        per_shard[ShardIndexOf(page)].push_back(page);
+    }
+    for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
+        if (per_shard[shard_index].empty()) {
+            continue;
+        }
+        WatchShard& shard = WatchShards()[shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (uintptr_t page : per_shard[shard_index]) {
+            auto it = shard.pages.find(page);
+            if (it == shard.pages.end()) {
+                continue;
+            }
+            DWORD ignored = 0;
+            VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes,
+                           it->second.original_protection, &ignored);
+            shard.pages.erase(it);
+        }
     }
 #else
     (void)address;
@@ -207,20 +261,28 @@ void XMemDirtyPageWatch::Unwatch(void* address, size_t bytes) noexcept {
 Status XMemDirtyPageWatch::TakeDirty(uint64_t token, std::vector<uint32_t>& out_indices) {
     out_indices.clear();
 #if defined(_WIN32)
-    std::lock_guard<std::mutex> lock(WatchMutex());
-    for (auto& [page, entry] : WatchedPages()) {
-        if (entry.token != token || !entry.dirty) {
-            continue;
+    // One shard at a time: the walk holds a 64 MiB stripe's lock while it
+    // collects and re-arms that stripe's pages, drops the lock, and moves to
+    // the next stripe. A write landing in a stripe the walk has finished with
+    // faults again there and belongs to the next answer, exactly as a write
+    // landing after the whole take always has.
+    for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
+        WatchShard& shard = WatchShards()[shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (auto& [page, entry] : shard.pages) {
+            if (entry.token != token || !entry.dirty) {
+                continue;
+            }
+            entry.dirty = false;
+            // Re-armed before it is reported: a write that lands after this
+            // point faults again and belongs to the next answer, so no write
+            // is lost and none is reported twice.
+            DWORD previous = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READONLY, &previous)) {
+                PageFailures().fetch_add(1, std::memory_order_relaxed);
+            }
+            out_indices.push_back(entry.index);
         }
-        entry.dirty = false;
-        // Re-armed before it is reported: a write that lands after this point
-        // faults again and belongs to the next answer, so no write is lost and
-        // none is reported twice.
-        DWORD previous = 0;
-        if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READONLY, &previous)) {
-            PageFailures().fetch_add(1, std::memory_order_relaxed);
-        }
-        out_indices.push_back(entry.index);
     }
     std::sort(out_indices.begin(), out_indices.end());
     out_indices.erase(std::unique(out_indices.begin(), out_indices.end()), out_indices.end());
@@ -233,16 +295,19 @@ Status XMemDirtyPageWatch::TakeDirty(uint64_t token, std::vector<uint32_t>& out_
 
 void XMemDirtyPageWatch::Forget(uint64_t token) noexcept {
 #if defined(_WIN32)
-    std::lock_guard<std::mutex> lock(WatchMutex());
-    for (auto it = WatchedPages().begin(); it != WatchedPages().end();) {
-        if (it->second.token == token) {
-            DWORD ignored = 0;
-            VirtualProtect(reinterpret_cast<void*>(it->first), kWatchPageBytes,
-                           it->second.original_protection, &ignored);
-            it = WatchedPages().erase(it);
-            continue;
+    for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
+        WatchShard& shard = WatchShards()[shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (auto it = shard.pages.begin(); it != shard.pages.end();) {
+            if (it->second.token == token) {
+                DWORD ignored = 0;
+                VirtualProtect(reinterpret_cast<void*>(it->first), kWatchPageBytes,
+                               it->second.original_protection, &ignored);
+                it = shard.pages.erase(it);
+                continue;
+            }
+            ++it;
         }
-        ++it;
     }
 #else
     (void)token;
@@ -251,8 +316,13 @@ void XMemDirtyPageWatch::Forget(uint64_t token) noexcept {
 
 size_t XMemDirtyPageWatch::WatchedPageCount() const {
 #if defined(_WIN32)
-    std::lock_guard<std::mutex> lock(WatchMutex());
-    return WatchedPages().size();
+    size_t count = 0;
+    for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
+        WatchShard& shard = WatchShards()[shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        count += shard.pages.size();
+    }
+    return count;
 #else
     return 0;
 #endif
@@ -260,16 +330,35 @@ size_t XMemDirtyPageWatch::WatchedPageCount() const {
 
 size_t XMemDirtyPageWatch::WatchedPageCountFor(uint64_t token) const {
 #if defined(_WIN32)
-    std::lock_guard<std::mutex> lock(WatchMutex());
     size_t count = 0;
-    for (const auto& entry : WatchedPages()) {
-        if (entry.second.token == token) {
-            ++count;
+    for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
+        WatchShard& shard = WatchShards()[shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (const auto& entry : shard.pages) {
+            if (entry.second.token == token) {
+                ++count;
+            }
         }
     }
     return count;
 #else
     (void)token;
+    return 0;
+#endif
+}
+
+uint32_t XMemDirtyPageWatch::WatchedShardCount() const {
+#if defined(_WIN32)
+    uint32_t count = 0;
+    for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
+        WatchShard& shard = WatchShards()[shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        if (!shard.pages.empty()) {
+            ++count;
+        }
+    }
+    return count;
+#else
     return 0;
 #endif
 }

@@ -742,6 +742,14 @@ blackwall_enable_warnings(test_adapter_selection)
 # No device and no host API behind any of it, so the same test runs wherever the library builds.
 blackwall_add_test(test_f55_copyqueue_async_alias_writewatch tests/test_f55_copyqueue_async_alias_writewatch.cpp)
 blackwall_enable_warnings(test_f55_copyqueue_async_alias_writewatch)
+
+# F80: the hierarchical two-level write watch (64-way address striping and the
+# 2 MiB super-chunk cold-skip counters), the placed 16 MiB shadow-buffer slabs
+# with the slack cap, the bounded spill-back promotion and the fence-delayed
+# off-lock release. The journal, the slabs, the promoter and the release queue
+# take no host call, so the whole test runs wherever the library builds.
+blackwall_add_test(test_f80_hierarchical_writewatch tests/test_f80_hierarchical_writewatch.cpp)
+blackwall_enable_warnings(test_f80_hierarchical_writewatch)
 # N6 readiness gate: the synthetic pipeline test drives the gate on its own
 # clock, so boot-to-ready is measured without a title and without sleeping.
 blackwall_add_test(test_readiness_gate tests/test_readiness_gate.cpp)
