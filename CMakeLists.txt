@@ -724,6 +724,13 @@ blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
 blackwall_add_test(test_xmem_section_promotion tests/test_xmem_section_promotion.cpp)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
+# F76: the GPU fault-logging UAV (u253), the host readback that backfills the
+# 40-bit directory from it, and the pre-dispatch speculative page preparation.
+# The first three parts need no device; the live half drives a synthetic device
+# through the guest COM path on Windows, so the target links the d3d12_xs shim.
+blackwall_add_test(test_xmem_gpu_fault_buffer tests/test_xmem_gpu_fault_buffer.cpp)
+target_link_libraries(test_xmem_gpu_fault_buffer PRIVATE d3d12_xs)
+blackwall_enable_warnings(test_xmem_gpu_fault_buffer)
 # F47: the COPY queue's passes and their fence-held staging ring, the
 # bidirectional UAV readback diff (AVX2 and its scalar reference), and the
 # physical-page alias pool's packing. No device and no host API behind any of

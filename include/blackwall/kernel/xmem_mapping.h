@@ -1042,6 +1042,115 @@ private:
 XMemRuntime& SharedXMemRuntime();
 
 // ---------------------------------------------------------------------------
+// The GPU fault-logging UAV and the speculative page preparation (stage F76)
+// ---------------------------------------------------------------------------
+//
+// F38's directory (t254) answers a raw 40-bit GPU address from the page index
+// alone, and it answers only pages something mapped. A translated shader that
+// dereferences a raw 64-bit GPU pointer through a page nothing mapped has no
+// answer, and on the console that access is what fills the GPU's fault buffer:
+// the runtime reserves the UAV register u253 beside the directory's t254, and
+// the shader writes the faulting virtual page address into a slot of it. The
+// host reads the buffer back once a frame, maps what it learned into the
+// directory, and counts what happened, so a bring-up run shows the pages its
+// translated shaders reach before the misses become device removals.
+//
+// `XMemGpuVaFaultBuffer` is that log: a bounded set of 64 KiB page bases in
+// first-fault order, written by the GPU side and drained by the host side. A
+// page already logged is counted and not stored again, so one hot miss costs
+// one slot and not one per access, and a log that ran full drops the new pages
+// rather than the oldest ones - a full log is a diagnosis to read, not a cache
+// to manage.
+struct XMemGpuVaFaultStats {
+    // Records the GPU side wrote, duplicates included, and the distinct 64 KiB
+    // pages they named.
+    uint64_t recorded = 0;
+    uint64_t pages = 0;
+    // Records the host's readback took, the records that named a page the log
+    // already held, and the records refused because the log was full or the
+    // address was outside the 40-bit space.
+    uint64_t drained = 0;
+    uint64_t duplicates = 0;
+    uint64_t dropped = 0;
+};
+
+class XMemGpuVaFaultBuffer {
+public:
+    // u253's slots. One slot holds one faulting page base; the console's own
+    // fault buffer is one dword per access with a wrap, and the deduplication
+    // here buys the same diagnosis out of far fewer slots.
+    static constexpr size_t kCapacity = 1024;
+
+    XMemGpuVaFaultBuffer() = default;
+    XMemGpuVaFaultBuffer(const XMemGpuVaFaultBuffer&) = delete;
+    XMemGpuVaFaultBuffer& operator=(const XMemGpuVaFaultBuffer&) = delete;
+
+    // The GPU side's write: the faulting address is rounded down to its 64 KiB
+    // page base and logged once. An address outside the 40-bit space, or the
+    // null address, is not a GPU page and is refused rather than logged.
+    void Record(uint64_t gpu_va);
+
+    // The host's readback: the distinct faulting page bases in first-fault
+    // order, and the log empty afterwards, so the next frame's faults are the
+    // next frame's own. `out` is cleared first.
+    void Drain(std::vector<uint64_t>& out_pages);
+
+    // How many pages the log holds for the next readback.
+    size_t Pending() const;
+
+    XMemGpuVaFaultStats GetStats() const;
+
+private:
+    mutable std::mutex mutex_;
+    // The distinct page bases, in the order they were first faulted, and the
+    // set that answers "already logged" without a scan.
+    std::vector<uint64_t> pages_;
+    std::set<uint64_t> seen_;
+    XMemGpuVaFaultStats stats_;
+};
+
+// What preparing one address before a dispatch answered.
+enum class XMemGpuVaPrep : uint32_t {
+    AlreadyMapped = 0,  // the directory answered the page already
+    Mapped,             // the page was mapped into the directory now
+    Unowned,            // nothing holds the page; the access would fault
+    NotGpuVa,           // the address is not a 40-bit GPU virtual address
+};
+
+const char* XMemGpuVaPrepName(XMemGpuVaPrep prep) noexcept;
+
+// The owner of a GPU address, as the copy page its bytes resolve to: zero when
+// nothing holds the address, and the copy page's frame number otherwise. The
+// shim answers it from its shadows; a test answers it from whatever it staged.
+using XMemGpuVaCopyPageResolver = std::function<XMemCopyPage(uint64_t gpu_va)>;
+
+// Pre-dispatch speculative page preparation for one candidate address: the
+// directory is asked first (the common answer, and the cheap one), and a page
+// it does not hold is mapped from the owner the resolver names - the one 64 KiB
+// page, so a candidate that was a guess costs one directory entry and not the
+// owner's whole range. The directory is left unchanged for a page nothing
+// holds; that is the caller's fault to record.
+XMemGpuVaPrep SpeculativelyPrepareGpuVaPage(XMemGpuVaPageDirectory& directory,
+                                            uint64_t gpu_va,
+                                            const XMemGpuVaCopyPageResolver& owner_copy_page);
+
+// What one host readback of the fault buffer did with the pages it drained.
+struct XMemGpuVaBackfillReport {
+    uint64_t pages = 0;          // distinct fault pages the readback drained
+    uint64_t already_mapped = 0; // pages the directory answered by then
+    uint64_t mapped = 0;         // pages mapped into the directory now
+    uint64_t unresolved = 0;     // pages nothing holds, left unmapped
+};
+
+// The per-frame half of F76: the fault buffer is drained and every page it
+// names is mapped back into the directory from the owner the resolver names,
+// so a page the first fault discovered is one the second access resolves. The
+// report is what the caller logs; the buffer is left empty either way.
+XMemGpuVaBackfillReport BackfillGpuVaFaultPages(
+    XMemGpuVaPageDirectory& directory, XMemGpuVaFaultBuffer& faults,
+    const XMemGpuVaCopyPageResolver& owner_copy_page);
+
+// ---------------------------------------------------------------------------
 // The 4-class DXGI VRAM budget (stage F48)
 // ---------------------------------------------------------------------------
 //
