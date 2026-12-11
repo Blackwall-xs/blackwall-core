@@ -39,6 +39,7 @@
 #include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/gpu/commit_headroom.h"
 #include "blackwall/gpu/drawn_pso_hotset.h"
+#include "blackwall/gpu/mip_dedup.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/gpu/pso_seh_guard.h"
@@ -3965,6 +3966,94 @@ void ReleaseCompletedTextureUploads() {
 // Uploads all dirty textures in one command list and one fence wait. The
 // per-texture version used to allocate, submit and block once per texture,
 // which turned a handful of streamed textures into a long CPU stall.
+//
+// F77: with the dedup store on (`BLACKWALL_KEPT_MIPS=1`), a dirty subresource
+// the title wrote whole is hashed from its linear rows before it is staged. A
+// hash that names a kept mip whose bytes still compare equal is served from
+// the kept staging copy - the CPU detile and the fresh staging bytes are
+// skipped, and the GPU copies the kept mip's footprint into the subresource
+// instead. A miss stages as before and, after the batch went to the queue,
+// its staging rows join the store. The store's LRU cap and its budget charge
+// are the store's own (see `mip_dedup.h`).
+struct KeptMipBatch {
+    ID3D12Resource* buffer = nullptr;  // one reference for the batch's kept set
+    void* mapped = nullptr;            // the batch buffer's persistent mapping
+};
+
+// One kept staging range. Every kept mip of a batch shares the batch's buffer
+// and its mapping; the last kept mip to leave unmaps and releases it.
+struct KeptMip {
+    std::shared_ptr<KeptMipBatch> batch;
+    uint64_t offset = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+};
+
+blackwall::gpu::MipDedupStore& TextureMipDedupStore() {
+    // The store is not copyable or movable (it holds a mutex), so it is built
+    // on the heap once and never freed: a static that lives as long as the
+    // module does.
+    static blackwall::gpu::MipDedupStore* store = [] {
+        auto* s = new blackwall::gpu::MipDedupStore;
+        blackwall::gpu::MipDedupStore::Options options;
+        options.cap_bytes =
+            blackwall::gpu::MipDedupCapFromValue(std::getenv("BLACKWALL_KEPT_MIPS_MB"));
+        s->Configure(options, nullptr, [](const blackwall::gpu::MipDedupEntry& entry) {
+            // The store holds the only shared_ptr; the batch's buffer and its
+            // mapping die with the last kept mip of the batch.
+            delete static_cast<KeptMip*>(entry.retained);
+        });
+        return s;
+    }();
+    return *store;
+}
+
+bool TextureMipDedupEnabled() {
+    static const bool on =
+        blackwall::gpu::MipDedupSwitchIsOn(std::getenv("BLACKWALL_KEPT_MIPS"));
+    return on;
+}
+
+std::atomic<uint64_t> g_mip_dedup_hits{0};
+std::atomic<uint64_t> g_mip_dedup_inserts{0};
+std::atomic<uint64_t> g_mip_dedup_kept_bytes{0};
+
+// Hashes one whole-subresource write and answers its key, or false when the
+// rows cannot be linearized. The rows are hashed from the staging shape the
+// upload would build, so the key and the kept bytes match what a miss stages.
+bool HashWholeSubresource(const GuestTextureMemory& mem, const blackwall::gpu::xg::DirtySubresource& d,
+                          const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp, uint32_t dxgi_format,
+                          std::vector<uint8_t>& scratch, blackwall::gpu::MipContentKey* out) {
+    const uint32_t mip_rows = mem.layout.Plane[0].MipLayout[d.mip].HeightElements;
+    if (d.first_row != 0 || d.row_count != mip_rows || mip_rows == 0) {
+        return false;  // only a whole subresource deduplicates
+    }
+    const uint32_t row_bytes =
+        mem.layout.Plane[0].MipLayout[d.mip].WidthElements *
+        blackwall::gpu::xg::FormatBytesPerElement(dxgi_format);
+    if (row_bytes == 0) {
+        return false;
+    }
+    const size_t needed = static_cast<size_t>(mip_rows) * fp.Footprint.RowPitch;
+    if (scratch.size() < needed) {
+        scratch.resize(needed);
+    }
+    if (!blackwall::gpu::xg::CopyRowsFromSubresource(mem.layout, mem.base, d.mip, d.slice, 0,
+                                                     mip_rows, scratch.data(),
+                                                     fp.Footprint.RowPitch)) {
+        return false;
+    }
+    out->hash = blackwall::gpu::MipContentHash(scratch.data(), mip_rows, fp.Footprint.RowPitch,
+                                               row_bytes);
+    out->width = fp.Footprint.Width;
+    out->height = fp.Footprint.Height;
+    out->slice = d.slice;
+    out->format = dxgi_format;
+    out->row_count = mip_rows;
+    out->row_pitch = fp.Footprint.RowPitch;
+    out->row_bytes = row_bytes;
+    return true;
+}
+
 void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                              std::vector<GuestTextureUpload>& uploads) {
     if (uploads.empty()) return;
@@ -4004,6 +4093,73 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
         }
     }
 
+    // F77: the dedup decisions, taken before anything is staged. A dirty
+    // subresource the title wrote whole is hashed from the linear rows it
+    // would stage; a hash that names a kept mip whose bytes still compare
+    // equal is served from that mip instead. Everything else stages as before
+    // and its rows join the store after the batch goes out.
+    struct KeepCandidate {
+        size_t upload = 0;
+        size_t dirty = 0;
+        blackwall::gpu::MipContentKey key;
+        uint64_t bytes = 0;
+    };
+    // One kept staging range a hit is served from: the batch (buffer and
+    // mapping), the range's offset in it and its placed footprint.
+    struct KeptMipRef {
+        std::shared_ptr<KeptMipBatch> batch;
+        uint64_t offset = 0;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    };
+    std::vector<KeepCandidate> keeps;
+    // Per upload, the dirty indices served from a kept mip and the kept range
+    // each one is served from. The shared_ptr holds the batch alive over the
+    // copy even if the store evicts the entry in between.
+    std::vector<std::vector<std::pair<size_t, KeptMipRef>>> dedup_hits(uploads.size());
+    thread_local std::vector<uint8_t> dedup_scratch;
+    if (TextureMipDedupEnabled()) {
+        blackwall::gpu::MipDedupStore& store = TextureMipDedupStore();
+        for (size_t ui = 0; ui < uploads.size(); ++ui) {
+            const GuestTextureUpload& u = uploads[ui];
+            const GuestTextureMemory& mem = *u.pinned_memory;
+            for (size_t di = 0; di < u.dirty.size(); ++di) {
+                const blackwall::gpu::xg::DirtySubresource& d = u.dirty[di];
+                const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
+                blackwall::gpu::MipContentKey key;
+                if (!HashWholeSubresource(mem, d, u.fps[s], u.desc.Format, dedup_scratch, &key)) {
+                    continue;
+                }
+                const blackwall::gpu::MipDedupEntry* hit = store.Lookup(key);
+                if (hit != nullptr) {
+                    const KeptMip* kept = static_cast<const KeptMip*>(hit->retained);
+                    KeptMipRef ref;
+                    ref.batch = kept->batch;
+                    ref.offset = kept->offset;
+                    ref.footprint = kept->footprint;
+                    if (blackwall::gpu::MipRowsMatch(
+                            dedup_scratch.data(), key.row_count, key.row_pitch, key.row_bytes,
+                            static_cast<const uint8_t*>(ref.batch->mapped) + ref.offset,
+                            ref.footprint.Footprint.RowPitch)) {
+                        dedup_hits[ui].push_back({di, std::move(ref)});
+                        g_mip_dedup_hits.fetch_add(1, std::memory_order_relaxed);
+                        g_mip_dedup_kept_bytes.fetch_add(
+                            static_cast<uint64_t>(key.row_count) * key.row_pitch,
+                            std::memory_order_relaxed);
+                        continue;
+                    }
+                    // The hash matched and the bytes did not: a collision.
+                    // Stage the fresh rows and keep nothing under this key.
+                }
+                KeepCandidate cand;
+                cand.upload = ui;
+                cand.dirty = di;
+                cand.key = key;
+                cand.bytes = static_cast<uint64_t>(key.row_count) * key.row_pitch;
+                keeps.push_back(cand);
+            }
+        }
+    }
+
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC bd = {};
@@ -4040,11 +4196,26 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
         // caller released it before this call), over the subresources the
         // title wrote. Each dirty subresource's rows land in its own staging
         // range, so the walk orders nothing and shares nothing.
-        for (const GuestTextureUpload& u : uploads) {
+        for (size_t ui = 0; ui < uploads.size(); ++ui) {
+            const GuestTextureUpload& u = uploads[ui];
             const GuestTextureMemory& mem = *u.pinned_memory;
+            const std::vector<std::pair<size_t, KeptMipRef>>& hit = dedup_hits[ui];
             std::vector<blackwall::gpu::xg::DirtyCopyRequest> items;
             items.reserve(u.dirty.size());
-            for (const auto& d : u.dirty) {
+            for (size_t di = 0; di < u.dirty.size(); ++di) {
+                // F77: a subresource served from a kept mip stages nothing.
+                bool from_kept = false;
+                for (const auto& [hit_di, ref] : hit) {
+                    (void)ref;
+                    if (hit_di == di) {
+                        from_kept = true;
+                        break;
+                    }
+                }
+                if (from_kept) {
+                    continue;
+                }
+                const auto& d = u.dirty[di];
                 const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
                 blackwall::gpu::xg::DirtyCopyRequest item;
                 item.mip = d.mip;
@@ -4060,7 +4231,48 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
         }
         upload->Unmap(0, nullptr);
 
-        for (const GuestTextureUpload& u : uploads) {
+        // F77: the misses that staged join the store now, so a later batch
+        // carrying the same bytes is served from here. The batch's buffer and
+        // its mapping live as long as any kept mip of the batch does.
+        if (!keeps.empty() && ready) {
+            auto batch = std::shared_ptr<KeptMipBatch>(new KeptMipBatch,
+                                                       [](KeptMipBatch* b) {
+                                                           if (b->mapped != nullptr) {
+                                                               b->buffer->Unmap(0, nullptr);
+                                                           }
+                                                           if (b->buffer != nullptr) {
+                                                               b->buffer->Release();
+                                                           }
+                                                           delete b;
+                                                       });
+            batch->buffer = upload;
+            batch->buffer->AddRef();
+            if (SUCCEEDED(batch->buffer->Map(0, nullptr, &batch->mapped))) {
+                blackwall::gpu::MipDedupStore& store = TextureMipDedupStore();
+                for (const KeepCandidate& cand : keeps) {
+                    const GuestTextureUpload& u = uploads[cand.upload];
+                    const blackwall::gpu::xg::DirtySubresource& d = u.dirty[cand.dirty];
+                    const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
+                    KeptMip* kept = new KeptMip;
+                    kept->batch = batch;
+                    kept->offset = u.offset + u.fps[s].Offset;
+                    kept->footprint = u.fps[s];
+                    kept->footprint.Offset = kept->offset;
+                    if (!store.Insert(cand.key, kept, cand.bytes)) {
+                        // Refused (cap, budget) or kept by another thread in
+                        // the meantime: nothing was taken, so nothing leaks.
+                        delete kept;
+                        continue;
+                    }
+                    g_mip_dedup_inserts.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                batch->buffer->Release();
+            }
+        }
+
+        for (size_t ui = 0; ui < uploads.size(); ++ui) {
+            const GuestTextureUpload& u = uploads[ui];
             const auto state =
                 static_cast<D3D12_RESOURCE_STATES>(u.tex->tracked_state.load(std::memory_order_relaxed));
             D3D12_RESOURCE_BARRIER b = {};
@@ -4070,14 +4282,32 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
             b.Transition.StateBefore = state;
             b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
             if (state != D3D12_RESOURCE_STATE_COPY_DEST) list->ResourceBarrier(1, &b);
-            for (const auto& d : u.dirty) {
+            for (size_t di = 0; di < u.dirty.size(); ++di) {
+                const auto& d = u.dirty[di];
                 const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
-                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = u.fps[s];
-                fp.Offset += u.offset;
                 D3D12_TEXTURE_COPY_LOCATION dst = {};
                 dst.pResource = u.tex->pc_res;
                 dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                 dst.SubresourceIndex = s;
+                // F77: a subresource served from a kept mip copies the kept
+                // staging footprint whole, no box and no fresh staging bytes.
+                const KeptMipRef* kept_ref = nullptr;
+                for (const auto& [hit_di, ref] : dedup_hits[ui]) {
+                    if (hit_di == di) {
+                        kept_ref = &ref;
+                        break;
+                    }
+                }
+                if (kept_ref != nullptr) {
+                    D3D12_TEXTURE_COPY_LOCATION src = {};
+                    src.pResource = kept_ref->batch->buffer;
+                    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    src.PlacedFootprint = kept_ref->footprint;
+                    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                    continue;
+                }
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = u.fps[s];
+                fp.Offset += u.offset;
                 D3D12_TEXTURE_COPY_LOCATION src = {};
                 src.pResource = upload;
                 src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -6926,7 +7156,7 @@ void MaybePrintStats(uint64_t frame) {
     static uint64_t last_draw = 0, last_dispatch = 0, last_pso = 0, last_grs = 0,
                     last_gdt = 0, last_copy = 0, last_submit = 0, last_flush = 0,
                     last_flush_us = 0, last_bytes = 0, last_wb_us = 0, last_wb_bytes = 0,
-                    last_elided = 0, last_diff = 0;
+                    last_elided = 0, last_diff = 0, last_dedup_hits = 0;
     LARGE_INTEGER now{}, freq{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
@@ -6946,6 +7176,8 @@ void MaybePrintStats(uint64_t frame) {
         const uint64_t flush = g_flush_count.load();
         const uint64_t flush_us = g_flush_us.load();
         const uint64_t bytes = g_upload_bytes.load();
+        // F77: the mip uploads the dedup store served from a kept mip.
+        const uint64_t dedup_hits = g_mip_dedup_hits.load();
         // F10: what the writebacks cost the title's thread, how many bytes they
         // copied, how many of them the writeback elided and how many the GPU diff
         // decided.
@@ -6957,7 +7189,7 @@ void MaybePrintStats(uint64_t frame) {
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
-                     "elided/f=%.2f diff/f=%.2f\n",
+                     "elided/f=%.2f diff/f=%.2f dedup/f=%.2f\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -6965,12 +7197,13 @@ void MaybePrintStats(uint64_t frame) {
                      (bytes - last_bytes) / 1048576.0 / f,
                      (wb_us - last_wb_us) / 1000.0 / f,
                      (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
-                     (diff - last_diff) / f);
+                     (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f);
         std::fflush(stderr);
         last_draw = draw; last_dispatch = dispatch; last_pso = pso; last_grs = grs;
         last_gdt = gdt; last_copy = copy; last_submit = submit; last_flush = flush;
         last_flush_us = flush_us; last_bytes = bytes;
         last_wb_us = wb_us; last_wb_bytes = wb_bytes; last_elided = elided; last_diff = diff;
+        last_dedup_hits = dedup_hits;
         last_frame = frame;
         last_time = now;
         return;
@@ -6991,6 +7224,7 @@ void MaybePrintStats(uint64_t frame) {
     last_wb_bytes = g_writeback_bytes.load();
     last_elided = g_writeback_elided.load();
     last_diff = g_gpu_diff_passes.load();
+    last_dedup_hits = g_mip_dedup_hits.load();
 }
 
 #if defined(_WIN32)

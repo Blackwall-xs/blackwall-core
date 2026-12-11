@@ -1262,4 +1262,171 @@ private:
     Stats stats_{};
 };
 
+// ---------------------------------------------------------------------------
+// The unified XMem buddy arena (stage F77)
+// ---------------------------------------------------------------------------
+//
+// A title streaming through `XMemMapPhysicalPages` pays a map and an unmap of a
+// host view per page, and under heavy churn that is a syscall pair per 64 KiB
+// over and over. The unified arena is the other shape: one address range the
+// runner owns once, suballocated with a buddy allocator whose largest block is
+// one 64 KiB page and whose smallest is 4 KiB, where a hand-out commits the
+// pages it covers and a release that empties a page decommits it. The OS
+// mapping calls then happen once per page state change instead of once per
+// hand-out.
+//
+// The arena is pure bookkeeping plus two host calls it does not make itself:
+// `commit` puts a 64 KiB run of the range into a readable-writable state and
+// `decommit` takes one back out. On Windows those are `VirtualAlloc`
+// `MEM_COMMIT` and `VirtualFree` `MEM_DECOMMIT`, so a decommitted page is
+// `PAGE_NOACCESS` and a read of it faults instead of answering stale bytes.
+// The tests pass a host that poisons and counts, so the same code runs with no
+// host API behind it, the way `test_xmem_mapping_host` does.
+//
+// Safe late-read guards. A caller that keeps a lease past its release must not
+// silently read whatever lives there next. Two guards answer that:
+//
+//  1. the lease carries the generation the arena was on when it was handed
+//     out; every hand-out advances the generation, so a lease a later hand-out
+//     replaced fails `ValidateLease` even if the allocation table still holds
+//     the same offset and size; and
+//  2. the release decommits every page the block emptied, so the bytes behind
+//     a released lease are gone from the working set before the lease goes
+//     stale - a late read faults on the host rather than reading reused data.
+//
+// A release that empties nothing (the block shares a page another live block
+// still holds) commits nothing back either way, which is what makes the churn
+// cheap: sixteen 4 KiB hand-outs in one page are one commit call, and their
+// releases are one decommit call.
+
+// One hand-out. `offset` is the byte offset from the arena's base, `bytes` the
+// size the arena actually reserved (the request rounded up to 4 KiB), and
+// `generation` the arena's generation at hand-out time.
+struct XMemArenaLease {
+    uint64_t offset = 0;
+    uint32_t bytes = 0;
+    uint32_t generation = 0;
+};
+
+// The two calls the arena makes into the host, stated as offsets from the
+// arena's base. `commit` answers false when the host refused, which refuses the
+// hand-out and changes nothing.
+struct XMemArenaHost {
+    std::function<bool(uint64_t offset, uint64_t bytes)> commit;
+    std::function<void(uint64_t offset, uint64_t bytes)> decommit;
+};
+
+struct XMemBuddyArenaStats {
+    uint64_t handouts = 0;
+    uint64_t releases = 0;
+    // The host calls, the thing this arena exists to keep rare.
+    uint64_t commit_calls = 0;
+    uint64_t decommit_calls = 0;
+    uint64_t commit_bytes = 0;
+    uint64_t decommit_bytes = 0;
+    // Buddy-tree work: a block split on the way down, a pair merged on the way
+    // up.
+    uint64_t splits = 0;
+    uint64_t coalesced = 0;
+    // Hand-outs refused (no room, bad size, no commit) and leases that failed
+    // validation (unknown, wrong size or a stale generation).
+    uint64_t refused = 0;
+    uint64_t stale_leases = 0;
+};
+
+class XMemBuddyArena {
+public:
+    // The buddy's two block sizes: one 64 KiB page at the top, 4 KiB at the
+    // leaves, so a page splits through 32, 16, 8 and 4 KiB on the way down.
+    static constexpr uint32_t kMaxBlockBytes = 64 * 1024;
+    static constexpr uint32_t kMinBlockBytes = 4 * 1024;
+    // Levels between them, inclusive: 64, 32, 16, 8 and 4 KiB.
+    static constexpr uint32_t kDepthCount = 5;
+
+    struct Options {
+        // The bytes the arena suballocates, a multiple of 64 KiB and at least
+        // one page. The caller owns the address range itself; the arena only
+        // commits into and decommits out of it.
+        uint64_t capacity_bytes = 0;
+    };
+
+    // Shapes the arena and binds the host. Refuses a capacity that is zero,
+    // not a multiple of 64 KiB, or past what the bookkeeping addresses.
+    bool Initialize(const Options& options, XMemArenaHost host);
+    // Decommits every committed page and forgets every live lease. A caller
+    // that still holds a lease after this has a stale one, which is the guard
+    // working.
+    void Shutdown();
+
+    // Hands out `bytes` rounded up to 4 KiB, at most 64 KiB, committing the
+    // pages the block covers. Answers false and changes nothing for a size of
+    // zero, a size over the maximum, or an arena with no block left of that
+    // size.
+    bool Allocate(uint32_t bytes, XMemArenaLease* out);
+
+    // Puts a live lease back. A lease the arena does not know - unknown
+    // offset, wrong size, a generation a later hand-out replaced - is refused
+    // and counted, and changes nothing. A release that empties a page
+    // decommits it.
+    bool Release(const XMemArenaLease& lease);
+
+    // The late-read guard: answers true only while the lease is live and
+    // un-replaced.
+    bool ValidateLease(const XMemArenaLease& lease) const;
+
+    uint64_t CapacityBytes() const { return capacity_bytes_; }
+    uint64_t CommittedBytes() const;
+    uint64_t LiveBytes() const;
+    size_t LiveCount() const;
+    const XMemBuddyArenaStats& Stats() const { return stats_; }
+
+private:
+    struct Page {
+        // Free blocks, one bit per tree node (nodes are numbered 1..31, bit 0
+        // unused). A node's bit set means the block it names is whole, unsplit
+        // and free.
+        uint32_t free_mask = 0;
+        // Nodes split into two children.
+        uint32_t split_mask = 0;
+        // Live allocations that touch this page; zero means decommitted.
+        uint32_t live = 0;
+        bool committed = false;
+    };
+
+    static constexpr uint32_t kNodesPerPage = (1u << kDepthCount) - 1;  // 31
+    static constexpr uint32_t kLeavesPerPage = 1u << (kDepthCount - 1);  // 16
+
+    uint32_t DepthForBytes(uint32_t bytes) const;
+    uint64_t PageCount() const { return capacity_bytes_ / kMaxBlockBytes; }
+    // The offset of the leaf `node` names inside its page, in 4 KiB units.
+    static uint32_t LeafIndex(uint32_t node, uint32_t depth);
+
+    mutable std::mutex mutex_;
+    uint64_t capacity_bytes_ = 0;
+    std::vector<Page> pages_;
+    // Live allocations by offset: the size handed out and the generation it
+    // was handed out under.
+    struct Live {
+        uint32_t bytes = 0;
+        uint32_t generation = 0;
+    };
+    std::map<uint64_t, Live> live_;
+    XMemArenaHost host_;
+    // ValidateLease is const and still counts the stale leases it answers, so
+    // the stats are mutable.
+    mutable XMemBuddyArenaStats stats_{};
+    uint32_t generation_ = 0;
+};
+
+// The arena is opt-in (class B, off by default): a run that wants the unified
+// arena over per-page host mappings sets
+//
+//   BLACKWALL_XMEM_BUDDY_ARENA=1
+//
+// and a caller that consults the switch suballocates its hand-outs from an
+// arena instead of mapping and unmapping a host view per page. No runner path
+// consumes the arena yet - the switch and the arena are the component this
+// stage lands, and the callers that wire it in are the next stage's work.
+bool XMemBuddyArenaSwitchIsOn(const char* value) noexcept;
+
 }  // namespace blackwall

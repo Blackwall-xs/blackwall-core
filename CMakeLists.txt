@@ -132,6 +132,7 @@ add_library(blackwall_core STATIC
     src/gpu/pipeline_pool.cpp
     src/gpu/pipeline_warmup.cpp
     src/gpu/commit_headroom.cpp
+    src/gpu/mip_dedup.cpp
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
     src/gpu/fp_state_guard.cpp
@@ -732,6 +733,13 @@ blackwall_enable_warnings(test_f47_async_copy_alias_pool)
 blackwall_add_test(test_f48_vram_multi_pool_allocator tests/test_f48_vram_multi_pool_allocator.cpp)
 blackwall_enable_warnings(test_f48_vram_multi_pool_allocator)
 
+# F77: the content-addressed mip upload deduplication store, keyed by the hash
+# of a subresource's linear rows plus its dimensions and format, with the LRU
+# trim cap and the charge into the F48 4-class budget tracker. No device and no
+# host API behind any of it, so the same test runs wherever the library builds.
+blackwall_add_test(test_f77_mip_dedup tests/test_f77_mip_dedup.cpp)
+blackwall_enable_warnings(test_f77_mip_dedup)
+
 # F68: the smart discrete-GPU adapter selection, the VRAM-based Series X/S
 # profile auto-tuning and the 4-6 GiB low-VRAM OOM guards. No device and no
 # host API behind any of it, so the same test runs wherever the library builds.
@@ -769,12 +777,20 @@ blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 # tree on purpose; see the Warnings section at the top of this file.
 blackwall_enable_warnings(test_xmem_mapping)
 blackwall_enable_warnings_for_source(src/kernel/xmem_mapping.cpp)
+# F77: the unified 64 KiB/4 KiB buddy arena lives in the mapping engine and is
+# warning-clean at the same policy levels. No device and no host API behind its
+# test, so it runs wherever the library builds.
+blackwall_add_test(test_xmem_buddy_arena tests/test_xmem_buddy_arena.cpp)
+blackwall_enable_warnings(test_xmem_buddy_arena)
 blackwall_enable_warnings(test_xmem_filebacked_veh)
 blackwall_enable_warnings(test_xmem_gpu_sync)
 blackwall_enable_warnings_for_source(src/kernel/xmem_sections.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_dirty_watch.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_section_promotion.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
+# F77: the content-addressed mip upload deduplication store is portable too -
+# no device and no host API behind it - and warning-clean at the policy levels.
+blackwall_enable_warnings_for_source(src/gpu/mip_dedup.cpp)
 if(NOT WIN32)
     # The runner target is Windows-only, but the mapping engine and its tests
     # are portable. Build them standalone on other hosts, so the non-Windows

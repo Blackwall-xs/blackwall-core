@@ -1,0 +1,181 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+// F77 - the content-addressed mip upload deduplication store.
+//
+// A title that re-uploads the same bytes frame after frame - a static mip a
+// streaming system touches again, a video frame the decoder wrote twice, an
+// atlas tile a UI redraws - pays the same staging write and the same GPU copy
+// every time. The store keeps what one upload put in a staging buffer, keyed
+// by the content itself rather than by the resource: the FNV-1a hash of the
+// subresource's linear rows plus its dimensions and format. A later upload
+// whose bytes hash to a kept entry, and whose bytes compare equal against the
+// kept staging copy, is served from the kept copy instead of staged again.
+//
+// The key is content, so two subresources of different textures with the same
+// bytes deduplicate against each other, and a hash collision cannot serve the
+// wrong bytes: the caller compares the new rows against the kept staging bytes
+// before it reuses them, and a mismatch is treated as a miss.
+//
+// The kept copies are bounded two ways. An LRU trim cap,
+// `BLACKWALL_KEPT_MIPS_MB`, evicts the least recently used entries when their
+// bytes together would pass the cap. And when the store is given a
+// `VramBudgetTracker` (stage F48), every entry is charged to the tracker's
+// `kCache` class under the entry's own id, so a shrinking budget evicts kept
+// mips through the same 4-class eviction the placed textures go through. An
+// insert the tracker refuses keeps nothing: the upload itself is unaffected,
+// only its deduplication is.
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <vector>
+
+#include "blackwall/kernel/xmem_mapping.h"
+
+namespace blackwall::gpu {
+
+// What one upload is keyed by. Everything here is a plain value, so the store
+// is testable with no device and no D3D12 header: `format` is the DXGI format
+// as the integer the layout already carries.
+struct MipContentKey {
+    uint64_t hash = 0;      // FNV-1a over the linear rows' own bytes
+    uint32_t width = 0;     // the mip's width, in texels
+    uint32_t height = 0;    // the mip's height, in texels
+    uint32_t slice = 0;     // the array or depth slice the rows come from
+    uint32_t format = 0;    // the DXGI format as a plain integer
+    uint32_t row_count = 0; // the rows the kept staging range holds
+    uint32_t row_pitch = 0; // the staging row pitch
+    uint32_t row_bytes = 0; // the bytes of one row's own content
+
+    bool operator==(const MipContentKey& other) const {
+        return hash == other.hash && width == other.width && height == other.height &&
+               slice == other.slice && format == other.format && row_count == other.row_count &&
+               row_pitch == other.row_pitch && row_bytes == other.row_bytes;
+    }
+    bool operator!=(const MipContentKey& other) const { return !(*this == other); }
+    bool operator<(const MipContentKey& other) const {
+        if (hash != other.hash) return hash < other.hash;
+        if (width != other.width) return width < other.width;
+        if (height != other.height) return height < other.height;
+        if (slice != other.slice) return slice < other.slice;
+        if (format != other.format) return format < other.format;
+        if (row_count != other.row_count) return row_count < other.row_count;
+        if (row_pitch != other.row_pitch) return row_pitch < other.row_pitch;
+        return row_bytes < other.row_bytes;
+    }
+};
+
+// FNV-1a 64 over `row_count` rows of `row_bytes` bytes each, taken from a
+// buffer whose rows are `row_pitch` apart. The pitch padding is not hashed: a
+// staging buffer's alignment is not the content.
+uint64_t MipContentHash(const void* rows, uint32_t row_count, uint32_t row_pitch,
+                        uint32_t row_bytes);
+
+// Byte comparison of one upload's rows against a kept staging copy, row by
+// row, content bytes only. This is what turns a hash match into a safe reuse.
+bool MipRowsMatch(const void* rows, uint32_t row_count, uint32_t row_pitch, uint32_t row_bytes,
+                  const void* kept_rows, uint32_t kept_row_pitch);
+
+// The cap the store trims to, read from `BLACKWALL_KEPT_MIPS_MB` by the caller
+// and passed in as plain bytes here. The default stands in for a run that set
+// no cap: 64 MiB of kept mips.
+inline constexpr uint64_t kMipDedupDefaultCapBytes = 64ull * 1024ull * 1024ull;
+
+// One kept mip. `retained` is the caller's own handle to the staging bytes
+// (a mapped buffer and its offset, in the shim), released through the store's
+// release callback when the entry leaves.
+struct MipDedupEntry {
+    uint64_t id = 0;
+    MipContentKey key{};
+    uint64_t bytes = 0;
+    void* retained = nullptr;
+    uint64_t last_use = 0;  // the LRU stamp, bumped on every Lookup hit
+};
+
+using MipDedupReleaseFn = std::function<void(const MipDedupEntry& entry)>;
+
+class MipDedupStore {
+public:
+    struct Options {
+        // The bytes the kept mips may hold together. Zero means unbounded,
+        // which a run should not ask for; the default is the 64 MiB cap.
+        uint64_t cap_bytes = kMipDedupDefaultCapBytes;
+    };
+
+    // Binds the cap, the optional F48 tracker and the release callback. The
+    // entries already held keep their ids and their budget reservations.
+    void Configure(const Options& options, VramBudgetTracker* budget = nullptr,
+                   MipDedupReleaseFn release = nullptr);
+
+    // The kept mip for `key`, or null. A hit bumps the entry's LRU stamp.
+    const MipDedupEntry* Lookup(const MipContentKey& key);
+
+    // Keeps one fresh upload. The LRU entries are trimmed until the new bytes
+    // fit the cap, the budget tracker (when one is bound) is charged the
+    // entry's bytes in `kCache` under the entry's id, and the evictions that
+    // charging causes come back through the release callback. Answers false,
+    // keeps nothing and counts a refusal when the tracker refuses the charge
+    // and nothing it may evict frees enough.
+    bool Insert(const MipContentKey& key, void* retained, uint64_t bytes);
+
+    // Evicts least-recently-used entries until the held bytes are at or under
+    // `target_bytes`. Answers how many entries left.
+    size_t Trim(uint64_t target_bytes);
+
+    // Evicts everything, through the release callback.
+    void Clear();
+
+    uint64_t HeldBytes() const;
+
+    size_t EntryCount() const;
+    uint64_t CapBytes() const;
+    struct Stats {
+        uint64_t lookups = 0;
+        uint64_t hits = 0;
+        uint64_t inserts = 0;
+        // Entries the cap or the budget evicted, and their bytes.
+        uint64_t evicted = 0;
+        uint64_t evicted_bytes = 0;
+        // Inserts refused (the cap cannot fit the entry at all, or the budget
+        // tracker refused and nothing evictable freed enough).
+        uint64_t refused = 0;
+        uint64_t trims = 0;
+    };
+
+    Stats GetStats() const;
+
+private:
+    mutable std::mutex mutex_;
+    Options options_{};
+    // id -> entry. The map's id order is not the LRU order; `last_use` is.
+    std::map<uint64_t, MipDedupEntry> entries_;
+    uint64_t next_id_ = 1;
+    uint64_t use_clock_ = 0;
+    VramBudgetTracker* budget_ = nullptr;
+    MipDedupReleaseFn release_;
+    Stats stats_{};
+
+    // Removes an entry and releases its retained bytes. Caller holds the lock.
+    void DropEntry(uint64_t id);
+    // The bytes held, read with the caller's lock already held.
+    uint64_t HeldBytesLocked() const;
+    // LRU-evicts until `bytes_() + extra` fits the cap. Answers the bytes
+    // freed. Caller holds the lock.
+    uint64_t MakeRoomLocked(uint64_t extra);
+};
+
+// The switch and the cap, in the shim's style: the store is opt-in (class B,
+// off by default) and the cap is what `BLACKWALL_KEPT_MIPS_MB` names.
+//
+//   BLACKWALL_KEPT_MIPS=1          keep uploaded mips and deduplicate against
+//                                  them across frames
+//   BLACKWALL_KEPT_MIPS_MB=<n>     the LRU trim cap, in MiB (default 64)
+bool MipDedupSwitchIsOn(const char* value) noexcept;
+uint64_t MipDedupCapFromValue(const char* value) noexcept;
+
+}  // namespace blackwall::gpu
