@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
@@ -467,6 +468,26 @@ Status TranslateXboxShaderToPc(
         // is the console container's own, so an entry that named this shader names
         // it again on the next boot.
         rdna2::LiftOptions options{};
+        // Stage F65: an Intel Xe-HPG or Xe2 driver reads a group-shared store
+        // another wave wrote only after the module orders the group-shared
+        // memory itself, so the lifted modules of a run on an Arc board fence
+        // after their plain stores. `BLACKWALL_LDS_WAVE_FENCES` overrides the
+        // probe: `1` fences on every host, `0` fences nowhere, and an unset
+        // variable follows the adapter. The options are part of the lift
+        // cache's contract digest, so a module cached before the probe named
+        // an Arc board is never answered for one that needs the fence.
+        {
+            const char* override_value = std::getenv("BLACKWALL_LDS_WAVE_FENCES");
+            const bool forced_on = override_value != nullptr && override_value[0] == '1';
+            const bool forced_off = override_value != nullptr && override_value[0] == '0';
+            if (forced_on) {
+                options.lds_wave_fences = true;
+            } else if (!forced_off) {
+                options.lds_wave_fences =
+                    HasProbedD3D12Capabilities() &&
+                    D3D12NeedsLdsWaveFences(LastProbedD3D12Capabilities());
+            }
+        }
         const uint64_t container_hash = HashShaderBytes(xbox_bytecode.data(), xbox_bytecode.size());
         const rdna2::LiftOptions learned_options =
             gpu::ApplyLearnedQuadFallback(learned_fallback, container_hash, chosen->stage, options);

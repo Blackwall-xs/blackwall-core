@@ -1439,6 +1439,21 @@ uint32_t ShimHostDescriptorLimit() {
     return limit;
 }
 
+// F65: the largest descriptor count a heap creation on this host adapter may
+// name, from the adapter the backend probed. An Intel Xe-HPG or Xe2 driver
+// fails a shader-visible heap of 2,000,000 slots where every other vendor's
+// accepts one, so on those boards the creation is clamped and the console's
+// own slot count is served through the mirror, exactly as heaps above the
+// mirror's own limit already are. A host that was never probed names no
+// ceiling and clamps nothing.
+uint32_t ShimDescriptorHeapCeiling() {
+    static const uint32_t ceiling = []() {
+        if (!blackwall::HasProbedD3D12Capabilities()) return 0u;
+        return blackwall::D3D12DescriptorHeapCeiling(blackwall::LastProbedD3D12Capabilities());
+    }();
+    return ceiling;
+}
+
 // Whether a console heap is larger than the host heap it can be given. Only a
 // shader-visible CBV/SRV/UAV or sampler heap is ever named by a root table, so
 // only those two are pooled; a render-target or depth heap keeps its size.
@@ -10812,7 +10827,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     // striped locking: a write of a resident slot takes no lock, a first write
     // takes one of the mirror's 64 shard locks, and two threads writing different
     // shards never wait for each other.
-    const bool mirrored = MirrorComDescriptorHeap(DescriptorMirrorArmed(), *guest_desc);
+    const bool mirror_armed = MirrorComDescriptorHeap(DescriptorMirrorArmed(), *guest_desc);
+    // F65: an adapter whose driver fails a 2,000,000-slot heap is clamped to
+    // the ceiling and served through the mirror even when a run did not arm
+    // it, because a clamped heap with no mirror would take the title's writes
+    // past the host heap's end. Only the two shader-visible kinds are ever
+    // named by a root table, so only those two are clamped; a render-target
+    // or depth heap keeps the size the title asked for.
+    const uint32_t arc_ceiling = ShimDescriptorHeapCeiling();
+    const bool arc_clamped =
+        arc_ceiling != 0 && guest_desc->NumDescriptors > arc_ceiling &&
+        (guest_desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+         guest_desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    const bool mirrored = mirror_armed || arc_clamped;
     const uint32_t host_descriptors =
         mirrored ? ShimHostDescriptorLimit() : guest_desc->NumDescriptors;
     D3D12_DESCRIPTOR_HEAP_DESC host_desc = pc_desc;
@@ -16337,7 +16364,14 @@ int32_t D3D12XboxCreateDescriptorHeap(
         // F9: a console heap above the host's own limit is made at the limit and
         // served through a mirror, so the host is never asked for a heap it
         // cannot make and the console's slot count stays what the title asked.
-        const bool mirrored = HeapNeedsMirror(*desc);
+        // F65: the same service for an Arc adapter whose driver fails the heap
+        // at the count the title asked for, mirror armed or not.
+        const uint32_t arc_ceiling = ShimDescriptorHeapCeiling();
+        const bool arc_clamped =
+            arc_ceiling != 0 && desc->NumDescriptors > arc_ceiling &&
+            (desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+             desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        const bool mirrored = HeapNeedsMirror(*desc) || arc_clamped;
         const uint32_t host_descriptors =
             mirrored ? ShimHostDescriptorLimit() : desc->NumDescriptors;
         hdesc.NumDescriptors = host_descriptors;

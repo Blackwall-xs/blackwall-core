@@ -191,6 +191,7 @@ void ProbeAdapterIdentity(ID3D12Device* device, D3D12CoreCapabilities& out) {
         out.adapter_device_id = desc.DeviceId;
         out.adapter_name = WideToUtf8(desc.Description);
         out.amd_identity = gpu::ClassifyAmdAdapter(desc.VendorId, desc.DeviceId);
+        out.intel_identity = gpu::ClassifyIntelAdapter(desc.VendorId, desc.DeviceId);
     }
     adapter->Release();
 }
@@ -348,6 +349,19 @@ Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out) {
     if (SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1)))) {
         out.wave_lane_min = options1.WaveLaneCountMin;
         out.wave_lane_max = options1.WaveLaneCountMax;
+        // Stage F65: the same answer carries the 64-bit integer operations a
+        // lifted module may use, and, with shader model 6.6, their atomics.
+        out.int64_shader_ops_supported = options1.Int64ShaderOps != 0;
+        out.int64_shader_ops_probed = true;
+    }
+
+    // Stage F65: the pixel-shader barycentrics a lifted program may ask for.
+    // A runtime that predates `D3D12_OPTIONS3` refuses the check, and the
+    // feature then reads as unsupported rather than guessed.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 options3{};
+    if (SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options3, sizeof(options3)))) {
+        out.barycentrics_supported = options3.BarycentricsSupported != 0;
+        out.barycentrics_probed = true;
     }
 
     // Stage F66: the mesh shader tier. A runtime that predates the query
@@ -537,6 +551,22 @@ std::string D3D12DriverAgeWarning(const D3D12CoreCapabilities& caps) {
     return gpu::AmdDriverAgeWarning(caps.amd_identity, caps.create_byte_offset_views_supported);
 }
 
+uint32_t D3D12DescriptorHeapCeiling(const D3D12CoreCapabilities& caps) {
+    return gpu::IntelDescriptorHeapCeiling(caps.intel_identity.generation);
+}
+
+bool D3D12NeedsLdsWaveFences(const D3D12CoreCapabilities& caps) {
+    return gpu::IntelGenerationNeedsArcQuirks(caps.intel_identity.generation);
+}
+
+bool D3D12BarycentricsSupported(const D3D12CoreCapabilities& caps) {
+    return caps.barycentrics_probed && caps.barycentrics_supported;
+}
+
+bool D3D12Int64ShaderOpsSupported(const D3D12CoreCapabilities& caps) {
+    return caps.int64_shader_ops_probed && caps.int64_shader_ops_supported;
+}
+
 std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
                                  const D3D12CoreRequirements& requirements) {
     std::string report;
@@ -579,6 +609,27 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
             report += line;
             report += gpu::FormatAmdAdapterLine(caps.amd_identity);
             report += "\n";
+            // Stage F65: an Intel board is named the same way, with the quirks
+            // the run applies on it, because a report that states only the AMD
+            // line hides the one vendor whose answers differ.
+            if (caps.intel_identity.generation != gpu::IntelGpuGeneration::kNotIntel) {
+                report += "Intel adapter generation: ";
+                report += gpu::IntelGpuGenerationName(caps.intel_identity.generation);
+                if (caps.intel_identity.family != nullptr &&
+                    caps.intel_identity.family[0] != '\0') {
+                    char pci[32] = {};
+                    std::snprintf(pci, sizeof(pci), " (0x%04X:0x%04X)", caps.adapter_vendor_id,
+                                  caps.adapter_device_id);
+                    report += pci;
+                }
+                report += "\n";
+                if (gpu::IntelGenerationNeedsArcQuirks(caps.intel_identity.generation)) {
+                    std::snprintf(line, sizeof(line),
+                                  "Arc quirks: LDS wave fences on, descriptor heap ceiling %u slots\n",
+                                  D3D12DescriptorHeapCeiling(caps));
+                    report += line;
+                }
+            }
         } else {
             report += "Adapter: not identified (the device's LUID named no adapter)\n";
         }
@@ -610,6 +661,23 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
                       : "GPU upload heap (ReBAR): not supported (D3D12_OPTIONS16 says no)\n";
     } else if (caps.device_queried) {
         report += "GPU upload heap (ReBAR): not supported (the runtime answers no D3D12_OPTIONS16)\n";
+    }
+    // Stage F65: the optional shader features a lifted module may ask for,
+    // stated the way a missing one costs, so a run that refuses a feature
+    // names the answer it read rather than a silence.
+    if (caps.barycentrics_probed) {
+        report += caps.barycentrics_supported
+                      ? "Pixel-shader barycentrics: supported (D3D12_OPTIONS3)\n"
+                      : "Pixel-shader barycentrics: not supported (D3D12_OPTIONS3 says no)\n";
+    } else if (caps.device_queried) {
+        report += "Pixel-shader barycentrics: not supported (the runtime answers no D3D12_OPTIONS3)\n";
+    }
+    if (caps.int64_shader_ops_probed) {
+        report += caps.int64_shader_ops_supported
+                      ? "64-bit integer shader ops: supported (D3D12_OPTIONS1)\n"
+                      : "64-bit integer shader ops: not supported (D3D12_OPTIONS1 says no)\n";
+    } else if (caps.device_queried) {
+        report += "64-bit integer shader ops: not supported (the runtime answers no D3D12_OPTIONS1)\n";
     }
     const std::vector<std::string> missing = MissingD3D12Capabilities(caps, requirements);
     if (missing.empty()) {

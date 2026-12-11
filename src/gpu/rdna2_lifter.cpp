@@ -2099,6 +2099,22 @@ Status LiftRdna2ToDxil(
     uint32_t mask_writes_elided = static_cast<uint32_t>(masks.writes_elided);
     uint32_t barriers_elided = 0;
     uint32_t wave_reductions_applied = 0;
+    // Stage F65: the LDS wave fences emitted after a plain group-shared store,
+    // counted only when the caller asked for them.
+    uint32_t lds_fences_emitted = 0;
+    // Stage F65: the fence an Intel Xe-HPG or Xe2 driver needs after a plain
+    // group-shared store, so a wave that reads the store through afterwards
+    // sees it instead of the dword that was there before.  It is the same
+    // barrier pair the GDS semaphore lowering emits - the group's own sync and
+    // the group-shared memory fence - which dxil.dll validates on every
+    // compute program this tree lifts, and it costs nothing on the vendors
+    // whose drivers need no fence because the caller never turns the option
+    // on for them.
+    auto emit_lds_wave_fence = [&]() {
+        if (!options.lds_wave_fences) return;
+        ++lds_fences_emitted;
+        mod.EmitCall(cur, ensure_barrier(), {mod.I32(80u), mod.I32(0x09u)});
+    };
     // The value a recovered reduction computes, by the block its header ends, so
     // the exit block's phi can be wired to it once every block is lowered.
     std::map<size_t, std::pair<dxil::V, size_t>> reduction_results;
@@ -8845,6 +8861,10 @@ Status LiftRdna2ToDxil(
                             mod.EmitStore(cur, lds_ptr(ds_byte_off + 4u * k), read_vgpr_n(ds->data[0], k));
                         }
                     }
+                    // Stage F65: the store is out, the group-shared memory is
+                    // fenced, and a wave that reads any of it afterwards sees
+                    // what this one wrote.
+                    emit_lds_wave_fence();
                 } else if (name.rfind("ds_wrxchg2", 0) == 0 && ds->data.size() >= 2) {
                     // Two exchanges, one at each of the two offsets the form
                     // names, and the `_st64` spelling scales both by 64 dwords.
@@ -10484,6 +10504,8 @@ Status LiftRdna2ToDxil(
         report->mask_writes_elided = mask_writes_elided;
         report->barriers_elided = barriers_elided;
         report->wave_reductions = wave_reductions_applied;
+        // Stage F65: the fences the Intel Arc path asked for.
+        report->lds_fences_emitted = lds_fences_emitted;
         // Stage F26: the export a library container carries.
         report->is_dxr_library = is_library;
         if (is_library) {
@@ -10662,6 +10684,9 @@ uint64_t LiftOptionsDigest(
     h = Fold(h, static_cast<uint64_t>(options.quad_helper_lanes));
     h = Fold(h, static_cast<uint64_t>(options.pixel_heap_index));
     h = Fold(h, options.pixel_binding_handles ? 1u : 0u);
+    // Issue #211: the fences change what a lift emits, so they are part of
+    // what the option digest signs.
+    h = Fold(h, options.lds_wave_fences ? 1u : 0u);
     // F57 (issue #204): the invoked passes' own ABI versions, each under its
     // own salt, and for no others.  A pass that changes moves only the keys of
     // the programs that invoke it; a program that invokes none of the passes

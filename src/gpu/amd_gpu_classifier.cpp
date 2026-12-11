@@ -116,4 +116,82 @@ std::string FormatAmdAdapterLine(const AmdAdapterIdentity& identity) {
     return text;
 }
 
+// The device-ID windows the PCI SIG lists assign to Intel's discrete Arc
+// dies. As with the AMD windows above, the window is the whole block the die
+// was given, so an ID this build has never heard of is still its die's
+// generation.
+//
+// Xe-HPG (Alchemist, the DG2 die) spans `0x5690`-`0x56BF`: the desktop cards
+// (A770 `0x56A0`, A750 `0x56A1`, A580 `0x56A8`, A380 `0x56A5`, A310 `0x56A6`)
+// and the mobile forms sit inside one block. Xe2 (Battlemage, the BMG die)
+// spans `0xE200`-`0xE21F`: B580 `0xE20B`, B570 `0xE210` and their siblings.
+// An integrated Xe part (Xe-LP, Xe-LPG) answers `kUnknown`: this stage's
+// quirks were measured against the discrete dies, and an iGPU held to them on
+// no measurement is the guess the classifier refuses to make.
+namespace {
+
+struct IntelDeviceWindow {
+    uint32_t first;
+    uint32_t last;
+    IntelGpuGeneration generation;
+    const char* family;
+};
+
+constexpr IntelDeviceWindow kIntelDeviceWindows[] = {
+    {0x5690, 0x56BF, IntelGpuGeneration::kXeHpg, "Xe-HPG"},
+    {0xE200, 0xE21F, IntelGpuGeneration::kXe2, "Xe2"},
+};
+
+}  // namespace
+
+IntelAdapterIdentity ClassifyIntelAdapter(uint32_t vendor_id, uint32_t device_id) {
+    IntelAdapterIdentity identity;
+    identity.vendor_id = vendor_id;
+    identity.device_id = device_id;
+    identity.generation = IntelGpuGeneration::kNotIntel;
+    identity.family = "";
+    if (vendor_id != kIntelVendorId) {
+        return identity;
+    }
+    identity.generation = IntelGpuGeneration::kUnknown;
+    for (const IntelDeviceWindow& window : kIntelDeviceWindows) {
+        if (device_id < window.first || device_id > window.last) continue;
+        identity.generation = window.generation;
+        identity.family = window.family;
+        return identity;
+    }
+    return identity;
+}
+
+const char* IntelGpuGenerationName(IntelGpuGeneration generation) {
+    switch (generation) {
+        case IntelGpuGeneration::kNotIntel: return "not Intel";
+        case IntelGpuGeneration::kUnknown: return "unknown Intel";
+        case IntelGpuGeneration::kXeHpg: return "Xe-HPG";
+        case IntelGpuGeneration::kXe2: return "Xe2";
+    }
+    return "unknown Intel";
+}
+
+bool IntelGenerationNeedsArcQuirks(IntelGpuGeneration generation) {
+    return generation == IntelGpuGeneration::kXeHpg ||
+           generation == IntelGpuGeneration::kXe2;
+}
+
+uint32_t IntelDescriptorHeapCeiling(IntelGpuGeneration generation) {
+    // Xe-HPG is the generation where a 2,000,000-slot shader-visible heap
+    // fails creation: the driver answers the request with a failure the title
+    // sees as a lost device, so the runner never asks for more than 1,000,000
+    // slots and serves anything larger through the mirror stage F9 already
+    // gives heaps above the host's own limit. Xe2 answers the same ceiling
+    // today only as a guard, on the same driver family; an adapter that
+    // proves it does not need it can drop the clamp in the stage that
+    // measures it.
+    if (generation == IntelGpuGeneration::kXeHpg ||
+        generation == IntelGpuGeneration::kXe2) {
+        return 1000000u;
+    }
+    return 0u;
+}
+
 }  // namespace blackwall::gpu
