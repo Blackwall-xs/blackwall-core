@@ -22,11 +22,27 @@ struct VulkanAdapterInfo {
     uint32_t vendor_id = 0;
     uint32_t device_id = 0;
     uint32_t device_type = 0;  // VkPhysicalDeviceType
+    // VkPhysicalDeviceProperties::driverVersion, vendor-encoded as the driver
+    // reports it. The extension quirk table (issue #206) reads it.
+    uint32_t driver_version = 0;
     bool supports_ray_tracing_pipeline = false;
     bool supports_acceleration_structure = false;
     bool supports_ray_query = false;
     bool supports_dynamic_rendering = false;
     bool vkd3d_proton_available = false;
+    // Stage F60: the extensions the backend takes its modern paths through,
+    // as the device reports them (present, before the quirk table speaks).
+    bool supports_mesh_shader = false;
+    bool supports_graphics_pipeline_library = false;
+    bool supports_descriptor_heap = false;
+    bool supports_extended_dynamic_state3 = false;
+    // The same extensions after the quirk table's ban filtering: a probed
+    // extension a ban row covers is never enabled, and these are the flags
+    // every caller consults.
+    bool mesh_shader_enabled = false;
+    bool graphics_pipeline_library_enabled = false;
+    bool descriptor_heap_enabled = false;
+    bool extended_dynamic_state3_enabled = false;
 };
 
 // Cross-platform Vulkan GPU backend (dynamically loads vulkan-1.dll / libvulkan.so.1
@@ -166,6 +182,14 @@ public:
     };
 
     Status CreateBuffer(const BufferDesc& desc, Buffer& out);
+#if defined(__linux__)
+    // Stage F60: imports a dma-buf fd (a /dev/udmabuf guest region) as the
+    // memory of a new buffer (VK_EXT_external_memory_dma_buf). The fd is
+    // handed over: from a successful import on, the device owns it, and the
+    // caller must not close it. The hand-over is `Region::ReleaseFd`, and on
+    // failure the fd stays the caller's.
+    Status CreateBufferFromDmaBuf(const BufferDesc& desc, int fd, Buffer& out);
+#endif
     Status CreateImage(const ImageDesc& desc, Image& out);
     Status CreateSampler(uint32_t filter, uint32_t address_mode, Sampler& out);
 
@@ -304,6 +328,16 @@ public:
         // object, so the range is declared on the pipeline layout instead and
         // the values are recorded with CmdPushConstants.
         uint32_t push_constant_bytes = 0;
+        // Stage F60: the SPIR-V of the mesh stage. Non-empty builds a mesh
+        // pipeline (no vertex stage, VK_EXT_mesh_shader), which the console's
+        // mesh dispatches run through; empty keeps the vertex pipeline.
+        std::vector<uint32_t> mesh_spirv;
+        // Stage F60: build the pipeline as two linked
+        // VK_EXT_graphics_pipeline_library libraries (vertex input plus
+        // pre-rasterization, fragment shader plus fragment output) instead of
+        // one monolithic pipeline. Needs the extension enabled and un-banned;
+        // refused otherwise.
+        bool library_split = false;
     };
 
     // A Vulkan pipeline (graphics or compute).
@@ -498,6 +532,31 @@ public:
     bool SupportsRenderPasses() const noexcept {
         return adapter_info_.supports_dynamic_rendering;
     }
+
+    // Stage F60: whether the device records mesh dispatches
+    // (VK_EXT_mesh_shader, present and not banned by the quirk table).
+    bool SupportsMeshShaders() const noexcept {
+        return adapter_info_.mesh_shader_enabled;
+    }
+
+    // Stage F60: whether the device builds split pipelines
+    // (VK_EXT_graphics_pipeline_library, present and not banned).
+    bool SupportsGraphicsPipelineLibrary() const noexcept {
+        return adapter_info_.graphics_pipeline_library_enabled;
+    }
+
+    // Stage F60: whether the device binds descriptors from heaps
+    // (VK_EXT_descriptor_heap, present and not banned). The quirk table bans
+    // the extension on every driver observed so far, so this stays false
+    // until a driver row leaves the table.
+    bool SupportsDescriptorHeaps() const noexcept {
+        return adapter_info_.descriptor_heap_enabled;
+    }
+
+    // Stage F60: records one mesh dispatch (vkCmdDrawMeshTasksEXT). Needs
+    // SupportsMeshShaders(); a mesh pipeline has to be bound first.
+    void CmdDrawMeshTasks(CommandList& list, uint32_t groups_x, uint32_t groups_y,
+                          uint32_t groups_z);
 
     // Begins and ends a render pass (the console's render target binding and
     // its clear) without a VkRenderPass object.

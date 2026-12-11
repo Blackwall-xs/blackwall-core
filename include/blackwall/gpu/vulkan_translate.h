@@ -63,6 +63,9 @@ constexpr uint32_t kShaderStageTessellationEvaluationBit = 0x00000004u;
 constexpr uint32_t kShaderStageGeometryBit = 0x00000008u;
 constexpr uint32_t kShaderStageFragmentBit = 0x00000010u;
 constexpr uint32_t kShaderStageComputeBit = 0x00000020u;
+// Stage F60: VK_EXT_mesh_shader's task and mesh stages.
+constexpr uint32_t kShaderStageTaskBit = 0x00000040u;
+constexpr uint32_t kShaderStageMeshBit = 0x00000080u;
 constexpr uint32_t kShaderStageAllGraphics = 0x0000001Fu;
 
 // VkPipelineStageFlagBits.
