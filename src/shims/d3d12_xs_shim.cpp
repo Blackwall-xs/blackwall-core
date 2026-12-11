@@ -13342,6 +13342,20 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         }
     }
 
+    // F70 (#216): GPU-Based Validation behind `BLACKWALL_GBV=1`, off by
+    // default, because it makes the driver shadow every descriptor access
+    // and a title would never ask for that. The torture harness and the
+    // validation matrix ask for it; a host without the debug layer at all
+    // (no Graphics Tools) leaves it off, and the switch stays a no-op there.
+    const char* env_gbv = std::getenv("BLACKWALL_GBV");
+    if (env_gbv && env_gbv[0] == '1') {
+        ID3D12Debug1* dbg1 = nullptr;
+        if (SUCCEEDED(CallSystemD3D12GetDebugInterface(__uuidof(ID3D12Debug1), reinterpret_cast<void**>(&dbg1))) && dbg1) {
+            dbg1->SetEnableGPUBasedValidation(TRUE);
+            dbg1->Release();
+        }
+    }
+
     // Stage CORE-E3: DRED is configured before any device is made, because the
     // host reads the settings object at creation time. Auto-breadcrumbs and page
     // fault reporting are forced on when the host exposes the settings object;
