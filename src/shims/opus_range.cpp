@@ -225,7 +225,10 @@ int32_t RangeDecoder::Laplace(uint32_t fs, uint32_t decay) {
     if (fm >= fs) {
         ++value;
         fl = fs;
-        fs = LaplaceFreq1(fs, static_cast<int32_t>(decay)) + kLaplaceMinP;
+        fs = LaplaceFreq1(fs, static_cast<int32_t>(decay));
+        if (fs < kLaplaceMinP) {
+            fs = kLaplaceMinP;
+        }
 
         while (fs > kLaplaceMinP && fm >= fl + 2 * fs) {
             fs *= 2;
