@@ -12,9 +12,12 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published (ADR 0003 in
-> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **102/102** on this
-> tree's branch `n/f67-blas-dedup-scratch-pool` merged with `origin/main` at
-> `cf0b751` (this stage adds `test_dxr_rt_cache` as the 102nd target, and the
+> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **108/108** on this
+> tree's branch `n/f68-dgpu-adapter-vram-oom-guards` merged with `origin/main`
+> (this stage adds `test_adapter_selection`, and the whole set passes with
+> `BLACKWALL_PREFER_WARP=1`). **102/102** on
+> `n/f67-blas-dedup-scratch-pool` merged with `origin/main` at
+> `cf0b751` (that stage adds `test_dxr_rt_cache` as the 102nd target, and the
 > whole set passes with `BLACKWALL_PREFER_WARP=1`; without it the one failure
 > is `test_d3d12_spill_arena`, which faults inside `amdxc64.dll` at pipeline
 > creation on this host's Radeon RX 6750 XT, exactly as it does on

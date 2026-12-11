@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/adapter_selection.h"
 
 namespace blackwall {
 
@@ -56,6 +57,19 @@ public:
     bool IsInitialized() const noexcept;
 
     const D3D12AdapterInfo& AdapterInfo() const noexcept { return adapter_info_; }
+
+    // Stage F68, armed only when BLACKWALL_SMART_ADAPTER turned the stage on:
+    // the console profile the adapter's dedicated video memory tuned to, and
+    // whether the low-VRAM OOM guards armed beside it. The plan is the default
+    // Series S one when the stage is off, so a caller that reads it without
+    // the switch reads a statement about nothing rather than a stale one.
+    const blackwall::gpu::ConsoleProfilePlan& ProfilePlan() const noexcept {
+        return profile_plan_;
+    }
+    bool LowVramGuardArmed() const noexcept { return low_vram_guard_armed_; }
+    const blackwall::gpu::OomGuardOptions& LowVramGuardOptionsValue() const noexcept {
+        return low_vram_guard_options_;
+    }
     void* NativeDevice() const noexcept;
     void* NativeDevice5() const noexcept;
 
@@ -71,6 +85,9 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     D3D12AdapterInfo adapter_info_{};
+    blackwall::gpu::ConsoleProfilePlan profile_plan_{};
+    bool low_vram_guard_armed_ = false;
+    blackwall::gpu::OomGuardOptions low_vram_guard_options_{};
 };
 
 // Rung 3 of ADR 0004: a D3D12 heap opened over memory the runner already owns.
