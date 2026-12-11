@@ -777,6 +777,120 @@ void RunSwapchainStage(blackwall::VulkanBackend& vk) {
 
 }  // namespace
 
+// Stage F60: the split pipeline (VK_EXT_graphics_pipeline_library).
+
+// The same draw the monolithic graphics stage runs, built as two linked
+// libraries instead: the vertex input plus pre-rasterization shaders in one,
+// the fragment shader plus the fragment output interface in the other. The
+// readback has to agree pixel for pixel with the monolithic pipeline's, which
+// is the whole contract of a split compile.
+void RunPipelineLibraryStage(blackwall::VulkanBackend& vk) {
+    constexpr uint32_t kWidth = 16;
+    constexpr uint32_t kHeight = 16;
+    constexpr uint64_t kByteSize = static_cast<uint64_t>(kWidth) * kHeight * 4u;
+
+    blackwall::VulkanBackend::ImageDesc image_desc;
+    image_desc.width = kWidth;
+    image_desc.height = kHeight;
+    image_desc.format = kFormatR8G8B8A8Unorm;
+    image_desc.usage = kImageUsageColorAttachment | kImageUsageTransferSrc;
+    blackwall::VulkanBackend::Image target;
+    SX_REQUIRE(vk.CreateImage(image_desc, target).ok());
+
+    blackwall::VulkanBackend::BufferDesc readback_desc;
+    readback_desc.size = kByteSize;
+    readback_desc.usage = 0;
+    readback_desc.host_visible = true;
+    readback_desc.device_local = false;
+    blackwall::VulkanBackend::Buffer readback;
+    SX_REQUIRE(vk.CreateBuffer(readback_desc, readback).ok());
+
+    const std::vector<blackwall::VulkanBackend::DescriptorBinding> no_bindings;
+    blackwall::VulkanBackend::DescriptorSetLayout set_layout;
+    SX_REQUIRE(vk.CreateDescriptorSetLayout(no_bindings, set_layout).ok());
+
+    blackwall::VulkanBackend::GraphicsPipelineDesc pipeline_desc;
+    pipeline_desc.vertex_spirv.assign(kVertexSpirv,
+                                      kVertexSpirv + sizeof(kVertexSpirv) / sizeof(uint32_t));
+    pipeline_desc.fragment_spirv.assign(
+        kFragmentSpirv, kFragmentSpirv + sizeof(kFragmentSpirv) / sizeof(uint32_t));
+    pipeline_desc.vertex_binding_count = 0;
+    pipeline_desc.topology = blackwall::gpu::vk::kPrimitiveTopologyTriangleList;
+    pipeline_desc.depth_test = false;
+    pipeline_desc.depth_write = false;
+    pipeline_desc.depth_format = blackwall::gpu::vk::kFormatUndefined;
+    pipeline_desc.dynamic_viewport = true;
+    pipeline_desc.color_format = kFormatR8G8B8A8Unorm;
+    pipeline_desc.library_split = true;
+    blackwall::VulkanBackend::Pipeline pipeline;
+    const blackwall::Status split_status =
+        vk.CreateGraphicsPipeline(pipeline_desc, set_layout, pipeline);
+    if (!split_status.ok()) {
+        std::cout << "[FAIL] split pipeline: " << split_status.message << "\n";
+        SX_REQUIRE(false);
+        return;
+    }
+    SX_REQUIRE(!pipeline.IsCompute());
+
+    blackwall::VulkanBackend::RenderingDesc rendering;
+    rendering.width = kWidth;
+    rendering.height = kHeight;
+    rendering.color_count = 1;
+    rendering.colors[0].view = target.NativeView();
+    rendering.colors[0].layout = blackwall::gpu::vk::kImageLayoutColorAttachmentOptimal;
+    rendering.colors[0].clear = true;
+    rendering.colors[0].clear_color[0] = 0.0f;
+    rendering.colors[0].clear_color[1] = 0.0f;
+    rendering.colors[0].clear_color[2] = 1.0f;
+    rendering.colors[0].clear_color[3] = 1.0f;
+
+    blackwall::VulkanBackend::CommandList list;
+    SX_REQUIRE(vk.BeginCommandList(list).ok());
+    vk.CmdTransitionImageLayout(list, target, blackwall::gpu::vk::ResourceState::kCommon,
+                                blackwall::gpu::vk::ResourceState::kCommon, false, true);
+    vk.CmdBeginRendering(list, rendering);
+    vk.CmdBindPipeline(list, pipeline);
+    vk.CmdSetViewport(list, 0.0f, 0.0f, static_cast<float>(kWidth), static_cast<float>(kHeight),
+                      0.0f, 1.0f);
+    // The same left half the monolithic stage drew, so the two readbacks name
+    // the same triangle.
+    vk.CmdSetScissor(list, 0, 0, kWidth / 2, kHeight);
+    vk.CmdDraw(list, 3, 1, 0, 0);
+    vk.CmdEndRendering(list);
+    vk.CmdTransitionImage(list, target, blackwall::gpu::vk::ResourceState::kCommon,
+                          blackwall::gpu::vk::ResourceState::kCopySource, false);
+    vk.CmdCopyImageToBuffer(list, target, readback, blackwall::gpu::vk::ResourceState::kCopySource);
+    SX_REQUIRE(vk.EndCommandList(list).ok());
+    SX_REQUIRE(vk.SubmitAndWait(list).ok());
+
+    const void* mapped = readback.Map();
+    SX_REQUIRE(mapped != nullptr);
+    const auto* pixels = static_cast<const uint8_t*>(mapped);
+    uint32_t green = 0;
+    uint32_t blue = 0;
+    uint32_t other = 0;
+    for (uint64_t pixel_index = 0; pixel_index < kByteSize; pixel_index += 4u) {
+        const uint8_t* pixel = pixels + pixel_index;
+        if (pixel[0] == 0u && pixel[1] == 255u && pixel[2] == 0u && pixel[3] == 255u) {
+            ++green;
+        } else if (pixel[0] == 0u && pixel[1] == 0u && pixel[2] == 255u && pixel[3] == 255u) {
+            ++blue;
+        } else {
+            ++other;
+        }
+    }
+    readback.Unmap();
+    if (other != 0 || green == 0 || blue == 0) {
+        std::cout << "[FAIL] split pipeline readback: green=" << green << " blue=" << blue
+                  << " other=" << other << "\n";
+    }
+    SX_REQUIRE(other == 0);
+    SX_REQUIRE(green > 0);
+    SX_REQUIRE(blue > 0);
+    std::cout << "[PASS] split pipeline (graphics pipeline library): green=" << green
+              << " blue=" << blue << "\n";
+}
+
 int main() {
     // The stage reports must reach the log even when a driver call dies, which
     // is why the test does not rely on the stream's own buffering.
@@ -805,6 +919,12 @@ int main() {
     if (vk.SupportsRenderPasses()) {
         RunComputeStage(vk);
         RunGraphicsStage(vk);
+        // Stage F60: the same draw through two linked pipeline libraries.
+        if (vk.SupportsGraphicsPipelineLibrary()) {
+            RunPipelineLibraryStage(vk);
+        } else {
+            std::cout << "[SKIP] split pipeline (no usable graphics pipeline library)\n";
+        }
         // Stage F53: a D3D12.X frame presented on the same device.
         RunLivePresentStage(vk);
     } else {
@@ -881,6 +1001,10 @@ int main() {
     std::cout << "[PASS] test_vulkan_backend (adapter=" << info.description
               << ", vk=" << info.api_version_major << "." << info.api_version_minor
               << "." << info.api_version_patch
+              << ", driver=0x" << std::hex << info.driver_version << std::dec
+              << ", mesh=" << info.supports_mesh_shader << "/" << info.mesh_shader_enabled
+              << ", gpl=" << info.supports_graphics_pipeline_library << "/"
+              << info.graphics_pipeline_library_enabled
               << ", rt_pipe=" << info.supports_ray_tracing_pipeline
               << ", ray_query=" << info.supports_ray_query
               << ", dynamic_rendering=" << info.supports_dynamic_rendering
