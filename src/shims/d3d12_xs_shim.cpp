@@ -33,6 +33,7 @@
 #include "blackwall/gpu/dirty_diff.h"
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
+#include "blackwall/gpu/d3d12x_pso_store.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/dred_forensics.h"
@@ -49,6 +50,7 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/kernel/xmem_section_promotion.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
 
 // The GPU clamping pass of stage D3: the arguments a title's compute shader
@@ -1279,6 +1281,19 @@ bool ExtendedSlotsEnabled() {
     return enabled;
 }
 
+// F71: the cross-dimension SRV translation and the console render-target
+// stand-in formats. A class B change like the slots above: with the switch off
+// the shim hands the host the view dimension and the format the console named,
+// exactly as it did before this stage, and the translation rules are exercised
+// by their own tests and by a run that asks for them.
+bool D3D12XFormatParityEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_D3D12X_FORMAT_PARITY");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
 // N7: the shader-heap ceiling in front of the graphics pipeline compile. A class
 // B change, so it is off unless the run asks for it. The runner publishes the
 // switch in the process environment (`--shader-heap-ceiling`), because this DLL
@@ -2332,6 +2347,11 @@ struct XboxD3D12SimpleObjectProxy {
     // last reference goes is what lets a title that rebuilds pipelines keep
     // building them.
     std::uint64_t shader_heap_bytes = 0;
+    // F71: the id the device's retained-description store answered this
+    // state's creation with, 0 when the state was built while the extended-
+    // slot switch was off or is not a graphics state. The derived-state entry
+    // point reads the retained description through it.
+    std::uint32_t retained_pso_id = 0;
 #if defined(_WIN32)
     // F8: the graphics state this one was built from, kept only while the
     // extended-slot switch is on. A derived state and a masked variant of this
@@ -3535,6 +3555,12 @@ struct XboxD3D12HeapProxy {
     // what tells a transient reuse from a resource running past the heap.
     std::mutex placements_mutex;
     std::vector<blackwall::gpu::HeapPlacement> placements;
+    // F71: whether this heap's host bytes were opened over a promoted section
+    // (`OpenExistingHeapFromFileMapping`) rather than over the identity pages
+    // directly. The promoted section's handle lives in the promoter until the
+    // heap goes, and the heap's release swaps nothing back: the identity views
+    // and the heap are the same pages from the promotion on.
+    bool promoted_section = false;
     // The memory the host heap was opened over, when it was opened instead of
     // made, so the range can be given back with the heap. Zero for a heap the
     // host allocated itself.
@@ -3583,6 +3609,12 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
         if (obj->opened_from_xmem && obj->xmem_range != nullptr) {
             blackwall::SharedXMemPageRegistry().Unregister(
                 reinterpret_cast<uint64_t>(obj->xmem_range));
+            // F71: the promoted section's handle goes with the heap, before
+            // the pages the heap shares are given back to the mapping engine.
+            if (obj->promoted_section) {
+                blackwall::XMemSectionPromoter::Instance().Release(
+                    reinterpret_cast<uint64_t>(obj->xmem_range));
+            }
             blackwall::XMemRuntime& runtime = blackwall::SharedXMemRuntime();
             runtime.Allocator().Release(obj->xmem_range,
                                         static_cast<size_t>(obj->xmem_range_bytes));
@@ -3653,10 +3685,14 @@ struct XboxD3D12ResourceProxy {
     bool gpu_upload_backed = false;
     uint32_t guest_resource_flags = 0;
     uint64_t guest_bytes = 0;
-    // The tile mapping of a reserved resource (see AttachTiledResource). Null for
+    // The tiles of a reserved resource (see AttachTiledResource). Null for
     // a resource whose tiles are all backed, which is every resource that is not
     // reserved.
     GuestTiledResource* tiled = nullptr;
+    // F71: the resource's console render-target format was replaced by the
+    // desktop stand-in at creation (`PlanRenderTargetResourceFormat`), so a
+    // view naming the console format is rewritten to the stand-in's.
+    bool rt_format_standin = false;
 #endif
     void* device = nullptr;  // the XboxD3D12DeviceProxy that created it, referenced
 };
@@ -3673,9 +3709,38 @@ struct GuestTextureMemory {
     // The memory is watched: the pages the title wrote are known, so that
     // only those are copied to the host's texture.
     std::unique_ptr<blackwall::gpu::WriteWatch> watch;
+    // F71: an upload that is building its staging copy outside the placement
+    // mutex pins the memory, so a release that lands mid-copy cannot delete
+    // the layout and the watched bytes the copy is still reading.
+    std::atomic<uint32_t> pin_count{0};
+    std::atomic<bool> released{false};
 };
+
+void PinGuestTextureMemory(GuestTextureMemory* mem) {
+    if (mem) {
+        mem->pin_count.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
+
+// Drops one pin. The last pin of a memory the title has already released
+// deletes it, whichever order the two land in: the release records itself
+// before it looks at the count, and the unpin looks at the record after its
+// own decrement.
+void UnpinGuestTextureMemory(GuestTextureMemory* mem) {
+    if (!mem) return;
+    if (mem->pin_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (mem->released.load(std::memory_order_acquire)) {
+            delete mem;
+        }
+    }
+}
 std::mutex g_guest_textures_mutex;
 std::vector<XboxD3D12ResourceProxy*> g_guest_textures;
+// F71: when the first write of the pending interval was seen, per texture, so
+// the debounce can tell a fresh write from one it has been waiting out. Zero
+// is no pending interval. Guarded by the same mutex as the texture list, and
+// an entry dies with the texture it names.
+std::unordered_map<XboxD3D12ResourceProxy*, uint64_t> g_texture_pending_since;
 std::atomic<uint64_t> g_upload_textures{0};
 std::atomic<uint64_t> g_upload_bytes{0};
 // What the detile path carried, so a run can tell a write that was uploaded from
@@ -3781,14 +3846,23 @@ void ReleaseGuestTextureMemory(XboxD3D12ResourceProxy* obj) {
     if (!obj->guest_memory) return;
     g_guest_textures.erase(std::remove(g_guest_textures.begin(), g_guest_textures.end(), obj),
                            g_guest_textures.end());
+    g_texture_pending_since.erase(obj);
     g_guest_texture_bytes.fetch_sub(static_cast<uint64_t>(obj->guest_memory->size),
                                    std::memory_order_relaxed);
-    delete obj->guest_memory;
+    GuestTextureMemory* mem = obj->guest_memory;
     obj->guest_memory = nullptr;
+    mem->released.store(true, std::memory_order_release);
+    // A pinned memory outlives this call: the last unpin deletes it.
+    if (mem->pin_count.load(std::memory_order_acquire) == 0) {
+        delete mem;
+    }
 }
 
 struct GuestTextureUpload {
     XboxD3D12ResourceProxy* tex = nullptr;
+    // F71: the memory the upload pinned while its staging copy is built
+    // outside the placement mutex, released with the batch.
+    GuestTextureMemory* pinned_memory = nullptr;
     // The subresources the title wrote, with the box of rows and the 4 KB tiles
     // the write reached inside each (see `xg::DirtySubresources`). A subresource
     // nothing was written to is not here at all, and a subresource written only
@@ -3877,7 +3951,7 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
             g_texture_tiles.fetch_add(d.tile_count, std::memory_order_relaxed);
             subresource_rows += d.row_count;
             whole_subresource_rows +=
-                u.tex->guest_memory->layout.Plane[0].MipLayout[d.mip].HeightElements;
+                u.pinned_memory->layout.Plane[0].MipLayout[d.mip].HeightElements;
         }
         if (subresource_rows < whole_subresource_rows) {
             g_texture_partial_subresources.fetch_add(1, std::memory_order_relaxed);
@@ -3916,18 +3990,27 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
     ReleaseCompletedTextureUploads();
 
     if (ready) {
+        // F71: the detile runs in parallel, outside the placement mutex (the
+        // caller released it before this call), over the subresources the
+        // title wrote. Each dirty subresource's rows land in its own staging
+        // range, so the walk orders nothing and shares nothing.
         for (const GuestTextureUpload& u : uploads) {
-            const GuestTextureMemory& mem = *u.tex->guest_memory;
+            const GuestTextureMemory& mem = *u.pinned_memory;
+            std::vector<blackwall::gpu::xg::DirtyCopyRequest> items;
+            items.reserve(u.dirty.size());
             for (const auto& d : u.dirty) {
                 const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
-                // Only the rows the title wrote are converted: the staging
-                // rows beyond them are never copied to the host texture, so
-                // what they hold does not matter.
-                blackwall::gpu::xg::CopyRowsFromSubresource(
-                    mem.layout, mem.base, d.mip, d.slice, d.first_row, d.row_count,
-                    static_cast<uint8_t*>(mapped) + u.offset + u.fps[s].Offset,
-                    u.fps[s].Footprint.RowPitch);
+                blackwall::gpu::xg::DirtyCopyRequest item;
+                item.mip = d.mip;
+                item.slice = d.slice;
+                item.first_row = d.first_row;
+                item.row_count = d.row_count;
+                item.dst = static_cast<uint8_t*>(mapped) + u.offset + u.fps[s].Offset;
+                item.dst_row_pitch = u.fps[s].Footprint.RowPitch;
+                items.push_back(item);
             }
+            blackwall::gpu::xg::CopyRowsFromSubresourcesParallel(mem.layout, mem.base,
+                                                                items.data(), items.size());
         }
         upload->Unmap(0, nullptr);
 
@@ -3963,7 +4046,7 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                 // does and land the copy four rows too high per row.
                 blackwall::gpu::xg::TexelBox texel_box;
                 if (!blackwall::gpu::xg::ElementRowsTexelBox(
-                        u.tex->guest_memory->layout, d.mip, d.first_row, d.row_count,
+                        u.pinned_memory->layout, d.mip, d.first_row, d.row_count,
                         static_cast<uint32_t>(u.desc.Format), &texel_box)) {
                     continue;
                 }
@@ -4013,74 +4096,213 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
     device->Release();
 }
 
+// The debounce the run configured, in milliseconds:
+//
+//   BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS=<n>   streamed writes wait that long
+//                                              before their texture uploads;
+//                                              0 uploads every flush.
+//
+// The default is 0: every flush uploads what is dirty, which is the behaviour
+// this path always had and what the bring-up tests hold it to. A run that
+// wants the streamed-write debounce the stage decided on (~250 ms) sets the
+// variable; a CPU-written video frame - one interval of writes that covers
+// most of the texture's rows - uploads at once whatever the clock says. The
+// decision itself is `d3d12x::PlanTextureUploadTiming`.
+uint64_t TextureUploadDebounceNs() {
+    static const uint64_t ns = []() {
+        const char* v = std::getenv("BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS");
+        if (!v || v[0] == 0) {
+            return 0ull;
+        }
+        const long ms = std::strtol(v, nullptr, 10);
+        if (ms <= 0) {
+            return 0ull;
+        }
+        return static_cast<uint64_t>(ms) * 1000000ull;
+    }();
+    return ns;
+}
+
+uint64_t SteadyNowNs() {
+    return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+// The share of a texture's rows the pending writes reach, the input the
+// debounce reads to tell a video frame's one whole write from a stream's
+// piecewise ones. Computed from a peek, so the dirty state is never consumed
+// by a flush that decides to wait.
+double PendingDirtyRowFraction(const GuestTextureMemory& mem, const D3D12_RESOURCE_DESC& d,
+                               const std::vector<blackwall::gpu::DirtyRange>& peek) {
+    uint64_t dirty_rows = 0;
+    std::vector<blackwall::gpu::xg::DirtySubresource> dirty;
+    std::vector<blackwall::gpu::xg::DirtySubresource> seen;
+    for (const blackwall::gpu::DirtyRange& range : peek) {
+        dirty.clear();
+        if (!blackwall::gpu::xg::DirtySubresources(mem.layout, d.MipLevels, d.DepthOrArraySize,
+                                                  range.offset, range.size, dirty)) {
+            continue;
+        }
+        seen.insert(seen.end(), dirty.begin(), dirty.end());
+    }
+    // Two ranges can name the same subresource; the share is counted once over
+    // the merged row boxes, the way the take path merges them, so overlapping
+    // ranges cannot inflate the fraction and trigger an early upload.
+    std::sort(seen.begin(), seen.end(), [](const auto& a, const auto& b) {
+        return a.mip != b.mip ? a.mip < b.mip : a.slice < b.slice;
+    });
+    size_t write = 0;
+    for (size_t read = 0; read < seen.size(); ++read) {
+        if (write != 0 && seen[write - 1].mip == seen[read].mip &&
+            seen[write - 1].slice == seen[read].slice) {
+            auto& last = seen[write - 1];
+            const uint32_t last_end = last.first_row + last.row_count;
+            const uint32_t this_end = seen[read].first_row + seen[read].row_count;
+            last.first_row = std::min(last.first_row, seen[read].first_row);
+            last.row_count = std::max(last_end, this_end) - last.first_row;
+        } else {
+            seen[write++] = seen[read];
+        }
+    }
+    seen.resize(write);
+    for (const auto& entry : seen) {
+        dirty_rows += entry.row_count;
+    }
+    uint64_t whole_rows = 0;
+    const XG_PLANE_LAYOUT& plane = mem.layout.Plane[0];
+    for (uint32_t mip = 0; mip < d.MipLevels; ++mip) {
+        if (mip < std::size(plane.MipLayout)) {
+            whole_rows += static_cast<uint64_t>(plane.MipLayout[mip].HeightElements) *
+                          d.DepthOrArraySize;
+        }
+    }
+    if (whole_rows == 0) {
+        return 0.0;
+    }
+    return static_cast<double>(dirty_rows) / static_cast<double>(whole_rows);
+}
+
 // Uploads every guest-memory texture the title has written to since the last call.
 void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
-    std::lock_guard<std::mutex> lock(g_guest_textures_mutex);
-    if (g_guest_textures.empty() || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
-    // A run turns the detile off to show that it is the copy, and not the host
-    // texture's own creation, that puts the console's bytes in front of a
-    // shader. The watch is still read, so the pages are not reported twice.
+    if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
     const bool detile = TextureDetilingEnabled();
+    // F71: the placement mutex is held only while the dirty state is read and
+    // the batch described; the detile itself runs outside it, on the staging
+    // copy the batch builds.
     std::vector<GuestTextureUpload> uploads;
-    std::vector<blackwall::gpu::DirtyRange> ranges;
-    std::vector<blackwall::gpu::xg::DirtySubresource> dirty;
-    for (XboxD3D12ResourceProxy* tex : g_guest_textures) {
-        GuestTextureMemory& mem = *tex->guest_memory;
-        if (!mem.watch) {
-            continue;
-        }
-        // Reading the watch resets it: a write that lands during the copy
-        // is picked up next time.
-        if (!mem.watch->TakeDirtyRanges(ranges).ok() || ranges.empty()) {
-            continue;
-        }
-        if (!detile) {
-            continue;
-        }
-        // Only the subresources, and inside them only the rows, the title wrote
-        // to: the bytes the range does not reach may hold data that arrived
-        // through command-list copies, so copying them would put the console
-        // memory's older bytes over the host texture's newer ones.
-        const D3D12_RESOURCE_DESC d = tex->pc_res->GetDesc();
-        dirty.clear();
-        for (const blackwall::gpu::DirtyRange& range : ranges) {
-            if (!blackwall::gpu::xg::DirtySubresources(mem.layout, d.MipLevels, d.DepthOrArraySize,
-                                                      range.offset, range.size, dirty)) {
-                dirty.clear();
-                break;
-            }
-        }
-        if (dirty.empty()) continue;
-        // Two ranges of the same texture can name the same subresource; the
-        // copy is planned per subresource, so the wider row box wins.
-        std::sort(dirty.begin(), dirty.end(), [](const auto& a, const auto& b) {
-            return a.mip != b.mip ? a.mip < b.mip : a.slice < b.slice;
-        });
-        std::vector<blackwall::gpu::xg::DirtySubresource> merged;
-        merged.reserve(dirty.size());
-        for (const auto& entry : dirty) {
-            if (!merged.empty() && merged.back().mip == entry.mip && merged.back().slice == entry.slice) {
-                auto& last = merged.back();
-                const uint32_t last_end = last.first_row + last.row_count;
-                const uint32_t this_end = entry.first_row + entry.row_count;
-                const uint32_t new_first = std::min(last.first_row, entry.first_row);
-                const uint32_t new_end = std::max(last_end, this_end);
-                const uint64_t tile_first = std::min(last.first_tile, entry.first_tile);
-                const uint64_t tile_end =
-                    std::max(last.first_tile + last.tile_count, entry.first_tile + entry.tile_count);
-                last.first_row = new_first;
-                last.row_count = new_end - new_first;
-                last.first_tile = tile_first;
-                last.tile_count = tile_end - tile_first;
+    {
+        std::lock_guard<std::mutex> lock(g_guest_textures_mutex);
+        if (g_guest_textures.empty()) return;
+        const uint64_t now_ns = SteadyNowNs();
+        const uint64_t debounce_ns = TextureUploadDebounceNs();
+        std::vector<blackwall::gpu::DirtyRange> peek;
+        std::vector<blackwall::gpu::DirtyRange> ranges;
+        std::vector<blackwall::gpu::xg::DirtySubresource> dirty;
+        for (XboxD3D12ResourceProxy* tex : g_guest_textures) {
+            GuestTextureMemory& mem = *tex->guest_memory;
+            if (!mem.watch) {
                 continue;
             }
-            merged.push_back(entry);
+            // A run turns the detile off to show that it is the copy, and not
+            // the host texture's own creation, that puts the console's bytes
+            // in front of a shader. The watch is still consumed, so the pages
+            // are not reported twice.
+            if (!detile) {
+                std::vector<blackwall::gpu::DirtyRange> discard;
+                mem.watch->TakeDirtyRanges(discard);
+                g_texture_pending_since.erase(tex);
+                continue;
+            }
+            // Peek before anything is consumed: a texture the debounce is
+            // still waiting out keeps its dirty state whole, and the take
+            // below sees every write of the interval it finally uploads.
+            peek.clear();
+            if (!mem.watch->PeekDirtyRanges(peek).ok() || peek.empty()) {
+                g_texture_pending_since.erase(tex);
+                continue;
+            }
+            uint64_t& pending_since = g_texture_pending_since[tex];
+            if (pending_since == 0) {
+                pending_since = now_ns;
+            }
+            const D3D12_RESOURCE_DESC d = tex->pc_res->GetDesc();
+            blackwall::gpu::d3d12x::TextureUploadTimingRequest timing_request;
+            timing_request.pending_ns = now_ns - pending_since;
+            timing_request.dirty_row_fraction = PendingDirtyRowFraction(mem, d, peek);
+            timing_request.debounce_ns = debounce_ns;
+            if (blackwall::gpu::d3d12x::PlanTextureUploadTiming(timing_request) !=
+                blackwall::gpu::d3d12x::TextureUploadTiming::UploadNow) {
+                continue;
+            }
+            // The take resets the watch and re-arms it atomically with the
+            // read, so a write that lands while the staging copy is built is
+            // already owned by the next take and is never missed.
+            ranges.clear();
+            if (!mem.watch->TakeDirtyRanges(ranges).ok() || ranges.empty()) {
+                g_texture_pending_since[tex] = 0;
+                continue;
+            }
+            g_texture_pending_since[tex] = 0;
+            // Only the subresources, and inside them only the rows, the title
+            // wrote to: the bytes the range does not reach may hold data that
+            // arrived through command-list copies, so copying them would put
+            // the console memory's older bytes over the host texture's newer
+            // ones.
+            dirty.clear();
+            for (const blackwall::gpu::DirtyRange& range : ranges) {
+                if (!blackwall::gpu::xg::DirtySubresources(mem.layout, d.MipLevels,
+                                                          d.DepthOrArraySize,
+                                                          range.offset, range.size, dirty)) {
+                    dirty.clear();
+                    break;
+                }
+            }
+            if (dirty.empty()) continue;
+            // Two ranges of the same texture can name the same subresource;
+            // the copy is planned per subresource, so the wider row box wins.
+            std::sort(dirty.begin(), dirty.end(), [](const auto& a, const auto& b) {
+                return a.mip != b.mip ? a.mip < b.mip : a.slice < b.slice;
+            });
+            std::vector<blackwall::gpu::xg::DirtySubresource> merged;
+            merged.reserve(dirty.size());
+            for (const auto& entry : dirty) {
+                if (!merged.empty() && merged.back().mip == entry.mip &&
+                    merged.back().slice == entry.slice) {
+                    auto& last = merged.back();
+                    const uint32_t last_end = last.first_row + last.row_count;
+                    const uint32_t this_end = entry.first_row + entry.row_count;
+                    const uint32_t new_first = std::min(last.first_row, entry.first_row);
+                    const uint32_t new_end = std::max(last_end, this_end);
+                    const uint64_t tile_first = std::min(last.first_tile, entry.first_tile);
+                    const uint64_t tile_end =
+                        std::max(last.first_tile + last.tile_count,
+                                 entry.first_tile + entry.tile_count);
+                    last.first_row = new_first;
+                    last.row_count = new_end - new_first;
+                    last.first_tile = tile_first;
+                    last.tile_count = tile_end - tile_first;
+                    continue;
+                }
+                merged.push_back(entry);
+            }
+            GuestTextureUpload u;
+            u.tex = tex;
+            u.dirty = std::move(merged);
+            u.pinned_memory = &mem;
+            PinGuestTextureMemory(&mem);
+            uploads.push_back(std::move(u));
         }
-        GuestTextureUpload u;
-        u.tex = tex;
-        u.dirty = std::move(merged);
-        uploads.push_back(std::move(u));
     }
+    // The pins guard the memory against a release that lands mid-batch, and
+    // are dropped however this call leaves.
+    struct PinsGuard {
+        std::vector<GuestTextureUpload>* uploads;
+        ~PinsGuard() {
+            for (GuestTextureUpload& u : *uploads) {
+                UnpinGuestTextureMemory(u.pinned_memory);
+                u.pinned_memory = nullptr;
+            }
+        }
+    } pins_guard{&uploads};
     UploadGuestTextureBatch(queue, uploads);
     if (TraceEnabled() && !uploads.empty()) {
         std::cerr << "[Blackwall][d3d12_xs] uploaded " << uploads.size()
@@ -10233,6 +10455,14 @@ struct XboxD3D12DeviceProxy {
         if (!lift_cache) lift_cache = std::make_unique<blackwall::rdna2::LiftCache>();
         return *lift_cache;
     }
+
+    // F71: the retained descriptions and deduplicated shader blobs the
+    // derived-state entry point rebuilds from. The store grows with the
+    // states the device builds and dies with it; the retention happens on
+    // every graphics state this device creates while the extended-slot switch
+    // is on, which is the only way a derived state can be answered from a
+    // description the title may have freed.
+    blackwall::gpu::d3d12x::GraphicsPsoStore pso_store;
 #endif
 };
 
@@ -10259,6 +10489,18 @@ std::atomic<uint64_t> g_heap_count{0};
 std::atomic<uint64_t> g_host_heap_count{0};
 std::atomic<uint64_t> g_host_heap_bytes{0};
 std::atomic<uint64_t> g_opened_heap_count{0};
+// F71: heaps opened over a promoted section, zero-copy through
+// `OpenExistingHeapFromFileMapping`.
+std::atomic<uint64_t> g_promoted_heap_count{0};
+std::atomic<uint64_t> g_promotion_refusals{0};
+// F71: the cross-dimension SRV translation and its refusals, so a run can see
+// the views the console named that the desktop would have removed the device
+// over.
+std::atomic<uint64_t> g_srv_translations{0};
+std::atomic<uint64_t> g_srv_translation_refusals{0};
+// The render-target stand-ins: console-only render-target formats the resource
+// creation replaced.
+std::atomic<uint64_t> g_rt_format_standins{0};
 std::atomic<uint64_t> g_placed_resource_count{0};
 std::atomic<uint64_t> g_placed_fallback_count{0};
 std::atomic<uint64_t> g_aliased_placement_count{0};
@@ -10290,7 +10532,7 @@ bool XMemOpenedHeapsEnabled() {
 // `*out_range` is the reservation, which HeapRelease gives back; null with the
 // reason counted when the host or the policy would not serve it.
 ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, void** out_range,
-                                         uint64_t* out_range_bytes) {
+                                         uint64_t* out_range_bytes, bool* out_promoted = nullptr) {
     *out_range = nullptr;
     *out_range_bytes = 0;
     if (!device || size == 0 || !XMemOpenedHeapsEnabled()) {
@@ -10341,14 +10583,77 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
         device3->Release();
         return nullptr;
     }
-    const HRESULT hr = device3->OpenExistingHeapFromAddress(range, IID_PPV_ARGS(&heap));
-    device3->Release();
-    if (FAILED(hr) || !heap) {
-        runtime.Allocator().Release(range, static_cast<size_t>(aligned));
-        return nullptr;
+    // F71: the promotion path first. The span's pages are promoted into a
+    // dedicated section and the heap is opened over that section, so the
+    // identity views and the heap are the same pages and no sync between
+    // them exists to get wrong. Anything that refuses - the plan, the
+    // promotion itself, the heap open - rolls the span back whole and the
+    // ordinary `OpenExistingHeapFromAddress` open runs exactly as before.
+    if (blackwall::XMemSectionPromotionEnabled()) {
+        std::vector<blackwall::XMemVirtualAllocator::XMemSpanPage> span_pages;
+        if (runtime.Allocator()
+                .DescribeSpan(reinterpret_cast<uintptr_t>(range),
+                              static_cast<size_t>(aligned), span_pages)
+                .ok() &&
+            !span_pages.empty()) {
+            blackwall::XMemPromotionRequest request;
+            request.pages.reserve(span_pages.size());
+            for (const blackwall::XMemVirtualAllocator::XMemSpanPage& span_page : span_pages) {
+                blackwall::XMemPromotionPage page;
+                page.va = span_page.va;
+                page.pfn = span_page.pfn;
+                request.pages.push_back(page);
+            }
+            blackwall::XMemPromotionHost host;
+            host.remap_identity = [&runtime](blackwall::XMemPfn pfn, void* va) {
+                return runtime.RemapIdentityPage(pfn, va);
+            };
+            void* section = nullptr;
+            if (blackwall::XMemSectionPromoter::Instance().Promote(request, host, &section).ok() &&
+                section) {
+                const HRESULT promoted_hr = device3->OpenExistingHeapFromFileMapping(
+                    static_cast<HANDLE>(section), IID_PPV_ARGS(&heap));
+                if (SUCCEEDED(promoted_hr) && heap) {
+                    g_promoted_heap_count.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    // The heap open refused the section: the promotion is
+                    // undone and the direct open below runs as before.
+                    if (!blackwall::XMemSectionPromoter::Instance()
+                             .Unpromote(reinterpret_cast<uint64_t>(range), host)
+                             .ok()) {
+                        // An undo that fails leaves the pages backed by the
+                        // section, which is still a coherent state - the
+                        // identity views and the section hold the same bytes
+                        // - but the heap open below may then refuse. Count it.
+                        g_promotion_refusals.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            } else {
+                g_promotion_refusals.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            g_promotion_refusals.fetch_add(1, std::memory_order_relaxed);
+        }
     }
+    if (!heap) {
+        const HRESULT hr = device3->OpenExistingHeapFromAddress(range, IID_PPV_ARGS(&heap));
+        if (FAILED(hr) || !heap) {
+            device3->Release();
+            runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+            return nullptr;
+        }
+    }
+    device3->Release();
     blackwall::SharedXMemPageRegistry().Register(reinterpret_cast<uint64_t>(range), aligned,
                                                  blackwall::kXMemPageRegistryKindGpuHeap, true);
+    if (heap && blackwall::XMemSectionPromoter::Instance().IsPromoted(
+                    reinterpret_cast<uint64_t>(range))) {
+        // The caller learns the heap stands on a promoted section, so its
+        // release closes the section with it.
+        if (out_promoted) {
+            *out_promoted = true;
+        }
+    }
     *out_range = range;
     *out_range_bytes = aligned;
     return heap;
@@ -10446,8 +10751,10 @@ HRESULT CreateHostHeapForDesc(XboxD3D12DeviceProxy* owner, XboxD3D12HeapProxy* h
         desc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
         desc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
     }
+    bool promoted = false;
     heap->pc_heap = TryOpenHostHeapFromXMemRange(
-        owner->pc_device, desc.SizeInBytes, &heap->xmem_range, &heap->xmem_range_bytes);
+        owner->pc_device, desc.SizeInBytes, &heap->xmem_range, &heap->xmem_range_bytes, &promoted);
+    heap->promoted_section = promoted;
     if (heap->pc_heap) {
         heap->opened_from_xmem = true;
         g_opened_heap_count.fetch_add(1, std::memory_order_relaxed);
@@ -10492,6 +10799,20 @@ D3D12_RESOURCE_DESC SanitizePlacedResourceDesc(const D3D12_RESOURCE_DESC& in,
         desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
             static_cast<uint32_t>(desc.Flags) & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
     }
+    // F71: the render-target stand-in, applied on the placed path with the
+    // same rule the committed path runs: a render target the console names in
+    // R9G9B9E5 is created as the desktop stand-in. Class B: the rewrite runs
+    // only when the run asked for the format parity switch.
+    if (D3D12XFormatParityEnabled() &&
+        (static_cast<uint32_t>(desc.Flags) & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
+        std::string standin_note;
+        const DXGI_FORMAT standin = static_cast<DXGI_FORMAT>(
+            blackwall::gpu::d3d12x::PlanRenderTargetResourceFormat(static_cast<uint32_t>(desc.Format),
+                                                                  standin_note));
+        if (standin != desc.Format) {
+            desc.Format = standin;
+        }
+    }
     if (inout_state) {
         *inout_state = SanitizePcResourceState(*inout_state, desc.Dimension);
     }
@@ -10523,6 +10844,13 @@ XboxD3D12ResourceProxy* BuildResourceProxy(XboxD3D12DeviceProxy* obj, ID3D12Reso
     proxy->gpu_upload_backed = heap_type == D3D12_HEAP_TYPE_GPU_UPLOAD;
     proxy->guest_resource_flags = orig_flags;
     proxy->guest_bytes = desc.Width;
+    // F71: a resource the console named in R9G9B9E5 and the host got as the
+    // R11G11B10 stand-in carries that fact, so the RTV path rewrites the
+    // console format a view names instead of handing the host a cast it
+    // refuses.
+    proxy->rt_format_standin =
+        orig_fmt == static_cast<DXGI_FORMAT>(blackwall::gpu::d3d12x::kFormatR9G9B9E5SharedExp) &&
+        desc.Format == static_cast<DXGI_FORMAT>(blackwall::gpu::d3d12x::kFormatR11G11B10Float);
     // The mode the console would lay this texture's memory out in, for the
     // dimensions and flags the title created it with.
     proxy->guest_swizzle_mode = blackwall::gpu::xg::SuggestSwizzleMode(
@@ -11290,6 +11618,22 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     proxy->shader_heap_bytes = shader_bytes;
     // F8: what a derived state or a masked variant of this one is rebuilt from.
     proxy->graphics_state = std::move(kept_state);
+    // F71: the description and its shader blobs are retained here, so the
+    // derived-state entry point can rebuild from a description the title may
+    // already have freed. Identical descriptions and identical blobs retain
+    // once: the store deduplicates both.
+    if (proxy->graphics_state && ExtendedSlotsEnabled()) {
+        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& retained_desc = proxy->graphics_state->desc;
+        std::vector<std::pair<const void*, size_t>> blobs;
+        blobs.reserve(blackwall::gpu::d3d12x::kGraphicsShaderStageCount);
+        blobs.emplace_back(retained_desc.VS.pShaderBytecode, retained_desc.VS.BytecodeLength);
+        blobs.emplace_back(retained_desc.PS.pShaderBytecode, retained_desc.PS.BytecodeLength);
+        blobs.emplace_back(retained_desc.GS.pShaderBytecode, retained_desc.GS.BytecodeLength);
+        blobs.emplace_back(retained_desc.HS.pShaderBytecode, retained_desc.HS.BytecodeLength);
+        blobs.emplace_back(retained_desc.DS.pShaderBytecode, retained_desc.DS.BytecodeLength);
+        obj->pso_store.Retain(&retained_desc, sizeof(retained_desc), blobs,
+                              &proxy->retained_pso_id);
+    }
     *out = proxy;
     if (TdrTracker* tracker = TdrOfDeviceHandle(obj->owner_device_handle)) {
         tracker->RecordPixelShader(reinterpret_cast<uint64_t>(proxy), pixel_shader_hash);
@@ -11368,6 +11712,83 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDerivedPipelineState(
         // A state this build does not know is reported rather than guessed at: a
         // made-up field would change the state the title asked for.
         std::cerr << "[Blackwall][d3d12_xs] CreateDerivedPipelineState: override kind "
+                  << overrides[i].kind << " has no host equivalent and is not applied\n";
+    }
+    return ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
+#else
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// F71: CreateDerivedGraphicsPipelineStateX. The console's derived state built
+// through the retained-description store: the base state's description and its
+// shader blobs were retained at the base's own creation, so this rebuilds the
+// state from the retained clone - whatever the title did to the base object
+// since - and reuses the shader blobs the deduplication already holds. A call
+// that overrides nothing but the console's depth-acceleration hint hands the
+// base back, exactly as the older slot does; the difference is where the
+// description comes from, and that the derived state's own description is
+// retained too, so derived states can derive from derived states.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDerivedGraphicsPipelineStateX(
+    void* self, uintptr_t pBase, uintptr_t pOverrides, uintptr_t overrideCount, uintptr_t ppPso) {
+#if defined(_WIN32)
+    static constexpr uint32_t kOverrideSampleMask = 1u;
+    struct Override {
+        uint32_t kind;
+        uint32_t enabled;
+        uint64_t value;
+    };
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppPso);
+    if (!obj || !obj->pc_device || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    *out = nullptr;
+    if (!ExtendedSlotsEnabled()) {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 86u);
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    }
+    auto* base = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pBase);
+    Override overrides[64] = {};
+    uintptr_t records = 0;
+    if (pOverrides && overrideCount != 0) {
+        records = std::min<uintptr_t>(overrideCount, 64);
+        std::memcpy(overrides, reinterpret_cast<const void*>(pOverrides), records * sizeof(Override));
+    }
+    uint32_t enabled_overrides = 0;
+    for (uintptr_t i = 0; i < records; ++i) {
+        if (overrides[i].enabled != 0) enabled_overrides += 1;
+    }
+    d3d12x::DerivedPsoRequest request;
+    request.has_base = base != nullptr;
+    request.base_retained_id = base != nullptr ? base->retained_pso_id : 0u;
+    request.overridden_states = enabled_overrides;
+    request.requests_depth_acceleration = false;
+    const d3d12x::DerivedPsoPlan plan = d3d12x::PlanDerivedGraphicsPipelineStateX(request);
+    if (plan.action == d3d12x::DerivedPsoAction::Refuse) {
+        std::cerr << "[Blackwall][d3d12_xs] CreateDerivedGraphicsPipelineStateX: "
+                  << plan.diagnostic << "\n";
+        return static_cast<intptr_t>(request.has_base ? E_NOTIMPL : E_INVALIDARG);
+    }
+    if (plan.action == d3d12x::DerivedPsoAction::ReuseBase) {
+        // The base object is the state the title asked for.
+        base->ref_count.fetch_add(1, std::memory_order_relaxed);
+        *out = reinterpret_cast<void*>(pBase);
+        return 0;
+    }
+    if (!base->graphics_state) {
+        // The retained id said the description is in the store; the shared
+        // pointer the rebuild reads is gone with a base that released early.
+        std::cerr << "[Blackwall][d3d12_xs] CreateDerivedGraphicsPipelineStateX: the base "
+                     "state's kept description is gone\n";
+        return static_cast<intptr_t>(E_NOTIMPL);
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = base->graphics_state->desc;
+    for (uintptr_t i = 0; i < records; ++i) {
+        if (overrides[i].enabled == 0) continue;
+        if (overrides[i].kind == kOverrideSampleMask) {
+            desc.SampleMask = static_cast<UINT>(overrides[i].value);
+            continue;
+        }
+        std::cerr << "[Blackwall][d3d12_xs] CreateDerivedGraphicsPipelineStateX: override kind "
                   << overrides[i].kind << " has no host equivalent and is not applied\n";
     }
     return ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
@@ -11716,7 +12137,112 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
                 return 0;
             }
         }
-        obj->pc_device->CreateShaderResourceView(pc_res, d, h);
+        // F71: the cross-dimension and console-format rules decide before the
+        // host is asked, because the view the console named is what a device
+        // removal is made of on the desktop. Class B: only under the format
+        // parity switch; with it off the descriptor is forwarded untouched.
+        D3D12_SHADER_RESOURCE_VIEW_DESC out_desc;
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* out = d;
+        if (D3D12XFormatParityEnabled() && d != nullptr && pc_res != nullptr) {
+            // The stand-in rewrite first: a resource the console named in
+            // R9G9B9E5 was created as the R11G11B10 stand-in, and the host
+            // accepts no view that casts across the two formats, so the view
+            // names the stand-in before any other rule reads it. The plan
+            // below reads the descriptor this rewrite produced, not the one
+            // the title wrote.
+            if (res_proxy && res_proxy->rt_format_standin &&
+                d->Format ==
+                    static_cast<DXGI_FORMAT>(blackwall::gpu::d3d12x::kFormatR9G9B9E5SharedExp)) {
+                out_desc = *d;
+                out_desc.Format =
+                    static_cast<DXGI_FORMAT>(blackwall::gpu::d3d12x::kFormatR11G11B10Float);
+                out = &out_desc;
+                g_rt_format_standins.fetch_add(1, std::memory_order_relaxed);
+            }
+            blackwall::gpu::d3d12x::SrvTranslationRequest request;
+            const D3D12_RESOURCE_DESC res_desc = pc_res->GetDesc();
+            request.resource_dimension =
+                static_cast<blackwall::gpu::d3d12x::ResourceDimension>(res_desc.Dimension);
+            request.resource_format = static_cast<uint32_t>(res_desc.Format);
+            request.resource_depth_or_array_size = res_desc.DepthOrArraySize;
+            request.view_dimension =
+                static_cast<blackwall::gpu::d3d12x::SrvDimension>(out->ViewDimension);
+            request.view_format = static_cast<uint32_t>(out->Format);
+            request.view_plane_slice =
+                out->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY
+                    ? out->Texture2DArray.PlaneSlice
+                    : (out->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D
+                           ? out->Texture2D.PlaneSlice
+                           : 0u);
+            if (out->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D) {
+                // D3D12_TEX3D_SRV carries a mip range, not a mip slice; the
+                // mip the console named is the most detailed one the 3D view
+                // takes.
+                request.view_mip_slice = out->Texture3D.MostDetailedMip;
+            } else if (out->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+                request.view_mip_slice = out->Texture2D.MostDetailedMip;
+            } else if (out->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+                request.view_mip_slice = out->Texture2DArray.MostDetailedMip;
+            } else if (out->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D) {
+                request.view_mip_slice = out->Texture1D.MostDetailedMip;
+            }
+            if (out->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+                request.view_array_slice = out->Texture2DArray.FirstArraySlice;
+                request.view_array_size = out->Texture2DArray.ArraySize;
+            }
+            // The mapping the view already carries is decoded back into its
+            // four codes, so the plan can pin one component without losing
+            // what the title named.
+            for (int comp = 0; comp < 4; ++comp) {
+                request.component_mapping[comp] =
+                    static_cast<blackwall::gpu::d3d12x::SrvComponentMapping>(
+                        (out->Shader4ComponentMapping >> (3u * comp)) & 0x7u);
+            }
+            const blackwall::gpu::d3d12x::SrvTranslationPlan plan =
+                blackwall::gpu::d3d12x::PlanSrvTranslation(request);
+            if (plan.action == blackwall::gpu::d3d12x::SrvTranslationAction::Refuse) {
+                // The view the console named has no host equivalent; creating
+                // it is the first step of a device removal, so nothing is
+                // written and the refusal is counted.
+                g_srv_translation_refusals.fetch_add(1, std::memory_order_relaxed);
+                if (TraceEnabled()) {
+                    std::cerr << "[Blackwall][d3d12_xs] Device::CreateSRV(#" << n
+                              << ") refused: " << plan.note << "\n";
+                }
+                return 0;
+            }
+            if (plan.action == blackwall::gpu::d3d12x::SrvTranslationAction::Translate) {
+                out_desc = *out;
+                out_desc.ViewDimension = static_cast<D3D12_SRV_DIMENSION>(plan.view_dimension);
+                out_desc.Format = static_cast<DXGI_FORMAT>(plan.view_format);
+                out_desc.Shader4ComponentMapping = blackwall::gpu::d3d12x::EncodeSrvComponentMapping(
+                    plan.component_mapping);
+                if (plan.view_dimension == blackwall::gpu::d3d12x::SrvDimension::Texture3D) {
+                    // The host's 3D SRV names a mip range only: the W span
+                    // the plan computed has no field on this descriptor, so
+                    // the slice selection it carried is a documented gap (the
+                    // shader reads the whole W extent of the mip it named).
+                    out_desc.Texture3D.MostDetailedMip = plan.mip_slice;
+                    out_desc.Texture3D.MipLevels = 1;
+                } else if (plan.view_dimension == blackwall::gpu::d3d12x::SrvDimension::Texture2D &&
+                           out->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D) {
+                    // The 1D form's fields overlay only on the 2D form's mip
+                    // fields, and its bytes hold no plane slice: the 2D view
+                    // is written whole rather than inheriting whatever the
+                    // 1D union's other members held.
+                    out_desc.Texture2D.MostDetailedMip = out->Texture1D.MostDetailedMip;
+                    out_desc.Texture2D.MipLevels = out->Texture1D.MipLevels;
+                    out_desc.Texture2D.PlaneSlice = 0;
+                }
+                out = &out_desc;
+                g_srv_translations.fetch_add(1, std::memory_order_relaxed);
+                if (TraceEnabled()) {
+                    std::cerr << "[Blackwall][d3d12_xs] Device::CreateSRV(#" << n
+                              << ") translated: " << plan.note << "\n";
+                }
+            }
+        }
+        obj->pc_device->CreateShaderResourceView(pc_res, out, h);
     }
 #endif
     return 0;
@@ -11755,6 +12281,18 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRenderTargetView(
             synth_desc.Format = res_proxy->guest_format;
             synth_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
             d = &synth_desc;
+        }
+        // F71: a view of a stand-in resource names the console format; the
+        // host is given the stand-in's, which is the format the resource was
+        // created with and the only cast it accepts.
+        D3D12_RENDER_TARGET_VIEW_DESC standin_desc = {};
+        if (res_proxy && res_proxy->rt_format_standin && d &&
+            d->Format == static_cast<DXGI_FORMAT>(blackwall::gpu::d3d12x::kFormatR9G9B9E5SharedExp)) {
+            standin_desc = *d;
+            standin_desc.Format =
+                static_cast<DXGI_FORMAT>(blackwall::gpu::d3d12x::kFormatR11G11B10Float);
+            d = &standin_desc;
+            g_rt_format_standins.fetch_add(1, std::memory_order_relaxed);
         }
         if (TraceEnabled() && n <= 12) {
             std::cerr << "[Blackwall][d3d12_xs] Device::CreateRTV(#" << n
@@ -12117,6 +12655,26 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
     const bool is_display_or_rt =
         ((heapFlags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) != 0) ||
         ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0);
+    // F71: the console renders to R9G9B9E5 and the desktop refuses an RTV on
+    // it, so a render target in that format is created as the stand-in and
+    // every view of it names the stand-in (the RTV path rewrites the console
+    // format the view carries). The precision move is named where it happens.
+    if (D3D12XFormatParityEnabled() &&
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
+        std::string standin_note;
+        const DXGI_FORMAT standin = static_cast<DXGI_FORMAT>(
+            blackwall::gpu::d3d12x::PlanRenderTargetResourceFormat(
+                static_cast<uint32_t>(desc.Format), standin_note));
+        if (standin != desc.Format) {
+            desc.Format = standin;
+            promoted_typeless = false;
+            g_rt_format_standins.fetch_add(1, std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] CreateCommittedResource: " << standin_note
+                          << "\n";
+            }
+        }
+    }
     if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
         hp.Type == D3D12_HEAP_TYPE_DEFAULT && !is_display_or_rt) {
         switch (desc.Format) {
@@ -13259,6 +13817,8 @@ std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     vtbl[72] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource2);
     vtbl[84] = reinterpret_cast<ComVtableFn>(&ProxySuspendX);
     vtbl[85] = reinterpret_cast<ComVtableFn>(&ProxyResumeX);
+    // F71: the derived state built from the retained description store.
+    vtbl[86] = reinterpret_cast<ComVtableFn>(&ProxyCreateDerivedGraphicsPipelineStateX);
     return vtbl;
 }
 
@@ -13339,6 +13899,20 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         if (SUCCEEDED(CallSystemD3D12GetDebugInterface(__uuidof(ID3D12Debug), reinterpret_cast<void**>(&dbg))) && dbg) {
             dbg->EnableDebugLayer();
             dbg->Release();
+        }
+    }
+
+    // F70 (#216): GPU-Based Validation behind `BLACKWALL_GBV=1`, off by
+    // default, because it makes the driver shadow every descriptor access
+    // and a title would never ask for that. The torture harness and the
+    // validation matrix ask for it; a host without the debug layer at all
+    // (no Graphics Tools) leaves it off, and the switch stays a no-op there.
+    const char* env_gbv = std::getenv("BLACKWALL_GBV");
+    if (env_gbv && env_gbv[0] == '1') {
+        ID3D12Debug1* dbg1 = nullptr;
+        if (SUCCEEDED(CallSystemD3D12GetDebugInterface(__uuidof(ID3D12Debug1), reinterpret_cast<void**>(&dbg1))) && dbg1) {
+            dbg1->SetEnableGPUBasedValidation(TRUE);
+            dbg1->Release();
         }
     }
 

@@ -62,6 +62,16 @@ int main() {
         bytes[3u * 4096u + 17u] = 0xAAu;
         bytes[10u * 4096u + 99u] = 0x55u;
 
+        // F71: a peek reports the same writes without consuming them, however
+        // many times it runs, so a caller that only asks keeps the dirty state
+        // for the take that follows.
+        dirty.clear();
+        CHECK(watch.PeekDirtyRanges(dirty).ok());
+        CHECK(!dirty.empty());
+        dirty.clear();
+        CHECK(watch.PeekDirtyRanges(dirty).ok());
+        CHECK(!dirty.empty());
+
         dirty.clear();
         CHECK(watch.TakeDirtyRanges(dirty).ok());
         if (blackwall::gpu::WriteWatch::Supported()) {
@@ -73,9 +83,13 @@ int main() {
             }
             CHECK(saw_p3 && saw_p10);
 
-            // Second query without writes must report no dirty ranges.
+            // Second query without writes must report no dirty ranges, and a
+            // peek after the take sees the same emptiness.
             dirty.clear();
             CHECK(watch.TakeDirtyRanges(dirty).ok());
+            CHECK(dirty.empty());
+            dirty.clear();
+            CHECK(watch.PeekDirtyRanges(dirty).ok());
             CHECK(dirty.empty());
         }
         watch.Release();

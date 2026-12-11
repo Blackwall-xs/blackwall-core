@@ -260,6 +260,12 @@ public:
     Status CopyPageFromStore(XMemPfn pfn, void* dst, size_t bytes);
     Status CopyPageToStore(XMemPfn pfn, const void* src, size_t bytes);
 
+    // Drops whatever view stands at `address` and maps the page store's view
+    // of `pfn` back into its placeholder. The section promotion's rollback
+    // path calls this to return a page it had swapped away to the exact state
+    // it found it in. F71.
+    Status RemapPageAtIdentity(XMemPfn pfn, void* address);
+
     size_t CapacityPages() const noexcept { return capacity_pages_; }
     size_t UsedPageCount() const;
     size_t FreePageCount() const;
@@ -433,6 +439,19 @@ public:
     // address. Both modes keep game VA == host VA; only the copy cost differs.
     static bool ExactHostVaSupported() noexcept;
     static const char* MappingModeName() noexcept;
+
+    // One bound page of a span, the shape the section promotion reads: the
+    // identity address and the frame behind it. F71.
+    struct XMemSpanPage {
+        uintptr_t va = 0;
+        XMemPfn pfn = kXMemInvalidPfn;
+    };
+
+    // Describes a contiguous run of bound exact-view pages starting at `base`.
+    // Every 64 KiB page of the span must be bound, exact-view and hold a valid
+    // frame; anything else is refused with the reason, and `out` is left empty.
+    // This is the page list a section promotion is planned from.
+    Status DescribeSpan(uintptr_t base, size_t bytes, std::vector<XMemSpanPage>& out) const;
 
     size_t MappedPageCount() const;
     bool IsMapped(void* va) const;
@@ -703,6 +722,11 @@ public:
     // metrics in the current process. Returns a one-line summary for the
     // runner log. Never touches game data.
     Status RunSelfTest(std::string& out_summary);
+
+    // F71: drops whatever view stands at `address` and maps the page store's
+    // view of `pfn` back into its placeholder. The section promotion's
+    // rollback calls this through the host it is given.
+    Status RemapIdentityPage(XMemPfn pfn, void* address);
 
 private:
     XMemPhysicalPageStore store_;

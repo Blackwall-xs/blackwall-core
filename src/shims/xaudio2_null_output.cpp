@@ -6,11 +6,16 @@
 // Source voices consume their queued buffers in real time, in 10 ms steps like
 // the real engine, and report progress through the voice callbacks. No sample
 // is read or mixed.
+#include "blackwall/audio/rate_stretcher.h"
+
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #if defined(_WIN32)
@@ -95,6 +100,12 @@ struct NullEngine {
     bool running = true;
     HANDLE thread = nullptr;
     HANDLE stop = nullptr;
+    // F61: adaptive rate-stretching. `stretch_ratio` is the ratio the last
+    // measurement answered and every source voice consumes at; written by the
+    // engine thread between passes and read under `mu` inside one.
+    blackwall::audio::RateStretcher stretcher;
+    double stretch_ratio = 1.0;
+    bool stretch_enabled = false;
 };
 
 // The frames a buffer plays, and the region it repeats while loops remain.
@@ -114,7 +125,11 @@ Region RegionOf(const NullVoice& v, const Buffer& b) {
 
 // One processing pass of a started source voice. Engine lock held.
 void ProcessVoice(NullVoice& v, uint32_t quantum_ms) {
-    uint64_t remaining = static_cast<uint64_t>(v.rate * static_cast<double>(v.frequency_ratio)) * quantum_ms / 1000;
+    // F61: the voice consumes at its own rate stretched by the engine's
+    // adaptive ratio, which is what walks the queue depth back to the target.
+    const double rate = static_cast<double>(v.rate) * static_cast<double>(v.frequency_ratio) *
+                        v.engine->stretch_ratio;
+    uint64_t remaining = static_cast<uint64_t>(rate * quantum_ms / 1000);
     if (v.callback) {
         const uint32_t needed = v.queue.empty() ? static_cast<uint32_t>(remaining * v.block_align) : 0;
         VCall<void, uint32_t>(v.callback, 0, needed);
@@ -155,6 +170,27 @@ void ProcessVoice(NullVoice& v, uint32_t quantum_ms) {
     if (v.callback) VCall<void>(v.callback, 1);
 }
 
+// The latency the queues of one voice still hold, in milliseconds of that
+// voice's own clock: the front buffer's unplayed span (a loop region counted
+// once) plus every buffer behind it. A voice that is not started holds no
+// latency the engine can act on.
+double QueuedLatencyMs(const NullVoice& v) {
+    if (!v.started || v.queue.empty() || v.rate == 0) return 0.0;
+    double frames = 0.0;
+    for (size_t i = 0; i < v.queue.size(); ++i) {
+        const Region r = RegionOf(v, v.queue[i]);
+        if (i == 0 && v.front_started) {
+            // The front buffer counts only what is still ahead of the play
+            // head; a loop it is inside counts its remaining span once, since
+            // a loop repeats content rather than adding queued latency.
+            frames += static_cast<double>(r.play_end > v.front_pos ? r.play_end - v.front_pos : 0);
+        } else {
+            frames += static_cast<double>(r.play_end > r.play_begin ? r.play_end - r.play_begin : 0);
+        }
+    }
+    return frames * 1000.0 / static_cast<double>(v.rate);
+}
+
 DWORD WINAPI EngineThread(void* param) {
     auto* e = static_cast<NullEngine*>(param);
     constexpr uint32_t kQuantumMs = 10;
@@ -166,6 +202,16 @@ DWORD WINAPI EngineThread(void* param) {
         if (next + 500 < GetTickCount64()) next = GetTickCount64() + kQuantumMs;  // do not replay a long stall
         std::lock_guard<std::recursive_mutex> lock(e->mu);
         if (!e->running) continue;
+        // F61: one measurement/reply cycle per pass. The depth every started
+        // source voice still holds is the queue the controller holds steady;
+        // the ratio it answers is what every voice consumes at this pass.
+        if (e->stretch_enabled) {
+            double queued_ms = 0.0;
+            for (NullVoice* v : e->voices) {
+                if (v->is_source) queued_ms += QueuedLatencyMs(*v);
+            }
+            e->stretch_ratio = e->stretcher.OnQueueLatency(queued_ms);
+        }
         for (size_t i = 0; i < e->callbacks.size(); ++i) VCall<void>(e->callbacks[i], 0);
         for (size_t i = 0; i < e->voices.size(); ++i) {
             if (e->voices[i]->is_source && e->voices[i]->started) ProcessVoice(*e->voices[i], kQuantumMs);
@@ -480,6 +526,16 @@ void* const kNullEngineVtbl[13] = {
 extern "C" void* BlackwallCreateNullXAudio2() {
     auto* e = new NullEngine;
     e->vtbl = kNullEngineVtbl;
+    // F61: the adaptive stretch is on by default; BLACKWALL_AUDIO_RATE_STRETCH=0
+    // turns it off for a run that must consume at the exact nominal rate.
+    const char* stretch_env = std::getenv("BLACKWALL_AUDIO_RATE_STRETCH");
+    e->stretch_enabled = true;
+    if (stretch_env) {
+        const std::string value = stretch_env;
+        e->stretch_enabled = !(value == "0" || value == "off" || value == "false" ||
+                               value == "OFF" || value == "FALSE");
+    }
+    if (e->stretch_enabled) e->stretcher.Reset(48000.0);
     e->stop = CreateEventA(nullptr, TRUE, FALSE, nullptr);
     e->thread = e->stop ? CreateThread(nullptr, 0, &EngineThread, e, 0, nullptr) : nullptr;
     if (!e->thread) {
