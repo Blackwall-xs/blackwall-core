@@ -97,8 +97,8 @@ add_library(blackwall_core STATIC
     src/gpu/amd_gpu_classifier.cpp
     src/gpu/adapter_selection.cpp
     src/gpu/d3d12_backend.cpp
-    src/gpu/diagnostic_hud.cpp
     src/gpu/d3d12_core_probe.cpp
+    src/gpu/d3d12_strings.cpp
     src/gpu/dred_forensics.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/d3d12x_pso_store.cpp
@@ -156,6 +156,8 @@ add_library(blackwall_core STATIC
     src/runtime/bringup_watchdog.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
+    src/gpu/diagnostic_hud.cpp
+    src/runtime/preflight_doctor.cpp
     src/runtime/diag_mcp.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
@@ -198,6 +200,7 @@ if(WIN32)
             version
             ole32
             uuid
+            winmm
             psapi
             advapi32
         )
@@ -750,6 +753,14 @@ blackwall_enable_warnings(test_adapter_selection)
 # No device and no host API behind any of it, so the same test runs wherever the library builds.
 blackwall_add_test(test_f55_copyqueue_async_alias_writewatch tests/test_f55_copyqueue_async_alias_writewatch.cpp)
 blackwall_enable_warnings(test_f55_copyqueue_async_alias_writewatch)
+
+# F80: the hierarchical two-level write watch (64-way address striping and the
+# 2 MiB super-chunk cold-skip counters), the placed 16 MiB shadow-buffer slabs
+# with the slack cap, the bounded spill-back promotion and the fence-delayed
+# off-lock release. The journal, the slabs, the promoter and the release queue
+# take no host call, so the whole test runs wherever the library builds.
+blackwall_add_test(test_f80_hierarchical_writewatch tests/test_f80_hierarchical_writewatch.cpp)
+blackwall_enable_warnings(test_f80_hierarchical_writewatch)
 # N6 readiness gate: the synthetic pipeline test drives the gate on its own
 # clock, so boot-to-ready is measured without a title and without sleeping.
 blackwall_add_test(test_readiness_gate tests/test_readiness_gate.cpp)
@@ -831,6 +842,9 @@ blackwall_add_test(test_d3d12_core_probe tests/test_d3d12_core_probe.cpp)
 target_include_directories(test_d3d12_core_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 blackwall_enable_warnings(test_d3d12_core_probe)
 blackwall_enable_warnings_for_source(src/gpu/d3d12_core_probe.cpp)
+blackwall_add_test(test_preflight_doctor tests/test_preflight_doctor.cpp)
+target_include_directories(test_preflight_doctor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+blackwall_enable_warnings(test_preflight_doctor)
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)
 blackwall_add_test(test_diagnostic_hud tests/test_diagnostic_hud.cpp)

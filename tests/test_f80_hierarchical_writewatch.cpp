@@ -1,0 +1,586 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// F80 - the hierarchical two-level write watch, the placed shadow-buffer
+// slabs, the async spill-back promotion and the fence-delayed off-lock
+// release.
+//
+// What is checked here:
+//  * the dirty journal keeps its marks in the shard the marked address names,
+//    and a take joins them across the shards exactly once (64-way sharded
+//    dirty tracking);
+//  * marks from several threads at once lose nothing, and two marks in the
+//    same shard join rather than duplicate;
+//  * the monotonic write counter of a 2 MiB super-chunk rises with every
+//    mark, never falls, and the cold-skip plan answers the super-chunks a
+//    refresh pass scans in O(1) per super-chunk - one untouched 64 MiB region
+//    of 32 super-chunks is 31 skipped and 1 scanned;
+//  * the shadow buffers route every call through the shard their guest
+//    address names, and a shadow's marked ranges come back byte-exact beside
+//    the host watch's own;
+//  * the kernel's read-only watch answers the same dirty pages it always
+//    did, with its pages striped over the 64 address shards;
+//  * a small GPU-owned shadow buffer is sub-allocated inside a 16 MiB slab,
+//    at the placement alignment, and the slack cap (`kept <= 2 * live +
+//    64 MiB`) turns a fragmented pool's next request to the standalone
+//    fallback and back;
+//  * a promotion pass moves the read-only spilled shadow buffers back oldest
+//    first, at most a frame's byte budget of them, and leaves the rest;
+//  * a retired resource is named by a poll only once the fence has run past
+//    its flights plus the fixed delay, in the order it was retired.
+#include "sx_check.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+#include "blackwall/gpu/coherence.h"
+#include "blackwall/kernel/xmem_dirty_watch.h"
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
+
+namespace {
+
+using namespace blackwall;
+
+constexpr uint64_t kMiB = 1024ull * 1024ull;
+constexpr uint64_t kKiB = 1024ull;
+
+// ---------------------------------------------------------------------------
+// The sharded dirty journal
+// ---------------------------------------------------------------------------
+
+void TestJournalSharding() {
+    // 128 MiB: two marks 64 MiB apart land in two different shards, so the
+    // take below joins across the shards and not only inside one.
+    gpu::ShardedWriteWatchJournal journal(128 * kMiB);
+    SX_REQUIRE(journal.super_chunk_count() == 64);
+
+    // Two marks 64 MiB apart never share a shard; two marks inside one do.
+    // The striping is modulo the shard count, so the shard of an offset is
+    // `(offset / 64 MiB) % 64`: within a 64 MiB region every mark lands in
+    // shard 0, which is the point of the second level.
+    SX_REQUIRE(gpu::WriteWatchShardOf(0) == 0);
+    SX_REQUIRE(gpu::WriteWatchShardOf(64 * kMiB) == 1);
+    SX_REQUIRE(gpu::WriteWatchShardOf(63 * kMiB) == 0);
+    SX_REQUIRE(gpu::WriteWatchShardOf(64ull * kMiB * 64) == 0);  // wraps past shard 63
+
+    // A mark lands in the one shard its offset names and no other.
+    SX_REQUIRE(journal.Mark(0, 4096).ok());
+    SX_REQUIRE(journal.ShardRangeCount(0) == 1);
+    for (uint32_t shard = 1; shard < gpu::kWatchShardCount; ++shard) {
+        SX_REQUIRE(journal.ShardRangeCount(shard) == 0);
+    }
+    SX_REQUIRE(journal.Mark(64 * kMiB, 8192).ok());
+    SX_REQUIRE(journal.ShardRangeCount(0) == 1);
+    SX_REQUIRE(journal.ShardRangeCount(1) == 1);
+
+    // The take joins across the shards, in order of offset, byte-exact.
+    std::vector<gpu::DirtyRange> ranges;
+    SX_REQUIRE(journal.Take(ranges).ok());
+    SX_REQUIRE(ranges.size() == 2);
+    SX_REQUIRE(ranges[0].offset == 0 && ranges[0].size == 4096);
+    SX_REQUIRE(ranges[1].offset == 64 * kMiB && ranges[1].size == 8192);
+    SX_REQUIRE(journal.GetStats().shards_with_ranges == 2);
+
+    // Taken once: the next take has nothing, and the shards are empty again.
+    SX_REQUIRE(journal.Take(ranges).ok());
+    SX_REQUIRE(ranges.empty());
+    SX_REQUIRE(journal.ShardRangeCount(0) == 0);
+
+    // A mark past the end is refused; one that runs past it is clipped.
+    SX_REQUIRE(!journal.Mark(128 * kMiB, 16).ok());
+    SX_REQUIRE(journal.Mark(128 * kMiB - 4096, 8192).ok());
+    SX_REQUIRE(journal.Take(ranges).ok());
+    SX_REQUIRE(ranges.size() == 1);
+    SX_REQUIRE(ranges[0].offset == 128 * kMiB - 4096 && ranges[0].size == 4096);
+
+    // A peek answers without draining.
+    SX_REQUIRE(journal.Mark(4096, 4096).ok());
+    SX_REQUIRE(journal.Peek(ranges).ok());
+    SX_REQUIRE(ranges.size() == 1);
+    SX_REQUIRE(journal.Take(ranges).ok());
+    SX_REQUIRE(ranges.size() == 1);
+    SX_REQUIRE(journal.Take(ranges).ok());
+    SX_REQUIRE(ranges.empty());
+}
+
+void TestJournalJoining() {
+    gpu::ShardedWriteWatchJournal journal(4 * kMiB);
+    // Touching marks join; a gap is kept.
+    SX_REQUIRE(journal.Mark(0, 4096).ok());
+    SX_REQUIRE(journal.Mark(4096, 4096).ok());
+    SX_REQUIRE(journal.Mark(8192 + 65536, 4096).ok());
+    // The same bytes marked twice stay one range.
+    SX_REQUIRE(journal.Mark(0, 8192).ok());
+    SX_REQUIRE(journal.ShardRangeCount(0) == 2);
+    std::vector<gpu::DirtyRange> ranges;
+    SX_REQUIRE(journal.Take(ranges).ok());
+    SX_REQUIRE(ranges.size() == 2);
+    SX_REQUIRE(ranges[0].offset == 0 && ranges[0].size == 8192);
+    SX_REQUIRE(ranges[1].offset == 8192 + 65536 && ranges[1].size == 4096);
+}
+
+void TestJournalMonotonicCounters() {
+    gpu::ShardedWriteWatchJournal journal(8 * kMiB);
+    SX_REQUIRE(journal.super_chunk_count() == 4);
+    // One 64 KiB page at offset 1 MiB, which lies in the first 2 MiB
+    // super-chunk: the counter of chunk 0 is one, the others zero.
+    SX_REQUIRE(journal.Mark(kMiB, 4096).ok());
+    SX_REQUIRE(journal.SuperChunkWrites(0) == 1);
+    SX_REQUIRE(journal.SuperChunkWrites(1) == 0);
+    SX_REQUIRE(journal.SuperChunkWrites(2) == 0);
+    SX_REQUIRE(journal.SuperChunkWrites(3) == 0);
+    // A mark that spans the 2 MiB boundary bumps both chunks, by the pages
+    // it touches in each.
+    SX_REQUIRE(journal.Mark(2 * kMiB - 32 * kKiB, 2 * 32 * kKiB).ok());
+    SX_REQUIRE(journal.SuperChunkWrites(0) == 1 + 1);   // one page in chunk 0
+    SX_REQUIRE(journal.SuperChunkWrites(1) == 1);       // one page in chunk 1
+    // A write to an already-dirty page still counts: the counters are
+    // monotonic and never reset.
+    SX_REQUIRE(journal.Mark(kMiB, 4096).ok());
+    SX_REQUIRE(journal.SuperChunkWrites(0) == 3);
+    // A mark covering a whole super-chunk counts its 32 pages.
+    SX_REQUIRE(journal.Mark(6 * kMiB, 2 * kMiB).ok());
+    SX_REQUIRE(journal.SuperChunkWrites(3) == 32);
+    SX_REQUIRE(journal.GetStats().pages_counted == 1 + 2 + 1 + 32);
+}
+
+void TestJournalColdSkip() {
+    gpu::ShardedWriteWatchJournal journal(64 * kMiB);
+    std::vector<gpu::DirtyRange> ranges;
+    // Nothing written since construction: the whole region is cold.
+    gpu::ShardedWriteWatchJournal::ColdSkip plan = journal.PlanColdSkip();
+    SX_REQUIRE(plan.total == 32);
+    SX_REQUIRE(plan.scan.empty());
+    SX_REQUIRE(plan.skipped == 32);
+
+    // One page written: exactly one super-chunk is scanned, 31 skipped. The
+    // skip cost one atomic load per super-chunk whatever the region holds.
+    SX_REQUIRE(journal.Mark(5 * 2 * kMiB + 4096, 4096).ok());
+    plan = journal.PlanColdSkip();
+    SX_REQUIRE(plan.scan.size() == 1);
+    SX_REQUIRE(plan.scan.front() == 5);
+    SX_REQUIRE(plan.skipped == 31);
+
+    // The take is what moves the baseline: after it, the same super-chunk is
+    // cold against the snapshot the take just made.
+    SX_REQUIRE(journal.Take(ranges).ok());
+    plan = journal.PlanColdSkip();
+    SX_REQUIRE(plan.scan.empty());
+    SX_REQUIRE(plan.skipped == 32);
+
+    // A second write to the same super-chunk moves its counter again; the
+    // untouched ones stay cold.
+    SX_REQUIRE(journal.Mark(5 * 2 * kMiB + 65536, 4096).ok());
+    plan = journal.PlanColdSkip();
+    SX_REQUIRE(plan.scan.size() == 1);
+    SX_REQUIRE(plan.scan.front() == 5);
+    SX_REQUIRE(plan.skipped == 31);
+    SX_REQUIRE(journal.GetStats().cold_scanned == 2);  // plans saw 0 + 1 + 0 + 1 scanned
+    SX_REQUIRE(journal.GetStats().cold_skipped == 32 + 31 + 32 + 31);
+}
+
+void TestJournalConcurrentMarks() {
+    gpu::ShardedWriteWatchJournal journal(256 * kMiB);
+    // Four threads mark disjoint ranges in four different shards at once.
+    // The striping puts the k-th thread's range alone in its shard, so the
+    // threads never share a lock - which is what the striping is for - and
+    // the take must answer every byte exactly once.
+    constexpr uint32_t kThreads = 4;
+    constexpr uint64_t kStride = 64 * kMiB;  // one shard apart
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&journal, t]() {
+            for (uint32_t i = 0; i < 64; ++i) {
+                const uint64_t offset = t * kStride + i * 4096;
+                SX_REQUIRE(journal.Mark(offset, 4096).ok());
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    std::vector<gpu::DirtyRange> ranges;
+    SX_REQUIRE(journal.Take(ranges).ok());
+    uint64_t bytes = 0;
+    for (const gpu::DirtyRange& range : ranges) {
+        bytes += range.size;
+    }
+    SX_REQUIRE(bytes == kThreads * 64 * 4096);
+    SX_REQUIRE(journal.GetStats().shards_with_ranges == kThreads);
+}
+
+// ---------------------------------------------------------------------------
+// The shadow buffers under the sharded journal
+// ---------------------------------------------------------------------------
+
+void TestShadowBuffersSharded() {
+#if defined(_WIN32)
+    if (!gpu::WriteWatch::Supported()) {
+        return;
+    }
+    gpu::ShadowBuffers shadows;
+    // Two shadows 64 MiB apart live in different shards and never meet a
+    // lock; each take answers only its own shadow's ranges.
+    const uint64_t va_a = 0x0000400000000000ull;
+    const uint64_t va_b = va_a + 64 * kMiB;
+    SX_REQUIRE(gpu::WriteWatchShardOf(va_a) != gpu::WriteWatchShardOf(va_b));
+    uint32_t handle_a = 0;
+    uint32_t handle_b = 0;
+    SX_REQUIRE(shadows.Acquire(va_a, 128 * kKiB, &handle_a).ok());
+    SX_REQUIRE(shadows.Acquire(va_b, 128 * kKiB, &handle_b).ok());
+    SX_REQUIRE(handle_a != handle_b);
+    SX_REQUIRE(shadows.Count() == 2);
+
+    // A mark on one shadow is that shadow's range, byte-exact.
+    SX_REQUIRE(shadows.MarkDirty(va_a, 70000, 100).ok());
+    SX_REQUIRE(shadows.MarkDirty(va_b, 4096, 8).ok());
+    std::vector<gpu::DirtyRange> ranges;
+    SX_REQUIRE(shadows.TakeDirtyRanges(va_a, ranges).ok());
+    SX_REQUIRE(ranges.size() == 1);
+    SX_REQUIRE(ranges.front().offset == 70000 && ranges.front().size == 100);
+    SX_REQUIRE(shadows.TakeDirtyRanges(va_b, ranges).ok());
+    SX_REQUIRE(ranges.size() == 1);
+    SX_REQUIRE(ranges.front().offset == 4096 && ranges.front().size == 8);
+    // Reported once.
+    SX_REQUIRE(shadows.TakeDirtyRanges(va_a, ranges).ok());
+    SX_REQUIRE(ranges.empty());
+
+    // A mark that names no byte of the shadow is not an error and not a
+    // range, exactly as before this stage.
+    SX_REQUIRE(shadows.MarkDirty(va_a, 128 * kKiB, 16).ok());
+    SX_REQUIRE(shadows.MarkDirty(va_a, 0, 0).ok());
+    SX_REQUIRE(shadows.TakeDirtyRanges(va_a, ranges).ok());
+    SX_REQUIRE(ranges.empty());
+
+    // A read back past the shadow is refused; one inside it answers.
+    std::vector<uint8_t> out(16, 0);
+    SX_REQUIRE(!shadows.ReadBack(va_a, 128 * kKiB - 8, 16, out.data()).ok());
+    SX_REQUIRE(shadows.ReadBack(va_a, 0, 16, out.data()).ok());
+
+    // An unknown address is refused, and Forget drops exactly its own shadow.
+    SX_REQUIRE(!shadows.TakeDirtyRanges(0x1234, ranges).ok());
+    shadows.Forget(va_a);
+    SX_REQUIRE(shadows.Count() == 1);
+    SX_REQUIRE(!shadows.TakeDirtyRanges(va_a, ranges).ok());
+    SX_REQUIRE(shadows.TakeDirtyRanges(va_b, ranges).ok());
+    shadows.Clear();
+    SX_REQUIRE(shadows.Count() == 0);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// The kernel's read-only watch, striped over the same 64 shards
+// ---------------------------------------------------------------------------
+
+void TestKernelWatchSharding() {
+#if defined(_WIN32)
+    if (!XMemDirtyPageWatch::Supported()) {
+        return;
+    }
+    // One region spans three shards: pages at 0, 64 MiB and 128 MiB. The
+    // watch stripes them, the writes fault into three different shard locks,
+    // and the take still answers every page once, in ascending order.
+    void* region = VirtualAlloc(nullptr, 128 * kMiB + 4096,
+                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    SX_REQUIRE(region != nullptr);
+    auto* bytes = static_cast<uint8_t*>(region);
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    SX_REQUIRE(watch.Watch(bytes, 4096, 0xF800, 0).ok());
+    SX_REQUIRE(watch.Watch(bytes + 64 * kMiB, 4096, 0xF800, 1).ok());
+    SX_REQUIRE(watch.Watch(bytes + 128 * kMiB, 4096, 0xF800, 2).ok());
+    SX_REQUIRE(watch.WatchedShardCount() == 3);
+    SX_REQUIRE(watch.WatchedPageCountFor(0xF800) == 3);
+
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(0xF800, dirty).ok());
+    SX_REQUIRE(dirty.empty());
+
+    bytes[0] ^= 0xFF;
+    bytes[64 * kMiB + 5] ^= 0xFF;
+    bytes[128 * kMiB + 9] ^= 0xFF;
+    SX_REQUIRE(watch.TakeDirty(0xF800, dirty).ok());
+    SX_REQUIRE(dirty.size() == 3);
+    SX_REQUIRE(dirty[0] == 0 && dirty[1] == 1 && dirty[2] == 2);
+    // Reported once, then re-armed.
+    SX_REQUIRE(watch.TakeDirty(0xF800, dirty).ok());
+    SX_REQUIRE(dirty.empty());
+
+    watch.Forget(0xF800);
+    SX_REQUIRE(watch.WatchedPageCountFor(0xF800) == 0);
+    SX_REQUIRE(watch.WatchedShardCount() == 0);
+    VirtualFree(region, 0, MEM_RELEASE);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// The placed shadow-buffer slabs
+// ---------------------------------------------------------------------------
+
+void TestShadowSlabSubAllocation() {
+    gpu::ShadowSlabPool pool;
+    SX_REQUIRE(pool.slab_bytes() == gpu::kShadowSlabBytes);
+
+    // Sixteen 1 MiB blocks fill the first 16 MiB slab, each at a 64 KiB
+    // placement alignment.
+    std::vector<gpu::ShadowSlabPlacement> placed;
+    for (uint32_t i = 0; i < 16; ++i) {
+        gpu::ShadowSlabPlacement placement;
+        const gpu::ShadowSlabOutcome outcome = pool.Allocate(kMiB, placement);
+        SX_REQUIRE(outcome == gpu::ShadowSlabOutcome::Placed);
+        SX_REQUIRE(placement.slab == 0);
+        SX_REQUIRE(placement.offset == i * kMiB);
+        SX_REQUIRE(placement.bytes == kMiB);
+        placed.push_back(placement);
+    }
+    gpu::ShadowSlabStats stats = pool.GetStats();
+    SX_REQUIRE(stats.slabs == 1);
+    SX_REQUIRE(stats.kept_bytes == 16 * kMiB);
+    SX_REQUIRE(stats.live_bytes == 16 * kMiB);
+    SX_REQUIRE(stats.allocations == 16);
+
+    // The seventeenth opens a second slab: the cap is `2 * live + 64 MiB`,
+    // and 32 MiB of kept is far under it.
+    gpu::ShadowSlabPlacement seventeenth;
+    SX_REQUIRE(pool.Allocate(kMiB, seventeenth) == gpu::ShadowSlabOutcome::Placed);
+    SX_REQUIRE(seventeenth.slab == 1);
+    stats = pool.GetStats();
+    SX_REQUIRE(stats.slabs == 2);
+    SX_REQUIRE(stats.kept_bytes == 32 * kMiB);
+
+    // A release hands its bytes back and a same-size request reuses them.
+    SX_REQUIRE(pool.Release(placed[3]));
+    SX_REQUIRE(!pool.Release(placed[3]));  // a double release is refused
+    gpu::ShadowSlabPlacement reused;
+    SX_REQUIRE(pool.Allocate(kMiB, reused) == gpu::ShadowSlabOutcome::Placed);
+    SX_REQUIRE(reused.slab == 0);
+    SX_REQUIRE(reused.offset == 3 * kMiB);
+    SX_REQUIRE(pool.GetStats().reuses + pool.GetStats().allocations >= 18);
+
+    // Refusals: no bytes, or more than one block holds.
+    gpu::ShadowSlabPlacement refused;
+    SX_REQUIRE(pool.Allocate(0, refused) == gpu::ShadowSlabOutcome::Refused);
+    SX_REQUIRE(pool.Allocate(kMiB + 1, refused) == gpu::ShadowSlabOutcome::Refused);
+
+    // Trim gives back the whole-empty slabs; the ones with a live placement
+    // stay.
+    SX_REQUIRE(pool.Release(reused));
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (i == 3) {
+            continue;  // given back above, handed out again as `reused`
+        }
+        SX_REQUIRE(pool.Release(placed[i]));
+    }
+    SX_REQUIRE(pool.Release(seventeenth));
+    SX_REQUIRE(pool.GetStats().live_bytes == 0);
+    const uint64_t trimmed = pool.Trim();
+    SX_REQUIRE(trimmed == 32 * kMiB);
+    stats = pool.GetStats();
+    SX_REQUIRE(stats.slabs == 0);
+    SX_REQUIRE(stats.kept_bytes == 0);
+    SX_REQUIRE(stats.trimmed_slabs == 2);
+    // A slot a trim released is never reused: the next allocation opens a
+    // fresh one.
+    gpu::ShadowSlabPlacement after_trim;
+    SX_REQUIRE(pool.Allocate(kMiB, after_trim) == gpu::ShadowSlabOutcome::Placed);
+    SX_REQUIRE(after_trim.slab == 2);
+    SX_REQUIRE(pool.SlabSlots() == 3);
+}
+
+void TestShadowSlabSlackCapFallback() {
+    // A small pool makes the fragmentation arithmetic readable: a 1 MiB slab,
+    // blocks up to 512 KiB, 64 KiB placement, and a slack floor of 1 MiB so
+    // the cap can be crossed by a pool of two slabs. The rule under test is
+    // the issue's own: `kept <= 2 * live + floor`.
+    gpu::ShadowSlabPool pool(1 * kMiB, 512 * kKiB, 64 * kKiB, 1 * kMiB);
+
+    // Fill the slab: 64 KiB, 448 KiB, 64 KiB, 448 KiB - 1 MiB live, one slab
+    // kept.
+    gpu::ShadowSlabPlacement a, b, c, d;
+    SX_REQUIRE(pool.Allocate(64 * kKiB, a) == gpu::ShadowSlabOutcome::Placed);
+    SX_REQUIRE(pool.Allocate(448 * kKiB, b) == gpu::ShadowSlabOutcome::Placed);
+    SX_REQUIRE(pool.Allocate(64 * kKiB, c) == gpu::ShadowSlabOutcome::Placed);
+    SX_REQUIRE(pool.Allocate(448 * kKiB, d) == gpu::ShadowSlabOutcome::Placed);
+    SX_REQUIRE(a.offset == 0);
+    SX_REQUIRE(b.offset == 64 * kKiB);
+    SX_REQUIRE(c.offset == 512 * kKiB);
+    SX_REQUIRE(d.offset == 576 * kKiB);
+    gpu::ShadowSlabStats stats = pool.GetStats();
+    SX_REQUIRE(stats.kept_bytes == 1 * kMiB);
+    SX_REQUIRE(stats.live_bytes == 1 * kMiB);
+
+    // Free the two 448 KiB blocks: two holes of 448 KiB each, 128 KiB live.
+    // No hole holds a 512 KiB block - that is the fragmentation - and the
+    // cap is `2 * 128 KiB + 1 MiB`, so a second 1 MiB slab would pass it:
+    // the request falls back to standalone and the accounting does not move.
+    SX_REQUIRE(pool.Release(b));
+    SX_REQUIRE(pool.Release(d));
+    stats = pool.GetStats();
+    SX_REQUIRE(stats.live_bytes == 128 * kKiB);
+    gpu::ShadowSlabPlacement standalone;
+    SX_REQUIRE(pool.Allocate(512 * kKiB, standalone) == gpu::ShadowSlabOutcome::Standalone);
+    SX_REQUIRE(standalone.outcome == gpu::ShadowSlabOutcome::Standalone);
+    SX_REQUIRE(standalone.slab == 0 && standalone.offset == 0 && standalone.bytes == 0);
+    stats = pool.GetStats();
+    SX_REQUIRE(stats.standalone == 1);
+    SX_REQUIRE(stats.kept_bytes == 1 * kMiB);
+    SX_REQUIRE(stats.slabs == 1);
+
+    // A smaller request still takes a hole: the fallback is about this
+    // request, not about the pool being closed.
+    gpu::ShadowSlabPlacement small;
+    SX_REQUIRE(pool.Allocate(448 * kKiB, small) == gpu::ShadowSlabOutcome::Placed);
+    SX_REQUIRE(small.slab == 0);
+
+    // Free everything: the holes coalesce, the cap widens as `live` falls,
+    // and a 512 KiB request is placed again.
+    SX_REQUIRE(pool.Release(small));
+    SX_REQUIRE(pool.Release(a));
+    SX_REQUIRE(pool.Release(c));
+    gpu::ShadowSlabPlacement again;
+    SX_REQUIRE(pool.Allocate(512 * kKiB, again) == gpu::ShadowSlabOutcome::Placed);
+    SX_REQUIRE(again.slab == 0);
+    SX_REQUIRE(again.offset == 0);
+
+    // Trim drops the pool's own slack once nothing lives in it.
+    SX_REQUIRE(pool.Release(again));
+    SX_REQUIRE(pool.Trim() == 1 * kMiB);
+    SX_REQUIRE(pool.GetStats().kept_bytes == 0);
+}
+
+// ---------------------------------------------------------------------------
+// The async spill-back promotion
+// ---------------------------------------------------------------------------
+
+void TestSpillBackPromotion() {
+    gpu::SpillBackPromoter promoter;
+    // Three read-only spilled shadows, spilled in this order, and one a
+    // shader may write through.
+    promoter.NoteSpilled(1, 32 * kMiB, true);
+    promoter.NoteSpilled(2, 40 * kMiB, true);
+    promoter.NoteSpilled(3, 8 * kMiB, true);
+    promoter.NoteSpilled(4, 4 * kMiB, false);
+
+    // One frame's pass at the 64 MiB budget: the oldest read-only candidate
+    // goes, the next does not fit, and the pass defers it and everything
+    // behind it rather than reordering. The dirty candidate is never a
+    // candidate at all.
+    gpu::SpillBackPlan plan = promoter.Plan();
+    SX_REQUIRE(plan.ids.size() == 1);
+    SX_REQUIRE(plan.ids.front() == 1);
+    SX_REQUIRE(plan.bytes == 32 * kMiB);
+    SX_REQUIRE(plan.deferred == 2);
+    gpu::SpillBackPromoter::Stats stats = promoter.GetStats();
+    SX_REQUIRE(stats.promoted == 1);
+    SX_REQUIRE(stats.promoted_bytes == 32 * kMiB);
+    SX_REQUIRE(stats.deferred == 2);
+    SX_REQUIRE(stats.dirty_skipped == 1);
+    SX_REQUIRE(stats.passes == 1);
+
+    // The promotion completed: the candidate is resident, and the next pass
+    // packs the budget: 2 (40 MiB) and 3 (8 MiB) both read-only, 48 MiB of
+    // the 64 MiB frame budget, nothing deferred.
+    promoter.NoteResident(1);
+    plan = promoter.Plan();
+    SX_REQUIRE(plan.ids.size() == 2);
+    SX_REQUIRE(plan.ids.front() == 2);
+    SX_REQUIRE(plan.bytes == 48 * kMiB);
+    SX_REQUIRE(plan.deferred == 0);
+
+    // A smaller budget defers everything read-only.
+    promoter.NoteResident(2);
+    plan = promoter.Plan(4 * kMiB);
+    SX_REQUIRE(plan.ids.empty());
+    SX_REQUIRE(plan.bytes == 0);
+    SX_REQUIRE(plan.deferred == 1);
+
+    // A candidate the budget can never hold is deferred on its own, and the
+    // pass keeps looking at nothing behind it.
+    promoter.NoteSpilled(5, 128 * kMiB, true);
+    promoter.NoteSpilled(6, 1 * kMiB, true);
+    plan = promoter.Plan(64 * kMiB);
+    SX_REQUIRE(plan.ids.size() == 1);
+    SX_REQUIRE(plan.ids.front() == 3);
+    SX_REQUIRE(plan.deferred == 2);  // 5 and 6: behind the one that stopped the pass
+
+    // The default budget is the issue's 64 MiB per frame. The volatile read
+    // keeps the check a runtime one: a constant against a constant is not a
+    // test.
+    volatile uint64_t frame_budget = gpu::kSpillBackFrameBudgetBytes;
+    SX_REQUIRE(frame_budget == 64 * kMiB);
+}
+
+// ---------------------------------------------------------------------------
+// The fence-delayed off-lock release
+// ---------------------------------------------------------------------------
+
+void TestDeferredRelease() {
+    gpu::DeferredReleaseQueue queue;
+    // Retire at fence 100 with 4 flights in flight: the delay is the flights
+    // plus the fixed 64, so the resource is ready at 168.
+    queue.Retire(1, 100, 4);
+    SX_REQUIRE(queue.PendingCount() == 1);
+    SX_REQUIRE(queue.Poll(167).empty());
+    std::vector<uint64_t> ready = queue.Poll(168);
+    SX_REQUIRE(ready.size() == 1);
+    SX_REQUIRE(ready.front() == 1);
+    SX_REQUIRE(queue.PendingCount() == 0);
+    // Named once.
+    SX_REQUIRE(queue.Poll(1000).empty());
+
+    // Zero flights still delays by the fixed margin.
+    queue.Retire(2, 10, 0);
+    SX_REQUIRE(queue.Poll(10 + gpu::kDeferredReleaseFenceDelay - 1).empty());
+    ready = queue.Poll(10 + gpu::kDeferredReleaseFenceDelay);
+    SX_REQUIRE(ready.size() == 1 && ready.front() == 2);
+
+    // The poll answers in the order the resources were retired, whatever
+    // their fences are.
+    queue.Retire(5, 0, 0);
+    queue.Retire(6, 0, 0);
+    queue.Retire(7, 0, 0);
+    ready = queue.Poll(gpu::kDeferredReleaseFenceDelay);
+    SX_REQUIRE(ready.size() == 3);
+    SX_REQUIRE(ready[0] == 5 && ready[1] == 6 && ready[2] == 7);
+
+    // A second retirement of a pending id keeps the later of the two fences.
+    queue.Retire(8, 1000, 0);
+    queue.Retire(8, 2000, 0);
+    SX_REQUIRE(queue.Poll(1000 + gpu::kDeferredReleaseFenceDelay).empty());
+    ready = queue.Poll(2000 + gpu::kDeferredReleaseFenceDelay);
+    SX_REQUIRE(ready.size() == 1 && ready.front() == 8);
+
+    // The margin is the issue's own.
+    volatile uint64_t fence_delay = gpu::kDeferredReleaseFenceDelay;
+    SX_REQUIRE(fence_delay == 64);
+    gpu::DeferredReleaseStats stats = queue.GetStats();
+    // Six resources were taken; the second retirement of id 8 kept the later
+    // fence and took nothing new, and each poll named its id once.
+    SX_REQUIRE(stats.retired == 6);
+    SX_REQUIRE(stats.released == 6);
+}
+
+}  // namespace
+
+int main() {
+    TestJournalSharding();
+    TestJournalJoining();
+    TestJournalMonotonicCounters();
+    TestJournalColdSkip();
+    TestJournalConcurrentMarks();
+    TestShadowBuffersSharded();
+    TestKernelWatchSharding();
+    TestShadowSlabSubAllocation();
+    TestShadowSlabSlackCapFallback();
+    TestSpillBackPromotion();
+    TestDeferredRelease();
+    std::printf("f80 hierarchical write-watch: all checks passed\n");
+    return 0;
+}
