@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "blackwall/gpu/fence_wait.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "xbox_bvh_builder_gpu.h"
 #include "xbox_bvh_builder_rt_cache.h"
@@ -387,11 +388,11 @@ struct GeometryUpload {
     }
 };
 
-// How long a submission on the builder's own queue is waited for before the
-// build is called a failure. Nothing a title supplies goes through this queue any
+// A submission on the builder's own queue is waited on with the sliced,
+// bounded fence wait (F81), which names a TDR or a hang instead of silently
+// proceeding past one. Nothing a title supplies goes through this queue any
 // more (see ExecuteOnCallerCommandList); it is what the readback and copy
 // operations the builder itself performs are waited on with.
-constexpr DWORD kSubmitWaitMillis = 5000;
 
 // A buffer of the host's, declared here so the context can configure its
 // scratch pool ahead of the definition below.
@@ -505,8 +506,16 @@ public:
             return false;
         }
         if (fence_->GetCompletedValue() < value) {
-            fence_->SetEventOnCompletion(value, fence_event_);
-            WaitForSingleObject(fence_event_, kSubmitWaitMillis);
+            // F81: sliced and bounded, with the device's removal reason
+            // polled every slice. A timeout or a removal fails the build
+            // here instead of handing the title an acceleration structure
+            // the GPU never finished. The wait owns the completion event's
+            // arming, and arms it exactly once.
+            const blackwall::gpu::FenceWaitReport report =
+                blackwall::gpu::WaitGpuFenceSliced(device_, fence_, value, fence_event_);
+            if (report.outcome != blackwall::gpu::FenceWaitOutcome::Signalled) {
+                return false;
+            }
         }
         allocator_->Reset();
         list_->Reset(allocator_, nullptr);

@@ -14,6 +14,7 @@
 #include "blackwall/runtime/bringup_watchdog.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/device_lost_trap.h"
+#include "blackwall/runtime/driver_cache_trim.h"
 #include "blackwall/runtime/virtual_drive.h"
 
 #if defined(_WIN32)
@@ -270,6 +271,19 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         if (blackwall::runtime::InstallDeviceLostTrap(&OnDeviceLostDebugMessage,
                                                       nullptr)) {
             std::cout << "[Blackwall][device-lost] trap installed" << std::endl;
+        }
+    }
+    // F81: the idle driver-cache working-set trimmer, opt-in by environment
+    // and passive unless the run asks for it, so a run without the env var
+    // behaves exactly as before.
+    struct DriverCacheTrimGuard {
+        ~DriverCacheTrimGuard() { blackwall::runtime::StopDriverCacheTrimmer(); }
+    } driver_cache_trim_guard;
+    (void)driver_cache_trim_guard;
+    if (blackwall::runtime::DriverCacheTrimEnabled()) {
+        if (blackwall::runtime::StartDriverCacheTrimmer()) {
+            std::cout << "[Blackwall][cache-trim] worker armed period_ms="
+                      << blackwall::runtime::kDriverCacheTrimPeriodMs << std::endl;
         }
     }
 
