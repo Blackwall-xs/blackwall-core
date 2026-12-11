@@ -392,12 +392,25 @@ void CheckOsMemory(OsMemoryCheckResult& result) {
     if (GlobalMemoryStatusEx(&mem_status)) {
         result.total_physical_ram_bytes = mem_status.ullTotalPhys;
         result.available_ram_bytes = mem_status.ullAvailPhys;
-        result.pagefile_size_bytes = mem_status.ullTotalPageFile;
-        result.commit_limit_bytes = mem_status.ullTotalVirtual;  // commit limit
-        // Commit headroom = commit limit - committed
-        result.commit_headroom_bytes = (mem_status.ullTotalVirtual > mem_status.ullAvailVirtual)
-                                           ? (mem_status.ullTotalVirtual - mem_status.ullAvailVirtual)
-                                           : 0;
+        // GlobalMemoryStatusEx's ullTotalPageFile is the commit limit (physical
+        // memory plus pagefile capacity), not the pagefile size; the pagefile's
+        // own capacity is the difference.
+        result.pagefile_size_bytes = (mem_status.ullTotalPageFile > mem_status.ullTotalPhys)
+                                         ? (mem_status.ullTotalPageFile - mem_status.ullTotalPhys)
+                                         : 0;
+    }
+
+    // The commit figures are system ones: GetPerformanceInfo reports the commit
+    // charge and limit directly. GlobalMemoryStatusEx's ullTotalVirtual is this
+    // process's virtual address space (128 TiB of user VA on x64), which is not
+    // a commit figure, so it must not be reported as one.
+    PERFORMANCE_INFORMATION perf_info{};
+    perf_info.cb = sizeof(perf_info);
+    if (GetPerformanceInfo(&perf_info, sizeof(perf_info))) {
+        result.commit_limit_bytes = perf_info.CommitLimit * perf_info.PageSize;
+        const uint64_t committed_bytes = perf_info.CommitTotal * perf_info.PageSize;
+        result.commit_headroom_bytes =
+            (result.commit_limit_bytes > committed_bytes) ? (result.commit_limit_bytes - committed_bytes) : 0;
     }
 
     // Check commit headroom < 4 GiB warning

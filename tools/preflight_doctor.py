@@ -410,7 +410,7 @@ class PreflightDoctor:
         
         try:
             kernel32 = ctypes.windll.kernel32
-            kernelbase = ctypes.windll.LoadLibraryW("kernelbase.dll")
+            kernelbase = ctypes.WinDLL("kernelbase.dll")
             
             # Check VirtualAlloc2 and MEM_RESERVE_PLACEHOLDER
             virtual_alloc2 = None
@@ -425,6 +425,14 @@ class PreflightDoctor:
             result["virtual_alloc2_available"] = virtual_alloc2 is not None
             
             if virtual_alloc2:
+                # A void* return read as a signed 32-bit int truncates, and a
+                # pseudo-handle passed as a plain int is not the handle the API
+                # expects, so both are typed before the call.
+                virtual_alloc2.restype = ctypes.c_void_p
+                virtual_alloc2.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                           ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
+                kernel32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+                kernel32.GetCurrentProcess.restype = ctypes.c_void_p
                 # Test MEM_RESERVE_PLACEHOLDER
                 test_addr = virtual_alloc2(
                     kernel32.GetCurrentProcess(),
@@ -466,9 +474,47 @@ class PreflightDoctor:
             if kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_status)):
                 result["total_physical_ram_bytes"] = mem_status.ullTotalPhys
                 result["available_ram_bytes"] = mem_status.ullAvailPhys
-                result["pagefile_size_bytes"] = mem_status.ullTotalPageFile
-                result["commit_limit_bytes"] = mem_status.ullTotalVirtual
-                result["commit_headroom_bytes"] = max(0, mem_status.ullTotalVirtual - mem_status.ullAvailVirtual)
+                # GlobalMemoryStatusEx's ullTotalPageFile is the commit limit
+                # (physical memory plus pagefile capacity), not the pagefile
+                # size; the pagefile's own capacity is the difference.
+                result["pagefile_size_bytes"] = (
+                    mem_status.ullTotalPageFile - mem_status.ullTotalPhys
+                    if mem_status.ullTotalPageFile > mem_status.ullTotalPhys else 0
+                )
+
+            # The commit figures are system ones: GetPerformanceInfo reports the
+            # commit charge and limit directly. GlobalMemoryStatusEx's
+            # ullTotalVirtual is this process's virtual address space (128 TiB of
+            # user VA on x64), which is not a commit figure, so it must not be
+            # reported as one.
+            class PERFORMANCE_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("CommitTotal", ctypes.c_size_t),
+                    ("CommitLimit", ctypes.c_size_t),
+                    ("CommitPeak", ctypes.c_size_t),
+                    ("PhysicalTotal", ctypes.c_size_t),
+                    ("PhysicalAvailable", ctypes.c_size_t),
+                    ("SystemCache", ctypes.c_size_t),
+                    ("KernelTotal", ctypes.c_size_t),
+                    ("KernelPaged", ctypes.c_size_t),
+                    ("KernelNonpaged", ctypes.c_size_t),
+                    ("PageSize", ctypes.c_size_t),
+                    ("HandleCount", ctypes.c_ulong),
+                    ("ProcessCount", ctypes.c_ulong),
+                    ("ThreadCount", ctypes.c_ulong),
+                ]
+
+            psapi = ctypes.windll.psapi
+            perf_info = PERFORMANCE_INFORMATION()
+            perf_info.cb = ctypes.sizeof(PERFORMANCE_INFORMATION)
+            if psapi.GetPerformanceInfo(ctypes.byref(perf_info), perf_info.cb):
+                result["commit_limit_bytes"] = perf_info.CommitLimit * perf_info.PageSize
+                committed_bytes = perf_info.CommitTotal * perf_info.PageSize
+                result["commit_headroom_bytes"] = (
+                    result["commit_limit_bytes"] - committed_bytes
+                    if result["commit_limit_bytes"] > committed_bytes else 0
+                )
             
             # Check commit headroom < 4 GiB
             MIN_COMMIT_HEADROOM = 4 * 1024 * 1024 * 1024
