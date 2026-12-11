@@ -556,6 +556,26 @@ Status XMemPhysicalPageStore::CopyPageToStore(XMemPfn pfn, const void* src, size
     return CopyToFromStore(true, pfn, const_cast<void*>(src), bytes);
 }
 
+Status XMemPhysicalPageStore::RemapPageAtIdentity(XMemPfn pfn, void* address) {
+#if defined(_WIN32)
+    if (!address) {
+        return Status::Error(StatusCode::InvalidArgument, "A remap needs an address");
+    }
+    // The watch holds the page read-only and re-arms it on the next ask, so it
+    // is let go before the view it belongs to is replaced. The unmap is
+    // best-effort: an address that holds no view is a plain placeholder, and
+    // the call refuses with nothing to preserve; a live view that cannot be
+    // dropped fails the remap below, which is the answer the caller needs.
+    ForgetDirtyWatch(address, static_cast<size_t>(kXMemPageBytes));
+    MappingApi().unmap_view2(GetCurrentProcess(), address, MEM_PRESERVE_PLACEHOLDER);
+    return MapPageAtIdentity(pfn, address);
+#else
+    (void)pfn;
+    (void)address;
+    return Status::Error(StatusCode::NotImplemented, "Exact identity mapping needs Windows");
+#endif
+}
+
 size_t XMemPhysicalPageStore::UsedPageCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return used_pages_;
@@ -792,6 +812,31 @@ bool XMemVirtualAllocator::ExactHostVaSupported() noexcept {
 
 const char* XMemVirtualAllocator::MappingModeName() noexcept {
     return ExactHostVaSupported() ? "exact-host-va" : "identity-copy-fallback";
+}
+
+Status XMemVirtualAllocator::DescribeSpan(uintptr_t base, size_t bytes,
+                                          std::vector<XMemSpanPage>& out) const {
+    out.clear();
+    if (base % kXMemPageBytes != 0 || bytes == 0 || bytes % kXMemPageBytes != 0) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A span is a non-zero run of 64 KiB pages at a 64 KiB address");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uintptr_t end = base + bytes;
+    for (uintptr_t va = base; va < end; va += kXMemPageBytes) {
+        auto it = pages_.find(va);
+        if (it == pages_.end() || !it->second.exact_view ||
+            it->second.pfn == kXMemInvalidPfn) {
+            out.clear();
+            return Status::Error(StatusCode::NotFound,
+                                 "A page of the span is not an exact view of a valid frame");
+        }
+        XMemSpanPage page;
+        page.va = va;
+        page.pfn = it->second.pfn;
+        out.push_back(page);
+    }
+    return Status::Ok();
 }
 
 uintptr_t XMemVirtualAllocator::ChooseFreeVa(size_t size, uint64_t alignment) const {
@@ -1934,6 +1979,10 @@ Status XMemRuntime::Initialize(const XMemAdapterMemoryInfo& adapter) {
     policy_.Configure(adapter_, XMemRungPolicyOptions{});
     initialized_ = true;
     return Status::Ok();
+}
+
+Status XMemRuntime::RemapIdentityPage(XMemPfn pfn, void* address) {
+    return store_.RemapPageAtIdentity(pfn, address);
 }
 
 Status XMemRuntime::RunSelfTest(std::string& out_summary) {

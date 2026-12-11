@@ -285,3 +285,48 @@ closed quad and unmeasured for any other order; a timestamp write is refused
 rather than emulated; and a bottom-of-pipe write lands at the end of the
 submission that carried it, which is where the console's own bottom-of-pipe
 command runs but not where a mid-list write would.
+
+## F71: cross-dimension SRVs, console formats, the derived state and the upload debounce
+
+Four rules decide before the host is asked, because a guess at its answer is
+what a device removal is made of. All of them run only under
+`BLACKWALL_D3D12X_FORMAT_PARITY` (off by default); the derived state runs under
+the existing `BLACKWALL_D3D12X_EXTENDED_SLOTS`.
+
+- **Cross-dimension SRVs** (`PlanSrvTranslation`, `src/gpu/d3d12x_translate.cpp`):
+  a 3D resource viewed as 2D or 2DArray becomes the 3D view whose W span is the
+  slices the 2D form named (clamped to the resource's depth, refused when the
+  first slice is past it), a 2D resource viewed as 1D keeps its mip range in
+  the 2D form, a buffer is only ever a buffer view, and a view whose shape the
+  host cannot serve at all is refused rather than created. The one gap is said
+  where it happens: the desktop 3D SRV names a mip range only, so the W span
+  the plan computes has no descriptor field and the shader reads the whole W
+  extent of the mip it named.
+- **Console formats**: B5G6R5's fourth shader component is pinned to 1 (the
+  desktop format has no alpha channel), a stencil plane slice is viewed as its
+  X-typeless stencil format, and an R9G9B9E5 render target is created as the
+  R11G11B10 stand-in on the committed and placed paths, with every SRV and RTV
+  of it rewritten to name the stand-in - the two formats share no typeless
+  family, so the cast the console wrote is one the host refuses.
+- **The derived state** (`GraphicsPsoStore`, `CreateDerivedGraphicsPipelineStateX`,
+  device slot 86): every graphics state the device builds retains a clone of
+  its description bytes and its shader blobs (blobs deduplicated by content,
+  descriptors by digest and byte comparison), so a derived state rebuilds from
+  a description the title may already have freed. A call that overrides nothing
+  but the console's depth-acceleration hint hands the base object back, and a
+  base whose description was never retained is refused with the reason rather
+  than guessed at.
+- **The upload debounce** (`PlanTextureUploadTiming`):
+  `BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS` (default 0, which uploads every flush
+  as before) makes streamed piecewise writes wait before their texture uploads,
+  while one interval of writes covering most of a texture's rows uploads at
+  once as a CPU-written video frame. The dirty state is peeked, never consumed
+  by a flush that decides to wait, and the detile itself runs as one parallel
+  walk over disjoint staging ranges outside the placement mutex.
+
+Verified in `test_d3d12x_translate` (the SRV rules including the buffer
+refusal, the stencil planes, the stand-in, the debounce decision),
+`test_d3d12x_pso_store` (retention, dedup, refusals, the derived plan) and
+`test_d3d12x_extended_slots` (the X entry point through the guest COM path).
+Not verified: a retail title's actual view and state mix (ADR 0003), and the
+3D slice selection beyond the documented gap.

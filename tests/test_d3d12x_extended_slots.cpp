@@ -61,6 +61,8 @@ constexpr int kDevCreateFence = 36;
 constexpr int kDevCreateDerivedPipelineState = 81;
 constexpr int kDevCreatePipelineStateX = 82;
 constexpr int kDevAllocateUploadMemory = 83;
+// F71: the derived state built from the retained-description store.
+constexpr int kDevCreateDerivedGraphicsPipelineStateX = 86;
 constexpr int kHeapGetCpuStart = 9;
 constexpr int kListClose = 9;
 constexpr int kListSetPipelineState = 25;
@@ -484,6 +486,37 @@ void TestDerivedStateAndSampleMask(Renderer& r) {
     ReleaseGuest(masked);
 }
 
+// F71: the derived state through the X entry point, answered from the
+// retained-description store rather than from a pointer the title kept.
+void TestDerivedGraphicsPipelineStateX(Renderer& r) {
+    // A derived state that overrides nothing but the console's depth hint is
+    // the base object itself, exactly as the older slot answers.
+    void* reused = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateDerivedGraphicsPipelineStateX, r.base_pso,
+                    static_cast<void*>(nullptr), uintptr_t{0}, &reused) == 0);
+    SX_REQUIRE(reused == r.base_pso);
+    ReleaseGuest(reused);
+
+    // A sample-mask override rebuilds the state from the retained clone of the
+    // base's description, and the rebuilt state really carries the mask.
+    struct Override {
+        uint32_t kind;
+        uint32_t enabled;
+        uint64_t value;
+    };
+    Override mask_override{1u, 1u, 0ull};
+    void* masked = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateDerivedGraphicsPipelineStateX, r.base_pso,
+                    &mask_override, uintptr_t{1}, &masked) == 0);
+    SX_REQUIRE(masked != nullptr);
+    SX_REQUIRE(masked != r.base_pso);
+    const uint32_t covered = DrawRectListAndReadCentre(r, r.base_pso, 0u, false);
+    SX_REQUIRE(IsProgramColour(covered));
+    const uint32_t cleared = DrawRectListAndReadCentre(r, masked, 0u, false);
+    SX_REQUIRE(!IsProgramColour(cleared));
+    ReleaseGuest(masked);
+}
+
 void TestPipelineStateXAndUploadMemory(Renderer& r) {
     // `CreatePipelineStateX` builds the shared description the console's own
     // entry point starts with.
@@ -627,6 +660,7 @@ int main() {
         return 1;
     }
     TestDerivedStateAndSampleMask(renderer);
+    TestDerivedGraphicsPipelineStateX(renderer);
     TestPipelineStateXAndUploadMemory(renderer);
     TestBottomOfPipeAcrossQueues(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");

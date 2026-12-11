@@ -1024,4 +1024,185 @@ struct TableIndirectionPlan {
 // nor 64, is refused rather than published with metadata nothing means.
 TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_t slot_bytes);
 
+// ---------------------------------------------------------------------------
+// F71: cross-dimension SRVs, console-only formats and derived pipeline states
+// ---------------------------------------------------------------------------
+//
+// A title that grew up on the console names views, formats and pipeline
+// states the desktop accepts differently or not at all, and a guess at the
+// host's answer is what a DEVICE_REMOVED is made of. The decisions below are
+// plain values in and plain values out, so the rules are testable without a
+// device and the shim applies what they said.
+
+// The dimensions the console's SRV description names, with the numeric values
+// of the host's own enum, so the shim casts without a table.
+enum class SrvDimension : std::uint32_t {
+    Unknown = 0,
+    Buffer = 1,
+    Texture1D = 2,
+    Texture1DArray = 3,
+    Texture2D = 4,
+    Texture2DArray = 5,
+    Texture2DMS = 6,
+    Texture2DMSArray = 7,
+    Texture3D = 8,
+    TextureCube = 9,
+    TextureCubeArray = 10,
+};
+
+// The dimensions a host resource can have, with the host's numeric values.
+enum class ResourceDimension : std::uint32_t {
+    Unknown = 0,
+    Buffer = 1,
+    Texture1D = 2,
+    Texture2D = 3,
+    Texture3D = 4,
+};
+
+// The console-only formats this build translates, with the host values the
+// translation names. These are the only numbers the layer holds; everything
+// else is the view's own format value passed through.
+inline constexpr std::uint32_t kFormatB5G6R5Unorm = 85;        // DXGI_FORMAT_B5G6R5_UNORM
+inline constexpr std::uint32_t kFormatB5G5R5A1Unorm = 86;      // DXGI_FORMAT_B5G5R5A1_UNORM
+inline constexpr std::uint32_t kFormatR9G9B9E5SharedExp = 67;  // DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+inline constexpr std::uint32_t kFormatR11G11B10Float = 26;     // DXGI_FORMAT_R11G11B10_FLOAT
+inline constexpr std::uint32_t kFormatD32FloatS8X24Uint = 20;  // DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+inline constexpr std::uint32_t kFormatR32FloatX8X24Typeless = 21;  // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+inline constexpr std::uint32_t kFormatX32TypelessG8X24Uint = 22;   // DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+inline constexpr std::uint32_t kFormatR24G8Typeless = 44;      // DXGI_FORMAT_R24G8_TYPELESS
+inline constexpr std::uint32_t kFormatD24UnormS8Uint = 45;     // DXGI_FORMAT_D24_UNORM_S8_UINT
+inline constexpr std::uint32_t kFormatR24UnormX8Typeless = 46; // DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+inline constexpr std::uint32_t kFormatX24TypelessG8Uint = 47;  // DXGI_FORMAT_X24_TYPELESS_G8_UINT
+
+// One component of a shader 4-component mapping, with the host's own codes:
+// 0..3 name the memory components, 4 and 5 force a constant. The shim packs
+// them with the host's own encode rule.
+enum class SrvComponentMapping : std::uint32_t {
+    FromMemory0 = 0,
+    FromMemory1 = 1,
+    FromMemory2 = 2,
+    FromMemory3 = 3,
+    ForceValue0 = 4,
+    ForceValue1 = 5,
+};
+
+struct SrvTranslationRequest {
+    // The host resource the view is made on.
+    ResourceDimension resource_dimension = ResourceDimension::Unknown;
+    std::uint32_t resource_format = 0;
+    // The depth (3D) or array size the resource was created with, in layers.
+    std::uint32_t resource_depth_or_array_size = 1;
+    // The view the console asked for.
+    SrvDimension view_dimension = SrvDimension::Unknown;
+    std::uint32_t view_format = 0;
+    // The 3D view's own fields, when view_dimension is Texture3D. A 2D view
+    // of a 3D resource has no slice of its own, so the slice named in the
+    // 2DArray form (or none) is what lands in the 3D W offset.
+    std::uint32_t view_mip_slice = 0;       // Texture3D.MipSlice, or the 2D mip
+    std::uint32_t view_array_slice = 0;     // Texture2DArray.FirstArraySlice
+    std::uint32_t view_array_size = 1;      // Texture2DArray.ArraySize
+    // The plane slice the view names, for the stencil-plane rule.
+    std::uint32_t view_plane_slice = 0;
+    // The component mapping the view already carries, as four codes.
+    SrvComponentMapping component_mapping[4] = {
+        SrvComponentMapping::FromMemory0, SrvComponentMapping::FromMemory1,
+        SrvComponentMapping::FromMemory2, SrvComponentMapping::FromMemory3,
+    };
+};
+
+enum class SrvTranslationAction : std::uint8_t {
+    // The view is exactly what the host accepts: forward it untouched.
+    Forward,
+    // The view is rewritten into `plan`: dimension, format and mapping are
+    // what the host accepts, and the bytes the shader reads are the console's.
+    Translate,
+    // The view cannot be served and creating it would be the first step of a
+    // device removal: the shim writes nothing and counts the refusal.
+    Refuse,
+};
+
+struct SrvTranslationPlan {
+    SrvTranslationAction action = SrvTranslationAction::Forward;
+    SrvDimension view_dimension = SrvDimension::Unknown;
+    std::uint32_t view_format = 0;
+    SrvComponentMapping component_mapping[4] = {
+        SrvComponentMapping::FromMemory0, SrvComponentMapping::FromMemory1,
+        SrvComponentMapping::FromMemory2, SrvComponentMapping::FromMemory3,
+    };
+    // The 3D view fields a translated Texture3D view takes. Meaningful only
+    // when plan.view_dimension is Texture3D.
+    std::uint32_t mip_slice = 0;
+    std::uint32_t first_w_slice = 0;
+    std::uint32_t w_size = 1;
+    // What the translation did, for the run log.
+    std::string note;
+};
+
+SrvTranslationPlan PlanSrvTranslation(const SrvTranslationRequest& request);
+
+// The render-target stand-in for a console-only format: the host refuses an
+// RTV on `R9G9B9E5_SHAREDEXP` outright, so a console render target in it is
+// created as `R11G11B10_FLOAT` (the stand-in) and every view of it - SRV and
+// RTV alike - names the stand-in. Returns the format the resource is created
+// with, and says so in `note` when it moved.
+std::uint32_t PlanRenderTargetResourceFormat(std::uint32_t console_format, std::string& note);
+
+// The SRV format a view of a depth-stencil resource takes, when the view
+// names a plane: plane 0 is the depth plane's typeless view format, plane 1
+// the stencil plane's. A view format that is not one of the resource's own
+// family passes through untouched.
+struct StencilPlanePlan {
+    bool apply = false;
+    std::uint32_t view_format = 0;
+    std::string note;
+};
+
+StencilPlanePlan PlanStencilPlaneSrvFormat(std::uint32_t resource_format,
+                                           std::uint32_t requested_format,
+                                           std::uint32_t plane_slice);
+
+// Packs four component-mapping codes into the value the host descriptor
+// carries, with the host's own encode rule (three bits per component, lowest
+// component lowest, and the always-set bit at the top).
+std::uint32_t EncodeSrvComponentMapping(const SrvComponentMapping (&mapping)[4]);
+
+// ---------------------------------------------------------------------------
+// F71: the placed-texture upload debounce
+// ---------------------------------------------------------------------------
+//
+// A streamed texture writes a few rows at a time across a frame; uploading
+// every write as it lands turns one streamed texture into many uploads. A
+// CPU-written video frame is the opposite: one whole write per frame, which
+// gains nothing from waiting. The decision takes how long writes have been
+// pending and how much of the texture they cover, and answers upload or
+// wait. `pending_ns` past the debounce uploads; coverage past the video
+// fraction uploads at once, whatever the clock says.
+
+inline constexpr std::uint64_t kDefaultTextureUploadDebounceNs = 250ull * 1000ull * 1000ull;
+// The share of a texture's rows a single interval of writes has to cover
+// before it is treated as a CPU-written frame and uploaded without waiting.
+inline constexpr double kVideoFrameDirtyFraction = 0.75;
+
+enum class TextureUploadTiming : std::uint8_t {
+    // Nothing is pending: there is nothing to decide.
+    None,
+    // Take the dirty state and upload now.
+    UploadNow,
+    // Leave the dirty state for a later flush.
+    KeepWaiting,
+};
+
+struct TextureUploadTimingRequest {
+    // Time since the first write of the pending interval was seen. The max
+    // uint64 means nothing is pending.
+    std::uint64_t pending_ns = ~0ull;
+    // The share of the texture's rows the pending writes cover.
+    double dirty_row_fraction = 0.0;
+    // The debounce the run configured; zero means no debounce, so every
+    // pending write uploads at the next flush.
+    std::uint64_t debounce_ns = 0;
+};
+
+TextureUploadTiming PlanTextureUploadTiming(const TextureUploadTimingRequest& request);
+
 }  // namespace blackwall::gpu::d3d12x

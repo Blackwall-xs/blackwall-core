@@ -90,15 +90,18 @@ add_library(blackwall_core STATIC
     src/kernel/xmem_mapping.cpp
     src/kernel/xmem_sections.cpp
     src/kernel/xmem_dirty_watch.cpp
+    src/kernel/xmem_section_promotion.cpp
     src/kernel/xmem_existing_heaps.cpp
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/amd_gpu_classifier.cpp
+    src/gpu/adapter_selection.cpp
     src/gpu/d3d12_backend.cpp
     src/gpu/diagnostic_hud.cpp
     src/gpu/d3d12_core_probe.cpp
     src/gpu/dred_forensics.cpp
     src/gpu/d3d12x_translate.cpp
+    src/gpu/d3d12x_pso_store.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
     src/gpu/dirty_diff.cpp
@@ -128,6 +131,7 @@ add_library(blackwall_core STATIC
     src/gpu/commit_headroom.cpp
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
+    src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
@@ -143,7 +147,12 @@ add_library(blackwall_core STATIC
     src/runtime/tdr_diagnostics.cpp
     src/runtime/crash_symbolizer.cpp
     src/runtime/crash_report.cpp
+    src/runtime/thread_dump.cpp
+    src/runtime/throw_info.cpp
+    src/runtime/bringup_watchdog.cpp
+    src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
+    src/runtime/diag_mcp.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -186,6 +195,7 @@ if(WIN32)
             ole32
             uuid
             psapi
+            advapi32
         )
     else()
         target_link_libraries(blackwall_core PUBLIC
@@ -195,6 +205,7 @@ if(WIN32)
             version
             ole32
             uuid
+            advapi32
         )
         # Also the thread runtime (libwinpthread): a shim that needs a DLL from
         # the toolchain only loads while the toolchain is on PATH.
@@ -680,12 +691,30 @@ if(WIN32)
     # `DStorageOpenFile` / `DStorageOpenXvdFile` of the built DLL.
     target_link_libraries(test_boot_trace PRIVATE dstorage)
     blackwall_enable_warnings(test_boot_trace)
+    # F73 (issue #219): bring-up forensics and compiler safety. The MXCSR guard
+    # is checked against a real modified FP state (DAZ/FTZ set, a divide
+    # unmasked) and against the architecture default inside the guard; the
+    # stack dumper walks real threads including its own; the deadlock watchdog
+    # is held against a real two-thread critical-section cycle; the device-lost
+    # trap is driven by a real debug print on the calling thread; and the
+    # ThrowInfo decoder names a real thrown C++ exception caught first chance.
+    blackwall_add_test(test_f73_fp_state_guard tests/test_f73_fp_state_guard.cpp)
+    blackwall_enable_warnings(test_f73_fp_state_guard)
+    blackwall_add_test(test_f73_thread_dump tests/test_f73_thread_dump.cpp)
+    blackwall_enable_warnings(test_f73_thread_dump)
+    blackwall_add_test(test_f73_throw_info tests/test_f73_throw_info.cpp)
+    blackwall_enable_warnings(test_f73_throw_info)
+    blackwall_add_test(test_f73_watchdog tests/test_f73_watchdog.cpp)
+    blackwall_enable_warnings(test_f73_watchdog)
+    blackwall_add_test(test_f73_device_lost_trap tests/test_f73_device_lost_trap.cpp)
+    blackwall_enable_warnings(test_f73_device_lost_trap)
 endif()
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
+blackwall_add_test(test_xmem_section_promotion tests/test_xmem_section_promotion.cpp)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
 # F47: the COPY queue's passes and their fence-held staging ring, the
 # bidirectional UAV readback diff (AVX2 and its scalar reference), and the
@@ -699,6 +728,12 @@ blackwall_enable_warnings(test_f47_async_copy_alias_pool)
 # host API behind any of it, so the same test runs wherever the library builds.
 blackwall_add_test(test_f48_vram_multi_pool_allocator tests/test_f48_vram_multi_pool_allocator.cpp)
 blackwall_enable_warnings(test_f48_vram_multi_pool_allocator)
+
+# F68: the smart discrete-GPU adapter selection, the VRAM-based Series X/S
+# profile auto-tuning and the 4-6 GiB low-VRAM OOM guards. No device and no
+# host API behind any of it, so the same test runs wherever the library builds.
+blackwall_add_test(test_adapter_selection tests/test_adapter_selection.cpp)
+blackwall_enable_warnings(test_adapter_selection)
 
 # F55: Wire F47 COPY-queue feeding, async relay AVX2 UAV diffing, GPU-owned alias pools, and 8 MiB write-watch coalescing.
 # No device and no host API behind any of it, so the same test runs wherever the library builds.
@@ -725,6 +760,7 @@ if(WIN32)
     blackwall_enable_warnings_for_source(src/runtime/crash_report.cpp)
     blackwall_enable_warnings_for_source(src/runtime/boot_trace.cpp)
 endif()
+blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
 # tree on purpose; see the Warnings section at the top of this file.
@@ -734,6 +770,7 @@ blackwall_enable_warnings(test_xmem_filebacked_veh)
 blackwall_enable_warnings(test_xmem_gpu_sync)
 blackwall_enable_warnings_for_source(src/kernel/xmem_sections.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_dirty_watch.cpp)
+blackwall_enable_warnings_for_source(src/kernel/xmem_section_promotion.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
 if(NOT WIN32)
     # The runner target is Windows-only, but the mapping engine and its tests
@@ -749,6 +786,7 @@ if(NOT WIN32)
         src/kernel/xmem_mapping.cpp
         src/kernel/xmem_sections.cpp
         src/kernel/xmem_dirty_watch.cpp
+        src/kernel/xmem_section_promotion.cpp
         src/core/status.cpp
     )
     target_include_directories(test_xmem_mapping_host PRIVATE
@@ -858,6 +896,10 @@ target_link_libraries(test_d3d12_pipeline_library PRIVATE d3d12_xs)
 blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
 target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
+# F71: the retained pipeline descriptor store and the derived-state plan,
+# proven without a device.
+blackwall_add_test(test_d3d12x_pso_store tests/test_d3d12x_pso_store.cpp)
+blackwall_enable_warnings(test_d3d12x_pso_store)
 # F8: the console's extended device and command-list slots. The rules are decided
 # in `src/gpu/d3d12x_translate.cpp` and checked without a device in the test
 # above; this one drives the guest COM path with the switch on, so a derived
@@ -961,6 +1003,16 @@ blackwall_add_test(test_gameinput_haptics tests/test_gameinput_haptics.cpp)
 target_link_libraries(test_gameinput_haptics PRIVATE GameInput)
 blackwall_add_test(test_xapu_opus tests/test_xapu_opus.cpp)
 target_link_libraries(test_xapu_opus PRIVATE xapu)
+
+# F61: the ABI struct layout contract suite, the rate-stretch controller and
+# the diagnostic stdio tool, each pinned to the warning policy like the rest.
+blackwall_add_test(test_abi_contracts tests/test_abi_contracts.cpp)
+target_link_libraries(test_abi_contracts PRIVATE xaudio2_9)
+blackwall_enable_warnings(test_abi_contracts)
+blackwall_add_test(test_rate_stretcher tests/test_rate_stretcher.cpp)
+blackwall_enable_warnings(test_rate_stretcher)
+blackwall_add_test(test_diag_mcp tests/test_diag_mcp.cpp)
+blackwall_enable_warnings(test_diag_mcp)
 # The range decoder and the spectral synthesis are compiled into the test as well
 # as into the shim: the test drives the decoder's own classes (the encoder that
 # pins the arithmetic down lives in the test), which a DLL does not export.
@@ -1013,6 +1065,37 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 # and compares the UAV the dispatch leaves against the CPU reference.
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
+
+# F70 (#216): the mini-AAA synthetic torture harness. The kernel the harness
+# and the validation matrix share is a header, so the two tests drive the
+# same workload. The smoke pass runs on every host with an adapter; the full
+# torture pass is behind BLACKWALL_F70_TORTURE=1.
+blackwall_add_test(test_f70_torture_harness tests/test_f70_torture_harness.cpp)
+blackwall_enable_warnings(test_f70_torture_harness)
+# F70 (#216): the Debug Layer / GBV / DRED validation matrix. The same
+# kernel of D3D12 work runs once per validation mode - plain, Debug Layer,
+# Debug Layer plus GPU-Based Validation and Debug Layer with the DRED
+# settings armed - and every run drains ID3D12InfoQueue, so a barrier
+# hazard or an out-of-bounds descriptor access is a failed run and not a
+# warning scrolled past. Links the shim to drive its own BLACKWALL_GBV
+# switch. The debug-layer modes skip on a host without Graphics Tools.
+blackwall_add_test(test_f70_validation_matrix tests/test_f70_validation_matrix.cpp)
+target_link_libraries(test_f70_validation_matrix PRIVATE d3d12_xs)
+# F70 (#216): the deterministic seeded fuzzer over the RDNA2 lifter and the
+# codecs a DirectStorage or audio request decodes. Device-free: structured
+# programs lifted and validated by dxil.dll with the re-lift required to be
+# byte-identical, operand mutants that must refuse or validate, word soup
+# that must survive the decoder, and malformed BCPack, GDeflate, XG layout,
+# XMA2, Opus and Bink 2 input.
+
+blackwall_add_test(test_f70_rdna2_fuzz tests/test_f70_rdna2_fuzz.cpp)
+blackwall_enable_warnings(test_f70_rdna2_fuzz)
+target_link_libraries(test_f70_rdna2_fuzz PRIVATE
+    AcpHal
+    xapu
+    xaudio2_9
+    Bink2Scarlett
+)
 
 blackwall_add_test(test_ffx_fsr_temporal tests/test_ffx_fsr_temporal.cpp)
 blackwall_enable_warnings(test_ffx_fsr_temporal)

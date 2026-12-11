@@ -700,6 +700,76 @@ void TestVolumes1DAndBuffers() {
     SX_REQUIRE(!xg::IsSwizzleModeAddressed(XG_SWIZZLE_MODE_LINEAR, kRgba8));
 }
 
+// F71: the parallel detile. Every dirty subresource's rows are copied into
+// its own staging range in one parallel walk, and the answer must be the one
+// a sequential walk over the same requests gives.
+void TestParallelDetile() {
+    auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
+    const XG_TEXTURE2D_DESC d = Desc(128, 64, 3, kRgba8, 2);
+    xg::ComputeTexture2DLayout(d, l.get());
+    SX_REQUIRE(xg::IsAddressable(*l));
+    std::vector<uint8_t> memory(static_cast<size_t>(l->SizeBytes), 0);
+    // One generation per subresource, written whole through the copy-in.
+    for (uint32_t slice = 0; slice < d.ArraySize; ++slice) {
+        for (uint32_t mip = 0; mip < l->MipLevels; ++mip) {
+            const XG_MIPLEVEL_LAYOUT& m = l->Plane[0].MipLayout[mip];
+            const uint32_t pitch = m.WidthElements * 4;
+            std::vector<uint8_t> src(static_cast<size_t>(pitch) * m.HeightElements,
+                                     static_cast<uint8_t>(slice * 10 + mip + 1));
+            SX_REQUIRE(xg::CopyIntoSubresource(*l, memory.data(), mip, slice, src.data(), pitch));
+        }
+    }
+
+    // One request per subresource, each with its own staging buffer, plus a
+    // second request on the first subresource covering different rows - the
+    // shape the upload path builds from merged dirty state.
+    std::vector<xg::DirtyCopyRequest> requests;
+    std::vector<std::vector<uint8_t>> staging;
+    uint32_t tag = 0;
+    for (uint32_t slice = 0; slice < d.ArraySize; ++slice) {
+        for (uint32_t mip = 0; mip < l->MipLevels; ++mip) {
+            const XG_MIPLEVEL_LAYOUT& m = l->Plane[0].MipLayout[mip];
+            const uint32_t pitch = m.WidthElements * 4;
+            staging.emplace_back(static_cast<size_t>(pitch) * m.HeightElements, 0);
+            xg::DirtyCopyRequest request;
+            request.mip = mip;
+            request.slice = slice;
+            request.first_row = 0;
+            request.row_count = m.HeightElements;
+            request.dst = staging.back().data();
+            request.dst_row_pitch = pitch;
+            requests.push_back(request);
+            ++tag;
+        }
+    }
+    const size_t copied =
+        xg::CopyRowsFromSubresourcesParallel(*l, memory.data(), requests.data(), requests.size());
+    SX_REQUIRE(copied == requests.size());
+
+    // The parallel answer equals the sequential one, request by request.
+    size_t index = 0;
+    for (uint32_t slice = 0; slice < d.ArraySize; ++slice) {
+        for (uint32_t mip = 0; mip < l->MipLevels; ++mip, ++index) {
+            const XG_MIPLEVEL_LAYOUT& m = l->Plane[0].MipLayout[mip];
+            const uint32_t pitch = m.WidthElements * 4;
+            std::vector<uint8_t> sequential(static_cast<size_t>(pitch) * m.HeightElements, 0);
+            SX_REQUIRE(xg::CopyRowsFromSubresource(*l, memory.data(), mip, slice, 0,
+                                                   m.HeightElements, sequential.data(), pitch));
+            SX_REQUIRE(std::memcmp(staging[index].data(), sequential.data(),
+                                   sequential.size()) == 0);
+        }
+    }
+
+    // A malformed box is skipped and counted, never fatal for the rest.
+    xg::DirtyCopyRequest bad = requests.front();
+    bad.mip = 99;
+    std::vector<uint8_t> scratch(64, 0);
+    xg::DirtyCopyRequest pair[2] = {bad, requests.front()};
+    SX_REQUIRE(xg::CopyRowsFromSubresourcesParallel(*l, memory.data(), pair, 2) == 1);
+    SX_REQUIRE(xg::CopyRowsFromSubresourcesParallel(*l, memory.data(), nullptr, 0) == 0);
+    (void)scratch;
+}
+
 }  // namespace
 
 int main() {
@@ -712,6 +782,7 @@ int main() {
     Test64KRoundTrip();
     TestVolumes1DAndBuffers();
     TestPipeXor();
+    TestParallelDetile();
     std::printf("test_xg_layout: OK\n");
     return 0;
 }

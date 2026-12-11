@@ -406,3 +406,47 @@ fails with `OutOfMemory`.
   that copy breaks C2, so a title that reads a range the GPU wrote in the same
   frame reads the previous frame's bytes until something fences it. R3 stays
   level C on rung 2 until M1's `r3-rowmajor-sample` arm runs.
+
+## F71: dynamic section promotion (a fourth rung over a backing the runner named)
+
+Rung 3 opens the heap over the identity views whole, and what it opens is
+`SHARED_CROSS_ADAPTER` and closed to a second open. F71 adds the rung under it:
+a span the heap plan selected is promoted into a dedicated section of the
+runner's own - `CreateFileMapping2`, `SEC_COMMIT`, one 64 KiB page per span
+page - and the heap is opened over that section with
+`ID3D12Device3::OpenExistingHeapFromFileMapping`. From the promotion on the
+identity views and the heap are the same pages, so there is no sync between
+them to get wrong, and the section is a named backing a second open can share.
+
+The protocol, in `src/kernel/xmem_section_promotion.cpp`:
+
+1. Every page of the span, primary views and aliases alike, is protected
+   `PAGE_READONLY`; the promotion's session is on the stall handler's list
+   before the first page is, so no write fault can arrive unrecognized.
+2. The handler stalls a writing thread until its page's copy into the section
+   and its placeholder swap are done, so no write is lost and no read of the
+   copy sees a torn page.
+3. Each page's bytes are copied into the section and its views are swapped
+   atomically: `UnmapViewOfFile2` hands the placeholder back and
+   `MapViewOfFile3` with `MEM_REPLACE_PLACEHOLDER` maps the section's own view
+   into it, so the address keeps meaning the same bytes.
+4. A page is released to its writers only after its own swap, so a write that
+   landed during the copy landed in the section itself.
+
+Every failure rolls the span back: each touched page's current bytes are
+copied out of the section into the store page (a remap the store refuses falls
+back to the section's own view, so the address always shows coherent bytes),
+the span goes back to writable, the writers are woken, and the ordinary
+`OpenExistingHeapFromAddress` open runs exactly as before. `Unpromote` runs the
+same protocol in reverse when a heap open refused a promoted section.
+
+Switches: the path only engages where `BLACKWALL_XMEM_OPEN_HEAP` (off by
+default) already asked for a heap over the page store, and
+`BLACKWALL_XMEM_PROMOTION=0` refuses the promotion rung on top, leaving the
+rung 3 open alone. Verified in `test_xmem_section_promotion`: the plan's
+refusals (including an address the request names twice), a promoted span read
+and written through its identity addresses and its section, a concurrent
+writer whose pages are never torn, an alias promoted with its primary and
+unpromoted back with its bytes, and the promoted section opened as a real heap
+where the host supports existing heaps. Not verified: console silicon, and a
+title driving the path (ADR 0003).
