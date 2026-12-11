@@ -1208,4 +1208,149 @@ bool InlinePacketAllowed(bool out_of_line, const std::uint8_t* put,
     return put < limit;
 }
 
+// ---------------------------------------------------------------------------
+// F44: SM 6.6 bindless descriptor staging, table indirection and bulk
+// CopyDescriptors translation.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The heap region a console CPU handle address falls inside, or
+// `kInvalidRegion` when it names no region the runner knows. A region holds
+// a base address, a size in bytes, the console's own increment between two
+// descriptors and whether the region is a heap object the runner created.
+std::size_t FindRegion(std::uint64_t address,
+                       const std::vector<HeapRegion>& regions) {
+    for (std::size_t r = 0; r < regions.size(); ++r) {
+        const HeapRegion& region = regions[r];
+        if (region.console_increment == 0u) continue;
+        const std::uint64_t end = region.base + region.size;
+        if (address >= region.base && address < end) {
+            return r;
+        }
+    }
+    return kInvalidRegion;
+}
+
+// Resolves one copy run: the region it names, the console slot it starts
+// at and how many descriptors it spans, refused when it does not fit the
+// region or names no region at all.
+ResolvedRange ResolveCopyRun(std::uint64_t start,
+                             std::uint64_t count,
+                             const std::vector<HeapRegion>& regions) {
+    ResolvedRange range;
+    range.count = count;
+    if (count == 0u) {
+        range.rule = CopyRangeRule::Refused;
+        range.diagnostic = "a copy run of zero descriptors names nothing";
+        return range;
+    }
+    const std::size_t r = FindRegion(start, regions);
+    if (r == kInvalidRegion) {
+        range.rule = CopyRangeRule::Refused;
+        range.diagnostic = "the run's handle names no known heap region";
+        return range;
+    }
+    const HeapRegion& region = regions[r];
+    const std::uint64_t offset = start - region.base;
+    const std::uint64_t index = offset / region.console_increment;
+    const std::uint64_t slot_count =
+        region.size / region.console_increment;
+    if (index + count > slot_count) {
+        range.rule = CopyRangeRule::Refused;
+        range.diagnostic = "the run of " + std::to_string(count) +
+                           " descriptors starts at slot " +
+                           std::to_string(index) +
+                           " but the region holds " +
+                           std::to_string(slot_count);
+        return range;
+    }
+    range.region = r;
+    range.first_slot = index;
+    if (region.heap_object) {
+        // A mirrored heap object: every slot is translated through the
+        // mirror, which decides the host slot at write time. The run is
+        // staged window by window by the shim; the mirror reports the host
+        // slots it recycled and those must be cleared first.
+        range.rule = CopyRangeRule::TranslateThroughMirror;
+    } else {
+        // Title memory holding a hand-built table: the indices are
+        // arithmetic and need no mirror, but the entries still reach the
+        // host one window at a time.
+        range.rule = CopyRangeRule::StageHandBuiltTable;
+    }
+    return range;
+}
+
+}  // namespace
+
+DescriptorCopyPlan PlanDescriptorCopy(
+    std::uint32_t num_dst_ranges,
+    const std::uint64_t* dst_starts,
+    const std::uint32_t* dst_sizes,
+    std::uint32_t num_src_ranges,
+    const std::uint64_t* src_starts,
+    const std::uint32_t* src_sizes,
+    std::uint32_t type_raw,
+    const std::vector<HeapRegion>& regions) {
+    DescriptorCopyPlan plan;
+    // The console's copy type names nothing the host knows past its three
+    // heap types, so a value of four or more clamps to CBV_SRV_UAV - the
+    // same clamp the shim already applies to every CopyDescriptors call.
+    plan.host_type = type_raw >= 4u ? 0u : type_raw;
+
+    const auto plan_side = [&](std::uint32_t num_ranges,
+                               const std::uint64_t* starts,
+                               const std::uint32_t* sizes,
+                               std::vector<ResolvedRange>& out) {
+        out.clear();
+        out.reserve(num_ranges);
+        for (std::uint32_t i = 0; i < num_ranges; ++i) {
+            const ResolvedRange range =
+                ResolveCopyRun(starts[i], sizes[i], regions);
+            if (range.rule == CopyRangeRule::Refused) {
+                plan.any_refused = true;
+            }
+            if (range.rule == CopyRangeRule::StageHandBuiltTable) {
+                plan.needs_staging = true;
+            }
+            out.push_back(range);
+        }
+    };
+
+    plan_side(num_dst_ranges, dst_starts, dst_sizes, plan.dst);
+    plan_side(num_src_ranges, src_starts, src_sizes, plan.src);
+
+    if (plan.any_refused) {
+        plan.diagnostic =
+            "at least one copy range was refused, so the whole copy is refused";
+    }
+    return plan;
+}
+
+TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count,
+                                          std::uint32_t slot_bytes) {
+    TableIndirectionPlan plan;
+    plan.ok = slot_count > 0u;
+    if (!plan.ok) {
+        plan.diagnostic = "a bindless table of no slots has no indirection";
+        return plan;
+    }
+    // The alignment a table's entries are placed at, stated as a shift:
+    // 32-byte descriptors align to 32 bytes (shift 5) and 64-byte ones to
+    // 64 bytes (shift 6); anything else states no shift.
+    const std::uint32_t alignment_shift =
+        slot_bytes == 64u ? 6u : (slot_bytes == 32u ? 5u : 0u);
+    // The stride between two consecutive entries the shader indexes is the
+    // descriptor's own byte size, and a slot names an acceleration
+    // structure only when the table was built to name one; nothing here
+    // guesses that, so every slot starts clear of the RTAS structure marker.
+    plan.slots.reserve(slot_count);
+    for (std::uint32_t i = 0; i < slot_count; ++i) {
+        plan.slots.push_back(TableSlotMetadata{alignment_shift, slot_bytes,
+                                               false});
+    }
+    return plan;
+}
+
 }  // namespace blackwall::gpu::d3d12x

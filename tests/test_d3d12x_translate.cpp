@@ -1021,6 +1021,106 @@ void TestPresentComposition() {
     SX_REQUIRE(!not_hdr.diagnostics.empty());
 }
 
+void TestDescriptorCopyPlanning() {
+    HeapRegion mirrored;
+    mirrored.base = 0x1000;
+    mirrored.size = 0x200;          // 10 slots of 32 bytes
+    mirrored.console_increment = 32;
+    mirrored.kind = DescriptorKind::BufferShaderResource;
+    mirrored.heap_object = true;
+
+    HeapRegion hand_built;
+    hand_built.base = 0x8000;
+    hand_built.size = 0x200;        // 8 slots of 64 bytes
+    hand_built.console_increment = 64;
+    hand_built.kind = DescriptorKind::TextureShaderResource;
+    hand_built.heap_object = false;
+
+    const std::vector<HeapRegion> regions = {mirrored, hand_built};
+
+    // A mirrored run: every slot translates through the mirror.
+    const std::uint64_t dst_start = 0x1000;
+    const std::uint32_t dst_size = 4;
+    const std::uint64_t src_start = 0x8000;
+    const std::uint32_t src_size = 3;
+    DescriptorCopyPlan plan = PlanDescriptorCopy(1, &dst_start, &dst_size,
+                                                 1, &src_start, &src_size,
+                                                 0u, regions);
+    SX_REQUIRE(!plan.any_refused);
+    SX_REQUIRE(plan.host_type == 0u);
+    SX_REQUIRE(plan.dst.size() == 1u);
+    SX_REQUIRE(plan.dst[0].rule == CopyRangeRule::TranslateThroughMirror);
+    SX_REQUIRE(plan.dst[0].region == 0u);
+    SX_REQUIRE(plan.dst[0].first_slot == 0u);
+    SX_REQUIRE(plan.dst[0].count == 4u);
+    SX_REQUIRE(plan.src.size() == 1u);
+    SX_REQUIRE(plan.src[0].rule == CopyRangeRule::StageHandBuiltTable);
+    SX_REQUIRE(plan.src[0].region == 1u);
+    SX_REQUIRE(plan.src[0].first_slot == 0u);
+    SX_REQUIRE(plan.src[0].count == 3u);
+    SX_REQUIRE(plan.needs_staging);
+
+    // The copy type clamps: four or more names CBV_SRV_UAV (0).
+    plan = PlanDescriptorCopy(1, &dst_start, &dst_size, 1, &src_start,
+                              &src_size, 5u, regions);
+    SX_REQUIRE(plan.host_type == 0u);
+
+    // A run past the end of its region is refused and poisons the whole plan.
+    const std::uint64_t over_start = 0x1000;
+    const std::uint32_t over_size = 20;  // past the 10-slot mirrored heap
+    plan = PlanDescriptorCopy(1, &over_start, &over_size, 1, &src_start,
+                              &src_size, 0u, regions);
+    SX_REQUIRE(plan.any_refused);
+    SX_REQUIRE(plan.dst[0].rule == CopyRangeRule::Refused);
+    SX_REQUIRE(!plan.dst[0].diagnostic.empty());
+
+    // A run naming no region at all is refused too.
+    const std::uint64_t unknown = 0x5555;
+    plan = PlanDescriptorCopy(1, &unknown, &dst_size, 1, &src_start,
+                              &src_size, 0u, regions);
+    SX_REQUIRE(plan.any_refused);
+    SX_REQUIRE(plan.dst[0].rule == CopyRangeRule::Refused);
+
+    // Zero-length runs are refused.
+    const std::uint32_t zero = 0;
+    plan = PlanDescriptorCopy(1, &dst_start, &zero, 1, &src_start, &src_size,
+                              0u, regions);
+    SX_REQUIRE(plan.any_refused);
+    SX_REQUIRE(plan.dst[0].rule == CopyRangeRule::Refused);
+}
+
+void TestTableIndirection() {
+    // 32-byte descriptors align to 32 bytes: shift 5, stride 32.
+    TableIndirectionPlan plan = PlanTableIndirection(4u, 32u);
+    SX_REQUIRE(plan.ok);
+    SX_REQUIRE(plan.slots.size() == 4u);
+    SX_REQUIRE(plan.diagnostic.empty());
+    for (const TableSlotMetadata& slot : plan.slots) {
+        SX_REQUIRE(slot.alignment_shift == 5u);
+        SX_REQUIRE(slot.stride == 32u);
+        SX_REQUIRE(!slot.is_rtas_structure_marker);
+    }
+
+    // 64-byte descriptors align to 64 bytes: shift 6, stride 64.
+    plan = PlanTableIndirection(2u, 64u);
+    SX_REQUIRE(plan.ok);
+    SX_REQUIRE(plan.slots.size() == 2u);
+    SX_REQUIRE(plan.slots[0].alignment_shift == 6u);
+    SX_REQUIRE(plan.slots[0].stride == 64u);
+
+    // A size with no power-of-two descriptor states no shift, stride itself.
+    plan = PlanTableIndirection(1u, 16u);
+    SX_REQUIRE(plan.ok);
+    SX_REQUIRE(plan.slots[0].alignment_shift == 0u);
+    SX_REQUIRE(plan.slots[0].stride == 16u);
+
+    // A table of no slots has no indirection.
+    plan = PlanTableIndirection(0u, 32u);
+    SX_REQUIRE(!plan.ok);
+    SX_REQUIRE(plan.slots.empty());
+    SX_REQUIRE(!plan.diagnostic.empty());
+}
+
 int main() {
     TestDeviceRoleMapFollowsAnchors();
     TestDeviceRoleMapReportsASegmentThatDisagrees();
@@ -1052,6 +1152,8 @@ int main() {
     TestPresentComposition();
     TestBottomOfPipeWritesAndWaits();
     TestExtendedSlotNames();
+    TestDescriptorCopyPlanning();
+    TestTableIndirection();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;

@@ -1916,6 +1916,48 @@ bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
     ClearRecycledHeapSlots(*heap, target.host_slot);
     return true;
 }
+
+// F44: clears every host slot every mirrored heap recycled, so a recycled
+// descriptor never keeps a view of a resource that may already be gone before a
+// bulk copy writes into the heap. Safe to call even when nothing was recycled.
+// No device is allocated here; the mirror reports the slots and the host writes
+// the null descriptor.
+void ClearAllRecycledHeapSlots() {
+    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_mirrored_heaps) {
+        if (heap == nullptr) continue;
+        ClearRecycledHeapSlots(*heap, blackwall::gpu::kInvalidDescriptorSlot);
+    }
+}
+
+// F44: translates every mirrored handle in one run of descriptor ranges into
+// the host slot the mirror placed it at, into caller-owned local arrays, so the
+// title's own handle arrays are never mutated. A handle that names no mirrored
+// heap is a direct host handle and is copied unchanged. Returns false when a
+// mirrored handle could not be placed because the mirror's pool was exhausted,
+// in which case the whole copy is refused.
+bool TranslateCopyDescriptorRanges(
+    uintptr_t num_ranges,
+    uintptr_t p_starts,
+    uintptr_t p_sizes,
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE>& out_handles,
+    std::vector<UINT>& out_sizes) {
+    const auto* starts = reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(p_starts);
+    const auto* sizes = reinterpret_cast<const UINT*>(p_sizes);
+    out_handles.clear();
+    out_sizes.clear();
+    out_handles.reserve(num_ranges);
+    out_sizes.reserve(num_ranges);
+    for (uintptr_t i = 0; i < num_ranges; ++i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = starts[i];
+        if (!TranslateMirroredDescriptorHandle(h)) {
+            return false;  // the mirror's pool had no slot: refuse the copy
+        }
+        out_handles.push_back(h);
+        out_sizes.push_back(sizes[i]);
+    }
+    return true;
+}
 #endif  // _WIN32
 
 intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
@@ -11468,18 +11510,28 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCopyDescriptors(
     if (obj && obj->pc_device) {
         auto pc_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(type_raw);
         if (type_raw >= 4) pc_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // F44: translate every mirrored handle into the host slot the mirror
+        // placed it at and clear any recycled slot with a null descriptor
+        // before the host copy runs. Local arrays carry the translated handles
+        // so the title's own arrays are never mutated. A mirrored handle the
+        // pool cannot place refuses the whole copy.
+        std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> dst_handles, src_handles;
+        std::vector<UINT> dst_sizes, src_sizes;
+        if (!TranslateCopyDescriptorRanges(numDstRanges, pDstStarts, pDstSizes,
+                                           dst_handles, dst_sizes) ||
+            !TranslateCopyDescriptorRanges(numSrcRanges, pSrcStarts, pSrcSizes,
+                                           src_handles, src_sizes)) {
+            return 0;
+        }
+        ClearAllRecycledHeapSlots();
         if (TraceEnabled() && n <= 8) {
             std::cerr << "[Blackwall][d3d12_xs] Device::CopyDescriptors(#" << n
                       << ", dstRanges=" << numDstRanges << ", srcRanges=" << numSrcRanges
                       << ", type=" << static_cast<uint32_t>(pc_type) << ")\n";
         }
         obj->pc_device->CopyDescriptors(
-            static_cast<UINT>(numDstRanges),
-            reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pDstStarts),
-            reinterpret_cast<const UINT*>(pDstSizes),
-            static_cast<UINT>(numSrcRanges),
-            reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pSrcStarts),
-            reinterpret_cast<const UINT*>(pSrcSizes),
+            static_cast<UINT>(numDstRanges), dst_handles.data(), dst_sizes.data(),
+            static_cast<UINT>(numSrcRanges), src_handles.data(), src_sizes.data(),
             pc_type);
     }
 #endif
@@ -11497,6 +11549,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCopyDescriptorsSimple(
         D3D12_CPU_DESCRIPTOR_HANDLE src{srcStart};
         auto pc_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(type_raw);
         if (type_raw >= 4) pc_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // F44: translate both mirrored handles before the simple copy, clearing
+        // any recycled slot first. A handle the mirror cannot place refuses the copy.
+        if (!TranslateMirroredDescriptorHandle(dst) ||
+            !TranslateMirroredDescriptorHandle(src)) {
+            return 0;
+        }
+        ClearAllRecycledHeapSlots();
         if (TraceEnabled() && n <= 12) {
             std::cerr << "[Blackwall][d3d12_xs] Device::CopyDescriptorsSimple(#" << n
                       << ", num=" << numDescs << ", dst=0x" << std::hex << destStart

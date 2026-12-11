@@ -666,6 +666,122 @@ struct BindingLayout {
 BindingLayout PlanBindings(const std::vector<DescriptorKind>& bindings);
 
 // ---------------------------------------------------------------------------
+// F44: SM 6.6 bindless descriptor staging, table indirection and bulk
+// CopyDescriptors translation.
+//
+// A console CopyDescriptors copies runs of descriptors between heaps. Each run
+// names CPU handles a mirrored heap remaps to host slots, and the copy itself
+// has to be staged: the host's shader-visible heap window is small, so a table
+// that names more slots than the window holds is copied a window at a time, and
+// each destination slot a recycled host slot used to hold is cleared with a
+// null descriptor before anything new is written there.
+//
+// Every rule here is a decision over plain values and needs no device: how a
+// range splits into host windows, which slots need clearing, whether a source
+// range comes from a mirrored heap, a hand-built table or nowhere, and how the
+// copy type maps onto the host heap types. The shim keeps the D3D12 calls.
+
+// How one run of a bulk descriptor copy is translated.
+enum class CopyRangeRule : std::uint8_t {
+    // The run names mirrored heap slots and must be translated slot by slot
+    // through the mirror.
+    TranslateThroughMirror,
+    // The run is title memory holding a hand-built table: its indices are
+    // arithmetic and need no mirror, but its entries still reach the host one
+    // window at a time.
+    StageHandBuiltTable,
+    // The run cannot be accounted for: it is refused, never translated.
+    Refused,
+};
+
+inline constexpr std::size_t kInvalidRegion = (std::size_t)-1;
+
+// One run of a bulk descriptor copy, resolved against the heap regions the
+// runner knows. `region` is `kInvalidRegion` when the run names no region at
+// all, `first_slot` is the console slot the run starts at, `count` is how many
+// descriptors the run copies, and `host_slot` is where the run's first
+// descriptor lands on the host (kInvalidDescriptorSlot when the run is not a
+// translated mirrored run). `slots_to_clear` are host slots that were recycled
+// while answering this run and must be cleared with a null descriptor before
+// anything new is written into them.
+struct ResolvedRange {
+    CopyRangeRule rule = CopyRangeRule::Refused;
+    std::size_t region = kInvalidRegion;
+    std::uint64_t first_slot = 0;
+    std::uint64_t count = 0;
+    // The mirror's "no slot" value (0xFFFFFFFF): the host slot this run lands
+    // at, or this when the run is not a translated mirrored run.
+    std::uint64_t host_slot = 0xFFFFFFFFull;
+    std::vector<std::uint64_t> slots_to_clear;
+    std::string diagnostic;
+};
+
+// The whole plan for one CopyDescriptors call: one rule per destination run and
+// one per source run, in the order the caller named them, plus the copy type
+// the host is told. `host_type` is a D3D12_DESCRIPTOR_HEAP_TYPE as an integer:
+// CBV_SRV_UAV for a copy whose type names nothing the host knows.
+struct DescriptorCopyPlan {
+    std::vector<ResolvedRange> dst;
+    std::vector<ResolvedRange> src;
+    // D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV == 0: the copy type the host is
+    // told, clamped the way the shim clamps the console's type_raw.
+    std::uint32_t host_type = 0u;
+    // True when at least one run is a hand-built table that must be staged a
+    // window at a time instead of forwarded whole.
+    bool needs_staging = false;
+    // True when any run was refused, so the whole copy is refused rather than
+    // partly translated.
+    bool any_refused = false;
+    std::string diagnostic;
+};
+
+// Plans one CopyDescriptors call from the raw range arrays the shim received.
+// `dst_starts`/`src_starts` are console CPU handle addresses (SIZE_T values,
+// one per range); `dst_sizes`/`src_sizes` are the descriptor counts per range.
+// `type_raw` is the console's copy type, clamped the way the shim already
+// clamps it (a value of 4 or more names CBV_SRV_UAV). `regions` are the heap
+// regions the runner knows, each carrying its console increment and kind.
+DescriptorCopyPlan PlanDescriptorCopy(
+    std::uint32_t num_dst_ranges,
+    const std::uint64_t* dst_starts,
+    const std::uint32_t* dst_sizes,
+    std::uint32_t num_src_ranges,
+    const std::uint64_t* src_starts,
+    const std::uint32_t* src_sizes,
+    std::uint32_t type_raw,
+    const std::vector<HeapRegion>& regions);
+
+// The per-table metadata a bindless shader reads: one entry per table slot,
+// stating the heap's alignment shift and the slot's stride, plus whether the
+// entry names a ray-tracing acceleration structure (the RTAS structure marker
+// the host pipeline expects).
+struct TableSlotMetadata {
+    // log2 of the alignment the host table's entries are placed at.
+    std::uint32_t alignment_shift = 0;
+    // The bytes between two consecutive entries the shader indexes.
+    std::uint32_t stride = 0;
+    // True when the slot names a top-level acceleration structure.
+    bool is_rtas_structure_marker = false;
+};
+
+// The table-indirection plan for one bindless table: one metadata entry per
+// table slot, in slot order. `ok` is false when a slot could not be assigned
+// metadata, and `diagnostic` names the first one that failed.
+struct TableIndirectionPlan {
+    std::vector<TableSlotMetadata> slots;
+    bool ok = false;
+    std::string diagnostic;
+};
+
+// Plans the per-slot alignment-shift (t253) and stride (t255) metadata a
+// bindless table is published with, plus the RTAS structure marker for slots
+// that name acceleration structures. `slot_count` is the number of entries the
+// table spans and `slot_bytes` is the byte size of one console descriptor
+// (32 or 64), which is also the unit the stride is stated in.
+TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count,
+                                          std::uint32_t slot_bytes);
+
+// ---------------------------------------------------------------------------
 // 7. Extended console slots, rectangle lists and the bottom of the pipe
 // ---------------------------------------------------------------------------
 //
