@@ -15,6 +15,15 @@
 // The deadlocked threads are never joined: they hold locks in a cycle, and
 // the process is meant to leave with them exactly as a stuck bring-up run
 // would, so the test finishes with an explicit ExitProcess.
+//
+// The suite also runs on hosts whose WCT answers no cycles for any
+// primitive (observed on the CI runner), so the test first probes whether
+// WCT cycle detection works at all, with a real two-thread mutex deadlock -
+// a primitive WCT documents support for. When the probe finds nothing the
+// critical-section assertions are skipped with the reason on stderr, because
+// no code in this tree can make the platform report what it does not report;
+// when the probe works but the critical-section cycle is not seen, that is
+// a defect in this tree's scan and the test still fails.
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -24,6 +33,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <wct.h>
 #endif
 
 #include <cstdio>
@@ -106,6 +116,115 @@ DWORD WINAPI ControlWorkerB(void* /*parameter*/) {
     return 0;
 }
 
+// The WCT capability probe: a real two-thread mutex deadlock, the primitive
+// WCT documents support for. Both peer waits carry a timeout, so the pair
+// unwinds by itself and the threads can be joined; the direct scans run
+// inside the window. This tells the test whether this host's WCT reports
+// cycles at all, which no code in this tree can change.
+HANDLE g_probe_m1 = nullptr;
+HANDLE g_probe_m2 = nullptr;
+HANDLE g_probe_owned1 = nullptr;
+HANDLE g_probe_owned2 = nullptr;
+
+DWORD WINAPI ProbeWorker1(void* /*parameter*/) {
+    WaitForSingleObject(g_probe_m1, INFINITE);
+    SetEvent(g_probe_owned1);
+    // Worker 2 holds g_probe_m2: this wait is the cycle, until the timeout.
+    WaitForSingleObject(g_probe_m2, 4000);
+    ReleaseMutex(g_probe_m1);
+    return 0;
+}
+
+DWORD WINAPI ProbeWorker2(void* /*parameter*/) {
+    WaitForSingleObject(g_probe_m2, INFINITE);
+    SetEvent(g_probe_owned2);
+    // Worker 1 holds g_probe_m1: this wait is the cycle, until the timeout.
+    WaitForSingleObject(g_probe_m1, 4000);
+    ReleaseMutex(g_probe_m2);
+    return 0;
+}
+
+// One direct WCT query. Returns 0 on a failed call, 1 on a chain without a
+// cycle, 2 on a cycle; the error code and node count go back for the log.
+int ProbeThreadWct(HWCT session, uint32_t thread_id, DWORD* last_error,
+                   DWORD* node_count_out, BOOL* is_cycle_out) {
+    DWORD node_count = WCT_MAX_NODE_COUNT;
+    WAITCHAIN_NODE_INFO nodes[WCT_MAX_NODE_COUNT];
+    std::memset(nodes, 0, sizeof(nodes));
+    BOOL is_cycle = FALSE;
+    SetLastError(0);
+    const BOOL ok = GetThreadWaitChain(session, /*Context*/ 0, /*Flags*/ 0,
+                                       thread_id, &node_count, nodes,
+                                       &is_cycle);
+    *last_error = ok ? 0 : GetLastError();
+    *node_count_out = node_count;
+    *is_cycle_out = is_cycle;
+    if (!ok) return 0;
+    return is_cycle ? 2 : 1;
+}
+
+// True when a direct WCT scan saw the mutex pair's cycle. The counts and the
+// last error go back so a false answer can say what it saw.
+bool WctCycleDetectionWorks(unsigned* query_count, DWORD* last_error) {
+    *query_count = 0;
+    *last_error = 0;
+    g_probe_m1 = CreateMutexW(nullptr, FALSE, nullptr);
+    g_probe_m2 = CreateMutexW(nullptr, FALSE, nullptr);
+    g_probe_owned1 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_probe_owned2 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_probe_m1 || !g_probe_m2 || !g_probe_owned1 || !g_probe_owned2) {
+        *last_error = GetLastError();
+        return false;
+    }
+    HANDLE t1 = CreateThread(nullptr, 0, &ProbeWorker1, nullptr, 0, nullptr);
+    HANDLE t2 = CreateThread(nullptr, 0, &ProbeWorker2, nullptr, 0, nullptr);
+    bool seen = false;
+    HWCT session = t1 && t2 ? OpenThreadWaitChainSession(0, nullptr) : nullptr;
+    if (session) {
+        WaitForSingleObject(g_probe_owned1, 5000);
+        WaitForSingleObject(g_probe_owned2, 5000);
+        Sleep(200);
+        const uint32_t id1 = GetThreadId(t1);
+        const uint32_t id2 = GetThreadId(t2);
+        for (int attempt = 0; attempt < 12 && !seen; ++attempt) {
+            const uint32_t ids[2] = {id1, id2};
+            for (int which = 0; which < 2 && !seen; ++which) {
+                DWORD err = 0;
+                DWORD node_count = 0;
+                BOOL is_cycle = FALSE;
+                const int result =
+                    ProbeThreadWct(session, ids[which], &err, &node_count,
+                                   &is_cycle);
+                ++*query_count;
+                if (result == 2) {
+                    seen = true;
+                } else if (err != 0) {
+                    *last_error = err;
+                }
+            }
+            if (!seen) Sleep(200);
+        }
+        CloseThreadWaitChainSession(session);
+    } else {
+        *last_error = GetLastError();
+    }
+    // The peer waits time out on their own; join to keep the probe clean.
+    if (t1) {
+        WaitForSingleObject(t1, 8000);
+        CloseHandle(t1);
+    }
+    if (t2) {
+        WaitForSingleObject(t2, 8000);
+        CloseHandle(t2);
+    }
+    CloseHandle(g_probe_m1);
+    CloseHandle(g_probe_m2);
+    CloseHandle(g_probe_owned1);
+    CloseHandle(g_probe_owned2);
+    g_probe_m1 = g_probe_m2 = g_probe_owned1 = g_probe_owned2 = nullptr;
+    return seen;
+}
+
 }  // namespace
 
 int main() {
@@ -154,7 +273,47 @@ int main() {
         found = ScanForDeadlocks(0, reports, 4);
         if (found == 0) Sleep(200);
     }
-    CHECK(found >= 1);
+    if (found == 0) {
+        // What WCT itself says about the two blocked threads, before the
+        // test decides anything.
+        HWCT diag_session = OpenThreadWaitChainSession(0, nullptr);
+        if (diag_session) {
+            const uint32_t worker_ids[2] = {GetThreadId(a), GetThreadId(b)};
+            for (int which = 0; which < 2; ++which) {
+                DWORD err = 0;
+                DWORD node_count = 0;
+                BOOL is_cycle = FALSE;
+                const int result = ProbeThreadWct(diag_session, worker_ids[which],
+                                                  &err, &node_count, &is_cycle);
+                std::fprintf(stderr,
+                             "[f73-watchdog] diag: worker %u wct=%s err=%lu "
+                             "nodes=%lu cycle=%d\n",
+                             which, result == 0 ? "failed" : "ok",
+                             (unsigned long)err, (unsigned long)node_count,
+                             (int)is_cycle);
+            }
+            CloseThreadWaitChainSession(diag_session);
+        }
+        // Can this host's WCT report any cycle at all? A real mutex pair
+        // answers that: when it also finds nothing, the platform's WCT is
+        // blind and the critical-section assertions cannot be exercised
+        // here; when it does find the mutex cycle, the critical-section
+        // miss is this tree's defect and the test fails below.
+        unsigned probe_queries = 0;
+        DWORD probe_error = 0;
+        if (!WctCycleDetectionWorks(&probe_queries, &probe_error)) {
+            std::fprintf(stderr,
+                         "[f73-watchdog] SKIP: WCT reported no cycle for the "
+                         "critical-section pair in %d scans, and the mutex "
+                         "probe (%u queries, last error %lu) found none "
+                         "either; this host's WCT answers no cycles\n",
+                         10, probe_queries, (unsigned long)probe_error);
+        } else {
+            CHECK(found >= 1);
+        }
+    } else {
+        CHECK(found >= 1);
+    }
     if (found >= 1) {
         // The report names the two threads of the cycle, once each.
         CHECK(reports[0].thread_count == 2);
