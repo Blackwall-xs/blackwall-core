@@ -19,6 +19,7 @@
 #include "sx_check.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -627,6 +628,46 @@ void TestShadowResidency() {
     SX_REQUIRE(decision.evict_bytes == 0);
 }
 
+void TestGpuUploadBacking() {
+    using blackwall::gpu::DecideGpuUploadBacking;
+    using blackwall::gpu::GpuUploadBackingDecision;
+
+    // The run opted out: the device's answer is not even read.
+    SX_REQUIRE(DecideGpuUploadBacking(true, true, false, 4096) ==
+               GpuUploadBackingDecision::kDisabledByEnv);
+    SX_REQUIRE(DecideGpuUploadBacking(false, true, false, 4096) ==
+               GpuUploadBackingDecision::kDisabledByEnv);
+
+    // A device that was never asked, or that answered no, takes nothing: the
+    // staging path is what such a host gets, whatever the switch says.
+    SX_REQUIRE(DecideGpuUploadBacking(false, true, true, 4096) ==
+               GpuUploadBackingDecision::kUnsupported);
+    SX_REQUIRE(DecideGpuUploadBacking(false, false, true, 4096) ==
+               GpuUploadBackingDecision::kUnsupported);
+    SX_REQUIRE(DecideGpuUploadBacking(true, false, true, 4096) ==
+               GpuUploadBackingDecision::kUnsupported);
+
+    // The feature is there and on: a buffer within the ceiling takes it.
+    SX_REQUIRE(DecideGpuUploadBacking(true, true, true, 4096) ==
+               GpuUploadBackingDecision::kUse);
+    SX_REQUIRE(DecideGpuUploadBacking(true, true, true,
+                                      blackwall::gpu::kGpuUploadMaxBufferBytes) ==
+               GpuUploadBackingDecision::kUse);
+
+    // A buffer of no bytes, or one past the ceiling, is refused outright - the
+    // backing is for buffers the runner shadows, and a shadow of either does
+    // not exist.
+    SX_REQUIRE(DecideGpuUploadBacking(true, true, true, 0) ==
+               GpuUploadBackingDecision::kRefused);
+    SX_REQUIRE(DecideGpuUploadBacking(true, true, true,
+                                      blackwall::gpu::kGpuUploadMaxBufferBytes + 1) ==
+               GpuUploadBackingDecision::kRefused);
+
+    // The switch itself is the shim's env read (`BLACKWALL_GPU_UPLOAD`, on
+    // unless it is exactly "0"), which a /WX test target cannot call; the
+    // decisions above take it as the argument it is handed.
+}
+
 void TestHeapPlacement() {
     using blackwall::gpu::HeapPlacement;
     using blackwall::gpu::HeapPlacementOutcome;
@@ -737,6 +778,7 @@ int main() {
     TestVramSlabPool();
     TestGpuVaPageDirectory();
     TestShadowResidency();
+    TestGpuUploadBacking();
     TestHeapPlacement();
     TestSharedPageRegistry();
 #if defined(_WIN32)

@@ -6,6 +6,7 @@
 #include "blackwall/kernel/xmemory.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -2546,5 +2547,27 @@ Status UavReadbackSnapshot::Diff(const void* cpu_copy,
     }
     return DiffUavReadback(bytes_.data(), cpu_copy, gpu_copy, bytes_.size(), coalesce_bytes,
                            use_vector, out);
+}
+
+bool GpuUploadBackingEnabled() {
+    // Read on every ask rather than cached: a test that flips the switch in its
+    // own process must see the flip, and a getenv in a decision taken a few
+    // times a frame is not the path's cost.
+    const char* v = std::getenv("BLACKWALL_GPU_UPLOAD");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+GpuUploadBackingDecision DecideGpuUploadBacking(bool probed, bool supported, bool enabled,
+                                                uint64_t bytes) {
+    if (!enabled) {
+        return GpuUploadBackingDecision::kDisabledByEnv;
+    }
+    if (!probed || !supported) {
+        return GpuUploadBackingDecision::kUnsupported;
+    }
+    if (bytes == 0 || bytes > kGpuUploadMaxBufferBytes) {
+        return GpuUploadBackingDecision::kRefused;
+    }
+    return GpuUploadBackingDecision::kUse;
 }
 }  // namespace blackwall::gpu
