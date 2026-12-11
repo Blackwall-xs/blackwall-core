@@ -89,6 +89,64 @@ bool DescriptorMirrorSwitchIsOn(const char* value);
 // plain decimal number or zero is not a limit and leaves the default in place.
 uint32_t HostDescriptorLimitFromValue(const char* value);
 
+// F56: the typed null form a cleared UAV slot is written as. A driver that
+// validates the type of a null view against the shader's declared type removes
+// the device for a mismatch, so the type the slot held is remembered and the
+// clear is written as that type rather than as one generic null.
+enum class DescriptorUavKind : uint8_t {
+    None = 0,     // not a UAV slot: cleared with a null CBV/SRV (or a sampler)
+    Float = 1,    // typed float null UAV
+    Uint = 2,     // typed uint null UAV
+    RawBuffer = 3  // raw or structured buffer null UAV
+};
+
+// The opaque token a slot keeps for the resource it views. Zero is "nothing",
+// which is what a null view records and what the mirror starts every slot with.
+inline constexpr uint64_t kNoKeptDescriptorResource = 0;
+// The device-free arithmetic behind the shim's per-thread CPU-only RTV/DSV
+// staging descriptor heaps. One instance per thread and per heap type: `Allocate`
+// is the only writer of the cursor, so a thread never contends with another
+// thread for a staging slot at all. A run that asks for more slots than the ring
+// holds wraps to the front and reports the wrap, which is safe because a D3D12
+// command list copies the RTV/DSV descriptors it is given when it records them.
+class DescriptorStagingRing {
+public:
+    struct Run {
+        uint32_t first_slot = 0;
+        uint32_t count = 0;
+        // True when the run wrapped past the end of the ring.
+        bool wrapped = false;
+    };
+
+    DescriptorStagingRing() = default;
+    explicit DescriptorStagingRing(uint32_t capacity) { Resize(capacity); }
+    DescriptorStagingRing(const DescriptorStagingRing&) = delete;
+    DescriptorStagingRing& operator=(const DescriptorStagingRing&) = delete;
+
+    // Sizes the ring and resets the cursor. A capacity of zero makes every
+    // allocation an empty run.
+    void Resize(uint32_t capacity);
+
+    uint32_t capacity() const noexcept { return capacity_; }
+    uint32_t cursor() const noexcept { return cursor_; }
+
+    // The next `count` consecutive staging slots. A count larger than the ring
+    // is clamped to its capacity; the run is the longest consecutive stretch
+    // that fits, wrapping to the front when the tail is too short. A caller
+    // therefore gets the same slots back only after a whole ring has passed.
+    Run Allocate(uint32_t count);
+
+    // How many calls were served and how many of them wrapped. A test pins both
+    // to the arithmetic, and a run reports them beside the descriptor counters.
+    uint64_t allocations() const noexcept { return allocations_.load(std::memory_order_relaxed); }
+    uint64_t wraps() const noexcept { return wraps_.load(std::memory_order_relaxed); }
+
+private:
+    uint32_t capacity_ = 0;
+    uint32_t cursor_ = 0;
+    std::atomic<uint64_t> allocations_{0};
+    std::atomic<uint64_t> wraps_{0};
+};
 // A bitset of written console slots, one atomic word per 64 slots.
 //
 // `Mark` is a single `fetch_or` and `IsMarked` is a single load, so neither
@@ -146,6 +204,16 @@ struct DescriptorMirrorStats {
     uint64_t peak_host_slots = 0;
     // Host slots in use at the moment the snapshot was taken.
     uint64_t host_slots_in_use = 0;
+    // F56: resource tokens the mirror kept (a slot began naming a resource) and
+    // the ones it handed back to the caller to release (a slot was overwritten
+    // or retired). A run that reports these can say the retention path ran.
+    uint64_t resources_retained = 0;
+    uint64_t resources_released = 0;
+    // Host slots recycled only after the fence that named them had completed.
+    uint64_t slots_retired = 0;
+    // Evictions refused because the candidate slot was still in flight; the
+    // next pass recycles it once `AdvanceFence` reaches its value.
+    uint64_t delayed_recycles = 0;
 };
 
 // The mirror of one console descriptor heap over a bounded host slot pool.
@@ -206,6 +274,51 @@ public:
     // The host slots recycled since the last call, in the order they were
     // recycled, each of which the caller must clear before it is written again.
     std::vector<uint32_t> TakeClears();
+    // F56: records what a completed write into `console_slot` names. The
+    // `resource_token` is opaque to the mirror - the shim's handle for the
+    // resource it keeps a reference to - and `null_kind` is the typed null the
+    // slot is cleared with when the pool recycles it. A token of
+    // `kNoKeptDescriptorResource` records a null view. A different nonzero token
+    // overwriting the slot reports the old one through `TakeReleasedResources`,
+    // so the caller releases the reference at the moment the descriptor stops
+    // naming it.
+    void NoteBinding(uint32_t console_slot, uint64_t resource_token,
+                     DescriptorUavKind null_kind);
+
+    // The resource token `console_slot` currently views, or
+    // `kNoKeptDescriptorResource`.
+    uint64_t ResourceToken(uint32_t console_slot) const noexcept;
+
+    // The typed null form the console slot (or its host slot) is cleared with.
+    DescriptorUavKind NullKind(uint32_t console_slot) const noexcept;
+    DescriptorUavKind NullKindForHostSlot(uint32_t host_slot) const noexcept;
+
+    // The tokens whose kept reference the caller may release now, because the
+    // slots naming them have been overwritten or retired. Each token is reported
+    // once; the caller still holds the reference until it sees the token here.
+    std::vector<uint64_t> TakeReleasedResources();
+
+    // Every token still kept. A heap dropping its mirror uses this to release
+    // the whole set rather than leaking the last reference of each resource.
+    std::vector<uint64_t> TakeAllResourceTokens();
+
+    // F56: the fence that names every host slot currently resident. The shim
+    // calls this before it submits the lists that name the heap, with a
+    // monotonically increasing submission value, so a slot is not recycled while
+    // a list that names it is still in flight.
+    void MarkAllInFlight(uint64_t fence_value);
+    void MarkSlotInFlight(uint32_t console_slot, uint64_t fence_value);
+
+    // F56: the device's completion point. Every slot whose in-flight value is at
+    // or below `completed_value` becomes recyclable again. A value behind the
+    // last one is ignored, so two queues that report out of order cannot move the
+    // mirror backwards.
+    void AdvanceFence(uint64_t completed_value);
+    uint64_t completed_fence() const noexcept {
+        return completed_fence_.load(std::memory_order_acquire);
+    }
+    // Host slots whose in-flight fence has not completed yet.
+    uint32_t pending_retirements() const noexcept;
 
     const DescriptorDirtyBitset& dirty() const noexcept { return dirty_; }
     DescriptorMirrorStats Stats() const;
@@ -243,9 +356,14 @@ private:
     // that held it. The shard's mutex must be held. `clear` says the slot must
     // be reported to the caller to be cleared.
     void ReleaseLocked(Shard& shard, uint32_t host_slot, bool clear);
-
     uint32_t NextShardCursor(const Shard& shard) const noexcept;
     void NoteSlotTaken(const Shard& shard, uint32_t host_slot);
+
+    // Records the resource a slot was naming for the caller to release. Called
+    // with the shard's mutex held; the list itself has its own lock.
+    void NoteResourceReleased(uint32_t host_slot);
+
+    bool IsSlotSafeToRecycle(uint32_t host_slot) const noexcept;
 
     uint32_t console_slots_ = 0;
     uint32_t host_slots_ = 0;
@@ -257,6 +375,13 @@ private:
     std::unique_ptr<std::atomic<uint32_t>[]> owner_;
     // host slot -> how many windows have it pinned.
     std::unique_ptr<std::atomic<uint32_t>[]> pins_;
+    // F56: host slot -> the opaque token of the resource it views (0 for a null
+    // view), the typed null form that clears it, and the last submission that
+    // named it. The fence array is what delays a recycle until the GPU has
+    // finished with the descriptor the slot held.
+    std::unique_ptr<std::atomic<uint64_t>[]> slot_resource_;
+    std::unique_ptr<std::atomic<uint8_t>[]> slot_null_kind_;
+    std::unique_ptr<std::atomic<uint64_t>[]> slot_fence_;
 
     // The shards are held by pointer because a mutex is neither copyable nor
     // movable, and a vector of them is not reallocatable.
@@ -266,6 +391,15 @@ private:
 
     mutable std::mutex clear_mutex_;
     std::vector<uint32_t> clears_;
+
+    mutable std::mutex released_mutex_;
+    std::vector<uint64_t> released_resources_;
+
+    std::atomic<uint64_t> completed_fence_{0};
+    std::atomic<uint64_t> resources_retained_{0};
+    std::atomic<uint64_t> resources_released_{0};
+    std::atomic<uint64_t> slots_retired_{0};
+    std::atomic<uint64_t> delayed_recycles_{0};
 
     std::atomic<uint64_t> writes_{0};
     std::atomic<uint64_t> marks_{0};
@@ -277,5 +411,6 @@ private:
     std::atomic<uint64_t> in_use_{0};
     std::atomic<uint64_t> peak_in_use_{0};
 };
+
 
 }  // namespace blackwall::gpu
