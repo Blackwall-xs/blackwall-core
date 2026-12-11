@@ -185,6 +185,7 @@ public:
 
     Md MdStr(const std::string& s);
     Md MdValue(V v);
+    Md MdType(Ty t);
     Md MdNode(std::vector<std::optional<Md>> ops);
     void NamedMd(const std::string& name, std::vector<Md> nodes);
 
@@ -429,12 +430,20 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& info);
 // object looks the export up by, the `ShaderKind` it is (7 RayGeneration, 8
 // Intersection, 9 AnyHit, 10 ClosestHit, 11 Miss, 12 Callable) and the byte
 // sizes of the ray payload and intersection attributes its signature carries.
+// Per-export resource records (for SRVs, UAVs, CBVs, samplers) mirror the
+// module-level `dx.resources` so dxil.dll can validate each export's bindings.
 struct RdatExport {
     std::string function_name;
     std::string export_name;
     uint32_t shader_kind = 7;
     uint32_t payload_bytes = 0;
     uint32_t attribute_bytes = 0;
+    // Per-export resource records: indices into the module's resource tables
+    // for each class (SRV, UAV, CBV, Sampler). 0xFFFFFFFF means no record.
+    std::vector<uint32_t> srv_records;
+    std::vector<uint32_t> uav_records;
+    std::vector<uint32_t> cbv_records;
+    std::vector<uint32_t> sampler_records;
 };
 
 // Builds the `RDAT` (runtime data) part a `lib_6_x` container has to carry: a

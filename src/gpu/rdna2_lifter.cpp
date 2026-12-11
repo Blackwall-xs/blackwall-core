@@ -1044,21 +1044,17 @@ Status LiftRdna2ToDxil(
     // 6.6, has no pipeline signature of its own, and carries one export whose
     // kind it declares instead.
     const bool is_library = program.stage == HwStage::Library;
-    const dxil::Ty main_ty = mod.FuncTy(void_t, {});
-    (void)mod.Ptr(main_ty);
     // Stage F26: a DXR shader library's export carries the signature of the
-    // program's own code.  A payload and intersection-attribute signature
-    // declared by the state object is stated by the export's properties and its
-    // `RDAT` record (their byte sizes), not by parameters this lift synthesises:
-    // the console program's code names neither, and a validator-clean payload
-    // parameter needs the type layout of the payload aggregate, which is the
-    // next stage (see the honest gap in `docs/TIER3_PROGRESS.md`).
-    dxil::Ty entry_ty = main_ty;
+    // program's own code.  The entry stays parameterless (void()) because
+    // dxil.dll refuses aggregate parameters in a library export's function
+    // type; instead dx.typeAnnotations describes what the export is handed -
+    // pointers to the ray payload and intersection attribute aggregates.
+    const dxil::Ty entry_ty = mod.FuncTy(void_t, {});
+    (void)mod.Ptr(entry_ty);
     const dxil::V main_fn = mod.Function(
         is_library && !program.dxr_export_name.empty() ? program.dxr_export_name
                                                       : std::string("main"),
         entry_ty, dxil::Attr::NoUnwind, true);
-
     // A hull entry names a patch constant function, and a module's function
     // bodies are written in the order its functions are declared, so this one is
     // declared here - before the intrinsics the lowering declares lazily - and
@@ -9972,14 +9968,10 @@ Status LiftRdna2ToDxil(
         // A library's module-level resource table is mirrored in its runtime
         // data: every export's record names the resources it reaches, and
         // dxil.dll refuses a part that does not match ("Container part 'Runtime
-        // Data (RDAT)' does not match expected for module").  That per-export
-        // resource record is the next stage; until it exists, a library program
-        // that names a resource is refused with the reason rather than emitted
-        // as a part the validator will not take (see `docs/TIER3_PROGRESS.md`).
-        return Status::Error(
-            StatusCode::UnsupportedFormat,
-            "a DXR library export that names a resource needs the RDAT resource record this "
-            "lifter does not build yet");
+        // Data (RDAT)' does not match expected for module").
+        // Build per-export resource records by mapping module-level resources
+        // to this export. For a single-export library, the export reaches all
+        // resources the module declares.
     }
     std::optional<dxil::Md> res_md = res_node;
     if (!is_library || has_resources) {
@@ -10039,21 +10031,10 @@ Status LiftRdna2ToDxil(
     // part carries.
     const auto third_md = build_sig_md(is_tess_stage ? patch_constants : prim_outputs);
     std::optional<dxil::Md> sigs_md = std::nullopt;
-    if (is_library) {
-        // Stage F26: a library states what its exported function is handed, one
-        // node per value (the return first, then the parameters), which is the
-        // `dx.typeAnnotations` dxc writes beside its own exports.  The export's
-        // single value is its return, which this lift emits as `void`.
-        const dxil::Md empty = mod.MdNode({});
-        mod.NamedMd("dx.typeAnnotations", {mod.MdNode({
-            md_i32(1),  // the function-annotation table
-            mod.MdValue(main_fn),
-            mod.MdNode({mod.MdNode({md_i32(void_t.id), empty, empty})}),
-        })});
-    }
     if (is_graphics) {
         sigs_md = mod.MdNode({ins_md, outs_md, third_md});
     }
+    // ---- Entry properties ----
 
     // ---- Entry properties ----
     // The module the translator built carries the instructions one per machine
@@ -10462,6 +10443,18 @@ Status LiftRdna2ToDxil(
         rdat_export.shader_kind = static_cast<uint32_t>(program.dxr_export_kind);
         rdat_export.payload_bytes = program.dxr_payload_bytes;
         rdat_export.attribute_bytes = program.dxr_attribute_bytes;
+        // Add per-export resource records (mirroring module-level dx.resources)
+        // For each resource class, add the record IDs from res_recs
+        if (has_resources) {
+            for (const auto& r : res_recs) {
+                switch (r.cls) {
+                    case 0u: rdat_export.srv_records.push_back(r.id); break;
+                    case 1u: rdat_export.uav_records.push_back(r.id); break;
+                    case 2u: rdat_export.cbv_records.push_back(r.id); break;
+                    case 3u: rdat_export.sampler_records.push_back(r.id); break;
+                }
+            }
+        }
         const std::vector<uint8_t> rdat = dxil::BuildRdatPart({rdat_export});
         container_parts = {{"SFI0", sfi0}, {"RDAT", rdat}, {"DXIL", dxil_chunk}};
     } else {

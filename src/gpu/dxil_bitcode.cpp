@@ -502,6 +502,16 @@ Md BitcodeModule::MdNode(std::vector<std::optional<Md>> ops) {
     return {id};
 }
 
+Md BitcodeModule::MdType(Ty t) {
+    const uint32_t id = static_cast<uint32_t>(mds_.size());
+    MdDef d{};
+    d.kind = MdDef::Kind::Value;
+    d.ty = t;
+    d.val = V::Global(0);  // abs_id(Global(0)) == 0, so this writes {type_id, 0}
+    mds_.push_back(std::move(d));
+    return {id};
+}
+
 void BitcodeModule::NamedMd(const std::string& name, std::vector<Md> nodes) {
     named_mds_.emplace_back(name, std::move(nodes));
 }
@@ -2258,16 +2268,26 @@ std::vector<uint8_t> BuildRdatPart(const std::vector<RdatExport>& exports) {
     }
     while ((strings.size() % 4u) != 0u) strings.push_back(0u);
 
-    // The function table: its count, the width of one record, then the records.
+    // The function table: its count and one fixed record width (thirteen
+    // dwords, as dxc writes) then one record per export.  A record is the two
+    // name offsets, one resource-records count slot (number of per-class
+    // records the export names, 0xFFFFFFFF when none), one function-dependency
+    // slot (-1), the shader kind, the payload and attribute byte sizes, two
+    // feature words, the `1 << kind` stage flag, the shader kind beside the
+    // 6.3 minimum target (0x63), a reserved dword and the dependencies slot.
     std::vector<uint32_t> table;
     table.push_back(static_cast<uint32_t>(exports.size()));
     table.push_back(52u);  // thirteen dwords, the record width dxc writes
     for (size_t i = 0; i < exports.size(); ++i) {
         const RdatExport& e = exports[i];
         const uint32_t kind = e.shader_kind & 0xFFFFu;
+        const uint32_t resource_count = static_cast<uint32_t>(e.srv_records.size()) +
+                                        static_cast<uint32_t>(e.uav_records.size()) +
+                                        static_cast<uint32_t>(e.cbv_records.size()) +
+                                        static_cast<uint32_t>(e.sampler_records.size());
         table.push_back(name_offsets[i].first);
         table.push_back(name_offsets[i].second);
-        table.push_back(0xFFFFFFFFu);  // resource records: none
+        table.push_back(resource_count == 0u ? 0xFFFFFFFFu : resource_count);
         table.push_back(0xFFFFFFFFu);  // function dependencies: none
         table.push_back(kind);
         table.push_back(e.payload_bytes);
@@ -2276,8 +2296,8 @@ std::vector<uint8_t> BuildRdatPart(const std::vector<RdatExport>& exports) {
         table.push_back(0u);  // feature word
         table.push_back(1u << kind);  // the stage the export belongs to
         table.push_back((kind << 16) | 0x63u);  // kind beside the 6.3 minimum target
-        table.push_back(0u);
-        table.push_back(0xFFFFFFFFu);  // subobject/dependency slot: none
+        table.push_back(0u);          // reserved
+        table.push_back(0xFFFFFFFFu); // function dependencies: none
     }
 
     std::vector<uint8_t> out;
