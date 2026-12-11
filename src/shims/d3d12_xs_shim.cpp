@@ -2269,6 +2269,12 @@ struct XboxD3D12SimpleObjectProxy {
     ID3D12Object* pc_obj = nullptr;
 #endif
     const char* kind = "Object";
+    // F46, issue #176: the digest of the root-signature blob this proxy wraps,
+    // taken when the signature was created.  It is the contract a lift on the
+    // COM path is keyed by, so a module lifted under one root layout is never
+    // answered for another.  Zero on every object that is not a root
+    // signature.
+    uint64_t root_sig_blob_digest = 0;
     // F29: the stable digest of the state, and the handle of the handle-based device
     // that built it. Both are zero on an object that is not a pipeline state and on
     // a state built by a COM device this shim does not track, which is then never a
@@ -10667,23 +10673,26 @@ struct LibraryReference {
 // module the description is then pointed at, so it has to outlive the call.
 blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const void* bytes,
                                           size_t size,
-                                          blackwall::ShaderTranslationResult& translated) {
+                                          blackwall::ShaderTranslationResult& translated,
+                                          uint64_t contract_digest) {
     translated = blackwall::ShaderTranslationResult{};
     if (device == nullptr || bytes == nullptr || size == 0) return blackwall::Status::Ok();
     const auto* begin = static_cast<const uint8_t*>(bytes);
     const std::vector<uint8_t> console(begin, begin + size);
     // A lift is signed against the root layout its state runs under. The console's
-    // COM description names that signature by object rather than by its bytes, so
-    // a translation made here states no contract (0); the library below validates
-    // the description it is handed, so nothing is answered for another layout.
+    // COM description names that signature by object rather than by its bytes;
+    // the digest of the blob the signature was created from (F46) is what the
+    // lift's cache keys carry, so a module lifted under one layout is never
+    // answered for another. The library below still validates the description it
+    // is handed. Zero for a state that names no signature.
     //
     // F49: the learned-fallback table is handed over, so a pixel shader an earlier
     // removal blamed is lifted with the quad-helper fallback this time. The table is
     // held for the whole call, so a record made on another thread cannot free it
     // underneath the lift.
     const auto learned = LearnedFallbackTable();
-    return blackwall::TranslateXboxShaderToPc(console, translated, &device->LiftCacheRef(), 0,
-                                              learned.get());
+    return blackwall::TranslateXboxShaderToPc(console, translated, &device->LiftCacheRef(),
+                                              contract_digest, learned.get());
 }
 
 // The digest a graphics state's library entry is named by: every module the state
@@ -10729,6 +10738,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         kept_state = std::make_shared<KeptGraphicsState>();
         kept_state->Keep(desc);
     }
+    // F46, issue #176: the digest of the blob the state's root signature was
+    // created from, taken before the pointer is remapped to the host object,
+    // is the contract the stages' lifts are keyed by.
+    const uint64_t root_sig_contract =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_blob_digest
+            : 0;
     if (desc.pRootSignature) {
         desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(
             reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)->pc_obj);
@@ -10761,7 +10778,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     for (const StageTranslation& stage : stages) {
         if (stage.slot->pShaderBytecode == nullptr || stage.slot->BytecodeLength == 0) continue;
         const blackwall::Status translated = TranslateComShaderStage(
-            obj, stage.slot->pShaderBytecode, stage.slot->BytecodeLength, *stage.translated);
+            obj, stage.slot->pShaderBytecode, stage.slot->BytecodeLength,
+            *stage.translated, root_sig_contract);
         if (!translated.ok()) {
             std::cerr << "[Blackwall][d3d12_xs] CreateGraphicsPipelineState: the " << stage.name
                       << " stage was refused: " << translated.message << "\n";
@@ -11093,6 +11111,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
     if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc = *reinterpret_cast<const D3D12_COMPUTE_PIPELINE_STATE_DESC*>(pDesc);
+    // F46, issue #176: the digest of the blob the state's root signature was
+    // created from, taken before the pointer is remapped to the host object,
+    // is the contract the compute lift is keyed by.
+    const uint64_t root_sig_contract =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_blob_digest
+            : 0;
     if (desc.pRootSignature) {
         desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(
             reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)->pc_obj);
@@ -11103,7 +11129,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
     blackwall::ShaderTranslationResult cs_tr{};
     if (desc.CS.pShaderBytecode != nullptr && desc.CS.BytecodeLength != 0) {
         const blackwall::Status translated = TranslateComShaderStage(
-            obj, desc.CS.pShaderBytecode, desc.CS.BytecodeLength, cs_tr);
+            obj, desc.CS.pShaderBytecode, desc.CS.BytecodeLength, cs_tr,
+            root_sig_contract);
         if (!translated.ok()) {
             std::cerr << "[Blackwall][d3d12_xs] CreateComputePipelineState: the CS stage was "
                          "refused: " << translated.message << "\n";
@@ -11248,6 +11275,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_rs;
     proxy->kind = "RootSignature";
+    // F46, issue #176: the digest of the blob the signature was created from
+    // is the contract digest a lift under this signature is keyed by.
+    proxy->root_sig_blob_digest = blackwall::HashShaderBytes(
+        reinterpret_cast<const uint8_t*>(pBlob), static_cast<size_t>(blobLen));
     *out = proxy;
     return 0;
 #else

@@ -6,7 +6,13 @@
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
 
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <utility>
 
 #if defined(_WIN32)
@@ -62,6 +68,45 @@ ShaderStage DecodeDxbcProgramType(uint16_t program_type) {
         case 5: return ShaderStage::Compute;
         case 6: return ShaderStage::Library;
         default: return ShaderStage::Unknown;
+    }
+}
+
+// The stage a container's PSV0 runtime info names.  The runtime info block
+// begins after the chunk's own size word, and its stage byte sits at offset 24
+// (`info[24] = p.stage` in the builder); 0xFF means the container names no
+// stage this can read.
+uint8_t ReadPsv0StageByte(const std::vector<uint8_t>& container) {
+    if (container.size() < 32u ||
+        std::memcmp(container.data(), "DXBC", 4) != 0) {
+        return 0xFFu;
+    }
+    const uint32_t count = ReadU32(container.data() + 28);
+    if (count > 512u || 32ull + 4ull * count > container.size()) {
+        return 0xFFu;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t off = ReadU32(container.data() + 32 + 4 * i);
+        if (off + 8 > container.size() || off + 8 + 28 > container.size()) continue;
+        if (std::memcmp(container.data() + off, "PSV0", 4) != 0) continue;
+        return container[off + 8 + 4 + 24];
+    }
+    return 0xFFu;
+}
+
+// The PSV0 stage byte the override loader compares against the program it
+// would replace: the six stages the ShaderStage enum spells.  A container
+// naming one of the stages the enum does not carry (mesh, amplification) is
+// not an override this loader accepts, which the error says.
+bool Psv0StageMatches(uint8_t psv_stage, ShaderStage stage) {
+    switch (psv_stage) {
+        case 0u: return stage == ShaderStage::Pixel;
+        case 1u: return stage == ShaderStage::Vertex;
+        case 2u: return stage == ShaderStage::Geometry;
+        case 3u: return stage == ShaderStage::Hull;
+        case 4u: return stage == ShaderStage::Domain;
+        case 5u: return stage == ShaderStage::Compute;
+        case 6u: return stage == ShaderStage::Library;
+        default: return false;
     }
 }
 
@@ -240,6 +285,62 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
     return Status::Error(StatusCode::UnsupportedFormat, "Unrecognized shader container magic");
 }
 
+std::string ShaderOverrideDirectory() {
+    const char* value = std::getenv("BLACKWALL_SHADER_OVERRIDE_DIR");
+    if (value == nullptr) return {};
+    return std::string(value);
+}
+
+Status TryLoadShaderOverride(uint64_t shader_hash, ShaderStage stage,
+                             const std::string& directory,
+                             std::vector<uint8_t>& out_container, bool& out_found) {
+    out_container.clear();
+    out_found = false;
+    if (directory.empty()) return Status::Ok();
+    char name[32];
+    std::snprintf(name, sizeof(name), "%016llx.dxil",
+                  static_cast<unsigned long long>(shader_hash));
+    const std::string path = directory + "/" + name;
+    std::ifstream file(path, std::ios::binary);
+    if (!file.good()) return Status::Ok();  // no override names this hash
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)),
+                               std::istreambuf_iterator<char>());
+    if (bytes.empty()) {
+        return Status::Error(StatusCode::ShaderError,
+                             "shader override " + path + " is empty");
+    }
+    if (bytes.size() < 32u || std::memcmp(bytes.data(), "DXBC", 4) != 0) {
+        return Status::Error(StatusCode::ShaderError,
+                             "shader override " + path + " is not a DXBC container");
+    }
+    // The container's own length word has to name the file's whole size: a
+    // torn or appended file is refused here rather than served to a state that
+    // would read past its end.
+    const uint32_t declared_size = ReadU32(bytes.data() + 24);
+    if (declared_size != bytes.size()) {
+        return Status::Error(
+            StatusCode::ShaderError,
+            "shader override " + path + " is torn: the container names " +
+                std::to_string(declared_size) + " bytes, the file holds " +
+                std::to_string(bytes.size()));
+    }
+    const uint8_t psv_stage = ReadPsv0StageByte(bytes);
+    if (psv_stage == 0xFFu) {
+        return Status::Error(StatusCode::ShaderError,
+                             "shader override " + path + " names no readable PSV0 stage");
+    }
+    if (!Psv0StageMatches(psv_stage, stage)) {
+        return Status::Error(
+            StatusCode::ShaderError,
+            "shader override " + path + " is stage " + std::to_string(psv_stage) +
+                ", the program it replaces is stage " +
+                std::to_string(static_cast<uint32_t>(stage)));
+    }
+    out_container = std::move(bytes);
+    out_found = true;
+    return Status::Ok();
+}
+
 Status TranslateXboxShaderToPc(
     const std::vector<uint8_t>& xbox_bytecode,
     ShaderTranslationResult& out_result,
@@ -250,6 +351,29 @@ Status TranslateXboxShaderToPc(
     Status st = InspectShaderContainer(xbox_bytecode, out_result.source_info);
     if (!st.ok()) {
         return st;
+    }
+
+    // F46, issue #176: the opt-in per-hash override.  When the environment
+    // names a directory and a file in it names this container's own hash, that
+    // file is the module the translation answers, lifted or not - it is what
+    // the caller put there on purpose.  A file that exists and fails a check
+    // fails the translation, so a broken override is never silently skipped;
+    // a hash with no file translates exactly as before.
+    const std::string override_dir = ShaderOverrideDirectory();
+    if (!override_dir.empty()) {
+        std::vector<uint8_t> overridden;
+        bool override_found = false;
+        const Status override_st =
+            TryLoadShaderOverride(out_result.source_info.content_hash,
+                                  out_result.source_info.stage, override_dir,
+                                  overridden, override_found);
+        if (!override_st.ok()) return override_st;
+        if (override_found) {
+            out_result.pc_bytecode = std::move(overridden);
+            out_result.translated_hash = HashShaderBytes(
+                out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
+            return Status::Ok();
+        }
     }
 
     // A container that names native RDNA2 programs - an XS2/FSPX scarlett blob, or
