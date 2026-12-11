@@ -429,20 +429,51 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& info);
 // object looks the export up by, the `ShaderKind` it is (7 RayGeneration, 8
 // Intersection, 9 AnyHit, 10 ClosestHit, 11 Miss, 12 Callable) and the byte
 // sizes of the ray payload and intersection attributes its signature carries.
+// One resource of the module's `dx.resources` table, as the `RDAT` resource
+// table records it (the class, the `ResourceKind`, the range it covers and the
+// name it carries).  An export names the resources it reaches by index into
+// this table.
+struct RdatResource {
+    uint32_t cls = 0;  // 0 SRV, 1 UAV, 2 CBV, 3 sampler
+    uint32_t kind = 0;  // the DXIL `ResourceKind`
+    uint32_t id = 0;
+    uint32_t space = 0;
+    uint32_t lower = 0;  // first register of the range
+    uint32_t upper = 0;  // last register of the range
+    std::string name;    // empty: the record names no string
+    uint32_t flags = 0;
+};
 struct RdatExport {
     std::string function_name;
     std::string export_name;
     uint32_t shader_kind = 7;
     uint32_t payload_bytes = 0;
     uint32_t attribute_bytes = 0;
+    // The module's feature words, the two dxc writes in every function record
+    // (`GetFeatureInfo` of the flags the module declares, then zero).
+    uint32_t feature_info1 = 0;
+    uint32_t feature_info2 = 0;
+    // The minor shader model the export's own features require (the major is
+    // always 6): 6.3 for an export dxc would take as-is, 6.5 once it runs an
+    // inline ray query, which is the floor dxil.dll reads back.
+    uint32_t minimum_target_minor = 0x63u;
+    // The module's resources this export reaches, by index into the resource
+    // table `BuildRdatPart` is handed.  An export that reaches none states
+    // none, and the runtime data marks its record with no reference.
+    std::vector<uint32_t> resources;
 };
 
-// Builds the `RDAT` (runtime data) part a `lib_6_x` container has to carry: a
-// string buffer and the function table that describes each export, which is
-// where a state object reads a shader library's exports from.  dxil.dll refuses
-// a library container without one ("Missing part 'Runtime Data (RDAT)' required
-// by module"), which is why this exists beside the module itself.
-std::vector<uint8_t> BuildRdatPart(const std::vector<RdatExport>& exports);
+// Builds the `RDAT` (runtime data) part a `lib_6_x` container has to carry:
+// the string buffer, the resource table (one record per resource of the
+// module's `dx.resources`, present only when a resource exists), the function
+// table that describes each export, and the index arrays the function records
+// name their resource sets by - which is the table set dxc writes, and where a
+// state object reads a shader library's exports and bindings from.  dxil.dll
+// refuses a library container without one ("Missing part 'Runtime Data (RDAT)'
+// required by module"), and refuses one whose tables disagree with the
+// module's own metadata, which is why this exists beside the module itself.
+std::vector<uint8_t> BuildRdatPart(const std::vector<RdatResource>& resources,
+                                   const std::vector<RdatExport>& exports);
 
 // Packages FourCC chunks into a valid DXBC container with the D3D12 MD5 digest.
 std::vector<uint8_t> BuildDxbcContainer(

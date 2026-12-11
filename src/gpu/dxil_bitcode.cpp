@@ -1410,6 +1410,17 @@ std::vector<uint8_t> BitcodeModule::Write() const {
         plans.push_back(std::move(plan));
     }
 
+    // A function's parameters occupy the first value slots of its body, ahead
+    // of every instruction the body defines: a reader numbers the body's own
+    // values from the module's count plus the parameter count, so the deltas an
+    // instruction names are right only when both passes below start from that
+    // same base.  A parameterless function starts where the module's values
+    // end, which is what the single-entry layout has always written.
+    auto param_count = [&](uint32_t func) -> uint32_t {
+        const TypeDef& t = types_[funcs_[func].ty.id];
+        return t.kind == TypeDef::Kind::Func ? static_cast<uint32_t>(t.elems.size()) : 0u;
+    };
+
     const uint32_t base = funcs_base + static_cast<uint32_t>(consts_.size());
     // The function blocks have to be written in the order the functions are
     // declared in the module, because that is the order a reader pairs them
@@ -1420,10 +1431,11 @@ std::vector<uint8_t> BitcodeModule::Write() const {
     });
     std::vector<uint32_t> ids(insts_.size(), UINT32_MAX);
     for (const auto& plan : plans) {
-        // A function body's own values start where the module's do: the reader
-        // trims its value list back to the module's size after every body, so
-        // two bodies number their instructions from the same base.
-        uint32_t next_id = base;
+        // A function body's own values start where the module's do, past the
+        // parameters the body is handed: the reader trims its value list back
+        // to the module's size after every body, so two bodies number their
+        // instructions from the same base.
+        uint32_t next_id = base + param_count(plan.func);
         for (size_t bi : plan.layout) {
             const auto& blk = blocks_[bi];
             for (uint32_t pi : blk.phis) {
@@ -1502,7 +1514,7 @@ std::vector<uint8_t> BitcodeModule::Write() const {
 
     for (const auto& plan : plans) {
         if (plan.layout.empty()) continue;
-        uint32_t inst_id = base;
+        uint32_t inst_id = base + param_count(plan.func);
         const auto& layout = plan.layout;
         const auto& fold = plan.fold;
         const auto& pos = plan.pos;
@@ -2215,19 +2227,30 @@ std::vector<uint8_t> BuildPsv0Part(const PsvInfo& p) {
 
 // Stage F26: the runtime data part of a shader library container.  Its shape is
 // the one a state object reads: a header that names the parts, a string buffer
-// holding each export's function and export names, and the function table whose
-// one record per export says which shader kind it is and how large the payload
-// and attributes it is handed are.
+// holding each export's function and export names and each resource's name, the
+// resource table whose one record per resource of the module's `dx.resources`
+// says which class and kind it is and what range it covers, the function table
+// whose one record per export says which shader kind it is, how large the
+// payload and attributes it is handed are and which resources it reaches, and
+// the index arrays those reach-references name.
 //
 // The header is `{version, partCount, partOffset[partCount]}` with version 0x10,
 // and every part is `{kind, size}` followed by `size` bytes of data - 1 is the
-// string buffer and 4 the function table.  A function record is thirteen dwords
-// wide: the two name offsets, two unused offset slots (-1), the shader kind, the
-// payload and attribute byte sizes, two feature words, the `1 << kind` stage
-// flag, the shader kind beside the 6.3 minimum target (0x63), a reserved dword
-// and the dependencies slot (-1).  This is the layout dxc writes for the same
-// one-export library, and dxil.dll checks the part is there and well formed.
-std::vector<uint8_t> BuildRdatPart(const std::vector<RdatExport>& exports) {
+// string buffer, 3 the resource table, 4 the function table and 2 the index
+// arrays, which is the set and order dxc writes for a library that names
+// resources; a library that names none carries the string buffer and the
+// function table alone.  A resource record is eight dwords wide (the class, the
+// `ResourceKind`, the range id, the space, the lower and upper register of the
+// range, the name offset and the flags word); a function record is thirteen
+// dwords wide: the two name offsets, the reach-reference (an index into the
+// index arrays, 0xFFFFFFFF when the export names no resource), the function
+// dependency slot (-1), the shader kind, the payload and attribute byte sizes,
+// two feature words, the `1 << kind` stage flag, the shader kind beside the 6.3
+// minimum target (0x63), a reserved dword and the dependencies slot (-1).  This
+// is the layout dxc writes for the same library, and dxil.dll checks the part
+// is there, well formed and consistent with the module's own metadata.
+std::vector<uint8_t> BuildRdatPart(const std::vector<RdatResource>& resources,
+                                   const std::vector<RdatExport>& exports) {
     std::vector<uint8_t> strings = {0u};  // offset 0 is the empty string
     // A string is written once and shared: a function and its export that carry
     // the same name are one entry in the buffer, and the record's two name
@@ -2256,9 +2279,71 @@ std::vector<uint8_t> BuildRdatPart(const std::vector<RdatExport>& exports) {
         const uint32_t ex_off = intern(e.export_name, false);
         name_offsets.emplace_back(fn_off, ex_off);
     }
+    // A resource's name goes in the same buffer; a record that names none
+    // points at the empty string every buffer starts with.
+    std::vector<uint32_t> resource_name_offsets;
+    resource_name_offsets.reserve(resources.size());
+    for (const RdatResource& r : resources) {
+        resource_name_offsets.push_back(intern(r.name, false));
+    }
     while ((strings.size() % 4u) != 0u) strings.push_back(0u);
 
-    // The function table: its count, the width of one record, then the records.
+    // The resource table: its count and one fixed record width (eight dwords,
+    // the `RuntimeDataResourceInfo` dxc writes), then one record per resource:
+    // the class, the `ResourceKind`, the range id, the space, the lower and
+    // upper register of the range, the name offset and the flags word.
+    std::vector<uint32_t> res_table;
+    res_table.push_back(static_cast<uint32_t>(resources.size()));
+    res_table.push_back(32u);
+    for (const RdatResource& r : resources) {
+        res_table.push_back(r.cls);
+        res_table.push_back(r.kind);
+        res_table.push_back(r.id);
+        res_table.push_back(r.space);
+        res_table.push_back(r.lower);
+        res_table.push_back(r.upper);
+        res_table.push_back(resource_name_offsets[&r - resources.data()]);
+        res_table.push_back(r.flags);
+    }
+
+    // The reach-references: one index array per distinct resource set an export
+    // names, each `{count, ids...}`; a function record names its set by the
+    // array's index, or 0xFFFFFFFF when it names none.  Sets are shared, the
+    // way dxc shares them between exports of the same bindings.
+    std::vector<std::vector<uint32_t>> index_arrays;
+    std::vector<uint32_t> export_array_index;
+    export_array_index.reserve(exports.size());
+    for (const RdatExport& e : exports) {
+        if (e.resources.empty()) {
+            export_array_index.push_back(0xFFFFFFFFu);
+            continue;
+        }
+        uint32_t found = UINT32_MAX;
+        for (size_t a = 0; a < index_arrays.size(); ++a) {
+            if (index_arrays[a] == e.resources) {
+                found = static_cast<uint32_t>(a);
+                break;
+            }
+        }
+        if (found == UINT32_MAX) {
+            found = static_cast<uint32_t>(index_arrays.size());
+            index_arrays.push_back(e.resources);
+        }
+        export_array_index.push_back(found);
+    }
+    std::vector<uint32_t> arrays;
+    for (const auto& ids : index_arrays) {
+        arrays.push_back(static_cast<uint32_t>(ids.size()));
+        for (uint32_t id : ids) arrays.push_back(id);
+    }
+
+    // The function table: its count and one fixed record width (thirteen
+    // dwords, as dxc writes) then one record per export.  A record is the two
+    // name offsets, the reach-reference into the index arrays (0xFFFFFFFF when
+    // the export names no resource), one function-dependency slot (-1), the
+    // shader kind, the payload and attribute byte sizes, two feature words, the
+    // `1 << kind` stage flag, the shader kind beside the 6.3 minimum target
+    // (0x63), a reserved dword and the dependencies slot.
     std::vector<uint32_t> table;
     table.push_back(static_cast<uint32_t>(exports.size()));
     table.push_back(52u);  // thirteen dwords, the record width dxc writes
@@ -2267,17 +2352,17 @@ std::vector<uint8_t> BuildRdatPart(const std::vector<RdatExport>& exports) {
         const uint32_t kind = e.shader_kind & 0xFFFFu;
         table.push_back(name_offsets[i].first);
         table.push_back(name_offsets[i].second);
-        table.push_back(0xFFFFFFFFu);  // resource records: none
+        table.push_back(export_array_index[i]);
         table.push_back(0xFFFFFFFFu);  // function dependencies: none
         table.push_back(kind);
         table.push_back(e.payload_bytes);
         table.push_back(e.attribute_bytes);
-        table.push_back(0u);  // feature word
-        table.push_back(0u);  // feature word
+        table.push_back(e.feature_info1);  // the module's first feature word
+        table.push_back(e.feature_info2);  // the module's second feature word
         table.push_back(1u << kind);  // the stage the export belongs to
-        table.push_back((kind << 16) | 0x63u);  // kind beside the 6.3 minimum target
-        table.push_back(0u);
-        table.push_back(0xFFFFFFFFu);  // subobject/dependency slot: none
+        table.push_back((kind << 16) | e.minimum_target_minor);  // kind beside the minimum target
+        table.push_back(0u);          // reserved
+        table.push_back(0xFFFFFFFFu); // function dependencies: none
     }
 
     std::vector<uint8_t> out;
@@ -2287,19 +2372,48 @@ std::vector<uint8_t> BuildRdatPart(const std::vector<RdatExport>& exports) {
         out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
         out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
     };
-    const uint32_t string_part_off = 4u + 4u + 2u * 4u;
-    const uint32_t function_part_off =
-        string_part_off + 8u + static_cast<uint32_t>(strings.size());
+    const bool any_resources = !resources.empty();
+    // Four parts when a resource exists (string buffer, resource table,
+    // function table, index arrays, the order dxc writes), two otherwise.
+    const uint32_t part_count = any_resources ? 4u : 2u;
+    const uint32_t header_dwords = 2u + part_count;
+    uint32_t at = header_dwords * 4u;
+    const uint32_t string_part_off = at;
+    at += 8u + static_cast<uint32_t>(strings.size());
+    uint32_t resource_part_off = 0u;
+    uint32_t function_part_off = 0u;
+    uint32_t arrays_part_off = 0u;
+    if (any_resources) {
+        resource_part_off = at;
+        at += 8u + static_cast<uint32_t>(res_table.size() * 4u);
+        function_part_off = at;
+        at += 8u + static_cast<uint32_t>(table.size() * 4u);
+        arrays_part_off = at;
+    } else {
+        function_part_off = at;
+    }
     push_u32(0x10u);  // the runtime data version dxc writes
-    push_u32(2u);     // two parts: the string buffer and the function table
+    push_u32(part_count);
     push_u32(string_part_off);
+    if (any_resources) push_u32(resource_part_off);
     push_u32(function_part_off);
+    if (any_resources) push_u32(arrays_part_off);
     push_u32(1u);  // string buffer
     push_u32(static_cast<uint32_t>(strings.size()));
     out.insert(out.end(), strings.begin(), strings.end());
+    if (any_resources) {
+        push_u32(3u);  // resource table
+        push_u32(static_cast<uint32_t>(res_table.size() * 4u));
+        for (uint32_t w : res_table) push_u32(w);
+    }
     push_u32(4u);  // function table
     push_u32(static_cast<uint32_t>(table.size() * 4u));
     for (uint32_t w : table) push_u32(w);
+    if (any_resources) {
+        push_u32(2u);  // index arrays
+        push_u32(static_cast<uint32_t>(arrays.size() * 4u));
+        for (uint32_t w : arrays) push_u32(w);
+    }
     return out;
 }
 
