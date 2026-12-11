@@ -113,6 +113,8 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_native.cpp
     src/gpu/rdna2_ir.cpp
     src/gpu/rdna2_cfg.cpp
+    src/gpu/rdna2_bdd.cpp
+    src/gpu/rdna2_wave.cpp
     src/gpu/rdna2_waterfall.cpp
     src/gpu/dxil_bitcode.cpp
     src/gpu/rdna2_lifter.cpp
@@ -972,6 +974,8 @@ blackwall_add_test(test_rdna2_as_mesh_flat tests/test_rdna2_as_mesh_flat.cpp)
 blackwall_enable_warnings(test_rdna2_as_mesh_flat)
 blackwall_add_test(test_rdna2_stages tests/test_rdna2_stages.cpp)
 blackwall_enable_warnings(test_rdna2_stages)
+blackwall_add_test(test_rdna2_bdd_wave tests/test_rdna2_bdd_wave.cpp)
+blackwall_enable_warnings(test_rdna2_bdd_wave)
 
 blackwall_add_test(test_ffx_fsr_temporal tests/test_ffx_fsr_temporal.cpp)
 blackwall_enable_warnings(test_ffx_fsr_temporal)
