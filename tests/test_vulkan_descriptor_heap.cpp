@@ -1,5 +1,5 @@
-// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 
 // Stage F60, scope item 5: the VK_EXT_descriptor_heap path's own pieces.
 //

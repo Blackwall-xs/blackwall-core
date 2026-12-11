@@ -1,5 +1,5 @@
-// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 
 #include "blackwall/gpu/udmabuf.h"
 

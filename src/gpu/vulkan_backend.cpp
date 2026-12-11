@@ -1723,7 +1723,17 @@ Status VulkanBackend::Initialize() {
         gpl_features.pNext = nullptr;
         heap_features.pNext = nullptr;
         dyn_rendering.pNext = nullptr;
-        dci.pNext = &dyn_rendering;
+        // The first retry keeps the dynamic rendering feature only when its
+        // extension was probed and stays enabled: a feature struct for an
+        // extension the request does not enable is an invalid
+        // VkDeviceCreateInfo, and the ICD would be right to reject it again.
+        // Without that support the retry is the chain-free request, and the
+        // second step below must not run after it.
+        if (adapter_info_.supports_dynamic_rendering) {
+            dci.pNext = &dyn_rendering;
+        } else {
+            dci.pNext = nullptr;
+        }
         adapter_info_.mesh_shader_enabled = false;
         adapter_info_.graphics_pipeline_library_enabled = false;
         adapter_info_.descriptor_heap_enabled = false;
@@ -2931,7 +2941,7 @@ Status VulkanBackend::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc,
         }
     }
 
-    VkPipelineShaderStageCreateInfo stages[3]{};
+    VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = mesh_pipeline ? gpu::vk::kShaderStageMeshBit : gpu::vk::kShaderStageVertexBit;
     stages[0].module = vertex_module;
