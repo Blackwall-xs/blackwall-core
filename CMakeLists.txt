@@ -100,6 +100,8 @@ add_library(blackwall_core STATIC
     src/gpu/d3d12_core_probe.cpp
     src/gpu/d3d12_strings.cpp
     src/gpu/dred_forensics.cpp
+    src/gpu/pix3_events.cpp
+    src/gpu/pass_profiler.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/d3d12x_pso_store.cpp
     src/gpu/coherence.cpp
@@ -717,6 +719,13 @@ if(WIN32)
     blackwall_add_test(test_f73_device_lost_trap tests/test_f73_device_lost_trap.cpp)
     blackwall_enable_warnings(test_f73_device_lost_trap)
 endif()
+
+# F78 (issue #224): the PIX3 marker decoder and the pass profiler are
+# device-free, so their tests run on any host.
+blackwall_add_test(test_f78_pix3_decode tests/test_f78_pix3_decode.cpp)
+blackwall_enable_warnings(test_f78_pix3_decode)
+blackwall_add_test(test_f78_pass_profiler tests/test_f78_pass_profiler.cpp)
+blackwall_enable_warnings(test_f78_pass_profiler)
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)

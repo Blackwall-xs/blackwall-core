@@ -41,6 +41,8 @@
 #include "blackwall/gpu/drawn_pso_hotset.h"
 #include "blackwall/gpu/mip_dedup.h"
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/pass_profiler.h"
+#include "blackwall/gpu/pix3_events.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -6425,6 +6427,9 @@ struct XboxD3D12GraphicsCommandListProxy {
     // outlives it; a list the harness makes outside that path records nothing.
     TdrTracker* owner_tdr = nullptr;
     uint32_t command_list_id = 0;
+    // Stage F78: the queue kind this list records into, set at creation. A COPY
+    // or bundle list records no host queries, so its passes stay untimed.
+    blackwall::gpu::passes::QueueKind pix3_queue_kind = blackwall::gpu::passes::QueueKind::Direct;
     // The state and signature the guest last bound, as the values it passed, so a
     // draw's breadcrumb names them without reading the host objects.
     uint64_t last_pso_token = 0;
@@ -6686,6 +6691,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRelease(void* self, uintptr_t, uintptr_t,
         ForgetComputeRootState(obj);
         if (obj->pc_list) obj->pc_list->Release();
 #endif
+        // Stage F78: the list's pass journal goes with it.
+        blackwall::gpu::passes::GpuPassProfiler::Global().DropJournal(obj);
         delete obj;
     }
     return static_cast<intptr_t>(rem);
@@ -8176,6 +8183,90 @@ void BLACKWALL_GDK_CALLBACK CmdListClearRenderTargetViewTyped(
 #endif
 }
 intptr_t BLACKWALL_GDK_CALLBACK CmdListNoop(void*, uintptr_t, uintptr_t, uintptr_t) { return 0; }
+
+// Stage F78: the PIX3 markers a title writes on a command list. The payload is
+// decoded into the pass name it carries and, with `BLACKWALL_PIX3_EVENTS=1`,
+// journalled into the pass breadcrumb ring a crash report carries; with
+// `BLACKWALL_PIX3_TIMING=1` a BeginEvent brackets a pass with two timestamp
+// queries recorded into the host list and the queue resolves them at the
+// submission. Both switches are off by default (class B), so a title that
+// labels its passes sees nothing change. A payload the decoder cannot explain
+// is dropped, never shown as a name.
+intptr_t Pix3ListMarker(void* self, uintptr_t metadata, uintptr_t data, uintptr_t size,
+                        blackwall::gpu::pix3::EventKind kind) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (obj == nullptr) return 0;
+    // Both switches off is the no-op the slots were before this stage: no
+    // decode, no journal, no cost beyond the two cached switch reads.
+    const bool events = blackwall::gpu::pix3::EventsEnabled();
+    const bool timing = blackwall::gpu::pix3::TimingEnabled();
+    if (!events && !timing) return 0;
+    blackwall::gpu::pix3::DecodedEvent decoded;
+    const bool decoded_ok = blackwall::gpu::pix3::Decode(
+        static_cast<uint32_t>(metadata), reinterpret_cast<const void*>(data),
+        static_cast<size_t>(size), kind, &decoded);
+    if (!decoded_ok && kind != blackwall::gpu::pix3::EventKind::End) {
+        // An EndEvent carries no payload of its own; anything else the decoder
+        // cannot explain is dropped, never shown as a name.
+        return 0;
+    }
+    if (decoded_ok && events) {
+        // The breadcrumb journal is the events switch's answer alone; the
+        // timing switch brackets passes whether or not the names are
+        // journalled, so either switch works on its own.
+        blackwall::gpu::pix3::AppendPassBreadcrumb(
+            blackwall::gpu::passes::QueueKindName(obj->pix3_queue_kind), decoded.name);
+    }
+    if (!timing) return 0;
+    auto& profiler = blackwall::gpu::passes::GpuPassProfiler::Global();
+    const bool takes_queries =
+        obj->pc_list != nullptr &&
+        (obj->pix3_queue_kind == blackwall::gpu::passes::QueueKind::Direct ||
+         obj->pix3_queue_kind == blackwall::gpu::passes::QueueKind::Compute);
+    if (kind == blackwall::gpu::pix3::EventKind::Begin) {
+        const blackwall::gpu::passes::SlotPair pair =
+            profiler.BeginTimedPass(obj->pc_device, decoded.name, takes_queries);
+        auto* journal = profiler.JournalFor(obj);
+        if (journal == nullptr) return 0;
+        if (pair.begin == blackwall::gpu::passes::kNoQuerySlot) {
+            // Untimed by allocation: the pass keeps its name in the breakdown.
+            journal->BeginPassWithSlots(decoded.name, blackwall::gpu::passes::SlotPair{});
+            return 0;
+        }
+        auto* heap = static_cast<ID3D12QueryHeap*>(profiler.QueryHeapFor(obj->pc_device));
+        if (heap != nullptr) {
+            obj->pc_list->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, pair.begin);
+        }
+        journal->BeginPassWithSlots(decoded.name, pair);
+    } else if (kind == blackwall::gpu::pix3::EventKind::End) {
+        auto* journal = profiler.JournalFor(obj);
+        if (journal == nullptr) return 0;
+        const auto closed = journal->ClosePass();
+        if (closed && closed->begin_slot != blackwall::gpu::passes::kNoQuerySlot) {
+            auto* heap = static_cast<ID3D12QueryHeap*>(profiler.QueryHeapFor(obj->pc_device));
+            if (heap != nullptr) {
+                obj->pc_list->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, closed->end_slot);
+            }
+        }
+    }
+#endif
+    return 0;
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSetMarker(void* self, uintptr_t metadata, uintptr_t data,
+                                                 uintptr_t size) {
+    return Pix3ListMarker(self, metadata, data, size, blackwall::gpu::pix3::EventKind::Marker);
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListBeginEvent(void* self, uintptr_t metadata, uintptr_t data,
+                                                  uintptr_t size) {
+    return Pix3ListMarker(self, metadata, data, size, blackwall::gpu::pix3::EventKind::Begin);
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListEndEvent(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return Pix3ListMarker(self, 0, 0, 0, blackwall::gpu::pix3::EventKind::End);
+}
 intptr_t BLACKWALL_GDK_CALLBACK CmdListFlushPipelineX(void* self, uintptr_t flags, uintptr_t address, uintptr_t value) {
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::FlushPipelineX(self=" << self << ", flags=0x" << std::hex
@@ -8948,9 +9039,9 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     // PC slot 56 (ExecuteIndirect) sits four slots later on the console's
     // list, past SetMarker/BeginEvent/EndEvent of the PC slot 57..59 order.
     vtbl[60] = reinterpret_cast<ComVtableFn>(&CmdListExecuteIndirect);
-    vtbl[61] = &CmdListNoop;  // SetMarker
-    vtbl[62] = &CmdListNoop;  // BeginEvent
-    vtbl[63] = &CmdListNoop;  // EndEvent
+    vtbl[61] = reinterpret_cast<ComVtableFn>(&CmdListSetMarker);
+    vtbl[62] = reinterpret_cast<ComVtableFn>(&CmdListBeginEvent);
+    vtbl[63] = reinterpret_cast<ComVtableFn>(&CmdListEndEvent);
     vtbl[67] = &CmdListFlushPipelineX;
     // F8: the console's own list methods, past the shared prefix. A rectangle
     // list and a quad list are topologies, not slots, and are handled at
@@ -9401,6 +9492,22 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->owner_tdr) obj->owner_tdr->RecordSubmit();
     auto** guest_lists = reinterpret_cast<XboxD3D12GraphicsCommandListProxy**>(ppLists);
+    // Stage F78: the closed pass intervals the submitted lists bracketed are
+    // adopted once this submission is on the queue, and the queue's timestamp
+    // queries are resolved into the per-pass breakdown. Off unless
+    // `BLACKWALL_PIX3_TIMING=1`.
+    std::vector<blackwall::gpu::passes::PassInterval> pix3_intervals;
+    const bool pix3_timing = blackwall::gpu::pix3::TimingEnabled();
+    if (pix3_timing) {
+        auto& profiler = blackwall::gpu::passes::GpuPassProfiler::Global();
+        for (uintptr_t i = 0; i < num; ++i) {
+            if (!guest_lists[i]) continue;
+            if (auto* journal = profiler.JournalFor(guest_lists[i])) {
+                auto closed = journal->TakeClosed();
+                pix3_intervals.insert(pix3_intervals.end(), closed.begin(), closed.end());
+            }
+        }
+    }
     // F8/F28: what the submitted lists recorded for the bottom of the pipe. A
     // wait recorded by `WaitOnAddress` is ordered on this queue before the
     // submission; a wait recorded by the console's `WaitForValue` splits the
@@ -9531,11 +9638,71 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
             }
         }
     }
+    if (pix3_timing && !pix3_intervals.empty()) {
+        // The resolve list executes after the submitted commands on the same
+        // queue, so every bracket query the lists recorded has run by then.
+        D3D12_COMMAND_LIST_TYPE queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (obj->pc_queue != nullptr) queue_type = obj->pc_queue->GetDesc().Type;
+        blackwall::gpu::passes::QueueKind queue_kind = blackwall::gpu::passes::QueueKind::Direct;
+        if (queue_type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            queue_kind = blackwall::gpu::passes::QueueKind::Compute;
+        } else if (queue_type == D3D12_COMMAND_LIST_TYPE_COPY) {
+            queue_kind = blackwall::gpu::passes::QueueKind::Copy;
+        }
+        UINT64 frequency = 0;
+        if (obj->pc_queue != nullptr) obj->pc_queue->GetTimestampFrequency(&frequency);
+        blackwall::gpu::passes::GpuPassProfiler::Global().AdoptAndResolve(
+            obj->pc_device, obj->pc_queue, queue_kind, frequency, std::move(pix3_intervals));
+    }
 #endif
     return 0;
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyNoop(void*, uintptr_t, uintptr_t, uintptr_t) { return 0; }
+
+// Stage F78: the PIX3 markers a title writes on a command queue. A queue-level
+// marker names the queue's own work; there is no command list here to record a
+// timestamp query into, so a queue event is decoded and journalled by name and
+// never bracketed.
+intptr_t Pix3QueueMarker(void* self, uintptr_t metadata, uintptr_t data, uintptr_t size,
+                         blackwall::gpu::pix3::EventKind kind) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    if (obj == nullptr) return 0;
+    if (!blackwall::gpu::pix3::EventsEnabled()) return 0;
+    blackwall::gpu::pix3::DecodedEvent decoded;
+    if (!blackwall::gpu::pix3::Decode(static_cast<uint32_t>(metadata),
+                                      reinterpret_cast<const void*>(data),
+                                      static_cast<size_t>(size), kind, &decoded)) {
+        return 0;
+    }
+    D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (obj->pc_queue != nullptr) type = obj->pc_queue->GetDesc().Type;
+    blackwall::gpu::passes::QueueKind queue_kind = blackwall::gpu::passes::QueueKind::Direct;
+    if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        queue_kind = blackwall::gpu::passes::QueueKind::Compute;
+    } else if (type == D3D12_COMMAND_LIST_TYPE_COPY) {
+        queue_kind = blackwall::gpu::passes::QueueKind::Copy;
+    }
+    blackwall::gpu::pix3::AppendPassBreadcrumb(
+        blackwall::gpu::passes::QueueKindName(queue_kind), decoded.name);
+#endif
+    return 0;
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxySetMarker(void* self, uintptr_t metadata, uintptr_t data,
+                                                    uintptr_t size) {
+    return Pix3QueueMarker(self, metadata, data, size, blackwall::gpu::pix3::EventKind::Marker);
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyBeginEvent(void* self, uintptr_t metadata, uintptr_t data,
+                                                     uintptr_t size) {
+    return Pix3QueueMarker(self, metadata, data, size, blackwall::gpu::pix3::EventKind::Begin);
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyEndEvent(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return Pix3QueueMarker(self, 0, 0, 0, blackwall::gpu::pix3::EventKind::End);
+}
 
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxySignal(void* self, uintptr_t pFence, uintptr_t val, uintptr_t) {
 #if defined(_WIN32)
@@ -10847,9 +11014,9 @@ std::array<ComVtableFn, 64> BuildQueueProxyVtable() {
     vtbl[8] = reinterpret_cast<ComVtableFn>(&QueueProxyUpdateTileMappings);
     vtbl[9] = reinterpret_cast<ComVtableFn>(&QueueProxyCopyTileMappings);
     vtbl[10] = &QueueProxyExecuteCommandLists;
-    vtbl[11] = &QueueProxyNoop;  // SetMarker
-    vtbl[12] = &QueueProxyNoop;  // BeginEvent
-    vtbl[13] = &QueueProxyNoop;  // EndEvent
+    vtbl[11] = reinterpret_cast<ComVtableFn>(&QueueProxySetMarker);
+    vtbl[12] = reinterpret_cast<ComVtableFn>(&QueueProxyBeginEvent);
+    vtbl[13] = reinterpret_cast<ComVtableFn>(&QueueProxyEndEvent);
     vtbl[14] = &QueueProxySignal;
     vtbl[15] = &QueueProxyWait;
     vtbl[16] = &QueueProxyGetTimestampFrequency;
@@ -10873,9 +11040,9 @@ std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
     // F28: the two methods the later SDK inserted ahead of Signal move every
     // method after them two slots on, so the shared pair and the timestamp
     // group that used to sit at 11..18 are wired at 13..20 here.
-    vtbl[13] = &QueueProxyNoop;  // SetMarker
-    vtbl[14] = &QueueProxyNoop;  // BeginEvent
-    vtbl[15] = &QueueProxyNoop;  // EndEvent
+    vtbl[13] = reinterpret_cast<ComVtableFn>(&QueueProxySetMarker);
+    vtbl[14] = reinterpret_cast<ComVtableFn>(&QueueProxyBeginEvent);
+    vtbl[15] = reinterpret_cast<ComVtableFn>(&QueueProxyEndEvent);
     vtbl[16] = &QueueProxySignal;    // +0x80, observed at 0x1404f6166
     vtbl[17] = &QueueProxyWait;
     vtbl[18] = &QueueProxyGetTimestampFrequency;
@@ -11598,6 +11765,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
 #if defined(_WIN32)
         if (obj->pc_device) obj->pc_device->Release();
         if (obj->pc_adapter) obj->pc_adapter->Release();
+        // Stage F78: the device's query heap, readback buffer and resolve list
+        // go with the last proxy over it.
+        blackwall::gpu::passes::GpuPassProfiler::Global().DetachDevice(obj->pc_device);
 #endif
         delete obj;
     }
@@ -12603,6 +12773,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandList(
     // an id of its own.
     proxy->owner_tdr = &obj->tdr;
     proxy->command_list_id = obj->tdr.NewCommandListId();
+    // Stage F78: the queue kind the list records into, for the PIX3 markers.
+    if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        proxy->pix3_queue_kind = blackwall::gpu::passes::QueueKind::Compute;
+    } else if (type == D3D12_COMMAND_LIST_TYPE_COPY) {
+        proxy->pix3_queue_kind = blackwall::gpu::passes::QueueKind::Copy;
+    } else if (type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        proxy->pix3_queue_kind = blackwall::gpu::passes::QueueKind::Unknown;
+    }
     *out = proxy;
     return 0;
 #else
@@ -13638,6 +13816,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandListX(
     // device ring, under an id of its own.
     proxy->owner_tdr = &obj->tdr;
     proxy->command_list_id = obj->tdr.NewCommandListId();
+    // Stage F78: the queue kind the list records into, for the PIX3 markers.
+    if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        proxy->pix3_queue_kind = blackwall::gpu::passes::QueueKind::Compute;
+    } else if (type == D3D12_COMMAND_LIST_TYPE_COPY) {
+        proxy->pix3_queue_kind = blackwall::gpu::passes::QueueKind::Copy;
+    } else if (type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        proxy->pix3_queue_kind = blackwall::gpu::passes::QueueKind::Unknown;
+    }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandListX(type="
                   << type_raw << ") -> 0x0 (proxy=" << proxy << ", alloc=" << alloc_proxy << ")\n";
@@ -14570,6 +14756,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         proxy->sdk_version = pParameters ? pParameters->Version : 0;
         proxy->pc_device = pc_dev;
         proxy->pc_adapter = adapter;  // transfers ownership
+        // Stage F78: the per-queue timestamp profiler holds one query heap per
+        // host device; this is where the device joins it.
+        blackwall::gpu::passes::GpuPassProfiler::Global().AttachDevice(pc_dev, pc_dev);
         proxy->tdr.dred_auto_breadcrumbs = dred.auto_breadcrumbs;
         proxy->tdr.dred_page_fault = dred.page_fault;
         proxy->tdr.dred.settings = dred.settings != 0;
@@ -17450,6 +17639,9 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     native->AddRef();
     proxy->pc_device = native;
     proxy->pc_adapter = nullptr;
+    // Stage F78: the per-queue timestamp profiler holds one query heap per
+    // host device; this is where the handle path's device joins it.
+    blackwall::gpu::passes::GpuPassProfiler::Global().AttachDevice(native, native);
     // F22: the COM creation path answers from the pipeline library this handle
     // device carries, so the proxy remembers which device it was opened from.
     proxy->owner_device_handle = device_handle;
