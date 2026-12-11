@@ -8,6 +8,7 @@
 
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/crash_symbolizer.h"
+#include "blackwall/runtime/throw_info.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -61,6 +62,25 @@ std::string FormatCrashReport(const std::string& context, const void* exception_
     std::string text = "[Blackwall][crash] ";
     text += context.empty() ? "unhandled exception" : context;
 #if defined(_WIN32)
+    // A C++ throw the report can name is the one fact that usually explains
+    // the fault, and it costs no symbols: the throw record carries its own
+    // type descriptors.
+    const EXCEPTION_POINTERS* pointers =
+        static_cast<const EXCEPTION_POINTERS*>(exception_pointers);
+    if (pointers && pointers->ExceptionRecord &&
+        runtime::IsMsvcCppException(pointers->ExceptionRecord->ExceptionCode)) {
+        std::string type_names;
+        if (runtime::DecodeMsvcThrowTypesFromRecord(
+                pointers->ExceptionRecord->ExceptionCode,
+                pointers->ExceptionRecord->ExceptionInformation,
+                pointers->ExceptionRecord->NumberParameters,
+                reinterpret_cast<uint64_t>(pointers->ExceptionRecord->ExceptionAddress),
+                &type_names)) {
+            text += "\n  C++ exception type: ";
+            text += type_names;
+        }
+    }
+
     const CrashSymbol symbol = SymbolizeException(exception_pointers);
     const std::string body = symbol.Text();
     size_t line_start = 0;
