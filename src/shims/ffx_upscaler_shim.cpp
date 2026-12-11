@@ -4,6 +4,7 @@
 #define BLACKWALL_BUILDING_FFX_UPSCALER 1
 #include "blackwall/middleware/ffx_abi.h"
 #include "blackwall/gpu/d3d12_backend.h"
+#include "blackwall/gpu/frame_gen_hooks.h"
 
 #include "ffx_fsr_temporal.h"
 #include "ffx_upscaler_provider.h"
@@ -874,46 +875,83 @@ ID3D12Device* AcquireDevice(FfxUpscalerContextState& state) {
 }
 #endif  // _WIN32
 
-ffxReturnCode_t DispatchTemporal(FfxUpscalerContextState& state,
-                                 const ffxDispatchDescUpscaleTemporal* d) {
-    if (!d->colorRgba8 || !d->outputRgba8 || !d->depth || !d->motionVectors) {
-        return FFX_API_RETURN_ERROR_PARAMETER;
+// The temporal dispatch's planes, bound onto a frame hook chain: the colour,
+// the depth and the motion vectors at render resolution, the upscaled output at
+// upscale resolution. A plane that cannot be bound (a null buffer, an extent of
+// zero) refuses the dispatch whole, before any pass runs.
+bool BindTemporalDispatchResources(blackwall::gpu::FrameHookChain& chain,
+                                   const ffxDispatchDescUpscaleTemporal& d) {
+    using blackwall::gpu::FrameResource;
+    using blackwall::gpu::FrameResourceKind;
+    const auto bind = [&chain](const void* object, uint32_t width, uint32_t height,
+                               FrameResourceKind kind) {
+        FrameResource resource{};
+        resource.object = const_cast<void*>(object);
+        resource.width = width;
+        resource.height = height;
+        resource.kind = kind;
+        return chain.Bind(resource);
+    };
+    bool ok = bind(d.colorRgba8, d.renderWidth, d.renderHeight, FrameResourceKind::Color);
+    ok = bind(d.depth, d.renderWidth, d.renderHeight, FrameResourceKind::Depth) && ok;
+    ok = bind(d.motionVectors, d.renderWidth, d.renderHeight,
+              FrameResourceKind::MotionVectors) && ok;
+    ok = bind(d.outputRgba8, d.upscaleWidth, d.upscaleHeight, FrameResourceKind::Output) && ok;
+    return ok;
+}
+
+// The temporal upscale itself, run as the chain's Upscale hook. The bound
+// planes are checked against the dispatch's own dimensions first, so a hook
+// that was handed the wrong plane fails here rather than upscales into it.
+bool DispatchTemporalFrame(FfxUpscalerContextState& state,
+                           const ffxDispatchDescUpscaleTemporal& d,
+                           const blackwall::gpu::FramePassInputs& inputs) {
+    if (!inputs.color || !inputs.depth || !inputs.motion_vectors || !inputs.output) {
+        return false;
     }
-    if (d->renderWidth == 0 || d->renderHeight == 0 || d->upscaleWidth == 0 ||
-        d->upscaleHeight == 0) {
-        return FFX_API_RETURN_ERROR_PARAMETER;
+    if (inputs.color->width != d.renderWidth || inputs.color->height != d.renderHeight ||
+        inputs.depth->width != d.renderWidth || inputs.depth->height != d.renderHeight ||
+        inputs.motion_vectors->width != d.renderWidth ||
+        inputs.motion_vectors->height != d.renderHeight ||
+        inputs.output->width != d.upscaleWidth || inputs.output->height != d.upscaleHeight) {
+        return false;
     }
-    if (d->renderWidth > state.max_render_w || d->renderHeight > state.max_render_h ||
-        d->upscaleWidth > state.max_upscale_w || d->upscaleHeight > state.max_upscale_h) {
-        return FFX_API_RETURN_ERROR_PARAMETER;
+    if (inputs.color->object != d.colorRgba8 || inputs.depth->object != d.depth ||
+        inputs.motion_vectors->object != d.motionVectors ||
+        inputs.output->object != d.outputRgba8) {
+        return false;
     }
+    // The HUD plane never reaches this pass: a temporal upscale that smeared
+    // the UI along with the frame is the defect the hook interface exists to
+    // make unreachable.
+    if (inputs.hud != nullptr) return false;
 
     std::lock_guard<std::mutex> lock(state.mutex);
     ++state.dispatch_count;
 
-    const uint32_t uw = d->upscaleWidth;
-    const uint32_t uh = d->upscaleHeight;
+    const uint32_t uw = d.upscaleWidth;
+    const uint32_t uh = d.upscaleHeight;
     const size_t color_bytes = static_cast<size_t>(uw) * uh * 4ull;
 
     std::vector<uint8_t> current(color_bytes, 0);
-    SpatialUpscaleCpu(d->colorRgba8, d->renderWidth, d->renderHeight, uw, uh, d->jitterOffsetX,
-                      d->jitterOffsetY, current.data());
+    SpatialUpscaleCpu(d.colorRgba8, d.renderWidth, d.renderHeight, uw, uh, d.jitterOffsetX,
+                      d.jitterOffsetY, current.data());
 
     ffx::TemporalInput in;
-    in.color_rgba8 = d->colorRgba8;
-    in.depth = d->depth;
-    in.motion_vectors = d->motionVectors;
-    in.reactive = d->reactive;
-    in.transparency = d->transparency;
-    in.render_w = d->renderWidth;
-    in.render_h = d->renderHeight;
+    in.color_rgba8 = d.colorRgba8;
+    in.depth = d.depth;
+    in.motion_vectors = d.motionVectors;
+    in.reactive = d.reactive;
+    in.transparency = d.transparency;
+    in.render_w = d.renderWidth;
+    in.render_h = d.renderHeight;
     in.upscale_w = uw;
     in.upscale_h = uh;
-    in.jitter_x = d->jitterOffsetX;
-    in.jitter_y = d->jitterOffsetY;
-    in.mv_scale_x = d->motionVectorScaleX != 0.0f ? d->motionVectorScaleX : 1.0f;
-    in.mv_scale_y = d->motionVectorScaleY != 0.0f ? d->motionVectorScaleY : 1.0f;
-    in.reset = d->reset;
+    in.jitter_x = d.jitterOffsetX;
+    in.jitter_y = d.jitterOffsetY;
+    in.mv_scale_x = d.motionVectorScaleX != 0.0f ? d.motionVectorScaleX : 1.0f;
+    in.mv_scale_y = d.motionVectorScaleY != 0.0f ? d.motionVectorScaleY : 1.0f;
+    in.reset = d.reset;
 
     std::vector<uint8_t> accumulated(color_bytes, 0);
     in.output_rgba8 = accumulated.data();
@@ -927,18 +965,18 @@ ffxReturnCode_t DispatchTemporal(FfxUpscalerContextState& state,
             const bool use_history = state.history.valid &&
                                      state.history.color.size() == color_bytes &&
                                      state.history.depth.size() ==
-                                         static_cast<size_t>(d->renderWidth) * d->renderHeight;
+                                         static_cast<size_t>(d.renderWidth) * d.renderHeight;
             GpuTemporalResult result;
             if (RunGpuTemporal(device, in, current, state.history, use_history, result)) {
                 const uint32_t previous_samples = state.history.samples;
-                const bool reset = d->reset != 0 || !use_history;
+                const bool reset = d.reset != 0 || !use_history;
                 accumulated = std::move(result.color);
                 state.history.color = accumulated;
                 state.history.depth = std::move(result.depth);
                 state.history.upscale_w = uw;
                 state.history.upscale_h = uh;
-                state.history.render_w = d->renderWidth;
-                state.history.render_h = d->renderHeight;
+                state.history.render_w = d.renderWidth;
+                state.history.render_h = d.renderHeight;
                 state.history.valid = true;
                 state.history.samples =
                     (reset || result.reprojected == 0u)
@@ -960,16 +998,44 @@ ffxReturnCode_t DispatchTemporal(FfxUpscalerContextState& state,
         ffx::AccumulateCpu(in, current, state.history, state.temporal_stats);
     }
 
-    const bool sharpen = (d->enableSharpening != 0) || state.enable_sharpening ||
-                         (d->sharpness > 0.0f);
-    const float sharpness = d->sharpness > 0.0f ? d->sharpness : state.sharpness;
+    const bool sharpen = (d.enableSharpening != 0) || state.enable_sharpening ||
+                         (d.sharpness > 0.0f);
+    const float sharpness = d.sharpness > 0.0f ? d.sharpness : state.sharpness;
     if (sharpen) ApplyRcas(accumulated.data(), uw, uh, sharpness);
-    std::memcpy(d->outputRgba8, accumulated.data(), color_bytes);
+    std::memcpy(d.outputRgba8, accumulated.data(), color_bytes);
 
-    if (d->outFrameHash) {
-        *d->outFrameHash = Fnv1aBytes(d->outputRgba8, color_bytes);
+    if (d.outFrameHash) {
+        *d.outFrameHash = Fnv1aBytes(d.outputRgba8, color_bytes);
     }
-    return FFX_API_RETURN_OK;
+    return true;
+}
+
+// The temporal dispatch: the title's planes are bound onto the frame hook chain
+// and the upscale runs as the chain's Upscale hook, so a host that registers its
+// own hooks on the same chain sees the same planes the provider does, and a
+// plane the chain cannot bind refuses the dispatch before any pass runs.
+ffxReturnCode_t DispatchTemporal(FfxUpscalerContextState& state,
+                                 const ffxDispatchDescUpscaleTemporal* d) {
+    if (!d->colorRgba8 || !d->outputRgba8 || !d->depth || !d->motionVectors) {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    if (d->renderWidth == 0 || d->renderHeight == 0 || d->upscaleWidth == 0 ||
+        d->upscaleHeight == 0) {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    if (d->renderWidth > state.max_render_w || d->renderHeight > state.max_render_h ||
+        d->upscaleWidth > state.max_upscale_w || d->upscaleHeight > state.max_upscale_h) {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+
+    blackwall::gpu::FrameHookChain chain;
+    if (!BindTemporalDispatchResources(chain, *d)) return FFX_API_RETURN_ERROR_PARAMETER;
+    chain.AddHook(blackwall::gpu::FramePassKind::Upscale,
+                  [&state, d](const blackwall::gpu::FramePassInputs& inputs) {
+                      return DispatchTemporalFrame(state, *d, inputs);
+                  });
+    return chain.Run(blackwall::gpu::FramePassKind::Upscale) ? FFX_API_RETURN_OK
+                                                             : FFX_API_RETURN_ERROR_PARAMETER;
 }
 
 std::shared_ptr<FfxUpscalerContextState> FindContext(void* handle) {
@@ -1152,19 +1218,47 @@ ffxReturnCode_t ffxUpscalerQuery(ffxContext* context, ffxApiHeader* desc) {
     }
 }
 
-// The DX12 dispatch: the title's own resources and its own command list.
-ffxReturnCode_t DispatchDx12(FfxUpscalerContextState& state, const ffxDispatchDescUpscaleDx12* d) {
-    if (!d->color || !d->output) return FFX_API_RETURN_ERROR_PARAMETER;
-    if (d->renderWidth == 0 || d->renderHeight == 0 || d->upscaleWidth == 0 ||
-        d->upscaleHeight == 0) {
-        return FFX_API_RETURN_ERROR_PARAMETER;
+// The DX12 dispatch's planes, bound onto a frame hook chain: the render image
+// and the upscale image are the title's own ID3D12Resource buffers, held with
+// the state and the byte offset the dispatch names.
+bool BindDx12DispatchResources(blackwall::gpu::FrameHookChain& chain,
+                               const ffxDispatchDescUpscaleDx12& d) {
+    using blackwall::gpu::FrameResource;
+    using blackwall::gpu::FrameResourceKind;
+    FrameResource color{};
+    color.object = d.color;
+    color.width = d.renderWidth;
+    color.height = d.renderHeight;
+    color.state = d.colorState;
+    color.offset = d.colorOffset;
+    color.kind = FrameResourceKind::Color;
+    FrameResource output{};
+    output.object = d.output;
+    output.width = d.upscaleWidth;
+    output.height = d.upscaleHeight;
+    output.state = d.outputState;
+    output.offset = d.outputOffset;
+    output.kind = FrameResourceKind::Output;
+    return chain.Bind(color) && chain.Bind(output);
+}
+
+// The DX12 spatial upscale, run as the chain's Upscale hook. The bound planes
+// are checked against the dispatch's own resources first, so a hook that was
+// handed the wrong plane fails here rather than records into it.
+bool DispatchDx12Frame(FfxUpscalerContextState& state, const ffxDispatchDescUpscaleDx12& d,
+                       const blackwall::gpu::FramePassInputs& inputs) {
+    if (!inputs.color || !inputs.output) return false;
+    if (inputs.color->object != d.color || inputs.output->object != d.output ||
+        inputs.color->state != d.colorState || inputs.output->state != d.outputState ||
+        inputs.color->offset != d.colorOffset || inputs.output->offset != d.outputOffset) {
+        return false;
     }
-    if (d->renderWidth > state.max_render_w || d->renderHeight > state.max_render_h ||
-        d->upscaleWidth > state.max_upscale_w || d->upscaleHeight > state.max_upscale_h) {
-        return FFX_API_RETURN_ERROR_PARAMETER;
-    }
-    bool enable_sharpening = d->enableSharpening != 0;
-    float sharpness = d->sharpness;
+    // The HUD plane never reaches this pass: a spatial upscale runs over the
+    // HUD-less backbuffer, and the UI is composited after the frame is finished.
+    if (inputs.hud != nullptr) return false;
+
+    bool enable_sharpening = d.enableSharpening != 0;
+    float sharpness = d.sharpness;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         ++state.dispatch_count;
@@ -1177,30 +1271,55 @@ ffxReturnCode_t DispatchDx12(FfxUpscalerContextState& state, const ffxDispatchDe
     {
         std::lock_guard<std::mutex> gpu_lock(g_gpu_mutex);
         ID3D12Device* device = AcquireDevice(state);
-        if (!device) return FFX_API_RETURN_ERROR_PARAMETER;
+        if (!device) return false;
         const bool recorded =
-            d->commandList != nullptr
-                ? RecordDx12Spatial(device, d->commandList, d->color, d->colorState,
-                                    static_cast<int64_t>(d->colorOffset), d->output,
-                                    d->outputState, static_cast<int64_t>(d->outputOffset),
-                                    d->renderWidth, d->renderHeight, d->upscaleWidth,
-                                    d->upscaleHeight, d->jitterOffsetX, d->jitterOffsetY,
+            d.commandList != nullptr
+                ? RecordDx12Spatial(device, d.commandList, d.color, d.colorState,
+                                    static_cast<int64_t>(d.colorOffset), d.output,
+                                    d.outputState, static_cast<int64_t>(d.outputOffset),
+                                    d.renderWidth, d.renderHeight, d.upscaleWidth,
+                                    d.upscaleHeight, d.jitterOffsetX, d.jitterOffsetY,
                                     enable_sharpening, sharpness)
-                : RunDx12Spatial(device, d->color, d->colorState,
-                                 static_cast<int64_t>(d->colorOffset), d->output, d->outputState,
-                                 static_cast<int64_t>(d->outputOffset), d->renderWidth,
-                                 d->renderHeight, d->upscaleWidth, d->upscaleHeight,
-                                 d->jitterOffsetX, d->jitterOffsetY, enable_sharpening, sharpness);
-        if (!recorded) return FFX_API_RETURN_ERROR_PARAMETER;
+                : RunDx12Spatial(device, d.color, d.colorState,
+                                 static_cast<int64_t>(d.colorOffset), d.output, d.outputState,
+                                 static_cast<int64_t>(d.outputOffset), d.renderWidth,
+                                 d.renderHeight, d.upscaleWidth, d.upscaleHeight,
+                                 d.jitterOffsetX, d.jitterOffsetY, enable_sharpening, sharpness);
+        if (!recorded) return false;
         std::lock_guard<std::mutex> lock(state.mutex);
         ++state.temporal_stats.gpu_dispatches;
-        return FFX_API_RETURN_OK;
+        return true;
     }
 #else
     (void)enable_sharpening;
     (void)sharpness;
-    return FFX_API_RETURN_ERROR_PARAMETER;
+    return false;
 #endif
+}
+
+// The DX12 dispatch: the title's own resources and its own command list, bound
+// through the frame hook chain like the temporal dispatch.
+ffxReturnCode_t DispatchDx12(FfxUpscalerContextState& state, const ffxDispatchDescUpscaleDx12* d) {
+    if (!d->color || !d->output) return FFX_API_RETURN_ERROR_PARAMETER;
+    if (d->renderWidth == 0 || d->renderHeight == 0 || d->upscaleWidth == 0 ||
+        d->upscaleHeight == 0) {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    if (d->renderWidth > state.max_render_w || d->renderHeight > state.max_render_h ||
+        d->upscaleWidth > state.max_upscale_w || d->upscaleHeight > state.max_upscale_h) {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+
+    blackwall::gpu::FrameHookChain chain;
+    if (!BindDx12DispatchResources(chain, *d)) return FFX_API_RETURN_ERROR_PARAMETER;
+#if defined(_WIN32)
+    chain.AddHook(blackwall::gpu::FramePassKind::Upscale,
+                  [&state, d](const blackwall::gpu::FramePassInputs& inputs) {
+                      return DispatchDx12Frame(state, *d, inputs);
+                  });
+#endif
+    return chain.Run(blackwall::gpu::FramePassKind::Upscale) ? FFX_API_RETURN_OK
+                                                             : FFX_API_RETURN_ERROR_PARAMETER;
 }
 
 ffxReturnCode_t ffxUpscalerDispatch(ffxContext* context, const ffxApiHeader* desc) {

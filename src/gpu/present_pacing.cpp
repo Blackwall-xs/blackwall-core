@@ -10,6 +10,11 @@
 namespace blackwall::gpu {
 namespace {
 
+// A clock jump larger than this many slots (a suspended process waking hours
+// later) stops being counted per slot, so the counter cannot run away; the grid
+// itself is unaffected, because the frame index advances by the real count.
+constexpr uint64_t kMaxCountedSlotSkips = 1000000;
+
 int64_t SteadyClockUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -40,6 +45,8 @@ void PresentPacer::Configure(const PacingConfig& config) {
     telemetry_.refresh_hz = config_.refresh_hz;
     telemetry_.hardware_vblank = config_.hardware_vblank && vblank_available_;
     started_ = false;
+    origin_us_ = 0;
+    frame_index_ = 0;
     slot_us_ = 0;
     next_slot_us_ = 0;
 }
@@ -49,6 +56,8 @@ void PresentPacer::SetClock(ClockFn clock) {
 }
 
 void PresentPacer::SetTimerWait(WaitFn wait) { timer_wait_ = std::move(wait); }
+
+void PresentPacer::SetSpinWait(WaitFn wait) { spin_wait_ = std::move(wait); }
 
 void PresentPacer::SetVblankWait(VblankFn wait) {
     vblank_wait_ = std::move(wait);
@@ -63,14 +72,30 @@ int64_t PresentPacer::NowUs() const {
 }
 
 void PresentPacer::SleepTo(int64_t deadline_us) {
-    if (timer_wait_) {
-        timer_wait_(deadline_us);
+    // The hybrid wait: hand the stretch that a wait can hold to the timer (or
+    // the OS sleep) and busy-spin the last `spin_margin_us` on the clock itself,
+    // so a scheduler tick of overshoot cannot push the present past its slot.
+    int64_t margin = static_cast<int64_t>(config_.spin_margin_us);
+    const int64_t remaining = deadline_us - NowUs();
+    if (margin > remaining) margin = remaining;
+    if (margin < 0) margin = 0;
+    const int64_t sleep_deadline = deadline_us - margin;
+    if (sleep_deadline > NowUs()) {
+        if (timer_wait_) {
+            timer_wait_(sleep_deadline);
+        } else {
+            const int64_t left = sleep_deadline - NowUs();
+            if (left > 0) {
+                std::this_thread::sleep_until(std::chrono::steady_clock::now() +
+                                              std::chrono::microseconds(left));
+            }
+        }
+    }
+    if (spin_wait_) {
+        spin_wait_(deadline_us);
         return;
     }
-    const int64_t remaining = deadline_us - NowUs();
-    if (remaining <= 0) return;
-    std::this_thread::sleep_until(std::chrono::steady_clock::now() +
-                                  std::chrono::microseconds(remaining));
+    while (NowUs() < deadline_us) std::this_thread::yield();
 }
 
 PacingPath PresentPacer::BeginFrame() {
@@ -87,37 +112,60 @@ PacingPath PresentPacer::BeginFrame() {
     telemetry_.pacing_budget_us = config_.interval_us;
 
     if (!started_) {
+        // The first frame is the origin: it takes the schedule's slot 0 without
+        // waiting for one, which is what keeps the first frame of a run from
+        // being a miss, and every later slot is a whole interval from this tick
+        // for the rest of the schedule.
         started_ = true;
+        origin_us_ = before;
+        frame_index_ = 1;
         slot_us_ = before;
         next_slot_us_ = before + interval;
     } else {
-        slot_us_ = next_slot_us_;
-        next_slot_us_ = slot_us_ + interval;
-        if (before > slot_us_ + interval / 2) {
-            // The title was already past the slot when it asked to present. A
-            // slot it never used is a miss; a frame inside the second half of its
-            // own interval is late and still counted against that slot.
-            if (before >= next_slot_us_) {
-                ++telemetry_.missed_frames;
+        // The frame's slot on the absolute grid. A frame that arrives late
+        // counts the slots that went by before it and takes the newest one:
+        // the grid itself never moves, so the frames after it land on the same
+        // slots they would have landed on had nothing run long, and the run's
+        // average rate stays the interval the title asked for.
+        int64_t slot = origin_us_ + static_cast<int64_t>(frame_index_) * interval;
+        if (before > slot) {
+            const int64_t skipped = (before - slot) / interval;
+            if (skipped <= 0) {
+                // The title was already past the slot when it asked to present,
+                // but still inside its own interval: a frame past the first half
+                // of it is a late frame, not a miss.
+                if (before > slot + interval / 2) ++telemetry_.late_frames;
             } else {
-                ++telemetry_.late_frames;
+                // Whole slots went by with no frame in them.
+                telemetry_.missed_frames +=
+                    static_cast<uint64_t>(skipped) > kMaxCountedSlotSkips
+                        ? kMaxCountedSlotSkips
+                        : static_cast<uint64_t>(skipped);
+                frame_index_ += static_cast<uint64_t>(skipped);
+                slot = origin_us_ + static_cast<int64_t>(frame_index_) * interval;
             }
-            // No catch-up burst: the schedule restarts at the frame that is
-            // actually being presented.
-            slot_us_ = before;
-            next_slot_us_ = before + interval;
+            slot_us_ = slot;
+            next_slot_us_ = slot + interval;
+        } else {
+            slot_us_ = slot;
+            next_slot_us_ = slot + interval;
         }
+        ++frame_index_;
     }
 
     if (config_.hardware_vblank && vblank_available_ && vblank_wait_) {
         ++telemetry_.vblank_waits;
         if (vblank_wait_()) {
-            // The display's own cadence is the schedule once it is what holds the
-            // frame: the slot is the vblank the present landed on, so the latency
-            // EndFrame measures is the work after the wait and the next slot
-            // counts from the display rather than from a drifting timer.
-            slot_us_ = NowUs();
-            next_slot_us_ = slot_us_ + interval;
+            // The display's own cadence is the schedule once it is what holds
+            // the frame: the grid re-anchors to the vblank the present landed
+            // on, so the latency EndFrame measures is the work after the wait
+            // and the slots that follow count from the display rather than from
+            // a timer that answers a different clock.
+            const int64_t now = NowUs();
+            origin_us_ = now;
+            frame_index_ = 1;
+            slot_us_ = now;
+            next_slot_us_ = now + interval;
             telemetry_.last_path = PacingPath::HardwareVblank;
             return PacingPath::HardwareVblank;
         }
