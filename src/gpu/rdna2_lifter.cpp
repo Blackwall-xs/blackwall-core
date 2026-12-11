@@ -9289,7 +9289,13 @@ Status LiftRdna2ToDxil(
                 // (the index ring a mesh program writes is
                 // `dx.op.emitIndices`), so it creates no element and stores
                 // nothing.
-                const bool is_mrt = exp->target < 8u && !(is_hull || is_domain || is_geom);
+                // F46, issue #176: a render target is the pixel stage's own
+                // export family.  On every other graphics stage a target below
+                // 8 is an attribute of the vertex the program exports, and
+                // naming it SV_Target there is a module dxil.dll refuses
+                // ("Semantic 'SV_Target' is invalid as vs Output").  A lifted
+                // vertex program's parameter exports are TEXCOORD elements.
+                const bool is_mrt = exp->target < 8u && program.stage == HwStage::Ps;
                 const bool is_pos = (exp->target >= 12u && exp->target <= (is_mesh ? 16u : 15u));
                 // Every other export writes one element of the signature it
                 // belongs to.  `storeOutput` names the output by that element's
@@ -9680,27 +9686,82 @@ Status LiftRdna2ToDxil(
     }
 
     // A hull entry names a patch constant function, and that function is what
-    // writes the patch's factors.  Its body is the factors the program declares
-    // (`patch_constant_factors`) spread over the rows of the two groups above;
-    // see the honest gap in docs/TIER3_PROGRESS.md - a program whose factors are
-    // computed from its own control points is not read yet.
+    // writes the patch's factors.  By default its body is the factors the
+    // program declares (`patch_constant_factors`) spread over the rows of the
+    // two groups above.  F46, issue #176: a program that sets
+    // `hs_patch_constants_from_control_points` has its factors read from its
+    // own control points instead.  The hull entry's input signature carries
+    // one one-row element per control point - named TEXCOORD, because dxil.dll
+    // lets only a one-row element carry a system value, and the module's
+    // signature metadata states one row per element, so the container and the
+    // module agree element for element - and the patch constant function reads
+    // one control point per factor through `dx.op.loadInput.f32`, the control
+    // point naming the element the read takes.  The factor a row reads is the
+    // position's x of the control point the row's index names, the edge rows
+    // in order and the inside rows after them, wrapping within the control
+    // points the program declares; that reading is this lift's stated
+    // convention, the same kind of stand-in the earlier stages documented
+    // theirs as.
     if (is_hull) {
+        uint32_t control_point_rows = 0u;
+        uint32_t control_point_base = 0u;
+        if (program.hs_patch_constants_from_control_points) {
+            const uint32_t control_points =
+                std::max<uint32_t>(1u, program.hs_input_control_points);
+            control_point_rows = std::min<uint32_t>(control_points, 255u);
+            control_point_base = static_cast<uint32_t>(inputs.size());
+            for (uint32_t r = 0; r < control_point_rows; ++r) {
+                dxil::SigElement control_point{};
+                control_point.name = "TEXCOORD";
+                control_point.index = r;
+                control_point.kind = 0u;  // arbitrary, not a system value
+                control_point.comp = 9u;  // f32
+                control_point.rows = 1u;
+                control_point.cols = 4u;
+                control_point.row = static_cast<uint32_t>(inputs.size());
+                inputs.push_back(std::move(control_point));
+            }
+        }
         const size_t pc_block = mod.NewBlock();
         const uint32_t edge_rows = patch_constants[0].rows;
         const uint32_t inside_rows = patch_constants[1].rows;
         const uint32_t total = edge_rows + inside_rows;
-        for (uint32_t i = 0; i < edge_rows; ++i) {
-            const float f = (i < total) ? program.patch_constant_factors[i] : 2.0f;
-            mod.EmitCall(pc_block, ensure_store_patch_constant(),
-                         {mod.I32(106), mod.I32(0), mod.I32(i), mod.I8(0),
-                          mod.F32Bits(F32BitsOf(f))});
-        }
-        for (uint32_t i = 0; i < inside_rows; ++i) {
-            const uint32_t at = edge_rows + i;
-            const float f = (at < total) ? program.patch_constant_factors[at] : 2.0f;
-            mod.EmitCall(pc_block, ensure_store_patch_constant(),
-                         {mod.I32(106), mod.I32(1), mod.I32(i), mod.I8(0),
-                          mod.F32Bits(F32BitsOf(f))});
+        if (control_point_rows != 0u) {
+            const auto control_point_x = [&](uint32_t cp) -> dxil::V {
+                // dx.op.loadInput.f32(op, inputID, row, ...): opcode 4, the
+                // element the control point names (they were declared in
+                // control point order), row 0 - the position's x - wrapping
+                // within the control points the program declares.
+                return mod.EmitCall(
+                    pc_block, ensure_load_input(),
+                    {mod.I32(4),
+                     mod.I32(control_point_base + (cp % control_point_rows)),
+                     mod.I32(0), mod.I8(0), mod.I32(0)});
+            };
+            for (uint32_t i = 0; i < edge_rows; ++i) {
+                mod.EmitCall(pc_block, ensure_store_patch_constant(),
+                             {mod.I32(106), mod.I32(0), mod.I32(i), mod.I8(0),
+                              control_point_x(i)});
+            }
+            for (uint32_t i = 0; i < inside_rows; ++i) {
+                mod.EmitCall(pc_block, ensure_store_patch_constant(),
+                             {mod.I32(106), mod.I32(1), mod.I32(i), mod.I8(0),
+                              control_point_x(edge_rows + i)});
+            }
+        } else {
+            for (uint32_t i = 0; i < edge_rows; ++i) {
+                const float f = (i < total) ? program.patch_constant_factors[i] : 2.0f;
+                mod.EmitCall(pc_block, ensure_store_patch_constant(),
+                             {mod.I32(106), mod.I32(0), mod.I32(i), mod.I8(0),
+                              mod.F32Bits(F32BitsOf(f))});
+            }
+            for (uint32_t i = 0; i < inside_rows; ++i) {
+                const uint32_t at = edge_rows + i;
+                const float f = (at < total) ? program.patch_constant_factors[at] : 2.0f;
+                mod.EmitCall(pc_block, ensure_store_patch_constant(),
+                             {mod.I32(106), mod.I32(1), mod.I32(i), mod.I8(0),
+                              mod.F32Bits(F32BitsOf(f))});
+            }
         }
         mod.Terminate(pc_block, dxil::Term::Ret());
         mod.FunctionBody(patch_constant_fn, {pc_block});
@@ -10343,6 +10404,16 @@ Status LiftRdna2ToDxil(
             psv_info.output_position_present = true;
             break;
         }
+    }
+    // F46, issue #176: a vertex module's runtime info first byte is what
+    // `PSVRuntimeInfo0`'s union spells `OutputPositionPresent` for a vertex
+    // program, and dxil.dll compares it against the module's own output
+    // signature: a vertex module that writes `SV_Position` has to say so.  The
+    // console's vertex work arrives as both of the stages that lift to a vertex
+    // module (`Ls` and `Vs`), so both carry the bit, taken from the outputs the
+    // module itself declares so the byte and the signature cannot disagree.
+    if (program.stage == HwStage::Vs || program.stage == HwStage::Ls) {
+        psv_info.flag = psv_info.output_position_present;
     }
     const std::vector<uint8_t> psv0 = dxil::BuildPsv0Part(psv_info);
 

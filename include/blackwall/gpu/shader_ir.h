@@ -113,6 +113,40 @@ Status TranslateXboxShaderToPc(
     uint64_t contract_digest = 0,
     const gpu::LearnedShaderFallback* learned_fallback = nullptr);
 
+// F46, issue #176: the opt-in per-hash shader override loader.
+//
+// `BLACKWALL_SHADER_OVERRIDE_DIR` names a directory of replacement modules, one
+// file per shader, named by the console container's own hash as sixteen lower
+// case hex digits with the `.dxil` suffix (`3fa1c2d4b5e60718.dxil`).  It is a
+// debugging and A/B path: the override replaces the module the translation
+// would have produced, so a shader can be swapped without rebuilding the title
+// that carries it.  The directory is read fresh on every translation, so a file
+// can be dropped in and taken out while a run is up.
+//
+// The override is validated, not trusted: it has to be a DXBC container whose
+// `PSV0` runtime info names the same stage as the program it replaces, so an
+// override written for another stage is refused rather than loaded into a state
+// that cannot run it.  It is not checked against the console signature or the
+// bindings the replaced module carried - that is the loader's stated limit, and
+// the refusals are the loud kind: a file that exists and fails the checks fails
+// the translation, while a hash with no file translates normally.
+
+// The directory the environment names, or an empty string when the variable is
+// unset or blank.  Read on every call, never cached, so a test or a run can
+// change it underneath the translations.
+std::string ShaderOverrideDirectory();
+
+// Reads, checks and returns the override for `shader_hash` out of `directory`.
+// `out_found` says whether an override was in play at all: false with an Ok
+// status when the directory is empty or no file names the hash, true with the
+// container in `out_container` when one was read and accepted.  A file that
+// exists and fails a check is an Error that names the file and the reason - the
+// caller placed that file on purpose, so a silent skip would hide its own
+// mistake.
+Status TryLoadShaderOverride(uint64_t shader_hash, ShaderStage stage,
+                             const std::string& directory,
+                             std::vector<uint8_t>& out_container, bool& out_found);
+
 // Compiles HLSL source to DXBC bytecode using d3dcompiler (Windows).
 // target examples: "vs_5_0", "ps_5_0", "cs_5_0".
 Status CompileHlslToDxbc(
