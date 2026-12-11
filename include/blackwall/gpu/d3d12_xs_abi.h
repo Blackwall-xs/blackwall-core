@@ -472,6 +472,17 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     // proved changed (which is what the writeback then copied).
     uint64_t GpuDiffPasses;
     uint64_t GpuDiffBytes;
+    // F63: the buffers whose resource was created on a GPU_UPLOAD heap (CPU-
+    // visible VRAM over Resizable BAR), the ones the host refused at creation
+    // (which fell back to the DEFAULT heap they asked for), and the flushes
+    // that wrote the dirty bytes straight into the mapped resource - with the
+    // ranges and bytes those writes carried. A flush counted here recorded no
+    // staging buffer and no copy command.
+    uint64_t GpuUploadBuffers;
+    uint64_t GpuUploadFallbacks;
+    uint64_t GpuUploadFlushes;
+    uint64_t GpuUploadFlushRanges;
+    uint64_t GpuUploadFlushBytes;
 } D3D12XBOX_SHADOW_SYNC_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(

@@ -106,6 +106,53 @@ bool ProbeCreateByteOffsetViews(ID3D12Device* device, bool& supported) {
     return false;
 }
 
+// Whether the device serves a GPU upload heap, and whether it answered the
+// question at all. The answer decides nothing by itself: a run opts out with
+// `BLACKWALL_GPU_UPLOAD=0`, and the shim falls back to the DEFAULT heap when
+// the host refuses a resource it did offer to take.
+bool ProbeGpuUploadHeap(ID3D12Device* device, bool& supported) {
+#if defined(_WIN32)
+    if (!device) {
+        supported = false;
+        return false;
+    }
+    // D3D12_FEATURE_DATA_D3D12_OPTIONS16, asked for by value: a runtime older
+    // than the one that introduced it stops its D3D12_FEATURE before this
+    // number and answers E_INVALIDARG, which is the "not this one" the probe
+    // reads as unsupported. The struct is two BOOLs, the second the one that
+    // matters, and the size-probe walk keeps the first size the loaded runtime
+    // answers, the same walk the OPTIONS22 probe above takes.
+    constexpr uint32_t kFeatureOptions16 = 45;
+    struct Options16Head {
+        int32_t dynamic_depth_bias_supported;
+        int32_t gpu_upload_heap_supported;
+    };
+    static_assert(sizeof(Options16Head) == 8, "OPTIONS16 opens with two BOOLs");
+    static constexpr UINT kSizes[] = {8u, 16u, 24u, 32u};
+    for (UINT size : kSizes) {
+        if (size < sizeof(Options16Head)) {
+            continue;
+        }
+        std::vector<uint8_t> answer(size, 0);
+        const HRESULT hr = device->CheckFeatureSupport(
+            static_cast<D3D12_FEATURE>(kFeatureOptions16), answer.data(), size);
+        if (FAILED(hr)) {
+            continue;
+        }
+        Options16Head head{};
+        std::memcpy(&head, answer.data(), sizeof(head));
+        supported = head.gpu_upload_heap_supported != 0;
+        return true;
+    }
+    supported = false;
+    return false;
+#else
+    (void)device;
+    supported = false;
+    return false;
+#endif
+}
+
 // Stage F49: which adapter the device was made on. The device's own LUID is the
 // only thing that maps a device to an adapter, so the LUID is asked for and the
 // factory enumerates the adapter it belongs to; the PCI identifiers that come
@@ -309,6 +356,13 @@ Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out) {
     out.byte_offset_views_probed = ProbeCreateByteOffsetViews(
         d3d_device, out.create_byte_offset_views_supported);
 
+    // F63: the GPU upload heap (Resizable BAR). A runtime that predates
+    // D3D12_OPTIONS16 refuses the check, and the runner then keeps every buffer
+    // on the DEFAULT heap and copies its bytes through staging, which is what
+    // it did before this stage.
+    out.gpu_upload_heap_probed = ProbeGpuUploadHeap(
+        d3d_device, out.gpu_upload_heap_supported);
+
     // F49: the adapter behind the device, so a report can say which AMD
     // generation a run was measured on and whether its driver is behind.
     ProbeAdapterIdentity(d3d_device, out);
@@ -472,6 +526,13 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
                       : "Byte-offset buffer views: not supported (D3D12_OPTIONS22 says no)\n";
     } else if (caps.device_queried) {
         report += "Byte-offset buffer views: not supported (the runtime answers no D3D12_OPTIONS22)\n";
+    }
+    if (caps.gpu_upload_heap_probed) {
+        report += caps.gpu_upload_heap_supported
+                      ? "GPU upload heap (ReBAR): supported (D3D12_OPTIONS16)\n"
+                      : "GPU upload heap (ReBAR): not supported (D3D12_OPTIONS16 says no)\n";
+    } else if (caps.device_queried) {
+        report += "GPU upload heap (ReBAR): not supported (the runtime answers no D3D12_OPTIONS16)\n";
     }
     const std::vector<std::string> missing = MissingD3D12Capabilities(caps, requirements);
     if (missing.empty()) {

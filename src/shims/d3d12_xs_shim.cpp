@@ -3475,6 +3475,12 @@ struct XboxD3D12ResourceProxy {
     // the CPU cannot map is shadowed on the Map call, because that is the only
     // call that says the title intends to touch it from the CPU.
     D3D12_HEAP_TYPE guest_heap_type = D3D12_HEAP_TYPE_DEFAULT;
+    // F63: the resource was made on a D3D12_HEAP_TYPE_GPU_UPLOAD heap, so the
+    // bytes the CPU writes into its shadow reach the GPU's own copy of them
+    // through the persistent mapping, and no staging copy is recorded. The
+    // Map path treats the resource like a DEFAULT one: the title writes its
+    // watched copy, and the flush carries the dirty bytes into the mapping.
+    bool gpu_upload_backed = false;
     uint32_t guest_resource_flags = 0;
     uint64_t guest_bytes = 0;
     // The tile mapping of a reserved resource (see AttachTiledResource). Null for
@@ -4111,6 +4117,14 @@ std::atomic<uint64_t> g_shadow_skips{0};
 std::atomic<uint64_t> g_shadow_refusals{0};
 std::atomic<uint64_t> g_shadow_readbacks{0};
 std::atomic<uint64_t> g_shadow_readback_bytes{0};
+// F63: the buffers the GPU_UPLOAD backing took, the ones the host refused and
+// the flushes that wrote their dirty bytes straight into the mapped resource
+// instead of through a staging buffer and a copy command.
+std::atomic<uint64_t> g_gpu_upload_buffers{0};
+std::atomic<uint64_t> g_gpu_upload_fallbacks{0};
+std::atomic<uint64_t> g_gpu_upload_flushes{0};
+std::atomic<uint64_t> g_gpu_upload_flush_bytes{0};
+std::atomic<uint64_t> g_gpu_upload_flush_ranges{0};
 std::mutex g_buffer_shadows_mutex;
 std::unordered_map<uint64_t, XboxD3D12ResourceProxy*> g_buffer_shadows;
 
@@ -4306,6 +4320,12 @@ struct GuestBufferShadow {
     blackwall::gpu::UavReadbackSnapshot relay_snapshot;
     // F55: whether the relay snapshot is valid for the current frame.
     bool relay_snapshot_valid = false;
+    // F63: the resource is on a GPU_UPLOAD heap and `gpu_map` is its persistent
+    // mapping, held for the shadow's life. The flush writes the dirty bytes
+    // straight into it and records no copy; the staging buffer, its fence and
+    // the chunked passes the DEFAULT path needs do not exist for this shadow.
+    bool gpu_upload = false;
+    void* gpu_map = nullptr;
 };
 // ---------------------------------------------------------------------------
 // F38: the 40-bit GPU address directory the shim keeps for its shadows
@@ -4499,6 +4519,92 @@ XboxD3D12ResourceProxy* OldestShadowLocked(XboxD3D12ResourceProxy* keep) {
     return oldest;
 }
 
+// ---------------------------------------------------------------------------
+// F63: the GPU_UPLOAD backing for shadowed buffers
+// ---------------------------------------------------------------------------
+// A host whose D3D12 serves a `D3D12_HEAP_TYPE_GPU_UPLOAD` resource - CPU-
+// visible VRAM over Resizable BAR on a discrete board, plain L0 on an
+// integrated one - can hold a shadowed buffer's resource in memory the CPU
+// writes directly. The resource is then the last stop of the upload: the flush
+// writes the dirty bytes into the persistent mapping, and no staging buffer,
+// staging fence, chunked pass or copy command is recorded. The device's own
+// answer decides, the run opts out with `BLACKWALL_GPU_UPLOAD=0`, and a host
+// that refuses the resource at creation time falls back to the DEFAULT heap it
+// would have had, which is the path every earlier stage took.
+
+// Whether the device answers D3D12_OPTIONS16::GPUUploadHeapSupported. Asked
+// once per device and cached, the way the shadow budget is: the query is not
+// free and the answer does not change under a live device.
+bool DeviceGpuUploadHeapSupported(ID3D12Device* device) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<ID3D12Device*, bool> cache;
+    if (!device) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cache.find(device);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 options16 = {};
+    const bool supported =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options16,
+                                              sizeof(options16))) &&
+        options16.GPUUploadHeapSupported;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cache[device] = supported;
+    return supported;
+}
+
+// The heap properties a buffer the title just asked for is created with. The
+// caller hands over the request after its own sanitization, so `sanitized` is
+// the heap the resource would have had; the answer is that heap, or the GPU
+// upload heap when the buffer takes the backing. `switched` says which, so the
+// caller can fall back to `sanitized` when the host refuses.
+//
+// The rules, in the order they are checked:
+//  * the request is a buffer on a DEFAULT heap. Textures stay where they were;
+//    a UPLOAD or READBACK request has its own semantics the backing would
+//    change rather than shortcut;
+//  * the run has not opted out with `BLACKWALL_GPU_UPLOAD=0`, the device
+//    answered the OPTIONS16 question and answered yes;
+//  * the buffer is one the runner shadows for the CPU-to-GPU direction only:
+//    a buffer a shader may write keeps its DEFAULT heap, because its writeback
+//    reads the resource back while the CPU may be writing it, which the
+//    staging path keeps ordered and a direct map would not. The same rule
+//    keeps the flags a GPU_UPLOAD heap cannot serve - simultaneous access -
+//    out of the path.
+//  * the size fits `kGpuUploadMaxBufferBytes`, the ceiling a shadow is held to
+//    anyway.
+D3D12_HEAP_PROPERTIES BufferCreationHeap(ID3D12Device* device,
+                                         const D3D12_HEAP_PROPERTIES& sanitized,
+                                         const D3D12_RESOURCE_DESC& desc,
+                                         bool& switched) {
+    switched = false;
+    if (!device || desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        sanitized.Type != D3D12_HEAP_TYPE_DEFAULT) {
+        return sanitized;
+    }
+    if ((static_cast<uint32_t>(desc.Flags) &
+         (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+          D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)) != 0u) {
+        return sanitized;
+    }
+    if (blackwall::gpu::DecideGpuUploadBacking(
+            /*probed=*/true, DeviceGpuUploadHeapSupported(device),
+            blackwall::gpu::GpuUploadBackingEnabled(),
+            static_cast<uint64_t>(desc.Width)) !=
+        blackwall::gpu::GpuUploadBackingDecision::kUse) {
+        return sanitized;
+    }
+    D3D12_HEAP_PROPERTIES gpu_upload = sanitized;
+    gpu_upload.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+    switched = true;
+    return gpu_upload;
+}
+
 // Registers the CPU's copy of a buffer the title just created, when the buffer
 // is one both sides touch and it fits under the runner's ceilings. A buffer that
 // is refused is left exactly as it was: no Map, no copy, nothing to clean up.
@@ -4517,8 +4623,11 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
         return;
     }
     // A heap the CPU can map is already one memory: the title writes the bytes
-    // the GPU reads, so a second copy would only be a copy of itself.
-    if (heap_type != D3D12_HEAP_TYPE_DEFAULT) {
+    // the GPU reads, so a second copy would only be a copy of itself. The one
+    // exception is the GPU_UPLOAD backing: the resource there is CPU-visible
+    // VRAM, but the title's writes still land in the watched copy the Map path
+    // hands out, and the shadow is what carries them into the mapping.
+    if (heap_type != D3D12_HEAP_TYPE_DEFAULT && heap_type != D3D12_HEAP_TYPE_GPU_UPLOAD) {
         return;
     }
     // A buffer no shader writes is shadowed on the Map call, not here: nothing
@@ -4562,6 +4671,21 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
         g_shadow_refusals.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    // F63: a GPU_UPLOAD-backed resource is mapped once, here, and the mapping
+    // is held for the shadow's life the way an upload buffer's is. A host that
+    // refuses the map leaves the shadow refused too: without the mapping there
+    // is nothing the flush could write into, and the resource would then sit
+    // in VRAM with a copy nothing carries into it.
+    if (obj->gpu_upload_backed) {
+        const D3D12_RANGE no_read{0, 0};
+        void* gpu_map = nullptr;
+        if (FAILED(obj->pc_res->Map(0, &no_read, &gpu_map)) || !gpu_map) {
+            g_shadow_refusals.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        shadow->gpu_upload = true;
+        shadow->gpu_map = gpu_map;
+    }
     shadow->owner = obj;
     shadow->device = device;
     shadow->guest_va = va;
@@ -4593,7 +4717,7 @@ bool EnsureBufferShadow(XboxD3D12ResourceProxy* obj) {
         obj->buffer_shadow->last_used = g_shadow_clock.fetch_add(1, std::memory_order_relaxed) + 1;
         return true;
     }
-    if (!obj->pc_res || obj->cpu_mappable) {
+    if (!obj->pc_res || (obj->cpu_mappable && !obj->gpu_upload_backed)) {
         return false;
     }
     ID3D12Device* device = nullptr;
@@ -4633,6 +4757,16 @@ void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj) {
     // F10: the bindings reported for the resource go with it, so a buffer created
     // at the same address later does not inherit a writeback nobody asked for.
     g_uav_writes.Forget(shadow->guest_va);
+    // F63: the persistent mapping goes with the shadow. The resource outlives
+    // it and the GPU keeps reading whatever state its memory is in, which is
+    // what an unmap does not change; the map was the CPU's window onto it, and
+    // that window closes here.
+    if (shadow->gpu_upload && shadow->owner && shadow->owner->pc_res) {
+        const D3D12_RANGE no_write{0, 0};
+        shadow->owner->pc_res->Unmap(0, &no_write);
+    }
+    shadow->gpu_upload = false;
+    shadow->gpu_map = nullptr;
     // F38: a pooled block goes back to the pool rather than the slab resource
     // being released - the slab is shared with other shadows and outlives them.
     if (shadow->upload_pooled) {
@@ -5007,6 +5141,32 @@ void FlushBufferShadows(ID3D12CommandQueue* queue, ShadowFlushContext*& slot,
             g_shadow_skips.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        // F63: a GPU_UPLOAD-backed shadow's resource is CPU-visible VRAM the
+        // shadow holds a persistent mapping of, so the planned ranges are
+        // written straight into it. No staging buffer, no fence wait, no chunk
+        // pass and no copy command is recorded: the bytes are in the resource
+        // before the title's command lists run on this queue, which is the
+        // ordering the staging path arranged with its copies.
+        if (shadow->gpu_upload && shadow->gpu_map) {
+            uint64_t written = 0;
+            for (const auto& range : plan) {
+                std::memcpy(static_cast<uint8_t*>(shadow->gpu_map) + range.offset,
+                            static_cast<const uint8_t*>(shadow->watch.base()) + range.offset,
+                            static_cast<size_t>(range.size));
+                written += range.size;
+            }
+            g_gpu_upload_flushes.fetch_add(1, std::memory_order_relaxed);
+            g_gpu_upload_flush_bytes.fetch_add(written, std::memory_order_relaxed);
+            g_gpu_upload_flush_ranges.fetch_add(plan.size(), std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                std::ostringstream os;
+                os << "[Blackwall][d3d12_xs] gpu_upload flush va=0x" << std::hex
+                   << shadow->guest_va << std::dec << " ranges=" << plan.size()
+                   << " bytes=" << written << "\n";
+                std::cerr << os.str();
+            }
+            continue;
+        }
         const uint64_t staging =
             std::min<uint64_t>(shadow->size, blackwall::gpu::kShadowStagingChunkBytes);
         std::vector<blackwall::gpu::ShadowStageCopy> copies;
@@ -5253,7 +5413,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyMap(void* self, uintptr_t subres, uintpt
     // F30: a DEFAULT buffer the title maps is one the CPU and the GPU both
     // touch, so its copy is made here when no shader writes it. A buffer the
     // pool refuses reports the refusal rather than a pointer nothing copies.
-    if (!obj->cpu_mappable && obj->guest_bytes != 0) {
+    // F63: a GPU_UPLOAD-backed buffer takes the same road - the CPU's copy is
+    // the watched one, and the flush carries its dirty bytes into the mapping -
+    // so the fact that the host could map the resource directly is not one the
+    // title can observe.
+    if ((!obj->cpu_mappable || obj->gpu_upload_backed) && obj->guest_bytes != 0) {
         if (!EnsureBufferShadow(obj)) {
             return static_cast<intptr_t>(E_FAIL);
         }
@@ -5358,7 +5522,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyReadFromSubresource(
 // ID3D12Resource::GetHeapProperties. The heap a resource lives on is the host's
 // answer for the committed (or placed) resource behind the proxy, which is what
 // the title is told - the console heap the title asked for is recorded on the
-// proxy, never invented here.
+// proxy, never invented here. The one answer the proxy does rewrite is the
+// F63 backing: a buffer the runner put on a GPU_UPLOAD heap reports the
+// DEFAULT heap the title asked for, because the backing is the runner's own
+// placement decision and not a fact of the console's memory model.
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetHeapProperties(
     void* self, uintptr_t pHeapProperties, uintptr_t pHeapFlags, uintptr_t) {
 #if defined(_WIN32)
@@ -5366,6 +5533,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetHeapProperties(
     if (!obj || !obj->pc_res || !pHeapProperties) return static_cast<intptr_t>(E_INVALIDARG);
     obj->pc_res->GetHeapProperties(reinterpret_cast<D3D12_HEAP_PROPERTIES*>(pHeapProperties),
                                    reinterpret_cast<D3D12_HEAP_FLAGS*>(pHeapFlags));
+    if (obj->gpu_upload_backed) {
+        auto* props = reinterpret_cast<D3D12_HEAP_PROPERTIES*>(pHeapProperties);
+        props->Type = D3D12_HEAP_TYPE_DEFAULT;
+        props->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        props->MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    }
     return 0;
 #else
     (void)pHeapProperties; (void)pHeapFlags;
@@ -10174,6 +10347,10 @@ XboxD3D12ResourceProxy* BuildResourceProxy(XboxD3D12DeviceProxy* obj, ID3D12Reso
     proxy->guest_format = orig_fmt;
     proxy->promoted_typeless = promoted_typeless;
     proxy->guest_heap_type = heap_type;
+    // F63: a resource the host took on a GPU_UPLOAD heap keeps that fact, so
+    // the Map path and the flush know its shadow writes into the mapped
+    // resource rather than through staging.
+    proxy->gpu_upload_backed = heap_type == D3D12_HEAP_TYPE_GPU_UPLOAD;
     proxy->guest_resource_flags = orig_flags;
     proxy->guest_bytes = desc.Width;
     // The mode the console would lay this texture's memory out in, for the
@@ -11799,10 +11976,27 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
         ? nullptr
         : reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal);
     const auto pc_heap_flags = static_cast<D3D12_HEAP_FLAGS>(heapFlags & 0x3FFFu);
+    // F63: an eligible buffer goes on a GPU_UPLOAD heap, which puts its bytes
+    // in CPU-visible VRAM and lets the shadow's flush write them straight into
+    // the resource. A host that refuses the heap gets the DEFAULT one back,
+    // which is the resource this call always made before this stage.
+    bool gpu_upload_switched = false;
+    const D3D12_HEAP_PROPERTIES create_hp =
+        BufferCreationHeap(obj->pc_device, hp, desc, gpu_upload_switched);
     ID3D12Resource* pc_res = nullptr;
-    const HRESULT hr = obj->pc_device->CreateCommittedResource(
-        &hp, pc_heap_flags, &desc, pc_state,
+    HRESULT hr = obj->pc_device->CreateCommittedResource(
+        &create_hp, pc_heap_flags, &desc, pc_state,
         pc_clear_val, IID_PPV_ARGS(&pc_res));
+    if (gpu_upload_switched) {
+        if (FAILED(hr)) {
+            g_gpu_upload_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            gpu_upload_switched = false;
+            hr = obj->pc_device->CreateCommittedResource(
+                &hp, pc_heap_flags, &desc, pc_state, pc_clear_val, IID_PPV_ARGS(&pc_res));
+        } else {
+            g_gpu_upload_buffers.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommittedResource(dim="
                   << static_cast<uint32_t>(desc.Dimension) << ", w=" << desc.Width
@@ -11820,7 +12014,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
     }
     if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
     XboxD3D12ResourceProxy* proxy =
-        BuildResourceProxy(obj, pc_res, desc, orig_fmt, hp.Type, pc_state, promoted_typeless,
+        BuildResourceProxy(obj, pc_res, desc, orig_fmt,
+                           gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : hp.Type,
+                           pc_state, promoted_typeless,
                            static_cast<uint32_t>(orig_flags));
     *out = proxy;
     return 0;
@@ -12541,14 +12737,33 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource1(
     D3D12_RESOURCE_DESC desc = title_desc;
     D3D12_RESOURCE_STATES state = static_cast<D3D12_RESOURCE_STATES>(static_cast<uint32_t>(initialState));
     SanitizeCommittedResourceRequest(&heap, &flags, &desc, &state);
+    // F63: the same GPU_UPLOAD switch the committed path makes, with the same
+    // fallback to the heap the request named when the host refuses.
+    bool gpu_upload_switched = false;
+    const D3D12_HEAP_PROPERTIES create_heap =
+        BufferCreationHeap(obj->pc_device, heap, desc, gpu_upload_switched);
     ID3D12Resource* pc_res = nullptr;
     const IID& iid = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12Resource);
-    const HRESULT hr = device4->CreateCommittedResource1(
-        &heap, flags, &desc, state, reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
+    HRESULT hr = device4->CreateCommittedResource1(
+        &create_heap, flags, &desc, state, reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
         HostProtectedSession(pSession), iid, reinterpret_cast<void**>(&pc_res));
+    if (gpu_upload_switched) {
+        if (FAILED(hr)) {
+            g_gpu_upload_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            gpu_upload_switched = false;
+            hr = device4->CreateCommittedResource1(
+                &heap, flags, &desc, state,
+                reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
+                HostProtectedSession(pSession), iid, reinterpret_cast<void**>(&pc_res));
+        } else {
+            g_gpu_upload_buffers.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     device4->Release();
     if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
-    *out = BuildResourceProxy(obj, pc_res, desc, title_desc.Format, heap.Type, state, false,
+    *out = BuildResourceProxy(obj, pc_res, desc, title_desc.Format,
+                              gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : heap.Type,
+                              state, false,
                               static_cast<uint32_t>(title_desc.Flags));
     return 0;
 #else
@@ -12581,14 +12796,33 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource2(
     D3D12_RESOURCE_STATES state = static_cast<D3D12_RESOURCE_STATES>(static_cast<uint32_t>(initialState));
     SanitizeCommittedResourceRequest(&heap, &flags, &desc, &state);
     title_desc.Flags = desc.Flags;
+    // F63: the same GPU_UPLOAD switch the committed path makes, with the same
+    // fallback to the heap the request named when the host refuses.
+    bool gpu_upload_switched = false;
+    const D3D12_HEAP_PROPERTIES create_heap =
+        BufferCreationHeap(obj->pc_device, heap, desc, gpu_upload_switched);
     ID3D12Resource* pc_res = nullptr;
     const IID& iid = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12Resource);
-    const HRESULT hr = device8->CreateCommittedResource2(
-        &heap, flags, &title_desc, state, reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
+    HRESULT hr = device8->CreateCommittedResource2(
+        &create_heap, flags, &title_desc, state, reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
         HostProtectedSession(pSession), iid, reinterpret_cast<void**>(&pc_res));
+    if (gpu_upload_switched) {
+        if (FAILED(hr)) {
+            g_gpu_upload_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            gpu_upload_switched = false;
+            hr = device8->CreateCommittedResource2(
+                &heap, flags, &title_desc, state,
+                reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal),
+                HostProtectedSession(pSession), iid, reinterpret_cast<void**>(&pc_res));
+        } else {
+            g_gpu_upload_buffers.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     device8->Release();
     if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
-    *out = BuildResourceProxy(obj, pc_res, desc, title_format, heap.Type, state, false,
+    *out = BuildResourceProxy(obj, pc_res, desc, title_format,
+                              gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : heap.Type,
+                              state, false,
                               static_cast<uint32_t>(desc.Flags));
     return 0;
 #else
@@ -14165,7 +14399,25 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
                                          kMaxShadowRangesPerSubmit, pending)
             .ok() &&
         !pending.empty()) {
-        staging_upload = StageShadowPacked(shadow, device, pending, staging_copies);
+        // F63: a GPU_UPLOAD-backed shadow's pending writes go straight into the
+        // persistent mapping - the same write the flush makes - and nothing is
+        // staged or copied on the queue. The writeback below reads the resource
+        // after these writes, which are CPU stores that finished before the
+        // list that reads them was even recorded.
+        if (shadow->gpu_upload && shadow->gpu_map) {
+            uint64_t written = 0;
+            for (const auto& range : pending) {
+                std::memcpy(static_cast<uint8_t*>(shadow->gpu_map) + range.offset,
+                            static_cast<const uint8_t*>(shadow->watch.base()) + range.offset,
+                            static_cast<size_t>(range.size));
+                written += range.size;
+            }
+            g_gpu_upload_flushes.fetch_add(1, std::memory_order_relaxed);
+            g_gpu_upload_flush_bytes.fetch_add(written, std::memory_order_relaxed);
+            g_gpu_upload_flush_ranges.fetch_add(pending.size(), std::memory_order_relaxed);
+        } else {
+            staging_upload = StageShadowPacked(shadow, device, pending, staging_copies);
+        }
     }
     const bool staged = staging_upload != nullptr;
 
@@ -14466,6 +14718,11 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
     out_stats->ElidedBytes = g_writeback_elided_bytes.load(std::memory_order_relaxed);
     out_stats->GpuDiffPasses = g_gpu_diff_passes.load(std::memory_order_relaxed);
     out_stats->GpuDiffBytes = g_gpu_diff_bytes.load(std::memory_order_relaxed);
+    out_stats->GpuUploadBuffers = g_gpu_upload_buffers.load(std::memory_order_relaxed);
+    out_stats->GpuUploadFallbacks = g_gpu_upload_fallbacks.load(std::memory_order_relaxed);
+    out_stats->GpuUploadFlushes = g_gpu_upload_flushes.load(std::memory_order_relaxed);
+    out_stats->GpuUploadFlushRanges = g_gpu_upload_flush_ranges.load(std::memory_order_relaxed);
+    out_stats->GpuUploadFlushBytes = g_gpu_upload_flush_bytes.load(std::memory_order_relaxed);
     return 0;
 }
 
