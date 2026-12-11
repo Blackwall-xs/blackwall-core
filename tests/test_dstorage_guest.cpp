@@ -893,56 +893,114 @@ int main() {
         // Every realtime request reads the same region, and the engine runs one
         // request at a time under its single turn, so one destination is enough.
         std::vector<uint8_t> rt_block(kFileSize, 0);
-        for (uint32_t i = 0; i < kLiveBacklog; ++i) {
-            Request low = FileRead(file, static_cast<uint64_t>(i) * 16,
-                                   low_backlog.data() + i * 16, 16);
-            low.name = "low backlog";
-            VCall<void>(low_queue, kEnqueueRequest, &low);
-            Request rt = FileRead(file, 0, rt_block.data(), static_cast<uint32_t>(kFileSize));
-            rt.name = "realtime backlog";
-            VCall<void>(rt_queue, kEnqueueRequest, &rt);
-        }
-        VCall<void>(low_queue, kEnqueueStatus, status, 0u);
-        VCall<void>(rt_queue, kEnqueueStatus, status, 1u);
-        // The realtime queue is submitted first: the check must not credit it a
-        // head start that hides a queue that was starved.
-        VCall<void>(rt_queue, kSubmit);
-        VCall<void>(low_queue, kSubmit);
 
-        // Snapshot the turn counts while the realtime queue still has work of its
-        // own. Reading them only after it finishes would measure the low queue's
-        // drain rate instead. The sample is taken without sleeping between reads,
-        // so the window is entered as soon as it opens.
         blackwall::io::QueueScheduleStats queues[8] = {};
         const blackwall::io::QueueScheduleStats* low_stats = nullptr;
         const blackwall::io::QueueScheduleStats* rt_stats = nullptr;
-        bool observed = false;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (!observed && std::chrono::steady_clock::now() < deadline) {
-            const int32_t count = BlackwallDStorageGuestQueueStats(queues, 8);
+        const auto scan = [&queues, &low_stats, &rt_stats]() {
             low_stats = nullptr;
             rt_stats = nullptr;
+            const int32_t count = BlackwallDStorageGuestQueueStats(queues, 8);
             for (int32_t i = 0; i < count && i < 8; ++i) {
                 if (queues[i].priority == -1) low_stats = &queues[i];
                 if (queues[i].priority == 2) rt_stats = &queues[i];
             }
-            observed = low_stats && rt_stats && rt_stats->turns >= 32 && rt_stats->depth > 0;
-            if (!observed) Sleep(0);
+        };
+
+        bool observed = false;
+        bool stats_lost = false;
+        uint32_t passes = 0;
+        uint64_t low_base = 0;
+        uint64_t rt_base = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        // The snapshot races the drain: on a loaded or virtualized runner the
+        // whole backlog can drain between two scheduler quanta, and one
+        // enqueue-and-sample pass then never sees work in flight (CI saw
+        // turns=2049 with depth=0 across a whole thirty-second window on code
+        // that passes everywhere else). A pass is one lottery, so a pass that
+        // ends with both queues drained and nothing observed is retried: a
+        // fresh backlog goes in and the sample runs again until the deadline.
+        // The weights are measured against the turns served since this pass's
+        // submit, so a retry cannot inherit the earlier passes' counts.
+        while (!observed && !stats_lost && std::chrono::steady_clock::now() < deadline) {
+            ++passes;
+            for (uint32_t i = 0; i < kLiveBacklog; ++i) {
+                Request low = FileRead(file, static_cast<uint64_t>(i) * 16,
+                                       low_backlog.data() + i * 16, 16);
+                low.name = "low backlog";
+                VCall<void>(low_queue, kEnqueueRequest, &low);
+                Request rt = FileRead(file, 0, rt_block.data(), static_cast<uint32_t>(kFileSize));
+                rt.name = "realtime backlog";
+                VCall<void>(rt_queue, kEnqueueRequest, &rt);
+            }
+            if (passes == 1) {
+                VCall<void>(low_queue, kEnqueueStatus, status, 0u);
+                VCall<void>(rt_queue, kEnqueueStatus, status, 1u);
+            }
+            // The realtime queue is submitted first: the check must not credit it
+            // a head start that hides a queue that was starved.
+            VCall<void>(rt_queue, kSubmit);
+            VCall<void>(low_queue, kSubmit);
+            // The turn baseline is read after the submit, so only the service
+            // this pass earned is measured against the weights.
+            scan();
+            if (!low_stats || !rt_stats) {
+                stats_lost = true;
+                break;
+            }
+            low_base = low_stats->turns;
+            rt_base = rt_stats->turns;
+            while (std::chrono::steady_clock::now() < deadline) {
+                scan();
+                if (!low_stats || !rt_stats) {
+                    stats_lost = true;
+                    break;
+                }
+                if (rt_stats->turns - rt_base >= 32 && rt_stats->depth > 0) {
+                    observed = true;
+                    break;
+                }
+                // Both queues drained: this pass's window closed unobserved, and
+                // polling a finished drain cannot open it again. Re-arm.
+                if (low_stats->depth == 0 && rt_stats->depth == 0) break;
+                Sleep(0);
+            }
         }
         if (!observed) {
-            std::cerr << "[test_dstorage_guest] no live queue sample: rt turns="
+            std::cerr << "[test_dstorage_guest] no live queue sample in " << passes
+                      << " passes: rt turns="
                       << (rt_stats ? rt_stats->turns : 0) << " depth="
                       << (rt_stats ? rt_stats->depth : 0) << ", low turns="
                       << (low_stats ? low_stats->turns : 0) << " depth="
                       << (low_stats ? low_stats->depth : 0) << "\n";
         }
-        SX_CHECK(observed && low_stats != nullptr && rt_stats != nullptr);
+        SX_CHECK(observed && !stats_lost && low_stats != nullptr && rt_stats != nullptr);
         SX_CHECK(low_stats->weight == 1 && rt_stats->weight == 8);
-        // At thirty-two realtime turns the low queue has had about four; four to
-        // one leaves room for a slow thread but not for a queue that is served at
-        // the realtime queue's rate.
-        SX_CHECK(rt_stats->turns >= 4 * low_stats->turns);
+        // At thirty-two realtime turns served in the observed pass the low queue
+        // has had about four; four to one leaves room for a slow thread but not
+        // for a queue that is served at the realtime queue's rate.
+        SX_CHECK(rt_stats->turns - rt_base >= 4 * (low_stats->turns - low_base));
         SX_CHECK(low_stats->depth > 0);
+        // A retried pass enqueues after the first pass's status entries, so the
+        // status flags alone do not prove the last pass drained: wait for both
+        // queues to empty before the destination buffers are read back. A depth
+        // of zero is stored when the last entry is popped and before it runs, so
+        // one quiet scan proves little; two, a millisecond apart, prove the
+        // queue is empty and nothing of it is still executing.
+        bool drained = false;
+        uint32_t quiet_scans = 0;
+        const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!drained && std::chrono::steady_clock::now() < drain_deadline) {
+            scan();
+            if (low_stats != nullptr && rt_stats != nullptr &&
+                low_stats->depth == 0 && rt_stats->depth == 0) {
+                if (++quiet_scans >= 2) drained = true;
+            } else {
+                quiet_scans = 0;
+            }
+            if (!drained) Sleep(1);
+        }
+        SX_CHECK(drained);
         SX_CHECK(WaitComplete(status, 1));
         SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) == 0);
         SX_CHECK(rt_block[0] == Pattern(0) &&

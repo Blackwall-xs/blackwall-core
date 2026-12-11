@@ -543,6 +543,24 @@ typedef struct D3D12XBOX_HEAP_PLACEMENT_STATS {
     uint64_t GpuVaPages;
     uint64_t GpuVaDirectories;
     uint64_t GpuVaLookups;
+    // Issue #222: the GPU fault-logging UAV (u253) beside the directory (t254)
+    // and the pre-dispatch speculative page preparation. `GpuVaFaultsRecorded`
+    // is what the faulting accesses wrote, `GpuVaFaultsPending` what the next
+    // frame's readback will drain, `GpuVaFaultsDrained` what earlier readbacks
+    // took, `GpuVaFaultsUnresolved` the drained pages nothing holds, and
+    // `GpuVaBackfills` the pages a readback mapped into the directory. The
+    // speculative counts are the candidates a dispatch or a draw scanned
+    // (`GpuVaSpecCandidates`), how many the directory already answered
+    // (`GpuVaSpecHits`), and how many were mapped ahead of the first fault
+    // (`GpuVaSpecPreps`).
+    uint64_t GpuVaFaultsRecorded;
+    uint64_t GpuVaFaultsPending;
+    uint64_t GpuVaFaultsDrained;
+    uint64_t GpuVaFaultsUnresolved;
+    uint64_t GpuVaSpecCandidates;
+    uint64_t GpuVaSpecHits;
+    uint64_t GpuVaSpecPreps;
+    uint64_t GpuVaBackfills;
 } D3D12XBOX_HEAP_PLACEMENT_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetHeapPlacementStats(
