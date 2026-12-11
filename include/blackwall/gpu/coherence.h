@@ -192,6 +192,15 @@ Status PlanShadowReadBack(
 // stages its bytes in several passes, each through the same bounded buffer.
 inline constexpr uint64_t kShadowStagingChunkBytes = 4ull * 1024ull * 1024ull;
 
+// Two dirty ranges closer together than `kShadowCoalesceBytes` are copied as one:
+// a copy that spans a few untouched bytes costs less than a second copy command,
+// and the host's write watch reports whole pages in the first place.
+inline constexpr uint64_t kShadowCoalesceBytes = 4096;
+
+// The copies one submission may record for one buffer. `PlanShadowUpload` grows
+// its gap rather than drop a range, so this bounds the command count only.
+inline constexpr uint64_t kMaxShadowRangesPerSubmit = 64;
+
 // One copy a submission records: the range of the resource, where those bytes
 // sit in the staging buffer, and which staging pass carries them. Copies of one
 // pass may be staged together, because their staging extents do not overlap.
@@ -1092,9 +1101,20 @@ enum class TexturePoolOutcome : uint32_t {
     Placed = 0,
     Invalid = 1,      // no bytes, or a texture larger than its pool's block
     OutOfMemory = 2,  // the pool's block ceiling was reached
+    // The id is already live. An id names one placement, so a second placement
+    // with it is refused rather than shadowing the first: `Free` would name one
+    // of the two and the other would hold its bytes until `Reset`.
+    DuplicateId = 3,
 };
 
 const char* TexturePoolOutcomeName(TexturePoolOutcome outcome) noexcept;
+
+// What one `Trim` gave back: the blocks that carried no live placement, and the
+// bytes they held.
+struct TexturePoolTrimStats {
+    uint32_t blocks_released = 0;
+    uint64_t bytes_released = 0;
+};
 
 // Where a texture sits. `block` is the pool's own block index, and `offset` is
 // the byte the texture starts at inside that block.
@@ -1117,6 +1137,14 @@ struct TexturePoolAllocation {
 // it. A block is opened only when no existing block holds a hole large enough, so
 // a pool of small textures stays in one block until it is genuinely full instead
 // of opening a block per texture.
+//
+// A block that frees its last texture stays open by default, because the next
+// texture of that pool usually wants the same hole and closing and reopening it
+// would churn the host heap. The bytes it holds are still the pool's VRAM, so the
+// allocator reports them (`IdleBlockBytes`) and hands them back on `Trim`, which
+// is what a title calls when a level's streamed set is dropped or when the DXGI
+// budget says to: a trimmed block is released, and the live placements of the
+// pool keep the offsets they already had.
 class TexturePoolAllocator {
 public:
     explicit TexturePoolAllocator(TexturePoolConfig config = {});
@@ -1129,6 +1157,15 @@ public:
 
     // Frees the placement with `id`. False when no live placement has that id.
     bool Free(uint64_t id);
+
+    // Releases the placements a budget plan named and reports the bytes the pool
+    // gave back. This is the eviction side of the 4-class tracker: the plan says
+    // which reservations go, and the pool turns those ids into freed bytes and a
+    // trimmed block when the last texture in it is gone. An id the pool does not
+    // hold is skipped, because a reservation may stand for a committed resource
+    // that is not a pooled texture.
+    uint64_t Evict(const blackwall::VramBudgetPlan& plan,
+                   TexturePoolTrimStats* trimmed = nullptr);
 
     // Drops every placement and every block.
     void Reset();
@@ -1149,12 +1186,26 @@ public:
     uint64_t UsedBytes() const;
     uint64_t BlockBytes() const;
 
+    // The bytes the pool holds in blocks no live placement sits in, and the whole
+    // allocator's own total: the VRAM a `Trim` would give back.
+    uint64_t IdleBlockBytes(TexturePoolClass pool) const;
+    uint64_t IdleBlockBytes() const;
+
+    // Releases every block that carries no live placement, in all three pools.
+    // The live placements keep their block numbers and offsets, so nothing the
+    // caller holds changes address; only the block numbers after a released one
+    // are renumbered, and the allocations already handed out stay valid.
+    TexturePoolTrimStats Trim();
+
     struct Stats {
         uint64_t allocations = 0;
         uint64_t frees = 0;
         uint64_t refused_invalid = 0;
         uint64_t refused_ceiling = 0;
+        uint64_t refused_duplicate = 0;
         uint64_t blocks_opened = 0;
+        uint64_t blocks_trimmed = 0;
+        uint64_t trimmed_bytes = 0;
     };
     Stats GetStats() const;
 
@@ -1167,6 +1218,10 @@ private:
         uint64_t bytes = 0;
         // The free extents, ascending and coalesced, that no placement holds.
         std::vector<Extent> free;
+        // No placement holds any byte of this block: one free extent, from zero.
+        bool idle() const {
+            return free.size() == 1 && free[0].offset == 0 && free[0].size == bytes;
+        }
     };
     struct Pool {
         std::vector<Block> blocks;
@@ -1187,11 +1242,17 @@ private:
     uint64_t BlockBytesOf(TexturePoolClass pool) const noexcept;
     bool PlaceInBlock(Block& block, uint64_t reserved, uint64_t alignment, uint64_t& out_offset);
     void ReturnExtent(Block& block, uint64_t offset, uint64_t size);
+    // The unlocked forms of the public calls; every public entry takes the lock.
+    TexturePoolOutcome AllocateLocked(const TexturePoolRequest& request, TexturePoolAllocation& out);
+    bool FreeLocked(uint64_t id, uint64_t& out_bytes);
+    bool ContainsLocked(uint64_t id) const;
+    TexturePoolTrimStats TrimLocked();
 
     TexturePoolConfig config_{};
     Pool pools_[static_cast<size_t>(TexturePoolClass::Count)];
     std::vector<Live> live_;
     Stats stats_{};
+    mutable std::mutex mutex_;
 };
 
 // ---------------------------------------------------------------------------

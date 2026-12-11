@@ -2714,6 +2714,63 @@ VramBudgetPlan PlanVramBudgetReservation(const VramBudgetInfo& info,
     return plan;
 }
 
+VramBudgetPlan PlanVramBudgetReclaim(const VramBudgetInfo& info,
+                                     const VramBudgetOptions& options,
+                                     const std::vector<VramReservation>& held,
+                                     VramBudgetClass highest_evictable) {
+    VramBudgetPlan plan;
+    plan.limit_bytes = VramBudgetLimit(info, options);
+    plan.requested_bytes = 0;
+
+    if (plan.limit_bytes == 0) {
+        // An unknown budget is not a reason to evict.
+        plan.admit = true;
+        return plan;
+    }
+
+    uint64_t used_total = 0;
+    for (const VramReservation& reservation : held) {
+        used_total += reservation.bytes;
+    }
+    if (used_total <= plan.limit_bytes) {
+        plan.admit = true;
+        return plan;
+    }
+
+    const uint64_t over = used_total - plan.limit_bytes;
+    std::vector<uint64_t> evicted_bytes_by_class(static_cast<size_t>(VramBudgetClass::Count), 0);
+    uint64_t remaining = over;
+    const uint32_t bound_rank = VramBudgetRank(highest_evictable);
+    for (uint32_t rank = 0; rank < bound_rank && remaining != 0; ++rank) {
+        for (const VramReservation& reservation : held) {
+            if (remaining == 0) {
+                break;
+            }
+            if (VramBudgetRank(reservation.cls) != rank) {
+                continue;
+            }
+            const uint64_t freed = reservation.bytes;
+            remaining = remaining > freed ? remaining - freed : 0;
+            evicted_bytes_by_class[rank] += freed;
+            VramEvictedReservation evicted;
+            evicted.id = reservation.id;
+            evicted.cls = reservation.cls;
+            evicted.bytes = freed;
+            plan.evicted.push_back(evicted);
+            plan.evicted_total += freed;
+        }
+    }
+
+    for (size_t i = 0; i < evicted_bytes_by_class.size(); ++i) {
+        plan.evicted_by_class[i] = evicted_bytes_by_class[i];
+    }
+    // A reclaim that could not free the whole gap still stands: the bytes it did
+    // free are bytes back, and the caller decides whether the rest is a refusal.
+    plan.admit = true;
+    plan.shortfall_bytes = remaining;
+    return plan;
+}
+
 VramBudgetTracker::VramBudgetTracker(VramBudgetOptions options) : options_(options) {}
 
 void VramBudgetTracker::Configure(const VramBudgetInfo& info, VramBudgetOptions options) {
@@ -2729,11 +2786,37 @@ VramBudgetPlan VramBudgetTracker::Plan(VramBudgetClass cls, uint64_t bytes) cons
 
 VramBudgetPlan VramBudgetTracker::Reserve(VramBudgetClass cls, uint64_t id, uint64_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // An id names one reservation. Re-reserving it takes the old bytes out of the
+    // ledger first, so the plan measures the replacement and not a double count,
+    // and so the reservation being replaced is never its own eviction candidate.
+    bool replaced = false;
+    size_t replaced_slot = 0;
+    VramReservation replaced_reservation;
+    for (size_t i = 0; i < held_.size(); ++i) {
+        if (held_[i].id != id) {
+            continue;
+        }
+        replaced = true;
+        replaced_slot = i;
+        replaced_reservation = held_[i];
+        held_.erase(held_.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+    }
     VramBudgetPlan plan = PlanVramBudgetReservation(info_, options_, held_, cls, bytes);
     if (!plan.admit) {
+        // A refused replacement leaves the ledger as it was, which for a
+        // replacement means putting the old reservation back where it was so the
+        // eviction order does not change.
+        if (replaced) {
+            held_.insert(held_.begin() + static_cast<std::ptrdiff_t>(replaced_slot),
+                         replaced_reservation);
+        }
         ++stats_.refused;
         stats_.refused_bytes += bytes;
         return plan;
+    }
+    if (replaced) {
+        ++stats_.replaced;
     }
     if (bytes == 0) {
         return plan;
@@ -2773,6 +2856,44 @@ VramBudgetPlan VramBudgetTracker::Reserve(VramBudgetClass cls, uint64_t id, uint
     reservation.bytes = bytes;
     held_.push_back(reservation);
     ++stats_.reservations;
+    return plan;
+}
+
+VramBudgetPlan VramBudgetTracker::PlanReclaim(VramBudgetClass highest_evictable) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return PlanVramBudgetReclaim(info_, options_, held_, highest_evictable);
+}
+
+VramBudgetPlan VramBudgetTracker::Reclaim(VramBudgetClass highest_evictable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    VramBudgetPlan plan = PlanVramBudgetReclaim(info_, options_, held_, highest_evictable);
+    if (plan.evicted.empty()) {
+        return plan;
+    }
+    std::vector<uint64_t> evict_ids;
+    evict_ids.reserve(plan.evicted.size());
+    for (const VramEvictedReservation& evicted : plan.evicted) {
+        evict_ids.push_back(evicted.id);
+    }
+    // A reclaim is exactly the ids it named, so the ledger keeps everything else
+    // even when two reservations share a class.
+    std::vector<VramReservation> kept;
+    kept.reserve(held_.size());
+    for (const VramReservation& reservation : held_) {
+        bool drop = false;
+        for (uint64_t evict_id : evict_ids) {
+            if (reservation.id == evict_id) {
+                drop = true;
+                break;
+            }
+        }
+        if (!drop) {
+            kept.push_back(reservation);
+        }
+    }
+    held_.swap(kept);
+    ++stats_.reclaims;
+    stats_.reclaimed_bytes += plan.evicted_total;
     return plan;
 }
 

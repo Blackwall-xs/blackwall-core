@@ -19,8 +19,15 @@
 //  * the 4-class budget spends the DXGI margin, evicts Cache first, then
 //    Placeable, then TitleDemand, never evicts Required, and a refused reservation
 //    leaves the ledger untouched;
+//  * a budget that shrank is reclaimed with no new request (`Reclaim`), which
+//    walks the same rank order and answers what it could not free, and
+//    re-reserving a live id replaces it instead of double counting it;
 //  * the two compose: a required reservation evicts the pooled cache and
-//    placeable textures, and freeing those placements returns the pool bytes.
+//    placeable textures, `TexturePoolAllocator::Evict` turns the plan's ids into
+//    freed bytes, and the blocks the frees emptied are trimmed;
+//  * a block that frees its last texture is reported as idle VRAM and given back
+//    by `Trim`, while the placements that remain keep their addresses, and an id
+//    that is already live is refused rather than shadowing the first placement.
 #include "sx_check.h"
 
 #include <cstdint>
@@ -40,6 +47,7 @@ using gpu::TexturePoolClass;
 using gpu::TexturePoolConfig;
 using gpu::TexturePoolOutcome;
 using gpu::TexturePoolRequest;
+using gpu::TexturePoolTrimStats;
 
 constexpr uint64_t kKiB = 1024ull;
 constexpr uint64_t kMiB = 1024ull * 1024ull;
@@ -396,6 +404,306 @@ void TestBudgetConfigureShrinks() {
     SX_REQUIRE(budget.Info().budget_bytes == 300 * kMiB);
 }
 
+void TestDuplicateIdRefused() {
+    TexturePoolAllocator pools;
+    TexturePoolAllocation first{};
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{1, 8 * kKiB, false}, first) ==
+               TexturePoolOutcome::Placed);
+    SX_REQUIRE(first.pool == TexturePoolClass::kSmallTexture);
+
+    // The same id again is refused before the pool is touched, whatever the size
+    // and whichever pool it would take, so `Free` keeps naming exactly one
+    // placement.
+    TexturePoolAllocation clash{};
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{1, 4 * kMiB, false}, clash) ==
+               TexturePoolOutcome::DuplicateId);
+    SX_REQUIRE(clash.size == 0);
+    SX_REQUIRE(pools.AllocationCount() == 1);
+    SX_REQUIRE(pools.UsedBytes() == 8 * kKiB);
+    SX_REQUIRE(pools.Usage(TexturePoolClass::kNonRenderTarget).blocks == 0);
+
+    const auto stats = pools.GetStats();
+    SX_REQUIRE(stats.refused_duplicate == 1);
+    SX_REQUIRE(stats.refused_invalid == 0);
+
+    // Once freed the id is free to use again, and it lands in the hole it left.
+    SX_REQUIRE(pools.Free(1));
+    TexturePoolAllocation reused{};
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{1, 8 * kKiB, false}, reused) ==
+               TexturePoolOutcome::Placed);
+    SX_REQUIRE(reused.offset == first.offset);
+}
+
+void TestIdleBlocksAndTrim() {
+    TexturePoolConfig config;
+    config.non_rt_block_bytes = 1 * kMiB;
+    config.small_block_bytes = 64 * kKiB;
+    TexturePoolAllocator pools(config);
+
+    TexturePoolAllocation a{};
+    TexturePoolAllocation b{};
+    TexturePoolAllocation small{};
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{1, 1 * kMiB, false}, a) ==
+               TexturePoolOutcome::Placed);
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{2, 1 * kMiB, false}, b) ==
+               TexturePoolOutcome::Placed);
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{3, 8 * kKiB, false}, small) ==
+               TexturePoolOutcome::Placed);
+    SX_REQUIRE(b.block == 1);
+    SX_REQUIRE(pools.BlockBytes() == 2 * kMiB + 64 * kKiB);
+    SX_REQUIRE(pools.IdleBlockBytes() == 0);
+
+    // Freeing the only texture of the second block makes it idle but does not
+    // release it: the bytes are reported, and the block is still there for the
+    // next placement.
+    SX_REQUIRE(pools.Free(2));
+    SX_REQUIRE(pools.IdleBlockBytes(TexturePoolClass::kNonRenderTarget) == 1 * kMiB);
+    SX_REQUIRE(pools.IdleBlockBytes() == 1 * kMiB);
+    SX_REQUIRE(pools.Usage(TexturePoolClass::kNonRenderTarget).blocks == 2);
+
+    // A trim releases exactly the idle block and nothing that holds a placement.
+    const TexturePoolTrimStats trimmed = pools.Trim();
+    SX_REQUIRE(trimmed.blocks_released == 1);
+    SX_REQUIRE(trimmed.bytes_released == 1 * kMiB);
+    SX_REQUIRE(pools.Usage(TexturePoolClass::kNonRenderTarget).blocks == 1);
+    SX_REQUIRE(pools.BlockBytes() == 1 * kMiB + 64 * kKiB);
+    SX_REQUIRE(pools.IdleBlockBytes() == 0);
+    // The live placements keep their ids and their bytes.
+    SX_REQUIRE(pools.Contains(1));
+    SX_REQUIRE(pools.Contains(3));
+    SX_REQUIRE(pools.UsedBytes() == 1 * kMiB + 8 * kKiB);
+
+    // A second trim with nothing idle releases nothing.
+    const TexturePoolTrimStats again = pools.Trim();
+    SX_REQUIRE(again.blocks_released == 0);
+    SX_REQUIRE(again.bytes_released == 0);
+
+    // The surviving placement sits in the block that is now block 0 of its pool: a
+    // trim renumbers the blocks after a released one and never moves a placement.
+    // A request that does not fit beside it opens a new block after it.
+    TexturePoolAllocation third{};
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{4, 512 * kKiB, false}, third) ==
+               TexturePoolOutcome::Placed);
+    SX_REQUIRE(third.block == 1);
+    SX_REQUIRE(third.offset == 0);
+    SX_REQUIRE(pools.Free(1));
+    SX_REQUIRE(pools.Free(4));
+    SX_REQUIRE(pools.IdleBlockBytes(TexturePoolClass::kNonRenderTarget) == 2 * kMiB);
+    // The small block still carries a live texture, so only the two non-render-target
+    // blocks are given back.
+    const TexturePoolTrimStats last = pools.Trim();
+    SX_REQUIRE(last.blocks_released == 2);
+    SX_REQUIRE(last.bytes_released == 2 * kMiB);
+    SX_REQUIRE(pools.BlockBytes() == 64 * kKiB);
+    SX_REQUIRE(pools.UsedBytes() == 8 * kKiB);
+    SX_REQUIRE(pools.AllocationCount() == 1);
+
+    const auto stats = pools.GetStats();
+    SX_REQUIRE(stats.blocks_trimmed == 3);
+    SX_REQUIRE(stats.trimmed_bytes == 3 * kMiB);
+}
+
+void TestEvictFromPlan() {
+    TexturePoolConfig config;
+    config.small_block_bytes = 64 * kKiB;
+    config.non_rt_block_bytes = 1 * kMiB;
+    TexturePoolAllocator pools(config);
+
+    // Two small textures share one small block, so freeing only one of them does
+    // not empty it; the non-render-target texture is alone in its block.
+    TexturePoolAllocation small_a{};
+    TexturePoolAllocation small_b{};
+    TexturePoolAllocation large{};
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{10, 8 * kKiB, false}, small_a) ==
+               TexturePoolOutcome::Placed);
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{11, 8 * kKiB, false}, small_b) ==
+               TexturePoolOutcome::Placed);
+    SX_REQUIRE(pools.Allocate(TexturePoolRequest{20, 512 * kKiB, false}, large) ==
+               TexturePoolOutcome::Placed);
+    SX_REQUIRE(pools.BlockBytes() == 64 * kKiB + 1 * kMiB);
+
+    // A budget plan that evicts the cache and the placeable reservation.
+    VramBudgetPlan plan;
+    plan.admit = true;
+    VramEvictedReservation one;
+    one.id = 10;
+    one.cls = VramBudgetClass::kCache;
+    one.bytes = 8 * kKiB;
+    VramEvictedReservation two;
+    two.id = 20;
+    two.cls = VramBudgetClass::kPlaceable;
+    two.bytes = 512 * kKiB;
+    plan.evicted.push_back(one);
+    plan.evicted.push_back(two);
+    plan.evicted_total = 520 * kKiB;
+
+    TexturePoolTrimStats trimmed;
+    const uint64_t freed = pools.Evict(plan, &trimmed);
+    SX_REQUIRE(freed == 520 * kKiB);
+    SX_REQUIRE(!pools.Contains(10));
+    SX_REQUIRE(!pools.Contains(20));
+    // The small block still holds one texture, so it stays; the block the large
+    // texture emptied is trimmed.
+    SX_REQUIRE(trimmed.blocks_released == 1);
+    SX_REQUIRE(trimmed.bytes_released == 1 * kMiB);
+    SX_REQUIRE(pools.BlockBytes() == 64 * kKiB);
+    SX_REQUIRE(pools.UsedBytes() == 8 * kKiB);
+
+    // An id the pool does not hold, or one a plan names twice, is skipped and not
+    // counted twice.
+    VramBudgetPlan foreign;
+    VramEvictedReservation unknown;
+    unknown.id = 999;
+    unknown.cls = VramBudgetClass::kCache;
+    unknown.bytes = 8 * kKiB;
+    foreign.evicted.push_back(unknown);
+    foreign.evicted.push_back(unknown);
+    SX_REQUIRE(pools.Evict(foreign) == 0);
+    SX_REQUIRE(pools.UsedBytes() == 8 * kKiB);
+}
+
+void TestBudgetReclaim() {
+    // A one-thousand MiB device, so the reservations below spend it exactly.
+    const uint64_t whole = 1000 * kMiB;
+    VramBudgetInfo info;
+    info.budget_bytes = whole;
+    VramBudgetOptions options;
+    options.margin_permille = 1000;
+    VramBudgetTracker budget(options);
+    budget.Configure(info, options);
+
+    SX_REQUIRE(budget.Reserve(VramBudgetClass::kCache, 1, 200 * kMiB).admit);
+    SX_REQUIRE(budget.Reserve(VramBudgetClass::kCache, 2, 200 * kMiB).admit);
+    SX_REQUIRE(budget.Reserve(VramBudgetClass::kPlaceable, 3, 300 * kMiB).admit);
+    SX_REQUIRE(budget.Reserve(VramBudgetClass::kTitleDemand, 4, 200 * kMiB).admit);
+    SX_REQUIRE(budget.Reserve(VramBudgetClass::kRequired, 5, 100 * kMiB).admit);
+    SX_REQUIRE(budget.UsedBytes() == whole);
+
+    // Nothing is over the limit, so no reclaim is needed and nothing is named.
+    SX_REQUIRE(budget.PlanReclaim(VramBudgetClass::kRequired).evicted.empty());
+    SX_REQUIRE(budget.Reclaim(VramBudgetClass::kRequired).evicted.empty());
+    SX_REQUIRE(budget.UsedBytes() == whole);
+
+    // The device reports 400 MiB: 600 MiB has to go. A reclaim bounded at
+    // title-demand evicts the two cache reservations and then the placeable one,
+    // oldest first, and leaves title demand and required alone.
+    info.budget_bytes = 400 * kMiB;
+    budget.Configure(info, options);
+    const VramBudgetPlan planned = budget.PlanReclaim(VramBudgetClass::kTitleDemand);
+    SX_REQUIRE(planned.admit);
+    SX_REQUIRE(planned.limit_bytes == 400 * kMiB);
+    SX_REQUIRE(planned.evicted.size() == 3);
+    SX_REQUIRE(planned.evicted[0].id == 1);
+    SX_REQUIRE(planned.evicted[1].id == 2);
+    SX_REQUIRE(planned.evicted[2].id == 3);
+    SX_REQUIRE(planned.evicted_total == 700 * kMiB);
+    SX_REQUIRE(planned.evicted_by_class[static_cast<size_t>(VramBudgetClass::kCache)] ==
+               400 * kMiB);
+    SX_REQUIRE(planned.shortfall_bytes == 0);
+    // The plan did not touch the ledger; the apply does.
+    SX_REQUIRE(budget.UsedBytes() == whole);
+
+    const VramBudgetPlan applied = budget.Reclaim(VramBudgetClass::kTitleDemand);
+    SX_REQUIRE(applied.evicted.size() == 3);
+    SX_REQUIRE(budget.UsedBytes() == 300 * kMiB);
+    SX_REQUIRE(budget.UsedBytes(VramBudgetClass::kCache) == 0);
+    SX_REQUIRE(budget.UsedBytes(VramBudgetClass::kTitleDemand) == 200 * kMiB);
+    SX_REQUIRE(budget.UsedBytes(VramBudgetClass::kRequired) == 100 * kMiB);
+    // The required reservation is still live and releaseable.
+    SX_REQUIRE(budget.Release(5));
+
+    // A reclaim bounded at cache names nothing: cache cannot evict itself, and the
+    // shortfall is the whole gap.
+    VramBudgetTracker tight(options);
+    tight.Configure(info, options);
+    SX_REQUIRE(tight.Reserve(VramBudgetClass::kCache, 10, 300 * kMiB).admit);
+    SX_REQUIRE(tight.Reserve(VramBudgetClass::kRequired, 11, 100 * kMiB).admit);
+    info.budget_bytes = 200 * kMiB;
+    tight.Configure(info, options);
+    const VramBudgetPlan empty = tight.Reclaim(VramBudgetClass::kCache);
+    SX_REQUIRE(empty.evicted.empty());
+    SX_REQUIRE(empty.shortfall_bytes == 200 * kMiB);
+    SX_REQUIRE(tight.UsedBytes() == 400 * kMiB);
+
+    // A reclaim bounded at required walks every evictable class and stops as soon
+    // as the ledger is back under the limit: the 300 MiB cache reservation covers
+    // the 300 MiB gap, so the required reservation survives.
+    info.budget_bytes = 100 * kMiB;
+    tight.Configure(info, options);
+    const VramBudgetPlan partial = tight.Reclaim(VramBudgetClass::kRequired);
+    SX_REQUIRE(partial.admit);
+    SX_REQUIRE(partial.evicted.size() == 1);
+    SX_REQUIRE(partial.evicted[0].cls == VramBudgetClass::kCache);
+    SX_REQUIRE(partial.evicted_total == 300 * kMiB);
+    SX_REQUIRE(partial.shortfall_bytes == 0);
+    SX_REQUIRE(tight.UsedBytes() == 100 * kMiB);
+
+    // Past the required class there is nothing left to give, so a reclaim that
+    // cannot close the gap still returns what it can and names the rest.
+    info.budget_bytes = 50 * kMiB;
+    tight.Configure(info, options);
+    const VramBudgetPlan stuck = tight.Reclaim(VramBudgetClass::kRequired);
+    SX_REQUIRE(stuck.admit);
+    SX_REQUIRE(stuck.evicted.empty());
+    SX_REQUIRE(stuck.shortfall_bytes == 50 * kMiB);
+    SX_REQUIRE(tight.UsedBytes() == 100 * kMiB);
+
+    // An unknown budget reclaims nothing at all.
+    VramBudgetInfo unknown;
+    VramBudgetTracker open(options);
+    open.Configure(unknown, options);
+    SX_REQUIRE(open.Reserve(VramBudgetClass::kRequired, 20, whole).admit);
+    SX_REQUIRE(open.Reclaim(VramBudgetClass::kRequired).evicted.empty());
+    SX_REQUIRE(open.UsedBytes() == whole);
+
+    const auto stats = budget.GetStats();
+    SX_REQUIRE(stats.reclaims == 1);
+    SX_REQUIRE(stats.reclaimed_bytes == 700 * kMiB);
+}
+
+void TestBudgetReplacesLiveId() {
+    const uint64_t giB = 1024 * kMiB;
+    VramBudgetInfo info;
+    info.budget_bytes = 1 * giB;
+    VramBudgetOptions options;
+    options.margin_permille = 1000;
+    VramBudgetTracker budget(options);
+    budget.Configure(info, options);
+
+    SX_REQUIRE(budget.Reserve(VramBudgetClass::kPlaceable, 1, 400 * kMiB).admit);
+    SX_REQUIRE(budget.Reserve(VramBudgetClass::kCache, 2, 400 * kMiB).admit);
+    SX_REQUIRE(budget.UsedBytes() == 800 * kMiB);
+
+    // Re-reserving the same id at a larger size measures the replacement, not the
+    // old reservation plus the new one, and does not evict the reservation that is
+    // being replaced.
+    const VramBudgetPlan grown = budget.Reserve(VramBudgetClass::kPlaceable, 1, 600 * kMiB);
+    SX_REQUIRE(grown.admit);
+    SX_REQUIRE(grown.evicted.empty());
+    SX_REQUIRE(budget.UsedBytes() == 1000 * kMiB);
+    SX_REQUIRE(budget.ReservationCount() == 2);
+
+    // A replacement larger than the whole limit cannot fit even an empty ledger,
+    // so it is refused, and the reservation it would have replaced is put back
+    // exactly where it was: the ledger and the count are what they were before.
+    const VramBudgetPlan refused = budget.Reserve(VramBudgetClass::kPlaceable, 1, 1100 * kMiB);
+    SX_REQUIRE(!refused.admit);
+    SX_REQUIRE(budget.UsedBytes() == 1000 * kMiB);
+    SX_REQUIRE(budget.UsedBytes(VramBudgetClass::kPlaceable) == 600 * kMiB);
+    SX_REQUIRE(budget.ReservationCount() == 2);
+    SX_REQUIRE(budget.UsedBytes(VramBudgetClass::kCache) == 400 * kMiB);
+
+    // Shrinking a reservation returns the difference to the ledger.
+    SX_REQUIRE(budget.Reserve(VramBudgetClass::kPlaceable, 1, 100 * kMiB).admit);
+    SX_REQUIRE(budget.UsedBytes() == 500 * kMiB);
+    SX_REQUIRE(budget.UsedBytes(VramBudgetClass::kPlaceable) == 100 * kMiB);
+
+    const auto stats = budget.GetStats();
+    SX_REQUIRE(stats.replaced == 2);
+    SX_REQUIRE(stats.reservations == 4);
+    SX_REQUIRE(stats.refused == 1);
+}
+
 void TestPoolsIntoBudget() {
     // The pools and the budget compose: a required reservation evicts the pooled
     // cache and placeable textures, and freeing those placements returns the pool
@@ -472,6 +780,11 @@ int main() {
     TestBudgetClassesAndEviction();
     TestBudgetRefusals();
     TestBudgetConfigureShrinks();
+    TestBudgetReclaim();
+    TestBudgetReplacesLiveId();
+    TestDuplicateIdRefused();
+    TestIdleBlocksAndTrim();
+    TestEvictFromPlan();
     TestPoolsIntoBudget();
     std::printf("test_f48_vram_multi_pool_allocator: ok\n");
     return 0;
