@@ -13,6 +13,8 @@
 #endif
 #include <windows.h>
 
+#include "blackwall/gpu/fp_state_guard.h"
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -148,6 +150,13 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
         result.error = "empty container";
         return result;
     }
+
+    // Everything from here on runs inside dxil.dll's own code: its DxcCreateInstance,
+    // its validate pass, and the error-blob read-back. Guest code may have left MXCSR
+    // with DAZ/FTZ set or an FP exception unmasked, and LLVM does not survive either,
+    // so the whole in-process call runs under the default FP state and the guest's
+    // state is restored whatever the tool does - including on the failure paths.
+    const gpu::FpStateGuard fp_guard;
 
     const std::string dll_path = FindDxilDllPath();
     result.dll_path = dll_path;

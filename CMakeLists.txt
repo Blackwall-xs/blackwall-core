@@ -132,6 +132,7 @@ add_library(blackwall_core STATIC
     src/gpu/commit_headroom.cpp
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
+    src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
@@ -147,6 +148,10 @@ add_library(blackwall_core STATIC
     src/runtime/tdr_diagnostics.cpp
     src/runtime/crash_symbolizer.cpp
     src/runtime/crash_report.cpp
+    src/runtime/thread_dump.cpp
+    src/runtime/throw_info.cpp
+    src/runtime/bringup_watchdog.cpp
+    src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
     src/runtime/diag_mcp.cpp
     src/bench/frame_time.cpp
@@ -191,6 +196,7 @@ if(WIN32)
             ole32
             uuid
             psapi
+            advapi32
         )
     else()
         target_link_libraries(blackwall_core PUBLIC
@@ -200,6 +206,7 @@ if(WIN32)
             version
             ole32
             uuid
+            advapi32
         )
         # Also the thread runtime (libwinpthread): a shim that needs a DLL from
         # the toolchain only loads while the toolchain is on PATH.
@@ -685,6 +692,23 @@ if(WIN32)
     # `DStorageOpenFile` / `DStorageOpenXvdFile` of the built DLL.
     target_link_libraries(test_boot_trace PRIVATE dstorage)
     blackwall_enable_warnings(test_boot_trace)
+    # F73 (issue #219): bring-up forensics and compiler safety. The MXCSR guard
+    # is checked against a real modified FP state (DAZ/FTZ set, a divide
+    # unmasked) and against the architecture default inside the guard; the
+    # stack dumper walks real threads including its own; the deadlock watchdog
+    # is held against a real two-thread critical-section cycle; the device-lost
+    # trap is driven by a real debug print on the calling thread; and the
+    # ThrowInfo decoder names a real thrown C++ exception caught first chance.
+    blackwall_add_test(test_f73_fp_state_guard tests/test_f73_fp_state_guard.cpp)
+    blackwall_enable_warnings(test_f73_fp_state_guard)
+    blackwall_add_test(test_f73_thread_dump tests/test_f73_thread_dump.cpp)
+    blackwall_enable_warnings(test_f73_thread_dump)
+    blackwall_add_test(test_f73_throw_info tests/test_f73_throw_info.cpp)
+    blackwall_enable_warnings(test_f73_throw_info)
+    blackwall_add_test(test_f73_watchdog tests/test_f73_watchdog.cpp)
+    blackwall_enable_warnings(test_f73_watchdog)
+    blackwall_add_test(test_f73_device_lost_trap tests/test_f73_device_lost_trap.cpp)
+    blackwall_enable_warnings(test_f73_device_lost_trap)
 endif()
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
