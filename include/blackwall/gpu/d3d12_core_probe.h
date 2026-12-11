@@ -63,6 +63,15 @@ struct D3D12CoreCapabilities {
     bool create_byte_offset_views_supported = false;
     bool byte_offset_views_probed = false;
 
+    // Stage F63: D3D12_OPTIONS16::GPUUploadHeapSupported, which says whether the
+    // device serves a D3D12_HEAP_TYPE_GPU_UPLOAD resource - CPU-visible VRAM
+    // over Resizable BAR on a discrete board, plain L0 on an integrated one.
+    // A runtime whose D3D12_FEATURE stops before D3D12_OPTIONS16, or a driver
+    // without the feature, answers no; `gpu_upload_heap_probed` says which of
+    // the two a run saw, and a run that has not asked a device has neither.
+    bool gpu_upload_heap_supported = false;
+    bool gpu_upload_heap_probed = false;
+
     // Stage F49: the adapter the device was made on, from DXGI's own description
     // of it. The PCI identifiers are what the AMD classifier reads, and the
     // description is the marketing name a report prints beside them.

@@ -269,6 +269,57 @@ ShadowResidencyDecision DecideShadowResidency(
     uint64_t hard_ceiling_bytes);
 
 // ---------------------------------------------------------------------------
+// The GPU_UPLOAD backing mode for shadowed buffers (stage F63)
+// ---------------------------------------------------------------------------
+//
+// A shadow copies the bytes the title wrote into the host's resource through a
+// staging buffer and a copy command per submission. On a host whose D3D12
+// serves a `D3D12_HEAP_TYPE_GPU_UPLOAD` resource - CPU-visible VRAM over
+// Resizable BAR on a discrete board, plain L0 on an integrated one - the
+// resource itself is one the CPU can write, so the staging buffer and the copy
+// command are a round trip the host can skip: the dirty bytes are written
+// straight into the mapped resource, and the GPU reads them where they were
+// written. The staging path stays for every host without the feature, which is
+// what the runner did before this stage, and a run opts out with
+// `BLACKWALL_GPU_UPLOAD=0`.
+
+// The most of one buffer the GPU_UPLOAD backing takes. The bound matches the
+// per-buffer shadow ceiling the shim applies: a buffer past it is left to the
+// title on whichever heap it asked for, because a second copy of its bytes is
+// not something the runner holds either way.
+inline constexpr uint64_t kGpuUploadMaxBufferBytes = 512ull << 20;
+
+// Why a buffer did or did not take the GPU_UPLOAD backing. The distinction is
+// what a report and a test read: a host without the feature and a run that
+// opted out look the same from the outside and are not the same decision.
+enum class GpuUploadBackingDecision {
+    // The buffer takes the backing: its resource goes on a GPU_UPLOAD heap and
+    // its shadow writes the dirty bytes straight into the mapped memory.
+    kUse,
+    // The run opted out with `BLACKWALL_GPU_UPLOAD=0`.
+    kDisabledByEnv,
+    // The device was never asked, or it answered no: the runtime predates
+    // D3D12_OPTIONS16, or the driver has no Resizable BAR path.
+    kUnsupported,
+    // The feature is there and on, and this buffer does not take it: no bytes,
+    // or more than `kGpuUploadMaxBufferBytes` of them.
+    kRefused,
+};
+
+// Decides whether a buffer the runner is about to create takes the GPU_UPLOAD
+// backing. `probed` and `supported` are the device's answer to
+// D3D12_OPTIONS16::GPUUploadHeapSupported and whether that answer was read at
+// all; `enabled` is the run's opt-out switch; `bytes` is the buffer's size.
+GpuUploadBackingDecision DecideGpuUploadBacking(bool probed, bool supported, bool enabled,
+                                                uint64_t bytes);
+
+// Whether the run wants the GPU_UPLOAD backing at all. On unless the
+// environment says otherwise: `BLACKWALL_GPU_UPLOAD=0` is the opt-out, and any
+// other value, an empty one included, leaves the backing on. The device's own
+// answer is a separate question the caller asks beside this one.
+bool GpuUploadBackingEnabled();
+
+// ---------------------------------------------------------------------------
 // Pooled VRAM slabs for small and transient buffers (stage F38)
 // ---------------------------------------------------------------------------
 //

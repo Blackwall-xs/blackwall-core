@@ -1,0 +1,104 @@
+# RDNA2 GPU conformance runner
+
+`tests/test_rdna2_gpu_conformance` closes the loop `dxil.dll` validation cannot
+close on its own: a container can be well-formed and still compute the wrong
+answer on real hardware. The runner lifts ISA cases through the real
+`rdna2_lifter`, validates every container with `dxil.dll`, then dispatches each
+one on every adapter the host offers and compares the output against a CPU
+reference dword by dword.
+
+## What the runner does
+
+1. **Lift half.** Each case's RDNA2 program is assembled through
+   `rdna2_lifter` into a DXIL container, which `dxil.dll` validates. The lift
+   half runs on every host, with or without an adapter.
+2. **Live half.** For every adapter in the host (the discrete adapter first,
+   then WARP) the runner re-lifts each case, probes the adapter's
+   capabilities, and dispatches the case on a `cs_6_0` pipeline. The output
+   UAV is cleared to a sentinel, the dispatch waits on a fence, and the
+   readback is mapped with a `MemoryBarrier` re-read before comparison.
+3. **Logging.** Every skip names its reason and HRESULT. Every mismatch names
+   the adapter (vendor, device, driver version), the case, the ISA pattern and
+   every differing dword with its lane and word.
+
+The debug layer is enabled for the run and its messages are checked to be
+clean around every dispatch.
+
+## The cases
+
+| Case | Family | What it exercises |
+|---|---|---|
+| `alu_i32` | scalar ALU | `s_add_u32`, `s_mul_lo_i32`, `s_lshl_b32` chains |
+| `alu_f32_exact` | vector ALU | `v_add_f32`, `v_mul_f32`, `v_mad_f32` with literal constants |
+| `i64_alu` | 64-bit VCC | `v_mad_u64_u32`, `v_add_co_ci_u32` carry in and out |
+| `trig_preop_f64` | 64-bit | `v_trig_preop_f64` and the 2/pi algorithm's scaled window |
+| `lds_atomics` | LDS atomics | `ds_add_rtn_u32`, `ds_cmpst_rtn_b32`, `ds_write_b32`, `ds_read_b32` |
+| `global_atomic` | LDS atomics | `global_atomic_add` on a counter and a scratch slot |
+| `quad_swizzle` | cross-lane | `ds_swizzle_b32` quad modes |
+| `crosslane_bpermute` | cross-lane | `v_bpermute_b32` |
+| `wave_reduce_u32` | wave reductions | `v_add_nc_u32` whole-wave loop collapsed to `dx.op.waveActiveOp` |
+| `cfg_divergence` | CFG divergence | `s_and_saveexec_b32` over two conditional regions |
+| `descriptor_table` | descriptor tables | SRV plus UAV reads through table metadata |
+
+Each case has a hand-written CPU reference. The metadata half of each case
+builds the same program as a root-constant demotion and checks both accepted.
+
+## Running it
+
+```
+cmake --build build --config Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+ctest --test-dir build -C Release -R test_rdna2_gpu_conformance -V
+```
+
+or directly: `build\test_rdna2_gpu_conformance.exe`. Environment variables:
+
+- `BLACKWALL_CONFORMANCE_STRICT=1` - a live mismatch fails the run. The default
+  reports findings and exits 0 so every family keeps being measured on every
+  host.
+- `BLACKWALL_CONFORMANCE_DUMP=1` - a container a driver refuses is left beside
+  the build as `<case>.refused.dxbc` for inspection.
+
+## Findings on the development host
+
+Host: AMD Radeon RX 6750 XT (vendor 0x1002, device 0x73df), driver 32.0.31013.0,
+debug layer on.
+
+**Passing:** `alu_i32`, `alu_f32_exact`, `i64_alu`, `quad_swizzle`,
+`crosslane_bpermute`. These cover the scalar ALU, exact-expectation float ALU,
+64-bit VCC carry chains, quad swizzle and cross-lane permutation end to end
+through real hardware.
+
+**Findings (reported, not fixed):**
+
+1. `trig_preop_f64` - the executed result is the unscaled 53-bit window where
+   the scaled result was expected. The window computation is integer-only, so
+   the anomaly sits in the final scale or its lowering.
+2. `lds_atomics` - wrong values and `1.0f` bit patterns from the
+   compare-exchange paths.
+3. `global_atomic` - the counter stays 1 after sixteen lanes add to it.
+4. `wave_reduce_u32` - the store carries one loop iteration rather than the
+   whole-wave sum.
+5. `cfg_divergence` - both conditional regions execute for every lane, so the
+   `s_and_saveexec_b32` predicate never took effect.
+
+The mismatch shapes suggest lifter-side lowering gaps for several of them
+rather than driver miscompiles. The attribution is open work; the runner's job
+is to make the mismatches visible and reproducible per adapter.
+
+**WARP refusal:** on this host WARP refuses every lifted container at
+`CreateComputePipelineState` with `0x80070057` while the same containers pass
+`dxil.dll` and execute on the discrete adapter. Each refusal is logged as a
+clean skip with the HRESULT. The cause is open; the refused containers are the
+starting point.
+
+**Descriptor-table case gating:** the live dispatch of `descriptor_table`
+faults the process inside this host's AMD driver (the same `amdxc64.dll` fault
+class `test_d3d12_spill_arena` records at pipeline creation). The case carries
+a `live=false` marker: the lift half covers it and the live half skips it with
+the reason printed.
+
+## Honest limits
+
+- The five findings are logged, not fixed.
+- No retail title exercises this path (ADR 0003).
+- The descriptor-table case never dispatches on this host.
