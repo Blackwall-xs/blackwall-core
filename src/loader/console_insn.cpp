@@ -3,6 +3,7 @@
 
 #include "blackwall/loader/console_insn.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -51,6 +52,46 @@ std::optional<size_t> ModRmLength(const uint8_t* b, size_t avail) {
 
 std::atomic<uint64_t> g_emulated_count{0};
 std::atomic<uint64_t> g_patched_count{0};
+
+// F75 (#221): how many bytes one exception may zero for a detected tight
+// CLZERO loop. The default bounds one exception's work to 2 MiB; the ceiling
+// is the pre-F75 hard bound, so a caller cannot ask for more than the
+// emulator was ever willing to do in one go.
+constexpr size_t kClzeroBatchDefault = 2u * 1024u * 1024u;
+constexpr size_t kClzeroBatchCeiling = 2u * 1024u * 1024u * 1024u;
+std::atomic<size_t> g_clzero_batch_limit{kClzeroBatchDefault};
+
+// F75 (#221): the generation the thread-local permission caches were filled
+// at. Every VirtualAlloc/VirtualProtect/VirtualFree the title routes through
+// the HLE hooks - and every protection change the kernel memory manager makes
+// itself - bumps it, so a cached "writable" answer cannot outlive the
+// protection that backed it.
+std::atomic<uint64_t> g_permission_epoch{1};
+std::atomic<uint64_t> g_permission_cache_hits{0};
+std::atomic<uint64_t> g_permission_cache_misses{0};
+
+// The compare of a tight CLZERO loop, in either direction, REX.B and REX.R
+// honoured: `39 /r` puts the line counter RAX in r/m, `3B /r` puts it in reg,
+// and the other operand is the loop's end register. `cmp RAX, RAX` is not a
+// loop. Returns the end register in CONTEXT order (0..15).
+bool LoopCompare(const uint8_t* c, uint8_t* end_reg) {
+    if (c[0] < 0x48u || c[0] > 0x4Fu) return false;  // REX.W required
+    if (c[1] != 0x39u && c[1] != 0x3Bu) return false;
+    const uint8_t modrm = c[2];
+    if ((modrm >> 6) != 3u) return false;  // register operands only
+    const uint8_t reg = static_cast<uint8_t>(((modrm >> 3) & 7u) | ((c[0] & 4u) != 0u ? 8u : 0u));
+    const uint8_t rm = static_cast<uint8_t>((modrm & 7u) | ((c[0] & 1u) != 0u ? 8u : 0u));
+    if (c[1] == 0x39u) {
+        // cmp r/m64, r64: the counter RAX is r/m, the end register is reg.
+        if (rm != 0u || reg == 0u) return false;
+        *end_reg = reg;
+    } else {
+        // cmp r64, r/m64: the counter RAX is reg, the end register is r/m.
+        if (reg != 0u || rm == 0u) return false;
+        *end_reg = rm;
+    }
+    return true;
+}
 
 #if defined(_WIN32)
 std::mutex g_veh_mutex;
@@ -135,10 +176,11 @@ bool AtomicPatchCode(uintptr_t at, const uint8_t* expected, const uint8_t* patch
 bool TryPatchClzeroLoop(uintptr_t rip, const uint8_t* code12) {
     if ((rip & 15u) + 5u > 16u) return false;
     const uint8_t cmp[3] = {code12[7], code12[8], code12[9]};
-    if ((cmp[0] != 0x48u && cmp[0] != 0x4Cu) || cmp[1] != 0x39u ||
-        (cmp[2] & 0xC7u) != 0xC0u || (cmp[0] == 0x48u && cmp[2] == 0xC0u)) {
+    uint8_t cmp_end_reg = 0;
+    if (!LoopCompare(cmp, &cmp_end_reg)) {
         return false;
     }
+    (void)cmp_end_reg;
     std::lock_guard<std::mutex> lock(g_patch_mutex);
     if (!g_stub_pool) {
         g_stub_pool = AllocNearStubPool(rip);
@@ -199,27 +241,72 @@ bool TryPatchClzeroLoop(uintptr_t rip, const uint8_t* code12) {
     return patched;
 }
 
-bool IsReadable(uintptr_t va, size_t bytes) {
-    if (va + bytes < va) return false;
+// F75 (#221): one region's commit/protection answer, as VirtualQuery reports
+// it, kept per thread so a tight CLZERO loop stopped by the VEH emulator does
+// not pay a kernel round-trip per 64-byte line. The cached answer is only
+// used while the permission epoch is unchanged; the HLE VirtualAlloc /
+// VirtualProtect / VirtualFree hooks and the kernel memory manager bump the
+// epoch whenever a page's protection moves under it.
+struct PermissionRegion {
+    uintptr_t base = 0;
+    uintptr_t end = 0;  // exclusive
+    bool committed = false;
+    bool readable = false;
+    bool writable = false;
+};
+
+struct PermissionCache {
+    uint64_t epoch = 0;
+    PermissionRegion region{};
+    bool valid = false;
+};
+thread_local PermissionCache t_permission_cache{};
+
+bool QueryRegionPermissions(uintptr_t va, PermissionRegion* out) {
+    const uint64_t epoch = g_permission_epoch.load(std::memory_order_acquire);
+    if (t_permission_cache.valid && t_permission_cache.epoch == epoch &&
+        va >= t_permission_cache.region.base && va < t_permission_cache.region.end) {
+        g_permission_cache_hits.fetch_add(1, std::memory_order_relaxed);
+        *out = t_permission_cache.region;
+        return true;
+    }
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<const void*>(va), &mbi, sizeof(mbi)) == 0) {
         return false;
     }
-    if (mbi.State != MEM_COMMIT) return false;
-    if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
-    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return region_end >= va + bytes;
+    PermissionRegion region;
+    region.base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    region.end = region.base + mbi.RegionSize;
+    region.committed = (mbi.State == MEM_COMMIT);
+    const bool guarded = (mbi.Protect & PAGE_GUARD) != 0;
+    region.readable = region.committed && !guarded && (mbi.Protect & PAGE_NOACCESS) == 0;
+    region.writable = region.committed && !guarded &&
+                      (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
+    t_permission_cache.epoch = epoch;
+    t_permission_cache.region = region;
+    t_permission_cache.valid = true;
+    g_permission_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    *out = region;
+    return true;
+}
+
+bool IsReadable(uintptr_t va, size_t bytes) {
+    if (va + bytes < va) return false;
+    PermissionRegion region;
+    if (!QueryRegionPermissions(va, &region)) {
+        return false;
+    }
+    if (!region.committed || !region.readable) return false;
+    return region.end >= va + bytes;
 }
 
 bool WritableEnd(uintptr_t va, uintptr_t max_end, uintptr_t* out_end) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<const void*>(va), &mbi, sizeof(mbi)) == 0) {
+    PermissionRegion region;
+    if (!QueryRegionPermissions(va, &region)) {
         return false;
     }
-    if (mbi.State != MEM_COMMIT) return false;
-    if ((mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0) return false;
-    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    *out_end = region_end < max_end ? region_end : max_end;
+    if (!region.committed || !region.writable) return false;
+    *out_end = region.end < max_end ? region.end : max_end;
     return *out_end > va;
 }
 
@@ -319,8 +406,15 @@ LONG WINAPI ConsoleInsnVeh(PEXCEPTION_POINTERS info) {
             const uintptr_t start = static_cast<uintptr_t>(ctx->Rax);
             const uintptr_t end = static_cast<uintptr_t>(*gprs[decoded->reg & 15u]);
             const size_t wanted = (end > start) ? ((end - start + 63u) / 64u) : 1u;
-            const size_t max_passes = (2ull * 1024ull * 1024ull * 1024ull) / 64u;
-            const size_t passes = wanted < max_passes ? wanted : max_passes;
+            // F75 (#221): one exception zeroes the whole bounded contiguous
+            // span up to the configurable batch limit instead of one line,
+            // and the batch limit - not a fixed constant - decides how much
+            // work a single exception may do.
+            const size_t batch_passes = ClzeroBatchLimit() / 64u;
+            const size_t hard_passes = kClzeroBatchCeiling / 64u;
+            size_t passes = wanted < batch_passes ? wanted : batch_passes;
+            if (passes > hard_passes) passes = hard_passes;
+            if (passes == 0) passes = 1;
             const uintptr_t first = start & ~static_cast<uintptr_t>(63u);
             const uintptr_t stop = first + passes * 64u;
             if (stop < first) return EXCEPTION_CONTINUE_SEARCH;
@@ -466,18 +560,25 @@ std::optional<Decoded> Decode(const uint8_t* code, size_t size) {
 
     if (op2 == 0x01u && has_op3) {
         if (op3 == 0xFCu) {
+            // The tight four-instruction CLZERO loop the console compilers
+            // emit - `clzero; add rax, 0x40; cmp <counter>, <end>; jb <clzero>`
+            // - with the compare in either direction (`39` counter in r/m,
+            // `3B` counter in reg), REX.B and REX.R honoured, and the short
+            // backward `jb` whose target is this very CLZERO. The back-edge
+            // target pins the detected span to the loop's own four
+            // instructions, so the emulated zeroing covers exactly what the
+            // loop would have covered.
             if (!p67 && size >= i + 12 &&
-                code[i + 3] == 0x48u && code[i + 4] == 0x83u && code[i + 5] == 0xC0u && code[i + 6] == 0x40u &&
-                (code[i + 7] == 0x48u || code[i + 7] == 0x4Cu) &&
-                code[i + 8] == 0x39u &&
-                code[i + 10] == 0x72u && code[i + 11] == 0xF4u) {
-                const uint8_t modrm = code[i + 9];
-                const uint8_t end_reg = static_cast<uint8_t>(((modrm >> 3) & 7u) | (code[i + 7] == 0x4Cu ? 8u : 0u));
-                Decoded d{};
-                d.kind = Kind::ClzeroLoop;
-                d.length = i + 12;
-                d.reg = end_reg;
-                return d;
+                code[i + 3] == 0x48u && code[i + 4] == 0x83u && code[i + 5] == 0xC0u && code[i + 6] == 0x40u) {
+                uint8_t end_reg = 0;
+                const uint8_t rel8 = static_cast<uint8_t>(0u - static_cast<unsigned>(i + 12));
+                if (LoopCompare(code + i + 7, &end_reg) && code[i + 10] == 0x72u && code[i + 11] == rel8) {
+                    Decoded d{};
+                    d.kind = Kind::ClzeroLoop;
+                    d.length = i + 12;
+                    d.reg = end_reg;
+                    return d;
+                }
             }
             Decoded d{};
             d.kind = Kind::Clzero;
@@ -610,6 +711,33 @@ uint64_t EmulatedInstructionCount() {
 
 uint64_t PatchedSiteCount() {
     return g_patched_count.load(std::memory_order_relaxed);
+}
+
+void SetClzeroBatchLimit(size_t bytes) {
+    size_t v = bytes;
+    if (v < 64u) v = 64u;
+    if (v > kClzeroBatchCeiling) v = kClzeroBatchCeiling;
+    g_clzero_batch_limit.store(v, std::memory_order_release);
+}
+
+size_t ClzeroBatchLimit() {
+    return g_clzero_batch_limit.load(std::memory_order_acquire);
+}
+
+void InvalidatePermissionCache() {
+#if defined(_WIN32)
+    g_permission_epoch.fetch_add(1, std::memory_order_acq_rel);
+#else
+    // Nothing is cached where there is no VirtualQuery to answer it.
+#endif
+}
+
+uint64_t PermissionCacheHits() {
+    return g_permission_cache_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t PermissionCacheMisses() {
+    return g_permission_cache_misses.load(std::memory_order_relaxed);
 }
 
 }  // namespace blackwall::console_insn

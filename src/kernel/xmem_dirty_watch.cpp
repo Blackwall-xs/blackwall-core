@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "blackwall/kernel/xmem_dirty_watch.h"
+#include "blackwall/loader/console_insn.h"
 
 #include <algorithm>
 #include <array>
@@ -122,6 +123,7 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
             RejectedFaults().fetch_add(1, std::memory_order_relaxed);
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        blackwall::console_insn::InvalidatePermissionCache();
         Faults().fetch_add(1, std::memory_order_relaxed);
     }
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -212,6 +214,8 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
             entry.dirty = false;
         }
     }
+    // The watched pages just went read-only under every thread's feet.
+    blackwall::console_insn::InvalidatePermissionCache();
     return Status::Ok();
 #else
     (void)address;
@@ -252,6 +256,7 @@ void XMemDirtyPageWatch::Unwatch(void* address, size_t bytes) noexcept {
             shard.pages.erase(it);
         }
     }
+    blackwall::console_insn::InvalidatePermissionCache();
 #else
     (void)address;
     (void)bytes;
@@ -284,6 +289,8 @@ Status XMemDirtyPageWatch::TakeDirty(uint64_t token, std::vector<uint32_t>& out_
             out_indices.push_back(entry.index);
         }
     }
+    // The re-armed pages just went read-only under every thread's feet.
+    blackwall::console_insn::InvalidatePermissionCache();
     std::sort(out_indices.begin(), out_indices.end());
     out_indices.erase(std::unique(out_indices.begin(), out_indices.end()), out_indices.end());
     return Status::Ok();
@@ -309,6 +316,8 @@ void XMemDirtyPageWatch::Forget(uint64_t token) noexcept {
             ++it;
         }
     }
+    // Every page the token held went back to its own protection.
+    blackwall::console_insn::InvalidatePermissionCache();
 #else
     (void)token;
 #endif
