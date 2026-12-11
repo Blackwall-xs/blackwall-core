@@ -20,7 +20,9 @@
 //     set, so the clamp, the fence preference and the two guarded optional
 //     shader features are answerable without a device - including the
 //     conservative "not supported" a caller gets when the device was never
-//     asked.
+//     asked;
+//   - the lift-cache key puts `lds_wave_fences` in the option digest, so two
+//     keys that differ only in it name two different cache entries.
 
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/dxil_validator.h"
@@ -64,8 +66,10 @@ using blackwall::gpu::IntelGenerationNeedsArcQuirks;
 using blackwall::rdna2::DecodeProgram;
 using blackwall::rdna2::HwStage;
 using blackwall::rdna2::Instruction;
+using blackwall::rdna2::LiftKey;
 using blackwall::rdna2::LiftOptions;
 using blackwall::rdna2::LiftReport;
+using blackwall::rdna2::MakeLiftKey;
 using blackwall::rdna2::NativeProgram;
 
 // --- RDNA2 encoding -------------------------------------------------------
@@ -328,6 +332,22 @@ int main() {
         SX_CHECK(LiftWithFences(write2, true, pair, pair_dxbc));
         SX_CHECK(pair.lds_fences_emitted == 1u);
         SX_CHECK(Validates(pair_dxbc, "ds_write2, fences on"));
+    }
+
+    // 4. The lift-cache key: `lds_wave_fences` is in the option digest, so two
+    //    keys that differ only in it are different entries and a module cached
+    //    with the option off is never served to a caller that asked for the
+    //    fences on.
+    {
+        LiftOptions off{};
+        off.optimize = false;
+        off.lds_wave_fences = false;
+        LiftOptions on = off;
+        on.lds_wave_fences = true;
+        const LiftKey off_key = MakeLiftKey(MakeCompute(WriteThenRead()), off, 0);
+        const LiftKey on_key = MakeLiftKey(MakeCompute(WriteThenRead()), on, 0);
+        SX_CHECK(off_key.options_digest != on_key.options_digest);
+        SX_CHECK(off_key.combined != on_key.combined);
     }
 
     std::cout << "[test_f65_intel_arc] all checks passed\n";

@@ -10675,6 +10675,9 @@ uint64_t DigestOptions(const NativeProgram& program, const LiftOptions& options)
     h = Fold(h, static_cast<uint64_t>(options.quad_helper_lanes));
     h = Fold(h, static_cast<uint64_t>(options.pixel_heap_index));
     h = Fold(h, options.pixel_binding_handles ? 1u : 0u);
+    // Issue #211: the fences change what a lift emits, so they are part of
+    // what the option digest signs.
+    h = Fold(h, options.lds_wave_fences ? 1u : 0u);
     return h;
 }
 
