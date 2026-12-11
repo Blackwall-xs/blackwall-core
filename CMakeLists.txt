@@ -915,6 +915,8 @@ target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
 # when the host has no Vulkan).
 blackwall_add_test(test_vulkan_bridge tests/test_vulkan_bridge.cpp)
 blackwall_enable_warnings(test_vulkan_bridge)
+blackwall_add_test(test_mesh_shader_emulate tests/test_mesh_shader_emulate.cpp)
+blackwall_enable_warnings(test_mesh_shader_emulate)
 blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
 blackwall_enable_warnings(test_frame_capture)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)

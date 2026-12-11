@@ -36,6 +36,15 @@ struct Features {
     bool enhanced_barriers = true;
     bool indirect_draw = true;
     bool mesh_shader = false;
+    // Stage F66: lower every mesh dispatch to the compute-and-indirect path
+    // instead of the native `VK_EXT_mesh_shader` one. A caller that probed
+    // `D3D12_FEATURE_DATA_D3D12_OPTIONS7::MeshShaderTier` sets this when the
+    // tier it read was none (`MeshShaderEmulationForRun`), and
+    // `BLACKWALL_EMULATE_MESH_SHADERS` forces it on a host that has the
+    // extension, which is how the emulation is exercised beside the native
+    // path. Left false, a mesh dispatch on a host without the extension is
+    // refused as before.
+    bool mesh_shader_emulation = false;
 };
 
 // What the bridge emits. One entry per Vulkan command the frame becomes.
@@ -123,6 +132,84 @@ struct Label {
     std::string text;
 };
 
+// Stage F66: the emulation of one console `DispatchMesh` on a host that takes
+// the compute path. The console's mesh and amplification programs are lowered
+// into one compute dispatch that writes the transformed vertex and index
+// streams and the indexed-draw arguments into two transient buffers, and the
+// indexed draw then runs indirectly from the arguments buffer.
+//
+// The geometry shape is the contract the lowered compute module and the
+// reference model share. This stage fixes it at the synthetic baseline: one
+// meshlet per work group, three float4 vertices and three uint32 indices per
+// meshlet, the vertex stream first and the index stream behind it in one
+// buffer. The stage that lowers the programs themselves derives the shape from
+// the lifted program and writes the same arguments record.
+struct MeshEmulation {
+    // The console call the lowering came from, and the console pipeline it ran
+    // under: the backend binds the emulation's compute pipeline for it.
+    std::uint32_t sequence = 0;
+    std::uint32_t pipeline = 0;
+    std::uint32_t groups[3] = {0, 0, 0};
+    // The meshlets the dispatch runs, one per work group in the baseline.
+    std::uint32_t meshlet_count = 0;
+    // The transient buffers. They sit past every id the capture carries, and
+    // each further emulated dispatch of the frame takes the next pair, so no
+    // two of them share a buffer and no console resource is shadowed.
+    std::uint32_t geometry_resource = 0;
+    std::uint32_t arguments_resource = 0;
+    // The bytes of the geometry buffer: the vertex stream, then the index
+    // stream.
+    std::uint64_t geometry_bytes = 0;
+};
+
+// The baseline shape of one meshlet.
+constexpr std::uint32_t kMeshEmulationVerticesPerMeshlet = 3;
+constexpr std::uint32_t kMeshEmulationIndicesPerMeshlet = 3;
+// One float4 position.
+constexpr std::uint32_t kMeshEmulationVertexStride = 16;
+// The indexed-draw record the emulation writes: the five dwords of the
+// console's `D3D12_DRAW_INDEXED_ARGUMENTS`, in the order it spells them.
+constexpr std::uint32_t kMeshEmulationArgumentStride = 20;
+// The geometry one dispatch may ask for. Past it the emulation is refused
+// instead of planned, so a wild group count cannot ask for memory no transient
+// buffer should hold.
+constexpr std::uint64_t kMeshEmulationMaxGeometryBytes = 1ull << 30;
+
+// The indexed draw one emulated dispatch runs: every meshlet's indices in one
+// range, one instance.
+struct MeshEmulationDraw {
+    std::uint32_t index_count = 0;
+    std::uint32_t instance_count = 1;
+    std::uint32_t start_index_location = 0;
+    std::int32_t base_vertex_location = 0;
+    std::uint32_t start_instance_location = 0;
+};
+
+// Plans the emulation of one `DispatchMesh` call: the meshlet count the group
+// counts name, the geometry bytes the baseline shape needs, and the transient
+// pair one past the capture's own resources. A dispatch with a group count of
+// zero, and one that asks for more geometry than the ceiling allows, plan to
+// a zero `geometry_resource`, which the translation answers (the first with
+// nothing at all, the second by name).
+MeshEmulation PlanMeshEmulation(const capture::Frame& frame, const capture::FrameCall& call);
+
+// The indexed draw the arguments record holds for a plan.
+MeshEmulationDraw MeshEmulationDrawFor(const MeshEmulation& plan);
+
+// Writes the 20-byte arguments record, little endian, in the console's
+// `D3D12_DRAW_INDEXED_ARGUMENTS` order.
+void WriteMeshEmulationDraw(const MeshEmulation& plan, std::vector<std::uint8_t>* out);
+
+// Writes the reference geometry the baseline contract's compute would leave in
+// the geometry buffer: the vertex stream, one float4 position per vertex in
+// little endian, then the index stream. Meshlet `g`, corner `v` is the vertex
+// `3g + v` and sits at `x = 0.25 * (3g + v)`, `y = 1.0`, `z = 0.0`, `w = 1.0`,
+// and meshlet `g`'s indices are `3g`, `3g + 1` and `3g + 2`. The lifter stage
+// that produces the real compute module is checked against this model.
+void WriteMeshEmulationReferenceStreams(const MeshEmulation& plan,
+                                        std::vector<std::uint8_t>* vertices,
+                                        std::vector<std::uint8_t>* indices);
+
 // The result of translating one frame.
 struct Translation {
     std::vector<Command> commands;
@@ -130,6 +217,8 @@ struct Translation {
     std::vector<std::string> unsupported;
     // The title's markers, in the order they were recorded.
     std::vector<Label> labels;
+    // Stage F66: the mesh dispatches the emulation lowered, in call order.
+    std::vector<MeshEmulation> mesh_emulations;
     // Whether every recorded call became a command.
     bool complete = true;
 };

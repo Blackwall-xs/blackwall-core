@@ -4,6 +4,7 @@
 #include "blackwall/gpu/d3d12_core_probe.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(_WIN32)
@@ -363,6 +364,17 @@ Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out) {
         out.barycentrics_probed = true;
     }
 
+    // Stage F66: the mesh shader tier. A runtime that predates the query
+    // refuses it, which is recorded as not probed instead of as a tier of
+    // zero, so the emulation policy does not lower a dispatch on a host whose
+    // answer was never read.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7{};
+    if (SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7,
+                                                  sizeof(options7)))) {
+        out.mesh_shader_tier = static_cast<uint32_t>(options7.MeshShaderTier);
+        out.mesh_shader_probed = true;
+    }
+
     // F27: the Agility SDK's byte-offset buffer views. A runtime that predates
     // D3D12_OPTIONS22 refuses the check, and the runner then writes a range it
     // cannot place in elements as a null SRV instead of asking for a view that
@@ -434,6 +446,71 @@ std::string RaytracingTierName(uint32_t tier) {
     char text[32] = {};
     std::snprintf(text, sizeof(text), "unknown (%u)", tier);
     return text;
+}
+
+std::string MeshShaderTierName(uint32_t tier) {
+#if defined(_WIN32)
+    // The tier values are the enumeration the build's own SDK declares. A newer
+    // SDK has renumbered them once already, so the names follow the constants
+    // the query was compiled with rather than literals this file could
+    // silently drift away from.
+    if (tier == static_cast<uint32_t>(D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)) {
+        return "not supported";
+    }
+    if (tier == static_cast<uint32_t>(D3D12_MESH_SHADER_TIER_1)) {
+        return "tier 1";
+    }
+#else
+    if (tier == 0u) {
+        return "not supported";
+    }
+    if (tier == 1u) {
+        return "tier 1";
+    }
+#endif
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "unknown (%u)", tier);
+    return text;
+}
+
+MeshEmulationOverride ParseMeshEmulationOverride(const char* value) {
+    if (value == nullptr || value[0] == '\0') {
+        return MeshEmulationOverride::kDefault;
+    }
+    // `0`, `off` and `false` are the explicit off: a run that wants to see the
+    // refusal a host without the extension gets says so.
+    if ((value[0] == '0' && value[1] == '\0') || std::strcmp(value, "off") == 0 ||
+        std::strcmp(value, "false") == 0) {
+        return MeshEmulationOverride::kForceOff;
+    }
+    return MeshEmulationOverride::kForceOn;
+}
+
+bool MeshShaderEmulationForRun(const D3D12CoreCapabilities& caps) {
+    static constexpr char kMeshEmulationVariable[] = "BLACKWALL_EMULATE_MESH_SHADERS";
+#if defined(_MSC_VER)
+    // `_dupenv_s` is the spelling this translation unit's /W4 answers; the
+    // buffer it hands back is the caller's to free.
+    char* value = nullptr;
+    size_t value_bytes = 0;
+    if (_dupenv_s(&value, &value_bytes, kMeshEmulationVariable) != 0) {
+        value = nullptr;
+    }
+    const MeshEmulationOverride forced = ParseMeshEmulationOverride(value);
+    std::free(value);
+#else
+    const MeshEmulationOverride forced =
+        ParseMeshEmulationOverride(std::getenv(kMeshEmulationVariable));
+#endif
+    if (forced == MeshEmulationOverride::kForceOn) {
+        return true;
+    }
+    if (forced == MeshEmulationOverride::kForceOff) {
+        return false;
+    }
+    // The default: only a host whose answer was read and named no tier. An
+    // unprobed host is unknown, and the emulation is not turned on for it.
+    return caps.mesh_shader_probed && caps.mesh_shader_tier == 0;
 }
 
 std::vector<std::string> MissingD3D12Capabilities(const D3D12CoreCapabilities& caps,

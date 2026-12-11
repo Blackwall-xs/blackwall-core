@@ -54,6 +54,14 @@ struct D3D12CoreCapabilities {
     uint32_t wave_lane_min = 0;
     uint32_t wave_lane_max = 0;
 
+    // Stage F66: the mesh shader tier the device answered
+    // (`D3D12_FEATURE_DATA_D3D12_OPTIONS7::MeshShaderTier`). A false
+    // `mesh_shader_probed` means the runtime refused the query, not that the
+    // tier is zero, so the emulation policy treats an unprobed host as unknown
+    // rather than as one without mesh shaders.
+    uint32_t mesh_shader_tier = 0;
+    bool mesh_shader_probed = false;
+
     // D3D12_OPTIONS22::CreateByteOffsetViewsSupported (Agility SDK), which says
     // whether the device creates a buffer SRV whose range is stated in bytes
     // (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`). It is false on a runtime whose
@@ -176,6 +184,28 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
 std::string ShaderModelName(uint32_t shader_model);
 std::string ResourceBindingTierName(uint32_t tier);
 std::string RaytracingTierName(uint32_t tier);
+// Stage F66: the mesh shader tier, as `D3D12_MESH_SHADER_TIER` spells it.
+std::string MeshShaderTierName(uint32_t tier);
+
+// Stage F66: the run-level mesh policy. `BLACKWALL_EMULATE_MESH_SHADERS`
+// forces the compute emulation on a host that has mesh shaders, or explicitly
+// off on one that has none; left alone, a probed tier of zero is what turns
+// the emulation on, because that is the host it exists for.
+enum class MeshEmulationOverride {
+    kDefault = 0,  // the probed tier decides
+    kForceOn = 1,
+    kForceOff = 2,
+};
+
+// Reads one value of `BLACKWALL_EMULATE_MESH_SHADERS`. Unset, empty and the
+// words `0`, `off` and `false` are the default and the explicit off; anything
+// else is the explicit on.
+MeshEmulationOverride ParseMeshEmulationOverride(const char* value);
+
+// Whether a run on a host with these capabilities lowers mesh dispatches to
+// the compute path. The variable is read on every call, so a run can change it
+// between two probes of its own.
+bool MeshShaderEmulationForRun(const D3D12CoreCapabilities& caps);
 
 // The capabilities of the last device this process probed, and whether one has
 // been probed at all. The backend fills it when it creates its device, so a
