@@ -5919,6 +5919,10 @@ static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, ref_count) ==
               blackwall::gpu::d3d12x::kCmdListInlineEnd);
 
 #if defined(_WIN32)
+uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
+                           RootSignatureEntry& rs,
+                           ID3D12GraphicsCommandList* cmd,
+                           bool compute);
 static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute) {
     const uint64_t device_handle =
         compute ? obj->bindless_compute_device : obj->bindless_graphics_device;
