@@ -213,6 +213,40 @@ std::vector<uint8_t> WholeWaveMaskCode() {
     return a.code;
 }
 
+/// The same whole-wave mask reached through a saved copy instead of a literal:
+/// `s_and_saveexec_b64` keeps the mask it found in its destination and the
+/// restore puts it back, so the mask after the pair is the wave the program
+/// entered with and both branches over it are still decided.  A walk that did
+/// not record the saved value would read the restore as a term nothing knows
+/// about and prove neither branch.
+///
+///   s_and_saveexec_b64 s[4:5], s1  ; exec &= s1, s[4:5] keeps the whole wave
+///   s_mov_b64 exec, s[4:5]         ; the mask the form saved, restored
+///   s_cbranch_execnz whole         ; provably taken, every lane is live
+///   s_branch after
+/// whole:
+///   s_cbranch_execz after         ; provably not taken
+/// after:
+///   scratch_store_dword v0
+std::vector<uint8_t> SavedMaskCode() {
+    Asm a;
+    a.sop1(kSop1AndSaveexecB64, 4u, 1u);  // exec &= s1; s[4:5] = the mask it found
+    a.sop1(kSop1MovB64, 126u, 4u);        // s_mov_b64 exec, s[4:5]
+    const Asm::Branch to_whole = a.sopp(kSoppCbranchExecnz);
+    const Asm::Branch to_after = a.sopp(kSoppBranch);
+    const size_t whole = a.pc();
+    const Asm::Branch skip = a.sopp(kSoppCbranchExecz);
+    const Asm::Branch again = a.sopp(kSoppBranch);
+    const size_t after = a.pc();
+    a.scratch_store(0u, 0u);
+    a.stop();
+    a.bind(to_whole, whole);
+    a.bind(to_after, after);
+    a.bind(skip, after);
+    a.bind(again, after);
+    return a.code;
+}
+
 /// The negative control of the program above: the same shape, with the mask
 /// narrowed by a compare first, so nothing about it is provable.
 std::vector<uint8_t> NarrowedMaskCode() {
@@ -505,6 +539,27 @@ int main() {
         SX_CHECK(report.mask_branches_proven == 2u);
         SX_CHECK(report.mask_writes_elided >= 2u);
         SX_CHECK(report.wave_reductions == 0u);
+
+        // The same mask reached through a saved copy: the form keeps the mask it
+        // found in its destination, so restoring that value is the mask the
+        // program saved rather than a term nothing is known about, and both
+        // branches over the restored mask are decided exactly as the literal one
+        // above was.
+        MaskStructurisation saved_masks;
+        WaveReductionReport saved_reductions;
+        LaneIndependenceReport saved_lanes;
+        SX_CHECK(AnalyseMasks(SavedMaskCode(), false, saved_masks, saved_reductions,
+                              saved_lanes));
+        SX_CHECK(saved_masks.StateOf(0u) == MaskState::kFull);
+        SX_CHECK(saved_masks.branches.size() == 2u);
+        for (const MaskBranchProof& proof : saved_masks.branches) {
+            SX_CHECK(proof.always_active);
+        }
+        std::vector<uint8_t> restored;
+        LiftReport restored_report;
+        SX_CHECK(LiftAndValidate(MakeCompute(SavedMaskCode(), false), Unoptimized(),
+                                 "a saved whole-wave mask", restored, restored_report));
+        SX_CHECK(restored_report.mask_branches_proven == 2u);
     }
 
     // 3. The negative control: the same program with the mask a compare narrowed.

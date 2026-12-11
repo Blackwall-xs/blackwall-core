@@ -380,6 +380,17 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                     // `s_or_saveexec_b64 -1` that enables a wave that was whole
                     // already.
                     if (record && next == mask) ++out.writes_elided;
+                    // A `_saveexec_` form also puts the mask it found in its
+                    // scalar destination, so a restore of that value is the
+                    // mask the program saved and not a new term.  The value is
+                    // recorded before the mask moves on, because the saved
+                    // function is the one the form found.
+                    if (SavesExec(name)) {
+                        for (const auto& [reg, value] : inst.writes) {
+                            if (IsExec(reg)) continue;
+                            saved[value] = mask;
+                        }
+                    }
                     mask = next;
                     continue;
                 }
