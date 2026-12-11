@@ -214,6 +214,9 @@ struct VoiceProxy {
     EngineProxy* engine = nullptr;
     // Slot state of the title's effect chain, in the order the title passed it.
     uint32_t effect_count = 0;
+    // True when the host voice accepted the chain and its DSP is running it, so
+    // the effect calls go to the host instead of this state.
+    bool host_effects = false;
     EffectSlot effects[kMaxEffectSlots];
     // Set on a source voice whose format is XMA2: its packets are decoded here
     // and the host voice is fed the PCM it can play.
@@ -296,16 +299,21 @@ int32_t WINAPI VoiceSetOutputVoices(VoiceProxy* v, const VoiceSends* sends) {
     return VCall<int32_t, const VoiceSends*>(v->host, 1, &host_sends);
 }
 
-// Installs the title's effect chain on the voice. The effect objects are the
-// title's own; the host engine cannot call them, so what is translated is the
-// chain itself: the slot count, each slot's initial state and the parameters a
-// later SetEffectParameters stores. The host voice keeps no effects, which is
-// what stops it rejecting the chain, and EnableEffect / DisableEffect /
-// GetEffectState / SetEffectParameters / GetEffectParameters answer from this
-// state instead of falling through to an engine that has nothing on the slot.
+// Installs the title's effect chain on the voice.
+//
+// The chain is forwarded to the host voice first: the title's effect objects are
+// its own IXAPO implementations in this process, so the host engine can call
+// them and its DSP runs for real. Only when the host refuses the chain (an
+// effect object it cannot drive, an XAPO its runtime will not accept, or a
+// silent engine with no effect support) does the voice fall back to keeping the
+// chain guest-side: the slot count, each slot's initial state and the parameters
+// a later SetEffectParameters stores are still answered from this state, so a
+// title's EnableEffect / DisableEffect / GetEffectState / SetEffectParameters /
+// GetEffectParameters calls behave as the API defines instead of being refused.
 int32_t WINAPI VoiceSetEffectChain(VoiceProxy* v, const EffectChain* chain) {
     if (!chain) {
         v->effect_count = 0;
+        v->host_effects = false;
         return VCall<int32_t, const EffectChain*>(v->host, 2, nullptr);
     }
     if (chain->effect_count > kMaxEffectSlots) {
@@ -323,22 +331,31 @@ int32_t WINAPI VoiceSetEffectChain(VoiceProxy* v, const EffectChain* chain) {
         if (i >= chain->effect_count) v->effects[i].parameters.clear();
     }
     v->effect_count = chain->effect_count;
-    XA2_TRACE(8, "voice %p SetEffectChain(%u effects): chain kept guest-side, host voice left effectless",
-              static_cast<void*>(v), chain->effect_count);
-    return VCall<int32_t, const EffectChain*>(v->host, 2, nullptr);
+
+    // The guest descriptor has the same field order as the host's
+    // XAUDIO2_EFFECT_DESCRIPTOR (object, initial state, output channels), so the
+    // title's table is what the host is handed; the host keeps its own copy.
+    const int32_t host_hr = VCall<int32_t, const EffectChain*>(v->host, 2, chain);
+    v->host_effects = host_hr >= 0;
+    XA2_TRACE(8, "voice %p SetEffectChain(%u effects): %s", static_cast<void*>(v), chain->effect_count,
+              v->host_effects ? "forwarded to the host voice"
+                              : "host refused the chain, kept guest-side");
+    // A host that cannot take the chain must not fail the title's call: the
+    // chain is honoured from the guest-side state instead.
+    return v->host_effects ? host_hr : static_cast<int32_t>(0);
 }
 
 int32_t WINAPI VoiceEnableEffect(VoiceProxy* v, uint32_t slot, uint32_t op_set) {
-    (void)op_set;
     if (slot >= v->effect_count) return kInvalidArg;
     v->effects[slot].enabled = true;
+    if (v->host_effects) return VCall<int32_t, uint32_t, uint32_t>(v->host, 3, slot, op_set);
     return kOk;
 }
 
 int32_t WINAPI VoiceDisableEffect(VoiceProxy* v, uint32_t slot, uint32_t op_set) {
-    (void)op_set;
     if (slot >= v->effect_count) return kInvalidArg;
     v->effects[slot].enabled = false;
+    if (v->host_effects) return VCall<int32_t, uint32_t, uint32_t>(v->host, 4, slot, op_set);
     return kOk;
 }
 
@@ -346,6 +363,10 @@ void WINAPI VoiceGetEffectState(VoiceProxy* v, uint32_t slot, int32_t* enabled) 
     if (!enabled) return;
     if (slot >= v->effect_count) {
         *enabled = 0;
+        return;
+    }
+    if (v->host_effects) {
+        VCall<void, uint32_t, int32_t*>(v->host, 5, slot, enabled);
         return;
     }
     *enabled = v->effects[slot].enabled ? 1 : 0;
@@ -357,14 +378,21 @@ int32_t WINAPI VoiceSetEffectParameters(VoiceProxy* v, uint32_t slot, const void
     if (bytes != 0 && !params) return kInvalidArg;
     v->effects[slot].parameters.assign(static_cast<const uint8_t*>(params),
                                        static_cast<const uint8_t*>(params) + bytes);
-    (void)op_set;
     XA2_TRACE(8, "voice %p SetEffectParameters(slot=%u, %u bytes)", static_cast<void*>(v), slot, bytes);
+    if (v->host_effects) {
+        return VCall<int32_t, uint32_t, const void*, uint32_t, uint32_t>(v->host, 6, slot, params, bytes,
+                                                                       op_set);
+    }
+    (void)op_set;
     return kOk;
 }
 
 int32_t WINAPI VoiceGetEffectParameters(VoiceProxy* v, uint32_t slot, void* params, uint32_t bytes) {
     if (slot >= v->effect_count) return kInvalidArg;
     if (bytes != 0 && !params) return kInvalidArg;
+    if (v->host_effects) {
+        return VCall<int32_t, uint32_t, void*, uint32_t>(v->host, 7, slot, params, bytes);
+    }
     const std::vector<uint8_t>& stored = v->effects[slot].parameters;
     const size_t copy = stored.size() < bytes ? stored.size() : bytes;
     if (copy != 0) std::memcpy(params, stored.data(), copy);
@@ -779,15 +807,50 @@ int32_t WINAPI EngineCreateSubmixVoice(EngineProxy* e, void** out, uint32_t chan
     return finished;
 }
 
+// Turns a host mastering voice into the guest-facing proxy, installing the
+// title's effect chain when it supplied one.
+int32_t FinishMasteringVoice(EngineProxy* e, void** out, int32_t hr, void* host_voice, uint32_t channels,
+                             const EffectChain* chain) {
+    const int32_t finished =
+        FinishVoice(e, hr, host_voice, VoiceKind::kMastering, kMasteringVoiceVtbl, nullptr, out);
+    if (finished >= 0 && *out && chain && chain->effect_count != 0) {
+        VoiceSetEffectChain(static_cast<VoiceProxy*>(*out), chain);
+    }
+    return finished;
+}
+
 int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t channels, uint32_t rate,
                                           uint32_t flags, const wchar_t* device_id, const EffectChain* chain,
                                           uint32_t category) {
     if (!out) return kInvalidArg;
     *out = nullptr;
     // A console device id means nothing here: always the host's default device.
+    const uint32_t wanted_channels = channels == 0 ? 2u : channels;
     void* host_voice = nullptr;
     int32_t hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
-        e->host, 7, &host_voice, channels, rate, flags, nullptr, nullptr, category);
+        e->host, 7, &host_voice, wanted_channels, rate, flags, nullptr, nullptr, category);
+    if (hr >= 0) return FinishMasteringVoice(e, out, hr, host_voice, wanted_channels, chain);
+
+    // A spatial (multichannel) endpoint the host audio stack refuses is the case
+    // a title must survive: Windows spatial audio can be absent, disabled, or
+    // owned by another session. Fall back to a stereo endpoint at the same rate
+    // instead of leaving the title with no mastering voice at all. The fallback
+    // voice is built with the channel count actually in use, so the engine's
+    // downmix is the stereo one and the title's sends still resolve.
+    if (wanted_channels > 2 && !e->silent) {
+        void* stereo_voice = nullptr;
+        const int32_t stereo_hr =
+            VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                e->host, 7, &stereo_voice, 2u, rate, flags, nullptr, nullptr, category);
+        if (stereo_hr >= 0) {
+            std::fprintf(stderr,
+                         "[Blackwall][xaudio2_9] CreateMasteringVoice with %u channels failed (0x%08x): "
+                         "falling back to a stereo endpoint\n",
+                         wanted_channels, static_cast<uint32_t>(hr));
+            return FinishMasteringVoice(e, out, stereo_hr, stereo_voice, 2u, chain);
+        }
+    }
+
     if (hr < 0 && !IsCallError(hr) && !e->silent) {
         // No usable audio device: keep the title's audio code running, silently.
         if (void* silent_host = BlackwallCreateNullXAudio2()) {
@@ -804,17 +867,13 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
             e->host = silent_host;
             e->silent = true;
             hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
-                silent_host, 7, &host_voice, channels, rate, flags, nullptr, nullptr, category);
+                silent_host, 7, &host_voice, wanted_channels, rate, flags, nullptr, nullptr, category);
         }
     }
     XA2_TRACE(8, "IXAudio2::CreateMasteringVoice(ch=%u, rate=%u, flags=0x%x, device=%p, category=%u) -> 0x%08x",
-              channels, rate, flags, static_cast<const void*>(device_id), category, static_cast<uint32_t>(hr));
-    const int32_t finished =
-        FinishVoice(e, hr, host_voice, VoiceKind::kMastering, kMasteringVoiceVtbl, nullptr, out);
-    if (chain && chain->effect_count != 0 && finished >= 0 && *out) {
-        VoiceSetEffectChain(static_cast<VoiceProxy*>(*out), chain);
-    }
-    return finished;
+              wanted_channels, rate, flags, static_cast<const void*>(device_id), category,
+              static_cast<uint32_t>(hr));
+    return FinishMasteringVoice(e, out, hr, host_voice, wanted_channels, chain);
 }
 
 template <int Slot, typename Ret, typename... Args>

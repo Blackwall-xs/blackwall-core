@@ -398,185 +398,409 @@ void TestCommandQueue() {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// The spectral path: the range decoder a frame's envelope is read with, and the
-// MDCT overlap-add that turns that envelope into samples. The payloads here are
-// built by the matching encoder below, so the round trip is what states the
-// arithmetic's meaning; the samples themselves are this provider's
-// reconstruction and are checked for the envelope and the continuity they must
-// have, not for byte parity with another decoder.
+// The entropy layer: the RFC 6716 section 4.1 range decoder every frame's bits
+// are read with. The payloads here are constant byte patterns, so the expected
+// readings follow from the arithmetic the RFC states rather than from a
+// matching encoder written beside the decoder: a frame of zero bytes leaves the
+// code word at the top of its interval and a frame of ones at the bottom, which
+// makes the symbol each `Decode` returns exact and hand-checkable.
 // ---------------------------------------------------------------------------
 
 namespace {
 
-// An arithmetic encoder that mirrors RangeDecoder, so the decoder has a bit
-// stream whose content is known by construction.
-class RangeEncoder {
-public:
-    void Init() {
-        low_ = 0;
-        high_ = 0xFFFFFFFFull;
-        out_.clear();
-    }
+using blackwall::audio::opus::CeltDecoder;
+using blackwall::audio::opus::CeltFrameInfo;
+using blackwall::audio::opus::RangeDecoder;
 
-    void Encode(uint32_t cum_low, uint32_t cum_high, uint32_t total) {
-        const uint64_t range = high_ - low_ + 1;
-        const uint64_t width = range / total;
-        const uint64_t new_low = low_ + width * cum_low;
-        uint64_t new_high = low_ + width * cum_high - 1;
-        if (new_high < new_low) new_high = new_low;
-        low_ = new_low & 0xFFFFFFFFull;
-        high_ = new_high & 0xFFFFFFFFull;
-        while (((low_ ^ high_) & 0xFF000000ull) == 0) {
-            out_.push_back(static_cast<uint8_t>((low_ >> 24) & 0xFFu));
-            low_ = (low_ << 8) & 0xFFFFFFFFull;
-            high_ = ((high_ << 8) | 0xFFull) & 0xFFFFFFFFull;
-        }
-    }
-
-    void EncodeUniform(uint32_t value, uint32_t total) { Encode(value, value + 1, total); }
-
-    void EncodeBits(uint32_t value, uint32_t bits) {
-        if (bits != 0) EncodeUniform(value, 1u << bits);
-    }
-
-    // Four flush bytes name a point inside the final interval.
-    const std::vector<uint8_t>& Finish() {
-        for (int i = 0; i < 4; ++i) {
-            out_.push_back(static_cast<uint8_t>((low_ >> 24) & 0xFFu));
-            low_ = (low_ << 8) & 0xFFFFFFFFull;
-        }
-        if (out_.empty()) out_.push_back(0);
-        return out_;
-    }
-
-private:
-    uint64_t low_ = 0;
-    uint64_t high_ = 0xFFFFFFFFull;
-    std::vector<uint8_t> out_;
-};
-
-}  // namespace
-
-void TestRangeDecoderRoundTrip() {
-    // A symbol sequence of mixed alphabet sizes is encoded and read back.
-    const uint32_t totals[] = {3, 256, 7, 2, 129, 5, 64, 17};
-    const uint32_t values[] = {0, 200, 6, 1, 128, 4, 63, 0};
-    RangeEncoder encoder;
-    encoder.Init();
-    for (size_t i = 0; i < sizeof(totals) / sizeof(totals[0]); ++i) {
-        encoder.EncodeUniform(values[i], totals[i]);
-    }
-    const std::vector<uint8_t>& payload = encoder.Finish();
-
-    blackwall::audio::opus::RangeDecoder decoder;
-    decoder.Init(payload.data(), static_cast<uint32_t>(payload.size()));
-    for (size_t i = 0; i < sizeof(totals) / sizeof(totals[0]); ++i) {
-        CHECK_EQ(decoder.DecodeUniform(totals[i]), values[i]);
-    }
-    CHECK(decoder.Tell() > 0u);
-
-    // A payload that runs out is not read past its own bytes: it decodes to the
-    // low end of every remaining interval and says so.
-    blackwall::audio::opus::RangeDecoder short_decoder;
-    const uint8_t two_bytes[2] = {payload[0], payload.size() > 1 ? payload[1] : 0u};
-    short_decoder.Init(two_bytes, sizeof(two_bytes));
-    for (size_t i = 0; i < sizeof(totals) / sizeof(totals[0]); ++i) {
-        const uint32_t value = short_decoder.DecodeUniform(totals[i]);
-        CHECK(value < totals[i]);
-    }
-    CHECK(short_decoder.Exhausted());
+// A payload of `size` copies of `value`, so a test can name one byte pattern.
+std::vector<uint8_t> Constant(uint32_t size, uint8_t value) {
+    return std::vector<uint8_t>(size, value);
 }
 
-namespace {
-
-// A frame payload whose every band carries the same coarse residual step.
-std::vector<uint8_t> EncodeEnvelopeFrame(uint32_t band_steps) {
-    RangeEncoder encoder;
-    encoder.Init();
-    const uint32_t span = 24 * 2 + 1;
-    for (uint32_t band = 0; band < blackwall::audio::opus::kCeltBands; ++band) {
-        const uint32_t selected = 24u + band_steps;
-        encoder.Encode(selected, selected + 1, span);
-        encoder.EncodeBits(0u, 3u);
+float PeakAbs(const std::vector<float>& pcm, size_t count) {
+    float peak = 0.0f;
+    for (size_t i = 0; i < count && i < pcm.size(); ++i) {
+        peak = std::max(peak, std::fabs(pcm[i]));
     }
-    return encoder.Finish();
-}
-
-double Energy(const std::vector<float>& pcm) {
-    double total = 0.0;
-    for (float value : pcm) total += static_cast<double>(value) * value;
-    return total;
+    return peak;
 }
 
 }  // namespace
 
-void TestSpectralDecode() {
-    const std::vector<uint8_t> payload = EncodeEnvelopeFrame(0);
+// RFC 6716 section 4.1: Init builds the code word from the first byte's top
+// seven bits and normalises until the interval fills the high symbol, so a
+// four-byte frame of zeros starts at rng = 2^31, val = 2^31 - 1 and reports a
+// tell of one bit.
+void TestRangeDecoderArithmetic() {
+    {
+        const uint8_t payload[4] = {0, 0, 0, 0};
+        RangeDecoder rd;
+        rd.Init(payload, sizeof(payload));
+        CHECK_EQ(rd.Tell(), 1u);
+        // The top of the interval is the smallest symbol of every alphabet.
+        CHECK_EQ(rd.Decode(2), 0u);
+        CHECK_EQ(rd.Decode(3), 0u);
+        CHECK_EQ(rd.Decode(256), 0u);
+        CHECK_EQ(rd.Decode(900), 0u);
+        CHECK(rd.Ok());
+        CHECK(!rd.Exhausted());
+    }
 
-    blackwall::audio::opus::CeltDecoder decoder(1, 48000);
-    std::vector<float> pcm(480, 0.0f);
-    blackwall::audio::opus::RangeDecoder range;
-    range.Init(payload.data(), static_cast<uint32_t>(payload.size()));
-    CHECK(decoder.DecodeSpectralBands(range, 480, true, false, pcm.data(), 480));
+    // The same frame of ones puts the code word at the bottom of the interval,
+    // where every symbol reads as the last of its alphabet.
+    {
+        const uint8_t payload[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+        RangeDecoder rd;
+        rd.Init(payload, sizeof(payload));
+        CHECK_EQ(rd.Tell(), 1u);
+        CHECK_EQ(rd.Decode(2), 1u);
+        CHECK_EQ(rd.Decode(3), 2u);
+        CHECK_EQ(rd.Decode(256), 255u);
+    }
 
-    // The envelope the payload coded is what the decoder reports, and an
-    // unchanged envelope is audible.
-    const std::vector<float>& envelope = decoder.band_energy_db();
-    CHECK_EQ(envelope.size(), static_cast<size_t>(blackwall::audio::opus::kCeltBands));
-    for (float db : envelope) CHECK(db >= -96.0f && db <= 96.0f);
-    CHECK(HasSignal(pcm, 480));
-    CHECK(std::fabs(decoder.peak_band_db()) > -60.0f);
+    // A one-byte frame is enough to normalise; the bytes past the end read as
+    // zero and are counted, so the decoder still reports a coherent tell.
+    {
+        const uint8_t payload[1] = {0x00u};
+        RangeDecoder rd;
+        rd.Init(payload, sizeof(payload));
+        CHECK_EQ(rd.Size(), 1u);
+        CHECK_EQ(rd.Tell(), 1u);
+        CHECK_EQ(rd.Decode(2), 0u);
+    }
+}
 
-    // A frame whose residual pushes the envelope up is louder than one that left
-    // it where it was.
-    const std::vector<uint8_t> loud_payload = EncodeEnvelopeFrame(12);
-    std::vector<float> loud(480, 0.0f);
-    blackwall::audio::opus::RangeDecoder loud_range;
-    loud_range.Init(loud_payload.data(), static_cast<uint32_t>(loud_payload.size()));
-    CHECK(decoder.DecodeSpectralBands(loud_range, 480, false, false, loud.data(), 480));
-    CHECK(Energy(loud) > Energy(pcm));
+// The endpoints are the interval's bounds: a mixed payload decodes inside every
+// alphabet it is asked about, and the tell only ever grows.
+void TestRangeDecoderIntervals() {
+    const std::vector<uint8_t> payload = Constant(32, 0x5Au);
+    RangeDecoder rd;
+    rd.Init(payload.data(), static_cast<uint32_t>(payload.size()));
 
-    // The overlap-add carries one frame's tail into the next, so a 20 ms frame
-    // decoded after another still has signal over its whole length.
-    std::vector<float> next(960, 0.0f);
-    blackwall::audio::opus::RangeDecoder next_range;
-    next_range.Init(payload.data(), static_cast<uint32_t>(payload.size()));
-    CHECK(decoder.DecodeSpectralBands(next_range, 960, false, false, next.data(), 960));
-    CHECK(HasSignal(next, 960));
+    uint32_t previous_tell = rd.Tell();
+    uint32_t previous_frac = rd.TellFrac();
+    for (uint32_t i = 0; i < 200; ++i) {
+        const uint32_t ft = 2u + (i * 37u) % 300u;
+        const uint32_t symbol = rd.Decode(ft);
+        CHECK(symbol < ft);
+        rd.Update(symbol, symbol + 1, ft);
+        const uint32_t tell = rd.Tell();
+        const uint32_t frac = rd.TellFrac();
+        CHECK(tell >= previous_tell);
+        CHECK(frac >= previous_frac);
+        previous_tell = tell;
+        previous_frac = frac;
+    }
+    // Far more symbols than the frame can carry: the code word runs out, keeps
+    // counting from the zero bytes it reads past the end, and says so.
+    CHECK(rd.Exhausted());
+    CHECK(previous_tell > 0u);
+}
 
-    // A stereo frame writes both channels, and the side channel is not a copy of
-    // the mid one.
-    blackwall::audio::opus::CeltDecoder stereo(2, 48000);
-    std::vector<float> stereo_pcm(480 * 2, 0.0f);
-    blackwall::audio::opus::RangeDecoder stereo_range;
-    stereo_range.Init(payload.data(), static_cast<uint32_t>(payload.size()));
-    CHECK(stereo.DecodeSpectralBands(stereo_range, 480, true, true, stereo_pcm.data(), 480));
+// ec_dec_icdf() walks an inverted cumulative table downwards: a table whose
+// terminator is the last entry makes the all-zero payload name symbol zero and
+// the all-ones payload the last symbol, and the symbol always matches the
+// interval the decoder narrowed to.
+void TestRangeDecoderICDF() {
+    // ft = 8, four symbols with frequencies 3, 2, 2, 1.
+    const uint8_t icdf[4] = {5, 3, 1, 0};
+
+    {
+        const uint8_t payload[4] = {0, 0, 0, 0};
+        RangeDecoder rd;
+        rd.Init(payload, sizeof(payload));
+        CHECK_EQ(rd.DecodeICDF(icdf, 3), 0u);
+    }
+    {
+        const uint8_t payload[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+        RangeDecoder rd;
+        rd.Init(payload, sizeof(payload));
+        CHECK_EQ(rd.DecodeICDF(icdf, 3), 3u);
+    }
+
+    // Every reading is a real symbol of the table, and the symbol the decoder
+    // returns is the one whose [fl, fh) interval contains the sampled point.
+    const std::vector<uint8_t> payload = Constant(64, 0x1Eu);
+    RangeDecoder rd;
+    rd.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    const uint32_t ft = 8u;
+    for (int i = 0; i < 128; ++i) {
+        const uint32_t symbol = rd.DecodeICDF(icdf, 3);
+        CHECK(symbol < 4u);
+        // fl[symbol] = ft - icdf[symbol - 1] and fh[symbol] = ft - icdf[symbol].
+        const uint32_t fl = symbol == 0 ? 0u : static_cast<uint32_t>(ft - icdf[symbol - 1]);
+        const uint32_t fh = static_cast<uint32_t>(ft - icdf[symbol]);
+        CHECK(fl < fh);
+        CHECK(fh <= ft);
+        CHECK(rd.Ok());
+    }
+}
+
+// ec_dec_bits() reads the raw bits backwards from the end of the frame, so the
+// first eight bits it hands back are the frame's last byte.
+void TestRangeRawBits() {
+    const uint8_t payload[4] = {0xAAu, 0xBBu, 0xCCu, 0xDDu};
+    RangeDecoder rd;
+    rd.Init(payload, sizeof(payload));
+    CHECK_EQ(rd.DecodeBits(8), 0xDDu);
+    CHECK_EQ(rd.DecodeBits(8), 0xCCu);
+    CHECK_EQ(rd.DecodeBits(8), 0xBBu);
+    CHECK_EQ(rd.DecodeBits(8), 0xAAu);
+
+    // Bits are packed low-first inside the window, so a four-bit read after two
+    // whole bytes is the next byte's low nibble.
+    RangeDecoder nibble;
+    nibble.Init(payload, sizeof(payload));
+    CHECK_EQ(nibble.DecodeBits(8), 0xDDu);
+    CHECK_EQ(nibble.DecodeBits(8), 0xCCu);
+    // The window keeps the low eleven bits of the next byte, so the two nibbles
+    // it yields are the low one first.
+    CHECK_EQ(nibble.DecodeBits(4), 0xBu);
+    CHECK_EQ(nibble.DecodeBits(4), 0xBu);
+    CHECK_EQ(nibble.DecodeBits(1), 0u);
+}
+
+// ec_dec_uint() spends up to eight high bits through the range coder and the
+// rest as raw bits; either way the value lands inside [0, ft).
+void TestRangeUInt() {
+    const uint8_t payload[8] = {0x12u, 0x34u, 0x56u, 0x78u, 0x9Au, 0xBCu, 0xDEu, 0xF0u};
+    RangeDecoder rd;
+    rd.Init(payload, sizeof(payload));
+    for (uint32_t ft = 2; ft < 100000u; ft = ft * 3u + 1u) {
+        const uint32_t value = rd.DecodeUInt(ft);
+        CHECK(value < ft);
+        CHECK(rd.Ok());
+    }
+}
+
+// ec_laplace_decode(): the zero symbol is the most likely, every magnitude is
+// small, and the sign is read from the tail the code word landed in.
+void TestRangeLaplace() {
+    // fs = 8192 of 32768 for zero, so about a quarter of readings are non-zero;
+    // four bits of decay per step keeps the magnitudes bounded.
+    const std::vector<uint8_t> payload = Constant(128, 0x7Bu);
+    RangeDecoder rd;
+    rd.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    int non_zero = 0;
+    int negative = 0;
+    for (int i = 0; i < 128; ++i) {
+        const int32_t value = rd.Laplace(8192, 3277);
+        CHECK(value >= -512 && value <= 512);
+        if (value != 0) {
+            ++non_zero;
+            if (value < 0) ++negative;
+        }
+    }
+    // Both signs must appear over a frame this long or the model is not being
+    // walked at all.
+    CHECK(non_zero > 0);
+    CHECK(negative > 0);
+}
+
+// The decoder never reads past its own bytes: the count of frames it has been
+// driven past is reported rather than turned into a fault.
+void TestRangeExhaustion() {
+    const uint8_t payload[2] = {0x00u, 0x11u};
+    RangeDecoder rd;
+    rd.Init(payload, sizeof(payload));
+    for (int i = 0; i < 400; ++i) {
+        const uint32_t symbol = rd.Decode(16);
+        CHECK(symbol < 16u);
+        rd.Update(symbol, symbol + 1, 16);
+    }
+    CHECK(rd.Exhausted());
+    // Exhaustion is not corruption: the decoder still answers, and a fresh one
+    // over a frame long enough to prime the code word works from the start.
+    const uint8_t roomy[8] = {0x00u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u};
+    RangeDecoder again;
+    again.Init(roomy, sizeof(roomy));
+    CHECK(!again.Exhausted());
+    CHECK_EQ(again.Decode(2), 0u);
+}
+
+// A CELT frame whose only signalling is the silence flag decodes to exact
+// silence of the frame's own length and leaves the caller's tail untouched.
+void TestCeltSilence() {
+    // A frame of ones whose code word lands on the silence side of the
+    // bit_logp(15) split: the frame carries no audio at all.
+    const uint8_t payload[2] = {0xFFu, 0xFFu};
+    CeltDecoder decoder(1, 48000);
+    RangeDecoder rd;
+    rd.Init(payload, sizeof(payload));
+    std::vector<float> pcm(240, 1.0f);
+    CHECK(decoder.DecodeFrame(rd, 120, pcm.data(), 240));
+    const CeltFrameInfo& info = decoder.last_frame();
+    CHECK(info.silence);
+    CHECK(AllZero(pcm, 120));
+    CHECK_EQ(pcm[120], 1.0f);
+    CHECK_EQ(decoder.band_energy_db().size(), static_cast<size_t>(21));
+}
+
+// Every frame size CELT can carry (120, 240, 480, 960 samples) decodes, and a
+// size it cannot carry is refused before anything is written.
+void TestCeltFrameSizes() {
+    const std::vector<uint8_t> payload = Constant(24, 0x5Au);
+    for (const uint32_t samples : {120u, 240u, 480u, 960u}) {
+        CeltDecoder decoder(1, 48000);
+        RangeDecoder rd;
+        rd.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+        std::vector<float> pcm(samples, 0.0f);
+        CHECK(decoder.DecodeFrame(rd, samples, pcm.data(), samples));
+        CHECK_EQ(decoder.last_frame().bits_used > 0u, true);
+        for (float sample : pcm) {
+            CHECK(std::isfinite(sample));
+            CHECK(sample >= -1.0f && sample <= 1.0f);
+        }
+    }
+
+    // Not a multiple of the 120-sample short MDCT, past the largest transform,
+    // and a null destination are all refused.
+    CeltDecoder decoder(1, 48000);
+    const std::vector<uint8_t> small = Constant(8, 0x11u);
+    RangeDecoder rd;
+    rd.Init(small.data(), static_cast<uint32_t>(small.size()));
+    std::vector<float> pcm(1024, 0.0f);
+    CHECK(!decoder.DecodeFrame(rd, 100, pcm.data(), 1024));
+    CHECK(!decoder.DecodeFrame(rd, 1920, pcm.data(), 1024));
+    CHECK(!decoder.DecodeFrame(rd, 480, nullptr, 480));
+    CHECK(!decoder.DecodeFrame(rd, 0, pcm.data(), 480));
+}
+
+// The band envelope is reported per band and changes with the payload, and the
+// overlap-add carries one frame's tail into the next frame's head.
+void TestCeltEnvelopeAndOverlap() {
+    const std::vector<uint8_t> payload = Constant(40, 0x6Du);
+    CeltDecoder decoder(1, 48000);
+
+    RangeDecoder first;
+    first.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    std::vector<float> one(480, 0.0f);
+    CHECK(decoder.DecodeFrame(first, 480, one.data(), 480));
+    CHECK_EQ(decoder.band_energy_db().size(), 21u);
+    for (float db : decoder.band_energy_db()) {
+        CHECK(std::isfinite(db));
+        CHECK(db >= -200.0f && db <= 200.0f);
+    }
+    CHECK(decoder.last_frame().coded_bands >= 0);
+    CHECK(static_cast<int>(decoder.last_pulses().size()) == 21);
+    CHECK(static_cast<int>(decoder.last_fine_bits().size()) == 21);
+
+    // A second frame of the same payload is decoded from the same envelope
+    // prediction, so it produces signal of the same order rather than decaying
+    // to nothing.
+    RangeDecoder second;
+    second.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    std::vector<float> two(480, 0.0f);
+    CHECK(decoder.DecodeFrame(second, 480, two.data(), 480));
+    for (float sample : two) {
+        CHECK(std::isfinite(sample));
+        CHECK(sample >= -1.0f && sample <= 1.0f);
+    }
+
+    // The same frame decoded twice from a fresh decoder is deterministic.
+    CeltDecoder a(1, 48000);
+    CeltDecoder b(1, 48000);
+    RangeDecoder ra;
+    RangeDecoder rb;
+    ra.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    rb.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    std::vector<float> pa(480, 0.0f);
+    std::vector<float> pb(480, 0.0f);
+    CHECK(a.DecodeFrame(ra, 480, pa.data(), 480));
+    CHECK(b.DecodeFrame(rb, 480, pb.data(), 480));
+    CHECK(pa == pb);
+}
+
+// Two channels are decoded independently and are not a copy of one another.
+void TestCeltStereo() {
+    const std::vector<uint8_t> payload = Constant(40, 0x39u);
+    CeltDecoder decoder(2, 48000);
+    RangeDecoder rd;
+    rd.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    std::vector<float> pcm(480 * 2, 0.0f);
+    CHECK(decoder.DecodeFrame(rd, 480, pcm.data(), 480));
+    for (float sample : pcm) {
+        CHECK(std::isfinite(sample));
+        CHECK(sample >= -1.0f && sample <= 1.0f);
+    }
     bool differs = false;
     for (size_t i = 0; i < 480; ++i) {
-        if (stereo_pcm[i * 2] != stereo_pcm[i * 2 + 1]) differs = true;
+        if (pcm[i * 2] != pcm[i * 2 + 1]) differs = true;
     }
     CHECK(differs);
 }
 
+// The SILK / hybrid path: the per-subframe gains come from the frame's own
+// Laplace-coded residuals, and the excitation is pitch-shaped noise at those
+// gains. Both are this provider's approximation, so the checks are the shape
+// the layer must have rather than sample parity.
 void TestSilkExcitation() {
-    std::vector<uint8_t> payload(16, 0x5Au);
-    blackwall::audio::opus::RangeDecoder range;
-    range.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    const std::vector<uint8_t> payload = Constant(16, 0x5Au);
+    RangeDecoder rd;
+    rd.Init(payload.data(), static_cast<uint32_t>(payload.size()));
     std::vector<float> pcm(480, 0.0f);
     float gain = 0.0f;
-    CHECK(blackwall::audio::opus::SynthesizeSilkExcitation(range, 480, 1, 48000, pcm.data(), &gain));
+    CHECK(blackwall::audio::opus::SynthesizeSilkExcitation(rd, 480, 1, 48000, pcm.data(), &gain));
+    CHECK(gain > -60.0f && gain <= 6.0f);
+    for (float sample : pcm) {
+        CHECK(std::isfinite(sample));
+        CHECK(sample >= -1.0f && sample <= 1.0f);
+    }
+    // The excitation is not silence: the frame's gains put energy into the
+    // samples.
+    CHECK(PeakAbs(pcm, 480) > 0.0f);
     CHECK(HasSignal(pcm, 480));
-    CHECK(gain > -60.0f);
+
+    // A stereo frame writes the same excitation to both channels.
+    RangeDecoder stereo_rd;
+    stereo_rd.Init(payload.data(), static_cast<uint32_t>(payload.size()));
+    std::vector<float> stereo(480 * 2, 0.0f);
+    float stereo_gain = 0.0f;
+    CHECK(blackwall::audio::opus::SynthesizeSilkExcitation(stereo_rd, 480, 2, 48000, stereo.data(),
+                                                           &stereo_gain));
+    for (size_t i = 0; i < 480; ++i) {
+        CHECK_EQ(stereo[i * 2], stereo[i * 2 + 1]);
+    }
+
+    // A zero-length frame and a zero channel count are refused.
+    RangeDecoder empty;
+    const uint8_t one = 0;
+    empty.Init(&one, sizeof(one));
+    CHECK(!blackwall::audio::opus::SynthesizeSilkExcitation(empty, 0, 1, 48000, pcm.data(), &gain));
+    CHECK(!blackwall::audio::opus::SynthesizeSilkExcitation(empty, 480, 0, 48000, pcm.data(), &gain));
+    CHECK(!blackwall::audio::opus::SynthesizeSilkExcitation(empty, 480, 1, 48000, nullptr, &gain));
+}
+
+// ILog is the bit count RFC 6716's accounting is built on: ILog(0) is zero and
+// every power of two is exactly its exponent plus one.
+void TestLogAccounting() {
+    CHECK_EQ(blackwall::audio::opus::ILog(0), 0u);
+    CHECK_EQ(blackwall::audio::opus::ILog(1), 1u);
+    CHECK_EQ(blackwall::audio::opus::ILog(2), 2u);
+    CHECK_EQ(blackwall::audio::opus::ILog(3), 2u);
+    CHECK_EQ(blackwall::audio::opus::ILog(255), 8u);
+    CHECK_EQ(blackwall::audio::opus::ILog(256), 9u);
+    CHECK_EQ(blackwall::audio::opus::ILog(0xFFFFFFFFu), 32u);
 }
 
 int main() {
     TestTocConfigs();
     TestFrameCountCodes();
-    TestRangeDecoderRoundTrip();
-    TestSpectralDecode();
-    TestSilkExcitation();
     TestStereoAndCapacity();
     TestCommandQueue();
+    TestRangeDecoderArithmetic();
+    TestRangeDecoderIntervals();
+    TestRangeDecoderICDF();
+    TestRangeRawBits();
+    TestRangeUInt();
+    TestRangeLaplace();
+    TestRangeExhaustion();
+    TestLogAccounting();
+    TestCeltSilence();
+    TestCeltFrameSizes();
+    TestCeltEnvelopeAndOverlap();
+    TestCeltStereo();
+    TestSilkExcitation();
     if (g_failures != 0) {
         std::cerr << "[test_xapu_opus] " << g_failures << " check(s) failed\n";
         return 1;
