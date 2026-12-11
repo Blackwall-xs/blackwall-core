@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -358,6 +359,7 @@ struct PsoResidencyStats {
     uint64_t evicted = 0;
     uint64_t retained_compute = 0;  // compute states a sweep refused to name
     uint64_t retained_hot = 0;      // graphics states a sweep refused to name
+    uint64_t dropped_once = 0;      // states remembered as released at least once
     uint64_t resident_graphics = 0;
     uint64_t resident_compute = 0;
 };
@@ -384,6 +386,27 @@ public:
     // Drops a state the caller has already persisted and released.
     void MarkEvicted(uint64_t key);
 
+    // F57 (issue #204): the hot-set release. Clears every state's drawn-since-flush
+    // mark and answers the resident graphics states that drew with none of the
+    // window that just closed: the ones a flush releases as soon as their per-PSO
+    // blob is written, rather than after several cold sweeps. Compute states are
+    // never named, and a state remembered as dropped once is spared here - the
+    // routine release never takes it a second time, so a one-shot draw that
+    // repeats is not dropped again; only the OOM shed may take it.
+    std::vector<uint64_t> TakeUndrawnGraphics();
+
+    // F57: the graphics states an OOM shed takes, oldest draw first, at most
+    // `max_keys` of them: the states the last flush window did not draw with,
+    // then the dropped-once ones the routine release spares, then the drawn
+    // ones. Compute states are never named. A shed is not a sweep and moves no
+    // window; the caller decides when the room has been reclaimed.
+    std::vector<uint64_t> GraphicsToShed(size_t max_keys);
+
+    // F57: true when this state was released at least once. A state that was
+    // dropped and is made again keeps the mark, which is what the release and
+    // the shed read.
+    bool WasDroppedOnce(uint64_t key) const;
+
     uint64_t resident_graphics() const;
     // The number of graphics states the tracker lets stay resident, which is what a
     // caller compares its own count against to decide that a sweep is due.
@@ -396,10 +419,18 @@ private:
         uint64_t last_drawn_sweep = 0;
         uint64_t use_count = 0;
         bool resident = true;
+        // F57: whether a draw of this state landed in the flush window that is
+        // still open. False is the honest default for a state just registered:
+        // a state that is made and never drawn is the first one a release takes.
+        bool drawn_since_flush = false;
     };
 
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, Entry> entries_;
+    // F57: the states released at least once. The mark outlives the release -
+    // a re-created state is still marked - and is what spares a one-shot draw
+    // from the routine release after its second life begins.
+    std::unordered_set<uint64_t> dropped_once_;
     uint64_t max_resident_graphics_ = kDefaultPsoResidentGraphics;
     uint32_t cold_after_sweeps_ = kDefaultPsoColdSweeps;
     uint64_t sweep_ = 0;

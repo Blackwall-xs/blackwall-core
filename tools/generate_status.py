@@ -587,12 +587,20 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         # title's planes, and the lapped-transform audio tracks. Each probe names
         # the function that does the work, so a stage that regressed to a stub
         # drops the capability instead of keeping the figure.
-        CapabilityCheck("intra/inter macroblocks with motion compensation (#172)",
-                        "src/shims/bink2_scarlett_shim.cpp", r"\bReconstructMacroblockPlane\b"),
+        CapabilityCheck("intra/inter/skip macroblocks with motion compensation (#172, #215)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bReconstructMacroblockRows\b"),
+        CapabilityCheck("slice-coded frames with a per-slice coding field (#215)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bDecodeSliceFrame\b"),
+        CapabilityCheck("in-loop deblocking filter across block edges (#215)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bDeblockPlane\b"),
         CapabilityCheck("planar YUV/alpha output into guest frame buffers (#172)",
                         "src/shims/bink2_scarlett_shim.cpp", r"\bWriteFramePlanes\b[\s\S]{0,2000}\bBINKPLANE_A\b"),
         CapabilityCheck("Bink 2 audio track transform decode to PCM (#172)",
                         "src/shims/bink2_scarlett_shim.cpp", r"\bDecodeAudioPacket\b"),
+        CapabilityCheck("Bink Audio block DCT-IV and lapped RDFT transforms (#215)",
+                        "src/shims/bink2_scarlett_shim.cpp", r"\bInverseDct4\b[\s\S]{0,4000}\bInverseRealDft\b"),
+        CapabilityCheck("Bink 2 audio track selection and timestamp sync (#215)",
+                        "include/blackwall/middleware/bink2_abi.h", r"\bBinkSetSoundTrack\b[\s\S]{0,1200}\bBinkGetAudioTimestampMicros\b"),
         CapabilityCheck("Bink 2 audio PCM handed to the caller (#172)",
                         "include/blackwall/middleware/bink2_abi.h", r"\bBinkReadAudioFrames\b"),
         CapabilityCheck("ffx_upscaler_shim DX12 ID3D12Resource* ABI (#152)", "include/blackwall/middleware/ffx_abi.h", r"\bID3D12Resource\b"),
@@ -802,9 +810,11 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             notes=(
                 f"{bink_cnt} Bink2Scarlett + {ffx_cnt} FidelityFX exports; FSR 2/3 temporal history, Bink 2 "
                 "bitstream frames whose skip packets keep the previous picture instead of failing the stream, "
-                "intra/inter macroblocks with half-pel motion compensation and dequantized DCT residuals "
-                "written as planar YUV/alpha straight into the title's frame buffers, the lapped-transform "
-                "audio tracks decoded to PCM (#172), and an ffx_upscaler_shim dispatch with the DX12 "
+                "intra/inter/skip macroblocks with half-pel motion compensation and dequantized DCT residuals "
+                "written as planar YUV/alpha straight into the title's frame buffers (#172), slice-coded frames "
+                "with the in-loop deblocking filter and the KB2 header revisions with declared track formats, "
+                "the MDCT, block DCT-IV and lapped RDFT audio tracks decoded to PCM with track selection and "
+                "audio/video timestamp sync (#215), and an ffx_upscaler_shim dispatch with the DX12 "
                 "ID3D12Resource*/ID3D12GraphicsCommandList* shape beside the CPU RGBA path (#152)"
             ),
         ),

@@ -26,14 +26,14 @@
     <rect x="36" y="82" width="72" height="20" fill="#555555"/>
     <rect x="108" y="82" width="59" height="20" fill="#a371f7"/>
     <text class="badge-txt" x="72.0" y="96" text-anchor="middle">functions</text>
-    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">689/690</text>
+    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">693/694</text>
   </g>
   <clipPath id="bclip1"><rect x="173" y="82" width="92" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip1)">
     <rect x="173" y="82" width="59" height="20" fill="#555555"/>
     <rect x="232" y="82" width="33" height="20" fill="#007ec6"/>
     <text class="badge-txt" x="202.5" y="96" text-anchor="middle">exports</text>
-    <text class="badge-txt" x="248.5" y="96" text-anchor="middle">554</text>
+    <text class="badge-txt" x="248.5" y="96" text-anchor="middle">557</text>
   </g>
   <clipPath id="bclip2"><rect x="271" y="82" width="156" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip2)">
@@ -499,7 +499,7 @@
   <line x1="470.0" y1="422" x2="860.0" y2="422" stroke="#21262d" stroke-width="1"/>
   <rect x="40.0" y="431.0" width="11" height="11" rx="2" fill="#d2a8ff"/>
   <text class="r-name" x="61.0" y="441">Middleware (Bink2 / FSR)</text>
-  <text class="r-count" x="382.0" y="441" text-anchor="end">7 of 7</text>
+  <text class="r-count" x="382.0" y="441" text-anchor="end">11 of 11</text>
   <text class="r-pct" x="430.0" y="441" text-anchor="end">100%</text>
   <line x1="40.0" y1="452" x2="430.0" y2="452" stroke="#21262d" stroke-width="1"/>
   <rect x="470.0" y="431.0" width="11" height="11" rx="2" fill="#d2a8ff"/>

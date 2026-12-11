@@ -885,6 +885,9 @@ void PsoResidencyTracker::Track(uint64_t key, PsoKind kind) {
         it->second.resident = true;
         it->second.kind = kind;
         it->second.last_drawn_sweep = sweep_;
+        // F57: a state just made has drawn with nothing yet, even if the draw
+        // that made it is on its way - the draw marks the window when it lands.
+        it->second.drawn_since_flush = false;
         if (kind == PsoKind::kCompute) {
             ++resident_compute_;
         } else {
@@ -909,6 +912,7 @@ void PsoResidencyTracker::MarkDrawn(uint64_t key) {
     auto it = entries_.find(key);
     if (it == entries_.end()) return;
     it->second.last_drawn_sweep = sweep_;
+    it->second.drawn_since_flush = true;
     ++it->second.use_count;
     ++stats_.drawn;
 }
@@ -968,12 +972,100 @@ void PsoResidencyTracker::MarkEvicted(uint64_t key) {
     auto it = entries_.find(key);
     if (it == entries_.end() || !it->second.resident) return;
     it->second.resident = false;
+    // F57: the release is remembered past the release, so a state that is made
+    // again carries its mark with it.
+    if (dropped_once_.insert(key).second) ++stats_.dropped_once;
     if (it->second.kind == PsoKind::kCompute) {
         if (resident_compute_ > 0) --resident_compute_;
     } else if (resident_graphics_ > 0) {
         --resident_graphics_;
     }
     ++stats_.evicted;
+}
+
+namespace {
+
+// The oldest draw goes first, then the fewest uses, then the lower key: the
+// same order a sweep names its candidates in, because the loss of a state no
+// window drew with costs the least.
+template <typename Entries>
+void OldestDrawFirst(const Entries& entries, std::vector<uint64_t>& keys) {
+    std::sort(keys.begin(), keys.end(), [&entries](uint64_t a, uint64_t b) {
+        const auto& left = entries.at(a);
+        const auto& right = entries.at(b);
+        if (left.last_drawn_sweep != right.last_drawn_sweep) {
+            return left.last_drawn_sweep < right.last_drawn_sweep;
+        }
+        if (left.use_count != right.use_count) return left.use_count < right.use_count;
+        return a < b;
+    });
+}
+
+}  // namespace
+
+std::vector<uint64_t> PsoResidencyTracker::TakeUndrawnGraphics() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<uint64_t> undrawn;
+    for (const auto& kv : entries_) {
+        if (!kv.second.resident) continue;
+        if (kv.second.kind == PsoKind::kCompute) continue;
+        if (kv.second.drawn_since_flush) continue;
+        if (dropped_once_.count(kv.first) != 0) continue;
+        undrawn.push_back(kv.first);
+    }
+    OldestDrawFirst(entries_, undrawn);
+    // The window closes here: every mark is cleared, so the next flush reads
+    // the draws of its own window only.
+    for (auto& kv : entries_) kv.second.drawn_since_flush = false;
+    return undrawn;
+}
+
+std::vector<uint64_t> PsoResidencyTracker::GraphicsToShed(size_t max_keys) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (max_keys == 0) return {};
+    // Three buckets, in the order the shed takes them: the states the last
+    // window did not draw with, the dropped-once ones the routine release
+    // spares, and finally the drawn ones - the last resort, taken only when
+    // nothing colder is left.
+    std::vector<uint64_t> undrawn;
+    std::vector<uint64_t> undrawn_dropped;
+    std::vector<uint64_t> drawn;
+    for (const auto& kv : entries_) {
+        if (!kv.second.resident) continue;
+        if (kv.second.kind == PsoKind::kCompute) continue;
+        if (!kv.second.drawn_since_flush) {
+            if (dropped_once_.count(kv.first) != 0) {
+                undrawn_dropped.push_back(kv.first);
+            } else {
+                undrawn.push_back(kv.first);
+            }
+        } else {
+            drawn.push_back(kv.first);
+        }
+    }
+    OldestDrawFirst(entries_, undrawn);
+    OldestDrawFirst(entries_, undrawn_dropped);
+    OldestDrawFirst(entries_, drawn);
+    std::vector<uint64_t> shed;
+    shed.reserve(std::min(max_keys, undrawn.size() + undrawn_dropped.size() + drawn.size()));
+    for (const uint64_t key : undrawn) {
+        if (shed.size() == max_keys) return shed;
+        shed.push_back(key);
+    }
+    for (const uint64_t key : undrawn_dropped) {
+        if (shed.size() == max_keys) return shed;
+        shed.push_back(key);
+    }
+    for (const uint64_t key : drawn) {
+        if (shed.size() == max_keys) return shed;
+        shed.push_back(key);
+    }
+    return shed;
+}
+
+bool PsoResidencyTracker::WasDroppedOnce(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return dropped_once_.count(key) != 0;
 }
 
 uint64_t PsoResidencyTracker::resident_graphics() const {
