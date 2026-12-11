@@ -94,6 +94,7 @@ add_library(blackwall_core STATIC
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/amd_gpu_classifier.cpp
+    src/gpu/adapter_selection.cpp
     src/gpu/d3d12_backend.cpp
     src/gpu/diagnostic_hud.cpp
     src/gpu/d3d12_core_probe.cpp
@@ -699,6 +700,12 @@ blackwall_enable_warnings(test_f47_async_copy_alias_pool)
 # host API behind any of it, so the same test runs wherever the library builds.
 blackwall_add_test(test_f48_vram_multi_pool_allocator tests/test_f48_vram_multi_pool_allocator.cpp)
 blackwall_enable_warnings(test_f48_vram_multi_pool_allocator)
+
+# F68: the smart discrete-GPU adapter selection, the VRAM-based Series X/S
+# profile auto-tuning and the 4-6 GiB low-VRAM OOM guards. No device and no
+# host API behind any of it, so the same test runs wherever the library builds.
+blackwall_add_test(test_adapter_selection tests/test_adapter_selection.cpp)
+blackwall_enable_warnings(test_adapter_selection)
 
 # F55: Wire F47 COPY-queue feeding, async relay AVX2 UAV diffing, GPU-owned alias pools, and 8 MiB write-watch coalescing.
 # No device and no host API behind any of it, so the same test runs wherever the library builds.
