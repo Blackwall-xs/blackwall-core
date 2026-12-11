@@ -868,6 +868,152 @@ void TestBottomOfPipeWritesAndWaits() {
     SX_REQUIRE(plan.writes.empty() && plan.waits.empty());
 }
 
+// --- 3b. Bulk descriptor copies and table indirection (#174, F44) ---------
+
+void TestBulkCopyNamesItsRules() {
+    SX_REQUIRE(CopyRunRuleName(CopyRunRule::Direct) == "direct");
+    SX_REQUIRE(CopyRunRuleName(CopyRunRule::StagePerDescriptor) == "stage-per-descriptor");
+    SX_REQUIRE(CopyRunRuleName(CopyRunRule::Refused) == "refused");
+}
+
+void TestBulkCopyTranslatesAHostToHostRunWhole() {
+    // One heap the host made whole: its handles are host memory, so a run of
+    // sixteen descriptors is one host copy and nothing is staged.
+    const std::vector<DescriptorHeapSpan> spans = {
+        {0x1000, 4096, 32, false},
+    };
+    const std::uint64_t dst[1] = {0x1100};
+    const std::uint64_t src[1] = {0x1200};
+    const std::uint32_t size[1] = {16};
+    const BulkCopyPlan plan = PlanBulkDescriptorCopy(1, dst, size, 1, src, size, 0, spans);
+    SX_REQUIRE(plan.ok());
+    SX_REQUIRE(!plan.needs_staging);
+    SX_REQUIRE(plan.host_type == 0);  // D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+    SX_REQUIRE(plan.dst.size() == 1 && plan.src.size() == 1);
+    SX_REQUIRE(plan.dst[0].rule == CopyRunRule::Direct);
+    SX_REQUIRE(plan.dst[0].span == 0);
+    SX_REQUIRE(plan.dst[0].first_slot == (0x1100 - 0x1000) / 32);
+    SX_REQUIRE(plan.dst[0].count == 16);
+    SX_REQUIRE(plan.src[0].first_slot == (0x1200 - 0x1000) / 32);
+}
+
+void TestBulkCopyStagesAMirroredRun() {
+    // A heap larger than the host's view limit is served through the mirror,
+    // whose host slots are not the console's order, so a run from it is placed
+    // descriptor by descriptor: the plan says so for every run, and for a run of
+    // one just as much, because that descriptor still has to be given a slot.
+    const std::vector<DescriptorHeapSpan> spans = {
+        {0x40000000ull, 32ull * 1024, 32, true},
+    };
+    const std::uint64_t dst[2] = {0x40000000ull, 0x40000000ull + 32 * 100};
+    const std::uint64_t src[2] = {0x40000000ull + 32 * 4, 0x40000000ull + 32 * 200};
+    const std::uint32_t dst_size[2] = {64, 1};
+    const std::uint32_t src_size[2] = {64, 1};
+    const BulkCopyPlan plan = PlanBulkDescriptorCopy(2, dst, dst_size, 2, src, src_size, 3, spans);
+    SX_REQUIRE(plan.ok());
+    SX_REQUIRE(plan.needs_staging);
+    SX_REQUIRE(plan.host_type == 3);  // a console type the host also has
+    SX_REQUIRE(plan.dst[0].rule == CopyRunRule::StagePerDescriptor);
+    SX_REQUIRE(plan.dst[0].first_slot == 0);
+    SX_REQUIRE(plan.src[0].first_slot == 4);
+    SX_REQUIRE(plan.dst[1].first_slot == 100);
+    SX_REQUIRE(plan.src[1].first_slot == 200);
+    SX_REQUIRE(plan.src[1].rule == CopyRunRule::StagePerDescriptor);
+}
+
+void TestBulkCopyRefusesWhatItCannotAccount() {
+    const std::vector<DescriptorHeapSpan> spans = {
+        {0x1000, 4096, 32, false},
+    };
+    // A run past the end of a mirrored span names descriptors the mirror never
+    // placed, and the pool has no slot to answer for them.
+    {
+        const std::vector<DescriptorHeapSpan> mirrored = {
+            {0x40000000ull, 32ull * 16, 32, true},
+        };
+        const std::uint64_t start[1] = {0x40000000ull + 32 * 15};
+        const std::uint32_t size[1] = {4};
+        const BulkCopyPlan plan =
+            PlanBulkDescriptorCopy(1, start, size, 1, start, size, 0, mirrored);
+        SX_REQUIRE(!plan.ok());
+        SX_REQUIRE(plan.dst[0].rule == CopyRunRule::Refused);
+        SX_REQUIRE(!plan.diagnostic.empty());
+    }
+    // A handle that names no span of a mirrored heap is host memory the title
+    // computed from a heap the host made whole, so it is copied whole and not
+    // refused. Only a run of no descriptors and a run past a mirrored span are.
+    {
+        const std::uint64_t dst[1] = {0x9999};
+        const std::uint64_t src[1] = {0x1100};
+        const std::uint32_t size[1] = {1};
+        const BulkCopyPlan plan = PlanBulkDescriptorCopy(1, dst, size, 1, src, size, 0, spans);
+        SX_REQUIRE(plan.ok());
+        SX_REQUIRE(plan.dst[0].rule == CopyRunRule::Direct);
+        SX_REQUIRE(plan.dst[0].span == kInvalidSpan);
+        SX_REQUIRE(!plan.needs_staging);
+    }
+    // A run of no descriptors is refused rather than copied.
+    {
+        const std::uint64_t start[1] = {0x1100};
+        const std::uint32_t zero[1] = {0};
+        const BulkCopyPlan plan = PlanBulkDescriptorCopy(1, start, zero, 1, start, zero, 0, spans);
+        SX_REQUIRE(!plan.ok());
+    }
+    // D3D12 takes one source run per destination run.
+    {
+        const std::uint64_t dst[2] = {0x1100, 0x1120};
+        const std::uint64_t src[1] = {0x1100};
+        const std::uint32_t size[2] = {1, 1};
+        const std::uint32_t one[1] = {1};
+        const BulkCopyPlan plan = PlanBulkDescriptorCopy(2, dst, size, 1, src, one, 0, spans);
+        SX_REQUIRE(!plan.ok());
+        SX_REQUIRE(plan.dst.empty());
+    }
+    // A source run of another size cannot answer a destination run.
+    {
+        const std::uint64_t dst[1] = {0x1100};
+        const std::uint64_t src[1] = {0x1200};
+        const std::uint32_t dst_size[1] = {8};
+        const std::uint32_t src_size[1] = {4};
+        const BulkCopyPlan plan =
+            PlanBulkDescriptorCopy(1, dst, dst_size, 1, src, src_size, 0, spans);
+        SX_REQUIRE(!plan.ok());
+    }
+    // A console type past the host's own names CBV_SRV_UAV, which is the clamp
+    // every other heap type in the shim already takes.
+    {
+        const std::uint64_t start[1] = {0x1100};
+        const std::uint32_t size[1] = {1};
+        const BulkCopyPlan plan = PlanBulkDescriptorCopy(1, start, size, 1, start, size, 7, spans);
+        SX_REQUIRE(plan.ok());
+        SX_REQUIRE(plan.host_type == 0);
+    }
+}
+
+void TestTableIndirectionMetadata() {
+    // A 64-slot table of 32-byte descriptors: every entry is aligned to 32 bytes
+    // (shift 5) and two entries the shader indexes are 32 bytes apart.
+    const TableIndirectionPlan table = PlanTableIndirection(64, 32);
+    SX_REQUIRE(table.ok);
+    SX_REQUIRE(table.slots.size() == 64);
+    for (const TableSlotMetadata& slot : table.slots) {
+        SX_REQUIRE(slot.alignment_shift == 5);
+        SX_REQUIRE(slot.stride == 32);
+        SX_REQUIRE(!slot.rtas_structure_marker);
+    }
+    // A 64-byte table is aligned to 64.
+    const TableIndirectionPlan wide = PlanTableIndirection(8, 64);
+    SX_REQUIRE(wide.ok);
+    SX_REQUIRE(wide.slots.size() == 8);
+    SX_REQUIRE(wide.slots[0].alignment_shift == 6);
+    SX_REQUIRE(wide.slots[0].stride == 64);
+    // Nothing a shader could index is published for a table of no slots or of a
+    // descriptor size the runner does not know.
+    SX_REQUIRE(!PlanTableIndirection(0, 32).ok);
+    SX_REQUIRE(!PlanTableIndirection(4, 48).ok);
+    SX_REQUIRE(!PlanTableIndirection(4, 0).ok);
+}
+
 void TestExtendedSlotNames() {
     for (const SampleMaskAction action : {SampleMaskAction::Keep, SampleMaskAction::BindVariant,
                                          SampleMaskAction::Drop}) {
@@ -1052,6 +1198,11 @@ int main() {
     TestPresentComposition();
     TestBottomOfPipeWritesAndWaits();
     TestExtendedSlotNames();
+    TestBulkCopyNamesItsRules();
+    TestBulkCopyTranslatesAHostToHostRunWhole();
+    TestBulkCopyStagesAMirroredRun();
+    TestBulkCopyRefusesWhatItCannotAccount();
+    TestTableIndirectionMetadata();
 
     std::printf("test_d3d12x_translate: all checks passed\n");
     return 0;

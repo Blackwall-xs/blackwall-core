@@ -1208,4 +1208,161 @@ bool InlinePacketAllowed(bool out_of_line, const std::uint8_t* put,
     return put < limit;
 }
 
+// ---------------------------------------------------------------------------
+// F44: bulk descriptor copies through the mirror, and table indirection
+// ---------------------------------------------------------------------------
+
+std::string_view CopyRunRuleName(CopyRunRule rule) {
+    switch (rule) {
+        case CopyRunRule::Direct: return "direct";
+        case CopyRunRule::StagePerDescriptor: return "stage-per-descriptor";
+        case CopyRunRule::Refused: return "refused";
+    }
+    return "refused";
+}
+
+namespace {
+
+// The span a console handle address falls inside, or kInvalidSpan. A span with
+// no console increment names no descriptor at all, so it is skipped rather than
+// divided by.
+std::size_t FindSpan(std::uint64_t address, const std::vector<DescriptorHeapSpan>& spans) {
+    for (std::size_t i = 0; i < spans.size(); ++i) {
+        const DescriptorHeapSpan& span = spans[i];
+        if (span.console_increment == 0u || span.size == 0u) continue;
+        if (address >= span.base && address < span.base + span.size) return i;
+    }
+    return kInvalidSpan;
+}
+
+// Resolves one run against the spans. A run of no descriptors names nothing the
+// host can copy, so it is refused; a run that runs past the end of a mirrored
+// span is refused too, because the descriptors past the end are not ones the
+// mirror placed and copying them would read host memory the title never wrote.
+CopyRunPlan ResolveCopyRun(std::uint64_t start, std::uint32_t count,
+                           const std::vector<DescriptorHeapSpan>& spans) {
+    CopyRunPlan run;
+    run.count = count;
+    if (count == 0u) {
+        run.rule = CopyRunRule::Refused;
+        run.diagnostic = "a run of no descriptors names nothing to copy";
+        return run;
+    }
+    const std::size_t span = FindSpan(start, spans);
+    if (span == kInvalidSpan) {
+        // Host memory: a heap the host made whole hands the title its own CPU
+        // start, so this handle is already the address the copy writes.
+        run.rule = CopyRunRule::Direct;
+        return run;
+    }
+    const DescriptorHeapSpan& s = spans[span];
+    const std::uint64_t first_slot = (start - s.base) / s.console_increment;
+    const std::uint64_t slots = s.size / s.console_increment;
+    if (first_slot + count > slots) {
+        run.rule = CopyRunRule::Refused;
+        run.span = span;
+        run.first_slot = first_slot;
+        run.diagnostic = "the run of " + std::to_string(count) +
+                         " descriptors starts at slot " + std::to_string(first_slot) +
+                         " but its span holds " + std::to_string(slots);
+        return run;
+    }
+    run.span = span;
+    run.first_slot = first_slot;
+    // A mirrored heap's host slots are not the console's order, so a run from it
+    // is placed by the mirror descriptor by descriptor; a run of host memory is
+    // the host's own order and goes to the copy whole.
+    run.rule = s.mirrored ? CopyRunRule::StagePerDescriptor : CopyRunRule::Direct;
+    return run;
+}
+
+}  // namespace
+
+BulkCopyPlan PlanBulkDescriptorCopy(std::uint32_t num_dst_runs,
+                                    const std::uint64_t* dst_starts,
+                                    const std::uint32_t* dst_sizes,
+                                    std::uint32_t num_src_runs,
+                                    const std::uint64_t* src_starts,
+                                    const std::uint32_t* src_sizes,
+                                    std::uint32_t type_raw,
+                                    const std::vector<DescriptorHeapSpan>& spans) {
+    BulkCopyPlan plan;
+    // The console's copy type names nothing the host knows past its three heap
+    // types, so a value of four or more is CBV_SRV_UAV, which is the clamp the
+    // shim applies to every heap type it is handed.
+    plan.host_type = type_raw >= 4u ? 0u : type_raw;
+
+    // D3D12 requires one source run per destination run: a call that names a
+    // different number of each copies nothing.
+    if (num_dst_runs != num_src_runs) {
+        plan.any_refused = true;
+        plan.diagnostic = "the copy names " + std::to_string(num_dst_runs) +
+                          " destination runs and " + std::to_string(num_src_runs) +
+                          " source runs, and a bulk copy takes one of each";
+        return plan;
+    }
+    plan.dst.reserve(num_dst_runs);
+    plan.src.reserve(num_src_runs);
+    for (std::uint32_t i = 0; i < num_dst_runs; ++i) {
+        CopyRunPlan dst = ResolveCopyRun(dst_starts ? dst_starts[i] : 0u,
+                                         dst_sizes ? dst_sizes[i] : 0u, spans);
+        CopyRunPlan src = ResolveCopyRun(src_starts ? src_starts[i] : 0u,
+                                         src_sizes ? src_sizes[i] : 0u, spans);
+        // A run is copied at the size the destination names, which is the size
+        // the host call takes, so a source run of another size cannot answer it.
+        if (dst.rule != CopyRunRule::Refused && src.rule != CopyRunRule::Refused &&
+            dst.count != src.count) {
+            src.rule = CopyRunRule::Refused;
+            src.diagnostic = "run " + std::to_string(i) + " copies " +
+                             std::to_string(dst.count) + " descriptors from a source run of " +
+                             std::to_string(src.count);
+        }
+        if (dst.rule == CopyRunRule::Refused || src.rule == CopyRunRule::Refused) {
+            plan.any_refused = true;
+        }
+        if (dst.rule == CopyRunRule::StagePerDescriptor ||
+            src.rule == CopyRunRule::StagePerDescriptor) {
+            plan.needs_staging = true;
+        }
+        plan.dst.push_back(std::move(dst));
+        plan.src.push_back(std::move(src));
+    }
+    if (plan.any_refused) {
+        plan.diagnostic = "at least one run was refused, so the whole copy is refused: "
+                          "a partly translated copy leaves half a heap written";
+    }
+    return plan;
+}
+
+TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_t slot_bytes) {
+    TableIndirectionPlan plan;
+    if (slot_count == 0u) {
+        plan.diagnostic = "a bindless table of no slots has no indirection";
+        return plan;
+    }
+    // The two descriptor sizes a console table is built from. Anything else is
+    // not a table this metadata describes, and stating a shift for it would tell
+    // a shader to index memory that is not there.
+    if (slot_bytes != 32u && slot_bytes != 64u) {
+        plan.diagnostic = "a table of " + std::to_string(slot_bytes) +
+                          "-byte descriptors names no descriptor size the runner knows";
+        return plan;
+    }
+    const std::uint32_t alignment_shift = slot_bytes == 64u ? 6u : 5u;
+    plan.slots.reserve(slot_count);
+    for (std::uint32_t i = 0; i < slot_count; ++i) {
+        TableSlotMetadata slot;
+        slot.alignment_shift = alignment_shift;
+        // A shader indexes a table by descriptor, so two entries are one
+        // descriptor apart. Nothing here names an acceleration structure: which
+        // slot does is a property of the table the title built, not of the
+        // metadata, so every slot starts clear of that marker.
+        slot.stride = slot_bytes;
+        slot.rtas_structure_marker = false;
+        plan.slots.push_back(slot);
+    }
+    plan.ok = true;
+    return plan;
+}
+
 }  // namespace blackwall::gpu::d3d12x

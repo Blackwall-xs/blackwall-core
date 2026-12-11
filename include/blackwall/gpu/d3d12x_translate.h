@@ -872,4 +872,126 @@ struct BottomOfPipePlan {
 BottomOfPipePlan PlanBottomOfPipe(const std::vector<BottomOfPipeCommand>& commands,
                                   const BottomOfPipeFences& fences);
 
+// ---------------------------------------------------------------------------
+// F44: bulk descriptor copies through the mirror, and the per-slot metadata a
+// bindless table is published with.
+//
+// A console CopyDescriptors names runs of descriptors, and a run is copied as
+// one host call only when both of its ends are host memory: a heap larger than
+// the host's view limit is served through `DescriptorMirror`, whose host slots
+// are not the console's order, so a run of more than one descriptor from such a
+// heap has to be staged one descriptor at a time. Which it is, is a decision
+// over plain values, so it is answered here and the shim keeps the D3D12 calls.
+
+// One run of a bulk copy, resolved against the spans the runner knows.
+enum class CopyRunRule : std::uint8_t {
+    // Both ends are host memory: the run is one host copy of `count`
+    // descriptors.
+    Direct,
+    // The run comes from a mirrored heap: each descriptor of it is placed by the
+    // mirror and copied on its own, because two console slots of a mirrored heap
+    // are not two consecutive host slots.
+    StagePerDescriptor,
+    // Not accounted for, or impossible for the host: refused rather than
+    // translated, and never partly copied.
+    Refused,
+};
+
+std::string_view CopyRunRuleName(CopyRunRule rule);
+
+// One region a console descriptor handle can name. It is the mirror's view of a
+// heap rather than the host's: `base` is the first handle address the title was
+// handed, `increment` the console's stride and `mirrored` true for a heap the
+// pool serves.
+//
+// A handle that names no span of any heap here is host memory: a heap the host
+// made whole hands the title its own CPU start, so the handle the title computed
+// from it is already the address the copy has to write. Such a run is `Direct`,
+// which is why the span list only has to name the heaps the mirror serves.
+struct DescriptorHeapSpan {
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    std::uint32_t console_increment = 0;
+    bool mirrored = true;
+};
+
+// The span index a run that named no span carries.
+inline constexpr std::size_t kInvalidSpan = (std::size_t)-1;
+
+// One destination or source run of a bulk copy.
+struct CopyRunPlan {
+    // A run that names no span of a mirrored heap is host memory and is copied
+    // whole; one that names a mirrored heap is placed descriptor by descriptor.
+    // A run nothing can answer keeps the refused default.
+    CopyRunRule rule = CopyRunRule::Refused;
+    // Index into the spans the plan was made over, or kInvalidSpan.
+    std::size_t span = kInvalidSpan;
+    // The console slot the run starts at inside its span.
+    std::uint64_t first_slot = 0;
+    std::uint64_t count = 0;
+    std::string diagnostic;
+};
+
+// The whole plan for one CopyDescriptors call. `dst` and `src` are in the order
+// the caller named them, and pair up by index: destination run `i` is copied
+// from source run `i`.
+struct BulkCopyPlan {
+    std::vector<CopyRunPlan> dst;
+    std::vector<CopyRunPlan> src;
+    // The heap type the host is told: the shim's own clamp of the console's
+    // `type_raw`, where anything past its three heap types names
+    // D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.
+    std::uint32_t host_type = 0;
+    // True when at least one descriptor of any run has to be placed by the
+    // mirror and copied on its own.
+    bool needs_staging = false;
+    // True when any run was refused, so the whole call is refused: a partly
+    // translated copy leaves half a heap written, which is worse than none.
+    bool any_refused = false;
+    std::string diagnostic;
+    bool ok() const { return !any_refused; }
+};
+
+// Plans one CopyDescriptors call. `starts` are the console CPU handle addresses
+// (one per run) and `sizes` the descriptor counts per run. Destination and
+// source run counts must match, which is D3D12's own rule for this call.
+BulkCopyPlan PlanBulkDescriptorCopy(std::uint32_t num_dst_runs,
+                                    const std::uint64_t* dst_starts,
+                                    const std::uint32_t* dst_sizes,
+                                    std::uint32_t num_src_runs,
+                                    const std::uint64_t* src_starts,
+                                    const std::uint32_t* src_sizes,
+                                    std::uint32_t type_raw,
+                                    const std::vector<DescriptorHeapSpan>& spans);
+
+// The per-slot metadata a bindless table is published with, as a shader reads it
+// through its table indirection: the shift of the alignment the host table's
+// entries are placed at (t253) and the stride between two entries the shader
+// indexes (t255), plus the marker a slot that names a top-level acceleration
+// structure carries.
+struct TableSlotMetadata {
+    // log2 of the alignment a table entry is placed at.
+    std::uint32_t alignment_shift = 0;
+    // The bytes between two consecutive entries the shader indexes.
+    std::uint32_t stride = 0;
+    // True when the slot names a top-level acceleration structure, which the
+    // host pipeline reads as a structure rather than as a view.
+    bool rtas_structure_marker = false;
+};
+
+struct TableIndirectionPlan {
+    std::vector<TableSlotMetadata> slots;
+    bool ok = false;
+    std::string diagnostic;
+};
+
+// Plans the metadata of one bindless table: `slot_count` entries of `slot_bytes`
+// bytes each (32 or 64, the console's own descriptor sizes). An entry's
+// alignment is the descriptor's own size when that is a power of two the host
+// tables are aligned to, and the stride between two entries is that same size,
+// because a table a shader indexes is a run of descriptors and not a run of
+// anything else. A slot count of zero, or a descriptor size that is neither 32
+// nor 64, is refused rather than published with metadata nothing means.
+TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_t slot_bytes);
+
 }  // namespace blackwall::gpu::d3d12x
