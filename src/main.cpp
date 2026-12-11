@@ -19,6 +19,7 @@
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/runtime/emulator.h"
+#include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/version.hpp"
 
 namespace {
@@ -52,6 +53,10 @@ void PrintUsage() {
               << "      placement, a number = that many processors (P-core primaries first), a list\n"
               << "      such as 0-7,16-23 = exactly those processor indices.\n"
               << "    --report writes the route and stub report of an --import-routing in-process run.\n"
+              << "  blackwall --diag-mcp\n"
+              << "    serves the built-in diagnostic tool on stdin/stdout: JSON-RPC 2.0, one\n"
+              << "    request per line, one response per line. Tools: boot_trace_scan, symbolize,\n"
+              << "    shader_summary, pso_summary. Opt-in; a plain run never enters it.\n"
               << "  blackwall diag\n"
               << "  blackwall warm-pipeline-cache <book_dir> [--workers N] [--wait-ms N]\n"
               << "         [--shard I/N] [--processes N] [--dry-run]\n"
@@ -78,6 +83,13 @@ int main(int argc, char** argv) {
         std::cout << blackwall::kVersionBanner << "\n";
         return 0;
     }
+    if (cmd == "--diag-mcp") {
+        // F61: the built-in diagnostic stdio tool. Opt-in, read-only, and it
+        // serves nothing but the pipe: a run never enters this mode by
+        // accident because nothing else accepts this spelling.
+        return blackwall::diag::RunDiagMcpStdio();
+    }
+
     if (cmd == "diag") {
         blackwall::D3D12Backend backend;
         auto st = backend.Initialize(true, false);
