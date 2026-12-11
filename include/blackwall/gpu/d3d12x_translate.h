@@ -932,17 +932,44 @@ struct CopyRunPlan {
     std::string diagnostic;
 };
 
-// The whole plan for one CopyDescriptors call. `dst` and `src` are in the order
-// the caller named them, and pair up by index: destination run `i` is copied
-// from source run `i`.
+// One contiguous copy the plan asks for: `count` descriptors, the destination
+// starting `dst_offset` descriptors into destination run `dst_run` and the
+// source starting `src_offset` descriptors into source run `src_run`.
+//
+// D3D12 reads the destination runs as one stream of descriptors and the source
+// runs as another, then copies the two streams against each other. The run
+// counts therefore need not match, and a destination range may be answered by
+// the tail of one source range and the head of the next; a segment is where the
+// two streams line up. Which is why a run is resolved once and then walked: a
+// pair of runs of different lengths becomes as many segments as it takes.
+struct CopySegment {
+    // Index into the runs the caller named.
+    std::size_t dst_run = 0;
+    std::size_t src_run = 0;
+    // Descriptors into that run.
+    std::uint64_t dst_offset = 0;
+    std::uint64_t src_offset = 0;
+    std::uint64_t count = 0;
+    // How each end of this segment is copied.
+    CopyRunRule dst_rule = CopyRunRule::Refused;
+    CopyRunRule src_rule = CopyRunRule::Refused;
+    std::size_t dst_span = kInvalidSpan;
+    std::size_t src_span = kInvalidSpan;
+    // True when either end has to be placed by the mirror and copied on its own.
+    bool staged() const {
+        return dst_rule == CopyRunRule::StagePerDescriptor ||
+               src_rule == CopyRunRule::StagePerDescriptor;
+    }
+};
+
+// The whole plan for one CopyDescriptors call.
 struct BulkCopyPlan {
-    std::vector<CopyRunPlan> dst;
-    std::vector<CopyRunPlan> src;
+    std::vector<CopySegment> segments;
     // The heap type the host is told: the shim's own clamp of the console's
     // `type_raw`, where anything past its three heap types names
     // D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.
     std::uint32_t host_type = 0;
-    // True when at least one descriptor of any run has to be placed by the
+    // True when at least one descriptor of any segment has to be placed by the
     // mirror and copied on its own.
     bool needs_staging = false;
     // True when any run was refused, so the whole call is refused: a partly
@@ -953,8 +980,11 @@ struct BulkCopyPlan {
 };
 
 // Plans one CopyDescriptors call. `starts` are the console CPU handle addresses
-// (one per run) and `sizes` the descriptor counts per run. Destination and
-// source run counts must match, which is D3D12's own rule for this call.
+// (one per run) and `sizes` the descriptor counts per run; a null `sizes` names
+// one descriptor per run, which is what D3D12 reads it as. The two run lists are
+// walked as the two descriptor streams the host copies, so their counts need not
+// match: only the total number of descriptors on each side has to. A run of no
+// descriptors takes part in nothing and is not a refusal.
 BulkCopyPlan PlanBulkDescriptorCopy(std::uint32_t num_dst_runs,
                                     const std::uint64_t* dst_starts,
                                     const std::uint32_t* dst_sizes,

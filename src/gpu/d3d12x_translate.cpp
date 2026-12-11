@@ -1235,19 +1235,15 @@ std::size_t FindSpan(std::uint64_t address, const std::vector<DescriptorHeapSpan
     return kInvalidSpan;
 }
 
-// Resolves one run against the spans. A run of no descriptors names nothing the
-// host can copy, so it is refused; a run that runs past the end of a mirrored
-// span is refused too, because the descriptors past the end are not ones the
-// mirror placed and copying them would read host memory the title never wrote.
+// Resolves one run against the spans. A run that runs past the end of a
+// mirrored span is refused, because the descriptors past the end are not ones
+// the mirror placed and copying them would read host memory the title never
+// wrote. A run of no descriptors names nothing and is not a refusal: D3D12
+// copies nothing for it, and the stream walk below produces no segment for it.
 CopyRunPlan ResolveCopyRun(std::uint64_t start, std::uint32_t count,
                            const std::vector<DescriptorHeapSpan>& spans) {
     CopyRunPlan run;
     run.count = count;
-    if (count == 0u) {
-        run.rule = CopyRunRule::Refused;
-        run.diagnostic = "a run of no descriptors names nothing to copy";
-        return run;
-    }
     const std::size_t span = FindSpan(start, spans);
     if (span == kInvalidSpan) {
         // Host memory: a heap the host made whole hands the title its own CPU
@@ -1292,44 +1288,97 @@ BulkCopyPlan PlanBulkDescriptorCopy(std::uint32_t num_dst_runs,
     // shim applies to every heap type it is handed.
     plan.host_type = type_raw >= 4u ? 0u : type_raw;
 
-    // D3D12 requires one source run per destination run: a call that names a
-    // different number of each copies nothing.
-    if (num_dst_runs != num_src_runs) {
+    // A null size array names one descriptor per run, which is what D3D12 reads
+    // it as.
+    const auto run_size = [](const std::uint32_t* sizes, std::uint32_t index) {
+        return sizes ? sizes[index] : 1u;
+    };
+
+    // D3D12 reads the destination runs as one stream of descriptors and the
+    // source runs as another, then copies the two against each other: the run
+    // counts need not match, only the total number of descriptors on each side.
+    std::uint64_t dst_total = 0;
+    std::uint64_t src_total = 0;
+    for (std::uint32_t i = 0; i < num_dst_runs; ++i) dst_total += run_size(dst_sizes, i);
+    for (std::uint32_t i = 0; i < num_src_runs; ++i) src_total += run_size(src_sizes, i);
+    if (dst_total != src_total) {
         plan.any_refused = true;
-        plan.diagnostic = "the copy names " + std::to_string(num_dst_runs) +
-                          " destination runs and " + std::to_string(num_src_runs) +
-                          " source runs, and a bulk copy takes one of each";
+        plan.diagnostic = "the copy names " + std::to_string(dst_total) +
+                          " destination descriptors and " + std::to_string(src_total) +
+                          " source descriptors, and a bulk copy moves as many of one as of the other";
         return plan;
     }
-    plan.dst.reserve(num_dst_runs);
-    plan.src.reserve(num_src_runs);
+
+    // Every run is resolved before any of it is copied: a call one run cannot be
+    // answered for is refused whole rather than half translated.
+    std::vector<CopyRunPlan> dst_runs;
+    std::vector<CopyRunPlan> src_runs;
+    dst_runs.reserve(num_dst_runs);
+    src_runs.reserve(num_src_runs);
     for (std::uint32_t i = 0; i < num_dst_runs; ++i) {
-        CopyRunPlan dst = ResolveCopyRun(dst_starts ? dst_starts[i] : 0u,
-                                         dst_sizes ? dst_sizes[i] : 0u, spans);
-        CopyRunPlan src = ResolveCopyRun(src_starts ? src_starts[i] : 0u,
-                                         src_sizes ? src_sizes[i] : 0u, spans);
-        // A run is copied at the size the destination names, which is the size
-        // the host call takes, so a source run of another size cannot answer it.
-        if (dst.rule != CopyRunRule::Refused && src.rule != CopyRunRule::Refused &&
-            dst.count != src.count) {
-            src.rule = CopyRunRule::Refused;
-            src.diagnostic = "run " + std::to_string(i) + " copies " +
-                             std::to_string(dst.count) + " descriptors from a source run of " +
-                             std::to_string(src.count);
-        }
-        if (dst.rule == CopyRunRule::Refused || src.rule == CopyRunRule::Refused) {
+        dst_runs.push_back(ResolveCopyRun(dst_starts ? dst_starts[i] : 0u,
+                                          run_size(dst_sizes, i), spans));
+        if (dst_runs.back().rule == CopyRunRule::Refused) {
             plan.any_refused = true;
+            plan.diagnostic = dst_runs.back().diagnostic;
         }
-        if (dst.rule == CopyRunRule::StagePerDescriptor ||
-            src.rule == CopyRunRule::StagePerDescriptor) {
-            plan.needs_staging = true;
+    }
+    for (std::uint32_t i = 0; i < num_src_runs; ++i) {
+        src_runs.push_back(ResolveCopyRun(src_starts ? src_starts[i] : 0u,
+                                          run_size(src_sizes, i), spans));
+        if (src_runs.back().rule == CopyRunRule::Refused) {
+            plan.any_refused = true;
+            if (plan.diagnostic.empty()) plan.diagnostic = src_runs.back().diagnostic;
         }
-        plan.dst.push_back(std::move(dst));
-        plan.src.push_back(std::move(src));
     }
     if (plan.any_refused) {
-        plan.diagnostic = "at least one run was refused, so the whole copy is refused: "
-                          "a partly translated copy leaves half a heap written";
+        plan.diagnostic += "\nthe whole copy is refused: a partly translated copy leaves half a heap written";
+        return plan;
+    }
+
+    // Walk the two streams together, one segment per stretch where they line up.
+    std::size_t di = 0;
+    std::size_t si = 0;
+    std::uint64_t dst_used = 0;
+    std::uint64_t src_used = 0;
+    while (di < dst_runs.size() && si < src_runs.size()) {
+        const std::uint64_t dst_left = dst_runs[di].count - dst_used;
+        const std::uint64_t src_left = src_runs[si].count - src_used;
+        // A run of no descriptors takes part in nothing, so it is stepped over
+        // rather than being refused: D3D12 copies nothing for it.
+        if (dst_left == 0u) {
+            ++di;
+            dst_used = 0;
+            continue;
+        }
+        if (src_left == 0u) {
+            ++si;
+            src_used = 0;
+            continue;
+        }
+        const std::uint64_t count = dst_left < src_left ? dst_left : src_left;
+        CopySegment segment;
+        segment.dst_run = di;
+        segment.src_run = si;
+        segment.dst_offset = dst_used;
+        segment.src_offset = src_used;
+        segment.count = count;
+        segment.dst_rule = dst_runs[di].rule;
+        segment.src_rule = src_runs[si].rule;
+        segment.dst_span = dst_runs[di].span;
+        segment.src_span = src_runs[si].span;
+        if (segment.staged()) plan.needs_staging = true;
+        plan.segments.push_back(segment);
+        dst_used += count;
+        src_used += count;
+        if (dst_used == dst_runs[di].count) {
+            ++di;
+            dst_used = 0;
+        }
+        if (src_used == src_runs[si].count) {
+            ++si;
+            src_used = 0;
+        }
     }
     return plan;
 }
