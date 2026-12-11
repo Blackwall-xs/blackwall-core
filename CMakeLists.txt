@@ -145,6 +145,7 @@ add_library(blackwall_core STATIC
     src/runtime/crash_report.cpp
     src/runtime/boot_trace.cpp
     src/runtime/preflight_doctor.cpp
+    src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
     src/bench/title_json.cpp
