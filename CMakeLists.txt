@@ -97,8 +97,8 @@ add_library(blackwall_core STATIC
     src/gpu/amd_gpu_classifier.cpp
     src/gpu/adapter_selection.cpp
     src/gpu/d3d12_backend.cpp
-    src/gpu/diagnostic_hud.cpp
     src/gpu/d3d12_core_probe.cpp
+    src/gpu/d3d12_strings.cpp
     src/gpu/dred_forensics.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/d3d12x_pso_store.cpp
@@ -155,6 +155,8 @@ add_library(blackwall_core STATIC
     src/runtime/bringup_watchdog.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
+    src/gpu/diagnostic_hud.cpp
+    src/runtime/preflight_doctor.cpp
     src/runtime/diag_mcp.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
@@ -197,6 +199,7 @@ if(WIN32)
             version
             ole32
             uuid
+            winmm
             psapi
             advapi32
         )
@@ -823,6 +826,9 @@ blackwall_add_test(test_d3d12_core_probe tests/test_d3d12_core_probe.cpp)
 target_include_directories(test_d3d12_core_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 blackwall_enable_warnings(test_d3d12_core_probe)
 blackwall_enable_warnings_for_source(src/gpu/d3d12_core_probe.cpp)
+blackwall_add_test(test_preflight_doctor tests/test_preflight_doctor.cpp)
+target_include_directories(test_preflight_doctor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+blackwall_enable_warnings(test_preflight_doctor)
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)
 blackwall_add_test(test_diagnostic_hud tests/test_diagnostic_hud.cpp)

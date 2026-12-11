@@ -1,3 +1,5 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // F80 - the hierarchical two-level write watch, the placed shadow-buffer
 // slabs, the async spill-back promotion and the fence-delayed off-lock
 // release.
