@@ -144,6 +144,7 @@ add_library(blackwall_core STATIC
     src/runtime/crash_symbolizer.cpp
     src/runtime/crash_report.cpp
     src/runtime/boot_trace.cpp
+    src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
