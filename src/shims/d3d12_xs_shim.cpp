@@ -4868,6 +4868,125 @@ void ForgetShadowInGpuVaDirectory(GuestBufferShadow* shadow) {
 }
 
 // ---------------------------------------------------------------------------
+// F76: the GPU fault-logging UAV (u253) and the speculative page preparation
+// ---------------------------------------------------------------------------
+//
+// The directory (t254) answers the raw addresses something already mapped. A
+// translated shader that dereferences a raw 64-bit GPU pointer through a page
+// nothing mapped would end the frame at the host's own page fault, so the
+// console's runtime reserves u253 beside t254: the shader writes the faulting
+// virtual page address into it, and the host reads it back once a frame, maps
+// what it learned into the directory and counts what happened.
+//
+// Until a shader path emits raw 64-bit dereferences of its own, the writes the
+// shim makes into u253 stand in for the shader's: the pre-dispatch speculative
+// scan names the addresses a dispatch or a draw would dereference, and a
+// candidate nothing holds is recorded as the fault that access would take.
+// The whole stage is class B behind `BLACKWALL_GPUVA_FAULTS` (off by default):
+// with the switch off the directory, the shadows and every binding behave
+// exactly as they did before it.
+blackwall::XMemGpuVaFaultBuffer g_gpu_va_faults;
+std::atomic<uint64_t> g_gpuva_frames_drained{0};
+std::atomic<uint64_t> g_gpuva_backfill_mapped{0};
+std::atomic<uint64_t> g_gpuva_backfill_unresolved{0};
+std::atomic<uint64_t> g_gpuva_backfill_hits{0};
+std::atomic<uint64_t> g_gpuva_spec_candidates{0};
+std::atomic<uint64_t> g_gpuva_spec_hits{0};
+std::atomic<uint64_t> g_gpuva_spec_preps{0};
+std::atomic<uint64_t> g_gpuva_spec_faults{0};
+
+bool GpuVaFaultsEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BLACKWALL_GPUVA_FAULTS");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+// The owner of a raw address, as the copy page its bytes live in. Called with
+// `g_buffer_shadows_mutex` held, like the two F38 helpers above: the scan is
+// the fallback the directory's own answer leaves for a shadow whose range the
+// directory refused, and the page of the copy the faulting address names is
+// the shadow's first frame moved by the pages between them.
+blackwall::XMemCopyPage GpuVaOwnerCopyPageLocked(uint64_t va) {
+    for (const auto& entry : g_buffer_shadows) {
+        XboxD3D12ResourceProxy* owner = entry.second;
+        GuestBufferShadow* shadow = owner ? owner->buffer_shadow : nullptr;
+        if (!shadow || shadow->guest_va == 0 || !shadow->watch.base()) {
+            continue;
+        }
+        if (va < shadow->guest_va || va >= shadow->guest_va + shadow->size) {
+            continue;
+        }
+        uint64_t fault_page = 0;
+        uint64_t base_page = 0;
+        if (!blackwall::XMemGpuVaPageDirectory::PageIndexOf(va, fault_page) ||
+            !blackwall::XMemGpuVaPageDirectory::PageIndexOf(shadow->guest_va, base_page)) {
+            continue;
+        }
+        return CopyPageOf(shadow->watch.base()) + (fault_page - base_page);
+    }
+    return blackwall::kXMemInvalidCopyPage;
+}
+
+// One candidate address, decided: the portable rule asks the directory first,
+// maps the page from the owner when it can, and reports what happened. A
+// candidate nothing holds is the fault the translated shader would take, and
+// that is what goes into u253.
+void SpeculativelyPrepareGpuVaCandidate(uint64_t va) {
+    blackwall::XMemGpuVaCopyPageResolver resolver = [](uint64_t address) {
+        std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+        return GpuVaOwnerCopyPageLocked(address);
+    };
+    const blackwall::XMemGpuVaPrep prep =
+        blackwall::SpeculativelyPrepareGpuVaPage(g_gpu_va_directory, va, resolver);
+    switch (prep) {
+        case blackwall::XMemGpuVaPrep::AlreadyMapped:
+            g_gpuva_spec_hits.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case blackwall::XMemGpuVaPrep::Mapped:
+            g_gpuva_spec_preps.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case blackwall::XMemGpuVaPrep::Unowned:
+            g_gpuva_spec_faults.fetch_add(1, std::memory_order_relaxed);
+            g_gpu_va_faults.Record(va);
+            break;
+        case blackwall::XMemGpuVaPrep::NotGpuVa:
+            break;
+    }
+}
+
+// The per-frame half: the fault buffer is read back, every page it names is
+// mapped back into the directory from the shadow that owns it, and the counts
+// are logged for bring-up - the first frame that faults and every thousandth
+// after it, so a run shows the diagnosis without printing one line per frame.
+void DrainGpuVaFaultsForFrame() {
+    if (!GpuVaFaultsEnabled()) {
+        return;
+    }
+    blackwall::XMemGpuVaCopyPageResolver resolver = [](uint64_t address) {
+        std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+        return GpuVaOwnerCopyPageLocked(address);
+    };
+    const blackwall::XMemGpuVaBackfillReport report =
+        blackwall::BackfillGpuVaFaultPages(g_gpu_va_directory, g_gpu_va_faults, resolver);
+    if (report.pages == 0) {
+        return;
+    }
+    g_gpuva_frames_drained.fetch_add(1, std::memory_order_relaxed);
+    g_gpuva_backfill_hits.fetch_add(report.already_mapped, std::memory_order_relaxed);
+    g_gpuva_backfill_mapped.fetch_add(report.mapped, std::memory_order_relaxed);
+    g_gpuva_backfill_unresolved.fetch_add(report.unresolved, std::memory_order_relaxed);
+    static std::atomic<uint64_t> logged{0};
+    const uint64_t n = logged.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || (n % 1000) == 0 || TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] gpu va fault buffer (u253): frame " << n << " drained "
+                  << report.pages << " pages, " << report.already_mapped << " already mapped, "
+                  << report.mapped << " backfilled, " << report.unresolved << " unresolved\n";
+    }
+}
+
+// ---------------------------------------------------------------------------
 // F30: the shadow pool's budget, its eviction order and the non-UAV buffers
 // ---------------------------------------------------------------------------
 // A shadow is a second copy of a title's bytes, so the pool may only hold what
@@ -6089,6 +6208,11 @@ struct XboxD3D12GraphicsCommandListProxy {
     ID3D12RootSignature* compute_root_sig = nullptr;
     ID3D12PipelineState* last_pso = nullptr;
     std::vector<ComputeRootArgument> compute_root_args;
+    // F76: the same record for the graphics side, so a draw's speculative page
+    // preparation scans what the guest bound for it too. Nothing reads it back
+    // and nothing is put back from it - the restore is the compute pass's own
+    // need - so this is the addresses alone, kept as the guest sets them.
+    std::vector<ComputeRootArgument> graphics_root_args;
     // The descriptor tables a guest has published on this list. A console list
     // may set a table before it sets the root signature that owns the slot, and
     // the host forgets the binding when the signature is set, so the draw or the
@@ -6190,26 +6314,28 @@ std::atomic<uint64_t> g_guest_tables_dropped{0};
 // each one is remembered here as the guest sets it.
 
 static ComputeRootArgument& TrackedRootArgument(XboxD3D12GraphicsCommandListProxy* obj,
-                                                UINT slot) {
-    for (auto& arg : obj->compute_root_args) {
+                                                UINT slot, bool compute) {
+    std::vector<ComputeRootArgument>& args = compute ? obj->compute_root_args : obj->graphics_root_args;
+    for (auto& arg : args) {
         if (arg.slot == slot) return arg;
     }
     ComputeRootArgument fresh{};
     fresh.slot = slot;
-    obj->compute_root_args.push_back(std::move(fresh));
-    return obj->compute_root_args.back();
+    args.push_back(std::move(fresh));
+    return args.back();
 }
 
 // A 32-bit-constant argument, written at `dest_offset` dwords into the parameter.
 static void TrackRootConstants(XboxD3D12GraphicsCommandListProxy* obj, UINT slot,
-                               UINT dest_offset, const uint32_t* values, UINT count) {
+                               UINT dest_offset, const uint32_t* values, UINT count,
+                               bool compute) {
     if (!values || count == 0) return;
     // A host root signature holds at most 64 dwords of root constants, so the
     // record stops there rather than growing with whatever a guest names.
     if (dest_offset >= D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) return;
     const UINT room = D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT - dest_offset;
     if (count > room) count = room;
-    ComputeRootArgument& arg = TrackedRootArgument(obj, slot);
+    ComputeRootArgument& arg = TrackedRootArgument(obj, slot, compute);
     arg.kind = 0;
     arg.value = 0;
     if (arg.constants.size() < dest_offset + count) {
@@ -6391,6 +6517,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
     // A reset list is back in the state it was created in: it has no root
     // signature and no pipeline state, so what was recorded for them goes too.
     ForgetComputeRootState(obj);
+    // F76: the graphics side's own record goes with the reset, for the same
+    // reason the compute one does.
+    obj->graphics_root_args.clear();
     const HRESULT hr = obj->pc_list->Reset(alloc_proxy->pc_alloc, pc_pso);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::Reset(self=" << self << ", alloc=" << alloc_proxy
@@ -7061,6 +7190,54 @@ ID3D12PipelineState* MaskedVariantOf(XboxD3D12SimpleObjectProxy* pso, uint32_t m
     return variant;
 }
 
+// F76: pre-dispatch speculative page preparation. Every raw address the guest
+// bound for this draw or dispatch - the root views and the 64-bit values inside
+// the 40-bit space the root constants carry - is a page the translated shader
+// may dereference first, and the first dereference of a page nothing mapped is
+// the fault the runner exists to prevent. Each candidate is prepared before the
+// dispatch goes out: a page the directory already answers costs one probe, a
+// page an owner holds is mapped ahead of the first fault, and a page nothing
+// holds is recorded into u253 so the frame's readback reports it.
+void SpeculativelyPrepareGpuVaPages(XboxD3D12GraphicsCommandListProxy* obj, bool compute) {
+    if (!obj || !GpuVaFaultsEnabled()) {
+        return;
+    }
+    const std::vector<ComputeRootArgument>& args =
+        compute ? obj->compute_root_args : obj->graphics_root_args;
+    for (const ComputeRootArgument& arg : args) {
+        if (arg.kind == 2 || arg.kind == 3 || arg.kind == 4) {
+            // A root view bound at address zero is a null binding and names no
+            // page; the constants path below skips its zero pairs for the same
+            // reason, so the candidate count stays honest about what was
+            // scanned.
+            if (arg.value != 0) {
+                g_gpuva_spec_candidates.fetch_add(1, std::memory_order_relaxed);
+                SpeculativelyPrepareGpuVaCandidate(arg.value);
+            }
+            continue;
+        }
+        if (arg.kind != 0) {
+            continue;
+        }
+        // A root constant pair is a 64-bit pointer candidate when the pair
+        // names an address inside the 40-bit space: the console's pointers are
+        // 64-bit in the raw-address path, and a low dword with a zero high one
+        // is a small offset that names no page alone. Most pairs are data, and
+        // those fall out at the first probe; the ones that survive are the
+        // candidates worth one probe each.
+        for (size_t i = 0; i + 1 < arg.constants.size(); i += 2) {
+            const uint64_t candidate =
+                static_cast<uint64_t>(arg.constants[i]) |
+                (static_cast<uint64_t>(arg.constants[i + 1]) << 32);
+            if (candidate == 0 || candidate >= blackwall::kXMemGpuVaSpaceBytes) {
+                continue;
+            }
+            g_gpuva_spec_candidates.fetch_add(1, std::memory_order_relaxed);
+            SpeculativelyPrepareGpuVaCandidate(candidate);
+        }
+    }
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
     void* self, uintptr_t vCount, uintptr_t iCount, uintptr_t startV, uintptr_t startI) {
     g_draw_instanced_count.fetch_add(1, std::memory_order_relaxed);
@@ -7075,6 +7252,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
+        SpeculativelyPrepareGpuVaPages(obj, /*compute=*/false);
         // F8: a rectangle or quad list is issued as the host topology that
         // assembles the same four vertices, which is a triangle strip. A draw the
         // substitution cannot serve is dropped and counted rather than recorded
@@ -7145,6 +7323,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
+        SpeculativelyPrepareGpuVaPages(obj, /*compute=*/false);
         // F8: an indexed rectangle list names four indices per rectangle, which
         // is the same substitution an indexed draw of the console's own
         // topology takes.
@@ -7187,6 +7366,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/true);
         FlushPendingRootTables(obj);
+        SpeculativelyPrepareGpuVaPages(obj, /*compute=*/true);
         obj->pc_list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
     }
 #endif
@@ -7410,6 +7590,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uint
             obj->bindless_graphics_rs = 0;
         }
         obj->pc_list->SetGraphicsRootSignature(pc_rs);
+        // The root arguments of the previous signature do not survive a new
+        // one, so what was recorded for them is dropped here (F76: the
+        // speculative page preparation reads exactly this record).
+        obj->graphics_root_args.clear();
     }
 #endif
     return 0;
@@ -7428,7 +7612,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
             g_uav_tables_bound.fetch_add(1, std::memory_order_relaxed);
         }
         obj->pc_list->SetComputeRootDescriptorTable(static_cast<UINT>(rootParamIdx), h);
-        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(rootParamIdx));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(rootParamIdx), /*compute=*/true);
         arg.kind = 1;
         arg.value = static_cast<UINT64>(baseDesc);
         arg.constants.clear();
@@ -7466,7 +7650,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstant(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(srcData), static_cast<UINT>(destOffset));
         const uint32_t value = static_cast<uint32_t>(srcData);
         TrackRootConstants(obj, static_cast<UINT>(rootParamIdx), static_cast<UINT>(destOffset),
-                           &value, 1u);
+                           &value, 1u, /*compute=*/true);
     }
 #endif
     return 0;
@@ -7478,6 +7662,11 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstant(
     if (obj->pc_list) {
         obj->pc_list->SetGraphicsRoot32BitConstant(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(srcData), static_cast<UINT>(destOffset));
+        // F76: the graphics side's record, so a draw's speculative page
+        // preparation scans the constants the guest wrote for it too.
+        const uint32_t value = static_cast<uint32_t>(srcData);
+        TrackRootConstants(obj, static_cast<UINT>(rootParamIdx), static_cast<UINT>(destOffset),
+                           &value, 1u, /*compute=*/false);
     }
 #endif
     return 0;
@@ -7492,7 +7681,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstants(
             reinterpret_cast<const void*>(pSrcData), static_cast<UINT>(destOffset));
         TrackRootConstants(obj, static_cast<UINT>(rootParamIdx), static_cast<UINT>(destOffset),
                            reinterpret_cast<const uint32_t*>(pSrcData),
-                           static_cast<UINT>(numVals));
+                           static_cast<UINT>(numVals), /*compute=*/true);
     }
 #endif
     return 0;
@@ -7505,6 +7694,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
         obj->pc_list->SetGraphicsRoot32BitConstants(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(numVals),
             reinterpret_cast<const void*>(pSrcData), static_cast<UINT>(destOffset));
+        TrackRootConstants(obj, static_cast<UINT>(rootParamIdx), static_cast<UINT>(destOffset),
+                           reinterpret_cast<const uint32_t*>(pSrcData),
+                           static_cast<UINT>(numVals), /*compute=*/false);
     }
 #endif
     return 0;
@@ -7514,7 +7706,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootCBV(void* self, uintptr_t i
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
         obj->pc_list->SetComputeRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
-        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/true);
         arg.kind = 2;
         arg.value = static_cast<uint64_t>(loc);
         arg.constants.clear();
@@ -7525,7 +7717,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootCBV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (obj->pc_list) obj->pc_list->SetGraphicsRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+    if (obj->pc_list) {
+        obj->pc_list->SetGraphicsRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/false);
+        arg.kind = 2;
+        arg.value = static_cast<uint64_t>(loc);
+        arg.constants.clear();
+    }
 #endif
     return 0;
 }
@@ -7534,7 +7732,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSRV(void* self, uintptr_t i
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
         obj->pc_list->SetComputeRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
-        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/true);
         arg.kind = 3;
         arg.value = static_cast<uint64_t>(loc);
         arg.constants.clear();
@@ -7545,7 +7743,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSRV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (obj->pc_list) obj->pc_list->SetGraphicsRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+    if (obj->pc_list) {
+        obj->pc_list->SetGraphicsRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/false);
+        arg.kind = 3;
+        arg.value = static_cast<uint64_t>(loc);
+        arg.constants.clear();
+    }
 #endif
     return 0;
 }
@@ -7557,7 +7761,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t i
         // so the shadow it belongs to has a writeback waiting.
         NoteUavBindingAddress(static_cast<uint64_t>(loc));
         obj->pc_list->SetComputeRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
-        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/true);
         arg.kind = 4;
         arg.value = static_cast<uint64_t>(loc);
         arg.constants.clear();
@@ -7571,7 +7775,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootUAV(void* self, uintptr_t 
     // F10: a render target a shader may write through a UAV is a write the
     // writeback has to see, the same as a compute one.
     NoteUavBindingAddress(static_cast<uint64_t>(loc));
-    if (obj->pc_list) obj->pc_list->SetGraphicsRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+    if (obj->pc_list) {
+        obj->pc_list->SetGraphicsRootUnorderedAccessView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
+        ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/false);
+        arg.kind = 4;
+        arg.value = static_cast<uint64_t>(loc);
+        arg.constants.clear();
+    }
 #endif
     return 0;
 }
@@ -9869,6 +10079,10 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     static std::atomic<uint64_t> present_count{0};
     const uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+    // F76: the frame's fault readback. The GPU side of a frame's translated
+    // shaders has had its whole run by present, so the pages it faulted on are
+    // known and the next frame's dispatches resolve them.
+    DrainGpuVaFaultsForFrame();
     // F21: the frame's slot. A title that waited for the frame origin through
     // WaitFrameEventX already took it there; a title that presents straight from
     // its own loop takes it here, before the copy is recorded, so the latency the
@@ -15660,6 +15874,19 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
     out_stats->GpuVaPages = directory.pages;
     out_stats->GpuVaDirectories = directory.directories;
     out_stats->GpuVaLookups = directory.mapped + directory.unmapped + directory.out_of_space;
+    // F76: the fault buffer (u253) and the speculative page preparation. The
+    // buffer's own counters come from its stats, so a frame that reports while
+    // a record lands gets one consistent answer; the speculative and backfill
+    // counts are the atomics the dispatch and present paths bump.
+    const blackwall::XMemGpuVaFaultStats faults = g_gpu_va_faults.GetStats();
+    out_stats->GpuVaFaultsRecorded = faults.recorded;
+    out_stats->GpuVaFaultsPending = faults.pages - faults.drained;
+    out_stats->GpuVaFaultsDrained = faults.drained;
+    out_stats->GpuVaSpecCandidates = g_gpuva_spec_candidates.load(std::memory_order_relaxed);
+    out_stats->GpuVaSpecHits = g_gpuva_spec_hits.load(std::memory_order_relaxed);
+    out_stats->GpuVaSpecPreps = g_gpuva_spec_preps.load(std::memory_order_relaxed);
+    out_stats->GpuVaBackfills = g_gpuva_backfill_mapped.load(std::memory_order_relaxed);
+    out_stats->GpuVaFaultsUnresolved = g_gpuva_backfill_unresolved.load(std::memory_order_relaxed);
 #endif
     return 0;
 }
@@ -15667,6 +15894,9 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
 int32_t D3D12XboxAdvanceFrameBoundary(void) {
 #if defined(_WIN32)
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+    // F76: a headless run's frame boundary is a present the swap chain never
+    // saw, so the fault readback runs here too.
+    DrainGpuVaFaultsForFrame();
 #endif
     return 0;
 }

@@ -2641,6 +2641,125 @@ XMemRuntime& SharedXMemRuntime() {
 }
 
 // ---------------------------------------------------------------------------
+// The GPU fault-logging UAV and the speculative page preparation (stage F76)
+// ---------------------------------------------------------------------------
+
+void XMemGpuVaFaultBuffer::Record(uint64_t gpu_va) {
+    uint64_t page = 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_.recorded += 1;
+    // An address outside the 40-bit space, or the null address, names no GPU
+    // page, so there is no page base to log and nothing the host could map
+    // back later. The null refusal is the same one the speculative
+    // preparation makes: address zero is a null pointer, not a page.
+    if (gpu_va == 0 || !XMemGpuVaPageDirectory::PageIndexOf(gpu_va, page)) {
+        stats_.dropped += 1;
+        return;
+    }
+    page <<= kXMemGpuVaPageShift;
+    if (seen_.find(page) != seen_.end()) {
+        stats_.duplicates += 1;
+        return;
+    }
+    if (pages_.size() >= kCapacity) {
+        // The log is full. The new page is dropped rather than the oldest one
+        // evicted: what is already logged is still waiting for its readback,
+        // and a full log is itself the diagnosis.
+        stats_.dropped += 1;
+        return;
+    }
+    pages_.push_back(page);
+    seen_.insert(page);
+    stats_.pages += 1;
+}
+
+void XMemGpuVaFaultBuffer::Drain(std::vector<uint64_t>& out_pages) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out_pages.clear();
+    out_pages.swap(pages_);
+    seen_.clear();
+    stats_.drained += out_pages.size();
+}
+
+size_t XMemGpuVaFaultBuffer::Pending() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pages_.size();
+}
+
+XMemGpuVaFaultStats XMemGpuVaFaultBuffer::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+const char* XMemGpuVaPrepName(XMemGpuVaPrep prep) noexcept {
+    switch (prep) {
+        case XMemGpuVaPrep::AlreadyMapped: return "already-mapped";
+        case XMemGpuVaPrep::Mapped: return "mapped";
+        case XMemGpuVaPrep::Unowned: return "unowned";
+        case XMemGpuVaPrep::NotGpuVa: return "not-gpu-va";
+    }
+    return "unknown";
+}
+
+XMemGpuVaPrep SpeculativelyPrepareGpuVaPage(XMemGpuVaPageDirectory& directory,
+                                            uint64_t gpu_va,
+                                            const XMemGpuVaCopyPageResolver& owner_copy_page) {
+    uint64_t page_index = 0;
+    if (gpu_va == 0 || !XMemGpuVaPageDirectory::PageIndexOf(gpu_va, page_index)) {
+        return XMemGpuVaPrep::NotGpuVa;
+    }
+    XMemGpuVaPage page;
+    if (directory.Lookup(gpu_va, page) == XMemGpuVaLookup::Mapped) {
+        return XMemGpuVaPrep::AlreadyMapped;
+    }
+    // Nothing holds the page, or the caller passed no resolver: that is the
+    // miss the fault buffer exists for, and the directory is left as it was.
+    if (!owner_copy_page) {
+        return XMemGpuVaPrep::Unowned;
+    }
+    const XMemCopyPage copy_page = owner_copy_page(gpu_va);
+    if (copy_page == kXMemInvalidCopyPage) {
+        return XMemGpuVaPrep::Unowned;
+    }
+    // The one page the candidate names, at its own address: a speculative
+    // candidate that was a guess costs one directory entry, and the page's
+    // bytes are the owner's own frame, so the access reads what the owner holds.
+    const uint64_t page_base = page_index << kXMemGpuVaPageShift;
+    if (!directory.Map(page_base, kXMemGpuVaPageBytes, copy_page).ok()) {
+        return XMemGpuVaPrep::Unowned;
+    }
+    return XMemGpuVaPrep::Mapped;
+}
+
+XMemGpuVaBackfillReport BackfillGpuVaFaultPages(
+    XMemGpuVaPageDirectory& directory, XMemGpuVaFaultBuffer& faults,
+    const XMemGpuVaCopyPageResolver& owner_copy_page) {
+    XMemGpuVaBackfillReport report;
+    std::vector<uint64_t> pages;
+    faults.Drain(pages);
+    report.pages = pages.size();
+    for (const uint64_t page_base : pages) {
+        switch (SpeculativelyPrepareGpuVaPage(directory, page_base, owner_copy_page)) {
+            case XMemGpuVaPrep::AlreadyMapped:
+                report.already_mapped += 1;
+                break;
+            case XMemGpuVaPrep::Mapped:
+                report.mapped += 1;
+                break;
+            case XMemGpuVaPrep::Unowned:
+                report.unresolved += 1;
+                break;
+            case XMemGpuVaPrep::NotGpuVa:
+                // A page base the fault log rounded itself cannot be outside
+                // the space; the branch is here so the report stays honest
+                // about a page it did nothing with.
+                break;
+        }
+    }
+    return report;
+}
+
+// ---------------------------------------------------------------------------
 // The 4-class DXGI VRAM budget (stage F48)
 // ---------------------------------------------------------------------------
 

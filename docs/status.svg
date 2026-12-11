@@ -26,7 +26,7 @@
     <rect x="36" y="82" width="72" height="20" fill="#555555"/>
     <rect x="108" y="82" width="59" height="20" fill="#a371f7"/>
     <text class="badge-txt" x="72.0" y="96" text-anchor="middle">functions</text>
-    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">693/694</text>
+    <text class="badge-txt-dark" x="137.5" y="96" text-anchor="middle">694/695</text>
   </g>
   <clipPath id="bclip1"><rect x="173" y="82" width="92" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip1)">
@@ -40,7 +40,7 @@
     <rect x="271" y="82" width="46" height="20" fill="#555555"/>
     <rect x="317" y="82" width="110" height="20" fill="#3b8a1f"/>
     <text class="badge-txt" x="294.0" y="96" text-anchor="middle">tests</text>
-    <text class="badge-txt" x="372.0" y="96" text-anchor="middle">124/124 passing</text>
+    <text class="badge-txt" x="372.0" y="96" text-anchor="middle">125/125 passing</text>
   </g>
   <clipPath id="bclip3"><rect x="433" y="82" width="207" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip3)">
@@ -504,7 +504,7 @@
   <line x1="40.0" y1="452" x2="430.0" y2="452" stroke="#21262d" stroke-width="1"/>
   <rect x="470.0" y="431.0" width="11" height="11" rx="2" fill="#d2a8ff"/>
   <text class="r-name" x="491.0" y="441">XMem, Physical Pages &amp; Coherence</text>
-  <text class="r-count" x="812.0" y="441" text-anchor="end">7 of 7</text>
+  <text class="r-count" x="812.0" y="441" text-anchor="end">8 of 8</text>
   <text class="r-pct" x="860.0" y="441" text-anchor="end">100%</text>
   <line x1="470.0" y1="452" x2="860.0" y2="452" stroke="#21262d" stroke-width="1"/>
   <rect x="40.0" y="461.0" width="11" height="11" rx="2" fill="#d2a8ff"/>

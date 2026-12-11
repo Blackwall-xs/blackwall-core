@@ -522,6 +522,12 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         # grew, and a probe on it fails a file that has not lost either capability.
         CapabilityCheck("chunked shadow staging & budget eviction (#147)", "src/shims/d3d12_xs_shim.cpp", r"(?=[\s\S]*\bPlanChunkedShadowStaging\b)(?=[\s\S]*\bDecideShadowResidency\b)"),
         CapabilityCheck("OpenExistingHeapFromAddress wiring (#147)", "src/shims/d3d12_xs_shim.cpp", r"\bOpenExistingHeapFromAddress\s*\("),
+        # F76: the fault-logging UAV beside the directory, and the pre-dispatch
+        # speculative page preparation the dispatch and draw paths run. Both
+        # halves have to be wired, like the F30 staging pair above: the buffer
+        # alone without the scan records nothing, and the scan alone without the
+        # readback never maps what it learned back.
+        CapabilityCheck("GPU fault-logging UAV & speculative page prep (#222)", "src/shims/d3d12_xs_shim.cpp", r"(?=[\s\S]*\bXMemGpuVaFaultBuffer\b)(?=[\s\S]*\bSpeculativelyPrepareGpuVaPages\b)"),
     )
     xmem_impl, xmem_target, _, _ = evaluate_capabilities(xmem_checks)
 
@@ -707,8 +713,10 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
                 f"{xmem_cnt} exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; the XMemRuntime and the "
                 "shared physical-page registry are wired into xgameruntime and d3d12_xs, non-UAV DEFAULT buffers are "
                 "shadowed on Map, real host heaps back CreateHeap/CreatePlacedResource placements with heapOffset "
-                "aliasing, the shadow pool is chunk-staged under the DXGI budget (#147), and the pooled VRAM slabs "
-                "and the 40-bit GPU address to copy page directory answer small transient buffers and raw accesses (#168)"
+                "aliasing, the shadow pool is chunk-staged under the DXGI budget (#147), the pooled VRAM slabs "
+                "and the 40-bit GPU address to copy page directory answer small transient buffers and raw accesses (#168), "
+                "and the GPU fault-logging UAV (u253) with per-frame directory backfill and pre-dispatch speculative "
+                "page preparation resolve raw 64-bit pointer accesses (#222)"
             ),
         ),
         Subsystem(
