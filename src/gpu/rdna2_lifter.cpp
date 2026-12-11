@@ -1044,12 +1044,69 @@ Status LiftRdna2ToDxil(
     // 6.6, has no pipeline signature of its own, and carries one export whose
     // kind it declares instead.
     const bool is_library = program.stage == HwStage::Library;
-    // Stage F26: a DXR shader library's export carries the signature of the
-    // program's own code.  The entry stays parameterless (void()) because
-    // dxil.dll refuses aggregate parameters in a library export's function
-    // type; instead dx.typeAnnotations describes what the export is handed -
-    // pointers to the ray payload and intersection attribute aggregates.
-    const dxil::Ty entry_ty = mod.FuncTy(void_t, {});
+    // Stage F26/F59: a DXR shader library's export carries the parameters the
+    // validator requires of its kind.  dxil.dll derives an export's signature
+    // from the function type `dx.entryPoints` names: a miss, any-hit or
+    // closest-hit export is handed a pointer to the ray payload aggregate, and
+    // the two hit kinds a pointer to the intersection attributes beside it, so
+    // an entry that carries none is refused by name ("missing required payload
+    // parameter").  dxc writes the same shape: `%struct.Payload*` parameters
+    // on the function, with `dx.typeAnnotations` stating what the aggregates
+    // hold.  The console program's code names neither aggregate, so this lift
+    // states its own: a payload of `f32` fields sized exactly to the bytes the
+    // program declares, named `struct.Payload` and `struct.Attributes`.  A
+    // payload-carrying export with a zero-byte payload has no parameter the
+    // validator accepts, and a payload or attribute size that is not a whole
+    // number of dwords is not a size DXR states, so both are refused with the
+    // reason rather than emitted.
+    const bool export_takes_payload =
+        is_library && DxrExportTakesPayload(program.dxr_export_kind);
+    const bool export_takes_attributes =
+        is_library && DxrExportTakesAttributes(program.dxr_export_kind);
+    if (export_takes_payload && program.dxr_payload_bytes == 0u) {
+        return Status::Error(
+            StatusCode::UnsupportedFormat,
+            "a DXR export of this kind is handed a ray payload, and a zero-byte "
+            "payload has no parameter dxil.dll accepts");
+    }
+    if (export_takes_attributes && program.dxr_attribute_bytes == 0u) {
+        return Status::Error(
+            StatusCode::UnsupportedFormat,
+            "a DXR export of this kind is handed intersection attributes, and a "
+            "zero-byte attribute aggregate has no parameter dxil.dll accepts");
+    }
+    if (is_library && program.dxr_payload_bytes % 4u != 0u) {
+        return Status::Error(
+            StatusCode::UnsupportedFormat,
+            "a DXR ray payload is a whole number of dwords, and the program "
+            "declares one that is not");
+    }
+    if (is_library && program.dxr_attribute_bytes % 4u != 0u) {
+        return Status::Error(
+            StatusCode::UnsupportedFormat,
+            "a DXR intersection attribute aggregate is a whole number of dwords, "
+            "and the program declares one that is not");
+    }
+    // The aggregates the export is handed, sized to the declared bytes: whole
+    // dwords as `f32` fields (the validator reads no type out of them, only the
+    // layout `dx.typeAnnotations` states), which keeps the struct's size the
+    // one the program declares.
+    auto sized_struct = [&](const char* name, uint32_t bytes) -> dxil::Ty {
+        std::vector<dxil::Ty> fields;
+        fields.reserve(bytes / 4u);
+        for (uint32_t d = 0; d < bytes / 4u; ++d) fields.push_back(mod.Float());
+        return mod.NamedStruct(name, std::move(fields));
+    };
+    const dxil::Ty payload_ty = export_takes_payload
+                                    ? sized_struct("struct.Payload", program.dxr_payload_bytes)
+                                    : dxil::Ty{};
+    const dxil::Ty attr_ty = export_takes_attributes
+                                 ? sized_struct("struct.Attributes", program.dxr_attribute_bytes)
+                                 : dxil::Ty{};
+    std::vector<dxil::Ty> entry_params;
+    if (export_takes_payload) entry_params.push_back(mod.Ptr(payload_ty));
+    if (export_takes_attributes) entry_params.push_back(mod.Ptr(attr_ty));
+    const dxil::Ty entry_ty = mod.FuncTy(void_t, entry_params);
     (void)mod.Ptr(entry_ty);
     const dxil::V main_fn = mod.Function(
         is_library && !program.dxr_export_name.empty() ? program.dxr_export_name
@@ -1423,6 +1480,23 @@ Status LiftRdna2ToDxil(
         }
         return create_handle_from_binding_fn;
     };
+    // Stage F59: a library export reaches its resources the way dxc's shader
+    // libraries do.  Each reached resource is a global the body loads, and the
+    // handle comes from `dx.op.createHandleForLib` - the load is the use the
+    // runtime data's per-export reach record is derived from, which is why the
+    // module carries the globals instead of bare undef variables.
+    dxil::V create_handle_for_lib_fn{};
+    bool use_create_handle_for_lib = false;
+    auto ensure_create_handle_for_lib = [&]() -> dxil::V {
+        if (!use_create_handle_for_lib) {
+            use_create_handle_for_lib = true;
+            create_handle_for_lib_fn = mod.Function(
+                "dx.op.createHandleForLib.dx.types.Handle",
+                mod.FuncTy(handle_ty, {i32_t, handle_ty}),
+                dxil::Attr::ReadOnly, false);
+        }
+        return create_handle_for_lib_fn;
+    };
     auto ensure_create_handle_from_heap = [&]() -> dxil::V {
         if (!use_create_handle_from_heap) {
             use_create_handle_from_heap = true;
@@ -1794,6 +1868,11 @@ Status LiftRdna2ToDxil(
     // makes the module state the console's own kind, space, shape and size
     // instead of the lowering's four-f32 default.
     std::vector<const ResourceBinding*> binding_meta;
+    // Stage F59: the library-resource globals the lowering made, keyed by the
+    // descriptor class and the range's lower bound.  The `dx.resources` build
+    // names each record's variable with the global the body loads, which is
+    // what makes the module's reach derivable the way dxc's own libraries are.
+    std::map<std::pair<uint32_t, uint32_t>, dxil::V> dxr_resource_globals;
     // Tier 3, Track 1 Batch 1F: a mesh program's counts, its primitive slots
     // and its vertex outputs.  Each export target is one output element, named
     // by its place in the signature.
@@ -2209,6 +2288,32 @@ Status LiftRdna2ToDxil(
     auto make_handle = [&](size_t b, uint8_t kind, uint32_t slot,
                            const DescriptorUse* use,
                            const ResourceBinding* meta) -> dxil::V {
+        if (is_library) {
+            // Stage F59: a library export reaches each resource the way dxc's
+            // shader libraries do - the resource is a global the body loads,
+            // the handle comes from `dx.op.createHandleForLib`, and the
+            // `dx.op.annotateHandle` beside it states the shape.  The load is
+            // the use the runtime data's reach record derives from, so it
+            // cannot come from a bare undef variable: dxil.dll rebuilds the
+            // runtime data from the module and refuses a record the module
+            // cannot account for ("Runtime Data (RDAT)' does not match
+            // expected for module").
+            {
+            const auto key = std::make_pair(static_cast<uint32_t>(kind), slot);
+            auto found = dxr_resource_globals.find(key);
+            if (found == dxr_resource_globals.end()) {
+                const std::string name =
+                    "dx.r" + std::to_string(dxr_resource_globals.size());
+                found = dxr_resource_globals
+                            .emplace(key, mod.Global(name, handle_ty, 0u))
+                            .first;
+            }
+            const dxil::V raw = mod.EmitLoad(b, found->second);
+            const dxil::V h = mod.EmitCall(
+                b, ensure_create_handle_for_lib(), {mod.I32(160), raw});
+            return annotate(b, kind, slot, h, meta);
+            }
+        }
         if (ring != nullptr && ring->References(kind, slot * 4u)) {
             // A descriptor the waterfall loop's peeled index selected is one
             // every lane has its own of, so the access indexes the heap itself:
@@ -9862,36 +9967,48 @@ Status LiftRdna2ToDxil(
         std::vector<std::optional<dxil::Md>> records;
         for (const auto& r : res_recs) {
             if (r.cls != cls) continue;
-            // Variable: undef pointer to a named struct type.
-            dxil::Ty struct_ty;
-            switch (cls) {
-                case 0u:  // SRV
-                    if (r.dxil_kind == 16u) {
-                        struct_ty = mod.NamedStruct("struct.RaytracingAccelerationStructure", {i32_t});
-                    } else if (r.dxil_kind >= 1u && r.dxil_kind <= 9u) {
-                        struct_ty = mod.NamedStruct("struct.Texture2D", {i32_t});
-                    } else if (r.dxil_kind == 12u) {
-                        struct_ty = mod.NamedStruct("struct.StructuredBuffer", {i32_t});
-                    } else {
-                        struct_ty = mod.NamedStruct("struct.ByteAddressBuffer", {i32_t});
-                    }
-                    break;
-                case 1u:  // UAV
-                    struct_ty = mod.NamedStruct("struct.RWByteAddressBuffer", {i32_t});
-                    break;
-                case 2u:  // CBV
-                    struct_ty = mod.NamedStruct("struct.ConstantBuffer", {i32_t});
-                    break;
-                case 3u:  // Sampler
-                    struct_ty = mod.NamedStruct("struct.SamplerState", {i32_t});
-                    break;
-                default:
-                    struct_ty = mod.NamedStruct("struct.Resource", {i32_t});
-                    break;
+            // Variable: for a library, the global the export's body loads (the
+            // use the runtime data's reach record derives from); otherwise an
+            // undef pointer to a named struct type.
+            std::optional<dxil::Md> var_md;
+            if (is_library) {
+                const auto found =
+                    dxr_resource_globals.find({r.cls, r.reg});
+                if (found != dxr_resource_globals.end()) {
+                    var_md = mod.MdValue(found->second);
+                }
             }
-            const dxil::Ty ptr_ty = mod.Ptr(struct_ty);
-            const dxil::V undef_var = mod.Undef(ptr_ty);
-            const dxil::Md var_md = mod.MdValue(undef_var);
+            if (!var_md.has_value()) {
+                dxil::Ty struct_ty;
+                switch (cls) {
+                    case 0u:  // SRV
+                        if (r.dxil_kind == 16u) {
+                            struct_ty = mod.NamedStruct("struct.RaytracingAccelerationStructure", {i32_t});
+                        } else if (r.dxil_kind >= 1u && r.dxil_kind <= 9u) {
+                            struct_ty = mod.NamedStruct("struct.Texture2D", {i32_t});
+                        } else if (r.dxil_kind == 12u) {
+                            struct_ty = mod.NamedStruct("struct.StructuredBuffer", {i32_t});
+                        } else {
+                            struct_ty = mod.NamedStruct("struct.ByteAddressBuffer", {i32_t});
+                        }
+                        break;
+                    case 1u:  // UAV
+                        struct_ty = mod.NamedStruct("struct.RWByteAddressBuffer", {i32_t});
+                        break;
+                    case 2u:  // CBV
+                        struct_ty = mod.NamedStruct("struct.ConstantBuffer", {i32_t});
+                        break;
+                    case 3u:  // Sampler
+                        struct_ty = mod.NamedStruct("struct.SamplerState", {i32_t});
+                        break;
+                    default:
+                        struct_ty = mod.NamedStruct("struct.Resource", {i32_t});
+                        break;
+                }
+                const dxil::Ty ptr_ty = mod.Ptr(struct_ty);
+                const dxil::V undef_var = mod.Undef(ptr_ty);
+                var_md = mod.MdValue(undef_var);
+            }
 
             // Stage F23: the space and the range the program's own tables
             // state, and a constant buffer's size or a typed view's element
@@ -9964,15 +10081,11 @@ Status LiftRdna2ToDxil(
     // below names no resource table rather than four empty classes.
     const bool has_resources =
         srvs.has_value() || uavs.has_value() || cbvs.has_value() || samplers.has_value();
-    if (is_library && has_resources) {
-        // A library's module-level resource table is mirrored in its runtime
-        // data: every export's record names the resources it reaches, and
-        // dxil.dll refuses a part that does not match ("Container part 'Runtime
-        // Data (RDAT)' does not match expected for module").
-        // Build per-export resource records by mapping module-level resources
-        // to this export. For a single-export library, the export reaches all
-        // resources the module declares.
-    }
+    // Stage F59: a library's module-level resource table is mirrored in its
+    // runtime data - the export's record names the resources it reaches, and
+    // dxil.dll refuses a part that does not match ("Container part 'Runtime
+    // Data (RDAT)' does not match expected for module") - which the `RDAT`
+    // build below derives from the same records this table was built from.
     std::optional<dxil::Md> res_md = res_node;
     if (!is_library || has_resources) {
         mod.NamedMd("dx.resources", {res_node});
@@ -10082,6 +10195,16 @@ Status LiftRdna2ToDxil(
     // the flags against the resources the module declares.
     for (const auto& b : bindings) {
         if (b.kind == 7u) {
+            shader_flags |= (1ull << 4);
+            break;
+        }
+    }
+    // A module that names a raw or structured buffer says so here (bit 4,
+    // "enable raw and structured buffers"), which is what dxil.dll collects
+    // from the resources the module declares - a raw or structured SRV or UAV
+    // sets it whatever stage reads or writes it.
+    for (const auto& b : bindings) {
+        if (b.dxil_kind == 11u || b.dxil_kind == 12u) {
             shader_flags |= (1ull << 4);
             break;
         }
@@ -10271,6 +10394,58 @@ Status LiftRdna2ToDxil(
         mod.NamedMd("dx.viewIdState", {view_node});
     }
 
+    // ---- dx.typeAnnotations ----
+    // Stage F59: what the export's parameters hold.  dxc writes the metadata
+    // as two tables: the type table (tag 0), one entry per aggregate an export
+    // is handed - the struct type as an undef of it, then the struct's size in
+    // bytes and one member record per field (the field name, its byte offset
+    // and its component type) - and the function table (tag 1), one entry per
+    // export: the function, then one parameter record per value it is handed,
+    // the return first (tag 1), the payload next (tag 2) and the intersection
+    // attributes last (tag 0).  An export that takes neither carries no
+    // `dx.typeAnnotations` at all, which is what the parameterless exports'
+    // validation needs nothing from.
+    if (export_takes_payload || export_takes_attributes) {
+        auto members = [&](dxil::Ty ty, uint32_t bytes) -> dxil::Md {
+            std::vector<std::optional<dxil::Md>> ops;
+            ops.push_back(md_i32(bytes));
+            uint32_t at = 0;
+            uint32_t field = 0;
+            for (uint32_t d = 0; d < bytes / 4u; ++d, ++field) {
+                ops.push_back(mod.MdNode({
+                    md_i32(6), mod.MdStr("field" + std::to_string(field)),
+                    md_i32(3), md_i32(at),
+                    md_i32(7), md_i32(9),  // f32
+                }));
+                at += 4u;
+            }
+            return mod.MdNode(std::move(ops));
+        };
+        std::vector<std::optional<dxil::Md>> type_pairs;
+        type_pairs.push_back(md_i32(0));
+        if (export_takes_payload) {
+            type_pairs.push_back(mod.MdValue(mod.Undef(payload_ty)));
+            type_pairs.push_back(members(payload_ty, program.dxr_payload_bytes));
+        }
+        if (export_takes_attributes) {
+            type_pairs.push_back(mod.MdValue(mod.Undef(attr_ty)));
+            type_pairs.push_back(members(attr_ty, program.dxr_attribute_bytes));
+        }
+        const dxil::Md type_table = mod.MdNode(std::move(type_pairs));
+        const dxil::Md empty = mod.MdNode({});
+        auto param_annot = [&](uint32_t tag) -> dxil::Md {
+            return mod.MdNode({md_i32(tag), empty, empty});
+        };
+        std::vector<std::optional<dxil::Md>> annot;
+        annot.push_back(param_annot(1));  // the return
+        if (export_takes_payload) annot.push_back(param_annot(2));
+        if (export_takes_attributes) annot.push_back(param_annot(0));
+        const dxil::Md func_table = mod.MdNode({
+            md_i32(1), mod.MdValue(main_fn), mod.MdNode(std::move(annot)),
+        });
+        mod.NamedMd("dx.typeAnnotations", {type_table, func_table});
+    }
+
     // ---- dx.entryPoints ----
     // A DXR library (stage F26) is a list of exports, and the list starts with
     // the module's own entry - no function, an empty name, no signatures and the
@@ -10443,19 +10618,55 @@ Status LiftRdna2ToDxil(
         rdat_export.shader_kind = static_cast<uint32_t>(program.dxr_export_kind);
         rdat_export.payload_bytes = program.dxr_payload_bytes;
         rdat_export.attribute_bytes = program.dxr_attribute_bytes;
-        // Add per-export resource records (mirroring module-level dx.resources)
-        // For each resource class, add the record IDs from res_recs
+        // The feature words the runtime data states are the module's own
+        // feature flags - `GetFeatureInfo` of what the module declares, which
+        // is what dxil.dll rebuilds the part from and refuses a word that
+        // differs.  The `SFI0` feature table is that same conversion, so the
+        // record carries it instead of zeros.
+        rdat_export.feature_info1 = static_cast<uint32_t>(sfi0_features);
+        rdat_export.feature_info2 = static_cast<uint32_t>(sfi0_features >> 32);
+        // The export's own floor: an inline ray query is a shader model 6.5
+        // feature, which is the minimum target dxc states for an export that
+        // runs one, and dxil.dll rebuilds the record from the module's own
+        // intrinsics.
+        rdat_export.minimum_target_minor = use_ray_query ? 0x65u : 0x63u;
+        // Stage F59: the resource table and the export's reach set, the two
+        // parts dxil.dll compares `dx.resources` against - it rebuilds the
+        // runtime data from the module and refuses a byte that differs
+        // ("Runtime Data (RDAT)' does not match expected for module").  One
+        // record per resource the module declares - the class, the
+        // `ResourceKind`, the range id, the space and the register range the
+        // binding states - in the order the runtime data writer walks the
+        // resource classes (constant buffers, samplers, SRVs, UAVs), and, a
+        // library being one export here, that export reaches every one of
+        // them, which the function record states by naming the index array of
+        // the whole table.
+        std::vector<dxil::RdatResource> rdat_resources;
         if (has_resources) {
-            for (const auto& r : res_recs) {
-                switch (r.cls) {
-                    case 0u: rdat_export.srv_records.push_back(r.id); break;
-                    case 1u: rdat_export.uav_records.push_back(r.id); break;
-                    case 2u: rdat_export.cbv_records.push_back(r.id); break;
-                    case 3u: rdat_export.sampler_records.push_back(r.id); break;
+            rdat_resources.reserve(res_recs.size());
+            const uint32_t class_order[4] = {2u, 3u, 0u, 1u};
+            for (const uint32_t cls : class_order) {
+                for (const auto& r : res_recs) {
+                    if (r.cls != cls) continue;
+                    dxil::RdatResource rr;
+                    rr.cls = r.cls;
+                    rr.kind = r.dxil_kind;
+                    rr.id = r.id;
+                    rr.space = r.meta != nullptr ? r.meta->space : 0u;
+                    const uint32_t range =
+                        r.meta != nullptr ? std::max<uint32_t>(1u, r.meta->range) : 1u;
+                    rr.lower = r.reg;
+                    rr.upper = r.reg + range - 1u;
+                    rdat_resources.push_back(std::move(rr));
                 }
             }
+            rdat_export.resources.resize(rdat_resources.size());
+            for (size_t i = 0; i < rdat_resources.size(); ++i) {
+                rdat_export.resources[i] = static_cast<uint32_t>(i);
+            }
         }
-        const std::vector<uint8_t> rdat = dxil::BuildRdatPart({rdat_export});
+        const std::vector<uint8_t> rdat =
+            dxil::BuildRdatPart(rdat_resources, {rdat_export});
         container_parts = {{"SFI0", sfi0}, {"RDAT", rdat}, {"DXIL", dxil_chunk}};
     } else {
         container_parts = {

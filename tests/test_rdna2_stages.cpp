@@ -267,16 +267,22 @@ blackwall::rdna2::NativeProgram LibraryProgram(
     prog.vgprs = 8;
     prog.sgprs = 32;
     prog.threads = {1u, 1u, 1u};
-    AppendMovAndEnd(prog);
-    // Stage F26: an export that references SRVs/UAVs/CBVs/samplers needs
-    // root-layout and used-resource records so the lift's per-export RDAT
-    // resource records mirror dx.resources.
+    // Stage F59: an export that reaches resources fetches them before the
+    // program ends, and the fetches are what the module's `dx.resources` and
+    // its runtime data name: a constant-buffer read over the root CBV (an
+    // `s_load_dwordx4` over s[0:1], descriptor register 0) and a raw-buffer
+    // read over the root SRV (a `buffer_load_dword` over s[4:7], descriptor
+    // register 1).  A resource the code never fetches is not stated at all,
+    // which is what dxc writes for a library whose export ignores a binding.
     if (with_resources) {
-        prog.layout.push_back({2u, 0u, 0u, 0u, 0u, 0u, 0u});  // root CBV slot 0 (RootKind::kCbv=2)
-        prog.layout.push_back({3u, 0u, 0u, 0u, 0u, 1u, 0u});  // root SRV slot 1 (RootKind::kSrv=3)
-        prog.used.push_back({13u, 2u, 0u, 0u, 0u, 0u, 0u, 0u, 9u, 4u, 0u});  // CBV t0 (ResourceKind::kCbuffer=13)
-        prog.used.push_back({11u, 3u, 0u, 0u, 0u, 0u, 0u, 1u, 9u, 4u, 0u}); // raw SRV t1 (ResourceKind::kRawBuffer=11)
+        // s_load_dwordx4 s[8:11], s[0:1], 0
+        PushU32(prog.code, (0x3Du << 26) | (0x002u << 18) | (8u << 6) | (0u >> 1));
+        PushU32(prog.code, 0u | (0x7Fu << 25));
+        // buffer_load_dword v8, v0, s[4:7], 0 offen
+        PushU32(prog.code, (0x38u << 26) | (0x00Cu << 18) | (1u << 12));
+        PushU32(prog.code, (1u << 16) | (8u << 8) | 0u | (0x7Fu << 24));
     }
+    AppendMovAndEnd(prog);
     return prog;
 }
 
@@ -481,11 +487,9 @@ int main() {
     //
     //    The three payload-carrying kinds are stated and checked the same way,
     //    and what dxil.dll answers for them is checked too: it recognises the
-    //    export as an any-hit (closest-hit, miss) shader and refuses it for the
-    //    payload and attribute parameters this lift does not synthesise yet.
-    //    That refusal is the proof the kind itself reached the validator; the
-    //    signature it asks for is the honest gap recorded in
-    //    `docs/TIER3_PROGRESS.md`.
+    //    export as an any-hit (closest-hit, miss) shader and accepts it whole,
+    //    the payload and attribute parameters the kind is handed now
+    //    synthesised and named by `dx.typeAnnotations` (stage F59, issue #205).
     {
         struct Case {
             blackwall::rdna2::DxrExportKind kind;
@@ -540,6 +544,7 @@ int main() {
             SX_CHECK(r.report.dxr_export_kind == c.kind);
             SX_CHECK(r.report.dxr_export_name == c.name);
             SX_CHECK(r.report.dxr_payload_bytes == c.payload);
+            SX_CHECK(r.report.dxr_attribute_bytes == c.attributes);
             const blackwall::dxil::DxilValidationResult vr = Validate(r.dxbc);
             if (vr.available && c.parameterless && !vr.passed) {
                 std::cerr << "[test_rdna2_stages] dxil.dll refused the " << c.name
@@ -550,13 +555,12 @@ int main() {
                 std::cerr << "[test_rdna2_stages] dxil.dll accepted " << c.name << " library\n";
             }
             if (vr.available && !c.parameterless) {
-                // The kind is read: a hit or miss export is refused for the
-                // payload and attribute parameters it is handed, which this
-                // stage does not synthesise.
+                // The kind is read and the signature it asks for is carried:
+                // dxil.dll accepts the export whole, payload and attribute
+                // parameters and all.
                 if (!vr.passed) {
                     std::cerr << "[test_rdna2_stages] dxil.dll refused " << c.name << ": '" << vr.error << "'\n";
                 }
-                // With proper typeAnnotations, these should now pass validation
                 SX_CHECK(vr.passed);
             }
         }
@@ -611,12 +615,16 @@ int main() {
         const blackwall::dxil::DxilValidationResult vr2 = Validate(r2.dxbc);
         if (vr2.available) SX_CHECK(vr2.passed);
 
-        // A library export that names a resource needs the per-export resource
-        // record of the runtime data, which this stage does not build yet, so
-        // the lift refuses such a program with that reason stated rather than
-        // emitting a container dxil.dll refuses.  This is the honest boundary of
-        // the stage: the ray-generation export that traverses the title's own
-        // BVH is the first program that crosses it.
+        // A library export that names a resource used to be refused at lift
+        // time with that reason stated, because the per-export resource record
+        // of the runtime data was not built yet - the honest boundary stage F26
+        // recorded.  Stage F59 (issue #205) builds it: the resource table and
+        // the reach reference the export's record names are derived from the
+        // same bindings the module's `dx.resources` states, and the case loop
+        // above carries exports whose records name resources that dxil.dll
+        // accepts.  The ray-generation export that traverses the title's own
+        // BVH is the program that crosses that boundary, and it now lifts whole
+        // and validates.
         blackwall::rdna2::NativeProgram raygen =
             LibraryProgram(blackwall::rdna2::DxrExportKind::kRayGeneration, "RayGen", 0u, 0u, false);
         raygen.code.clear();
@@ -625,8 +633,18 @@ int main() {
         PushU32(raygen.code, (4u << 21) | (0u << 8) | 0u);
         PushU32(raygen.code, (0x17Fu << 23) | (1u << 16));
         const LiftResult r3 = LiftWithReport(raygen);
-        SX_CHECK(!r3.ok);
-        SX_CHECK(r3.error.find("RDAT resource record") != std::string::npos);
+        if (!r3.ok) {
+            std::cerr << "[test_rdna2_stages] traversal library lift failed: " << r3.error << "\n";
+        }
+        SX_CHECK(r3.ok);
+        SX_CHECK(r3.report.ray_query_traversals == 1u);
+        SX_CHECK(r3.report.is_dxr_library);
+        const blackwall::dxil::DxilValidationResult vr3 = Validate(r3.dxbc);
+        if (vr3.available && !vr3.passed) {
+            std::cerr << "[test_rdna2_stages] dxil.dll refused the traversal library: '"
+                      << vr3.error << "'\n";
+        }
+        if (vr3.available) SX_CHECK(vr3.passed);
     }
 
     // 8. The container contract the checks above rest on, from the other side:
