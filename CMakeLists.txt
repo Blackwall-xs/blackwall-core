@@ -888,6 +888,14 @@ target_sources(test_dxr_gpu_sanitize PRIVATE src/shims/xbox_bvh_builder_shim.cpp
 target_include_directories(test_dxr_gpu_sanitize PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
 )
+# F67: the dedup cache and the scratch pool of the hardware DXR builder, as
+# logic on its own and driven through the shim's own build entry against a
+# live device (skipped where the device has no DXR, like D4's round trip).
+blackwall_add_test(test_dxr_rt_cache tests/test_dxr_rt_cache.cpp)
+target_sources(test_dxr_rt_cache PRIVATE src/shims/xbox_bvh_builder_shim.cpp)
+target_include_directories(test_dxr_rt_cache PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shims
+)
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
 target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
 # The command bridge: the whole-list translation of a recorded frame (pure,
