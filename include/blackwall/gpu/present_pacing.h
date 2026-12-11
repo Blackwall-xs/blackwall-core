@@ -3,16 +3,25 @@
 //
 // F21: the frame schedule behind PresentX.
 //
-// A present is paced to a slot: one interval after the slot before it. The
-// interval is what the title asked for with SetFrameIntervalX, or the display's
-// own refresh period when hardware VSync is what holds the frame. What the pacer
-// adds over a plain sleep is the bookkeeping a run is judged by - the frames
-// presented, the waits that were handed to the output, the frames that missed
-// their slot, and how long a present took past its slot - and a schedule that
-// never bursts to catch up: a frame that runs long re-bases the schedule instead
-// of letting the next few presents fire back to back.
+// A present is paced to a slot. The slots are an absolute grid: the schedule
+// anchors one origin to the high-resolution monotonic clock at the first frame
+// and holds frame k to `origin + k * interval`, where the interval is what the
+// title asked for with SetFrameIntervalX, or the display's own refresh period
+// when hardware VSync is what holds the frame. Because the slots come from the
+// origin and the interval alone, a frame that runs long never moves the grid:
+// the slots it displaces are counted as misses and the next present waits for
+// the next slot on the same grid, so a run's average rate stays the rate the
+// title asked for over minutes instead of sliding below it the way a schedule
+// that re-bases on every long frame does. What the pacer also adds over a plain
+// sleep is the bookkeeping a run is judged by - the frames presented, the waits
+// that were handed to the output, the frames that missed their slot, and how
+// long a present took past its slot - and a schedule that never bursts to catch
+// up.
 //
-// The clock, the timer wait and the vblank wait are injected, so the whole
+// The last stretch of a timer wait is busy-spun on the clock itself: a wait
+// lands within a scheduler tick of its deadline, and a spin over the final
+// `spin_margin_us` (1.5 ms by default) removes that overshoot. The clock, the
+// timer wait, the spin wait and the vblank wait are injected, so the whole
 // schedule is exercised by a test with no device, no window and no sleep. The
 // shim installs the console's present target and its high-resolution timer when
 // it makes a swap chain for a title (src/shims/d3d12_xs_shim.cpp).
@@ -39,6 +48,10 @@ struct PacingConfig {
     uint32_t refresh_hz = 0;            // the output's own rate, 0 when unknown
     uint32_t max_latency_intervals = 1; // SetFrameIntervalX's `period`
     bool hardware_vblank = false;       // a present target that answers WaitForVBlank
+    // The tail of a timer wait that is busy-spun on the clock instead of slept:
+    // a waitable timer lands within a scheduler tick of its deadline, and the
+    // spin removes that overshoot. Zero waits whole deadlines on the timer.
+    uint32_t spin_margin_us = 1500;
 };
 
 // The numbers a run reports. `missed_frames` counts slots that went by before the
@@ -84,6 +97,7 @@ public:
 
     void SetClock(ClockFn clock);
     void SetTimerWait(WaitFn wait);
+    void SetSpinWait(WaitFn wait);
     void SetVblankWait(VblankFn wait);
 
     // Blocks until this frame's slot. Answers the path the frame took.
@@ -96,6 +110,11 @@ public:
     PacingTelemetry Snapshot() const;
     void Reset();
 
+    // The tick the schedule's slots are measured from, in clock microseconds:
+    // frame k is held to `OriginUs() + k * interval`, so the distance between
+    // any two slots is a whole number of intervals no matter how many frames
+    // ran late.
+    int64_t OriginUs() const { return origin_us_; }
     // The slot the last BeginFrame held, in clock microseconds.
     int64_t LastSlotUs() const { return slot_us_; }
 
@@ -106,12 +125,19 @@ private:
     PacingConfig config_{};
     ClockFn clock_;
     WaitFn timer_wait_;
+    WaitFn spin_wait_;
     VblankFn vblank_wait_;
     // A target that refused WaitForVBlank once is not asked again: a lost output
     // does not turn every later frame into a failed call.
     bool vblank_available_ = false;
     // False until the first slot is taken, so the first frame is not a miss.
     bool started_ = false;
+    // The absolute grid: every slot is `origin_us_ + k * interval` for the
+    // frame index k, and a late frame advances k past the slots it missed
+    // without ever moving the origin. `frame_index_` is the index of the next
+    // slot a frame will be held to.
+    int64_t origin_us_ = 0;
+    uint64_t frame_index_ = 0;
     int64_t slot_us_ = 0;
     int64_t next_slot_us_ = 0;
     PacingTelemetry telemetry_{};

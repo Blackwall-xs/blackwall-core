@@ -137,6 +137,7 @@ add_library(blackwall_core STATIC
     src/gpu/pso_seh_guard.cpp
     src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
+    src/gpu/frame_gen_hooks.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
     src/io/bcpack_rans.cpp
@@ -869,6 +870,12 @@ set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "BLACKWALL_R
 blackwall_add_test(test_present_pacing tests/test_present_pacing.cpp)
 blackwall_enable_warnings(test_present_pacing)
 blackwall_enable_warnings_for_source(src/gpu/present_pacing.cpp)
+# F79: the host-side render-pass hooks a frame's post-render work runs through,
+# with no device: the planes a frame binds, the planes each pass may touch, and
+# the HUD plane that reaches only the composite.
+blackwall_add_test(test_frame_gen_hooks tests/test_frame_gen_hooks.cpp)
+blackwall_enable_warnings(test_frame_gen_hooks)
+blackwall_enable_warnings_for_source(src/gpu/frame_gen_hooks.cpp)
 # F21: the same schedule driven through PresentX and WaitFrameEventX on a real
 # swap chain, and the telemetry the ABI hands out about it.
 if(WIN32)
