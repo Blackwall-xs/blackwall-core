@@ -3,6 +3,8 @@
 
 #include "blackwall/gpu/vulkan_bridge.h"
 
+#include <cstring>
+
 namespace blackwall::gpu::bridge {
 namespace {
 
@@ -27,6 +29,21 @@ void AddBytes(std::vector<std::uint8_t>* out, const std::uint32_t* words, std::s
         out->push_back(static_cast<std::uint8_t>((word >> 16) & 0xFFu));
         out->push_back(static_cast<std::uint8_t>((word >> 24) & 0xFFu));
     }
+}
+
+void PushU32(std::vector<std::uint8_t>* out, std::uint32_t value) {
+    out->push_back(static_cast<std::uint8_t>(value & 0xFFu));
+    out->push_back(static_cast<std::uint8_t>((value >> 8) & 0xFFu));
+    out->push_back(static_cast<std::uint8_t>((value >> 16) & 0xFFu));
+    out->push_back(static_cast<std::uint8_t>((value >> 24) & 0xFFu));
+}
+
+// The bit pattern of one float, so the reference geometry is written as the
+// bytes a buffer carries rather than as a text form of the number.
+std::uint32_t FloatBits(float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
 }
 
 // The pipeline a frame's call runs under, or null when the capture names one it
@@ -164,11 +181,91 @@ bool RequiresIndirectBuffer(const capture::FrameCall& call) {
     return call.kind == capture::CallKind::kExecuteIndirect;
 }
 
+// --- Stage F66: the mesh emulation -------------------------------------------
+
+MeshEmulation PlanMeshEmulation(const capture::Frame& frame, const capture::FrameCall& call) {
+    MeshEmulation plan;
+    plan.sequence = call.sequence;
+    plan.pipeline = call.pipeline;
+    plan.groups[0] = call.groups[0];
+    plan.groups[1] = call.groups[1];
+    plan.groups[2] = call.groups[2];
+    // The meshlets the dispatch runs, one per work group in the baseline
+    // contract. The product is taken in 64 bits so a wide grid cannot wrap it.
+    const std::uint64_t meshlets = static_cast<std::uint64_t>(call.groups[0]) *
+                                   static_cast<std::uint64_t>(call.groups[1]) *
+                                   static_cast<std::uint64_t>(call.groups[2]);
+    const std::uint64_t vertex_bytes =
+        meshlets * kMeshEmulationVerticesPerMeshlet * kMeshEmulationVertexStride;
+    const std::uint64_t index_bytes =
+        meshlets * kMeshEmulationIndicesPerMeshlet * sizeof(std::uint32_t);
+    const std::uint64_t geometry_bytes = vertex_bytes + index_bytes;
+    if (meshlets == 0 || geometry_bytes > kMeshEmulationMaxGeometryBytes) {
+        // The caller reads a zero geometry resource as "not planned": the
+        // dispatch asks for either nothing or more transient geometry than the
+        // ceiling allows.
+        return plan;
+    }
+    plan.meshlet_count = static_cast<std::uint32_t>(meshlets);
+    plan.geometry_bytes = geometry_bytes;
+    // The first transient pair sits past every id the capture carries. The
+    // translation moves each further dispatch's pair two ids along.
+    std::uint32_t highest = 0;
+    for (const capture::ResourceSnapshot& resource : frame.resources) {
+        if (resource.id > highest) {
+            highest = resource.id;
+        }
+    }
+    plan.geometry_resource = highest + 1u;
+    plan.arguments_resource = highest + 2u;
+    return plan;
+}
+
+MeshEmulationDraw MeshEmulationDrawFor(const MeshEmulation& plan) {
+    MeshEmulationDraw draw;
+    draw.index_count = plan.meshlet_count * kMeshEmulationIndicesPerMeshlet;
+    return draw;
+}
+
+void WriteMeshEmulationDraw(const MeshEmulation& plan, std::vector<std::uint8_t>* out) {
+    out->clear();
+    const MeshEmulationDraw draw = MeshEmulationDrawFor(plan);
+    PushU32(out, draw.index_count);
+    PushU32(out, draw.instance_count);
+    PushU32(out, draw.start_index_location);
+    PushU32(out, static_cast<std::uint32_t>(draw.base_vertex_location));
+    PushU32(out, draw.start_instance_location);
+}
+
+void WriteMeshEmulationReferenceStreams(const MeshEmulation& plan,
+                                        std::vector<std::uint8_t>* vertices,
+                                        std::vector<std::uint8_t>* indices) {
+    vertices->clear();
+    indices->clear();
+    vertices->reserve(static_cast<std::size_t>(plan.meshlet_count) *
+                      kMeshEmulationVerticesPerMeshlet * kMeshEmulationVertexStride);
+    indices->reserve(static_cast<std::size_t>(plan.meshlet_count) *
+                     kMeshEmulationIndicesPerMeshlet * sizeof(std::uint32_t));
+    for (std::uint32_t meshlet = 0; meshlet < plan.meshlet_count; ++meshlet) {
+        for (std::uint32_t corner = 0; corner < kMeshEmulationVerticesPerMeshlet; ++corner) {
+            const std::uint32_t vertex = meshlet * kMeshEmulationVerticesPerMeshlet + corner;
+            const float position[4] = {0.25f * static_cast<float>(vertex), 1.0f, 0.0f, 1.0f};
+            for (const float component : position) {
+                PushU32(vertices, FloatBits(component));
+            }
+        }
+        for (std::uint32_t corner = 0; corner < kMeshEmulationIndicesPerMeshlet; ++corner) {
+            PushU32(indices, meshlet * kMeshEmulationVerticesPerMeshlet + corner);
+        }
+    }
+}
+
 // --- The whole frame ---------------------------------------------------------
 
 Translation TranslateFrame(const capture::Frame& frame, const Features& features) {
     Translation translation;
-    for (const capture::FrameCall& call : frame.calls) {
+    for (std::size_t call_index = 0; call_index < frame.calls.size(); ++call_index) {
+        const capture::FrameCall& call = frame.calls[call_index];
         // Every command carries the call it came from, so a timing entry and a
         // marker window are traced back to one line of the capture.
         const auto make_command = [&call]() {
@@ -314,7 +411,9 @@ Translation TranslateFrame(const capture::Frame& frame, const Features& features
                     case capture::IndirectKind::kDispatchMesh:
                         translation.unsupported.push_back(
                             SequenceOf(call) +
-                            " is an indirect mesh dispatch, which this bridge does not emit yet");
+                            " is an indirect mesh dispatch, which the emulation does not lower;"
+                            " a direct DispatchMesh takes the compute path and the indirect one"
+                            " still needs the native mesh path");
                         continue;
                 }
                 translation.commands.push_back(std::move(command));
@@ -322,18 +421,101 @@ Translation TranslateFrame(const capture::Frame& frame, const Features& features
             }
 
             case capture::CallKind::kDispatchMesh: {
-                if (!features.mesh_shader) {
+                if (!features.mesh_shader && !features.mesh_shader_emulation) {
                     translation.unsupported.push_back(
                         SequenceOf(call) + " needs VK_EXT_mesh_shader, which the device lacks");
                     break;
                 }
-                Command command = make_command();
-                command.op = Op::kDrawMeshTasks;
-                command.stage_mask = kStageMesh;
-                command.groups[0] = call.groups[0];
-                command.groups[1] = call.groups[1];
-                command.groups[2] = call.groups[2];
-                translation.commands.push_back(std::move(command));
+                if (!features.mesh_shader_emulation) {
+                    Command command = make_command();
+                    command.op = Op::kDrawMeshTasks;
+                    command.stage_mask = kStageMesh;
+                    command.groups[0] = call.groups[0];
+                    command.groups[1] = call.groups[1];
+                    command.groups[2] = call.groups[2];
+                    translation.commands.push_back(std::move(command));
+                    break;
+                }
+                // Stage F66: the emulation. A group count of zero runs
+                // nothing, exactly as the console's own dispatch would.
+                if (call.groups[0] == 0u || call.groups[1] == 0u || call.groups[2] == 0u) {
+                    break;
+                }
+                // The dispatch runs under the last pipeline state the frame
+                // set before it; one with none behind it is refused instead of
+                // bound to nothing.
+                std::uint32_t pipeline = 0;
+                bool pipeline_found = false;
+                for (std::size_t before = call_index; before-- > 0;) {
+                    if (frame.calls[before].kind == capture::CallKind::kSetPipelineState) {
+                        pipeline = frame.calls[before].pipeline;
+                        pipeline_found = true;
+                        break;
+                    }
+                }
+                if (!pipeline_found) {
+                    translation.unsupported.push_back(
+                        SequenceOf(call) + " runs before the frame set a pipeline state");
+                    break;
+                }
+                MeshEmulation plan = PlanMeshEmulation(frame, call);
+                plan.pipeline = pipeline;
+                if (plan.geometry_resource == 0u) {
+                    translation.unsupported.push_back(
+                        SequenceOf(call) + " asks for more transient geometry than the mesh"
+                                       " emulation plans for its buffers");
+                    break;
+                }
+                // Each emulated dispatch of the frame takes its own pair of
+                // transient buffers, two ids along from the one before.
+                plan.geometry_resource +=
+                    2u * static_cast<std::uint32_t>(translation.mesh_emulations.size());
+                plan.arguments_resource = plan.geometry_resource + 1u;
+                translation.mesh_emulations.push_back(plan);
+
+                // The emulation's compute pipeline stands in for the console
+                // pipeline's mesh and amplification programs; the backend
+                // binds the compute state it made for that pipeline.
+                Command bind = make_command();
+                bind.op = Op::kBindPipeline;
+                bind.pipeline = plan.pipeline;
+                translation.commands.push_back(std::move(bind));
+
+                Command dispatch = make_command();
+                dispatch.op = Op::kDispatch;
+                dispatch.groups[0] = call.groups[0];
+                dispatch.groups[1] = call.groups[1];
+                dispatch.groups[2] = call.groups[2];
+                translation.commands.push_back(std::move(dispatch));
+
+                // The compute's writes reach the draw as vertex attributes, as
+                // indices and as the indirect arguments, so the barriers the
+                // emulation records name both sides of each buffer.
+                Command geometry_barrier = make_command();
+                geometry_barrier.op = Op::kPipelineBarrier;
+                geometry_barrier.resource = plan.geometry_resource;
+                geometry_barrier.src_stage = vk::kPipelineStageComputeShaderBit;
+                geometry_barrier.src_access = vk::kAccessShaderWriteBit;
+                geometry_barrier.dst_stage = vk::kPipelineStageVertexInputBit;
+                geometry_barrier.dst_access =
+                    vk::kAccessVertexAttributeReadBit | vk::kAccessIndexReadBit;
+                translation.commands.push_back(std::move(geometry_barrier));
+
+                Command arguments_barrier = make_command();
+                arguments_barrier.op = Op::kPipelineBarrier;
+                arguments_barrier.resource = plan.arguments_resource;
+                arguments_barrier.src_stage = vk::kPipelineStageComputeShaderBit;
+                arguments_barrier.src_access = vk::kAccessShaderWriteBit;
+                arguments_barrier.dst_stage = vk::kPipelineStageDrawIndirectBit;
+                arguments_barrier.dst_access = vk::kAccessIndirectCommandReadBit;
+                translation.commands.push_back(std::move(arguments_barrier));
+
+                Command draw = make_command();
+                draw.op = Op::kDrawIndexedIndirect;
+                draw.resource = plan.arguments_resource;
+                draw.draw_count = 1u;
+                draw.stride = kMeshEmulationArgumentStride;
+                translation.commands.push_back(std::move(draw));
                 break;
             }
 
