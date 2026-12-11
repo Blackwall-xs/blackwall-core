@@ -5919,29 +5919,19 @@ static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, ref_count) ==
               blackwall::gpu::d3d12x::kCmdListInlineEnd);
 
 #if defined(_WIN32)
-static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute);
-#endif
-    }
+static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute) {
     const uint64_t device_handle =
         compute ? obj->bindless_compute_device : obj->bindless_graphics_device;
     const uint64_t rs_handle = compute ? obj->bindless_compute_rs : obj->bindless_graphics_rs;
-    if (device_handle == 0u || rs_handle == 0u) {
-        return 0;
-    }
+    if (device_handle == 0u || rs_handle == 0u) return 0;
     std::lock_guard<std::mutex> lock(g_mutex);
     auto dev_it = g_devices.find(device_handle);
-    if (dev_it == g_devices.end()) {
-        return 0;
-    }
+    if (dev_it == g_devices.end()) return 0;
     auto& dev = *dev_it->second;
     auto rs_it = dev.root_signatures.find(rs_handle);
-    if (rs_it == dev.root_signatures.end()) {
-        return 0;
-    }
+    if (rs_it == dev.root_signatures.end()) return 0;
     if (!dev.backend || !obj->pc_device ||
-        static_cast<ID3D12Device*>(dev.backend->NativeDevice()) != obj->pc_device) {
-        return 0;
-    }
+        static_cast<ID3D12Device*>(dev.backend->NativeDevice()) != obj->pc_device) return 0;
     return ApplyRootBindings(dev, *rs_it->second, obj->pc_list, compute);
 }
 #endif
