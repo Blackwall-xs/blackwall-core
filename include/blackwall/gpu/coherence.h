@@ -17,6 +17,8 @@
 //    the end would have the hardware read past it;
 //  * the console's raw descriptors (32 or 64 bytes) decoded into the host's.
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -40,6 +42,50 @@ struct DirtyRange {
     uint64_t offset = 0;
     uint64_t size = 0;
 };
+
+// ---------------------------------------------------------------------------
+// The hierarchical two-level write watch (stage F80): the shapes
+// ---------------------------------------------------------------------------
+//
+// Two costs a bring-up run keeps paying on the path a shadow's dirty bytes
+// take, and the two-level watch that answers both:
+//
+//  * one lock over every watched page and one journal over every dirty range.
+//    The kernel's read-only watch holds one mutex over the whole process's
+//    watched pages, and the shadow buffers kept one journal per shadow with no
+//    lock of their own. A title with several threads writing memory contends
+//    on the one lock whatever pages each thread touches, because the lock does
+//    not know the writes are miles apart.
+//  * a refresh pass that walks a region page by page to learn what changed.
+//    A shadow of 256 MiB holds 4096 console pages, and a pass that scans them
+//    all pays for the scan even when the title wrote one page of one corner.
+//
+// The first level is the striping: the address space is cut into 64 MiB
+// stripes and each stripe keeps its own lock and its own journal, so two
+// threads writing two stripes apart never meet. The second level is the
+// super-chunk: every 2 MiB of a region (32 x 64 KiB console pages) carries a
+// monotonic write counter the watch never resets, and a refresh pass reads
+// one counter per super-chunk - an atomic load, O(1) whatever the region's
+// size - and skips the super-chunks whose counter has not moved since the
+// pass last looked.
+
+// The 64 address stripes, and the bytes one stripe covers. A stripe is
+// `((offset / kWatchShardBytes) % kWatchShardCount)`, so two addresses 4 GiB
+// apart share a stripe and two addresses 64 MiB apart never do.
+inline constexpr uint32_t kWatchShardCount = 64;
+inline constexpr uint64_t kWatchShardBytes = 64ull * 1024ull * 1024ull;
+
+// The console page the watch journals in, and the super-chunk that groups
+// them: 2 MiB is 32 x 64 KiB.
+inline constexpr uint64_t kWatchConsolePageBytes = 64ull * 1024ull;
+inline constexpr uint64_t kWatchSuperChunkBytes = 2ull * 1024ull * 1024ull;
+inline constexpr uint32_t kWatchSuperChunkPages = 32;
+
+// The stripe of `offset`, and the super-chunk of `offset` within its region.
+uint32_t WriteWatchShardOf(uint64_t offset) noexcept;
+uint32_t WriteWatchSuperChunkOf(uint64_t offset) noexcept;
+
+class ShardedWriteWatchJournal;
 
 // A region of memory whose writes the host watches.
 //
@@ -130,14 +176,22 @@ private:
         uint32_t handle = 0;
         uint64_t size = 0;
         uint64_t guest_va = 0;
-        std::vector<DirtyRange> dirty;
+        // The ranges the memory layer's read-only watch reported, striped
+        // over the 64 address shards and counted per 2 MiB super-chunk by the
+        // F80 journal.
+        std::unique_ptr<ShardedWriteWatchJournal> journal;
         // The host's copy of the guest's memory.
         std::unique_ptr<WriteWatch> watch;
     };
 
+    // The caller holds the entry's shard mutex.
     Entry* Find(uint64_t guest_va);
-    std::vector<std::unique_ptr<Entry>> entries_;
-    uint32_t next_handle_ = 1;
+    // The shadow buffers are striped over the same 64 address shards the
+    // write watch journals in: one lock per 64 MiB stripe, and a shadow's
+    // whole record lives under the lock its own address names.
+    std::vector<std::unique_ptr<Entry>> entries_[kWatchShardCount];
+    mutable std::mutex mutex_[kWatchShardCount];
+    std::atomic<uint32_t> next_handle_{1};
 };
 
 // A range of a resource, in bytes from its start, that a submission or a
@@ -1563,6 +1617,381 @@ public:
 
 private:
     std::vector<uint8_t> bytes_;
+};
+
+// ---------------------------------------------------------------------------
+// The hierarchical two-level write watch (stage F80): the journal
+// ---------------------------------------------------------------------------
+//
+// The dirty-page journal of one watched region, striped over the 64 address
+// shards and counted per 2 MiB super-chunk.
+//
+// The journal holds byte-exact ranges - the caller's own bounds, not whole
+// pages - so a take answers exactly what was marked, joined where two marks
+// touch. The counters are the second level: `Mark` bumps the counter of every
+// super-chunk its bytes cover, by the 64 KiB pages the mark touched, and
+// nothing ever resets one. A refresh pass that asks `PlanColdSkip` pays one
+// atomic load per super-chunk and nothing else.
+class ShardedWriteWatchJournal {
+public:
+    explicit ShardedWriteWatchJournal(uint64_t region_bytes);
+    ShardedWriteWatchJournal(const ShardedWriteWatchJournal&) = delete;
+    ShardedWriteWatchJournal& operator=(const ShardedWriteWatchJournal&) = delete;
+
+    // Records the write of `[offset, offset + bytes)`. A mark that names no
+    // byte of the region, or one that starts past its end, is refused; one
+    // that runs past the end is clipped to it.
+    Status Mark(uint64_t offset, uint64_t bytes);
+
+    // The ranges marked since the last take, in order of offset and joined
+    // where they touch, and the counters snapshotted: the next `PlanColdSkip`
+    // skips the super-chunks nothing was written to since this call.
+    Status Take(std::vector<DirtyRange>& out);
+
+    // The same answer without the drain (the F71 peek, applied to the
+    // journal): the marks stay for the next take.
+    Status Peek(std::vector<DirtyRange>& out);
+
+    // Which super-chunks a refresh pass has to scan. A super-chunk whose
+    // monotonic counter equals the last take's snapshot is cold: nothing was
+    // written to any page of it, and the pass skips it in O(1). The answer
+    // names the super-chunks to scan and counts the ones it skips.
+    struct ColdSkip {
+        std::vector<uint32_t> scan;  // super-chunk indices the pass scans
+        uint32_t skipped = 0;        // super-chunks the pass skips
+        uint32_t total = 0;          // super-chunks the region has
+    };
+    ColdSkip PlanColdSkip();
+
+    // The monotonic write counter of one super-chunk: the 64 KiB pages the
+    // region's writes have touched in it since the journal was made. A
+    // counter never goes down, and a write to a page that was already dirty
+    // still bumps it.
+    uint64_t SuperChunkWrites(uint32_t super_chunk) const;
+    uint32_t super_chunk_count() const noexcept { return super_chunk_count_; }
+    uint64_t region_bytes() const noexcept { return region_bytes_; }
+
+    // The ranges one shard holds right now, without taking them. A test's
+    // answer to whether a mark landed in the shard its address names.
+    size_t ShardRangeCount(uint32_t shard) const;
+
+    struct Stats {
+        uint64_t marks = 0;              // Mark calls accepted
+        uint64_t bytes_marked = 0;       // bytes the accepted marks covered
+        uint64_t takes = 0;
+        uint64_t ranges_taken = 0;       // ranges the takes answered
+        uint64_t pages_counted = 0;      // 64 KiB pages the marks covered
+        uint64_t cold_scanned = 0;       // super-chunks the plans scan
+        uint64_t cold_skipped = 0;       // super-chunks the plans skip
+        uint32_t shards_with_ranges = 0; // distinct shards holding ranges, as of the last take or peek
+    };
+    Stats GetStats() const;
+
+private:
+    struct Shard {
+        // Mutable: a const query (`ShardRangeCount`) takes the same lock the
+        // marks take.
+        mutable std::mutex mutex;
+        // The shard's marked ranges, in order of offset and joined where they
+        // touch. A shard's ranges are not contiguous in the region - the
+        // striping is modulo the shard count - so a take joins across shards
+        // once, after every shard's own ranges are spliced out.
+        std::vector<DirtyRange> ranges;
+    };
+
+    void MarkLocked(Shard& shard, const DirtyRange& range);
+    void SpliceLocked(size_t shard_index, std::vector<DirtyRange>& out,
+                      uint32_t& shards_with_ranges);
+
+    uint64_t region_bytes_ = 0;
+    uint32_t super_chunk_count_ = 0;
+    // The shard is not movable (its mutex is neither), so the array is a
+    // fixed one, built once with the journal.
+    std::array<Shard, kWatchShardCount> shards_;
+    // The monotonic write counter of each super-chunk. One atomic per
+    // super-chunk, so `PlanColdSkip` reads them with no lock held. The array
+    // is allocated once and never resized: an atomic can neither move nor
+    // copy, so a vector of them could not grow.
+    std::unique_ptr<std::atomic<uint64_t>[]> super_chunk_writes_;
+    // What the last take saw of those counters. `Take` alone writes it, under
+    // `take_mutex_`; the plans read it under the same lock.
+    std::vector<uint64_t> last_seen_;
+    mutable std::mutex take_mutex_;
+    // The counters, each its own atomic: a mark takes the lock of its one
+    // shard and nothing else.
+    std::atomic<uint64_t> marks_{0};
+    std::atomic<uint64_t> bytes_marked_{0};
+    std::atomic<uint64_t> takes_{0};
+    std::atomic<uint64_t> ranges_taken_{0};
+    std::atomic<uint64_t> pages_counted_{0};
+    std::atomic<uint64_t> cold_scanned_{0};
+    std::atomic<uint64_t> cold_skipped_{0};
+    std::atomic<uint32_t> shards_with_ranges_{0};
+};
+
+// ---------------------------------------------------------------------------
+// The placed shadow-buffer slabs (stage F80, the `ownedslab` shape)
+// ---------------------------------------------------------------------------
+//
+// A small GPU-owned shadow buffer used to be a committed resource of its own,
+// and a committed resource is a kernel call the title's thread waits on. The
+// console keeps its shadow memory in a few large slabs; the host answers the
+// same with a placed resource inside a placed heap, and the pool below is the
+// decision layer that carves small shadow buffers out of 16 MiB heaps without
+// making one host call.
+//
+// The pool is bounded by a slack cap: the bytes the slabs keep are at most
+// `2 * live + 64 MiB`, where `live` is what the sub-allocations hold. A pool
+// whose slabs are mostly holes - fragmentation past the cap - stops opening
+// slabs and answers the request standalone, which is the committed resource
+// the title would have had anyway, and the pool's accounting does not move.
+// A `Trim` gives the whole-empty slabs back and the pool starts placing
+// again.
+
+inline constexpr uint64_t kShadowSlabBytes = 16ull * 1024ull * 1024ull;
+inline constexpr uint64_t kShadowSlabMaxBlockBytes = 1ull * 1024ull * 1024ull;
+inline constexpr uint64_t kShadowSlabPlacementAlignment = 64ull * 1024ull;
+inline constexpr uint64_t kShadowSlabSlackFloorBytes = 64ull * 1024ull * 1024ull;
+
+enum class ShadowSlabOutcome : uint32_t {
+    // Sub-allocated inside a slab heap: `slab` and `offset` name where.
+    Placed = 0,
+    // No slab had a hole, and opening one would pass the slack cap: the
+    // caller creates the buffer standalone and the pool counts it.
+    Standalone = 1,
+    // No bytes, or more than one block holds.
+    Refused = 2,
+};
+
+const char* ShadowSlabOutcomeName(ShadowSlabOutcome outcome) noexcept;
+
+// Where one shadow buffer sits. A `Standalone` answer carries no slab and no
+// offset: the caller owns the whole resource.
+struct ShadowSlabPlacement {
+    ShadowSlabOutcome outcome = ShadowSlabOutcome::Refused;
+    uint32_t slab = 0;      // the slab slot, stable for the pool's life
+    uint64_t offset = 0;    // bytes from the slab's start
+    uint64_t bytes = 0;     // the bytes reserved (the request rounded to alignment)
+};
+
+struct ShadowSlabStats {
+    uint64_t slabs = 0;              // slab heaps the pool keeps
+    uint64_t kept_bytes = 0;         // bytes the slabs hold
+    uint64_t live_bytes = 0;         // bytes the live placements hold
+    uint64_t peak_live_bytes = 0;
+    uint64_t allocations = 0;        // requests the slabs served
+    uint64_t reuses = 0;             // ones served from a hole a release made
+    uint64_t standalone = 0;         // requests the slack cap turned away
+    uint64_t refusals = 0;
+    uint64_t trimmed_slabs = 0;
+    uint64_t trimmed_bytes = 0;
+};
+
+class ShadowSlabPool {
+public:
+    explicit ShadowSlabPool(uint64_t slab_bytes = kShadowSlabBytes,
+                            uint64_t max_block_bytes = kShadowSlabMaxBlockBytes,
+                            uint64_t alignment = kShadowSlabPlacementAlignment,
+                            uint64_t slack_floor_bytes = kShadowSlabSlackFloorBytes);
+    ShadowSlabPool(const ShadowSlabPool&) = delete;
+    ShadowSlabPool& operator=(const ShadowSlabPool&) = delete;
+
+    // Places a shadow buffer of `bytes` bytes. The answer is `Placed` with the
+    // slot and offset filled, `Standalone` when the slack cap says the next
+    // slab is not worth it, or `Refused` for a request no slab can hold.
+    ShadowSlabOutcome Allocate(uint64_t bytes, ShadowSlabPlacement& out);
+
+    // Gives a placement back. False (and no accounting moved) when the
+    // placement is not the pool's, or one already given back.
+    bool Release(const ShadowSlabPlacement& placement);
+
+    // Releases every slab whose blocks are all free, and answers the bytes
+    // that gave back. The slot a released slab held is never reused.
+    uint64_t Trim();
+
+    // Drops every record. The caller releases the host heaps first.
+    void Reset();
+
+    ShadowSlabStats GetStats() const;
+    // The slab slots the pool has made, trimmed ones included.
+    size_t SlabSlots() const;
+    uint64_t slab_bytes() const noexcept { return slab_bytes_; }
+
+private:
+    struct Extent {
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+    };
+    struct Slab {
+        uint64_t bytes = 0;
+        std::vector<Extent> free;  // ascending, coalesced
+        bool trimmed = false;
+        // Whether a release ever gave this slab bytes back: a placement into
+        // such a slab is a reuse, not the slab being filled for the first
+        // time.
+        bool ever_released = false;
+        bool idle() const {
+            return free.size() == 1 && free[0].offset == 0 && free[0].bytes == bytes;
+        }
+    };
+    // One live sub-allocation, kept so a release is the pool's own and a
+    // double release is visible rather than a free list corrupted in place.
+    struct Live {
+        uint32_t slab = 0;
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+    };
+
+    const Slab* FindSlab(uint32_t slot) const;
+    bool PlaceInSlab(Slab& slab, uint64_t reserved, uint64_t& out_offset);
+    void ReturnExtent(Slab& slab, uint64_t offset, uint64_t bytes);
+
+    uint64_t slab_bytes_ = kShadowSlabBytes;
+    uint64_t max_block_bytes_ = kShadowSlabMaxBlockBytes;
+    uint64_t alignment_ = kShadowSlabPlacementAlignment;
+    uint64_t slack_floor_bytes_ = kShadowSlabSlackFloorBytes;
+    std::vector<Slab> slabs_;
+    std::vector<Live> live_placements_;
+    uint64_t live_bytes_ = 0;
+    ShadowSlabStats stats_;
+    mutable std::mutex mutex_;
+};
+
+// ---------------------------------------------------------------------------
+// The async spill-back promotion (stage F80)
+// ---------------------------------------------------------------------------
+//
+// A shadow buffer the device could not hold in VRAM lives in system memory
+// until the pressure clears, and a buffer whose bytes the title only reads -
+// a read-only one, nothing a shader writes through - can move back into VRAM
+// while the frame runs, because nothing has to be written back to it first.
+// The promoter below is the planner of that pass: it orders the spilled
+// candidates oldest first, promotes the read-only ones while a per-frame byte
+// budget lasts, and leaves the rest spilled for the next frame, so a frame's
+// promotions never cost more than the budget names.
+
+// The bytes one frame's promotion pass may spend.
+inline constexpr uint64_t kSpillBackFrameBudgetBytes = 64ull * 1024ull * 1024ull;
+
+struct SpillBackPlan {
+    // The candidates this pass promotes, oldest first.
+    std::vector<uint64_t> ids;
+    // The bytes the pass moves.
+    uint64_t bytes = 0;
+    // The candidates the budget or the writeback rule left spilled.
+    uint64_t deferred = 0;
+};
+
+// Plans and counts the promotion passes. `NoteSpilled` registers a spilled
+// shadow buffer (or updates one it already knows); `NoteResident` retires a
+// candidate that was promoted or that no longer is spilled; `Plan` answers
+// the pass for one frame.
+class SpillBackPromoter {
+public:
+    SpillBackPromoter() = default;
+    SpillBackPromoter(const SpillBackPromoter&) = delete;
+    SpillBackPromoter& operator=(const SpillBackPromoter&) = delete;
+
+    void NoteSpilled(uint64_t id, uint64_t bytes, bool read_only);
+    void NoteResident(uint64_t id);
+    void Forget(uint64_t id);
+
+    // The pass over the candidates the promoter knows, at most `budget_bytes`
+    // of them. A candidate a write may land in (not read-only) is never
+    // promoted: its bytes would have to be written back first, which is the
+    // work the pass exists to avoid. One the budget cannot hold is deferred,
+    // and so is every candidate behind it - the pass does not reorder.
+    SpillBackPlan Plan(uint64_t budget_bytes = kSpillBackFrameBudgetBytes);
+
+    struct Stats {
+        uint64_t registered = 0;       // NoteSpilled calls for new candidates
+        uint64_t resident = 0;         // candidates retired by NoteResident
+        uint64_t promoted = 0;         // candidates the plans named
+        uint64_t promoted_bytes = 0;
+        uint64_t deferred = 0;         // candidates the plans left spilled
+        uint64_t dirty_skipped = 0;    // candidates a write may land in
+        uint64_t passes = 0;
+    };
+    Stats GetStats() const;
+
+private:
+    struct Candidate {
+        uint64_t bytes = 0;
+        bool read_only = false;
+        bool spilled = true;
+        uint64_t seq = 0;  // when the candidate was spilled, oldest first
+    };
+    std::unordered_map<uint64_t, Candidate> candidates_;
+    uint64_t next_seq_ = 0;
+    // The counters are atomic: `Plan` reads the candidates under the mutex
+    // and adds to them after, so a plan never holds the lock while it works.
+    struct {
+        std::atomic<uint64_t> registered{0};
+        std::atomic<uint64_t> resident{0};
+        std::atomic<uint64_t> promoted{0};
+        std::atomic<uint64_t> promoted_bytes{0};
+        std::atomic<uint64_t> deferred{0};
+        std::atomic<uint64_t> dirty_skipped{0};
+        std::atomic<uint64_t> passes{0};
+    } stats_;
+    mutable std::mutex mutex_;
+};
+
+// ---------------------------------------------------------------------------
+// The fence-delayed off-lock release (stage F80)
+// ---------------------------------------------------------------------------
+//
+// A D3D12 resource the runner is done with cannot be released the moment the
+// title asks: the GPU may still be reading its bytes, and `Release` called
+// under the submission's own work destroys the resource in the middle of the
+// work that uses it. The queue below holds a retired resource until the fence
+// has run past the work that could touch it - the delay is the flights in
+// flight plus a fixed margin - and hands the caller the ids whose time has
+// come, so the destruction itself runs outside the submission's locks.
+
+// The fixed part of the delay, added to the frames still in flight.
+inline constexpr uint64_t kDeferredReleaseFenceDelay = 64;
+
+struct DeferredReleaseStats {
+    uint64_t retired = 0;      // resources the queue took
+    uint64_t released = 0;     // resources a poll has named
+    size_t pending_peak = 0;   // the most the queue has held at once
+};
+
+// The queue holds ids, not resources: the caller keeps its own map of what an
+// id names, retires the id when the resource is no longer needed, and destroys
+// what `Poll` answers wherever the submission lock is not.
+class DeferredReleaseQueue {
+public:
+    DeferredReleaseQueue() = default;
+    DeferredReleaseQueue(const DeferredReleaseQueue&) = delete;
+    DeferredReleaseQueue& operator=(const DeferredReleaseQueue&) = delete;
+
+    // Retires `id`. The resource may be released once the fence reaches
+    // `current_fence_value + flights + kDeferredReleaseFenceDelay`. A second
+    // retirement of an id still pending keeps the later of the two fences.
+    void Retire(uint64_t id, uint64_t current_fence_value, uint64_t flights);
+
+    // The ids whose delay the completed fence has run past, in the order they
+    // were retired, and gone from the queue. The caller destroys each one
+    // outside the submission lock; the queue holds no lock the submission
+    // path ever takes.
+    std::vector<uint64_t> Poll(uint64_t completed_fence_value);
+
+    // The resources the queue still holds.
+    size_t PendingCount() const;
+    DeferredReleaseStats GetStats() const;
+
+private:
+    struct Pending {
+        uint64_t id = 0;
+        uint64_t release_fence = 0;
+        uint64_t seq = 0;
+    };
+    std::vector<Pending> pending_;
+    uint64_t next_seq_ = 0;
+    DeferredReleaseStats stats_;
+    mutable std::mutex mutex_;
 };
 
 }  // namespace blackwall::gpu

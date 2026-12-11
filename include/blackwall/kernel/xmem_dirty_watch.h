@@ -37,6 +37,13 @@ namespace blackwall {
 // watched pages with the same token and index, and a write through either one
 // marks that index once.
 //
+// The one lock the singleton used to hold over every watched page is gone
+// (F80): the pages are striped over 64 address shards of 64 MiB each, every
+// shard keeps its own mutex and its own journal, and the exception handler
+// takes only the lock of the page it answers. A take walks the shards one at
+// a time, so a caller that asks for the dirty pages holds one 64 MiB stripe's
+// lock at a time instead of the whole process's.
+//
 // Nothing here changes the default behaviour: the watch only exists when a
 // caller watches a page, and the default mapping mode is never protected.
 class XMemDirtyPageWatch {
@@ -68,6 +75,10 @@ public:
     size_t WatchedPageCount() const;
     // The host pages watched under one token.
     size_t WatchedPageCountFor(uint64_t token) const;
+    // How many of the 64 address shards hold at least one watched page (F80).
+    // The watch stripes its pages and its lock over 64 MiB address shards, so
+    // a count past one says the watched pages do not all meet one lock.
+    uint32_t WatchedShardCount() const;
     uint64_t HandledFaultCount() const;
     uint64_t RejectedFaultCount() const;
     uint64_t PageFailureCount() const;

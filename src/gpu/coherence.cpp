@@ -191,7 +191,10 @@ ShadowBuffers::~ShadowBuffers() {
 }
 
 ShadowBuffers::Entry* ShadowBuffers::Find(uint64_t guest_va) {
-    for (auto& entry : entries_) {
+    // The caller holds the entry's shard mutex: the watch strips the address
+    // space into 64 MiB shards (F80), and an entry lives in the one its own
+    // address names.
+    for (auto& entry : entries_[WriteWatchShardOf(guest_va)]) {
         if (entry->guest_va == guest_va) {
             return entry.get();
         }
@@ -203,6 +206,8 @@ Status ShadowBuffers::Acquire(uint64_t guest_va, uint64_t size, uint32_t* out_ha
     if (guest_va == 0 || size == 0) {
         return Status::Error(StatusCode::InvalidArgument, "A shadow needs an address and a size");
     }
+    const size_t shard = WriteWatchShardOf(guest_va);
+    std::lock_guard<std::mutex> lock(mutex_[shard]);
     if (Entry* existing = Find(guest_va)) {
         if (out_handle) {
             *out_handle = existing->handle;
@@ -212,14 +217,15 @@ Status ShadowBuffers::Acquire(uint64_t guest_va, uint64_t size, uint32_t* out_ha
     auto entry = std::make_unique<Entry>();
     entry->guest_va = guest_va;
     entry->size = size;
-    entry->handle = next_handle_++;
+    entry->handle = next_handle_.fetch_add(1, std::memory_order_relaxed);
+    entry->journal = std::make_unique<ShardedWriteWatchJournal>(size);
     entry->watch = std::make_unique<WriteWatch>();
     auto st = entry->watch->Allocate(static_cast<size_t>(size));
     if (!st.ok()) {
         return st;
     }
     Entry* raw = entry.get();
-    entries_.push_back(std::move(entry));
+    entries_[shard].push_back(std::move(entry));
     if (out_handle) {
         *out_handle = raw->handle;
     }
@@ -228,6 +234,8 @@ Status ShadowBuffers::Acquire(uint64_t guest_va, uint64_t size, uint32_t* out_ha
 
 Status ShadowBuffers::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>& out) {
     out.clear();
+    const size_t shard = WriteWatchShardOf(guest_va);
+    std::lock_guard<std::mutex> lock(mutex_[shard]);
     Entry* entry = Find(guest_va);
     if (!entry) {
         return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
@@ -240,9 +248,13 @@ Status ShadowBuffers::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>
     // The shadow's own watch sees a block the host allocated; the pages the
     // memory layer reported are the ones its read-only watch saw on a view the
     // host could not watch at all. Both are the title's writes and both are
-    // uploaded, joined where they follow each other.
+    // uploaded, joined where they follow each other. The marked half comes
+    // from the F80 journal, striped and counted per super-chunk.
     std::vector<DirtyRange> marked;
-    marked.swap(entry->dirty);
+    auto journal_st = entry->journal->Take(marked);
+    if (!journal_st.ok()) {
+        return journal_st;
+    }
     watched.insert(watched.end(), marked.begin(), marked.end());
     if (watched.size() > 1) {
         std::sort(watched.begin(), watched.end(),
@@ -268,6 +280,8 @@ Status ShadowBuffers::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>
 }
 
 Status ShadowBuffers::MarkDirty(uint64_t guest_va, uint64_t offset, uint64_t size) {
+    const size_t shard = WriteWatchShardOf(guest_va);
+    std::lock_guard<std::mutex> lock(mutex_[shard]);
     Entry* entry = Find(guest_va);
     if (!entry) {
         return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
@@ -277,11 +291,12 @@ Status ShadowBuffers::MarkDirty(uint64_t guest_va, uint64_t offset, uint64_t siz
         return Status::Ok();
     }
     const uint64_t bytes = std::min<uint64_t>(size, entry->size - offset);
-    entry->dirty.push_back(DirtyRange{offset, bytes});
-    return Status::Ok();
+    return entry->journal->Mark(offset, bytes);
 }
 
 Status ShadowBuffers::ReadBack(uint64_t guest_va, uint64_t offset, uint64_t size, void* dst) {
+    const size_t shard = WriteWatchShardOf(guest_va);
+    std::lock_guard<std::mutex> lock(mutex_[shard]);
     Entry* entry = Find(guest_va);
     if (!entry) {
         return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
@@ -298,19 +313,29 @@ Status ShadowBuffers::ReadBack(uint64_t guest_va, uint64_t offset, uint64_t size
 }
 
 void ShadowBuffers::Forget(uint64_t guest_va) {
-    entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-                                   [&](const std::unique_ptr<Entry>& entry) {
-                                       return entry->guest_va == guest_va;
-                                   }),
-                    entries_.end());
+    auto& entries = entries_[WriteWatchShardOf(guest_va)];
+    std::lock_guard<std::mutex> lock(mutex_[WriteWatchShardOf(guest_va)]);
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [&](const std::unique_ptr<Entry>& entry) {
+                                     return entry->guest_va == guest_va;
+                                 }),
+                  entries.end());
 }
 
 void ShadowBuffers::Clear() {
-    entries_.clear();
+    for (size_t shard = 0; shard < kWatchShardCount; ++shard) {
+        std::lock_guard<std::mutex> lock(mutex_[shard]);
+        entries_[shard].clear();
+    }
 }
 
 size_t ShadowBuffers::Count() const {
-    return entries_.size();
+    size_t count = 0;
+    for (size_t shard = 0; shard < kWatchShardCount; ++shard) {
+        std::lock_guard<std::mutex> lock(mutex_[shard]);
+        count += entries_[shard].size();
+    }
+    return count;
 }
 
 // ---------------------------------------------------------------------------
@@ -2585,4 +2610,588 @@ GpuUploadBackingDecision DecideGpuUploadBacking(bool probed, bool supported, boo
     }
     return GpuUploadBackingDecision::kUse;
 }
+
+// ---------------------------------------------------------------------------
+// The hierarchical two-level write watch (stage F80)
+// ---------------------------------------------------------------------------
+
+uint32_t WriteWatchShardOf(uint64_t offset) noexcept {
+    return static_cast<uint32_t>((offset / kWatchShardBytes) % kWatchShardCount);
+}
+
+uint32_t WriteWatchSuperChunkOf(uint64_t offset) noexcept {
+    return static_cast<uint32_t>(offset / kWatchSuperChunkBytes);
+}
+
+namespace {
+
+// Joins ranges that touch or overlap, in place. The ranges must arrive in
+// order of offset; the answer keeps that order and holds every byte exactly
+// once. A gap between two ranges is kept, however small: the journal answers
+// what was marked, and a caller that wants a larger copy gap coalesces at
+// its own plan the way PlanShadowUpload does.
+void JoinTouchingRanges(std::vector<DirtyRange>& ranges) {
+    if (ranges.size() < 2) {
+        return;
+    }
+    std::vector<DirtyRange> joined;
+    joined.reserve(ranges.size());
+    for (const DirtyRange& range : ranges) {
+        if (!joined.empty()) {
+            DirtyRange& last = joined.back();
+            if (range.offset <= last.offset + last.size) {
+                const uint64_t end = std::max<uint64_t>(last.offset + last.size,
+                                                        range.offset + range.size);
+                last.size = end - last.offset;
+                continue;
+            }
+        }
+        joined.push_back(range);
+    }
+    ranges.swap(joined);
+}
+
+}  // namespace
+
+ShardedWriteWatchJournal::ShardedWriteWatchJournal(uint64_t region_bytes)
+    : region_bytes_(region_bytes),
+      super_chunk_count_(region_bytes == 0
+                             ? 0
+                             : static_cast<uint32_t>((region_bytes + kWatchSuperChunkBytes - 1) /
+                                                     kWatchSuperChunkBytes)) {
+    if (super_chunk_count_ != 0) {
+        super_chunk_writes_.reset(new std::atomic<uint64_t>[super_chunk_count_]);
+        for (uint32_t super_chunk = 0; super_chunk < super_chunk_count_; ++super_chunk) {
+            super_chunk_writes_[super_chunk].store(0, std::memory_order_relaxed);
+        }
+    }
+    last_seen_.assign(super_chunk_count_, 0);
+}
+
+void ShardedWriteWatchJournal::MarkLocked(Shard& shard, const DirtyRange& range) {
+    auto& ranges = shard.ranges;
+    // The shard's ranges are kept in order of offset and joined where they
+    // touch, so the mark is merged with its neighbours as it goes in and a
+    // take never has to join twice.
+    auto it = std::lower_bound(ranges.begin(), ranges.end(), range.offset,
+                               [](const DirtyRange& a, uint64_t offset) {
+                                   return a.offset < offset;
+                               });
+    uint64_t start = range.offset;
+    uint64_t end = range.offset + range.size;
+    if (it != ranges.begin()) {
+        auto previous = std::prev(it);
+        if (previous->offset + previous->size >= start) {
+            start = previous->offset;
+            end = std::max<uint64_t>(end, previous->offset + previous->size);
+            it = ranges.erase(previous);
+        }
+    }
+    while (it != ranges.end() && it->offset <= end) {
+        end = std::max<uint64_t>(end, it->offset + it->size);
+        it = ranges.erase(it);
+    }
+    ranges.insert(it, DirtyRange{start, end - start});
+}
+
+Status ShardedWriteWatchJournal::Mark(uint64_t offset, uint64_t bytes) {
+    if (region_bytes_ == 0) {
+        return Status::Error(StatusCode::InvalidArgument, "The journal watches no bytes");
+    }
+    if (bytes == 0 || offset >= region_bytes_) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A mark needs a byte of the region it names");
+    }
+    const uint64_t end = std::min<uint64_t>(offset + bytes, region_bytes_);
+    const DirtyRange clipped{offset, end - offset};
+    Shard& shard = shards_[WriteWatchShardOf(offset)];
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        MarkLocked(shard, clipped);
+    }
+    // The second level: every super-chunk the mark covers is bumped by the
+    // 64 KiB pages the mark touched in it. The counters are monotonic and
+    // never reset, so a write that lands after a snapshot is a counter past
+    // that snapshot for good - a pass cannot miss it, whenever it asks next.
+    uint64_t pages = 0;
+    {
+        const uint64_t page = kWatchConsolePageBytes;
+        const uint64_t first_super = offset / kWatchSuperChunkBytes;
+        const uint64_t last_super = (end - 1) / kWatchSuperChunkBytes;
+        for (uint64_t super_chunk = first_super; super_chunk <= last_super; ++super_chunk) {
+            const uint64_t chunk_start = super_chunk * kWatchSuperChunkBytes;
+            const uint64_t chunk_end = chunk_start + kWatchSuperChunkBytes;
+            const uint64_t from = std::max<uint64_t>(offset, chunk_start);
+            const uint64_t to = std::min<uint64_t>(end, chunk_end);
+            const uint64_t chunk_pages = (to - from + page - 1) / page;
+            pages += chunk_pages;
+            super_chunk_writes_[super_chunk].fetch_add(chunk_pages, std::memory_order_relaxed);
+        }
+    }
+    marks_.fetch_add(1, std::memory_order_relaxed);
+    bytes_marked_.fetch_add(clipped.size, std::memory_order_relaxed);
+    pages_counted_.fetch_add(pages, std::memory_order_relaxed);
+    return Status::Ok();
+}
+
+void ShardedWriteWatchJournal::SpliceLocked(size_t shard_index, std::vector<DirtyRange>& out,
+                                            uint32_t& shards_with_ranges) {
+    Shard& shard = shards_[shard_index];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    if (shard.ranges.empty()) {
+        return;
+    }
+    ++shards_with_ranges;
+    out.insert(out.end(), shard.ranges.begin(), shard.ranges.end());
+    shard.ranges.clear();
+}
+
+Status ShardedWriteWatchJournal::Take(std::vector<DirtyRange>& out) {
+    out.clear();
+    std::vector<DirtyRange> spliced;
+    uint32_t shards_with_ranges = 0;
+    for (size_t index = 0; index < shards_.size(); ++index) {
+        SpliceLocked(index, spliced, shards_with_ranges);
+    }
+    // A shard's ranges are not contiguous in the region - the striping is
+    // modulo the shard count - so the join runs once over all of them, in
+    // order of offset.
+    std::sort(spliced.begin(), spliced.end(),
+              [](const DirtyRange& a, const DirtyRange& b) { return a.offset < b.offset; });
+    JoinTouchingRanges(spliced);
+    out.swap(spliced);
+    takes_.fetch_add(1, std::memory_order_relaxed);
+    ranges_taken_.fetch_add(out.size(), std::memory_order_relaxed);
+    shards_with_ranges_.store(shards_with_ranges, std::memory_order_relaxed);
+    // The snapshot the next PlanColdSkip is read against.
+    std::lock_guard<std::mutex> lock(take_mutex_);
+    for (uint32_t super_chunk = 0; super_chunk < super_chunk_count_; ++super_chunk) {
+        last_seen_[super_chunk] = super_chunk_writes_[super_chunk].load(std::memory_order_relaxed);
+    }
+    return Status::Ok();
+}
+
+Status ShardedWriteWatchJournal::Peek(std::vector<DirtyRange>& out) {
+    // The same answer, nothing drained: the marks stay for the take that
+    // uploads them (the F71 peek, applied to the journal).
+    out.clear();
+    std::vector<DirtyRange> spliced;
+    uint32_t shards_with_ranges = 0;
+    for (size_t index = 0; index < shards_.size(); ++index) {
+        Shard& shard = shards_[index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        if (shard.ranges.empty()) {
+            continue;
+        }
+        ++shards_with_ranges;
+        spliced.insert(spliced.end(), shard.ranges.begin(), shard.ranges.end());
+    }
+    std::sort(spliced.begin(), spliced.end(),
+              [](const DirtyRange& a, const DirtyRange& b) { return a.offset < b.offset; });
+    JoinTouchingRanges(spliced);
+    out.swap(spliced);
+    shards_with_ranges_.store(shards_with_ranges, std::memory_order_relaxed);
+    return Status::Ok();
+}
+
+ShardedWriteWatchJournal::ColdSkip ShardedWriteWatchJournal::PlanColdSkip() {
+    ColdSkip plan;
+    plan.total = super_chunk_count_;
+    plan.scan.reserve(super_chunk_count_);
+    std::lock_guard<std::mutex> lock(take_mutex_);
+    for (uint32_t super_chunk = 0; super_chunk < super_chunk_count_; ++super_chunk) {
+        const uint64_t writes = super_chunk_writes_[super_chunk].load(std::memory_order_relaxed);
+        if (writes == last_seen_[super_chunk]) {
+            // Cold since the last take: one atomic load said so, and the
+            // pass walks nothing of the 2 MiB the super-chunk holds.
+            ++plan.skipped;
+            continue;
+        }
+        plan.scan.push_back(super_chunk);
+    }
+    cold_scanned_.fetch_add(plan.scan.size(), std::memory_order_relaxed);
+    cold_skipped_.fetch_add(plan.skipped, std::memory_order_relaxed);
+    return plan;
+}
+
+uint64_t ShardedWriteWatchJournal::SuperChunkWrites(uint32_t super_chunk) const {
+    if (super_chunk >= super_chunk_count_) {
+        return 0;
+    }
+    return super_chunk_writes_[super_chunk].load(std::memory_order_relaxed);
+}
+
+size_t ShardedWriteWatchJournal::ShardRangeCount(uint32_t shard) const {
+    if (shard >= shards_.size()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(shards_[shard].mutex);
+    return shards_[shard].ranges.size();
+}
+
+ShardedWriteWatchJournal::Stats ShardedWriteWatchJournal::GetStats() const {
+    Stats stats;
+    stats.marks = marks_.load(std::memory_order_relaxed);
+    stats.bytes_marked = bytes_marked_.load(std::memory_order_relaxed);
+    stats.takes = takes_.load(std::memory_order_relaxed);
+    stats.ranges_taken = ranges_taken_.load(std::memory_order_relaxed);
+    stats.pages_counted = pages_counted_.load(std::memory_order_relaxed);
+    stats.cold_scanned = cold_scanned_.load(std::memory_order_relaxed);
+    stats.cold_skipped = cold_skipped_.load(std::memory_order_relaxed);
+    stats.shards_with_ranges = shards_with_ranges_.load(std::memory_order_relaxed);
+    return stats;
+}
+
+// ---------------------------------------------------------------------------
+// The placed shadow-buffer slabs (stage F80, the `ownedslab` shape)
+// ---------------------------------------------------------------------------
+
+const char* ShadowSlabOutcomeName(ShadowSlabOutcome outcome) noexcept {
+    switch (outcome) {
+        case ShadowSlabOutcome::Placed:
+            return "placed";
+        case ShadowSlabOutcome::Standalone:
+            return "standalone";
+        case ShadowSlabOutcome::Refused:
+            return "refused";
+    }
+    return "unknown";
+}
+
+ShadowSlabPool::ShadowSlabPool(uint64_t slab_bytes, uint64_t max_block_bytes, uint64_t alignment,
+                               uint64_t slack_floor_bytes)
+    : slab_bytes_(slab_bytes ? slab_bytes : kShadowSlabBytes),
+      max_block_bytes_(max_block_bytes),
+      alignment_(alignment),
+      slack_floor_bytes_(slack_floor_bytes) {
+    // An alignment of zero means the host's own default; the mask arithmetic
+    // below needs a power of two, and a caller that named neither gets the
+    // console's 64 KiB placement.
+    if (alignment_ == 0 || (alignment_ & (alignment_ - 1)) != 0) {
+        alignment_ = kShadowSlabPlacementAlignment;
+    }
+}
+
+const ShadowSlabPool::Slab* ShadowSlabPool::FindSlab(uint32_t slot) const {
+    if (slot >= slabs_.size()) {
+        return nullptr;
+    }
+    const Slab& slab = slabs_[slot];
+    return slab.trimmed ? nullptr : &slab;
+}
+
+bool ShadowSlabPool::PlaceInSlab(Slab& slab, uint64_t reserved, uint64_t& out_offset) {
+    for (auto it = slab.free.begin(); it != slab.free.end(); ++it) {
+        const uint64_t aligned =
+            (it->offset + alignment_ - 1) & ~(alignment_ - 1);
+        const uint64_t end = aligned + reserved;
+        if (aligned < it->offset || end > it->offset + it->bytes) {
+            continue;
+        }
+        out_offset = aligned;
+        // Split the hole around the placement: the bytes before the aligned
+        // offset stay free, and so do the bytes past its end.
+        Extent head{it->offset, aligned - it->offset};
+        Extent tail{end, it->offset + it->bytes - end};
+        it = slab.free.erase(it);
+        if (tail.bytes != 0) {
+            it = slab.free.insert(it, tail);
+            ++it;
+        }
+        if (head.bytes != 0) {
+            it = slab.free.insert(it, head);
+        }
+        return true;
+    }
+    return false;
+}
+
+void ShadowSlabPool::ReturnExtent(Slab& slab, uint64_t offset, uint64_t bytes) {
+    slab.ever_released = true;
+    auto it = slab.free.begin();
+    while (it != slab.free.end() && it->offset < offset) {
+        ++it;
+    }
+    it = slab.free.insert(it, Extent{offset, bytes});
+    // Coalesce with the neighbours the release joined.
+    auto next = std::next(it);
+    if (next != slab.free.end() && next->offset == it->offset + it->bytes) {
+        it->bytes += next->bytes;
+        next = slab.free.erase(next);
+    }
+    if (it != slab.free.begin()) {
+        auto previous = std::prev(it);
+        if (previous->offset + previous->bytes == it->offset) {
+            previous->bytes += it->bytes;
+            slab.free.erase(it);
+        }
+    }
+}
+
+ShadowSlabOutcome ShadowSlabPool::Allocate(uint64_t bytes, ShadowSlabPlacement& out) {
+    out = ShadowSlabPlacement{};
+    if (bytes == 0 || bytes > max_block_bytes_) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.refusals += 1;
+        return ShadowSlabOutcome::Refused;
+    }
+    const uint64_t reserved = (bytes + alignment_ - 1) & ~(alignment_ - 1);
+    std::lock_guard<std::mutex> lock(mutex_);
+    // First fit over the slabs the pool already keeps, in the order they were
+    // opened: a run of small shadow buffers packs into the slab it opened
+    // first instead of spreading.
+    for (size_t index = 0; index < slabs_.size(); ++index) {
+        Slab& slab = slabs_[index];
+        if (slab.trimmed) {
+            continue;
+        }
+        uint64_t offset = 0;
+        if (PlaceInSlab(slab, reserved, offset)) {
+            live_placements_.push_back(Live{static_cast<uint32_t>(index), offset, reserved});
+            live_bytes_ += reserved;
+            stats_.live_bytes = live_bytes_;
+            stats_.peak_live_bytes = std::max<uint64_t>(stats_.peak_live_bytes, live_bytes_);
+            stats_.allocations += 1;
+            if (slab.ever_released) {
+                // The hole this placement took was opened by a release.
+                stats_.reuses += 1;
+            }
+            out = ShadowSlabPlacement{ShadowSlabOutcome::Placed,
+                                      static_cast<uint32_t>(index), offset, reserved};
+            return ShadowSlabOutcome::Placed;
+        }
+    }
+    // No hole anywhere. Opening a slab is the pool's own slack: the cap is
+    // what bounds it. `kept` is what the slabs hold, `live` what the
+    // placements hold, and the cap is `2 * live + slack_floor` - the issue's
+    // `2 * live + 64 MiB` on the defaults. Past it, the fragmentation the
+    // pool is holding is worth more than the kernel call the next standalone
+    // resource costs, so the request falls back and the pool's accounting
+    // does not move.
+    const uint64_t cap = 2 * live_bytes_ + slack_floor_bytes_;
+    if (stats_.kept_bytes + slab_bytes_ <= cap) {
+        Slab slab;
+        slab.bytes = slab_bytes_;
+        slab.free.push_back(Extent{0, slab_bytes_});
+        slabs_.push_back(std::move(slab));
+        const uint32_t slot = static_cast<uint32_t>(slabs_.size() - 1);
+        stats_.slabs += 1;
+        stats_.kept_bytes += slab_bytes_;
+        uint64_t offset = 0;
+        if (PlaceInSlab(slabs_.back(), reserved, offset)) {
+            live_placements_.push_back(Live{slot, offset, reserved});
+            live_bytes_ += reserved;
+            stats_.live_bytes = live_bytes_;
+            stats_.peak_live_bytes = std::max<uint64_t>(stats_.peak_live_bytes, live_bytes_);
+            stats_.allocations += 1;
+            out = ShadowSlabPlacement{ShadowSlabOutcome::Placed, slot, offset, reserved};
+            return ShadowSlabOutcome::Placed;
+        }
+    }
+    stats_.standalone += 1;
+    // The standalone answer names no slab and no offset: the caller owns the
+    // whole resource it now has to create itself.
+    out = ShadowSlabPlacement{ShadowSlabOutcome::Standalone, 0, 0, 0};
+    return ShadowSlabOutcome::Standalone;
+}
+
+bool ShadowSlabPool::Release(const ShadowSlabPlacement& placement) {
+    if (placement.outcome != ShadowSlabOutcome::Placed) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = std::find_if(live_placements_.begin(), live_placements_.end(),
+                           [&](const Live& live) {
+                               return live.slab == placement.slab && live.offset == placement.offset &&
+                                      live.bytes == placement.bytes;
+                           });
+    if (it == live_placements_.end()) {
+        return false;
+    }
+    Slab* slab = const_cast<Slab*>(FindSlab(placement.slab));
+    if (!slab) {
+        // A trimmed slab cannot hold a live placement; the record is stale.
+        live_placements_.erase(it);
+        return false;
+    }
+    live_placements_.erase(it);
+    ReturnExtent(*slab, placement.offset, placement.bytes);
+    live_bytes_ -= placement.bytes;
+    stats_.live_bytes = live_bytes_;
+    return true;
+}
+
+uint64_t ShadowSlabPool::Trim() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t bytes = 0;
+    for (Slab& slab : slabs_) {
+        if (slab.trimmed || !slab.idle()) {
+            continue;
+        }
+        slab.trimmed = true;
+        bytes += slab.bytes;
+        stats_.slabs -= 1;
+        stats_.kept_bytes -= slab.bytes;
+        stats_.trimmed_slabs += 1;
+        stats_.trimmed_bytes += slab.bytes;
+    }
+    return bytes;
+}
+
+void ShadowSlabPool::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    slabs_.clear();
+    live_placements_.clear();
+    live_bytes_ = 0;
+    stats_.slabs = 0;
+    stats_.kept_bytes = 0;
+    stats_.live_bytes = 0;
+}
+
+ShadowSlabStats ShadowSlabPool::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+size_t ShadowSlabPool::SlabSlots() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return slabs_.size();
+}
+
+// ---------------------------------------------------------------------------
+// The async spill-back promotion (stage F80)
+// ---------------------------------------------------------------------------
+
+void SpillBackPromoter::NoteSpilled(uint64_t id, uint64_t bytes, bool read_only) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = candidates_.find(id);
+    if (it != candidates_.end()) {
+        it->second.bytes = bytes;
+        it->second.read_only = read_only;
+        it->second.spilled = true;
+        return;
+    }
+    Candidate candidate;
+    candidate.bytes = bytes;
+    candidate.read_only = read_only;
+    candidate.spilled = true;
+    candidate.seq = next_seq_++;
+    candidates_.emplace(id, candidate);
+    stats_.registered += 1;
+}
+
+void SpillBackPromoter::NoteResident(uint64_t id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (candidates_.erase(id) != 0) {
+        stats_.resident += 1;
+    }
+}
+
+void SpillBackPromoter::Forget(uint64_t id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    candidates_.erase(id);
+}
+
+SpillBackPlan SpillBackPromoter::Plan(uint64_t budget_bytes) {
+    SpillBackPlan plan;
+    std::vector<std::pair<uint64_t, const Candidate*>> spilled;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        spilled.reserve(candidates_.size());
+        for (const auto& [id, candidate] : candidates_) {
+            if (candidate.spilled) {
+                spilled.emplace_back(id, &candidate);
+            }
+        }
+        std::sort(spilled.begin(), spilled.end(),
+                  [](const auto& a, const auto& b) { return a.second->seq < b.second->seq; });
+    }
+    bool budget_open = true;
+    for (const auto& [id, candidate] : spilled) {
+        if (!candidate->read_only) {
+            // A write may land in these bytes while the promotion runs, so
+            // moving them back would need the writeback the pass exists to
+            // avoid. They stay spilled and are counted apart.
+            stats_.dirty_skipped.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (!budget_open || plan.bytes + candidate->bytes > budget_bytes) {
+            // Oldest first, and no reordering to squeeze a later one in: the
+            // first candidate the budget cannot hold defers itself and every
+            // candidate behind it, and the next frame's pass starts here.
+            budget_open = false;
+            ++plan.deferred;
+            continue;
+        }
+        plan.ids.push_back(id);
+        plan.bytes += candidate->bytes;
+    }
+    stats_.promoted.fetch_add(plan.ids.size(), std::memory_order_relaxed);
+    stats_.promoted_bytes.fetch_add(plan.bytes, std::memory_order_relaxed);
+    stats_.deferred.fetch_add(plan.deferred, std::memory_order_relaxed);
+    stats_.passes.fetch_add(1, std::memory_order_relaxed);
+    return plan;
+}
+
+SpillBackPromoter::Stats SpillBackPromoter::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stats stats;
+    stats.registered = stats_.registered.load(std::memory_order_relaxed);
+    stats.resident = stats_.resident.load(std::memory_order_relaxed);
+    stats.promoted = stats_.promoted.load(std::memory_order_relaxed);
+    stats.promoted_bytes = stats_.promoted_bytes.load(std::memory_order_relaxed);
+    stats.deferred = stats_.deferred.load(std::memory_order_relaxed);
+    stats.dirty_skipped = stats_.dirty_skipped.load(std::memory_order_relaxed);
+    stats.passes = stats_.passes.load(std::memory_order_relaxed);
+    return stats;
+}
+
+// ---------------------------------------------------------------------------
+// The fence-delayed off-lock release (stage F80)
+// ---------------------------------------------------------------------------
+
+void DeferredReleaseQueue::Retire(uint64_t id, uint64_t current_fence_value, uint64_t flights) {
+    const uint64_t release_fence =
+        current_fence_value + flights + kDeferredReleaseFenceDelay;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (Pending& pending : pending_) {
+        if (pending.id == id) {
+            // Still pending: the later of the two fences is the one that has
+            // to pass before the resource goes.
+            pending.release_fence = std::max<uint64_t>(pending.release_fence, release_fence);
+            return;
+        }
+    }
+    pending_.push_back(Pending{id, release_fence, next_seq_++});
+    stats_.retired += 1;
+    stats_.pending_peak = std::max<size_t>(stats_.pending_peak, pending_.size());
+}
+
+std::vector<uint64_t> DeferredReleaseQueue::Poll(uint64_t completed_fence_value) {
+    std::vector<uint64_t> ready;
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Pending> kept;
+    kept.reserve(pending_.size());
+    for (const Pending& pending : pending_) {
+        if (pending.release_fence <= completed_fence_value) {
+            ready.push_back(pending.id);
+        } else {
+            kept.push_back(pending);
+        }
+    }
+    pending_.swap(kept);
+    stats_.released += ready.size();
+    return ready;
+}
+
+size_t DeferredReleaseQueue::PendingCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pending_.size();
+}
+
+DeferredReleaseStats DeferredReleaseQueue::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
 }  // namespace blackwall::gpu
