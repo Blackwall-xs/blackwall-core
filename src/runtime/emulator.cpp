@@ -11,7 +11,9 @@
 
 #include "blackwall/loader/pe_mapper.h"
 #include "blackwall/runtime/boot_trace.h"
+#include "blackwall/runtime/bringup_watchdog.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/device_lost_trap.h"
 #include "blackwall/runtime/virtual_drive.h"
 
 #if defined(_WIN32)
@@ -32,6 +34,35 @@ std::string FindGameConfigInDir(const std::string& package_dir) {
     }
     return {};
 }
+
+#if defined(_WIN32)
+// F73: the device-lost trap's consumer. Runs on the thread that printed the
+// debug message, inside the exception dispatch, so the only safe output is
+// the raw WriteFile path: no CRT stdio lock, no allocation, no further debug
+// output (the callback must not call OutputDebugString back).
+void OnDeviceLostDebugMessage(const char* message, uint32_t thread_id,
+                              const blackwall::runtime::StackFrameRecord* frames,
+                              unsigned frame_count, bool truncated,
+                              void* /*user*/) {
+    namespace rt = blackwall::runtime;
+    char header[256];
+    const int header_len =
+        std::snprintf(header, sizeof(header),
+                      "[Blackwall][device-lost] thread %u: %s\n",
+                      static_cast<unsigned>(thread_id), message ? message : "");
+    if (header_len > 0) {
+        rt::WriteRawHandle(rt::RawStderrHandle(), header,
+                           static_cast<size_t>(header_len));
+    }
+    char stack_text[2048];
+    const size_t stack_bytes =
+        rt::FormatThreadStackText(thread_id, frames, frame_count, truncated,
+                                  stack_text, sizeof(stack_text));
+    if (stack_bytes > 0) {
+        rt::WriteRawHandle(rt::RawStderrHandle(), stack_text, stack_bytes);
+    }
+}
+#endif  // _WIN32
 
 // One line for the readiness counter: where the gate ended up, how long the
 // wait was, and how much input was held or lost on the way. Printed only when
@@ -215,6 +246,31 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             config_.enable_thread_placement ? "on" : "off");
     if (!config_.core_selection.empty()) {
         set_env("BLACKWALL_CORES", config_.core_selection.c_str());
+    }
+
+    // F73: the two bring-up forensics hooks are opt-in by environment and
+    // stay passive unless the run asks for them, so a run without the env
+    // vars behaves exactly as before.
+    struct BringupForensicsGuard {
+        ~BringupForensicsGuard() {
+            blackwall::runtime::StopBringupWatchdog();
+            blackwall::runtime::RemoveDeviceLostTrap();
+        }
+    } bringup_forensics_guard;
+    (void)bringup_forensics_guard;
+    if (blackwall::runtime::WatchdogWantedByEnvironment()) {
+        if (blackwall::runtime::StartBringupWatchdog()) {
+            std::cout << "[Blackwall][watchdog] armed threshold_ms="
+                      << blackwall::runtime::WatchdogThresholdMs()
+                      << " poll_ms=" << blackwall::runtime::WatchdogPollMs()
+                      << std::endl;
+        }
+    }
+    if (blackwall::runtime::DeviceLostTrapWantedByEnvironment()) {
+        if (blackwall::runtime::InstallDeviceLostTrap(&OnDeviceLostDebugMessage,
+                                                      nullptr)) {
+            std::cout << "[Blackwall][device-lost] trap installed" << std::endl;
+        }
     }
 
     if (config_.in_process) {
