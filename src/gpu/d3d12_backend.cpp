@@ -174,6 +174,21 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
         }
     }
 
+    // F70 (#216): GPU-Based Validation behind `BLACKWALL_GBV=1`, the same
+    // switch the shim answers, asked before the device exists so every
+    // device this backend creates is validated. A host without the debug
+    // layer leaves it off, and the switch stays a no-op there.
+    {
+        const char* env_gbv = std::getenv("BLACKWALL_GBV");
+        if (env_gbv && env_gbv[0] == '1') {
+            ID3D12Debug1* debug1 = nullptr;
+            if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug1))) && debug1) {
+                debug1->SetEnableGPUBasedValidation(TRUE);
+                debug1->Release();
+            }
+        }
+    }
+
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&impl_->factory));
     if (FAILED(hr)) {
         return Status::Error(StatusCode::DeviceError, "CreateDXGIFactory1 failed");

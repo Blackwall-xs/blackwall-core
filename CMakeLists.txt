@@ -1073,6 +1073,37 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
 
+# F70 (#216): the mini-AAA synthetic torture harness. The kernel the harness
+# and the validation matrix share is a header, so the two tests drive the
+# same workload. The smoke pass runs on every host with an adapter; the full
+# torture pass is behind BLACKWALL_F70_TORTURE=1.
+blackwall_add_test(test_f70_torture_harness tests/test_f70_torture_harness.cpp)
+blackwall_enable_warnings(test_f70_torture_harness)
+# F70 (#216): the Debug Layer / GBV / DRED validation matrix. The same
+# kernel of D3D12 work runs once per validation mode - plain, Debug Layer,
+# Debug Layer plus GPU-Based Validation and Debug Layer with the DRED
+# settings armed - and every run drains ID3D12InfoQueue, so a barrier
+# hazard or an out-of-bounds descriptor access is a failed run and not a
+# warning scrolled past. Links the shim to drive its own BLACKWALL_GBV
+# switch. The debug-layer modes skip on a host without Graphics Tools.
+blackwall_add_test(test_f70_validation_matrix tests/test_f70_validation_matrix.cpp)
+target_link_libraries(test_f70_validation_matrix PRIVATE d3d12_xs)
+# F70 (#216): the deterministic seeded fuzzer over the RDNA2 lifter and the
+# codecs a DirectStorage or audio request decodes. Device-free: structured
+# programs lifted and validated by dxil.dll with the re-lift required to be
+# byte-identical, operand mutants that must refuse or validate, word soup
+# that must survive the decoder, and malformed BCPack, GDeflate, XG layout,
+# XMA2, Opus and Bink 2 input.
+
+blackwall_add_test(test_f70_rdna2_fuzz tests/test_f70_rdna2_fuzz.cpp)
+blackwall_enable_warnings(test_f70_rdna2_fuzz)
+target_link_libraries(test_f70_rdna2_fuzz PRIVATE
+    AcpHal
+    xapu
+    xaudio2_9
+    Bink2Scarlett
+)
+
 blackwall_add_test(test_ffx_fsr_temporal tests/test_ffx_fsr_temporal.cpp)
 blackwall_enable_warnings(test_ffx_fsr_temporal)
 target_link_libraries(test_ffx_fsr_temporal PRIVATE

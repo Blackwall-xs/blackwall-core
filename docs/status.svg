@@ -40,7 +40,7 @@
     <rect x="271" y="82" width="46" height="20" fill="#555555"/>
     <rect x="317" y="82" width="110" height="20" fill="#3b8a1f"/>
     <text class="badge-txt" x="294.0" y="96" text-anchor="middle">tests</text>
-    <text class="badge-txt" x="372.0" y="96" text-anchor="middle">119/119 passing</text>
+    <text class="badge-txt" x="372.0" y="96" text-anchor="middle">122/122 passing</text>
   </g>
   <clipPath id="bclip3"><rect x="433" y="82" width="207" height="20" rx="3"/></clipPath>
   <g clip-path="url(#bclip3)">
