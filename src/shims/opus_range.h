@@ -73,8 +73,11 @@ public:
     uint32_t rng() const { return rng_; }
 
     bool Ok() const { return error_ == 0; }
-    // True once a symbol was decoded from zero bits past the end of the frame.
-    bool Exhausted() const { return off_ > size_; }
+    // True once the forward reader was asked for a byte the frame does not
+    // hold. Reading past the end is not a fault - RFC 6716 lets the code word
+    // carry its own eight-bit tail - so the byte reads as zero and the caller
+    // can still tell that the frame has run out of entropy.
+    bool Exhausted() const { return exhausted_; }
 
 private:
     void Normalize();
@@ -93,6 +96,7 @@ private:
     uint32_t end_window_ = 0;
     int nend_bits_ = 0;
     uint32_t error_ = 0;
+    bool exhausted_ = false;  // a forward byte read ran off the end
 };
 
 // The integer logarithm RFC 6716's bit accounting uses: the number of bits

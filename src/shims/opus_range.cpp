@@ -51,7 +51,9 @@ uint32_t ILog(uint32_t x) {
 }
 
 uint32_t RangeDecoder::ReadByte() {
-    return off_ < size_ ? data_[off_++] : 0;
+    if (off_ < size_) return data_[off_++];
+    exhausted_ = true;
+    return 0;
 }
 
 uint32_t RangeDecoder::ReadByteFromEnd() {
@@ -69,6 +71,7 @@ void RangeDecoder::Init(const uint8_t* data, uint32_t size) {
     end_window_ = 0;
     nend_bits_ = 0;
     error_ = 0;
+    exhausted_ = false;
 
     // Nine is the number of bits already accounted for before the first symbol:
     // the eight bits of the first byte less the seven that share the next
