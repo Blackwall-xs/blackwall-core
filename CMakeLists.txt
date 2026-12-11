@@ -976,6 +976,13 @@ blackwall_enable_warnings(test_rdna2_f41_final)
 # regression check for the 64-bit and `_src2` families.
 blackwall_add_test(test_rdna2_lds_tail tests/test_rdna2_lds_tail.cpp)
 blackwall_enable_warnings(test_rdna2_lds_tail)
+
+# F65 (#211): the Intel Arc compatibility - the Xe-HPG and Xe2 PCI-ID
+# classifier, the LDS wave fences a lifted compute program emits when the
+# adapter asks for them, and the descriptor-heap ceiling with the guarded
+# optional shader features.
+blackwall_add_test(test_f65_intel_arc tests/test_f65_intel_arc.cpp)
+blackwall_enable_warnings(test_f65_intel_arc)
 blackwall_enable_warnings(test_rdna2_alu_parity)
 blackwall_add_test(test_rdna2_f64_softops tests/test_rdna2_f64_softops.cpp)
 blackwall_enable_warnings(test_rdna2_f64_softops)

@@ -81,6 +81,20 @@ struct D3D12CoreCapabilities {
     // The classification of those identifiers: RDNA 1 to 4, another vendor, or an
     // AMD ID no Navi window this build knows.
     gpu::AmdAdapterIdentity amd_identity;
+    // Stage F65: the same identifiers read as Intel's, for the Arc quirks the
+    // runner applies on an Xe-HPG or Xe2 board. Not an Intel adapter answers
+    // `kNotIntel`.
+    gpu::IntelAdapterIdentity intel_identity;
+
+    // Stage F65: the optional shader features a lifted module may ask for,
+    // each answered by `CheckFeatureSupport` and each false when the device
+    // was never asked. `barycentrics_supported` is `D3D12_OPTIONS3`'s answer;
+    // `int64_shader_ops_supported` is `D3D12_OPTIONS1`'s, which covers the
+    // 64-bit integer operations and, with shader model 6.6, their atomics.
+    bool barycentrics_supported = false;
+    bool barycentrics_probed = false;
+    bool int64_shader_ops_supported = false;
+    bool int64_shader_ops_probed = false;
 
     // Whether a device answered the questions above. A probe of the module
     // alone leaves this false and the capability fields zero.
@@ -121,6 +135,34 @@ std::vector<std::string> MissingD3D12Capabilities(const D3D12CoreCapabilities& c
 // into when it answers no `D3D12_OPTIONS22`. An empty string means there is
 // nothing to say about this adapter.
 std::string D3D12DriverAgeWarning(const D3D12CoreCapabilities& caps);
+
+// Stage F65: the Arc decisions a run and the shim both read, written once so
+// they cannot drift apart. Each reads only `caps`, so a test can build the
+// capabilities by hand and check the decision without a device.
+//
+// `D3D12DescriptorHeapCeiling` is the largest descriptor count a heap
+// creation may name on this adapter: 1,000,000 on Xe-HPG and Xe2, where a
+// 2,000,000-slot heap fails creation, and 0 when no clamp applies. A shim
+// that clamps a heap to the ceiling serves the console's own slot count
+// through the descriptor mirror, exactly as it already serves heaps above
+// the host's own limit.
+//
+// `D3D12NeedsLdsWaveFences` says whether the lifted modules have to fence
+// after a group-shared store: true on an Xe-HPG or Xe2 board, whose driver
+// otherwise reads another wave's store only after a full group barrier, which
+// is the 8x8 checkerboard the shadow compute leaves when the fence is
+// missing. A device that was never probed answers false: the runner does not
+// slow every host down for a card it never saw.
+//
+// `D3D12BarycentricsSupported` and `D3D12Int64ShaderOpsSupported` are the
+// optional shader features a lifted module may use, guarded: each answers the
+// device's own `CheckFeatureSupport` answer, and false when the device was
+// never asked, so a caller that skips the probe gets the conservative answer
+// rather than a guess.
+uint32_t D3D12DescriptorHeapCeiling(const D3D12CoreCapabilities& caps);
+bool D3D12NeedsLdsWaveFences(const D3D12CoreCapabilities& caps);
+bool D3D12BarycentricsSupported(const D3D12CoreCapabilities& caps);
+bool D3D12Int64ShaderOpsSupported(const D3D12CoreCapabilities& caps);
 
 // The formatted block a log line or a diagnostics dump prints: where the
 // runtime came from, which version it is, the adapter and its AMD generation,

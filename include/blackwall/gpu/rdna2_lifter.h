@@ -102,6 +102,18 @@ struct LiftOptions {
     // 6.6 pixel shader turns it on, and it is what makes
     // `pixel_heap_index` reach a pixel program's run-time index.
     bool pixel_binding_handles = false;
+
+    // Stage F65: fence after every plain group-shared store (`ds_write`,
+    // `ds_write2`).  An Intel Xe-HPG or Xe2 driver lets one wave read a store
+    // another wave wrote only after the module orders the group-shared memory
+    // itself, so a shadow or compute kernel that splits a tile across waves
+    // leaves an 8x8 checkerboard where the other vendors' drivers read the
+    // store through.  The fence is the group-shared pair the GDS lowering
+    // already emits (`dx.op.barrier` with the group-sync and group-shared
+    // bits), which `dxil.dll` validates on every compute program the tree
+    // lifts.  Off by default: an AMD or NVIDIA driver reads the store through
+    // without it, and the console's own semantics do not ask for one.
+    bool lds_wave_fences = false;
 };
 
 // What a lift found out about the module it emitted, for a caller that has to
@@ -158,6 +170,11 @@ struct LiftReport {
     // neither local memory nor another lane's value has nothing for a barrier to
     // separate.
     uint32_t barriers_elided = 0;
+    // Stage F65: how many LDS wave fences the lift emitted after a plain
+    // group-shared store because `LiftOptions::lds_wave_fences` asked for
+    // them.  Zero for a program that stores nothing, or one lifted with the
+    // option off.
+    uint32_t lds_fences_emitted = 0;
     // How many loops the lift lowered onto `dx.op.waveActiveOp`/
     // `waveActiveBit` instead of iterating: the console's whole-wave reduction
     // loops.  A loop the recovery left alone - a prefix scan, or a wave reduced
