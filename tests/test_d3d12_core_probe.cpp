@@ -5,7 +5,8 @@
 //  * every requirement a host can miss is reported, with the required value and
 //    the value found, and a host that meets them all reports none;
 //  * the formatted block says where the runtime came from and what was missing;
-//  * a live WARP device answers the four capability queries, the probe names the
+//  * a live WARP device answers the five capability queries (the mesh shader
+//    tier of stage F66 is the fifth), the probe names the
 //    D3D12Core.dll that is loaded and its file version, and the last probe the
 //    process made is the one the backend recorded when it created its device.
 #include "sx_check.h"
@@ -189,7 +190,7 @@ void TestLiveProbe() {
     }
     SX_REQUIRE(!before.device_queried);
 
-    // A real device answers the four queries. WARP is what CI has, and the
+    // A real device answers the five queries. WARP is what CI has, and the
     // assertions are the ones that hold for any conformant device rather than
     // for one adapter.
     D3D12Backend backend;
@@ -204,6 +205,14 @@ void TestLiveProbe() {
     SX_REQUIRE(last.resource_binding_tier >= 1);
     SX_REQUIRE(last.wave_lane_min >= 1);
     SX_REQUIRE(last.wave_lane_max >= last.wave_lane_min);
+    // Stage F66: the mesh tier is one of the answers a conformant runtime
+    // gives when it knows the query. The tier itself is adapter-dependent, so
+    // only that the answer arrived is required; the value is printed for the
+    // run's own report.
+    SX_REQUIRE(last.mesh_shader_probed);
+    std::printf("mesh shader tier: %s (%u)\n",
+                blackwall::MeshShaderTierName(last.mesh_shader_tier).c_str(),
+                last.mesh_shader_tier);
     SX_REQUIRE(!last.core_path.empty());
     SX_REQUIRE(last.core_path.size() >= 12);
     // The module the D3D12 loader resolved is named as the runtime, whatever
