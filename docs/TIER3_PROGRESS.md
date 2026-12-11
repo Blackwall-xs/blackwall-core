@@ -12,18 +12,20 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published (ADR 0003 in
-> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **100/101** on this
-> tree's branch `n/f64-gpu-conformance` (this stage adds
-> `test_rdna2_gpu_conformance` as the 101st target, passing; the one failure is
-> `test_d3d12_spill_arena`, which faults inside `amdxc64.dll` at pipeline
-> creation on this host's Radeon RX 6750 XT with and without this stage, exactly
-> as it does on `origin/main`, and passes with `BLACKWALL_PREFER_WARP=1`),
-> **98/99** on `n/f44-descriptor-table-staging-bulk-copy` (this stage adds no
-> target; it extends `test_d3d12x_translate` and
-> `test_d3d12_console_descriptor`, both of which pass, and the one failure is
-> `test_d3d12_spill_arena`, which faults inside `amdxc64.dll` at pipeline
-> creation on this host's Radeon RX 6750 XT with and without this stage, exactly
-> as it does on `origin/main`, and passes with `BLACKWALL_PREFER_WARP=1`),
+> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **102/102** on this
+> tree's branch `n/f67-blas-dedup-scratch-pool` merged with `origin/main` at
+> `cf0b751` (this stage adds `test_dxr_rt_cache` as the 102nd target, and the
+> whole set passes with `BLACKWALL_PREFER_WARP=1`; without it the one failure
+> is `test_d3d12_spill_arena`, which faults inside `amdxc64.dll` at pipeline
+> creation on this host's Radeon RX 6750 XT, exactly as it does on
+> `origin/main`), **100/101** on `n/f64-gpu-conformance` (F64's stage adds
+> `test_rdna2_gpu_conformance` as the 101st target, passing; the one failure
+> is the same `test_d3d12_spill_arena` AMD driver fault, passing with
+> `BLACKWALL_PREFER_WARP=1`), **98/99** on
+> `n/f44-descriptor-table-staging-bulk-copy` (this stage adds no target; it
+> extends `test_d3d12x_translate` and `test_d3d12_console_descriptor`, both
+> of which pass, and the one failure is the same `test_d3d12_spill_arena` AMD
+> driver fault),
 > **94/95** on `n/f51-bcpack-disk-cache-priority-queues`, **93/93** on `n/f48-vram-multi-pool-allocator` (which adds
 > `test_f48_vram_multi_pool_allocator` as the ninety-third target, merged with
 > `n/f47-async-copy-alias-pool`, which adds `test_f47_async_copy_alias_pool`), and

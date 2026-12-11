@@ -14,6 +14,9 @@
 
 #include "blackwall/gpu/rt_bvh.h"
 #include "xbox_bvh_builder_gpu.h"
+#include "xbox_bvh_builder_rt_cache.h"
+
+namespace bvh_rt = blackwall::bvh::rt;
 
 #if defined(_WIN32)
 #  include <d3d12.h>
@@ -349,18 +352,18 @@ ID3D12GraphicsCommandList4* HostCommandListFromShim(void* xbox_list) {
     return fn ? fn(xbox_list) : nullptr;
 }
 
-// A structure the builder keeps for the title.
+// A structure the builder keeps for the title. The result buffer is the
+// structure itself and lives as long as the address does; the scratch of a
+// build is borrowed from the context's pool instead (F67), so no structure
+// keeps one of its own.
 struct HostAs {
     ID3D12Resource* result = nullptr;
-    ID3D12Resource* scratch = nullptr;
     uint64_t guest_va = 0;
     uint64_t result_size = 0;
-    uint64_t scratch_size = 0;
     bool built = false;
 
     ~HostAs() {
         if (result) result->Release();
-        if (scratch) scratch->Release();
     }
 };
 
@@ -389,6 +392,11 @@ struct GeometryUpload {
 // more (see ExecuteOnCallerCommandList); it is what the readback and copy
 // operations the builder itself performs are waited on with.
 constexpr DWORD kSubmitWaitMillis = 5000;
+
+// A buffer of the host's, declared here so the context can configure its
+// scratch pool ahead of the definition below.
+ID3D12Resource* MakeBuffer(ID3D12Device5* device, uint64_t bytes, D3D12_HEAP_TYPE heap,
+                           D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags);
 
 // The transient GPU resources a recording on a caller's list read. The title
 // executes that list in its own frame, so the runner cannot know when the queue is
@@ -452,12 +460,38 @@ public:
             return false;
         }
         fence_event_ = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-        return fence_event_ != nullptr;
+        if (fence_event_ == nullptr) {
+            return false;
+        }
+        // F67: the pool's buffers are made on the device the structures are
+        // built on, and the fence it asks is the one Submit waits on.
+        scratch_pool_.Configure(
+            [this](bvh_rt::PoolUse use, uint64_t bytes) -> ID3D12Resource* {
+                if (use == bvh_rt::PoolUse::kUploadRead) {
+                    return MakeBuffer(device_, bytes, D3D12_HEAP_TYPE_UPLOAD,
+                                      D3D12_RESOURCE_STATE_GENERIC_READ,
+                                      D3D12_RESOURCE_FLAG_NONE);
+                }
+                return MakeBuffer(device_, bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            },
+            [](ID3D12Resource* resource) {
+                if (resource) resource->Release();
+            },
+            [this]() -> uint64_t { return fence_ ? fence_->GetCompletedValue() : 0; });
+        return true;
     }
 
     ID3D12Device5* device() const { return device_; }
     ID3D12GraphicsCommandList4* list() const { return list_; }
     std::unordered_map<uint64_t, HostAs>& structures() { return as_; }
+    bvh_rt::StaticBlasCache& dedup() { return dedup_; }
+    bvh_rt::ScratchPool<ID3D12Resource>& scratch_pool() { return scratch_pool_; }
+    // The fence value the last Submit waited for. A lease released after it
+    // is fenced: the queue is done with the buffer, and the pool may hand it
+    // to the next build at once.
+    uint64_t last_fence_value() const { return fence_value_; }
 
     // Runs the command list and waits for it.
     bool Submit() {
@@ -519,6 +553,8 @@ private:
     ID3D12GraphicsCommandList4* caller_list_ = nullptr;
     std::deque<std::vector<ID3D12Resource*>> deferred_;
     std::unordered_map<uint64_t, HostAs> as_;
+    bvh_rt::StaticBlasCache dedup_;
+    bvh_rt::ScratchPool<ID3D12Resource> scratch_pool_;
 };
 
 DxrContext& Ctx() {
@@ -849,6 +885,137 @@ bool CopyVertices(ID3D12Device5* device,
     return true;
 }
 
+// FNV-1a, the hash the builder's content identity uses.
+constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ull;
+constexpr uint64_t kFnvPrime = 1099511628211ull;
+
+uint64_t HashBytes(uint64_t hash, const void* data, uint64_t bytes) {
+    const auto* first = static_cast<const uint8_t*>(data);
+    for (uint64_t i = 0; i < bytes; ++i) {
+        hash ^= first[i];
+        hash *= kFnvPrime;
+    }
+    return hash;
+}
+
+uint64_t HashValue(uint64_t hash, uint64_t value) {
+    return HashBytes(hash, &value, sizeof(value));
+}
+
+// The content identity of a static bottom-level build (F67): the console's
+// geometry descriptors field by field, plus the bytes of every position,
+// index and transform buffer the CPU can read. A geometry the CPU cannot read
+// (the GPU passes serve it) or content past the cap leaves `content_known`
+// false, and the build is not deduplicated: a hit the host cannot prove could
+// skip a rebuild the structure needs. The buffer addresses themselves are not
+// hashed - a title that reallocates its static geometry with identical bytes
+// still hits; what the bytes are decides, not where they are. The hash is
+// read per build, so a static structure rebuilt every frame pays a CPU read
+// of its geometry instead of the GPU build, which is the trade F67 makes.
+constexpr uint64_t kMaxHashBytes = 256ull * 1024 * 1024;
+
+uint64_t StaticBlasHash(const XbBuildDesc& desc, bool* content_known) {
+    uint64_t hash = kFnvOffsetBasis;
+    bool known = true;
+    uint64_t content_bytes = 0;
+    hash = HashValue(hash, desc.inputs.kind);
+    hash = HashValue(hash, desc.inputs.flags);
+    hash = HashValue(hash, desc.inputs.num_descs);
+    const auto* geometries =
+        reinterpret_cast<const D3D12_RAYTRACING_GEOMETRY_DESC*>(desc.inputs.descs);
+    if (!Readable(desc.inputs.descs, static_cast<uint64_t>(desc.inputs.num_descs) *
+                                          sizeof(D3D12_RAYTRACING_GEOMETRY_DESC))) {
+        known = false;
+    }
+    for (uint32_t i = 0; known && i < desc.inputs.num_descs; ++i) {
+        const D3D12_RAYTRACING_GEOMETRY_DESC& geometry = geometries[i];
+        hash = HashValue(hash, geometry.Type);
+        hash = HashValue(hash, geometry.Flags);
+        if (geometry.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
+            // A procedural primitive's AABBs live where the host cannot read
+            // them, so the content is not known here.
+            known = false;
+            break;
+        }
+        const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& triangles = geometry.Triangles;
+        hash = HashValue(hash, triangles.VertexFormat);
+        hash = HashValue(hash, triangles.IndexFormat);
+        hash = HashValue(hash, triangles.VertexCount);
+        hash = HashValue(hash, triangles.IndexCount);
+        hash = HashValue(hash, triangles.VertexBuffer.StrideInBytes);
+        hash = HashValue(hash, triangles.Transform3x4);
+        const uint32_t vertex_stride =
+            triangles.VertexBuffer.StrideInBytes != 0
+                ? static_cast<uint32_t>(triangles.VertexBuffer.StrideInBytes)
+                : VertexBytes(HostVertexFormat(triangles.VertexFormat));
+        const DXGI_FORMAT host_index_format = HostIndexFormat(triangles.IndexFormat);
+        const uint64_t index_bytes =
+            host_index_format == DXGI_FORMAT_UNKNOWN
+                ? 0
+                : static_cast<uint64_t>(triangles.IndexCount) *
+                      ((host_index_format == DXGI_FORMAT_R32_UINT) ? 4u : 2u);
+        const uint64_t vertex_bytes =
+            static_cast<uint64_t>(triangles.VertexCount) * vertex_stride;
+        struct ContentRange {
+            uint64_t start;
+            uint64_t bytes;
+        };
+        const ContentRange ranges[] = {
+            {triangles.VertexBuffer.StartAddress, vertex_bytes},
+            {triangles.IndexBuffer, index_bytes},
+            // The transform and the index buffer are plain addresses: the
+            // transform is the 48 bytes of the console's 3x4 matrix of
+            // floats, and the indices are `index_bytes` of them.
+            {triangles.Transform3x4, triangles.Transform3x4 != 0 ? 48ull : 0ull},
+        };
+        for (const ContentRange& range : ranges) {
+            if (range.start == 0 || range.bytes == 0) {
+                continue;
+            }
+            if (!Readable(range.start, range.bytes)) {
+                known = false;
+                break;
+            }
+            hash = HashBytes(hash, reinterpret_cast<const void*>(range.start), range.bytes);
+            content_bytes += range.bytes;
+        }
+    }
+    if (content_bytes > kMaxHashBytes) {
+        known = false;
+    }
+    *content_known = known;
+    return hash;
+}
+
+// The console's update bits: a build that updates in place, or that a later
+// update may build on, is not deduplicated, because its result depends on the
+// content the source structure holds.
+constexpr uint32_t kConsoleAllowUpdate = 0x1u;
+constexpr uint32_t kConsolePerformUpdate = 0x20u;
+
+// Whether this build is one the dedup cache may answer: a static bottom-level
+// build, not an update and not the validation rebuild. A rehydrate without a
+// source structure is a plain build, and one with a source is an update.
+bool Dedupable(const XbBuildDesc& desc, bool rehydrate, bool allow_dedup) {
+    return allow_dedup && desc.inputs.kind == 1 &&
+           (desc.inputs.flags & (kConsoleAllowUpdate | kConsolePerformUpdate)) == 0u &&
+           !(rehydrate && desc.source_va != 0);
+}
+
+// Gives a recording's scratch leases back to the pool. A recording the
+// builder submitted and waited on releases its buffers fenced: the fence says
+// the queue is done, and the next build borrows them at once. A recording on
+// the caller's list is released unfenced, and the pool's generation bound
+// decides when its buffers are handed out again.
+void ReleaseLeases(DxrContext& ctx,
+                   std::vector<bvh_rt::ScratchLease<ID3D12Resource>>* leases, bool fenced,
+                   uint64_t fence_value) {
+    for (bvh_rt::ScratchLease<ID3D12Resource>& lease : *leases) {
+        ctx.scratch_pool().Release(lease, fenced, fence_value);
+    }
+    leases->clear();
+}
+
 // The host's build flags of the console's.
 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS HostBuildFlags(uint32_t flags) {
     // The PC's bits: ALLOW_UPDATE 0x1, ALLOW_COMPACTION 0x2, PREFER_FAST_TRACE
@@ -876,7 +1043,9 @@ D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS HostBuildFlags(uint32_t flag
 // makes the device remove itself. The caller releases them once the submission
 // it made has completed.
 bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
-               std::vector<ID3D12Resource*>* keep_alive) {
+               std::vector<ID3D12Resource*>* keep_alive,
+               std::vector<bvh_rt::ScratchLease<ID3D12Resource>>* leases, bool allow_dedup,
+               bool* deduped) {
     ID3D12Device5* device = ctx.device();
     if (!device) {
         return false;
@@ -886,6 +1055,32 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
         // The instances by pointer: the remap reads them in a row, and a
         // pointer read as an instance would be a garbage transform.
         return false;
+    }
+    if (deduped) *deduped = false;
+    uint64_t content_hash = 0;
+    bool content_known = false;
+    if (Dedupable(desc, rehydrate, allow_dedup)) {
+        content_hash = StaticBlasHash(desc, &content_known);
+    }
+    if (content_known) {
+        // F67: a static bottom-level build the builder has already recorded
+        // with byte-identical geometry is not recorded again. The structure
+        // the address holds is the answer a rebuild would produce again, so
+        // the recording, the geometry copies and the scratch all cost
+        // nothing but the hash.
+        const auto existing = ctx.structures().find(desc.dest_va);
+        const bool reusable = existing != ctx.structures().end() &&
+                              existing->second.result && existing->second.built;
+        const auto probe = ctx.dedup().Look(desc.dest_va, content_hash);
+        if (probe == bvh_rt::StaticBlasCache::Look::kHit && reusable) {
+            if (deduped) *deduped = true;
+            return true;
+        }
+        if (probe == bvh_rt::StaticBlasCache::Look::kHit && !reusable) {
+            // A hit with no structure behind it cannot be answered: the
+            // stale entry is dropped and the build runs.
+            ctx.dedup().Forget(desc.dest_va);
+        }
     }
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
     inputs.Type = is_tlas ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -1055,25 +1250,31 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
     const uint64_t scratch_size = (prebuild.ScratchDataSizeInBytes + 255ull) & ~255ull;
     if (!host.result || host.result_size < result_size) {
         if (host.result) host.result->Release();
-        if (host.scratch) host.scratch->Release();
         host.result = MakeBuffer(device, result_size, D3D12_HEAP_TYPE_DEFAULT,
                                  D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        host.scratch = MakeBuffer(device, scratch_size, D3D12_HEAP_TYPE_DEFAULT,
-                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         host.result_size = result_size;
-        host.scratch_size = scratch_size;
     }
-    if (!host.result || !host.scratch) {
+    if (!host.result) {
         if (instance_buffer) instance_buffer->Release();
         return false;
     }
+    // The scratch is borrowed from the pool (F67): a build takes a buffer big
+    // enough for the prebuild's answer instead of the structure keeping one
+    // of its own, and the lease goes back once the submission has been
+    // waited on, or after the caller-list bound when the title submits.
+    bvh_rt::ScratchLease<ID3D12Resource> scratch =
+        ctx.scratch_pool().Acquire(bvh_rt::PoolUse::kBuildScratch, scratch_size);
+    if (scratch.resource == nullptr) {
+        if (instance_buffer) instance_buffer->Release();
+        return false;
+    }
+    leases->push_back(scratch);
 
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
     build.DestAccelerationStructureData = host.result->GetGPUVirtualAddress();
     build.Inputs = inputs;
-    build.ScratchAccelerationStructureData = host.scratch->GetGPUVirtualAddress();
+    build.ScratchAccelerationStructureData = scratch.resource->GetGPUVirtualAddress();
     if (rehydrate && desc.source_va != 0) {
         build.SourceAccelerationStructureData = desc.source_va;
     }
@@ -1084,6 +1285,17 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
     ctx.record_list()->ResourceBarrier(1, &barrier);
     if (instance_buffer) {
         keep_alive->push_back(instance_buffer);
+    }
+    // The build was recorded, so the diagnostics count it, and the cache
+    // follows the structure: a build the cache hashed is stored, and one it
+    // cannot vouch for (an update, a TLAS, geometry the CPU cannot read, a
+    // validation rebuild) erases whatever the address held, so no hit can
+    // ever rest on content the host did not just build from known bytes.
+    bvh_rt::RecordRtDiagnostics({.blas_builds_recorded = 1});
+    if (Dedupable(desc, rehydrate, allow_dedup) && content_known) {
+        ctx.dedup().Store(desc.dest_va, content_hash);
+    } else if (!is_tlas) {
+        ctx.dedup().Forget(desc.dest_va);
     }
     return true;
 }
@@ -1096,24 +1308,39 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
 // instead of being released under a queue that has not run yet. Only a build the
 // builder records on its own list (`caller_list == nullptr`, the shape the
 // readback paths use) still submits and waits.
-bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
+bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate, bool allow_dedup) {
+    ctx.scratch_pool().BeginCall();
     std::vector<ID3D12Resource*> keep_alive;
-    if (!RecordOne(ctx, desc, rehydrate, &keep_alive)) {
+    std::vector<bvh_rt::ScratchLease<ID3D12Resource>> leases;
+    bool deduped = false;
+    if (!RecordOne(ctx, desc, rehydrate, &keep_alive, &leases, allow_dedup, &deduped)) {
         return false;
     }
     const auto it = ctx.structures().find(desc.dest_va);
     const bool for_caller = ctx.recording_for_caller();
+    if (deduped) {
+        // Nothing was recorded, so there is nothing to submit and nothing to
+        // keep: the structure the address holds is the answer.
+        if (it != ctx.structures().end()) {
+            it->second.built = true;
+        }
+        return true;
+    }
     const bool ok = for_caller ? true : ctx.Submit();
     if (it != ctx.structures().end()) {
         it->second.built = ok;
     }
     if (for_caller) {
         ctx.RetainForCallerList(std::move(keep_alive));
+        ReleaseLeases(ctx, &leases, false, 0);
     } else {
         // The queue is done with the buffers the recording read.
         for (ID3D12Resource* resource : keep_alive) {
             resource->Release();
         }
+        // The submission was waited on, so the scratch leases go back fenced
+        // and the next build borrows them at once.
+        ReleaseLeases(ctx, &leases, true, ctx.last_fence_value());
     }
     return ok;
 }
@@ -1131,24 +1358,36 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate) {
 // resource recorded for it, an instance list by pointer, a size the device
 // reports as zero) is skipped and does not fail the rest of the batch, which is
 // what the console's builder does with a batch that holds one bad entry.
-bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, bool rehydrate) {
+bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, bool rehydrate,
+                  bool allow_dedup) {
     if (descs == nullptr || count == 0) {
         return false;
     }
+    ctx.scratch_pool().BeginCall();
     std::vector<uint64_t> recorded;
     std::vector<ID3D12Resource*> keep_alive;
+    std::vector<bvh_rt::ScratchLease<ID3D12Resource>> leases;
+    uint32_t deduped_count = 0;
     recorded.reserve(count);
     keep_alive.reserve(static_cast<size_t>(count) * 4u);
     for (uint32_t i = 0; i < count; ++i) {
-        if (RecordOne(ctx, descs[i], rehydrate, &keep_alive)) {
-            recorded.push_back(descs[i].dest_va);
+        bool deduped = false;
+        if (RecordOne(ctx, descs[i], rehydrate, &keep_alive, &leases, allow_dedup, &deduped)) {
+            if (deduped) {
+                ++deduped_count;
+            } else {
+                recorded.push_back(descs[i].dest_va);
+            }
         }
     }
     if (recorded.empty()) {
         for (ID3D12Resource* resource : keep_alive) {
             resource->Release();
         }
-        return false;
+        ReleaseLeases(ctx, &leases, false, 0);
+        // A batch of nothing but cache hits was answered: nothing needed
+        // recording, and that is a success, not a failure.
+        return deduped_count > 0;
     }
     const bool for_caller = ctx.recording_for_caller();
     const bool ok = for_caller ? true : ctx.Submit();
@@ -1160,10 +1399,12 @@ bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, boo
     }
     if (for_caller) {
         ctx.RetainForCallerList(std::move(keep_alive));
+        ReleaseLeases(ctx, &leases, false, 0);
     } else {
         for (ID3D12Resource* resource : keep_alive) {
             resource->Release();
         }
+        ReleaseLeases(ctx, &leases, true, ctx.last_fence_value());
     }
     return ok;
 }
@@ -1305,21 +1546,33 @@ bool RehydrateFromBlob(DxrContext& ctx, uint64_t guest_va, const void* blob, uin
     if (device == nullptr || blob == nullptr || blob_size == 0 || result_bytes == 0) {
         return false;
     }
-    ID3D12Resource* upload = MakeBuffer(device, blob_size, D3D12_HEAP_TYPE_UPLOAD,
-                                        D3D12_RESOURCE_STATE_GENERIC_READ,
-                                        D3D12_RESOURCE_FLAG_NONE);
-    if (upload == nullptr) {
+    ctx.scratch_pool().BeginCall();
+    // F67: the same bytes rehydrated into a structure the builder already
+    // holds built are skipped - the deserialize copy would produce the
+    // content the structure has already. A different blob invalidates the
+    // entry: the rebuild below stores the new content's hash when it lands.
+    const uint64_t content_hash = HashBytes(kFnvOffsetBasis, blob, blob_size);
+    const auto existing = ctx.structures().find(guest_va);
+    const bool reusable = existing != ctx.structures().end() && existing->second.result &&
+                          existing->second.built;
+    if (ctx.dedup().Look(guest_va, content_hash) == bvh_rt::StaticBlasCache::Look::kHit &&
+        reusable) {
+        return true;
+    }
+    bvh_rt::ScratchLease<ID3D12Resource> upload =
+        ctx.scratch_pool().Acquire(bvh_rt::PoolUse::kUploadRead, blob_size);
+    if (upload.resource == nullptr) {
         return false;
     }
     void* mapped = nullptr;
     const D3D12_RANGE read_range{0, static_cast<SIZE_T>(blob_size)};
-    if (FAILED(upload->Map(0, &read_range, &mapped)) || mapped == nullptr) {
-        upload->Release();
+    if (FAILED(upload.resource->Map(0, &read_range, &mapped)) || mapped == nullptr) {
+        ctx.scratch_pool().Release(upload, false, 0);
         return false;
     }
     std::memcpy(mapped, blob, static_cast<size_t>(blob_size));
     const D3D12_RANGE not_written{0, 0};
-    upload->Unmap(0, &not_written);
+    upload.resource->Unmap(0, &not_written);
 
     HostAs& host = ctx.structures()[guest_va];
     host.guest_va = guest_va;
@@ -1332,11 +1585,11 @@ bool RehydrateFromBlob(DxrContext& ctx, uint64_t guest_va, const void* blob, uin
         host.result_size = size;
     }
     if (host.result == nullptr) {
-        upload->Release();
+        ctx.scratch_pool().Release(upload, false, 0);
         return false;
     }
     ctx.list()->CopyRaytracingAccelerationStructure(
-        host.result->GetGPUVirtualAddress(), upload->GetGPUVirtualAddress(),
+        host.result->GetGPUVirtualAddress(), upload.resource->GetGPUVirtualAddress(),
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE);
     D3D12_RESOURCE_BARRIER uav{};
     uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1344,7 +1597,14 @@ bool RehydrateFromBlob(DxrContext& ctx, uint64_t guest_va, const void* blob, uin
     ctx.list()->ResourceBarrier(1, &uav);
     const bool ok = ctx.Submit();
     host.built = ok;
-    upload->Release();
+    // The submission was waited on, so the upload buffer goes back fenced.
+    ctx.scratch_pool().Release(upload, true, ctx.last_fence_value());
+    if (ok) {
+        bvh_rt::RecordRtDiagnostics({.blas_builds_recorded = 1});
+        ctx.dedup().Store(guest_va, content_hash);
+    } else {
+        ctx.dedup().Forget(guest_va);
+    }
     return ok;
 }
 
@@ -1356,6 +1616,9 @@ bool DiscardStructure(DxrContext& ctx, uint64_t guest_va) {
         return false;
     }
     ctx.structures().erase(it);
+    // The structure and its content are gone, so no cache entry of the
+    // address survives the discard.
+    ctx.dedup().Forget(guest_va);
     return true;
 }
 
@@ -1518,7 +1781,7 @@ void BwXboxBvhBuildSingle(
         return;
     }
     CallerCommandListScope caller_list(cmd_list);
-    BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), false);
+    BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), false, true);
 #else
     (void)self;
     (void)cmd_list;
@@ -1558,7 +1821,7 @@ void BwXboxBvhBuildBatched2X(
     if (batch.empty()) {
         return;
     }
-    BuildBatched(Ctx(), batch.data(), static_cast<uint32_t>(batch.size()), false);
+    BuildBatched(Ctx(), batch.data(), static_cast<uint32_t>(batch.size()), false, true);
 #else
     (void)self;
     (void)num_descs;
@@ -1581,7 +1844,7 @@ void BwXboxBvhBuildBatchedX(
     CallerCommandListScope caller_list(cmd_list);
     // The descriptors are the host's own (a `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`
     // has the console's layout), and the whole batch is one submission.
-    BuildBatched(Ctx(), reinterpret_cast<const XbBuildDesc*>(descs), num_descs, false);
+    BuildBatched(Ctx(), reinterpret_cast<const XbBuildDesc*>(descs), num_descs, false, true);
 #else
     (void)self;
     (void)num_descs;
@@ -1697,6 +1960,9 @@ void BwXboxBvhCopyAs(
         dst_it->second.result->GetGPUVirtualAddress(),
         src_it->second.result->GetGPUVirtualAddress(),
         static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
+    // The copy replaced the destination's content, which no cache entry of
+    // the address vouches for any more.
+    Ctx().dedup().Forget(dest_va);
     if (!caller_list.active()) Ctx().Submit();
 #else
     (void)self;
@@ -1727,7 +1993,7 @@ int32_t BwXboxBvhRehydrateBatched2X(
     // The whole batch of rehydrations is recorded once, on the title's list when
     // it supplied one and on the builder's own otherwise.
     CallerCommandListScope caller_list(cmd_list);
-    BuildBatched(Ctx(), list, num_descs, true);
+    BuildBatched(Ctx(), list, num_descs, true, true);
 #else
     (void)cmd_list;
     (void)num_descs;
@@ -1758,7 +2024,7 @@ int32_t BwXboxBvhRehydrateX(
     if (!Ctx().Ensure(local.device)) {
         return static_cast<int32_t>(0x80004005u);  // E_FAIL
     }
-    BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), true);
+    BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), true, true);
 #else
     (void)local;
 #endif
@@ -1798,8 +2064,9 @@ void BwXboxBvhCpuValidateResultX(
     }
     CallerCommandListScope caller_list(cmd_list);
     // The structure is built again and the host checks it: a structure the
-    // hardware rejects is caught here and not by the title's own use.
-    BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), false);
+    // hardware rejects is caught here and not by the title's own use. The
+    // dedup cache stays out of the way - this path exists to rebuild.
+    BuildOne(Ctx(), *reinterpret_cast<const XbBuildDesc*>(desc), false, false);
 #else
     (void)self;
     (void)desc;
