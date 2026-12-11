@@ -5,6 +5,7 @@
 
 #include "blackwall/gpu/adapter_selection.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
+#include "blackwall/gpu/fence_wait.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
 #include <cstdio>
@@ -138,11 +139,29 @@ struct D3D12Backend::Impl {
             return Status::Error(StatusCode::DeviceError, "ID3D12CommandQueue::Signal failed");
         }
         if (fence->GetCompletedValue() < target) {
-            hr = fence->SetEventOnCompletion(target, fence_event);
-            if (FAILED(hr)) {
+            // F81: the wait is sliced and bounded, and every slice asks the
+            // device for its removal reason, so a TDR or a hang is named by
+            // this wait instead of by an external watchdog that would
+            // terminate the process first. The wait owns the completion
+            // event's arming, and arms it exactly once.
+            const blackwall::gpu::FenceWaitReport report =
+                blackwall::gpu::WaitGpuFenceSliced(device, fence, target, fence_event);
+            if (report.outcome == blackwall::gpu::FenceWaitOutcome::WaitFailed) {
                 return Status::Error(StatusCode::DeviceError, "SetEventOnCompletion failed");
             }
-            WaitForSingleObject(fence_event, 15000);
+            if (report.outcome == blackwall::gpu::FenceWaitOutcome::DeviceRemoved) {
+                char reason[64];
+                std::snprintf(reason, sizeof(reason), "0x%08X",
+                              static_cast<unsigned>(report.removed_reason));
+                return Status::Error(StatusCode::DeviceError,
+                                     std::string("device removed during fence wait (reason=") +
+                                     reason + ")");
+            }
+            if (report.outcome == blackwall::gpu::FenceWaitOutcome::Timeout) {
+                return Status::Error(
+                    StatusCode::DeviceError,
+                    "GPU fence wait timed out before the fence was signalled (device may be hung)");
+            }
         }
         return Status::Ok();
     }

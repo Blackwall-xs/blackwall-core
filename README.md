@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (694 of 695 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `557` · **Tests:** `132/132` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (694 of 695 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `557` · **Tests:** `135/135` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |

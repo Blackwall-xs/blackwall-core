@@ -50,6 +50,7 @@
 #include "blackwall/gpu/shader_fallback_learn.h"
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/submission_split.h"
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
 #include "blackwall/kernel/xmem_mapping.h"
@@ -9215,6 +9216,13 @@ std::atomic<uint64_t> g_bop_waits_ordered{0};
 std::atomic<uint64_t> g_bop_refusals{0};
 // F28: how many times a GPU WaitForValue split a submission at a list boundary.
 std::atomic<uint64_t> g_list_splits{0};
+// F81: how many batches the dependency-closed splitter cut into groups, how
+// many groups those batches became, and how many boundaries the closure rule
+// refused. Off by default, so all three count only a run that asked for the
+// splitting with `BLACKWALL_SPLIT_SUBMISSIONS=1`.
+std::atomic<uint64_t> g_split_batches{0};
+std::atomic<uint64_t> g_split_groups{0};
+std::atomic<uint64_t> g_split_boundaries_refused{0};
 
 void RecordBottomOfPipeRange(XboxD3D12ResourceProxy* owner) {
     if (!owner || !owner->pc_res) return;
@@ -9508,6 +9516,53 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
             }
         }
     }
+    // F81: the dependency-closed plan for this batch, built from the records
+    // the lists still carry (the F8 pass below clears them as it plans). The
+    // whole path is behind `BLACKWALL_SPLIT_SUBMISSIONS`, off by default: a
+    // run that does not ask for it computes nothing here and submits exactly
+    // as before, one ExecuteCommandLists for the whole batch.
+    blackwall::gpu::SubmissionSplitPlan split_plan;
+    const bool split_submissions = blackwall::gpu::SubmissionSplitEnabled();
+    if (split_submissions) {
+        std::vector<blackwall::gpu::SplitListInfo> split_infos(static_cast<size_t>(num));
+        for (uintptr_t i = 0; i < num; ++i) {
+            auto* guest = guest_lists[i];
+            if (!guest) continue;
+            auto& info = split_infos[static_cast<size_t>(i)];
+            info.splits_on_wait = guest->splits_on_wait;
+            for (const auto& command : guest->bottom_of_pipe) {
+                if (command.address == 0) continue;
+                if (command.op == d3d12x::BottomOfPipeOp::Wait32 ||
+                    command.op == d3d12x::BottomOfPipeOp::Wait64) {
+                    info.wait_addresses.push_back(command.address);
+                } else {
+                    info.write_addresses.push_back(command.address);
+                }
+            }
+        }
+        split_plan = blackwall::gpu::PlanSubmissionGroups(split_infos);
+        g_split_boundaries_refused.fetch_add(split_plan.refused_boundaries,
+                                             std::memory_order_relaxed);
+        if (split_plan.split()) {
+            g_split_batches.fetch_add(1, std::memory_order_relaxed);
+            g_split_groups.fetch_add(split_plan.groups.size() - 1, std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] Queue::ExecuteCommandLists split into "
+                          << split_plan.groups.size() << " group(s) of";
+                for (const auto& group : split_plan.groups) {
+                    std::cerr << " [" << group.begin << "," << group.end << ")";
+                }
+                std::cerr << " (refused boundaries " << split_plan.refused_boundaries << ")\n";
+            }
+        }
+    }
+    const bool split_active = split_plan.split();
+    auto split_boundary_at = [&split_plan](uintptr_t index) {
+        for (size_t group = 1; group < split_plan.groups.size(); ++group) {
+            if (split_plan.groups[group].begin == index) return true;
+        }
+        return false;
+    };
     // F8/F28: what the submitted lists recorded for the bottom of the pipe. A
     // wait recorded by `WaitOnAddress` is ordered on this queue before the
     // submission; a wait recorded by the console's `WaitForValue` splits the
@@ -9587,33 +9642,57 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     std::vector<ID3D12CommandList*> pc_lists;  // the current segment
     pc_lists.reserve(std::min<size_t>(static_cast<size_t>(num), 64));
     bool prepared = false;
+    // F81: with the splitter active, the writes a segment's lists recorded are
+    // applied at that segment's bottom of pipe instead of at the end of the
+    // whole batch. Each group is its own submission on the same queue, so the
+    // writes land where the console's bottom-of-pipe write of that submission
+    // lands, still ahead of every later group's work. With the splitter off
+    // this vector stays empty and the single end-of-batch application below
+    // runs exactly as it did.
+    std::vector<d3d12x::BottomOfPipeCommand> segment_writes;
+    auto flush_segment_writes = [&obj, &segment_writes]() {
+        if (segment_writes.empty()) return;
+        ApplyBottomOfPipeWrites(obj, segment_writes);
+        segment_writes.clear();
+    };
     for (uintptr_t i = 0; i < num; ++i) {
         XboxD3D12GraphicsCommandListProxy* guest = guest_lists[i];
         if (!guest || !guest->pc_list) continue;
         const bool splits_here =
             any_split && ExtendedSlotsEnabled() &&
             !list_plans[i].waits.empty();
-        if (splits_here) {
-            // Everything ahead of this list is submitted first, then the wait it
-            // named is honoured on this queue, then its own commands are
-            // recorded after the wait.
+        if (splits_here || split_boundary_at(i)) {
+            // Everything ahead of this list is submitted first, then the wait
+            // it named is honoured on this queue (F28), then its own commands
+            // are recorded after the wait; a splitter boundary (F81) closes
+            // the segment the same way, without a wait of its own.
             if (!prepared) {
                 prepare_gpu_side();
                 prepared = true;
             }
             execute_segment(pc_lists);
-            ApplyBottomOfPipeWaits(obj, list_plans[i].waits);
-            g_list_splits.fetch_add(1, std::memory_order_relaxed);
+            flush_segment_writes();
+            if (splits_here) {
+                ApplyBottomOfPipeWaits(obj, list_plans[i].waits);
+                g_list_splits.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         if (!prepared) {
             prepare_gpu_side();
             prepared = true;
         }
         pc_lists.push_back(guest->pc_list);
+        if (split_active && ExtendedSlotsEnabled() && i < list_plans.size()) {
+            segment_writes.insert(segment_writes.end(), list_plans[i].writes.begin(),
+                                  list_plans[i].writes.end());
+        }
     }
     execute_segment(pc_lists);
+    flush_segment_writes();
 
-    if (ExtendedSlotsEnabled() && !bottom_writes.empty()) {
+    // The end-of-batch application is the splitter-off path: with the
+    // splitter on, every segment already flushed its own writes above.
+    if (!split_active && ExtendedSlotsEnabled() && !bottom_writes.empty()) {
         ApplyBottomOfPipeWrites(obj, bottom_writes);
     }
     // F56: mark all mirrored heaps as in-flight with this submission's fence value,

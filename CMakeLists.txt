@@ -140,6 +140,8 @@ add_library(blackwall_core STATIC
     src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
     src/gpu/frame_gen_hooks.cpp
+    src/gpu/submission_split.cpp
+    src/gpu/fence_wait.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
     src/io/bcpack_rans.cpp
@@ -157,6 +159,7 @@ add_library(blackwall_core STATIC
     src/runtime/thread_dump.cpp
     src/runtime/throw_info.cpp
     src/runtime/bringup_watchdog.cpp
+    src/runtime/driver_cache_trim.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
     src/gpu/diagnostic_hud.cpp
@@ -927,6 +930,20 @@ target_link_libraries(test_d3d12_tiled_texture_sync PRIVATE d3d12_xs)
 # live device, so a buffer written through a compute dispatch reports exactly the
 # pages that changed; the third half drives the writeback tracker's elision.
 blackwall_add_test(test_d3d12_async_submit tests/test_d3d12_async_submit.cpp)
+# F81: dependency-closed submission splitting, sliced GPU fence waits with
+# early device-removed detection, and the idle driver-cache working-set
+# trimmer. All three are planned device-free, so the tests drive the pure
+# logic - the splitter's plan over synthetic per-list dependency summaries,
+# the sliced wait's schedule over a fake fence, the trimmer's plan and pass
+# over a synthetic view table - and the two live paths (the queue's group
+# execution and the worker's MEM_RESET walk) are wired in the shim and the
+# runtime on top of what these tests pin down.
+blackwall_add_test(test_f81_submission_split tests/test_f81_submission_split.cpp)
+blackwall_enable_warnings(test_f81_submission_split)
+blackwall_add_test(test_f81_fence_wait tests/test_f81_fence_wait.cpp)
+blackwall_enable_warnings(test_f81_fence_wait)
+blackwall_add_test(test_f81_driver_cache_trim tests/test_f81_driver_cache_trim.cpp)
+blackwall_enable_warnings(test_f81_driver_cache_trim)
 # D3: the GPU compute clamping of indirect arguments. The unit half builds the
 # plan of a pass from a command signature's own arguments and refuses every
 # record shape a clamp would get wrong; the live half drives the clamping program
