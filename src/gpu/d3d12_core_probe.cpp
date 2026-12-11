@@ -2,28 +2,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "blackwall/gpu/d3d12_core_probe.h"
+#include "blackwall/gpu/d3d12_strings.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #if defined(_WIN32)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  include <windows.h>
-#  include <d3d12.h>
-#  include <dxgi1_6.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
 #endif
 
 namespace blackwall {
+
+#if defined(_WIN32)
 
 namespace {
 
 D3D12CoreCapabilities g_last_probe;
 bool g_has_probe = false;
-
-#if defined(_WIN32)
 
 // The runner's own announcement, read from its image rather than from a
 // variable in this translation unit: a build that does not export the two
@@ -267,12 +270,9 @@ void ReadModuleVersion(const wchar_t* module_path, D3D12CoreCapabilities& out) {
     ReadModuleVersionAtPath(module_path, out);
 }
 
-#endif  // _WIN32
-
 }  // namespace
 
 Status ProbeD3D12Core(D3D12CoreCapabilities& out) {
-#if defined(_WIN32)
     // The D3D12 loader loads D3D12Core.dll when the first device is made, so a
     // probe before that finds no module and says so instead of failing: the
     // announcement is still readable, and that is what decides which module
@@ -305,13 +305,9 @@ Status ProbeD3D12Core(D3D12CoreCapabilities& out) {
         ReadModuleVersion(path, out);
     }
     return Status::Ok();
-#else
-    (void)out;
-    return Status::Error(StatusCode::NotImplemented, "D3D12 is a Windows API");
-#endif
 }
+
 Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out) {
-#if defined(_WIN32)
     if (!device) {
         return Status::Error(StatusCode::InvalidArgument, "A capability probe needs a device");
     }
@@ -395,11 +391,6 @@ Status ProbeD3D12Device(void* device, D3D12CoreCapabilities& out) {
 
     out.device_queried = true;
     return Status::Ok();
-#else
-    (void)device;
-    (void)out;
-    return Status::Error(StatusCode::NotImplemented, "D3D12 is a Windows API");
-#endif
 }
 
 Status ProbeD3D12Capabilities(void* device, D3D12CoreCapabilities& out) {
@@ -413,64 +404,6 @@ Status ProbeD3D12Capabilities(void* device, D3D12CoreCapabilities& out) {
         g_has_probe = true;
     }
     return queried;
-}
-
-std::string ShaderModelName(uint32_t shader_model) {
-    if (shader_model == 0) {
-        return "unknown";
-    }
-    char text[32] = {};
-    std::snprintf(text, sizeof(text), "%u.%u", (shader_model >> 4) & 0xF, shader_model & 0xF);
-    return text;
-}
-
-std::string ResourceBindingTierName(uint32_t tier) {
-    switch (tier) {
-        case 1: return "tier 1";
-        case 2: return "tier 2";
-        case 3: return "tier 3";
-        default: break;
-    }
-    char text[32] = {};
-    std::snprintf(text, sizeof(text), "unknown (%u)", tier);
-    return text;
-}
-
-std::string RaytracingTierName(uint32_t tier) {
-    switch (tier) {
-        case 10: return "1.0";
-        case 11: return "1.1";
-        case 12: return "1.2";
-        default: break;
-    }
-    char text[32] = {};
-    std::snprintf(text, sizeof(text), "unknown (%u)", tier);
-    return text;
-}
-
-std::string MeshShaderTierName(uint32_t tier) {
-#if defined(_WIN32)
-    // The tier values are the enumeration the build's own SDK declares. A newer
-    // SDK has renumbered them once already, so the names follow the constants
-    // the query was compiled with rather than literals this file could
-    // silently drift away from.
-    if (tier == static_cast<uint32_t>(D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)) {
-        return "not supported";
-    }
-    if (tier == static_cast<uint32_t>(D3D12_MESH_SHADER_TIER_1)) {
-        return "tier 1";
-    }
-#else
-    if (tier == 0u) {
-        return "not supported";
-    }
-    if (tier == 1u) {
-        return "tier 1";
-    }
-#endif
-    char text[32] = {};
-    std::snprintf(text, sizeof(text), "unknown (%u)", tier);
-    return text;
 }
 
 MeshEmulationOverride ParseMeshEmulationOverride(const char* value) {
@@ -690,6 +623,7 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
     }
     return report;
 }
+
 const D3D12CoreCapabilities& LastProbedD3D12Capabilities() {
     return g_last_probe;
 }
@@ -697,5 +631,44 @@ const D3D12CoreCapabilities& LastProbedD3D12Capabilities() {
 bool HasProbedD3D12Capabilities() {
     return g_has_probe;
 }
+
+#else  // !_WIN32
+
+Status ProbeD3D12Core(D3D12CoreCapabilities&) {
+    return Status::Error(StatusCode::NotImplemented, "D3D12 is a Windows API");
+}
+
+Status ProbeD3D12Device(void*, D3D12CoreCapabilities&) {
+    return Status::Error(StatusCode::NotImplemented, "D3D12 is a Windows API");
+}
+
+Status ProbeD3D12Capabilities(void*, D3D12CoreCapabilities&) {
+    return Status::Error(StatusCode::NotImplemented, "D3D12 is a Windows API");
+}
+
+std::vector<std::string> MissingD3D12Capabilities(const D3D12CoreCapabilities&,
+                                                 const D3D12CoreRequirements& = {}) {
+    return {"D3D12 is a Windows API"};
+}
+
+std::string D3D12DriverAgeWarning(const D3D12CoreCapabilities&) {
+    return std::string();
+}
+
+std::string FormatD3D12CoreReport(const D3D12CoreCapabilities&,
+                                 const D3D12CoreRequirements& = {}) {
+    return "D3D12 is a Windows API\n";
+}
+
+const D3D12CoreCapabilities& LastProbedD3D12Capabilities() {
+    static D3D12CoreCapabilities empty{};
+    return empty;
+}
+
+bool HasProbedD3D12Capabilities() {
+    return false;
+}
+
+#endif
 
 }  // namespace blackwall

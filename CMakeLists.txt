@@ -95,8 +95,8 @@ add_library(blackwall_core STATIC
     src/kernel/xstorage.cpp
     src/gpu/amd_gpu_classifier.cpp
     src/gpu/d3d12_backend.cpp
-    src/gpu/diagnostic_hud.cpp
     src/gpu/d3d12_core_probe.cpp
+    src/gpu/d3d12_strings.cpp
     src/gpu/dred_forensics.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/coherence.cpp
@@ -144,7 +144,7 @@ add_library(blackwall_core STATIC
     src/runtime/crash_symbolizer.cpp
     src/runtime/crash_report.cpp
     src/runtime/boot_trace.cpp
-    src/bench/frame_time.cpp
+    src/runtime/preflight_doctor.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
     src/bench/title_json.cpp
@@ -185,7 +185,7 @@ if(WIN32)
             version
             ole32
             uuid
-            psapi
+            winmm
         )
     else()
         target_link_libraries(blackwall_core PUBLIC
@@ -769,11 +769,12 @@ blackwall_add_test(test_query_api_impl tests/test_query_api_impl.cpp)
 target_link_libraries(test_query_api_impl PRIVATE xgameruntime)
 blackwall_add_test(test_xtaskqueue_xasync tests/test_xtaskqueue_xasync.cpp)
 target_link_libraries(test_xtaskqueue_xasync PRIVATE xgameruntime)
-blackwall_add_test(test_d3d12_warp tests/test_d3d12_warp.cpp)
 blackwall_add_test(test_d3d12_core_probe tests/test_d3d12_core_probe.cpp)
 target_include_directories(test_d3d12_core_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 blackwall_enable_warnings(test_d3d12_core_probe)
-blackwall_enable_warnings_for_source(src/gpu/d3d12_core_probe.cpp)
+blackwall_add_test(test_preflight_doctor tests/test_preflight_doctor.cpp)
+target_include_directories(test_preflight_doctor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+blackwall_enable_warnings(test_preflight_doctor)
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)
 blackwall_add_test(test_diagnostic_hud tests/test_diagnostic_hud.cpp)

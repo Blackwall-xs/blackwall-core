@@ -17,7 +17,7 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
-#include "blackwall/gpu/rt_bvh.h"
+#include "blackwall/runtime/preflight_doctor.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/version.hpp"
 
@@ -28,6 +28,7 @@ void PrintUsage() {
               << "Blackwall - Xbox Series X|S (Scarlett) HLE Emulator\n"
               << "Usage:\n"
               << "  blackwall --version\n"
+              << "  blackwall --doctor [--json]\n"
               << "  blackwall inspect <package_dir>\n"
               << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
               << "    --vulkan runs the title's device on the Vulkan backend instead of D3D12, so a\n"
@@ -77,6 +78,19 @@ int main(int argc, char** argv) {
     if (cmd == "--version" || cmd == "-v" || cmd == "version") {
         std::cout << blackwall::kVersionBanner << "\n";
         return 0;
+    }
+    if (cmd == "--doctor" || cmd == "doctor") {
+        bool json_output = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json_output = true;
+            } else {
+                std::cerr << "[doctor] unknown option: " << arg << "\n";
+                return 2;
+            }
+        }
+        return blackwall::RunPreflightDoctor(json_output);
     }
     if (cmd == "diag") {
         blackwall::D3D12Backend backend;
