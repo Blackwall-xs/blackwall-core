@@ -1815,6 +1815,11 @@ std::vector<XboxD3D12DescriptorHeapProxy*> g_mirrored_heaps;
 // the registry's lock, so a title with no pooled heap pays one atomic load per
 // descriptor rather than a lock.
 std::atomic<uint32_t> g_mirrored_heap_count{0};
+// F44: the bulk descriptor copies that were staged one descriptor at a time and
+// those that were refused, so a run can say the staging path was really taken
+// and a refused copy is not a silent no-op.
+std::atomic<uint64_t> g_descriptor_copy_staged{0};
+std::atomic<uint64_t> g_descriptor_copy_refusals{0};
 
 // The next base a mirrored heap hands out. A descriptor handle is an opaque
 // SIZE_T a title only does arithmetic on, so a mirrored heap's base lives in an
@@ -1897,6 +1902,27 @@ void ClearRecycledHeapSlots(XboxD3D12DescriptorHeapProxy& heap, uint32_t except_
             heap.native_device->CreateConstantBufferView(&d, target);
         }
     }
+}
+
+// F44: the spans the bulk-copy plan is made over, which are the mirrored heaps
+// of this run as the title sees them: the handle base it was handed, the bytes
+// that base spans and the console's own stride. A heap the host made whole is
+// not in here - its handles are host memory and the plan copies them whole.
+std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> MirroredDescriptorSpans() {
+    std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> spans;
+    if (g_mirrored_heap_count.load(std::memory_order_acquire) == 0) return spans;
+    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
+    spans.reserve(g_mirrored_heaps.size());
+    for (XboxD3D12DescriptorHeapProxy* heap : g_mirrored_heaps) {
+        if (heap == nullptr || heap->mirror == nullptr || heap->increment == 0) continue;
+        blackwall::gpu::d3d12x::DescriptorHeapSpan span;
+        span.base = heap->virtual_start.ptr;
+        span.size = static_cast<std::uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
+        span.console_increment = heap->increment;
+        span.mirrored = true;
+        spans.push_back(span);
+    }
+    return spans;
 }
 
 // F27: the host slot a console descriptor handle must be written at. False when
@@ -11383,6 +11409,56 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSampler(
     return 0;
 }
 
+// F44: performs one planned bulk copy on the host. A segment with host memory at
+// both ends is one host copy; a segment with a mirrored end is placed by the
+// mirror descriptor by descriptor, because that heap's host slots are not the
+// console's order - and the mirror clears a recycled host slot before that copy
+// writes it. Returns false when a descriptor could not be placed, which refuses
+// the rest of the call rather than writing from a handle the host never owned.
+bool ApplyBulkCopyPlan(ID3D12Device* device, const blackwall::gpu::d3d12x::BulkCopyPlan& plan,
+                       const D3D12_CPU_DESCRIPTOR_HANDLE* dst_starts,
+                       const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts,
+                       const std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan>& spans) {
+    if (!device || !plan.ok()) return false;
+    const auto pc_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(plan.host_type);
+    const UINT heap_increment = device->GetDescriptorHandleIncrementSize(pc_type);
+    for (const blackwall::gpu::d3d12x::CopySegment& segment : plan.segments) {
+        // A mirrored end is walked with that heap's own stride, which is what the
+        // title's handle arithmetic used; an end of host memory is walked with
+        // the host's stride for this heap type.
+        const UINT dst_increment =
+            segment.dst_span == blackwall::gpu::d3d12x::kInvalidSpan
+                ? heap_increment
+                : spans[segment.dst_span].console_increment;
+        const UINT src_increment =
+            segment.src_span == blackwall::gpu::d3d12x::kInvalidSpan
+                ? heap_increment
+                : spans[segment.src_span].console_increment;
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = dst_starts[segment.dst_run];
+        D3D12_CPU_DESCRIPTOR_HANDLE src = src_starts[segment.src_run];
+        dst.ptr += static_cast<SIZE_T>(segment.dst_offset) * dst_increment;
+        src.ptr += static_cast<SIZE_T>(segment.src_offset) * src_increment;
+        if (!segment.staged()) {
+            device->CopyDescriptorsSimple(static_cast<UINT>(segment.count), dst, src, pc_type);
+            continue;
+        }
+        for (std::uint64_t k = 0; k < segment.count; ++k) {
+            D3D12_CPU_DESCRIPTOR_HANDLE one_dst = dst;
+            one_dst.ptr += static_cast<SIZE_T>(k) * dst_increment;
+            D3D12_CPU_DESCRIPTOR_HANDLE one_src = src;
+            one_src.ptr += static_cast<SIZE_T>(k) * src_increment;
+            if (!TranslateMirroredDescriptorHandle(one_dst) ||
+                !TranslateMirroredDescriptorHandle(one_src)) {
+                g_descriptor_copy_refusals.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            device->CopyDescriptorsSimple(1, one_dst, one_src, pc_type);
+        }
+        g_descriptor_copy_staged.fetch_add(segment.count, std::memory_order_relaxed);
+    }
+    return true;
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCopyDescriptors(
     void* self, uintptr_t numDstRanges, uintptr_t pDstStarts, uintptr_t pDstSizes,
     uintptr_t numSrcRanges, uintptr_t pSrcStarts, uintptr_t pSrcSizes, uintptr_t type_raw) {
@@ -11391,21 +11467,61 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCopyDescriptors(
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj && obj->pc_device) {
-        auto pc_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(type_raw);
-        if (type_raw >= 4) pc_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // F44: every run is resolved before any of it is copied, so a call the
+        // plan cannot account for is refused whole instead of half-translated.
+        const auto* dst_starts =
+            reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pDstStarts);
+        const auto* dst_sizes = reinterpret_cast<const UINT*>(pDstSizes);
+        const auto* src_starts =
+            reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pSrcStarts);
+        const auto* src_sizes = reinterpret_cast<const UINT*>(pSrcSizes);
+        // A null start array names no run, and a null size array names one
+        // descriptor per run, which is what D3D12 reads it as. Neither is
+        // dereferenced before it is known to be there.
+        if ((numDstRanges != 0 && dst_starts == nullptr) ||
+            (numSrcRanges != 0 && src_starts == nullptr)) {
+            g_descriptor_copy_refusals.fetch_add(1, std::memory_order_relaxed);
+            if (TraceEnabled() && n <= 8) {
+                std::cerr << "[Blackwall][d3d12_xs] Device::CopyDescriptors(#" << n
+                          << ") refused: a range list has no starts\n";
+            }
+            return 0;
+        }
+        std::vector<std::uint64_t> dst_addresses(static_cast<size_t>(numDstRanges));
+        std::vector<std::uint64_t> src_addresses(static_cast<size_t>(numSrcRanges));
+        std::vector<std::uint32_t> dst_counts(static_cast<size_t>(numDstRanges));
+        std::vector<std::uint32_t> src_counts(static_cast<size_t>(numSrcRanges));
+        for (size_t i = 0; i < dst_addresses.size(); ++i) {
+            dst_addresses[i] = dst_starts[i].ptr;
+            dst_counts[i] = dst_sizes ? dst_sizes[i] : 1u;
+        }
+        for (size_t i = 0; i < src_addresses.size(); ++i) {
+            src_addresses[i] = src_starts[i].ptr;
+            src_counts[i] = src_sizes ? src_sizes[i] : 1u;
+        }
+        const std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> spans =
+            MirroredDescriptorSpans();
+        const blackwall::gpu::d3d12x::BulkCopyPlan plan =
+            blackwall::gpu::d3d12x::PlanBulkDescriptorCopy(
+                static_cast<std::uint32_t>(numDstRanges), dst_addresses.data(),
+                dst_counts.data(), static_cast<std::uint32_t>(numSrcRanges),
+                src_addresses.data(), src_counts.data(), static_cast<std::uint32_t>(type_raw),
+                spans);
+        if (!plan.ok()) {
+            g_descriptor_copy_refusals.fetch_add(1, std::memory_order_relaxed);
+            if (TraceEnabled() && n <= 8) {
+                std::cerr << "[Blackwall][d3d12_xs] Device::CopyDescriptors(#" << n
+                          << ") refused: " << plan.diagnostic << "\n";
+            }
+            return 0;
+        }
         if (TraceEnabled() && n <= 8) {
             std::cerr << "[Blackwall][d3d12_xs] Device::CopyDescriptors(#" << n
                       << ", dstRanges=" << numDstRanges << ", srcRanges=" << numSrcRanges
-                      << ", type=" << static_cast<uint32_t>(pc_type) << ")\n";
+                      << ", type=" << plan.host_type
+                      << ", staged=" << (plan.needs_staging ? 1 : 0) << ")\n";
         }
-        obj->pc_device->CopyDescriptors(
-            static_cast<UINT>(numDstRanges),
-            reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pDstStarts),
-            reinterpret_cast<const UINT*>(pDstSizes),
-            static_cast<UINT>(numSrcRanges),
-            reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pSrcStarts),
-            reinterpret_cast<const UINT*>(pSrcSizes),
-            pc_type);
+        ApplyBulkCopyPlan(obj->pc_device, plan, dst_starts, src_starts, spans);
     }
 #endif
     return 0;
@@ -11418,17 +11534,36 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCopyDescriptorsSimple(
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj && obj->pc_device) {
-        D3D12_CPU_DESCRIPTOR_HANDLE dst{destStart};
-        D3D12_CPU_DESCRIPTOR_HANDLE src{srcStart};
-        auto pc_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(type_raw);
-        if (type_raw >= 4) pc_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // F44: one run, so the same plan answers it. It is staged descriptor by
+        // descriptor when either end names a mirrored heap, whose host slots are
+        // not the console's order.
+        const std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> spans =
+            MirroredDescriptorSpans();
+        const std::uint64_t dst_address = destStart;
+        const std::uint64_t src_address = srcStart;
+        const std::uint32_t count = static_cast<std::uint32_t>(numDescs);
+        const blackwall::gpu::d3d12x::BulkCopyPlan plan =
+            blackwall::gpu::d3d12x::PlanBulkDescriptorCopy(
+                1, &dst_address, &count, 1, &src_address, &count,
+                static_cast<std::uint32_t>(type_raw), spans);
+        if (!plan.ok()) {
+            g_descriptor_copy_refusals.fetch_add(1, std::memory_order_relaxed);
+            if (TraceEnabled() && n <= 12) {
+                std::cerr << "[Blackwall][d3d12_xs] Device::CopyDescriptorsSimple(#" << n
+                          << ") refused: " << plan.diagnostic << "\n";
+            }
+            return 0;
+        }
+        const D3D12_CPU_DESCRIPTOR_HANDLE dst{destStart};
+        const D3D12_CPU_DESCRIPTOR_HANDLE src{srcStart};
         if (TraceEnabled() && n <= 12) {
             std::cerr << "[Blackwall][d3d12_xs] Device::CopyDescriptorsSimple(#" << n
                       << ", num=" << numDescs << ", dst=0x" << std::hex << destStart
                       << ", src=0x" << srcStart << std::dec
-                      << ", type=" << static_cast<uint32_t>(pc_type) << ")\n";
+                      << ", type=" << plan.host_type
+                      << ", staged=" << (plan.needs_staging ? 1 : 0) << ")\n";
         }
-        obj->pc_device->CopyDescriptorsSimple(static_cast<UINT>(numDescs), dst, src, pc_type);
+        ApplyBulkCopyPlan(obj->pc_device, plan, &dst, &src, spans);
     }
 #endif
     return 0;
@@ -15214,7 +15349,34 @@ static void ReleaseBindingWindow(D3D12XsDeviceState& dev, RootParameterBinding& 
     binding.window_pinned = false;
     auto it = dev.descriptor_heaps.find(binding.heap_handle);
     if (it == dev.descriptor_heaps.end() || !it->second->mirror) return;
-    it->second->mirror->ReleaseWindow(binding.base_descriptor, binding.num_descriptors);
+    DescriptorHeapEntry& heap = *it->second;
+    heap.mirror->ReleaseWindow(binding.base_descriptor, binding.num_descriptors);
+    // F44: the slots the released window named are no longer pinned, so the
+    // mirror may hand them to another console slot. The clears it owes for the
+    // host slots it recycled are written here, at the moment the table stops
+    // naming them, instead of waiting for an unrelated descriptor write to
+    // drain them: a recycled slot must not keep a view of a resource that may
+    // already be gone.
+    ID3D12Device* native_dev = NativeDeviceOf(dev);
+    if (!heap.native || !native_dev) return;
+    const D3D12_CPU_DESCRIPTOR_HANDLE start = heap.native->GetCPUDescriptorHandleForHeapStart();
+    for (uint32_t host_slot : heap.mirror->TakeClears()) {
+        D3D12_CPU_DESCRIPTOR_HANDLE target = start;
+        target.ptr += static_cast<SIZE_T>(host_slot) * heap.increment;
+        if (static_cast<uint32_t>(heap.desc.Type) == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+            D3D12_SAMPLER_DESC d{};
+            d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+            d.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            d.MaxLOD = 0.0f;
+            native_dev->CreateSampler(&d, target);
+        } else {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
+            native_dev->CreateConstantBufferView(&d, target);
+        }
+    }
 #else
     (void)dev;
     (void)binding;
