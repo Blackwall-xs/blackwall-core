@@ -71,9 +71,21 @@ public:
     // so the next call reports only what was written after it.
     Status TakeDirtyRanges(std::vector<DirtyRange>& out);
 
+    // The same ranges without the reset (F71): the caller that only asks
+    // whether anything is pending - the upload debounce does - keeps the
+    // writes for the next real take, so a deferred upload never consumes the
+    // dirty state it is not uploading yet.
+    Status PeekDirtyRanges(std::vector<DirtyRange>& out);
+
 private:
     void* base_ = nullptr;
     size_t size_ = 0;
+
+    // The one read both the take and the peek run: `reset` decides whether
+    // GetWriteWatch rearms the watch by the same read (its RESET flag does
+    // that atomically with the query, so a write that lands while the caller
+    // copies is already owned by the next take, and nothing is ever lost).
+    Status ReadRanges(bool reset, std::vector<DirtyRange>& out);
 };
 
 // The host's copy of the guest's memory, keyed by the guest's GPU address.

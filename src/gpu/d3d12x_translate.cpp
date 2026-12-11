@@ -1414,4 +1414,212 @@ TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_
     return plan;
 }
 
+// ---------------------------------------------------------------------------
+// F71: cross-dimension SRVs, console-only formats and derived pipeline states
+// ---------------------------------------------------------------------------
+//
+// The rules, in the order a call meets them:
+//
+//  * a 3D resource viewed as a 2D array keeps its slices as W offsets: the
+//    desktop refuses a 2DArray view of a 3D resource, and the console's 2D
+//    slice `s` of mip `m` is the 3D view's mip `m` at W offset `s`, one
+//    slice deep. A plain 2D view of a 3D resource is the same with slice 0
+//    and depth 1 - the console's own semantic for "the top slice".
+//  * a 2D resource viewed as 1D keeps its mip range: the desktop refuses a
+//    1D view of a 2D resource, and the mip fields carry over one to one.
+//  * a view whose dimension already matches the resource passes through
+//    untouched, whatever its format: this layer translates shape, not taste.
+//  * `B5G6R5` has no alpha channel on the desktop but the console's titles
+//    read one and expect it to be 1, so the view maps the fourth shader
+//    component to a forced 1 and keeps the format.
+//  * a depth-stencil plane slice names one plane of the resource: plane 0 is
+//    the depth plane's own view format, plane 1 the stencil plane's, which
+//    is the form the desktop requires a plane view to take.
+
+SrvTranslationPlan PlanSrvTranslation(const SrvTranslationRequest& request) {
+    SrvTranslationPlan plan;
+    plan.view_dimension = request.view_dimension;
+    plan.view_format = request.view_format;
+    for (int i = 0; i < 4; ++i) {
+        plan.component_mapping[i] = request.component_mapping[i];
+    }
+
+    // The format rules first: they compose with the shape rules, and a view
+    // the shape accepts may still need its alpha pinned.
+    if (request.view_format == kFormatB5G6R5Unorm) {
+        // The console's 16-bit B5G6R5 reads alpha as 1; the desktop's has no
+        // fourth channel at all, so the mapping pins it.
+        plan.component_mapping[3] = SrvComponentMapping::ForceValue1;
+        plan.note = "B5G6R5 alpha pinned to 1";
+    }
+    const StencilPlanePlan stencil =
+        PlanStencilPlaneSrvFormat(request.resource_format, request.view_format,
+                                  request.view_plane_slice);
+    if (stencil.apply) {
+        plan.view_format = stencil.view_format;
+        if (plan.note.empty()) {
+            plan.note = stencil.note;
+        } else {
+            plan.note += "; " + stencil.note;
+        }
+    }
+
+    const bool shape_matches =
+        (request.resource_dimension == ResourceDimension::Texture3D &&
+         request.view_dimension == SrvDimension::Texture3D) ||
+        (request.resource_dimension == ResourceDimension::Texture2D &&
+         (request.view_dimension == SrvDimension::Texture2D ||
+          request.view_dimension == SrvDimension::Texture2DArray ||
+          request.view_dimension == SrvDimension::Texture2DMS ||
+          request.view_dimension == SrvDimension::Texture2DMSArray ||
+          request.view_dimension == SrvDimension::TextureCube ||
+          request.view_dimension == SrvDimension::TextureCubeArray)) ||
+        (request.resource_dimension == ResourceDimension::Texture1D &&
+         (request.view_dimension == SrvDimension::Texture1D ||
+          request.view_dimension == SrvDimension::Texture1DArray)) ||
+        (request.resource_dimension == ResourceDimension::Buffer &&
+         request.view_dimension == SrvDimension::Buffer);
+
+    if (shape_matches) {
+        plan.action = plan.note.empty() ? SrvTranslationAction::Forward
+                                        : SrvTranslationAction::Translate;
+        return plan;
+    }
+
+    if (request.resource_dimension == ResourceDimension::Texture3D) {
+        // A 3D resource is only ever a 3D view on the desktop; the console's
+        // 2D (array) view of one is rewritten into the 3D view whose W span
+        // is the slices the 2D form named.
+        if (request.view_dimension != SrvDimension::Texture2D &&
+            request.view_dimension != SrvDimension::Texture2DArray) {
+            plan.action = SrvTranslationAction::Refuse;
+            plan.note = "a 3D resource viewed as dimension " +
+                        std::to_string(static_cast<std::uint32_t>(request.view_dimension)) +
+                        " has no host equivalent";
+            return plan;
+        }
+        plan.action = SrvTranslationAction::Translate;
+        plan.view_dimension = SrvDimension::Texture3D;
+        plan.mip_slice = request.view_mip_slice;
+        plan.first_w_slice =
+            request.view_dimension == SrvDimension::Texture2DArray ? request.view_array_slice : 0;
+        plan.w_size =
+            request.view_dimension == SrvDimension::Texture2DArray ? request.view_array_size : 1;
+        plan.note += plan.note.empty() ? "" : "; ";
+        plan.note +=
+            "the desktop 3D view reads the whole W extent of the mip it names, so the slice "
+            "selection is a documented gap";
+        if (plan.first_w_slice >= request.resource_depth_or_array_size) {
+            plan.action = SrvTranslationAction::Refuse;
+            plan.note = "the 2D slice named is past the 3D resource's depth";
+            plan.view_dimension = request.view_dimension;
+            return plan;
+        }
+        if (plan.first_w_slice + plan.w_size > request.resource_depth_or_array_size) {
+            plan.w_size = request.resource_depth_or_array_size - plan.first_w_slice;
+            plan.note += plan.note.empty() ? "" : "; ";
+            plan.note += "W span clamped to the resource's depth";
+        }
+        return plan;
+    }
+
+    if (request.resource_dimension == ResourceDimension::Texture2D &&
+        request.view_dimension == SrvDimension::Texture1D) {
+        // A 2D resource is only ever a 2D-family view on the desktop; the
+        // console's 1D view of one keeps its mip range in the 2D form.
+        plan.action = SrvTranslationAction::Translate;
+        plan.view_dimension = SrvDimension::Texture2D;
+        plan.mip_slice = request.view_mip_slice;
+        plan.note += plan.note.empty() ? "" : "; ";
+        plan.note += "1D view of a 2D resource rewritten as 2D";
+        return plan;
+    }
+
+    plan.action = SrvTranslationAction::Refuse;
+    plan.note = "a view of dimension " +
+                std::to_string(static_cast<std::uint32_t>(request.view_dimension)) +
+                " on a resource of dimension " +
+                std::to_string(static_cast<std::uint32_t>(request.resource_dimension)) +
+                " has no host equivalent";
+    return plan;
+}
+
+std::uint32_t PlanRenderTargetResourceFormat(std::uint32_t console_format, std::string& note) {
+    note.clear();
+    if (console_format == kFormatR9G9B9E5SharedExp) {
+        // The console renders to R9G9B9E5; the desktop refuses an RTV on it.
+        // The stand-in is the other 32-bit shared-format colour surface the
+        // host does render to, and the precision move is the cost of the
+        // stand-in, so it is named here and in the run log.
+        note = "R9G9B9E5 render target served as R11G11B10_FLOAT (the stand-in)";
+        return kFormatR11G11B10Float;
+    }
+    return console_format;
+}
+
+StencilPlanePlan PlanStencilPlaneSrvFormat(std::uint32_t resource_format,
+                                           std::uint32_t requested_format,
+                                           std::uint32_t plane_slice) {
+    StencilPlanePlan plan;
+    if (plane_slice == 0) {
+        return plan;
+    }
+    // The plane-1 (stencil) view format of each combined depth-stencil
+    // family. Plane 0 keeps the family's own depth view format, which is what
+    // the resource already names; only the stencil plane needs the rewrite.
+    std::uint32_t stencil_format = 0;
+    const char* family = "";
+    if (resource_format == kFormatD32FloatS8X24Uint || resource_format == kFormatR32FloatX8X24Typeless) {
+        stencil_format = kFormatX32TypelessG8X24Uint;
+        family = "D32S8";
+    } else if (resource_format == kFormatD24UnormS8Uint || resource_format == kFormatR24UnormX8Typeless) {
+        stencil_format = kFormatX24TypelessG8Uint;
+        family = "D24S8";
+    } else {
+        return plan;
+    }
+    if (requested_format == stencil_format) {
+        return plan;
+    }
+    plan.apply = true;
+    plan.view_format = stencil_format;
+    plan.note = std::string("stencil plane of a ") + family +
+                " resource viewed as its X-typeless stencil format";
+    return plan;
+}
+
+std::uint32_t EncodeSrvComponentMapping(const SrvComponentMapping (&mapping)[4]) {
+    // The host's own encode rule: three bits per component, the first
+    // component lowest, and the always-set bit at the top so a zero-filled
+    // descriptor is never mistaken for a mapping.
+    std::uint32_t encoded = 0;
+    for (int i = 0; i < 4; ++i) {
+        encoded |= (static_cast<std::uint32_t>(mapping[i]) & 0x7u) << (3u * static_cast<unsigned>(i));
+    }
+    encoded |= 1u << 12;
+    return encoded;
+}
+
+// ---------------------------------------------------------------------------
+// F71: the placed-texture upload debounce
+// ---------------------------------------------------------------------------
+
+TextureUploadTiming PlanTextureUploadTiming(const TextureUploadTimingRequest& request) {
+    if (request.pending_ns == ~0ull) {
+        return TextureUploadTiming::None;
+    }
+    if (request.dirty_row_fraction >= kVideoFrameDirtyFraction) {
+        // One write that covers most of the texture is a CPU-written frame:
+        // uploading it now is what the frame's own cadence wants.
+        return TextureUploadTiming::UploadNow;
+    }
+    // A debounce of zero is no debounce: every pending write uploads at the
+    // next flush, which is the behaviour this path had before the stage.
+    const std::uint64_t debounce = request.debounce_ns;
+    if (request.pending_ns >= debounce) {
+        return TextureUploadTiming::UploadNow;
+    }
+    return TextureUploadTiming::KeepWaiting;
+}
+
 }  // namespace blackwall::gpu::d3d12x

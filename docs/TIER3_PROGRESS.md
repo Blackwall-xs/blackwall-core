@@ -12,11 +12,18 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published (ADR 0003 in
-> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **119/119** on this
-tree's branch `n/f70-torture-fuzz` merged with `origin/main` (this stage
-adds the three F70 targets as targets 117-119, and the whole set passes
-with `BLACKWALL_PREFER_WARP=1`). **116/116** on this
-> tree's branch `n/f73-bringup-forensics` rebased onto `origin/main` at F61
+> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **121/121** on this
+> tree's branch `n/f71-xmem-promotion-detile-srv` rebased onto `origin/main`
+> (F70's `n/f70-torture-fuzz` stage at `119/119` with its three torture,
+> validation-matrix and fuzz targets as targets 117-119; F71 adds
+> `test_xmem_section_promotion` and `test_d3d12x_pso_store`, and the whole
+> set passes with `BLACKWALL_PREFER_WARP=1`; the pre-existing
+> `test_d3d12_spill_arena` AMD driver fault passes under the same switch,
+> measured on the Radeon RX 6750 XT bring-up host). **119/119** on
+> `n/f70-torture-fuzz` merged with `origin/main` (that stage adds the three
+> F70 targets as targets 117-119, and the whole set passes with
+> `BLACKWALL_PREFER_WARP=1`). **116/116** on
+> `n/f73-bringup-forensics` rebased onto `origin/main` at F61
 > (F73 adds the five `test_f73_*` forensics targets as targets 112-116, and
 > the whole set passes with `BLACKWALL_PREFER_WARP=1`; the pre-existing
 > `test_d3d12_spill_arena` AMD driver fault passes under the same switch,

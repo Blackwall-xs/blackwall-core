@@ -92,6 +92,18 @@ void WriteWatch::Release() {
 }
 
 Status WriteWatch::TakeDirtyRanges(std::vector<DirtyRange>& out) {
+    // Reading the watch resets it: the writes after this call are the ones
+    // the next one reports.
+    return ReadRanges(true, out);
+}
+
+Status WriteWatch::PeekDirtyRanges(std::vector<DirtyRange>& out) {
+    // The same answer without the reset: the caller that only asks whether
+    // anything is pending keeps the writes for the next real take (F71).
+    return ReadRanges(false, out);
+}
+
+Status WriteWatch::ReadRanges(bool reset, std::vector<DirtyRange>& out) {
     out.clear();
 #if defined(_WIN32)
     if (!base_ || size_ == 0) {
@@ -101,9 +113,12 @@ Status WriteWatch::TakeDirtyRanges(std::vector<DirtyRange>& out) {
     std::vector<void*> addresses(pages, nullptr);
     ULONG_PTR count = static_cast<ULONG_PTR>(pages);
     DWORD granularity = 0;
-    // Reading the watch resets it: the writes after this call are the ones
-    // the next one reports.
-    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, base_, size_, addresses.data(), &count,
+    // With the reset the watch is rearmed by the same read, which is what
+    // makes the take race-free: a write that lands while the caller copies is
+    // already owned by the next take. Without it the caller only asks what is
+    // pending, and the writes stay for the take.
+    const ULONG flags = reset ? WRITE_WATCH_FLAG_RESET : 0u;
+    if (GetWriteWatch(flags, base_, size_, addresses.data(), &count,
                       &granularity) != 0) {
         return Status::Error(StatusCode::InvalidArgument, "The watch could not be read");
     }
