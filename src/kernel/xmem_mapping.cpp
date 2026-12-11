@@ -3003,4 +3003,243 @@ VramBudgetTracker::Stats VramBudgetTracker::GetStats() const {
     return stats_;
 }
 
+// ---------------------------------------------------------------------------
+// The unified XMem buddy arena (stage F77)
+// ---------------------------------------------------------------------------
+
+uint32_t XMemBuddyArena::DepthForBytes(uint32_t bytes) const {
+    // bytes is already rounded up to 4 KiB and capped at 64 KiB by the caller;
+    // depth 4 is a 4 KiB leaf, depth 0 the whole 64 KiB page.
+    uint32_t depth = 0;
+    uint32_t block = kMaxBlockBytes;
+    while (block > bytes && depth < kDepthCount - 1) {
+        block >>= 1;
+        ++depth;
+    }
+    return depth;
+}
+
+uint32_t XMemBuddyArena::LeafIndex(uint32_t node, uint32_t depth) {
+    // A node at `depth` covers 2^(4-depth) leaves; the first node of its depth
+    // row covers leaf 0, so the leaf offset is (node - 2^depth) * 2^(4-depth).
+    const uint32_t row_base = 1u << depth;
+    const uint32_t span = 1u << (kDepthCount - 1 - depth);
+    return (node - row_base) * span;
+}
+
+bool XMemBuddyArena::Initialize(const Options& options, XMemArenaHost host) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (options.capacity_bytes == 0 || options.capacity_bytes % kMaxBlockBytes != 0) {
+        return false;
+    }
+    // The bookkeeping addresses every 4 KiB leaf of every page as an offset
+    // from the base; keep the arena inside what a uint32 offset of leaf units
+    // names.
+    const uint64_t pages = options.capacity_bytes / kMaxBlockBytes;
+    if (pages > (uint64_t{1} << 32) / kLeavesPerPage) {
+        return false;
+    }
+    capacity_bytes_ = options.capacity_bytes;
+    pages_.assign(static_cast<size_t>(pages), Page{});
+    // Every page starts as one whole free 64 KiB block: the root node free.
+    for (Page& page : pages_) {
+        page.free_mask = 1u << 1;
+    }
+    host_ = std::move(host);
+    live_.clear();
+    stats_ = XMemBuddyArenaStats{};
+    generation_ = 0;
+    return true;
+}
+
+void XMemBuddyArena::Shutdown() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t i = 0; i < pages_.size(); ++i) {
+        Page& page = pages_[i];
+        if (page.committed && host_.decommit) {
+            host_.decommit(static_cast<uint64_t>(i) * kMaxBlockBytes, kMaxBlockBytes);
+            stats_.decommit_calls += 1;
+            stats_.decommit_bytes += kMaxBlockBytes;
+        }
+        page = Page{};
+    }
+    live_.clear();
+}
+
+bool XMemBuddyArena::Allocate(uint32_t bytes, XMemArenaLease* out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (out == nullptr || bytes == 0 || bytes > kMaxBlockBytes) {
+        stats_.refused += 1;
+        return false;
+    }
+    const uint32_t rounded = (bytes + kMinBlockBytes - 1) & ~(kMinBlockBytes - 1);
+    const uint32_t depth = DepthForBytes(rounded);
+    // First fit: the shallowest free block that covers the size, lowest page
+    // first. Depth `depth` first, then the shallower rows, so a free block of
+    // the right size is never split for nothing.
+    for (uint32_t d = depth;; --d) {
+        for (size_t i = 0; i < pages_.size(); ++i) {
+            Page& page = pages_[i];
+            const uint32_t row_base = 1u << d;
+            const uint32_t row_top = 1u << (d + 1);
+            for (uint32_t node = row_base; node < row_top; ++node) {
+                if ((page.free_mask & (1u << node)) == 0) {
+                    continue;
+                }
+                // Split down to the depth asked, then hand out the left path.
+                while (d < depth) {
+                    page.free_mask &= ~(1u << node);
+                    page.split_mask |= (1u << node);
+                    const uint32_t right = node * 2 + 1;
+                    page.free_mask |= (1u << right);
+                    stats_.splits += 1;
+                    node = node * 2;
+                    ++d;
+                }
+                page.free_mask &= ~(1u << node);
+                const uint64_t offset = static_cast<uint64_t>(i) * kMaxBlockBytes +
+                                        static_cast<uint64_t>(LeafIndex(node, depth)) * kMinBlockBytes;
+                // Commit every page the block covers that is not in use yet.
+                const uint64_t first_page = offset / kMaxBlockBytes;
+                const uint64_t last_page = (offset + rounded - 1) / kMaxBlockBytes;
+                for (uint64_t p = first_page; p <= last_page; ++p) {
+                    Page& covered = pages_[static_cast<size_t>(p)];
+                    if (!covered.committed) {
+                        if (host_.commit && !host_.commit(p * kMaxBlockBytes, kMaxBlockBytes)) {
+                            // Roll this hand-out back: nothing was handed out,
+                            // so the tree is put back the way it was found.
+                            uint32_t back = node;
+                            uint32_t back_depth = depth;
+                            while (true) {
+                                if (back != 1) {
+                                    const uint32_t parent = back / 2;
+                                    const uint32_t sibling = back ^ 1;
+                                    if ((page.free_mask & (1u << sibling)) != 0 &&
+                                        (page.split_mask & (1u << parent)) != 0) {
+                                        page.free_mask &= ~((1u << back) | (1u << sibling));
+                                        page.split_mask &= ~(1u << parent);
+                                        page.free_mask |= (1u << parent);
+                                        back = parent;
+                                        --back_depth;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            page.free_mask |= (1u << back);
+                            stats_.refused += 1;
+                            return false;
+                        }
+                        covered.committed = true;
+                        stats_.commit_calls += 1;
+                        stats_.commit_bytes += kMaxBlockBytes;
+                    }
+                    covered.live += 1;
+                }
+                const uint32_t taken_generation = ++generation_;
+                live_[offset] = Live{rounded, taken_generation};
+                *out = XMemArenaLease{offset, rounded, taken_generation};
+                stats_.handouts += 1;
+                return true;
+            }
+        }
+        if (d == 0) break;
+    }
+    stats_.refused += 1;
+    return false;
+}
+
+bool XMemBuddyArena::Release(const XMemArenaLease& lease) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = live_.find(lease.offset);
+    if (it == live_.end() || it->second.bytes != lease.bytes ||
+        it->second.generation != lease.generation) {
+        stats_.stale_leases += 1;
+        return false;
+    }
+    const uint32_t rounded = it->second.bytes;
+    live_.erase(it);
+    const uint64_t page_index = lease.offset / kMaxBlockBytes;
+    Page& page = pages_[static_cast<size_t>(page_index)];
+    const uint32_t depth = DepthForBytes(rounded);
+    const uint32_t leaves = 1u << (kDepthCount - 1 - depth);
+    const uint32_t first_leaf =
+        static_cast<uint32_t>((lease.offset % kMaxBlockBytes) / kMinBlockBytes);
+    // The node that names this block: the leaf row entry that covers it.
+    uint32_t node = (1u << depth) + first_leaf / leaves;
+    uint32_t d = depth;
+    page.free_mask |= (1u << node);
+    // Coalesce upward while the buddy is a whole free block too.
+    while (node > 1) {
+        const uint32_t parent = node / 2;
+        const uint32_t buddy = node ^ 1;
+        if ((page.free_mask & (1u << buddy)) == 0 ||
+            (page.split_mask & (1u << parent)) == 0) {
+            break;
+        }
+        page.free_mask &= ~((1u << node) | (1u << buddy));
+        page.split_mask &= ~(1u << parent);
+        page.free_mask |= (1u << parent);
+        stats_.coalesced += 1;
+        node = parent;
+        --d;
+    }
+    // Drop one live reference from every page the block covers; a page this
+    // emptied is decommitted, which is what makes a late read fault instead of
+    // answering reused bytes.
+    const uint64_t last_page = (lease.offset + rounded - 1) / kMaxBlockBytes;
+    for (uint64_t p = page_index; p <= last_page; ++p) {
+        Page& covered = pages_[static_cast<size_t>(p)];
+        if (covered.live > 0) covered.live -= 1;
+        if (covered.live == 0 && covered.committed) {
+            if (host_.decommit) {
+                host_.decommit(p * kMaxBlockBytes, kMaxBlockBytes);
+            }
+            covered.committed = false;
+            stats_.decommit_calls += 1;
+            stats_.decommit_bytes += kMaxBlockBytes;
+        }
+    }
+    stats_.releases += 1;
+    return true;
+}
+
+bool XMemBuddyArena::ValidateLease(const XMemArenaLease& lease) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = live_.find(lease.offset);
+    if (it == live_.end() || it->second.bytes != lease.bytes ||
+        it->second.generation != lease.generation) {
+        stats_.stale_leases += 1;
+        return false;
+    }
+    return true;
+}
+
+uint64_t XMemBuddyArena::CommittedBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t committed = 0;
+    for (const Page& page : pages_) {
+        if (page.committed) committed += kMaxBlockBytes;
+    }
+    return committed;
+}
+
+uint64_t XMemBuddyArena::LiveBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t live = 0;
+    for (const auto& entry : live_) {
+        live += entry.second.bytes;
+    }
+    return live;
+}
+
+size_t XMemBuddyArena::LiveCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return live_.size();
+}
+
+bool XMemBuddyArenaSwitchIsOn(const char* value) noexcept {
+    return value != nullptr && value[0] == '1';
+}
+
 }  // namespace blackwall
