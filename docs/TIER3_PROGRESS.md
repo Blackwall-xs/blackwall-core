@@ -19,8 +19,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > and `test_udmabuf` as three new targets on top of the targets main had added
 > for F70 and F71, stage F56 adds no new CTest target, its four checks extending
 > `test_d3d12_descriptor_mirror`, and F74's `n/f74-preflight-doctor` adds
-> `test_preflight_doctor` as target 125; this branch adds
-> `test_xmem_gpu_fault_buffer` on top of that, and the whole set passes with
+> `test_preflight_doctor`; this branch adds `test_xmem_gpu_fault_buffer`, the
+> merged tree registers 126 targets, and the whole set passes with
 > `BLACKWALL_PREFER_WARP=1`; the pre-existing `test_d3d12_spill_arena` AMD
 > driver fault passes under the same switch, measured on the Radeon RX 6750 XT
 > bring-up host). **125/125** on `n/f74-preflight-doctor` merged with
