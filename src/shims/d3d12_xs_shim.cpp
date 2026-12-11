@@ -8197,6 +8197,11 @@ intptr_t Pix3ListMarker(void* self, uintptr_t metadata, uintptr_t data, uintptr_
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj == nullptr) return 0;
+    // Both switches off is the no-op the slots were before this stage: no
+    // decode, no journal, no cost beyond the two cached switch reads.
+    const bool events = blackwall::gpu::pix3::EventsEnabled();
+    const bool timing = blackwall::gpu::pix3::TimingEnabled();
+    if (!events && !timing) return 0;
     blackwall::gpu::pix3::DecodedEvent decoded;
     const bool decoded_ok = blackwall::gpu::pix3::Decode(
         static_cast<uint32_t>(metadata), reinterpret_cast<const void*>(data),
@@ -8206,12 +8211,14 @@ intptr_t Pix3ListMarker(void* self, uintptr_t metadata, uintptr_t data, uintptr_
         // cannot explain is dropped, never shown as a name.
         return 0;
     }
-    if (decoded_ok && !blackwall::gpu::pix3::EventsEnabled()) return 0;
-    if (decoded_ok) {
+    if (decoded_ok && events) {
+        // The breadcrumb journal is the events switch's answer alone; the
+        // timing switch brackets passes whether or not the names are
+        // journalled, so either switch works on its own.
         blackwall::gpu::pix3::AppendPassBreadcrumb(
             blackwall::gpu::passes::QueueKindName(obj->pix3_queue_kind), decoded.name);
     }
-    if (!blackwall::gpu::pix3::TimingEnabled()) return 0;
+    if (!timing) return 0;
     auto& profiler = blackwall::gpu::passes::GpuPassProfiler::Global();
     const bool takes_queries =
         obj->pc_list != nullptr &&

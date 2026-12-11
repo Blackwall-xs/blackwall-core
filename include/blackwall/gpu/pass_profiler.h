@@ -19,9 +19,10 @@
 // The decision layer - which query slots a pass takes, how tick pairs become
 // milliseconds, how the passes of a run aggregate per queue and per name - is
 // device-free and tested without a device. The live half holds the query
-// heap, the readback buffer and the resolve list one host device owns, behind
-// the `BLACKWALL_PIX3_TIMING=1` switch (off by default), and resolves on the
-// queue's own submission path.
+// heap, the readback buffer and the resolve lists one host device owns, one
+// resolve list per command-list type that records queries (direct and
+// compute), behind the `BLACKWALL_PIX3_TIMING=1` switch (off by default), and
+// resolves on the queue's own submission path.
 //
 // One limit is a rule of the host API, not a choice: a copy command list
 // records no queries, so a pass bracketed on a COPY queue is journalled by
@@ -172,8 +173,9 @@ std::string FormatPassTimingsJson(const FrameSummary& summary,
                                   const std::vector<ResolvedPass>& passes);
 
 // The live half. The profiler holds one query heap, one readback buffer and
-// one fence per host device, created the first time a timed pass asks for
-// them, and resolves through a command list made to match the queue kind the
+// one fence per host device, plus one resolve list per command-list type that
+// records queries, created the first time a timed pass asks for them, and
+// resolves through the command list made to match the queue kind the
 // submission ran on. `void*` keeps this header free of d3d12.h so the
 // device-free half tests anywhere; the live half is Windows-only and its
 // arguments are the COM pointers the shim already holds.

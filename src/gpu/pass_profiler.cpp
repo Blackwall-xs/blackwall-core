@@ -290,12 +290,19 @@ constexpr DWORD kResolveWaitMs = 250;
 }  // namespace
 
 struct GpuPassProfiler::Impl {
+    // One resolve channel per command-list type that records queries: the
+    // list a queue executes must be made to match the queue's own type, so a
+    // COMPUTE queue resolves through a COMPUTE list, never through the
+    // DIRECT one. A COPY queue records no queries and resolves nothing.
+    struct ResolveChannel {
+        ID3D12CommandAllocator* alloc = nullptr;
+        ID3D12GraphicsCommandList* list = nullptr;
+    };
     struct DeviceState {
         ID3D12Device* device = nullptr;
         ID3D12QueryHeap* heap = nullptr;
         ID3D12Resource* readback = nullptr;
-        ID3D12CommandAllocator* alloc = nullptr;
-        ID3D12GraphicsCommandList* resolve_list = nullptr;
+        ResolveChannel channels[2] = {};  // 0 direct, 1 compute
         ID3D12Fence* fence = nullptr;
         HANDLE resolve_event = nullptr;
         uint64_t fence_value = 0;
@@ -355,17 +362,22 @@ struct GpuPassProfiler::Impl {
             state->readback = nullptr;
         }
 
-        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                  IID_PPV_ARGS(&state->alloc)))) {
-            state->alloc = nullptr;
-        }
-        if (state->alloc != nullptr &&
-            FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, state->alloc,
-                                             nullptr, IID_PPV_ARGS(&state->resolve_list)))) {
-            state->resolve_list = nullptr;
-        } else if (state->resolve_list != nullptr) {
-            // The list is born recording; close it until a resolve opens it.
-            state->resolve_list->Close();
+        for (int channel_index = 0; channel_index < 2; ++channel_index) {
+            const D3D12_COMMAND_LIST_TYPE type = channel_index == 0
+                                                     ? D3D12_COMMAND_LIST_TYPE_DIRECT
+                                                     : D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            ResolveChannel& channel = state->channels[channel_index];
+            if (FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&channel.alloc)))) {
+                channel.alloc = nullptr;
+            }
+            if (channel.alloc != nullptr &&
+                FAILED(device->CreateCommandList(0, type, channel.alloc, nullptr,
+                                                 IID_PPV_ARGS(&channel.list)))) {
+                channel.list = nullptr;
+            } else if (channel.list != nullptr) {
+                // The list is born recording; close it until a resolve opens it.
+                channel.list->Close();
+            }
         }
 
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&state->fence)))) {
@@ -374,16 +386,23 @@ struct GpuPassProfiler::Impl {
         state->resolve_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
         // A device whose pieces did not all come up still serves the journal:
-        // the passes are decoded and named, and timed out of the aggregate.
+        // the passes are decoded and named, and timed out of the aggregate. The
+        // direct channel is the one the pieces are required for; a compute
+        // channel that did not come up refuses compute resolves untimed.
         state->resolve_failed = state->heap == nullptr || state->readback == nullptr ||
-                                state->alloc == nullptr || state->resolve_list == nullptr ||
+                                state->channels[0].alloc == nullptr ||
+                                state->channels[0].list == nullptr ||
                                 state->fence == nullptr || state->resolve_event == nullptr;
         return !state->resolve_failed;
     }
 
     void Destroy(DeviceState* state) {
-        if (state->resolve_list) state->resolve_list->Release();
-        if (state->alloc) state->alloc->Release();
+        for (int channel_index = 0; channel_index < 2; ++channel_index) {
+            if (state->channels[channel_index].list) state->channels[channel_index].list->Release();
+            if (state->channels[channel_index].alloc) {
+                state->channels[channel_index].alloc->Release();
+            }
+        }
         if (state->readback) state->readback->Release();
         if (state->heap) state->heap->Release();
         if (state->fence) state->fence->Release();
@@ -480,25 +499,22 @@ void GpuPassProfiler::AdoptAndResolve(const void* device_key, void* id3d12_queue
                 resolved.push_back(std::move(pass));
             }
             ++impl_->refused_submissions;
-        } else if (state->high_water == 0) {
-            outcome.refused = true;
-            outcome.refusal = "no queries recorded";
         } else {
-            ID3D12GraphicsCommandList* list = state->resolve_list;
-            list->Reset(state->alloc, nullptr);
-            // Resolve every slot the run has ever handed out; the pairs a pass
-            // released keep stale values that no live pair reads.
-            list->ResolveQueryData(state->heap, D3D12_QUERY_TYPE_TIMESTAMP, 0,
-                                   state->high_water, state->readback, 0);
-            list->Close();
-            ID3D12CommandList* lists[] = {list};
-            queue->ExecuteCommandLists(1, lists);
-            ++state->fence_value;
-            state->fence->Signal(state->fence_value);
-            state->fence->SetEventOnCompletion(state->fence_value, state->resolve_event);
-            if (WaitForSingleObject(state->resolve_event, kResolveWaitMs) != WAIT_OBJECT_0) {
-                // The GPU did not answer in time: the frame's passes are named
-                // and untimed, and the pairs still come back for the next frame.
+            // The channel the queue's own type resolves through, and whether
+            // any interval the submission carried actually holds a pair: a
+            // copy submission journals untimed and resolves nothing.
+            Impl::ResolveChannel* channel = nullptr;
+            if (kind == QueueKind::Direct) channel = &state->channels[0];
+            else if (kind == QueueKind::Compute) channel = &state->channels[1];
+            ID3D12GraphicsCommandList* list = channel != nullptr ? channel->list : nullptr;
+            bool have_slots = false;
+            for (const PassInterval& interval : intervals) {
+                if (interval.begin_slot != kNoQuerySlot && interval.end_slot != kNoQuerySlot) {
+                    have_slots = true;
+                    break;
+                }
+            }
+            auto journal_untimed = [&]() {
                 for (const PassInterval& interval : intervals) {
                     ResolvedPass pass;
                     pass.name = interval.name;
@@ -506,22 +522,59 @@ void GpuPassProfiler::AdoptAndResolve(const void* device_key, void* id3d12_queue
                     resolved.push_back(std::move(pass));
                 }
                 outcome.untimed += static_cast<uint32_t>(intervals.size());
+            };
+            if (list == nullptr) {
+                // No resolve list for this queue's kind: every pass is named
+                // and untimed, and the pairs come back for the next frame.
+                outcome.refused = true;
+                outcome.refusal = "no resolve list for this queue kind";
+                journal_untimed();
+            } else if (!have_slots) {
+                outcome.refused = true;
+                outcome.refusal = "no queries recorded";
+                journal_untimed();
+            } else if (FAILED(list->Reset(channel->alloc, nullptr))) {
+                // The allocator is still in flight from a resolve whose wait
+                // timed out: untimed this round, never a device removal.
+                outcome.refused = true;
+                outcome.refusal = "resolve list not ready";
+                journal_untimed();
             } else {
-                D3D12_RANGE mapped{0, static_cast<SIZE_T>(state->high_water * sizeof(uint64_t))};
-                void* data = nullptr;
-                HRESULT hr = state->readback->Map(0, &mapped, &data);
-                if (SUCCEEDED(hr) && data != nullptr) {
-                    std::memcpy(state->values, data, mapped.End);
-                    D3D12_RANGE unmapped_none{0, 0};
-                    state->readback->Unmap(0, &unmapped_none);
+                // Resolve every slot the run has ever handed out; the pairs a
+                // pass released keep stale values that no live pair reads.
+                list->ResolveQueryData(state->heap, D3D12_QUERY_TYPE_TIMESTAMP, 0,
+                                       state->high_water, state->readback, 0);
+                list->Close();
+                ID3D12CommandList* lists[] = {list};
+                queue->ExecuteCommandLists(1, lists);
+                // The fence is signalled from the GPU side, on the queue the
+                // resolve ran on, so the wait below waits for the resolve list
+                // to have run: Fence::Signal answers at once from the CPU and
+                // the readback would map over unfinished work.
+                ++state->fence_value;
+                state->fence->SetEventOnCompletion(state->fence_value, state->resolve_event);
+                if (FAILED(queue->Signal(state->fence, state->fence_value)) ||
+                    WaitForSingleObject(state->resolve_event, kResolveWaitMs) != WAIT_OBJECT_0) {
+                    // The GPU did not answer in time: the frame's passes are named
+                    // and untimed, and the pairs still come back for the next frame.
+                    journal_untimed();
+                } else {
+                    D3D12_RANGE mapped{0, static_cast<SIZE_T>(state->high_water * sizeof(uint64_t))};
+                    void* data = nullptr;
+                    HRESULT hr = state->readback->Map(0, &mapped, &data);
+                    if (SUCCEEDED(hr) && data != nullptr) {
+                        std::memcpy(state->values, data, mapped.End);
+                        D3D12_RANGE unmapped_none{0, 0};
+                        state->readback->Unmap(0, &unmapped_none);
+                    }
+                    // ResolvePassTimings answers the queue kind Unknown because it
+                    // is device-free; the kind the resolve ran under is the queue
+                    // these passes belong to, so it is stamped here.
+                    outcome = ResolvePassTimings(intervals, SUCCEEDED(hr) ? state->values : nullptr,
+                                                 SUCCEEDED(hr) ? state->high_water : 0, frequency_hz);
+                    for (ResolvedPass& pass : outcome.passes) pass.queue = kind;
+                    resolved = outcome.passes;
                 }
-                // ResolvePassTimings answers the queue kind Unknown because it
-                // is device-free; the kind the resolve ran under is the queue
-                // these passes belong to, so it is stamped here.
-                outcome = ResolvePassTimings(intervals, SUCCEEDED(hr) ? state->values : nullptr,
-                                             SUCCEEDED(hr) ? state->high_water : 0, frequency_hz);
-                for (ResolvedPass& pass : outcome.passes) pass.queue = kind;
-                resolved = outcome.passes;
             }
             // Every pair the intervals carried is back in the ring now: the
             // resolve has run, so the next frame can bracket the same passes.

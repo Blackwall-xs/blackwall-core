@@ -855,15 +855,19 @@ bool SwitchFromEnvironment(const char* value) {
     return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
-const char* EnvironmentValue(const char* name) {
-    return std::getenv(name);
-}
-
 }  // namespace
 
 bool EventsEnabledFromEnvironment(const char* value) { return SwitchFromEnvironment(value); }
-bool EventsEnabled() { return SwitchFromEnvironment(EnvironmentValue("BLACKWALL_PIX3_EVENTS")); }
+bool EventsEnabled() {
+    // Read once per process, the way the DRED switch is: a marker call must
+    // not pay an environment scan per pass name.
+    static const bool enabled = SwitchFromEnvironment(std::getenv("BLACKWALL_PIX3_EVENTS"));
+    return enabled;
+}
 bool TimingEnabledFromEnvironment(const char* value) { return SwitchFromEnvironment(value); }
-bool TimingEnabled() { return SwitchFromEnvironment(EnvironmentValue("BLACKWALL_PIX3_TIMING")); }
+bool TimingEnabled() {
+    static const bool enabled = SwitchFromEnvironment(std::getenv("BLACKWALL_PIX3_TIMING"));
+    return enabled;
+}
 
 }  // namespace blackwall::gpu::pix3
