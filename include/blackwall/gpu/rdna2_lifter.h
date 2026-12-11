@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -378,6 +379,71 @@ Status LiftResourceBindings(
     ResourceBindings& out);
 
 // ---------------------------------------------------------------------------
+// F57 (issue #204): the optional passes of a lift, and the cache key that
+// names only the ones a program invokes
+// ---------------------------------------------------------------------------
+//
+// A lift's module depends on the optional passes it runs - the RayQuery
+// lowering, the wave64-on-wave32 loop lowering, the optimization fixpoint - and
+// on the code of those passes.  Until this stage the key folded one global ABI
+// version, so a change to any one pass retired every entry in the cache,
+// including the ones whose program never invoked the pass that changed: during
+// lifter development, every edit emptied the cache whole.
+//
+// The key now folds each invoked pass's own ABI version and nothing else.  A
+// change to one pass retires only the entries whose programs invoke it; a
+// program that invokes none of the passes that changed keeps its entry, which
+// is what "scoped" means here.  Which passes a program invokes is read from
+// the program itself (the one `image_bvh_intersect_ray` names, the wave64
+// program lowered onto 32-lane host waves, the one asked to optimize), so the
+// key is still computable before the cache is asked - that is what makes the
+// lookup possible at all.
+
+// The optional passes a lift may run, named once so a caller and a test spell
+// them the same way.
+enum class LiftPass : uint8_t {
+    kRayQueryLowering = 0,  // `image_bvh_intersect_ray` -> `dx.op.rayQuery_*`
+    kWave64LightLoop = 1,   // the wave64-on-wave32 loop and barrier lowering
+    kOptimizer = 2,         // the module optimization fixpoint (`optimize`)
+};
+
+inline constexpr size_t kLiftPassCount = 3;
+
+// One bit per pass, in `LiftPass` order.
+inline constexpr uint32_t LiftPassBit(LiftPass pass) {
+    return uint32_t{1} << static_cast<size_t>(pass);
+}
+
+// The ABI version of each optional pass, in `LiftPass` order.  A change to one
+// pass's lowering bumps its own version and retires only the keys of the
+// programs that invoke it; the versions of the passes it does not invoke
+// cannot touch its key.
+inline constexpr std::array<uint64_t, kLiftPassCount> kLiftPassAbiVersion = {
+    1,  // kRayQueryLowering
+    1,  // kWave64LightLoop
+    1,  // kOptimizer
+};
+
+// Which optional passes a lift of `program` under `options` invokes, one bit
+// per `LiftPass`.  The RayQuery answer is read from the program's own
+// instructions, so this costs one decode of the program; the decode is
+// memoized per program, so a title that lifts the same program twice pays for
+// it once.  A program whose instructions cannot be decoded names every
+// instruction-dependent pass, because a key that is too new is a cache miss
+// and never a wrong hit.
+uint32_t InvokedLiftPasses(const NativeProgram& program, const LiftOptions& options);
+
+// The options digest of a lift, over the pass ABI versions `pass_versions`
+// names, folded in for the invoked passes only.  Published so a test can prove
+// the scoping - that a pass's version changing moves only the keys of the
+// programs that invoke it - without a runtime table a release build would
+// never read.  `MakeLiftKey` passes `kLiftPassAbiVersion`.
+uint64_t LiftOptionsDigest(
+    const NativeProgram& program,
+    const LiftOptions& options,
+    const std::array<uint64_t, kLiftPassCount>& pass_versions);
+
+// ---------------------------------------------------------------------------
 // Lifted DXIL disk cache (stage C3)
 // ---------------------------------------------------------------------------
 //
@@ -463,8 +529,11 @@ struct LiftCacheStats {
 // put them gets.
 class LiftCache {
 public:
-    // The on-disk format this build reads and writes.
-    static constexpr uint32_t kFormatVersion = 1;
+    // The on-disk format this build reads and writes.  Format 2 is the F57 key:
+    // the options digest folds the invoked passes' own ABI versions instead of
+    // one global one, so an entry of format 1 is a key this build would never
+    // compute again and is refused and deleted rather than served.
+    static constexpr uint32_t kFormatVersion = 2;
     // The largest module one entry may hold.  A length word past this is refused
     // before anything is sized from it.
     static constexpr uint64_t kMaxEntryBytes = 64ull * 1024ull * 1024ull;

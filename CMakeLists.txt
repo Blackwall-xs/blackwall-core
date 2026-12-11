@@ -125,6 +125,8 @@ add_library(blackwall_core STATIC
     src/gpu/descriptor_mirror.cpp
     src/gpu/pipeline_pool.cpp
     src/gpu/pipeline_warmup.cpp
+    src/gpu/commit_headroom.cpp
+    src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
     src/gpu/present_pacing.cpp
     src/gpu/xg_layout.cpp
@@ -867,6 +869,14 @@ target_link_libraries(test_d3d12x_extended_slots PRIVATE d3d12_xs)
 # and are pinned to them here, as the N4 pair above is.
 blackwall_add_test(test_shader_heap tests/test_shader_heap.cpp)
 blackwall_enable_warnings(test_shader_heap)
+# F57 (issue #204): the scoped shader-cache keys, the hot drawn-PSO record and
+# the commit-headroom guard, each proven without a device.
+blackwall_add_test(test_f57_scoped_cache_keys tests/test_f57_scoped_cache_keys.cpp)
+blackwall_enable_warnings(test_f57_scoped_cache_keys)
+blackwall_add_test(test_f57_drawn_pso_hotset tests/test_f57_drawn_pso_hotset.cpp)
+blackwall_enable_warnings(test_f57_drawn_pso_hotset)
+blackwall_add_test(test_f57_commit_headroom tests/test_f57_commit_headroom.cpp)
+blackwall_enable_warnings(test_f57_commit_headroom)
 blackwall_add_test(test_d3d12_descriptor_mirror tests/test_d3d12_descriptor_mirror.cpp)
 blackwall_enable_warnings(test_d3d12_descriptor_mirror)
 blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
@@ -875,6 +885,8 @@ blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
 blackwall_enable_warnings_for_source(src/gpu/descriptor_mirror.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_pool.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_warmup.cpp)
+blackwall_enable_warnings_for_source(src/gpu/commit_headroom.cpp)
+blackwall_enable_warnings_for_source(src/gpu/drawn_pso_hotset.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)

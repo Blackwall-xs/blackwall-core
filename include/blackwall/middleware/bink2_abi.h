@@ -142,20 +142,33 @@ typedef struct BINKFRAMEBUFFERS {
 // One audio track of a movie, as the container describes it and this decoder
 // produces it.
 //
-// A track is a lapped transform codec: consecutive packets overlap, so the PCM
-// BinkReadAudioFrames hands out is one continuous waveform and never a spliced
-// run of blocks. `sample_rate` and `channels` are the format the track decodes
-// to; `samples_per_packet` is how many samples each packet adds to it. All
-// fields are written by BinkGetAudioTrackInfo.
+// A track is a transform codec: consecutive packets of a lapped transform
+// overlap, so the PCM BinkReadAudioFrames hands out is one continuous waveform
+// and never a spliced run of blocks, while a block transform's packets stand
+// alone. `sample_rate` and `channels` are the format the track decodes to;
+// `samples_per_packet` is how many samples each packet adds to it. `Transform`
+// is one of the BINKAUDIOTRANSFORM ids below, or
+// BINKAUDIOTRANSFORM_UNDECLARED while no packet and no header record has
+// stated the format yet. All fields are written by BinkGetAudioTrackInfo.
 typedef struct BINKAUDIOTRACK {
     uint32_t SampleRate;
     uint32_t Channels;
     uint32_t BitsPerSample;
     uint32_t SamplesPerPacket;
+    uint32_t Transform;
     // Packets decoded so far, and samples decoded but not yet read.
     uint64_t PacketsDecoded;
     uint64_t SamplesQueued;
 } BINKAUDIOTRACK;
+
+// The inverse transform a track's packets use, as BINKAUDIOTRACK::Transform
+// reports it. The ids are this decoder's own.
+enum {
+    BINKAUDIOTRANSFORM_MDCT = 0,       // lapped inverse MDCT, sine window, 50% overlap
+    BINKAUDIOTRANSFORM_DCT4 = 1,       // block inverse DCT-IV, packets independent
+    BINKAUDIOTRANSFORM_RDFT = 2,       // lapped inverse real DFT, 50% overlap
+    BINKAUDIOTRANSFORM_UNDECLARED = 0xFFFFFFFF
+};
 
 // What BinkGetPlatformInfo reports about a stream: the geometry the decoder
 // produces, the planes the title registered, and the async thread pool state.
@@ -299,6 +312,24 @@ BLACKWALL_BINK2_API uint32_t BinkReadAudioFrames(
     uint32_t track,
     void* dest,
     uint32_t frames);
+
+// Select the track the stream decodes. `track` names one track, or
+// BINKSOUNDTRACK_ALL (the default) decodes every track the container carries.
+// The packets of a track that is not selected are walked over without
+// decoding, so a title that plays one track of many pays for one. A track the
+// stream does not have is refused with the selection left as it was. The
+// answer is the selection that was in force until the call.
+#define BINKSOUNDTRACK_ALL 0xFFFFFFFFu
+BLACKWALL_BINK2_API uint32_t BinkSetSoundTrack(BINK* bnk, uint32_t track);
+BLACKWALL_BINK2_API uint32_t BinkGetSoundTrack(BINK* bnk);
+
+// The media time of the next PCM sample a read from `track` will hand out, in
+// microseconds of the track's own sample rate. Reads advance it, decoding
+// queues behind it, and a seek (or a loop wrap) resets it to the seeked
+// frame's own position, which is what keeps the audio and the picture on the
+// same clock. Zero before the track's format is known and for a track the
+// stream does not have.
+BLACKWALL_BINK2_API int64_t BinkGetAudioTimestampMicros(BINK* bnk, uint32_t track);
 
 // Release every stream and every recorded hook this shim holds. A BINK handle
 // obtained before the call is no longer valid afterwards.

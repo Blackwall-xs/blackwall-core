@@ -36,6 +36,8 @@
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/dred_forensics.h"
+#include "blackwall/gpu/commit_headroom.h"
+#include "blackwall/gpu/drawn_pso_hotset.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/gpu/pso_seh_guard.h"
@@ -794,6 +796,10 @@ struct D3D12XsDeviceState {
     uint64_t pso_blob_misses = 0;
     uint64_t pso_blob_persist_failures = 0;
     uint64_t pso_cold_evictions = 0;
+    // F57: how many hashes the hot drawn-PSO record drained into the hot set,
+    // and how many states a hot-set release or a headroom shed released.
+    uint64_t pso_hotset_drains = 0;
+    uint64_t pso_hotset_releases = 0;
     uint64_t pso_compiler_faults = 0;
     // How many states this device has created, so a sweep runs every so often
     // rather than on every state a streamed run builds.
@@ -2956,6 +2962,63 @@ uint32_t ShimPsoResidentCeiling() {
     return blackwall::gpu::PsoResidentCeilingFromValue(std::getenv(name.c_str()));
 }
 
+// ---------------------------------------------------------------------------
+// F57 (issue #204): the hot drawn-PSO record, and the commit-headroom guard
+// ---------------------------------------------------------------------------
+//
+// The draw path produces, for free, the one fact the residency of tens of
+// thousands of states turns on: which states a run actually draws with. The
+// record here takes it on the hottest path there is - two atomic stores, no
+// lock - and a flush turns it into the hot set, the set the release reads.
+
+// The lock-free record of the states the draw path marks. One process serves
+// one console GPU, so one record serves every device of the run.
+blackwall::gpu::DrawnPsoHotset& ShimDrawnHotset() {
+    static blackwall::gpu::DrawnPsoHotset hotset;
+    return hotset;
+}
+
+// The directory the hot-set file lives in, or an empty string: a run that
+// names no directory records nothing and writes no file.
+const std::string& ShimDrawnHotsetDirectory() {
+    static const std::string directory = []() {
+        const std::string name(blackwall::gpu::kDrawnHotsetDirEnvVar);
+        return blackwall::gpu::DrawnHotsetDirFromValue(std::getenv(name.c_str()));
+    }();
+    return directory;
+}
+
+// The hot set a previous run wrote is read once, before the first flush, so
+// the states that run drew with are in the set this run keeps and spares from
+// its first release.
+void EnsureDrawnHotsetLoaded() {
+    static const bool loaded = []() {
+        const std::string& directory = ShimDrawnHotsetDirectory();
+        if (directory.empty()) return true;
+        ShimDrawnHotset().Load(
+            (std::filesystem::path(directory) /
+             std::string(blackwall::gpu::kDrawnPipelinesFileName)).string());
+        return true;
+    }();
+    (void)loaded;
+}
+
+// The commit-headroom guard, with the floor the run named and the default
+// query behind it. Armed or not is read per call, in the way the eviction
+// switch is, so a run can turn the guard on for one device and not another.
+blackwall::gpu::CommitHeadroomGuard& ShimCommitHeadroomGuard() {
+    static blackwall::gpu::CommitHeadroomGuard guard([]() {
+        const std::string name(blackwall::gpu::kCommitHeadroomFloorEnvVar);
+        return blackwall::gpu::CommitHeadroomFloorFromValue(std::getenv(name.c_str()));
+    }());
+    return guard;
+}
+
+bool CommitHeadroomGuardArmed() {
+    const std::string name(blackwall::gpu::kCommitHeadroomGuardEnvVar);
+    return blackwall::gpu::CommitHeadroomGuardSwitchIsOn(std::getenv(name.c_str()));
+}
+
 // The driver build a blob belongs to. No D3D12 call reports it, so the identity is
 // the runtime module's own file identity: a driver update replaces the module and
 // the size and timestamps of the file follow it. A module the process cannot read
@@ -3105,6 +3168,25 @@ void TrackPsoResidency(D3D12XsDeviceState& dev, uint64_t digest, bool compute) {
                                             : blackwall::gpu::PsoKind::kGraphics);
 }
 
+// Persist then release, the one path a sweep, a hot-set release and a headroom
+// shed all take: each state's blob is written before the state is dropped, and
+// a state whose blob could not be written stays resident, because dropping it
+// would lose the compile it holds. Called with the device lock held.
+blackwall::gpu::PsoEvictionOutcome PersistAndReleaseCached(
+    D3D12XsDeviceState& dev, const std::vector<uint64_t>& keys) {
+    ID3D12Device* native_device = NativeDeviceOf(dev);
+    return blackwall::gpu::PersistThenEvict(
+        dev.pso_residency, keys,
+        [&dev, native_device](uint64_t digest) {
+            auto by_digest = dev.pso_cache_key_of_digest.find(digest);
+            if (by_digest == dev.pso_cache_key_of_digest.end()) return false;
+            auto cached = dev.pso_cache.find(by_digest->second);
+            if (cached == dev.pso_cache.end() || cached->second == nullptr) return false;
+            return PersistPsoBlob(dev, native_device, digest, cached->second);
+        },
+        [&dev](uint64_t digest) { ReleaseCachedPso(dev, digest); });
+}
+
 // One sweep of the device's residency: the cold graphics states are persisted and
 // only then released. A compute state is never named, so a dispatch never waits for
 // a recompile, and a graphics state whose blob could not be written stays resident
@@ -3115,17 +3197,7 @@ void SweepPsoResidency(D3D12XsDeviceState& dev) {
     if (dev.pso_cache.empty()) return;
     const std::vector<uint64_t> cold = dev.pso_residency.ColdGraphics();
     if (cold.empty()) return;
-    ID3D12Device* native_device = NativeDeviceOf(dev);
-    const blackwall::gpu::PsoEvictionOutcome outcome = blackwall::gpu::PersistThenEvict(
-        dev.pso_residency, cold,
-        [&dev, native_device](uint64_t digest) {
-            auto by_digest = dev.pso_cache_key_of_digest.find(digest);
-            if (by_digest == dev.pso_cache_key_of_digest.end()) return false;
-            auto cached = dev.pso_cache.find(by_digest->second);
-            if (cached == dev.pso_cache.end() || cached->second == nullptr) return false;
-            return PersistPsoBlob(dev, native_device, digest, cached->second);
-        },
-        [&dev](uint64_t digest) { ReleaseCachedPso(dev, digest); });
+    const blackwall::gpu::PsoEvictionOutcome outcome = PersistAndReleaseCached(dev, cold);
     dev.pso_cold_evictions += outcome.evicted;
     dev.pso_blob_persist_failures += outcome.persist_failed;
     if (TraceEnabled() && outcome.considered != 0) {
@@ -3136,9 +3208,92 @@ void SweepPsoResidency(D3D12XsDeviceState& dev) {
     }
 }
 
+// The frames between two hot-set flushes. A flush walks the state table, so it
+// rides the present, which is the one point in the frame nothing else needs.
+constexpr uint64_t kHotsetFlushFrames = 128;
+
+// F57: one flush of the hot drawn-PSO record. The ring is drained into the hot
+// set, the graphics states the hot set does not name are released (each one's
+// driver blob written to disk first), and the file is written last, so the
+// `dropped` marks of the states released in this flush are in it. A state whose
+// blob could not be written stays resident, and a state remembered as dropped
+// once is spared: a one-shot draw that repeats is not dropped again by the
+// routine release. Called with the device lock held.
+void FlushDrawnPsoHotset(D3D12XsDeviceState& dev) {
+    const std::string& directory = ShimDrawnHotsetDirectory();
+    if (directory.empty()) return;
+    EnsureDrawnHotsetLoaded();
+    dev.pso_hotset_drains += ShimDrawnHotset().DrainIntoHotset().size();
+    if (PsoEvictionArmed() && !dev.pso_cache.empty()) {
+        const std::vector<uint64_t> undrawn = dev.pso_residency.TakeUndrawnGraphics();
+        if (!undrawn.empty()) {
+            const blackwall::gpu::PsoEvictionOutcome outcome =
+                PersistAndReleaseCached(dev, undrawn);
+            for (const uint64_t digest : undrawn) {
+                // A state still resident is one whose blob could not be
+                // written; the record marks only the ones that really went.
+                if (!dev.pso_residency.IsResident(digest)) {
+                    ShimDrawnHotset().MarkDropped(digest);
+                }
+            }
+            dev.pso_hotset_releases += outcome.evicted;
+            dev.pso_blob_persist_failures += outcome.persist_failed;
+            if (TraceEnabled() && outcome.evicted != 0) {
+                std::cerr << "[Blackwall][d3d12_xs] F57 hot-set release: " << undrawn.size()
+                          << " undrawn state(s), " << outcome.evicted << " released, "
+                          << outcome.persist_failed << " kept because their blob was not written; "
+                          << dev.pso_residency.resident_graphics()
+                          << " graphics state(s) resident\n";
+            }
+        }
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    ShimDrawnHotset().Save(
+        (std::filesystem::path(directory) /
+         std::string(blackwall::gpu::kDrawnPipelinesFileName)).string());
+}
+
+// F57: the commit-headroom shed. When the guard is armed and the commit
+// headroom has fallen below its floor, the cold resident graphics states are
+// shed - the same persist-then-release a flush takes, over the keys the
+// tracker names oldest draw first, at most 64 of them per check. The question
+// is throttled to one per quarter second, because the query is a system call
+// and the answer does not change between two creations microseconds apart; a
+// tie is harmless, it spends one extra query. Called with the device lock held.
+void ShedForCommitHeadroom(D3D12XsDeviceState& dev) {
+    if (!CommitHeadroomGuardArmed()) return;
+    static std::atomic<int64_t> last_check_us{std::numeric_limits<int64_t>::min()};
+    const int64_t now_us = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const int64_t last = last_check_us.load(std::memory_order_relaxed);
+    if (now_us - last < 250000) return;
+    last_check_us.store(now_us, std::memory_order_relaxed);
+    if (!ShimCommitHeadroomGuard().BelowFloor()) return;
+    const std::vector<uint64_t> shed = dev.pso_residency.GraphicsToShed(64);
+    if (shed.empty()) return;
+    const blackwall::gpu::PsoEvictionOutcome outcome = PersistAndReleaseCached(dev, shed);
+    dev.pso_hotset_releases += outcome.evicted;
+    dev.pso_blob_persist_failures += outcome.persist_failed;
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] F57 commit-headroom shed: "
+                  << ShimCommitHeadroomGuard().AvailableBytes() << " bytes available, "
+                  << outcome.evicted << " state(s) released; "
+                  << dev.pso_residency.resident_graphics() << " graphics state(s) resident\n";
+    }
+}
+
 // Marks one state of a device as bound or drawn with, which is what keeps a state a
 // title uses out of a sweep. A key this shim never tracked is ignored.
 void MarkPsoDrawn(uint64_t device_handle, uint64_t key) {
+    // F57: the hot path's record lands before any lock is taken: two atomic
+    // stores are the whole cost of knowing what the run drew with, and the
+    // marks the tracker keeps under its own lock are the flusher's business.
+    if (key != 0 && !ShimDrawnHotsetDirectory().empty()) {
+        ShimDrawnHotset().RecordDrawn(key);
+    }
     if (device_handle == 0 || key == 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device_handle);
@@ -13541,6 +13696,10 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     if (it == g_devices.end()) {
         return -2;
     }
+    // F57: the run is leaving, so the hot set is flushed once more: the file
+    // carries everything the last frames drew with, and the states released on
+    // the way out carry their `dropped` marks.
+    FlushDrawnPsoHotset(*it->second);
     g_devices.erase(it);
     return 0;
 }
@@ -13747,6 +13906,9 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     dev.last_presented_token = dev.next_frame_token++;
     dev.last_present_time = std::chrono::steady_clock::now();
     dev.presented_frame_count++;
+    // F57: the hot set is flushed every so many presents, so the file a later
+    // run reads never trails the frame by more than the window.
+    if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
     return 0;
 #endif
 }
@@ -13902,6 +14064,9 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     dev.last_present_time = now;
     dev.last_presented_token = params->Token;
     dev.presented_frame_count++;
+    // F57: the hot set is flushed every so many presents, so the file a later
+    // run reads never trails the frame by more than the window.
+    if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
     PresentPacingEndFrame(true);
     return 0;
 }
@@ -17094,6 +17259,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
             SweepPsoResidency(dev);
         }
     }
+    // F57: the commit-headroom guard rides the same cadence, so a run that is
+    // committing states faster than it sheds them learns it here, while there
+    // is still something cold to give back.
+    ShedForCommitHeadroom(dev);
     return 0;
 }
 
@@ -17206,6 +17375,11 @@ int32_t D3D12XboxCreateComputePipelineState(
         dev.pso_cache[pso_key] = entry->native;
         dev.pso_cache_key_of_digest[library_digest] = pso_key;
         TrackPsoResidency(dev, library_digest, /*compute=*/true);
+        // F57: warm-up compiles states in batches before the first frame, which
+        // is where a run commits the most, so the commit-headroom guard checks
+        // here too: the shed happens while there is still something cold to
+        // give back, not after a creation has already failed.
+        ShedForCommitHeadroom(dev);
     }
 #endif
 

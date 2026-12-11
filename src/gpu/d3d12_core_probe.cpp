@@ -584,6 +584,7 @@ std::string FormatD3D12CoreReport(const D3D12CoreCapabilities& caps,
                       : "GPU upload heap (ReBAR): not supported (D3D12_OPTIONS16 says no)\n";
     } else if (caps.device_queried) {
         report += "GPU upload heap (ReBAR): not supported (the runtime answers no D3D12_OPTIONS16)\n";
+    }
     // Stage F65: the optional shader features a lifted module may ask for,
     // stated the way a missing one costs, so a run that refuses a feature
     // names the answer it read rather than a silence.

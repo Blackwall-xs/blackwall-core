@@ -10618,12 +10618,16 @@ void RecordLiftInBook(const LiftKey& key, uint64_t lifted_bytes) {
 
 // The container ABI a lift emits for.  It is part of the key's option digest, so
 // a change to what a lift writes retires every entry this build would no longer
-// produce instead of reading one it would not have written.  A change in the
-// lowering that makes a module this build would not have
-// produced before - a different instruction for the same input, not just a
-// different shape of the same one - bumps this, so a cache entry written by the
-// older build is refused rather than served as if it were this build's answer;
-// stage F5's paired mapping and its LDS bound are such a change.
+// produce instead of reading one it would not have written.  Since F57 this
+// covers the core lowering only: the optional passes carry their own versions
+// (`kLiftPassAbiVersion`), folded into a key only when the program invokes the
+// pass, so a change to one pass no longer retires the entries of the programs
+// that never ran it.  A change in the core lowering that makes a module this
+// build would not have produced before - a different instruction for the same
+// input, not just a different shape of the same one - bumps this, so a cache
+// entry written by the older build is refused rather than served as if it were
+// this build's answer; stage F5's paired mapping and its LDS bound are such a
+// change.
 constexpr uint64_t kLifterAbiVersion = 4;
 
 // "BWLIFTL1": eight bytes, so a file of another format is refused by its first
@@ -10637,11 +10641,16 @@ uint64_t Fold(uint64_t h, uint64_t value) {
     return h;
 }
 
+}  // namespace
+
 // The digest of everything about the program and the options that changes the
 // module a lift emits.  The program's own code is not in here: it is the key's
 // separate `code_digest`, so a program with the same code and different options
 // is a different entry and not a silently wrong hit.
-uint64_t DigestOptions(const NativeProgram& program, const LiftOptions& options) {
+uint64_t LiftOptionsDigest(
+    const NativeProgram& program,
+    const LiftOptions& options,
+    const std::array<uint64_t, kLiftPassCount>& pass_versions) {
     uint64_t h = kLiftCacheFnvOffsetBasis;
     h = Fold(h, LiftCache::kFormatVersion);
     h = Fold(h, kLifterAbiVersion);
@@ -10678,8 +10687,90 @@ uint64_t DigestOptions(const NativeProgram& program, const LiftOptions& options)
     // Issue #211: the fences change what a lift emits, so they are part of
     // what the option digest signs.
     h = Fold(h, options.lds_wave_fences ? 1u : 0u);
+    // F57 (issue #204): the invoked passes' own ABI versions, each under its
+    // own salt, and for no others.  A pass that changes moves only the keys of
+    // the programs that invoke it; a program that invokes none of the passes
+    // that changed keeps its key, which is what the scoping is for.
+    const uint32_t invoked = InvokedLiftPasses(program, options);
+    for (size_t pass = 0; pass < kLiftPassCount; ++pass) {
+        if ((invoked & LiftPassBit(static_cast<LiftPass>(pass))) == 0) continue;
+        h = Fold(h, 0x51F57D00ull + static_cast<uint64_t>(pass));
+        h = Fold(h, pass_versions[pass]);
+    }
     return h;
 }
+
+// Which optional passes a lift of `program` under `options` invokes.
+//
+// Two of the three are read from the fields the key already folds: the
+// optimizer runs when it was asked for, and the wave64-on-wave32 loop and
+// barrier lowering runs when a 64-lane program is lowered onto 32-lane host
+// waves - the condition the wave emulation itself holds (line "options
+// host_wave_size != 0 ... != guest_wave" in the lift's own wave selection).
+//
+// The RayQuery answer is read from the program's instructions: the lift lowers
+// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` wherever it finds
+// them, so a program that carries either invokes the pass.  Reading that costs
+// one decode, so it is memoized per program: the digest is a pure function of
+// the code bytes, and a title that lifts the same program twice pays for the
+// decode once.
+namespace {
+
+// The memo: one entry per program, keyed by the same FNV digest the cache key
+// folds the code by.  The value is whether the program carries a ray-query
+// instruction; a program whose instructions could not be decoded answers
+// true, because a key that is too new is a cache miss and never a wrong hit.
+std::mutex g_ray_query_memo_mutex;
+std::unordered_map<uint64_t, bool> g_ray_query_memo;
+
+bool ProgramInvokesRayQuery(const NativeProgram& program) {
+    const uint64_t digest = program.code.empty()
+                                ? kLiftCacheFnvOffsetBasis
+                                : LiftCacheChecksum(program.code.data(), program.code.size());
+    {
+        std::lock_guard<std::mutex> lock(g_ray_query_memo_mutex);
+        const auto it = g_ray_query_memo.find(digest);
+        if (it != g_ray_query_memo.end()) return it->second;
+    }
+    bool invokes = true;
+    std::vector<Instruction> instructions;
+    if (DecodeProgram(program.code.data(), program.code.size(), instructions).ok()) {
+        invokes = false;
+        for (const Instruction& instruction : instructions) {
+            if (instruction.encoding != Encoding::Mimg) continue;
+            const char* name = LookupOpcodeName(instruction.encoding, instruction.opcode);
+            if (name == nullptr) continue;
+            // The same two forms the lowering itself handles, by the same
+            // names, so the key and the lift cannot disagree about what the
+            // program invokes.
+            if (std::strcmp(name, "image_bvh_intersect_ray") == 0 ||
+                std::strcmp(name, "image_bvh64_intersect_ray") == 0) {
+                invokes = true;
+                break;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_ray_query_memo_mutex);
+    g_ray_query_memo.emplace(digest, invokes);
+    return invokes;
+}
+
+}  // namespace
+
+uint32_t InvokedLiftPasses(const NativeProgram& program, const LiftOptions& options) {
+    uint32_t mask = 0;
+    if (options.optimize) mask |= LiftPassBit(LiftPass::kOptimizer);
+    // A 64-lane program on 32-lane host waves is emulated, and the emulation's
+    // loop and barrier lowering is what changes with this pass.  A 64-lane
+    // program kept at 64 lanes, and any 32-lane program, invokes nothing here.
+    if (program.wave64 && options.host_wave_size == 32u) {
+        mask |= LiftPassBit(LiftPass::kWave64LightLoop);
+    }
+    if (ProgramInvokesRayQuery(program)) mask |= LiftPassBit(LiftPass::kRayQueryLowering);
+    return mask;
+}
+
+namespace {
 
 // Three folded digests into the one the entry is named by.  The finalizer spreads
 // the result, which is what stops a change in one part from cancelling a change
@@ -10757,7 +10848,7 @@ LiftKey MakeLiftKey(const NativeProgram& program, const LiftOptions& options,
     key.code_digest = program.code.empty()
                           ? kLiftCacheFnvOffsetBasis
                           : LiftCacheChecksum(program.code.data(), program.code.size());
-    key.options_digest = DigestOptions(program, options);
+    key.options_digest = LiftOptionsDigest(program, options, kLiftPassAbiVersion);
     key.contract_digest = contract_digest;
     key.combined = CombineLiftKey(key.code_digest, key.options_digest, key.contract_digest);
     return key;
