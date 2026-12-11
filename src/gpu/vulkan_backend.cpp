@@ -1704,9 +1704,42 @@ Status VulkanBackend::Initialize() {
 
     vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
     if ((vr != VK_SUCCESS || !impl_->device) && dci.pNext != nullptr) {
-        // Fallback without the feature chain if the ICD rejects it: no dynamic
-        // rendering and no F60 feature either, because none of them was
-        // enabled by the device that was made.
+        // Graded fallback, first step: the ICD rejected the chained request,
+        // but the rejection may be about the F60 feature surface rather than
+        // the present path. Retry with the dynamic rendering feature alone:
+        // the present path keeps recording, and every F60 feature gates off
+        // through its own flag, exactly as if the extension had probed
+        // absent.
+        enabled_dev_exts.erase(
+            std::remove_if(enabled_dev_exts.begin(), enabled_dev_exts.end(),
+                           [](const char* e) {
+                               return std::strcmp(e, "VK_EXT_mesh_shader") == 0 ||
+                                      std::strcmp(e, "VK_EXT_graphics_pipeline_library") == 0 ||
+                                      std::strcmp(e, "VK_EXT_descriptor_heap") == 0 ||
+                                      std::strcmp(e, "VK_EXT_extended_dynamic_state3") == 0;
+                           }),
+            enabled_dev_exts.end());
+        mesh_features.pNext = nullptr;
+        gpl_features.pNext = nullptr;
+        heap_features.pNext = nullptr;
+        dyn_rendering.pNext = nullptr;
+        dci.pNext = &dyn_rendering;
+        adapter_info_.mesh_shader_enabled = false;
+        adapter_info_.graphics_pipeline_library_enabled = false;
+        adapter_info_.descriptor_heap_enabled = false;
+        adapter_info_.extended_dynamic_state3_enabled = false;
+        dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
+        dci.ppEnabledExtensionNames =
+            enabled_dev_exts.empty() ? nullptr : enabled_dev_exts.data();
+        vr = create_dev(impl_->physical_device, &dci, nullptr, &impl_->device);
+    }
+    if ((vr != VK_SUCCESS || !impl_->device) && dci.pNext != nullptr) {
+        // Graded fallback, second step: the ICD rejects even the dynamic
+        // rendering feature, so the device is made without the feature chain
+        // at all: no dynamic rendering and no F60 feature either, because
+        // none of them was enabled by the device that was made. The present
+        // path answers its own "no dynamic rendering" status through the
+        // flags this clears.
         dci.pNext = nullptr;
         enabled_dev_exts.clear();
         if (has_swapchain_ext) {
