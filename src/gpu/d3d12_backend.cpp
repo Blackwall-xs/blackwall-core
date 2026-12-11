@@ -3,6 +3,7 @@
 
 #include "blackwall/gpu/d3d12_backend.h"
 
+#include "blackwall/gpu/adapter_selection.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
@@ -211,7 +212,55 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
     }
 
 
-    if (!impl_->device) {
+    if (!impl_->device && blackwall::gpu::SmartAdapterSelectionEnabled()) {
+        // Stage F68: rank every adapter DXGI enumerated before a device is
+        // created, instead of taking the first one D3D12 accepts. The order
+        // DXGI enumerates in is the order the firmware chose, and on a host
+        // with both kinds of GPU that order is the integrated one more often
+        // than not, so the first hit was the wrong card. The ranking runs on
+        // the descriptors alone (`SelectDiscreteAdapter`): a discrete card
+        // wins, an integrated one follows, and the software adapter stays the
+        // last resort. A driver that refuses its own card is marked unusable
+        // and the next ranked answer is tried, so the selection never sticks
+        // on a device that cannot start.
+        std::vector<blackwall::gpu::AdapterCandidate> candidates;
+        std::vector<IDXGIAdapter1*> enumerated;
+        for (UINT idx = 0;; ++idx) {
+            IDXGIAdapter1* hw = nullptr;
+            if (impl_->factory->EnumAdapters1(idx, &hw) == DXGI_ERROR_NOT_FOUND) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(hw->GetDesc1(&desc))) {
+                blackwall::gpu::AdapterCandidate candidate;
+                candidate.description = WideToUtf8(desc.Description);
+                candidate.dedicated_video_memory = desc.DedicatedVideoMemory;
+                candidate.shared_system_memory = desc.SharedSystemMemory;
+                candidate.vendor_id = desc.VendorId;
+                candidate.device_id = desc.DeviceId;
+                candidate.software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+                candidate.device_creatable = true;
+                candidate.enumeration_order = candidates.size();
+                candidates.push_back(candidate);
+                enumerated.push_back(hw);
+            } else {
+                hw->Release();
+            }
+        }
+        for (;;) {
+            const size_t pick = blackwall::gpu::SelectDiscreteAdapter(candidates);
+            if (pick == static_cast<size_t>(-1)) {
+                break;
+            }
+            if (try_create_device(enumerated[pick])) {
+                break;
+            }
+            candidates[pick].device_creatable = false;
+        }
+        for (IDXGIAdapter1* hw : enumerated) {
+            hw->Release();
+        }
+    } else if (!impl_->device) {
         for (UINT idx = 0;; ++idx) {
             IDXGIAdapter1* hw = nullptr;
             if (impl_->factory->EnumAdapters1(idx, &hw) == DXGI_ERROR_NOT_FOUND) {
@@ -300,6 +349,26 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
         }
     } else {
         std::cerr << "[Blackwall][d3d12] The host capability probe failed\n";
+    }
+
+    // Stage F68: with the stage's switch on, the adapter's dedicated video
+    // memory tunes the console profile - a 16 GiB card or more runs the Series
+    // X profile, anything less the Series S one - and an adapter in the 4-6
+    // GiB low-VRAM band arms the OOM guards beside it. The guard thresholds
+    // stay at their defaults; the budget tracker (`xmem_mapping.h`) holds the
+    // ledger and the eviction order, the guard states what a request may do
+    // at the memory left.
+    profile_plan_ = blackwall::gpu::SelectConsoleProfile(adapter_info_.dedicated_video_memory);
+    low_vram_guard_armed_ = false;
+    low_vram_guard_options_ = blackwall::gpu::OomGuardOptions{};
+    if (blackwall::gpu::SmartAdapterSelectionEnabled()) {
+        std::cerr << "[Blackwall][d3d12] Profile auto-tune: " << profile_plan_.profile_name
+                  << " (" << (profile_plan_.console_memory_bytes / blackwall::gpu::kVramGiB)
+                  << " GiB console memory) from "
+                  << (adapter_info_.dedicated_video_memory / blackwall::gpu::kVramGiB)
+                  << " GiB dedicated VRAM"
+                  << (profile_plan_.low_vram ? ", low-VRAM OOM guards armed" : "") << "\n";
+        low_vram_guard_armed_ = profile_plan_.low_vram;
     }
     D3D12_COMMAND_QUEUE_DESC qdesc{};
     qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;

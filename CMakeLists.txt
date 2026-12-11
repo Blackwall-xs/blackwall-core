@@ -94,6 +94,7 @@ add_library(blackwall_core STATIC
     src/kernel/xruntime.cpp
     src/kernel/xstorage.cpp
     src/gpu/amd_gpu_classifier.cpp
+    src/gpu/adapter_selection.cpp
     src/gpu/d3d12_backend.cpp
     src/gpu/diagnostic_hud.cpp
     src/gpu/d3d12_core_probe.cpp
@@ -147,6 +148,7 @@ add_library(blackwall_core STATIC
     src/runtime/crash_symbolizer.cpp
     src/runtime/crash_report.cpp
     src/runtime/boot_trace.cpp
+    src/runtime/diag_mcp.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -703,6 +705,12 @@ blackwall_enable_warnings(test_f47_async_copy_alias_pool)
 blackwall_add_test(test_f48_vram_multi_pool_allocator tests/test_f48_vram_multi_pool_allocator.cpp)
 blackwall_enable_warnings(test_f48_vram_multi_pool_allocator)
 
+# F68: the smart discrete-GPU adapter selection, the VRAM-based Series X/S
+# profile auto-tuning and the 4-6 GiB low-VRAM OOM guards. No device and no
+# host API behind any of it, so the same test runs wherever the library builds.
+blackwall_add_test(test_adapter_selection tests/test_adapter_selection.cpp)
+blackwall_enable_warnings(test_adapter_selection)
+
 # F55: Wire F47 COPY-queue feeding, async relay AVX2 UAV diffing, GPU-owned alias pools, and 8 MiB write-watch coalescing.
 # No device and no host API behind any of it, so the same test runs wherever the library builds.
 blackwall_add_test(test_f55_copyqueue_async_alias_writewatch tests/test_f55_copyqueue_async_alias_writewatch.cpp)
@@ -728,6 +736,7 @@ if(WIN32)
     blackwall_enable_warnings_for_source(src/runtime/crash_report.cpp)
     blackwall_enable_warnings_for_source(src/runtime/boot_trace.cpp)
 endif()
+blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
 # tree on purpose; see the Warnings section at the top of this file.
@@ -977,6 +986,16 @@ blackwall_add_test(test_gameinput_haptics tests/test_gameinput_haptics.cpp)
 target_link_libraries(test_gameinput_haptics PRIVATE GameInput)
 blackwall_add_test(test_xapu_opus tests/test_xapu_opus.cpp)
 target_link_libraries(test_xapu_opus PRIVATE xapu)
+
+# F61: the ABI struct layout contract suite, the rate-stretch controller and
+# the diagnostic stdio tool, each pinned to the warning policy like the rest.
+blackwall_add_test(test_abi_contracts tests/test_abi_contracts.cpp)
+target_link_libraries(test_abi_contracts PRIVATE xaudio2_9)
+blackwall_enable_warnings(test_abi_contracts)
+blackwall_add_test(test_rate_stretcher tests/test_rate_stretcher.cpp)
+blackwall_enable_warnings(test_rate_stretcher)
+blackwall_add_test(test_diag_mcp tests/test_diag_mcp.cpp)
+blackwall_enable_warnings(test_diag_mcp)
 # The range decoder and the spectral synthesis are compiled into the test as well
 # as into the shim: the test drives the decoder's own classes (the encoder that
 # pins the arithmetic down lives in the test), which a DLL does not export.
