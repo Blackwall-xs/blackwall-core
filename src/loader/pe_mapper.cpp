@@ -7,6 +7,7 @@
 #include "blackwall/loader/load_config.h"
 #include "blackwall/loader/pe_tls.h"
 #include "blackwall/loader/tls_slot0.h"
+#include "blackwall/loader/title_thread_attach.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/hle_api.h"
 
@@ -498,6 +499,10 @@ void MappedPeImage::Unmap() {
         RunAndClearGuestAtExitInRange(mapped_base_, size_of_image_);
     }
     if (mapped_base_ && is_dll_ && dll_attached_ && entry_point_rva_ != 0) {
+        // The detach notification is the last call this image ever sees, so
+        // the thread-attach registration goes first: after DETACH the image
+        // must not hear about threads again.
+        loader::UnregisterThreadAttachDll(mapped_base_);
         using DllMainFn = BOOL(WINAPI*)(HINSTANCE, DWORD, LPVOID);
         auto fn = reinterpret_cast<DllMainFn>(mapped_base_ + entry_point_rva_);
         fn(reinterpret_cast<HINSTANCE>(mapped_base_), DLL_PROCESS_DETACH, nullptr);
@@ -1347,6 +1352,16 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         guest::RegisterModule(mapped_base_, size_of_image_,
                               std::filesystem::absolute(pe_path).string(), !is_dll_);
         state->registered_base = mapped_base_;
+        // What this map did about the image's exception function table, for
+        // the guest C++ throw hook to re-read when an exception rises from an
+        // image whose table mapping did not register.
+        guest::SetModuleUnwindState(
+            mapped_base_, state->function_table,
+            state->function_table != nullptr
+                ? static_cast<uint32_t>(dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size /
+                                        sizeof(RUNTIME_FUNCTION))
+                : 0u,
+            state->function_table != nullptr);
         for (void* mod : loaded_modules_) {
             guest::PatchHostModuleForGuests(mod);
         }
@@ -1406,6 +1421,12 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                                  "Guest DLL DllMain(DLL_PROCESS_ATTACH) returned FALSE");
         }
         dll_attached_ = true;
+        // The host loader never sees a manually mapped DLL, so its
+        // DLL_THREAD_ATTACH / DLL_THREAD_DETACH notifications are forwarded
+        // by the runner's own .CRT$XLX TLS callback. Registered only after
+        // PROCESS_ATTACH succeeded: a DLL that refused to start must not see
+        // threads.
+        loader::RegisterThreadAttachDll(mapped_base_, fn);
     }
 
     return Status::Ok();

@@ -594,6 +594,12 @@ struct Module {
     std::wstring wide_path;
     std::string name_lower;
     bool is_exe = false;
+    // What mapping did about the image's exception function table. The C++
+    // throw hook re-reads this: an exception raised from an image whose
+    // table never reached the unwinder does not unwind at all.
+    void* unwind_functions = nullptr;
+    uint32_t unwind_count = 0;
+    bool unwind_registered = false;
 };
 
 std::mutex g_modules_mutex;
@@ -918,6 +924,85 @@ void UnregisterModule(uint8_t* base) {
                     g_modules.end());
 }
 
+void SetModuleUnwindState(void* image_base, void* runtime_functions, uint32_t count,
+                          bool registered) {
+    std::lock_guard<std::mutex> lock(g_modules_mutex);
+    for (auto& m : g_modules) {
+        if (m.base == image_base) {
+            m.unwind_functions = runtime_functions;
+            m.unwind_count = count;
+            m.unwind_registered = registered;
+            return;
+        }
+    }
+}
+
+bool EnsureModuleUnwindRegistered(const void* pc) {
+    void* base = nullptr;
+    size_t image_size = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_modules_mutex);
+        const auto* p = static_cast<const uint8_t*>(pc);
+        for (const auto& m : g_modules) {
+            if (p >= m.base && p < m.base + m.size) {
+                if (m.unwind_registered) {
+                    return true;
+                }
+                base = m.base;
+                image_size = m.size;
+                break;
+            }
+        }
+        if (base == nullptr) {
+            return false;
+        }
+    }
+
+    // Read the exception directory out of the image, bounded like every
+    // other read this registry does, and register it with the OS unwinder
+    // outside the registry mutex (RtlAddFunctionTable takes a lock of its
+    // own, and nothing here wants to hold two).
+    const auto* image = static_cast<const uint8_t*>(base);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        !ImageRange(static_cast<uint64_t>(dos->e_lfanew), sizeof(IMAGE_NT_HEADERS64),
+                    image_size)) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+        return false;
+    }
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if (dir.VirtualAddress == 0 || dir.Size < sizeof(RUNTIME_FUNCTION)) {
+        // No table to register: the image unwinds by having nothing to find.
+        std::lock_guard<std::mutex> lock(g_modules_mutex);
+        for (auto& m : g_modules) {
+            if (m.base == base) {
+                m.unwind_registered = true;
+                return true;
+            }
+        }
+        return true;
+    }
+    const uint32_t count = dir.Size / sizeof(RUNTIME_FUNCTION);
+    void* functions = const_cast<uint8_t*>(image) + dir.VirtualAddress;
+    const bool registered = RtlAddFunctionTable(
+        reinterpret_cast<PRUNTIME_FUNCTION>(functions), count,
+        reinterpret_cast<DWORD64>(base)) != 0;
+    std::lock_guard<std::mutex> lock(g_modules_mutex);
+    for (auto& m : g_modules) {
+        if (m.base == base) {
+            m.unwind_functions = registered ? functions : nullptr;
+            m.unwind_count = registered ? count : 0;
+            m.unwind_registered = registered;
+            return registered;
+        }
+    }
+    return registered;
+}
+
 void* FindModuleBase(const void* address) {
     Module m;
     return FindByAddress(address, &m) ? m.base : nullptr;
@@ -1107,6 +1192,8 @@ void EnableTlsCallbacks(TlsBinding*) {}
 void DetachTls(TlsBinding*) {}
 void RegisterModule(uint8_t*, uint32_t, const std::string&, bool) {}
 void UnregisterModule(uint8_t*) {}
+void SetModuleUnwindState(void*, void*, uint32_t, bool) {}
+bool EnsureModuleUnwindRegistered(const void*) { return false; }
 void* FindModuleBase(const void*) { return nullptr; }
 bool DescribeModule(const void*, ModuleDescription*) { return false; }
 void* LookupImportOverride(const std::string&, const std::string&) { return nullptr; }

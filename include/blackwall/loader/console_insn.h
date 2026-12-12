@@ -9,6 +9,7 @@
 //   RDPID, SSE4a EXTRQ, SSE4a INSERTQ.
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <optional>
 
@@ -16,6 +17,7 @@ namespace blackwall::console_insn {
 
 enum class Kind : uint8_t {
     Clwb,
+    Clflush,
     Clzero,
     ClzeroLoop,
     Rdpru,
@@ -37,20 +39,39 @@ struct Decoded {
     uint8_t len = 0;        // SSE4a immediate length
     uint8_t idx = 0;        // SSE4a immediate index
     bool addr_size_32 = false;
+    // Offsets inside the instruction, for the CLWB -> CLFLUSH hot patch:
+    // where the 0x66 prefix and the ModRM byte sit.
+    uint8_t prefix_offset = 0;
+    uint8_t modrm_offset = 0;
 };
 
-// Pure decoder for x86-64 Zen 2 console-only instructions.
+// Pure decoder for x86-64 Zen 2 console instructions.
 std::optional<Decoded> Decode(const uint8_t* code, size_t size);
+
+// True when the host CPU executes CLWB natively (CPUID leaf 7, EBX bit 24).
+// A host without it raises an illegal-instruction fault on every CLWB the
+// title runs, which is what the VEH patches.
+bool HostHasClwb();
+
+// The in-place CLWB -> CLFLUSH patch: `66 0F AE /6` becomes `3E 0F AE /7`,
+// same length, same memory operand. Returns false when `code` does not hold
+// a decodable CLWB of at most 15 bytes.
+std::optional<std::array<uint8_t, 16>> ClwbToClflushPatch(const uint8_t* code, size_t size);
 
 // Pure SSE4a bitfield helpers (6-bit length where 0 means 64).
 uint64_t EvalExtrq(uint64_t value, uint8_t len, uint8_t idx);
 uint64_t EvalInsertq(uint64_t dst, uint64_t src, uint8_t len, uint8_t idx);
 
-// Installs (idempotently) the Windows Vectored Exception Handler that intercepts
-// STATUS_ILLEGAL_INSTRUCTION for Zen 2 console instructions. Safe no-op on non-Windows.
+// Installs (idempotently) the Windows Vectored Exception Handler that
+// intercepts STATUS_ILLEGAL_INSTRUCTION for Zen 2 console instructions and
+// STATUS_ACCESS_VIOLATION for CLWB/CLFLUSH against unmapped console GPU
+// addresses. Safe no-op on non-Windows.
 bool InstallVectoredHandler();
 void RemoveVectoredHandler();
 uint64_t EmulatedInstructionCount();
 uint64_t PatchedSiteCount();
+// How many faulting CLWB/CLFLUSH instructions against unreadable addresses
+// were stepped over (Rip advanced, memory untouched).
+uint64_t FlushSkipCount();
 
 }  // namespace blackwall::console_insn

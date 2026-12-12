@@ -15,6 +15,7 @@
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/device_lost_trap.h"
 #include "blackwall/runtime/driver_cache_trim.h"
+#include "blackwall/runtime/timer_resolution.h"
 #include "blackwall/runtime/virtual_drive.h"
 
 #if defined(_WIN32)
@@ -354,6 +355,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         const std::string crash_context =
             call_export ? "in-process guest entry " + config_.in_process_entry + " of " + guest_name
                         : "in-process native entry point of " + guest_name;
+        // F72: guest execution holds the 1 ms timer resolution for as long as
+        // it runs, so a guest sleep that budgets a millisecond does not slip
+        // to the system's default tick. The scope ends when the call returns.
+        runtime::TimerResolutionGuard timer_resolution;
         InstallCrashReporter(crash_context);
         if (call_export) {
             call_st = image.CallExportedEntry(config_.in_process_entry, exit_code);

@@ -12,6 +12,8 @@
 #  include <immintrin.h>
 #  if defined(_MSC_VER)
 #    include <intrin.h>
+#  else
+#    include <cpuid.h>
 #  endif
 #endif
 
@@ -51,6 +53,7 @@ std::optional<size_t> ModRmLength(const uint8_t* b, size_t avail) {
 
 std::atomic<uint64_t> g_emulated_count{0};
 std::atomic<uint64_t> g_patched_count{0};
+std::atomic<uint64_t> g_flush_skip_count{0};
 
 #if defined(_WIN32)
 std::mutex g_veh_mutex;
@@ -199,6 +202,90 @@ bool TryPatchClzeroLoop(uintptr_t rip, const uint8_t* code12) {
     return patched;
 }
 
+// The linear address a flush instruction targets, from the instruction bytes
+// and the faulting thread's registers. Only the forms console code emits are
+// evaluated: base [+ index*scale] [+ disp], and the RIP-relative form. A
+// segmented or 16-bit-addressed flush cannot be evaluated and answers null;
+// the VEH then leaves the fault alone instead of guessing.
+std::optional<uint64_t> FlushTarget(const uint8_t* code, size_t avail,
+                                    uint64_t const* gprs[16], uintptr_t next_rip) {
+    if (!code || avail < 3) return std::nullopt;
+    size_t i = 0;
+    uint8_t rex = 0;
+    while (i < avail) {
+        const uint8_t b = code[i];
+        if (b == 0x66u || b == 0x67u || b == 0xF2u || b == 0xF3u) {
+            ++i;
+        } else if (b == 0x2Eu || b == 0x3Eu || b == 0x26u || b == 0x36u || b == 0x64u ||
+                   b == 0x65u) {
+            // Segmented flushes are not evaluated.
+            return std::nullopt;
+        } else if (b >= 0x40u && b <= 0x4Fu) {
+            rex = b;
+            ++i;
+        } else {
+            break;
+        }
+    }
+    if (i + 3 > avail || code[i] != 0x0Fu || code[i + 1] != 0xAEu) return std::nullopt;
+    const uint8_t modrm = code[i + 2];
+    const uint8_t md = modrm >> 6;
+    const uint8_t rm = (modrm & 7u) | ((rex & 1u) << 3);
+    const uint8_t rex_x = (rex & 2u) ? 8u : 0u;
+    if (md == 3u) return std::nullopt;  // register form: a fence, not a flush
+
+    int64_t disp = 0;
+    uint64_t address = 0;
+    if (rm == 4u) {
+        // SIB byte follows.
+        if (i + 4 > avail) return std::nullopt;
+        const uint8_t sib = code[i + 3];
+        const uint8_t scale = static_cast<uint8_t>(1u << (sib >> 6));
+        const uint8_t index = ((sib >> 3) & 7u) | rex_x;
+        const uint8_t base = (sib & 7u) | ((rex & 1u) << 3);
+        if (base == 5u && md == 0u) {
+            // disp32 with no base.
+            if (i + 8 > avail) return std::nullopt;
+            int32_t d32 = 0;
+            std::memcpy(&d32, code + i + 4, sizeof(d32));
+            disp = d32;
+        } else {
+            address = *gprs[base];
+            if (md == 1u) {
+                if (i + 5 > avail) return std::nullopt;
+                disp = static_cast<int8_t>(code[i + 4]);
+            } else if (md == 2u) {
+                if (i + 8 > avail) return std::nullopt;
+                int32_t d32 = 0;
+                std::memcpy(&d32, code + i + 4, sizeof(d32));
+                disp = d32;
+            }
+            if (((sib >> 3) & 7u) != 0u) {
+                address += *gprs[index] * scale;
+            }
+        }
+    } else if (md == 0u && rm == 5u) {
+        // RIP-relative: the displacement counts from the next instruction.
+        if (i + 7 > avail) return std::nullopt;
+        int32_t d32 = 0;
+        std::memcpy(&d32, code + i + 3, sizeof(d32));
+        disp = d32;
+        address = static_cast<uint64_t>(next_rip);
+    } else {
+        address = *gprs[rm];
+        if (md == 1u) {
+            if (i + 4 > avail) return std::nullopt;
+            disp = static_cast<int8_t>(code[i + 3]);
+        } else if (md == 2u) {
+            if (i + 7 > avail) return std::nullopt;
+            int32_t d32 = 0;
+            std::memcpy(&d32, code + i + 3, sizeof(d32));
+            disp = d32;
+        }
+    }
+    return static_cast<uint64_t>(static_cast<int64_t>(address) + disp);
+}
+
 bool IsReadable(uintptr_t va, size_t bytes) {
     if (va + bytes < va) return false;
     MEMORY_BASIC_INFORMATION mbi{};
@@ -243,12 +330,52 @@ LONG WINAPI ConsoleInsnVeh(PEXCEPTION_POINTERS info) {
     if (!info || !info->ExceptionRecord || !info->ContextRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    CONTEXT* ctx = info->ContextRecord;
+#if defined(_M_X64) || defined(__x86_64__)
+    // A CLWB or CLFLUSH aimed at an address this process never mapped - the
+    // console GPU address space a title flushes between frames - raises an
+    // access violation, not an illegal instruction. When the instruction at
+    // Rip is a flush and the faulted address is memory that is not there,
+    // the flush says nothing the host needs: step over it and let the run
+    // continue. Everything else stays somebody else's fault.
+    if (info->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) {
+        if (info->ExceptionRecord->NumberParameters < 2 ||
+            info->ExceptionRecord->ExceptionInformation[0] != 0 /* read */) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        const uintptr_t fault_rip = static_cast<uintptr_t>(ctx->Rip);
+        if (!IsReadable(fault_rip, 1)) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        size_t fault_avail = 0;
+        for (size_t n = 16; n >= 1; --n) {
+            if (IsReadable(fault_rip, n)) {
+                fault_avail = n;
+                break;
+            }
+        }
+        if (fault_avail == 0) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        const auto flushed = Decode(reinterpret_cast<const uint8_t*>(fault_rip), fault_avail);
+        if (!flushed.has_value() ||
+            (flushed->kind != Kind::Clwb && flushed->kind != Kind::Clflush)) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        const uint64_t fault_address = info->ExceptionRecord->ExceptionInformation[1];
+        if (IsReadable(static_cast<uintptr_t>(fault_address), 1)) {
+            // The flush aimed at memory that exists: a real fault, not ours.
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        ctx->Rip += static_cast<DWORD64>(flushed->length);
+        g_flush_skip_count.fetch_add(1, std::memory_order_relaxed);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
     if (info->ExceptionRecord->ExceptionCode != STATUS_ILLEGAL_INSTRUCTION) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    CONTEXT* ctx = info->ContextRecord;
-#if defined(_M_X64) || defined(__x86_64__)
     const uintptr_t rip = static_cast<uintptr_t>(ctx->Rip);
     if (!IsReadable(rip, 1)) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -279,7 +406,23 @@ LONG WINAPI ConsoleInsnVeh(PEXCEPTION_POINTERS info) {
     const uint8_t* code_ptr = reinterpret_cast<const uint8_t*>(rip);
     switch (decoded->kind) {
         case Kind::Clwb: {
-            // Host memory is cache-coherent; patch CLWB to NOPs so it never faults again.
+            // A host without CLWB faults on every CLWB the title runs. The
+            // site is patched in place to CLFLUSH - same length, same
+            // operand - and the instruction is re-run, so the cache line is
+            // still flushed the way the title meant it. When the patch does
+            // not apply, or the host has CLWB after all, the instruction is
+            // removed instead: host memory is cache coherent, and a skipped
+            // flush loses nothing.
+            if (decoded->length <= 16u && !HostHasClwb()) {
+                const auto patch = ClwbToClflushPatch(code_ptr, avail);
+                if (patch.has_value() &&
+                    AtomicPatchCode(rip, code_ptr, patch->data(), decoded->length)) {
+                    // Re-execute the site: the CLFLUSH runs natively, or
+                    // faults once into the access-violation skip above when
+                    // it was aimed at an unmapped console GPU address.
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
             if (decoded->length <= 16u) {
                 uint8_t nops[16] = {};
                 std::memset(nops, 0x90, decoded->length);
@@ -417,6 +560,49 @@ uint64_t EvalInsertq(uint64_t dst, uint64_t src, uint8_t len, uint8_t idx) {
     return (dst & ~mask) | (bits & mask);
 }
 
+bool HostHasClwb() {
+#if defined(_M_X64) || defined(__x86_64__)
+    static const bool has = []() {
+        int regs[4] = {};
+#if defined(_MSC_VER)
+        __cpuid(regs, 0);
+        if (regs[0] < 7) {
+            return false;
+        }
+        __cpuidex(regs, 7, 0);
+        return (regs[1] & (1u << 24)) != 0;
+#else
+        if (__get_cpuid_count(7, 0, &regs[0], &regs[1], &regs[2], &regs[3]) == 0) {
+            return false;
+        }
+        return (regs[1] & (1u << 24)) != 0;
+#endif
+    }();
+    return has;
+#else
+    return false;
+#endif
+}
+
+std::optional<std::array<uint8_t, 16>> ClwbToClflushPatch(const uint8_t* code, size_t size) {
+    const auto decoded = Decode(code, size);
+    if (!decoded.has_value() || decoded->kind != Kind::Clwb || decoded->length == 0 ||
+        decoded->length > 15 || decoded->modrm_offset >= decoded->length ||
+        decoded->prefix_offset >= decoded->length) {
+        return std::nullopt;
+    }
+    std::array<uint8_t, 16> patch{};
+    std::memcpy(patch.data(), code, decoded->length);
+    // 66 (the CLWB prefix) becomes 3E, an ignored legacy prefix, and the
+    // ModRM register field moves from /6 (CLWB) to /7 (CLFLUSH). Same
+    // length, same memory operand: the mask keeps the mod and rm fields and
+    // replaces only the reg field.
+    patch[decoded->prefix_offset] = 0x3Eu;
+    patch[decoded->modrm_offset] =
+        static_cast<uint8_t>((patch[decoded->modrm_offset] & 0xC7u) | (7u << 3));
+    return patch;
+}
+
 std::optional<Decoded> Decode(const uint8_t* code, size_t size) {
     if (!code || size < 2) return std::nullopt;
     size_t i = 0;
@@ -425,12 +611,14 @@ std::optional<Decoded> Decode(const uint8_t* code, size_t size) {
     bool p67 = false;
     uint8_t rep = 0;
     uint8_t rex = 0;
+    size_t prefix66_pos = 0;
 
     while (i < size) {
         const uint8_t b = code[i];
         if (b == 0x66u) {
             p66 = true;
             rex = 0;
+            prefix66_pos = i;
             ++i;
         } else if (b == 0xF2u) {
             rep = 0xF2u;
@@ -567,6 +755,25 @@ std::optional<Decoded> Decode(const uint8_t* code, size_t size) {
         Decoded d{};
         d.kind = Kind::Clwb;
         d.length = i + 2 + *mlen;
+        d.prefix_offset = static_cast<uint8_t>(prefix66_pos);
+        d.modrm_offset = static_cast<uint8_t>(i + 2);
+        return d;
+    }
+
+    // CLFLUSH (0F AE /7) and CLFLUSHOPT (66 0F AE /7), memory operand only.
+    // The register form (/7 with mod == 3) is SFENCE and belongs to nobody
+    // here. A CLWB patched to CLFLUSH carries a 3E prefix instead of the 66,
+    // which the prefix loop above already skips.
+    if (op2 == 0xAEu && has_op3 && (((op3 >> 3) & 7u) == 7u) && ((op3 >> 6) != 3u)) {
+        const auto mlen = ModRmLength(code + i + 2, size - (i + 2));
+        if (!mlen.has_value()) return std::nullopt;
+        Decoded d{};
+        d.kind = Kind::Clflush;
+        d.length = i + 2 + *mlen;
+        if (p66) {
+            d.prefix_offset = static_cast<uint8_t>(prefix66_pos);
+        }
+        d.modrm_offset = static_cast<uint8_t>(i + 2);
         return d;
     }
 
@@ -610,6 +817,10 @@ uint64_t EmulatedInstructionCount() {
 
 uint64_t PatchedSiteCount() {
     return g_patched_count.load(std::memory_order_relaxed);
+}
+
+uint64_t FlushSkipCount() {
+    return g_flush_skip_count.load(std::memory_order_relaxed);
 }
 
 }  // namespace blackwall::console_insn

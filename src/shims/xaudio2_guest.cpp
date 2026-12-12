@@ -17,6 +17,8 @@
 
 #include "xma2_decoder.h"
 
+#include "blackwall/audio/audio_guardrails.h"
+
 #if defined(_WIN32)
 #include <windows.h>
 
@@ -759,8 +761,11 @@ int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* f
     }
     CallbackBridge* bridge = guest_callback ? new CallbackBridge{kVoiceCallbackVtbl, guest_callback} : nullptr;
     void* host_voice = nullptr;
+    // Voice creation flags only the console defines are stripped before they
+    // reach the host voice (F72 audio guardrails).
+    const uint32_t host_flags = blackwall::audio::SanitizeXAudio2VoiceFlags(flags);
     const int32_t hr = VCall<int32_t, void**, const void*, uint32_t, float, void*, const VoiceSends*, const void*>(
-        e->host, 5, &host_voice, is_xma2 ? static_cast<const void*>(&pcm_format) : format, flags,
+        e->host, 5, &host_voice, is_xma2 ? static_cast<const void*>(&pcm_format) : format, host_flags,
         max_frequency_ratio, bridge, sends ? &host_sends : nullptr, nullptr);
     XA2_TRACE(32, "IXAudio2::CreateSourceVoice(tag=0x%x, ch=%u, rate=%u, bits=%u, flags=0x%x, ratio=%g, "
                   "callback=%p, sends=%u%s) -> 0x%08x",
@@ -796,8 +801,9 @@ int32_t WINAPI EngineCreateSubmixVoice(EngineProxy* e, void** out, uint32_t chan
     std::vector<SendDescriptor> storage;
     if (sends && !TranslateSends(sends, &host_sends, &storage)) return kInvalidArg;
     void* host_voice = nullptr;
+    const uint32_t host_flags = blackwall::audio::SanitizeXAudio2VoiceFlags(flags);
     const int32_t hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, uint32_t, const VoiceSends*, const void*>(
-        e->host, 6, &host_voice, channels, rate, flags, stage, sends ? &host_sends : nullptr, nullptr);
+        e->host, 6, &host_voice, channels, rate, host_flags, stage, sends ? &host_sends : nullptr, nullptr);
     XA2_TRACE(16, "IXAudio2::CreateSubmixVoice(ch=%u, rate=%u, flags=0x%x, stage=%u) -> 0x%08x", channels, rate,
               flags, stage, static_cast<uint32_t>(hr));
     const int32_t finished = FinishVoice(e, hr, host_voice, VoiceKind::kSubmix, kSubmixVoiceVtbl, nullptr, out);
@@ -826,9 +832,10 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
     *out = nullptr;
     // A console device id means nothing here: always the host's default device.
     const uint32_t wanted_channels = channels == 0 ? 2u : channels;
+    const uint32_t host_flags = blackwall::audio::SanitizeXAudio2VoiceFlags(flags);
     void* host_voice = nullptr;
     int32_t hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
-        e->host, 7, &host_voice, wanted_channels, rate, flags, nullptr, nullptr, category);
+        e->host, 7, &host_voice, wanted_channels, rate, host_flags, nullptr, nullptr, category);
     if (hr >= 0) return FinishMasteringVoice(e, out, hr, host_voice, wanted_channels, chain);
 
     // A spatial (multichannel) endpoint the host audio stack refuses is the case
@@ -841,7 +848,7 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
         void* stereo_voice = nullptr;
         const int32_t stereo_hr =
             VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
-                e->host, 7, &stereo_voice, 2u, rate, flags, nullptr, nullptr, category);
+                e->host, 7, &stereo_voice, 2u, rate, host_flags, nullptr, nullptr, category);
         if (stereo_hr >= 0) {
             std::fprintf(stderr,
                          "[Blackwall][xaudio2_9] CreateMasteringVoice with %u channels failed (0x%08x): "
@@ -913,16 +920,9 @@ extern "C" int32_t BlackwallGuestXAudio2Create(void** out, uint32_t flags, uint3
         ? reinterpret_cast<CreateFn>(reinterpret_cast<void*>(GetProcAddress(host_dll, "XAudio2Create")))
         : nullptr;
     // The host engine opens its device through COM. A console title never
-    // initializes COM, so keep the multithreaded apartment alive for it.
-    static const bool mta_held = [] {
-        using IncrementFn = int32_t (WINAPI*)(void**);
-        const HMODULE combase = LoadLibraryW(L"combase.dll");
-        const auto increment = combase
-            ? reinterpret_cast<IncrementFn>(reinterpret_cast<void*>(GetProcAddress(combase, "CoIncrementMTAUsage")))
-            : nullptr;
-        void* cookie = nullptr;
-        return increment && increment(&cookie) >= 0;
-    }();
+    // initializes COM, so the audio apartment is held before the first host
+    // call (F72 audio guardrails).
+    static const bool mta_held = blackwall::audio::EnsureAudioComApartment();
     (void)mta_held;
     const char* force_silent = std::getenv("BLACKWALL_XAUDIO2_SILENT");
     void* host = nullptr;
@@ -930,7 +930,9 @@ extern "C" int32_t BlackwallGuestXAudio2Create(void** out, uint32_t flags, uint3
     int32_t hr = static_cast<int32_t>(0x80004005u);
     if (create && !(force_silent && force_silent[0] == '1')) {
         // The console's processor mask does not describe this machine: 0 = default.
-        hr = create(&host, flags, 0);
+        // Engine flags the console defines and the desktop refuses are stripped
+        // before they reach the host XAudio2Create.
+        hr = create(&host, blackwall::audio::SanitizeXAudio2VoiceFlags(flags), 0);
     }
     if (hr < 0 || !host) {
         host = BlackwallCreateNullXAudio2();
