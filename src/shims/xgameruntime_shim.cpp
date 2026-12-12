@@ -1828,6 +1828,16 @@ void* XMemVirtualAlloc(
     if ((protect & 0xFFu) == 0) protect |= PAGE_READWRITE;
     if (protect == PAGE_GUARD) protect = PAGE_READWRITE | PAGE_GUARD;
     const size_t size = (dwSize + page - 1) & ~(page - 1);
+    if (TraceEnabled()) {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][xmem] VirtualAlloc addr=%p size=0x%llX type=0x%08X "
+                      "hostType=0x%08X protect=0x%08X\n",
+                      lpAddress, static_cast<unsigned long long>(dwSize), flAllocationType,
+                      flAlloc, protect);
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
     if (lpAddress || page <= 0x10000) {
         void* result = VirtualAlloc(lpAddress, size, flAlloc, protect);
         if (result != nullptr && console_placeholder_split) {

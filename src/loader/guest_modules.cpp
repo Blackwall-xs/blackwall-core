@@ -855,6 +855,56 @@ PVOID WINAPI GuestRtlPcToFileHeader(PVOID pc, PVOID* base) {
 // MEM_RELEASE with a size becomes MEM_DECOMMIT of that range (the reservation
 // stays, and a later commit of it succeeds either way); a size of zero with
 // MEM_RELEASE, and plain MEM_DECOMMIT, pass through.
+// The title creates its engine window during early initialisation and asserts
+// when RegisterClassExA answers zero, which on the host happens when the class
+// name is already registered (a second boot inside one process, or another
+// module registering the same name). The atom itself is only used as a success
+// marker here: CreateWindowExA looks the class up by name, so a synthetic atom
+// keeps the start-up sequence intact without hiding the real answer.
+ATOM WINAPI GuestRegisterClassExA(const WNDCLASSEXA* window_class) {
+    const ATOM atom = RegisterClassExA(window_class);
+    if (atom != 0) {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][user32] RegisterClassExA ok atom=0x%X name=%s\n",
+                      static_cast<unsigned>(atom),
+                      window_class && window_class->lpszClassName ? window_class->lpszClassName : "(null)");
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+        return atom;
+    }
+    const DWORD error = GetLastError();
+    char line[256] = {};
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][user32] RegisterClassExA failed (err=%lu) name=%s hInstance=%p\n",
+                  error,
+                  window_class && window_class->lpszClassName ? window_class->lpszClassName : "(null)",
+                  window_class ? reinterpret_cast<void*>(window_class->hInstance) : nullptr);
+    std::fputs(line, stderr);
+    std::fflush(stderr);
+    if (error == ERROR_CLASS_ALREADY_EXISTS) {
+        return static_cast<ATOM>(0xC0DE);
+    }
+    return atom;
+}
+
+HWND WINAPI GuestCreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR window_name,
+                                 DWORD style, int x, int y, int width, int height,
+                                 HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+    const HWND window = CreateWindowExA(ex_style, class_name, window_name, style, x, y, width,
+                                        height, parent, menu, instance, param);
+    if (window == nullptr) {
+        char line[256] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][user32] CreateWindowExA failed (err=%lu) class=%s name=%s\n",
+                      GetLastError(), class_name ? class_name : "(null)",
+                      window_name ? window_name : "(null)");
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
+    return window;
+}
+
 BOOL WINAPI GuestVirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType) {
     using Fn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
     static const Fn real = reinterpret_cast<Fn>(reinterpret_cast<void*>(
@@ -1188,26 +1238,32 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
     // The guest API emulation (the virtual drives, the offline network, the
     // console's identity in the registry and the GUID calls).
     if (void* emulated = hle::LookupOverride(target_dll_lower, symbol, false, 0)) {
-        if (symbol == "VirtualFree" || symbol == "VirtualAlloc") {
+        if (symbol == "VirtualFree" || symbol == "VirtualAlloc" ||
+        symbol == "RegisterClassExA" || symbol == "CreateWindowExA") {
             std::fprintf(stderr, "[Blackwall][memory] hle override answered dll=%s sym=%s\n",
                          target_dll_lower.c_str(), symbol.c_str());
             std::fflush(stderr);
         }
         return emulated;
     }
-    if (symbol == "VirtualFree" || symbol == "VirtualAlloc") {
+    if (symbol == "VirtualFree" || symbol == "VirtualAlloc" ||
+        symbol == "RegisterClassExA" || symbol == "CreateWindowExA") {
         std::fprintf(stderr, "[Blackwall][memory] lookup dll=%s sym=%s\n",
                      target_dll_lower.c_str(), symbol.c_str());
         std::fflush(stderr);
     }
     // The memory family answers for the api-ms-win-core-memory forwards too:
     // the console semantics of VirtualFree do not depend on which name the
-    // title imported it under.
+    // title imported it under. The window family covers the ntuser forwards
+    // the title uses for its engine window.
     const bool memory_family = target_dll_lower == "kernel32.dll" ||
                                target_dll_lower == "kernelbase.dll" ||
                                target_dll_lower.rfind("api-ms-win-core-memory", 0) == 0 ||
                                target_dll_lower.rfind("api-ms-win-core-kernel32", 0) == 0;
-    if (!memory_family && target_dll_lower != "ntdll.dll") {
+    const bool window_family = target_dll_lower == "user32.dll" ||
+                               target_dll_lower.rfind("ext-ms-win-rtcore-ntuser", 0) == 0 ||
+                               target_dll_lower.rfind("api-ms-win-ntuser", 0) == 0;
+    if (!memory_family && !window_family && target_dll_lower != "ntdll.dll") {
         return nullptr;
     }
     struct Entry {
@@ -1222,6 +1278,8 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
         {"GetModuleFileNameA", reinterpret_cast<void*>(&GuestGetModuleFileNameA)},
         {"GetModuleFileNameW", reinterpret_cast<void*>(&GuestGetModuleFileNameW)},
         {"VirtualFree", reinterpret_cast<void*>(&GuestVirtualFree)},
+        {"RegisterClassExA", reinterpret_cast<void*>(&GuestRegisterClassExA)},
+        {"CreateWindowExA", reinterpret_cast<void*>(&GuestCreateWindowExA)},
         // A module the runner mapped itself is not in the host loader's module
         // list, so the host's GetProcAddress cannot answer for it: the export is
         // read out of the mapped image instead.
