@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -844,6 +845,75 @@ PVOID WINAPI GuestRtlPcToFileHeader(PVOID pc, PVOID* base) {
     return real(pc, base);
 }
 
+// The console's VirtualFree accepts a size together with MEM_RELEASE: it frees
+// the sub-range [lpAddress, lpAddress + dwSize) and keeps the rest of the
+// reservation alive, which is how a title splits one large reservation into
+// the regions it tracks separately. The host API refuses a size with
+// MEM_RELEASE and rejects the console-only flag bits, so every such call
+// failed, the failure paths skipped recording the region bases, and the first
+// later dereference of a region pointer died on null. The translation is:
+// MEM_RELEASE with a size becomes MEM_DECOMMIT of that range (the reservation
+// stays, and a later commit of it succeeds either way); a size of zero with
+// MEM_RELEASE, and plain MEM_DECOMMIT, pass through.
+BOOL WINAPI GuestVirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType) {
+    using Fn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
+    static const Fn real = reinterpret_cast<Fn>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualFree")));
+    if (!real) {
+        return FALSE;
+    }
+    constexpr DWORD kHostFreeTypes = MEM_RELEASE | MEM_DECOMMIT | MEM_COALESCE_PLACEHOLDERS |
+                                     MEM_PRESERVE_PLACEHOLDER;
+    const bool release_with_size = dwSize != 0 && (dwFreeType & MEM_RELEASE) != 0;
+    // A split of a console placeholder reservation (MEM_RELEASE with
+    // MEM_PRESERVE_PLACEHOLDER and a size): the runner reserved that region as
+    // a plain reservation, so the split is bookkeeping only. The pages stay
+    // reserved either way and the title commits the sub-ranges afterwards.
+    using SplitsFn = BOOL(WINAPI*)(LPVOID, SIZE_T);
+    static const SplitsFn splits = []() -> SplitsFn {
+        const HMODULE xgr = GetModuleHandleW(L"xgameruntime.dll");
+        return xgr ? reinterpret_cast<SplitsFn>(
+                         GetProcAddress(xgr, "BlackwallConsoleReservationSplits"))
+                   : nullptr;
+    }();
+    if (release_with_size && (dwFreeType & MEM_PRESERVE_PLACEHOLDER) != 0 && splits &&
+        splits(lpAddress, dwSize)) {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][memory] VirtualFree placeholder split: addr=%p size=0x%llX "
+                      "type=0x%08X -> bookkeeping\n",
+                      lpAddress, static_cast<unsigned long long>(dwSize), dwFreeType);
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+        return TRUE;
+    }
+    if (!release_with_size) {
+        const DWORD host_type = dwFreeType & kHostFreeTypes;
+        if (host_type != dwFreeType) {
+            char line[160] = {};
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][memory] VirtualFree masked console bits: addr=%p size=0x%llX "
+                          "type=0x%08X -> 0x%08X\n",
+                          lpAddress, static_cast<unsigned long long>(dwSize), dwFreeType, host_type);
+            std::fputs(line, stderr);
+            std::fflush(stderr);
+        }
+        return real(lpAddress, dwSize, host_type);
+    }
+    const BOOL decommitted = real(lpAddress, dwSize, MEM_DECOMMIT);
+    {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][memory] VirtualFree console sub-range: addr=%p size=0x%llX "
+                      "type=0x%08X decommit=%d err=%lu\n",
+                      lpAddress, static_cast<unsigned long long>(dwSize), dwFreeType,
+                      static_cast<int>(decommitted), decommitted ? 0ul : GetLastError());
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
+    return TRUE;
+}
+
 bool ImageRange(uint64_t offset, uint64_t length, size_t image_size) {
     return offset <= image_size && length <= static_cast<uint64_t>(image_size) - offset;
 }
@@ -1118,10 +1188,26 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
     // The guest API emulation (the virtual drives, the offline network, the
     // console's identity in the registry and the GUID calls).
     if (void* emulated = hle::LookupOverride(target_dll_lower, symbol, false, 0)) {
+        if (symbol == "VirtualFree" || symbol == "VirtualAlloc") {
+            std::fprintf(stderr, "[Blackwall][memory] hle override answered dll=%s sym=%s\n",
+                         target_dll_lower.c_str(), symbol.c_str());
+            std::fflush(stderr);
+        }
         return emulated;
     }
-    if (target_dll_lower != "kernel32.dll" && target_dll_lower != "kernelbase.dll" &&
-        target_dll_lower != "ntdll.dll") {
+    if (symbol == "VirtualFree" || symbol == "VirtualAlloc") {
+        std::fprintf(stderr, "[Blackwall][memory] lookup dll=%s sym=%s\n",
+                     target_dll_lower.c_str(), symbol.c_str());
+        std::fflush(stderr);
+    }
+    // The memory family answers for the api-ms-win-core-memory forwards too:
+    // the console semantics of VirtualFree do not depend on which name the
+    // title imported it under.
+    const bool memory_family = target_dll_lower == "kernel32.dll" ||
+                               target_dll_lower == "kernelbase.dll" ||
+                               target_dll_lower.rfind("api-ms-win-core-memory", 0) == 0 ||
+                               target_dll_lower.rfind("api-ms-win-core-kernel32", 0) == 0;
+    if (!memory_family && target_dll_lower != "ntdll.dll") {
         return nullptr;
     }
     struct Entry {
@@ -1135,6 +1221,7 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
         {"GetModuleHandleExW", reinterpret_cast<void*>(&GuestGetModuleHandleExW)},
         {"GetModuleFileNameA", reinterpret_cast<void*>(&GuestGetModuleFileNameA)},
         {"GetModuleFileNameW", reinterpret_cast<void*>(&GuestGetModuleFileNameW)},
+        {"VirtualFree", reinterpret_cast<void*>(&GuestVirtualFree)},
         // A module the runner mapped itself is not in the host loader's module
         // list, so the host's GetProcAddress cannot answer for it: the export is
         // read out of the mapped image instead.

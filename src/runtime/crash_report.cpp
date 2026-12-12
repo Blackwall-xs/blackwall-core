@@ -58,6 +58,27 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
     if (code == 0x40010006u || code == 0x4001000Au) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // Guest assertion traps: the title builds with int3 assertions of the shape
+    // `test al, al; jne +1; int3`, and without a debugger attached the trap
+    // kills the boot. When BLACKWALL_INT3_SKIP is set, an int3 whose rip sits
+    // inside the guest image is logged with its RVA and execution continues
+    // past the trap byte. The one-byte step is exactly what the enclosing
+    // `jne +1` would have done when the assertion held.
+    if (code == 0x80000003u && std::getenv("BLACKWALL_INT3_SKIP") && info->ContextRecord) {
+        const uintptr_t trap_rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
+        if (trap_rip >= 0x140000000ull && trap_rip < 0x148000000ull) {
+            const unsigned char trap_byte = *reinterpret_cast<const unsigned char*>(trap_rip);
+            if (trap_byte == 0xCCu) {
+                char skip[128] = {};
+                std::snprintf(skip, sizeof(skip),
+                              "[Blackwall][guest-int3] skipped assertion trap at guest rva=0x%llX\n",
+                              static_cast<unsigned long long>(trap_rip - 0x140000000ull));
+                WriteReport(skip);
+                info->ContextRecord->Rip += 1;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+    }
     const ULONG_PTR count = info->ExceptionRecord->NumberParameters < EXCEPTION_MAXIMUM_PARAMETERS
                                 ? info->ExceptionRecord->NumberParameters
                                 : EXCEPTION_MAXIMUM_PARAMETERS;
@@ -112,6 +133,10 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
             {0x6E04EB8, "g2_InitApiImpl"}, {0x6E04EC0, "g3_InitApiImplEx"},
             {0x6E04EC8, "g4_InitApiImplEx2"}, {0x6E04ED0, "g5_XErrorReport"},
             {0x6E04ED8, "g6_UninitApiImpl"}, {0x678F658, "thunk_slot_0x678F658"},
+            {0x6793A70, "iat_VirtualFree"},
+            {0x75DF0E0, "meminit_done_flag"}, {0x75DF128, "gapE"}, {0x75DF140, "gap_r15"},
+            {0x75DF148, "gapA"}, {0x75DF150, "gapC"}, {0x75DF158, "gap_size1"},
+            {0x75DF160, "gap_size2"}, {0x75DF188, "gap_base"},
         };
         // Runtime code bytes at the fault: the mapped image is patched at load
         // (TLS slot-0 thunk rewrite), so file bytes are not what executed.
