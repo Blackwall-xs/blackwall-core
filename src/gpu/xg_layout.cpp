@@ -977,4 +977,38 @@ size_t CopyRowsFromSubresourcesParallel(const XG_RESOURCE_LAYOUT& layout,
     return copied.load(std::memory_order_relaxed);
 }
 
+// ---------------------------------------------------------------------------
+// The untile parameters a plain texel copy walks (the GPU kernel's inputs)
+// ---------------------------------------------------------------------------
+
+bool UntileParamsFor(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice,
+                     UntileParams* out) {
+    if (!out) return false;
+    *out = UntileParams{};
+    MipView v;
+    if (!ViewMip(layout, mip, slice, &v)) return false;
+    // The kernel states the plain equation only: a mip packed into the tail
+    // block and a subresource whose blocks the pipe configuration permutes are
+    // the two shapes its address does not cover, so the caller is told to take
+    // the copy path that does.
+    if (v.ml->Reserved64 || v.pipe_xor) return false;
+    out->base = v.base;
+    out->pitch_blocks = v.pitch_blocks;
+    out->block_w = v.block_w;
+    out->block_h = v.block_h;
+    out->origin_x = v.origin_x;
+    out->origin_y = v.origin_y;
+    out->block_bytes = v.pattern.bytes;
+    out->width_elements = v.ml->WidthElements;
+    out->height_elements = v.ml->HeightElements;
+    out->bytes_per_element = layout.Plane[0].BytesPerElement;
+    for (uint32_t i = 0; i < 16; ++i) {
+        const uint8_t axis = v.pattern.terms[i].axis;
+        out->pattern_terms[i] = (axis == kAxisNone)
+                                    ? (2u << 8)
+                                    : (static_cast<uint32_t>(axis) << 8) | v.pattern.terms[i].bit;
+    }
+    return true;
+}
+
 }  // namespace blackwall::gpu::xg

@@ -119,6 +119,36 @@ uint32_t SuggestSwizzleMode(uint32_t dimension, uint32_t format, uint32_t width,
 // its dirty byte ranges are counted in.
 uint64_t LayoutBlockBytes(const XG_RESOURCE_LAYOUT& layout);
 
+// Everything a texel-copy pass needs to place or read back one subresource's
+// elements without the layout again: the addressing of `mip`/`slice` reduced to
+// the numbers and the sixteen block-pattern terms a straight copy walks. It is
+// what the GPU untile kernel reads, and what a caller needs to know whether the
+// layout it holds is one the kernel covers.
+//
+// `UntileParamsFor` answers false, and fills nothing, when the subresource is
+// not one the plain equation covers: the mode has no texel addressing, the mip
+// sits in the tail block, or the pipe configuration in force permutes the
+// blocks (a caller can fall back to `CopyIntoSubresource`, which covers those).
+struct UntileParams {
+    uint64_t base = 0;        // the subresource's first byte in the resource
+    uint32_t pitch_blocks = 0;   // padded width in blocks
+    uint32_t block_w = 0;        // block width in elements
+    uint32_t block_h = 0;        // block height in elements
+    uint32_t origin_x = 0;       // the mip's position inside the tail block
+    uint32_t origin_y = 0;
+    uint32_t block_bytes = 0;    // the swizzle block's size (256, 4096, 65536)
+    uint32_t width_elements = 0; // the mip's extent in elements
+    uint32_t height_elements = 0;
+    uint32_t bytes_per_element = 0;
+    // The block pattern: term i carries `(axis << 8) | coordinate_bit`, with
+    // axis 0 for the x coordinate, 1 for the y one and 2 for no coordinate (an
+    // address bit no coordinate reaches). Address bit i of an element's byte
+    // offset inside its block is the coordinate bit the term names.
+    uint32_t pattern_terms[16] = {};
+};
+bool UntileParamsFor(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice,
+                     UntileParams* out);
+
 // True when texel addressing is available for this layout.
 bool IsAddressable(const XG_RESOURCE_LAYOUT& layout);
 

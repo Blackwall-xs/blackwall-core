@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/bcpack_gpu.h"
 #include "blackwall/gpu/xg_layout.h"
 #include "blackwall/io/dstorage_codec.h"
 #include "blackwall/io/dstorage_scheduler.h"
@@ -49,6 +50,7 @@ namespace {
 
 namespace bwio = blackwall::io;
 namespace bwxg = blackwall::gpu::xg;
+namespace bwgpu = blackwall::gpu;
 
 constexpr int32_t kOk = 0;
 constexpr int32_t kInvalidArg = static_cast<int32_t>(0x80070057u);
@@ -502,6 +504,16 @@ int32_t PlaceSwizzled(
         return kInvalidArg;
     }
     const uint32_t row_pitch = width * block_bytes;
+    // The placement goes to the compute path when the run asked for it
+    // (`BLACKWALL_GPU_BCPACK=1`) and the layout is one the untile kernel
+    // covers; everything else - a switch that is off, a host without the
+    // device, a tail mip, pipe bits - takes the CPU copy below, unchanged.
+    bwxg::UntileParams untile;
+    if (bwxg::UntileParamsFor(layout, 0, 0, &untile) &&
+        bwgpu::GpuUntileSubresource(untile, decoded.data(), decoded.size(),
+                                  static_cast<uint8_t*>(destination), destination_capacity)) {
+        return kOk;
+    }
     if (!bwxg::CopyIntoSubresource(layout, destination, 0, 0, decoded.data(), row_pitch)) {
         return kInvalidArg;
     }

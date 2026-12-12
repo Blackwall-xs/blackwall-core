@@ -18,6 +18,7 @@
 #include <windows.h>
 #endif
 
+#include "blackwall/gpu/bcpack_gpu.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/io/bcpack.h"
 
@@ -401,8 +402,24 @@ Status DsDecodeBcPack(
     BcPackHeader header;
     header.format = format;
     header.block_count = block_count;
+    // The entropy layer stays on the CPU - the lanes' byte schedule is a serial
+    // one - and the blocks go back together on the compute path when the run
+    // asked for it (`BLACKWALL_GPU_BCPACK=1`). A switch that is off, a host
+    // without the device or a dispatch that fails leaves the decode exactly
+    // where it was, on the CPU reference.
+    BcPackSymbols symbols;
+    const Status symbols_status = DecodeBcPackSymbols(src, src_size, header, symbols);
+    if (!symbols_status.ok()) return symbols_status;
     std::vector<uint8_t> blocks;
-    const Status status = DecodeBcPack(src, src_size, header, blocks);
+    if (gpu::GpuDecodeBcPackBlocks(bc_format, symbols.records.data(), symbols.records.size(),
+                                   block_count, symbols.stride, symbols.per, blocks)) {
+        if (blocks.size() != static_cast<size_t>(block_count) * block_bytes) {
+            return Status::Error(StatusCode::ParseError, "BCPack: decoded block count disagrees");
+        }
+        out = std::move(blocks);
+        return Status::Ok();
+    }
+    const Status status = DecodeBcPackBlocks(symbols, blocks);
     if (!status.ok()) return status;
     if (blocks.size() != static_cast<size_t>(block_count) * block_bytes) {
         return Status::Error(StatusCode::ParseError, "BCPack: decoded block count disagrees");
