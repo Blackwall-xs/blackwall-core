@@ -53,4 +53,24 @@ void RemoveVectoredHandler();
 uint64_t EmulatedInstructionCount();
 uint64_t PatchedSiteCount();
 
+// F75 (#221): how many bytes one exception may zero for a detected tight
+// CLZERO loop, rounded down to whole 64-byte lines internally. The default is
+// 2 MiB and the ceiling is 2 GiB (the pre-F75 hard bound); values below 64
+// clamp up to one line. The batch is what turns a multi-megabyte CLZERO loop
+// from one exception per 64-byte line into a handful.
+void SetClzeroBatchLimit(size_t bytes);
+size_t ClzeroBatchLimit();
+
+// F75 (#221): drops the thread-local VirtualQuery permission region every
+// thread may hold. The VirtualAlloc/VirtualProtect/VirtualFree HLE hooks and
+// the kernel memory manager call this after they change a page's protection,
+// so a cached "writable" answer cannot outlive the protection that backed it.
+void InvalidatePermissionCache();
+
+// F75 (#221): how often the VEH emulator answered a permission question from
+// its thread-local cache and how often it had to call VirtualQuery. The gap
+// between the two is the kernel round-trips the cache removed.
+uint64_t PermissionCacheHits();
+uint64_t PermissionCacheMisses();
+
 }  // namespace blackwall::console_insn
