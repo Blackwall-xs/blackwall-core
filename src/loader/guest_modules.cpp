@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "blackwall/loader/thread_lifecycle.h"
@@ -69,11 +70,37 @@ struct TlsSlot {
 };
 
 TlsSlot g_tls_slots[32];
-std::mutex g_tls_mutex;
+
+// A spinlock rather than std::mutex: every TLS-array load site in the title
+// reaches GuestTlsArrayForCurrentThread, and dozens of guest threads start at
+// once. A contended SRW mutex queues ntdll wait blocks on the waiting threads'
+// stacks, and a release that walks a half-queued block faults inside ntdll.
+// The critical sections here are a few hundred nanoseconds, so spinning is
+// cheaper and never enters the kernel wait machinery.
+class TlsSpinLock {
+  public:
+    void lock() {
+        while (flag_.exchange(1u, std::memory_order_acquire) != 0) {
+            while (flag_.load(std::memory_order_relaxed) != 0) {
+#if defined(_WIN32)
+                YieldProcessor();
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
+    }
+    void unlock() { flag_.store(0u, std::memory_order_release); }
+
+  private:
+    std::atomic<uint32_t> flag_{0};
+};
+
+TlsSpinLock g_tls_mutex;
 std::atomic<uint32_t> g_carrier_counter{0};
 // Bumped whenever the set of attached guest images changes, so a thread knows
 // its guest TLS array was built against the current set. Guarded by g_tls_mutex.
-uint32_t g_tls_generation = 1;
+std::atomic<uint32_t> g_tls_generation{1};
 
 uint32_t AlignUp32(uint32_t value, uint32_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -381,7 +408,7 @@ Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, Tl
         return Status::Error(StatusCode::DeviceError, "Cannot write the guest TLS carrier file");
     }
 
-    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
     int slot_index = -1;
     for (int i = 0; i < static_cast<int>(sizeof(g_tls_slots) / sizeof(g_tls_slots[0])); ++i) {
         if (!g_tls_slots[i].used) {
@@ -451,7 +478,7 @@ void EnableTlsCallbacks(TlsBinding* binding) {
     if (!binding || !binding->helper_module || binding->slot < 0) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
     TlsSlot& slot = g_tls_slots[binding->slot];
     slot.callbacks_enabled.store(true, std::memory_order_release);
     // Subscribed here rather than in AttachTls: until this point the image is
@@ -468,7 +495,7 @@ void DetachTls(TlsBinding* binding) {
         return;
     }
     {
-        std::lock_guard<std::mutex> lock(g_tls_mutex);
+        std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
         if (binding->slot >= 0) {
             TlsSlot& slot = g_tls_slots[binding->slot];
             if (slot.takes_slot0) {
@@ -551,18 +578,39 @@ void* GuestTlsArrayForCurrentThread() {
         mine.capacity = kGuestTlsSlots;
         mine.generation = 0;  // forces the fill below
     }
+    // Fast path: the per-thread array is current, so no lock is taken. Every
+    // TLS-array load site in the title lands here, so the steady state has to
+    // be lock-free; the fill below runs once per thread (and once per
+    // generation change) under the spinlock.
+    if (mine.generation == g_tls_generation.load(std::memory_order_acquire)) {
+        return mine.slots;
+    }
     {
-        std::lock_guard<std::mutex> lock(g_tls_mutex);
-        if (mine.generation != g_tls_generation) {
+        std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
+        if (mine.generation != g_tls_generation.load(std::memory_order_acquire)) {
+            // The host's per-thread TLS array (TEB+0x58) is sized on demand and
+            // can hold fewer than the 64 slots guest code assumes. Copy only the
+            // committed part; beyond it the guest array answers null, which is
+            // what an unused slot reads back as.
+            size_t host_slots = kGuestTlsSlots;
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (VirtualQuery(host_array, &mbi, sizeof(mbi)) != 0 &&
+                mbi.State == MEM_COMMIT) {
+                const uintptr_t region_end =
+                    reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                const size_t available =
+                    (region_end - reinterpret_cast<uintptr_t>(host_array)) / sizeof(void*);
+                host_slots = available < kGuestTlsSlots ? available : kGuestTlsSlots;
+            }
             for (uint32_t i = 0; i < kGuestTlsSlots; ++i) {
-                mine.slots[i] = host_array[i];
+                mine.slots[i] = i < host_slots ? host_array[i] : nullptr;
             }
             void* primary_block = nullptr;
             for (const auto& slot : g_tls_slots) {
                 if (!slot.used || slot.index >= kGuestTlsSlots) {
                     continue;
                 }
-                void* block = host_array[slot.index];
+                void* block = slot.index < host_slots ? host_array[slot.index] : nullptr;
                 if (block == nullptr) {
                     continue;
                 }
@@ -576,7 +624,7 @@ void* GuestTlsArrayForCurrentThread() {
             if (primary_block != nullptr) {
                 mine.slots[0] = primary_block;
             }
-            mine.generation = g_tls_generation;
+            mine.generation = g_tls_generation.load(std::memory_order_relaxed);
         }
     }
     return mine.slots;
@@ -1056,7 +1104,7 @@ size_t RegisteredModuleCount() {
 }
 
 size_t ActiveTlsSlotCount() {
-    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
     size_t count = 0;
     for (const auto& slot : g_tls_slots) {
         if (slot.used) {

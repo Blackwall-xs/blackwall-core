@@ -3,8 +3,11 @@
 
 #include "blackwall/runtime/crash_report.h"
 
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/crash_symbolizer.h"
@@ -33,9 +36,252 @@ bool g_installed = false;
 // the filter that was already there, rather than recursing.
 bool g_reporting = false;
 
+// First-chance tracer. `SetUnhandledExceptionFilter` only runs for exceptions
+// the OS leaves unhandled, and a fast fail (0xC0000409) never reaches it: the
+// CRT calls __fastfail and the process is gone before a top-level filter is
+// walked. A vectored handler sees the record first, so it is the only place a
+// fast-fail site can be named. Off unless BLACKWALL_AV_TRACE is set.
+void* g_trace_handle = nullptr;
+bool g_tracing = false;
+
 void WriteReport(const char* text) {
     std::fputs(text, stderr);
     std::fflush(stderr);
+}
+
+LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
+    if (!info || !info->ExceptionRecord) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    // Debug-print exceptions are HowToPrint traffic, not faults.
+    if (code == 0x40010006u || code == 0x4001000Au) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const ULONG_PTR count = info->ExceptionRecord->NumberParameters < EXCEPTION_MAXIMUM_PARAMETERS
+                                ? info->ExceptionRecord->NumberParameters
+                                : EXCEPTION_MAXIMUM_PARAMETERS;
+    const uintptr_t param0 =
+        count > 0 ? static_cast<uintptr_t>(info->ExceptionRecord->ExceptionInformation[0]) : 0;
+    const uintptr_t param1 =
+        count > 1 ? static_cast<uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]) : 0;
+    const uintptr_t rip = info->ContextRecord
+                              ? static_cast<uintptr_t>(info->ContextRecord->Rip)
+                              : 0;
+    char buffer[1024] = {};
+    const int written = std::snprintf(
+        buffer, sizeof(buffer),
+        "[Blackwall][av-trace] first-chance 0x%08lX at 0x%llX params=%llu p0=0x%llX p1=0x%llX "
+        "rip=0x%llX\n",
+        static_cast<unsigned long>(code),
+        static_cast<unsigned long long>(
+            reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress)),
+        static_cast<unsigned long long>(count), static_cast<unsigned long long>(param0),
+        static_cast<unsigned long long>(param1), static_cast<unsigned long long>(rip));
+    if (written > 0) {
+        WriteReport(buffer);
+    }
+    if (info->ContextRecord) {
+        const CONTEXT* c = info->ContextRecord;
+        std::snprintf(buffer, sizeof(buffer),
+                      "[Blackwall][av-trace] rax=0x%llX rbx=0x%llX rcx=0x%llX rdx=0x%llX "
+                      "rsi=0x%llX rdi=0x%llX r8=0x%llX r9=0x%llX r10=0x%llX r11=0x%llX\n",
+                      static_cast<unsigned long long>(c->Rax), static_cast<unsigned long long>(c->Rbx),
+                      static_cast<unsigned long long>(c->Rcx), static_cast<unsigned long long>(c->Rdx),
+                      static_cast<unsigned long long>(c->Rsi), static_cast<unsigned long long>(c->Rdi),
+                      static_cast<unsigned long long>(c->R8), static_cast<unsigned long long>(c->R9),
+                      static_cast<unsigned long long>(c->R10), static_cast<unsigned long long>(c->R11));
+        WriteReport(buffer);
+        std::snprintf(buffer, sizeof(buffer),
+                      "[Blackwall][av-trace] rsp=0x%llX rbp=0x%llX r12=0x%llX r13=0x%llX r14=0x%llX "
+                      "r15=0x%llX\n",
+                      static_cast<unsigned long long>(c->Rsp), static_cast<unsigned long long>(c->Rbp),
+                      static_cast<unsigned long long>(c->R12), static_cast<unsigned long long>(c->R13),
+                      static_cast<unsigned long long>(c->R14), static_cast<unsigned long long>(c->R15));
+        WriteReport(buffer);
+        // The XGameRuntime dispatch globals the guest reads through obfuscated
+        // jmp-rax thunks. Reading them here names the function that was really
+        // called when a null out-param comes back: g1..g6 at 0x6E04EB0+, the
+        // xgameruntime module handle at 0x6E04EA0 and the init flag at 0x6E04E88.
+        struct GuestGlobal {
+            uintptr_t rva;
+            const char* name;
+        };
+        const GuestGlobal globals[] = {
+            {0x6E04E88, "init_flag"}, {0x6E04EA0, "xgr_module"}, {0x6E04EB0, "g1_QueryApiImpl"},
+            {0x6E04EB8, "g2_InitApiImpl"}, {0x6E04EC0, "g3_InitApiImplEx"},
+            {0x6E04EC8, "g4_InitApiImplEx2"}, {0x6E04ED0, "g5_XErrorReport"},
+            {0x6E04ED8, "g6_UninitApiImpl"}, {0x678F658, "thunk_slot_0x678F658"},
+        };
+        // Runtime code bytes at the fault: the mapped image is patched at load
+        // (TLS slot-0 thunk rewrite), so file bytes are not what executed.
+        if (rip >= 0x140000000ull && rip < 0x148000000ull) {
+            const uint8_t* code = reinterpret_cast<const uint8_t*>(rip - 0x40);
+            char hexline[256] = {};
+            size_t used = 0;
+            used += static_cast<size_t>(
+                std::snprintf(hexline + used, sizeof(hexline) - used,
+                              "[Blackwall][av-trace] code@rip-0x40:"));
+            __try {
+                for (size_t i = 0; i < 0x50; ++i) {
+                    if (used + 4 >= sizeof(hexline)) break;
+                    used += static_cast<size_t>(std::snprintf(
+                        hexline + used, sizeof(hexline) - used, " %02X", code[i]));
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                used += static_cast<size_t>(
+                    std::snprintf(hexline + used, sizeof(hexline) - used, " <fault>"));
+            }
+            WriteReport(hexline);
+            WriteReport("\n");
+        }
+        // The runner's own TLS-provider mutex: a corrupt SRW wait list here is
+        // the signature of guest memory having been written over runner data.
+        HMODULE self = nullptr;
+        uintptr_t mutex_base = 0;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&TraceFilter), &self) &&
+            self != nullptr) {
+            mutex_base = reinterpret_cast<uintptr_t>(self);
+        }
+        if (mutex_base != 0) {
+            WriteReport("[Blackwall][av-trace] runner mutex g_tls_mutex @+0x19B640:\n");
+            __try {
+                for (uintptr_t off = 0; off < 0x60; off += 8) {
+                    const uintptr_t value =
+                        *reinterpret_cast<const uintptr_t*>(mutex_base + 0x19B640 + off);
+                    std::snprintf(buffer, sizeof(buffer), "  +0x%02llX = 0x%016llX\n",
+                                  static_cast<unsigned long long>(off),
+                                  static_cast<unsigned long long>(value));
+                    WriteReport(buffer);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                WriteReport("  <fault reading mutex>\n");
+            }
+        }
+        for (const GuestGlobal& g : globals) {
+            const void* addr = reinterpret_cast<const void*>(0x140000000ull + g.rva);
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (VirtualQuery(addr, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+                std::snprintf(buffer, sizeof(buffer), "[Blackwall][av-trace] guest %s @0x%llX: not mapped\n",
+                              g.name, static_cast<unsigned long long>(0x140000000ull + g.rva));
+                WriteReport(buffer);
+                continue;
+            }
+            uintptr_t value = 0;
+            __try {
+                value = *reinterpret_cast<const uintptr_t*>(addr);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                value = 0;
+            }
+            std::snprintf(buffer, sizeof(buffer),
+                          "[Blackwall][av-trace] guest %s @0x%llX = 0x%llX%s\n", g.name,
+                          static_cast<unsigned long long>(0x140000000ull + g.rva),
+                          static_cast<unsigned long long>(value),
+                          value == 0 ? " (null)" : "");
+            WriteReport(buffer);
+        }
+    }
+    void* frames[24] = {};
+    const USHORT frame_count = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
+    for (USHORT i = 0; i < frame_count; ++i) {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(frames[i]);
+        MEMORY_BASIC_INFORMATION mbi = {};
+        uintptr_t base = 0;
+        char module[MAX_PATH] = {};
+        if (VirtualQuery(frames[i], &mbi, sizeof(mbi)) != 0) {
+            base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+            GetModuleFileNameA(reinterpret_cast<HMODULE>(base), module, MAX_PATH);
+        }
+        std::snprintf(buffer, sizeof(buffer), "[Blackwall][av-trace]   [%02u] %s+0x%llX\n",
+                      static_cast<unsigned>(i), module[0] ? module : "?",
+                      static_cast<unsigned long long>(address - base));
+        WriteReport(buffer);
+    }
+    // The dispatcher frames above are useless for naming a guest call site, so
+    // scan the faulting stack for pointers that land in the guest image and
+    // print each one. The guest is manually mapped (one image base for the whole
+    // run), so a two-gigabyte window above the base is enough to catch every
+    // legitimate return address.
+    constexpr uintptr_t kGuestBase = 0x140000000ull;
+    constexpr uintptr_t kGuestLimit = 0x148000000ull;
+    constexpr size_t kStackScan = 64;
+    if (info->ContextRecord) {
+        const uintptr_t rsp = static_cast<uintptr_t>(info->ContextRecord->Rsp);
+        const uintptr_t* stack = reinterpret_cast<const uintptr_t*>(rsp);
+        __try {
+            for (size_t i = 0; i < kStackScan; ++i) {
+                const uintptr_t value = stack[i];
+                if (value >= kGuestBase && value < kGuestLimit) {
+                    std::snprintf(buffer, sizeof(buffer),
+                                  "[Blackwall][av-trace] stack[%02u] 0x%llX rva=0x%llX\n",
+                                  static_cast<unsigned>(i),
+                                  static_cast<unsigned long long>(value),
+                                  static_cast<unsigned long long>(value - kGuestBase));
+                    WriteReport(buffer);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            WriteReport("[Blackwall][av-trace] stack scan faulted\n");
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// The fast fail for abort() (subcode 7, FAST_FAIL_FATAL_APP_EXIT) never
+// produces an exception record, so the only way to name the caller is to be
+// there first: catch UCRT's abort signal, terminate, invalid-parameter and
+// purecall entries, print a module-relative backtrace, and let the process
+// die the way it was going to.
+void PrintBacktrace(const char* tag) {
+    void* frames[64] = {};
+    const USHORT count = RtlCaptureStackBackTrace(1, 64, frames, nullptr);
+    char line[256] = {};
+    std::snprintf(line, sizeof(line), "[Blackwall][abort-trace] %s frames=%u\n", tag,
+                  static_cast<unsigned>(count));
+    WriteReport(line);
+    for (USHORT i = 0; i < count; ++i) {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(frames[i]);
+        MEMORY_BASIC_INFORMATION mbi = {};
+        uintptr_t base = 0;
+        char module[MAX_PATH] = {};
+        if (VirtualQuery(frames[i], &mbi, sizeof(mbi)) != 0) {
+            base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+            GetModuleFileNameA(reinterpret_cast<HMODULE>(base), module, MAX_PATH);
+        }
+        std::snprintf(line, sizeof(line), "  [%02u] %s+0x%llX\n", static_cast<unsigned>(i),
+                      module[0] ? module : "?", static_cast<unsigned long long>(address - base));
+        WriteReport(line);
+    }
+}
+
+void AbortSignalHandler(int) {
+    PrintBacktrace("SIGABRT");
+    // Returning lets UCRT continue to its own termination; anything thrown from
+    // here would be swallowed by the CRT anyway.
+}
+
+void TerminateHandler() {
+    PrintBacktrace("std::terminate");
+    std::_Exit(3);
+}
+
+void InvalidParameterHandler(const wchar_t* expression, const wchar_t*, const wchar_t*,
+                             unsigned int, uintptr_t) {
+    char line[512] = {};
+    const int written = std::snprintf(line, sizeof(line),
+                                      "[Blackwall][abort-trace] invalid_parameter expr=%ls\n",
+                                      expression ? expression : L"(null)");
+    if (written > 0) {
+        WriteReport(line);
+    }
+    PrintBacktrace("invalid_parameter");
+}
+
+void PurecallHandler() {
+    PrintBacktrace("purecall");
+    std::_Exit(4);
 }
 
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
@@ -116,6 +362,17 @@ void InstallCrashReporter(const std::string& context) {
     g_reporting = false;
     g_previous = SetUnhandledExceptionFilter(&CrashFilter);
     g_installed = true;
+    if (!g_tracing && std::getenv("BLACKWALL_AV_TRACE")) {
+        g_trace_handle = AddVectoredExceptionHandler(1u, &TraceFilter);
+        g_tracing = g_trace_handle != nullptr;
+        WriteReport(g_tracing ? "[Blackwall][av-trace] first-chance tracer installed\n"
+                              : "[Blackwall][av-trace] tracer install FAILED\n");
+        std::signal(SIGABRT, &AbortSignalHandler);
+        std::set_terminate(&TerminateHandler);
+        _set_invalid_parameter_handler(&InvalidParameterHandler);
+        _set_purecall_handler(&PurecallHandler);
+        WriteReport("[Blackwall][abort-trace] abort hooks installed\n");
+    }
 #else
     (void)context;
 #endif
@@ -125,6 +382,11 @@ void RemoveCrashReporter() {
 #if defined(_WIN32)
     if (!g_installed) {
         return;
+    }
+    if (g_tracing && g_trace_handle) {
+        RemoveVectoredExceptionHandler(g_trace_handle);
+        g_trace_handle = nullptr;
+        g_tracing = false;
     }
     SetUnhandledExceptionFilter(g_previous);
     g_previous = nullptr;

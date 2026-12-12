@@ -317,6 +317,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                   << ", relocs=" << image.RelocationsApplied()
                   << ", imports=" << image.Resolutions().size()
                   << ", stubs=" << image.Stubs().StubCount() << ")" << std::endl;
+        if (config_.tls_slot0_redirect) {
+            std::cout << "[Blackwall][loader] TLS slot-0 redirect: " << image.TlsSlot0SitesPatched()
+                      << " site(s) patched" << std::endl;
+        }
         if (config_.import_routing) {
             const ImportRoutingSummary routing = image.RoutingSummary();
             std::cout << "[Blackwall][loader] Routing: replacement=" << routing.replacement

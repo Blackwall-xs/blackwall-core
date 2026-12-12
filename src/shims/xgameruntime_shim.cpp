@@ -9,6 +9,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1771,20 +1772,60 @@ void* XMemVirtualAlloc(
     DWORD flAlloc = static_cast<DWORD>(flAllocationType) & ~(kPageSizeBits | kMemGraphicsBit);
     if (flAlloc == 0) flAlloc = MEM_RESERVE | MEM_COMMIT;
     if (!lpAddress && (flAlloc & MEM_COMMIT)) flAlloc |= MEM_RESERVE;
-    const DWORD protect = flProtect ? static_cast<DWORD>(flProtect) : PAGE_READWRITE;
+    // A title passes console-only protect bits (0x2000 shader-visible, 0x20000
+    // graphics) that the host rejects with ERROR_NOT_SUPPORTED. Keep only the
+    // bits Win32 VirtualAlloc understands.
+    constexpr DWORD kHostProtectMask = 0xFFu | PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_GUARD;
+    DWORD protect = flProtect ? static_cast<DWORD>(flProtect) : PAGE_READWRITE;
+    protect &= kHostProtectMask;
+    if ((protect & 0xFFu) == 0) protect |= PAGE_READWRITE;
+    if (protect == PAGE_GUARD) protect = PAGE_READWRITE | PAGE_GUARD;
     const size_t size = (dwSize + page - 1) & ~(page - 1);
     if (lpAddress || page <= 0x10000) {
-        return VirtualAlloc(lpAddress, size, flAlloc, protect);
+        void* result = VirtualAlloc(lpAddress, size, flAlloc, protect);
+        if (!result) {
+            const DWORD err = GetLastError();
+            char line[256];
+            _snprintf_s(line, sizeof(line), _TRUNCATE,
+                        "XMemVirtualAlloc FAIL addr=%p size=0x%llx type=0x%08x hostType=0x%08x "
+                        "consoleProtect=0x%08x hostProtect=0x%08x err=%lu\n",
+                        lpAddress, static_cast<unsigned long long>(size), flAllocationType,
+                        flAlloc, flProtect, protect, err);
+            OutputDebugStringA(line);
+            if (FILE* f = std::fopen("XMemVirtualAlloc_null.log", "a")) {
+                std::fputs(line, f);
+                std::fclose(f);
+            }
+        }
+        return result;
     }
     // No address and more than the host's 64 KB granularity: find a free
     // range, then claim its aligned part. Another thread can take it in
     // between, hence the retries.
+    DWORD last_err = 0;
     for (int attempt = 0; attempt < 8; ++attempt) {
         void* probe = VirtualAlloc(nullptr, size + page, MEM_RESERVE, PAGE_NOACCESS);
-        if (!probe) return nullptr;
+        if (!probe) {
+            last_err = GetLastError();
+            break;
+        }
         VirtualFree(probe, 0, MEM_RELEASE);
         const uintptr_t aligned = (reinterpret_cast<uintptr_t>(probe) + page - 1) & ~(page - 1);
         if (void* p = VirtualAlloc(reinterpret_cast<void*>(aligned), size, flAlloc, protect)) return p;
+        last_err = GetLastError();
+    }
+    {
+        char line[256];
+        _snprintf_s(line, sizeof(line), _TRUNCATE,
+                    "XMemVirtualAlloc FAIL(aligned) size=0x%llx type=0x%08x hostType=0x%08x "
+                    "consoleProtect=0x%08x hostProtect=0x%08x err=%lu\n",
+                    static_cast<unsigned long long>(size), flAllocationType, flAlloc, flProtect,
+                    protect, last_err);
+        OutputDebugStringA(line);
+        if (FILE* f = std::fopen("XMemVirtualAlloc_null.log", "a")) {
+            std::fputs(line, f);
+            std::fclose(f);
+        }
     }
     return nullptr;
 #else
@@ -2609,6 +2650,11 @@ const XgrApiImpl073B7DCBVtable kApiImpl073B7DCBVtable = {{
 extern "C" {
 
 XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) {
+    if (TraceEnabled()) {
+        std::fprintf(stderr, "[Blackwall][xgameruntime] QueryApiImpl ENTER api=%p riid=%p out=%p\n",
+                     api_id, riid, reinterpret_cast<void*>(out_impl));
+        std::fflush(stderr);
+    }
     if (!api_id || !riid || !out_impl) {
         return XGR_E_POINTER;
     }

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <string>
 
 #if defined(_WIN32)
 #  include <windows.h>
@@ -49,7 +50,36 @@ void WritePointer(uint8_t* at, uint64_t value) {
 // address it is handed instead of failing the call.
 void __fastcall GuestGuardCheck(void* /*target*/) {}
 
-void* __fastcall GuestGuardDispatch(void* target) { return target; }
+// The dispatch function is different: the MSVC contract hands it the call
+// target in RAX and it must transfer control to RAX (the in-image
+// implementation is a literal `jmp rax`). A C++ function cannot express a tail
+// jump to a value that arrived in a register, so the replacement is the two
+// emitted bytes FF E0 on a runner-owned executable page, not a compiled
+// function. A function that returned the target instead would silently turn
+// every indirect call in the image into a no-op that answers with whatever
+// RCX held, which is how a title reaches a null-pointer read with a bogus
+// success HRESULT.
+constexpr uint8_t kGuardDispatchThunk[] = {0xFF, 0xE0};  // jmp rax
+
+Status MakeGuardDispatchThunk(void** out_thunk) {
+    void* page = VirtualAlloc(nullptr, sizeof(kGuardDispatchThunk), MEM_COMMIT | MEM_RESERVE,
+                              PAGE_READWRITE);
+    if (page == nullptr) {
+        return Status::Error(StatusCode::OutOfMemory,
+                             "Cannot allocate the CFG dispatch thunk page");
+    }
+    std::memcpy(page, kGuardDispatchThunk, sizeof(kGuardDispatchThunk));
+    DWORD old_protect = 0;
+    if (!VirtualProtect(page, sizeof(kGuardDispatchThunk), PAGE_EXECUTE_READ, &old_protect)) {
+        const DWORD error = GetLastError();
+        VirtualFree(page, 0, MEM_RELEASE);
+        return Status::Error(StatusCode::DeviceError,
+                             "Cannot make the CFG dispatch thunk executable (error " +
+                             std::to_string(error) + ")");
+    }
+    *out_thunk = page;
+    return Status::Ok();
+}
 
 // A per-image cookie value. It only has to be a value the image can read back
 // unchanged; the console run makes no claim about host-side mitigation.
@@ -167,10 +197,16 @@ Status PrepareLoadConfig(uint8_t* image_base, uint32_t image_size, const void* d
         out->guard_check_original = check_original;
         out->guard_replaced = true;
     }
+    void* dispatch_thunk = nullptr;
+    if (const Status thunk_st = MakeGuardDispatchThunk(&dispatch_thunk); !thunk_st.ok()) {
+        RestoreLoadConfig(out);
+        return thunk_st;
+    }
+    out->guard_dispatch_thunk = dispatch_thunk;
     if (const char* why = replace_guard(
             offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFDispatchFunctionPointer),
             &out->guard_dispatch_slot, &dispatch_original,
-            reinterpret_cast<uint64_t>(&GuestGuardDispatch))) {
+            reinterpret_cast<uint64_t>(dispatch_thunk))) {
         RestoreLoadConfig(out);
         return Status::Error(StatusCode::ParseError, why);
     }
@@ -203,6 +239,9 @@ void RestoreLoadConfig(LoadConfigState* state) {
     }
     if (state->cookie_memory != nullptr) {
         VirtualFree(state->cookie_memory, 0, MEM_RELEASE);
+    }
+    if (state->guard_dispatch_thunk != nullptr) {
+        VirtualFree(state->guard_dispatch_thunk, 0, MEM_RELEASE);
     }
 #endif
     *state = LoadConfigState{};

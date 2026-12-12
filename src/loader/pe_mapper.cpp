@@ -238,6 +238,18 @@ int __cdecl GuestIsolatedAtExit(GuestAtExitFn fn) {
     return 0;
 }
 
+// _register_thread_local_exe_atexit_callback returns non-zero on success, and
+// the guest CRT start-up aborts the process when it reports failure, so it
+// must answer success while we hold the callback in the same isolated table.
+int __cdecl GuestIsolatedThreadLocalAtExit(GuestAtExitFn fn) {
+    if (!fn) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(GuestAtExitMutex());
+    GuestAtExitTable().push_back(fn);
+    return 1;
+}
+
 void RunAndClearGuestAtExitInRange(const uint8_t* base, size_t size) {
     if (!base || size == 0) {
         return;
@@ -871,6 +883,9 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
                 (sym_name == "_crt_atexit" || sym_name == "atexit" ||
                  sym_name == "_crt_at_quick_exit")) {
                 resolved = reinterpret_cast<void*>(&GuestIsolatedAtExit);
+            } else if (target_lower == "ucrtbase.dll" &&
+                       sym_name == "_register_thread_local_exe_atexit_callback") {
+                resolved = reinterpret_cast<void*>(&GuestIsolatedThreadLocalAtExit);
             } else if (!options.shim_directory.empty() &&
                        (target_lower == "kernel32.dll" || target_lower == "kernelbase.dll")) {
                 if (sym_name == "LoadLibraryExA") {
