@@ -375,8 +375,11 @@ int main() {
             std::memset(scratch + 256, 0x5C, 256);
             scratch[512] = 0x5Cu;
             SX_REQUIRE(!CallRaises(entry));
-            CheckExactRange(scratch, 512, "patch-second");
-            SX_REQUIRE(scratch[512] == 0x5Cu);
+            // The stub re-runs the same loop, whose span is [scratch,
+            // scratch+256): it must re-zero that span exactly and leave the
+            // bytes past the end register untouched.
+            CheckExactRange(scratch, 256, "patch-second");
+            SX_REQUIRE(scratch[256] == 0x5Cu);
             SX_REQUIRE(scratch[512] == 0x5Cu);
             // The patched stub runs the loop natively: no further exceptions.
             SX_REQUIRE(EmulatedInstructionCount() - emulated_before == 1u);

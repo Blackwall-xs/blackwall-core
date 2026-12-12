@@ -759,8 +759,16 @@ std::optional<Decoded> Decode(const uint8_t* code, size_t size) {
             if (!p67 && size >= i + 12 &&
                 code[i + 3] == 0x48u && code[i + 4] == 0x83u && code[i + 5] == 0xC0u && code[i + 6] == 0x40u) {
                 uint8_t end_reg = 0;
-                const uint8_t rel8 = static_cast<uint8_t>(0u - static_cast<unsigned>(i + 12));
-                if (LoopCompare(code + i + 7, &end_reg) && code[i + 10] == 0x72u && code[i + 11] == rel8) {
+                // The back-edge may land on the faulting instruction's start
+                // (prefix included, the byte the VEH reports as rip on the
+                // fall-through pass) or on the CLZERO opcode itself, which is
+                // where a loop whose back-edge targets the unprefixed opcode
+                // re-enters; from the jump that opcode target is always -12,
+                // whatever the prefix count. Both targets pin the same four
+                // instructions; anything else is not this loop.
+                const uint8_t rel8_insn = static_cast<uint8_t>(0u - static_cast<unsigned>(i + 12));
+                if (LoopCompare(code + i + 7, &end_reg) && code[i + 10] == 0x72u &&
+                    (code[i + 11] == rel8_insn || code[i + 11] == 0xF4u)) {
                     Decoded d{};
                     d.kind = Kind::ClzeroLoop;
                     d.length = i + 12;
