@@ -39,6 +39,11 @@ bool BcPackGpuEnabled();
 // untile entry points below fall back on their own either way.
 bool BcPackGpuAvailable();
 
+// True when the device the decoders use is up and its adapter is a software
+// one (WARP). A caller that keeps a part of the path hardware-only reads this
+// to leave that part to the CPU reference on a software adapter.
+bool BcPackGpuDeviceIsSoftware();
+
 // Decodes BCPack records into blocks on the compute path. `bc_format` is the
 // BC number (1, 3, 4, 5, 6 or 7), `records` the entropy layer's output laid
 // out as `DecodeBcPackSymbols` lays it out (`stride` bytes per block), and

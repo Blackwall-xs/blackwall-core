@@ -671,6 +671,15 @@ int main() {
         std::cout << "[test_bcpack_gpu] no D3D12 device for the compute decoders: skipped\n";
         return 0;
     }
+    // The BC decode kernels keep a hardware gate: WARP does not implement the
+    // BC block-compression formats, so on a software adapter no BC decode
+    // parity runs, the way the whole test is skipped when no device is up.
+    // The untile kernel below moves compressed blocks without decoding them,
+    // so it still runs on a software adapter.
+    const bool on_software = gpu::BcPackGpuDeviceIsSoftware();
+    if (on_software) {
+        std::cout << "[test_bcpack_gpu] software adapter (WARP): BC decode parity skipped, BC1-BC7 need real hardware\n";
+    }
 
     // One stream per format, at lengths that cross the reference history's own
     // 256-block window and the chunk the BC6H and BC7 kernel walks.
@@ -683,7 +692,7 @@ int main() {
         first_bc = static_cast<uint32_t>(atoi(only));
     }
     for (const uint32_t bc : {1u, 3u, 4u, 5u, 6u, 7u}) {
-        if (bc < first_bc) {
+        if (bc < first_bc || on_software) {
             continue;
         }
         for (const uint32_t blocks : lengths) {
@@ -694,8 +703,9 @@ int main() {
             }
         }
     }
-    if (TestDecodeParity(1, 5000) != 0 || TestDecodeParity(7, 5000) != 0 ||
-        TestDecodeParity(6, 5000) != 0) {
+    if (!on_software &&
+        (TestDecodeParity(1, 5000) != 0 || TestDecodeParity(7, 5000) != 0 ||
+         TestDecodeParity(6, 5000) != 0)) {
         std::fprintf(stderr, "[test_bcpack_gpu] decode parity failed at 5000 blocks\n");
         return 1;
     }

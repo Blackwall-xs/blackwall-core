@@ -241,6 +241,7 @@ public:
     HANDLE fence_event = nullptr;
     uint64_t fence_value = 0;
     uint32_t shader_model_minor = 0;  // the device's highest compute shader model
+    bool software = false;            // the adapter is a software one (WARP)
     bool ok = false;
 
     bool Create() {
@@ -266,6 +267,10 @@ public:
         factory->Release();
         if (!adapter) {
             return false;
+        }
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+            software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
         }
         const HRESULT created =
             D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
@@ -621,6 +626,12 @@ public:
     bool Ready() {
         std::lock_guard<std::mutex> lock(mutex_);
         return EnsureReady();
+    }
+
+    bool Software() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!EnsureReady()) return false;
+        return device_.software;
     }
 
     bool DecodeBlocks(uint32_t format, const uint8_t* records, size_t records_size,
@@ -1146,6 +1157,10 @@ bool BcPackGpuEnabled() {
 
 bool BcPackGpuAvailable() {
     return BcPackGpuEnabled() && BcPackGpuPass::Shared().Ready();
+}
+
+bool BcPackGpuDeviceIsSoftware() {
+    return BcPackGpuEnabled() && BcPackGpuPass::Shared().Software();
 }
 
 BcPackGpuStats BcPackGpuStatsSnapshot() {
