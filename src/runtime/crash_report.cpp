@@ -3,6 +3,8 @@
 
 #include "blackwall/runtime/crash_report.h"
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -141,7 +143,7 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
         // Runtime code bytes at the fault: the mapped image is patched at load
         // (TLS slot-0 thunk rewrite), so file bytes are not what executed.
         if (rip >= 0x140000000ull && rip < 0x148000000ull) {
-            const uint8_t* code = reinterpret_cast<const uint8_t*>(rip - 0x40);
+            const uint8_t* rip_code = reinterpret_cast<const uint8_t*>(rip - 0x40);
             char hexline[256] = {};
             size_t used = 0;
             used += static_cast<size_t>(
@@ -151,7 +153,7 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
                 for (size_t i = 0; i < 0x50; ++i) {
                     if (used + 4 >= sizeof(hexline)) break;
                     used += static_cast<size_t>(std::snprintf(
-                        hexline + used, sizeof(hexline) - used, " %02X", code[i]));
+                        hexline + used, sizeof(hexline) - used, " %02X", rip_code[i]));
                 }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 used += static_cast<size_t>(
