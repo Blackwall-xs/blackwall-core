@@ -37,6 +37,27 @@ void DetachTls(TlsBinding* binding);
 void RegisterModule(uint8_t* base, uint32_t size, const std::string& path, bool is_exe);
 void UnregisterModule(uint8_t* base);
 
+// Records what mapping did about the image's exception function table: the
+// RUNTIME_FUNCTION array and whether `RtlAddFunctionTable` accepted it. The
+// guest C++ throw hook re-reads this as a safety net for an image whose
+// table mapping did not register.
+void SetModuleUnwindState(void* image_base, void* runtime_functions, uint32_t count,
+                          bool registered);
+
+// True when the image containing `pc` unwinds: its function table is
+// registered with the OS unwinder, or the image carries no exception
+// directory at all. Registers a table that mapping skipped (bounded PE
+// reads, the directory validated against the image size). False when no
+// guest module contains `pc`.
+bool EnsureModuleUnwindRegistered(const void* pc);
+
+// Deletes the exception function table recorded for the image, when one is
+// recorded and it is not the table `mapping_table` names (the caller deletes
+// that one itself). A table the safety net registered on demand is named
+// nowhere else, and one left registered over released memory outlives the
+// image it describes.
+void RemoveModuleUnwindTable(void* image_base, void* mapping_table);
+
 // How many guest modules are registered right now, and how many implicit TLS
 // slots are held for them. Both drop back to zero when every mapped image has
 // been unmapped; a non-zero count after a teardown is a leaked registration

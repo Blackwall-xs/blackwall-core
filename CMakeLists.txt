@@ -82,6 +82,7 @@ add_library(blackwall_core STATIC
     src/loader/thread_lifecycle.cpp
     src/loader/import_router.cpp
     src/loader/guest_modules.cpp
+    src/loader/title_thread_attach.cpp
     src/loader/stub_thunk.cpp
     src/loader/package_vfs.cpp
     src/loader/xvd_container.cpp
@@ -151,6 +152,9 @@ add_library(blackwall_core STATIC
     src/runtime/emulator.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
+    src/runtime/audio_guardrails.cpp
+    src/runtime/timer_resolution.cpp
+    src/runtime/unbuffered_file.cpp
     src/runtime/console_alloc.cpp
     src/runtime/readiness_gate.cpp
     src/runtime/tdr_diagnostics.cpp
@@ -721,6 +725,29 @@ if(WIN32)
     blackwall_enable_warnings(test_f73_watchdog)
     blackwall_add_test(test_f73_device_lost_trap tests/test_f73_device_lost_trap.cpp)
     blackwall_enable_warnings(test_f73_device_lost_trap)
+    # F72 (issue #218): loader and Win32 bring-up hardening. The unbuffered
+    # ReadFile fallback is driven against real files opened with
+    # FILE_FLAG_NO_BUFFERING, sync and overlapped; the CLWB to CLFLUSH patch
+    # and the faulting-flush VEH skip run a real clflush against a page that
+    # is not there; the guest C++ raise goes through the throw hook with an
+    # image-relative ThrowInfo and unwinds into a catch; the RtlPcToFileHeader
+    # hook answers the base of a module the host loader does not know; the
+    # thread-attach delivery reaches a registered title DLL from a real new
+    # thread through the runner image's .CRT$XLX TLS callback; the audio
+    # flag guardrails sanitize the console-only bits; the timer resolution
+    # guard nests and releases.
+    blackwall_add_test(test_f72_unbuffered_file tests/test_f72_unbuffered_file.cpp)
+    blackwall_enable_warnings(test_f72_unbuffered_file)
+    blackwall_add_test(test_f72_console_flush tests/test_f72_console_flush.cpp)
+    blackwall_enable_warnings(test_f72_console_flush)
+    blackwall_add_test(test_f72_guest_exceptions tests/test_f72_guest_exceptions.cpp)
+    blackwall_enable_warnings(test_f72_guest_exceptions)
+    blackwall_add_test(test_f72_title_thread_attach tests/test_f72_title_thread_attach.cpp)
+    blackwall_enable_warnings(test_f72_title_thread_attach)
+    blackwall_add_test(test_f72_audio_guardrails tests/test_f72_audio_guardrails.cpp)
+    blackwall_enable_warnings(test_f72_audio_guardrails)
+    blackwall_add_test(test_f72_timer_resolution tests/test_f72_timer_resolution.cpp)
+    blackwall_enable_warnings(test_f72_timer_resolution)
 endif()
 
 # F78 (issue #224): the PIX3 marker decoder and the pass profiler are

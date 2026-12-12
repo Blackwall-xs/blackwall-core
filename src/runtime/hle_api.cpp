@@ -3,9 +3,11 @@
 
 #include "blackwall/runtime/hle_api.h"
 #include "blackwall/core/thread_placement.h"
+#include "../loader/guest_modules.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/console_alloc.h"
 #include "blackwall/loader/console_insn.h"
+#include "blackwall/runtime/unbuffered_file.h"
 
 #include <algorithm>
 #include <atomic>
@@ -437,6 +439,9 @@ extern "C" HANDLE WINAPI HleCreateFileW(LPCWSTR path, DWORD access, DWORD share,
         fn ? fn(host.c_str(), access, share, security, disposition, flags, template_file)
            : INVALID_HANDLE_VALUE;
     TraceFileOpen(path, handle);
+    if (handle != INVALID_HANDLE_VALUE) {
+        runtime::unbuffered_file::NoteGuestOpen(handle, access, share, flags);
+    }
     return handle;
 }
 
@@ -460,6 +465,9 @@ extern "C" HANDLE WINAPI HleCreateFileA(LPCSTR path, DWORD access, DWORD share,
         const std::wstring wide_path = WidenAnsi(path);
         TraceFileOpen(wide_path.c_str(), handle);
     }
+    if (handle != INVALID_HANDLE_VALUE) {
+        runtime::unbuffered_file::NoteGuestOpen(handle, access, share, flags);
+    }
     return handle;
 }
 
@@ -470,6 +478,17 @@ extern "C" HANDLE WINAPI HleCreateFile2(LPCWSTR path, DWORD access, DWORD share,
     const HANDLE handle =
         fn ? fn(host.c_str(), access, share, disposition, params) : INVALID_HANDLE_VALUE;
     TraceFileOpen(path, handle);
+    if (handle != INVALID_HANDLE_VALUE && params != nullptr) {
+        // CreateFile2 carries the buffering flags in `dwFileFlags`, the third
+        // DWORD of the caller's parameter block (after the size and the file
+        // attributes). Only that field is read, and only when the block is
+        // large enough to hold it.
+        const auto* parameters = static_cast<const CREATEFILE2_EXTENDED_PARAMETERS*>(params);
+        if (parameters->dwSize >= sizeof(CREATEFILE2_EXTENDED_PARAMETERS)) {
+            runtime::unbuffered_file::NoteGuestOpen(handle, access, share,
+                                           parameters->dwFileFlags);
+        }
+    }
     return handle;
 }
 
@@ -580,7 +599,117 @@ extern "C" BOOL WINAPI HleSetCurrentDirectoryA(LPCSTR path) {
 extern "C" BOOL WINAPI HleReadFile(HANDLE file, LPVOID buffer, DWORD length, LPDWORD read,
                                    LPOVERLAPPED overlapped) {
     ReadFileFn fn = HostReadFile();
-    return fn ? fn(file, buffer, length, read, overlapped) : FALSE;
+    if (!fn) {
+        return FALSE;
+    }
+    const BOOL ok = fn(file, buffer, length, read, overlapped);
+    if (ok) {
+        return TRUE;
+    }
+    const DWORD error = GetLastError();
+    if (error != ERROR_INVALID_PARAMETER) {
+        SetLastError(error);
+        return FALSE;
+    }
+    // An unbuffered handle refuses an unaligned or past-EOF read with
+    // ERROR_INVALID_PARAMETER where the console returned bytes or an end of
+    // file. The buffered reopen of the same file answers the way the guest
+    // was written for.
+    BOOL replayed = FALSE;
+    if (runtime::unbuffered_file::TryBufferedFallback(file, buffer, length, read, overlapped,
+                                             &replayed)) {
+        return replayed;
+    }
+    SetLastError(error);
+    return FALSE;
+}
+
+extern "C" BOOL WINAPI HleCloseHandle(HANDLE handle) {
+    // A guest handle this runner recorded (a FILE_FLAG_NO_BUFFERING open)
+    // takes its buffered reopen with it, so neither outlives the file.
+    runtime::unbuffered_file::NoteGuestClose(handle);
+    using CloseHandleFn = BOOL(WINAPI*)(HANDLE);
+    static CloseHandleFn fn = Proc<CloseHandleFn>("kernel32.dll", "CloseHandle");
+    return fn ? fn(handle) : FALSE;
+}
+
+// The MSVC C++ throw, raised by a guest whose CRT is linked against the
+// host's vcruntime. The x64 raise protocol needs the image base of the
+// throw site in the fourth exception parameter: the runtime itself gets it
+// from RtlPcToFileHeader, which answers null for a manually mapped guest
+// image, so a guest `throw` raised by the stock function carries base 0 and
+// the ThrowInfo's image-relative fields resolve against nothing. The hook
+// therefore builds the record itself, with the base answered the way the
+// PC-to-image hook answers it. Before the exception goes up, the image the
+// throw site lives in is made to unwind: the OS unwinder needs the image's
+// function table registered, and an image whose table mapping never
+// registered turns a `throw` into an unhandled crash instead of a catch.
+// When no base can be established at all, the stock function is forwarded
+// to, so the record is exactly the one the host runtime would have built.
+// Forward declaration: the throw hook resolves the throw site's image base
+// through the same PC-to-image path the RtlPcToFileHeader hook serves.
+extern "C" PVOID WINAPI HleRtlPcToFileHeader(PVOID pc, PVOID* base_of_image);
+
+extern "C" void __stdcall HleCxxThrowException(void* thrown, const void* throw_info) {
+    const void* raise_site = _ReturnAddress();
+    guest::EnsureModuleUnwindRegistered(raise_site);
+
+    PVOID base_of_image = nullptr;
+    uintptr_t image_base =
+        reinterpret_cast<uintptr_t>(HleRtlPcToFileHeader(
+            const_cast<PVOID>(raise_site), &base_of_image));
+    if (image_base != 0) {
+        // The record the host runtime builds on x64: the magic word, the
+        // thrown object, the ThrowInfo and the image base its image-relative
+        // fields resolve against. 0x81 is EXCEPTION_NONCONTINUABLE with the
+        // flag bit the runtime sets beside it.
+        uintptr_t information[4] = {0x19930520ull, reinterpret_cast<uintptr_t>(thrown),
+                                    reinterpret_cast<uintptr_t>(throw_info), image_base};
+        RaiseException(0xE06D7363u /* MSVC C++ throw code */, 0x81u, 4,
+                       reinterpret_cast<const ULONG_PTR*>(information));
+        return;
+    }
+
+    using CxxThrowFn = void(__stdcall*)(void*, const void*);
+    static CxxThrowFn real = []() -> CxxThrowFn {
+        const HMODULE vcruntime = GetModuleHandleW(L"vcruntime140.dll");
+        return vcruntime ? reinterpret_cast<CxxThrowFn>(reinterpret_cast<void*>(
+                               GetProcAddress(vcruntime, "_CxxThrowException")))
+                         : nullptr;
+    }();
+    if (real != nullptr) {
+        real(thrown, throw_info);
+        return;
+    }
+    // Neither a base nor the runtime: raise the record with base 0, which is
+    // what forwarding would have produced anyway, and let the unwinder
+    // decide.
+    uintptr_t information[4] = {0x19930520ull, reinterpret_cast<uintptr_t>(thrown),
+                                reinterpret_cast<uintptr_t>(throw_info), 0ull};
+    RaiseException(0xE06D7363u /* MSVC C++ throw code */, 0x81u, 4,
+                   reinterpret_cast<const ULONG_PTR*>(information));
+}
+
+// RtlPcToFileHeader, which the C++ runtime and a stack walker both call to
+// map a PC back to its image. The host function answers only for images the
+// host loader knows, so a PC inside a manually mapped guest image gets null
+// and an unwind that needs the image base stops. The hook registers the PC's
+// guest image function table first (the same safety net the throw hook uses)
+// and, when the host still has no answer, the guest module registry supplies
+// the image base.
+extern "C" PVOID WINAPI HleRtlPcToFileHeader(PVOID pc, PVOID* base_of_image) {
+    guest::EnsureModuleUnwindRegistered(pc);
+    using RtlPcFn = PVOID(WINAPI*)(PVOID, PVOID*);
+    static RtlPcFn real = Proc<RtlPcFn>("kernel32.dll", "RtlPcToFileHeader");
+    PVOID base = real ? real(pc, base_of_image) : nullptr;
+    if (base != nullptr) {
+        return base;
+    }
+    base = guest::FindModuleBase(pc);
+    if (base != nullptr && base_of_image != nullptr) {
+        *base_of_image = base;
+    }
+    return base;
 }
 
 // ---------------------------------------------------------------------------
@@ -2100,6 +2229,8 @@ const Entry* Entries(size_t* count) {
         {"kernel32.dll", "MoveFileExW", reinterpret_cast<void*>(&HleMoveFileExW)},
         {"kernel32.dll", "SetCurrentDirectoryA", reinterpret_cast<void*>(&HleSetCurrentDirectoryA)},
         {"kernel32.dll", "ReadFile", reinterpret_cast<void*>(&HleReadFile)},
+        {"kernel32.dll", "CloseHandle", reinterpret_cast<void*>(&HleCloseHandle)},
+        {"kernel32.dll", "RtlPcToFileHeader", reinterpret_cast<void*>(&HleRtlPcToFileHeader)},
 #if defined(_WIN32)
         // The console's allocation types and its low-address habit.
         {"kernel32.dll", "VirtualAlloc", reinterpret_cast<void*>(&HleVirtualAlloc)},
@@ -2126,6 +2257,10 @@ const Entry* Entries(size_t* count) {
         {"ucrtbase.dll", "_wchmod", reinterpret_cast<void*>(&HleWchmod)},
         {"ucrtbase.dll", "_wutime64", reinterpret_cast<void*>(&HleWutime64)},
         {"ucrtbase.dll", "fread", reinterpret_cast<void*>(&HleFread)},
+        // The guest C++ throw, raised through the host runtime with the
+        // throw site's image made to unwind first.
+        {"vcruntime140.dll", "_CxxThrowException",
+         reinterpret_cast<void*>(&HleCxxThrowException)},
         {"msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
          reinterpret_cast<void*>(&HleFiopenWide)},
         {"msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
