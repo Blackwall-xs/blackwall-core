@@ -47,6 +47,10 @@ struct LoadConfigState {
     uint64_t guard_dispatch_original = 0;
     bool guard_replaced = false;
 
+    // Runner-owned executable page holding the two-byte `jmp rax` the dispatch
+    // function has to be, released by RestoreLoadConfig.
+    void* guard_dispatch_thunk = nullptr;
+
     void* cookie_memory = nullptr;  // runner-owned cookie, when the image had none
     bool applied = false;
 };

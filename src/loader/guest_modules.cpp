@@ -7,7 +7,9 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "blackwall/loader/thread_lifecycle.h"
@@ -69,11 +71,37 @@ struct TlsSlot {
 };
 
 TlsSlot g_tls_slots[32];
-std::mutex g_tls_mutex;
+
+// A spinlock rather than std::mutex: every TLS-array load site in the title
+// reaches GuestTlsArrayForCurrentThread, and dozens of guest threads start at
+// once. A contended SRW mutex queues ntdll wait blocks on the waiting threads'
+// stacks, and a release that walks a half-queued block faults inside ntdll.
+// The critical sections here are a few hundred nanoseconds, so spinning is
+// cheaper and never enters the kernel wait machinery.
+class TlsSpinLock {
+  public:
+    void lock() {
+        while (flag_.exchange(1u, std::memory_order_acquire) != 0) {
+            while (flag_.load(std::memory_order_relaxed) != 0) {
+#if defined(_WIN32)
+                YieldProcessor();
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
+    }
+    void unlock() { flag_.store(0u, std::memory_order_release); }
+
+  private:
+    std::atomic<uint32_t> flag_{0};
+};
+
+TlsSpinLock g_tls_mutex;
 std::atomic<uint32_t> g_carrier_counter{0};
 // Bumped whenever the set of attached guest images changes, so a thread knows
 // its guest TLS array was built against the current set. Guarded by g_tls_mutex.
-uint32_t g_tls_generation = 1;
+std::atomic<uint32_t> g_tls_generation{1};
 
 uint32_t AlignUp32(uint32_t value, uint32_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -381,7 +409,7 @@ Status AttachTls(uint8_t* image_base, const void* tls_directory, bool is_exe, Tl
         return Status::Error(StatusCode::DeviceError, "Cannot write the guest TLS carrier file");
     }
 
-    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
     int slot_index = -1;
     for (int i = 0; i < static_cast<int>(sizeof(g_tls_slots) / sizeof(g_tls_slots[0])); ++i) {
         if (!g_tls_slots[i].used) {
@@ -451,7 +479,7 @@ void EnableTlsCallbacks(TlsBinding* binding) {
     if (!binding || !binding->helper_module || binding->slot < 0) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
     TlsSlot& slot = g_tls_slots[binding->slot];
     slot.callbacks_enabled.store(true, std::memory_order_release);
     // Subscribed here rather than in AttachTls: until this point the image is
@@ -468,7 +496,7 @@ void DetachTls(TlsBinding* binding) {
         return;
     }
     {
-        std::lock_guard<std::mutex> lock(g_tls_mutex);
+        std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
         if (binding->slot >= 0) {
             TlsSlot& slot = g_tls_slots[binding->slot];
             if (slot.takes_slot0) {
@@ -551,18 +579,39 @@ void* GuestTlsArrayForCurrentThread() {
         mine.capacity = kGuestTlsSlots;
         mine.generation = 0;  // forces the fill below
     }
+    // Fast path: the per-thread array is current, so no lock is taken. Every
+    // TLS-array load site in the title lands here, so the steady state has to
+    // be lock-free; the fill below runs once per thread (and once per
+    // generation change) under the spinlock.
+    if (mine.generation == g_tls_generation.load(std::memory_order_acquire)) {
+        return mine.slots;
+    }
     {
-        std::lock_guard<std::mutex> lock(g_tls_mutex);
-        if (mine.generation != g_tls_generation) {
+        std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
+        if (mine.generation != g_tls_generation.load(std::memory_order_acquire)) {
+            // The host's per-thread TLS array (TEB+0x58) is sized on demand and
+            // can hold fewer than the 64 slots guest code assumes. Copy only the
+            // committed part; beyond it the guest array answers null, which is
+            // what an unused slot reads back as.
+            size_t host_slots = kGuestTlsSlots;
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (VirtualQuery(host_array, &mbi, sizeof(mbi)) != 0 &&
+                mbi.State == MEM_COMMIT) {
+                const uintptr_t region_end =
+                    reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                const size_t available =
+                    (region_end - reinterpret_cast<uintptr_t>(host_array)) / sizeof(void*);
+                host_slots = available < kGuestTlsSlots ? available : kGuestTlsSlots;
+            }
             for (uint32_t i = 0; i < kGuestTlsSlots; ++i) {
-                mine.slots[i] = host_array[i];
+                mine.slots[i] = i < host_slots ? host_array[i] : nullptr;
             }
             void* primary_block = nullptr;
             for (const auto& slot : g_tls_slots) {
                 if (!slot.used || slot.index >= kGuestTlsSlots) {
                     continue;
                 }
-                void* block = host_array[slot.index];
+                void* block = slot.index < host_slots ? host_array[slot.index] : nullptr;
                 if (block == nullptr) {
                     continue;
                 }
@@ -576,7 +625,7 @@ void* GuestTlsArrayForCurrentThread() {
             if (primary_block != nullptr) {
                 mine.slots[0] = primary_block;
             }
-            mine.generation = g_tls_generation;
+            mine.generation = g_tls_generation.load(std::memory_order_relaxed);
         }
     }
     return mine.slots;
@@ -794,6 +843,125 @@ PVOID WINAPI GuestRtlPcToFileHeader(PVOID pc, PVOID* base) {
         return nullptr;
     }
     return real(pc, base);
+}
+
+// The console's VirtualFree accepts a size together with MEM_RELEASE: it frees
+// the sub-range [lpAddress, lpAddress + dwSize) and keeps the rest of the
+// reservation alive, which is how a title splits one large reservation into
+// the regions it tracks separately. The host API refuses a size with
+// MEM_RELEASE and rejects the console-only flag bits, so every such call
+// failed, the failure paths skipped recording the region bases, and the first
+// later dereference of a region pointer died on null. The translation is:
+// MEM_RELEASE with a size becomes MEM_DECOMMIT of that range (the reservation
+// stays, and a later commit of it succeeds either way); a size of zero with
+// MEM_RELEASE, and plain MEM_DECOMMIT, pass through.
+// The title creates its engine window during early initialisation and asserts
+// when RegisterClassExA answers zero, which on the host happens when the class
+// name is already registered (a second boot inside one process, or another
+// module registering the same name). The atom itself is only used as a success
+// marker here: CreateWindowExA looks the class up by name, so a synthetic atom
+// keeps the start-up sequence intact without hiding the real answer.
+ATOM WINAPI GuestRegisterClassExA(const WNDCLASSEXA* window_class) {
+    const ATOM atom = RegisterClassExA(window_class);
+    if (atom != 0) {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][user32] RegisterClassExA ok atom=0x%X name=%s\n",
+                      static_cast<unsigned>(atom),
+                      window_class && window_class->lpszClassName ? window_class->lpszClassName : "(null)");
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+        return atom;
+    }
+    const DWORD error = GetLastError();
+    char line[256] = {};
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][user32] RegisterClassExA failed (err=%lu) name=%s hInstance=%p\n",
+                  error,
+                  window_class && window_class->lpszClassName ? window_class->lpszClassName : "(null)",
+                  window_class ? reinterpret_cast<void*>(window_class->hInstance) : nullptr);
+    std::fputs(line, stderr);
+    std::fflush(stderr);
+    if (error == ERROR_CLASS_ALREADY_EXISTS) {
+        return static_cast<ATOM>(0xC0DE);
+    }
+    return atom;
+}
+
+HWND WINAPI GuestCreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR window_name,
+                                 DWORD style, int x, int y, int width, int height,
+                                 HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+    const HWND window = CreateWindowExA(ex_style, class_name, window_name, style, x, y, width,
+                                        height, parent, menu, instance, param);
+    if (window == nullptr) {
+        char line[256] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][user32] CreateWindowExA failed (err=%lu) class=%s name=%s\n",
+                      GetLastError(), class_name ? class_name : "(null)",
+                      window_name ? window_name : "(null)");
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
+    return window;
+}
+
+BOOL WINAPI GuestVirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType) {
+    using Fn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
+    static const Fn real = reinterpret_cast<Fn>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualFree")));
+    if (!real) {
+        return FALSE;
+    }
+    constexpr DWORD kHostFreeTypes = MEM_RELEASE | MEM_DECOMMIT | MEM_COALESCE_PLACEHOLDERS |
+                                     MEM_PRESERVE_PLACEHOLDER;
+    const bool release_with_size = dwSize != 0 && (dwFreeType & MEM_RELEASE) != 0;
+    // A split of a console placeholder reservation (MEM_RELEASE with
+    // MEM_PRESERVE_PLACEHOLDER and a size): the runner reserved that region as
+    // a plain reservation, so the split is bookkeeping only. The pages stay
+    // reserved either way and the title commits the sub-ranges afterwards.
+    using SplitsFn = BOOL(WINAPI*)(LPVOID, SIZE_T);
+    static const SplitsFn splits = []() -> SplitsFn {
+        const HMODULE xgr = GetModuleHandleW(L"xgameruntime.dll");
+        return xgr ? reinterpret_cast<SplitsFn>(
+                         GetProcAddress(xgr, "BlackwallConsoleReservationSplits"))
+                   : nullptr;
+    }();
+    if (release_with_size && (dwFreeType & MEM_PRESERVE_PLACEHOLDER) != 0 && splits &&
+        splits(lpAddress, dwSize)) {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][memory] VirtualFree placeholder split: addr=%p size=0x%llX "
+                      "type=0x%08X -> bookkeeping\n",
+                      lpAddress, static_cast<unsigned long long>(dwSize), dwFreeType);
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+        return TRUE;
+    }
+    if (!release_with_size) {
+        const DWORD host_type = dwFreeType & kHostFreeTypes;
+        if (host_type != dwFreeType) {
+            char line[160] = {};
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][memory] VirtualFree masked console bits: addr=%p size=0x%llX "
+                          "type=0x%08X -> 0x%08X\n",
+                          lpAddress, static_cast<unsigned long long>(dwSize), dwFreeType, host_type);
+            std::fputs(line, stderr);
+            std::fflush(stderr);
+        }
+        return real(lpAddress, dwSize, host_type);
+    }
+    const BOOL decommitted = real(lpAddress, dwSize, MEM_DECOMMIT);
+    {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][memory] VirtualFree console sub-range: addr=%p size=0x%llX "
+                      "type=0x%08X decommit=%d err=%lu\n",
+                      lpAddress, static_cast<unsigned long long>(dwSize), dwFreeType,
+                      static_cast<int>(decommitted), decommitted ? 0ul : GetLastError());
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
+    return TRUE;
 }
 
 bool ImageRange(uint64_t offset, uint64_t length, size_t image_size) {
@@ -1056,7 +1224,7 @@ size_t RegisteredModuleCount() {
 }
 
 size_t ActiveTlsSlotCount() {
-    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    std::lock_guard<TlsSpinLock> lock(g_tls_mutex);
     size_t count = 0;
     for (const auto& slot : g_tls_slots) {
         if (slot.used) {
@@ -1070,10 +1238,32 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
     // The guest API emulation (the virtual drives, the offline network, the
     // console's identity in the registry and the GUID calls).
     if (void* emulated = hle::LookupOverride(target_dll_lower, symbol, false, 0)) {
+        if (symbol == "VirtualFree" || symbol == "VirtualAlloc" ||
+        symbol == "RegisterClassExA" || symbol == "CreateWindowExA") {
+            std::fprintf(stderr, "[Blackwall][memory] hle override answered dll=%s sym=%s\n",
+                         target_dll_lower.c_str(), symbol.c_str());
+            std::fflush(stderr);
+        }
         return emulated;
     }
-    if (target_dll_lower != "kernel32.dll" && target_dll_lower != "kernelbase.dll" &&
-        target_dll_lower != "ntdll.dll") {
+    if (symbol == "VirtualFree" || symbol == "VirtualAlloc" ||
+        symbol == "RegisterClassExA" || symbol == "CreateWindowExA") {
+        std::fprintf(stderr, "[Blackwall][memory] lookup dll=%s sym=%s\n",
+                     target_dll_lower.c_str(), symbol.c_str());
+        std::fflush(stderr);
+    }
+    // The memory family answers for the api-ms-win-core-memory forwards too:
+    // the console semantics of VirtualFree do not depend on which name the
+    // title imported it under. The window family covers the ntuser forwards
+    // the title uses for its engine window.
+    const bool memory_family = target_dll_lower == "kernel32.dll" ||
+                               target_dll_lower == "kernelbase.dll" ||
+                               target_dll_lower.rfind("api-ms-win-core-memory", 0) == 0 ||
+                               target_dll_lower.rfind("api-ms-win-core-kernel32", 0) == 0;
+    const bool window_family = target_dll_lower == "user32.dll" ||
+                               target_dll_lower.rfind("ext-ms-win-rtcore-ntuser", 0) == 0 ||
+                               target_dll_lower.rfind("api-ms-win-ntuser", 0) == 0;
+    if (!memory_family && !window_family && target_dll_lower != "ntdll.dll") {
         return nullptr;
     }
     struct Entry {
@@ -1087,6 +1277,9 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
         {"GetModuleHandleExW", reinterpret_cast<void*>(&GuestGetModuleHandleExW)},
         {"GetModuleFileNameA", reinterpret_cast<void*>(&GuestGetModuleFileNameA)},
         {"GetModuleFileNameW", reinterpret_cast<void*>(&GuestGetModuleFileNameW)},
+        {"VirtualFree", reinterpret_cast<void*>(&GuestVirtualFree)},
+        {"RegisterClassExA", reinterpret_cast<void*>(&GuestRegisterClassExA)},
+        {"CreateWindowExA", reinterpret_cast<void*>(&GuestCreateWindowExA)},
         // A module the runner mapped itself is not in the host loader's module
         // list, so the host's GetProcAddress cannot answer for it: the export is
         // read out of the mapped image instead.
