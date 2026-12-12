@@ -1000,7 +1000,34 @@ bool EnsureModuleUnwindRegistered(const void* pc) {
             return registered;
         }
     }
+    // The module was unregistered while the table was being read and
+    // registered: the table names memory the unmap is about to release, so
+    // it comes back out here instead of outliving the image.
+    if (registered) {
+        RtlDeleteFunctionTable(reinterpret_cast<PRUNTIME_FUNCTION>(functions));
+    }
     return registered;
+}
+
+void RemoveModuleUnwindTable(void* image_base, void* mapping_table) {
+    if (image_base == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_modules_mutex);
+    for (auto& m : g_modules) {
+        if (m.base != image_base) {
+            continue;
+        }
+        if (m.unwind_functions != nullptr && m.unwind_functions != mapping_table) {
+            // The safety net registered this one on demand; mapping's own
+            // table is the caller's to delete and is never touched here.
+            RtlDeleteFunctionTable(reinterpret_cast<PRUNTIME_FUNCTION>(m.unwind_functions));
+        }
+        m.unwind_functions = nullptr;
+        m.unwind_count = 0;
+        m.unwind_registered = false;
+        return;
+    }
 }
 
 void* FindModuleBase(const void* address) {
@@ -1193,6 +1220,7 @@ void DetachTls(TlsBinding*) {}
 void RegisterModule(uint8_t*, uint32_t, const std::string&, bool) {}
 void UnregisterModule(uint8_t*) {}
 void SetModuleUnwindState(void*, void*, uint32_t, bool) {}
+void RemoveModuleUnwindTable(void*, void*) {}
 bool EnsureModuleUnwindRegistered(const void*) { return false; }
 void* FindModuleBase(const void*) { return nullptr; }
 bool DescribeModule(const void*, ModuleDescription*) { return false; }

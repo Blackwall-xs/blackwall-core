@@ -478,17 +478,14 @@ extern "C" HANDLE WINAPI HleCreateFile2(LPCWSTR path, DWORD access, DWORD share,
         fn ? fn(host.c_str(), access, share, disposition, params) : INVALID_HANDLE_VALUE;
     TraceFileOpen(path, handle);
     if (handle != INVALID_HANDLE_VALUE && params != nullptr) {
-        // CreateFile2 carries the buffering flags in the caller's parameter
-        // block, whose documented layout starts with the size and the
-        // flags-and-attributes fields. Only the buffering bit is read.
-        struct ExtendedParametersHead {
-            DWORD size;
-            DWORD flags_and_attributes;
-        };
-        const auto* parameters = static_cast<const ExtendedParametersHead*>(params);
-        if (parameters->size >= sizeof(ExtendedParametersHead)) {
+        // CreateFile2 carries the buffering flags in `dwFileFlags`, the third
+        // DWORD of the caller's parameter block (after the size and the file
+        // attributes). Only that field is read, and only when the block is
+        // large enough to hold it.
+        const auto* parameters = static_cast<const CREATEFILE2_EXTENDED_PARAMETERS*>(params);
+        if (parameters->dwSize >= sizeof(CREATEFILE2_EXTENDED_PARAMETERS)) {
             runtime::unbuffered_file::NoteGuestOpen(handle, access, share,
-                                           parameters->flags_and_attributes);
+                                           parameters->dwFileFlags);
         }
     }
     return handle;

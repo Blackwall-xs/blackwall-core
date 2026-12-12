@@ -509,6 +509,12 @@ void MappedPeImage::Unmap() {
         dll_attached_ = false;
     }
     if (auto* state = static_cast<LoaderState*>(loader_state_)) {
+        // The safety-net function table EnsureModuleUnwindRegistered added is
+        // named only in the module registry, and a table left registered over
+        // released memory outlives the image it describes. Mapping's own
+        // table (state->function_table) is deleted just below and is never
+        // touched here.
+        guest::RemoveModuleUnwindTable(state->registered_base, state->function_table);
         if (state->registered_base) {
             guest::UnregisterModule(state->registered_base);
         }

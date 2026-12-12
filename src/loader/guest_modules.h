@@ -51,6 +51,13 @@ void SetModuleUnwindState(void* image_base, void* runtime_functions, uint32_t co
 // guest module contains `pc`.
 bool EnsureModuleUnwindRegistered(const void* pc);
 
+// Deletes the exception function table recorded for the image, when one is
+// recorded and it is not the table `mapping_table` names (the caller deletes
+// that one itself). A table the safety net registered on demand is named
+// nowhere else, and one left registered over released memory outlives the
+// image it describes.
+void RemoveModuleUnwindTable(void* image_base, void* mapping_table);
+
 // How many guest modules are registered right now, and how many implicit TLS
 // slots are held for them. Both drop back to zero when every mapped image has
 // been unmapped; a non-zero count after a teardown is a leaked registration

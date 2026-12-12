@@ -68,14 +68,17 @@ bool RegisterThreadAttachDll(void* image_base, void* dll_main) {
         } else {
             next.push_back(RegisteredDll{image_base, dll_main});
         }
+        // The store happens under the mutex: two concurrent writers each
+        // copy the snapshot and modify their own copy, and a store outside
+        // the mutex would let the second writer's copy overwrite the first
+        // writer's entry. Readers still never lock.
+        Snapshot().store(std::make_shared<const std::vector<RegisteredDll>>(std::move(next)),
+                         std::memory_order_release);
     }
-    Snapshot().store(std::make_shared<const std::vector<RegisteredDll>>(std::move(next)),
-                     std::memory_order_release);
     return true;
 }
 
 void UnregisterThreadAttachDll(void* image_base) {
-    std::vector<RegisteredDll> next;
     {
         std::lock_guard<std::mutex> lock(RegistryMutex());
         const auto current = Snapshot().load(std::memory_order_acquire);
@@ -84,15 +87,16 @@ void UnregisterThreadAttachDll(void* image_base) {
             })) {
             return;
         }
+        std::vector<RegisteredDll> next;
         next.reserve(current->size());
         for (const auto& entry : *current) {
             if (entry.image_base != image_base) {
                 next.push_back(entry);
             }
         }
+        Snapshot().store(std::make_shared<const std::vector<RegisteredDll>>(std::move(next)),
+                         std::memory_order_release);
     }
-    Snapshot().store(std::make_shared<const std::vector<RegisteredDll>>(std::move(next)),
-                     std::memory_order_release);
 }
 
 size_t RegisteredThreadAttachDllCount() {

@@ -271,6 +271,43 @@ int main() {
         CHECK(RegisteredHandleCount() == before_close);
     }
 
+    // CreateFile2 records the buffering flag from `dwFileFlags`, the third
+    // DWORD of the parameter block (the second one is the file attributes),
+    // so a CreateFile2 open is recorded and its reads are served the same
+    // way a CreateFileW open is.
+    {
+        CREATEFILE2_EXTENDED_PARAMETERS params = {};
+        params.dwSize = sizeof(params);
+        params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+        params.dwFileFlags = FILE_FLAG_NO_BUFFERING;
+        using CreateFile2Fn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, DWORD,
+                                              const CREATEFILE2_EXTENDED_PARAMETERS*);
+        const auto create2_fn = reinterpret_cast<CreateFile2Fn>(
+            OverrideFn("kernel32.dll", "CreateFile2"));
+        CHECK(create2_fn != nullptr);
+        if (create2_fn != nullptr) {
+            const size_t before2 = RegisteredHandleCount();
+            HANDLE opened = create2_fn(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                       OPEN_EXISTING, &params);
+            CHECK(opened != INVALID_HANDLE_VALUE);
+            if (opened != INVALID_HANDLE_VALUE) {
+                CHECK(RegisteredHandleCount() == before2 + 1);
+                uint8_t small[64] = {};
+                DWORD got = 0;
+                CHECK(read_fn(opened, small, sizeof(small), &got, nullptr));
+                CHECK(got == sizeof(small));
+                for (size_t i = 0; i < sizeof(small); ++i) {
+                    if (small[i] != content[i]) {
+                        FAIL("createfile2 fallback read wrong bytes");
+                        break;
+                    }
+                }
+                CHECK(close_fn(opened));
+            }
+            CHECK(RegisteredHandleCount() == before2);
+        }
+    }
+
     // A buffered reopen outlives nothing: an entry whose original handle the
     // guest closed is dropped, not served stale bytes.
     {
