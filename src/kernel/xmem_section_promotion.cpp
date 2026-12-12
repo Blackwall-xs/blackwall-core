@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "blackwall/kernel/xmem_section_promotion.h"
+#include "blackwall/loader/console_insn.h"
 
 #include <algorithm>
 #include <atomic>
@@ -264,6 +265,7 @@ LONG CALLBACK PromotionStallHandler(PEXCEPTION_POINTERS info) {
     DWORD previous = 0;
     VirtualProtect(reinterpret_cast<void*>(StallPageOf(address)), kStallPageBytes, PAGE_READWRITE,
                    &previous);
+    blackwall::console_insn::InvalidatePermissionCache();
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
@@ -351,6 +353,7 @@ bool SwapPageViews(HANDLE section, uint32_t index, const SwapPage& page) {
     for (const uint64_t alias : page.aliases) {
         VirtualProtect(reinterpret_cast<void*>(alias), kXMemPageBytes, PAGE_READWRITE, &previous);
     }
+    blackwall::console_insn::InvalidatePermissionCache();
     return true;
 }
 
@@ -368,6 +371,7 @@ bool ProtectSpan(const std::vector<uint64_t>& vas) {
             }
         }
     }
+    blackwall::console_insn::InvalidatePermissionCache();
     return true;
 }
 
@@ -379,6 +383,7 @@ void RestoreSpanProtection(const std::vector<uint64_t>& vas) {
                            &previous);
         }
     }
+    blackwall::console_insn::InvalidatePermissionCache();
 }
 
 // Returns one page from the section to the page store: the section's current

@@ -6,6 +6,7 @@
 #include "../loader/guest_modules.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/console_alloc.h"
+#include "blackwall/loader/console_insn.h"
 #include "blackwall/runtime/unbuffered_file.h"
 
 #include <algorithm>
@@ -782,6 +783,9 @@ extern "C" LPVOID WINAPI HleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allo
         reinterpret_cast<uint64_t>(address), static_cast<uint64_t>(size),
         static_cast<uint32_t>(alloc_type), static_cast<uint32_t>(protect));
     if (void* placed = host(address, size, request.host_alloc_type, request.host_protect)) {
+        // F75 (#221): a fresh commit can make a region the VEH emulator's
+        // thread-local permission cache still holds as reserved writable.
+        blackwall::console_insn::InvalidatePermissionCache();
         return placed;
     }
     if (!request.low_4gib) {
@@ -790,9 +794,34 @@ extern "C" LPVOID WINAPI HleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allo
     // The exact address is gone: place the same reservation below 4 GiB rather
     // than telling the title its memory does not exist.
     if (void* placed = VirtualAllocBelow4GiB(size, request.host_alloc_type, request.host_protect)) {
+        blackwall::console_insn::InvalidatePermissionCache();
         return placed;
     }
     return nullptr;
+}
+
+// F75 (#221): the title's VirtualProtect and VirtualFree, forwarded unchanged
+// and followed by a permission-cache invalidation, so the Zen 2 VEH emulator
+// never zeroes through a cached answer that is already stale.
+extern "C" BOOL WINAPI HleVirtualProtect(LPVOID address, SIZE_T size, DWORD new_prot,
+                                          DWORD* old_prot) {
+    using VirtualProtectFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD*);
+    static VirtualProtectFn fn = Proc<VirtualProtectFn>("kernel32.dll", "VirtualProtect");
+    const BOOL ok = fn ? fn(address, size, new_prot, old_prot) : FALSE;
+    if (ok) {
+        blackwall::console_insn::InvalidatePermissionCache();
+    }
+    return ok;
+}
+
+extern "C" BOOL WINAPI HleVirtualFree(LPVOID address, SIZE_T size, DWORD free_type) {
+    using VirtualFreeFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
+    static VirtualFreeFn fn = Proc<VirtualFreeFn>("kernel32.dll", "VirtualFree");
+    const BOOL ok = fn ? fn(address, size, free_type) : FALSE;
+    if (ok) {
+        blackwall::console_insn::InvalidatePermissionCache();
+    }
+    return ok;
 }
 
 #endif  // _WIN32
@@ -2205,6 +2234,10 @@ const Entry* Entries(size_t* count) {
 #if defined(_WIN32)
         // The console's allocation types and its low-address habit.
         {"kernel32.dll", "VirtualAlloc", reinterpret_cast<void*>(&HleVirtualAlloc)},
+        // F75 (#221): the permission changes the Zen 2 VEH emulator's
+        // thread-local VirtualQuery cache has to hear about.
+        {"kernel32.dll", "VirtualProtect", reinterpret_cast<void*>(&HleVirtualProtect)},
+        {"kernel32.dll", "VirtualFree", reinterpret_cast<void*>(&HleVirtualFree)},
         // The console's thread affinity masks, re-planned onto the host's cores.
         {"kernel32.dll", "SetThreadAffinityMask",
          reinterpret_cast<void*>(&HleSetThreadAffinityMask)},

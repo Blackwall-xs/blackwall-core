@@ -770,6 +770,14 @@ blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
 blackwall_add_test(test_xmem_gpu_fault_buffer tests/test_xmem_gpu_fault_buffer.cpp)
 target_link_libraries(test_xmem_gpu_fault_buffer PRIVATE d3d12_xs)
 blackwall_enable_warnings(test_xmem_gpu_fault_buffer)
+
+# F75 (issue #221): the Zen 2 VEH emulator's CLZERO loop batching and its
+# thread-local VirtualQuery permission cache. The decoder cases run anywhere;
+# the generated CLZERO loops run wherever Windows gives them RWX memory, with
+# the exact fault counts asserted on a host that has no native CLZERO (the
+# CI runner) and native byte-exact execution where it has.
+blackwall_add_test(test_f75_clzero_batch tests/test_f75_clzero_batch.cpp)
+blackwall_enable_warnings(test_f75_clzero_batch)
 # F47: the COPY queue's passes and their fence-held staging ring, the
 # bidirectional UAV readback diff (AVX2 and its scalar reference), and the
 # physical-page alias pool's packing. No device and no host API behind any of
