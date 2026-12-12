@@ -108,6 +108,7 @@ add_library(blackwall_core STATIC
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
     src/gpu/dirty_diff.cpp
+    src/gpu/bcpack_gpu.cpp
     src/gpu/vulkan_backend.cpp
     src/gpu/vulkan_quirks.cpp
     src/gpu/vulkan_descriptor_heap.cpp
@@ -906,6 +907,12 @@ blackwall_add_test(test_diagnostic_hud tests/test_diagnostic_hud.cpp)
 blackwall_enable_warnings(test_diagnostic_hud)
 blackwall_add_test(test_xg_layout tests/test_xg_layout.cpp)
 target_link_libraries(test_xg_layout PRIVATE xg_xs)
+blackwall_add_test(test_bcpack_gpu tests/test_bcpack_gpu.cpp)
+target_link_libraries(test_bcpack_gpu PRIVATE blackwall_core)
+target_include_directories(test_bcpack_gpu PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/io
+)
+blackwall_enable_warnings(test_bcpack_gpu)
 blackwall_add_test(test_d3d12_guest_texture tests/test_d3d12_guest_texture.cpp)
 target_link_libraries(test_d3d12_guest_texture PRIVATE d3d12_xs)
 set_tests_properties(test_d3d12_guest_texture PROPERTIES ENVIRONMENT "BLACKWALL_REAL_TITLE=1")
