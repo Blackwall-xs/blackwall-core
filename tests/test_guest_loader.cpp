@@ -164,7 +164,9 @@ void TestModuleQueries() {
     SX_REQUIRE(handle_w && handle_a && handle_ex && file_name && pc_to_header);
     SX_REQUIRE(guest::LookupImportOverride("kernel32.dll", "CreateFileW") != nullptr);
     SX_REQUIRE(guest::LookupImportOverride("kernel32.dll", "GetTickCount64") == nullptr);
-    SX_REQUIRE(guest::LookupImportOverride("user32.dll", "GetModuleHandleW") == nullptr);
+    // PR #280 registers user32.dll GetModuleHandleW under the window family
+    // (guest_modules.cpp kEntries), so it now answers through the guest override.
+    SX_REQUIRE(guest::LookupImportOverride("user32.dll", "GetModuleHandleW") != nullptr);
 
     // Without a guest executable the host answers.
     SX_REQUIRE(handle_w(nullptr) == GetModuleHandleW(nullptr));
