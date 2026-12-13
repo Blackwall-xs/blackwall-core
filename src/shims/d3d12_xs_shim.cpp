@@ -64,6 +64,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <tlhelp32.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -1885,6 +1886,13 @@ struct XboxD3D12DescriptorHeapProxy {
     // The host device behind the heap, so a recycled slot can be cleared with a
     // null view before it is written again.
     ID3D12Device* native_device = nullptr;
+    // The descriptor storage the title allocated for this heap. On the
+    // console a shader-visible heap lives in title-provided memory, and the
+    // heap's start handles answer with that address, which is what the
+    // title's own descriptor arithmetic is built on. The console
+    // CreateDescriptorHeap passes it in the argument the PC signature spends
+    // on the riid.
+    uint64_t title_memory = 0;
 #endif
 };
 
@@ -1897,6 +1905,53 @@ struct XboxD3D12DescriptorHeapProxy {
 // only when a slot has to be placed.
 std::mutex g_mirrored_heaps_mutex;
 std::vector<XboxD3D12DescriptorHeapProxy*> g_mirrored_heaps;
+// The heaps whose descriptor records the console placed in title-provided
+// memory. A handle the title computes for such a heap names that record
+// memory, which no desktop descriptor write accepts, so the write path
+// translates the handle into the host heap slot the record maps to and the
+// GPU side resolves the console address against the same range.
+std::mutex g_title_memory_heaps_mutex;
+std::vector<XboxD3D12DescriptorHeapProxy*> g_title_memory_heaps;
+std::atomic<uint32_t> g_title_memory_heap_count{0};
+
+void RegisterTitleMemoryHeap(XboxD3D12DescriptorHeapProxy* heap) {
+    if (!heap || heap->title_memory == 0) return;
+    std::lock_guard<std::mutex> lock(g_title_memory_heaps_mutex);
+    g_title_memory_heaps.push_back(heap);
+    g_title_memory_heap_count.store(
+        static_cast<uint32_t>(g_title_memory_heaps.size()), std::memory_order_release);
+}
+
+void UnregisterTitleMemoryHeap(XboxD3D12DescriptorHeapProxy* heap) {
+    std::lock_guard<std::mutex> lock(g_title_memory_heaps_mutex);
+    g_title_memory_heaps.erase(
+        std::remove(g_title_memory_heaps.begin(), g_title_memory_heaps.end(), heap),
+        g_title_memory_heaps.end());
+    g_title_memory_heap_count.store(
+        static_cast<uint32_t>(g_title_memory_heaps.size()), std::memory_order_release);
+}
+
+// Maps a handle the title computed over its own record memory onto the host
+// heap slot the record maps to. False leaves the handle alone.
+bool TranslateTitleMemoryHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
+    if (g_title_memory_heap_count.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard<std::mutex> lock(g_title_memory_heaps_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_title_memory_heaps) {
+        if (heap == nullptr || heap->title_memory == 0 || heap->increment == 0 ||
+            !heap->pc_heap) {
+            continue;
+        }
+        const uint64_t start = heap->title_memory;
+        const uint64_t end =
+            start + static_cast<uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
+        if (handle.ptr < start || handle.ptr >= end) continue;
+        const uint64_t index = (handle.ptr - start) / heap->increment;
+        if (index >= heap->orig_desc.NumDescriptors) continue;
+        handle.ptr = heap->cpu_start.ptr + static_cast<SIZE_T>(index) * heap->increment;
+        return true;
+    }
+    return false;
+}
 // How many mirrored heaps the run has. The write path reads it before it takes
 // the registry's lock, so a title with no pooled heap pays one atomic load per
 // descriptor rather than a lock.
@@ -1944,6 +1999,23 @@ void UnregisterMirroredHeap(XboxD3D12DescriptorHeapProxy* heap) {
 // The mirrored heap a CPU descriptor handle names, and how far into the console
 // heap the handle is. A handle outside every mirrored heap is not one of theirs
 // and the caller leaves it alone.
+// Whether the handle names a descriptor slot one of the live heap proxies
+// owns: a mirrored heap answers at its virtual start, a direct-index heap at
+// the host heap's own start. Anything else - a description pointer, a stack
+// address, a stale handle - is not a slot a host descriptor write may touch.
+bool IsKnownDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_mirrored_heaps) {
+        if (heap == nullptr || heap->increment == 0) continue;
+        const D3D12_CPU_DESCRIPTOR_HANDLE start =
+            heap->mirror ? heap->virtual_start : heap->cpu_start;
+        const uint64_t end =
+            start.ptr + static_cast<uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
+        if (handle.ptr >= start.ptr && handle.ptr < end) return true;
+    }
+    return false;
+}
+
 bool FindMirroredHeapForHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle,
                                XboxD3D12DescriptorHeapProxy*& out_heap,
                                uint32_t& out_console_slot) {
@@ -2015,6 +2087,10 @@ std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> MirroredDescriptorSpans(
 // the pool had no unpinned slot to give, which is the only case the write is
 // refused in: a mirrored heap never writes over a window a binding still names.
 bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
+    // A handle over a title-memory heap's record range names that record
+    // memory, which no desktop descriptor write accepts; translate it into
+    // the host heap slot the record maps to.
+    if (TranslateTitleMemoryHandle(handle)) return true;
     if (g_mirrored_heap_count.load(std::memory_order_acquire) == 0) return true;
     XboxD3D12DescriptorHeapProxy* heap = nullptr;
     uint32_t console_slot = 0;
@@ -2106,6 +2182,13 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetCPUStart(void* self, uintptr_t, 
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
     if (obj && obj->pc_heap) {
+        // A heap whose descriptor records live in title-provided memory
+        // answers both handle starts with that memory: the title's own
+        // descriptor arithmetic is built on it, and the start-up parity check
+        // compares the answer against the base it passed.
+        if (obj->title_memory != 0) {
+            return static_cast<intptr_t>(obj->title_memory);
+        }
         // A mirrored heap is handed its own base: the title's slot arithmetic
         // names console slots, and the write path turns each one into the host
         // slot the mirror placed it at.
@@ -2121,6 +2204,11 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetGPUStart(void* self, uintptr_t a
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DescriptorHeapProxy*>(self);
     if (obj && obj->pc_heap) {
+        // Title-memory heaps answer both handle starts with the same address,
+        // matching the console's unified descriptor memory.
+        if (obj->title_memory != 0) {
+            return static_cast<intptr_t>(obj->title_memory);
+        }
         const D3D12_GPU_DESCRIPTOR_HANDLE h = obj->pc_heap->GetGPUDescriptorHandleForHeapStart();
         if (TraceEnabled()) {
             std::cerr << "[Blackwall][d3d12_xs] DescHeap::GetGPUStart(self=" << self
@@ -11249,6 +11337,47 @@ struct XboxD3D12DeviceProxy {
         return upload_slabs.get();
     }
 
+    // One-pixel texture and sixteen-byte buffer backing the null views. A
+    // view over a null resource is refused outright on the desktop runtime
+    // and leaves the device refusing later creations, so a null view is
+    // served one of these instead, chosen by the dimension its description
+    // carries; a buffer served over the texture, or the other way round, is
+    // a mismatch the host refuses. The buffer is typed R32_TYPELESS with
+    // unordered access so the R32 float, uint and raw-buffer views all fit
+    // it.
+    std::mutex null_view_mutex;
+    ID3D12Resource* null_view_texture = nullptr;
+    ID3D12Resource* null_view_buffer = nullptr;
+
+    ID3D12Resource* EnsureNullViewResource(D3D12_RESOURCE_DIMENSION dimension) {
+        if (!pc_device) return nullptr;
+        std::lock_guard<std::mutex> lock(null_view_mutex);
+        ID3D12Resource** slot =
+            dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? &null_view_buffer : &null_view_texture;
+        if (!*slot) {
+            D3D12_HEAP_PROPERTIES props{};
+            props.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = dimension;
+            desc.Format = dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? DXGI_FORMAT_R32_TYPELESS
+                                                                       : DXGI_FORMAT_R8G8B8A8_UNORM;
+            if (dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                desc.Width = 16;
+                desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            } else {
+                desc.Width = 1;
+                desc.Height = 1;
+            }
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            pc_device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+                                               D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                               IID_PPV_ARGS(slot));
+        }
+        return *slot;
+    }
+
     // F22: the handle-based device this proxy was opened from, so the creation
     // path can ask the same pipeline library the handle path uses. 0 for a proxy
     // that was not opened from one, which then asks no library at all.
@@ -11287,6 +11416,150 @@ struct XboxD3D12DeviceProxy {
 // F43: the out-of-line byte sits where the layout contract says it does.
 static_assert(offsetof(XboxD3D12DeviceProxy, out_of_line) ==
               blackwall::gpu::d3d12x::kDeviceOutOfLineOffset);
+
+#if defined(_WIN32)
+namespace {
+
+// D3D12.X device-header watch: a zero write over a device proxy's vtable
+// pointer faults every later call through that device, and the faulting write
+// happens on a title thread this shim does not own. With
+// BLACKWALL_DEVPROXY_WATCH set, the debug registers of every thread in the
+// process are armed against the proxy header, and a single-step exception
+// reports the instruction that cleared it. The watch is armed by a poller
+// rather than once at startup because title threads are created after the
+// device and would otherwise never see it.
+bool DeviceHeaderWatchEnabled() {
+    static const bool enabled = [] {
+        char value[16] = {};
+        const DWORD n = GetEnvironmentVariableA("BLACKWALL_DEVPROXY_WATCH", value, sizeof(value));
+        return n > 0 && value[0] != '0';
+    }();
+    return enabled;
+}
+
+std::atomic<uintptr_t> g_device_header_watch{0};
+
+void DeviceHeaderWatchPoller(uintptr_t address) {
+    for (unsigned pass = 0; pass < 60000u; ++pass) {
+        const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            const DWORD self = GetCurrentThreadId();
+            const DWORD owner = GetCurrentProcessId();
+            THREADENTRY32 entry = {};
+            entry.dwSize = sizeof(entry);
+            for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+                if (entry.th32OwnerProcessID != owner || entry.th32ThreadID == self) continue;
+                const HANDLE thread =
+                    OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
+                               FALSE, entry.th32ThreadID);
+                if (thread == nullptr) continue;
+                if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+                    CONTEXT context = {};
+                    context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                    if (GetThreadContext(thread, &context) &&
+                        (context.Dr0 != address || (context.Dr7 & 0x3ull) != 0x3ull)) {
+                        context.Dr0 = address;
+                        context.Dr7 = (context.Dr7 & ~0xFFFFull) | 0x1ull | (0x1ull << 16) |
+                                      (0x3ull << 18);
+                        context.Dr6 = 0;
+                        SetThreadContext(thread, &context);
+                    }
+                    ResumeThread(thread);
+                }
+                CloseHandle(thread);
+            }
+            CloseHandle(snapshot);
+        }
+        Sleep(4);
+    }
+}
+
+LONG CALLBACK DeviceHeaderWatchHandler(EXCEPTION_POINTERS* info) {
+    if (!info || !info->ExceptionRecord ||
+        info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    CONTEXT* c = info->ContextRecord;
+    if (!c || (c->Dr6 & 0x1) == 0) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t rip = static_cast<uintptr_t>(c->Rip);
+    std::fprintf(stderr,
+                 "[Blackwall][d3d12_xs] device header write caught rip=0x%llX\n",
+                 static_cast<unsigned long long>(rip));
+    std::fprintf(stderr,
+                 "[Blackwall][d3d12_xs]   rax=0x%llX rbx=0x%llX rcx=0x%llX rdx=0x%llX "
+                 "rsi=0x%llX rdi=0x%llX r8=0x%llX r9=0x%llX\n",
+                 static_cast<unsigned long long>(c->Rax), static_cast<unsigned long long>(c->Rbx),
+                 static_cast<unsigned long long>(c->Rcx), static_cast<unsigned long long>(c->Rdx),
+                 static_cast<unsigned long long>(c->Rsi), static_cast<unsigned long long>(c->Rdi),
+                 static_cast<unsigned long long>(c->R8), static_cast<unsigned long long>(c->R9));
+    std::fprintf(stderr, "[Blackwall][d3d12_xs]   tid=%lu\n",
+                 static_cast<unsigned long>(GetCurrentThreadId()));
+    // The watched write happens inside a shim the title called through, so
+    // the faulting frame sits below the caller. Walk a bounded window of the
+    // trapped thread's stack, resolve each value that lands inside a loaded
+    // module to module+offset, and dump the instruction bytes that preceded
+    // the faulting rip so the write can be attributed to its caller.
+    static auto name_of = [](uintptr_t address, char* out, size_t cap) {
+        HMODULE owner = nullptr;
+        if (address != 0 &&
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(address), &owner) &&
+            owner != nullptr) {
+            char path[MAX_PATH] = {};
+            GetModuleFileNameA(owner, path, MAX_PATH);
+            const char* slash = std::strrchr(path, '\\');
+            std::snprintf(out, cap, "%s+0x%llX", slash ? slash + 1 : path,
+                          static_cast<unsigned long long>(
+                              address - reinterpret_cast<uintptr_t>(owner)));
+        } else {
+            std::snprintf(out, cap, "0x%llX", static_cast<unsigned long long>(address));
+        }
+    };
+    for (int frame = 0; frame < 19; ++frame) {
+        uintptr_t value = 0;
+        __try {
+            value = *reinterpret_cast<const uintptr_t*>(c->Rsp + static_cast<uintptr_t>(frame) * 8);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            value = 0;
+        }
+        char name[160] = {};
+        name_of(value, name, sizeof(name));
+        std::fprintf(stderr, "[Blackwall][d3d12_xs]   stack[+0x%X] = 0x%llX (%s)\n",
+                     static_cast<unsigned>(frame * 8), static_cast<unsigned long long>(value),
+                     name);
+    }
+    std::fprintf(stderr, "[Blackwall][d3d12_xs]   bytes:");
+    for (int i = 24; i >= 1; --i) {
+        unsigned char b = 0xCC;
+        __try {
+            b = *reinterpret_cast<const unsigned char*>(rip - static_cast<uintptr_t>(i));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            b = 0xCC;
+        }
+        std::fprintf(stderr, " %02X", b);
+    }
+    std::fprintf(stderr, "\n");
+    c->Dr0 = 0;
+    c->Dr7 &= ~0x3ull;
+    c->Dr6 = 0;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void ArmDeviceHeaderWatch(void* address) {
+    if (!DeviceHeaderWatchEnabled()) return;
+    static std::atomic<bool> installed{false};
+    if (!installed.exchange(true)) {
+        AddVectoredExceptionHandler(1, &DeviceHeaderWatchHandler);
+        g_device_header_watch.store(reinterpret_cast<uintptr_t>(address));
+        std::thread(&DeviceHeaderWatchPoller, reinterpret_cast<uintptr_t>(address)).detach();
+    }
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] watching device header @%p\n", address);
+    std::fflush(stderr);
+}
+
+}  // namespace
+#endif  // _WIN32
 
 #if defined(_WIN32)
 blackwall::indirect::gpu::Clamper* IndirectClamperOf(void* device_proxy) {
@@ -11841,7 +12114,18 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
+        std::fprintf(stderr, "[Blackwall][d3d12_xs] device proxy %p released to zero\n",
+                     static_cast<void*>(obj));
+        std::fflush(stderr);
 #if defined(_WIN32)
+        if (obj->null_view_texture) {
+            obj->null_view_texture->Release();
+            obj->null_view_texture = nullptr;
+        }
+        if (obj->null_view_buffer) {
+            obj->null_view_buffer->Release();
+            obj->null_view_buffer = nullptr;
+        }
         if (obj->pc_device) obj->pc_device->Release();
         if (obj->pc_adapter) obj->pc_adapter->Release();
         // Stage F78: the device's query heap, readback buffer and resolve list
@@ -11964,6 +12248,31 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     auto** out = reinterpret_cast<void**>(ppvHeap);
     if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
+    // The console heap desc carries the descriptor storage the title set
+    // aside: a 64-bit base at +0x10 and a 64-bit size at +0x18, following the
+    // console's own {type, numDescriptors, shaderVisible, nodeMask} head. The
+    // PC layout orders Flags before NumDescriptors, so the two layouts are
+    // told apart by shape: a word at +4 larger than 0xFFF with a word at +8
+    // of at most 1 is the console order, and only that shape carries the
+    // descriptor storage - a PC-layout desc would be read past its own
+    // sixteen bytes otherwise.
+    const uint32_t raw_word_4 = *reinterpret_cast<const uint32_t*>(pDesc + 4);
+    const uint32_t raw_word_8 = *reinterpret_cast<const uint32_t*>(pDesc + 8);
+    const bool console_layout = raw_word_4 > 0xFFFu && raw_word_8 <= 1u;
+    uint64_t record_base = 0;
+    uint64_t record_size = 0;
+    if (console_layout) {
+        record_base = *reinterpret_cast<const uint64_t*>(pDesc + 0x10);
+        record_size = *reinterpret_cast<const uint64_t*>(pDesc + 0x18);
+    }
+    const uint64_t title_memory =
+        (record_base != 0 && record_base < 0x7FFFFFFFFFFFull) ? record_base : 0;
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CreateDescriptorHeap: raw(w4=0x" << std::hex
+                  << raw_word_4 << ", w8=0x" << raw_word_8 << std::dec << ") console="
+                  << (console_layout ? 1 : 0) << " base=0x" << std::hex << record_base
+                  << " size=0x" << record_size << std::dec << "\n";
+    }
     const auto* guest_desc = reinterpret_cast<const D3D12_DESCRIPTOR_HEAP_DESC*>(pDesc);
     D3D12_DESCRIPTOR_HEAP_DESC pc_desc = *guest_desc;
     if (static_cast<uint32_t>(pc_desc.Type) >= 4) {
@@ -12015,6 +12324,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     proxy->orig_desc = *guest_desc;
     proxy->owner_device = self;
     proxy->native_device = obj->pc_device;
+    proxy->title_memory = title_memory;
     proxy->increment = obj->pc_device->GetDescriptorHandleIncrementSize(host_desc.Type);
     proxy->host_descriptors = host_descriptors;
     proxy->cpu_start = pc_heap->GetCPUDescriptorHandleForHeapStart();
@@ -12026,9 +12336,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
         // every slot it asked for and the mirror decides where each one lives.
         proxy->mirror = std::make_unique<blackwall::gpu::DescriptorMirror>(
             guest_desc->NumDescriptors, host_descriptors);
-        RegisterMirroredHeap(proxy);
     }
+    // Every heap proxy is registered, mirrored or not: the handle checks below
+    // need the direct-index heaps too, to tell a real host descriptor slot from
+    // a pointer that is no descriptor slot at all.
+    RegisterMirroredHeap(proxy);
     *out = proxy;
+    if (proxy->title_memory != 0) {
+        RegisterTitleMemoryHeap(proxy);
+    }
     return 0;  // S_OK
 #else
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
@@ -12047,6 +12363,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetDescriptorHandleIncrementSize(
         pc_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     }
     const UINT inc = obj->pc_device->GetDescriptorHandleIncrementSize(pc_type);
+    // Always reported: the title multiplies descriptor counts by this answer
+    // to size its descriptor storage, so a wrong increment value silently
+    // corrupts every descriptor allocation the title makes. Report it even
+    // when the general trace is off.
+    std::fprintf(stderr,
+                 "[Blackwall][d3d12_xs] GetDescriptorHandleIncrementSize(type=%u) -> %u\n",
+                 static_cast<unsigned>(heap_type_raw), static_cast<unsigned>(inc));
+    std::fflush(stderr);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::GetDescriptorHandleIncrementSize(type="
                   << static_cast<uint32_t>(heap_type_raw) << ") -> " << inc << "\n";
@@ -12103,7 +12427,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppAlloc);
-    if (!obj || !obj->pc_device || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    // Unconditional entry trace: title initialization calls this through the
+    // device vtable and treats any negative return as fatal, so trace before
+    // any early return and every E_INVALIDARG rejection stays visible in the
+    // boot log.
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] ProxyCreateCommandAllocator ENTER tid=%lu self=%p type=%u pc_device=%p out=%p\n",
+                 static_cast<unsigned long>(GetCurrentThreadId()),
+                 self, static_cast<unsigned>(type_raw),
+                 obj ? static_cast<void*>(obj->pc_device) : nullptr, out);
+    std::fflush(stderr);
+    if (!obj || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
     auto type = static_cast<D3D12_COMMAND_LIST_TYPE>(type_raw);
     if (type != D3D12_COMMAND_LIST_TYPE_DIRECT &&
@@ -12113,18 +12446,34 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
         type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     }
     ID3D12CommandAllocator* pc_alloc = nullptr;
-    const HRESULT hr = obj->pc_device->CreateCommandAllocator(type, IID_PPV_ARGS(&pc_alloc));
+    HRESULT hr = E_FAIL;
+    if (obj->pc_device) {
+        hr = obj->pc_device->CreateCommandAllocator(type, IID_PPV_ARGS(&pc_alloc));
+    }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandAllocator(type="
                   << static_cast<uint32_t>(type_raw) << ") -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << ", pc_alloc=" << pc_alloc;
-        if (FAILED(hr)) {
+        if (obj->pc_device && FAILED(hr)) {
             std::cerr << ", removed_reason=0x"
                       << static_cast<uint32_t>(obj->pc_device->GetDeviceRemovedReason());
         }
         std::cerr << std::dec << "\n";
     }
-    if (FAILED(hr) || !pc_alloc) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_alloc) {
+        // The device refused the allocator (device-removed or an unsupported
+        // list type), or none was created. Hand the title an inert proxy
+        // allocator so initialization can proceed and the failure stays
+        // observable in the trace log instead of faulting on a null vtable.
+        auto* stub = new XboxD3D12CommandAllocatorProxy();
+        stub->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
+        stub->pc_alloc = nullptr;
+        *out = stub;
+        std::fprintf(stderr, "[Blackwall][d3d12_xs] CreateCommandAllocator FALLBACK stub (hr=0x%08x, pc_device=%p)\n",
+                     static_cast<unsigned>(hr), obj->pc_device ? (void*)obj->pc_device : nullptr);
+        std::fflush(stderr);
+        return 0;
+    }
     auto* proxy = new XboxD3D12CommandAllocatorProxy();
     proxy->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
     proxy->pc_alloc = pc_alloc;
@@ -12914,6 +13263,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateConstantBufferView(
                       << ", dst=0x" << std::hex << destDesc << std::dec << ")\n";
         }
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
+        // The same unknown-destination rule the SRV path runs: the title's own
+        // record memory is no host descriptor slot, and a write over it is a
+        // removal.
+        if (!IsKnownDescriptorHandle(h)) {
+            return 0;
+        }
         // F27: a handle into a mirrored heap names a console slot, and the write
         // goes to the host slot the mirror gave it.
         if (TranslateMirroredDescriptorHandle(h)) {
@@ -12950,6 +13305,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
                       << ", dst=0x" << std::hex << destDesc << std::dec << ")\n";
         }
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
+        // A destination outside every registered heap is not a host descriptor
+        // slot: the title reaches here with handles into its own descriptor
+        // storage, and a host write over memory no host heap backs would be
+        // refused by the desktop driver with a device removal.
+        if (!IsKnownDescriptorHandle(h)) {
+            return 0;
+        }
         if (!TranslateMirroredDescriptorHandle(h)) {
             return 0;  // the pool had no slot to give; the write is refused
         }
@@ -13075,7 +13437,24 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
                 }
             }
         }
-        obj->pc_device->CreateShaderResourceView(pc_res, out, h);
+        // A console SRV of no resource reaches the host as a view of a null
+        // resource: the desktop runtime refuses the (null, null) pair outright
+        // and removes the device over it, while a live description over a
+        // null resource is the null view the runtime accepts.
+        if (pc_res == nullptr) {
+            // A view over a null resource is refused on the desktop runtime and
+            // leaves it refusing later creations, so the null view is a view of
+            // the device's one-pixel texture instead.
+            if (ID3D12Resource* null_res = obj->EnsureNullViewResource(
+                    reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(out)->ViewDimension ==
+                            D3D12_SRV_DIMENSION_BUFFER
+                        ? D3D12_RESOURCE_DIMENSION_BUFFER
+                        : D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
+                obj->pc_device->CreateShaderResourceView(null_res, out, h);
+            }
+        } else {
+            obj->pc_device->CreateShaderResourceView(pc_res, out, h);
+        }
     }
 #endif
     return 0;
@@ -13089,11 +13468,29 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
         ID3D12Resource* pc_res = pResource ? reinterpret_cast<XboxD3D12ResourceProxy*>(pResource)->pc_res : nullptr;
         ID3D12Resource* pc_cnt = pCounter ? reinterpret_cast<XboxD3D12ResourceProxy*>(pCounter)->pc_res : nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
+        // A destination outside every registered heap is not a host descriptor
+        // slot, so nothing is written and the desktop driver is never asked to
+        // write a descriptor over memory it does not own.
+        if (!IsKnownDescriptorHandle(h)) {
+            return 0;
+        }
         if (!TranslateMirroredDescriptorHandle(h)) {
             return 0;
         }
-        obj->pc_device->CreateUnorderedAccessView(
-            pc_res, pc_cnt, reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(pDesc), h);
+        // The same null-view rule the SRV path runs: a console UAV of no
+        // resource reaches the host as a live description over the device's
+        // one-pixel texture, because the desktop runtime refuses the
+        // (null, null) pair with a device removal.
+        if (pc_res == nullptr) {
+            if (ID3D12Resource* null_res = obj->EnsureNullViewResource(D3D12_RESOURCE_DIMENSION_BUFFER)) {
+                obj->pc_device->CreateUnorderedAccessView(
+                    null_res, nullptr,
+                    reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(pDesc), h);
+            }
+        } else {
+            obj->pc_device->CreateUnorderedAccessView(
+                pc_res, pc_cnt, reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(pDesc), h);
+        }
     }
 #endif
     return 0;
@@ -13135,7 +13532,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRenderTargetView(
                       << ", dst=0x" << std::hex << destDesc << std::dec << ")\n";
         }
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
-        obj->pc_device->CreateRenderTargetView(pc_res, d, h);
+        // The same unknown-destination rule the SRV path runs: the title's own
+        // record memory is no host descriptor slot.
+        if (IsKnownDescriptorHandle(h)) {
+            obj->pc_device->CreateRenderTargetView(pc_res, d, h);
+        }
     }
 #endif
     return 0;
@@ -13148,8 +13549,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDepthStencilView(
     if (obj && obj->pc_device) {
         ID3D12Resource* pc_res = pResource ? reinterpret_cast<XboxD3D12ResourceProxy*>(pResource)->pc_res : nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
-        obj->pc_device->CreateDepthStencilView(
-            pc_res, reinterpret_cast<const D3D12_DEPTH_STENCIL_VIEW_DESC*>(pDesc), h);
+        if (IsKnownDescriptorHandle(h)) {
+            obj->pc_device->CreateDepthStencilView(
+                pc_res, reinterpret_cast<const D3D12_DEPTH_STENCIL_VIEW_DESC*>(pDesc), h);
+        }
     }
 #endif
     return 0;
@@ -13161,6 +13564,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSampler(
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj && obj->pc_device && pDesc) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
+        // The same unknown-destination rule the SRV path runs.
+        if (!IsKnownDescriptorHandle(h)) {
+            return 0;
+        }
         if (!TranslateMirroredDescriptorHandle(h)) {
             return 0;
         }
@@ -13330,7 +13737,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCopyDescriptorsSimple(
     return 0;
 }
 
-extern const std::array<ComVtableFn, 128> kXboxDeviceProxyVtbl;
+extern const std::array<ComVtableFn, 136> kXboxDeviceProxyVtbl;
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo(
     void* arg0, uintptr_t arg1, uintptr_t visibleMask, uintptr_t numDescs, uintptr_t pDescs) {
@@ -13777,6 +14184,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateQueryHeap(
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
     void* self, uintptr_t pDesc, uintptr_t pRootSig, uintptr_t /*riid*/, uintptr_t ppvSig) {
+    // Title initialization reaches this slot during init and treats a
+    // negative answer as fatal, so the call and its result are reported
+    // whatever the trace flags say.
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] CreateCommandSignature ENTER self=%p desc=%p rootsig=%p out=%p\n",
+                 self, reinterpret_cast<void*>(pDesc), reinterpret_cast<void*>(pRootSig),
+                 reinterpret_cast<void*>(ppvSig));
+    std::fflush(stderr);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppvSig);
@@ -13785,13 +14199,53 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
     ID3D12RootSignature* pc_rs = pRootSig
         ? reinterpret_cast<ID3D12RootSignature*>(reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pRootSig)->pc_obj)
         : nullptr;
-    ID3D12CommandSignature* pc_sig = nullptr;
-    const HRESULT hr = obj->pc_device->CreateCommandSignature(
-        reinterpret_cast<const D3D12_COMMAND_SIGNATURE_DESC*>(pDesc), pc_rs, IID_PPV_ARGS(&pc_sig));
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandSignature() -> 0x"
-                  << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+    // The console's indirect-argument type list has entries past the desktop
+    // enum (the console defines an indirect-argument type 105 with a 12-byte
+    // record), and the desktop creation refuses those. A console-only type is
+    // stood in by the desktop type with the same record width - DISPATCH is
+    // the 12-byte one - so the host makes the signature with the record stride
+    // the title asked for. The record bytes stay the title's own; only the
+    // desktop signature's argument label changes.
+    D3D12_COMMAND_SIGNATURE_DESC host_desc =
+        *reinterpret_cast<const D3D12_COMMAND_SIGNATURE_DESC*>(pDesc);
+    std::vector<D3D12_INDIRECT_ARGUMENT_DESC> host_args;
+    if (host_desc.pArgumentDescs && host_desc.NumArgumentDescs > 0 &&
+        host_desc.NumArgumentDescs <= 64) {
+        host_args.assign(host_desc.pArgumentDescs,
+                         host_desc.pArgumentDescs + host_desc.NumArgumentDescs);
+        for (D3D12_INDIRECT_ARGUMENT_DESC& arg : host_args) {
+            const auto t = static_cast<uint32_t>(arg.Type);
+            if (t > D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT) {
+                arg.Type = host_desc.ByteStride >= 12 ? D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH
+                                                      : D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+            }
+        }
+        host_desc.pArgumentDescs = host_args.data();
     }
+    ID3D12CommandSignature* pc_sig = nullptr;
+    const HRESULT hr =
+        obj->pc_device->CreateCommandSignature(&host_desc, pc_rs, IID_PPV_ARGS(&pc_sig));
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandSignature() -> 0x%08X\n",
+                 static_cast<uint32_t>(hr));
+    if (FAILED(hr) && pDesc) {
+        const auto* d = reinterpret_cast<const D3D12_COMMAND_SIGNATURE_DESC*>(pDesc);
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] CreateCommandSignature desc: stride=0x%X count=%u args=%p "
+                     "nodemask=0x%X rootsig=%p\n",
+                     d->ByteStride, d->NumArgumentDescs,
+                     static_cast<const void*>(d->pArgumentDescs), d->NodeMask,
+                     static_cast<const void*>(pc_rs));
+        if (d->pArgumentDescs && d->NumArgumentDescs > 0 && d->NumArgumentDescs <= 8) {
+            for (UINT i = 0; i < d->NumArgumentDescs; ++i) {
+                std::fprintf(stderr, "[Blackwall][d3d12_xs]   arg[%u] type=%u raw=0x%016llX\n", i,
+                             static_cast<unsigned>(d->pArgumentDescs[i].Type),
+                             static_cast<unsigned long long>(
+                                 *reinterpret_cast<const uint64_t*>(&d->pArgumentDescs[i])));
+            }
+        }
+        std::fflush(stderr);
+    }
+    std::fflush(stderr);
     if (FAILED(hr) || !pc_sig) return static_cast<intptr_t>(hr);
     auto* proxy = new XboxD3D12SimpleObjectProxy();
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
@@ -14424,6 +14878,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource1(
     auto** out = reinterpret_cast<void**>(ppvRes);
     auto* heap = reinterpret_cast<XboxD3D12HeapProxy*>(pHeap);
     if (!obj || !obj->pc_device || !heap || !heap->pc_heap || !pDesc || !out) {
+        std::cerr << "[Blackwall][d3d12_xs] Placed1 refuse: obj=" << obj << " dev="
+                  << (obj ? obj->pc_device : nullptr) << " heap=" << heap << " host_heap="
+                  << (heap ? heap->pc_heap : nullptr) << "\n";
         return static_cast<intptr_t>(E_INVALIDARG);
     }
     *out = nullptr;
@@ -14443,7 +14900,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource1(
         reinterpret_cast<const D3D12_CLEAR_VALUE*>(pClearVal), iid,
         reinterpret_cast<void**>(&pc_res));
     device8->Release();
-    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    if (FAILED(hr) || !pc_res) {
+        std::cerr << "[Blackwall][d3d12_xs] Placed1 host hr=0x" << std::hex
+                  << static_cast<uint32_t>(hr) << " res=" << pc_res << std::dec << "\n";
+        return static_cast<intptr_t>(hr);
+    }
     *out = BuildResourceProxy(obj, pc_res, desc, title_format, heap_props.Type, state, false,
                               static_cast<uint32_t>(desc.Flags));
     return 0;
@@ -14520,6 +14981,120 @@ D3D12_RESOURCE_ALLOCATION_INFO BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocation
     return info;
 }
 
+// Slots 74/75 (+0x250/+0x258): the console's page-pool registry. The title
+// registers a virtual range as a pool of 64 KiB pages over its mapped
+// physical run and later maps those pages into tiled resources by index; the
+// handle it gets back is an index plus one. The registry is what a tile
+// mapping is checked against, so it is kept even though nothing dereferences
+// the pages here.
+struct PagePoolEntry {
+    uint64_t base = 0;
+    uint32_t pages = 0;
+    bool alive = false;
+};
+std::mutex g_page_pool_mutex;
+std::vector<PagePoolEntry> g_page_pools;
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyRegisterPagePool(void* /*self*/, uintptr_t address,
+                                                      uintptr_t pages, uintptr_t pHandle) {
+#if defined(_WIN32)
+    if (pHandle == 0 || pages == 0 || pages > 0xFFFFFFFFull || address == 0 ||
+        (address & 0xFFFFull) != 0) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    uintptr_t handle = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_page_pool_mutex);
+        g_page_pools.push_back(PagePoolEntry{address, static_cast<uint32_t>(pages), true});
+        handle = g_page_pools.size();
+    }
+    *reinterpret_cast<uintptr_t*>(pHandle) = handle;
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::RegisterPagePoolX(addr=0x" << std::hex
+                  << address << ", pages=0x" << pages << ", handle=" << std::dec << handle << ") -> S_OK\n";
+    }
+    return 0;
+#else
+    (void)address; (void)pages; (void)pHandle;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyUnregisterPagePool(void* /*self*/, uintptr_t handle) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(g_page_pool_mutex);
+    if (handle == 0 || handle > g_page_pools.size() || !g_page_pools[handle - 1].alive) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    g_page_pools[handle - 1].alive = false;
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::UnregisterPagePoolX(handle=" << std::dec
+                  << handle << ") -> S_OK\n";
+    }
+    return 0;
+#else
+    (void)handle;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// Slot 61 (+0x1E8): the console's sampler creation. Title start-up calls the
+// device at vtable +0x1E8 with (device, desc, record, flag) right after it
+// sets up its views, where `record` is the descriptor slot the sampler
+// belongs to and the return value is ignored. An earlier build mapped the
+// desktop CreateStateObject onto this slot, and that shape read the title's
+// description object as a state-object desc and wrote through the record
+// address as an output pointer, faulting the title at start-up. The console
+// sampler description is a 27-dword block whose layout is not decoded yet,
+// so this slot answers with a stand-in linear-wrap sampler in the record and
+// traces the first description words for the decode that replaces it. A
+// record no registered heap owns is refused the way the address-view slot
+// refuses one, and a caller of some other shape is refused, not
+// dereferenced.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
+    void* self, uintptr_t pDesc, uintptr_t record, uintptr_t /*flag*/) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    static std::atomic<uint64_t> g_sampler_x_count{0};
+    const uint64_t n = g_sampler_x_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSamplerX(#" << n;
+        if (pDesc >= 0x10000ull) {
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(pDesc);
+            std::cerr << ", desc[0..3]=0x" << std::hex << w[0] << "/" << w[1] << "/" << w[2]
+                      << "/" << w[3] << std::dec;
+        }
+        std::cerr << ", record=0x" << std::hex << record << std::dec << ")\n";
+    }
+    if (!obj || !obj->pc_device || pDesc < 0x10000ull) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    if (record == 0) return 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(record)};
+    // A destination no live heap owns is not a host descriptor slot at all, so
+    // nothing is written and the host is not asked to write over memory it
+    // does not own.
+    if (!IsKnownDescriptorHandle(h)) return 0;
+    if (!TranslateMirroredDescriptorHandle(h)) return 0;
+    // The stand-in until the console sampler block is decoded: linear wrap,
+    // the least surprising filter a title's fallback texture path expects.
+    D3D12_SAMPLER_DESC desc{};
+    desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    desc.MaxAnisotropy = 1;
+    desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    desc.MinLOD = 0.0f;
+    desc.MaxLOD = D3D12_FLOAT32_MAX;
+    obj->pc_device->CreateSampler(&desc, h);
+    return 0;
+#else
+    (void)pDesc; (void)record;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
 // ID3D12Device5::CreateStateObject.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateStateObject(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppvState) {
@@ -14593,8 +15168,256 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyResumeX(void* self, uintptr_t, uintptr_t, u
     return 0;
 }
 
-std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
-    auto vtbl = MakeProxyVtable(std::make_index_sequence<125>{});
+// ---------------------------------------------------------------------------
+// D3D12.X device vtable extension: the console device slots past the table's
+// previous end.
+//
+// Title initialization calls the device at vtable +0x428 (slot 133) right
+// after it maps physical pages over its GPU pool, and the command lists it
+// records reach the device at slots 131 and 132 for cache flushes. The proxy
+// table previously ended at slot 127, so those calls read past the table's
+// end; the slots are implemented here so the calls answer properly instead of
+// landing in unrelated static data.
+// ---------------------------------------------------------------------------
+
+// Slots 131/132 (+0x418/+0x420): the console's GPU cache and shader cache
+// flushes (names other ports use). In this title each call carries one
+// register write (offset, value, 0, mask) the console driver applies between
+// draws. The desktop driver keeps its caches coherent on its own, so the
+// runner records the write and succeeds.
+template <int Slot>
+intptr_t BLACKWALL_GDK_CALLBACK ProxyFlushCacheRangeX(void* /*self*/, uintptr_t offset,
+                                                      uintptr_t value, uintptr_t /*zero*/,
+                                                      uintptr_t mask) {
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::FlushCacheRangeX["
+                  << Slot << "](offset=0x" << std::hex << offset << ", value=0x" << value
+                  << ", mask=0x" << mask << std::dec << ") -> S_OK\n";
+    }
+    return 0;
+}
+
+// The GPU-address pools the slot-133 creations register, keyed by the console
+// address they start at. A later slot-133 call whose address falls inside one
+// names a sub-resource of that pool - on the console many resources share one
+// physical-page run - so the trace names the pool and the offset instead of
+// treating the call as a new region. Only the ranges are kept: the resources
+// themselves belong to the title.
+struct AddressResourcePool {
+    uint64_t base = 0;
+    uint64_t size = 0;
+};
+std::mutex g_address_pool_mutex;
+std::vector<AddressResourcePool> g_address_pools;
+
+const AddressResourcePool* FindAddressPool(uint64_t address) {
+    std::lock_guard<std::mutex> lock(g_address_pool_mutex);
+    for (const AddressResourcePool& pool : g_address_pools) {
+        if (address >= pool.base && address < pool.base + pool.size) {
+            return &pool;
+        }
+    }
+    return nullptr;
+}
+
+// Slot 133 (+0x428): create a resource at a GPU address. Call shape:
+//   (device, address, desc, option, reserved, callbacks, out)
+// where `desc` is a console block whose 64-bit field at +0x10 is the byte
+// size (title initialization asks for its GPU page pool over the physical
+// pages it just mapped) and `out` receives the resource. The console's GPU
+// address is its CPU address, so the pool's bytes are the mapped region's
+// bytes; the shim answers with a desktop buffer of the same size, which the
+// Map/shadow path keeps coherent for the writes the title makes through the
+// resource itself.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateResourceAtAddressX(
+    void* self, uintptr_t address, uintptr_t pDesc, uintptr_t /*option*/,
+    uintptr_t /*reserved*/, uintptr_t /*pCallbacks*/, uintptr_t ppvOut) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppvOut);
+    if (!obj || !obj->pc_device || address == 0 || pDesc == 0 || out == nullptr) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *out = nullptr;
+    // A caller that reaches this slot with the committed-resource shape of an
+    // older ABI passes small integers where the address and the description
+    // belong; those are refused, not dereferenced.
+    if (address < 0x10000ull || pDesc < 0x10000ull) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    const uint64_t size = *reinterpret_cast<const uint64_t*>(pDesc + 0x10);
+    if (size == 0 || size > 0x100000000ull) {
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateResourceAtAddressX(addr=0x"
+                      << std::hex << address << ", size=0x" << size << std::dec
+                      << ") -> E_INVALIDARG\n";
+        }
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = size;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    // The pool takes GPU writes (the console lays render and compute output
+    // in it), so the UAV flag stays; every other console flag is dropped the
+    // way the committed path drops them.
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    bool gpu_upload_switched = false;
+    const D3D12_HEAP_PROPERTIES create_hp =
+        BufferCreationHeap(obj->pc_device, hp, desc, gpu_upload_switched);
+    ID3D12Resource* pc_res = nullptr;
+    const HRESULT hr = obj->pc_device->CreateCommittedResource(
+        &create_hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(&pc_res));
+    if (TraceEnabled()) {
+        const AddressResourcePool* pool = FindAddressPool(address);
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateResourceAtAddressX(addr=0x"
+                  << std::hex << address << ", size=0x" << size;
+        if (pool) {
+            std::cerr << ", pool+0x" << (address - pool->base);
+        }
+        std::cerr << ") -> 0x" << (SUCCEEDED(hr) ? 0u : static_cast<unsigned>(hr)) << std::dec
+                  << "\n";
+    }
+    if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    XboxD3D12ResourceProxy* proxy =
+        BuildResourceProxy(obj, pc_res, desc, DXGI_FORMAT_UNKNOWN,
+                           gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD
+                                               : D3D12_HEAP_TYPE_DEFAULT,
+                           D3D12_RESOURCE_STATE_COMMON, false,
+                           static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+    {
+        std::lock_guard<std::mutex> lock(g_address_pool_mutex);
+        bool inside = false;
+        for (const AddressResourcePool& pool : g_address_pools) {
+            if (address >= pool.base && address < pool.base + pool.size) {
+                inside = true;
+                break;
+            }
+        }
+        if (!inside) {
+            g_address_pools.push_back(AddressResourcePool{address, size});
+        }
+    }
+    *out = proxy;
+    return 0;
+#else
+    (void)self; (void)address; (void)pDesc; (void)ppvOut;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// Slot 70 (+0x230): create a view over memory the resource does not name -
+// the console's address views. Call shape (six call sites funnel through one
+// helper): (device, resource desc, 64-byte view desc, dst record) with the
+// console address at view desc +0x28. The shim answers with a null view in
+// the record the title names, which is the answer the console itself gives
+// for a view of nothing; a real view over the pool's bytes is a later stage.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
+    void* self, uintptr_t /*pResDesc*/, uintptr_t pViewDesc, uintptr_t dstRecord) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    if (!obj || !obj->pc_device) return static_cast<intptr_t>(E_INVALIDARG);
+    const uint64_t address =
+        (pViewDesc != 0 && pViewDesc >= 0x10000ull)
+            ? *reinterpret_cast<const uint64_t*>(pViewDesc + 0x28)
+            : 0;
+    static std::atomic<uint64_t> g_address_srv_count{0};
+    const uint64_t n = g_address_srv_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (TraceEnabled() && n <= 16) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSrvAtAddressX(#" << n
+                  << ", addr=0x" << std::hex << address << std::dec << ", dst=0x" << std::hex
+                  << dstRecord << std::dec << ") -> null view\n";
+    }
+    if (dstRecord == 0) return 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(dstRecord)};
+    // A destination outside every registered heap is not a host descriptor
+    // slot at all, so nothing is written and the desktop driver is never asked
+    // to write a descriptor over memory it does not own.
+    if (!IsKnownDescriptorHandle(h)) return 0;
+    if (!TranslateMirroredDescriptorHandle(h)) return 0;
+    // The (null, null) pair is refused with a device removal; a live 2D
+    // description over a null resource is the null view the runtime accepts.
+    D3D12_SHADER_RESOURCE_VIEW_DESC null_desc{};
+    null_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    null_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    null_desc.Texture2D.MipLevels = 1u;
+    if (ID3D12Resource* null_res = obj->EnsureNullViewResource(D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
+        obj->pc_device->CreateShaderResourceView(null_res, &null_desc, h);
+    }
+    return 0;
+#else
+    (void)self; (void)pViewDesc; (void)dstRecord;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+// Slot 127 (+0x3F8): the console's committed-resource creation in the
+// enhanced-barrier argument order. Title start-up calls the device at vtable
+// +0x3F8 with
+//   (device, heap props, heap flags, desc1, initial layout, clear value,
+//    protected session, castable format count, castable formats, riid, out)
+// where riid is IID_ID3D12Resource and the call carries heap flags
+// ALLOW_DISPLAY and a clear value built at the caller's frame. The leading
+// bytes of the description follow the desktop D3D12_RESOURCE_DESC order: the
+// title's own description builder writes desktop offsets for dimension,
+// alignment, width, height, depth, mips, format, samples and flags, so the
+// desktop creation path consumes it as-is. The initial-layout argument
+// carries the console's enhanced-barrier layouts, which are not desktop
+// resource states, so the desktop resource starts in COMMON and the
+// recorded-state path owns every transition after that. The
+// protected-session and castable-format arguments the console's extended
+// creation carries are dropped; the desktop creation has no use for them. A
+// caller that still reaches this slot in some other shape hands small
+// integers where the heap and the description belong; those are refused, not
+// dereferenced.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResourceX(
+    void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc,
+    uintptr_t initialLayout, uintptr_t pClearVal, uintptr_t /*protectedSession*/,
+    uintptr_t castableCount, uintptr_t /*castableFormats*/, uintptr_t /*riid*/,
+    uintptr_t ppvOut) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommittedResourceX(";
+        if (pDesc >= 0x10000ull) {
+            const D3D12_RESOURCE_DESC d = *reinterpret_cast<const D3D12_RESOURCE_DESC*>(pDesc);
+            std::cerr << "dim=" << static_cast<uint32_t>(d.Dimension) << ", w=" << d.Width
+                      << ", h=" << d.Height << ", fmt=" << static_cast<uint32_t>(d.Format)
+                      << ", samples=" << d.SampleDesc.Count << ", rflags=0x" << std::hex
+                      << static_cast<uint32_t>(d.Flags) << std::dec;
+        } else {
+            std::cerr << "desc=0x" << std::hex << pDesc << std::dec;
+        }
+        std::cerr << ", hflags=0x" << std::hex << heapFlags << ", layout=0x" << initialLayout
+                  << ", clear=" << (pClearVal ? "yes" : "no") << ", castable=" << castableCount
+                  << std::dec << ")\n";
+    }
+    if (!obj || !obj->pc_device || !pHeapProps || !pDesc || !ppvOut) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    if (pHeapProps < 0x10000ull || pDesc < 0x10000ull) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    return ProxyCreateCommittedResource(self, pHeapProps, heapFlags, pDesc,
+                                        static_cast<uintptr_t>(D3D12_RESOURCE_STATE_COMMON),
+                                        pClearVal, uintptr_t{0}, ppvOut);
+#else
+    (void)pHeapProps; (void)heapFlags; (void)pDesc; (void)initialLayout; (void)pClearVal;
+    (void)castableCount; (void)ppvOut;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
+    auto vtbl = MakeProxyVtable(std::make_index_sequence<133>{});
     vtbl[6] = &ProxySetName;                                                           // +0x30
     vtbl[7] = &ProxyGetNodeCount;                                                      // +0x38
     vtbl[8] = &ProxyCreateCommandQueue;                                                // +0x40
@@ -14649,21 +15472,37 @@ std::array<ComVtableFn, 128> BuildXboxDeviceProxyVtable() {
     // F28: the versioned D3D12 slots a commercial title reaches. Those whose
     // host-order position is already taken by a console extension (68 and 69)
     // move to the free positions after 69, which is why the group is 70..72.
+    // 61 is the console's own sampler creation (the title's call site passes a
+    // description and a record, not a state-object shape), so it does not
+    // belong to this group.
     vtbl[53] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource1);
-    vtbl[61] = reinterpret_cast<ComVtableFn>(&ProxyCreateStateObject);
+    vtbl[61] = reinterpret_cast<ComVtableFn>(&ProxyCreateSamplerX);
     vtbl[62] = reinterpret_cast<ComVtableFn>(&ProxyGetRaytracingAccelerationStructurePrebuildInfo);
     vtbl[67] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceAllocationInfo2);
-    vtbl[70] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource2);
+    vtbl[70] = reinterpret_cast<ComVtableFn>(&ProxyCreateSrvAtAddressX);
     vtbl[71] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource1);
     vtbl[72] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource2);
     vtbl[84] = reinterpret_cast<ComVtableFn>(&ProxySuspendX);
     vtbl[85] = reinterpret_cast<ComVtableFn>(&ProxyResumeX);
     // F71: the derived state built from the retained description store.
     vtbl[86] = reinterpret_cast<ComVtableFn>(&ProxyCreateDerivedGraphicsPipelineStateX);
+    // The console slots past the table's previous end: 74/75 are the page-pool
+    // registry the tiled-resource path registers with; 127 is the committed
+    // resource creation the title's texture loop calls; 131/132 are the cache
+    // flushes the recorded command lists call; 133 is the address-resource
+    // creation the title's memory-layout initialization calls for its GPU
+    // pool. Slots 128-130 and 134+ stay counted probes, so a call there is
+    // logged instead of reading past the table.
+    vtbl[74] = reinterpret_cast<ComVtableFn>(&ProxyRegisterPagePool);  // +0x250
+    vtbl[75] = reinterpret_cast<ComVtableFn>(&ProxyUnregisterPagePool);  // +0x258
+    vtbl[127] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResourceX);  // +0x3F8
+    vtbl[131] = reinterpret_cast<ComVtableFn>(&ProxyFlushCacheRangeX<131>);  // +0x418
+    vtbl[132] = reinterpret_cast<ComVtableFn>(&ProxyFlushCacheRangeX<132>);  // +0x420
+    vtbl[133] = reinterpret_cast<ComVtableFn>(&ProxyCreateResourceAtAddressX);  // +0x428
     return vtbl;
 }
 
-const std::array<ComVtableFn, 128> kXboxDeviceProxyVtbl = BuildXboxDeviceProxyVtable();
+const std::array<ComVtableFn, 136> kXboxDeviceProxyVtbl = BuildXboxDeviceProxyVtable();
 
 }  // namespace
 
@@ -14695,13 +15534,12 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     }
     *ppvDevice = nullptr;
 
-    if (TraceEnabled()) {
-        const auto* g = reinterpret_cast<const uint32_t*>(riid);
-        std::cerr << "[Blackwall][d3d12_xs] D3D12XboxCreateDevice(adapter=" << pAdapter
-                  << ", params=" << pParameters
-                  << ", riid=" << std::hex << g[0] << "-" << g[1] << "-" << g[2] << "-" << g[3]
-                  << std::dec << ")\n";
-    }
+    // This call is the title's first initialization check and its failure is
+    // silent, so entry and result are reported unconditionally on
+    // fprintf+fflush (std::cerr does not reach the log in this DLL).
+    std::fprintf(stderr, "[Blackwall][d3d12_xs] D3D12XboxCreateDevice ENTER adapter=%p params=%p\n",
+                 pAdapter, reinterpret_cast<const void*>(pParameters));
+    std::fflush(stderr);
 
     const uint32_t dbg_flags =
         (pParameters ? pParameters->ProcessDebugFlags : 0u) |
@@ -14827,11 +15665,21 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         }
         factory->Release();
         if (FAILED(hr) || !pc_dev) {
+            std::fprintf(stderr, "[Blackwall][d3d12_xs] D3D12XboxCreateDevice real-title device create FAILED hr=0x%08X\n",
+                         static_cast<uint32_t>(hr));
+            std::fflush(stderr);
             if (adapter) adapter->Release();
             return static_cast<intptr_t>(hr);
         }
+        std::fprintf(stderr, "[Blackwall][d3d12_xs] D3D12XboxCreateDevice real-title proxy created\n");
+        std::fflush(stderr);
         auto* proxy = new XboxD3D12DeviceProxy();
+        std::fprintf(stderr, "[Blackwall][d3d12_xs] device proxy -> %p\n", static_cast<void*>(proxy));
+        std::fflush(stderr);
         proxy->lpVtbl = kXboxDeviceProxyVtbl.data();
+#if defined(_WIN32)
+        ArmDeviceHeaderWatch(&proxy->lpVtbl);
+#endif
         proxy->sdk_version = pParameters ? pParameters->Version : 0;
         proxy->pc_device = pc_dev;
         proxy->pc_adapter = adapter;  // transfers ownership

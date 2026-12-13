@@ -57,6 +57,8 @@ constexpr int kDevCreateDescriptorHeap = 14;
 constexpr int kDevCreateRootSignature = 16;
 constexpr int kDevCreateRenderTargetView = 20;
 constexpr int kDevCreateCommittedResource = 27;
+constexpr int kDevCreateCommittedResourceX = 127;
+constexpr int kResourceGetGpuAddress = 11;
 constexpr int kDevCreateFence = 36;
 constexpr int kDevCreateDerivedPipelineState = 81;
 constexpr int kDevCreatePipelineStateX = 82;
@@ -644,6 +646,58 @@ void TestBottomOfPipeAcrossQueues(Renderer& r) {
     ReleaseGuest(second.queue);
 }
 
+// The console's enhanced-barrier committed creation (device slot 0x3F8). The
+// shape the call site passes, and what the slot owes: a real resource from
+// the desktop creation path, and a refusal - not a dereference - for a caller
+// in some other shape.
+void TestCommittedResourceX(Renderer& r) {
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 64;
+    desc.Height = 64;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    void* resource = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommittedResourceX, &props, uintptr_t{0}, &desc,
+                    uintptr_t{0}, static_cast<void*>(nullptr), uintptr_t{0},
+                    static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &resource) == 0 &&
+               resource != nullptr);
+
+    // The resource is one the desktop device made: a buffer through the same
+    // slot has a live guest GPU address, and the release path takes the
+    // texture proxy back.
+    D3D12_RESOURCE_DESC buffer_desc{};
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = 4096;
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* buffer = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommittedResourceX, &props, uintptr_t{0},
+                    &buffer_desc, uintptr_t{0}, static_cast<void*>(nullptr), uintptr_t{0},
+                    static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &buffer) == 0 &&
+               buffer != nullptr);
+    SX_REQUIRE(Call(buffer, kResourceGetGpuAddress) != 0);
+    ReleaseGuest(buffer);
+    ReleaseGuest(resource);
+
+    // Small integers where the heap and the description belong are the older
+    // shape reaching this slot; the slot refuses them without touching them.
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommittedResourceX, uintptr_t{8}, uintptr_t{8},
+                    uintptr_t{8}, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}, uintptr_t{0},
+                    uintptr_t{0}, uintptr_t{0}, uintptr_t{0}) ==
+               static_cast<intptr_t>(E_INVALIDARG));
+}
+
 }  // namespace
 
 int main() {
@@ -663,6 +717,7 @@ int main() {
     TestDerivedGraphicsPipelineStateX(renderer);
     TestPipelineStateXAndUploadMemory(renderer);
     TestBottomOfPipeAcrossQueues(renderer);
+    TestCommittedResourceX(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");
     DestroyRenderer(renderer);
 
