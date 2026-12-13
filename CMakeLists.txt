@@ -159,6 +159,7 @@ add_library(blackwall_core STATIC
     src/io/dstorage_scheduler.cpp
     src/io/streaming_pagefault.cpp
     src/runtime/emulator.cpp
+    src/runtime/xmem_alloc_hooks.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
     src/runtime/audio_guardrails.cpp
@@ -1044,6 +1045,14 @@ blackwall_enable_warnings(test_d3d12x_pso_store)
 # write and wait are all seen by a real host device.
 blackwall_add_test(test_d3d12x_extended_slots tests/test_d3d12x_extended_slots.cpp)
 target_link_libraries(test_d3d12x_extended_slots PRIVATE d3d12_xs)
+add_dependencies(test_d3d12x_extended_slots xgameruntime)
+# The allocation-hook binding is read out of a mapped title image and bound
+# through the xgameruntime shim, both of which this run builds first. The
+# synthetic package the table is read out of is Windows-only, so the test is.
+if(WIN32)
+    blackwall_add_test(test_xmem_alloc_hooks tests/test_xmem_alloc_hooks.cpp)
+    add_dependencies(test_xmem_alloc_hooks iat_probe rt_showcase xgameruntime)
+endif()
 # The N7 shader-heap ceiling and its test are warning-clean at the policy levels
 # and are pinned to them here, as the N4 pair above is.
 blackwall_add_test(test_shader_heap tests/test_shader_heap.cpp)

@@ -17,6 +17,7 @@
 #include "blackwall/runtime/driver_cache_trim.h"
 #include "blackwall/runtime/timer_resolution.h"
 #include "blackwall/runtime/virtual_drive.h"
+#include "blackwall/runtime/xmem_alloc_hooks.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -341,6 +342,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                     std::cout << " (target=" << res.target_dll << ")" << std::endl;
                 }
             }
+        }
+
+        // A title that installs its own graphics/pool allocators exports the
+        // GDK __XMemAllocationHooks__ table. The runner binds the pair it names
+        // through xgameruntime.dll before the guest runs, so the title's own
+        // allocator sees the allocations the shims make in its name, and hands
+        // the runner's own defaults back when the run is over.
+        runtime::XmemHooksGuard xmem_hooks(image, shim_dir);
+        if (xmem_hooks.bound()) {
+            std::cout << "[Blackwall][loader] Bound title __XMemAllocationHooks__"
+                      << " allocation hooks" << std::endl;
         }
 
         int exit_code = 0;
