@@ -135,6 +135,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_wave.cpp
     src/gpu/rdna2_waterfall.cpp
     src/gpu/dxil_bitcode.cpp
+    src/gpu/dxbc_linkage.cpp
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
     src/gpu/shader_fallback_learn.cpp
@@ -1043,6 +1044,12 @@ target_include_directories(test_d3d12_gpu_indirect_clamp PRIVATE
 # each leaving a working empty library.
 blackwall_add_test(test_d3d12_pipeline_library tests/test_d3d12_pipeline_library.cpp)
 target_link_libraries(test_d3d12_pipeline_library PRIVATE d3d12_xs)
+# i314: the VS-PS linkage repair. The rules are decided over synthetic DXBC
+# containers without a device; the live half compiles an unlinked vertex and
+# pixel stage, requires the host to refuse the pair and accept the repaired
+# one, and drives the guest creation path, all on WARP.
+blackwall_add_test(test_d3d12_xs_linkage tests/test_d3d12_xs_linkage.cpp)
+target_link_libraries(test_d3d12_xs_linkage PRIVATE d3d12_xs)
 blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
 target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
