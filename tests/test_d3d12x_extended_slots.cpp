@@ -1405,8 +1405,9 @@ void TestPipelineStateCacheSlot(Renderer& r) {
 // carries the shim's proxy object is not something the host can read: the
 // state is built only when the slot rewrites that subobject to the host
 // signature the proxy stands for. A stream that parses end to end proves the
-// walk, and the state it builds draws, which the quad the base cases use
-// confirms through the same target.
+// walk, and the state only builds when the rewrite reached the host: the
+// unrewritten stream's proxy signature is not something the host accepts, so
+// the host's own answer and the debug layer are the judges.
 void TestStreamRootSignatureUnwrap(Renderer& r) {
     ClearDebugMessages(r.live.device);
     Shaders shaders;

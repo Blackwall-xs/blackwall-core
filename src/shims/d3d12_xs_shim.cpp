@@ -15507,7 +15507,10 @@ bool CacheDescRangeReadable(const void* p, size_t bytes) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
     if (VirtualQuery(p, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
     if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-    return addr + bytes <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    // Subtraction form: an untrusted byte count can never wrap the addition
+    // past the region's end, wherever the pointer came from.
+    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return addr < region_end && bytes <= region_end - addr;
 }
 
 // Console slot 57 (+0x1c8): the graphics pipeline of the title's pipeline
@@ -15565,18 +15568,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     desc.SampleDesc.Count = 1;
     const uintptr_t rs_raw = read_q(kCacheDescRootSignature);
     uint64_t root_sig_contract = 0;
-    // The object field is dereferenced only when the memory behind it is
-    // committed, so a record that carries something else there is refused
-    // instead of faulting the runner.
+    // The object field is read only when the memory behind it is committed,
+    // and it is handed on only when it names a signature object this shim
+    // made. Anything else leaves the description with no signature, which the
+    // graphics-creation path answers with the host's own argument error
+    // instead of dereferencing an unknown object.
     if (rs_raw != 0 &&
         CacheDescRangeReadable(reinterpret_cast<const void*>(rs_raw), sizeof(void*))) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(rs_raw);
         if (rs_proxy->lpVtbl == kXboxSimpleObjProxyVtbl.data()) {
+            // The graphics-creation path expects the proxy in the description:
+            // it takes the lift contract from the proxy's digest and unwraps
+            // the host object itself.
             root_sig_contract = rs_proxy->root_sig_blob_digest;
-            if (rs_proxy->pc_obj != nullptr) {
-                desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(rs_proxy->pc_obj);
-            }
-        } else {
             desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(rs_raw);
         }
     }
@@ -15655,8 +15659,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             default: break;  // compute and library modules are not this record's
         }
         if (slot != nullptr && slot->pShaderBytecode == nullptr) {
-            slot->pShaderBytecode = translated[i].pc_bytecode.data();
-            slot->BytecodeLength = translated[i].pc_bytecode.size();
+            // The console bytes go into the description, not the lifted
+            // modules: the graphics-creation path translates each stage it is
+            // named itself, and the lift cache answers the second look.
+            slot->pShaderBytecode = reinterpret_cast<const void*>(blocks[i].code);
+            slot->BytecodeLength = blocks[i].size;
         }
     }
     if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
