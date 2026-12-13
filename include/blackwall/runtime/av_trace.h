@@ -64,10 +64,11 @@ uint64_t AvTraceRecordedCount();
 std::string AvTraceSnapshot();
 
 // The one fault block the ring adds to a report: a phase line and the ring's
-// tail. Guarded, so a first-chance vectored handler and an SEH filter that
-// both see the same exception print it once. Prints for access violations,
-// breakpoint traps and fast fails only; every other first-chance code leaves
-// nothing, because a C++ throw or a guard page is not the fault being chased.
+// tail. Guarded per exception, so a first-chance vectored handler and an SEH
+// filter that both see the same exception print it once, while a later fault
+// prints its own block. Prints for access violations, breakpoint traps and
+// fast fails only; every other first-chance code leaves nothing, because a
+// C++ throw or a guard page is not the fault being chased.
 #if defined(_WIN32)
 void AvTraceNoteFault(const _EXCEPTION_POINTERS* info, const char* phase);
 #else

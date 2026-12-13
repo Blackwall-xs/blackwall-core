@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -108,9 +109,14 @@ bool ArmedFromEnvironment() {
     return (a && a[0] == '1' && a[1] == '\0') || (b && b[0] == '1' && b[1] == '\0');
 }
 
-// The one-shot guard for the fault block: a vectored handler and an SEH filter
-// can both see the same exception, and only the first one prints.
-std::atomic<int> g_fault_noted{0};
+// The dedupe for the fault block, keyed on the exception record pointer: the
+// same exception hands every handler that sees it (the vectored chain on the
+// first pass, an SEH filter on the second) the same record, so one block
+// prints per exception. A process-wide one-shot would be wrong here: the chain
+// the issue chases is two faults, a first-chance AV the guest's own handler
+// swallows and the fault that kills the run later, and the later one must
+// still name the shim results it went out on.
+std::atomic<const void*> g_fault_noted{nullptr};
 
 void AppendLine(const char* text) {
     runtime::WriteRawHandle(runtime::RawStderrHandle(), text, std::strlen(text));
@@ -185,8 +191,10 @@ void AvTraceNoteFault(const _EXCEPTION_POINTERS* info, const char* phase) {
     // Only the faults the issue chases, not every first-chance code a guest
     // raise or a guard page puts through the chain.
     DWORD code = 0;
+    const void* record = nullptr;
     if (info && info->ExceptionRecord) {
         code = info->ExceptionRecord->ExceptionCode;
+        record = info->ExceptionRecord;
     }
     if (code != 0xC0000005u && code != 0x80000003u && code != 0xC0000409u) {
         return;
@@ -194,9 +202,12 @@ void AvTraceNoteFault(const _EXCEPTION_POINTERS* info, const char* phase) {
 #else
 void AvTraceNoteFault(const EXCEPTION_POINTERS* info, const char* phase) {
     (void)info;
+    const void* record = nullptr;
 #endif
-    int expected = 0;
-    if (!g_fault_noted.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+    if (record != nullptr &&
+        g_fault_noted.exchange(record, std::memory_order_acq_rel) == record) {
+        // The same exception seen again, the SEH second pass after the
+        // vectored first pass: its block is already out.
         return;
     }
     char header[128] = {};

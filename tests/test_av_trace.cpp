@@ -32,6 +32,52 @@ uint64_t ReadAt(void* ctx) {
     return *reinterpret_cast<const volatile uint64_t*>(ctx);
 }
 
+#if defined(_MSC_VER)
+// Occurrences of needle in text.
+size_t CountOf(const std::string& text, const std::string& needle) {
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+// Calls note(info, phase) with stderr redirected into a temp file and returns
+// what the note wrote. The fault block goes out through the raw stderr
+// handle, which RawStderrHandle re-reads per call, so swapping the std handle
+// captures it. A temp file, not a pipe: a pipe's buffer fills while the note
+// writes and nobody has started reading yet.
+std::string CaptureFaultNote(EXCEPTION_POINTERS* info, const char* phase) {
+    char dir[MAX_PATH] = {};
+    char path[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, dir);
+    GetTempFileNameA(dir, "avt", 0, path);
+    HANDLE file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return "<capture-open-failed>";
+    HANDLE old_err = GetStdHandle(STD_ERROR_HANDLE);
+    SetStdHandle(STD_ERROR_HANDLE, file);
+    blackwall::AvTraceNoteFault(info, phase);
+    SetStdHandle(STD_ERROR_HANDLE, old_err);
+    CloseHandle(file);
+    HANDLE read_back = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    std::string captured;
+    if (read_back != INVALID_HANDLE_VALUE) {
+        char chunk[4096];
+        DWORD got = 0;
+        while (ReadFile(read_back, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
+            captured.append(chunk, got);
+        }
+        CloseHandle(read_back);
+    }
+    DeleteFileA(path);
+    return captured;
+}
+#endif
+
 uint64_t ReturnSeven(void* /*ctx*/) { return 7; }
 
 #if defined(_MSC_VER)
@@ -113,6 +159,27 @@ int main() {
     const uint32_t code = WrappedFaultAtSentinel(&exit_code);
     SX_REQUIRE(code == 0xC0000005u);
     SX_REQUIRE(exit_code == -5);  // untouched: the call never came back
+
+    // The fault note dedupes per exception record, not per process. The same
+    // record handed to two handlers (the vectored first pass, then the SEH
+    // second pass) prints one block; a later fault with its own record prints
+    // again. The issue's chain is exactly that: a first-chance AV the guest
+    // handles, then the int3 that ends the run, and a process-wide one-shot
+    // would silence the second fault's block.
+    {
+        EXCEPTION_RECORD record_a = {};
+        EXCEPTION_RECORD record_b = {};
+        record_a.ExceptionCode = 0xC0000005u;
+        record_b.ExceptionCode = 0x80000003u;
+        EXCEPTION_POINTERS info_a = {&record_a, nullptr};
+        EXCEPTION_POINTERS info_b = {&record_b, nullptr};
+        const std::string first = CaptureFaultNote(&info_a, "note-a");
+        SX_REQUIRE(first.find("[av-trace] note-a: last shim results") != std::string::npos);
+        const std::string again = CaptureFaultNote(&info_a, "note-a");
+        SX_REQUIRE(CountOf(again, "note-a: last shim results") == 0);  // deduped: nothing written
+        const std::string second = CaptureFaultNote(&info_b, "note-b");
+        SX_REQUIRE(second.find("[av-trace] note-b: last shim results") != std::string::npos);
+    }
 #endif
 
     std::puts("test_av_trace: all checks passed");
