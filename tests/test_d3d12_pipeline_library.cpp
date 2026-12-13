@@ -2381,10 +2381,198 @@ int TestComPipelineStateFromXdat() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// i311: the console runtime's own root coverage in the graphics state
+// ---------------------------------------------------------------------------
+//
+// A console module declares every resource its HLSL named, whether or not the
+// root signature the console paired it with binds them: the console runtime
+// binds its own reserved descriptor tables for the rest, and the console's
+// retail creation path never walks a module's declared ranges against the
+// signature. The host does, at CreateGraphicsPipelineState, so the state the
+// console pairing describes is refused with E_INVALIDARG before the driver
+// compiles anything. What the translation builds the state under instead is
+// the runtime-coverage twin: the guest's own parameters unchanged, then one
+// appended table whose ranges are the gap complement of the guest's own
+// binds, out to the bound the console model can name.
+//
+// The shapes here are the ones the failing run named: a vertex and a pixel
+// stage that pass through the translation unchanged (the half of it a console
+// DXBC container without a native program takes; these are compiled by the
+// host's own compiler so the test carries no title data), the pixel stage
+// declaring an SRV at t2 space0, and the guest signature one constant-buffer
+// table at b27 space1 - the shape the failing run's signature carried.
+#if defined(_WIN32)
+int TestGraphicsStateConsoleRuntimeCoverage() {
+    // The vertex stage declares nothing; the pixel stage declares and uses an
+    // SRV at t2 space0, which is what the console pairing leaves unbound.
+    const char* const coverage_vertex = R"(
+float4 main(uint vid : SV_VertexID) : SV_Position { return float4((float)vid, 0.0f, 0.0f, 1.0f); }
+)";
+    const char* const coverage_pixel = R"(
+Texture2D<float4> Tex : register(t2);
+uint4 main(float4 p : SV_Position) : SV_Target0 { return Tex.Load(int3(0, 0, 0)); }
+)";
+    std::vector<uint8_t> vertex;
+    std::vector<uint8_t> pixel;
+    SX_CHECK(blackwall::CompileHlslToDxbc(coverage_vertex, "main", "vs_5_0", vertex).ok());
+    SX_CHECK(blackwall::CompileHlslToDxbc(coverage_pixel, "main", "ps_5_0", pixel).ok());
+
+    // The guest's signature as the console serialized it: one constant-buffer
+    // table range at b27 space1 and nothing else.
+    D3D12_ROOT_PARAMETER guest_parameter{};
+    guest_parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    guest_parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_DESCRIPTOR_RANGE guest_range{};
+    guest_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+    guest_range.BaseShaderRegister = 27;
+    guest_range.NumDescriptors = 1;
+    guest_range.RegisterSpace = 1;
+    guest_range.OffsetInDescriptorsFromTableStart = 0;
+    guest_parameter.DescriptorTable.NumDescriptorRanges = 1;
+    guest_parameter.DescriptorTable.pDescriptorRanges = &guest_range;
+    D3D12_ROOT_SIGNATURE_DESC guest_signature_desc{};
+    guest_signature_desc.NumParameters = 1;
+    guest_signature_desc.pParameters = &guest_parameter;
+    guest_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    void* signature_blob = nullptr;
+    void* signature_errors = nullptr;
+    SX_CHECK(D3D12XsSerializeRootSignature(&guest_signature_desc, D3D_ROOT_SIGNATURE_VERSION_1_0,
+                                          &signature_blob, &signature_errors) == 0 &&
+             signature_blob != nullptr);
+    if (signature_errors != nullptr) static_cast<ID3DBlob*>(signature_errors)->Release();
+    auto* signature = static_cast<ID3DBlob*>(signature_blob);
+
+    // The pin: the host's own answer to the console pairing. The same modules
+    // under the guest's own signature are refused before anything compiles,
+    // which is the refusal the title saw on every state it asked for.
+    uint64_t device = 0;
+    SX_CHECK(CreateComTestDevice(&device));
+    void* native_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native_device), 0);
+    SX_REQUIRE(native_device != nullptr);
+    auto* host = static_cast<ID3D12Device*>(native_device);
+    {
+        ID3D12RootSignature* plain = nullptr;
+        SX_CHECK(SUCCEEDED(host->CreateRootSignature(
+            0, signature->GetBufferPointer(), signature->GetBufferSize(),
+            IID_PPV_ARGS(&plain))));
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC refused{};
+        refused.pRootSignature = plain;
+        refused.VS = {vertex.data(), vertex.size()};
+        refused.PS = {pixel.data(), pixel.size()};
+        refused.SampleMask = UINT_MAX;
+        refused.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        refused.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+        refused.RasterizerState.DepthClipEnable = TRUE;
+        refused.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        refused.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        refused.NumRenderTargets = 1;
+        refused.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        refused.SampleDesc.Count = 1;
+        ID3D12PipelineState* refused_pso = nullptr;
+        const HRESULT refused_hr =
+            host->CreateGraphicsPipelineState(&refused, IID_PPV_ARGS(&refused_pso));
+        SX_CHECK_EQ(refused_hr, E_INVALIDARG);
+        SX_CHECK(refused_pso == nullptr);
+        plain->Release();
+    }
+    // The refusal was the host's own argument check, so what it stored is
+    // drained before the translation's own creations are counted.
+    const DebugMessages refused_messages = CountDebugMessages(device);
+    SX_CHECK(refused_messages.available);
+    SX_CHECK(refused_messages.errors > 0u);
+
+    // Through the shim: the description the guest hands over names the same
+    // signature proxy, and the state is built under the runtime-coverage twin
+    // the translation gave it, so the host takes what the console pairing
+    // describes.
+    void* guest_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest_device), 0);
+    SX_REQUIRE(guest_device != nullptr);
+    void* root_signature = nullptr;
+    SX_CHECK_EQ(CallComObject(guest_device, kGuestDevCreateRootSignature, uintptr_t{0},
+                              reinterpret_cast<uintptr_t>(signature->GetBufferPointer()),
+                              static_cast<uintptr_t>(signature->GetBufferSize()), uintptr_t{0},
+                              reinterpret_cast<uintptr_t>(&root_signature)),
+                0);
+    signature->Release();
+    SX_REQUIRE(root_signature != nullptr);
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = static_cast<ID3D12RootSignature*>(root_signature);
+        desc.VS = {vertex.data(), vertex.size()};
+        desc.PS = {pixel.data(), pixel.size()};
+        desc.SampleMask = UINT_MAX;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        void* pso = nullptr;
+        const intptr_t hr = CallComObject(guest_device, kGuestDevCreateGraphicsPipelineState,
+                                          reinterpret_cast<uintptr_t>(&desc), uintptr_t{0},
+                                          reinterpret_cast<uintptr_t>(&pso));
+        if (hr != 0 || pso == nullptr) {
+            std::cerr << "[test_d3d12_pipeline_library] the graphics state the console pairing "
+                         "describes failed: 0x"
+                      << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+            CountDebugMessages(device);
+        }
+        SX_CHECK_EQ(hr, 0);
+        SX_REQUIRE(pso != nullptr);
+        CallComObject(pso, kGuestRelease);
+
+        // i311: the translation builds the state under the guest's own signature
+        // first; the host refuses it - the refusal the plain form above already
+        // showed - and the twin is built and the state retried under it. What
+        // that expected refusal stored is drained here, so the creations below
+        // are counted on their own.
+        const DebugMessages expected = CountDebugMessages(device);
+        SX_CHECK(expected.available);
+        SX_CHECK(expected.errors > 0u);
+
+        // Asking again is answered the same way, from the caches the state is
+        // named by, which hold the twin-built state.
+        void* again = nullptr;
+        SX_CHECK_EQ(CallComObject(guest_device, kGuestDevCreateGraphicsPipelineState,
+                                  reinterpret_cast<uintptr_t>(&desc), uintptr_t{0},
+                                  reinterpret_cast<uintptr_t>(&again)),
+                    0);
+        SX_REQUIRE(again != nullptr);
+        CallComObject(again, kGuestRelease);
+    }
+
+    // What the debug layer stored for the translated creations is drained and
+    // required to be empty: the twin's coverage is what the host validated, so
+    // no message naming an unbound range may be left.
+    const DebugMessages debug = CountDebugMessages(device);
+    if (debug.available) {
+        SX_CHECK_EQ(debug.corruptions, 0u);
+        SX_CHECK_EQ(debug.errors, 0u);
+    }
+
+    SX_CHECK_EQ(CallComObject(guest_device, kGuestRelease), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    std::cout << "[test_d3d12_pipeline_library] i311: the state the console pairing describes "
+                 "is refused by the host and built under the runtime-coverage twin\n";
+    return 0;
+}
+#endif
+
 #else
 
 int TestComPipelineStateFromXdat() {
     std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the COM half is skipped\n";
+    return 0;
+}
+
+int TestGraphicsStateConsoleRuntimeCoverage() {
+    std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the console runtime "
+                 "coverage half is skipped\n";
     return 0;
 }
 
@@ -2404,6 +2592,7 @@ int main() {
     if (TestPsoResidency() != 0) return 1;
     if (TestPsoCompilerGuard() != 0) return 1;
     if (TestComPipelineStateFromXdat() != 0) return 1;
+    if (TestGraphicsStateConsoleRuntimeCoverage() != 0) return 1;
     if (TestLivePipelineLibrary() != 0) return 1;
     if (TestLivePsoBlobCache() != 0) return 1;
     if (TestLivePsoEviction() != 0) return 1;
