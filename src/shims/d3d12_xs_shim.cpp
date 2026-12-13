@@ -1401,6 +1401,72 @@ std::vector<BottomOfPipeRange> g_bop_ranges;
 
 bool ResolveBottomOfPipeAddress(uint64_t address, XboxD3D12ResourceProxy** owner, uint64_t* offset);
 
+// I295: the live host buffers the runner made, by their GPU-VA ranges. A
+// constant buffer view whose address the console took from a host buffer's
+// own GetGPUVirtualAddress is checked against this registry first, so a
+// sub-256-byte view over real backing passes through instead of being
+// refused by the desktop runtime's placement rules. An entry is made when a
+// buffer proxy is built and erased when it is released, so a view can never
+// resolve against a buffer that is gone.
+struct CbvBufferRange {
+    XboxD3D12ResourceProxy* owner = nullptr;
+    uint64_t address = 0;
+    uint64_t size = 0;
+};
+
+constexpr size_t kCbvBufferRangeLimit = 4096;
+
+std::mutex g_cbv_buffer_ranges_mutex;
+std::vector<CbvBufferRange> g_cbv_buffer_ranges;
+
+// The registry's functions are defined after XboxD3D12ResourceProxy, whose
+// members they read.
+void RecordCbvBufferRange(XboxD3D12ResourceProxy* owner);
+void ForgetCbvBufferRange(XboxD3D12ResourceProxy* owner);
+bool ResolveCbvBufferAddress(uint64_t address, uint64_t* out_remaining);
+
+// The GPU-address pools the slot-133 creations register, keyed by the console
+// address they start at. A later slot-133 call whose address falls inside one
+// names a sub-resource of that pool - on the console many resources share one
+// physical-page run - so the trace names the pool and the offset instead of
+// treating the call as a new region. Only the ranges are kept: the resources
+// themselves belong to the title.
+struct AddressResourcePool {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    // I295: the host buffer the pool's bytes are served from, and the proxy
+    // that owns it. The first is what a constant buffer view over a guest
+    // address is translated onto; the second is what ends the entry when the
+    // resource is released.
+    uint64_t host_gpu_va = 0;
+    XboxD3D12ResourceProxy* owner = nullptr;
+};
+std::mutex g_address_pool_mutex;
+std::vector<AddressResourcePool> g_address_pools;
+
+// The pool a guest address falls in, copied out under the mutex. No caller
+// holds a vector element across an unlock, so a pool another thread erases
+// cannot be read after it is gone.
+bool FindAddressPool(uint64_t address, AddressResourcePool* out) {
+    std::lock_guard<std::mutex> lock(g_address_pool_mutex);
+    for (const AddressResourcePool& pool : g_address_pools) {
+        if (address >= pool.base && address < pool.base + pool.size) {
+            if (out) *out = pool;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ForgetAddressPoolOwner(XboxD3D12ResourceProxy* owner) {
+    if (!owner) return;
+    std::lock_guard<std::mutex> lock(g_address_pool_mutex);
+    g_address_pools.erase(
+        std::remove_if(g_address_pools.begin(), g_address_pools.end(),
+                       [owner](const AddressResourcePool& pool) { return pool.owner == owner; }),
+        g_address_pools.end());
+}
+
 // The fences a queued write is ordered behind. A wait recorded on another queue
 // resolves one of these by id, which is why the table exists at all.
 struct BottomOfPipeFenceEntry {
@@ -3872,6 +3938,50 @@ struct XboxD3D12ResourceProxy {
     void* device = nullptr;  // the XboxD3D12DeviceProxy that created it, referenced
 };
 #if defined(_WIN32)
+// I295: the host-buffer GPU-VA registry's functions. The struct is complete
+// here, so the members a record and an erase read are in scope.
+void RecordCbvBufferRange(XboxD3D12ResourceProxy* owner) {
+    if (!owner || !owner->pc_res) return;
+    const uint64_t address = owner->pc_res->GetGPUVirtualAddress();
+    const uint64_t size = owner->pc_res->GetDesc().Width;
+    if (address == 0 || size == 0) return;
+    std::lock_guard<std::mutex> lock(g_cbv_buffer_ranges_mutex);
+    if (g_cbv_buffer_ranges.size() >= kCbvBufferRangeLimit) {
+        // The registry is full: a further buffer is simply not tracked, and a
+        // view over its address takes the staging road instead.
+        return;
+    }
+    for (const CbvBufferRange& range : g_cbv_buffer_ranges) {
+        if (range.address == address && range.owner == owner) return;
+    }
+    g_cbv_buffer_ranges.push_back(CbvBufferRange{owner, address, size});
+}
+
+void ForgetCbvBufferRange(XboxD3D12ResourceProxy* owner) {
+    if (!owner) return;
+    // The entry is erased rather than kept: the address it names belongs to a
+    // resource that is about to be released, and a later view must not pass
+    // through on its strength.
+    std::lock_guard<std::mutex> lock(g_cbv_buffer_ranges_mutex);
+    g_cbv_buffer_ranges.erase(
+        std::remove_if(g_cbv_buffer_ranges.begin(), g_cbv_buffer_ranges.end(),
+                       [owner](const CbvBufferRange& range) { return range.owner == owner; }),
+        g_cbv_buffer_ranges.end());
+}
+
+// True when the address sits inside a tracked host buffer's range. The bytes
+// left from the address to the range's end come back through out_remaining,
+// which is what a view's size is clamped with.
+bool ResolveCbvBufferAddress(uint64_t address, uint64_t* out_remaining) {
+    std::lock_guard<std::mutex> lock(g_cbv_buffer_ranges_mutex);
+    for (const CbvBufferRange& range : g_cbv_buffer_ranges) {
+        if (address < range.address || address >= range.address + range.size) continue;
+        if (out_remaining) *out_remaining = range.address + range.size - address;
+        return true;
+    }
+    return false;
+}
+
 // Textures the title fills through the address returned by
 // GetGPUVirtualAddress. On the console that address is the texture's own
 // memory, and titles copy cooked texel data (console layout) straight into it.
@@ -6341,6 +6451,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
         // F8: the address this resource carried is no longer one the runner can
         // resolve, so a bottom-of-pipe write to it is refused from here on.
         ForgetBottomOfPipeRange(obj);
+        // I295: the CBV range registry and the address pool must not resolve a
+        // view against a resource that is being released here.
+        ForgetCbvBufferRange(obj);
+        ForgetAddressPoolOwner(obj);
         if (obj->pc_res) obj->pc_res->Release();
         // The backing goes back to the title's allocator once the host resource
         // is gone, so nothing under it is touched again.
@@ -11372,6 +11486,38 @@ struct UploadSlabSet {
         slabs.push_back(slab);
         return true;
     }
+
+    // I295: stages a constant buffer view's bytes into a 256-byte-aligned slice
+    // of the same ring AllocateUploadMemory serves from. The first copy_bytes
+    // bytes come from src and the tail of the aligned slice is zeroed, so a
+    // sub-256-byte view reads a deterministic buffer. False when every slab is
+    // spent and a new one cannot be made.
+    bool StageAlignedBytes(ID3D12Device* device, const void* src, uint64_t copy_bytes,
+                           uint64_t total_bytes, void** out_cpu, uint64_t* out_gpu) {
+        std::lock_guard<std::mutex> lock(mutex);
+        constexpr uint64_t kAlign = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+        const uint64_t needed = (total_bytes + kAlign - 1) & ~(kAlign - 1);
+        if (needed == 0) return false;
+        UploadSlab* current = slabs.empty() ? nullptr : &slabs.back();
+        uint64_t offset = 0;
+        if (current) {
+            offset = (current->used + kAlign - 1) & ~(kAlign - 1);
+            if (offset + needed > current->size) current = nullptr;
+        }
+        if (!current) {
+            if (slabs.size() >= kUploadSlabLimit) return false;
+            if (!NewSlab(device, std::max<uint64_t>(kUploadSlabBytes, needed))) return false;
+            current = &slabs.back();
+            offset = 0;
+        }
+        uint8_t* dst = static_cast<uint8_t*>(current->mapped) + offset;
+        if (src && copy_bytes) std::memcpy(dst, src, copy_bytes);
+        if (needed > copy_bytes) std::memset(dst + copy_bytes, 0, needed - copy_bytes);
+        *out_cpu = dst;
+        *out_gpu = current->resource->GetGPUVirtualAddress() + offset;
+        current->used = offset + needed;
+        return true;
+    }
 };
 
 // The slice a console upload allocation answers with: the bytes the CPU writes
@@ -11431,6 +11577,32 @@ struct XboxD3D12DeviceProxy {
         if (!upload_slabs) upload_slabs = std::make_unique<UploadSlabSet>();
         return upload_slabs.get();
     }
+
+    // I295: the slices a constant buffer view's bytes were staged into, keyed
+    // by the address the view named. A repeated creation over the same address
+    // reuses its slice and overwrites it in place, so a title that refreshes a
+    // CPU-backed view every frame does not carve a new slice each time. The
+    // count is bounded, and a further address beyond it falls back to the null
+    // view rather than growing without a bound.
+    struct StagedCbvSlice {
+        uint64_t guest_address = 0;
+        uint64_t capacity = 0;
+        void* cpu = nullptr;
+        uint64_t gpu_address = 0;
+    };
+    static constexpr size_t kCbvStagedSliceLimit = 64;
+    std::mutex cbv_stage_mutex;
+    std::vector<StagedCbvSlice> cbv_staged;
+
+    // Turns one console constant buffer view description into one the desktop
+    // runtime accepts: pass-through over tracked backing, translation through
+    // an address pool, or staging of readable host bytes into an aligned
+    // upload-heap slice. Anything else is answered with the canonical null
+    // view, which keeps the device alive where the raw address would remove
+    // it. Defined next to the CreateConstantBufferView entry point, where the
+    // registries it reads are all in scope.
+    void ResolveConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC& in,
+                                   D3D12_CONSTANT_BUFFER_VIEW_DESC* out);
 
     // One-pixel texture and sixteen-byte buffer backing the null views. A
     // view over a null resource is refused outright on the desktop runtime
@@ -12147,6 +12319,11 @@ XboxD3D12ResourceProxy* BuildResourceProxy(XboxD3D12DeviceProxy* obj, ID3D12Reso
     // CPU maps later is shadowed on the Map call, which is why the description
     // and heap type are kept on the proxy.
     AttachBufferShadow(proxy, obj->pc_device, heap_type, desc);
+    // I295: a live buffer's GPU-VA range is what a constant buffer view's
+    // address is resolved against, and it goes when the buffer does.
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        RecordCbvBufferRange(proxy);
+    }
     return proxy;
 }
 
@@ -13462,6 +13639,181 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
 #endif
 }
 
+#if defined(_WIN32)
+// I295: whether a host address span is readable from the CPU, checked one
+// page-mapping region at a time. A committed region with no access guard and
+// no protection that refuses reads is what passes; free, reserved and guarded
+// pages fail. The console's CPU and GPU addresses are one, so a view address
+// that is really a host pointer reads like this, and one that is not fails.
+bool IsReadableHostSpan(const void* base, uint64_t bytes) {
+    if (!base || bytes == 0) return false;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t end = start + bytes;
+    uintptr_t page = start & ~uintptr_t{0xFFF};
+    while (page < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<void*>(page), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+        const uintptr_t region_end =
+            reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (region_end <= page) return false;
+        page = region_end;
+    }
+    return true;
+}
+
+// I295: the resolution the CreateConstantBufferView entry point runs. The
+// console places constant buffer views at 256-byte boundaries and reads at
+// most 64 KiB from them, and it hands the runner addresses that are its own
+// CPU pointers or page-pool addresses, not host GPU virtual addresses. The
+// desktop runtime removes a device that is handed such a description, so each
+// address is resolved to real backing first:
+//   1. A null description, or one that names no memory, stays the canonical
+//      null view.
+//   2. An aligned address inside a live host buffer or an upload slab passes
+//      through, its size clamped to the 256-byte boundary the backing has
+//      left.
+//   3. An address an address-resource pool covers is translated onto the host
+//      buffer that serves the pool.
+//   4. Any other readable host span is copied into a 256-byte-aligned slice
+//      of the upload slabs, cached by address, and the view names the slice.
+//   5. Everything else, including an exhausted slab set, is the null view.
+void XboxD3D12DeviceProxy::ResolveConstantBufferView(
+    const D3D12_CONSTANT_BUFFER_VIEW_DESC& in, D3D12_CONSTANT_BUFFER_VIEW_DESC* out) {
+    const auto finish_null = [out]() {
+        *out = D3D12_CONSTANT_BUFFER_VIEW_DESC{};
+    };
+    if (!out) return;
+    // (1) The canonical null view: no memory named, nothing for the host to
+    // refuse.
+    if (in.BufferLocation == 0) {
+        finish_null();
+        return;
+    }
+    const uint64_t src_size = in.SizeInBytes;
+    uint64_t aligned_size =
+        AlignUp(std::max<uint64_t>(src_size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT),
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+    if (aligned_size > 65536) aligned_size = 65536;
+
+    const auto pass_through = [&](uint64_t location, uint64_t remaining) {
+        const uint64_t aligned_remaining = remaining & ~uint64_t{255};
+        if (aligned_size > aligned_remaining) aligned_size = aligned_remaining;
+        out->BufferLocation = location;
+        out->SizeInBytes = static_cast<UINT>(aligned_size);
+    };
+
+    // (2) A live host buffer the view's address came out of, and the upload
+    // slabs AllocateUploadMemory served. Both are backing the host device made
+    // itself, so the address passes through as it stands.
+    uint64_t remaining = 0;
+    if (ResolveCbvBufferAddress(in.BufferLocation, &remaining)) {
+        if (in.BufferLocation % 256 == 0 && remaining >= 256) {
+            pass_through(in.BufferLocation, remaining);
+            return;
+        }
+    } else if (UploadSlabSet* slabs = UploadMemory()) {
+        std::lock_guard<std::mutex> lock(slabs->mutex);
+        for (const UploadSlab& slab : slabs->slabs) {
+            if (!slab.resource) continue;
+            const uint64_t base = slab.resource->GetGPUVirtualAddress();
+            if (base == 0 || in.BufferLocation < base ||
+                in.BufferLocation >= base + slab.size) {
+                continue;
+            }
+            remaining = base + slab.size - in.BufferLocation;
+            if (in.BufferLocation % 256 == 0 && remaining >= 256) {
+                pass_through(in.BufferLocation, remaining);
+                return;
+            }
+            break;
+        }
+    }
+
+    // (3) The address pools CreateResourceAtAddressX recorded: a guest address
+    // inside one names bytes a host buffer serves, at the same offset.
+    {
+        AddressResourcePool pool;
+        if (FindAddressPool(in.BufferLocation, &pool) && pool.host_gpu_va != 0) {
+            const uint64_t host_va = pool.host_gpu_va + (in.BufferLocation - pool.base);
+            const uint64_t pool_remaining = pool.base + pool.size - in.BufferLocation;
+            if (host_va % 256 == 0 && pool_remaining >= 256) {
+                pass_through(host_va, pool_remaining);
+                return;
+            }
+        }
+    }
+
+    // (4) A plain host pointer: the bytes are readable here, so they are
+    // staged into an aligned slice of the upload slabs and the view names the
+    // slice. Repeated creations over the same address reuse their slice and
+    // overwrite it, so a title that refreshes a view's bytes does not carve a
+    // new slice each time.
+    if (IsReadableHostSpan(reinterpret_cast<const void*>(in.BufferLocation),
+                           std::max<uint64_t>(src_size, 1))) {
+        const uint64_t copy_bytes = std::min<uint64_t>(src_size, aligned_size);
+        std::lock_guard<std::mutex> lock(cbv_stage_mutex);
+        for (StagedCbvSlice& slice : cbv_staged) {
+            if (slice.guest_address != in.BufferLocation || slice.capacity < aligned_size) {
+                continue;
+            }
+            if (copy_bytes) {
+                std::memcpy(slice.cpu, reinterpret_cast<const void*>(in.BufferLocation),
+                            copy_bytes);
+            }
+            if (aligned_size > copy_bytes) {
+                std::memset(static_cast<uint8_t*>(slice.cpu) + copy_bytes, 0,
+                            aligned_size - copy_bytes);
+            }
+            out->BufferLocation = slice.gpu_address;
+            out->SizeInBytes = static_cast<UINT>(aligned_size);
+            return;
+        }
+        if (cbv_staged.size() >= kCbvStagedSliceLimit) {
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] CreateCBV: the staged-slice bound "
+                             "is reached; the view is served null\n";
+            }
+            finish_null();
+            return;
+        }
+        UploadSlabSet* slabs = UploadMemory();
+        StagedCbvSlice slice;
+        slice.guest_address = in.BufferLocation;
+        slice.capacity = aligned_size;
+        if (!slabs ||
+            !slabs->StageAlignedBytes(pc_device,
+                                      reinterpret_cast<const void*>(in.BufferLocation),
+                                      copy_bytes, aligned_size, &slice.cpu,
+                                      &slice.gpu_address)) {
+            // (5) The slabs are spent or gone: the null view, not a removal.
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] CreateCBV: no upload slab to stage "
+                             "the view's bytes in; the view is served null\n";
+            }
+            finish_null();
+            return;
+        }
+        cbv_staged.push_back(slice);
+        out->BufferLocation = slice.gpu_address;
+        out->SizeInBytes = static_cast<UINT>(aligned_size);
+        return;
+    }
+
+    // (5) Unmapped or unreadable: the null view, rather than a device the
+    // debug layer removes on the spot.
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CreateCBV: address 0x" << std::hex
+                  << in.BufferLocation << std::dec
+                  << " resolves to no backing; the view is served null\n";
+    }
+    finish_null();
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateConstantBufferView(
     void* self, uintptr_t pDesc, uintptr_t destDesc, uintptr_t) {
     static std::atomic<uint64_t> cbv_cnt{0};
@@ -13483,10 +13835,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateConstantBufferView(
         if (!IsKnownDescriptorHandle(h)) {
             return 0;
         }
+        // I295: the description is resolved, translated or staged into one the
+        // desktop runtime accepts before it is forwarded. A null description
+        // forwards as it came.
+        D3D12_CONSTANT_BUFFER_VIEW_DESC resolved{};
+        if (d) obj->ResolveConstantBufferView(*d, &resolved);
         // F27: a handle into a mirrored heap names a console slot, and the write
         // goes to the host slot the mirror gave it.
         if (TranslateMirroredDescriptorHandle(h)) {
-            obj->pc_device->CreateConstantBufferView(d, h);
+            obj->pc_device->CreateConstantBufferView(d ? &resolved : nullptr, h);
         }
     }
 #endif
@@ -15570,29 +15927,6 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyFlushCacheRangeX(void* /*self*/, uintptr_t 
     return 0;
 }
 
-// The GPU-address pools the slot-133 creations register, keyed by the console
-// address they start at. A later slot-133 call whose address falls inside one
-// names a sub-resource of that pool - on the console many resources share one
-// physical-page run - so the trace names the pool and the offset instead of
-// treating the call as a new region. Only the ranges are kept: the resources
-// themselves belong to the title.
-struct AddressResourcePool {
-    uint64_t base = 0;
-    uint64_t size = 0;
-};
-std::mutex g_address_pool_mutex;
-std::vector<AddressResourcePool> g_address_pools;
-
-const AddressResourcePool* FindAddressPool(uint64_t address) {
-    std::lock_guard<std::mutex> lock(g_address_pool_mutex);
-    for (const AddressResourcePool& pool : g_address_pools) {
-        if (address >= pool.base && address < pool.base + pool.size) {
-            return &pool;
-        }
-    }
-    return nullptr;
-}
-
 // Slot 133 (+0x428): create a resource at a GPU address. Call shape:
 //   (device, address, desc, option, reserved, callbacks, out)
 // where `desc` is a console block whose 64-bit field at +0x10 is the byte
@@ -15649,11 +15983,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateResourceAtAddressX(
         &create_hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
         nullptr, IID_PPV_ARGS(&pc_res));
     if (TraceEnabled()) {
-        const AddressResourcePool* pool = FindAddressPool(address);
+        AddressResourcePool pool;
+        const bool known = FindAddressPool(address, &pool);
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateResourceAtAddressX(addr=0x"
                   << std::hex << address << ", size=0x" << size;
-        if (pool) {
-            std::cerr << ", pool+0x" << (address - pool->base);
+        if (known) {
+            std::cerr << ", pool+0x" << (address - pool.base);
         }
         std::cerr << ") -> 0x" << (SUCCEEDED(hr) ? 0u : static_cast<unsigned>(hr)) << std::dec
                   << "\n";
@@ -15675,7 +16010,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateResourceAtAddressX(
             }
         }
         if (!inside) {
-            g_address_pools.push_back(AddressResourcePool{address, size});
+            AddressResourcePool entry;
+            entry.base = address;
+            entry.size = size;
+            // I295: the host buffer the pool's bytes are served from, and the
+            // proxy whose release ends the entry.
+            entry.host_gpu_va = pc_res->GetGPUVirtualAddress();
+            entry.owner = proxy;
+            g_address_pools.push_back(entry);
         }
     }
     *out = proxy;

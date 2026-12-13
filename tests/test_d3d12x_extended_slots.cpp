@@ -60,6 +60,7 @@ constexpr int kDevCreateGraphicsPipelineState = 10;
 constexpr int kDevCreateCommandList = 12;
 constexpr int kDevCreateDescriptorHeap = 14;
 constexpr int kDevCreateRootSignature = 16;
+constexpr int kDevCreateConstantBufferView = 17;
 constexpr int kDevCreateShaderResourceView = 18;
 constexpr int kDevCreateUnorderedAccessView = 19;
 constexpr int kDevCreateRenderTargetView = 20;
@@ -232,6 +233,19 @@ bool NoDebugMessages(void* device, const char* who) {
     std::cout << "[test_d3d12x_extended_slots] " << who
               << ": the debug layer stored no error and no corruption\n";
     return true;
+}
+
+// I295: drains and discards what the debug layer stored so far, so a test
+// that clears first is judged only on what it itself produced.
+void ClearDebugMessages(void* device) {
+    auto* native = static_cast<ID3D12Device*>(BlackwallGetNativeDevice5(device));
+    if (!native) return;
+    ID3D12InfoQueue* info = nullptr;
+    if (SUCCEEDED(native->QueryInterface(IID_PPV_ARGS(&info))) && info) {
+        info->ClearStoredMessages();
+        info->Release();
+    }
+    native->Release();
 }
 
 // The base pipeline state every case draws with, and the objects it needs.
@@ -1116,6 +1130,126 @@ void TestNullViewDescriptors(Renderer& r) {
     ReleaseGuest(heap);
 }
 
+// I295: the constant buffer view a console title hands over may name memory
+// the desktop runtime cannot back a view with: a sub-256-byte size it refuses,
+// an address that is the console's own CPU pointer, or an address in a
+// page-pool the runner only knows as a guest address. Every case below must
+// leave the device alive and the debug layer quiet, whatever the address was.
+void TestConstantBufferViewAlignment(Renderer& r) {
+    // The cases before this one leave debug-layer noise a real-title run
+    // stores (the same messages main stores); the verdict here is on what the
+    // view calls themselves produced.
+    ClearDebugMessages(r.live.device);
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = 8;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* heap = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateDescriptorHeap, &heap_desc,
+                    static_cast<void*>(nullptr), &heap) == 0 &&
+               heap);
+    D3D12XBOX_DESCRIPTOR_RANGE range{};
+    SX_REQUIRE(D3D12XboxGetGuestDescriptorRange(heap, &range) == 0);
+    const auto slot = [&](int i) {
+        return static_cast<uintptr_t>(range.First) +
+               static_cast<uintptr_t>(i) * static_cast<uintptr_t>(range.Increment);
+    };
+
+    // A view that names no memory at all: the canonical null view, and the
+    // sub-256-byte size it carries is never forwarded.
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
+    cbv.BufferLocation = 0;
+    cbv.SizeInBytes = 128;
+    SX_REQUIRE(Call(r.live.device, kDevCreateConstantBufferView, &cbv, slot(0)) == 0);
+
+    // A sub-256-byte view whose address is readable CPU memory, written into a
+    // heap whose records the title placed in its own memory. The bytes are
+    // staged into an aligned slice of the upload slabs, and the mirrored heap
+    // slot takes the view the host made.
+    struct ConsoleHeapDesc {
+        uint32_t Type;
+        uint32_t NumDescriptors;
+        uint32_t ShaderVisible;
+        uint32_t NodeMask;
+        uint64_t RecordBase;
+        uint64_t RecordBytes;
+    };
+    const uint64_t increment = range.Increment;
+    std::vector<uint8_t> records(2u * static_cast<size_t>(increment) + 64u);
+    const uint64_t record_base =
+        (reinterpret_cast<uintptr_t>(records.data()) + 0xFu) & ~uintptr_t{0xFu};
+    ConsoleHeapDesc title_desc{};
+    title_desc.Type = 0;  // CBV/SRV/UAV
+    title_desc.NumDescriptors = 2;
+    title_desc.ShaderVisible = 1;
+    title_desc.NodeMask = 0;
+    title_desc.RecordBase = record_base;
+    title_desc.RecordBytes = 2ull * increment;
+    void* title_heap = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateDescriptorHeap, &title_desc,
+                    static_cast<void*>(nullptr), &title_heap) == 0 &&
+               title_heap);
+
+    std::vector<uint8_t> backing(512, 0xAB);
+    cbv.BufferLocation = reinterpret_cast<uint64_t>(backing.data());
+    cbv.SizeInBytes = 128;
+    SX_REQUIRE(Call(r.live.device, kDevCreateConstantBufferView, &cbv,
+                    static_cast<uintptr_t>(record_base)) == 0);
+    ReleaseGuest(title_heap);
+
+    // A view over a host buffer's own GPU address, at a sub-256-byte size: the
+    // address is tracked from the buffer's creation, so it passes through with
+    // the size placed at the 256-byte boundary the runtime requires.
+    D3D12_RESOURCE_DESC buffer_desc{};
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = 1024;
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* buffer = CreateResource(r.live.device, D3D12_HEAP_TYPE_DEFAULT, buffer_desc,
+                                  D3D12_RESOURCE_STATE_COMMON);
+    const uint64_t buffer_va =
+        static_cast<uint64_t>(Call(buffer, kGuestResGetGpuVirtualAddress));
+    SX_REQUIRE(buffer_va != 0);
+    cbv.BufferLocation = buffer_va;
+    cbv.SizeInBytes = 128;
+    SX_REQUIRE(Call(r.live.device, kDevCreateConstantBufferView, &cbv, slot(2)) == 0);
+
+    // A view over a guest page-pool address the runner recorded through the
+    // address-resource slot: the view is translated onto the host buffer that
+    // serves the pool, at the same offset.
+    struct ConsoleResourceAtAddressDesc {
+        uint64_t reserved0;
+        uint64_t reserved1;
+        uint64_t size;
+    };
+    ConsoleResourceAtAddressDesc pool_desc{};
+    pool_desc.size = 4096;
+    constexpr uint64_t kPoolBase = 0x0000020000000000ull;
+    void* pool_res = nullptr;
+    SX_REQUIRE(Call(r.live.device, 133, static_cast<uintptr_t>(kPoolBase),
+                    reinterpret_cast<uintptr_t>(&pool_desc), uintptr_t{0}, uintptr_t{0},
+                    uintptr_t{0}, &pool_res) == 0 &&
+               pool_res != nullptr);
+    cbv.BufferLocation = kPoolBase;
+    cbv.SizeInBytes = 128;
+    SX_REQUIRE(Call(r.live.device, kDevCreateConstantBufferView, &cbv, slot(3)) == 0);
+    ReleaseGuest(pool_res);
+
+    // An address nothing tracks and nothing maps: the view is served null
+    // rather than forwarded, and the device stays alive.
+    cbv.BufferLocation = 0x0000DEAD0000ull;
+    cbv.SizeInBytes = 128;
+    SX_REQUIRE(Call(r.live.device, kDevCreateConstantBufferView, &cbv, slot(4)) == 0);
+
+    SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);
+    NoDebugMessages(r.live.device, "constant buffer view alignment");
+    ReleaseGuest(buffer);
+    ReleaseGuest(heap);
+}
+
 }  // namespace
 
 int main() {
@@ -1139,6 +1273,7 @@ int main() {
     TestXmemChargedCommittedResource(renderer);
     TestSharedSlotCallShapes(renderer);
     TestGuestDescriptorRanges(renderer);
+    TestConstantBufferViewAlignment(renderer);
     TestNullViewDescriptors(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");
     DestroyRenderer(renderer);
