@@ -137,6 +137,19 @@ struct UsedResourceEntry {
     uint8_t register_space = 0;
 };
 
+// One element of a pipeline-cache record's input-signature blob (issue #301).
+// The blob names the vertex attributes the record's vertex program reads
+// through the console's vertex fetch, and the byte offset each one starts at
+// inside its stream.  A decoded list is what the lifter names the program's
+// vertex inputs after and what a host pipeline description states as its
+// input layout, so both sides agree on the same names.
+struct CacheInputElement {
+    std::string name;
+    uint32_t index = 0;   // semantic index
+    uint32_t format = 0;  // the blob's own format word (a DXGI format)
+    uint32_t offset = 0;  // byte offset inside the element's stream
+};
+
 struct NativeProgram {
     HwStage stage = HwStage::Cs;
     bool wave64 = true;
@@ -224,6 +237,16 @@ struct NativeProgram {
     std::vector<uint8_t> code;
     std::vector<RootLayoutEntry> layout;
     std::vector<UsedResourceEntry> used;
+    // The record's input-signature blob's elements, when one was decoded for
+    // this program.  Empty means the blob was absent or refused, which keeps
+    // the vertex loads on the fallback they had.
+    std::vector<CacheInputElement> inputs;
+    // Set when the stage's root-layout metadata was read in full from its own
+    // record (issue #301's pipeline-cache stage slots).  An empty layout and
+    // used table then states that the program binds nothing, instead of
+    // leaving the resolution to the register-quadratic fallback the lifter
+    // falls back on when no metadata was read at all.
+    bool layout_declared = false;
 };
 
 // Standard single-stream RFC 1950 (zlib) inflate for XBCH blobs.

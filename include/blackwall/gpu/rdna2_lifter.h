@@ -332,6 +332,9 @@ struct DescriptorFetch {
     uint32_t descriptor_register = 0;
     // The root slot of the descriptor table that was read.
     uint32_t root_slot = 0;
+    // The class the fetched descriptor belongs to, which is what a load
+    // through the fetched descriptor resolves against.
+    ResourceClass cls = ResourceClass::kSrv;
     // The constant part of the fetch, in descriptors: the immediate offset and
     // any constant scalar offset divided by the descriptor's dword width.
     uint32_t constant_index = 0;
@@ -343,6 +346,11 @@ struct DescriptorFetch {
     // The bytes the fetch's descriptor index covers, which is what the index
     // expression is divided by for a dynamic fetch.
     uint32_t index_scale_bytes = 16;
+    // A fetch no layout entry accounts for, in a vertex program: the console
+    // hands the vertex streams to the program outside its root signature, so
+    // the loads through this descriptor are the program's vertex inputs and
+    // the host input layout names them instead of a binding.
+    bool vertex_stream = false;
 };
 
 // What the FSSM tables say about a program, resolved once per lift.
@@ -377,6 +385,20 @@ Status LiftResourceBindings(
     const NativeProgram& program,
     const IrProgram& ir,
     ResourceBindings& out);
+
+// One arbitrary-semantics input the module's own runtime info declares.
+struct ModuleInputElement {
+    std::string name;
+    uint32_t index = 0;
+};
+
+// Reads the arbitrary-semantics input elements a lifted module's `PSV0`
+// runtime info declares.  A vertex program that reads its vertex data through
+// the input assembler declares them, and a host pipeline description has to
+// name the same elements in its input layout, so this is what the description
+// is built from.  Refuses a container without a readable `PSV0` part.
+Status ModuleInputElements(const std::vector<uint8_t>& dxbc,
+                           std::vector<ModuleInputElement>& out);
 
 // ---------------------------------------------------------------------------
 // F57 (issue #204): the optional passes of a lift, and the cache key that

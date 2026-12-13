@@ -2236,6 +2236,208 @@ int main() {
         validate(extracted_dxbc, "extracted FSSM metadata");
     }
 
+    // 30. Issue #301: the pipeline-cache record's stage metadata rows decode
+    //     into the root layout and used-resource tables the lift's binding
+    //     resolution reads, and a block that does not match the measured
+    //     grammar is refused whole rather than half-read.
+    {
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_entry = [&](std::vector<uint8_t>& b, std::initializer_list<uint32_t> words) {
+            for (uint32_t w : words) push_u32(b, w);
+        };
+        // A CBV binding at b27 space 1, its descriptor at table dword 8, with
+        // the kind row and the trailing digest, in the shape the boot's
+        // records carry.
+        std::vector<uint8_t> block;
+        push_entry(block, {2u, 0u, 0u, 0x00030440u});  // header, w1 fixed up below
+        push_entry(block, {0x41u, 0x0302u, 8u, 27u, 0u, 0x00000804u, 0xFFFFFFFFu, 0u});
+        push_entry(block, {0x42u, 0u, 0x000d0201u, 27u, 1u, 0u, 0xFFFFFFFFu, 0u});
+        push_entry(block, {0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+        const uint32_t declared = static_cast<uint32_t>(block.size()) - 12u;
+        for (int i = 0; i < 4; ++i) block[4 + i] = static_cast<uint8_t>((declared >> (i * 8)) & 0xFFu);
+        blackwall::ShaderStageMetadata meta{};
+        SX_CHECK(blackwall::DecodePipelineCacheStageMetadata(block.data(), block.size(), meta).ok());
+        SX_CHECK(meta.layout.size() == 1u);
+        SX_CHECK(meta.layout[0].root_type == static_cast<uint32_t>(blackwall::rdna2::RootKind::kDescriptorTable));
+        SX_CHECK(meta.used.size() == 1u);
+        SX_CHECK(meta.used[0].root_type == static_cast<uint32_t>(blackwall::rdna2::RootKind::kCbv));
+        SX_CHECK(meta.used[0].resource_type == static_cast<uint8_t>(blackwall::rdna2::ResourceKind::kCbuffer));
+        SX_CHECK(meta.used[0].table_offset == 8u);
+        SX_CHECK(meta.used[0].lower_bound == 27u);
+        SX_CHECK(meta.used[0].register_space == 1u);
+        SX_CHECK(meta.used[0].descriptor_dwords == 4u);
+
+        // A sampler binding carries no kind row of its own; it lands on the
+        // sampler class with the register the row states.
+        std::vector<uint8_t> sampler_block;
+        push_entry(sampler_block, {2u, 0u, 0u, 0x00030440u});
+        push_entry(sampler_block, {0x41u, 0x0401u, 0u, 14u, 0u, 0x00020004u, 0xFFFFFFFFu, 0u});
+        push_entry(sampler_block, {0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+        const uint32_t sampler_declared = static_cast<uint32_t>(sampler_block.size()) - 12u;
+        for (int i = 0; i < 4; ++i) {
+            sampler_block[4 + i] = static_cast<uint8_t>((sampler_declared >> (i * 8)) & 0xFFu);
+        }
+        blackwall::ShaderStageMetadata sampler_meta{};
+        SX_CHECK(blackwall::DecodePipelineCacheStageMetadata(sampler_block.data(),
+                                                             sampler_block.size(), sampler_meta)
+                     .ok());
+        SX_CHECK(sampler_meta.used.size() == 1u);
+        SX_CHECK(sampler_meta.used[0].resource_type == static_cast<uint8_t>(blackwall::rdna2::ResourceKind::kSampler));
+        SX_CHECK(sampler_meta.used[0].root_type == 0u);
+        SX_CHECK(sampler_meta.used[0].lower_bound == 14u);
+
+        // A texture SRV states its kind in the kind row's third byte, and the
+        // register space the kind row's tail carries.
+        std::vector<uint8_t> srv_block;
+        push_entry(srv_block, {2u, 0u, 0u, 0x00030440u});
+        push_entry(srv_block, {0x41u, 0x0300u, 0u, 0u, 4u, 0x00000808u, 0xFFFFFFFFu, 0u});
+        push_entry(srv_block, {0x42u, 0u, 0x00020001u, 0u, 1u, 0u, 0xFFFFFFFFu, 0u});
+        push_entry(srv_block, {0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+        const uint32_t srv_declared = static_cast<uint32_t>(srv_block.size()) - 12u;
+        for (int i = 0; i < 4; ++i) srv_block[4 + i] = static_cast<uint8_t>((srv_declared >> (i * 8)) & 0xFFu);
+        blackwall::ShaderStageMetadata srv_meta{};
+        SX_CHECK(blackwall::DecodePipelineCacheStageMetadata(srv_block.data(), srv_block.size(), srv_meta).ok());
+        SX_CHECK(srv_meta.used.size() == 1u);
+        SX_CHECK(srv_meta.used[0].root_type == static_cast<uint32_t>(blackwall::rdna2::RootKind::kSrv));
+        SX_CHECK(srv_meta.used[0].resource_type == static_cast<uint8_t>(blackwall::rdna2::ResourceKind::kTexture2D));
+        SX_CHECK(srv_meta.used[0].descriptor_dwords == 8u);
+
+        // The refusals: a header that does not match its own size, an unknown
+        // binding kind, a kind row naming nothing, a block that ends inside an
+        // entry, one with no digest, and bytes after the digest.
+        auto refuse = [](std::vector<uint8_t> bad, const char* what) {
+            blackwall::ShaderStageMetadata refused{};
+            const blackwall::Status st =
+                blackwall::DecodePipelineCacheStageMetadata(bad.data(), bad.size(), refused);
+            if (st.ok()) std::printf("[test_shader_pipeline] metadata refusal not raised: %s\n", what);
+            SX_CHECK(!st.ok());
+            SX_CHECK(refused.layout.empty() && refused.used.empty());
+        };
+        std::vector<uint8_t> bad_header = block;
+        bad_header[4] = 0x11u;
+        refuse(bad_header, "header size");
+        std::vector<uint8_t> bad_kind = block;
+        bad_kind[20] = 0x07u;  // the 0x41 entry's kind word, now unnamed
+        refuse(bad_kind, "unknown kind");
+        std::vector<uint8_t> orphan_kind = block;
+        orphan_kind[60] = 9u;  // the kind row's register, now naming nothing
+        refuse(orphan_kind, "orphan kind row");
+        refuse(std::vector<uint8_t>(block.begin(), block.end() - 8), "truncated");
+        std::vector<uint8_t> no_digest(block.begin(), block.end() - 32);
+        refuse(no_digest, "no digest");
+        std::vector<uint8_t> tail_bytes = block;
+        tail_bytes.push_back(1u);
+        refuse(tail_bytes, "bytes after the digest");
+
+        // A lift against the decoded metadata runs and validates: the same
+        // bare compute program lifted with the tables attached names the
+        // metadata's bindings, and dxil.dll takes the module.
+        auto validate = [](const std::vector<uint8_t>& dxbc, const char* what) {
+            blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(dxbc);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[FAIL] metadata lift " << what << " DXIL validation error: "
+                              << vr.error << "\n";
+                }
+                SX_CHECK(vr.passed);
+            }
+        };
+        blackwall::rdna2::NativeProgram bare{};
+        bare.stage = blackwall::rdna2::HwStage::Cs;
+        bare.threads = {64u, 1u, 1u};
+        bare.wave64 = false;
+        bare.vgprs = 16;
+        bare.sgprs = 16;
+        push_u32(bare.code, (0x17Fu << 23) | (1u << 16));  // s_endpgm
+        std::vector<uint8_t> plain_dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(bare, plain_dxbc).ok());
+        bare.layout = meta.layout;
+        bare.used = meta.used;
+        bare.layout_declared = true;
+        std::vector<uint8_t> meta_dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(bare, meta_dxbc).ok());
+        validate(meta_dxbc, "metadata-declared bare program");
+        blackwall::rdna2::ResourceBindings meta_plan;
+        SX_CHECK(blackwall::rdna2::LiftResourceBindings(bare, meta_plan).ok());
+        SX_CHECK(meta_plan.metadata_driven);
+        SX_CHECK(meta_plan.bindings.size() == 1u);
+        SX_CHECK(meta_plan.bindings[0].root_slot == 0);
+
+        // The input-signature blob a record's second block carries: a header
+        // whose list offset and element count point at the element list, and
+        // one element per vertex attribute - a length-prefixed name and a
+        // tail whose format word and byte offset state what the element is
+        // and where it starts.  The decode reads the names, formats and
+        // offsets; a blob that does not hold its own list is refused whole.
+        std::vector<uint8_t> signature;
+        signature.resize(80u, 0u);
+        const auto put_word = [&signature](size_t at, uint32_t v) {
+            for (int i = 0; i < 4; ++i) {
+                signature[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+            }
+        };
+        put_word(0x4Cu, 2u);   // two elements
+        for (int i = 0; i < 4; ++i) {
+            signature.push_back(static_cast<uint8_t>((9u >> (i * 8)) & 0xFFu));  // "POSITION\0"
+        }
+        for (const char* p = "POSITION"; *p != '\0'; ++p) {
+            signature.push_back(static_cast<uint8_t>(*p));
+        }
+        signature.push_back(0u);
+        for (int i = 0; i < 24; ++i) signature.push_back(0u);
+        put_word(97u, 6u);  // the first element's tail format word, R32G32B32 float
+        const size_t color_len = signature.size();
+        for (int i = 0; i < 4; ++i) {
+            signature.push_back(static_cast<uint8_t>((6u >> (i * 8)) & 0xFFu));  // "COLOR\0"
+        }
+        for (const char* p = "COLOR"; *p != '\0'; ++p) {
+            signature.push_back(static_cast<uint8_t>(*p));
+        }
+        signature.push_back(0u);
+        for (int i = 0; i < 24; ++i) signature.push_back(0u);
+        put_word(color_len + 14u, 28u);  // the tail's format word, R8G8B8A8 unorm
+        put_word(color_len + 20u, 12u);  // the tail's byte offset
+        put_word(0x38u, static_cast<uint32_t>(signature.size()) - 76u);  // the size word
+        std::vector<blackwall::rdna2::CacheInputElement> elements;
+        SX_CHECK(blackwall::DecodePipelineCacheInputSignature(signature.data(), signature.size(),
+                                                              elements).ok());
+        SX_CHECK(elements.size() == 2u);
+        SX_CHECK(elements[0].name == "POSITION");
+        SX_CHECK(elements[0].format == 6u);
+        SX_CHECK(elements[0].offset == 0u);
+        SX_CHECK(elements[1].name == "COLOR");
+        SX_CHECK(elements[1].format == 28u);
+        SX_CHECK(elements[1].offset == 12u);
+        auto refuse_signature = [](std::vector<uint8_t> bad, const char* what) {
+            std::vector<blackwall::rdna2::CacheInputElement> refused;
+            const blackwall::Status st =
+                blackwall::DecodePipelineCacheInputSignature(bad.data(), bad.size(), refused);
+            if (st.ok()) {
+                std::printf("[test_shader_pipeline] signature refusal not raised: %s\n", what);
+            }
+            SX_CHECK(!st.ok());
+            SX_CHECK(refused.empty());
+        };
+        refuse_signature({}, "empty blob");
+        const auto patch = [](std::vector<uint8_t>& blob, size_t at, uint32_t v) {
+            for (int i = 0; i < 4; ++i) {
+                blob[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+            }
+        };
+        std::vector<uint8_t> bad_size = signature;
+        patch(bad_size, 0x38u, 0u);  // the size word no longer matches the blob
+        refuse_signature(bad_size, "size word does not match");
+        std::vector<uint8_t> bad_count = signature;
+        patch(bad_count, 0x4Cu, 40u);  // a count the blob cannot hold
+        refuse_signature(bad_count, "element count past the blob");
+        std::vector<uint8_t> bad_name = signature;
+        patch(bad_name, 80u, 200u);  // a name that runs past the blob
+        refuse_signature(bad_name, "name past the blob");
+    }
+
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;
 }

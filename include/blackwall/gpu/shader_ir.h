@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/rdna2_native.h"
 
 namespace blackwall {
 
@@ -115,7 +116,48 @@ Status TranslateXboxShaderToPc(
     ShaderTranslationResult& out_result,
     rdna2::LiftCache* lift_cache = nullptr,
     uint64_t contract_digest = 0,
-    const gpu::LearnedShaderFallback* learned_fallback = nullptr);
+    const gpu::LearnedShaderFallback* learned_fallback = nullptr,
+    const struct ShaderStageMetadata* stage_metadata = nullptr);
+
+// The root-layout metadata a pipeline-cache record's stage slot carries
+// (issue #301).  The slot's metadata rows state, in the console's own form,
+// which root parameters the stage's user data holds and which resources the
+// stage declares; decoded, they are the `RootLayoutEntry` and
+// `UsedResourceEntry` tables the RDNA2 lifter's binding resolution reads, so
+// the lifted module names the bindings the record's root signature actually
+// covers instead of the fallback guesses.
+struct ShaderStageMetadata {
+    std::vector<rdna2::RootLayoutEntry> layout;
+    std::vector<rdna2::UsedResourceEntry> used;
+    // The input-signature blob's elements, when the caller decoded one for
+    // this stage.  Empty means the blob was absent or refused.
+    std::vector<rdna2::CacheInputElement> inputs;
+    // The stage's own root signature, the DXBC container the console compiled
+    // the program against, which the metadata rows carry after their digest.
+    // Empty when the block states none.
+    std::vector<uint8_t> signature;
+};
+
+// Decodes a pipeline-cache record's input-signature blob into `out`.  The blob
+// opens with a fixed eighty-byte header whose last word is the element count
+// and whose size word states how far the count field sits from the blob's end;
+// each element is a length-prefixed name followed by a fixed tail that states
+// the blob's format word and the byte offset the element starts at.  Refuses
+// a truncated header, a size word that does not match the blob, an element
+// list that runs past the blob, a name that runs past the blob, an empty name
+// or a tail that runs past the blob.
+Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
+                                         std::vector<rdna2::CacheInputElement>& out);
+
+// Decodes a stage slot's metadata rows into `out`.  The rows are 16-byte
+// records `{tag, w1, w2, w3}` opening with the tag-2 header row and carrying
+// 32-byte binding entries (tag 0x41 paired with tag 0x42 kind rows) and a
+// trailing tag-0x43 code digest.  A block that does not match this grammar
+// returns the argument error and leaves `out` empty: the caller keeps the
+// fallback it had rather than lifting against half of a layout it cannot
+// read.
+Status DecodePipelineCacheStageMetadata(const uint8_t* rows, size_t bytes,
+                                        ShaderStageMetadata& out);
 
 // F46, issue #176: the opt-in per-hash shader override loader.
 //

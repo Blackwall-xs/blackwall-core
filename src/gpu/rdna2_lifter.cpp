@@ -351,7 +351,8 @@ public:
 
     ResourceBindings Run() {
         ResourceBindings out;
-        out.metadata_driven = !program_.layout.empty() || !program_.used.empty();
+        out.metadata_driven =
+            program_.layout_declared || !program_.layout.empty() || !program_.used.empty();
         IndexValues();
         CollectBindings(out);
         FollowProgram(out);
@@ -623,6 +624,18 @@ private:
         DescriptorFetch fetch_info{};
         fetch_info.descriptor_register = descriptor_register;
         fetch_info.root_slot = root->root_slot;
+        // The class the fetched descriptor belongs to, which is what a load
+        // through the fetched descriptor resolves against.  The entry the
+        // fetch's table offset matched states it; a table with no entry for
+        // the offset keeps the SRV default.
+        fetch_info.cls = matched != nullptr ? ClassOfUsedEntry(*matched) : ResourceClass::kSrv;
+        // A vertex program whose layout the record's metadata states and whose
+        // used table names no entry for this fetch's offset reads a vertex
+        // stream: the console hands those to the program outside the root
+        // signature, so the loads through it are the program's vertex inputs
+        // and no binding can describe them.
+        fetch_info.vertex_stream = program_.layout_declared && matched == nullptr &&
+                                   program_.stage == HwStage::Vs;
         fetch_info.descriptor_dwords = descriptor_dwords;
         fetch_info.index_scale_bytes = descriptor_dwords * 4u;
         fetch_info.dynamic_index = dynamic_index;
@@ -725,6 +738,24 @@ private:
                     const std::optional<Value> base_value = ReadOf(inst, smem->base.code);
                     if (!base_value.has_value()) continue;
                     const TracedSource base = Trace(*base_value);
+                    if (base.kind == TracedSource::Kind::kFetch) {
+                        // A load through a descriptor a table fetch produced:
+                        // the read belongs to the range the fetched descriptor
+                        // came from, in the class the fetch's own entry
+                        // states, so the lowering names that range when it
+                        // lowers the load instead of guessing a register.
+                        for (const DescriptorFetch& f : out.fetches) {
+                            if (f.descriptor_register != base.fetch_register) continue;
+                            const std::optional<uint32_t> index =
+                                RootRangeIndex(out, f.root_slot, f.cls);
+                            if (index.has_value()) {
+                                PushUse(out, f.cls, smem->base.code, *index, f.constant_index,
+                                        f.dynamic_index, false);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
                     if (base.kind != TracedSource::Kind::kUserData) continue;
                     const RootLayoutEntry* root = RootCovering(base.dword);
                     if (root == nullptr) continue;
@@ -817,6 +848,89 @@ Status LiftResourceBindings(const NativeProgram& program, ResourceBindings& out)
         return st;
     }
     return LiftResourceBindings(program, ir, out);
+}
+
+Status ModuleInputElements(const std::vector<uint8_t>& dxbc,
+                           std::vector<ModuleInputElement>& out) {
+    out.clear();
+    if (dxbc.size() < 32u || std::memcmp(dxbc.data(), "DXBC", 4) != 0) {
+        return Status::Error(StatusCode::ShaderError, "a module that is not a DXBC container");
+    }
+    const auto read_u32 = [&dxbc](size_t at) -> uint32_t {
+        uint32_t v = 0;
+        if (at + 4u > dxbc.size()) return 0;
+        std::memcpy(&v, dxbc.data() + at, sizeof(v));
+        return v;
+    };
+    const uint32_t chunk_count = read_u32(28);
+    for (uint32_t i = 0; i != chunk_count; ++i) {
+        const size_t chunk_off = read_u32(32u + static_cast<size_t>(i) * 4u);
+        if (chunk_off + 8u > dxbc.size() ||
+            std::memcmp(dxbc.data() + chunk_off, "PSV0", 4) != 0) {
+            continue;
+        }
+        const uint32_t chunk_size = read_u32(chunk_off + 4);
+        if (chunk_off + 8u + chunk_size > dxbc.size() || chunk_size < 4u) {
+            return Status::Error(StatusCode::ShaderError, "a runtime info part that does not fit");
+        }
+        const uint8_t* psv = dxbc.data() + chunk_off + 8u;
+        const auto psv_u32 = [&](size_t at) -> uint32_t {
+            uint32_t v = 0;
+            if (4u + at + 4u > chunk_size) return 0;
+            std::memcpy(&v, psv + at, sizeof(v));
+            return v;
+        };
+        const uint32_t info_size = psv_u32(0);
+        if (info_size < 32u || 4u + info_size > chunk_size) {
+            return Status::Error(StatusCode::ShaderError, "a runtime info header that does not fit");
+        }
+        const uint32_t input_count = psv[4u + 28u];
+        if (input_count == 0u) return Status::Ok();
+        // After the runtime info: the binding table, then the string table, the
+        // semantic-index table and the element records, which the part writes
+        // in that order.  The first element records are the inputs.
+        size_t at = 4u + static_cast<size_t>(info_size);
+        const uint32_t binding_count = psv_u32(at);
+        at += 4u;
+        if (binding_count > 0u) {
+            const uint32_t binding_stride = psv_u32(at);
+            at += 4u + static_cast<size_t>(binding_count) * binding_stride;
+        }
+        const uint32_t strings_size = psv_u32(at);
+        const size_t strings = at + 4u;
+        at += 4u + strings_size;
+        const uint32_t index_count = psv_u32(at);
+        const size_t indices = at + 4u;
+        at += 4u + 4u * static_cast<size_t>(index_count);
+        const uint32_t elem_stride = psv_u32(at);
+        at += 4u;
+        if (elem_stride < 16u || at + static_cast<size_t>(input_count) * elem_stride > chunk_size) {
+            return Status::Error(StatusCode::ShaderError,
+                                 "a runtime info element table that does not fit");
+        }
+        out.reserve(input_count);
+        for (uint32_t e = 0; e < input_count; ++e) {
+            const size_t rec = at + static_cast<size_t>(e) * elem_stride;
+            const uint32_t name_off = psv_u32(rec);
+            const uint32_t index_idx = psv_u32(rec + 4u);
+            const uint8_t kind = psv[rec + 11u];
+            if (kind != 0u) continue;  // a system value is not an input layout entry
+            ModuleInputElement element;
+            element.index = index_idx < index_count ? psv_u32(indices + 4u * static_cast<size_t>(index_idx)) : 0u;
+            if (name_off < strings_size) {
+                const char* name = reinterpret_cast<const char*>(psv + strings + name_off);
+                const size_t room = strings_size - name_off;
+                element.name.assign(name, strnlen(name, room));
+            }
+            if (element.name.empty()) {
+                return Status::Error(StatusCode::ShaderError,
+                                     "a runtime info input element without a name");
+            }
+            out.push_back(std::move(element));
+        }
+        return Status::Ok();
+    }
+    return Status::Error(StatusCode::ShaderError, "a module without a runtime info part");
 }
 
 uint8_t AbsDiffI32Predicate() {
@@ -1028,7 +1142,7 @@ Status LiftRdna2ToDxil(
     // module makes carry the console's register space, range, kind and shape
     // instead of the register-quadratic guess of the stages before this one.
     ResourceBindings resource_plan;
-    if (!program.layout.empty() || !program.used.empty()) {
+    if (!program.layout.empty() || !program.used.empty() || program.layout_declared) {
         st = LiftResourceBindings(program, ir, resource_plan);
         if (!st.ok()) return st;
     }
@@ -1463,6 +1577,7 @@ Status LiftRdna2ToDxil(
         }
         return load_input_fn;
     };
+
     auto ensure_create_handle = [&]() -> dxil::V {
         if (!use_create_handle) {
             use_create_handle = true;
@@ -2923,6 +3038,30 @@ Status LiftRdna2ToDxil(
                 store_raw_narrow(cur, h, off, val, *store_mask_bytes(mask), align);
             }
         }
+    };
+
+    // The input signature element a vertex input reads, added on first use.
+    // The record's input-signature blob names one element per stream offset,
+    // and the element's place in the list is what `dx.op.loadInput`'s id
+    // names.  A vertex program's inputs take one row each.
+    auto vertex_input_element = [&](const rdna2::CacheInputElement& element) -> uint32_t {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            if (inputs[i].name == element.name && inputs[i].index == element.index) {
+                return static_cast<uint32_t>(i);
+            }
+        }
+        dxil::SigElement se{};
+        se.name = element.name;
+        se.index = element.index;
+        se.kind = 0u;  // arbitrary
+        se.comp = 9u;  // f32
+        se.interp = 0u;
+        se.row = static_cast<uint32_t>(inputs.size());
+        se.col = 0u;
+        se.cols = 4u;
+        se.usage = 0xFu;
+        inputs.push_back(std::move(se));
+        return static_cast<uint32_t>(inputs.size() - 1u);
     };
 
     // The input signature element of attribute `attr`, added on first use.
@@ -6883,6 +7022,19 @@ Status LiftRdna2ToDxil(
                     }
                     return at;
                 };
+                // A vertex program's load through a descriptor the record's
+                // own layout does not account for is its vertex fetch: the
+                // console hands the streams to the program outside the root
+                // signature, so the load reads an input the host input
+                // layout names instead of a binding any signature holds.
+                const bool vertex_input = [&]() -> bool {
+                    if (program.stage != HwStage::Vs || !buf->idxen ||
+                        !buf->data.has_value() || !metadata_driven) {
+                        return false;
+                    }
+                    const DescriptorFetch* f = resource_plan.FindFetch(buf->rsrc.code);
+                    return f != nullptr && f->vertex_stream;
+                }();
                 const bool is_atomic = name.starts_with("buffer_atomic_");
                 const bool is_store = name.find("_store_") != std::string_view::npos;
                 if ((is_atomic || is_store) && !buf->data.has_value()) {
@@ -7016,6 +7168,51 @@ Status LiftRdna2ToDxil(
                                              *store_mask_bytes(mask), align, stride);
                         }
                     }
+                } else if (vertex_input) {
+                    if (buf->soffset.kind == Operand::Kind::Scalar &&
+                        buf->soffset.code != kOperandNull) {
+                        return Status::Error(
+                            StatusCode::ShaderError,
+                            "a vertex input at a run-time byte offset names no element "
+                            "the record's input signature states");
+                    }
+                    const rdna2::CacheInputElement* element = nullptr;
+                    for (const rdna2::CacheInputElement& in : program.inputs) {
+                        if (in.offset == buf->offset) {
+                            element = &in;
+                            break;
+                        }
+                    }
+                    if (element == nullptr) {
+                        return Status::Error(
+                            StatusCode::ShaderError,
+                            "a vertex input reads a byte offset the record's input "
+                            "signature does not name");
+                    }
+                    const uint32_t id = vertex_input_element(*element);
+                    uint32_t count = 1;
+                    if (name.find("dwordx2") != std::string_view::npos) count = 2;
+                    else if (name.find("dwordx3") != std::string_view::npos) count = 3;
+                    else if (name.find("dwordx4") != std::string_view::npos) count = 4;
+                    else if (name.find("_format_") != std::string_view::npos) {
+                        if (name.ends_with("_xy")) count = 2;
+                        else if (name.ends_with("_xyz")) count = 3;
+                        else if (name.ends_with("_xyzw")) count = 4;
+                    }
+                    // The vertex index the read names is left undefined, the
+                    // way a pixel program's interpolated reads are: the module
+                    // names the element and the component, and the vertex the
+                    // stream serves is the draw's own business (issue #274).
+                    const dxil::V vid = mod.Undef(i32_t);
+                    std::vector<dxil::V> vals;
+                    vals.reserve(count);
+                    for (uint32_t k = 0; k < count; ++k) {
+                        vals.push_back(mod.EmitCall(
+                            cur, ensure_load_input(),
+                            {mod.I32(4), mod.I32(id), mod.I32(0), mod.I8(static_cast<uint8_t>(k)),
+                             vid}));
+                    }
+                    write_results(inst, vals);
                 } else if (buf->data.has_value()) {
                     const ResourceBinding* meta =
                         record_descriptor_binding(4u, 11u, 0u, buf->rsrc.code);  // SRV
@@ -9328,8 +9525,17 @@ Status LiftRdna2ToDxil(
                 // bit is zero are the ones DXIL's `dx.op.discard` ends.  An
                 // export that is also `done` finishes the shader there: the
                 // rest of the block is not reachable for any lane.
-                if (program.stage == HwStage::Ps && exp->target == kExpNullTarget) {
-                    if (exp->vm && exp->src[3].has_value()) {
+                // The console's null exports: the pixel stage's discard target
+                // (9) and, on the non-mesh stages, the dummy targets the GFX10
+                // ISA names past the param range (32 and up), whose lanes the
+                // hardware discards.  A module that named them an element of a
+                // vertex signature would run past the registers the stage has.
+                // A mesh stage's own export region starts at 32, so its targets
+                // past there are real outputs and are not skipped.
+                if (exp->target == kExpNullTarget ||
+                    (program.stage != HwStage::Ps && program.stage != HwStage::Ms &&
+                     exp->target >= 32u)) {
+                    if (program.stage == HwStage::Ps && exp->vm && exp->src[3].has_value()) {
                         const dxil::V keep_mask = read_op(cur, inst, *exp->src[3]);
                         const dxil::V keep = mod.EmitCmp(
                             cur, dxil::pred::kNe,

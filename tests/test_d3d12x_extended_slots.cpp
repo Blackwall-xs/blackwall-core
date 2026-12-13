@@ -1500,6 +1500,300 @@ void TestPipelineStateCacheRecordLifts(Renderer& r) {
     NoDebugMessages(r.live.device, "pipeline cache record lift");
 }
 
+// The pipeline-cache record's stage metadata (issue #301 phase 2). A record
+// whose vertex slot carries the root-layout rows the boot's records carry -
+// one CBV binding at b27 space 1 with its descriptor at table dword 8 - and
+// whose vertex program fetches that descriptor and reads through it lifts
+// into a module that names exactly that binding, so the host builds the state
+// the record's signature covers: the argument comes back zero, the debug
+// layer stays quiet and the device stays alive. The same record with the
+// metadata rows corrupted lifts through the fallback guesses instead, and the
+// host refuses it - the argument error the refusals have always been.
+void TestPipelineStateCacheMetadataLifts(Renderer& r) {
+    ClearDebugMessages(r.live.device);
+
+    const auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    };
+    const auto push_entry = [&](std::vector<uint8_t>& b, std::initializer_list<uint32_t> words) {
+        for (uint32_t w : words) push_u32(b, w);
+    };
+    // SMEM words, in the encoding the repo's own decoder reads: the load's
+    // destination, the base pair and the byte offset, with no scalar offset.
+    const auto smem_low = [](uint32_t op, uint32_t dst, uint32_t base) {
+        return (0x3Du << 26) | (op << 18) | (dst << 6) | (base >> 1);
+    };
+    constexpr uint32_t kSmemNoSoffset = 125u << 25;
+
+    // A bare vertex program: the descriptor table pointer the console puts in
+    // user data dwords 0..1 moves to s8, the CBV descriptor is fetched from
+    // table dword 8, one dword of the buffer is read through it, and the
+    // position export closes the program.
+    std::vector<uint8_t> vs_code;
+    push_u32(vs_code, (0x17Du << 23) | (8u << 16) | (4u << 8) | 0u);  // s_mov_b64 s8, s0
+    push_u32(vs_code, smem_low(0x002u, 12u, 8u));                     // s_load_dwordx4 s12, s8
+    push_u32(vs_code, 32u | kSmemNoSoffset);                          //   at byte offset 32
+    push_u32(vs_code, smem_low(0x008u, 16u, 12u));                    // s_buffer_load_dword s16, s12
+    push_u32(vs_code, kSmemNoSoffset);
+    push_u32(vs_code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);  // v0 = 1.0f
+    push_u32(vs_code, (0x3Fu << 25) | (1u << 17) | (1u << 9) | 128u);  // v1 = 0.0f
+    push_u32(vs_code, (0x3Fu << 25) | (2u << 17) | (1u << 9) | 240u);  // v2 = 0.5f
+    push_u32(vs_code, (0x3Fu << 25) | (3u << 17) | (1u << 9) | 242u);  // v3 = 1.0f
+    push_u32(vs_code, (0x3Eu << 26) | (12u << 4) | 0xFu);              // exp pos0, v0..v3
+    push_u32(vs_code, 0u | (1u << 8) | (2u << 16) | (3u << 24));
+    push_u32(vs_code, kIsaEndpgm);
+    while (vs_code.size() < 0x40u) push_u32(vs_code, kIsaNop);
+
+    const std::vector<uint8_t> ps_code = MakeBarePixelProgram();
+
+    // The stage metadata: the CBV binding at b27 space 1, its descriptor at
+    // table dword 8, its kind row, and the digest, in the shape the boot's
+    // records carry.
+    std::vector<uint8_t> meta;
+    push_entry(meta, {2u, 0u, 0u, 0x00030440u});  // header, w1 fixed up below
+    push_entry(meta, {0x41u, 0x0302u, 8u, 27u, 0u, 0x00000804u, 0xFFFFFFFFu, 0u});
+    push_entry(meta, {0x42u, 0u, 0x000d0201u, 27u, 1u, 0u, 0xFFFFFFFFu, 0u});
+    push_entry(meta, {0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+    const uint32_t declared = static_cast<uint32_t>(meta.size()) - 12u;
+    for (int i = 0; i < 4; ++i) meta[4 + i] = static_cast<uint8_t>((declared >> (i * 8)) & 0xFFu);
+
+    // A corrupted copy: the header no longer matches its own size, so the
+    // decode refuses whole and the lift falls back to the guesses.
+    std::vector<uint8_t> corrupt_meta = meta;
+    corrupt_meta[4] = 0x55u;
+
+    // The signature: one descriptor table with one CBV range at b27 space 1,
+    // serialized in the host's own form, which is what the console's signature
+    // objects are made from.
+    D3D12_DESCRIPTOR_RANGE range{};
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+    range.BaseShaderRegister = 27;
+    range.NumDescriptors = 1;
+    range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+    range.RegisterSpace = 1;
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameter.DescriptorTable.NumDescriptorRanges = 1;
+    parameter.DescriptorTable.pDescriptorRanges = &range;
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.NumParameters = 1;
+    rs_desc.pParameters = &parameter;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ID3DBlob* rs_blob = nullptr;
+    ID3DBlob* rs_errors = nullptr;
+    SX_REQUIRE(SUCCEEDED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                                     &rs_blob, &rs_errors)) &&
+               rs_blob != nullptr);
+    void* signature = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateRootSignature, uintptr_t{0},
+                    rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                    static_cast<void*>(nullptr), &signature) == 0 &&
+               signature != nullptr);
+    rs_blob->Release();
+    if (rs_errors) rs_errors->Release();
+
+    const auto build_record = [&](const std::vector<uint8_t>& vertex_meta) {
+        alignas(8) static uint8_t record[0x120];
+        std::memset(record, 0, sizeof(record));
+        const auto put_q = [&](size_t off, uint64_t v) { std::memcpy(record + off, &v, sizeof(v)); };
+        put_q(0x00, reinterpret_cast<uintptr_t>(signature));
+        put_q(0x28, reinterpret_cast<uintptr_t>(ps_code.data()));
+        put_q(0x30, ps_code.size());
+        put_q(0x48, reinterpret_cast<uintptr_t>(vs_code.data()));
+        put_q(0x50, vs_code.size());
+        put_q(0x58, reinterpret_cast<uintptr_t>(vertex_meta.data()));
+        put_q(0x60, vertex_meta.size());
+        put_q(0x118, 0x160);
+        return record;
+    };
+
+    void* pso = nullptr;
+    const IID pso_iid = __uuidof(ID3D12PipelineState);
+    const intptr_t hr = Call(r.live.device, kDevCreatePipelineStateCache,
+                             reinterpret_cast<uintptr_t>(build_record(meta)),
+                             reinterpret_cast<uintptr_t>(&pso_iid),
+                             reinterpret_cast<uintptr_t>(&pso));
+    if (hr != 0) {
+        std::printf("[test_d3d12x_extended_slots] metadata record lift answered 0x%08x\n",
+                    static_cast<uint32_t>(hr));
+    }
+    SX_REQUIRE(hr == 0);
+    SX_REQUIRE(pso != nullptr);
+    if (pso != nullptr) ReleaseGuest(pso);
+
+    // The same record with the metadata rows corrupted: the decode refuses
+    // whole, the lift falls back to the register guesses, and the host refuses
+    // the state - the argument error, and nothing handed back.
+    void* refused_pso = nullptr;
+    const intptr_t refused = Call(r.live.device, kDevCreatePipelineStateCache,
+                                  reinterpret_cast<uintptr_t>(build_record(corrupt_meta)),
+                                  reinterpret_cast<uintptr_t>(&pso_iid),
+                                  reinterpret_cast<uintptr_t>(&refused_pso));
+    SX_REQUIRE(refused == static_cast<intptr_t>(E_INVALIDARG));
+    SX_REQUIRE(refused_pso == nullptr);
+
+    ReleaseGuest(signature);
+    SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);
+    NoDebugMessages(r.live.device, "pipeline cache metadata lift");
+}
+
+// The pipeline-cache record's vertex inputs (issue #301 phase 2). A record
+// whose vertex stage reads its vertex data through a descriptor the record's
+// own layout does not account for is the console's vertex fetch: the console
+// hands the streams to the program outside the root signature, so the lift
+// turns the loads into the program's vertex inputs and the host description
+// states the record's input-signature blob as its input layout. The state
+// then builds under a signature that holds no binding for the streams - the
+// argument comes back zero, the debug layer stays quiet and the device stays
+// alive. A blob whose element names a byte offset the program never reads
+// leaves the loads unresolvable, and the host refuses the state.
+void TestPipelineStateCacheVertexInputLifts(Renderer& r) {
+    ClearDebugMessages(r.live.device);
+
+    const auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    };
+    const auto push_entry = [&](std::vector<uint8_t>& b, std::initializer_list<uint32_t> words) {
+        for (uint32_t w : words) push_u32(b, w);
+    };
+    const auto smem_low = [](uint32_t op, uint32_t dst, uint32_t base) {
+        return (0x3Du << 26) | (op << 18) | (dst << 6) | (base >> 1);
+    };
+    constexpr uint32_t kSmemNoSoffset = 125u << 25;
+
+    // A bare vertex program: the vertex-stream descriptor the console puts in
+    // user data dwords 0..1 is fetched, and the position export is read out of
+    // the stream the fetch names, indexed by the vertex the lane is.
+    std::vector<uint8_t> vs_code;
+    push_u32(vs_code, (0x17Du << 23) | (8u << 16) | (4u << 8) | 0u);  // s_mov_b64 s8, s0
+    push_u32(vs_code, smem_low(0x002u, 8u, 8u));                      // s_load_dwordx4 s8, s8
+    push_u32(vs_code, kSmemNoSoffset);                                //   at byte offset 0
+    // buffer_load_dwordx3 v[1:3], v0, s12, off=0, idxen: the vertex data at
+    // byte 0 of the stream, one float triple per vertex.
+    push_u32(vs_code, 0xe03c2000u);
+    push_u32(vs_code, 0x80020100u);
+    push_u32(vs_code, (0x3Eu << 26) | (12u << 4) | 0xFu);  // exp pos0, v1..v3, v0
+    push_u32(vs_code, 0u | (1u << 8) | (2u << 16) | (3u << 24));
+    push_u32(vs_code, kIsaEndpgm);
+    while (vs_code.size() < 0x40u) push_u32(vs_code, kIsaNop);
+
+    const std::vector<uint8_t> ps_code = MakeBarePixelProgram();
+
+    // The vertex slot's metadata, in the shape the boot's vertex-stream
+    // records carry: the header row names the descriptor table the program's
+    // user data holds, and the digest closes it - no binding entry, because
+    // the stream the program reads is one the record's layout holds none for.
+    std::vector<uint8_t> meta;
+    push_entry(meta, {2u, 0u, 0x46u, 0x00008440u});
+    push_entry(meta, {0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+    const uint32_t declared = static_cast<uint32_t>(meta.size()) - 12u;
+    for (int i = 0; i < 4; ++i) meta[4 + i] = static_cast<uint8_t>((declared >> (i * 8)) & 0xFFu);
+
+    // The input-signature blob: one element named POSITION, its format word
+    // naming the three-float form, starting at byte 0 of the stream.
+    const auto build_blob = [](uint32_t offset) {
+        std::vector<uint8_t> blob;
+        blob.resize(80u, 0u);
+        const auto put_word = [&blob](size_t at, uint32_t v) {
+            for (int i = 0; i < 4; ++i) {
+                blob[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+            }
+        };
+        put_word(0x4Cu, 1u);
+        for (int i = 0; i < 4; ++i) {
+            blob.push_back(static_cast<uint8_t>((9u >> (i * 8)) & 0xFFu));
+        }
+        for (const char* p = "POSITION"; *p != '\0'; ++p) blob.push_back(static_cast<uint8_t>(*p));
+        blob.push_back(0u);
+        for (int i = 0; i < 24; ++i) blob.push_back(0u);
+        put_word(97u, 6u);      // the tail's format word
+        put_word(103u, offset);  // the tail's byte offset
+        put_word(0x38u, static_cast<uint32_t>(blob.size()) - 76u);  // the size word
+        return blob;
+    };
+    const std::vector<uint8_t> blob = build_blob(0u);
+    const std::vector<uint8_t> misplaced_blob = build_blob(16u);
+
+    // The same signature the metadata test uses: one descriptor table with
+    // one CBV range at b27 space 1, and no binding for the streams.
+    D3D12_DESCRIPTOR_RANGE range{};
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+    range.BaseShaderRegister = 27;
+    range.NumDescriptors = 1;
+    range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+    range.RegisterSpace = 1;
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameter.DescriptorTable.NumDescriptorRanges = 1;
+    parameter.DescriptorTable.pDescriptorRanges = &range;
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.NumParameters = 1;
+    rs_desc.pParameters = &parameter;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ID3DBlob* rs_blob = nullptr;
+    ID3DBlob* rs_errors = nullptr;
+    SX_REQUIRE(SUCCEEDED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                                     &rs_blob, &rs_errors)) &&
+               rs_blob != nullptr);
+    void* signature = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateRootSignature, uintptr_t{0},
+                    rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                    static_cast<void*>(nullptr), &signature) == 0 &&
+               signature != nullptr);
+    rs_blob->Release();
+    if (rs_errors) rs_errors->Release();
+
+    const auto build_record = [&](const std::vector<uint8_t>& input_blob) {
+        alignas(8) static uint8_t record[0x120];
+        std::memset(record, 0, sizeof(record));
+        const auto put_q = [&](size_t off, uint64_t v) { std::memcpy(record + off, &v, sizeof(v)); };
+        put_q(0x00, reinterpret_cast<uintptr_t>(signature));
+        put_q(0x18, reinterpret_cast<uintptr_t>(input_blob.data()));
+        put_q(0x20, input_blob.size());
+        put_q(0x28, reinterpret_cast<uintptr_t>(ps_code.data()));
+        put_q(0x30, ps_code.size());
+        put_q(0x48, reinterpret_cast<uintptr_t>(vs_code.data()));
+        put_q(0x50, vs_code.size());
+        put_q(0x58, reinterpret_cast<uintptr_t>(meta.data()));
+        put_q(0x60, meta.size());
+        put_q(0x118, 0x160);
+        return record;
+    };
+
+    const IID pso_iid = __uuidof(ID3D12PipelineState);
+    void* pso = nullptr;
+    const intptr_t hr = Call(r.live.device, kDevCreatePipelineStateCache,
+                             reinterpret_cast<uintptr_t>(build_record(blob)),
+                             reinterpret_cast<uintptr_t>(&pso_iid),
+                             reinterpret_cast<uintptr_t>(&pso));
+    if (hr != 0) {
+        std::printf("[test_d3d12x_extended_slots] vertex-input record lift answered 0x%08x\n",
+                    static_cast<uint32_t>(hr));
+    }
+    SX_REQUIRE(hr == 0);
+    SX_REQUIRE(pso != nullptr);
+    if (pso != nullptr) ReleaseGuest(pso);
+
+    void* refused_pso = nullptr;
+    const intptr_t refused = Call(r.live.device, kDevCreatePipelineStateCache,
+                                  reinterpret_cast<uintptr_t>(build_record(misplaced_blob)),
+                                  reinterpret_cast<uintptr_t>(&pso_iid),
+                                  reinterpret_cast<uintptr_t>(&refused_pso));
+    SX_REQUIRE(refused == static_cast<intptr_t>(E_INVALIDARG));
+    SX_REQUIRE(refused_pso == nullptr);
+
+    ReleaseGuest(signature);
+    SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);
+    NoDebugMessages(r.live.device, "pipeline cache vertex input lift");
+}
+
+// The desktop stream creation. A stream whose root-signature subobject
 // The desktop stream creation. A stream whose root-signature subobject
 // carries the shim's proxy object is not something the host can read: the
 // state is built only when the slot rewrites that subobject to the host
@@ -1578,6 +1872,7 @@ void TestStreamRootSignatureUnwrap(Renderer& r) {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     // The extended slots are a class B change: off unless the run asks for them,
     // and this test is the run that asks. The console's own COM proxies are what
     // a title calls, and the shim only hands those out to a real title, so this
@@ -1603,10 +1898,13 @@ int main() {
     TestNullViewDescriptors(renderer);
     TestPipelineStateCacheSlot(renderer);
     TestPipelineStateCacheRecordLifts(renderer);
+    TestPipelineStateCacheMetadataLifts(renderer);
+    TestPipelineStateCacheVertexInputLifts(renderer);
     TestStreamRootSignatureUnwrap(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");
     DestroyRenderer(renderer);
 
     std::printf("test_d3d12x_extended_slots: all checks passed\n");
+
     return 0;
 }
