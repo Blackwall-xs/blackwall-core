@@ -1737,6 +1737,16 @@ XGameResult XMemGetAllocationHooks(
     return XGR_S_OK;
 }
 
+// Slices above this size are tracked without a host section. The title's GPU
+// pool is one such pool: it is mapped into a plain reservation, so the section
+// identity is never used, while a SEC_COMMIT section of that size charges every
+// byte a second time and the host refuses the call with ERROR_NO_SYSTEM_RESOURCES.
+// Pages tracked this way are materialized as plain zero pages when they are
+// mapped. The same limit keeps XMemVirtualAlloc from taking the placeholder
+// shape for a reservation that large: no section view will ever be mapped
+// into it, so a plain reservation recorded in the registry below is enough.
+constexpr uint64_t kXMemSectionBackedMaxBytes = 1ull * 1024ull * 1024ull * 1024ull;
+
 // Console placeholder-style reservations. XMemVirtualAlloc with the console's
 // 0x00040000 allocation bit reserves a region the title then splits into
 // sub-regions with VirtualFree(addr, size, MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)
@@ -1853,7 +1863,13 @@ void* XMemVirtualAlloc(
             // without VirtualAlloc2; the split registry answers for both
             // shapes (see RecordConsoleReservation), and a commit inside a
             // plain reservation lands as a plain host commit.
-            if (va2) {
+            // A reservation above kXMemSectionBackedMaxBytes never gets a
+            // host section to map a view from, so the placeholder shape buys
+            // nothing there and the host refuses a plain commit into it with
+            // ERROR_INVALID_ADDRESS. Take those straight as a plain
+            // reservation and record the range, so the later commits and the
+            // split bookkeeping agree on the same registry entry.
+            if (va2 && size64k <= kXMemSectionBackedMaxBytes) {
                 void* p = va2(GetCurrentProcess(), lpAddress, size64k,
                               MEM_RESERVE | kMemReservePlaceholder, PAGE_NOACCESS, nullptr, 0);
                 if (p) return p;
@@ -2087,13 +2103,6 @@ namespace {
 
 constexpr size_t kXMemPageSize = 64u * 1024u;        // 64 KiB physical page
 constexpr size_t kXMemFramesPerPage = kXMemPageSize / 4096u;  // 16 (4 KiB frames)
-// Slices above this size are tracked without a host section. The title's GPU
-// pool is one such pool: it is mapped into a plain
-// reservation, so the section identity is never used, while a SEC_COMMIT
-// section of that size charges every byte a second time and the host refuses
-// the call with ERROR_NO_SYSTEM_RESOURCES. Pages tracked this way are
-// materialized as plain zero pages when they are mapped.
-constexpr uint64_t kXMemSectionBackedMaxBytes = 1ull * 1024ull * 1024ull * 1024ull;
 constexpr size_t kXMem2MiB = 2u * 1024u * 1024u;
 constexpr uint64_t kXMemGpuOptimalBytes = 10ull * 1024ull * 1024ull * 1024ull;  // 10 GiB
 constexpr uint64_t kXMemStandardBytes = 3584ull * 1024ull * 1024ull;            // 3.5 GiB
@@ -2434,6 +2443,37 @@ void* XMemMapPhysicalPages(
                     const SIZE_T commit_bytes = static_cast<SIZE_T>(stop - cursor);
                     if (VirtualAlloc(reinterpret_cast<void*>(cursor), commit_bytes,
                                      MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+                        const DWORD commit_err = GetLastError();
+                        // A placeholder reservation this module never split
+                        // (the pool was reserved before the plain shape, or
+                        // the placeholder view above failed) refuses a plain
+                        // commit with ERROR_INVALID_ADDRESS. When the failing
+                        // region is exactly the run being mapped and the page
+                        // is tracked without a host section, release the
+                        // placeholder whole and retake the range as one
+                        // MEM_RESERVE|MEM_COMMIT block, so the map still lands
+                        // on real pages. Anything else falls through to the
+                        // trace, because releasing a region of unknown shape
+                        // would risk the placeholders the pool still needs.
+                        const size_t page_at =
+                            static_cast<size_t>((cursor - base) / kXMemPageSize);
+                        const bool hostless = page_at < slices.size() &&
+                                              slices[page_at].section &&
+                                              !slices[page_at].section->handle;
+                        if (commit_err == ERROR_INVALID_ADDRESS && hostless &&
+                            walk.AllocationBase == reinterpret_cast<void*>(cursor) &&
+                            walk.RegionSize == commit_bytes) {
+                            if (VirtualFree(walk.AllocationBase, 0, MEM_RELEASE) != 0) {
+                                void* replaced = VirtualAlloc(
+                                    reinterpret_cast<void*>(cursor), commit_bytes,
+                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                                if (replaced != nullptr) {
+                                    committed_plain = true;
+                                    cursor = stop;
+                                    continue;
+                                }
+                            }
+                        }
                         if (TraceEnabled()) {
                             char line[224] = {};
                             std::snprintf(line, sizeof(line),
@@ -2445,7 +2485,7 @@ void* XMemMapPhysicalPages(
                                           static_cast<size_t>(walk.State),
                                           static_cast<size_t>(walk.Type),
                                           static_cast<size_t>(walk.Protect), walk.AllocationBase,
-                                          GetLastError());
+                                          commit_err);
                             std::fputs(line, stderr);
                             std::fflush(stderr);
                         }
@@ -2468,6 +2508,12 @@ void* XMemMapPhysicalPages(
                 std::fputs(line, stderr);
                 std::fflush(stderr);
                 return nullptr;
+            }
+            // The pages just committed are new to the VEH emulator, so its
+            // cached permissions are stale: invalidate the cache like
+            // XMemVirtualAlloc does for the same reason.
+            if (committed_plain) {
+                blackwall::console_insn::InvalidatePermissionCache();
             }
             if (committed_plain && TraceEnabled()) {
                 char line[160] = {};
