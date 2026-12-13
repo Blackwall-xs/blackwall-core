@@ -8,6 +8,7 @@
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -98,8 +99,11 @@ uint8_t ReadPsv0StageByte(const std::vector<uint8_t>& container) {
 // The largest bare instruction stream the cache-record probe reads. The
 // records the boot hands the slot carry stage programs of a few hundred bytes;
 // anything larger was never one of those, and refusing to walk it keeps a
-// malformed block from paying for a full decode.
-constexpr size_t kMaxBareProgramBytes = 0x800u;
+// malformed block from paying for a full decode. i316 raised the ceiling from
+// 0x800: the shadow-filter record class' pixel stages are small, but a real
+// stage program is not bounded by that, and the probe only runs after every
+// container magic has failed, so a malformed block pays one bounded decode.
+constexpr size_t kMaxBareProgramBytes = 0x8000u;
 
 // Whether a block with no container magic is one of the pipeline cache's bare
 // GFX10 stage programs (issue #301), and which stage it runs on. The block
@@ -118,6 +122,7 @@ bool DecodeBareRdna2Stage(const uint8_t* code, size_t size, ShaderStage& out_sta
     }
     bool exports_colour = false;
     bool exports_position = false;
+    bool exports_null = false;
     for (const auto& inst : insts) {
         if (inst.encoding != rdna2::Encoding::Exp || inst.words.empty()) continue;
         const uint32_t target = (inst.words[0] >> 4) & 0x3Fu;
@@ -125,17 +130,30 @@ bool DecodeBareRdna2Stage(const uint8_t* code, size_t size, ShaderStage& out_sta
             exports_colour = true;
         } else if (target >= 12u && target <= 15u) {
             exports_position = true;
+        } else if (target == 8u) {
+            exports_null = true;
         }
     }
     // A colour export is a pixel program's alone. A position export without one
     // is a vertex program's; a domain program exports position too, and the two
     // are not told apart by their exports (a gap the issue tracks).
+    //
+    // i316: an export through target 8 (NULL) with no colour and no position
+    // is a pixel program too - the depth-only stages the boot's shadow-filter
+    // records carry interpolate their inputs (v_interp_p1/p2_f32), gather from
+    // the shadow map (image_gather4_lz) and write no colour target, so their
+    // only export goes through NULL. Measured on the refused record blocks the
+    // boot dumps; a program whose exports name nothing here stays refused.
     if (exports_colour) {
         out_stage = ShaderStage::Pixel;
         return true;
     }
     if (exports_position) {
         out_stage = ShaderStage::Vertex;
+        return true;
+    }
+    if (exports_null) {
+        out_stage = ShaderStage::Pixel;
         return true;
     }
     return false;
@@ -449,34 +467,36 @@ Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
         return w;
     };
     const uint32_t count_from_end = word_at(0x38u);
-    if (count_from_end + kInputSignatureCountFromEnd != bytes) {
-        return Status::Error(StatusCode::ShaderError,
-                             "an input-signature blob whose size word does not match it");
-    }
     const uint32_t count = word_at(kInputSignatureCountAt);
-    if (kInputSignatureEntriesAt + 8u * count > bytes) {
-        return Status::Error(StatusCode::ShaderError,
-                             "an input-signature blob whose element list runs past it");
-    }
+    // The size word names how far the element walk runs past the count field,
+    // not the blob's own size: on the record class the i316 boot carries, the
+    // walk ends one byte short of a 152-byte blob whose size word reads 75
+    // (75 + 76 = 151). The #301 class ends its walk at the blob's own end, so
+    // the old check held there and holds here; a walk that names neither its
+    // size word nor its blob is a blob this decode has not measured.
     size_t at = kInputSignatureEntriesAt;
+    const auto refuse = [&](const char* what) {
+        out.clear();
+        return Status::Error(StatusCode::ShaderError, what);
+    };
+    if (kInputSignatureEntriesAt + 8u * count > bytes) {
+        return refuse("an input-signature blob whose element list runs past it");
+    }
     out.reserve(count);
     for (uint32_t e = 0; e < count; ++e) {
         if (at + 4u > bytes) {
-            return Status::Error(StatusCode::ShaderError,
-                                 "an input-signature element past the blob");
+            return refuse("an input-signature element past the blob");
         }
         const uint32_t name_len = word_at(static_cast<uint32_t>(at));
         if (name_len == 0u || name_len > 64u ||
             at + 4u + name_len + kInputElementTailBytes > bytes) {
-            return Status::Error(StatusCode::ShaderError,
-                                 "an input-signature name that does not fit its blob");
+            return refuse("an input-signature name that does not fit its blob");
         }
         rdna2::CacheInputElement element;
         element.name.assign(reinterpret_cast<const char*>(data + at + 4u), name_len);
         while (!element.name.empty() && element.name.back() == '\0') element.name.pop_back();
         if (element.name.empty()) {
-            return Status::Error(StatusCode::ShaderError,
-                                 "an input-signature element with an empty name");
+            return refuse("an input-signature element with an empty name");
         }
         const uint8_t* tail = data + at + 4u + name_len;
         const auto tail_word = [&](uint32_t o) -> uint32_t {
@@ -498,6 +518,12 @@ Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
         element.offset = offset;
         out.push_back(std::move(element));
         at += 4u + name_len + kInputElementTailBytes;
+    }
+    if (count_from_end + kInputSignatureCountFromEnd != at) {
+        out.clear();
+        return Status::Error(
+            StatusCode::ShaderError,
+            "an input-signature blob whose size word does not match its element list");
     }
     return Status::Ok();
 }
@@ -625,19 +651,49 @@ Status DecodePipelineCacheStageMetadata(const uint8_t* rows, size_t bytes,
             // The kind row of the binding whose register it repeats: the DXIL
             // resource kind in w2's third byte, the register space in the
             // tail row's first dword.
+            //
+            // i316: the row names its binding by register AND by class - the
+            // kind word it carries says which class the register names (a
+            // cbuffer kind names the CBV binding, any other kind the buffer or
+            // texture binding). The shadow-filter class' records give a
+            // sampler and a CBV the same register number, and a kind row that
+            // means the CBV must not be read as naming the sampler just
+            // because the sampler was declared first; the first decode refused
+            // exactly those rows and took the record's stages down with it.
+            // A sampler is never what a kind row names: its kind rides the
+            // binding row's own kind word.
+            const uint8_t kind_type = static_cast<uint8_t>((w2 >> 16) & 0xFFu);
+            const bool names_cbv = kind_type == static_cast<uint8_t>(rdna2::ResourceKind::kCbuffer);
             DeclaredBinding* match = nullptr;
             for (DeclaredBinding& seen : declared) {
-                if (seen.register_base == w3) {
-                    match = &seen;
-                    break;
-                }
+                if (seen.register_base != w3 || seen.kind == kKindSampler) continue;
+                if (names_cbv != (seen.kind == kKindCbv)) continue;
+                match = &seen;
+                break;
             }
-            if (match == nullptr || match->kind == kKindSampler) {
+            if (match == nullptr) {
+                // i316: a kind row naming a sampler the block's own rows do
+                // not declare - the shadow-filter class' records state the
+                // sampler's kind in a row whose binding row sits in the
+                // record's signature, not in this block. The sampler's shape
+                // rides its binding row's kind word anyway, so the row is
+                // skipped and counted rather than taking the whole table
+                // down. Every other unmatched kind row stays a refusal.
+                if (kind_type == static_cast<uint8_t>(rdna2::ResourceKind::kSampler)) {
+                    static std::atomic<uint32_t> s_sampler_rows_skipped{0};
+                    if (s_sampler_rows_skipped.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                        std::fprintf(stderr,
+                                     "[Blackwall][shader_ir] stage metadata kind row names a "
+                                     "sampler no binding row declares; row skipped\n");
+                        std::fflush(stderr);
+                    }
+                    continue;
+                }
                 return Status::Error(StatusCode::ShaderError,
                                      "pipeline-cache stage metadata kind row names no declared binding");
             }
             match->kinded = true;
-            match->resource_type = static_cast<uint8_t>((w2 >> 16) & 0xFFu);
+            match->resource_type = kind_type;
             const uint32_t space = ReadU32(rows + at + 16);
             match->register_space = static_cast<uint8_t>(space != 0u ? space : 1u);
             continue;

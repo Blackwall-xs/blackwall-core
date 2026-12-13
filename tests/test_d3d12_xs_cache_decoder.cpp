@@ -1,0 +1,447 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Issue #316: the console pipeline-cache records whose blocks the decoders
+// refused, pinned on fixtures generated in this file - no game-derived byte
+// is anywhere in it.
+//
+// The record class the i316 boot repro dumped carries four shapes the decode
+// chain had not measured:
+//
+//   * the record's fixed-function block and its other lead structure blobs
+//     are not shader code at all; feeding them to the shader translator only
+//     produced a "Unrecognized shader container magic" line that named the
+//     wrong refusal. They are skipped and counted as record structure now;
+//   * the input-signature blob's size word names how far its element walk
+//     runs past the count field, not the blob's own byte size - a blob with
+//     one trailing pad byte was refused by the old whole-blob check;
+//   * the stage metadata's kind rows name their binding by register AND by
+//     class: this class' records give a sampler and a CBV the same register,
+//     and the kind row that means the CBV was read as naming the sampler and
+//     refused, which took the stage's whole metadata down;
+//   * the pixel stages that write no colour target - the shadow-filter
+//     stages - export through EXP target 8 (NULL), which the bare-program
+//     stage probe did not recognise, so the record lost its pixel stage.
+//
+// Part A pins the four decodes without a device. Part B is live on WARP
+// (the test device prefers it whatever the machine carries): a record built
+// from the four shapes answers with a state, and a record whose stage block
+// decodes to nothing is refused with its own answer - skipped and counted,
+// never a null state handed back as a success.
+
+#include <d3d12.h>
+#include "sx_check.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "blackwall/gpu/shader_ir.h"
+
+#define SX_CHECK(cond)                                                                \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            std::fprintf(stderr, "[test_d3d12_xs_cache_decoder] FAILED: %s at line %d\n", \
+                         #cond, __LINE__);                                            \
+            std::exit(1);                                                             \
+        }                                                                             \
+    } while (0)
+#define SX_CHECK_EQ(a, b)                                                             \
+    do {                                                                              \
+        const auto _a = (a);                                                          \
+        const auto _b = (b);                                                          \
+        if (!(_a == _b)) {                                                            \
+            std::fprintf(stderr, "[test_d3d12_xs_cache_decoder] FAILED: %s == %s at line %d\n", \
+                         #a, #b, __LINE__);                                           \
+            std::exit(1);                                                             \
+        }                                                                             \
+    } while (0)
+#define SX_REQUIRE(cond) SX_CHECK(cond)
+
+namespace {
+
+auto push_u32(std::vector<uint8_t>& buf, uint32_t w) {
+    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+}
+
+// The s_endpgm SOPP word the other tests spell.
+constexpr uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
+
+// An EXP instruction exporting `target` from four defined sources with done,
+// valid and the full component mask set - the shape a stage's own export has.
+void push_exp(std::vector<uint8_t>& buf, uint32_t target) {
+    push_u32(buf, (0x3Eu << 26) | (1u << 12) | (1u << 11) | (target << 4) | 0xFu);
+    push_u32(buf, (13u << 24) | (12u << 16) | (11u << 8) | 10u);
+}
+
+// A bare GFX10 program of exactly `words` dwords that exports one target and
+// ends. The trailing words are unreachable data, the way the console's own
+// programs carry trailing constants.
+std::vector<uint8_t> BareProgram(uint32_t export_target, size_t words = 16u) {
+    std::vector<uint8_t> code;
+    push_exp(code, export_target);
+    push_u32(code, kEndpgm);
+    while (code.size() < words * 4u) push_u32(code, 0xDEADBEEFu);
+    code.resize(words * 4u);
+    return code;
+}
+
+// The input-signature blob, built to the shape the boot's records carry: an
+// eighty-byte header whose count field sits at 0x4C, whose size word at 0x38
+// names how far the element walk runs past the count field, and one element
+// per attribute - a length-prefixed name and a twenty-four-byte tail whose
+// second word is the format and whose later words state the byte offset.
+std::vector<uint8_t> InputSignatureBlob(const std::vector<const char*>& names,
+                                        size_t trailing_pad_bytes = 0u) {
+    std::vector<uint8_t> blob;
+    blob.resize(80u, 0u);
+    const auto put_word = [&blob](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) blob[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+    };
+    put_word(0x4Cu, static_cast<uint32_t>(names.size()));
+    uint32_t format = 1u;
+    for (const char* name : names) {
+        const uint32_t name_len = static_cast<uint32_t>(std::strlen(name)) + 1u;
+        push_u32(blob, name_len);
+        for (const char* p = name; *p != '\0'; ++p) blob.push_back(static_cast<uint8_t>(*p));
+        blob.push_back(0u);
+        const size_t tail_at = blob.size();
+        for (int i = 0; i < 24; ++i) blob.push_back(0u);
+        put_word(tail_at + 4u, format);  // the tail's format word
+        if (blob.size() > 80u + 37u) put_word(tail_at + 20u, 12u);  // the byte offset
+        format += 1u;
+    }
+    put_word(0x38u, static_cast<uint32_t>(blob.size()) - 76u);  // the size word
+    for (size_t i = 0; i < trailing_pad_bytes; ++i) blob.push_back(0u);
+    return blob;
+}
+
+// The stage-metadata rows of the i316 class: a sampler and a CBV sharing one
+// register, with the kind row that means the CBV.
+std::vector<uint8_t> StageMetadataSharedRegister() {
+    std::vector<uint8_t> rows;
+    const auto entry = [&rows](std::initializer_list<uint32_t> words) {
+        for (uint32_t w : words) push_u32(rows, w);
+    };
+    entry({2u, 0u, 0u, 0x00030440u});                                        // header
+    entry({0x41u, 0x0401u, 0u, 5u, 0u, 0x00020004u, 0xFFFFFFFFu, 0u});       // sampler b5
+    entry({0x41u, 0x0302u, 8u, 5u, 0u, 0x00000804u, 0xFFFFFFFFu, 0u});       // cbv b5
+    entry({0x42u, 0u, 0x000d0201u, 5u, 1u, 0u, 0xFFFFFFFFu, 0u});            // kind: cbv
+    entry({0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});                              // digest
+    const uint32_t declared = static_cast<uint32_t>(rows.size()) - 12u;
+    for (int i = 0; i < 4; ++i) rows[4 + i] = static_cast<uint8_t>((declared >> (i * 8)) & 0xFFu);
+    return rows;
+}
+
+// The stage metadata a stage carries when its only binding is a sampler: no
+// kind row names it, the way the #301 class measured.
+std::vector<uint8_t> StageMetadataSamplerOnly() {
+    std::vector<uint8_t> rows;
+    const auto entry = [&rows](std::initializer_list<uint32_t> words) {
+        for (uint32_t w : words) push_u32(rows, w);
+    };
+    entry({2u, 0u, 0u, 0x00030440u});
+    entry({0x41u, 0x0401u, 0u, 14u, 0u, 0x00020004u, 0xFFFFFFFFu, 0u});
+    entry({0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+    const uint32_t declared = static_cast<uint32_t>(rows.size()) - 12u;
+    for (int i = 0; i < 4; ++i) rows[4 + i] = static_cast<uint8_t>((declared >> (i * 8)) & 0xFFu);
+    return rows;
+}
+
+// Part A: the four decodes, without a device.
+int TestDecodes() {
+    // The bare NULL-export program is the record class' pixel stage: it decodes
+    // as a raw RDNA2 program naming the pixel stage. Under the old probe - no
+    // colour, no position export - it was refused with "Unrecognized shader
+    // container magic", and the record lost its pixel stage.
+    {
+        const std::vector<uint8_t> pixel = BareProgram(8u);
+        blackwall::ShaderModuleInfo info{};
+        const blackwall::Status st = blackwall::InspectShaderContainer(pixel, info);
+        SX_CHECK(st.ok());
+        SX_CHECK_EQ(static_cast<int>(info.kind),
+                    static_cast<int>(blackwall::ShaderContainerKind::RawRdna2Program));
+        SX_CHECK_EQ(static_cast<int>(info.stage), static_cast<int>(blackwall::ShaderStage::Pixel));
+    }
+    // A colour export still names a pixel program and a position export a
+    // vertex program, the way the #301 class measured.
+    {
+        blackwall::ShaderModuleInfo info{};
+        SX_CHECK(blackwall::InspectShaderContainer(BareProgram(0u), info).ok());
+        SX_CHECK_EQ(static_cast<int>(info.stage), static_cast<int>(blackwall::ShaderStage::Pixel));
+        SX_CHECK(blackwall::InspectShaderContainer(BareProgram(12u), info).ok());
+        SX_CHECK_EQ(static_cast<int>(info.stage), static_cast<int>(blackwall::ShaderStage::Vertex));
+    }
+    // A program that exports nothing at all is still refused - the decode is
+    // not widened to accept anything that decodes as instructions.
+    {
+        std::vector<uint8_t> silent;
+        push_u32(silent, kEndpgm);
+        while (silent.size() < 64u) push_u32(silent, 0xDEADBEEFu);
+        blackwall::ShaderModuleInfo info{};
+        const blackwall::Status st = blackwall::InspectShaderContainer(silent, info);
+        SX_CHECK(!st.ok());
+        SX_CHECK(st.message.find("Unrecognized shader container magic") != std::string::npos);
+    }
+
+    // The input-signature blob whose walk ends at its own size: the #301
+    // shape, unchanged.
+    {
+        const std::vector<uint8_t> blob = InputSignatureBlob({"POSITION", "COLOR", "TEXCOORD"});
+        std::vector<blackwall::rdna2::CacheInputElement> elements;
+        SX_CHECK(blackwall::DecodePipelineCacheInputSignature(blob.data(), blob.size(), elements).ok());
+        SX_CHECK_EQ(elements.size(), 3u);
+        SX_CHECK(elements[0].name == "POSITION");
+        SX_CHECK(elements[1].name == "COLOR");
+        SX_CHECK(elements[2].name == "TEXCOORD");
+    }
+    // The blob with one trailing pad byte: its size word names the walk end
+    // (blob size minus the pad), not the blob's own size. The old check - the
+    // size word plus the fixed tail naming the whole blob - refused this
+    // shape, and the record lost its vertex inputs.
+    {
+        const std::vector<uint8_t> blob = InputSignatureBlob({"POSITION", "COLOR"}, 1u);
+        SX_CHECK_EQ(blob.size(), 151u + 1u);
+        std::vector<blackwall::rdna2::CacheInputElement> elements;
+        SX_CHECK(blackwall::DecodePipelineCacheInputSignature(blob.data(), blob.size(), elements).ok());
+        SX_CHECK_EQ(elements.size(), 2u);
+        SX_CHECK(elements[0].name == "POSITION");
+        SX_CHECK(elements[1].name == "COLOR");
+    }
+    // A blob whose size word names neither its walk end nor its own size is
+    // still refused.
+    {
+        std::vector<uint8_t> blob = InputSignatureBlob({"POSITION"});
+        blob[0x38] = 0x7Fu;  // a size word nothing walks to
+        std::vector<blackwall::rdna2::CacheInputElement> elements;
+        const blackwall::Status st =
+            blackwall::DecodePipelineCacheInputSignature(blob.data(), blob.size(), elements);
+        SX_CHECK(!st.ok());
+        SX_CHECK(elements.empty());
+    }
+
+    // The stage metadata whose kind row names a CBV that shares its register
+    // with a sampler: the row is read as naming the CBV - by class, not by
+    // first match - and the decode carries the whole table. Under the old
+    // first-match rule the row was read as naming the sampler and refused,
+    // which took the stage's metadata, and with it the stage's bindings, away.
+    {
+        const std::vector<uint8_t> rows = StageMetadataSharedRegister();
+        blackwall::ShaderStageMetadata meta{};
+        SX_CHECK(blackwall::DecodePipelineCacheStageMetadata(rows.data(), rows.size(), meta).ok());
+        SX_CHECK_EQ(meta.used.size(), 2u);
+        bool cbv_kinded = false;
+        bool sampler_present = false;
+        for (const auto& used : meta.used) {
+            if (used.root_type == static_cast<uint32_t>(blackwall::rdna2::RootKind::kCbv) &&
+                used.resource_type ==
+                    static_cast<uint8_t>(blackwall::rdna2::ResourceKind::kCbuffer)) {
+                cbv_kinded = true;
+            }
+            if (used.resource_type ==
+                static_cast<uint8_t>(blackwall::rdna2::ResourceKind::kSampler)) {
+                sampler_present = true;
+            }
+        }
+        SX_CHECK(cbv_kinded);
+        SX_CHECK(sampler_present);
+    }
+    // A kind row whose register nothing but a sampler holds is still refused.
+    {
+        std::vector<uint8_t> rows = StageMetadataSamplerOnly();
+        // Turn the digest row (at 0x30, after the 16-byte header and the one
+        // 32-byte binding row) into a kind row naming the sampler's register.
+        rows[0x30] = 0x42u;
+        rows[0x3C] = 14u;  // the sampler's register
+        const uint32_t declared = static_cast<uint32_t>(rows.size()) - 12u;
+        for (int i = 0; i < 4; ++i) rows[4 + i] = static_cast<uint8_t>((declared >> (i * 8)) & 0xFFu);
+        blackwall::ShaderStageMetadata meta{};
+        const blackwall::Status st =
+            blackwall::DecodePipelineCacheStageMetadata(rows.data(), rows.size(), meta);
+        SX_CHECK(!st.ok());
+        SX_CHECK(meta.used.empty());
+    }
+    std::cout << "[test_d3d12_xs_cache_decoder] the four decodes answer\n";
+    return 0;
+}
+
+}  // namespace
+
+#if defined(_WIN32)
+
+#include "blackwall/gpu/d3d12_xs_abi.h"
+
+namespace {
+
+constexpr int kGuestDevCreateRootSignature = 16;
+constexpr int kGuestDevCreatePipelineStateCacheDesc = 57;
+constexpr int kGuestRelease = 2;
+
+template <typename... Args>
+intptr_t CallComObject(void* object, int slot, Args... args) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    using Fn = intptr_t(BLACKWALL_GDK_CALLBACK*)(void*, Args...);
+    return reinterpret_cast<Fn>(vtable[slot])(object, args...);
+}
+
+bool CreateWarpTestDevice(uint64_t* out_handle) {
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    return D3D12XboxCreateSyntheticDevice(&params, out_handle) == 0 && *out_handle != 0;
+}
+
+// The record the boot hands slot 57, built in the layout the shim reads: the
+// signature object at 0x00, two lead {pointer, size} blocks, then
+// {code, code size, metadata, metadata size} slots, and the record's own size
+// word at 0x118.
+constexpr size_t kRecordBytes = 0x120;
+constexpr size_t kRootSignatureAt = 0x00;
+constexpr size_t kLeadA = 0x08;
+constexpr size_t kLeadB = 0x18;
+constexpr size_t kSlotBase = 0x28;
+constexpr size_t kSlotStride = 0x20;
+constexpr size_t kSizeWord = 0x118;
+
+void PutPointer(std::vector<uint8_t>& record, size_t at, const void* p) {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    std::memcpy(record.data() + at, &v, sizeof(v));
+}
+void PutQword(std::vector<uint8_t>& record, size_t at, uint64_t v) {
+    std::memcpy(record.data() + at, &v, sizeof(v));
+}
+
+// A record with the four shapes: an undecodable fixed-function lead block (the
+// shim skips and counts it), the input-signature blob in lead B, a vertex
+// stage and a pixel stage in the slots, each with the class' stage metadata.
+std::vector<uint8_t> BuildRecord(void* root_signature, const std::vector<uint8_t>& lead_a,
+                                 const std::vector<uint8_t>& lead_b,
+                                 const std::vector<uint8_t>& vs_code,
+                                 const std::vector<uint8_t>& vs_meta,
+                                 const std::vector<uint8_t>& ps_code,
+                                 const std::vector<uint8_t>& ps_meta) {
+    std::vector<uint8_t> record(kRecordBytes, 0u);
+    PutPointer(record, kRootSignatureAt, root_signature);
+    PutPointer(record, kLeadA, lead_a.data());
+    PutQword(record, kLeadA + 8, lead_a.size());
+    PutPointer(record, kLeadB, lead_b.data());
+    PutQword(record, kLeadB + 8, lead_b.size());
+    PutPointer(record, kSlotBase, vs_code.data());
+    PutQword(record, kSlotBase + 8, vs_code.size());
+    PutPointer(record, kSlotBase + 0x10, vs_meta.data());
+    PutQword(record, kSlotBase + 0x18, vs_meta.size());
+    PutPointer(record, kSlotBase + kSlotStride, ps_code.data());
+    PutQword(record, kSlotBase + kSlotStride + 8, ps_code.size());
+    PutPointer(record, kSlotBase + kSlotStride + 0x10, ps_meta.data());
+    PutQword(record, kSlotBase + kSlotStride + 0x18, ps_meta.size());
+    PutQword(record, kSizeWord, kRecordBytes);
+    return record;
+}
+
+// Part B, live on WARP: the record answers with a state; the record whose
+// stage decodes to nothing is refused, never answered with a null state.
+int TestRecordsLiveOnWarp() {
+    uint64_t device = 0;
+    SX_CHECK(CreateWarpTestDevice(&device));
+    void* guest_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest_device), 0);
+    SX_REQUIRE(guest_device != nullptr);
+
+    // The record's signature object.
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rs_desc.NumStaticSamplers = 1u;
+    rs_desc.pStaticSamplers = &sampler;
+    ID3DBlob* rs_blob = nullptr;
+    SX_CHECK_EQ(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rs_blob,
+                                            nullptr),
+                S_OK);
+    void* root_signature = nullptr;
+    SX_CHECK_EQ(CallComObject(guest_device, kGuestDevCreateRootSignature, uintptr_t{0},
+                              reinterpret_cast<uintptr_t>(rs_blob->GetBufferPointer()),
+                              static_cast<uintptr_t>(rs_blob->GetBufferSize()), uintptr_t{0},
+                              reinterpret_cast<uintptr_t>(&root_signature)),
+                0);
+    rs_blob->Release();
+    SX_REQUIRE(root_signature != nullptr);
+
+    // The record's shapes. Both lead blocks are the record's own structure -
+    // the fixed-function blob and a second structure blob the decoders do not
+    // name, thirty-two bytes each - and the slots carry the two stages with
+    // the class' stage metadata. The state must build on the stages alone,
+    // with the structure blocks skipped and counted, the way the boot's
+    // records whose input-signature blob is absent still have to answer.
+    std::vector<uint8_t> fixed_function(32u, 0xAAu);
+    std::vector<uint8_t> second_structure(32u, 0x55u);
+    const std::vector<uint8_t> vs_code = BareProgram(12u);
+    const std::vector<uint8_t> ps_code = BareProgram(8u);
+    const std::vector<uint8_t> vs_meta = StageMetadataSharedRegister();
+    const std::vector<uint8_t> ps_meta = StageMetadataSamplerOnly();
+
+    const std::vector<uint8_t> record =
+        BuildRecord(root_signature, fixed_function, second_structure, vs_code, vs_meta, ps_code,
+                    ps_meta);
+    void* pso = nullptr;
+    const intptr_t hr = CallComObject(guest_device, kGuestDevCreatePipelineStateCacheDesc,
+                                      reinterpret_cast<uintptr_t>(record.data()), uintptr_t{0},
+                                      reinterpret_cast<uintptr_t>(&pso));
+    if (hr != 0 || pso == nullptr) {
+        std::fprintf(stderr,
+                     "[test_d3d12_xs_cache_decoder] the record was refused: 0x%08llx - the four "
+                     "shapes must answer with a state\n",
+                     static_cast<unsigned long long>(static_cast<uint32_t>(hr)));
+        return 1;
+    }
+    CallComObject(pso, kGuestRelease);
+
+    // The record whose stage block decodes to nothing - a program that exports
+    // no target - is refused with the record's own answer. The stage is
+    // skipped and counted; no null state is handed back as a success.
+    const std::vector<uint8_t> silent_code = [] {
+        std::vector<uint8_t> code;
+        push_u32(code, kEndpgm);
+        while (code.size() < 64u) push_u32(code, 0xDEADBEEFu);
+        return code;
+    }();
+    const std::vector<uint8_t> silent_record = BuildRecord(
+        root_signature, fixed_function, second_structure, silent_code, vs_meta, ps_code, ps_meta);
+    void* refused_pso = nullptr;
+    const intptr_t refused_hr =
+        CallComObject(guest_device, kGuestDevCreatePipelineStateCacheDesc,
+                      reinterpret_cast<uintptr_t>(silent_record.data()), uintptr_t{0},
+                      reinterpret_cast<uintptr_t>(&refused_pso));
+    SX_CHECK(refused_hr != 0);
+    SX_CHECK(refused_pso == nullptr);
+
+    CallComObject(root_signature, kGuestRelease);
+    CallComObject(guest_device, kGuestRelease);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    std::cout << "[test_d3d12_xs_cache_decoder] the four-shape record answers with a state, "
+                 "the silent stage's record is refused\n";
+    return 0;
+}
+
+}  // namespace
+#endif  // _WIN32
+
+int main() {
+    const int part_a = TestDecodes();
+    if (part_a != 0) return part_a;
+#if defined(_WIN32)
+    const int part_b = TestRecordsLiveOnWarp();
+    if (part_b != 0) return part_b;
+#else
+    std::cout << "[test_d3d12_xs_cache_decoder] no D3D12 on this host, the live half is skipped\n";
+#endif
+    std::cout << "[test_d3d12_xs_cache_decoder] all checks passed\n";
+    return 0;
+}

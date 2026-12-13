@@ -1050,6 +1050,13 @@ target_link_libraries(test_d3d12_pipeline_library PRIVATE d3d12_xs)
 # one, and drives the guest creation path, all on WARP.
 blackwall_add_test(test_d3d12_xs_linkage tests/test_d3d12_xs_linkage.cpp)
 target_link_libraries(test_d3d12_xs_linkage PRIVATE d3d12_xs)
+# i316: the pipeline-cache record shapes the boot's refused class carries - the
+# NULL-export pixel stages, the input-signature blob's walk-end size word, the
+# kind rows that name their binding by class, and the lead structure blobs the
+# shim skips and counts. Part A decodes without a device; part B answers a
+# record with a state on WARP.
+blackwall_add_test(test_d3d12_xs_cache_decoder tests/test_d3d12_xs_cache_decoder.cpp)
+target_link_libraries(test_d3d12_xs_cache_decoder PRIVATE d3d12_xs)
 blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
 target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)

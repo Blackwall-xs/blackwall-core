@@ -1388,10 +1388,16 @@ Status LiftRdna2ToDxil(
     const dxil::Ty tex_sample_cmp_ty = sample_ty({f32_t, f32_t});
     // dx.op.textureSampleCmpLevelZero.f32 (the reference value, no clamp).
     const dxil::Ty tex_sample_cmp_lz_ty = sample_ty({f32_t});
-    // dx.op.textureGather.f32(texture, coord0..3, offset0..2, offsets3, index, array).
+    // dx.op.textureGather.f32(texture, coord0..3, offset0, offset1, component).
+    // i316: the DXIL 1.2+ gather form, the one dxil.dll takes for opcode 73 -
+    // the prototype this lowering declared before (fourteen parameters, three
+    // offsets, an index and an array word) is not the prototype the opcode's
+    // own table states, and every module that named it was refused with
+    // "'dx.op.textureGather.f32' is not a DXILOpFunction for DXILOpcode
+    // 'TextureGather'". The reference lowering ships the nine-parameter form
+    // (larp-amd lower.rs:15475 at 3b762b7) and its modules validate.
     const dxil::Ty tex_gather_ty = mod.FuncTy(
-        res_ret_f32_ty,
-        {i32_t, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t});
+        res_ret_f32_ty, {i32_t, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t});
     // dx.op.getDimensions(texture, mip).
     const dxil::Ty get_dims_ty = mod.FuncTy(dims_ty, {i32_t, handle_ty, i32_t});
     // dx.op.calculateLOD.f32(texture, sampler, coord0..2, clamped).
@@ -2014,6 +2020,14 @@ Status LiftRdna2ToDxil(
     // export table, which is how a compiled `discard` reaches the hardware
     // (stage F25).
     constexpr uint32_t kExpNullTarget = 9u;
+    // i316: the null target the shadow-filter record class' depth-only pixel
+    // stages export through. The GFX10 export table names target 8 NULL - no
+    // render target, no position - and the console's depth-only stages (which
+    // interpolate their inputs, gather from the shadow map and write no colour)
+    // end on exactly that export. The discard reading below is the target 9
+    // export's own; an export that is neither keeps its element in the
+    // signature, which is what a real parameter export is.
+    constexpr uint32_t kExpNullTargetGfx10 = 8u;
     // Where this program's per-primitive export targets begin.  The console's
     // container does not declare the split, so the program does (`param16` by
     // default, which leaves the first sixteen parameter targets to the
@@ -7577,7 +7591,7 @@ Status LiftRdna2ToDxil(
                         const dxil::V res = mod.EmitCall(
                             cur, ensure_tex_gather(),
                             {mod.I32(73), h, cs[0], cs[1], cs[2], cs[3], mod.I32(0), mod.I32(0),
-                             mod.I32(0), mod.I32(0), mod.I32(0), mod.I32(0)});
+                             mod.I32(0)});
                         std::vector<dxil::V> vals;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             vals.push_back(mod.EmitCast(
@@ -9532,7 +9546,7 @@ Status LiftRdna2ToDxil(
                 // vertex signature would run past the registers the stage has.
                 // A mesh stage's own export region starts at 32, so its targets
                 // past there are real outputs and are not skipped.
-                if (exp->target == kExpNullTarget ||
+                if (exp->target == kExpNullTarget || exp->target == kExpNullTargetGfx10 ||
                     (program.stage != HwStage::Ps && program.stage != HwStage::Ms &&
                      exp->target >= 32u)) {
                     if (program.stage == HwStage::Ps && exp->vm && exp->src[3].has_value()) {
