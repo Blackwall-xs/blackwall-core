@@ -3,6 +3,7 @@
 
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
+#include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
@@ -92,6 +93,65 @@ uint8_t ReadPsv0StageByte(const std::vector<uint8_t>& container) {
         return container[off + 8 + 4 + 24];
     }
     return 0xFFu;
+}
+
+// The largest bare instruction stream the cache-record probe reads. The
+// records the boot hands the slot carry stage programs of a few hundred bytes;
+// anything larger was never one of those, and refusing to walk it keeps a
+// malformed block from paying for a full decode.
+constexpr size_t kMaxBareProgramBytes = 0x800u;
+
+// Whether a block with no container magic is one of the pipeline cache's bare
+// GFX10 stage programs (issue #301), and which stage it runs on. The block
+// decodes as RDNA2 reachable from its first instruction, and the exports name
+// the stage: a target in the colour range is a pixel program, one in the
+// position range a vertex program. A hull program exports nothing (its patch
+// constants go through LDS), so this read does not name one yet.
+bool DecodeBareRdna2Stage(const uint8_t* code, size_t size, ShaderStage& out_stage) {
+    out_stage = ShaderStage::Unknown;
+    if (code == nullptr || size < 0x40u || (size & 3u) != 0u || size > kMaxBareProgramBytes) {
+        return false;
+    }
+    std::vector<rdna2::Instruction> insts;
+    if (!rdna2::DecodeProgram(code, size, insts).ok() || insts.empty()) {
+        return false;
+    }
+    bool exports_colour = false;
+    bool exports_position = false;
+    for (const auto& inst : insts) {
+        if (inst.encoding != rdna2::Encoding::Exp || inst.words.empty()) continue;
+        const uint32_t target = (inst.words[0] >> 4) & 0x3Fu;
+        if (target <= 7u) {
+            exports_colour = true;
+        } else if (target >= 12u && target <= 15u) {
+            exports_position = true;
+        }
+    }
+    // A colour export is a pixel program's alone. A position export without one
+    // is a vertex program's; a domain program exports position too, and the two
+    // are not told apart by their exports (a gap the issue tracks).
+    if (exports_colour) {
+        out_stage = ShaderStage::Pixel;
+        return true;
+    }
+    if (exports_position) {
+        out_stage = ShaderStage::Vertex;
+        return true;
+    }
+    return false;
+}
+
+// The hardware stage a bare cache-record program runs on, from the stage the
+// block's exports named above.
+rdna2::HwStage HwStageOfBareProgram(ShaderStage stage) {
+    switch (stage) {
+        case ShaderStage::Vertex: return rdna2::HwStage::Vs;
+        case ShaderStage::Pixel: return rdna2::HwStage::Ps;
+        case ShaderStage::Geometry: return rdna2::HwStage::Gs;
+        case ShaderStage::Hull: return rdna2::HwStage::Hs;
+        case ShaderStage::Domain: return rdna2::HwStage::Es;
+        default: return rdna2::HwStage::Cs;
+    }
 }
 
 // The PSV0 stage byte the override loader compares against the program it
@@ -283,6 +343,19 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
         return Status::Ok();
     }
 
+    // The pipeline cache's stage records carry their programs as bare GFX10
+    // instruction streams, no container magic at the front (issue #301). A block
+    // that decodes as RDNA2 and exports to a graphics target is one of those:
+    // its whole span is the program, and the exports name its stage.
+    ShaderStage bare_stage = ShaderStage::Unknown;
+    if (bytecode.size() >= 0x40u && DecodeBareRdna2Stage(bytecode.data(), bytecode.size(), bare_stage)) {
+        out_info.kind = ShaderContainerKind::RawRdna2Program;
+        out_info.stage = bare_stage;
+        out_info.native_code_offset = 0u;
+        out_info.native_code_size = static_cast<uint32_t>(bytecode.size());
+        return Status::Ok();
+    }
+
     return Status::Error(StatusCode::UnsupportedFormat, "Unrecognized shader container magic");
 }
 
@@ -383,6 +456,7 @@ Status TranslateXboxShaderToPc(
     // beside an XDAT table is the console's build of the module, not a PC one, so
     // passing it through would hand the host a container it refuses.
     if (out_result.source_info.kind == ShaderContainerKind::ScarlettRdna2 ||
+        out_result.source_info.kind == ShaderContainerKind::RawRdna2Program ||
         out_result.source_info.has_xdat) {
         std::vector<rdna2::NativeProgram> progs;
         if (out_result.source_info.kind == ShaderContainerKind::ScarlettRdna2) {
@@ -410,26 +484,33 @@ Status TranslateXboxShaderToPc(
         if (progs.empty() && out_result.source_info.native_code_size > 0 &&
             bare_code_end <= xbox_bytecode.size()) {
             rdna2::NativeProgram prog{};
-            // Infer stage from code content: exp with MRT targets (0-7) implies
-            // pixel shader; exp with position targets (12-15) implies vertex
-            // shader; otherwise default to compute.
-            prog.stage = rdna2::HwStage::Cs;
-            const uint8_t* code_start =
-                xbox_bytecode.data() + out_result.source_info.native_code_offset;
-            const size_t code_len = out_result.source_info.native_code_size;
-            for (size_t i = 0; i + 3 < code_len; i += 4) {
-                const uint32_t word = static_cast<uint32_t>(code_start[i]) |
-                                      (static_cast<uint32_t>(code_start[i + 1]) << 8) |
-                                      (static_cast<uint32_t>(code_start[i + 2]) << 16) |
-                                      (static_cast<uint32_t>(code_start[i + 3]) << 24);
-                if ((word >> 26) == 0x3Eu) {  // exp instruction
-                    const uint32_t target = word & 0x3Fu;
-                    if (target < 8u) {
-                        prog.stage = rdna2::HwStage::Ps;
-                        break;
-                    } else if (target >= 12u && target <= 15u) {
-                        prog.stage = rdna2::HwStage::Vs;
-                        break;
+            if (out_result.source_info.kind == ShaderContainerKind::RawRdna2Program) {
+                // A bare cache-record program: the inspection already named its
+                // stage from the program's own exports, so the block is the
+                // program as it stands.
+                prog.stage = HwStageOfBareProgram(out_result.source_info.stage);
+            } else {
+                // Infer stage from code content: exp with MRT targets (0-7) implies
+                // pixel shader; exp with position targets (12-15) implies vertex
+                // shader; otherwise default to compute.
+                prog.stage = rdna2::HwStage::Cs;
+                const uint8_t* code_start =
+                    xbox_bytecode.data() + out_result.source_info.native_code_offset;
+                const size_t code_len = out_result.source_info.native_code_size;
+                for (size_t i = 0; i + 3 < code_len; i += 4) {
+                    const uint32_t word = static_cast<uint32_t>(code_start[i]) |
+                                          (static_cast<uint32_t>(code_start[i + 1]) << 8) |
+                                          (static_cast<uint32_t>(code_start[i + 2]) << 16) |
+                                          (static_cast<uint32_t>(code_start[i + 3]) << 24);
+                    if ((word >> 26) == 0x3Eu) {  // exp instruction
+                        const uint32_t target = word & 0x3Fu;
+                        if (target < 8u) {
+                            prog.stage = rdna2::HwStage::Ps;
+                            break;
+                        } else if (target >= 12u && target <= 15u) {
+                            prog.stage = rdna2::HwStage::Vs;
+                            break;
+                        }
                     }
                 }
             }

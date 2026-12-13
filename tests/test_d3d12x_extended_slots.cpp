@@ -1401,6 +1401,105 @@ void TestPipelineStateCacheSlot(Renderer& r) {
     NoDebugMessages(r.live.device, "pipeline cache slot");
 }
 
+// ---------------------------------------------------------------------------
+// The pipeline cache's bare stage programs (issue #301). The retail boot's
+// records carry their stage programs as raw GFX10 instruction words with no
+// container magic, so what this case proves is the lift: a record whose stage
+// slots hold bare vertex and pixel programs is translated, and the slot builds
+// a real host state from it - the argument comes back zero, the state is
+// handed back, the debug layer stays quiet and the device stays alive. The
+// state's description carries the safe defaults the fixed-function decode has
+// not replaced yet: one render target in the common eight-bit unorm form, a
+// solid no-cull rasterizer, colour writes on the first target and depth and
+// stencil off - the same defaults the handle-based creation path applies when
+// a console description names none.
+// ---------------------------------------------------------------------------
+
+void PushIsaWord(std::vector<uint8_t>& code, uint32_t word) {
+    for (int i = 0; i < 4; ++i) {
+        code.push_back(static_cast<uint8_t>((word >> (i * 8)) & 0xFFu));
+    }
+}
+
+// `s_nop`, the padding the console writes after a program's end, and `s_endpgm`,
+// the end itself. The padding is what makes a stage slot reach the smallest
+// block the inspection reads as a program.
+constexpr uint32_t kIsaNop = 0x17Fu << 23;
+constexpr uint32_t kIsaEndpgm = (0x17Fu << 23) | (1u << 16);
+
+// A bare vertex program: four constant moves into the position's registers,
+// the position export (target 12, all four components), the end, and padding
+// up to the smallest size the bare-program read accepts.
+std::vector<uint8_t> MakeBareVertexProgram() {
+    std::vector<uint8_t> code;
+    PushIsaWord(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);  // v0 = 1.0f
+    PushIsaWord(code, (0x3Fu << 25) | (1u << 17) | (1u << 9) | 128u);  // v1 = 0.0f
+    PushIsaWord(code, (0x3Fu << 25) | (2u << 17) | (1u << 9) | 240u);  // v2 = 0.5f
+    PushIsaWord(code, (0x3Fu << 25) | (3u << 17) | (1u << 9) | 242u);  // v3 = 1.0f
+    PushIsaWord(code, (0x3Eu << 26) | (12u << 4) | 0xFu);              // exp pos3, v0..v3
+    PushIsaWord(code, 0u | (1u << 8) | (2u << 16) | (3u << 24));
+    PushIsaWord(code, kIsaEndpgm);
+    while (code.size() < 0x40u) PushIsaWord(code, kIsaNop);
+    return code;
+}
+
+// A bare pixel program: four constant moves, the colour export (target 0, all
+// four components of one target), the end, and the same padding.
+std::vector<uint8_t> MakeBarePixelProgram() {
+    std::vector<uint8_t> code;
+    PushIsaWord(code, (0x3Fu << 25) | (0u << 17) | (1u << 9) | 242u);  // v0 = 1.0f
+    PushIsaWord(code, (0x3Fu << 25) | (1u << 17) | (1u << 9) | 128u);  // v1 = 0.0f
+    PushIsaWord(code, (0x3Fu << 25) | (2u << 17) | (1u << 9) | 240u);  // v2 = 0.5f
+    PushIsaWord(code, (0x3Fu << 25) | (3u << 17) | (1u << 9) | 242u);  // v3 = 1.0f
+    PushIsaWord(code, (0x3Eu << 26) | (0u << 4) | 0xFu);               // exp param0, v0..v3
+    PushIsaWord(code, 0u | (1u << 8) | (2u << 16) | (3u << 24));
+    PushIsaWord(code, kIsaEndpgm);
+    while (code.size() < 0x40u) PushIsaWord(code, kIsaNop);
+    return code;
+}
+
+void TestPipelineStateCacheRecordLifts(Renderer& r) {
+    ClearDebugMessages(r.live.device);
+
+    // The record's two leading blocks are the fixed-function state and the
+    // signature blob, neither of which the container read accepts yet: both are
+    // skipped, not fatal. The stage slots carry the bare programs.
+    const std::vector<uint8_t> vs_code = MakeBareVertexProgram();
+    const std::vector<uint8_t> ps_code = MakeBarePixelProgram();
+    static const uint8_t kStateBlob[0x40] = {};
+    static const uint8_t kSignatureBlob[0x40] = {};
+
+    alignas(8) uint8_t record[0x120] = {};
+    const auto put_q = [&](size_t off, uint64_t v) {
+        std::memcpy(record + off, &v, sizeof(v));
+    };
+    put_q(0x00, reinterpret_cast<uintptr_t>(r.root_signature));
+    put_q(0x08, reinterpret_cast<uintptr_t>(kStateBlob));
+    put_q(0x10, sizeof(kStateBlob));
+    put_q(0x18, reinterpret_cast<uintptr_t>(kSignatureBlob));
+    put_q(0x20, sizeof(kSignatureBlob));
+    put_q(0x28, reinterpret_cast<uintptr_t>(ps_code.data()));
+    put_q(0x30, ps_code.size());
+    put_q(0x48, reinterpret_cast<uintptr_t>(vs_code.data()));
+    put_q(0x50, vs_code.size());
+    put_q(0x118, 0x160);  // the record's own byte size, as the boot writes it
+
+    void* pso = nullptr;
+    const IID pso_iid = __uuidof(ID3D12PipelineState);
+    const intptr_t hr = Call(
+        r.live.device, kDevCreatePipelineStateCache, reinterpret_cast<uintptr_t>(record),
+        reinterpret_cast<uintptr_t>(&pso_iid), reinterpret_cast<uintptr_t>(&pso));
+    if (hr != 0) {
+        std::printf("[test_d3d12x_extended_slots] pipeline-cache record lift answered 0x%08x\n",
+                    static_cast<uint32_t>(hr));
+    }
+    SX_REQUIRE(hr == 0);
+    SX_REQUIRE(pso != nullptr);
+    ReleaseGuest(pso);
+    SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);
+    NoDebugMessages(r.live.device, "pipeline cache record lift");
+}
+
 // The desktop stream creation. A stream whose root-signature subobject
 // carries the shim's proxy object is not something the host can read: the
 // state is built only when the slot rewrites that subobject to the host
@@ -1503,6 +1602,7 @@ int main() {
     TestConstantBufferViewAlignment(renderer);
     TestNullViewDescriptors(renderer);
     TestPipelineStateCacheSlot(renderer);
+    TestPipelineStateCacheRecordLifts(renderer);
     TestStreamRootSignatureUnwrap(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");
     DestroyRenderer(renderer);

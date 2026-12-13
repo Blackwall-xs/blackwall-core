@@ -15682,6 +15682,25 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         }
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    // The record's own fixed-function state - the format words, the blend and
+    // raster words and the signature blob its blocks carry - is not decoded yet
+    // (issue #301 tracks the mapping). Until it is, the description carries the
+    // same safe defaults the handle-based creation path applies when a console
+    // description names none: one render target in the common eight-bit unorm
+    // form, a solid no-cull rasterizer with depth clipping, colour writes
+    // enabled on the first target, and depth and stencil off. Zeroed enums the
+    // host refuses outright - a rasterizer mode of zero is no mode - so the
+    // defaults are what let the state build at all.
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.DepthStencilState.DepthEnable = FALSE;
+    desc.DepthStencilState.StencilEnable = FALSE;
+    if (desc.NumRenderTargets == 0u) {
+        desc.NumRenderTargets = 1u;
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
     const intptr_t hr =
         ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
     if (hr == 0) {
