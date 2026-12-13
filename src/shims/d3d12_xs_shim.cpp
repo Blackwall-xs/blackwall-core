@@ -12248,31 +12248,6 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     auto** out = reinterpret_cast<void**>(ppvHeap);
     if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
-    // The console heap desc carries the descriptor storage the title set
-    // aside: a 64-bit base at +0x10 and a 64-bit size at +0x18, following the
-    // console's own {type, numDescriptors, shaderVisible, nodeMask} head. The
-    // PC layout orders Flags before NumDescriptors, so the two layouts are
-    // told apart by shape: a word at +4 larger than 0xFFF with a word at +8
-    // of at most 1 is the console order, and only that shape carries the
-    // descriptor storage - a PC-layout desc would be read past its own
-    // sixteen bytes otherwise.
-    const uint32_t raw_word_4 = *reinterpret_cast<const uint32_t*>(pDesc + 4);
-    const uint32_t raw_word_8 = *reinterpret_cast<const uint32_t*>(pDesc + 8);
-    const bool console_layout = raw_word_4 > 0xFFFu && raw_word_8 <= 1u;
-    uint64_t record_base = 0;
-    uint64_t record_size = 0;
-    if (console_layout) {
-        record_base = *reinterpret_cast<const uint64_t*>(pDesc + 0x10);
-        record_size = *reinterpret_cast<const uint64_t*>(pDesc + 0x18);
-    }
-    const uint64_t title_memory =
-        (record_base != 0 && record_base < 0x7FFFFFFFFFFFull) ? record_base : 0;
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] CreateDescriptorHeap: raw(w4=0x" << std::hex
-                  << raw_word_4 << ", w8=0x" << raw_word_8 << std::dec << ") console="
-                  << (console_layout ? 1 : 0) << " base=0x" << std::hex << record_base
-                  << " size=0x" << record_size << std::dec << "\n";
-    }
     const auto* guest_desc = reinterpret_cast<const D3D12_DESCRIPTOR_HEAP_DESC*>(pDesc);
     D3D12_DESCRIPTOR_HEAP_DESC pc_desc = *guest_desc;
     if (static_cast<uint32_t>(pc_desc.Type) >= 4) {
@@ -12318,6 +12293,31 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
                   << ") -> 0x" << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_heap) return static_cast<intptr_t>(hr);
+    // The console heap desc carries the descriptor storage the title set
+    // aside: a 64-bit base at +0x10 and a 64-bit size at +0x18, following the
+    // console's own {type, numDescriptors, shaderVisible, nodeMask} head. The
+    // PC layout orders Flags before NumDescriptors, so the two layouts are
+    // told apart by shape: a word at +4 larger than 0xFFF with a word at +8
+    // of at most 1 is the console order, and only that shape carries the
+    // descriptor storage - a PC-layout desc would be read past its own
+    // sixteen bytes otherwise.
+    const uint32_t raw_word_4 = *reinterpret_cast<const uint32_t*>(pDesc + 4);
+    const uint32_t raw_word_8 = *reinterpret_cast<const uint32_t*>(pDesc + 8);
+    const bool console_layout = raw_word_4 > 0xFFFu && raw_word_8 <= 1u;
+    uint64_t record_base = 0;
+    uint64_t record_size = 0;
+    if (console_layout) {
+        record_base = *reinterpret_cast<const uint64_t*>(pDesc + 0x10);
+        record_size = *reinterpret_cast<const uint64_t*>(pDesc + 0x18);
+    }
+    const uint64_t title_memory =
+        (record_base != 0 && record_base < 0x7FFFFFFFFFFFull) ? record_base : 0;
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CreateDescriptorHeap: raw(w4=0x" << std::hex
+                  << raw_word_4 << ", w8=0x" << raw_word_8 << std::dec << ") console="
+                  << (console_layout ? 1 : 0) << " base=0x" << std::hex << record_base
+                  << " size=0x" << record_size << std::dec << "\n";
+    }
     auto* proxy = new XboxD3D12DescriptorHeapProxy();
     proxy->lpVtbl = kXboxD3D12DescriptorHeapProxyVtbl.data();
     proxy->pc_heap = pc_heap;
