@@ -39,6 +39,7 @@
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
+#include <dxgi.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -76,6 +77,30 @@ constexpr int kDevCreateCommittedResourceX = 127;
 // F28: the versioned slots this run reaches in both call shapes.
 constexpr int kDevGetRaytracingPrebuildInfo = 62;
 constexpr int kDevGetResourceAllocationInfo2 = 67;
+// The console's own position for the allocation-info-2 query (+0x360), beside
+// the derived-map position above.
+constexpr int kDevGetResourceAllocationInfo2X = 108;
+constexpr int kDevCreateCommandQueueX = 48;
+// The console's frame-token submission and the live-debugging switch beside
+// it: 0x108/0x110 (33/34) on the earlier queue table, 0x118/0x120 (35/36) on
+// the later one.
+constexpr int kQueueExecuteCommandLists2XEarly = 33;
+constexpr int kQueueEnableLiveDebuggingXEarly = 34;
+constexpr int kQueueExecuteCommandLists2X = 35;
+constexpr int kQueueEnableLiveDebuggingX = 36;
+// The console's pipeline sync points: 0x408/0x410 (129/130) on the earlier
+// list table, 0x418/0x420 (131/132) on the later one.
+constexpr int kListSyncTopOfPipeXEarly = 129;
+constexpr int kListSyncBottomOfPipeXEarly = 130;
+constexpr int kListSyncTopOfPipeX = 131;
+constexpr int kListSyncBottomOfPipeX = 132;
+// The DXGI walk a title takes to the display: device QI, then adapter, then
+// output, whose console mode-list query sits at +0xa8.
+constexpr int kQueryInterface = 0;
+constexpr int kDxgiDevGetAdapter = 7;
+constexpr int kAdapterEnumOutputs = 7;
+constexpr int kOutputGetDisplayModeListX = 21;
+constexpr HRESULT kDxgiErrorMoreData = static_cast<HRESULT>(0x887A0023u);
 constexpr int kResourceGetGpuAddress = 11;
 constexpr int kDevCreateFence = 36;
 // The console's pipeline-cache creation, at +0x1c8, which the cache's
@@ -140,6 +165,20 @@ float4 PSMain(VSOut input) : SV_Target {
     return input.color;
 }
 )";
+
+// The console's display-mode description the output's list query writes: the
+// host's DXGI_MODE_DESC fields and one trailing mode-flags word, 32 bytes.
+struct TestModeX {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_numerator;
+    uint32_t refresh_denominator;
+    uint32_t format;
+    uint32_t scanline_ordering;
+    uint32_t scaling;
+    uint32_t flags;
+};
+static_assert(sizeof(TestModeX) == 32, "the console's mode description is 32 bytes");
 
 struct Shaders {
     std::vector<uint8_t> vs;
@@ -914,6 +953,193 @@ void TestSharedSlotCallShapes(Renderer& r) {
 // are the shapes that reach it: the desktop's own texture and buffer shapes,
 // and the console's page-swizzle layouts and flag bits, each answered with a
 // size and an alignment memory can be placed with.
+// A live device, queue, allocator, list and fence at a chosen console SDK
+// version, with no pipeline state: enough to drive the queue and list slots
+// whose shapes carry no draw.
+bool BuildLiveAtVersion(uint32_t version, Live& out) {
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = version;
+    params.PreferWarp = 1;
+    params.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG;
+    const IID device_iid = __uuidof(ID3D12Device);
+    SX_REQUIRE(D3D12XboxCreateDevice(nullptr, &params, &device_iid, &out.device) >= 0 &&
+               out.device != nullptr);
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    SX_REQUIRE(Call(out.device, kDevCreateCommandQueue, &queue_desc, static_cast<void*>(nullptr),
+                    &out.queue) == 0 &&
+               out.queue);
+    SX_REQUIRE(Call(out.device, kDevCreateCommandAllocator, uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                    static_cast<void*>(nullptr), &out.allocator) == 0 &&
+               out.allocator);
+    SX_REQUIRE(Call(out.device, kDevCreateCommandList, uintptr_t{0},
+                    uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, out.allocator,
+                    static_cast<void*>(nullptr), static_cast<void*>(nullptr), &out.list) == 0 &&
+               out.list);
+    SX_REQUIRE(Call(out.device, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                    static_cast<void*>(nullptr), &out.fence) == 0 &&
+               out.fence);
+    return true;
+}
+
+// The allocation-info-2 query at both wired positions. The console's own slot
+// (+0x360) and the derived map's slot carry the same handler, so a caller on
+// either path gets the same answer; the desktop call shape fills the return
+// buffer and hands its address back, and the console call shape - the shape a
+// caller through the table itself takes - writes the out pointer null and
+// answers not-implemented while the console record stays undecoded, with the
+// device still alive either way.
+void TestResourceAllocationInfo2Slots(Renderer& r) {
+    void** vtable = *reinterpret_cast<void***>(r.live.device);
+    SX_REQUIRE(vtable[kDevGetResourceAllocationInfo2X] == vtable[kDevGetResourceAllocationInfo2]);
+    using SlotFn =
+        intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    const auto slot108 = reinterpret_cast<SlotFn>(vtable[kDevGetResourceAllocationInfo2X]);
+
+    D3D12_RESOURCE_DESC tex{};
+    tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    tex.Width = 256;
+    tex.Height = 128;
+    tex.DepthOrArraySize = 1;
+    tex.MipLevels = 1;
+    tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    tex.SampleDesc.Count = 1;
+
+    // Desktop shape: the hidden return buffer first, then the device.
+    D3D12_RESOURCE_ALLOCATION_INFO info108{};
+    D3D12_RESOURCE_ALLOCATION_INFO1 placed108{};
+    const intptr_t sret108 = slot108(&info108, r.live.device, uintptr_t{0}, uintptr_t{1},
+                                     reinterpret_cast<uintptr_t>(&tex),
+                                     reinterpret_cast<uintptr_t>(&placed108));
+    SX_REQUIRE(sret108 == reinterpret_cast<intptr_t>(&info108));
+    SX_REQUIRE(info108.SizeInBytes >= 256ull * 128ull * 4ull);
+    SX_REQUIRE(info108.SizeInBytes != UINT64_MAX);
+    SX_REQUIRE(info108.Alignment != 0 && (info108.Alignment & (info108.Alignment - 1)) == 0);
+
+    D3D12_RESOURCE_ALLOCATION_INFO info67{};
+    D3D12_RESOURCE_ALLOCATION_INFO1 placed67{};
+    const auto slot67 = reinterpret_cast<SlotFn>(vtable[kDevGetResourceAllocationInfo2]);
+    const intptr_t sret67 = slot67(&info67, r.live.device, uintptr_t{0}, uintptr_t{1},
+                                   reinterpret_cast<uintptr_t>(&tex),
+                                   reinterpret_cast<uintptr_t>(&placed67));
+    SX_REQUIRE(sret67 == reinterpret_cast<intptr_t>(&info67));
+    SX_REQUIRE(info67.SizeInBytes == info108.SizeInBytes);
+    SX_REQUIRE(info67.Alignment == info108.Alignment);
+
+    // Console shape, taken by a call through the table itself: the record is
+    // not decoded, so the out pointer reads null and the caller carries on.
+    intptr_t scratch = 0;
+    void* out = &scratch;  // any writable address; the handler must clear it
+    const intptr_t console_hr = Call(r.live.device, kDevGetResourceAllocationInfo2X,
+                                     uintptr_t{0x1234}, uintptr_t{0},
+                                     reinterpret_cast<uintptr_t>(&out));
+    SX_REQUIRE(console_hr == static_cast<intptr_t>(E_NOTIMPL));
+    SX_REQUIRE(out == nullptr);
+    SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);
+    NoDebugMessages(r.live.device, "resource allocation info 2 slots");
+}
+
+// The queue and list slots the console's own tables carry past the shared
+// prefix, at both editions' positions. The frame-token submission answers as
+// the plain submission does (zero lists is a legal no-op and the token is
+// logged, not acted on), the live-debugging switch is accepted, and the two
+// sync points record the host's widest barrier pair into the list and the
+// list still closes - on a host with the debug layer watching, which is the
+// authority on whether a null-resource UAV and aliasing pair is legal here.
+void TestQueueAndListConsoleSlots() {
+    Live later;
+    SX_REQUIRE(BuildLiveAtVersion(0x20004u, later));
+    SX_REQUIRE(Call(later.queue, kQueueExecuteCommandLists2X, uintptr_t{0}, uintptr_t{0},
+                    uintptr_t{0x7}) == 0);
+    SX_REQUIRE(Call(later.queue, kQueueEnableLiveDebuggingX, uintptr_t{1}, uintptr_t{0},
+                    uintptr_t{0}) == 0);
+    SX_REQUIRE(Call(later.list, kListSyncTopOfPipeX, uintptr_t{0xc3c0}, uintptr_t{0x80020000},
+                    uintptr_t{0}, uintptr_t{0xffffffffff00ull}) == 0);
+    SX_REQUIRE(Call(later.list, kListSyncBottomOfPipeX, uintptr_t{0x100000}, uintptr_t{0},
+                    uintptr_t{0}, uintptr_t{0xffffffffff00ull}) == 0);
+    SX_REQUIRE(Call(later.list, kListClose) == 0);
+    SX_REQUIRE(Call(later.list, kListReset, later.allocator, uintptr_t{0}) == 0);
+    NoDebugMessages(later.device, "later-edition queue and sync slots");
+    ReleaseGuest(later.list);
+    ReleaseGuest(later.allocator);
+    ReleaseGuest(later.queue);
+    ReleaseGuest(later.fence);
+    ReleaseGuest(later.device);
+
+    Live earlier;
+    SX_REQUIRE(BuildLiveAtVersion(0x20001u, earlier));
+    SX_REQUIRE(Call(earlier.queue, kQueueExecuteCommandLists2XEarly, uintptr_t{0}, uintptr_t{0},
+                    uintptr_t{0x7}) == 0);
+    SX_REQUIRE(Call(earlier.queue, kQueueEnableLiveDebuggingXEarly, uintptr_t{1}, uintptr_t{0},
+                    uintptr_t{0}) == 0);
+    SX_REQUIRE(Call(earlier.list, kListSyncTopOfPipeXEarly, uintptr_t{0xc3c0},
+                    uintptr_t{0x80020000}, uintptr_t{0}, uintptr_t{0xffffffffff00ull}) == 0);
+    SX_REQUIRE(Call(earlier.list, kListSyncBottomOfPipeXEarly, uintptr_t{0x100000}, uintptr_t{0},
+                    uintptr_t{0}, uintptr_t{0xffffffffff00ull}) == 0);
+    SX_REQUIRE(Call(earlier.list, kListClose) == 0);
+    NoDebugMessages(earlier.device, "earlier-edition queue and sync slots");
+    ReleaseGuest(earlier.list);
+    ReleaseGuest(earlier.allocator);
+    ReleaseGuest(earlier.queue);
+    ReleaseGuest(earlier.fence);
+    ReleaseGuest(earlier.device);
+}
+
+// The display's mode list at the console's own output slot (+0xa8). The walk
+// is the one a title takes: the device queried for its DXGI device, the DXGI
+// device's adapter, the adapter's first output. The count-only ask answers
+// one mode, an array that fits reads it back whole, and an array that does
+// not answers more-data with nothing written past what fits.
+void TestOutputDisplayModeListX(Renderer& r) {
+    void* dxgi_device = nullptr;
+    const IID dxgi_device_iid = __uuidof(IDXGIDevice);
+    SX_REQUIRE(Call(r.live.device, kQueryInterface, reinterpret_cast<uintptr_t>(&dxgi_device_iid),
+                    reinterpret_cast<uintptr_t>(&dxgi_device)) == 0 &&
+               dxgi_device != nullptr);
+    void* adapter = nullptr;
+    SX_REQUIRE(Call(dxgi_device, kDxgiDevGetAdapter, reinterpret_cast<uintptr_t>(&adapter)) == 0 &&
+               adapter != nullptr);
+    void* output = nullptr;
+    SX_REQUIRE(Call(adapter, kAdapterEnumOutputs, uintptr_t{0},
+                    reinterpret_cast<uintptr_t>(&output)) == 0 &&
+               output != nullptr);
+
+    constexpr uint32_t kFormat = 2u;  // DXGI_FORMAT_R32G32B32A32_FLOAT, so the
+                                      // answer is checked against what was asked
+    uint32_t count = 0;
+    SX_REQUIRE(Call(output, kOutputGetDisplayModeListX, uintptr_t{kFormat}, uintptr_t{0},
+                    reinterpret_cast<uintptr_t>(&count), uintptr_t{0}) == 0);
+    SX_REQUIRE(count == 1);
+
+    TestModeX mode{};
+    count = 1;
+    SX_REQUIRE(Call(output, kOutputGetDisplayModeListX, uintptr_t{kFormat}, uintptr_t{0},
+                    reinterpret_cast<uintptr_t>(&count),
+                    reinterpret_cast<uintptr_t>(&mode)) == 0);
+    SX_REQUIRE(count == 1);
+    SX_REQUIRE(mode.width == 1920 && mode.height == 1080);
+    SX_REQUIRE(mode.refresh_numerator == 60000 && mode.refresh_denominator == 1000);
+    SX_REQUIRE(mode.format == kFormat);
+    SX_REQUIRE(mode.flags == 0);
+
+    count = 0;
+    TestModeX untouched{};
+    untouched.width = 0xDEADBEEFu;
+    SX_REQUIRE(Call(output, kOutputGetDisplayModeListX, uintptr_t{kFormat}, uintptr_t{0},
+                    reinterpret_cast<uintptr_t>(&count),
+                    reinterpret_cast<uintptr_t>(&untouched)) == kDxgiErrorMoreData);
+    SX_REQUIRE(count == 0);
+    SX_REQUIRE(untouched.width == 0xDEADBEEFu);  // nothing written past what fits
+
+    SX_REQUIRE(Call(output, kOutputGetDisplayModeListX, uintptr_t{kFormat}, uintptr_t{0},
+                    uintptr_t{0}, uintptr_t{0}) == static_cast<intptr_t>(E_INVALIDARG));
+
+    ReleaseGuest(output);
+    ReleaseGuest(adapter);
+    ReleaseGuest(dxgi_device);
+    NoDebugMessages(r.live.device, "output display mode list");
+}
+
 void TestResourceAllocationInfoSlot(Renderer& r) {
     using Slot25Fn =
         intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, void*, uintptr_t, uintptr_t, uintptr_t);
@@ -1584,7 +1810,6 @@ int main() {
     // run says it is one as well.
     _putenv_s("BLACKWALL_D3D12X_EXTENDED_SLOTS", "1");
     _putenv_s("BLACKWALL_REAL_TITLE", "1");
-
     Renderer renderer;
     if (!BuildRenderer(renderer)) {
         std::cerr << "[test_d3d12x_extended_slots] no device could be created\n";
@@ -1598,6 +1823,9 @@ int main() {
     TestXmemChargedCommittedResource(renderer);
     TestSharedSlotCallShapes(renderer);
     TestResourceAllocationInfoSlot(renderer);
+    TestResourceAllocationInfo2Slots(renderer);
+    TestQueueAndListConsoleSlots();
+    TestOutputDisplayModeListX(renderer);
     TestGuestDescriptorRanges(renderer);
     TestConstantBufferViewAlignment(renderer);
     TestNullViewDescriptors(renderer);

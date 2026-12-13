@@ -1795,11 +1795,83 @@ intptr_t BLACKWALL_GDK_CALLBACK OutputProxyRelease(void* self, uintptr_t, uintpt
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK OutputProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIOutput::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
+        // Formatted into a local buffer and written with one call, for the same
+        // reason the device's traced slot is: std::cerr's hex/dec manipulators
+        // are shared state, and a second thread logging a decimal count while
+        // they are set prints that count as hexadecimal.
+        char line[128];
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] XboxIDXGIOutput::vtable[%d](a1=0x%llx, a2=0x%llx, "
+                      "a3=0x%llx) -> E_NOTIMPL\n",
+                      Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                      static_cast<unsigned long long>(a3));
+        std::fputs(line, stderr);
     }
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+}
+
+// The console's display-mode description: the host's DXGI_MODE_DESC fields and
+// one trailing word of mode flags the console's scanout adds. 32 bytes, so a
+// caller walking the list by this stride stays inside what was written.
+struct XboxDxgiModeDescX {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    DXGI_RATIONAL refresh_rate{};
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    DXGI_MODE_SCANLINE_ORDER scanline_ordering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+    DXGI_MODE_SCALING scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+    uint32_t flags = 0;
+};
+static_assert(sizeof(XboxDxgiModeDescX) == 32, "the console's mode description is 32 bytes");
+
+// IDXGIOutput::GetDisplayModeListX (+0xa8, slot 21): the console's form of the
+// host's GetDisplayModeList, with each mode's flags word. The runner's display
+// is the one mode the console names, 1080p at 60 Hz, in the format the caller
+// asked for. With no mode array the call is a count query and answers the
+// count alone; an array too small for the list answers more-data with the
+// number that did fit written, as the host's own list method does.
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxyGetDisplayModeListX(
+    void* /*self*/, uintptr_t format_raw, uintptr_t /*flags*/, uintptr_t pCount,
+    uintptr_t pModes) {
+    auto* count = reinterpret_cast<uint32_t*>(pCount);
+    if (!count) return static_cast<intptr_t>(E_INVALIDARG);
+    constexpr uint32_t kModeCount = 1;
+    const auto requested = static_cast<DXGI_FORMAT>(format_raw);
+    if (!pModes) {
+        *count = kModeCount;
+        if (TraceEnabled()) {
+            char line[128];
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][d3d12_xs] XboxIDXGIOutput::GetDisplayModeListX(fmt=%u, "
+                          "count query) -> S_OK (%u)\n",
+                          static_cast<uint32_t>(requested), kModeCount);
+            std::fputs(line, stderr);
+        }
+        return 0;
+    }
+    XboxDxgiModeDescX mode;
+    mode.width = 1920;
+    mode.height = 1080;
+    mode.refresh_rate.Numerator = 60000;
+    mode.refresh_rate.Denominator = 1000;
+    mode.format = requested;
+    const uint32_t room = *count;
+    const uint32_t written = room < kModeCount ? room : kModeCount;
+    if (written != 0) {
+        *reinterpret_cast<XboxDxgiModeDescX*>(pModes) = mode;
+    }
+    *count = written;
+    if (TraceEnabled()) {
+        char line[128];
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] XboxIDXGIOutput::GetDisplayModeListX(fmt=%u, "
+                      "room=%u) -> %s (%u written)\n",
+                      static_cast<uint32_t>(requested), room,
+                      written < kModeCount ? "DXGI_ERROR_MORE_DATA" : "S_OK", written);
+        std::fputs(line, stderr);
+    }
+    return written < kModeCount ? static_cast<intptr_t>(static_cast<int32_t>(0x887A0023u))
+                                : 0;  // 0x887A0023: DXGI_ERROR_MORE_DATA
 }
 
 template <size_t... Is>
@@ -1812,7 +1884,16 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::
     };
 }
 
-const auto kXboxDXGIOutputProxyVtbl = MakeOutputProxyVtable(std::make_index_sequence<21>{});
+// The index sequence names how many traced slots follow the three shared
+// entries, so the table holds 24 entries and slot 21 is the 19th traced one,
+// not the last: it is overridden below with the console's mode-list query.
+std::array<ComVtableFn, 24> BuildOutputProxyVtable() {
+    auto vtbl = MakeOutputProxyVtable(std::make_index_sequence<21>{});
+    vtbl[21] = reinterpret_cast<ComVtableFn>(&OutputProxyGetDisplayModeListX);  // +0xa8
+    return vtbl;
+}
+
+const auto kXboxDXGIOutputProxyVtbl = BuildOutputProxyVtable();
 
 struct XboxDXGIAdapterProxy {
     const ComVtableFn* lpVtbl;
@@ -9241,6 +9322,57 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEnhancedBarrier(
 #endif
 }
 
+// The console's explicit pipeline sync points, list slots 129/130 on the
+// earlier table and 131/132 (+0x418/+0x420) on the later one:
+// SyncTopOfPipeX/SyncBottomOfPipeX(list, sync, control, address, size). Later
+// work waits for the work recorded before the point, and the caches over
+// [address, address+size) are written back or invalidated as the control word
+// says. The host has no ranged form, so the point becomes the widest legal
+// pair at the recorded position: the unordered-access barrier over every
+// resource and the aliasing barrier over every placed resource. The size word
+// rides on the stack and is logged, not acted on.
+intptr_t CmdListSyncPointXImpl(void* self, uintptr_t sync, uintptr_t control,
+                               uintptr_t address, uintptr_t size, const char* name) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    if (!obj || !obj->pc_list) return static_cast<intptr_t>(E_INVALIDARG);
+    if (TraceEnabled()) {
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] CmdList::%s(sync=0x%llx, control=0x%llx, "
+                      "addr=0x%llx, size=0x%llx) -> global barrier pair\n",
+                      name, static_cast<unsigned long long>(sync),
+                      static_cast<unsigned long long>(control),
+                      static_cast<unsigned long long>(address),
+                      static_cast<unsigned long long>(size));
+        std::fputs(line, stderr);
+    }
+    D3D12_RESOURCE_BARRIER barriers[2];
+    barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barriers[0].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    barriers[0].UAV.pResource = nullptr;
+    barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    barriers[1].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    barriers[1].Aliasing.pResourceBefore = nullptr;
+    barriers[1].Aliasing.pResourceAfter = nullptr;
+    obj->pc_list->ResourceBarrier(2, barriers);
+    return 0;
+#else
+    (void)self; (void)sync; (void)control; (void)address; (void)size; (void)name;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSyncTopOfPipeX(
+    void* self, uintptr_t sync, uintptr_t control, uintptr_t address, uintptr_t size) {
+    return CmdListSyncPointXImpl(self, sync, control, address, size, "SyncTopOfPipeX");
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK CmdListSyncBottomOfPipeX(
+    void* self, uintptr_t sync, uintptr_t control, uintptr_t address, uintptr_t size) {
+    return CmdListSyncPointXImpl(self, sync, control, address, size, "SyncBottomOfPipeX");
+}
+
 // The console's GPU WaitForValue. It is the same bottom-of-pipe wait the
 // WaitOnAddress slot records, with the addition that a list carrying one is
 // marked for splitting: the queue submits the lists before it, honours the
@@ -9272,8 +9404,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitForValue(
 #endif
 }
 
-std::array<ComVtableFn, 96> BuildCmdListVtable() {
-    auto vtbl = MakeCmdListVtable(std::make_index_sequence<93>{});
+// 150 entries: the later table's method count. The earlier one stops two
+// short, but a call past a shorter table read into whatever the linker placed
+// beside it - the retail boot's sync-point calls at the later table's 0x418
+// and 0x420 landed in the queue table that followed and were answered by the
+// queue's traced slots under the queue's name. Every slot from here to the
+// table's end is a real entry, so a call is answered or counted, never read
+// out of bounds.
+std::array<ComVtableFn, 150> BuildCmdListVtable() {
+    auto vtbl = MakeCmdListVtable(std::make_index_sequence<147>{});
     vtbl[6] = &CmdListSetName;
     vtbl[8] = &CmdListGetType;
     vtbl[9] = &CmdListClose;
@@ -9363,6 +9502,11 @@ std::array<ComVtableFn, 96> BuildCmdListVtable() {
     vtbl[78] = reinterpret_cast<ComVtableFn>(&CmdListDispatchMesh);
     vtbl[79] = reinterpret_cast<ComVtableFn>(&CmdListEnhancedBarrier);
     vtbl[87] = reinterpret_cast<ComVtableFn>(&CmdListWaitForValue);
+    // The console's pipeline sync points, at the earlier table's 0x408/0x410.
+    // The later table picks them up two slots further on through the shift
+    // below, at 0x418/0x420, which is where a later kit's title calls them.
+    vtbl[129] = reinterpret_cast<ComVtableFn>(&CmdListSyncTopOfPipeX);
+    vtbl[130] = reinterpret_cast<ComVtableFn>(&CmdListSyncBottomOfPipeX);
     return vtbl;
 }
 const auto kXboxCmdListProxyVtbl = BuildCmdListVtable();
@@ -9370,9 +9514,9 @@ const auto kXboxCmdListProxyVtbl = BuildCmdListVtable();
 // slots 59 and 60, so each method after them sits two slots further on:
 // CopyTextureRegionX is slot 85. Checked against the method names in the
 // debug driver each SDK's titles ship with.
-std::array<ComVtableFn, 96> BuildCmdListVtableV4() {
+std::array<ComVtableFn, 150> BuildCmdListVtableV4() {
     const auto older = BuildCmdListVtable();
-    const auto unnamed = MakeCmdListVtable(std::make_index_sequence<93>{});
+    const auto unnamed = MakeCmdListVtable(std::make_index_sequence<147>{});
     auto vtbl = older;
     for (size_t slot = 59; slot < vtbl.size(); ++slot) {
         const bool named = slot >= 61 && older[slot - 2] != unnamed[slot - 2];
@@ -11382,6 +11526,44 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyCopyTileMappings(
 #endif
 }
 
+// The console's frame-token submission, which the later kits' tables carry at
+// 0x118 (slot 35) and the earlier ones at 0x108 (slot 33): the slot-10
+// submission with a frame token and a flags word after the list array. The
+// submission itself is the slot-10 path; the token rides in the extra word that
+// path already logs and does not act on, and the flags word in the fourth
+// register is not read.
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists2X(
+    void* self, uintptr_t num, uintptr_t ppLists, uintptr_t frame_token) {
+    if (TraceEnabled()) {
+        char line[128];
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::ExecuteCommandLists2X("
+                      "count=%llu, token=0x%llx)\n",
+                      static_cast<unsigned long long>(num),
+                      static_cast<unsigned long long>(frame_token));
+        std::fputs(line, stderr);
+    }
+    return QueueProxyExecuteCommandLists(self, num, ppLists, frame_token);
+}
+
+// The console's live-debugging toggle, two slots past the frame-token
+// submission on both tables (0x120/0x110): a switch the console's debugger
+// owns and a title asks for while it runs. The runner has no live-debug
+// server, so the switch is accepted and answered; nothing is written through
+// any argument.
+intptr_t BLACKWALL_GDK_CALLBACK QueueProxyEnableLiveDebuggingX(
+    void* /*self*/, uintptr_t enable, uintptr_t, uintptr_t) {
+    if (TraceEnabled()) {
+        char line[128];
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::EnableLiveDebuggingX("
+                      "enable=0x%llx) -> S_OK\n",
+                      static_cast<unsigned long long>(enable));
+        std::fputs(line, stderr);
+    }
+    return 0;
+}
+
 std::array<ComVtableFn, 64> BuildQueueProxyVtable() {
     auto vtbl = MakeQueueProxyVtable(std::make_index_sequence<61>{});
     vtbl[6] = &QueueProxySetName;
@@ -11399,6 +11581,10 @@ std::array<ComVtableFn, 64> BuildQueueProxyVtable() {
     vtbl[17] = &QueueProxyGetClockCalibration;
     vtbl[18] = &QueueProxyGetDesc;
     vtbl[30] = &QueueProxyPresentX;
+    // The console's own submission and debugging pair, at the earlier table's
+    // positions (0x108/0x110).
+    vtbl[33] = reinterpret_cast<ComVtableFn>(&QueueProxyExecuteCommandLists2X);
+    vtbl[34] = reinterpret_cast<ComVtableFn>(&QueueProxyEnableLiveDebuggingX);
     return vtbl;
 }
 
@@ -11425,6 +11611,11 @@ std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
     vtbl[19] = &QueueProxyGetClockCalibration;
     vtbl[20] = &QueueProxyGetDesc;
     vtbl[32] = &QueueProxyPresentX;  // +0x100, observed at 0x1404f60d3
+    // The same pair two slots further on, at the later table's 0x118/0x120: the
+    // submission a later kit's title makes instead of slot 10, and the switch
+    // beside it.
+    vtbl[35] = reinterpret_cast<ComVtableFn>(&QueueProxyExecuteCommandLists2X);  // +0x118
+    vtbl[36] = reinterpret_cast<ComVtableFn>(&QueueProxyEnableLiveDebuggingX);   // +0x120
     return vtbl;
 }
 
@@ -12569,12 +12760,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandQueue(void* self, uintptr_t pD
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandQueueX(void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppQueue) {
+    const intptr_t hr = ProxyCreateCommandQueue(self, pDesc, riid, ppQueue);
     if (TraceEnabled()) {
+        // The result is part of the line, so a scan of a boot log cannot read
+        // this slot's calls as not-implemented ones: they are the queue
+        // creations the console's own creation slot forwards.
         const uint32_t raw_type = pDesc ? *reinterpret_cast<const uint32_t*>(pDesc) : 0;
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[48]/+0x180(raw_type=0x"
-                  << std::hex << raw_type << std::dec << ")\n";
+        char line[112];
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandQueueX(type=0x%x) "
+                      "-> 0x%llx\n",
+                      raw_type, static_cast<unsigned long long>(static_cast<uint32_t>(hr)));
+        std::fputs(line, stderr);
     }
-    return ProxyCreateCommandQueue(self, pDesc, riid, ppQueue);
+    return hr;
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCheckFeatureSupport(
@@ -16628,6 +16827,10 @@ std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     // signature object, not a desktop subobject stream.
     vtbl[57] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineStateCacheDesc);  // +0x1c8
     vtbl[48] = &ProxyCreateCommandQueueX;                                              // +0x180
+    // 0x360: the console's own position for the allocation-info-2 query. Slot
+    // 67 stays wired beside it for the callers that reach the handler through
+    // the derived interface map, which names the host's interface order.
+    vtbl[108] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceAllocationInfo2);       // +0x360
     vtbl[68] = &ProxySlot68XboxInfo;                                                   // +0x220
     vtbl[69] = &ProxySlot69XboxSetting;                                                // +0x228
     vtbl[73] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandListX);                // +0x248
