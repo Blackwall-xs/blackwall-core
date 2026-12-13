@@ -10,9 +10,11 @@
 #include <memory>
 
 #include "blackwall/loader/pe_mapper.h"
+#include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/bringup_watchdog.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
 #include "blackwall/runtime/driver_cache_trim.h"
 #include "blackwall/runtime/timer_resolution.h"
@@ -376,15 +378,43 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // to the system's default tick. The scope ends when the call returns.
         runtime::TimerResolutionGuard timer_resolution;
         InstallCrashReporter(crash_context);
+        // The call into the guest sits in an SEH wrapper whose filter runs on
+        // the second pass, after any handler the title itself owns has had its
+        // turn: a fault the guest swallows and then dies from further on still
+        // prints the shim-result ring here, with the value the fault was
+        // chasing in it. The wrapper never handles the exception, so a fault
+        // does not come back and the path after it runs only for a clean call.
         if (call_export) {
-            call_st = image.CallExportedEntry(config_.in_process_entry, exit_code);
+            void* entry = image.GetExportAddress(config_.in_process_entry);
+            if (entry) {
+                constexpr auto RunEntry = [](void* ctx) -> uint64_t {
+                    using GuestEntryFn = int (*)();
+                    return static_cast<uint64_t>(reinterpret_cast<GuestEntryFn>(ctx)());
+                };
+                SehCallGuest(RunEntry, entry, &exit_code);
+                call_st = Status::Ok();
+            } else {
+                call_st = Status::Error(StatusCode::NotFound,
+                                        "Exported guest entry not found: " +
+                                            config_.in_process_entry);
+            }
         } else {
             set_env("BLACKWALL_REAL_TITLE", "1");
             // A title's relative paths start at its package root, as on the console.
             SetCurrentDirectoryA(drive_mapped ? "G:\\" : abs_pkg_dir.c_str());
             std::cout << "[Blackwall][loader] Entering native PE entry point at "
                       << image.EntryPointAddress() << std::endl;
-            call_st = image.CallEntryPoint(exit_code);
+            void* entry = image.EntryPointAddress();
+            if (entry) {
+                constexpr auto RunEntry = [](void* ctx) -> uint64_t {
+                    using NativeEntryFn = int (*)();
+                    return static_cast<uint64_t>(reinterpret_cast<NativeEntryFn>(ctx)());
+                };
+                SehCallGuest(RunEntry, entry, &exit_code);
+                call_st = Status::Ok();
+            } else {
+                call_st = Status::Error(StatusCode::NotFound, "PE image has no entry point");
+            }
         }
         RemoveCrashReporter();
         // A run that comes back still says what the trace recorded; a run that

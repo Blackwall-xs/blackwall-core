@@ -4,6 +4,8 @@
 #include "blackwall/loader/stub_thunk.h"
 
 #include <cstring>
+
+#include "blackwall/runtime/av_trace.h"
 #include <iostream>
 
 #if defined(_WIN32)
@@ -208,6 +210,10 @@ uint64_t StubThunkTable::Dispatch(uint32_t stub_id, const uint64_t* args4) {
             std::cout << sym;
         }
         std::cout << " (hit #" << hits << ") -> returning 0x" << std::hex << ret << std::dec << "\n";
+    }
+    if (blackwall::AvTraceArmed()) {
+        const std::string who = dll + "!" + (by_ord ? ("#" + std::to_string(ord)) : sym);
+        blackwall::AvTraceRecord("stub", who.c_str(), ret);
     }
     return ret;
 }

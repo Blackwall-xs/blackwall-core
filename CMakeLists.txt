@@ -176,6 +176,8 @@ add_library(blackwall_core STATIC
     src/runtime/driver_cache_trim.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
+    src/runtime/av_trace.cpp
+    src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
     src/runtime/diag_mcp.cpp
@@ -721,6 +723,13 @@ if(WIN32)
     # calls through one generated tracing thunk to prove it reaches the import
     # it was built for and records the call.
     blackwall_add_test(test_boot_trace tests/test_boot_trace.cpp)
+    # I277: the last-N shim result ring behind the first-chance fault tracer,
+    # and the SEH wrapper that prints it on the second pass of a fault a guest
+    # handler let through. The ring is held against the inert and the armed
+    # path, its wrap, and the wrapper against a real access violation at the
+    # -1 sentinel the issue chases.
+    blackwall_add_test(test_av_trace tests/test_av_trace.cpp)
+    blackwall_enable_warnings(test_av_trace)
     # F53: the shim-open half of the trace is checked against the DirectStorage
     # shim's own open, not against the recorder, so the test calls the real
     # `DStorageOpenFile` / `DStorageOpenXvdFile` of the built DLL.

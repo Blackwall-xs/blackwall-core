@@ -1,0 +1,225 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "blackwall/runtime/av_trace.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+#include "blackwall/runtime/thread_dump.h"
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+// The ring itself is one page every module maps, because a shim is a DLL with
+// its own copy of this code: a record it made in its own statics would never
+// reach the block the runner prints beside a fault. The page shape and the
+// spin lock follow `boot_trace.cpp`, which made the same argument for its two
+// shim-side fields.
+
+namespace blackwall {
+
+namespace {
+
+constexpr size_t kApiName = 32;
+constexpr size_t kDetailName = 56;
+constexpr size_t kCapacity = 64;
+
+struct AvTraceEntry {
+    uint64_t seq;
+    uint64_t result;
+    uint32_t thread;
+    char api[kApiName];
+    char detail[kDetailName];
+};
+
+struct SharedAvTrace {
+    volatile long lock;
+    volatile long armed;
+    volatile long long taken;  // total records, ever; the ring holds the tail
+    AvTraceEntry entries[kCapacity];
+};
+
+void CopyTruncated(char* dst, size_t cap, const char* src) {
+    if (cap == 0) return;
+    dst[0] = '\0';
+    if (!src || src[0] == '\0') return;
+    size_t i = 0;
+    for (; i + 1 < cap && src[i] != '\0'; ++i) {
+        dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+#if defined(_WIN32)
+
+SharedAvTrace* SharedAvTracePage() {
+    static SharedAvTrace* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::wstring name = std::wstring(L"Local\\BlackwallAvTrace-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedAvTrace), name.c_str());
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedAvTrace));
+            if (view != nullptr) {
+                page = static_cast<SharedAvTrace*>(view);
+            }
+            CloseHandle(mapping);  // the view keeps the section alive
+        }
+    });
+    // A host that refused the mapping still records, into this module's copy:
+    // the ring is then as local as the rest of the trace.
+    static SharedAvTrace local{};
+    return page != nullptr ? page : &local;
+}
+
+void LockPage(SharedAvTrace& page) {
+    while (InterlockedCompareExchange(&page.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+void UnlockPage(SharedAvTrace& page) { InterlockedExchange(&page.lock, 0); }
+
+#else
+
+SharedAvTrace* SharedAvTracePage() {
+    static SharedAvTrace local{};
+    return &local;
+}
+
+void LockPage(SharedAvTrace&) {}
+void UnlockPage(SharedAvTrace&) {}
+
+#endif
+
+// The armed answer. -1 means "not decided yet"; the first reader takes it from
+// the environment, and an explicit SetArmedForTest always wins over it.
+std::atomic<int> g_armed{-1};
+
+bool ArmedFromEnvironment() {
+    const char* a = std::getenv("BLACKWALL_AV_TRACE");
+    const char* b = std::getenv("BLACKWALL_TRACE_AV");
+    return (a && a[0] == '1' && a[1] == '\0') || (b && b[0] == '1' && b[1] == '\0');
+}
+
+// The dedupe for the fault block, keyed on the exception record pointer: the
+// same exception hands every handler that sees it (the vectored chain on the
+// first pass, an SEH filter on the second) the same record, so one block
+// prints per exception. A process-wide one-shot would be wrong here: the chain
+// the issue chases is two faults, a first-chance AV the guest's own handler
+// swallows and the fault that kills the run later, and the later one must
+// still name the shim results it went out on.
+std::atomic<const void*> g_fault_noted{nullptr};
+
+void AppendLine(const char* text) {
+    runtime::WriteRawHandle(runtime::RawStderrHandle(), text, std::strlen(text));
+}
+
+}  // namespace
+
+bool AvTraceArmed() {
+    int state = g_armed.load(std::memory_order_acquire);
+    if (state < 0) {
+        state = ArmedFromEnvironment() ? 1 : 0;
+        g_armed.store(state, std::memory_order_release);
+    }
+    return state != 0;
+}
+
+void AvTraceSetArmedForTest(bool armed) {
+    g_armed.store(armed ? 1 : 0, std::memory_order_release);
+}
+
+void AvTraceRecord(const char* api, const char* detail, uint64_t result) {
+    if (!AvTraceArmed()) return;
+    SharedAvTrace& page = *SharedAvTracePage();
+    LockPage(page);
+    const long long taken = ++page.taken;
+    AvTraceEntry& slot = page.entries[(taken - 1) % kCapacity];
+    slot.seq = static_cast<uint64_t>(taken);
+    slot.result = result;
+#if defined(_WIN32)
+    slot.thread = GetCurrentThreadId();
+#else
+    slot.thread = 0;
+#endif
+    CopyTruncated(slot.api, sizeof(slot.api), api);
+    CopyTruncated(slot.detail, sizeof(slot.detail), detail);
+    UnlockPage(page);
+}
+
+uint64_t AvTraceRecordedCount() {
+    SharedAvTrace& page = *SharedAvTracePage();
+    const long long taken = page.taken;
+    return taken < 0 ? 0 : static_cast<uint64_t>(taken);
+}
+
+std::string AvTraceSnapshot() {
+    SharedAvTrace& page = *SharedAvTracePage();
+    std::string out;
+    LockPage(page);
+    const long long taken = page.taken;
+    // The window is the last kCapacity records, both ends included, so the
+    // first slot read is the one record taken - kCapacity + 1 landed in; one
+    // lower and the window is kCapacity + 1 wide and its first slot reads the
+    // newest record aliased onto it.
+    const long long first = taken >= static_cast<long long>(kCapacity)
+                                ? taken - static_cast<long long>(kCapacity) + 1
+                                : 1;
+    for (long long i = first; i <= taken; ++i) {
+        const AvTraceEntry& slot = page.entries[static_cast<size_t>((i - 1) % kCapacity)];
+        char line[192] = {};
+        std::snprintf(line, sizeof(line), "shim[%llu] thread %u api=%s detail=%s result=0x%llX\n",
+                      static_cast<unsigned long long>(slot.seq), slot.thread,
+                      slot.api[0] ? slot.api : "?", slot.detail[0] ? slot.detail : "-",
+                      static_cast<unsigned long long>(slot.result));
+        out += line;
+    }
+    UnlockPage(page);
+    return out;
+}
+
+#if defined(_WIN32)
+void AvTraceNoteFault(const _EXCEPTION_POINTERS* info, const char* phase) {
+    // Only the faults the issue chases, not every first-chance code a guest
+    // raise or a guard page puts through the chain.
+    DWORD code = 0;
+    const void* record = nullptr;
+    if (info && info->ExceptionRecord) {
+        code = info->ExceptionRecord->ExceptionCode;
+        record = info->ExceptionRecord;
+    }
+    if (code != 0xC0000005u && code != 0x80000003u && code != 0xC0000409u) {
+        return;
+    }
+#else
+void AvTraceNoteFault(const EXCEPTION_POINTERS* info, const char* phase) {
+    (void)info;
+    const void* record = nullptr;
+#endif
+    if (record != nullptr &&
+        g_fault_noted.exchange(record, std::memory_order_acq_rel) == record) {
+        // The same exception seen again, the SEH second pass after the
+        // vectored first pass: its block is already out.
+        return;
+    }
+    char header[128] = {};
+    std::snprintf(header, sizeof(header), "[Blackwall][av-trace] %s: last shim results\n",
+                  phase ? phase : "fault");
+    AppendLine(header);
+    const std::string snapshot = AvTraceSnapshot();
+    if (snapshot.empty()) {
+        AppendLine("  (ring empty: no shim result recorded)\n");
+        return;
+    }
+    AppendLine(snapshot.c_str());
+}
+
+}  // namespace blackwall
