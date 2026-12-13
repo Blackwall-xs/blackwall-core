@@ -14347,6 +14347,29 @@ void SafeWriteNull(uintptr_t out) {
 #endif
 }
 
+#if defined(_WIN32)
+// The console's texture layouts past the four the desktop defines. The console
+// names its own page-swizzle families (the 4 KB blocks its textures default to)
+// with layout values the host has no meaning for, and a query that carries one
+// is refused with a size no caller can place memory with. The backing the host
+// commits is laid out by the host itself, and the console memory the title
+// reads and writes is the shim's own, detiled and retiled around that backing
+// by the XG layout work, so the answer the caller needs is the host's for a
+// layout the host does define. The four the host defines pass through; every
+// other value asks the host to pick.
+D3D12_TEXTURE_LAYOUT HostTextureLayout(uint32_t console_layout) {
+    switch (console_layout) {
+        case D3D12_TEXTURE_LAYOUT_UNKNOWN:
+        case D3D12_TEXTURE_LAYOUT_ROW_MAJOR:
+        case D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE:
+        case D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE:
+            return static_cast<D3D12_TEXTURE_LAYOUT>(console_layout);
+        default:
+            return D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    }
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo(
     void* arg0, uintptr_t arg1, uintptr_t visibleMask, uintptr_t numDescs, uintptr_t pDescs) {
 #if defined(_WIN32)
@@ -14360,6 +14383,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo(
         sret_ptr = reinterpret_cast<uintptr_t>(arg0);
     }
     if (obj && obj->pc_device && sret_ptr && pDescs && numDescs > 0 && numDescs <= 256) {
+        const bool trace = TraceEnabled();
+        if (trace) {
+            std::cerr << "[Blackwall][d3d12_xs] ProxyGetResourceAllocationInfo(sret=0x"
+                      << std::hex << sret_ptr << " this=0x" << reinterpret_cast<uintptr_t>(obj)
+                      << " visible=0x" << visibleMask << " num=" << std::dec << numDescs << ")\n";
+        }
         std::vector<D3D12_RESOURCE_DESC> descs(static_cast<size_t>(numDescs));
         const auto* src = reinterpret_cast<const D3D12_RESOURCE_DESC*>(pDescs);
         for (size_t i = 0; i < descs.size(); ++i) {
@@ -14370,10 +14399,43 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo(
                 descs[i].Flags = static_cast<D3D12_RESOURCE_FLAGS>(
                     descs[i].Flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
             }
+            descs[i].Layout = HostTextureLayout(static_cast<uint32_t>(descs[i].Layout));
         }
-        *reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(sret_ptr) =
-            obj->pc_device->GetResourceAllocationInfo(
+        if (trace) {
+            const D3D12_RESOURCE_DESC& raw = src[0];
+            const D3D12_RESOURCE_DESC& san = descs[0];
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::GetResourceAllocationInfo(visible=0x"
+                      << std::hex << visibleMask << " num=" << std::dec << numDescs
+                      << ") desc0: dim=" << static_cast<uint32_t>(raw.Dimension)
+                      << " w=" << raw.Width << " h=" << raw.Height
+                      << " align=0x" << std::hex << raw.Alignment
+                      << " layout=" << static_cast<uint32_t>(raw.Layout)
+                      << "->" << static_cast<uint32_t>(san.Layout)
+                      << " flags=0x" << static_cast<uint32_t>(raw.Flags)
+                      << "->0x" << static_cast<uint32_t>(san.Flags)
+                      << " fmt=" << std::dec << static_cast<int>(raw.Format)
+                      << " samples=" << raw.SampleDesc.Count << "\n";
+        }
+        D3D12_RESOURCE_ALLOCATION_INFO info = obj->pc_device->GetResourceAllocationInfo(
+            static_cast<UINT>(visibleMask), static_cast<UINT>(descs.size()), descs.data());
+        // An alignment the console names that the host does not accept for the
+        // layout it answered is retried with the host's own choice: the query is
+        // a pure sizing call, so asking it again costs nothing and the caller
+        // needs a size it can place memory with, not a refusal.
+        if (info.SizeInBytes == 0 || info.SizeInBytes == UINT64_MAX) {
+            for (auto& d : descs) d.Alignment = 0;
+            info = obj->pc_device->GetResourceAllocationInfo(
                 static_cast<UINT>(visibleMask), static_cast<UINT>(descs.size()), descs.data());
+            if (trace) {
+                std::cerr << "[Blackwall][d3d12_xs] GetResourceAllocationInfo: alignment retry -> 0x"
+                          << std::hex << info.SizeInBytes << std::dec << "\n";
+            }
+        }
+        if (trace) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::GetResourceAllocationInfo -> size=0x"
+                      << std::hex << info.SizeInBytes << " align=0x" << info.Alignment << std::dec << "\n";
+        }
+        *reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(sret_ptr) = info;
     }
     return static_cast<intptr_t>(sret_ptr);
 #else
@@ -15658,6 +15720,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource2(
 // answering it in the struct shape would zero the first 16 bytes of the proxy
 // itself, vtable pointer first. The slot therefore answers intptr_t and tells
 // the shapes apart by where the proxy sits, the same dispatch slot 25 uses.
+// Unlike slot 25, no layout translation is needed here: the console shape
+// carries no descriptor at all (it is answered E_NOTIMPL), and the desktop
+// shape's D3D12_RESOURCE_DESC1 already names a layout the host defines.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo2(
     void* arg0, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3, uintptr_t arg4,
     uintptr_t arg5) {

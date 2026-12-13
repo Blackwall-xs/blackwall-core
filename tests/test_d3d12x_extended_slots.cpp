@@ -65,6 +65,8 @@ constexpr int kDevCreateShaderResourceView = 18;
 constexpr int kDevCreateUnorderedAccessView = 19;
 constexpr int kDevCreateRenderTargetView = 20;
 constexpr int kDevGetDeviceRemovedReason = 37;
+// The sizing query behind every committed and placed resource, at +0xc8.
+constexpr int kDevGetResourceAllocationInfo = 25;
 constexpr int kDevCreateCommittedResource = 27;
 constexpr int kDevCreateCommittedResourceX = 127;
 // F28: the versioned slots this run reaches in both call shapes.
@@ -895,6 +897,80 @@ void TestSharedSlotCallShapes(Renderer& r) {
     SX_REQUIRE(std::memcmp(proxy_head_before, proxy_head_after, sizeof(proxy_head_after)) == 0);
 }
 
+// Slot 25 answers the sizing query behind every committed and placed resource
+// the console runtime makes. The caller reads the returned size's high dword
+// and asserts it is zero, so a refusal (a size of all ones) halts the boot the
+// moment a descriptor names a layout the host does not define. The cases here
+// are the shapes that reach it: the desktop's own texture and buffer shapes,
+// and the console's page-swizzle layouts and flag bits, each answered with a
+// size and an alignment memory can be placed with.
+void TestResourceAllocationInfoSlot(Renderer& r) {
+    using Slot25Fn =
+        intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, void*, uintptr_t, uintptr_t, uintptr_t);
+    const auto slot25 = reinterpret_cast<Slot25Fn>(
+        (*reinterpret_cast<void***>(r.live.device))[kDevGetResourceAllocationInfo]);
+    SX_REQUIRE(slot25 != nullptr);
+
+    // The Win64 sret shape: the hidden return buffer first, the device second,
+    // one descriptor. Every case reads back a placement-legal answer and a
+    // device that is still alive.
+    const auto query = [&](const D3D12_RESOURCE_DESC& desc) {
+        D3D12_RESOURCE_ALLOCATION_INFO info{};
+        const intptr_t sret =
+            slot25(&info, r.live.device, uintptr_t{0}, uintptr_t{1},
+                   reinterpret_cast<uintptr_t>(&desc));
+        SX_REQUIRE(sret == reinterpret_cast<intptr_t>(&info));
+        SX_REQUIRE(info.SizeInBytes != 0);
+        SX_REQUIRE(info.SizeInBytes != UINT64_MAX);
+        SX_REQUIRE((info.SizeInBytes >> 32) == 0);
+        SX_REQUIRE(info.Alignment != 0);
+        SX_REQUIRE((info.Alignment & (info.Alignment - 1)) == 0);
+        SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);
+        return info;
+    };
+
+    D3D12_RESOURCE_DESC tex{};
+    tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    tex.Width = 256;
+    tex.Height = 128;
+    tex.DepthOrArraySize = 1;
+    tex.MipLevels = 1;
+    tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    tex.SampleDesc.Count = 1;
+    const D3D12_RESOURCE_ALLOCATION_INFO plain = query(tex);
+    SX_REQUIRE(plain.SizeInBytes >= 256ull * 128ull * 4ull);
+
+    D3D12_RESOURCE_DESC buf{};
+    buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buf.Width = 65536;
+    buf.Height = 1;
+    buf.DepthOrArraySize = 1;
+    buf.MipLevels = 1;
+    buf.Format = DXGI_FORMAT_UNKNOWN;
+    buf.SampleDesc.Count = 1;
+    buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    query(buf);
+
+    // The console's page-swizzle layout values, carried with the console-only
+    // flag bits above the desktop's mask and the 4 KB alignment the console
+    // names. The slot answers each with the host's own size for a layout the
+    // host defines, never a refusal, and the same texture at the default
+    // alignment besides.
+    for (const uint32_t console_layout : {4u, 5u, 6u}) {
+        D3D12_RESOURCE_DESC swizzled = tex;
+        swizzled.Alignment = 0x1000;
+        swizzled.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(console_layout);
+        swizzled.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x300000u);
+        query(swizzled);
+    }
+    D3D12_RESOURCE_DESC default_align = tex;
+    default_align.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(5);
+    default_align.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x300000u);
+    query(default_align);
+
+    NoDebugMessages(r.live.device, "resource allocation info slot");
+}
+
 // The descriptor range a heap proxy owns, which is what the descriptor-write
 // paths check a handle against. A heap the host made whole answers over the
 // slots the host heap holds; a heap whose records the title placed in its own
@@ -1272,6 +1348,7 @@ int main() {
     TestCommittedResourceX(renderer);
     TestXmemChargedCommittedResource(renderer);
     TestSharedSlotCallShapes(renderer);
+    TestResourceAllocationInfoSlot(renderer);
     TestGuestDescriptorRanges(renderer);
     TestConstantBufferViewAlignment(renderer);
     TestNullViewDescriptors(renderer);
