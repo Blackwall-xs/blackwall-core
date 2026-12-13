@@ -796,8 +796,10 @@ typedef enum D3D12XBOX_VTABLE_INTERFACE_KIND {
     D3D12XBOX_VTABLE_INTERFACE_COUNT = 3
 } D3D12XBOX_VTABLE_INTERFACE_KIND;
 
-// The widest vtable any of the three proxies carries (the device's is 128).
-#define D3D12XBOX_VTABLE_SLOT_LIMIT 128u
+// The widest vtable any of the three proxies carries: the device's is 136 and
+// the later command list's is 150, so the telemetry counts a probe on any
+// slot of either.
+#define D3D12XBOX_VTABLE_SLOT_LIMIT 160u
 
 // One slot that was probed and the number of times it was. `LastSequence` is the
 // probe's position in the process-wide order, which says whether the call came
