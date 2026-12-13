@@ -1,3 +1,6 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #ifndef BLACKWALL_GPU_DXBC_LINKAGE_H
 #define BLACKWALL_GPU_DXBC_LINKAGE_H
 
@@ -104,8 +107,8 @@ bool RepairGraphicsVsPsLinkage(const std::vector<uint8_t>& vs_container,
 // for the same state twice, or asks for many states built from the same two
 // modules, pays for one parse and one rebuild. Both positive answers (the
 // repaired bytes) and negative ones (coverage already holds, or the pair
-// cannot be parsed or patched) are cached; the report of a cache hit carries
-// only the answer, not the row counts.
+// cannot be parsed or patched) are cached, each with the report its decision
+// produced, so a hit reports the same answer a fresh run would.
 bool RepairGraphicsVsPsLinkageCached(const std::vector<uint8_t>& vs_container,
                                      const std::vector<uint8_t>& ps_container,
                                      std::vector<uint8_t>* repaired_vs,

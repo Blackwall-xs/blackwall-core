@@ -87,7 +87,10 @@ bool ParseDxbcParts(const std::vector<uint8_t>& container, std::vector<Container
     if (count > 0x100u || table_end > container.size()) return false;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t off = ReadU32(container.data() + 32 + i * 4);
-        if (off + 8u > total_size) return false;
+        // 64-bit arithmetic before anything is read at `off`: a part offset
+        // near the top of the 32-bit range would wrap the uint32 sum and pass
+        // a 32-bit check it must fail.
+        if (static_cast<uint64_t>(off) + 8ull > total_size) return false;
         ContainerPart part;
         part.offset = off;
         std::memcpy(part.fourcc, container.data() + off, 4);
@@ -493,10 +496,14 @@ namespace {
 // positive ones: a pair whose coverage holds, and a pair whose containers
 // cannot be parsed or patched, would otherwise pay for the parse on every
 // state. The cache is bounded; past the bound it stops taking entries and
-// every caller runs the repair itself.
+// every caller runs the repair itself. Each entry carries the report the
+// decision produced, so a hit answers with the same shape a fresh run would:
+// a cached refusal keeps its refusal reason and flags, which is what the
+// caller's counters and trace read.
 struct LinkageCacheEntry {
     bool repaired = false;
     std::vector<uint8_t> bytes;
+    DxbcLinkageReport report;
 };
 
 constexpr size_t kLinkageCacheBound = 8192u;
@@ -670,9 +677,10 @@ bool RepairGraphicsVsPsLinkageCached(const std::vector<uint8_t>& vs_container,
         std::lock_guard<std::mutex> lock(g_linkage_cache_mutex);
         const auto it = g_linkage_cache.find(key);
         if (it != g_linkage_cache.end()) {
-            *out = DxbcLinkageReport{};
-            out->coverage_complete = true;
-            out->uncovered_rows = 0u;
+            // The cached decision's own report, not a fabricated one: a
+            // cached refusal must keep saying it was refused, or the caller
+            // counts it as a linked pair and its trace stays silent.
+            *out = it->second.report;
             if (it->second.repaired) {
                 *repaired_vs = it->second.bytes;
                 return true;
@@ -687,7 +695,11 @@ bool RepairGraphicsVsPsLinkageCached(const std::vector<uint8_t>& vs_container,
     if (repaired || out->coverage_complete || !out->refusal_reason.empty()) {
         std::lock_guard<std::mutex> lock(g_linkage_cache_mutex);
         if (g_linkage_cache.size() < kLinkageCacheBound) {
-            g_linkage_cache[key] = LinkageCacheEntry{repaired, repaired ? built : std::vector<uint8_t>()};
+            LinkageCacheEntry entry;
+            entry.repaired = repaired;
+            if (repaired) entry.bytes = built;
+            entry.report = *out;
+            g_linkage_cache[key] = std::move(entry);
         }
     }
     return repaired;
