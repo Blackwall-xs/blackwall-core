@@ -11381,6 +11381,80 @@ struct XboxD3D12DeviceProxy {
     ID3D12Resource* null_view_texture = nullptr;
     ID3D12Resource* null_view_buffer = nullptr;
 
+    // True when the format value is one of the DXGI_FORMAT_*_TYPELESS
+    // container values. The check is explicit per value, not bit parity: the
+    // typeless and typed families are interleaved across both even and odd
+    // numbers (DXGI_FORMAT_R24G8_TYPELESS is 44 and even, DXGI_FORMAT_R32_FLOAT
+    // is 41 and odd), so no arithmetic rule separates them. The list is the
+    // full typeless set from dxgiformat.h.
+    static bool IsTypelessFormat(DXGI_FORMAT format) {
+        switch (format) {
+            case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            case DXGI_FORMAT_R32G32B32_TYPELESS:
+            case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            case DXGI_FORMAT_R32G32_TYPELESS:
+            case DXGI_FORMAT_R32G8X24_TYPELESS:
+            case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+            case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+            case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            case DXGI_FORMAT_R16G16_TYPELESS:
+            case DXGI_FORMAT_R32_TYPELESS:
+            case DXGI_FORMAT_R24G8_TYPELESS:
+            case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+            case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+            case DXGI_FORMAT_R8G8_TYPELESS:
+            case DXGI_FORMAT_R16_TYPELESS:
+            case DXGI_FORMAT_R8_TYPELESS:
+            case DXGI_FORMAT_BC1_TYPELESS:
+            case DXGI_FORMAT_BC2_TYPELESS:
+            case DXGI_FORMAT_BC3_TYPELESS:
+            case DXGI_FORMAT_BC4_TYPELESS:
+            case DXGI_FORMAT_BC5_TYPELESS:
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+            case DXGI_FORMAT_BC6H_TYPELESS:
+            case DXGI_FORMAT_BC7_TYPELESS:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // Decides how a view creation over a null resource is served. True: the
+    // caller's description is refused by the desktop runtime as it stands and
+    // the stand-in resource answers the call. False: the description is a
+    // null descriptor the D3D12 way and is forwarded with the null resource
+    // as it stands. The runtime accepts a description over a null resource
+    // only when it names a fully typed format (a typeless-named view is
+    // rejected by the debug layer and the descriptor slot would be left
+    // undefined), or when it is a structured-buffer view: that one names no
+    // format at all and carries its element size in the byte stride, and the
+    // desktop debug layer accepts it over a null resource for both SRV and
+    // UAV (checked against WARP; a format-less buffer view without a stride
+    // is rejected, so the stride is required here). An unknown dimension or
+    // a missing description cannot name a view at all and takes the stand-in
+    // as well.
+    static bool NullViewDescNeedsStandIn(uint32_t view_dimension, DXGI_FORMAT format,
+                                         uint32_t structure_byte_stride) {
+        // The SRV and UAV dimension enums share the buffer value, which is
+        // what a structured-buffer check needs to tell apart.
+        static_assert(static_cast<uint32_t>(D3D12_SRV_DIMENSION_BUFFER) ==
+                          static_cast<uint32_t>(D3D12_UAV_DIMENSION_BUFFER),
+                      "SRV and UAV buffer dimension values drifted apart");
+        if (view_dimension == static_cast<uint32_t>(D3D12_SRV_DIMENSION_UNKNOWN)) {
+            return true;
+        }
+        if (format == DXGI_FORMAT_UNKNOWN) {
+            // A structured-buffer view names DXGI_FORMAT_UNKNOWN with a
+            // non-zero byte stride; anything else that names no format
+            // cannot stand over a null resource.
+            return !(view_dimension == static_cast<uint32_t>(D3D12_SRV_DIMENSION_BUFFER) &&
+                     structure_byte_stride != 0);
+        }
+        return IsTypelessFormat(format);
+    }
+
     ID3D12Resource* EnsureNullViewResource(D3D12_RESOURCE_DIMENSION dimension) {
         if (!pc_device) return nullptr;
         std::lock_guard<std::mutex> lock(null_view_mutex);
@@ -13514,20 +13588,31 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
                 }
             }
         }
-        // A console SRV of no resource reaches the host as a view of a null
-        // resource: the desktop runtime refuses the (null, null) pair outright
-        // and removes the device over it, while a live description over a
-        // null resource is the null view the runtime accepts.
+        // A console SRV of no resource is the D3D12 way to bind a null view.
+        // A live, fully typed description over a null resource is the null
+        // descriptor the desktop runtime accepts, so it is forwarded with the
+        // null resource as it stands; a structured-buffer description, which
+        // names no format, is accepted the same way. The stand-in resource is
+        // only for the calls the runtime refuses outright (the (null, null)
+        // pair, an unknown dimension, and a typeless-named description that
+        // cannot stand over a null resource), and the stand-in's dimension
+        // follows the description the caller named so the view and the
+        // resource it views agree. Note the stand-in path drops the caller's
+        // description overrides: the stand-in carries a fixed typed format
+        // and the host writes its own default descriptor over the slot.
         if (pc_res == nullptr) {
-            // A view over a null resource is refused on the desktop runtime and
-            // leaves it refusing later creations, so the null view is a view of
-            // the device's one-pixel texture instead.
-            if (ID3D12Resource* null_res = obj->EnsureNullViewResource(
-                    reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(out)->ViewDimension ==
-                            D3D12_SRV_DIMENSION_BUFFER
-                        ? D3D12_RESOURCE_DIMENSION_BUFFER
-                        : D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
-                obj->pc_device->CreateShaderResourceView(null_res, out, h);
+            const bool forward_desc =
+                out != nullptr &&
+                !obj->NullViewDescNeedsStandIn(static_cast<uint32_t>(out->ViewDimension),
+                                               out->Format, out->Buffer.StructureByteStride);
+            if (forward_desc) {
+                obj->pc_device->CreateShaderResourceView(nullptr, out, h);
+            } else if (ID3D12Resource* null_res = obj->EnsureNullViewResource(
+                           out != nullptr &&
+                                   out->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
+                               ? D3D12_RESOURCE_DIMENSION_BUFFER
+                               : D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
+                obj->pc_device->CreateShaderResourceView(null_res, nullptr, h);
             }
         } else {
             obj->pc_device->CreateShaderResourceView(pc_res, out, h);
@@ -13554,15 +13639,25 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
         if (!TranslateMirroredDescriptorHandle(h)) {
             return 0;
         }
-        // The same null-view rule the SRV path runs: a console UAV of no
-        // resource reaches the host as a live description over the device's
-        // one-pixel texture, because the desktop runtime refuses the
-        // (null, null) pair with a device removal.
+        // The same null-view rule the SRV path runs, through the one shared
+        // classifier: a live, fully typed UAV description over a null
+        // resource (a structured-buffer description included) is the null
+        // descriptor the desktop runtime accepts and is forwarded as it
+        // stands; the stand-in buffer (the one resource created with the
+        // unordered-access flag) only answers the calls the runtime refuses
+        // outright. As on the SRV path, the stand-in drops the caller's
+        // description overrides.
         if (pc_res == nullptr) {
-            if (ID3D12Resource* null_res = obj->EnsureNullViewResource(D3D12_RESOURCE_DIMENSION_BUFFER)) {
-                obj->pc_device->CreateUnorderedAccessView(
-                    null_res, nullptr,
-                    reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(pDesc), h);
+            const auto* desc = reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(pDesc);
+            const bool forward_desc =
+                desc != nullptr &&
+                !obj->NullViewDescNeedsStandIn(static_cast<uint32_t>(desc->ViewDimension),
+                                               desc->Format, desc->Buffer.StructureByteStride);
+            if (forward_desc) {
+                obj->pc_device->CreateUnorderedAccessView(nullptr, nullptr, desc, h);
+            } else if (ID3D12Resource* null_res =
+                           obj->EnsureNullViewResource(D3D12_RESOURCE_DIMENSION_BUFFER)) {
+                obj->pc_device->CreateUnorderedAccessView(null_res, nullptr, nullptr, h);
             }
         } else {
             obj->pc_device->CreateUnorderedAccessView(

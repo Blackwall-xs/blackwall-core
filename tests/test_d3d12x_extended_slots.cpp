@@ -60,7 +60,10 @@ constexpr int kDevCreateGraphicsPipelineState = 10;
 constexpr int kDevCreateCommandList = 12;
 constexpr int kDevCreateDescriptorHeap = 14;
 constexpr int kDevCreateRootSignature = 16;
+constexpr int kDevCreateShaderResourceView = 18;
+constexpr int kDevCreateUnorderedAccessView = 19;
 constexpr int kDevCreateRenderTargetView = 20;
+constexpr int kDevGetDeviceRemovedReason = 37;
 constexpr int kDevCreateCommittedResource = 27;
 constexpr int kDevCreateCommittedResourceX = 127;
 // F28: the versioned slots this run reaches in both call shapes.
@@ -846,6 +849,165 @@ void TestGuestDescriptorRanges(Renderer& r) {
     ReleaseGuest(title_heap);
 }
 
+// A null resource with a caller description is the D3D12 way to bind a default
+// (null) view, and every view dimension and format family has to survive it:
+// the device must stay alive (GetDeviceRemovedReason == 0) and the debug layer
+// must stay quiet. Typed formats go through forwarded as they stand, whatever
+// their format value's parity; typeless-named descriptions take the shim's
+// stand-in resource instead, because the desktop runtime refuses a typeless
+// view over a null resource.
+void TestNullViewDescriptors(Renderer& r) {
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = 16;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* heap = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateDescriptorHeap, &heap_desc,
+                    static_cast<void*>(nullptr), &heap) == 0 &&
+               heap);
+
+    D3D12XBOX_DESCRIPTOR_RANGE range{};
+    SX_REQUIRE(D3D12XboxGetGuestDescriptorRange(heap, &range) == 0);
+    SX_REQUIRE(range.Increment != 0);
+    const uintptr_t slot0 = static_cast<uintptr_t>(range.First);
+    const uintptr_t slot1 = slot0 + static_cast<uintptr_t>(range.Increment);
+    auto slot = [&](int i) {
+        return slot0 + static_cast<uintptr_t>(i) * static_cast<uintptr_t>(range.Increment);
+    };
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+
+    // Every SRV dimension with an even typed format (R32_UINT, 42).
+    srv.Format = DXGI_FORMAT_R32_UINT;
+
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+    srv.Texture1D.MostDetailedMip = 0;
+    srv.Texture1D.MipLevels = 1;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot0) == 0);
+
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MostDetailedMip = 0;
+    srv.Texture2D.MipLevels = 1;
+    srv.Texture2D.PlaneSlice = 0;
+    srv.Texture2D.ResourceMinLODClamp = 0.0f;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot0) == 0);
+
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+    srv.Texture3D.MostDetailedMip = 0;
+    srv.Texture3D.MipLevels = 1;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot0) == 0);
+
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+    srv.TextureCube.MostDetailedMip = 0;
+    srv.TextureCube.MipLevels = 1;
+    srv.TextureCube.ResourceMinLODClamp = 0.0f;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot0) == 0);
+
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Buffer.FirstElement = 0;
+    srv.Buffer.NumElements = 16;
+    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot0) == 0);
+
+    // Odd typed formats sit on the other parity from R32_UINT and must be
+    // forwarded as they stand too, not dropped onto the stand-in resource.
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MostDetailedMip = 0;
+    srv.Texture2D.MipLevels = 1;
+    srv.Texture2D.PlaneSlice = 0;
+    srv.Texture2D.ResourceMinLODClamp = 0.0f;
+
+    srv.Format = DXGI_FORMAT_R32_FLOAT;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot(2)) == 0);
+
+    srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot(3)) == 0);
+
+    // Even typeless formats: the shim must not forward these over a null
+    // resource, because the desktop runtime refuses a typeless view name and
+    // would leave the descriptor slot undefined. They land on the stand-in
+    // resource instead and the device stays alive.
+    srv.Format = DXGI_FORMAT_R24G8_TYPELESS;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot(4)) == 0);
+
+    srv.Format = DXGI_FORMAT_BC5_TYPELESS;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot(5)) == 0);
+
+    // A structured buffer SRV names no format at all and carries its element
+    // size in the byte stride; the desktop runtime accepts it over a null
+    // resource.
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Format = DXGI_FORMAT_UNKNOWN;
+    srv.Buffer.FirstElement = 0;
+    srv.Buffer.NumElements = 4;
+    srv.Buffer.StructureByteStride = 16;
+    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot(6)) == 0);
+
+    // A raw buffer SRV names a typeless format (R32_TYPELESS with the raw
+    // flag), so it takes the stand-in path rather than being forwarded; the
+    // call must still succeed and leave the device alive.
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.Buffer.NumElements = 4;
+    srv.Buffer.StructureByteStride = 0;
+    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    &srv, slot(7)) == 0);
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    uav.Texture2D.MipSlice = 0;
+    uav.Texture2D.PlaneSlice = 0;
+    SX_REQUIRE(Call(r.live.device, kDevCreateUnorderedAccessView, static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &uav, slot1) == 0);
+
+    // An odd typed UAV format, forwarded as it stands.
+    uav.Format = DXGI_FORMAT_R32_FLOAT;
+    SX_REQUIRE(Call(r.live.device, kDevCreateUnorderedAccessView, static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &uav, slot(9)) == 0);
+
+    // A UAV over the buffer dimension, typed.
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.FirstElement = 0;
+    uav.Buffer.NumElements = 16;
+    uav.Buffer.StructureByteStride = 0;
+    uav.Buffer.CounterOffsetInBytes = 0;
+    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+    SX_REQUIRE(Call(r.live.device, kDevCreateUnorderedAccessView, static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &uav, slot(10)) == 0);
+
+    // A structured buffer UAV names no format either and is forwarded the
+    // same way.
+    uav.Format = DXGI_FORMAT_UNKNOWN;
+    uav.Buffer.StructureByteStride = 16;
+    SX_REQUIRE(Call(r.live.device, kDevCreateUnorderedAccessView, static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &uav, slot(11)) == 0);
+
+    // The same call shape with no description at all: the shim's own default
+    // (null) view path.
+    SX_REQUIRE(Call(r.live.device, kDevCreateShaderResourceView, static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), slot(12)) == 0);
+    SX_REQUIRE(Call(r.live.device, kDevCreateUnorderedAccessView, static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), static_cast<void*>(nullptr), slot(13)) == 0);
+
+    SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);
+    NoDebugMessages(r.live.device, "null view descriptors");
+    ReleaseGuest(heap);
+}
+
 }  // namespace
 
 int main() {
@@ -868,6 +1030,7 @@ int main() {
     TestCommittedResourceX(renderer);
     TestSharedSlotCallShapes(renderer);
     TestGuestDescriptorRanges(renderer);
+    TestNullViewDescriptors(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");
     DestroyRenderer(renderer);
 
