@@ -90,6 +90,7 @@ constexpr int kDevGetResourceAllocationInfo2 = 67;
 constexpr int kDevCreateCommittedResource2 = 70;
 constexpr int kDevCreatePlacedResource1 = 71;
 constexpr int kDevCreatePlacedResource2 = 72;
+constexpr int kDevCheckFeatureSupport = 13;
 constexpr int kDevSuspendX = 84;
 constexpr int kDevResumeX = 85;
 
@@ -137,7 +138,12 @@ constexpr int kQueueV4GetClockCalibration = 19;
 constexpr int kQueueV4GetDesc = 20;
 constexpr int kListV4DispatchMesh = 80;
 
-constexpr intptr_t kNotImplemented = static_cast<intptr_t>(0x80004001u);
+// HRESULTs reach the guest as the shim's handlers return them: cast through
+// int32_t, so the value is sign-extended to the pointer width. A constant that
+// zero-extends would never compare equal to a real answer, and every equality
+// check against it would pass vacuously.
+constexpr intptr_t kNotImplemented = static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+constexpr intptr_t kInvalidArg = static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
 
 #define ASSERT_OK(expr)                                                             do {                                                                                const intptr_t _hr = (expr);                                                    SX_CHECK_EQ(_hr, intptr_t{0});                                              } while (0)
 
@@ -195,15 +201,41 @@ int RunComVtableParity() {
     ASSERT_OK((CreateParityDevice(0x20001u, &device)));
     SX_CHECK(device != nullptr);
 
-    // A wired slot answers something other than E_NOTIMPL. The null-argument
-    // cases are the cheapest way to name the slot without a valid object of
-    // every kind the method takes.
+    // A wired slot answers something other than the generic stub, with one
+    // documented exception the null probe runs into: the prebuild-info slot
+    // reads a zeroed desktop pointer as the console's own call shape and
+    // answers E_NOTIMPL for it, so that slot is driven with a real inputs
+    // structure and must answer S_OK with sizes a BLAS of one triangle needs.
     SX_CHECK(CallSlot(device, kDevCreatePipelineState, static_cast<void*>(nullptr),
                       static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
     SX_CHECK(CallSlot(device, kDevCreateSamplerX, static_cast<void*>(nullptr),
                       static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
-    SX_CHECK(CallSlot(device, kDevGetRaytracingPrebuildInfo, static_cast<void*>(nullptr),
-                      static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS as_inputs{};
+    as_inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    as_inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
+    as_inputs.NumDescs = 1;
+    as_inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    D3D12_RAYTRACING_GEOMETRY_DESC as_geometry{};
+    as_geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    as_geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+    as_geometry.Triangles.VertexCount = 3;
+    as_geometry.Triangles.VertexBuffer.StrideInBytes = 12;
+    as_inputs.pGeometryDescs = &as_geometry;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO as_prebuild{};
+    SX_CHECK_EQ((CallSlot(device, kDevGetRaytracingPrebuildInfo, &as_inputs, &as_prebuild,
+                          uintptr_t{0})),
+                intptr_t{0});
+    SX_CHECK(as_prebuild.ResultDataMaxSizeInBytes > 0);
+    SX_CHECK(as_prebuild.ScratchDataSizeInBytes > 0);
+    // The refusal half: an inputs structure with no geometry behind it is a
+    // build the host cannot run, so the slot answers E_INVALIDARG rather than
+    // handing it to a hardware compiler that faults the process on it.
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS broken_inputs = as_inputs;
+    broken_inputs.pGeometryDescs = nullptr;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO unused_prebuild{};
+    SX_CHECK_EQ((CallSlot(device, kDevGetRaytracingPrebuildInfo, &broken_inputs,
+                          &unused_prebuild, uintptr_t{0})),
+                kInvalidArg);
 
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
     queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -449,7 +481,23 @@ int RunComVtableParity() {
                       uintptr_t{0}) != kNotImplemented);
     const intptr_t mesh_hr = CallSlot(probe_list, kListDispatchMesh, uintptr_t{1}, uintptr_t{1},
                                       uintptr_t{1}, uintptr_t{0});
-    SX_CHECK(mesh_hr == 0 || mesh_hr == kNotImplemented);
+    // The mesh slot's contract is the device's own answer about mesh shaders,
+    // asked of the device before the expectation is set: a device that reports
+    // the feature has the slot wired, so it records the dispatch (S_OK) or
+    // refuses the probe's dispatch, which binds no pipeline state first
+    // (E_INVALIDARG), and never answers the generic E_NOTIMPL stub. A device
+    // without the feature gets the documented E_NOTIMPL refusal. Anything else
+    // is a broken slot table and fails here.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 mesh_caps{};
+    const intptr_t mesh_caps_hr =
+        CallSlot(device, kDevCheckFeatureSupport, uintptr_t{D3D12_FEATURE_D3D12_OPTIONS7},
+                 &mesh_caps, uintptr_t{sizeof(mesh_caps)});
+    SX_CHECK_EQ(mesh_caps_hr, intptr_t{0});
+    if (mesh_caps.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) {
+        SX_CHECK(mesh_hr == 0 || mesh_hr == kInvalidArg);
+    } else {
+        SX_CHECK(mesh_hr == kNotImplemented || mesh_hr == kInvalidArg);
+    }
     const intptr_t shading_hr = CallSlot(probe_list, kListRSSetShadingRate,
                                          uintptr_t{D3D12_SHADING_RATE_1X1},
                                          static_cast<void*>(nullptr), uintptr_t{0});
@@ -510,7 +558,13 @@ int RunComVtableParity() {
     ASSERT_OK((CallSlot(queue_v4, kQueueV4Signal, fence_v4, uintptr_t{1}, uintptr_t{0})));
     const intptr_t mesh_v4 = CallSlot(list_v4, kListV4DispatchMesh, uintptr_t{1}, uintptr_t{1},
                                       uintptr_t{1}, uintptr_t{0});
-    SX_CHECK(mesh_v4 == 0 || mesh_v4 == kNotImplemented);
+    // The V4 slot is the same handler at its shifted position, so it owes the
+    // same answers the device's reported caps set above.
+    if (mesh_caps.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) {
+        SX_CHECK(mesh_v4 == 0 || mesh_v4 == kInvalidArg);
+    } else {
+        SX_CHECK(mesh_v4 == kNotImplemented || mesh_v4 == kInvalidArg);
+    }
     ReleaseGuest(list_v4);
     ReleaseGuest(allocator_v4);
     ReleaseGuest(fence_v4);

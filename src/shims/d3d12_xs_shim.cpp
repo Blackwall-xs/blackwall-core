@@ -9326,13 +9326,22 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetShadingRateImage(
 
 // ID3D12GraphicsCommandList6::DispatchMesh. The groups are the console's own
 // three counts, and a host without mesh-shader support answers E_NOTIMPL rather
-// than issuing a dispatch the adapter cannot run.
+// than issuing a dispatch the adapter cannot run. A dispatch also runs under a
+// pipeline state the guest bound first: the console's command processor expects
+// one, and a hardware host that is handed a dispatch with nothing bound faults
+// the process inside its own shader compiler (amdxc64.dll on RX 6750 XT,
+// issue #306), so a list with no state bound is refused instead, the same
+// refusal CmdListDispatchRays gives a record the host cannot safely run.
 intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatchMesh(
     void* self, uintptr_t x, uintptr_t y, uintptr_t z, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     auto* list = HostListInterface<ID3D12GraphicsCommandList6>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
+    if (obj->last_pso_token == 0) {
+        list->Release();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
     list->DispatchMesh(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
     list->Release();
     return 0;
@@ -16932,6 +16941,26 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetRaytracingAccelerationStructurePrebuildI
     }
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(arg0);
     if (!obj || !obj->pc_device || !arg1) return static_cast<intptr_t>(E_INVALIDARG);
+    const auto* inputs =
+        reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS*>(arg1);
+    // A hardware host compiles for the geometry the inputs name and faults the
+    // process on a build it cannot run (amdxc64.dll on RX 6750 XT, issue #306)
+    // instead of answering an error, so what a title could not have meant is
+    // refused here: an unknown type, a count of descs with no array behind it,
+    // or a bottom-level build whose geometry array is missing. A top-level
+    // build reads the same union as its instance-descs address, so a zero
+    // there is refused for it too.
+    if (inputs->Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL &&
+        inputs->Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL &&
+        inputs->Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    if (inputs->NumDescs == 0 ||
+        (inputs->DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY &&
+         inputs->DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS) ||
+        inputs->pGeometryDescs == nullptr) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
     auto* device5 = HostDeviceInterface<ID3D12Device5>(obj->pc_device);
     if (!device5) return static_cast<intptr_t>(E_NOTIMPL);
     device5->GetRaytracingAccelerationStructurePrebuildInfo(
