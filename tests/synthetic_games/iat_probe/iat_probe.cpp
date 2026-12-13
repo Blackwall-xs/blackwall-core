@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 extern "C" {
 __declspec(dllimport) int32_t XGameRuntimeInitialize();
@@ -89,6 +92,32 @@ __declspec(dllexport) uint64_t ProbeTitleDllImport() {
 __declspec(dllexport) uint64_t ProbeDelayLoadStub() {
     return XDelayedTelemetry(0x1ull, 0x2ull, 0x3ull, 0x4ull);
 }
+
+// The GDK XMem allocation-hook table a title that installs its own
+// graphics/pool allocators exports: two function pointers the runner reads out
+// of the mapped image and binds through xgameruntime.dll!XMemSetAllocationHooks
+// before the guest runs. The bodies stand in for the title's allocators; the
+// export's shape is what the loader test exercises.
+#if defined(_WIN32)
+#define PROBE_GDK_CALLBACK __stdcall
+#else
+#define PROBE_GDK_CALLBACK
+#endif
+
+void* PROBE_GDK_CALLBACK ProbeXmemAlloc(size_t dwSize, uint64_t /*dwAttributes*/) {
+    const size_t bytes = dwSize ? dwSize : 16;
+    void* ptr = std::malloc(bytes);
+    return ptr ? std::memset(ptr, 0, bytes) : nullptr;
+}
+
+void PROBE_GDK_CALLBACK ProbeXmemFree(void* lpAddress, uint64_t /*dwAttributes*/) {
+    std::free(lpAddress);
+}
+
+__declspec(dllexport) void* __XMemAllocationHooks__[2] = {
+    reinterpret_cast<void*>(&ProbeXmemAlloc),
+    reinterpret_cast<void*>(&ProbeXmemFree),
+};
 
 __declspec(dllexport) int ScarlettGuestMain() {
     if (XGameRuntimeInitialize() != 0) {

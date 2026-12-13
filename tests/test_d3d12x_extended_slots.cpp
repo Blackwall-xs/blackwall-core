@@ -709,6 +709,114 @@ void TestCommittedResourceX(Renderer& r) {
                static_cast<intptr_t>(E_INVALIDARG));
 }
 
+// The committed backing a title's own allocator is charged with. A title that
+// installs XMem allocation hooks (__XMemAllocationHooks__, allocator id 0x80,
+// graphics write-combine memory) has every committed resource's console-sized
+// backing - 64 KiB aligned, the console layout's own answer, not the desktop
+// allocation info's padding - routed through its allocator, and the backing
+// handed back through its free when the resource is released.
+struct XmemChargeCall {
+    size_t size;
+    uint64_t attrs;
+    void* ptr;
+};
+
+std::vector<XmemChargeCall> g_xmem_allocs;
+std::vector<XmemChargeCall> g_xmem_frees;
+
+void* __stdcall TestXmemAlloc(size_t size, uint64_t attrs) {
+    const size_t bytes = size ? size : 16;
+    void* ptr = std::malloc(bytes);
+    if (ptr) std::memset(ptr, 0, bytes);
+    g_xmem_allocs.push_back({size, attrs, ptr});
+    return ptr;
+}
+
+void __stdcall TestXmemFree(void* ptr, uint64_t attrs) {
+    g_xmem_frees.push_back({0, attrs, ptr});
+    std::free(ptr);
+}
+
+void TestXmemChargedCommittedResource(Renderer& r) {
+    // The shim holds the hooks, so the test installs them through it directly
+    // and the CMake links stay untouched.
+    HMODULE xgr = LoadLibraryW(L"xgameruntime.dll");
+    SX_REQUIRE(xgr != nullptr);
+    using SetHooksFn = int32_t(__stdcall*)(void*, void*);
+    using GetHooksFn = int32_t(__stdcall*)(void**, void**);
+    const auto set_hooks =
+        reinterpret_cast<SetHooksFn>(GetProcAddress(xgr, "XMemSetAllocationHooks"));
+    const auto get_hooks =
+        reinterpret_cast<GetHooksFn>(GetProcAddress(xgr, "XMemGetAllocationHooks"));
+    SX_REQUIRE(set_hooks != nullptr && get_hooks != nullptr);
+
+    // A 4K render target, the shape the charge is checked against.
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 3840;
+    desc.Height = 2160;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    constexpr uint64_t kGraphicsAttrs = 0x00808000ull;
+    constexpr uint64_t kBackingBytes = 0x1FE0000ull;  // 3840x2160x4, 64 KiB aligned
+
+    const auto find_charge = [](const std::vector<XmemChargeCall>& calls) {
+        for (const auto& call : calls) {
+            if (call.size == kBackingBytes && call.attrs == kGraphicsAttrs) return call.ptr;
+        }
+        return static_cast<void*>(nullptr);
+    };
+
+    // With the title's allocator in charge, the creation routes the backing
+    // through it: one call at the console layout's size and attributes.
+    g_xmem_allocs.clear();
+    g_xmem_frees.clear();
+    SX_REQUIRE(set_hooks(&TestXmemAlloc, &TestXmemFree) == 0);
+    void* alloc = nullptr;
+    void* free_fn = nullptr;
+    SX_REQUIRE(get_hooks(&alloc, &free_fn) == 0);
+    SX_REQUIRE(alloc == reinterpret_cast<void*>(&TestXmemAlloc));
+    void* resource = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommittedResourceX, &props,
+                    uintptr_t{0}, &desc, uintptr_t{0}, static_cast<void*>(nullptr),
+                    uintptr_t{0}, static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &resource) == 0 &&
+               resource != nullptr);
+    const void* backing = find_charge(g_xmem_allocs);
+    SX_REQUIRE(backing != nullptr);
+
+    // The release hands the same pointer back through the title's free, with
+    // the attributes it was charged at.
+    ReleaseGuest(resource);
+    bool freed = false;
+    for (const auto& call : g_xmem_frees) {
+        if (call.ptr == backing && call.attrs == kGraphicsAttrs) freed = true;
+    }
+    SX_REQUIRE(freed);
+
+    // The defaults back in charge, the same creation skips the title's
+    // allocator cleanly: no charge call and no free of one.
+    SX_REQUIRE(set_hooks(nullptr, nullptr) == 0);
+    SX_REQUIRE(get_hooks(&alloc, &free_fn) == 0);
+    SX_REQUIRE(alloc != reinterpret_cast<void*>(&TestXmemAlloc));
+    g_xmem_allocs.clear();
+    g_xmem_frees.clear();
+    void* resource2 = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommittedResourceX, &props,
+                    uintptr_t{0}, &desc, uintptr_t{0}, static_cast<void*>(nullptr),
+                    uintptr_t{0}, static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &resource2) == 0 &&
+               resource2 != nullptr);
+    SX_REQUIRE(find_charge(g_xmem_allocs) == nullptr);
+    SX_REQUIRE(g_xmem_frees.empty());
+    ReleaseGuest(resource2);
+}
+
 // The two call shapes the shared slots carry. A console caller passes the
 // device first and reads a HRESULT; a desktop caller passes the hidden return
 // buffer first and the device second. A slot that answers in the wrong shape
@@ -1028,6 +1136,7 @@ int main() {
     TestPipelineStateXAndUploadMemory(renderer);
     TestBottomOfPipeAcrossQueues(renderer);
     TestCommittedResourceX(renderer);
+    TestXmemChargedCommittedResource(renderer);
     TestSharedSlotCallShapes(renderer);
     TestGuestDescriptorRanges(renderer);
     TestNullViewDescriptors(renderer);

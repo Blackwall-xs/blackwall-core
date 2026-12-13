@@ -3859,6 +3859,11 @@ struct XboxD3D12ResourceProxy {
     // a resource whose tiles are all backed, which is every resource that is not
     // reserved.
     GuestTiledResource* tiled = nullptr;
+    // The backing a committed resource was charged to the title's own allocator
+    // with (see AttachXmemBacking), and the attributes it was charged at. Null
+    // when no title allocator hooks were active at creation.
+    void* xmem_backing = nullptr;
+    uint64_t xmem_attributes = 0;
     // F71: the resource's console render-target format was replaced by the
     // desktop stand-in at creation (`PlanRenderTargetResourceFormat`), so a
     // view naming the console format is rewritten to the stand-in's.
@@ -6268,6 +6273,61 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyAddRef(void* self, uintptr_t, uintptr_t,
 // block below the command list vtables, where the registry is defined).
 void RecordBottomOfPipeRange(XboxD3D12ResourceProxy* owner);
 void ForgetBottomOfPipeRange(XboxD3D12ResourceProxy* owner);
+
+// The XMem entry points a committed resource's backing is charged and handed
+// back through. Resolved from xgameruntime.dll on first need, so this shim's
+// unit tests stay decoupled from it in CMake: only successes are remembered,
+// a failed lookup is tried again, because a process that loads the shim later
+// is still found.
+struct XmemFns {
+    int32_t (*get_hooks)(void**, void**) = nullptr;
+    void* (*alloc_default)(size_t, uint64_t) = nullptr;
+    void* (*alloc)(size_t, uint64_t) = nullptr;
+    void (*free)(void*, uint64_t) = nullptr;
+    bool complete() const { return get_hooks && alloc_default && alloc && free; }
+};
+
+const XmemFns* ResolveXmemFns() {
+    static XmemFns cached;
+    if (cached.complete()) return &cached;
+    HMODULE module = GetModuleHandleW(L"xgameruntime.dll");
+    if (!module) return nullptr;
+    XmemFns fns;
+    fns.get_hooks = reinterpret_cast<int32_t (*)(void**, void**)>(
+        GetProcAddress(module, "XMemGetAllocationHooks"));
+    fns.alloc_default = reinterpret_cast<void* (*)(size_t, uint64_t)>(
+        GetProcAddress(module, "XMemAllocDefault"));
+    fns.alloc = reinterpret_cast<void* (*)(size_t, uint64_t)>(
+        GetProcAddress(module, "XMemAlloc"));
+    fns.free = reinterpret_cast<void (*)(void*, uint64_t)>(
+        GetProcAddress(module, "XMemFree"));
+    if (!fns.complete()) return nullptr;
+    cached = fns;
+    return &cached;
+}
+
+// The attributes a committed resource's backing is charged at: the title's
+// allocator id 0x80 over graphics write-combine memory.
+constexpr uint64_t kXmemGraphicsAttributes = 0x00808000ull;
+
+// True when a title allocator other than the runner's own default is in
+// charge, which is the only case a backing is charged through it.
+bool XmemCustomHooksActive(const XmemFns& fns) {
+    void* alloc = nullptr;
+    void* free_fn = nullptr;
+    if (fns.get_hooks(&alloc, &free_fn) != 0) return false;
+    return alloc != nullptr && alloc != reinterpret_cast<void*>(fns.alloc_default);
+}
+
+// Hands a charged backing back through the title's allocator.
+void ReleaseXmemBacking(XboxD3D12ResourceProxy* obj) {
+    if (!obj->xmem_backing) return;
+    if (const XmemFns* fns = ResolveXmemFns()) {
+        fns->free(obj->xmem_backing, obj->xmem_attributes);
+    }
+    obj->xmem_backing = nullptr;
+    obj->xmem_attributes = 0;
+}
 #endif
 
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
@@ -6282,6 +6342,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
         // resolve, so a bottom-of-pipe write to it is refused from here on.
         ForgetBottomOfPipeRange(obj);
         if (obj->pc_res) obj->pc_res->Release();
+        // The backing goes back to the title's allocator once the host resource
+        // is gone, so nothing under it is touched again.
+        ReleaseXmemBacking(obj);
 #endif
         if (obj->device) (*static_cast<const ComVtableFn* const*>(obj->device))[2](obj->device, 0, 0, 0);
         delete obj;
@@ -14036,6 +14099,87 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
 #endif
 }
 
+// The console-sized backing a committed resource's memory occupies: the xg
+// layout the console itself would answer for the texture's dimensions, 64 KiB
+// aligned, with the host allocation info as the answer for shapes the layout
+// does not model. The desktop allocation info carries driver metadata padding
+// the console does not, so it is the fallback, not the rule.
+constexpr uint64_t kXmemAlignBytes = 0x10000ull;
+
+uint64_t RoundUpToXmemUnit(uint64_t bytes) {
+    return (bytes + kXmemAlignBytes - 1) & ~(kXmemAlignBytes - 1);
+}
+
+uint32_t FullMipCount(const D3D12_RESOURCE_DESC& desc) {
+    if (desc.MipLevels != 0) return desc.MipLevels;
+    uint64_t widest = std::max<uint64_t>(desc.Width, desc.Height);
+    widest = std::max<uint64_t>(widest, desc.DepthOrArraySize);
+    uint32_t mips = 1;
+    while (widest > 1) {
+        widest = (widest + 1) / 2;
+        mips += 1;
+    }
+    return mips;
+}
+
+uint64_t ComputeConsoleBackingBytes(XboxD3D12DeviceProxy* obj,
+                                    const XboxD3D12ResourceProxy* proxy,
+                                    const D3D12_RESOURCE_DESC& desc) {
+    const uint32_t format = static_cast<uint32_t>(
+        proxy->guest_format != DXGI_FORMAT_UNKNOWN ? proxy->guest_format : desc.Format);
+    const uint32_t mips = FullMipCount(desc);
+    XG_RESOURCE_LAYOUT layout{};
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        XG_TEXTURE2D_DESC xd{};
+        xd.Width = desc.Width > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(desc.Width);
+        xd.Height = desc.Height;
+        xd.MipLevels = mips;
+        xd.ArraySize = desc.DepthOrArraySize;
+        xd.Format = format;
+        xd.SampleDesc.Count = std::max<uint32_t>(1, desc.SampleDesc.Count);
+        xd.BindFlags = 0x8;
+        xd.SwizzleMode = proxy->guest_swizzle_mode;
+        blackwall::gpu::xg::ComputeTexture2DLayout(xd, &layout);
+    } else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+        XG_TEXTURE1D_DESC xd{};
+        xd.Width = desc.Width > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(desc.Width);
+        xd.MipLevels = mips;
+        xd.ArraySize = desc.DepthOrArraySize;
+        xd.Format = format;
+        blackwall::gpu::xg::ComputeTexture1DLayout(xd, &layout);
+    } else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return RoundUpToXmemUnit(desc.Width);
+    }
+    if (layout.SizeBytes != 0) return RoundUpToXmemUnit(layout.SizeBytes);
+    const D3D12_RESOURCE_ALLOCATION_INFO info =
+        obj->pc_device->GetResourceAllocationInfo(0, 1, &desc);
+    if (info.SizeInBytes == ~0ull || info.SizeInBytes == 0) return 0;
+    return RoundUpToXmemUnit(info.SizeInBytes);
+}
+
+// Charges the resource's console-sized backing to the title's own allocator
+// when one is installed (a title that exports __XMemAllocationHooks__, whose
+// pair the loader bound before the guest ran). A backing the allocator refuses
+// is logged and skipped, never a failed creation, because the desktop resource
+// the call already made still holds the bytes.
+void AttachXmemBacking(XboxD3D12DeviceProxy* obj, XboxD3D12ResourceProxy* proxy,
+                       const D3D12_RESOURCE_DESC& desc) {
+    const XmemFns* fns = ResolveXmemFns();
+    if (!fns || !XmemCustomHooksActive(*fns)) return;
+    const uint64_t bytes = ComputeConsoleBackingBytes(obj, proxy, desc);
+    if (bytes == 0) return;
+    void* backing = fns->alloc(bytes, kXmemGraphicsAttributes);
+    if (backing) {
+        proxy->xmem_backing = backing;
+        proxy->xmem_attributes = kXmemGraphicsAttributes;
+    }
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] XMem backing: dim="
+                  << static_cast<uint32_t>(desc.Dimension) << ", bytes=0x" << std::hex
+                  << bytes << std::dec << (backing ? "" : " zero-alloc refused") << "\n";
+    }
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
     void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc,
     uintptr_t initialState, uintptr_t pClearVal, uintptr_t /*riid*/, uintptr_t ppvRes) {
@@ -14186,6 +14330,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
                            gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : hp.Type,
                            pc_state, promoted_typeless,
                            static_cast<uint32_t>(orig_flags));
+    // The title's own allocator sees this creation's backing (see
+    // AttachXmemBacking) when its hooks are installed.
+    AttachXmemBacking(obj, proxy, desc);
     *out = proxy;
     return 0;
 #else
