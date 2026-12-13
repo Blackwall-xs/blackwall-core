@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1388,16 +1389,21 @@ Status LiftRdna2ToDxil(
     const dxil::Ty tex_sample_cmp_ty = sample_ty({f32_t, f32_t});
     // dx.op.textureSampleCmpLevelZero.f32 (the reference value, no clamp).
     const dxil::Ty tex_sample_cmp_lz_ty = sample_ty({f32_t});
-    // dx.op.textureGather.f32(texture, coord0..3, offset0, offset1, component).
-    // i316: the DXIL 1.2+ gather form, the one dxil.dll takes for opcode 73 -
-    // the prototype this lowering declared before (fourteen parameters, three
-    // offsets, an index and an array word) is not the prototype the opcode's
-    // own table states, and every module that named it was refused with
+    // dx.op.textureGather.f32(texture, sampler, coord0..3, offset0, offset1,
+    // component) - the gather is a sample-class op: dxil.dll's TextureGather
+    // table (opcode 73) takes the texture handle AND the sampler handle, the
+    // way the sibling sample ops above do and the way the reference lowerings
+    // emit it (larp-amd lower.rs builds `args = vec![h, sh]` and xsemu
+    // images.rs `base = [handle, handle, f32 x4, i32 x3]`). i316 first shipped
+    // this as a nine-parameter form with one handle, and dxil.dll refused
+    // every module that named it with the same
     // "'dx.op.textureGather.f32' is not a DXILOpFunction for DXILOpcode
-    // 'TextureGather'". The reference lowering ships the nine-parameter form
-    // (larp-amd lower.rs:15475 at 3b762b7) and its modules validate.
+    // 'TextureGather'" the fourteen-parameter form drew; measured against
+    // dxil.dll directly (a lifted image_gather4_lz program validates at this
+    // form and is refused at the nine-parameter one).
     const dxil::Ty tex_gather_ty = mod.FuncTy(
-        res_ret_f32_ty, {i32_t, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t});
+        res_ret_f32_ty,
+        {i32_t, handle_ty, handle_ty, f32_t, f32_t, f32_t, f32_t, i32_t, i32_t, i32_t});
     // dx.op.getDimensions(texture, mip).
     const dxil::Ty get_dims_ty = mod.FuncTy(dims_ty, {i32_t, handle_ty, i32_t});
     // dx.op.calculateLOD.f32(texture, sampler, coord0..2, clamped).
@@ -7584,14 +7590,26 @@ Status LiftRdna2ToDxil(
                     } else if (is_gather) {
                         record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
                         const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
+                        // The gather is a sample-class op: its sampler rides
+                        // the call beside the texture (i316 fix, see the
+                        // prototype's note above).
+                        record_descriptor_binding(1u, 14u, 3u, img->sampler->code);  // sampler
+                        const dxil::V sh =
+                            make_descriptor_handle(cur, 3, img->sampler->code);
                         std::vector<dxil::V> cs;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             cs.push_back(k < ncoords ? coord_f32(k) : mod.Undef(f32_t));
                         }
+                        // The channel the gather reads is the one bit the
+                        // dmask carries; the reference lowerings pass its
+                        // index (countr_zero), which a full-mask word keeps
+                        // at 0.
+                        const uint32_t component =
+                            img->dmask != 0u ? static_cast<uint32_t>(std::countr_zero(img->dmask & 0xFu)) : 0u;
                         const dxil::V res = mod.EmitCall(
                             cur, ensure_tex_gather(),
-                            {mod.I32(73), h, cs[0], cs[1], cs[2], cs[3], mod.I32(0), mod.I32(0),
-                             mod.I32(0)});
+                            {mod.I32(73), h, sh, cs[0], cs[1], cs[2], cs[3], mod.I32(0),
+                             mod.I32(0), mod.I32(component)});
                         std::vector<dxil::V> vals;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             vals.push_back(mod.EmitCast(

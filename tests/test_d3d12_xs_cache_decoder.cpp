@@ -40,6 +40,9 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/rdna2_lifter.h"
+#include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_ir.h"
 
 #define SX_CHECK(cond)                                                                \
@@ -265,6 +268,59 @@ int TestDecodes() {
         SX_CHECK(!st.ok());
         SX_CHECK(meta.used.empty());
     }
+    // The lift the record's pixel stage carries: a program whose gather is
+    // raised must produce DXIL dxil.dll takes, or the host refuses the module
+    // and the record loses its stage after a successful decode. The gather is
+    // a sample-class op - the lifted call names the texture AND the sampler
+    // handle (i316: the nine-parameter one-handle form this PR first shipped
+    // was refused by dxil.dll with the same "is not a DXILOpFunction" error
+    // the fourteen-parameter form drew).
+    {
+        constexpr uint32_t kVop2LshlrevB32 = 0x01A;
+        constexpr uint32_t kSmemLoadDwordx4 = 0x002;
+        constexpr uint32_t kMubufStoreDword = 0x01C;
+        constexpr uint32_t kMimgGather4Lz = 0x047;
+        const auto put = [](std::vector<uint8_t>& buf, uint32_t w) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+        };
+        std::vector<uint8_t> code;
+        put(code, (kVop2LshlrevB32 << 25) | (8u << 17) | (0u << 9) | (128u + 2u));  // v8 = v0*4
+        put(code, (0x3Du << 26) | (kSmemLoadDwordx4 << 18) | (16u << 6) | (4u >> 1));  // texture
+        put(code, (3u << 25));                                                         // at 3
+        put(code, (0x3Du << 26) | (kSmemLoadDwordx4 << 18) | (24u << 6) | (4u >> 1));  // sampler
+        put(code, (3u << 25));                                                         // at 3
+        put(code, (0x3Cu << 26) | (kMimgGather4Lz << 18) | (1u << 3) | (0x1u << 8));
+        put(code, (6u << 21) | (4u << 16) | (4u << 8) | 8u);  // v[4:7], v[8:11], s[16:19], s[24:27]
+        put(code, (0x38u << 26) | (kMubufStoreDword << 18) | (1u << 12));
+        put(code, (3u << 16) | (4u << 8) | 8u | (0x7Fu << 24));  // store v4 via s[12:15]
+        put(code, kEndpgm);
+        blackwall::rdna2::NativeProgram program{};
+        program.stage = blackwall::rdna2::HwStage::Cs;
+        program.threads = {64u, 1u, 1u};
+        program.wave64 = true;
+        program.vgprs = 16;
+        program.sgprs = 32;
+        program.code = code;
+        std::vector<uint8_t> lifted;
+        const blackwall::Status lift = blackwall::rdna2::LiftRdna2ToDxil(program, lifted);
+        SX_CHECK(lift.ok());
+        if (lift.ok()) {
+            const blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(lifted);
+            if (!vr.available) {
+                std::cout << "[test_d3d12_xs_cache_decoder] no dxil.dll, the lifted gather is "
+                             "not judged here\n";
+            } else {
+                if (!vr.passed) {
+                    std::fprintf(stderr, "[test_d3d12_xs_cache_decoder] dxil.dll refused the "
+                                 "lifted gather: %s\n",
+                                 vr.error.c_str());
+                }
+                SX_CHECK(vr.passed);
+            }
+        }
+    }
+
     std::cout << "[test_d3d12_xs_cache_decoder] the four decodes answer\n";
     return 0;
 }
