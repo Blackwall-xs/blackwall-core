@@ -12792,10 +12792,18 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyTracedSlot(void* /*self*/, uintptr_t a1, ui
             norm_ret = 0x140000000ull + (ret - base);
         }
 #endif
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << ", ret=0x" << norm_ret
-                  << std::dec << ") -> E_NOTIMPL\n";
+        // The line is formatted into a local buffer with snprintf. Building it
+        // through std::cerr's hex/dec manipulators mutates the stream's shared
+        // format flags, and a second thread logging a decimal count on the same
+        // stream then prints that count as hexadecimal, which reads as a
+        // different slot than the one that was called.
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[%d](a1=0x%llx, a2=0x%llx, "
+                      "a3=0x%llx, ret=0x%llx) -> E_NOTIMPL\n",
+                      Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                      static_cast<unsigned long long>(a3), static_cast<unsigned long long>(norm_ret));
+        std::fputs(line, stderr);
     }
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));  // E_NOTIMPL
 }
@@ -15470,12 +15478,339 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceTiling(
 #endif
 }
 
-// ID3D12Device2::CreatePipelineState. The console hands the tagged stream the
-// API defines (Mesh, amplification and DXIL library subobjects included); the
-// host device is given the same stream and the state it builds is wrapped in the
-// same proxy the graphics and compute paths use. The stream's shader blobs are
-// forwarded as the title recorded them: lifting a stream's stages is the mesh
-// and library path's own work, not this slot's.
+// The pipeline-cache record the console's slot 57 is handed. Measured on the
+// retail boot (issue #298): the root signature object first, two code blocks
+// with sizes, then {code, code size, metadata, metadata size} slots, and a
+// word pair at +0x118 whose low half is the record's own byte size. The
+// fixed-function state the desktop description carries (blend, rasterizer,
+// depth-stencil, render-target formats, input layout) lives in the record's
+// metadata entries, whose grammar this shim does not decode yet, so the host
+// state is built from the stages and the signature the record names and the
+// state fields stay at their defaults.
+constexpr size_t kCacheDescRootSignature = 0x00;
+constexpr size_t kCacheDescCodeA = 0x08;      // {pointer, size}
+constexpr size_t kCacheDescCodeB = 0x18;      // {pointer, size}
+constexpr size_t kCacheDescSlotBase = 0x28;   // {code, code size, metadata, metadata size}
+constexpr size_t kCacheDescSlotStride = 0x20;
+constexpr size_t kCacheDescSlotCount = 7;     // 0x28..0x108, the space the record gives
+constexpr size_t kCacheDescSizeWord = 0x118;
+constexpr size_t kCacheDescMinBytes = 0x120;
+// A code size above this is not a shader blob; the record is misread and the
+// block is skipped rather than copied.
+constexpr size_t kCacheDescMaxCodeBytes = 1u << 20;
+
+// True when [p, p+bytes) is committed and readable, so the record's
+// pointer-and-size fields are never dereferenced blind.
+bool CacheDescRangeReadable(const void* p, size_t bytes) {
+    if (p == nullptr || bytes == 0) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    if (VirtualQuery(p, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    return addr + bytes <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+}
+
+// Console slot 57 (+0x1c8): the graphics pipeline of the title's pipeline
+// cache. The cache describes a pipeline by its stages' console code and the
+// root signature object, not by the desktop stream, so the stages are
+// translated and placed by the stage each container names, and the host state
+// is built with the defaults the record leaves implicit. A stage whose code
+// the translation refuses is skipped with a line on the trace; a record with
+// no usable vertex stage fails with the translation's own answer, which the
+// title tolerates, rather than a state the host cannot honour.
+std::atomic<uint32_t> g_pso_cache_seen{0};
+std::atomic<uint32_t> g_pso_cache_created{0};
+std::atomic<uint32_t> g_pso_cache_failed{0};
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
+    void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppPso);
+    if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
+    *out = nullptr;
+    if (!CacheDescRangeReadable(reinterpret_cast<const void*>(pDesc), kCacheDescMinBytes)) {
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    // A running total, one line per 256 records, so a boot trace says how
+    // many cache records were answered without a line per record.
+    const uint32_t seen = g_pso_cache_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (TraceEnabled() && (seen % 256u) == 0u) {
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u\n",
+                      seen, g_pso_cache_created.load(std::memory_order_relaxed),
+                      g_pso_cache_failed.load(std::memory_order_relaxed));
+        std::fputs(line, stderr);
+    }
+    const auto read_q = [pDesc](size_t off) -> uintptr_t {
+        uintptr_t v = 0;
+        std::memcpy(&v, reinterpret_cast<const void*>(pDesc + off), sizeof(v));
+        return v;
+    };
+    // The record's own byte size, when the word pair at +0x118 names a sane
+    // one; it bounds the slot scan.
+    size_t record_size = kCacheDescMinBytes;
+    const uintptr_t size_word = read_q(kCacheDescSizeWord);
+    if (size_word >= kCacheDescMinBytes && size_word <= 0x400u) {
+        record_size = static_cast<size_t>(size_word);
+    }
+
+    // The root signature object, unwrapped to the host signature the proxy
+    // stands for, and the digest of the blob it was created from, which keys
+    // the stages' lifts.
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+    desc.SampleMask = UINT_MAX;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.SampleDesc.Count = 1;
+    const uintptr_t rs_raw = read_q(kCacheDescRootSignature);
+    uint64_t root_sig_contract = 0;
+    // The object field is dereferenced only when the memory behind it is
+    // committed, so a record that carries something else there is refused
+    // instead of faulting the runner.
+    if (rs_raw != 0 &&
+        CacheDescRangeReadable(reinterpret_cast<const void*>(rs_raw), sizeof(void*))) {
+        auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(rs_raw);
+        if (rs_proxy->lpVtbl == kXboxSimpleObjProxyVtbl.data()) {
+            root_sig_contract = rs_proxy->root_sig_blob_digest;
+            if (rs_proxy->pc_obj != nullptr) {
+                desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(rs_proxy->pc_obj);
+            }
+        } else {
+            desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(rs_raw);
+        }
+    }
+
+    // The code blocks: the two leading ones, then the {code, code size,
+    // metadata, metadata size} slots up to the record's size word. Every
+    // block is bounds-checked before anything reads it.
+    struct CacheCodeBlock {
+        uintptr_t code;
+        size_t size;
+    };
+    CacheCodeBlock blocks[2 + kCacheDescSlotCount] = {};
+    uint32_t block_count = 0;
+    const size_t lead_offsets[2] = {kCacheDescCodeA, kCacheDescCodeB};
+    for (size_t i = 0; i < 2 && block_count < 2 + kCacheDescSlotCount; ++i) {
+        const uintptr_t code = read_q(lead_offsets[i]);
+        const uintptr_t size = read_q(lead_offsets[i] + 8);
+        if (code != 0 && size != 0 && size <= kCacheDescMaxCodeBytes &&
+            CacheDescRangeReadable(reinterpret_cast<const void*>(code),
+                                   static_cast<size_t>(size))) {
+            blocks[block_count++] = {code, static_cast<size_t>(size)};
+        }
+    }
+    for (size_t i = 0; i < kCacheDescSlotCount && block_count < 2 + kCacheDescSlotCount; ++i) {
+        const size_t base = kCacheDescSlotBase + i * kCacheDescSlotStride;
+        if (base + 0x20 > record_size) break;
+        const uintptr_t code = read_q(base);
+        const uintptr_t size = read_q(base + 8);
+        if (code != 0 && size != 0 && size <= kCacheDescMaxCodeBytes &&
+            CacheDescRangeReadable(reinterpret_cast<const void*>(code),
+                                   static_cast<size_t>(size))) {
+            blocks[block_count++] = {code, static_cast<size_t>(size)};
+        }
+    }
+    if (block_count == 0) {
+        g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] pipeline-cache record names no readable code "
+                         "block; refused\n";
+        }
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+
+    // Each block is translated, and the module lands on the stage its own
+    // container names. A block the translation refuses is skipped, not fatal:
+    // the record's metadata entries are not decoded yet, so a refused block
+    // cannot be told apart from one the record carries for another consumer.
+    blackwall::ShaderTranslationResult translated[2 + kCacheDescSlotCount];
+    for (uint32_t i = 0; i < block_count; ++i) {
+        const blackwall::Status st = TranslateComShaderStage(
+            obj, reinterpret_cast<const void*>(blocks[i].code), blocks[i].size, translated[i],
+            root_sig_contract);
+        if (!st.ok()) {
+            // Capped: a boot hands the slot thousands of records, and a line
+            // per refused block would flood the trace without saying more
+            // than the first ones do.
+            static std::atomic<uint32_t> s_logged{0};
+            if (TraceEnabled() && s_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+                char line[256];
+                std::snprintf(line, sizeof(line),
+                              "[Blackwall][d3d12_xs] pipeline-cache block %u (%zu bytes) was "
+                              "refused: %s\n",
+                              i, blocks[i].size,
+                              st.message.empty() ? "unknown reason" : st.message.c_str());
+                std::fputs(line, stderr);
+            }
+            continue;
+        }
+        D3D12_SHADER_BYTECODE* slot = nullptr;
+        switch (translated[i].source_info.stage) {
+            case blackwall::ShaderStage::Vertex: slot = &desc.VS; break;
+            case blackwall::ShaderStage::Pixel: slot = &desc.PS; break;
+            case blackwall::ShaderStage::Geometry: slot = &desc.GS; break;
+            case blackwall::ShaderStage::Hull: slot = &desc.HS; break;
+            case blackwall::ShaderStage::Domain: slot = &desc.DS; break;
+            default: break;  // compute and library modules are not this record's
+        }
+        if (slot != nullptr && slot->pShaderBytecode == nullptr) {
+            slot->pShaderBytecode = translated[i].pc_bytecode.data();
+            slot->BytecodeLength = translated[i].pc_bytecode.size();
+        }
+    }
+    if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
+        g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            static std::atomic<uint32_t> s_logged{0};
+            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+                char line[160];
+                std::snprintf(line, sizeof(line),
+                              "[Blackwall][d3d12_xs] pipeline-cache record carried no usable "
+                              "vertex or pixel stage (vs=%d ps=%d); refused\n",
+                              desc.VS.pShaderBytecode != nullptr ? 1 : 0,
+                              desc.PS.pShaderBytecode != nullptr ? 1 : 0);
+                std::fputs(line, stderr);
+            }
+        }
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    const intptr_t hr =
+        ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
+    if (hr == 0) {
+        g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            static std::atomic<uint32_t> s_logged{0};
+            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+                char line[160];
+                std::snprintf(line, sizeof(line),
+                              "[Blackwall][d3d12_xs] pipeline-cache state creation failed: "
+                              "0x%08x\n",
+                              static_cast<uint32_t>(hr));
+                std::fputs(line, stderr);
+            }
+        }
+    }
+    return hr;
+#else
+    (void)self; (void)pDesc; (void)riid; (void)ppPso;
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+#endif
+}
+
+#if defined(_WIN32)
+// The payload size each desktop stream subobject carries, or 0 for a type
+// this header set does not name. Sizes are the types' own, so the walk stays
+// correct wherever the structures do.
+size_t StreamSubobjectPayloadBytes(uint32_t type) {
+    switch (type) {
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: return sizeof(void*);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
+            // Amplification and mesh subobjects are named only by SDK headers
+            // newer than the one this build uses; a stream carrying them has
+            // an unknown type here, and the walk forwards it unchanged.
+            return sizeof(D3D12_SHADER_BYTECODE);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
+            return sizeof(D3D12_STREAM_OUTPUT_DESC);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
+            return sizeof(D3D12_BLEND_DESC);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
+            return sizeof(UINT);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
+            return sizeof(D3D12_RASTERIZER_DESC);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
+            return sizeof(D3D12_DEPTH_STENCIL_DESC);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
+            return sizeof(D3D12_INPUT_LAYOUT_DESC);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
+            return sizeof(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
+            return sizeof(D3D12_PRIMITIVE_TOPOLOGY_TYPE);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS:
+            return sizeof(D3D12_RT_FORMAT_ARRAY);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:
+            return sizeof(DXGI_FORMAT);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
+            return sizeof(D3D12_DEPTH_STENCIL_DESC1);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
+            return sizeof(D3D12_CACHED_PIPELINE_STATE);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
+            return sizeof(D3D12_PIPELINE_STATE_FLAGS);
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2:
+            return sizeof(D3D12_DEPTH_STENCIL_DESC2);
+        default: return 0;
+    }
+}
+
+// True when a subobject's payload carries a pointer and so sits at slot+8;
+// the rest are 4-byte structures and sit at slot+4. Each subobject occupies
+// an 8-byte-aligned slot: the type dword first, then the payload at its own
+// alignment, and the next slot at the next 8-byte boundary after the payload.
+bool StreamSubobjectPayloadNeeds8(uint32_t type) {
+    switch (type) {
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
+            return true;
+        default: return false;
+    }
+}
+
+// Walks a desktop subobject stream and, when it parses as the desktop layout
+// end to end, returns a copy whose root-signature subobjects name the host
+// signatures the shim's proxies stand for. A stream that does not parse - a
+// console-only subobject numbering, a truncated tail - comes back as false and
+// the caller forwards the original unchanged, the way the stream path always
+// has.
+bool UnwrapStreamRootSignatures(const D3D12_PIPELINE_STATE_STREAM_DESC& desc,
+                                std::vector<uint8_t>& out) {
+    out.assign(static_cast<const uint8_t*>(desc.pPipelineStateSubobjectStream),
+               static_cast<const uint8_t*>(desc.pPipelineStateSubobjectStream) + desc.SizeInBytes);
+    size_t off = 0;
+    bool patched = false;
+    while (off + 4 <= desc.SizeInBytes) {
+        uint32_t type = 0;
+        std::memcpy(&type, out.data() + off, sizeof(type));
+        const size_t payload = StreamSubobjectPayloadBytes(type);
+        if (payload == 0) return false;
+        size_t payload_off = (off + 4 + 7u) & ~static_cast<size_t>(7u);
+        if (!StreamSubobjectPayloadNeeds8(type)) payload_off = off + 4;
+        if (payload_off + payload > desc.SizeInBytes) return false;
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
+            uintptr_t raw = 0;
+            std::memcpy(&raw, out.data() + payload_off, sizeof(raw));
+            auto* proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(raw);
+            if (raw != 0 &&
+                CacheDescRangeReadable(reinterpret_cast<const void*>(raw), sizeof(void*)) &&
+                proxy->lpVtbl == kXboxSimpleObjProxyVtbl.data() && proxy->pc_obj != nullptr) {
+                const uintptr_t host = reinterpret_cast<uintptr_t>(proxy->pc_obj);
+                std::memcpy(out.data() + payload_off, &host, sizeof(host));
+                patched = true;
+            }
+        }
+        off = (payload_off + payload + 7u) & ~static_cast<size_t>(7u);
+    }
+    return off == desc.SizeInBytes && patched;
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineState(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
 #if defined(_WIN32)
@@ -15491,7 +15826,24 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineState(
     if (!device2) return static_cast<intptr_t>(E_NOTIMPL);
     ID3D12PipelineState* pc_pso = nullptr;
     const IID& iid = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12PipelineState);
-    const HRESULT hr = device2->CreatePipelineState(desc, iid, reinterpret_cast<void**>(&pc_pso));
+    HRESULT hr = E_FAIL;
+    // A stream that parses as the desktop layout is handed over through a
+    // copy whose root-signature subobjects name the host signatures; a stream
+    // that does not parse is handed over as the title recorded it.
+    std::vector<uint8_t> unwrapped;
+    D3D12_PIPELINE_STATE_STREAM_DESC forwarded = *desc;
+    if (UnwrapStreamRootSignatures(*desc, unwrapped)) {
+        forwarded.pPipelineStateSubobjectStream = unwrapped.data();
+        hr = device2->CreatePipelineState(&forwarded, iid,
+                                          reinterpret_cast<void**>(&pc_pso));
+    } else {
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] CreatePipelineState stream of "
+                      << desc->SizeInBytes
+                      << " bytes does not parse as the desktop layout; forwarded unchanged\n";
+        }
+        hr = device2->CreatePipelineState(desc, iid, reinterpret_cast<void**>(&pc_pso));
+    }
     device2->Release();
     if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
     auto* proxy = new XboxD3D12SimpleObjectProxy();
@@ -15506,8 +15858,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineState(
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
 }
-
-// ID3D12Device4::CreateCommittedResource1.
+// ID3D12Device2::CreatePipelineState. The console hands the tagged stream the
+// API defines (Mesh, amplification and DXIL library subobjects included); the
+// host device is given the same stream and the state it builds is wrapped in the
+// same proxy the graphics and compute paths use. The stream's shader blobs are
+// forwarded as the title recorded them: lifting a stream's stages is the mesh
+// and library path's own work, not this slot's. A stream that parses as the
+// desktop layout has its root-signature subobjects unwrapped to the host
+// signatures the shim's proxies stand for; a stream that does not parse is
+// forwarded unchanged, as before.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource1(
     void* self, uintptr_t pHeapProps, uintptr_t heapFlags, uintptr_t pDesc, uintptr_t initialState,
     uintptr_t pClearVal, uintptr_t pSession, uintptr_t riid, uintptr_t ppvRes) {
@@ -16236,6 +16595,12 @@ std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     vtbl[45] = &ProxySetResidencyPriority;                                             // +0x168
     vtbl[42] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceTiling);                 // +0x150
     vtbl[47] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineState);               // +0x178
+    // 1c8: the graphics pipeline of the title's pipeline cache, which the
+    // cache's creation job calls for every cached pipeline of a root
+    // signature. The stream-based creation the PC slot 47 stands for is not
+    // this slot's shape: the record names the stages' console code and the
+    // signature object, not a desktop subobject stream.
+    vtbl[57] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineStateCacheDesc);  // +0x1c8
     vtbl[48] = &ProxyCreateCommandQueueX;                                              // +0x180
     vtbl[68] = &ProxySlot68XboxInfo;                                                   // +0x220
     vtbl[69] = &ProxySlot69XboxSetting;                                                // +0x228

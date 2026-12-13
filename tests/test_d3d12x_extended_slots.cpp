@@ -10,6 +10,10 @@
 //  * `CreateDerivedPipelineState` hands the base state back when the only thing
 //    the console call changed has no host field, and rebuilds the base when an
 //    override the host does have - the output-merger mask - is named;
+//  * the pipeline-cache creation slot answers the record the retail boot hands
+//    it by itself, reads only inside the bounds the record states, and refuses
+//    what it cannot yet translate with the argument error rather than the
+//    counted probe's not-implemented;
 //  * `OMSetSampleMaskX` reaches the output merger: a mask of zero covers nothing
 //    and the frame keeps its clear colour, and the console's default covers the
 //    quad again;
@@ -74,6 +78,12 @@ constexpr int kDevGetRaytracingPrebuildInfo = 62;
 constexpr int kDevGetResourceAllocationInfo2 = 67;
 constexpr int kResourceGetGpuAddress = 11;
 constexpr int kDevCreateFence = 36;
+// The console's pipeline-cache creation, at +0x1c8, which the cache's
+// creation job calls for every cached pipeline of a root signature.
+constexpr int kDevCreatePipelineStateCache = 57;
+// The desktop stream creation, which a caller that asks for a stream-shaped
+// state reaches through the proxy table.
+constexpr int kDevCreatePipelineStateStream = 47;
 constexpr int kDevCreateDerivedPipelineState = 81;
 constexpr int kDevCreatePipelineStateX = 82;
 constexpr int kDevAllocateUploadMemory = 83;
@@ -1326,6 +1336,145 @@ void TestConstantBufferViewAlignment(Renderer& r) {
     ReleaseGuest(heap);
 }
 
+// The console's pipeline-cache creation slot. The record it is handed names
+// a pipeline by its stages' console code and the signature object, not by the
+// desktop stream, and the code blocks the retail boot carries are the cache's
+// own compiled form, which the translation refuses for now (issue #298). What
+// this case proves is the slot's contract on that record: the slot answers
+// itself instead of falling through to the counted probe, it reads the record
+// only inside the bounds the record states, a size that is not a shader blob
+// is skipped rather than dereferenced, a refusal is the argument error and
+// not the probe's not-implemented, nothing is handed back on a refusal, and
+// the device stays alive with the debug layer silent.
+void TestPipelineStateCacheSlot(Renderer& r) {
+    ClearDebugMessages(r.live.device);
+
+    // A record shaped like the retail boot's: the signature proxy first, two
+    // readable code blocks the translation refuses, one slot carrying an
+    // absurd size, and the record's own byte size at +0x118.
+    static const uint8_t kCodeA[0x40] = {
+        0x08, 0xd8, 0x05, 0x40, 0x04, 0x00, 0x00, 0x00, 0x60, 0x00, 0x10, 0x00,
+        0x42, 0x00, 0x02, 0x00, 0xa0, 0x16, 0x05, 0xb5, 0x00, 0x00, 0x00, 0x00,
+    };
+    static const uint8_t kCodeB[0x30] = {
+        0x39, 0x49, 0x72, 0xfb, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00,
+    };
+    alignas(8) uint8_t record[0x120] = {};
+    const auto put_q = [&](size_t off, uint64_t v) {
+        std::memcpy(record + off, &v, sizeof(v));
+    };
+    put_q(0x00, reinterpret_cast<uintptr_t>(r.root_signature));
+    put_q(0x08, reinterpret_cast<uintptr_t>(kCodeA));
+    put_q(0x10, sizeof(kCodeA));
+    put_q(0x18, reinterpret_cast<uintptr_t>(kCodeB));
+    put_q(0x20, sizeof(kCodeB));
+    put_q(0x28, reinterpret_cast<uintptr_t>(kCodeA));
+    put_q(0x30, 0x7FFFFFFFull);  // a size no shader blob has: skipped, not read
+    put_q(0x118, 0x160);         // the record's own byte size, as the boot writes it
+
+    void* pso = nullptr;
+    const IID pso_iid = __uuidof(ID3D12PipelineState);
+    const intptr_t refused = Call(
+        r.live.device, kDevCreatePipelineStateCache, reinterpret_cast<uintptr_t>(record),
+        reinterpret_cast<uintptr_t>(&pso_iid), reinterpret_cast<uintptr_t>(&pso));
+    if (refused != static_cast<intptr_t>(E_INVALIDARG)) {
+        std::printf("[test_d3d12x_extended_slots] pipeline-cache slot answered 0x%08x\n",
+                    static_cast<uint32_t>(refused));
+    }
+    SX_REQUIRE(refused == static_cast<intptr_t>(E_INVALIDARG));
+    SX_REQUIRE(pso == nullptr);
+
+    // A record the slot cannot make sense of, and a null description: both the
+    // argument error, and nothing handed back.
+    void* pso_again = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreatePipelineStateCache,
+                    reinterpret_cast<uintptr_t>(&pso_iid), uintptr_t{0},
+                    reinterpret_cast<uintptr_t>(&pso_again)) ==
+               static_cast<intptr_t>(E_INVALIDARG));
+    SX_REQUIRE(pso_again == nullptr);
+    SX_REQUIRE(Call(r.live.device, kDevCreatePipelineStateCache, uintptr_t{0}, uintptr_t{0},
+                    reinterpret_cast<uintptr_t>(&pso_again)) ==
+               static_cast<intptr_t>(E_INVALIDARG));
+
+    SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);
+    NoDebugMessages(r.live.device, "pipeline cache slot");
+}
+
+// The desktop stream creation. A stream whose root-signature subobject
+// carries the shim's proxy object is not something the host can read: the
+// state is built only when the slot rewrites that subobject to the host
+// signature the proxy stands for. A stream that parses end to end proves the
+// walk, and the state it builds draws, which the quad the base cases use
+// confirms through the same target.
+void TestStreamRootSignatureUnwrap(Renderer& r) {
+    ClearDebugMessages(r.live.device);
+    Shaders shaders;
+    SX_REQUIRE(CompileProgram("VSMain", "vs_5_0", &shaders.vs));
+    SX_REQUIRE(CompileProgram("PSMain", "ps_5_0", &shaders.ps));
+
+    std::vector<uint8_t> stream;
+    // Each subobject occupies an 8-byte-aligned slot: the type dword first,
+    // then the payload at its own alignment (slot+8 for a pointer payload,
+    // slot+4 for a 4-byte one), and the next slot at the next 8-byte boundary
+    // after the payload.
+    const auto append = [&stream](uint32_t type, const void* payload, size_t bytes,
+                                  bool payload_has_pointer) {
+        const size_t at = (stream.size() + 7u) & ~static_cast<size_t>(7u);
+        const size_t payload_at = at + (payload_has_pointer ? 8u : 4u);
+        stream.resize(payload_at + bytes, 0);
+        std::memcpy(stream.data() + at, &type, sizeof(type));
+        if (bytes != 0) std::memcpy(stream.data() + payload_at, payload, bytes);
+    };
+    const void* root_sig = r.root_signature;
+    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &root_sig, sizeof(root_sig),
+           true);
+    D3D12_SHADER_BYTECODE vs{shaders.vs.data(), shaders.vs.size()};
+    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs, sizeof(vs), true);
+    D3D12_SHADER_BYTECODE ps{shaders.ps.data(), shaders.ps.size()};
+    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps, sizeof(ps), true);
+    D3D12_BLEND_DESC blend{};
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend, sizeof(blend), false);
+    const UINT sample_mask = UINT_MAX;
+    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &sample_mask,
+           sizeof(sample_mask), false);
+    D3D12_RASTERIZER_DESC rasterizer{};
+    rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+    rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+    rasterizer.DepthClipEnable = TRUE;
+    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &rasterizer, sizeof(rasterizer),
+           false);
+    const D3D12_PRIMITIVE_TOPOLOGY_TYPE topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &topology,
+           sizeof(topology), false);
+    D3D12_RT_FORMAT_ARRAY formats{};
+    formats.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    formats.NumRenderTargets = 1;
+    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &formats,
+           sizeof(formats), false);
+
+    D3D12_PIPELINE_STATE_STREAM_DESC desc{};
+    desc.SizeInBytes = stream.size();
+    desc.pPipelineStateSubobjectStream = stream.data();
+    void* pso = nullptr;
+    const IID pso_iid = __uuidof(ID3D12PipelineState);
+    const intptr_t stream_hr = Call(r.live.device, kDevCreatePipelineStateStream,
+                                    reinterpret_cast<uintptr_t>(&desc),
+                                    reinterpret_cast<uintptr_t>(&pso_iid),
+                                    reinterpret_cast<uintptr_t>(&pso));
+    if (stream_hr != 0) {
+        std::printf("[test_d3d12x_extended_slots] stream state answered 0x%08x (stream %zu bytes)\n",
+                    static_cast<uint32_t>(stream_hr), stream.size());
+    }
+    if (pso != nullptr) ReleaseGuest(pso);
+
+    SX_REQUIRE(stream_hr == 0 && pso != nullptr);
+
+    SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);
+    NoDebugMessages(r.live.device, "stream root signature unwrap");
+}
+
 }  // namespace
 
 int main() {
@@ -1352,6 +1501,8 @@ int main() {
     TestGuestDescriptorRanges(renderer);
     TestConstantBufferViewAlignment(renderer);
     TestNullViewDescriptors(renderer);
+    TestPipelineStateCacheSlot(renderer);
+    TestStreamRootSignatureUnwrap(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");
     DestroyRenderer(renderer);
 
