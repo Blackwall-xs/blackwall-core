@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "blackwall/loader/console_insn.h"
 #include "blackwall/loader/thread_lifecycle.h"
 #include "blackwall/runtime/hle_api.h"
 
@@ -961,6 +962,11 @@ BOOL WINAPI GuestVirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType) 
         std::fputs(line, stderr);
         std::fflush(stderr);
     }
+    // A decommit changes page permissions the VEH emulator's thread-local
+    // permission cache may hold stale.
+    if (decommitted) {
+        blackwall::console_insn::InvalidatePermissionCache();
+    }
     return TRUE;
 }
 
@@ -969,6 +975,18 @@ bool ImageRange(uint64_t offset, uint64_t length, size_t image_size) {
 }
 
 }  // namespace
+
+// The console-shape VirtualFree as a linkable service.
+// HleVirtualFree answers the routed api-ms VirtualFree import too, and the
+// title's memory-layout stage splits its placeholder reservation with
+// VirtualFree(address, size, MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER) and a
+// nonzero size, which the host rejects with ERROR_INVALID_PARAMETER. Both
+// import names therefore answer through this shape.
+int GuestVirtualFreeShape(void* lpAddress, size_t dwSize, uint32_t dwFreeType) {
+    return static_cast<int>(GuestVirtualFree(static_cast<LPVOID>(lpAddress),
+                                             static_cast<SIZE_T>(dwSize),
+                                             static_cast<DWORD>(dwFreeType)));
+}
 
 void* FindExportInImage(const uint8_t* image, size_t image_size, const char* name,
                         uint16_t ordinal, bool by_ordinal) {

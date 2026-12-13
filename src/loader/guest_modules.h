@@ -83,6 +83,13 @@ bool DescribeModule(const void* address, ModuleDescription* out);
 // call directly. `target_dll_lower` is the resolved host DLL name in lower case.
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol);
 
+// The console-shape VirtualFree: a release with a nonzero size
+// and console bits is the placeholder-split/decommit shape the console
+// answers with, which the host rejects. Both the routed import and the HLE
+// kernel32!VirtualFree answer go through this shape. Nonzero when the console
+// answer is success.
+int GuestVirtualFreeShape(void* lpAddress, size_t dwSize, uint32_t dwFreeType);
+
 // The guest's own view of `gs:[0x58]` for the calling thread: an array whose
 // slot 0 and whose slot for every attached guest image point at that image's
 // block for this thread, and whose other slots mirror the host's. A title that

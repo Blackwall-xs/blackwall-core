@@ -59,6 +59,9 @@ constexpr Guid kApiGameEvent = {0xBBFBDCC7u, 0xBFE7u, 0x409Bu, {0xA5, 0xCA, 0xED
 // XPackage, and the latest of the interface ids its console object answers.
 constexpr Guid kApiPackage = {0xAF406016u, 0xE850u, 0x4AA8u, {0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E}};
 constexpr Guid kIidPackageLater = {0xF92D8712u, 0x2B27u, 0x4D8Au, {0xBF, 0x01, 0x11, 0xA6, 0xF8, 0xE3, 0xEB, 0x42}};
+// An earlier XPackage interface id the title asks by during start-up; its
+// slot order differs from the latest one (see kPackageEarlierVtbl below).
+constexpr Guid kIidPackageEarlier = {0x0B9D556Eu, 0xAB70u, 0x43F4u, {0xBA, 0xA0, 0x99, 0x99, 0xAC, 0x4C, 0xB0, 0x40}};
 
 // Tier 1 QueryApiImpl areas: XStore, XGameUI, XPersistentLocalStorage, XDisplay
 // and XSpeech.  Each area has its API id and the latest interface id its
@@ -91,6 +94,16 @@ constexpr size_t kSandboxIdMaxBytes = 16;   // XSystemXboxLiveSandboxIdMaxBytes
 
 bool Equal(const void* a, const Guid& b) { return a && std::memcmp(a, &b, sizeof(Guid)) == 0; }
 
+// The start-up QI trace (TableQueryInterface below) prints the requested iid
+// with this: data1:data2:data3 and the first four tail bytes are enough to
+// recognise one of the constants at the top of this file.
+void TraceGuid(const void* guid_ptr, char* out, size_t out_size) {
+    Guid g{};
+    if (guid_ptr) std::memcpy(&g, guid_ptr, sizeof(Guid));
+    std::snprintf(out, out_size, "{0x%08X-0x%04X-0x%04X-0x%02X%02X%02X%02X}", g.data1, g.data2, g.data3,
+                  g.data4[0], g.data4[1], g.data4[2], g.data4[3]);
+}
+
 bool Trace() {
     const char* v = std::getenv("BLACKWALL_TRACE");
     return v && v[0] != '\0' && v[0] != '0';
@@ -108,23 +121,37 @@ struct Table {
 // The vtable for interface `riid` of API `api_id`, or nullptr.
 const Slot* FindVtbl(const void* api_id, const void* riid, Guid* iid);
 void* NewTable(const Slot* vtbl, const void* api_id, const Guid& iid);
+// The cached, shared table for interface `riid` of API `api_id`, or nullptr.
+// Defined at the bottom of this file, next to the cache it serves.
+void* TableFor(const void* api_id, const void* riid);
 
 XGameResult BLACKWALL_GDK_CALLBACK TableQueryInterface(void* self, const void* riid, void** out) {
     if (!out) return XGR_E_POINTER;
     *out = nullptr;
     if (!riid) return XGR_E_POINTER;
     auto* table = static_cast<Table*>(self);
+    // Start-up diagnosis: the first QIs a title makes against a
+    // table name themselves in the trace, whatever the trace flags say, so a
+    // wrong-slot call shows its shape instead of corrupting the caller.
+    static std::atomic<uint32_t> qi_traced{0};
+    if (qi_traced.fetch_add(1, std::memory_order_relaxed) < 32u) {
+        char riid_str[80] = {};
+        TraceGuid(riid, riid_str, sizeof(riid_str));
+        std::fprintf(stderr, "[Blackwall][xgr-table] QI(table=%p api-ord=%u, iid=%s)\n",
+                     self, static_cast<unsigned>(table->api.data1 & 0xFFFFu), riid_str);
+        std::fflush(stderr);
+    }
     if (Equal(riid, table->iid) || Equal(riid, kIidIUnknown)) {
         table->refs.fetch_add(1, std::memory_order_relaxed);
         *out = self;
         return XGR_S_OK;
     }
-    // Another interface of the same API is a separate table object.
-    Guid iid{};
-    const Slot* vtbl = FindVtbl(&table->api, riid, &iid);
-    if (!vtbl) return kNoInterface;
-    *out = NewTable(vtbl, &table->api, iid);
-    return *out ? XGR_S_OK : XGR_E_OUTOFMEMORY;
+    // Another interface of the same API is its own table object, shared with
+    // every other requester of the same (api, interface) pair, so pointer
+    // identity holds across QueryInterface too.
+    *out = TableFor(&table->api, riid);
+    if (!*out) return kNoInterface;
+    return XGR_S_OK;
 }
 
 uint32_t BLACKWALL_GDK_CALLBACK TableAddRef(void* self) {
@@ -133,9 +160,10 @@ uint32_t BLACKWALL_GDK_CALLBACK TableAddRef(void* self) {
 
 uint32_t BLACKWALL_GDK_CALLBACK TableRelease(void* self) {
     auto* table = static_cast<Table*>(self);
-    const uint32_t left = table->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (left == 0) delete table;
-    return left;
+    // The tables are process-lifetime singletons (the QueryApiImpl cache
+    // answers every later query with the same object), so a release only
+    // drops the caller's reference and never destroys.
+    return table->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
 }
 
 // {973A344E} slot 3.
@@ -1186,6 +1214,49 @@ std::array<Slot, kPackageSlots> MakePackageVtbl(std::index_sequence<I...>) {
 }
 const std::array<Slot, kPackageSlots> kPackageVtbl = MakePackageVtbl(std::make_index_sequence<kPackageSlots>{});
 
+// The earlier XPackage interface the title asks by at start-up answers a
+// different slot order than the latest one, and a bigger table. A title call
+// proves the order differs: after the package QueryInterface call it names,
+// slot 4 takes (self, &iid, &out) — a QueryInterface shape — and the result
+// releases through slot 2. A scan of every title call site that queries this
+// pair (eighteen of them) shows slots 3-7, 9, 12, 14, 16-19, 25, 26, 34, 37,
+// 38 and 39 in use, so the table is forty entries: handing the latest
+// thirty-nine-entry table to the slot-39 call read past its end and the
+// title called the garbage pointer. Only slot 4 is identified
+// (QueryInterface); the rest stay on the logged unimplemented answer, in
+// this interface's own slot numbering, so the next old-order slot a title
+// reaches names itself in the trace instead of corrupting its stack.
+constexpr int kPackageEarlierSlots = 40;
+
+template <int Index>
+XGameResult BLACKWALL_GDK_CALLBACK PackageEarlierUnimplemented(void* /*self*/, uintptr_t a1, uintptr_t a2,
+                                                                uintptr_t a3) {
+    std::fprintf(stderr,
+                 "[Blackwall][xgameruntime] XPackage earlier-interface slot %d (0x%llx, 0x%llx, 0x%llx) -> E_NOTIMPL\n",
+                 Index, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                 static_cast<unsigned long long>(a3));
+    std::fflush(stderr);
+    return kNotImplemented;
+}
+
+template <size_t... I>
+std::array<Slot, kPackageEarlierSlots> MakePackageEarlierVtbl(std::index_sequence<I...>) {
+    std::array<Slot, kPackageEarlierSlots> vtbl = {
+        reinterpret_cast<Slot>(&PackageEarlierUnimplemented<static_cast<int>(I)>)...};
+    vtbl[0] = reinterpret_cast<Slot>(&TableQueryInterface);
+    vtbl[1] = reinterpret_cast<Slot>(&TableAddRef);
+    vtbl[2] = reinterpret_cast<Slot>(&TableRelease);
+    vtbl[4] = reinterpret_cast<Slot>(&TableQueryInterface);
+    // The title's slot-39 call carries (kind, scope, context, callback) — the
+    // XPackageEnumeratePackages shape. E_NOTIMPL here left the title's package
+    // count unset and a later init check failed on it, so the slot answers the
+    // same offline enumerate the latest table gives: no packages, S_OK.
+    vtbl[39] = reinterpret_cast<Slot>(&PackageEnumeratePackages);
+    return vtbl;
+}
+const std::array<Slot, kPackageEarlierSlots> kPackageEarlierVtbl =
+    MakePackageEarlierVtbl(std::make_index_sequence<kPackageEarlierSlots>{});
+
 // ===========================================================================
 // XNetworking ({37E56907-2F10-41E8-B72F-36EDB185331A})
 //
@@ -1832,7 +1903,10 @@ const Slot* FindVtbl(const void* api_id, const void* riid, Guid* iid) {
     }
     if (Equal(api_id, kApiFeature)) return main ? kFeatureVtbl : nullptr;
     if (Equal(api_id, kApiGameEvent)) return main ? kGameEventVtbl : nullptr;
-    if (Equal(api_id, kApiPackage)) return main || Equal(riid, kIidPackageLater) ? kPackageVtbl.data() : nullptr;
+    if (Equal(api_id, kApiPackage)) {
+        if (main || Equal(riid, kIidPackageLater)) return kPackageVtbl.data();
+        return Equal(riid, kIidPackageEarlier) ? kPackageEarlierVtbl.data() : nullptr;
+    }
     if (Equal(api_id, kApiNetwork)) return main || Equal(riid, kIidNetworkLater) ? kNetworkVtbl.data() : nullptr;
     if (Equal(api_id, kApiStore)) {
         return (main || Equal(riid, kIidStore2026) || Equal(riid, kIidStoreDurables)) ? kStoreVtbl.data() : nullptr;
@@ -1850,13 +1924,42 @@ const Slot* FindVtbl(const void* api_id, const void* riid, Guid* iid) {
     return DiscoveryEnabled() ? kDiscoveryVtbl.data() : nullptr;
 }
 
-}  // namespace
+// COM pointer identity: QueryApiImpl must answer the same (api, interface)
+// pair with the same object every time it is asked, full release cycle or
+// not, which is what the console runtime does and what the title's start-up
+// check counts on. A fresh table per call made it see two different objects
+// for one interface and fail its init check, so the tables are process-
+// lifetime singletons keyed by (api id, resolved interface id) - {api, api}
+// and {api, IUnknown} land on one object, the way IUnknown folds. The ref
+// count only tracks live callers: a release drops the caller's reference and
+// never destroys, because the cache answers every later query with the same
+// object.
+std::mutex g_table_cache_mutex;
+std::map<std::string, Table*> g_table_cache;
 
-void* CreateApiTable(const void* api_id, const void* riid) {
+void* TableFor(const void* api_id, const void* riid) {
     if (!api_id || !riid) return nullptr;
     Guid iid{};
     const Slot* vtbl = FindVtbl(api_id, riid, &iid);
-    return vtbl ? NewTable(vtbl, api_id, iid) : nullptr;
+    if (!vtbl) return nullptr;
+    std::string key(static_cast<const char*>(api_id), sizeof(Guid));
+    key.append(reinterpret_cast<const char*>(&iid), sizeof(Guid));
+    std::lock_guard<std::mutex> lock(g_table_cache_mutex);
+    const auto it = g_table_cache.find(key);
+    if (it != g_table_cache.end()) {
+        it->second->refs.fetch_add(1, std::memory_order_relaxed);
+        return it->second;
+    }
+    auto* table = static_cast<Table*>(NewTable(vtbl, api_id, iid));
+    if (!table) return nullptr;
+    g_table_cache.emplace(std::move(key), table);
+    return table;
+}
+
+}  // namespace
+
+void* CreateApiTable(const void* api_id, const void* riid) {
+    return TableFor(api_id, riid);
 }
 
 }  // namespace blackwall::xgr

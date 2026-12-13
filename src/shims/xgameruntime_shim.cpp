@@ -3,6 +3,8 @@
 
 #include "blackwall/gdk/xgameruntime_abi.h"
 #include "blackwall/kernel/xmemory.h"
+#include "blackwall/loader/console_insn.h"
+#include "blackwall/runtime/crash_report.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1772,6 +1774,26 @@ extern "C" BLACKWALL_XGR_API BOOL __stdcall BlackwallConsoleReservationSplits(LP
     return FALSE;
 }
 
+// True when [address, address+size) sits inside a console placeholder
+// reservation this shim took as a plain host reservation. A commit the title
+// asks for inside such a range has to land as a plain commit on the host
+// reservation, because the split was bookkeeping only.
+bool InConsoleReservation(const void* address, size_t size) {
+    if (address == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_console_reservation_mutex);
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(address);
+    const uintptr_t hi = lo + size;
+    for (const ConsoleReservation& r : g_console_reservations) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+        if (lo >= base && hi <= base + r.size) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void* XMemVirtualAlloc(
     void* lpAddress,
     size_t dwSize,
@@ -1785,6 +1807,10 @@ void* XMemVirtualAlloc(
     constexpr DWORD kPageSizeBits = 0x20400000u;
     constexpr DWORD kMemGraphicsBit = 0x10000000u;
     constexpr DWORD kMemReservePlaceholder = 0x00040000u;
+    // A title passes console-only protect bits (0x2000 shader-visible, 0x20000
+    // graphics) that the host rejects with ERROR_NOT_SUPPORTED. Keep only the
+    // bits Win32 VirtualAlloc understands.
+    constexpr DWORD kHostProtectMask = 0xFFu | PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_GUARD;
     // A placeholder reservation the title will split later: taken as a plain
     // reservation and recorded, see the registry above.
     const bool console_placeholder_split =
@@ -1792,6 +1818,12 @@ void* XMemVirtualAlloc(
         (flAllocationType & kPageSizeBits) != kPageSizeBits && lpAddress == nullptr;
     const bool is_64k_reserve =
         ((flAllocationType & kPageSizeBits) == kPageSizeBits) && ((flAllocationType & MEM_COMMIT) == 0);
+    // The protect the host can take, computed once here: the placeholder and
+    // in-reservation commit paths below need it before the general path does.
+    DWORD protect = flProtect ? static_cast<DWORD>(flProtect) : PAGE_READWRITE;
+    protect &= kHostProtectMask;
+    if ((protect & 0xFFu) == 0) protect |= PAGE_READWRITE;
+    if (protect == PAGE_GUARD) protect = PAGE_READWRITE | PAGE_GUARD;
     if (is_64k_reserve) {
         using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, PVOID, ULONG);
         static const auto va2 = []() -> VirtualAlloc2Fn {
@@ -1799,10 +1831,38 @@ void* XMemVirtualAlloc(
             return kb ? reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kb, "VirtualAlloc2")) : nullptr;
         }();
         const size_t size64k = (dwSize + 0xFFFFu) & ~static_cast<size_t>(0xFFFFu);
-        if (va2) {
-            void* p = va2(GetCurrentProcess(), lpAddress, size64k,
-                          MEM_RESERVE | kMemReservePlaceholder, PAGE_NOACCESS, nullptr, 0);
-            if (p) return p;
+        // A commit the title asks for inside a reservation the runner kept as
+        // a plain host reservation: the split was bookkeeping only, so the
+        // piece becomes usable with a plain commit at the requested address.
+        // A fresh commit makes the VEH emulator's cached permissions stale,
+        // so the cache is invalidated like HleVirtualAlloc does for the same
+        // reason.
+        if (lpAddress != nullptr && InConsoleReservation(lpAddress, size64k)) {
+            void* p = VirtualAlloc(lpAddress, size64k, MEM_COMMIT, protect);
+            if (p) {
+                blackwall::console_insn::InvalidatePermissionCache();
+                return p;
+            }
+            // fall through: the general path reports the error with its trace
+        } else if (lpAddress == nullptr) {
+            // A placeholder first: the placeholder keeps physical aliasing
+            // (two views the title maps into the pool show the same bytes)
+            // and the section identity, because XMemMapPhysicalPages frees
+            // each run with MEM_PRESERVE_PLACEHOLDER and replaces it with a
+            // section view. A plain MEM_RESERVE is the fallback on hosts
+            // without VirtualAlloc2; the split registry answers for both
+            // shapes (see RecordConsoleReservation), and a commit inside a
+            // plain reservation lands as a plain host commit.
+            if (va2) {
+                void* p = va2(GetCurrentProcess(), lpAddress, size64k,
+                              MEM_RESERVE | kMemReservePlaceholder, PAGE_NOACCESS, nullptr, 0);
+                if (p) return p;
+            }
+            void* p = VirtualAlloc(nullptr, size64k, MEM_RESERVE, PAGE_NOACCESS);
+            if (p) {
+                RecordConsoleReservation(p, size64k);
+                return p;
+            }
         }
     }
     size_t page = 0x1000;
@@ -1819,14 +1879,6 @@ void* XMemVirtualAlloc(
     }
     if (flAlloc == 0) flAlloc = MEM_RESERVE | MEM_COMMIT;
     if (!lpAddress && (flAlloc & MEM_COMMIT)) flAlloc |= MEM_RESERVE;
-    // A title passes console-only protect bits (0x2000 shader-visible, 0x20000
-    // graphics) that the host rejects with ERROR_NOT_SUPPORTED. Keep only the
-    // bits Win32 VirtualAlloc understands.
-    constexpr DWORD kHostProtectMask = 0xFFu | PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_GUARD;
-    DWORD protect = flProtect ? static_cast<DWORD>(flProtect) : PAGE_READWRITE;
-    protect &= kHostProtectMask;
-    if ((protect & 0xFFu) == 0) protect |= PAGE_READWRITE;
-    if (protect == PAGE_GUARD) protect = PAGE_READWRITE | PAGE_GUARD;
     const size_t size = (dwSize + page - 1) & ~(page - 1);
     if (TraceEnabled()) {
         char line[192] = {};
@@ -2035,6 +2087,13 @@ namespace {
 
 constexpr size_t kXMemPageSize = 64u * 1024u;        // 64 KiB physical page
 constexpr size_t kXMemFramesPerPage = kXMemPageSize / 4096u;  // 16 (4 KiB frames)
+// Slices above this size are tracked without a host section. The title's GPU
+// pool is one such pool: it is mapped into a plain
+// reservation, so the section identity is never used, while a SEC_COMMIT
+// section of that size charges every byte a second time and the host refuses
+// the call with ERROR_NO_SYSTEM_RESOURCES. Pages tracked this way are
+// materialized as plain zero pages when they are mapped.
+constexpr uint64_t kXMemSectionBackedMaxBytes = 1ull * 1024ull * 1024ull * 1024ull;
 constexpr size_t kXMem2MiB = 2u * 1024u * 1024u;
 constexpr uint64_t kXMemGpuOptimalBytes = 10ull * 1024ull * 1024ull * 1024ull;  // 10 GiB
 constexpr uint64_t kXMemStandardBytes = 3584ull * 1024ull * 1024ull;            // 3.5 GiB
@@ -2060,11 +2119,17 @@ struct XMemPageSlice {
     size_t index = 0;
 };
 
+struct XMemMappedView {
+    size_t pages = 0;
+    bool placeholder_view = false;  // backed by MapViewOfFile3, keeps a placeholder
+    bool plain_commit = false;      // committed private pages, decommit on unmap
+};
+
 struct XMemPageTable {
     std::mutex mutex;
     size_t next_frame = kXMemFramesPerPage;  // multiples of 16, starting at 16
     std::unordered_map<size_t, XMemPageSlice> pages;
-    std::unordered_map<uintptr_t, std::pair<size_t, bool>> mapped_views;  // va -> (page_count, is_placeholder_view)
+    std::unordered_map<uintptr_t, XMemMappedView> mapped_views;
 };
 
 XMemPageTable& GetXMemPageTable() {
@@ -2077,15 +2142,18 @@ std::atomic<size_t> g_xmem_transferred_bytes{0};
 #if defined(_WIN32)
 using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, PVOID, ULONG);
 using UnmapViewOfFile2Fn = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
+using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, PVOID, ULONG);
 
 struct XMemWin32Ext {
     MapViewOfFile3Fn map_view3 = nullptr;
     UnmapViewOfFile2Fn unmap_view2 = nullptr;
+    VirtualAlloc2Fn virtual_alloc2 = nullptr;
     XMemWin32Ext() {
         HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
         if (kb) {
             map_view3 = reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(kb, "MapViewOfFile3"));
             unmap_view2 = reinterpret_cast<UnmapViewOfFile2Fn>(GetProcAddress(kb, "UnmapViewOfFile2"));
+            virtual_alloc2 = reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kb, "VirtualAlloc2"));
         }
     }
 };
@@ -2099,13 +2167,29 @@ const XMemWin32Ext& GetXMemWin32Ext() {
 }  // namespace
 
 int32_t XMemAllocatePhysicalPages(
-    uint64_t /*dwXMemFlags*/,
+    uint64_t dwXMemFlags,
     size_t* pNumberOfPages,
     size_t* pPageArray) {
     if (!pNumberOfPages || !pPageArray) {
+        if (TraceEnabled()) {
+            char line[160] = {};
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][xmem] AllocatePhysicalPages NULLARGS count=%p arr=%p\n",
+                          static_cast<void*>(pNumberOfPages), static_cast<void*>(pPageArray));
+            std::fputs(line, stderr);
+            std::fflush(stderr);
+        }
         return 0;
     }
     const size_t n = *pNumberOfPages;
+    if (TraceEnabled()) {
+        char line[160] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][xmem] AllocatePhysicalPages ENTER flags=0x%llX n=%zu\n",
+                      static_cast<unsigned long long>(dwXMemFlags), n);
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
     if (n == 0) {
         return 1;
     }
@@ -2117,15 +2201,32 @@ int32_t XMemAllocatePhysicalPages(
     // can name it without keeping a second table.
     const uint64_t total_bytes = static_cast<uint64_t>(n) * kXMemPageSize;
 #if defined(_WIN32)
-    section->handle = CreateFileMappingW(
-        INVALID_HANDLE_VALUE,
-        nullptr,
-        PAGE_READWRITE | SEC_COMMIT,
-        static_cast<DWORD>(total_bytes >> 32),
-        static_cast<DWORD>(total_bytes & 0xFFFFFFFFu),
-        nullptr);
-    if (!section->handle) {
-        return 0;
+    if (total_bytes <= kXMemSectionBackedMaxBytes) {
+        section->handle = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            nullptr,
+            PAGE_READWRITE | SEC_COMMIT,
+            static_cast<DWORD>(total_bytes >> 32),
+            static_cast<DWORD>(total_bytes & 0xFFFFFFFFu),
+            nullptr);
+        if (!section->handle) {
+            if (TraceEnabled()) {
+                char line[192] = {};
+                std::snprintf(line, sizeof(line),
+                              "[Blackwall][xmem] AllocatePhysicalPages FAIL bytes=0x%llX err=%lu\n",
+                              static_cast<unsigned long long>(total_bytes), GetLastError());
+                std::fputs(line, stderr);
+                std::fflush(stderr);
+            }
+            return 0;
+        }
+    } else if (TraceEnabled()) {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][xmem] AllocatePhysicalPages host-less n=%zu bytes=0x%llX\n",
+                      n, static_cast<unsigned long long>(total_bytes));
+        std::fputs(line, stderr);
+        std::fflush(stderr);
     }
 #else
     section->fallback_storage.resize(static_cast<size_t>(total_bytes), 0);
@@ -2150,10 +2251,26 @@ int32_t XMemAllocatePhysicalPages(
     // The plan the adapter gets is the plan these pages are served under; asking
     // for the shared runtime initializes it once, from DXGI, for both DLLs.
     blackwall::SharedXMemRuntime();
+    if (TraceEnabled()) {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][xmem] AllocatePhysicalPages DONE n=%zu bytes=0x%llX first=%zu\n",
+                      n, static_cast<unsigned long long>(total_bytes), first_frame);
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
     return 1;
 }
 
 int32_t XMemFreePhysicalPages(size_t numberOfPages, const size_t* pPageArray) {
+    if (TraceEnabled()) {
+        char line[160] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][xmem] FreePhysicalPages ENTER n=%zu p=%p\n",
+                      numberOfPages, static_cast<const void*>(pPageArray));
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
     if (!pPageArray) {
         return 0;
     }
@@ -2180,6 +2297,13 @@ void* XMemMapPhysicalPages(
     void* lpAddress,
     size_t numberOfPages,
     const size_t* pPageArray) {
+    // Always reported: the memory-layout stage maps its
+    // whole GPU pool through this export, so the entry line proves which
+    // implementation the title's map calls reached.
+    std::fprintf(stderr,
+                 "[Blackwall][xmem-dll] XMemMapPhysicalPages ENTER a=%p n=%zu p=%p\n",
+                 lpAddress, numberOfPages, reinterpret_cast<const void*>(pPageArray));
+    std::fflush(stderr);
     if (!lpAddress) {
         return nullptr;
     }
@@ -2192,9 +2316,14 @@ void* XMemMapPhysicalPages(
         auto it = tbl.mapped_views.find(base);
         if (it != tbl.mapped_views.end()) {
 #if defined(_WIN32)
-            if (it->second.second && GetXMemWin32Ext().unmap_view2) {
+            if (it->second.placeholder_view && GetXMemWin32Ext().unmap_view2) {
                 constexpr ULONG kMemPreservePlaceholder = 0x00000002u;
                 GetXMemWin32Ext().unmap_view2(GetCurrentProcess(), lpAddress, kMemPreservePlaceholder);
+            } else if (it->second.plain_commit) {
+                // The range was committed piece by piece by this module (a
+                // console page-pool reservation); return the commit charge to
+                // the host now that the title has unmapped the pages.
+                VirtualFree(lpAddress, it->second.pages * kXMemPageSize, MEM_DECOMMIT);
             }
 #endif
             tbl.mapped_views.erase(it);
@@ -2213,6 +2342,15 @@ void* XMemMapPhysicalPages(
         for (size_t i = 0; i < numberOfPages; ++i) {
             auto it = tbl.pages.find(pPageArray[i]);
             if (it == tbl.pages.end()) {
+                if (TraceEnabled()) {
+                    char line[160] = {};
+                    std::snprintf(line, sizeof(line),
+                                  "[Blackwall][xmem] MapPhysicalPages: unknown page frame "
+                                  "addr=%p pages=%zu i=%zu frame=%zu\n",
+                                  lpAddress, numberOfPages, i, pPageArray[i]);
+                    std::fputs(line, stderr);
+                    std::fflush(stderr);
+                }
                 return nullptr;
             }
             slices.push_back(it->second);
@@ -2220,10 +2358,11 @@ void* XMemMapPhysicalPages(
     }
 
     bool mapped_placeholder = false;
+    bool committed_plain = false;
 #if defined(_WIN32)
     // If the target address is a Windows placeholder, replace it with MapViewOfFile3.
     const auto& ext = GetXMemWin32Ext();
-    if (ext.map_view3) {
+    if (ext.map_view3 || ext.virtual_alloc2) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(lpAddress, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_RESERVE) {
             constexpr ULONG kMemReplacePlaceholder = 0x00004000u;
@@ -2240,6 +2379,15 @@ void* XMemMapPhysicalPages(
                 }
                 void* target = reinterpret_cast<void*>(base + i * kXMemPageSize);
                 const SIZE_T run_bytes = run * kXMemPageSize;
+                if (!first.section->handle) {
+                    // Tracked without a host section (the pool is larger than
+                    // kXMemSectionBackedMaxBytes). The reservation holding it is
+                    // a plain MEM_RESERVE (see XMemVirtualAlloc), so leave the
+                    // range to the plain commit below; a replaced placeholder
+                    // would only be available for a whole-placeholder range.
+                    all_ok = false;
+                    break;
+                }
                 VirtualFree(target, run_bytes, MEM_RELEASE | kMemPreservePlaceholder);
                 void* view = ext.map_view3(
                     first.section->handle,
@@ -2260,11 +2408,97 @@ void* XMemMapPhysicalPages(
             mapped_placeholder = all_ok;
         }
     }
+    // A console reservation the runner kept as a plain reservation (the
+    // placeholder splits are bookkeeping only, see GuestVirtualFree) has no
+    // placeholder to replace. The map used to answer success all the same and
+    // leave the range with no backing at all, which is what left the title's
+    // GPU pool unreadable. Commit the range instead, so the bytes the title
+    // maps are real memory: the pages' section identity is not kept, and the
+    // d3d12 side answers for that with its own buffer shadow.
+    if (!mapped_placeholder) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(lpAddress, &mbi, sizeof(mbi)) != 0) {
+            const uintptr_t range_end = base + numberOfPages * kXMemPageSize;
+            uintptr_t cursor = base;
+            bool all_ok = true;
+            while (cursor < range_end) {
+                MEMORY_BASIC_INFORMATION walk{};
+                if (!VirtualQuery(reinterpret_cast<void*>(cursor), &walk, sizeof(walk))) {
+                    all_ok = false;
+                    break;
+                }
+                const uintptr_t block_end =
+                    reinterpret_cast<uintptr_t>(walk.BaseAddress) + walk.RegionSize;
+                const uintptr_t stop = block_end < range_end ? block_end : range_end;
+                if (walk.State == MEM_RESERVE) {
+                    const SIZE_T commit_bytes = static_cast<SIZE_T>(stop - cursor);
+                    if (VirtualAlloc(reinterpret_cast<void*>(cursor), commit_bytes,
+                                     MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+                        if (TraceEnabled()) {
+                            char line[224] = {};
+                            std::snprintf(line, sizeof(line),
+                                          "[Blackwall][xmem] MapPhysicalPages: commit refused addr=%p "
+                                          "bytes=0x%zX state=0x%zX type=0x%zX protect=0x%zX "
+                                          "allocbase=%p err=%lu\n",
+                                          reinterpret_cast<void*>(cursor),
+                                          static_cast<size_t>(commit_bytes),
+                                          static_cast<size_t>(walk.State),
+                                          static_cast<size_t>(walk.Type),
+                                          static_cast<size_t>(walk.Protect), walk.AllocationBase,
+                                          GetLastError());
+                            std::fputs(line, stderr);
+                            std::fflush(stderr);
+                        }
+                        all_ok = false;
+                        break;
+                    }
+                    committed_plain = true;
+                } else if (walk.State != MEM_COMMIT) {
+                    all_ok = false;
+                    break;
+                }
+                cursor = stop;
+            }
+            if (!all_ok) {
+                char line[192] = {};
+                std::snprintf(line, sizeof(line),
+                              "[Blackwall][xmem] MapPhysicalPages: commit failed addr=%p "
+                              "pages=%zu err=%lu\n",
+                              lpAddress, numberOfPages, GetLastError());
+                std::fputs(line, stderr);
+                std::fflush(stderr);
+                return nullptr;
+            }
+            if (committed_plain && TraceEnabled()) {
+                char line[160] = {};
+                std::snprintf(line, sizeof(line),
+                              "[Blackwall][xmem] MapPhysicalPages: committed plain reservation "
+                              "addr=%p pages=%zu\n",
+                              lpAddress, numberOfPages);
+                std::fputs(line, stderr);
+                std::fflush(stderr);
+            }
+        }
+    }
 #endif
+
+    if (TraceEnabled()) {
+        MEMORY_BASIC_INFORMATION probe{};
+        const bool q = VirtualQuery(lpAddress, &probe, sizeof(probe)) != 0;
+        char line[192] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][xmem-dll] XMemMapPhysicalPages DONE a=%p n=%zu "
+                      "placeholder=%d committed=%d state=0x%zX q=%d\n",
+                      lpAddress, numberOfPages, mapped_placeholder ? 1 : 0,
+                      committed_plain ? 1 : 0,
+                      q ? static_cast<size_t>(probe.State) : 0, q ? 1 : 0);
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
 
     {
         std::lock_guard<std::mutex> lock(tbl.mutex);
-        tbl.mapped_views[base] = {numberOfPages, mapped_placeholder};
+        tbl.mapped_views[base] = XMemMappedView{numberOfPages, mapped_placeholder, committed_plain};
     }
     return lpAddress;
 }
@@ -2598,11 +2832,10 @@ uint32_t BLACKWALL_GDK_CALLBACK ApiImpl073B7DCB_Release(void* self_ptr) {
         return 0;
     }
     auto* self = static_cast<XgrApiImpl073B7DCB*>(self_ptr);
-    const uint32_t remaining = self->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (remaining == 0) {
-        delete self;
-    }
-    return remaining;
+    // Process-lifetime singleton (the QueryApiImpl cache answers every later
+    // query with the same object), so a release only drops the caller's
+    // reference and never destroys.
+    return self->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
 }
 
 // The slots below ignore `this` and forward to the flat implementation, as the
@@ -2711,10 +2944,69 @@ const XgrApiImpl073B7DCBVtable kApiImpl073B7DCBVtable = {{
 
 extern "C" {
 
-XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) {
+// The exported QueryApiImpl is the MASM entry shim (xgr_qapi_entry.asm): the
+// title's start-up reuses rdx/r8 across this call, which only the assembly
+// wrapper can guarantee. This body does the work; the wrapper restores rdx
+// and r8 around it.
+
+namespace {
+
+// Walk a few words of the caller's stack. Every guest return address whose
+// preceding byte is 0xE8 names the call that produced it, so the walk recovers
+// the stub (and its callers) that asked for this api, even though the loader
+// rewrites thunks at runtime and static reads of the image disagree with what
+// executes.
+void TraceCallerStack(const void* caller_rsp) {
+    if (!caller_rsp) return;
+    const auto* sp = static_cast<const unsigned long long*>(caller_rsp);
+    int printed = 0;
+    for (size_t i = 0; i < 32 && printed < 6; ++i) {
+        const unsigned long long v = sp[i];
+        if (v < blackwall::kGuestBase || v >= blackwall::kGuestLimit) continue;
+        const unsigned char* site = reinterpret_cast<const unsigned char*>(v - 5);
+        // The walk reads stack junk as candidate code pointers, so the byte
+        // fetch is guarded: an uncommitted page must skip, not fault.
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(site, &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            continue;
+        }
+        if (site[0] != 0xE8u) continue;
+        int32_t rel = 0;
+        std::memcpy(&rel, site + 1, sizeof(rel));
+        const unsigned long long callee = v + static_cast<unsigned long long>(rel);
+        std::fprintf(stderr,
+                     "[Blackwall][xgameruntime]   caller stack[%zu] ret 0x%llX -> callee rva 0x%llX\n",
+                     i, v, callee - blackwall::kGuestBase);
+        ++printed;
+    }
+    std::fflush(stderr);
+}
+
+// The direct guest caller the MASM entry shim hands in r9: the return address
+// into the stub that called QueryApiImpl. Two asks of one (api, iid) pair
+// from different stages read apart in the trace by this field alone.
+void FormatGuestCaller(const void* guest_caller, char* out, size_t cap) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(guest_caller);
+    if (addr >= blackwall::kGuestBase && addr < blackwall::kGuestLimit) {
+        std::snprintf(out, cap, "guest+0x%llX",
+                      static_cast<unsigned long long>(addr - blackwall::kGuestBase));
+    } else {
+        std::snprintf(out, cap, "%p", guest_caller);
+    }
+}
+
+}  // namespace
+
+XGameResult QueryApiImplBody(const void* api_id, const void* riid, void** out_impl,
+                             const void* guest_caller) {
     if (TraceEnabled()) {
-        std::fprintf(stderr, "[Blackwall][xgameruntime] QueryApiImpl ENTER api=%p riid=%p out=%p\n",
-                     api_id, riid, reinterpret_cast<void*>(out_impl));
+        char caller_str[64] = {};
+        FormatGuestCaller(guest_caller, caller_str, sizeof(caller_str));
+        std::fprintf(stderr,
+                     "[Blackwall][xgameruntime] QueryApiImpl ENTER api=%p riid=%p out=%p caller=%s\n",
+                     api_id, riid, reinterpret_cast<void*>(out_impl), caller_str);
         std::fflush(stderr);
     }
     if (!api_id || !riid || !out_impl) {
@@ -2728,16 +3020,37 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
 
     if (GuidEquals(api_id, kGuidApiImpl073B7DCB) &&
         (GuidEquals(riid, kGuidApiImpl073B7DCB) || GuidEquals(riid, kIidIUnknown))) {
-        auto* impl = new (std::nothrow) XgrApiImpl073B7DCB();
-        if (!impl) {
-            return XGR_E_OUTOFMEMORY;
+        // COM pointer identity: the same (api, iid) pair answers with the same
+        // object every call, so each requested iid has its own process-lifetime
+        // instance, and a release drops the caller's reference only. {api, api}
+        // and {api, IUnknown} stay distinct instances, as they always were.
+        static std::mutex impl073b7dcb_mutex;
+        static XgrApiImpl073B7DCB* impl073b7dcb_self = nullptr;  // riid == api id
+        static XgrApiImpl073B7DCB* impl073b7dcb_unk = nullptr;   // riid == IUnknown
+        XgrApiImpl073B7DCB*& slot = GuidEquals(riid, kIidIUnknown) ? impl073b7dcb_unk
+                                                                   : impl073b7dcb_self;
+        XgrApiImpl073B7DCB* impl = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(impl073b7dcb_mutex);
+            if (!slot) {
+                slot = new (std::nothrow) XgrApiImpl073B7DCB();
+                if (!slot) {
+                    return XGR_E_OUTOFMEMORY;
+                }
+                slot->vtbl = &kApiImpl073B7DCBVtable;
+            } else {
+                slot->ref_count.fetch_add(1, std::memory_order_relaxed);
+            }
+            impl = slot;
         }
-        impl->vtbl = &kApiImpl073B7DCBVtable;
         *out_impl = impl;
         if (TraceEnabled()) {
+            char caller_str[64] = {};
+            FormatGuestCaller(guest_caller, caller_str, sizeof(caller_str));
             std::fprintf(stderr,
-                         "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
-                         api_str, iid_str, static_cast<void*>(impl));
+                         "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p) tid=%lu caller=%s\n",
+                         api_str, iid_str, static_cast<void*>(impl),
+                         static_cast<unsigned long>(GetCurrentThreadId()), caller_str);
             std::fflush(stderr);
         }
         return XGR_S_OK;
@@ -2747,12 +3060,18 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
     // runtime's own {37E56907} XNetworking object.
     if (void* table = blackwall::xgr::CreateApiTable(api_id, riid)) {
         *out_impl = table;
-        if (TraceEnabled()) {
-            std::fprintf(stderr,
-                         "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p)\n",
-                         api_str, iid_str, table);
-            std::fflush(stderr);
-        }
+        // Always reported: the tables a title asks for at start-up are few,
+        // and a missing or wrong-shaped one is the difference between boot
+        // and a crash, so the answer is in the trace whatever the flags say.
+        // The caller rva names the call site, so two asks of one pair from
+        // different stages read apart in the log.
+        char caller_str[64] = {};
+        FormatGuestCaller(guest_caller, caller_str, sizeof(caller_str));
+        std::fprintf(stderr,
+                     "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> S_OK (%p) tid=%lu caller=%s\n",
+                     api_str, iid_str, table,
+                     static_cast<unsigned long>(GetCurrentThreadId()), caller_str);
+        std::fflush(stderr);
         return XGR_S_OK;
     }
 
@@ -2766,9 +3085,11 @@ XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl) 
         first = missing.insert(std::string(api_str) + iid_str).second;
     }
     if (first || TraceEnabled()) {
+        char caller_str[64] = {};
+        FormatGuestCaller(guest_caller, caller_str, sizeof(caller_str));
         std::fprintf(stderr,
-                     "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> E_NOINTERFACE\n",
-                     api_str, iid_str);
+                     "[Blackwall][xgameruntime] QueryApiImpl(api=%s, iid=%s) -> E_NOINTERFACE caller=%s\n",
+                     api_str, iid_str, caller_str);
         std::fflush(stderr);
     }
     return static_cast<XGameResult>(0x80004002u);

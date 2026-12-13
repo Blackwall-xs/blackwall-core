@@ -889,6 +889,9 @@ int32_t WINAPI FactoryCreateQueue(Object* /*self*/, const QueueDesc* desc, const
     if (!out) return kPointer;
     *out = nullptr;
     if (!desc || desc->source_type > 1 || desc->capacity < kMinQueueCapacity || desc->capacity > kMaxQueueCapacity) {
+        DS_LOG("CreateQueue rejected source=%llu capacity=%u",
+               static_cast<unsigned long long>(desc ? desc->source_type : 0),
+               desc ? static_cast<unsigned>(desc->capacity) : 0u);
         return kInvalidArg;
     }
     auto* queue = new (std::nothrow) Queue();
@@ -962,8 +965,14 @@ void* const kFactoryVtbl[] = {
     DS_SLOT(FactoryCreateQueue),        // 3, confirmed
     DS_SLOT(FactoryOpenFile),           // 4, confirmed
     DS_SLOT(FactoryCreateStatusArray),  // 5, confirmed
-    DS_SLOT((UnnamedSlot<0, 6>)),  DS_SLOT((UnnamedSlot<0, 7>)),  DS_SLOT((UnnamedSlot<0, 8>)),
-    DS_SLOT((UnnamedSlot<0, 9>)),  DS_SLOT((UnnamedSlot<0, 10>)), DS_SLOT((UnnamedSlot<0, 11>)),
+    // The Xbox factory table repeats queue creation after its extra methods.
+    // A title that uses that slot passes the same description (source type at
+    // 0, capacity at 8, priority at 0xa, name at 0x10), the same interface id
+    // and the same out pointer, so both slots answer with the same handler; a
+    // title that gets nothing back there enqueues on a null queue later.
+    DS_SLOT((UnnamedSlot<0, 6>)), DS_SLOT((UnnamedSlot<0, 7>)), DS_SLOT((UnnamedSlot<0, 8>)),
+    DS_SLOT((UnnamedSlot<0, 9>)), DS_SLOT(FactoryCreateQueue),  // 10, queue creation
+    DS_SLOT((UnnamedSlot<0, 11>)),
 };
 
 // The factory is a process-wide singleton and is never destroyed.

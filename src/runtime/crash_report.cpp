@@ -68,13 +68,13 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
     // `jne +1` would have done when the assertion held.
     if (code == 0x80000003u && std::getenv("BLACKWALL_INT3_SKIP") && info->ContextRecord) {
         const uintptr_t trap_rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
-        if (trap_rip >= 0x140000000ull && trap_rip < 0x148000000ull) {
+        if (trap_rip >= kGuestBase && trap_rip < kGuestLimit) {
             const unsigned char trap_byte = *reinterpret_cast<const unsigned char*>(trap_rip);
             if (trap_byte == 0xCCu) {
                 char skip[128] = {};
                 std::snprintf(skip, sizeof(skip),
                               "[Blackwall][guest-int3] skipped assertion trap at guest rva=0x%llX\n",
-                              static_cast<unsigned long long>(trap_rip - 0x140000000ull));
+                              static_cast<unsigned long long>(trap_rip - kGuestBase));
                 WriteReport(skip);
                 info->ContextRecord->Rip += 1;
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -142,7 +142,7 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
         };
         // Runtime code bytes at the fault: the mapped image is patched at load
         // (TLS slot-0 thunk rewrite), so file bytes are not what executed.
-        if (rip >= 0x140000000ull && rip < 0x148000000ull) {
+        if (rip >= kGuestBase && rip < kGuestLimit) {
             const uint8_t* rip_code = reinterpret_cast<const uint8_t*>(rip - 0x40);
             char hexline[256] = {};
             size_t used = 0;
@@ -188,11 +188,11 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
             }
         }
         for (const GuestGlobal& g : globals) {
-            const void* addr = reinterpret_cast<const void*>(0x140000000ull + g.rva);
+            const void* addr = reinterpret_cast<const void*>(kGuestBase + g.rva);
             MEMORY_BASIC_INFORMATION mbi = {};
             if (VirtualQuery(addr, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
                 std::snprintf(buffer, sizeof(buffer), "[Blackwall][av-trace] guest %s @0x%llX: not mapped\n",
-                              g.name, static_cast<unsigned long long>(0x140000000ull + g.rva));
+                              g.name, static_cast<unsigned long long>(kGuestBase + g.rva));
                 WriteReport(buffer);
                 continue;
             }
@@ -204,7 +204,7 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
             }
             std::snprintf(buffer, sizeof(buffer),
                           "[Blackwall][av-trace] guest %s @0x%llX = 0x%llX%s\n", g.name,
-                          static_cast<unsigned long long>(0x140000000ull + g.rva),
+                          static_cast<unsigned long long>(kGuestBase + g.rva),
                           static_cast<unsigned long long>(value),
                           value == 0 ? " (null)" : "");
             WriteReport(buffer);
@@ -231,8 +231,6 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
     // print each one. The guest is manually mapped (one image base for the whole
     // run), so a two-gigabyte window above the base is enough to catch every
     // legitimate return address.
-    constexpr uintptr_t kGuestBase = 0x140000000ull;
-    constexpr uintptr_t kGuestLimit = 0x148000000ull;
     constexpr size_t kStackScan = 64;
     if (info->ContextRecord) {
         const uintptr_t rsp = static_cast<uintptr_t>(info->ContextRecord->Rsp);
