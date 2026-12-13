@@ -28,6 +28,7 @@
 #include <thread>
 
 #include "blackwall/gpu/async_submit.h"
+#include "blackwall/runtime/av_trace.h"
 #include "blackwall/gpu/d3d12_backend.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/dirty_diff.h"
@@ -16729,6 +16730,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo2(
         // untouched, the out pointer reads null if it can be written at all,
         // and the caller carries on past the method it probed.
         SafeWriteNull(arg3);
+        blackwall::AvTraceRecord("GetResourceAllocationInfo2", "console-probe",
+                                 static_cast<uint64_t>(static_cast<uint32_t>(E_NOTIMPL)));
         return static_cast<intptr_t>(E_NOTIMPL);
     }
     if (arg1 && *reinterpret_cast<const void* const*>(arg1) == kXboxDeviceProxyVtbl.data()) {
@@ -16738,12 +16741,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo2(
         auto* obj = reinterpret_cast<XboxD3D12DeviceProxy*>(arg1);
         auto* device8 = HostDeviceInterface<ID3D12Device8>(obj->pc_device);
         if (device8 && arg0) {
-            *reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(arg0) =
-                device8->GetResourceAllocationInfo2(
-                    static_cast<UINT>(arg2), static_cast<UINT>(arg3),
-                    reinterpret_cast<const D3D12_RESOURCE_DESC1*>(arg4),
-                    reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO1*>(arg5));
+            const D3D12_RESOURCE_ALLOCATION_INFO info = device8->GetResourceAllocationInfo2(
+                static_cast<UINT>(arg2), static_cast<UINT>(arg3),
+                reinterpret_cast<const D3D12_RESOURCE_DESC1*>(arg4),
+                reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO1*>(arg5));
+            *reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(arg0) = info;
             device8->Release();
+            // The host names an unplaceable request with the -1 size; a title
+            // that takes a derived address as a pointer would fault on it, so
+            // the ring carries the size and the alignment the caller sees.
+            blackwall::AvTraceRecord("GetResourceAllocationInfo2", "desktop-shape",
+                                     info.SizeInBytes);
+            blackwall::AvTraceRecord("GetResourceAllocationInfo2", "desktop-align",
+                                     info.Alignment);
         } else if (arg0) {
             *reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(arg0) =
                 D3D12_RESOURCE_ALLOCATION_INFO{};

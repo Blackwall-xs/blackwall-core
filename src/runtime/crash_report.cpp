@@ -3,6 +3,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 
+#include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/crash_report.h"
 
 #include <csignal>
@@ -251,6 +252,11 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
             WriteReport("[Blackwall][av-trace] stack scan faulted\n");
         }
     }
+    // The ring's tail: the last shim results the run took before this
+    // exception, so a value the fault chases (a -1 handed back as a pointer)
+    // names the call that produced it. Printed once for the exception, even
+    // when an SEH filter further out sees it again on the second pass.
+    AvTraceNoteFault(info, "veh");
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -387,7 +393,7 @@ void InstallCrashReporter(const std::string& context) {
     g_reporting = false;
     g_previous = SetUnhandledExceptionFilter(&CrashFilter);
     g_installed = true;
-    if (!g_tracing && std::getenv("BLACKWALL_AV_TRACE")) {
+    if (!g_tracing && (std::getenv("BLACKWALL_AV_TRACE") || std::getenv("BLACKWALL_TRACE_AV"))) {
         g_trace_handle = AddVectoredExceptionHandler(1u, &TraceFilter);
         g_tracing = g_trace_handle != nullptr;
         WriteReport(g_tracing ? "[Blackwall][av-trace] first-chance tracer installed\n"

@@ -4,6 +4,7 @@
 #include "blackwall/gdk/xgameruntime_abi.h"
 #include "blackwall/kernel/xmemory.h"
 #include "blackwall/loader/console_insn.h"
+#include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/crash_report.h"
 
 #include <algorithm>
@@ -1694,10 +1695,18 @@ void* XMemAlloc(size_t dwSize, uint64_t dwAttributes) {
         std::lock_guard<std::mutex> lock(g_mem_hooks_mutex);
         hook = g_mem_alloc_hook;
     }
+    void* ptr = nullptr;
     if (hook) {
-        return hook(dwSize, dwAttributes);
+        ptr = hook(dwSize, dwAttributes);
+    } else {
+        ptr = XMemAllocDefault(dwSize, dwAttributes);
     }
-    return XMemAllocDefault(dwSize, dwAttributes);
+    if (blackwall::AvTraceArmed()) {
+        char detail[32] = {};
+        std::snprintf(detail, sizeof(detail), "size=0x%zx", dwSize);
+        blackwall::AvTraceRecord("XMemAlloc", detail, reinterpret_cast<uint64_t>(ptr));
+    }
+    return ptr;
 }
 
 void XMemFree(void* lpAddress, uint64_t dwAttributes) {
@@ -2016,9 +2025,11 @@ XGameResult XMemAllocatePhysical(
     uint64_t phys_id = 0;
     const auto st = GetUnifiedMem().AllocatePhysical(dwSize, page, bGpuVisible != 0, phys_id);
     if (!st.ok()) {
+        blackwall::AvTraceRecord("XMemAllocatePhysical", "failed", 0);
         return XGR_E_FAIL;
     }
     *pOutPhysId = phys_id;
+    blackwall::AvTraceRecord("XMemAllocatePhysical", "phys-id", phys_id);
     return XGR_S_OK;
 }
 
@@ -2051,6 +2062,14 @@ XGameResult XMemMapVirtual(
         g_xmem_ptr_to_gpu_va[block.host_ptr] = block.gpu_va;
     }
     *ppOutVirtual = block.host_ptr;
+    if (blackwall::AvTraceArmed()) {
+        char detail[48] = {};
+        std::snprintf(detail, sizeof(detail), "phys=0x%llx gpu-va=0x%llx",
+                      static_cast<unsigned long long>(ullPhysId),
+                      static_cast<unsigned long long>(block.gpu_va));
+        blackwall::AvTraceRecord("XMemMapVirtual", detail,
+                                 reinterpret_cast<uint64_t>(block.host_ptr));
+    }
     return XGR_S_OK;
 }
 

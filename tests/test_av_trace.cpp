@@ -1,0 +1,120 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#define _CRT_SECURE_NO_WARNINGS
+
+// I277: the shim-result ring and the SEH guest-call wrapper.
+//
+// The ring is the last-N record the first-chance fault tracer prints beside an
+// access violation, so a -1 the host handed the guest as a pointer names the
+// call that produced it. The wrapper is the second-pass half: a fault the
+// guest's own handler swallows first chance and dies from later still prints
+// the ring. The wrapper is held against a real read at the -1 sentinel the
+// issue chases, so the construct is proven on the exact fault, not on paper.
+
+#include "blackwall/runtime/av_trace.h"
+#include "blackwall/runtime/seh_call.h"
+
+#include <cstdint>
+#include <string>
+
+#include "sx_check.h"
+
+#if defined(_MSC_VER)
+#include <windows.h>
+#endif
+
+namespace {
+
+// Reads one qword at the address. Used with the -1 sentinel to reproduce the
+// exact fault of the issue: a READ of VA 0xFFFFFFFFFFFFFFFF.
+uint64_t ReadAt(void* ctx) {
+    return *reinterpret_cast<const volatile uint64_t*>(ctx);
+}
+
+uint64_t ReturnSeven(void* /*ctx*/) { return 7; }
+
+#if defined(_MSC_VER)
+// The wrapper never handles the fault, so a test that must survive one wraps
+// the call in its own handler, exactly the shape a runner that keeps going
+// after a fault would use. The answer is the exception code the OS recorded.
+uint32_t WrappedFaultAtSentinel(int* exit_code) {
+    __try {
+        return blackwall::SehCallGuest(&ReadAt,
+                                       reinterpret_cast<void*>(0xFFFFFFFFFFFFFFFFull),
+                                       exit_code);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return static_cast<uint32_t>(GetExceptionCode());
+    }
+}
+#endif
+
+}  // namespace
+
+int main() {
+    // The switch itself: the armed answer follows the environment before any
+    // test override, so this run covers whichever arm this machine took.
+    {
+        const bool from_env = blackwall::AvTraceArmed();
+        const bool expected = std::getenv("BLACKWALL_AV_TRACE") != nullptr ||
+                              std::getenv("BLACKWALL_TRACE_AV") != nullptr;
+        SX_REQUIRE(from_env == expected);
+    }
+
+    // The inert path: whatever the environment of the machine running this
+    // test says, an explicit off means nothing is recorded.
+    blackwall::AvTraceSetArmedForTest(false);
+    blackwall::AvTraceRecord("XMemAlloc", "must-not-record", 0x1234);
+    SX_REQUIRE(blackwall::AvTraceRecordedCount() == 0);
+    SX_REQUIRE(blackwall::AvTraceSnapshot().empty());
+
+    // The armed path: three producers, then the ring names them in order with
+    // the results they returned.
+    blackwall::AvTraceSetArmedForTest(true);
+    blackwall::AvTraceRecord("XMemAlloc", "size=0x100", 0xAA00);
+    blackwall::AvTraceRecord("XMemAllocatePhysical", "phys-id", 0x2);
+    blackwall::AvTraceRecord("GetResourceAllocationInfo2", "desktop-vaddr", 0xFFFFFFFFFFFFFFFFull);
+    SX_REQUIRE(blackwall::AvTraceRecordedCount() == 3);
+    const std::string snapshot = blackwall::AvTraceSnapshot();
+    SX_REQUIRE(snapshot.find("api=XMemAlloc") != std::string::npos);
+    SX_REQUIRE(snapshot.find("detail=size=0x100") != std::string::npos);
+    SX_REQUIRE(snapshot.find("result=0xAA00") != std::string::npos);
+    SX_REQUIRE(snapshot.find("api=XMemAllocatePhysical") != std::string::npos);
+    // The -1 result is spelled out, so a reader of the printed block sees the
+    // sentinel itself and not a decimal rendering of it.
+    SX_REQUIRE(snapshot.find("result=0xFFFFFFFFFFFFFFFF") != std::string::npos);
+
+    // The wrap: the ring holds a fixed tail, so 200 producers leave the last
+    // ones and drop the first ones, in order.
+    for (int i = 0; i < 200; ++i) {
+        blackwall::AvTraceRecord("stub", "wrap-check", static_cast<uint64_t>(i));
+    }
+    const std::string wrapped = blackwall::AvTraceSnapshot();
+    SX_REQUIRE(wrapped.find("detail=wrap-check") != std::string::npos);
+    // 200 records: the oldest slot left holds the 136th producer, so that one
+    // and everything after it is in, and the 135th is out.
+    SX_REQUIRE(wrapped.find("result=0x87") == std::string::npos);      // 135, dropped
+    SX_REQUIRE(wrapped.find("result=0x88") != std::string::npos);      // 136, kept
+    SX_REQUIRE(wrapped.find("result=0xC7") != std::string::npos);      // 199, kept
+
+    // The wrapper on a clean call: the exit code comes through and the answer
+    // is 0.
+    int exit_code = -5;
+    SX_REQUIRE(blackwall::SehCallGuest(&ReturnSeven, nullptr, &exit_code) == 0);
+    SX_REQUIRE(exit_code == 7);
+
+#if defined(_MSC_VER)
+    // The wrapper on the fault the issue chases: a READ at the -1 sentinel
+    // never comes back from the wrapper itself, because its filter continues
+    // the search after noting the ring; the outer handler above catches what
+    // it lets through and names the code. The ring block it printed is on
+    // stderr above this line.
+    exit_code = -5;
+    const uint32_t code = WrappedFaultAtSentinel(&exit_code);
+    SX_REQUIRE(code == 0xC0000005u);
+    SX_REQUIRE(exit_code == -5);  // untouched: the call never came back
+#endif
+
+    std::puts("test_av_trace: all checks passed");
+    return 0;
+}
