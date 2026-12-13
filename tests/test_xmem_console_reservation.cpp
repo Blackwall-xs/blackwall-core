@@ -102,6 +102,46 @@ int main() {
     // The whole reservation releases the ordinary way.
     CHECK(XMemVirtualFree(base, 0, MEM_RELEASE));
 
+    // A reservation above kXMemSectionBackedMaxBytes (1 GiB): the runner
+    // tracks a pool that large without a host section, so the placeholder
+    // shape buys nothing and the reservation is taken as a plain host
+    // MEM_RESERVE and recorded like any other console reservation. Only a
+    // 64 KB piece is ever committed, so the check stays light on CI runners.
+    constexpr size_t kBigReserveBytes = (1ull << 30) + 0x10000;  // 1 GiB + 64 KiB
+    void* big = XMemVirtualAlloc(nullptr, kBigReserveBytes, kConsole64KPages | MEM_RESERVE,
+                                 0, 0);
+    CHECK(big != nullptr);
+    CHECK((reinterpret_cast<uintptr_t>(big) & 0xFFFFu) == 0);
+    CHECK(BlackwallConsoleReservationSplits(big, kBigReserveBytes) == TRUE);
+    CHECK(BlackwallConsoleReservationSplits(Offset(big, 0x10000), 0x10000) == TRUE);
+
+    // A plain Win32 commit inside the big reservation must not be refused
+    // with ERROR_INVALID_ADDRESS (487): the range is a plain MEM_RESERVE,
+    // not a placeholder.
+    void* direct = ::VirtualAlloc(Offset(big, 0x10000), 0x10000, MEM_COMMIT, PAGE_READWRITE);
+    CHECK(direct != nullptr);
+    std::memset(direct, 0xCD, 0x10000);
+    CHECK(static_cast<unsigned char*>(direct)[0x4321] == 0xCD);
+
+    // The same commit shape through the shim lands at the requested address
+    // and is readable and writable too.
+    void* sub = XMemVirtualAlloc(Offset(big, 0x20000), 0x10000, kConsole64KPages, 0,
+                                 PAGE_READWRITE);
+    CHECK(sub == Offset(big, 0x20000));
+    std::memset(sub, 0xEF, 0x10000);
+    CHECK(static_cast<unsigned char*>(sub)[0x8765] == 0xEF);
+
+    // The placeholder-split release on a piece stays bookkeeping, and the
+    // sub-range release decommits for real, so the piece can be committed
+    // again before the whole reservation releases.
+    CHECK(blackwall::guest::GuestVirtualFreeShape(Offset(big, 0x10000), 0x10000,
+                                                  kPlaceholderSplit) == TRUE);
+    CHECK(blackwall::guest::GuestVirtualFreeShape(sub, 0x10000, MEM_RELEASE) == TRUE);
+    void* recommitted_big =
+        XMemVirtualAlloc(Offset(big, 0x20000), 0x10000, kConsole64KPages, 0, PAGE_READWRITE);
+    CHECK(recommitted_big == Offset(big, 0x20000));
+    CHECK(XMemVirtualFree(big, 0, MEM_RELEASE));
+
     // Physical aliasing across repeated pool cycles, the shape the title's
     // GPU page pools use: one physical allocation, then per cycle two 64 KB
     // placeholder reservations with one view each mapped onto the same
