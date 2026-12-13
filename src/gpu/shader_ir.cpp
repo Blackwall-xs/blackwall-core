@@ -415,12 +415,282 @@ Status TryLoadShaderOverride(uint64_t shader_hash, ShaderStage stage,
     return Status::Ok();
 }
 
+// The root-layout rows a pipeline-cache record's stage slot carries (issue
+// #301).  The grammar is measured on the discrete-host boot's records: a
+// tag-2 header row whose w1 is the block's own size minus twelve, then
+// 32-byte entries - tag 0x41 binding rows (w1 names the kind, w2 the
+// descriptor's dword offset in the record's descriptor table and w3 the
+// register it binds) and tag 0x42 kind rows that state the DXIL resource
+// kind of the binding whose register they repeat - closing with one
+// tag-0x43 code digest entry.  A block that does not match this grammar is
+// refused rather than half-read, so the caller keeps the fallback it had.
+// The element list a record's input-signature blob carries: a length-prefixed
+// name, then a fixed tail whose second word is the blob's format word and
+// whose later words state the byte offset the element starts at.  The offsets
+// sit at inconsistent tail places across elements (the first element starts at
+// zero and states none), so the tail is scanned for the first plausible
+// non-zero byte offset word instead of trusting one fixed place.
+constexpr uint32_t kInputSignatureHeaderBytes = 80u;
+constexpr uint32_t kInputElementTailBytes = 24u;
+constexpr uint32_t kInputSignatureCountAt = 0x4Cu;
+constexpr uint32_t kInputSignatureEntriesAt = 0x50u;
+constexpr uint32_t kInputSignatureCountFromEnd = 76u;
+
+Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
+                                         std::vector<rdna2::CacheInputElement>& out) {
+    out.clear();
+    if (data == nullptr || bytes < kInputSignatureHeaderBytes) {
+        return Status::Error(StatusCode::ShaderError,
+                             "an input-signature blob shorter than its header");
+    }
+    const auto word_at = [&](uint32_t at) -> uint32_t {
+        uint32_t w = 0;
+        std::memcpy(&w, data + at, sizeof(w));
+        return w;
+    };
+    const uint32_t count_from_end = word_at(0x38u);
+    if (count_from_end + kInputSignatureCountFromEnd != bytes) {
+        return Status::Error(StatusCode::ShaderError,
+                             "an input-signature blob whose size word does not match it");
+    }
+    const uint32_t count = word_at(kInputSignatureCountAt);
+    if (kInputSignatureEntriesAt + 8u * count > bytes) {
+        return Status::Error(StatusCode::ShaderError,
+                             "an input-signature blob whose element list runs past it");
+    }
+    size_t at = kInputSignatureEntriesAt;
+    out.reserve(count);
+    for (uint32_t e = 0; e < count; ++e) {
+        if (at + 4u > bytes) {
+            return Status::Error(StatusCode::ShaderError,
+                                 "an input-signature element past the blob");
+        }
+        const uint32_t name_len = word_at(static_cast<uint32_t>(at));
+        if (name_len == 0u || name_len > 64u ||
+            at + 4u + name_len + kInputElementTailBytes > bytes) {
+            return Status::Error(StatusCode::ShaderError,
+                                 "an input-signature name that does not fit its blob");
+        }
+        rdna2::CacheInputElement element;
+        element.name.assign(reinterpret_cast<const char*>(data + at + 4u), name_len);
+        while (!element.name.empty() && element.name.back() == '\0') element.name.pop_back();
+        if (element.name.empty()) {
+            return Status::Error(StatusCode::ShaderError,
+                                 "an input-signature element with an empty name");
+        }
+        const uint8_t* tail = data + at + 4u + name_len;
+        const auto tail_word = [&](uint32_t o) -> uint32_t {
+            uint32_t w = 0;
+            std::memcpy(&w, tail + o, sizeof(w));
+            return w;
+        };
+        element.format = tail_word(4u);
+        uint32_t offset = 0;
+        for (uint32_t o = 8u; o + 4u <= kInputElementTailBytes; o += 2u) {
+            const uint32_t w = tail_word(o);
+            // A byte offset word is small and four-aligned by construction;
+            // format words and bit fields are not treated as offsets.
+            if (w != 0u && w <= 1024u && (w % 4u) == 0u) {
+                offset = w;
+                break;
+            }
+        }
+        element.offset = offset;
+        out.push_back(std::move(element));
+        at += 4u + name_len + kInputElementTailBytes;
+    }
+    return Status::Ok();
+}
+
+Status DecodePipelineCacheStageMetadata(const uint8_t* rows, size_t bytes,
+                                        ShaderStageMetadata& out) {
+    out = ShaderStageMetadata{};
+    if (rows == nullptr || bytes < 48u || (bytes % 16u) != 0u) {
+        return Status::Error(StatusCode::ShaderError,
+                             "pipeline-cache stage metadata is not a whole number of rows");
+    }
+    const uint32_t header_tag = ReadU32(rows);
+    const uint32_t header_w1 = ReadU32(rows + 4);
+    if (header_tag != 2u || header_w1 != bytes - 12u) {
+        return Status::Error(StatusCode::ShaderError,
+                             "pipeline-cache stage metadata header does not match its size");
+    }
+    // The kind each tag-0x41 row states, as the boot's own words: an SRV, a
+    // CBV or a sampler.  A kind outside these is not something this decode
+    // has measured, so the block is refused rather than guessed at.
+    constexpr uint32_t kKindSrv = 0x0300u;
+    constexpr uint32_t kKindCbv = 0x0302u;
+    constexpr uint32_t kKindSampler = 0x0401u;
+
+    struct DeclaredBinding {
+        uint32_t kind = 0u;
+        uint32_t table_offset = 0u;
+        uint32_t register_base = 0u;
+        uint32_t descriptor_dwords = 4u;
+        bool kinded = false;  // a tag-0x42 row stated this binding's kind
+        uint8_t resource_type = 0u;
+        uint8_t register_space = 1u;
+    };
+    std::vector<DeclaredBinding> declared;
+    declared.reserve((bytes - 16u) / 32u);
+    bool digest_seen = false;
+    for (size_t at = 16u; at < bytes; at += 32u) {
+        if (at + 32u > bytes) {
+            return Status::Error(StatusCode::ShaderError,
+                                 "pipeline-cache stage metadata ends inside an entry");
+        }
+        const uint32_t tag = ReadU32(rows + at);
+        const uint32_t w1 = ReadU32(rows + at + 4);
+        const uint32_t w2 = ReadU32(rows + at + 8);
+        const uint32_t w3 = ReadU32(rows + at + 12);
+        if (digest_seen) {
+            return Status::Error(StatusCode::ShaderError,
+                                 "pipeline-cache stage metadata carries entries after its digest");
+        }
+        if (tag == 0x43u) {
+            // The code digest closes the block.  What follows it is either
+            // padding the console leaves zeroed, or the stage's own root
+            // signature: a whole DXBC container the program was compiled
+            // against, which the rows' bindings answer to.  A container that
+            // starts but does not fit is refused rather than half-read.
+            if (at + 32u + 4u <= bytes &&
+                std::memcmp(rows + at + 32u, "DXBC", 4) == 0) {
+                if (at + 32u + 28u > bytes) {
+                    return Status::Error(StatusCode::ShaderError,
+                                         "pipeline-cache stage metadata carries a truncated signature");
+                }
+                uint32_t dxbc_size = 0;
+                std::memcpy(&dxbc_size, rows + at + 32u + 24u, sizeof(dxbc_size));
+                if (dxbc_size < 32u || at + 32u + dxbc_size > bytes) {
+                    return Status::Error(StatusCode::ShaderError,
+                                         "pipeline-cache stage metadata carries a signature past its block");
+                }
+                out.signature.assign(rows + at + 32u, rows + at + 32u + dxbc_size);
+                digest_seen = true;
+                break;
+            }
+            for (size_t rest = at + 32u; rest < bytes; ++rest) {
+                if (rows[rest] != 0u) {
+                    return Status::Error(StatusCode::ShaderError,
+                                         "pipeline-cache stage metadata carries bytes after its digest");
+                }
+            }
+            digest_seen = true;
+            break;
+        }
+        if (tag == 0x41u) {
+            // 0x0002 rows name the stage's 32-bit root constants: the register
+            // the stage's own signature gives them, which the program reads as
+            // its scalar inputs rather than through the descriptor table.  The
+            // row states no table binding, so the decode carries it no further
+            // than noting the kind it saw.
+            if (w1 == 0x0002u) {
+                continue;
+            }
+            if (w1 != kKindSrv && w1 != kKindCbv && w1 != kKindSampler) {
+                return Status::Error(StatusCode::ShaderError,
+                                     "pipeline-cache stage metadata states an unknown binding kind");
+            }
+            DeclaredBinding binding{};
+            binding.kind = w1;
+            binding.table_offset = w2;
+            binding.register_base = w3;
+            // The descriptor's own size rides in the tail row's first byte:
+            // four dwords for a buffer, sampler or constant buffer, eight for
+            // a texture.  The boot's sampler rows carry the sampler's heap
+            // place there instead, so a sampler's size stays the four-dword
+            // form samplers have.
+            if (w1 != kKindSampler) {
+                const uint32_t tail_size = ReadU32(rows + at + 20) & 0xFFu;
+                if (tail_size != 4u && tail_size != 8u) {
+                    return Status::Error(StatusCode::ShaderError,
+                                         "pipeline-cache stage metadata states an unknown descriptor size");
+                }
+                binding.descriptor_dwords = tail_size;
+            }
+            for (const DeclaredBinding& seen : declared) {
+                // Sampler registers are their own namespace, the way the
+                // host's own signature classes are, so a sampler and a buffer
+                // may share the number without naming one resource twice.
+                if (seen.register_base == binding.register_base &&
+                    seen.kind == binding.kind) {
+                    return Status::Error(StatusCode::ShaderError,
+                                         "pipeline-cache stage metadata binds one register twice");
+                }
+            }
+            declared.push_back(binding);
+            continue;
+        }
+        if (tag == 0x42u) {
+            // The kind row of the binding whose register it repeats: the DXIL
+            // resource kind in w2's third byte, the register space in the
+            // tail row's first dword.
+            DeclaredBinding* match = nullptr;
+            for (DeclaredBinding& seen : declared) {
+                if (seen.register_base == w3) {
+                    match = &seen;
+                    break;
+                }
+            }
+            if (match == nullptr || match->kind == kKindSampler) {
+                return Status::Error(StatusCode::ShaderError,
+                                     "pipeline-cache stage metadata kind row names no declared binding");
+            }
+            match->kinded = true;
+            match->resource_type = static_cast<uint8_t>((w2 >> 16) & 0xFFu);
+            const uint32_t space = ReadU32(rows + at + 16);
+            match->register_space = static_cast<uint8_t>(space != 0u ? space : 1u);
+            continue;
+        }
+        return Status::Error(StatusCode::ShaderError,
+                             "pipeline-cache stage metadata states an unknown row tag");
+    }
+    if (!digest_seen) {
+        return Status::Error(StatusCode::ShaderError,
+                             "pipeline-cache stage metadata carries no code digest");
+    }
+    // The descriptor table the record's bindings live in.  The console hands
+    // the stage one table pointer in its user data and the entries name their
+    // places in it, so one descriptor-table root covering the user data is
+    // what the entries' offsets resolve against.
+    rdna2::RootLayoutEntry table{};
+    table.root_type = static_cast<uint32_t>(rdna2::RootKind::kDescriptorTable);
+    table.root_slot = 0u;
+    table.base_register = 0u;
+    table.user_sgprs = 64u;
+    table.register_space = 1u;
+    out.layout.push_back(table);
+    for (const DeclaredBinding& binding : declared) {
+        rdna2::UsedResourceEntry used{};
+        used.table_offset = binding.table_offset;
+        used.lower_bound = binding.register_base;
+        used.descriptor_dwords = static_cast<uint8_t>(binding.descriptor_dwords);
+        used.register_space = binding.register_space;
+        if (binding.kind == kKindSampler) {
+            used.resource_type = static_cast<uint8_t>(rdna2::ResourceKind::kSampler);
+            used.root_type = 0u;
+        } else {
+            used.root_type = static_cast<uint32_t>(binding.kind == kKindCbv
+                                                       ? rdna2::RootKind::kCbv
+                                                       : rdna2::RootKind::kSrv);
+            if (binding.kind == kKindCbv) {
+                used.resource_type = static_cast<uint8_t>(rdna2::ResourceKind::kCbuffer);
+            } else if (binding.kinded) {
+                used.resource_type = binding.resource_type;
+            }
+        }
+        out.used.push_back(used);
+    }
+    return Status::Ok();
+}
+
 Status TranslateXboxShaderToPc(
     const std::vector<uint8_t>& xbox_bytecode,
     ShaderTranslationResult& out_result,
     rdna2::LiftCache* lift_cache,
     uint64_t contract_digest,
-    const gpu::LearnedShaderFallback* learned_fallback) {
+    const gpu::LearnedShaderFallback* learned_fallback,
+    const ShaderStageMetadata* stage_metadata) {
     out_result = ShaderTranslationResult{};
     Status st = InspectShaderContainer(xbox_bytecode, out_result.source_info);
     if (!st.ok()) {
@@ -487,8 +757,17 @@ Status TranslateXboxShaderToPc(
             if (out_result.source_info.kind == ShaderContainerKind::RawRdna2Program) {
                 // A bare cache-record program: the inspection already named its
                 // stage from the program's own exports, so the block is the
-                // program as it stands.
+                // program as it stands.  The record's stage slot also carries
+                // the root-layout rows the console compiled the program
+                // against (issue #301); decoded, they are what the lift's
+                // binding resolution reads instead of the fallback guesses.
                 prog.stage = HwStageOfBareProgram(out_result.source_info.stage);
+                if (stage_metadata != nullptr) {
+                    prog.layout = stage_metadata->layout;
+                    prog.used = stage_metadata->used;
+                    prog.inputs = stage_metadata->inputs;
+                    prog.layout_declared = true;
+                }
             } else {
                 // Infer stage from code content: exp with MRT targets (0-7) implies
                 // pixel shader; exp with position targets (12-15) implies vertex

@@ -49,6 +49,7 @@
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
 #include "blackwall/gpu/shader_heap.h"
+#include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/submission_split.h"
 #include "blackwall/gpu/vulkan_backend.h"
@@ -2499,6 +2500,36 @@ const auto kXboxCommandAllocatorProxyVtbl = BuildAllocProxyVtable();
 
 // Generic simple proxy for RootSignature / PipelineState / QueryHeap / CommandSignature
 #if defined(_WIN32)
+// Copies a description's input layout into caller-owned element and name
+// storage, which a description that outlives the create call needs: the
+// element array and the semantic names it points at are the caller's own.
+void CopyInputLayout(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& source,
+                     D3D12_GRAPHICS_PIPELINE_STATE_DESC& target,
+                     std::vector<D3D12_INPUT_ELEMENT_DESC>& elements,
+                     std::vector<std::string>& names) {
+    elements.clear();
+    names.clear();
+    if (source.InputLayout.pInputElementDescs == nullptr || source.InputLayout.NumElements == 0) {
+        target.InputLayout.pInputElementDescs = nullptr;
+        target.InputLayout.NumElements = 0;
+        return;
+    }
+    const auto* source_elements = source.InputLayout.pInputElementDescs;
+    names.reserve(source.InputLayout.NumElements);
+    for (UINT i = 0; i < source.InputLayout.NumElements; ++i) {
+        names.push_back(source_elements[i].SemanticName != nullptr
+                            ? std::string(source_elements[i].SemanticName)
+                            : std::string());
+    }
+    for (UINT i = 0; i < source.InputLayout.NumElements; ++i) {
+        D3D12_INPUT_ELEMENT_DESC copy = source_elements[i];
+        copy.SemanticName = names[i].c_str();
+        elements.push_back(copy);
+    }
+    target.InputLayout.pInputElementDescs = elements.data();
+    target.InputLayout.NumElements = static_cast<UINT>(elements.size());
+}
+
 // F8: a graphics state kept so that a later call can rebuild it. The host copies
 // a program when a state is created, but a rebuild hands it the bytes again, so
 // the state cannot keep pointers into memory the title owns: each stage's
@@ -2506,6 +2537,10 @@ const auto kXboxCommandAllocatorProxyVtbl = BuildAllocProxyVtable();
 struct KeptGraphicsState {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     std::array<std::vector<uint8_t>, 5> stages;
+    // The input layout's element array and the semantic names it points at,
+    // copied so a kept description owns what its input layout names.
+    std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements;
+    std::vector<std::string> input_names;
 
     void Keep(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& source) {
         desc = source;
@@ -2524,6 +2559,9 @@ struct KeptGraphicsState {
                 targets[i]->BytecodeLength = 0;
             }
         }
+        // The input layout a description names points at the caller's element
+        // array and semantic names, so a kept copy owns both.
+        CopyInputLayout(source, desc, input_elements, input_names);
     }
 
     bool has_geometry_shader() const { return desc.GS.BytecodeLength != 0; }
@@ -2957,6 +2995,7 @@ extern "C" long BW_PSO_SEH_CALL ComputeCompileBody(void* context) {
 // one. The per-device counter beside it is what the cache statistics report.
 std::atomic<uint64_t> g_pso_compiler_faults{0};
 
+
 // One graphics compile, under the guard. A fault is counted and answered with
 // E_FAIL, and nothing is handed back: the driver built no state.
 HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
@@ -3002,6 +3041,11 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
     return static_cast<HRESULT>(guarded);
 }
 
+// Whether `bytes` behind `p` sit in committed, readable memory.  Defined
+// beside the pipeline-cache slot's own bounds checks; declared here for the
+// key that must never read a description field blind.
+bool CacheDescRangeReadable(const void* p, size_t bytes);
+
 // The description of one graphics state, as a key the pool can track. The same
 // state gives the same key within a session, and two states that share a root
 // signature and both modules are the same state.
@@ -3025,6 +3069,21 @@ uint64_t GraphicsPipelineKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
     h = CacheFold(h, static_cast<uint64_t>(desc.DSVFormat));
     h = CacheFold(h, desc.SampleDesc.Count);
     h = CacheFold(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(desc.pRootSignature)));
+    // The input layout is part of what the state is: two states that name
+    // different vertex inputs are not the same state even when their modules
+    // and signature match.  The element array is hashed as bytes, and only
+    // when the memory behind it is committed: a description the console built
+    // may leave the field pointing anywhere, and the key must never read it.
+    h = CacheFold(h, desc.InputLayout.NumElements);
+    const auto* input_elements = desc.InputLayout.pInputElementDescs;
+    if (input_elements != nullptr && desc.InputLayout.NumElements != 0 &&
+        CacheDescRangeReadable(input_elements,
+                               static_cast<size_t>(desc.InputLayout.NumElements) *
+                                   sizeof(D3D12_INPUT_ELEMENT_DESC))) {
+        h = CacheFold(h, CacheDigest(input_elements,
+                                     static_cast<size_t>(desc.InputLayout.NumElements) *
+                                         sizeof(D3D12_INPUT_ELEMENT_DESC)));
+    }
     return h;
 }
 
@@ -3035,6 +3094,10 @@ uint64_t GraphicsPipelineKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
 struct DeferredGraphicsPipeline {
     std::mutex mutex;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    // The input layout's element array and semantic names, owned so the
+    // worker's copy of the description outlives the caller's own storage.
+    std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements;
+    std::vector<std::string> input_names;
     std::vector<uint8_t> vs;
     std::vector<uint8_t> ps;
     ID3D12PipelineState* result = nullptr;
@@ -3068,6 +3131,9 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
     deferred->ps = stage(desc.PS);
     deferred->desc.VS = {deferred->vs.data(), deferred->vs.size()};
     deferred->desc.PS = {deferred->ps.data(), deferred->ps.size()};
+    // The worker may run after the caller's own element storage is gone, so
+    // the deferred description owns what its input layout names.
+    CopyInputLayout(desc, deferred->desc, deferred->input_elements, deferred->input_names);
     std::shared_ptr<ID3D12RootSignature> root_ref;
     if (desc.pRootSignature) {
         desc.pRootSignature->AddRef();
@@ -12934,7 +13000,9 @@ struct LibraryReference {
 blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const void* bytes,
                                           size_t size,
                                           blackwall::ShaderTranslationResult& translated,
-                                          uint64_t contract_digest) {
+                                          uint64_t contract_digest,
+                                          const blackwall::ShaderStageMetadata* stage_metadata =
+                                              nullptr) {
     translated = blackwall::ShaderTranslationResult{};
     if (device == nullptr || bytes == nullptr || size == 0) return blackwall::Status::Ok();
     const auto* begin = static_cast<const uint8_t*>(bytes);
@@ -12951,8 +13019,10 @@ blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const vo
     // held for the whole call, so a record made on another thread cannot free it
     // underneath the lift.
     const auto learned = LearnedFallbackTable();
-    return blackwall::TranslateXboxShaderToPc(console, translated, &device->LiftCacheRef(),
-                                              contract_digest, learned.get());
+    const blackwall::Status translate_st = blackwall::TranslateXboxShaderToPc(
+        console, translated, &device->LiftCacheRef(), contract_digest, learned.get(),
+        stage_metadata);
+    return translate_st;
 }
 
 // The digest a graphics state's library entry is named by: every module the state
@@ -15513,7 +15583,156 @@ bool CacheDescRangeReadable(const void* p, size_t bytes) {
     return addr < region_end && bytes <= region_end - addr;
 }
 
-// Console slot 57 (+0x1c8): the graphics pipeline of the title's pipeline
+// The stage signatures a record's metadata embeds are what the console
+// compiled each program against, and the record's own signature object names
+// only part of it, so the host state is built under the two stages' union:
+// one parameter per stage parameter, with the stage's own visibility, and one
+// static sampler per distinct one.  A union that exceeds the host's parameter
+// budget, or a stage signature the host cannot read, refuses the record
+// instead of a state whose validation the host would answer differently.
+bool MergeCacheStageSignatures(const std::vector<uint8_t>& vs_blob,
+                               const std::vector<uint8_t>& ps_blob,
+                               std::vector<uint8_t>& merged_blob) {
+    merged_blob.clear();
+    if (vs_blob.empty() && ps_blob.empty()) return false;
+    // Every stage's parameters are copied into the union with the stage's own
+    // visibility, so the two stages may name the same register without
+    // colliding, and static samplers are deduped on their whole description.
+    // A union past the host's parameter budget refuses the record.
+    D3D12_ROOT_PARAMETER1 params[64] = {};
+    D3D12_DESCRIPTOR_RANGE1 ranges[128] = {};
+    D3D12_STATIC_SAMPLER_DESC samplers[32] = {};
+    UINT param_count = 0;
+    UINT range_count = 0;
+    UINT sampler_count = 0;
+    UINT flags = 0;
+    const std::vector<uint8_t>* blobs[2] = {&vs_blob, &ps_blob};
+    for (size_t i = 0; i < 2; ++i) {
+        if (blobs[i]->empty()) continue;
+        ID3D12VersionedRootSignatureDeserializer* deserializer = nullptr;
+        if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(
+                blobs[i]->data(), blobs[i]->size(),
+                __uuidof(ID3D12VersionedRootSignatureDeserializer),
+                reinterpret_cast<void**>(&deserializer))) ||
+            deserializer == nullptr) {
+            return false;
+        }
+        const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* src_ptr =
+            deserializer->GetUnconvertedRootSignatureDesc();
+        if (src_ptr == nullptr) {
+            deserializer->Release();
+            return false;
+        }
+        const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& src = *src_ptr;
+        const D3D12_ROOT_PARAMETER1* params1 =
+            src.Version == D3D_ROOT_SIGNATURE_VERSION_1_1 ? src.Desc_1_1.pParameters : nullptr;
+        const D3D12_ROOT_PARAMETER* params0 =
+            src.Version == D3D_ROOT_SIGNATURE_VERSION_1_0 ? src.Desc_1_0.pParameters : nullptr;
+        const UINT src_params = src.Version == D3D_ROOT_SIGNATURE_VERSION_1_1
+                                    ? src.Desc_1_1.NumParameters
+                                    : (src.Version == D3D_ROOT_SIGNATURE_VERSION_1_0
+                                           ? src.Desc_1_0.NumParameters
+                                           : 0u);
+        const D3D12_STATIC_SAMPLER_DESC* sampler_list =
+            src.Version == D3D_ROOT_SIGNATURE_VERSION_1_1
+                ? src.Desc_1_1.pStaticSamplers
+                : (src.Version == D3D_ROOT_SIGNATURE_VERSION_1_0 ? src.Desc_1_0.pStaticSamplers
+                                                                 : nullptr);
+        const UINT src_samplers = src.Version == D3D_ROOT_SIGNATURE_VERSION_1_1
+                                      ? src.Desc_1_1.NumStaticSamplers
+                                      : (src.Version == D3D_ROOT_SIGNATURE_VERSION_1_0
+                                             ? src.Desc_1_0.NumStaticSamplers
+                                             : 0u);
+        flags |= src.Version == D3D_ROOT_SIGNATURE_VERSION_1_1
+                     ? src.Desc_1_1.Flags
+                     : (src.Version == D3D_ROOT_SIGNATURE_VERSION_1_0 ? src.Desc_1_0.Flags : 0u);
+        bool ok = true;
+        for (UINT p = 0; p < src_params && ok; ++p) {
+            if (param_count >= 64u) {
+                ok = false;
+                break;
+            }
+            D3D12_ROOT_PARAMETER1& dst = params[param_count];
+            if (params1 != nullptr) {
+                dst = params1[p];
+            } else {
+                dst.ParameterType = params0[p].ParameterType;
+                dst.ShaderVisibility = params0[p].ShaderVisibility;
+                dst.Descriptor.ShaderRegister = params0[p].Descriptor.ShaderRegister;
+                dst.Descriptor.RegisterSpace = params0[p].Descriptor.RegisterSpace;
+            }
+            if (dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                const UINT n = dst.DescriptorTable.NumDescriptorRanges;
+                if (range_count + n > 128u) {
+                    ok = false;
+                    break;
+                }
+                for (UINT r = 0; r < n; ++r) {
+                    D3D12_DESCRIPTOR_RANGE1& out = ranges[range_count + r];
+                    if (params1 != nullptr) {
+                        out = params1[p].DescriptorTable.pDescriptorRanges[r];
+                    } else {
+                        const D3D12_DESCRIPTOR_RANGE& legacy =
+                            params0[p].DescriptorTable.pDescriptorRanges[r];
+                        out.RangeType = legacy.RangeType;
+                        out.NumDescriptors = legacy.NumDescriptors;
+                        out.BaseShaderRegister = legacy.BaseShaderRegister;
+                        out.RegisterSpace = legacy.RegisterSpace;
+                        out.OffsetInDescriptorsFromTableStart =
+                            legacy.OffsetInDescriptorsFromTableStart;
+                        out.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+                    }
+                }
+                dst.DescriptorTable.pDescriptorRanges = &ranges[range_count];
+                range_count += n;
+            }
+            ++param_count;
+        }
+        for (UINT sm = 0; sm < src_samplers && ok; ++sm) {
+            const D3D12_STATIC_SAMPLER_DESC& s = sampler_list[sm];
+            bool found = false;
+            for (UINT k = 0; k < sampler_count; ++k) {
+                if (std::memcmp(&samplers[k], &s, sizeof(s)) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (sampler_count >= 32u) {
+                    ok = false;
+                    break;
+                }
+                samplers[sampler_count++] = s;
+            }
+        }
+        deserializer->Release();
+        if (!ok) return false;
+    }
+    // The input assembler feeds the vertex inputs the records' programs read,
+    // so the union always allows the layout the host description names.
+    flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    D3D12_ROOT_SIGNATURE_DESC1 merged{};
+    merged.NumParameters = param_count;
+    merged.pParameters = params;
+    merged.NumStaticSamplers = sampler_count;
+    merged.pStaticSamplers = samplers;
+    merged.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(flags);
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned{};
+    versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    versioned.Desc_1_1 = merged;
+    ID3DBlob* serialized = nullptr;
+    ID3DBlob* errors = nullptr;
+    const HRESULT hr = D3D12SerializeVersionedRootSignature(&versioned, &serialized, &errors);
+    if (errors) errors->Release();
+    if (FAILED(hr) || !serialized) return false;
+    merged_blob.assign(static_cast<const uint8_t*>(serialized->GetBufferPointer()),
+                       static_cast<const uint8_t*>(serialized->GetBufferPointer()) +
+                           serialized->GetBufferSize());
+    serialized->Release();
+    return !merged_blob.empty();
+}
+
+// Console slot 57 (+0x1c8): the graphics pipeline of the title's pipeline// Console slot 57 (+0x1c8): the graphics pipeline of the title's pipeline
 // cache. The cache describes a pipeline by its stages' console code and the
 // root signature object, not by the desktop stream, so the stages are
 // translated and placed by the stage each container names, and the host state
@@ -15587,10 +15806,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
 
     // The code blocks: the two leading ones, then the {code, code size,
     // metadata, metadata size} slots up to the record's size word. Every
-    // block is bounds-checked before anything reads it.
+    // block is bounds-checked before anything reads it. A stage slot's
+    // metadata rides with the block it belongs to; the leading blocks carry
+    // none.
     struct CacheCodeBlock {
         uintptr_t code;
         size_t size;
+        const uint8_t* metadata;
+        size_t metadata_size;
     };
     CacheCodeBlock blocks[2 + kCacheDescSlotCount] = {};
     uint32_t block_count = 0;
@@ -15601,7 +15824,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         if (code != 0 && size != 0 && size <= kCacheDescMaxCodeBytes &&
             CacheDescRangeReadable(reinterpret_cast<const void*>(code),
                                    static_cast<size_t>(size))) {
-            blocks[block_count++] = {code, static_cast<size_t>(size)};
+            blocks[block_count++] = {code, static_cast<size_t>(size), nullptr, 0u};
         }
     }
     for (size_t i = 0; i < kCacheDescSlotCount && block_count < 2 + kCacheDescSlotCount; ++i) {
@@ -15612,7 +15835,17 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         if (code != 0 && size != 0 && size <= kCacheDescMaxCodeBytes &&
             CacheDescRangeReadable(reinterpret_cast<const void*>(code),
                                    static_cast<size_t>(size))) {
-            blocks[block_count++] = {code, static_cast<size_t>(size)};
+            const uintptr_t meta = read_q(base + 0x10);
+            const uintptr_t meta_size = read_q(base + 0x18);
+            const uint8_t* meta_ptr = nullptr;
+            size_t meta_bytes = 0u;
+            if (meta != 0 && meta_size != 0 && meta_size <= kCacheDescMaxCodeBytes &&
+                CacheDescRangeReadable(reinterpret_cast<const void*>(meta),
+                                       static_cast<size_t>(meta_size))) {
+                meta_ptr = reinterpret_cast<const uint8_t*>(meta);
+                meta_bytes = static_cast<size_t>(meta_size);
+            }
+            blocks[block_count++] = {code, static_cast<size_t>(size), meta_ptr, meta_bytes};
         }
     }
     if (block_count == 0) {
@@ -15626,13 +15859,117 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
 
     // Each block is translated, and the module lands on the stage its own
     // container names. A block the translation refuses is skipped, not fatal:
-    // the record's metadata entries are not decoded yet, so a refused block
-    // cannot be told apart from one the record carries for another consumer.
+    // a refused block cannot be told apart from one the record carries for
+    // another consumer. A stage slot whose root-layout rows the decode reads
+    // hands them to the lift, so the module names the bindings the record's
+    // signature actually covers (issue #301); the decode's own answer is part
+    // of the lift's contract, so a layout the fallback lifted is never
+    // answered for one the metadata lifted.
     blackwall::ShaderTranslationResult translated[2 + kCacheDescSlotCount];
+    blackwall::ShaderStageMetadata stage_meta[2 + kCacheDescSlotCount];
+    bool stage_meta_valid[2 + kCacheDescSlotCount] = {};
+    // The stage metadata is decoded from a copy: the bytes live in the
+    // console's own cache, which its walker keeps moving, and a read that
+    // races it would half-see a row and refuse a layout the record carries.
+    // The copy is taken behind the same bounds check that captured the
+    // pointer, so nothing is read twice from memory that may change.
+    std::vector<std::vector<uint8_t>> meta_copy(2 + kCacheDescSlotCount);
+    std::vector<size_t> meta_copy_bytes(2 + kCacheDescSlotCount, 0u);
+    for (uint32_t i = 0; i < block_count && i < 2 + kCacheDescSlotCount; ++i) {
+        if (blocks[i].metadata == nullptr || blocks[i].metadata_size == 0u ||
+            blocks[i].metadata_size > 0x1000u) {
+            continue;
+        }
+        meta_copy[i].resize(blocks[i].metadata_size);
+        std::memcpy(meta_copy[i].data(), blocks[i].metadata, blocks[i].metadata_size);
+        meta_copy_bytes[i] = blocks[i].metadata_size;
+        blocks[i].metadata = meta_copy[i].data();
+    }
+    // The record's second block is its input-signature blob: it names the
+    // vertex attributes the vertex stage reads through the console's vertex
+    // fetch, which the console hands the program outside the root signature
+    // (issue #301).  Decoded, the list is what the lift names the program's
+    // vertex inputs after and what the host description states as its input
+    // layout, so both name the same elements.  A blob that does not decode
+    // leaves the stage metadata without one and the vertex loads on the
+    // fallback they had.
+    std::vector<blackwall::rdna2::CacheInputElement> cache_inputs;
+    std::vector<std::string> cache_input_names;
+    std::vector<D3D12_INPUT_ELEMENT_DESC> cache_input_elements;
+    uint64_t cache_input_hash = 0;
+    for (uint32_t lead = 0; lead < block_count && lead < 2u && cache_inputs.empty(); ++lead) {
+        // The blob rides one of the two leading blocks; a record without a
+        // fixed-function block may carry it first, so both are tried and the
+        // first that decodes is the one.
+        if (blocks[lead].code == 0 || blocks[lead].metadata != nullptr ||
+            blocks[lead].size < 76u || blocks[lead].size > kCacheDescMaxCodeBytes ||
+            !CacheDescRangeReadable(reinterpret_cast<const void*>(blocks[lead].code),
+                                    blocks[lead].size)) {
+            continue;
+        }
+        std::vector<blackwall::rdna2::CacheInputElement> decoded_inputs;
+        if (blackwall::DecodePipelineCacheInputSignature(
+                reinterpret_cast<const uint8_t*>(blocks[lead].code), blocks[lead].size,
+                decoded_inputs).ok()) {
+            cache_inputs = std::move(decoded_inputs);
+            // The blob is part of what the stage's lift reads, so its digest
+            // joins the contract the lift is keyed by: two records whose
+            // programs agree but whose input signatures differ are two lifts.
+            cache_input_hash = blackwall::HashShaderBytes(
+                reinterpret_cast<const uint8_t*>(blocks[lead].code), blocks[lead].size);
+        }
+    }
+    if (!cache_inputs.empty()) {
+        cache_input_names.reserve(cache_inputs.size());
+        for (const auto& element : cache_inputs) {
+            cache_input_names.push_back(element.name);
+        }
+        for (size_t k = 0; k < cache_inputs.size(); ++k) {
+                D3D12_INPUT_ELEMENT_DESC host_element{};
+                host_element.SemanticName = cache_input_names[k].c_str();
+                host_element.SemanticIndex = cache_inputs[k].index;
+                // The blob's own format word is a DXGI format; a word outside
+                // the table the header set names falls back to the float form
+                // the vertex data carries.
+                host_element.Format =
+                    (cache_inputs[k].format >= 1u && cache_inputs[k].format <= 130u)
+                        ? static_cast<DXGI_FORMAT>(cache_inputs[k].format)
+                        : DXGI_FORMAT_R32G32B32A32_FLOAT;
+                host_element.InputSlot = 0;
+                host_element.AlignedByteOffset = cache_inputs[k].offset;
+                host_element.InputSlotClass = static_cast<D3D12_INPUT_CLASSIFICATION>(0);
+                cache_input_elements.push_back(host_element);
+            }
+        desc.InputLayout.pInputElementDescs = cache_input_elements.data();
+        desc.InputLayout.NumElements = static_cast<UINT>(cache_input_elements.size());
+    }
     for (uint32_t i = 0; i < block_count; ++i) {
+        uint64_t lift_contract = root_sig_contract ^ cache_input_hash;
+        if (blocks[i].metadata != nullptr) {
+            const blackwall::Status decoded = blackwall::DecodePipelineCacheStageMetadata(
+                blocks[i].metadata, blocks[i].metadata_size, stage_meta[i]);
+            if (decoded.ok()) {
+                stage_meta_valid[i] = true;
+                stage_meta[i].inputs = cache_inputs;
+                // The contract folds what the lift reads: the signature, the
+                // input-signature blob and the stage's own rows.
+                lift_contract = lift_contract ^
+                                blackwall::HashShaderBytes(blocks[i].metadata,
+                                                           blocks[i].metadata_size);
+            } else if (TraceEnabled()) {
+                static std::atomic<uint32_t> s_meta_logged{0};
+                if (s_meta_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    std::cerr << "[Blackwall][d3d12_xs] pipeline-cache block " << i << " ("
+                              << blocks[i].metadata_size
+                              << " bytes) metadata was refused: "
+                              << (decoded.message.empty() ? "unknown reason" : decoded.message.c_str())
+                              << "\n";
+                }
+            }
+        }
         const blackwall::Status st = TranslateComShaderStage(
             obj, reinterpret_cast<const void*>(blocks[i].code), blocks[i].size, translated[i],
-            root_sig_contract);
+            lift_contract, stage_meta_valid[i] ? &stage_meta[i] : nullptr);
         if (!st.ok()) {
             // Capped: a boot hands the slot thousands of records, and a line
             // per refused block would flood the trace without saying more
@@ -15649,6 +15986,28 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             }
             continue;
         }
+        // A module the DXIL validator refuses is a module the host's own
+        // validator would take apart, and dxil.dll has been known to fault on
+        // one instead of refusing it, which the fault guard catches only after
+        // the title's cache walk has already stopped trusting the slot.  The
+        // module is refused here, with the validator's own words on the trace,
+        // so a state is built from modules the validator took.
+        if (!translated[i].pc_bytecode.empty()) {
+            const blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(translated[i].pc_bytecode);
+            if (vr.available && !vr.passed) {
+                static std::atomic<uint32_t> s_dxil_logged{0};
+                if (TraceEnabled() && s_dxil_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    char line[288];
+                    std::snprintf(line, sizeof(line),
+                                  "[Blackwall][d3d12_xs] pipeline-cache block %u module failed DXIL "
+                                  "validation: %s\n",
+                                  i, vr.error.c_str());
+                    std::fputs(line, stderr);
+                }
+                continue;
+            }
+        }
         D3D12_SHADER_BYTECODE* slot = nullptr;
         switch (translated[i].source_info.stage) {
             case blackwall::ShaderStage::Vertex: slot = &desc.VS; break;
@@ -15659,11 +16018,65 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             default: break;  // compute and library modules are not this record's
         }
         if (slot != nullptr && slot->pShaderBytecode == nullptr) {
-            // The console bytes go into the description, not the lifted
-            // modules: the graphics-creation path translates each stage it is
-            // named itself, and the lift cache answers the second look.
-            slot->pShaderBytecode = reinterpret_cast<const void*>(blocks[i].code);
-            slot->BytecodeLength = blocks[i].size;
+            // The lifted modules go into the description, not the console
+            // bytes: the graphics-creation path translates each stage it is
+            // named itself, and a second translation of the console bytes
+            // would run without this record's stage metadata and lift the
+            // fallback bindings the host refuses (issue #301).  A module the
+            // lift already produced passes through that path unchanged, and
+            // the description's lifetime rules hold it: the kept state the
+            // creation path takes copies the bytes it is handed.
+            slot->pShaderBytecode = translated[i].pc_bytecode.data();
+            slot->BytecodeLength = translated[i].pc_bytecode.size();
+        }
+    }
+    // The stages' own signatures, which their metadata embeds, are what the
+    // programs were compiled against; the record's signature object names
+    // only part of it.  The host state is built under the two stages' union,
+    // so its validation reads the same bindings the modules declare.
+    std::vector<uint8_t> stage_signature_blobs[2] = {};
+    const char* stage_signature_names[2] = {"RootSignature", "RootSignature"};
+    for (uint32_t i = 0; i < block_count; ++i) {
+        if (!stage_meta_valid[i] || stage_meta[i].signature.empty()) continue;
+        size_t slot = 2u;
+        if (translated[i].source_info.stage == blackwall::ShaderStage::Vertex) slot = 0u;
+        else if (translated[i].source_info.stage == blackwall::ShaderStage::Pixel) slot = 1u;
+        else continue;
+        if (translated[i].pc_bytecode.empty()) continue;
+        stage_signature_blobs[slot] = stage_meta[i].signature;
+    }
+    if (!stage_signature_blobs[0].empty() || !stage_signature_blobs[1].empty()) {
+        std::vector<uint8_t> merged_blob;
+        if (MergeCacheStageSignatures(stage_signature_blobs[0], stage_signature_blobs[1],
+                                      merged_blob)) {
+            // One host signature per union, kept for the device's life so the
+            // state a rebuild takes the description from still names it.
+            static std::mutex merged_sig_mutex;
+            static std::map<uint64_t, XboxD3D12SimpleObjectProxy*> merged_sig_cache;
+            const uint64_t merged_digest =
+                blackwall::HashShaderBytes(merged_blob.data(), merged_blob.size());
+            std::lock_guard<std::mutex> lock(merged_sig_mutex);
+            auto it = merged_sig_cache.find(merged_digest);
+            XboxD3D12SimpleObjectProxy* proxy = nullptr;
+            if (it != merged_sig_cache.end()) {
+                proxy = it->second;
+            } else {
+                ID3D12RootSignature* merged_rs = nullptr;
+                const HRESULT rs_hr = obj->pc_device->CreateRootSignature(
+                    0, merged_blob.data(), merged_blob.size(), IID_PPV_ARGS(&merged_rs));
+                if (SUCCEEDED(rs_hr) && merged_rs) {
+                    proxy = new XboxD3D12SimpleObjectProxy();
+                    proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
+                    proxy->pc_obj = merged_rs;
+                    proxy->kind = stage_signature_names[0];
+                    proxy->root_sig_blob_digest = merged_digest;
+                    merged_sig_cache.emplace(merged_digest, proxy);
+                }
+            }
+            if (proxy != nullptr) {
+                desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(proxy);
+                root_sig_contract = merged_digest;
+            }
         }
     }
     if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
