@@ -26,6 +26,10 @@ enum class ShaderContainerKind : uint32_t {
     Dxbc = 1,
     Dxil = 2,
     ScarlettRdna2 = 3,
+    // A bare GFX10/RDNA2 instruction stream with no container magic at all: the
+    // form the pipeline cache's own stage records carry (issue #301). The whole
+    // block is the program, and the stage comes from the program's own exports.
+    RawRdna2Program = 4,
 };
 
 enum class ShaderStage : uint32_t {
