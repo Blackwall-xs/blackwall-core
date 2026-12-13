@@ -13816,6 +13816,22 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCopyDescriptorsSimple(
 
 extern const std::array<ComVtableFn, 136> kXboxDeviceProxyVtbl;
 
+// Writes null through a caller-supplied out pointer without ever taking the
+// run down: the guarded write turns an unwritable or bogus pointer into a
+// no-op, which is what a console caller that null-checks the result before
+// use expects. Plain C on purpose, so the guard stays legal under /EHsc.
+void SafeWriteNull(uintptr_t out) {
+#if defined(_WIN32)
+    if (!out) return;
+    __try {
+        *reinterpret_cast<void**>(out) = nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+#else
+    (void)out;
+#endif
+}
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo(
     void* arg0, uintptr_t arg1, uintptr_t visibleMask, uintptr_t numDescs, uintptr_t pDescs) {
 #if defined(_WIN32)
@@ -15034,28 +15050,50 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource2(
 #endif
 }
 
-// ID3D12Device8::GetResourceAllocationInfo2. The struct is returned by value,
-// so the hidden return pointer is the first argument the host passes and `self`
-// is the second, exactly as a member function's own ABI arranges it.
-D3D12_RESOURCE_ALLOCATION_INFO BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo2(
-    void* self, uintptr_t visibleMask, uintptr_t numResourceDescs, uintptr_t pResourceDescs,
-    uintptr_t pResourceAllocationInfo1) {
-    D3D12_RESOURCE_ALLOCATION_INFO info{};
+// ID3D12Device8::GetResourceAllocationInfo2. The 16-byte struct a desktop
+// call returns by value makes the hidden return buffer the first argument and
+// the device the second, so a function that names the struct as its return
+// type lets the compiler treat the first argument as that buffer. A console
+// caller on the same slot passes no such buffer: it calls (this, record,
+// template table, out) and reads a HRESULT with an interface pointer, so
+// answering it in the struct shape would zero the first 16 bytes of the proxy
+// itself, vtable pointer first. The slot therefore answers intptr_t and tells
+// the shapes apart by where the proxy sits, the same dispatch slot 25 uses.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceAllocationInfo2(
+    void* arg0, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3, uintptr_t arg4,
+    uintptr_t arg5) {
 #if defined(_WIN32)
-    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
-    auto* device8 = HostDeviceInterface<ID3D12Device8>(obj ? obj->pc_device : nullptr);
-    if (device8) {
-        info = device8->GetResourceAllocationInfo2(
-            static_cast<UINT>(visibleMask), static_cast<UINT>(numResourceDescs),
-            reinterpret_cast<const D3D12_RESOURCE_DESC1*>(pResourceDescs),
-            reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO1*>(pResourceAllocationInfo1));
-        device8->Release();
+    if (arg0 && *reinterpret_cast<const void* const*>(arg0) == kXboxDeviceProxyVtbl.data()) {
+        // Console shape: (this, record, template table, out). The proxy stays
+        // untouched, the out pointer reads null if it can be written at all,
+        // and the caller carries on past the method it probed.
+        SafeWriteNull(arg3);
+        return static_cast<intptr_t>(E_NOTIMPL);
     }
+    if (arg1 && *reinterpret_cast<const void* const*>(arg1) == kXboxDeviceProxyVtbl.data()) {
+        // Desktop shape: (return buffer, this, visible mask, count, descs,
+        // info1). Fill the buffer and answer with its address, which is what
+        // the struct-returning ABI hands back.
+        auto* obj = reinterpret_cast<XboxD3D12DeviceProxy*>(arg1);
+        auto* device8 = HostDeviceInterface<ID3D12Device8>(obj->pc_device);
+        if (device8 && arg0) {
+            *reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(arg0) =
+                device8->GetResourceAllocationInfo2(
+                    static_cast<UINT>(arg2), static_cast<UINT>(arg3),
+                    reinterpret_cast<const D3D12_RESOURCE_DESC1*>(arg4),
+                    reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO1*>(arg5));
+            device8->Release();
+        } else if (arg0) {
+            *reinterpret_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(arg0) =
+                D3D12_RESOURCE_ALLOCATION_INFO{};
+        }
+        return reinterpret_cast<intptr_t>(arg0);
+    }
+    return static_cast<intptr_t>(E_NOTIMPL);
 #else
-    (void)self; (void)visibleMask; (void)numResourceDescs; (void)pResourceDescs;
-    (void)pResourceAllocationInfo1;
+    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5;
+    return static_cast<intptr_t>(E_NOTIMPL);
 #endif
-    return info;
 }
 
 // Slots 74/75 (+0x250/+0x258): the console's page-pool registry. The title
@@ -15201,21 +15239,37 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateStateObject(
 #endif
 }
 
-// ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo.
+// ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo. A desktop
+// call passes three arguments (this, inputs, info). The console's fallback
+// path reaches the same slot with six (this, context, 0, 0, template table,
+// out) and reads a HRESULT with an interface pointer, so the zeroed prebuild
+// pointer is the shape mark: in that call the desktop pointer positions name
+// no input structure and no result, and dereferencing them would only corrupt
+// the caller's state.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyGetRaytracingAccelerationStructurePrebuildInfo(
-    void* self, uintptr_t pInputs, uintptr_t pInfo, uintptr_t) {
+    void* arg0, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3, uintptr_t arg4,
+    uintptr_t arg5) {
 #if defined(_WIN32)
-    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
-    if (!obj || !obj->pc_device || !pInputs || !pInfo) return static_cast<intptr_t>(E_INVALIDARG);
+    if (arg2 == 0) {
+        // Console shape: the prebuild pointer is zeroed and the context in
+        // arg1 is not a desktop input structure. Null the out pointer if it
+        // can be written, leave everything else alone, and answer the code a
+        // fallback answers with.
+        (void)arg1; (void)arg3; (void)arg4;
+        SafeWriteNull(arg5);
+        return static_cast<intptr_t>(E_NOTIMPL);
+    }
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(arg0);
+    if (!obj || !obj->pc_device || !arg1) return static_cast<intptr_t>(E_INVALIDARG);
     auto* device5 = HostDeviceInterface<ID3D12Device5>(obj->pc_device);
     if (!device5) return static_cast<intptr_t>(E_NOTIMPL);
     device5->GetRaytracingAccelerationStructurePrebuildInfo(
-        reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS*>(pInputs),
-        reinterpret_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO*>(pInfo));
+        reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS*>(arg1),
+        reinterpret_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO*>(arg2));
     device5->Release();
     return 0;
 #else
-    (void)self; (void)pInputs; (void)pInfo;
+    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5;
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
 }

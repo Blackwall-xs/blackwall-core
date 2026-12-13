@@ -63,6 +63,9 @@ constexpr int kDevCreateRootSignature = 16;
 constexpr int kDevCreateRenderTargetView = 20;
 constexpr int kDevCreateCommittedResource = 27;
 constexpr int kDevCreateCommittedResourceX = 127;
+// F28: the versioned slots this run reaches in both call shapes.
+constexpr int kDevGetRaytracingPrebuildInfo = 62;
+constexpr int kDevGetResourceAllocationInfo2 = 67;
 constexpr int kResourceGetGpuAddress = 11;
 constexpr int kDevCreateFence = 36;
 constexpr int kDevCreateDerivedPipelineState = 81;
@@ -703,6 +706,70 @@ void TestCommittedResourceX(Renderer& r) {
                static_cast<intptr_t>(E_INVALIDARG));
 }
 
+// The two call shapes the shared slots carry. A console caller passes the
+// device first and reads a HRESULT; a desktop caller passes the hidden return
+// buffer first and the device second. A slot that answers in the wrong shape
+// lets the compiler write through the first argument, which is how a
+// struct-by-value return once zeroed the proxy's own vtable pointer.
+void TestSharedSlotCallShapes(Renderer& r) {
+    // The proxy's first 16 bytes are the vtable pointer and the qword after
+    // it; a struct-by-value answer would zero exactly this pair.
+    uint64_t proxy_head_before[2] = {};
+    std::memcpy(proxy_head_before, r.live.device, sizeof(proxy_head_before));
+
+    // Console shape on slot 67: (this, record, template table, out). The slot
+    // answers a negative HRESULT, leaves the out pointer null and, above all,
+    // leaves the proxy's own first qwords alone.
+    void* slot67_out = r.live.device;  // pre-set, to prove the slot clears it
+    const intptr_t slot67_hr =
+        Call(r.live.device, kDevGetResourceAllocationInfo2, uintptr_t{0}, uintptr_t{0},
+             &slot67_out);
+    SX_REQUIRE(slot67_hr < 0);
+    SX_REQUIRE(slot67_out == nullptr);
+    uint64_t proxy_head_after[2] = {};
+    std::memcpy(proxy_head_after, r.live.device, sizeof(proxy_head_after));
+    SX_REQUIRE(std::memcmp(proxy_head_before, proxy_head_after, sizeof(proxy_head_after)) == 0);
+
+    // Desktop shape on slot 67: (return buffer, this, visible mask, count,
+    // descs, info1). The slot fills the buffer and answers with its address,
+    // which is what the struct-returning ABI hands back.
+    D3D12_RESOURCE_DESC1 desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = 65536;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_RESOURCE_ALLOCATION_INFO info{};
+    D3D12_RESOURCE_ALLOCATION_INFO1 info1{};
+    using Slot67Fn = intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, void*, uintptr_t, uintptr_t,
+                                                        uintptr_t, uintptr_t);
+    const auto slot67 = reinterpret_cast<Slot67Fn>(
+        (*reinterpret_cast<void***>(r.live.device))[kDevGetResourceAllocationInfo2]);
+    const intptr_t sret =
+        slot67(&info, r.live.device, uintptr_t{0}, uintptr_t{1},
+               reinterpret_cast<uintptr_t>(&desc), reinterpret_cast<uintptr_t>(&info1));
+    SX_REQUIRE(sret == reinterpret_cast<intptr_t>(&info));
+    SX_REQUIRE(info.SizeInBytes > 0);
+    SX_REQUIRE(info.Alignment != 0);
+
+    // Console fallback shape on slot 62: (this, context, 0, 0, template
+    // table, out). The zeroed prebuild pointer is the shape mark; the context
+    // and the template table here are deliberately fake addresses, because the
+    // slot must answer the fallback without dereferencing either. It answers
+    // the fallback code, nulls the out pointer and leaves the proxy untouched.
+    void* slot62_out = r.live.device;
+    const intptr_t slot62_hr =
+        Call(r.live.device, kDevGetRaytracingPrebuildInfo, uintptr_t{0x10}, uintptr_t{0},
+             uintptr_t{0}, uintptr_t{0x20}, &slot62_out);
+    SX_REQUIRE(slot62_hr == static_cast<intptr_t>(E_NOTIMPL));
+    SX_REQUIRE(slot62_out == nullptr);
+    std::memcpy(proxy_head_after, r.live.device, sizeof(proxy_head_after));
+    SX_REQUIRE(std::memcmp(proxy_head_before, proxy_head_after, sizeof(proxy_head_after)) == 0);
+}
+
 // The descriptor range a heap proxy owns, which is what the descriptor-write
 // paths check a handle against. A heap the host made whole answers over the
 // slots the host heap holds; a heap whose records the title placed in its own
@@ -799,6 +866,7 @@ int main() {
     TestPipelineStateXAndUploadMemory(renderer);
     TestBottomOfPipeAcrossQueues(renderer);
     TestCommittedResourceX(renderer);
+    TestSharedSlotCallShapes(renderer);
     TestGuestDescriptorRanges(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");
     DestroyRenderer(renderer);
