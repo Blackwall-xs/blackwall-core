@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 // The last-chance report for a run.
@@ -18,6 +19,15 @@
 // window installed here keeps the filter that was already there.
 
 namespace blackwall {
+
+// The guest image is mapped by hand at one base for the whole run, so every
+// component that names a guest address shares this window: the base the image
+// sits at, and the first address past it. An address is a guest address when
+// it lies in [kGuestBase, kGuestLimit), and its guest RVA is the address
+// minus the base. Keep code and tests on these names; a literal that drifts
+// from them reads, or reports, the wrong image.
+inline constexpr uintptr_t kGuestBase = 0x140000000ull;
+inline constexpr uintptr_t kGuestLimit = 0x148000000ull;
 
 // Installs the reporter. `context` names the run the crash belongs to and is
 // printed on the report's first line (for example "in-process guest

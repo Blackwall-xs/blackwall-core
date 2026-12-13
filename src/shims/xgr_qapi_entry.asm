@@ -23,11 +23,15 @@ QueryApiImpl PROC FRAME
     .allocstack 30h
     .endprolog
     mov     [rbp-10h], rdx          ; the iid the title passed
-    mov     [rbp-18h], r8           ; the out slot the title re-reads
+    mov     [rbp-8h], r8            ; the out slot the title re-reads; kept
+                                    ; above the callee's 32-byte shadow space,
+                                    ; since rbp-18h is QueryApiImplBody's r9
+                                    ; home slot and the body may spill its
+                                    ; incoming r9 (the trace caller) there
     mov     r9, [rbp+8]             ; the caller's return address, for the trace
     call    QueryApiImplBody        ; C++ body; may clobber rdx/r8
     mov     rdx, [rbp-10h]
-    mov     r8,  [rbp-18h]
+    mov     r8,  [rbp-8h]
     leave
     ret
 QueryApiImpl ENDP

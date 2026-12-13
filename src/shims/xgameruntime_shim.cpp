@@ -4,6 +4,7 @@
 #include "blackwall/gdk/xgameruntime_abi.h"
 #include "blackwall/kernel/xmemory.h"
 #include "blackwall/loader/console_insn.h"
+#include "blackwall/runtime/crash_report.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2961,7 +2962,7 @@ void TraceCallerStack(const void* caller_rsp) {
     int printed = 0;
     for (size_t i = 0; i < 32 && printed < 6; ++i) {
         const unsigned long long v = sp[i];
-        if (v < 0x140000000ull || v >= 0x150000000ull) continue;
+        if (v < blackwall::kGuestBase || v >= blackwall::kGuestLimit) continue;
         const unsigned char* site = reinterpret_cast<const unsigned char*>(v - 5);
         // The walk reads stack junk as candidate code pointers, so the byte
         // fetch is guarded: an uncommitted page must skip, not fault.
@@ -2977,7 +2978,7 @@ void TraceCallerStack(const void* caller_rsp) {
         const unsigned long long callee = v + static_cast<unsigned long long>(rel);
         std::fprintf(stderr,
                      "[Blackwall][xgameruntime]   caller stack[%zu] ret 0x%llX -> callee rva 0x%llX\n",
-                     i, v, callee - 0x140000000ull);
+                     i, v, callee - blackwall::kGuestBase);
         ++printed;
     }
     std::fflush(stderr);
@@ -2988,9 +2989,9 @@ void TraceCallerStack(const void* caller_rsp) {
 // from different stages read apart in the trace by this field alone.
 void FormatGuestCaller(const void* guest_caller, char* out, size_t cap) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(guest_caller);
-    if (addr >= 0x140000000ull && addr < 0x148000000ull) {
+    if (addr >= blackwall::kGuestBase && addr < blackwall::kGuestLimit) {
         std::snprintf(out, cap, "guest+0x%llX",
-                      static_cast<unsigned long long>(addr - 0x140000000ull));
+                      static_cast<unsigned long long>(addr - blackwall::kGuestBase));
     } else {
         std::snprintf(out, cap, "%p", guest_caller);
     }
