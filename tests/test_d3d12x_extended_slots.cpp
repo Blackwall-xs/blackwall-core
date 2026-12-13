@@ -1851,15 +1851,18 @@ void TestPipelineStateCacheMetadataLifts(Renderer& r) {
     if (pso != nullptr) ReleaseGuest(pso);
 
     // The same record with the metadata rows corrupted: the decode refuses
-    // whole, the lift falls back to the register guesses, and the host refuses
-    // the state - the argument error, and nothing handed back.
+    // whole and the lift falls back to the register guesses. Since i311 the
+    // runtime-coverage twin binds what those guesses name, so the state the
+    // fallback lifted still builds under the twin instead of being refused by
+    // the host's own declared-range check.
     void* refused_pso = nullptr;
     const intptr_t refused = Call(r.live.device, kDevCreatePipelineStateCache,
                                   reinterpret_cast<uintptr_t>(build_record(corrupt_meta)),
                                   reinterpret_cast<uintptr_t>(&pso_iid),
                                   reinterpret_cast<uintptr_t>(&refused_pso));
-    SX_REQUIRE(refused == static_cast<intptr_t>(E_INVALIDARG));
-    SX_REQUIRE(refused_pso == nullptr);
+    SX_REQUIRE(refused == 0);
+    SX_REQUIRE(refused_pso != nullptr);
+    if (refused_pso != nullptr) ReleaseGuest(refused_pso);
 
     ReleaseGuest(signature);
     SX_REQUIRE(Call(r.live.device, kDevGetDeviceRemovedReason) == 0);

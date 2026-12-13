@@ -68,6 +68,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #endif
@@ -271,7 +272,18 @@ struct RootSignatureEntry {
     std::vector<RootParameterBinding> bindings;
 #if defined(_WIN32)
     ID3D12RootSignature* native = nullptr;
+    // i311: the runtime-coverage twin of `native`, built from the same
+    // serialized bytes, and the parameter the appended coverage table sits at.
+    // The states the handle paths build under this signature and the lists a
+    // guest binds it on must name the same coverage, so both sides use the
+    // twin when it exists.
+    ID3D12RootSignature* native_extended = nullptr;
+    uint32_t extended_table_slot = 0;
+    // The serialized bytes `native` was made from, kept so the twin can be
+    // built the first time a state under the plain signature is refused.
+    std::vector<uint8_t> serialized;
     ~RootSignatureEntry() {
+        if (native_extended) native_extended->Release();
         if (native) native->Release();
     }
 #endif
@@ -2698,6 +2710,15 @@ struct XboxD3D12SimpleObjectProxy {
     // list's binding instead of publishing one.
     uint64_t bindless_device_handle = 0;
     uint64_t bindless_root_sig_handle = 0;
+    // i311: the serialized root-signature blob this object was created from and
+    // the host signature built over it with the console runtime's own register
+    // coverage appended, whose table sits at `extended_table_slot`. Both are
+    // empty on every object that is not a root signature the COM path created,
+    // and on one whose twin the host refused - those states build under the
+    // guest's own signature exactly as they did before.
+    std::vector<uint8_t> root_sig_blob;
+    ID3D12RootSignature* pc_obj_extended = nullptr;
+    uint32_t extended_table_slot = 0;
     // N7: the shader bytes this object holds against the ceiling, 0 when the
     // switch was off at the compile that made it. Handing them back when the
     // last reference goes is what lets a title that rebuilds pipelines keep
@@ -2721,6 +2742,10 @@ struct XboxD3D12SimpleObjectProxy {
     std::vector<std::pair<uint32_t, ID3D12PipelineState*>> mask_variants;
 #endif
 };
+// i311: declared here, built below beside the coverage ranges they wrap. The
+// first state a signature's plain form is refused for builds the twin once.
+void EnsureRuntimeCoverageTwin(XboxD3D12SimpleObjectProxy* proxy, ID3D12Device* device);
+HRESULT EnsureEntryRuntimeCoverageTwin(struct RootSignatureEntry* entry, ID3D12Device* device);
 intptr_t BLACKWALL_GDK_CALLBACK SimpleObjQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
@@ -2745,6 +2770,7 @@ intptr_t BLACKWALL_GDK_CALLBACK SimpleObjRelease(void* self, uintptr_t, uintptr_
             if (variant.second) variant.second->Release();
         }
         obj->mask_variants.clear();
+        if (obj->pc_obj_extended) obj->pc_obj_extended->Release();
         if (obj->pc_obj) obj->pc_obj->Release();
 #endif
         // N7: the pipeline's shader bytes go back to the ceiling with it. This is
@@ -2890,6 +2916,14 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
 // A 64-bit digest of a byte range, the checksum the cache files are validated
 // with. The arithmetic is FNV-1a, which is what the lifted-shader cache uses, so
 // one rule covers both caches.
+// Diagnostic: a per-thread tag every instrumented diagnostic line carries, so
+// lines from concurrent compiles can be paired in the trace.
+static std::string DiagTag() {
+    char tag[24];
+    std::snprintf(tag, sizeof(tag), "t%lu", (unsigned long)GetCurrentThreadId());
+    return tag;
+}
+
 uint64_t CacheDigest(const void* data, size_t size) {
     const auto* bytes = static_cast<const uint8_t*>(data);
     uint64_t h = 1469598103934665603ull;
@@ -3059,6 +3093,18 @@ struct ComputeCompileCall {
     HRESULT hr = E_FAIL;
 };
 
+// Why the driver refused one graphics state, named field by field. A console
+// description reaches the host call with several groups of fields the
+// translation never touches, so a rejection can come from any of them: the input
+// layout and stream output the console pointed at guest memory, the blend,
+// rasterizer and depth-stencil state blocks, the sample mask and sample
+// description, the strip-cut value, the node mask, the flags and the cached blob
+// the title handed over. When the debug layer is on, the driver's own info queue
+// carries the message naming the field it rejected, and it is printed after the
+// field dump. Answered only from a failed compile and only under trace.
+void LogGraphicsPsoDesc(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                        HRESULT hr);
+
 extern "C" long BW_PSO_SEH_CALL GraphicsCompileBody(void* context) {
     auto* call = static_cast<GraphicsCompileCall*>(context);
     call->hr = call->device->CreateGraphicsPipelineState(
@@ -3098,7 +3144,11 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
         *out = nullptr;
         return E_FAIL;
     }
-    return static_cast<HRESULT>(guarded);
+    const HRESULT hr = static_cast<HRESULT>(guarded);
+    if ((FAILED(hr) || *out == nullptr) && TraceEnabled()) {
+        LogGraphicsPsoDesc(device, desc, hr);
+    }
+    return hr;
 }
 
 // One compute compile, under the same guard.
@@ -3127,6 +3177,109 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
 // beside the pipeline-cache slot's own bounds checks; declared here for the
 // key that must never read a description field blind.
 bool CacheDescRangeReadable(const void* p, size_t bytes);
+
+void LogGraphicsPsoDesc(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                        HRESULT hr) {
+    std::cerr << "[Blackwall][d3d12_xs] PSO desc refused " << DiagTag() << " (hr=0x" << std::hex
+              << static_cast<uint32_t>(hr) << std::dec << "):\n";
+    std::cerr << "  module-digests: vs=" << std::hex
+              << (desc.VS.pShaderBytecode != nullptr && desc.VS.BytecodeLength != 0
+                      ? CacheDigest(desc.VS.pShaderBytecode, desc.VS.BytecodeLength)
+                      : 0)
+              << " ps="
+              << (desc.PS.pShaderBytecode != nullptr && desc.PS.BytecodeLength != 0
+                      ? CacheDigest(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
+                      : 0)
+              << std::dec << "\n";
+    const bool elements_readable =
+        desc.InputLayout.pInputElementDescs != nullptr && desc.InputLayout.NumElements != 0 &&
+        CacheDescRangeReadable(desc.InputLayout.pInputElementDescs,
+                               static_cast<size_t>(desc.InputLayout.NumElements) *
+                                   sizeof(D3D12_INPUT_ELEMENT_DESC));
+    std::cerr << "  stages: vs=" << desc.VS.BytecodeLength << " ps=" << desc.PS.BytecodeLength
+              << " gs=" << desc.GS.BytecodeLength << " hs=" << desc.HS.BytecodeLength
+              << " ds=" << desc.DS.BytecodeLength << " rootsig="
+              << (desc.pRootSignature != nullptr ? "set" : "null") << "\n";
+    std::cerr << "  input-layout: elements=" << desc.InputLayout.NumElements
+              << " p=" << static_cast<const void*>(desc.InputLayout.pInputElementDescs)
+              << " readable=" << elements_readable << "\n";
+    std::cerr << "  stream-output: entries=" << desc.StreamOutput.NumEntries
+              << " strides=" << desc.StreamOutput.NumStrides
+              << " pDecl=" << static_cast<const void*>(desc.StreamOutput.pSODeclaration)
+              << " pStrides=" << static_cast<const void*>(desc.StreamOutput.pBufferStrides)
+              << " rasterizedStream=" << desc.StreamOutput.RasterizedStream << "\n";
+    std::cerr << "  blend: atoc=" << desc.BlendState.AlphaToCoverageEnable
+              << " indep=" << desc.BlendState.IndependentBlendEnable;
+    for (UINT i = 0; i < 8; ++i) {
+        const D3D12_RENDER_TARGET_BLEND_DESC& rt = desc.BlendState.RenderTarget[i];
+        if (rt.BlendEnable == FALSE && rt.RenderTargetWriteMask == D3D12_COLOR_WRITE_ENABLE_ALL) {
+            continue;
+        }
+        std::cerr << " rt[" << i << "]={" << rt.BlendEnable << "," << rt.LogicOpEnable << ","
+                  << rt.SrcBlend << "," << rt.DestBlend << "," << rt.BlendOp << ","
+                  << rt.SrcBlendAlpha << "," << rt.DestBlendAlpha << "," << rt.BlendOpAlpha
+                  << "," << rt.LogicOp << ",mask=0x" << std::hex << rt.RenderTargetWriteMask
+                  << std::dec << "}";
+    }
+    std::cerr << "\n";
+    std::cerr << "  rasterizer: fill=" << desc.RasterizerState.FillMode
+              << " cull=" << desc.RasterizerState.CullMode
+              << " frontccw=" << desc.RasterizerState.FrontCounterClockwise
+              << " depthbias=" << desc.RasterizerState.DepthBias
+              << " biasclamp=" << desc.RasterizerState.DepthBiasClamp
+              << " slopebias=" << desc.RasterizerState.SlopeScaledDepthBias
+              << " clip=" << desc.RasterizerState.DepthClipEnable
+              << " msaa=" << desc.RasterizerState.MultisampleEnable
+              << " lines=" << desc.RasterizerState.AntialiasedLineEnable
+              << " forced=" << desc.RasterizerState.ForcedSampleCount
+              << " cons=" << desc.RasterizerState.ConservativeRaster << "\n";
+    std::cerr << "  depth-stencil: den=" << desc.DepthStencilState.DepthEnable
+              << " wmask=" << desc.DepthStencilState.DepthWriteMask
+              << " dfn=" << desc.DepthStencilState.DepthFunc
+              << " sten=" << desc.DepthStencilState.StencilEnable
+              << " sread=" << desc.DepthStencilState.StencilReadMask
+              << " swrite=" << desc.DepthStencilState.StencilWriteMask
+              << " front={" << desc.DepthStencilState.FrontFace.StencilFailOp << ","
+              << desc.DepthStencilState.FrontFace.StencilDepthFailOp << ","
+              << desc.DepthStencilState.FrontFace.StencilPassOp << ","
+              << desc.DepthStencilState.FrontFace.StencilFunc << "}"
+              << " back={" << desc.DepthStencilState.BackFace.StencilFailOp << ","
+              << desc.DepthStencilState.BackFace.StencilDepthFailOp << ","
+              << desc.DepthStencilState.BackFace.StencilPassOp << ","
+              << desc.DepthStencilState.BackFace.StencilFunc << "}\n";
+    std::cerr << "  output: samplemask=0x" << std::hex << desc.SampleMask << std::dec
+              << " samples=" << desc.SampleDesc.Count << "/" << desc.SampleDesc.Quality
+              << " rtvs=" << desc.NumRenderTargets << " rtv0=" << desc.RTVFormats[0]
+              << " dsv=" << desc.DSVFormat << " topo=" << desc.PrimitiveTopologyType
+              << " stripcut=" << desc.IBStripCutValue << " flags=0x" << std::hex
+              << static_cast<uint32_t>(desc.Flags) << std::dec << " node=" << desc.NodeMask
+              << " cached={" << static_cast<const void*>(desc.CachedPSO.pCachedBlob) << ","
+              << desc.CachedPSO.CachedBlobSizeInBytes << "}\n";
+    if (device == nullptr) return;
+    ID3D12InfoQueue* info_queue = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12InfoQueue),
+                                      reinterpret_cast<void**>(&info_queue))) ||
+        info_queue == nullptr) {
+        return;
+    }
+    const UINT64 stored = info_queue->GetNumStoredMessages();
+    const UINT64 named = stored < 8u ? stored : 8u;
+    for (UINT64 i = 0; i < named; ++i) {
+        SIZE_T size = 0;
+        if (FAILED(info_queue->GetMessage(static_cast<UINT64>(i), nullptr, &size)) || size == 0) {
+            continue;
+        }
+        std::vector<uint8_t> buffer(size);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
+        if (FAILED(info_queue->GetMessage(static_cast<UINT64>(i), message, &size)) ||
+            message == nullptr || message->pDescription == nullptr) {
+            continue;
+        }
+        std::cerr << "  driver: " << message->pDescription << "\n";
+    }
+    info_queue->ClearStoredMessages();
+    info_queue->Release();
+}
 
 // The description of one graphics state, as a key the pool can track. The same
 // state gives the same key within a session, and two states that share a root
@@ -3816,7 +3969,12 @@ ID3D12RootSignature* UnwrapRootSignature(ID3D12RootSignature* guest) {
     if (!guest) return nullptr;
     auto* object = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(guest);
     if (object->lpVtbl == kXboxSimpleObjProxyVtbl.data() && object->pc_obj) {
-        return reinterpret_cast<ID3D12RootSignature*>(object->pc_obj);
+        // i311: the runtime-coverage twin is what every state under this
+        // signature is built and validated against, so it is what the library
+        // loads and the derived-state rebuilds name too.
+        return reinterpret_cast<ID3D12RootSignature*>(object->pc_obj_extended != nullptr
+                                                          ? object->pc_obj_extended
+                                                          : object->pc_obj);
     }
     return guest;
 }
@@ -6912,6 +7070,16 @@ struct XboxD3D12GraphicsCommandListProxy {
     uint64_t bindless_graphics_rs = 0;
     uint64_t bindless_compute_device = 0;
     uint64_t bindless_compute_rs = 0;
+    // i311: the runtime-coverage table of the signature the guest last bound,
+    // as the parameter index it sits at (a slot the guest's own binds never
+    // name, because the table is appended past the guest's parameters), and the
+    // GPU start of the first shader-visible heap the guest set, which is where
+    // the table is pointed at draw time. A signature without a twin, or a list
+    // with no heap set, leaves the table unbound.
+    UINT coverage_graphics_slot = UINT32_MAX;
+    UINT coverage_compute_slot = UINT32_MAX;
+    D3D12_GPU_DESCRIPTOR_HANDLE coverage_heap_start{};
+    bool has_coverage_heap = false;
     // F8: the sample mask the guest set with OMSetSampleMaskX, and whether one
     // is pending. The host keeps the mask in the pipeline state, so it is bound
     // with a masked variant of the state the title selects.
@@ -6953,6 +7121,22 @@ static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, b
 #endif
 
 #if defined(_WIN32)
+// i311: binds the console runtime's own coverage table when the signature the
+// guest last bound carries one and the guest has a shader-visible heap to
+// resolve it against. The table's ranges name their own registers, so a handle
+// the appended table resolves lands on the same slot of the heap as the
+// register names - the console's bindless model in the host's table form.
+static void BindRuntimeCoverageTable(XboxD3D12GraphicsCommandListProxy* obj, bool compute) {
+    if (obj->pc_list == nullptr) return;
+    const UINT slot = compute ? obj->coverage_compute_slot : obj->coverage_graphics_slot;
+    if (slot == UINT32_MAX || !obj->has_coverage_heap) return;
+    if (compute) {
+        obj->pc_list->SetComputeRootDescriptorTable(slot, obj->coverage_heap_start);
+    } else {
+        obj->pc_list->SetGraphicsRootDescriptorTable(slot, obj->coverage_heap_start);
+    }
+}
+
 static void RecordPendingRootTable(XboxD3D12GraphicsCommandListProxy* obj,
                                    UINT slot,
                                    D3D12_GPU_DESCRIPTOR_HANDLE handle,
@@ -7241,6 +7425,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetDescriptorHeaps(void* self, uintptr_t 
     }
     if (!pc_heaps.empty()) {
         obj->pc_list->SetDescriptorHeaps(static_cast<UINT>(pc_heaps.size()), pc_heaps.data());
+        // i311: the console runtime's own coverage table resolves out of the
+        // first shader-visible heap the guest set, so its start is what the
+        // table is pointed at draw time.
+        obj->coverage_heap_start = pc_heaps[0]->GetGPUDescriptorHandleForHeapStart();
+        obj->has_coverage_heap = true;
+    } else {
+        obj->has_coverage_heap = false;
     }
 #endif
     return 0;
@@ -7567,6 +7758,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
     // reads what the title recorded.
     if (gpu_clamped) RestoreComputeRootState(obj);
     ApplyGuestRootBindings(obj, sig->has_indirect && sig->indirect_kind == 1u);
+    BindRuntimeCoverageTable(obj, sig->has_indirect && sig->indirect_kind == 1u);
     FlushPendingRootTables(obj);
     obj->pc_list->ExecuteIndirect(
         pc_sig, static_cast<UINT>(maxCount), indirect_args, indirect_arg_offset, indirect_counts,
@@ -7938,6 +8130,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
     if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/false);
+        BindRuntimeCoverageTable(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
         SpeculativelyPrepareGpuVaPages(obj, /*compute=*/false);
         // F8: a rectangle or quad list is issued as the host topology that
@@ -8009,6 +8202,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
     }
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/false);
+        BindRuntimeCoverageTable(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
         SpeculativelyPrepareGpuVaPages(obj, /*compute=*/false);
         // F8: an indexed rectangle list names four indices per rectangle, which
@@ -8052,6 +8246,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
     if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->pc_list) {
         ApplyGuestRootBindings(obj, /*compute=*/true);
+        BindRuntimeCoverageTable(obj, /*compute=*/true);
         FlushPendingRootTables(obj);
         SpeculativelyPrepareGpuVaPages(obj, /*compute=*/true);
         obj->pc_list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
@@ -8236,10 +8431,16 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintp
         ID3D12RootSignature* pc_rs = nullptr;
         if (pRs) {
             auto* rs = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pRs);
-            pc_rs = reinterpret_cast<ID3D12RootSignature*>(rs->pc_obj);
+            // i311: the compute side binds the twin for the same reason the
+            // graphics side does.
+            pc_rs = reinterpret_cast<ID3D12RootSignature*>(
+                rs->pc_obj_extended != nullptr ? rs->pc_obj_extended : rs->pc_obj);
+            obj->coverage_compute_slot =
+                rs->pc_obj_extended != nullptr ? rs->extended_table_slot : UINT32_MAX;
             obj->bindless_compute_device = rs->bindless_device_handle;
             obj->bindless_compute_rs = rs->bindless_root_sig_handle;
         } else {
+            obj->coverage_compute_slot = UINT32_MAX;
             obj->bindless_compute_device = 0;
             obj->bindless_compute_rs = 0;
         }
@@ -8269,10 +8470,17 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uint
         ID3D12RootSignature* pc_rs = nullptr;
         if (pRs) {
             auto* rs = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pRs);
-            pc_rs = reinterpret_cast<ID3D12RootSignature*>(rs->pc_obj);
+            // i311: the list binds the runtime-coverage twin when the signature
+            // has one, so what is bound matches what every state under this
+            // signature was built with.
+            pc_rs = reinterpret_cast<ID3D12RootSignature*>(
+                rs->pc_obj_extended != nullptr ? rs->pc_obj_extended : rs->pc_obj);
+            obj->coverage_graphics_slot =
+                rs->pc_obj_extended != nullptr ? rs->extended_table_slot : UINT32_MAX;
             obj->bindless_graphics_device = rs->bindless_device_handle;
             obj->bindless_graphics_rs = rs->bindless_root_sig_handle;
         } else {
+            obj->coverage_graphics_slot = UINT32_MAX;
             obj->bindless_graphics_device = 0;
             obj->bindless_graphics_rs = 0;
         }
@@ -13285,9 +13493,26 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
             : 0;
+    XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
-        desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(
-            reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)->pc_obj);
+        auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
+        // i311: the state is first built under the guest's own signature. If the
+        // host refuses it - which is what a console pairing whose modules declare
+        // more than the signature binds gets - the runtime-coverage twin is built
+        // once and the state is retried under it. The lift contract above stays
+        // the guest blob's digest either way. The proxy is kept for that retry:
+        // the description from here on carries the host signature behind it.
+        state_rs_proxy = rs_proxy->lpVtbl == kXboxSimpleObjProxyVtbl.data() ? rs_proxy : nullptr;
+        if (state_rs_proxy == nullptr || state_rs_proxy->pc_obj == nullptr) state_rs_proxy = nullptr;
+        // A twin an earlier refusal built is what every later state under this
+        // signature uses from the start, so only the first creation pays for
+        // the refused plain attempt.
+        desc.pRootSignature = state_rs_proxy
+                                  ? reinterpret_cast<ID3D12RootSignature*>(
+                                        state_rs_proxy->pc_obj_extended != nullptr
+                                            ? state_rs_proxy->pc_obj_extended
+                                            : state_rs_proxy->pc_obj)
+                                  : desc.pRootSignature;
     }
     // F22: every stage the description names is translated before the host is
     // asked to build the state, and the description is pointed at the modules the
@@ -13446,7 +13671,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     }
     persist_blob();
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateGraphicsPipelineState("
+        std::cerr << "[Blackwall][d3d12_xs] " << DiagTag()
+                  << " XboxID3D12Device::CreateGraphicsPipelineState("
                   << "vs=" << desc.VS.BytecodeLength << ", ps=" << desc.PS.BytecodeLength
                   << ", rtvs=" << desc.NumRenderTargets << ", rtv0=" << desc.RTVFormats[0]
                   << ", dsv=" << desc.DSVFormat << ", depth=" << desc.DepthStencilState.DepthEnable
@@ -13455,6 +13681,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
                   << ", blend0=" << desc.BlendState.RenderTarget[0].BlendEnable
                   << ") -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+    }
+    // i311: the host refusing the guest's own signature with E_INVALIDARG is
+    // the console pairing's under-bind, so the state is retried once under the
+    // runtime-coverage twin. The cached blob, built under the plain signature,
+    // does not apply to the twin's.
+    if (hr == E_INVALIDARG && pc_pso == nullptr && state_rs_proxy != nullptr) {
+        EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
+        if (state_rs_proxy->pc_obj_extended != nullptr) {
+            desc.pRootSignature = state_rs_proxy->pc_obj_extended;
+            desc.CachedPSO.pCachedBlob = nullptr;
+            desc.CachedPSO.CachedBlobSizeInBytes = 0;
+            hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
+        }
     }
     if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
     auto* proxy = new XboxD3D12SimpleObjectProxy();
@@ -13751,9 +13990,23 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
             : 0;
+    XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
-        desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(
-            reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)->pc_obj);
+        auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
+        // i311: the compute state is first built under the guest's own signature
+        // and retried under the runtime-coverage twin on refusal, exactly like
+        // the graphics one. The proxy is kept for that retry.
+        state_rs_proxy = rs_proxy->lpVtbl == kXboxSimpleObjProxyVtbl.data() ? rs_proxy : nullptr;
+        if (state_rs_proxy == nullptr || state_rs_proxy->pc_obj == nullptr) state_rs_proxy = nullptr;
+        // A twin an earlier refusal built is what every later state under this
+        // signature uses from the start, so only the first creation pays for
+        // the refused plain attempt.
+        desc.pRootSignature = state_rs_proxy
+                                  ? reinterpret_cast<ID3D12RootSignature*>(
+                                        state_rs_proxy->pc_obj_extended != nullptr
+                                            ? state_rs_proxy->pc_obj_extended
+                                            : state_rs_proxy->pc_obj)
+                                  : desc.pRootSignature;
     }
     // F22: the console's compute program is translated for the host - lifted out
     // of its XDAT table when the container carries one - before the state is
@@ -13804,7 +14057,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
         desc.CachedPSO.pCachedBlob = cached_blob.data();
         desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
     }
-    const HRESULT hr =
+    HRESULT hr =
         pc_pso != nullptr
             ? S_OK
             : GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest, cs_tr.translated_hash);
@@ -13823,6 +14076,18 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+    }
+    // i311: the same retry-under-the-twin the graphics state gets, for the
+    // compute pairing the console refuses the same way.
+    if (hr == E_INVALIDARG && pc_pso == nullptr && state_rs_proxy != nullptr) {
+        EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
+        if (state_rs_proxy->pc_obj_extended != nullptr) {
+            desc.pRootSignature = state_rs_proxy->pc_obj_extended;
+            desc.CachedPSO.pCachedBlob = nullptr;
+            desc.CachedPSO.CachedBlobSizeInBytes = 0;
+            hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                              cs_tr.translated_hash);
+        }
     }
     if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
     auto* proxy = new XboxD3D12SimpleObjectProxy();
@@ -13894,6 +14159,411 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandList(
 #endif
 }
 
+#if defined(_WIN32)
+// ---------------------------------------------------------------------------
+// i311: the console runtime's own root coverage, appended to the guest's
+// signature
+// ---------------------------------------------------------------------------
+//
+// The console's shader compiler declares in every module it ships every
+// resource the program's HLSL named, whether or not the root signature the
+// program runs under binds it: the console runtime binds its own reserved
+// descriptor tables for the rest, and the console's retail creation path never
+// walks a module's declared ranges against the signature. The host does, at
+// CreateGraphicsPipelineState, so a state built from a console module and the
+// console signature the title paired it with is refused with E_INVALIDARG
+// before the driver compiles anything - the descriptor's root-signature field
+// is what the host rejects, and it rejects every such state the title asks
+// for.
+//
+// What bridges the two models is the coverage the console pairing implies. The
+// signature a state is built under on this host carries the guest's own
+// parameters unchanged, then one appended table whose ranges are the gap
+// complement of the guest's own: every (class, space) register the console
+// model can name that the guest's signature leaves free, out to the bound
+// below. Each gap range's offset in the table is its own base register, so a
+// handle the appended table resolves lands on the same slot of the guest's
+// bound descriptor heap as the register names, which is the console's own
+// bindless model in the host's table form. The guest's parameter slots do not
+// move, so every root argument the title records keeps its meaning.
+constexpr uint32_t kConsoleRuntimeRegisterCoverage = 4096u;
+
+// The gap complement of the (class, space) spans `covered` already binds,
+// appended to `out` as ranges whose offset in the table is their own base
+// register. The table the ranges land in is bound at a heap's start at draw
+// time, so the offset is what makes register N resolve to heap slot N.
+void AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t space,
+                                 const std::vector<D3D12_DESCRIPTOR_RANGE1>& covered,
+                                 std::vector<D3D12_DESCRIPTOR_RANGE1>& out) {
+    std::vector<std::pair<uint32_t, uint32_t>> spans;
+    for (const D3D12_DESCRIPTOR_RANGE1& range : covered) {
+        if (range.RangeType != type || range.RegisterSpace != space) continue;
+        if (range.BaseShaderRegister >= kConsoleRuntimeRegisterCoverage) continue;
+        const uint64_t end64 =
+            range.NumDescriptors == 0xFFFFFFFFu
+                ? 0xFFFFFFFFull
+                : static_cast<uint64_t>(range.BaseShaderRegister) + range.NumDescriptors;
+        const uint32_t end = end64 > kConsoleRuntimeRegisterCoverage
+                                 ? kConsoleRuntimeRegisterCoverage
+                                 : static_cast<uint32_t>(end64);
+        spans.emplace_back(range.BaseShaderRegister, end);
+    }
+    std::sort(spans.begin(), spans.end());
+    std::vector<std::pair<uint32_t, uint32_t>> merged;
+    for (const auto& span : spans) {
+        if (!merged.empty() && span.first <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, span.second);
+        } else {
+            merged.push_back(span);
+        }
+    }
+    uint32_t at = 0;
+    for (const auto& span : merged) {
+        if (span.first > at) {
+            D3D12_DESCRIPTOR_RANGE1 gap{};
+            gap.RangeType = type;
+            gap.BaseShaderRegister = at;
+            gap.NumDescriptors = span.first - at;
+            gap.RegisterSpace = space;
+            gap.OffsetInDescriptorsFromTableStart = at;
+            gap.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+            out.push_back(gap);
+        }
+        at = std::max(at, span.second);
+    }
+    if (at < kConsoleRuntimeRegisterCoverage) {
+        D3D12_DESCRIPTOR_RANGE1 gap{};
+        gap.RangeType = type;
+        gap.BaseShaderRegister = at;
+        gap.NumDescriptors = kConsoleRuntimeRegisterCoverage - at;
+        gap.RegisterSpace = space;
+        gap.OffsetInDescriptorsFromTableStart = at;
+        gap.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+        out.push_back(gap);
+    }
+}
+
+// The host signature the console pairing needs: `blob`'s own parameters and
+// static samplers, then one appended table carrying the runtime coverage the
+// console implies. The twin's appended table sits at the guest's own parameter
+// count, which is what `out_table_slot` answers. A blob the host cannot read,
+// a signature with no DWORD budget left for one more table, or a serialize the
+// host refuses, leaves `*out_rs` null: the caller keeps the guest's own
+// signature and the state is built under it exactly as before.
+HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_t bytes,
+                                   ID3D12RootSignature** out_rs, UINT* out_table_slot) {
+    *out_rs = nullptr;
+    *out_table_slot = 0;
+    if (device == nullptr || blob == nullptr || bytes == 0) return E_INVALIDARG;
+    ID3D12VersionedRootSignatureDeserializer* deserializer = nullptr;
+    const HRESULT des_hr = D3D12CreateVersionedRootSignatureDeserializer(
+        blob, bytes, __uuidof(ID3D12VersionedRootSignatureDeserializer),
+        reinterpret_cast<void**>(&deserializer));
+    if (FAILED(des_hr) || deserializer == nullptr) return E_FAIL;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* src =
+        deserializer->GetUnconvertedRootSignatureDesc();
+    if (src == nullptr || (src->Version != D3D_ROOT_SIGNATURE_VERSION_1_0 &&
+                           src->Version != D3D_ROOT_SIGNATURE_VERSION_1_1)) {
+        deserializer->Release();
+        return E_FAIL;
+    }
+    const D3D12_ROOT_PARAMETER1* params1 =
+        src->Version == D3D_ROOT_SIGNATURE_VERSION_1_1 ? src->Desc_1_1.pParameters : nullptr;
+    const D3D12_ROOT_PARAMETER* params0 =
+        src->Version == D3D_ROOT_SIGNATURE_VERSION_1_0 ? src->Desc_1_0.pParameters : nullptr;
+    const UINT src_params = src->Version == D3D_ROOT_SIGNATURE_VERSION_1_1
+                                ? src->Desc_1_1.NumParameters
+                                : src->Desc_1_0.NumParameters;
+    const D3D12_STATIC_SAMPLER_DESC* src_samplers =
+        src->Version == D3D_ROOT_SIGNATURE_VERSION_1_1 ? src->Desc_1_1.pStaticSamplers
+                                                       : src->Desc_1_0.pStaticSamplers;
+    const UINT src_sampler_count = src->Version == D3D_ROOT_SIGNATURE_VERSION_1_1
+                                       ? src->Desc_1_1.NumStaticSamplers
+                                       : src->Desc_1_0.NumStaticSamplers;
+    const UINT src_flags = src->Version == D3D_ROOT_SIGNATURE_VERSION_1_1
+                               ? src->Desc_1_1.Flags
+                               : src->Desc_1_0.Flags;
+    // One appended table costs one DWORD of the host's 64-DWORD budget, so a
+    // signature that already spends all of it has no room for the twin.
+    if (src_params >= D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) {
+        deserializer->Release();
+        return E_NOTIMPL;
+    }
+
+    // The guest's parameters, normalized to the 1.1 form with the table ranges
+    // owned by this build, and every register space the guest's own ranges
+    // name. The coverage is appended per class per space after them, so the
+    // twin binds what the guest binds and everything of those classes the
+    // console model can name besides. The spans the complement stays clear of
+    // are the guest's own binds in every form they take: table ranges, root
+    // descriptors and root constants, which the host reads as binds of the
+    // (class, space) register they name.
+    std::vector<D3D12_ROOT_PARAMETER1> params(static_cast<size_t>(src_params));
+    std::vector<D3D12_DESCRIPTOR_RANGE1> ranges;
+    // Every (class, space, register) span the guest's own parameters bind, in
+    // every form they take - table ranges, root descriptors and root
+    // constants. The complement below stays clear of all of them. This is
+    // separate from `ranges`, which holds only the table ranges the built
+    // signature's parameters point into.
+    std::vector<D3D12_DESCRIPTOR_RANGE1> bound_spans;
+    std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+    samplers.reserve(static_cast<size_t>(src_sampler_count) + 16u);
+    for (UINT s = 0; s < src_sampler_count; ++s) {
+        samplers.push_back(src_samplers[s]);
+    }
+    std::vector<uint32_t> spaces;
+    spaces.push_back(0u);
+    for (UINT p = 0; p < src_params; ++p) {
+        D3D12_ROOT_PARAMETER1& dst = params[p];
+        if (params1 != nullptr) {
+            dst = params1[p];
+        } else {
+            dst.ParameterType = params0[p].ParameterType;
+            dst.ShaderVisibility = params0[p].ShaderVisibility;
+            if (dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+                dst.Constants.ShaderRegister = params0[p].Constants.ShaderRegister;
+                dst.Constants.RegisterSpace = params0[p].Constants.RegisterSpace;
+                dst.Constants.Num32BitValues = params0[p].Constants.Num32BitValues;
+            } else {
+                dst.Descriptor.ShaderRegister = params0[p].Descriptor.ShaderRegister;
+                dst.Descriptor.RegisterSpace = params0[p].Descriptor.RegisterSpace;
+            }
+        }
+        if (dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+            const UINT n = dst.DescriptorTable.NumDescriptorRanges;
+            for (UINT r = 0; r < n; ++r) {
+                D3D12_DESCRIPTOR_RANGE1 out{};
+                if (params1 != nullptr) {
+                    out = params1[p].DescriptorTable.pDescriptorRanges[r];
+                } else {
+                    const D3D12_DESCRIPTOR_RANGE& legacy =
+                        params0[p].DescriptorTable.pDescriptorRanges[r];
+                    out.RangeType = legacy.RangeType;
+                    out.NumDescriptors = legacy.NumDescriptors;
+                    out.BaseShaderRegister = legacy.BaseShaderRegister;
+                    out.RegisterSpace = legacy.RegisterSpace;
+                    out.OffsetInDescriptorsFromTableStart =
+                        legacy.OffsetInDescriptorsFromTableStart;
+                    // A 1.0 unbounded range is volatile in the 1.1 form's own
+                    // reading of it, so the conversion states that.
+                    out.Flags = legacy.NumDescriptors == 0xFFFFFFFFu
+                                    ? D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                    : D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+                }
+                ranges.push_back(out);
+                bound_spans.push_back(out);
+                const uint32_t space = out.RegisterSpace;
+                if (std::find(spaces.begin(), spaces.end(), space) == spaces.end()) {
+                    spaces.push_back(space);
+                }
+            }
+        } else if (dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
+                   dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+                   dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+            // A root descriptor binds the one register of its class and space
+            // it names, so the complement must keep clear of it too.
+            D3D12_DESCRIPTOR_RANGE1 bound{};
+            bound.RangeType =
+                dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV
+                    ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV
+                    : dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV
+                          ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                          : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            bound.BaseShaderRegister = dst.Descriptor.ShaderRegister;
+            bound.NumDescriptors = 1u;
+            bound.RegisterSpace = dst.Descriptor.RegisterSpace;
+            bound.OffsetInDescriptorsFromTableStart = 0u;
+            bound.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+            bound_spans.push_back(bound);
+            const uint32_t space = bound.RegisterSpace;
+            if (std::find(spaces.begin(), spaces.end(), space) == spaces.end()) {
+                spaces.push_back(space);
+            }
+        } else if (dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+            // Root constants sit in the constant-buffer register space at the
+            // register they name, so the complement keeps clear of that too.
+            D3D12_DESCRIPTOR_RANGE1 bound{};
+            bound.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+            bound.BaseShaderRegister = dst.Constants.ShaderRegister;
+            bound.NumDescriptors = 1u;
+            bound.RegisterSpace = dst.Constants.RegisterSpace;
+            bound.OffsetInDescriptorsFromTableStart = 0u;
+            bound.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+            bound_spans.push_back(bound);
+            const uint32_t space = bound.RegisterSpace;
+            if (std::find(spaces.begin(), spaces.end(), space) == spaces.end()) {
+                spaces.push_back(space);
+            }
+        }
+    }
+    const UINT guest_range_count = static_cast<UINT>(ranges.size());
+    // The coverage reads the guest's own spans and grows `ranges`, which the
+    // parameters above already point into, so it is computed against the
+    // separate span list and the pointers are fixed once the vector is final.
+    for (const uint32_t space : spaces) {
+        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, space, bound_spans, ranges);
+        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, space, bound_spans, ranges);
+        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, space, bound_spans, ranges);
+    }
+    // Sampler coverage takes the static-sampler form, because a sampler range
+    // cannot share a descriptor table with the register classes above and the
+    // console model has no sampler heap of its own to bind one from. The
+    // guest's own static samplers are binds too, so the complement stays clear
+    // of them. The settings are the stand-in the console sampler path itself
+    // stages - linear wrap - since the sampler block the console runtime
+    // configures is not carried in the blob the title serialized. The host
+    // caps how many a signature may carry, so the coverage stops at that cap,
+    // low registers first.
+    for (const D3D12_STATIC_SAMPLER_DESC& sampler : samplers) {
+        D3D12_DESCRIPTOR_RANGE1 bound{};
+        bound.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        bound.BaseShaderRegister = sampler.ShaderRegister;
+        bound.NumDescriptors = 1u;
+        bound.RegisterSpace = sampler.RegisterSpace;
+        bound.OffsetInDescriptorsFromTableStart = 0u;
+        bound.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+        bound_spans.push_back(bound);
+        const uint32_t space = bound.RegisterSpace;
+        if (std::find(spaces.begin(), spaces.end(), space) == spaces.end()) {
+            spaces.push_back(space);
+        }
+    }
+    uint32_t sampler_budget = 2032u;
+    for (const uint32_t space : spaces) {
+        if (sampler_budget == 0u) break;
+        std::vector<D3D12_DESCRIPTOR_RANGE1> sampler_gaps;
+        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, space, bound_spans,
+                                    sampler_gaps);
+        for (const D3D12_DESCRIPTOR_RANGE1& gap : sampler_gaps) {
+            for (uint32_t reg = gap.BaseShaderRegister;
+                 reg < gap.BaseShaderRegister + gap.NumDescriptors && sampler_budget != 0u;
+                 ++reg) {
+                D3D12_STATIC_SAMPLER_DESC stand_in{};
+                stand_in.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                stand_in.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+                stand_in.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+                stand_in.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+                stand_in.MipLODBias = 0.0f;
+                stand_in.MaxAnisotropy = 1;
+                stand_in.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+                stand_in.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+                stand_in.MinLOD = 0.0f;
+                stand_in.MaxLOD = D3D12_FLOAT32_MAX;
+                stand_in.ShaderRegister = reg;
+                stand_in.RegisterSpace = space;
+                stand_in.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                samplers.push_back(stand_in);
+                --sampler_budget;
+            }
+        }
+    }
+    // The appended table is one parameter: the ranges of the three classes and
+    // the spaces it covers, each range's offset naming its own register. A
+    // signature whose own binds already cover everything leaves no gap to
+    // append, and the twin would be the guest's own signature - there is no
+    // twin, then, and the caller keeps the guest's own.
+    if (ranges.size() == static_cast<size_t>(guest_range_count)) {
+        deserializer->Release();
+        return E_NOTIMPL;
+    }
+    D3D12_ROOT_PARAMETER1 coverage_param{};
+    coverage_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    coverage_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    coverage_param.DescriptorTable.NumDescriptorRanges =
+        static_cast<UINT>(ranges.size()) - guest_range_count;
+    coverage_param.DescriptorTable.pDescriptorRanges =
+        ranges.data() + guest_range_count;
+    params.push_back(coverage_param);
+    // The table ranges moved when the vector grew, so the parameters' pointers
+    // are fixed once the vector is final.
+    UINT at = 0;
+    for (D3D12_ROOT_PARAMETER1& param : params) {
+        if (param.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+        param.DescriptorTable.pDescriptorRanges = ranges.data() + at;
+        at += param.DescriptorTable.NumDescriptorRanges;
+    }
+
+    D3D12_ROOT_SIGNATURE_DESC1 extended{};
+    extended.NumParameters = static_cast<UINT>(params.size());
+    extended.pParameters = params.data();
+    extended.NumStaticSamplers = static_cast<UINT>(samplers.size());
+    extended.pStaticSamplers = samplers.empty() ? nullptr : samplers.data();
+    extended.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(src_flags);
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned{};
+    versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    versioned.Desc_1_1 = extended;
+    ID3DBlob* serialized = nullptr;
+    ID3DBlob* errors = nullptr;
+    const HRESULT ser_hr = CallSystemD3D12SerializeVersionedRootSignature(
+        &versioned, &serialized, &errors);
+    if (errors) errors->Release();
+    deserializer->Release();
+    if (FAILED(ser_hr) || serialized == nullptr) {
+        return FAILED(ser_hr) ? ser_hr : E_FAIL;
+    }
+    ID3D12RootSignature* twin = nullptr;
+    const HRESULT hr = device->CreateRootSignature(
+        0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        IID_PPV_ARGS(&twin));
+    serialized->Release();
+    if (SUCCEEDED(hr) && twin != nullptr) {
+        *out_rs = twin;
+        *out_table_slot = src_params;
+    }
+    return hr;
+}
+
+// Builds and attaches the runtime-coverage twin to a root-signature proxy the
+// COM path hands out. One build per proxy, done before the proxy is published,
+// so the creation paths and the lists only ever read it.
+void AttachRuntimeCoverageTwin(XboxD3D12SimpleObjectProxy* proxy, ID3D12Device* device,
+                               const void* blob, size_t bytes) {
+    if (proxy == nullptr || device == nullptr || blob == nullptr || bytes == 0) return;
+    if (proxy->pc_obj_extended != nullptr) return;
+    ID3D12RootSignature* twin = nullptr;
+    UINT slot = 0;
+    const HRESULT twin_hr = BuildExtendedRootSignature(device, blob, bytes, &twin, &slot);
+    if (FAILED(twin_hr) || twin == nullptr) {
+        static std::atomic<uint32_t> s_twin_logged{0};
+        if (TraceEnabled() && s_twin_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            std::cerr << "[Blackwall][d3d12_xs] runtime-coverage twin refused: hr=0x" << std::hex
+                      << static_cast<uint32_t>(twin_hr) << std::dec << " len=" << bytes << "\n";
+        }
+        return;
+    }
+    proxy->root_sig_blob.assign(static_cast<const uint8_t*>(blob),
+                                static_cast<const uint8_t*>(blob) + bytes);
+    proxy->pc_obj_extended = twin;
+    proxy->extended_table_slot = slot;
+}
+
+// The twin built the first time a state under the plain signature is refused,
+// from the bytes the proxy already carries. A signature every state under it
+// binds whole never reaches here, so it keeps the plain one everywhere.
+void EnsureRuntimeCoverageTwin(XboxD3D12SimpleObjectProxy* proxy, ID3D12Device* device) {
+    if (proxy == nullptr || device == nullptr) return;
+    if (proxy->pc_obj_extended != nullptr || proxy->root_sig_blob.empty()) return;
+    AttachRuntimeCoverageTwin(proxy, device, proxy->root_sig_blob.data(),
+                              proxy->root_sig_blob.size());
+}
+
+// The same laziness for a handle-path signature entry: the twin is built from
+// the serialized bytes the entry kept, once, on the first refusal.
+HRESULT EnsureEntryRuntimeCoverageTwin(RootSignatureEntry* entry, ID3D12Device* device) {
+    if (entry == nullptr || device == nullptr) return E_INVALIDARG;
+    if (entry->native_extended != nullptr) return S_OK;
+    if (entry->serialized.empty()) return E_NOTIMPL;
+    ID3D12RootSignature* twin = nullptr;
+    UINT slot = 0;
+    const HRESULT hr = BuildExtendedRootSignature(device, entry->serialized.data(),
+                                                  entry->serialized.size(), &twin, &slot);
+    if (FAILED(hr) || twin == nullptr) return FAILED(hr) ? hr : E_FAIL;
+    entry->native_extended = twin;
+    entry->extended_table_slot = slot;
+    return S_OK;
+}
+#endif  // defined(_WIN32)
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
     void* self, uintptr_t nodeMask, uintptr_t pBlob, uintptr_t blobLen,
     uintptr_t /*riid*/, uintptr_t ppRootSig) {
@@ -13911,6 +14581,34 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
                   << blobLen << ") -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_rs) return static_cast<intptr_t>(hr);
+    // What the host's own deserializer reads out of the blob the console handed
+    // over, as a summary: the shape a lift's declared ranges have to fit into,
+    // so a state the host still refuses can be told apart by what the
+    // signature covers.
+    if (TraceEnabled()) {
+        ID3D12RootSignatureDeserializer* des = nullptr;
+        if (SUCCEEDED(CallSystemD3D12CreateRootSignatureDeserializer(
+                reinterpret_cast<const void*>(pBlob), static_cast<SIZE_T>(blobLen),
+                __uuidof(ID3D12RootSignatureDeserializer), reinterpret_cast<void**>(&des))) &&
+            des != nullptr) {
+            const D3D12_ROOT_SIGNATURE_DESC* rsd = des->GetRootSignatureDesc();
+            UINT range_count = 0;
+            for (UINT pi = 0; pi < rsd->NumParameters; ++pi) {
+                if (rsd->pParameters[pi].ParameterType ==
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                    range_count += rsd->pParameters[pi].DescriptorTable.NumDescriptorRanges;
+                }
+            }
+            std::cerr << "[Blackwall][d3d12_xs] CreateRootSignature blob: len=" << blobLen
+                      << " digest=0x" << std::hex
+                      << blackwall::HashShaderBytes(reinterpret_cast<const uint8_t*>(pBlob),
+                                                    static_cast<size_t>(blobLen))
+                      << std::dec << " params=" << rsd->NumParameters
+                      << " ranges=" << range_count
+                      << " samps=" << rsd->NumStaticSamplers << "\n";
+            des->Release();
+        }
+    }
     auto* proxy = new XboxD3D12SimpleObjectProxy();
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_rs;
@@ -13919,6 +14617,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
     // is the contract digest a lift under this signature is keyed by.
     proxy->root_sig_blob_digest = blackwall::HashShaderBytes(
         reinterpret_cast<const uint8_t*>(pBlob), static_cast<size_t>(blobLen));
+    // i311: the serialized bytes are kept so the runtime-coverage twin can be
+    // built the first time a state under this signature is refused. A signature
+    // every state under it binds whole keeps the plain one everywhere.
+    proxy->root_sig_blob.assign(reinterpret_cast<const uint8_t*>(pBlob),
+                                reinterpret_cast<const uint8_t*>(pBlob) + blobLen);
     *out = proxy;
     return 0;
 #else
@@ -15237,9 +15940,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
     auto** out = reinterpret_cast<void**>(ppvSig);
     if (!obj || !obj->pc_device || !pDesc || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
-    ID3D12RootSignature* pc_rs = pRootSig
-        ? reinterpret_cast<ID3D12RootSignature*>(reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pRootSig)->pc_obj)
-        : nullptr;
+    // i311: the command signature is built against the runtime-coverage twin
+    // when the signature has one, because ExecuteIndirect runs its records
+    // under the signature the list has bound, which is the twin.
+    ID3D12RootSignature* pc_rs = nullptr;
+    if (pRootSig) {
+        auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pRootSig);
+        pc_rs = reinterpret_cast<ID3D12RootSignature*>(rs_proxy->pc_obj_extended != nullptr
+                                                           ? rs_proxy->pc_obj_extended
+                                                           : rs_proxy->pc_obj);
+    }
     // The console's indirect-argument type list has entries past the desktop
     // enum (the console defines an indirect-argument type 105 with a 12-byte
     // record), and the desktop creation refuses those. A console-only type is
@@ -16279,6 +16989,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                     proxy->pc_obj = merged_rs;
                     proxy->kind = stage_signature_names[0];
                     proxy->root_sig_blob_digest = merged_digest;
+                    // i311: the union carries the stages' own signatures, so it
+                    // can still leave a console module's declared ranges out. The
+                    // bytes are kept so the runtime-coverage twin is built the
+                    // first time a state under the union is refused, the same
+                    // laziness the guest's own signature gets.
+                    proxy->root_sig_blob.assign(merged_blob.begin(), merged_blob.end());
                     merged_sig_cache.emplace(merged_digest, proxy);
                 }
             }
@@ -19501,6 +20217,14 @@ int32_t D3D12XboxCreateRootSignature(
     // bytes, so it is the same in every run that builds the same signature and
     // says nothing about the handle this session knows the signature by.
     entry->blob_digest = CacheDigest(sig_blob->GetBufferPointer(), sig_blob->GetBufferSize());
+    // i311: the twin itself is not built here. A signature the console pairs
+    // with modules that bind whole is refused nowhere, and a twin under it would
+    // only widen what the debug layer watches. The bytes are kept, and the twin
+    // is built the first time a state under the plain signature is refused
+    // (EnsureEntryRuntimeCoverageTwin below).
+    entry->serialized.assign(static_cast<const uint8_t*>(sig_blob->GetBufferPointer()),
+                             static_cast<const uint8_t*>(sig_blob->GetBufferPointer()) +
+                                 sig_blob->GetBufferSize());
     sig_blob->Release();
     if (FAILED(hr) || !entry->native) {
         return static_cast<int32_t>(hr);
@@ -21318,7 +22042,13 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
             return -3;
         }
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{};
-        pso_desc.pRootSignature = rs_it->second->native;
+        // i311: the state is first built under the guest's own signature and
+        // retried under the runtime-coverage twin only when the host refuses the
+        // plain one, so a pairing that binds whole never changes shape. A twin
+        // an earlier refusal built is what every later state uses from the start.
+        pso_desc.pRootSignature = rs_it->second->native_extended
+                                      ? rs_it->second->native_extended
+                                      : rs_it->second->native;
         pso_desc.VS = {vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
         pso_desc.PS = {ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
         pso_desc.BlendState.AlphaToCoverageEnable = FALSE;
@@ -21426,6 +22156,19 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
             if (!built.ok()) {
                 return static_cast<int32_t>(hr);
             }
+        }
+        // i311: a refusal with E_INVALIDARG is the console pairing's under-bind,
+        // so the state is retried once under the runtime-coverage twin. The
+        // cached blob, if one was handed in, was compiled under the plain
+        // signature and does not apply to the twin's.
+        if (hr == E_INVALIDARG && entry->native == nullptr &&
+            SUCCEEDED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) {
+            pso_desc.pRootSignature = rs_it->second->native_extended;
+            pso_desc.CachedPSO.pCachedBlob = nullptr;
+            pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
+            hr = GuardedCreateGraphicsPipeline(native_dev, pso_desc, &entry->native,
+                                               library_digest,
+                                               vs_tr.translated_hash ^ ps_tr.translated_hash);
         }
         // What the library did not hold is stored in it, so the next run finds it.
         // A state the library answered is not stored again: the hit already says it
@@ -21540,7 +22283,13 @@ int32_t D3D12XboxCreateComputePipelineState(
             return -3;
         }
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
-        pso_desc.pRootSignature = rs_it->second->native;
+        // i311: the compute state is first built under the guest's own signature
+        // and retried under the runtime-coverage twin only on a refusal, like the
+        // graphics one. A twin an earlier refusal built is what every later
+        // state uses from the start.
+        pso_desc.pRootSignature = rs_it->second->native_extended
+                                      ? rs_it->second->native_extended
+                                      : rs_it->second->native;
         pso_desc.CS = {cs_tr.pc_bytecode.data(), cs_tr.pc_bytecode.size()};
         // C3: the attached library is asked first, and what it does not hold is
         // compiled and stored. The name follows the translated module and the
@@ -21572,8 +22321,18 @@ int32_t D3D12XboxCreateComputePipelineState(
             pso_desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
         }
         if (!entry->native) {
-            const HRESULT hr = GuardedCreateComputePipeline(
+            HRESULT hr = GuardedCreateComputePipeline(
                 native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash);
+            // i311: the refusal the console pairing's under-bind gets is answered
+            // with one retry under the runtime-coverage twin.
+            if (hr == E_INVALIDARG && entry->native == nullptr &&
+                SUCCEEDED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) {
+                pso_desc.pRootSignature = rs_it->second->native_extended;
+                pso_desc.CachedPSO.pCachedBlob = nullptr;
+                pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
+                hr = GuardedCreateComputePipeline(
+                    native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash);
+            }
             if (FAILED(hr) || !entry->native) {
                 return static_cast<int32_t>(hr);
             }
@@ -21738,7 +22497,11 @@ int32_t D3D12XboxDispatchCompute(
         __uuidof(ID3D12Resource), reinterpret_cast<void**>(&rb_buf));
     if (FAILED(hr)) { cleanup(); return static_cast<int32_t>(hr); }
 
-    cmd->SetComputeRootSignature(rs_it->second->native);
+    // i311: the PSO above was built under the twin when the signature has one,
+    // so the list binds the same signature the state names.
+    cmd->SetComputeRootSignature(rs_it->second->native_extended
+                                     ? rs_it->second->native_extended
+                                     : rs_it->second->native);
     if (rs_it->second->bindless) {
         // The console's own root parameters, bound as the title bound them and
         // published here, immediately before the dispatch: a table whose heap
@@ -21953,7 +22716,10 @@ int32_t D3D12XboxRenderWithPipelineState(
 
     D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
     D3D12_RECT sc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
-    cmd->SetGraphicsRootSignature(rs_it->second->native);
+    // i311: same pairing rule as the compute bind above.
+    cmd->SetGraphicsRootSignature(rs_it->second->native_extended
+                                      ? rs_it->second->native_extended
+                                      : rs_it->second->native);
     // A console root signature is published right before the draw, which is
     // where the console publishes it too.
     ApplyRootBindings(dev, *rs_it->second, cmd, /*compute=*/false);
