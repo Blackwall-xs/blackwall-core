@@ -1239,6 +1239,10 @@ BLACKWALL_XGR_API XGameResult XWinRTGetActivationFactory(
     const void* iid,
     void** outFactory);
 BLACKWALL_XGR_API void UninitializeApiImpl();
+// The export QueryApiImpl is the MASM entry shim (xgr_qapi_entry.asm): the
+// title's start-up reuses rdx/r8 across this call, so the C++ body
+// (QueryApiImplBody, xgameruntime_shim.cpp) sits behind a wrapper that
+// preserves them. Do not move the export onto the C++ body.
 BLACKWALL_XGR_API XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl);
 
 }  // extern "C"

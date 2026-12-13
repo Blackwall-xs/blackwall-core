@@ -815,6 +815,19 @@ extern "C" BOOL WINAPI HleVirtualProtect(LPVOID address, SIZE_T size, DWORD new_
 }
 
 extern "C" BOOL WINAPI HleVirtualFree(LPVOID address, SIZE_T size, DWORD free_type) {
+    // Console sub-range release: the title's memory-layout
+    // stage splits its placeholder reservation with VirtualFree(address, size,
+    // MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER) and a nonzero size, which the host
+    // rejects with ERROR_INVALID_PARAMETER, and init dies on the false answer
+    // with nothing but the bootstrap assert. The routed-import answer already
+    // carries the console shape (GuestVirtualFree); give this one the same
+    // shape so the title's progress cannot depend on which import name it used.
+    if (size != 0 && (free_type & MEM_RELEASE) != 0) {
+        const BOOL shaped = static_cast<BOOL>(
+            blackwall::guest::GuestVirtualFreeShape(address, size, free_type));
+        blackwall::console_insn::InvalidatePermissionCache();
+        return shaped;
+    }
     using VirtualFreeFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
     static VirtualFreeFn fn = Proc<VirtualFreeFn>("kernel32.dll", "VirtualFree");
     const BOOL ok = fn ? fn(address, size, free_type) : FALSE;

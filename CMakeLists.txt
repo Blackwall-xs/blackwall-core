@@ -4,6 +4,14 @@ cmake_minimum_required(VERSION 3.20)
 # prints and what tests/test_version.cpp checks. Bump it in one place only.
 project(Blackwall VERSION 0.1.0 LANGUAGES C CXX)
 
+# MASM (ml64) for the register-faithful QueryApiImpl entry shim: the title's
+# start-up calls QueryApiImpl and then reuses rdx/r8 without reloading them,
+# which no portable C++ implementation can guarantee. Windows only; the Linux
+# CI job configures without it.
+if(WIN32)
+    enable_language(ASM_MASM)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -270,9 +278,17 @@ add_library(xgameruntime SHARED
     src/shims/xgr_api_tables.cpp
     src/shims/xgr_task_queue.cpp
     src/shims/xwinrt_activation.cpp)
+if(WIN32)
+    target_sources(xgameruntime PRIVATE src/shims/xgr_qapi_entry.asm)
+endif()
 set_target_properties(xgameruntime PROPERTIES PREFIX "" OUTPUT_NAME "xgameruntime")
 target_link_libraries(xgameruntime PRIVATE blackwall_core)
 target_compile_definitions(xgameruntime PRIVATE BLACKWALL_BUILDING_XGAMERUNTIME=1)
+# The exported QueryApiImpl is the MASM entry shim; the C++ body is
+# QueryApiImplBody, which no header declares.
+if(WIN32)
+    target_link_options(xgameruntime PRIVATE /EXPORT:QueryApiImpl)
+endif()
 
 add_library(XboxBvhBuilder SHARED src/shims/xbox_bvh_builder_shim.cpp src/shims/xbox_bvh_builder.def)
 set_target_properties(XboxBvhBuilder PROPERTIES PREFIX "" OUTPUT_NAME "XboxBvhBuilder")
@@ -885,6 +901,12 @@ if(NOT WIN32)
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
+# The console reservation shape is Win32 page management; the Linux CI job
+# exercises the mapping engine host build instead.
+if(WIN32)
+    blackwall_add_test(test_xmem_console_reservation tests/test_xmem_console_reservation.cpp)
+    target_link_libraries(test_xmem_console_reservation PRIVATE xgameruntime)
+endif()
 blackwall_add_test(test_xwinrt_activation tests/test_xwinrt_activation.cpp)
 target_link_libraries(test_xwinrt_activation PRIVATE xgameruntime)
 blackwall_add_test(test_xbl_offline tests/test_xbl_offline.cpp)

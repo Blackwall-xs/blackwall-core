@@ -92,6 +92,7 @@ constexpr uint64_t kGDeflate = 1ull << 24;
 constexpr uint64_t kBcPack = 1ull << 25;
 
 constexpr int kCreateQueue = 3, kOpenFile = 4, kCreateStatusArray = 5;
+constexpr int kCreateQueueXbox = 10;
 constexpr int kEnqueueRequest = 3, kEnqueueStatus = 4, kEnqueueSignal = 5, kSubmit = 6;
 constexpr int kCancelRequestsWithTag = 7, kQuery = 9, kRetrieveErrorRecord = 10;
 constexpr int kFileClose = 3, kFileGetHandle = 4;
@@ -447,6 +448,17 @@ int main() {
     bad.capacity = 0x7F;
     void* none = &bad;
     SX_CHECK(VCall<int32_t>(factory, kCreateQueue, &bad, &kAnyIid, &none) < 0 && none == nullptr);
+    // The Xbox factory table answers the same description in its queue slot
+    // after the extra methods, and a queue created there is usable.
+    {
+        void* xbox_queue = nullptr;
+        SX_CHECK(VCall<int32_t>(factory, kCreateQueueXbox, &desc, &kAnyIid, &xbox_queue) == 0 &&
+                 xbox_queue != nullptr);
+        void* xbox_none = &bad;
+        SX_CHECK(VCall<int32_t>(factory, kCreateQueueXbox, &bad, &kAnyIid, &xbox_none) < 0 &&
+                 xbox_none == nullptr);
+        SX_CHECK(VCall<uint32_t>(xbox_queue, kRelease) == 0);
+    }
 
     void* status = nullptr;
     SX_CHECK(VCall<int32_t>(factory, kCreateStatusArray, 4u, "test status", &kAnyIid, &status) == 0 && status != nullptr);
