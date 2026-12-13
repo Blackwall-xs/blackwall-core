@@ -13514,20 +13514,27 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
                 }
             }
         }
-        // A console SRV of no resource reaches the host as a view of a null
-        // resource: the desktop runtime refuses the (null, null) pair outright
-        // and removes the device over it, while a live description over a
-        // null resource is the null view the runtime accepts.
+        // A console SRV of no resource is the D3D12 way to bind a null view.
+        // A live, typed description over a null resource is the null descriptor
+        // the desktop runtime accepts, so it is forwarded with the null
+        // resource as it stands. The stand-in resource is only for the calls
+        // the runtime refuses outright (the (null, null) pair, and a
+        // typeless-named description that cannot stand over a null resource),
+        // and the stand-in's dimension follows the description the caller
+        // named so the view and the resource it views agree.
         if (pc_res == nullptr) {
-            // A view over a null resource is refused on the desktop runtime and
-            // leaves it refusing later creations, so the null view is a view of
-            // the device's one-pixel texture instead.
-            if (ID3D12Resource* null_res = obj->EnsureNullViewResource(
-                    reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(out)->ViewDimension ==
-                            D3D12_SRV_DIMENSION_BUFFER
-                        ? D3D12_RESOURCE_DIMENSION_BUFFER
-                        : D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
-                obj->pc_device->CreateShaderResourceView(null_res, out, h);
+            const bool typed_desc =
+                out != nullptr && out->ViewDimension != D3D12_SRV_DIMENSION_UNKNOWN &&
+                out->Format != DXGI_FORMAT_UNKNOWN &&
+                (static_cast<uint32_t>(out->Format) & 1u) == 0u;
+            if (typed_desc) {
+                obj->pc_device->CreateShaderResourceView(nullptr, out, h);
+            } else if (ID3D12Resource* null_res = obj->EnsureNullViewResource(
+                           out != nullptr &&
+                                   out->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
+                               ? D3D12_RESOURCE_DIMENSION_BUFFER
+                               : D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
+                obj->pc_device->CreateShaderResourceView(null_res, nullptr, h);
             }
         } else {
             obj->pc_device->CreateShaderResourceView(pc_res, out, h);
@@ -13554,15 +13561,22 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
         if (!TranslateMirroredDescriptorHandle(h)) {
             return 0;
         }
-        // The same null-view rule the SRV path runs: a console UAV of no
-        // resource reaches the host as a live description over the device's
-        // one-pixel texture, because the desktop runtime refuses the
-        // (null, null) pair with a device removal.
+        // The same null-view rule the SRV path runs: a live, typed UAV
+        // description over a null resource is the null descriptor the desktop
+        // runtime accepts and is forwarded as it stands; the stand-in buffer
+        // (the one resource created with the unordered-access flag) only
+        // answers the calls the runtime refuses outright.
         if (pc_res == nullptr) {
-            if (ID3D12Resource* null_res = obj->EnsureNullViewResource(D3D12_RESOURCE_DIMENSION_BUFFER)) {
-                obj->pc_device->CreateUnorderedAccessView(
-                    null_res, nullptr,
-                    reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(pDesc), h);
+            const auto* desc = reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(pDesc);
+            const bool typed_desc =
+                desc != nullptr && desc->ViewDimension != D3D12_UAV_DIMENSION_UNKNOWN &&
+                desc->Format != DXGI_FORMAT_UNKNOWN &&
+                (static_cast<uint32_t>(desc->Format) & 1u) == 0u;
+            if (typed_desc) {
+                obj->pc_device->CreateUnorderedAccessView(nullptr, nullptr, desc, h);
+            } else if (ID3D12Resource* null_res =
+                           obj->EnsureNullViewResource(D3D12_RESOURCE_DIMENSION_BUFFER)) {
+                obj->pc_device->CreateUnorderedAccessView(null_res, nullptr, nullptr, h);
             }
         } else {
             obj->pc_device->CreateUnorderedAccessView(
