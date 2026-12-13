@@ -927,6 +927,20 @@ BOOL WINAPI GuestVirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType) 
                          GetProcAddress(xgr, "BlackwallConsoleReservationSplits"))
                    : nullptr;
     }();
+    // Issue #310: a MEM_RELEASE a title asks for directly is the release the
+    // xmem export never sees, so the allocator window the base registered ends
+    // here. Resolved like the splits query above; the hook itself is inert
+    // while no window is live.
+    using WindowReleaseFn = void(WINAPI*)(LPVOID);
+    static const WindowReleaseFn window_release = []() -> WindowReleaseFn {
+        const HMODULE xgr = GetModuleHandleW(L"xgameruntime.dll");
+        return xgr ? reinterpret_cast<WindowReleaseFn>(
+                         GetProcAddress(xgr, "BlackwallAllocatorWindowRelease"))
+                   : nullptr;
+    }();
+    if (window_release && lpAddress && (dwFreeType & MEM_RELEASE) != 0) {
+        window_release(lpAddress);
+    }
     if (release_with_size && (dwFreeType & MEM_PRESERVE_PLACEHOLDER) != 0 && splits &&
         splits(lpAddress, dwSize)) {
         char line[192] = {};

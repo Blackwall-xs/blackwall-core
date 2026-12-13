@@ -306,6 +306,14 @@ XMemFreeFunction* g_mem_free_hook = nullptr;
 // ---------------------------------------------------------------------------
 thread_local bool g_thread_time_sensitive = false;
 
+// Issue #310: how many device resources this thread has seen created through
+// the d3d12_xs shim (committed and placed resources the shim served from PC
+// memory). The allocator-window diagnostic reads it through the window
+// registry below to tell a zero-progress window from a thread that never
+// asked the window's backend for anything. Per-thread state, not a global
+// map, so the counter costs one increment on threads no window watches.
+thread_local uint64_t g_thread_device_resource_creations = 0;
+
 }  // namespace
 
 std::string blackwall::xgr::StoredSaveName(const std::string& name) { return SanitizeSaveName(name); }
@@ -1813,6 +1821,142 @@ bool InConsoleReservation(const void* address, size_t size) {
     return false;
 }
 
+namespace {
+
+// Issue #310: the routing-gap diagnostic. A title registers a per-thread
+// allocator window and expects committed-resource backing to come through it;
+// the d3d12_xs shim answers CreateCommittedResourceX / CreateCommittedResource
+// / CreatePlacedResource from PC memory and returns S_OK, so the window's
+// backend commits nothing and the title traps on its own invariant (the
+// 0x247AF2D int3 class). The full bridge needs a host-to-guest call primitive
+// this runner does not have yet, so this is the diagnostic half: one line per
+// released window that served zero committed bytes while its owning thread
+// created device resources in between.
+struct AllocatorWindow {
+    void* base;                        // reservation base, the descriptor
+    size_t size;                       // reservation bytes
+    unsigned long owner_thread;        // thread that registered the window
+    uint64_t created_at_register;      // owner's device-resource count then
+    uint64_t commits_requested;        // commit requests the window received
+    uint64_t served_bytes;             // committed bytes actually served
+    bool saw_device_resource;          // owner created a resource in between
+};
+
+std::mutex g_allocator_window_mutex;
+std::vector<AllocatorWindow> g_allocator_windows;
+// The count the inert paths read before taking the mutex, so a process that
+// never registers a window pays one relaxed load and nothing else.
+std::atomic<size_t> g_allocator_window_live{0};
+
+void RegisterAllocatorWindow(void* base, size_t size) {
+    std::lock_guard<std::mutex> lock(g_allocator_window_mutex);
+    g_allocator_windows.push_back(AllocatorWindow{
+        base, size, GetCurrentThreadId(), g_thread_device_resource_creations,
+        0, 0, false});
+    g_allocator_window_live.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The caller holds the mutex. The window a commit or a map request lands in
+// owns the whole reservation range the request addresses.
+AllocatorWindow* FindAllocatorWindowLocked(void* address) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(address);
+    for (AllocatorWindow& w : g_allocator_windows) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(w.base);
+        if (addr >= base && addr < base + w.size) {
+            return &w;
+        }
+    }
+    return nullptr;
+}
+
+// One commit request the title made inside an active window, served or not.
+void NoteAllocatorWindowCommitRequest(void* address) {
+    if (g_allocator_window_live.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_allocator_window_mutex);
+    if (AllocatorWindow* w = FindAllocatorWindowLocked(address)) {
+        w->commits_requested += 1;
+    }
+}
+
+// Committed bytes the shim actually served into an active window, through the
+// in-reservation commit path or the placeholder replacement path.
+void NoteAllocatorWindowServed(void* address, size_t bytes) {
+    if (g_allocator_window_live.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_allocator_window_mutex);
+    if (AllocatorWindow* w = FindAllocatorWindowLocked(address)) {
+        w->served_bytes += bytes;
+    }
+}
+
+// A whole-reservation release ends the window. Exactly one diagnostic line,
+// only when the window served zero committed bytes while its owning thread
+// created device resources in between; every other release is silent and
+// erased like any other.
+void ReleaseAllocatorWindow(void* base) {
+    if (base == nullptr ||
+        g_allocator_window_live.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    AllocatorWindow w{};
+    {
+        std::lock_guard<std::mutex> lock(g_allocator_window_mutex);
+        for (size_t i = 0; i < g_allocator_windows.size(); ++i) {
+            if (g_allocator_windows[i].base == base) {
+                w = g_allocator_windows[i];
+                g_allocator_windows.erase(g_allocator_windows.begin() +
+                                          static_cast<std::ptrdiff_t>(i));
+                g_allocator_window_live.fetch_sub(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+    }
+    if (w.base == nullptr || w.served_bytes != 0 || !w.saw_device_resource) {
+        return;
+    }
+    char line[192] = {};
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][xmem] allocator-window zero-progress: tid=%lu "
+                  "base=%p bytes=0x%llX requested=%llu served=%llu\n",
+                  w.owner_thread, w.base,
+                  static_cast<unsigned long long>(w.size),
+                  static_cast<unsigned long long>(w.commits_requested),
+                  static_cast<unsigned long long>(w.served_bytes));
+    std::fputs(line, stderr);
+    std::fflush(stderr);
+}
+
+}  // namespace
+
+// The d3d12_xs shim reports each committed or placed resource it served from
+// PC memory here, so a window that received commits for none of them reads
+// apart from one the title never used for resources. The increment is the
+// per-thread state above; the window walk is inert when no window is live.
+extern "C" BLACKWALL_XGR_API void BlackwallThreadDeviceResourceCreated(void) {
+    g_thread_device_resource_creations += 1;
+    if (g_allocator_window_live.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_allocator_window_mutex);
+    const uint64_t created = g_thread_device_resource_creations;
+    const unsigned long tid = GetCurrentThreadId();
+    for (AllocatorWindow& w : g_allocator_windows) {
+        if (w.owner_thread == tid && created > w.created_at_register) {
+            w.saw_device_resource = true;
+        }
+    }
+}
+
+// The loader's shaped VirtualFree calls this for the whole-reservation release
+// a title asks for directly, the release the export below never sees.
+extern "C" BLACKWALL_XGR_API void __stdcall BlackwallAllocatorWindowRelease(
+    LPVOID address) {
+    ReleaseAllocatorWindow(address);
+}
+
 void* XMemVirtualAlloc(
     void* lpAddress,
     size_t dwSize,
@@ -1857,9 +2001,14 @@ void* XMemVirtualAlloc(
         // so the cache is invalidated like HleVirtualAlloc does for the same
         // reason.
         if (lpAddress != nullptr && InConsoleReservation(lpAddress, size64k)) {
+            // Issue #310: the in-reservation commit path is one of the two
+            // surfaces a window's backing is expected through. Count the
+            // request before the host call and the bytes once they are real.
+            NoteAllocatorWindowCommitRequest(lpAddress);
             void* p = VirtualAlloc(lpAddress, size64k, MEM_COMMIT, protect);
             if (p) {
                 blackwall::console_insn::InvalidatePermissionCache();
+                NoteAllocatorWindowServed(lpAddress, size64k);
                 return p;
             }
             // fall through: the general path reports the error with its trace
@@ -1881,11 +2030,17 @@ void* XMemVirtualAlloc(
             if (va2 && size64k <= kXMemSectionBackedMaxBytes) {
                 void* p = va2(GetCurrentProcess(), lpAddress, size64k,
                               MEM_RESERVE | kMemReservePlaceholder, PAGE_NOACCESS, nullptr, 0);
-                if (p) return p;
+                if (p) {
+                    // Issue #310: this reservation is the per-thread allocator
+                    // window the diagnostic tracks.
+                    RegisterAllocatorWindow(p, size64k);
+                    return p;
+                }
             }
             void* p = VirtualAlloc(nullptr, size64k, MEM_RESERVE, PAGE_NOACCESS);
             if (p) {
                 RecordConsoleReservation(p, size64k);
+                RegisterAllocatorWindow(p, size64k);
                 return p;
             }
         }
@@ -1981,6 +2136,11 @@ bool XMemVirtualFree(void* address, size_t size, uint32_t freeType) {
     }
 #if defined(_WIN32)
     DWORD flFree = freeType ? static_cast<DWORD>(freeType) : MEM_RELEASE;
+    // Issue #310: a whole-reservation MEM_RELEASE ends the window that base
+    // registered, diagnostic or not.
+    if (flFree & MEM_RELEASE) {
+        ReleaseAllocatorWindow(address);
+    }
     return VirtualFree(address, flFree == MEM_RELEASE ? 0 : size, flFree) != 0;
 #else
     (void)size;
@@ -2385,6 +2545,11 @@ void* XMemMapPhysicalPages(
         }
     }
 
+    // Issue #310: a map into an active window is a commit request its backend
+    // should have served; the placeholder replacement and the plain-commit
+    // fallback below are how the shim actually serves it.
+    NoteAllocatorWindowCommitRequest(lpAddress);
+
     bool mapped_placeholder = false;
     bool committed_plain = false;
 #if defined(_WIN32)
@@ -2565,6 +2730,8 @@ void* XMemMapPhysicalPages(
         std::lock_guard<std::mutex> lock(tbl.mutex);
         tbl.mapped_views[base] = XMemMappedView{numberOfPages, mapped_placeholder, committed_plain};
     }
+    // Issue #310: the map succeeded, so the window received committed bytes.
+    NoteAllocatorWindowServed(lpAddress, numberOfPages * kXMemPageSize);
     return lpAddress;
 }
 

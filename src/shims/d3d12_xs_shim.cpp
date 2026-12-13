@@ -6545,6 +6545,25 @@ struct XmemFns {
     bool complete() const { return get_hooks && alloc_default && alloc && free; }
 };
 
+// Issue #310: each committed or placed resource this shim serves from PC
+// memory is reported to the xgameruntime allocator-window diagnostic through
+// this hook, resolved like the XMem entry points above so this shim's tests
+// stay decoupled from xgameruntime.dll. A hook that is missing or a runtime
+// that is not loaded costs a retry on the next call, nothing else; only a
+// success is remembered.
+void ReportDeviceResourceServed() {
+    using Fn = void (*)(void);
+    static Fn fn = nullptr;
+    if (!fn) {
+        HMODULE module = GetModuleHandleW(L"xgameruntime.dll");
+        if (module) {
+            fn = reinterpret_cast<Fn>(
+                GetProcAddress(module, "BlackwallThreadDeviceResourceCreated"));
+        }
+    }
+    if (fn) fn();
+}
+
 const XmemFns* ResolveXmemFns() {
     static XmemFns cached;
     if (cached.complete()) return &cached;
@@ -15031,6 +15050,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource(
                   << ") -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    // Issue #310: this resource was served from PC memory, not through the
+    // title's allocator window; report it to the zero-progress diagnostic.
+    ReportDeviceResourceServed();
     XboxD3D12ResourceProxy* proxy =
         BuildResourceProxy(obj, pc_res, desc, orig_fmt,
                            gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : hp.Type,
@@ -15110,6 +15132,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
                 aliased = plan.outcome == blackwall::gpu::HeapPlacementOutcome::Aliased;
                 aliased_bytes = plan.aliased_bytes;
                 g_placed_resource_count.fetch_add(1, std::memory_order_relaxed);
+                // Issue #310: placed resources count like committed ones, the
+                // routing gap covers both (see ReportDeviceResourceServed).
+                ReportDeviceResourceServed();
                 if (aliased) {
                     g_aliased_placement_count.fetch_add(1, std::memory_order_relaxed);
                     g_aliased_bytes.fetch_add(aliased_bytes, std::memory_order_relaxed);
@@ -16557,6 +16582,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource1(
     }
     device4->Release();
     if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_desc.Format,
                               gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : heap.Type,
                               state, false,
@@ -16616,6 +16642,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResource2(
     }
     device8->Release();
     if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_format,
                               gpu_upload_switched ? D3D12_HEAP_TYPE_GPU_UPLOAD : heap.Type,
                               state, false,
@@ -16666,6 +16693,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource1(
                   << static_cast<uint32_t>(hr) << " res=" << pc_res << std::dec << "\n";
         return static_cast<intptr_t>(hr);
     }
+    ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_format, heap_props.Type, state, false,
                               static_cast<uint32_t>(desc.Flags));
     return 0;
@@ -16708,6 +16736,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource2(
         reinterpret_cast<void**>(&pc_res));
     device10->Release();
     if (FAILED(hr) || !pc_res) return static_cast<intptr_t>(hr);
+    ReportDeviceResourceServed();  // Issue #310: served from PC memory.
     *out = BuildResourceProxy(obj, pc_res, desc, title_format, heap_props.Type, state, false,
                               static_cast<uint32_t>(desc.Flags));
     return 0;
