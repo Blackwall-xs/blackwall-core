@@ -17,7 +17,12 @@
 //    names, which is the strip the host assembles it as;
 //  * `WriteValueImmediate` of a 64-bit value on one queue and `WaitOnAddress`
 //    for it on another order the second queue behind the first, and the second
-//    queue's copy reads the value the first wrote.
+//    queue's copy reads the value the first wrote;
+//  * the descriptor range a heap proxy owns is the one the title's own handle
+//    arithmetic runs over: the host heap's slots for a heap the host made whole,
+//    and the registered storage for a heap whose records live in title memory,
+//    clamped to the bytes that storage holds rather than to the count the
+//    description declared.
 //
 // Every case drains `ID3D12InfoQueue` and asserts it stored no error and no
 // corruption, so a barrier or a copy the debug layer refuses fails the run
@@ -698,6 +703,82 @@ void TestCommittedResourceX(Renderer& r) {
                static_cast<intptr_t>(E_INVALIDARG));
 }
 
+// The descriptor range a heap proxy owns, which is what the descriptor-write
+// paths check a handle against. A heap the host made whole answers over the
+// slots the host heap holds; a heap whose records the title placed in its own
+// memory answers at the base the title registered, over the slots that storage
+// can hold, and never over the count the description declared past it.
+void TestGuestDescriptorRanges(Renderer& r) {
+    D3D12_DESCRIPTOR_HEAP_DESC host_desc{};
+    host_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    host_desc.NumDescriptors = 16;
+    host_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* host_heap = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateDescriptorHeap, &host_desc,
+                    static_cast<void*>(nullptr), &host_heap) == 0 &&
+               host_heap);
+
+    D3D12XBOX_DESCRIPTOR_RANGE host_range{};
+    SX_REQUIRE(D3D12XboxGetGuestDescriptorRange(host_heap, &host_range) == 0);
+    const uint64_t host_start = static_cast<uint64_t>(Call(host_heap, kHeapGetCpuStart));
+    SX_REQUIRE(host_range.Increment != 0);
+    SX_REQUIRE(host_range.First == host_start);
+    SX_REQUIRE(host_range.End == host_range.First + 16ull * host_range.Increment);
+    SX_REQUIRE(D3D12XboxIsKnownDescriptorHandle(host_range.First) == 1);
+    SX_REQUIRE(D3D12XboxIsKnownDescriptorHandle(host_range.End - 1) == 1);
+    SX_REQUIRE(D3D12XboxIsKnownDescriptorHandle(host_range.End) == 0);
+    ReleaseGuest(host_heap);
+
+    // The console's heap description carries the record storage after its head:
+    // {type, numDescriptors, shaderVisible, nodeMask, records, bytes}. The
+    // description below claims more slots than the storage it names, which is
+    // the case the range has to clamp: the declared count alone would name
+    // records past the bytes the title set aside.
+    struct ConsoleHeapDesc {
+        uint32_t Type;
+        uint32_t NumDescriptors;
+        uint32_t ShaderVisible;
+        uint32_t NodeMask;
+        uint64_t RecordBase;
+        uint64_t RecordBytes;
+    };
+    constexpr uint32_t kDeclaredSlots = 5000;
+    constexpr uint32_t kRegisteredSlots = 64;
+    const uint64_t increment = host_range.Increment;
+    std::vector<uint8_t> records(
+        static_cast<size_t>(kRegisteredSlots) * static_cast<size_t>(increment) + 64u);
+    const uint64_t record_base =
+        (reinterpret_cast<uintptr_t>(records.data()) + 0xFu) & ~uintptr_t{0xFu};
+    ConsoleHeapDesc title_desc{};
+    title_desc.Type = 0;  // D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+    title_desc.NumDescriptors = kDeclaredSlots;
+    title_desc.ShaderVisible = 1;
+    title_desc.NodeMask = 0;
+    title_desc.RecordBase = record_base;
+    title_desc.RecordBytes = static_cast<uint64_t>(kRegisteredSlots) * increment;
+    void* title_heap = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateDescriptorHeap, &title_desc,
+                    static_cast<void*>(nullptr), &title_heap) == 0 &&
+               title_heap);
+
+    D3D12XBOX_DESCRIPTOR_RANGE title_range{};
+    SX_REQUIRE(D3D12XboxGetGuestDescriptorRange(title_heap, &title_range) == 0);
+    SX_REQUIRE(title_range.Increment == increment);
+    SX_REQUIRE(title_range.First == record_base);
+    SX_REQUIRE(title_range.End ==
+               record_base + static_cast<uint64_t>(kRegisteredSlots) * increment);
+    // The heap's start handle answers with the storage the title registered.
+    SX_REQUIRE(static_cast<uint64_t>(Call(title_heap, kHeapGetCpuStart)) == record_base);
+    SX_REQUIRE(D3D12XboxIsKnownDescriptorHandle(title_range.First) == 1);
+    SX_REQUIRE(D3D12XboxIsKnownDescriptorHandle(title_range.End - 1) == 1);
+    SX_REQUIRE(D3D12XboxIsKnownDescriptorHandle(title_range.End) == 0);
+    // Inside the count the description declared, past the registered storage.
+    SX_REQUIRE(D3D12XboxIsKnownDescriptorHandle(
+                   record_base +
+                   static_cast<uint64_t>(kDeclaredSlots - 1) * title_range.Increment) == 0);
+    ReleaseGuest(title_heap);
+}
+
 }  // namespace
 
 int main() {
@@ -718,6 +799,7 @@ int main() {
     TestPipelineStateXAndUploadMemory(renderer);
     TestBottomOfPipeAcrossQueues(renderer);
     TestCommittedResourceX(renderer);
+    TestGuestDescriptorRanges(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");
     DestroyRenderer(renderer);
 

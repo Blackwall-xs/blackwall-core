@@ -754,6 +754,29 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     void* guest_heap,
     D3D12XBOX_DESCRIPTOR_MIRROR_STATS* out_stats);
 
+// The descriptor range one guest heap of this shim owns, as the title's own
+// arithmetic sees it: the first handle a title can compute for the heap and the
+// one past its last, with the stride between neighbouring slots. A mirrored heap
+// answers at its virtual base, a heap the host made whole at the host heap's own
+// start, and a heap whose records live in title-provided memory at the base the
+// title registered, over the slots that storage can hold. -1 when the object is
+// not a COM heap of this shim and -2 when the heap carries no slot.
+typedef struct D3D12XBOX_DESCRIPTOR_RANGE {
+    uint64_t First;
+    uint64_t End;
+    uint64_t Increment;
+} D3D12XBOX_DESCRIPTOR_RANGE;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetGuestDescriptorRange(
+    void* guest_heap,
+    D3D12XBOX_DESCRIPTOR_RANGE* out_range);
+
+// 1 when `handle` names a descriptor slot of a live COM heap of this shim, 0
+// when it does not. A handle a title computed over its own record memory is one
+// of those slots; a description pointer or a stale handle is not, and the write
+// paths refuse it instead of writing through it.
+BLACKWALL_D3D12_API int32_t D3D12XboxIsKnownDescriptorHandle(uint64_t handle);
+
 // ---------------------------------------------------------------------------
 // Stage CORE-E3: D3D12.X vtable slot telemetry, TDR diagnostics and the
 // software command-breadcrumb ring

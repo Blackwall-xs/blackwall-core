@@ -1886,33 +1886,63 @@ struct XboxD3D12DescriptorHeapProxy {
     // The host device behind the heap, so a recycled slot can be cleared with a
     // null view before it is written again.
     ID3D12Device* native_device = nullptr;
-    // The descriptor storage the title allocated for this heap. On the
-    // console a shader-visible heap lives in title-provided memory, and the
-    // heap's start handles answer with that address, which is what the
-    // title's own descriptor arithmetic is built on. The console
-    // CreateDescriptorHeap passes it in the argument the PC signature spends
-    // on the riid.
+    // The descriptor storage a console heap desc registered in title memory:
+    // the base the heap's start handles answer with and the bytes behind it.
+    // The title's own descriptor arithmetic runs over this range.
     uint64_t title_memory = 0;
+    uint64_t title_memory_bytes = 0;
 #endif
 };
 
 #if defined(_WIN32)
-// F27: the mirrored COM heaps of this run, which is what turns a descriptor
-// handle a title computed from a heap's own CPU start into the host slot the
-// mirror placed it at. Only a mirrored heap is in here, so a run that never
-// crosses the host's limit never looks at the list; the mirror itself takes no
-// lock at all on a slot that is already resident, and one of its 64 shard locks
-// only when a slot has to be placed.
-std::mutex g_mirrored_heaps_mutex;
-std::vector<XboxD3D12DescriptorHeapProxy*> g_mirrored_heaps;
+// The heap proxies of this run. Every live proxy is in here, mirrored or not,
+// because the handle checks below have to tell a real host descriptor slot from
+// a pointer that is no slot at all. A query takes the lock once and reads the
+// range recorded for each heap.
+std::mutex g_heap_proxies_mutex;
+std::vector<XboxD3D12DescriptorHeapProxy*> g_heap_proxies;
 // The heaps whose descriptor records the console placed in title-provided
-// memory. A handle the title computes for such a heap names that record
-// memory, which no desktop descriptor write accepts, so the write path
-// translates the handle into the host heap slot the record maps to and the
-// GPU side resolves the console address against the same range.
+// memory. A handle computed there names that record memory, which no desktop
+// descriptor write accepts, so the write path translates it to the host heap
+// slot the record maps to.
 std::mutex g_title_memory_heaps_mutex;
 std::vector<XboxD3D12DescriptorHeapProxy*> g_title_memory_heaps;
 std::atomic<uint32_t> g_title_memory_heap_count{0};
+
+// The stride the title advances a handle by, and the slots it can name on one
+// heap. A mirrored heap counts its console slots, a host heap the slots the host
+// made, and a title-memory heap the slots its registered storage holds at the
+// host stride. A title-memory desc whose storage is smaller than its declared
+// count therefore answers with the storage's capacity, never with a range past
+// the bytes the title registered.
+uint32_t GuestDescriptorSlots(const XboxD3D12DescriptorHeapProxy& heap) {
+    if (heap.title_memory != 0) {
+        if (heap.title_memory_bytes != 0 && heap.increment != 0) {
+            const uint64_t storage_slots = heap.title_memory_bytes / heap.increment;
+            return storage_slots < heap.orig_desc.NumDescriptors
+                       ? static_cast<uint32_t>(storage_slots)
+                       : heap.orig_desc.NumDescriptors;
+        }
+        return heap.orig_desc.NumDescriptors;
+    }
+    return heap.mirror ? heap.orig_desc.NumDescriptors : heap.host_descriptors;
+}
+
+// The first descriptor handle a title can compute for one heap and the one past
+// its last: the registered storage base for a title-memory heap, the virtual
+// base for a mirrored heap, the host heap's own start otherwise. False when the
+// heap carries no stride or no slot.
+bool GuestDescriptorRange(const XboxD3D12DescriptorHeapProxy& heap, uint64_t& begin,
+                          uint64_t& end) {
+    if (heap.increment == 0) return false;
+    const uint32_t slots = GuestDescriptorSlots(heap);
+    if (slots == 0) return false;
+    begin = heap.title_memory != 0
+                ? heap.title_memory
+                : (heap.mirror ? heap.virtual_start.ptr : heap.cpu_start.ptr);
+    end = begin + static_cast<uint64_t>(slots) * heap.increment;
+    return true;
+}
 
 void RegisterTitleMemoryHeap(XboxD3D12DescriptorHeapProxy* heap) {
     if (!heap || heap->title_memory == 0) return;
@@ -1931,31 +1961,33 @@ void UnregisterTitleMemoryHeap(XboxD3D12DescriptorHeapProxy* heap) {
         static_cast<uint32_t>(g_title_memory_heaps.size()), std::memory_order_release);
 }
 
-// Maps a handle the title computed over its own record memory onto the host
-// heap slot the record maps to. False leaves the handle alone.
+// Maps a handle the title computed over its own record storage onto the host
+// heap slot the record maps to. False is the refusal: a handle that names a
+// heap this loop serves through the descriptor pool instead, or no heap at all,
+// is not translated, and the caller that reads false refuses the write rather
+// than sending it past the pool's end.
 bool TranslateTitleMemoryHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
     if (g_title_memory_heap_count.load(std::memory_order_acquire) == 0) return false;
     std::lock_guard<std::mutex> lock(g_title_memory_heaps_mutex);
     for (XboxD3D12DescriptorHeapProxy* heap : g_title_memory_heaps) {
-        if (heap == nullptr || heap->title_memory == 0 || heap->increment == 0 ||
-            !heap->pc_heap) {
+        if (heap == nullptr || heap->title_memory == 0 || !heap->pc_heap) continue;
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        if (!GuestDescriptorRange(*heap, begin, end) || handle.ptr < begin ||
+            handle.ptr >= end) {
             continue;
         }
-        const uint64_t start = heap->title_memory;
-        const uint64_t end =
-            start + static_cast<uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
-        if (handle.ptr < start || handle.ptr >= end) continue;
-        const uint64_t index = (handle.ptr - start) / heap->increment;
-        if (index >= heap->orig_desc.NumDescriptors) continue;
+        if (heap->mirror) return false;
+        const uint64_t index = (handle.ptr - begin) / heap->increment;
         handle.ptr = heap->cpu_start.ptr + static_cast<SIZE_T>(index) * heap->increment;
         return true;
     }
     return false;
 }
-// How many mirrored heaps the run has. The write path reads it before it takes
-// the registry's lock, so a title with no pooled heap pays one atomic load per
+// How many heap proxies the run has. The write path reads it before it takes the
+// registry's lock, so a title with no heap at all pays one atomic load per
 // descriptor rather than a lock.
-std::atomic<uint32_t> g_mirrored_heap_count{0};
+std::atomic<uint32_t> g_heap_proxy_count{0};
 // F44: the bulk descriptor copies that were staged one descriptor at a time and
 // those that were refused, so a run can say the staging path was really taken
 // and a refused copy is not a silent no-op.
@@ -1979,48 +2011,47 @@ D3D12_CPU_DESCRIPTOR_HANDLE AllocateVirtualDescriptorBase(uint32_t console_slots
     return base;
 }
 
-void RegisterMirroredHeap(XboxD3D12DescriptorHeapProxy* heap) {
-    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
-    g_mirrored_heaps.push_back(heap);
-    g_mirrored_heap_count.fetch_add(1, std::memory_order_release);
+void RegisterHeapProxy(XboxD3D12DescriptorHeapProxy* heap) {
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    g_heap_proxies.push_back(heap);
+    g_heap_proxy_count.fetch_add(1, std::memory_order_release);
 }
 
-void UnregisterMirroredHeap(XboxD3D12DescriptorHeapProxy* heap) {
-    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
-    for (auto it = g_mirrored_heaps.begin(); it != g_mirrored_heaps.end(); ++it) {
+void UnregisterHeapProxy(XboxD3D12DescriptorHeapProxy* heap) {
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (auto it = g_heap_proxies.begin(); it != g_heap_proxies.end(); ++it) {
         if (*it == heap) {
-            g_mirrored_heaps.erase(it);
-            g_mirrored_heap_count.fetch_sub(1, std::memory_order_release);
+            g_heap_proxies.erase(it);
+            g_heap_proxy_count.fetch_sub(1, std::memory_order_release);
             return;
         }
     }
 }
 
-// The mirrored heap a CPU descriptor handle names, and how far into the console
-// heap the handle is. A handle outside every mirrored heap is not one of theirs
-// and the caller leaves it alone.
 // Whether the handle names a descriptor slot one of the live heap proxies
-// owns: a mirrored heap answers at its virtual start, a direct-index heap at
-// the host heap's own start. Anything else - a description pointer, a stack
-// address, a stale handle - is not a slot a host descriptor write may touch.
+// owns, over the range GuestDescriptorRange records for each. Anything else - a
+// description pointer, a stack address, a stale handle - is not a slot a host
+// descriptor write may touch.
 bool IsKnownDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
-    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
-    for (XboxD3D12DescriptorHeapProxy* heap : g_mirrored_heaps) {
-        if (heap == nullptr || heap->increment == 0) continue;
-        const D3D12_CPU_DESCRIPTOR_HANDLE start =
-            heap->mirror ? heap->virtual_start : heap->cpu_start;
-        const uint64_t end =
-            start.ptr + static_cast<uint64_t>(heap->orig_desc.NumDescriptors) * heap->increment;
-        if (handle.ptr >= start.ptr && handle.ptr < end) return true;
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (heap == nullptr) continue;
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        if (!GuestDescriptorRange(*heap, begin, end)) continue;
+        if (handle.ptr >= begin && handle.ptr < end) return true;
     }
     return false;
 }
 
+// The mirrored heap a CPU descriptor handle names, and how far into the console
+// heap the handle is. A handle outside every mirrored heap is not one of theirs
+// and the caller leaves it alone.
 bool FindMirroredHeapForHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle,
                                XboxD3D12DescriptorHeapProxy*& out_heap,
                                uint32_t& out_console_slot) {
-    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
-    for (XboxD3D12DescriptorHeapProxy* heap : g_mirrored_heaps) {
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
         if (heap == nullptr || heap->mirror == nullptr || heap->increment == 0) continue;
         const uint64_t start = heap->virtual_start.ptr;
         const uint64_t end =
@@ -2068,10 +2099,10 @@ void ClearRecycledHeapSlots(XboxD3D12DescriptorHeapProxy& heap, uint32_t except_
 // not in here - its handles are host memory and the plan copies them whole.
 std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> MirroredDescriptorSpans() {
     std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> spans;
-    if (g_mirrored_heap_count.load(std::memory_order_acquire) == 0) return spans;
-    std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
-    spans.reserve(g_mirrored_heaps.size());
-    for (XboxD3D12DescriptorHeapProxy* heap : g_mirrored_heaps) {
+    if (g_heap_proxy_count.load(std::memory_order_acquire) == 0) return spans;
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    spans.reserve(g_heap_proxies.size());
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
         if (heap == nullptr || heap->mirror == nullptr || heap->increment == 0) continue;
         blackwall::gpu::d3d12x::DescriptorHeapSpan span;
         span.base = heap->virtual_start.ptr;
@@ -2091,7 +2122,7 @@ bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
     // memory, which no desktop descriptor write accepts; translate it into
     // the host heap slot the record maps to.
     if (TranslateTitleMemoryHandle(handle)) return true;
-    if (g_mirrored_heap_count.load(std::memory_order_acquire) == 0) return true;
+    if (g_heap_proxy_count.load(std::memory_order_acquire) == 0) return true;
     XboxD3D12DescriptorHeapProxy* heap = nullptr;
     uint32_t console_slot = 0;
     if (!FindMirroredHeapForHandle(handle, heap, console_slot)) return true;
@@ -2125,9 +2156,10 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyRelease(void* self, uintptr_t, uint
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
 #if defined(_WIN32)
-        // The heap leaves the mirrored list before its mirror goes with it, so no
-        // descriptor write can find a mirror that is about to stop existing.
-        UnregisterMirroredHeap(obj);
+        // Both registries drop the heap before its mirror and host heap go, so
+        // no descriptor write can reach a heap that is about to stop existing.
+        UnregisterTitleMemoryHeap(obj);
+        UnregisterHeapProxy(obj);
         if (obj->pc_heap) obj->pc_heap->Release();
 #endif
         delete obj;
@@ -9787,8 +9819,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     // so slots are not recycled until the GPU completes this submission.
     if (obj->fence) {
         obj->submission_fence_value += 1;
-        std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
-        for (XboxD3D12DescriptorHeapProxy* heap : g_mirrored_heaps) {
+        std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+        for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
             if (heap && heap->mirror) {
                 heap->mirror->MarkAllInFlight(obj->submission_fence_value);
             }
@@ -9798,8 +9830,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     // Advance the device's completion point for delayed slot recycling.
     if (obj->fence) {
         const uint64_t completed = obj->fence->GetCompletedValue();
-        std::lock_guard<std::mutex> lock(g_mirrored_heaps_mutex);
-        for (XboxD3D12DescriptorHeapProxy* heap : g_mirrored_heaps) {
+        std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+        for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
             if (heap && heap->mirror) {
                 heap->mirror->AdvanceFence(completed);
             }
@@ -11428,6 +11460,27 @@ namespace {
 // reports the instruction that cleared it. The watch is armed by a poller
 // rather than once at startup because title threads are created after the
 // device and would otherwise never see it.
+//
+// This is a diagnostic aid, not a supported run mode. What it costs, before the
+// switch is used:
+//
+//  * The poller suspends each thread it arms for one Get/SetThreadContext pair,
+//    every 4 ms, for a bounded window of 60000 passes (about four minutes). A
+//    thread created after that window is never armed, and another run needs a
+//    new process.
+//  * A thread suspended while it holds a lock the poller itself needs - a shim
+//    registry mutex, the loader lock, the CRT heap lock the poller's own
+//    allocations take - stalls the poller and with it every other thread, until
+//    that thread is resumed. Expect long stalls; they are not a hang.
+//  * DR0, DR6 and DR7 are the registers a debugger owns. Arming them from inside
+//    the process clobbers what an attached debugger had there on those threads,
+//    and a debugger that writes its own values back silently disarms the watch.
+//  * The handler arms nothing. It reports, clears the trapped thread's
+//    DR0/DR7/DR6 and resumes the write, so a second write on the same thread is
+//    caught only if the poller reaches that thread again first. The stack dump is
+//    a bounded window, not a walk, and every report goes to stderr as it happens:
+//    the trace switch does not gate it, because turning the watch on is the
+//    request.
 bool DeviceHeaderWatchEnabled() {
     static const bool enabled = [] {
         char value[16] = {};
@@ -12114,9 +12167,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
-        std::fprintf(stderr, "[Blackwall][d3d12_xs] device proxy %p released to zero\n",
-                     static_cast<void*>(obj));
-        std::fflush(stderr);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] device proxy " << static_cast<void*>(obj)
+                      << " released to zero\n";
+        }
 #if defined(_WIN32)
         if (obj->null_view_texture) {
             obj->null_view_texture->Release();
@@ -12293,30 +12347,57 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
                   << ") -> 0x" << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_heap) return static_cast<intptr_t>(hr);
-    // The console heap desc carries the descriptor storage the title set
-    // aside: a 64-bit base at +0x10 and a 64-bit size at +0x18, following the
-    // console's own {type, numDescriptors, shaderVisible, nodeMask} head. The
-    // PC layout orders Flags before NumDescriptors, so the two layouts are
-    // told apart by shape: a word at +4 larger than 0xFFF with a word at +8
-    // of at most 1 is the console order, and only that shape carries the
-    // descriptor storage - a PC-layout desc would be read past its own
-    // sixteen bytes otherwise.
-    const uint32_t raw_word_4 = *reinterpret_cast<const uint32_t*>(pDesc + 4);
-    const uint32_t raw_word_8 = *reinterpret_cast<const uint32_t*>(pDesc + 8);
-    const bool console_layout = raw_word_4 > 0xFFFu && raw_word_8 <= 1u;
+    // The console heap desc carries the descriptor storage the title set aside:
+    // a 64-bit base at +0x10 and a 64-bit size at +0x18, after the console's own
+    // {type, numDescriptors, shaderVisible, nodeMask} head. The PC layout puts
+    // Flags before NumDescriptors, so the two are told apart by shape: a word at
+    // +4 above 0xFFF with a word at +8 of at most 1 is the console order. The
+    // words are copied out, never reinterpreted in place, so a desc at any
+    // alignment is read the same way.
+    //
+    // Both layouts share the first sixteen bytes, so a PC desc whose heap holds
+    // more than 0xFFF descriptors with Flags <= 1 has the same head and no shape
+    // test can separate them. What is left is that the storage words are only
+    // read for the console shape, and only taken when they describe something a
+    // heap can use: a nameable base in the title's address space, aligned to at
+    // least one descriptor, and a size that either is absent (the declared count
+    // then stands) or holds at least one descriptor. Anything else is a heap the
+    // host made whole and is served as one.
+    uint32_t head_type = 0;
+    uint32_t head_count = 0;
+    uint32_t head_visible = 0;
+    uint32_t head_node_mask = 0;
+    std::memcpy(&head_type, reinterpret_cast<const void*>(pDesc + 0x0), sizeof(head_type));
+    std::memcpy(&head_count, reinterpret_cast<const void*>(pDesc + 0x4), sizeof(head_count));
+    std::memcpy(&head_visible, reinterpret_cast<const void*>(pDesc + 0x8), sizeof(head_visible));
+    std::memcpy(&head_node_mask, reinterpret_cast<const void*>(pDesc + 0xC), sizeof(head_node_mask));
+    const uint32_t increment =
+        obj->pc_device->GetDescriptorHandleIncrementSize(host_desc.Type);
+    // The head fields this deck can check are the type and the visibility flag;
+    // the node mask word is recorded for the trace but not tested, because the
+    // console description this shim declares stops before it.
+    const bool console_layout = head_type < 4u && head_count > 0xFFFu && head_visible <= 1u;
     uint64_t record_base = 0;
     uint64_t record_size = 0;
     if (console_layout) {
-        record_base = *reinterpret_cast<const uint64_t*>(pDesc + 0x10);
-        record_size = *reinterpret_cast<const uint64_t*>(pDesc + 0x18);
+        std::memcpy(&record_base, reinterpret_cast<const void*>(pDesc + 0x10), sizeof(record_base));
+        std::memcpy(&record_size, reinterpret_cast<const void*>(pDesc + 0x18), sizeof(record_size));
     }
-    const uint64_t title_memory =
-        (record_base != 0 && record_base < 0x7FFFFFFFFFFFull) ? record_base : 0;
+    // A storage block the arithmetic below cannot use is reported as absent, so
+    // the heap keeps the count the title declared instead of a range over bytes
+    // that were never registered.
+    if (record_base == 0 || record_base >= 0x7FFFFFFFFFFFull || (record_base & 0xFu) != 0 ||
+        (record_size != 0 && record_size < increment)) {
+        record_base = 0;
+        record_size = 0;
+    }
+    const uint64_t title_memory = record_base;
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] CreateDescriptorHeap: raw(w4=0x" << std::hex
-                  << raw_word_4 << ", w8=0x" << raw_word_8 << std::dec << ") console="
-                  << (console_layout ? 1 : 0) << " base=0x" << std::hex << record_base
-                  << " size=0x" << record_size << std::dec << "\n";
+        std::cerr << "[Blackwall][d3d12_xs] CreateDescriptorHeap: raw(type=" << head_type
+                  << ", count=" << head_count << ", visible=" << head_visible
+                  << ", nodeMask=" << head_node_mask << ") console=" << (console_layout ? 1 : 0)
+                  << " base=0x" << std::hex << record_base << " size=0x" << record_size
+                  << std::dec << "\n";
     }
     auto* proxy = new XboxD3D12DescriptorHeapProxy();
     proxy->lpVtbl = kXboxD3D12DescriptorHeapProxyVtbl.data();
@@ -12325,7 +12406,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     proxy->owner_device = self;
     proxy->native_device = obj->pc_device;
     proxy->title_memory = title_memory;
-    proxy->increment = obj->pc_device->GetDescriptorHandleIncrementSize(host_desc.Type);
+    proxy->title_memory_bytes = record_size;
+    proxy->increment = increment;
     proxy->host_descriptors = host_descriptors;
     proxy->cpu_start = pc_heap->GetCPUDescriptorHandleForHeapStart();
     proxy->virtual_start = proxy->cpu_start;
@@ -12340,7 +12422,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     // Every heap proxy is registered, mirrored or not: the handle checks below
     // need the direct-index heaps too, to tell a real host descriptor slot from
     // a pointer that is no descriptor slot at all.
-    RegisterMirroredHeap(proxy);
+    RegisterHeapProxy(proxy);
     *out = proxy;
     if (proxy->title_memory != 0) {
         RegisterTitleMemoryHeap(proxy);
@@ -12363,14 +12445,6 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetDescriptorHandleIncrementSize(
         pc_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     }
     const UINT inc = obj->pc_device->GetDescriptorHandleIncrementSize(pc_type);
-    // Always reported: the title multiplies descriptor counts by this answer
-    // to size its descriptor storage, so a wrong increment value silently
-    // corrupts every descriptor allocation the title makes. Report it even
-    // when the general trace is off.
-    std::fprintf(stderr,
-                 "[Blackwall][d3d12_xs] GetDescriptorHandleIncrementSize(type=%u) -> %u\n",
-                 static_cast<unsigned>(heap_type_raw), static_cast<unsigned>(inc));
-    std::fflush(stderr);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::GetDescriptorHandleIncrementSize(type="
                   << static_cast<uint32_t>(heap_type_raw) << ") -> " << inc << "\n";
@@ -12427,15 +12501,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppAlloc);
-    // Unconditional entry trace: title initialization calls this through the
-    // device vtable and treats any negative return as fatal, so trace before
-    // any early return and every E_INVALIDARG rejection stays visible in the
-    // boot log.
-    std::fprintf(stderr, "[Blackwall][d3d12_xs] ProxyCreateCommandAllocator ENTER tid=%lu self=%p type=%u pc_device=%p out=%p\n",
-                 static_cast<unsigned long>(GetCurrentThreadId()),
-                 self, static_cast<unsigned>(type_raw),
-                 obj ? static_cast<void*>(obj->pc_device) : nullptr, out);
-    std::fflush(stderr);
+    // Traced behind the switch and before the early returns, so a rejection is
+    // still visible in a traced run.
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] CreateCommandAllocator ENTER tid="
+                  << static_cast<unsigned long>(GetCurrentThreadId())
+                  << " self=" << self << " type=" << static_cast<unsigned>(type_raw)
+                  << " pc_device=" << (obj ? static_cast<void*>(obj->pc_device) : nullptr)
+                  << " out=" << static_cast<void*>(out) << "\n";
+    }
     if (!obj || !out) return static_cast<intptr_t>(E_INVALIDARG);
     *out = nullptr;
     auto type = static_cast<D3D12_COMMAND_LIST_TYPE>(type_raw);
@@ -12461,10 +12535,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
         std::cerr << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_alloc) {
-        // The device refused the allocator (device-removed or an unsupported
-        // list type), or none was created. Hand the title an inert proxy
-        // allocator so initialization can proceed and the failure stays
-        // observable in the trace log instead of faulting on a null vtable.
+        // The host refused the allocator (device-removed or an unsupported list
+        // type), or this proxy carries no host device at all - the null-device
+        // case leaves `hr` at E_FAIL on purpose, because a synthetic device that
+        // was never bound to an adapter still has to answer its title. Either
+        // way the title gets an inert proxy allocator, so initialization runs on
+        // and the failure stays in the trace instead of faulting on a null
+        // vtable. The stub answers S_OK-shaped calls and refuses the rest.
         auto* stub = new XboxD3D12CommandAllocatorProxy();
         stub->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
         stub->pc_alloc = nullptr;
@@ -18617,8 +18694,46 @@ int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
 #endif
 }
 
-int32_t D3D12XboxCreateDescriptorHeap(
-    uint64_t device_handle,
+int32_t D3D12XboxGetGuestDescriptorRange(void* guest_heap,
+                                         D3D12XBOX_DESCRIPTOR_RANGE* out_range) {
+    if (!guest_heap || !out_range) {
+        return -1;
+    }
+    *out_range = D3D12XBOX_DESCRIPTOR_RANGE{};
+    // The pointer is only read as the shim's own heap proxy once its marker says
+    // that is what it is.
+    const auto* candidate = static_cast<const XboxD3D12DescriptorHeapProxy*>(guest_heap);
+    if (candidate->magic != kDescHeapProxyMagic) {
+        return -1;
+    }
+#if defined(_WIN32)
+    auto* heap = const_cast<XboxD3D12DescriptorHeapProxy*>(candidate);
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    if (!GuestDescriptorRange(*heap, begin, end)) {
+        return -2;
+    }
+    out_range->First = begin;
+    out_range->End = end;
+    out_range->Increment = heap->increment;
+    return 0;
+#else
+    return -3;
+#endif
+}
+
+int32_t D3D12XboxIsKnownDescriptorHandle(uint64_t handle) {
+#if defined(_WIN32)
+    D3D12_CPU_DESCRIPTOR_HANDLE h{};
+    h.ptr = static_cast<SIZE_T>(handle);
+    return IsKnownDescriptorHandle(h) ? 1 : 0;
+#else
+    (void)handle;
+    return -1;
+#endif
+}
+
+int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
     const D3D12XBOX_DESCRIPTOR_HEAP_DESC* desc,
     uint64_t* out_heap_handle) {
     if (!desc || desc->NumDescriptors == 0 || !out_heap_handle) {
