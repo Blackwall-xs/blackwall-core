@@ -3184,6 +3184,11 @@ void LogGraphicsPsoDesc(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STAT
                         HRESULT hr) {
     std::cerr << "[Blackwall][d3d12_xs] PSO desc refused " << DiagTag() << " (hr=0x" << std::hex
               << static_cast<uint32_t>(hr) << std::dec << "):\n";
+    // i316: the ring record the fault tracer prints beside a guest fault, so a
+    // refused state creation of any path lands in the tail that names what the
+    // guest was using when it faulted.
+    blackwall::AvTraceRecord("CreateGraphicsPipelineState", "desc refused",
+                             static_cast<uint64_t>(static_cast<uint32_t>(hr)));
     std::cerr << "  module-digests: vs=" << std::hex
               << (desc.VS.pShaderBytecode != nullptr && desc.VS.BytecodeLength != 0
                       ? CacheDigest(desc.VS.pShaderBytecode, desc.VS.BytecodeLength)
@@ -16652,6 +16657,118 @@ constexpr size_t kCacheDescMinBytes = 0x120;
 // block is skipped rather than copied.
 constexpr size_t kCacheDescMaxCodeBytes = 1u << 20;
 
+// i316: the pipeline-cache record's identity and its refused blocks.
+//
+// The boot's remaining named blocker is the class of cache records whose
+// blocks the container decoder refuses before any state is built, and the
+// terminating guest fault has to be tied back to one of them. Three things
+// make that possible:
+//
+//   * every refusal line names the record's identity - its per-run index, the
+//     description handle the console handed in, and the record's own size
+//     word - so two refusals of the same record are one, and the fault ring
+//     can name the last record a run touched;
+//   * every refusal is recorded in the AV trace ring, so the fault block
+//     prints which record's state the guest went on to use;
+//   * the refused block's own bytes are collected: a rate-limited hexdump of
+//     the header on the trace, and - when BLACKWALL_CACHE_DUMP_DIR names a
+//     directory - the whole block, so the decoder's refusal can be diagnosed
+//     against what the record actually carries. Nothing collected is ever
+//     committed; the files land in the directory the run named.
+
+void CacheRecordIdentity(uint32_t record_index, uintptr_t record_handle, size_t record_size,
+                         char* out, size_t cap) {
+    std::snprintf(out, cap, "rec#%u @0x%llx size=%zu", record_index,
+                  static_cast<unsigned long long>(record_handle), record_size);
+}
+
+// The hexdump of a refused block's first 64 bytes, rate-limited to the first
+// 16 refused blocks so a boot with hundreds of refusals keeps the trace sane.
+void CacheRefusedBlockTrace(uint32_t record_index, uintptr_t record_handle, uint32_t block_index,
+                            size_t size, const void* bytes) {
+    static std::atomic<uint32_t> s_hex_logged{0};
+    if (bytes == nullptr || s_hex_logged.fetch_add(1, std::memory_order_relaxed) >= 16u) return;
+    const size_t dump_bytes = size < 64u ? size : 64u;
+    char hex[3 * 16 + 1] = {};
+    char line[256] = {};
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][d3d12_xs] cache rec#%u @0x%llx block %u (%zu bytes), first %zu "
+                  "bytes:\n",
+                  record_index, static_cast<unsigned long long>(record_handle), block_index, size,
+                  dump_bytes);
+    std::fputs(line, stderr);
+    for (size_t row = 0; row < dump_bytes; row += 16u) {
+        size_t used = 0;
+        hex[0] = 0;
+        for (size_t i = row; i < row + 16u && i < dump_bytes; ++i) {
+            used += static_cast<size_t>(std::snprintf(hex + used, sizeof(hex) - used, "%02X ",
+                                                      static_cast<const uint8_t*>(bytes)[i]));
+        }
+        std::snprintf(line, sizeof(line), "  +0x%02zx %s\n", row, hex);
+        std::fputs(line, stderr);
+    }
+    std::fflush(stderr);
+}
+
+// The whole refused block, when the run named a directory for it. Bounded at
+// 64 files so a boot cannot fill a disk when everything is refused.
+void CacheRefusedBlockDump(uint32_t record_index, uintptr_t record_handle, uint32_t block_index,
+                           size_t size, const void* bytes, const char* role,
+                           const uint8_t* metadata, size_t metadata_size) {
+    static std::atomic<uint32_t> s_files_written{0};
+    if (bytes == nullptr || s_files_written.load(std::memory_order_relaxed) >= 64u) return;
+    const char* dir = std::getenv("BLACKWALL_CACHE_DUMP_DIR");
+    if (dir == nullptr || dir[0] == '\0') return;
+    if (s_files_written.fetch_add(1, std::memory_order_relaxed) >= 64u) return;
+    char path[MAX_PATH + 64] = {};
+    std::snprintf(path, sizeof(path), "%s\\cache-rec%u-blk%u-%s-%zu.bin", dir, record_index,
+                  block_index, role, size);
+    FILE* out = std::fopen(path, "wb");
+    if (out == nullptr) return;
+    if (std::fwrite(bytes, 1, size, out) != size) {
+        std::fclose(out);
+        std::remove(path);
+        return;
+    }
+    std::fclose(out);
+    if (metadata != nullptr && metadata_size != 0u) {
+        std::snprintf(path, sizeof(path), "%s\\cache-rec%u-blk%u-meta-%zu.bin", dir, record_index,
+                      block_index, metadata_size);
+        FILE* meta_out = std::fopen(path, "wb");
+        if (meta_out != nullptr) {
+            if (std::fwrite(metadata, 1, metadata_size, meta_out) == metadata_size) {
+                std::fclose(meta_out);
+            } else {
+                std::fclose(meta_out);
+                std::remove(path);
+            }
+        }
+    }
+}
+
+// One line of refusal with the record's identity, and the AV ring record the
+// fault tracer prints beside a guest fault. The line is capped - a boot hands
+// the slot thousands of records - but the ring record is not: the ring holds
+// the tail, so the last record the run refused is always in it.
+void CacheRecordRefused(uint32_t record_index, uintptr_t record_handle, size_t record_size,
+                        const char* reason, uint32_t hresult) {
+    static std::atomic<uint32_t> s_refusal_lines{0};
+    if (s_refusal_lines.fetch_add(1, std::memory_order_relaxed) < 32u) {
+        char identity[64] = {};
+        CacheRecordIdentity(record_index, record_handle, record_size, identity, sizeof(identity));
+        char line[256] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] pipeline-cache record %s refused: %s (hr=0x%08x)\n",
+                      identity, reason, hresult);
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
+    char detail[56] = {};
+    std::snprintf(detail, sizeof(detail), "rec#%u sz%zu %s", record_index, record_size,
+                  reason != nullptr ? reason : "refused");
+    blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, hresult);
+}
+
 // True when [p, p+bytes) is committed and readable, so the record's
 // pointer-and-size fields are never dereferenced blind.
 bool CacheDescRangeReadable(const void* p, size_t bytes) {
@@ -16826,6 +16943,13 @@ bool MergeCacheStageSignatures(const std::vector<uint8_t>& vs_blob,
 std::atomic<uint32_t> g_pso_cache_seen{0};
 std::atomic<uint32_t> g_pso_cache_created{0};
 std::atomic<uint32_t> g_pso_cache_failed{0};
+// i316: the record's own structure blocks (the fixed-function block and any
+// other lead blob that is not a stage program), skipped and counted so a boot
+// trace can say how many of the slot's blocks were never shader code.
+std::atomic<uint32_t> g_pso_cache_struct_blocks{0};
+// i316: the lifted modules the DXIL validator refuses, counted so a boot trace
+// can say how many stage blocks were dropped after a successful translate.
+std::atomic<uint32_t> g_pso_cache_dxil_refused{0};
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
@@ -16843,9 +16967,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     if (TraceEnabled() && (seen % 256u) == 0u) {
         char line[160];
         std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u\n",
+                      "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
+                      "struct_blocks=%u dxil_refused=%u\n",
                       seen, g_pso_cache_created.load(std::memory_order_relaxed),
-                      g_pso_cache_failed.load(std::memory_order_relaxed));
+                      g_pso_cache_failed.load(std::memory_order_relaxed),
+                      g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
+                      g_pso_cache_dxil_refused.load(std::memory_order_relaxed));
         std::fputs(line, stderr);
     }
     const auto read_q = [pDesc](size_t off) -> uintptr_t {
@@ -16934,8 +17061,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     if (block_count == 0) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         if (TraceEnabled()) {
-            std::cerr << "[Blackwall][d3d12_xs] pipeline-cache record names no readable code "
-                         "block; refused\n";
+            CacheRecordRefused(seen, pDesc, record_size,
+                               "names no readable code block",
+                               static_cast<uint32_t>(E_INVALIDARG));
         }
         return static_cast<intptr_t>(E_INVALIDARG);
     }
@@ -16980,6 +17108,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     std::vector<std::string> cache_input_names;
     std::vector<D3D12_INPUT_ELEMENT_DESC> cache_input_elements;
     uint64_t cache_input_hash = 0;
+    // i316: which lead block the input-signature decode consumed, if any. That
+    // block is the record's vertex-attribute list, not a stage program, so the
+    // translation pass below skips it instead of handing a record structure to
+    // the shader translator and logging the refusal the decoder then names.
+    int isg_block_index = -1;
     for (uint32_t lead = 0; lead < block_count && lead < 2u && cache_inputs.empty(); ++lead) {
         // The blob rides one of the two leading blocks; a record without a
         // fixed-function block may carry it first, so both are tried and the
@@ -16994,6 +17127,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         if (blackwall::DecodePipelineCacheInputSignature(
                 reinterpret_cast<const uint8_t*>(blocks[lead].code), blocks[lead].size,
                 decoded_inputs).ok()) {
+            if (decoded_inputs.empty()) continue;  // an empty list decodes nothing
+            isg_block_index = static_cast<int>(lead);
             cache_inputs = std::move(decoded_inputs);
             // The blob is part of what the stage's lift reads, so its digest
             // joins the contract the lift is keyed by: two records whose
@@ -17027,6 +17162,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         desc.InputLayout.NumElements = static_cast<UINT>(cache_input_elements.size());
     }
     for (uint32_t i = 0; i < block_count; ++i) {
+        // The block the input-signature decode consumed is the record's vertex
+        // attribute list, not a stage program: skip it here so the decoder is
+        // never asked to read a record structure as shader code.
+        if (static_cast<int>(i) == isg_block_index) {
+            continue;
+        }
         uint64_t lift_contract = root_sig_contract ^ cache_input_hash;
         if (blocks[i].metadata != nullptr) {
             const blackwall::Status decoded = blackwall::DecodePipelineCacheStageMetadata(
@@ -17048,6 +17189,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                               << (decoded.message.empty() ? "unknown reason" : decoded.message.c_str())
                               << "\n";
                 }
+                CacheRefusedBlockDump(seen, pDesc, i, blocks[i].metadata_size,
+                                      blocks[i].metadata, "refused-meta", nullptr, 0u);
             }
         }
         const blackwall::Status st = TranslateComShaderStage(
@@ -17056,16 +17199,33 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         if (!st.ok()) {
             // Capped: a boot hands the slot thousands of records, and a line
             // per refused block would flood the trace without saying more
-            // than the first ones do.
+            // than the first ones do. i316: a lead block the decode does not
+            // consume and the translator refuses is one of the record's own
+            // structure blobs (the fixed-function block the record carries;
+            // issue #301 tracks its mapping), not a lost stage - it is skipped
+            // and counted as that, not as a decoder refusal.
+            const bool record_structure = blocks[i].metadata == nullptr && i < 2u;
+            if (record_structure) {
+                g_pso_cache_struct_blocks.fetch_add(1, std::memory_order_relaxed);
+            }
             static std::atomic<uint32_t> s_logged{0};
             if (TraceEnabled() && s_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
                 char line[256];
                 std::snprintf(line, sizeof(line),
-                              "[Blackwall][d3d12_xs] pipeline-cache block %u (%zu bytes) was "
-                              "refused: %s\n",
-                              i, blocks[i].size,
+                              "[Blackwall][d3d12_xs] pipeline-cache rec#%u @0x%llx block %u (%zu "
+                              "bytes) %s: %s\n",
+                              seen, static_cast<unsigned long long>(pDesc), i, blocks[i].size,
+                              record_structure ? "record structure block, skipped"
+                                               : "was refused",
                               st.message.empty() ? "unknown reason" : st.message.c_str());
                 std::fputs(line, stderr);
+            }
+            if (TraceEnabled()) {
+                CacheRefusedBlockTrace(seen, pDesc, i, blocks[i].size,
+                                       reinterpret_cast<const void*>(blocks[i].code));
+                CacheRefusedBlockDump(seen, pDesc, i, blocks[i].size,
+                                      reinterpret_cast<const void*>(blocks[i].code), "code",
+                                      blocks[i].metadata, blocks[i].metadata_size);
             }
             continue;
         }
@@ -17079,6 +17239,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             const blackwall::dxil::DxilValidationResult vr =
                 blackwall::dxil::ValidateDxbcContainer(translated[i].pc_bytecode);
             if (vr.available && !vr.passed) {
+                g_pso_cache_dxil_refused.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<uint32_t> s_dxil_logged{0};
                 if (TraceEnabled() && s_dxil_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
                     char line[288];
@@ -17171,16 +17332,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         if (TraceEnabled()) {
-            static std::atomic<uint32_t> s_logged{0};
-            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-                char line[160];
-                std::snprintf(line, sizeof(line),
-                              "[Blackwall][d3d12_xs] pipeline-cache record carried no usable "
-                              "vertex or pixel stage (vs=%d ps=%d); refused\n",
-                              desc.VS.pShaderBytecode != nullptr ? 1 : 0,
-                              desc.PS.pShaderBytecode != nullptr ? 1 : 0);
-                std::fputs(line, stderr);
-            }
+            char reason[96];
+            std::snprintf(reason, sizeof(reason), "no usable vertex or pixel stage (vs=%d ps=%d)",
+                          desc.VS.pShaderBytecode != nullptr ? 1 : 0,
+                          desc.PS.pShaderBytecode != nullptr ? 1 : 0);
+            CacheRecordRefused(seen, pDesc, record_size, reason,
+                               static_cast<uint32_t>(E_INVALIDARG));
         }
         return static_cast<intptr_t>(E_INVALIDARG);
     }
@@ -17207,18 +17364,18 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
     if (hr == 0) {
         g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            char detail[56] = {};
+            std::snprintf(detail, sizeof(detail), "rec#%u sz%zu built", seen, record_size);
+            blackwall::AvTraceRecord("CreatePipelineStateCacheDesc", detail, 0u);
+        }
     } else {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         if (TraceEnabled()) {
-            static std::atomic<uint32_t> s_logged{0};
-            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-                char line[160];
-                std::snprintf(line, sizeof(line),
-                              "[Blackwall][d3d12_xs] pipeline-cache state creation failed: "
-                              "0x%08x\n",
-                              static_cast<uint32_t>(hr));
-                std::fputs(line, stderr);
-            }
+            char reason[96];
+            std::snprintf(reason, sizeof(reason), "state creation failed 0x%08x",
+                          static_cast<uint32_t>(hr));
+            CacheRecordRefused(seen, pDesc, record_size, reason, static_cast<uint32_t>(hr));
         }
     }
     return hr;

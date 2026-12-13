@@ -18,6 +18,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <dbghelp.h>
 #endif
 
 namespace blackwall {
@@ -50,6 +51,127 @@ bool g_tracing = false;
 void WriteReport(const char* text) {
     std::fputs(text, stderr);
     std::fflush(stderr);
+}
+
+// i316: a self-written minidump, the registry-free crash-dump mechanism.
+//
+// The terminating guest fault's own text report never reached disk on the
+// issue's repro runs: the filter runs in a process that has already faulted
+// once, and any second fault inside the report's own work - a guest read the
+// __try guards miss, a fault in the symbolizer - kills the process mid-line
+// with nothing written. WER LocalDumps would cover it, but naming the key
+// needs an elevated shell this runner cannot assume.
+//
+// The dump is written by the process itself, before any of that: a first-
+// chance vectored handler sees the record before unwinding, and the write is
+// one call into dbghelp with pointers the OS has already captured. It is
+// armed at install time, when dbghelp is loaded and its entry point resolved,
+// so the fault path never touches the loader.
+//
+// When: on the first-chance fault the trace already prints, but only the
+// fatal shapes (an access violation, a fast fail), and only when the faulting
+// rip sits inside the guest image and the access is near-null - a read or a
+// write, the shape the boot blocker dies with (it writes zero through a null
+// pointer at guest RVA 0x2215C35). A guest fault the title handles itself is
+// never one of those, so the dump does not fire on live traffic. The unhandled
+// filter is the backstop: it dumps when nothing has dumped yet, whatever the
+// code.
+//
+// Where: the directory the environment names in BLACKWALL_MINIDUMP_DIR, and
+// past that %LOCALAPPDATA%\Blackwall\minidumps. Created on demand.
+
+using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE hProcess, DWORD ProcessId, HANDLE hFile,
+                                          MINIDUMP_TYPE DumpType,
+                                          PMINIDUMP_EXCEPTION_INFORMATION ExceptionParam,
+                                          PMINIDUMP_USER_STREAM_INFORMATION UserStreamParam,
+                                          PMINIDUMP_CALLBACK_INFORMATION CallbackParam);
+
+void* g_dbghelp_module = nullptr;
+MiniDumpWriteDumpFn g_mini_dump_write_dump = nullptr;
+// One dump per process: the terminating fault is the one wanted, and a
+// handler that writes twice doubles the window in which it can fault again.
+volatile LONG g_minidump_taken = 0;
+
+void ArmSelfMinidump() {
+    if (g_dbghelp_module != nullptr) return;
+    g_dbghelp_module = LoadLibraryA("dbghelp.dll");
+    if (g_dbghelp_module == nullptr) return;
+    g_mini_dump_write_dump = reinterpret_cast<MiniDumpWriteDumpFn>(
+        GetProcAddress(static_cast<HMODULE>(g_dbghelp_module), "MiniDumpWriteDump"));
+}
+
+// Creates every missing component of `path`'s directory. Returns the path
+// length written into `out`, or 0 when it would not fit.
+size_t CreateDumpDirectory(const char* path) {
+    for (const char* p = path; *p != '\0'; ++p) {
+        if (*p != '\\' && *p != '/') continue;
+        if (p == path) continue;  // a leading slash or drive root
+        char component[MAX_PATH] = {};
+        const size_t length = static_cast<size_t>(p - path);
+        if (length >= sizeof(component)) return 0;
+        std::memcpy(component, path, length);
+        component[length] = 0;
+        CreateDirectoryA(component, nullptr);  // exists is not an error
+    }
+    CreateDirectoryA(path, nullptr);
+    return std::strlen(path);
+}
+
+void WriteSelfMinidump(EXCEPTION_POINTERS* info, const char* phase) {
+    if (g_mini_dump_write_dump == nullptr) return;
+    if (InterlockedCompareExchange(&g_minidump_taken, 1, 0) != 0) return;
+    char dir[MAX_PATH] = {};
+    const char* env = std::getenv("BLACKWALL_MINIDUMP_DIR");
+    size_t dir_length = 0;
+    if (env != nullptr && env[0] != '\0') {
+        dir_length = std::strlen(env);
+        if (dir_length >= sizeof(dir)) dir_length = 0;
+        else std::memcpy(dir, env, dir_length + 1);
+    }
+    if (dir_length == 0) {
+        const char* local = std::getenv("LOCALAPPDATA");
+        if (local == nullptr || local[0] == '\0') local = ".";
+        dir_length = static_cast<size_t>(
+            std::snprintf(dir, sizeof(dir), "%s\\Blackwall\\minidumps", local));
+        if (dir_length >= sizeof(dir)) return;
+    }
+    if (CreateDumpDirectory(dir) == 0) return;
+    char path[MAX_PATH] = {};
+    const int written =
+        std::snprintf(path, sizeof(path), "%s\\blackwall-minidump-%lu-%llu-%s.dmp", dir,
+                      static_cast<unsigned long>(GetCurrentProcessId()),
+                      static_cast<unsigned long long>(GetTickCount64()), phase);
+    if (written <= 0 || static_cast<size_t>(written) >= sizeof(path)) return;
+    const HANDLE file =
+        CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        char line[256] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][minidump] create failed (%lu): %s\n",
+                      static_cast<unsigned long>(GetLastError()), path);
+        WriteReport(line);
+        return;
+    }
+    MINIDUMP_EXCEPTION_INFORMATION exception_param = {};
+    if (info != nullptr) {
+        exception_param.ThreadId = GetCurrentThreadId();
+        exception_param.ExceptionPointers = info;
+        exception_param.ClientPointers = FALSE;
+    }
+    const MINIDUMP_TYPE dump_type = static_cast<MINIDUMP_TYPE>(
+        MiniDumpWithProcessThreadData | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
+        MiniDumpWithCodeSegs);
+    const BOOL ok = g_mini_dump_write_dump(GetCurrentProcess(), GetCurrentProcessId(), file,
+                                           dump_type,
+                                           info != nullptr ? &exception_param : nullptr,
+                                           nullptr, nullptr);
+    const DWORD error = ok ? 0u : GetLastError();
+    CloseHandle(file);
+    char line[MAX_PATH + 96] = {};
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][minidump] %s at %s (%lu)\n", ok ? "written" : "FAILED",
+                  path, static_cast<unsigned long>(error));
+    WriteReport(line);
 }
 
 LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
@@ -92,6 +214,12 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
     const uintptr_t rip = info->ContextRecord
                               ? static_cast<uintptr_t>(info->ContextRecord->Rip)
                               : 0;
+    // The dump goes down first, while the context the OS captured is intact
+    // and before anything in the report itself can fault a second time.
+    if ((code == 0xC0000005u || code == 0xC0000409u) && rip >= kGuestBase && rip < kGuestLimit &&
+        param1 < 0x10000u) {
+        WriteSelfMinidump(info, "guest");
+    }
     char buffer[1024] = {};
     const int written = std::snprintf(
         buffer, sizeof(buffer),
@@ -320,6 +448,9 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
         return g_previous ? g_previous(info) : EXCEPTION_CONTINUE_SEARCH;
     }
     g_reporting = true;
+    // The backstop dump: a fatal shape the first-chance gate did not name
+    // still leaves a dump behind, whatever killed the process after this.
+    WriteSelfMinidump(info, "unhandled");
     char buffer[kReportCapacity] = {};
     const std::string report = FormatCrashReport(g_context, info);
     const size_t length = report.size() < sizeof(buffer) - 1 ? report.size() : sizeof(buffer) - 1;
@@ -393,6 +524,7 @@ void InstallCrashReporter(const std::string& context) {
     g_reporting = false;
     g_previous = SetUnhandledExceptionFilter(&CrashFilter);
     g_installed = true;
+    ArmSelfMinidump();
     if (!g_tracing && (std::getenv("BLACKWALL_AV_TRACE") || std::getenv("BLACKWALL_TRACE_AV"))) {
         g_trace_handle = AddVectoredExceptionHandler(1u, &TraceFilter);
         g_tracing = g_trace_handle != nullptr;
