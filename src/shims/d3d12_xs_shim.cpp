@@ -13608,6 +13608,25 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
             PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso);
         }
     };
+    // i311: one retry under the runtime-coverage twin, shared by every compile
+    // branch below: the console pairing's under-bind refusal is an
+    // E_INVALIDARG from whichever branch asked for the compile, and every one of
+    // them is answered the same way. A state the twin built is flagged
+    // `twin_built` and is kept out of the library and the disk blob: both name
+    // the state without the signature, so a later run could be answered with it
+    // from a load made under the plain signature, whose list binds the plain
+    // signature the twin's state does not match.
+    bool twin_built = false;
+    const auto retry_under_twin = [&]() {
+        if (hr != E_INVALIDARG || pc_pso != nullptr || state_rs_proxy == nullptr) return;
+        EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
+        if (state_rs_proxy->pc_obj_extended == nullptr) return;
+        desc.pRootSignature = state_rs_proxy->pc_obj_extended;
+        desc.CachedPSO.pCachedBlob = nullptr;
+        desc.CachedPSO.CachedBlobSizeInBytes = 0;
+        hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
+        twin_built = SUCCEEDED(hr) && pc_pso != nullptr;
+    };
     // F9: with a wait configured, the compile goes to the pool and is waited for
     // once. With no wait, this is the one driver call it was before.
     if (answered_by_library) {
@@ -13615,11 +13634,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     } else if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
         hr = CompileGraphicsPipelineWithPool(obj->pc_device, desc, GraphicsPipelineKey(desc),
                                              &pc_pso);
-        if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr != S_OK ? hr : E_FAIL);
-        if (library.library != nullptr && library.library->native != nullptr) {
+        if (FAILED(hr) || !pc_pso) {
+            retry_under_twin();
+            if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr != S_OK ? hr : E_FAIL);
+        }
+        if (!twin_built && library.library != nullptr && library.library->native != nullptr) {
             library.library->native->StorePipeline(library_name.c_str(), pc_pso);
         }
-        persist_blob();
+        if (!twin_built) persist_blob();
         auto* pooled = new XboxD3D12SimpleObjectProxy();
         pooled->lpVtbl = kXboxSimpleObjProxyVtbl.data();
         pooled->pc_obj = pc_pso;
@@ -13659,17 +13681,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
             });
         if (!compiled.ok()) {
             std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
-            return static_cast<intptr_t>(
-                compiled.code == blackwall::StatusCode::ShaderError ? E_OUTOFMEMORY : hr);
+            retry_under_twin();
+            if (FAILED(hr) || !pc_pso) {
+                return static_cast<intptr_t>(
+                    compiled.code == blackwall::StatusCode::ShaderError ? E_OUTOFMEMORY : hr);
+            }
         }
     } else {
         hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
     }
-    if (pc_pso != nullptr && !answered_by_library && library.library != nullptr &&
-        library.library->native != nullptr) {
+    if (pc_pso != nullptr && !twin_built && !answered_by_library &&
+        library.library != nullptr && library.library->native != nullptr) {
         library.library->native->StorePipeline(library_name.c_str(), pc_pso);
     }
-    persist_blob();
+    if (!twin_built) persist_blob();
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] " << DiagTag()
                   << " XboxID3D12Device::CreateGraphicsPipelineState("
@@ -13683,18 +13708,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
                   << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
     }
     // i311: the host refusing the guest's own signature with E_INVALIDARG is
-    // the console pairing's under-bind, so the state is retried once under the
-    // runtime-coverage twin. The cached blob, built under the plain signature,
-    // does not apply to the twin's.
-    if (hr == E_INVALIDARG && pc_pso == nullptr && state_rs_proxy != nullptr) {
-        EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
-        if (state_rs_proxy->pc_obj_extended != nullptr) {
-            desc.pRootSignature = state_rs_proxy->pc_obj_extended;
-            desc.CachedPSO.pCachedBlob = nullptr;
-            desc.CachedPSO.CachedBlobSizeInBytes = 0;
-            hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
-        }
-    }
+    // the console pairing's under-bind; the retry under the twin is shared with
+    // the pool and ceiling branches above. The cached blob, built under the
+    // plain signature, does not apply to the twin's, and the retry clears it.
+    retry_under_twin();
     if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
     auto* proxy = new XboxD3D12SimpleObjectProxy();
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
@@ -14397,23 +14414,11 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
         }
     }
     const UINT guest_range_count = static_cast<UINT>(ranges.size());
-    // The coverage reads the guest's own spans and grows `ranges`, which the
-    // parameters above already point into, so it is computed against the
-    // separate span list and the pointers are fixed once the vector is final.
-    for (const uint32_t space : spaces) {
-        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, space, bound_spans, ranges);
-        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, space, bound_spans, ranges);
-        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, space, bound_spans, ranges);
-    }
-    // Sampler coverage takes the static-sampler form, because a sampler range
-    // cannot share a descriptor table with the register classes above and the
-    // console model has no sampler heap of its own to bind one from. The
-    // guest's own static samplers are binds too, so the complement stays clear
-    // of them. The settings are the stand-in the console sampler path itself
-    // stages - linear wrap - since the sampler block the console runtime
-    // configures is not carried in the blob the title serialized. The host
-    // caps how many a signature may carry, so the coverage stops at that cap,
-    // low registers first.
+    // The guest's own static samplers are binds too: their (space, register)
+    // spans join the complement's, and their spaces join the covered set before
+    // the register classes below are covered, so a module declaring an SRV or a
+    // CBV in a space the guest names only through a static sampler is covered
+    // as well.
     for (const D3D12_STATIC_SAMPLER_DESC& sampler : samplers) {
         D3D12_DESCRIPTOR_RANGE1 bound{};
         bound.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
@@ -14428,7 +14433,24 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
             spaces.push_back(space);
         }
     }
-    uint32_t sampler_budget = 2032u;
+    // The coverage reads the guest's own spans and grows `ranges`, which the
+    // parameters above already point into, so it is computed against the
+    // separate span list and the pointers are fixed once the vector is final.
+    for (const uint32_t space : spaces) {
+        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, space, bound_spans, ranges);
+        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, space, bound_spans, ranges);
+        AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, space, bound_spans, ranges);
+    }
+    // Sampler coverage takes the static-sampler form, because a sampler range
+    // cannot share a descriptor table with the register classes above and the
+    // console model has no sampler heap of its own to bind one from. The
+    // settings are the stand-in the console sampler path itself stages - linear
+    // wrap - since the sampler block the console runtime configures is not
+    // carried in the blob the title serialized. The host caps how many static
+    // samplers one signature may carry at 2032 in total, and the guest's own
+    // count against the same cap, so the coverage's budget is what the cap
+    // leaves them; it stops there, low registers first.
+    uint32_t sampler_budget = src_sampler_count < 2032u ? 2032u - src_sampler_count : 0u;
     for (const uint32_t space : spaces) {
         if (sampler_budget == 0u) break;
         std::vector<D3D12_DESCRIPTOR_RANGE1> sampler_gaps;
@@ -14461,7 +14483,9 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
     // the spaces it covers, each range's offset naming its own register. A
     // signature whose own binds already cover everything leaves no gap to
     // append, and the twin would be the guest's own signature - there is no
-    // twin, then, and the caller keeps the guest's own.
+    // twin, then, and the caller keeps the guest's own. A signature whose
+    // static samplers spend the whole cap leaves no budget either, and the
+    // sampler coverage below adds nothing.
     if (ranges.size() == static_cast<size_t>(guest_range_count)) {
         deserializer->Release();
         return E_NOTIMPL;
@@ -14514,11 +14538,15 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
 }
 
 // Builds and attaches the runtime-coverage twin to a root-signature proxy the
-// COM path hands out. One build per proxy, done before the proxy is published,
-// so the creation paths and the lists only ever read it.
+// COM path hands out. One build per proxy, serialized under the lock and
+// re-checked inside it: two guest threads can refuse the first state under one
+// signature at the same time, and without the lock both would build a twin and
+// the loser's would leak while the proxy's fields were published torn.
 void AttachRuntimeCoverageTwin(XboxD3D12SimpleObjectProxy* proxy, ID3D12Device* device,
                                const void* blob, size_t bytes) {
     if (proxy == nullptr || device == nullptr || blob == nullptr || bytes == 0) return;
+    static std::mutex twin_build_mutex;
+    std::lock_guard<std::mutex> lock(twin_build_mutex);
     if (proxy->pc_obj_extended != nullptr) return;
     ID3D12RootSignature* twin = nullptr;
     UINT slot = 0;
@@ -14531,8 +14559,12 @@ void AttachRuntimeCoverageTwin(XboxD3D12SimpleObjectProxy* proxy, ID3D12Device* 
         }
         return;
     }
-    proxy->root_sig_blob.assign(static_cast<const uint8_t*>(blob),
-                                static_cast<const uint8_t*>(blob) + bytes);
+    // The lazy path passes the proxy's own bytes back in, so the vector is
+    // stored over only when the caller brought the blob from outside.
+    if (proxy->root_sig_blob.empty()) {
+        proxy->root_sig_blob.assign(static_cast<const uint8_t*>(blob),
+                                    static_cast<const uint8_t*>(blob) + bytes);
+    }
     proxy->pc_obj_extended = twin;
     proxy->extended_table_slot = slot;
 }
@@ -14553,6 +14585,10 @@ HRESULT EnsureEntryRuntimeCoverageTwin(RootSignatureEntry* entry, ID3D12Device* 
     if (entry == nullptr || device == nullptr) return E_INVALIDARG;
     if (entry->native_extended != nullptr) return S_OK;
     if (entry->serialized.empty()) return E_NOTIMPL;
+    // i311: the same one-build-per-entry guarantee under concurrent refusals.
+    static std::mutex twin_build_mutex;
+    std::lock_guard<std::mutex> lock(twin_build_mutex);
+    if (entry->native_extended != nullptr) return S_OK;
     ID3D12RootSignature* twin = nullptr;
     UINT slot = 0;
     const HRESULT hr = BuildExtendedRootSignature(device, entry->serialized.data(),
@@ -22124,6 +22160,27 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         // driver is asked. A cache hit above adds no bytes and is not measured,
         // and the pipeline this builds is cached for the device's life, so in this
         // path the bytes are held rather than handed back.
+        //
+        // i311: one retry under the runtime-coverage twin, shared by every
+        // compile branch: the console pairing's under-bind refusal is an
+        // E_INVALIDARG from whichever branch asked for the compile. A state the
+        // twin built is flagged `twin_built` and is kept out of the library and
+        // the disk blob: both name the state with the signature blob's digest,
+        // so a later run would be answered with it from a load made under the
+        // plain signature, and that run builds no twin of its own while its
+        // lists bind the plain signature the twin's state does not match.
+        bool twin_built = false;
+        const auto retry_under_twin = [&]() {
+            if (hr != E_INVALIDARG || entry->native != nullptr) return;
+            if (FAILED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) return;
+            pso_desc.pRootSignature = rs_it->second->native_extended;
+            pso_desc.CachedPSO.pCachedBlob = nullptr;
+            pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
+            hr = GuardedCreateGraphicsPipeline(native_dev, pso_desc, &entry->native,
+                                               library_digest,
+                                               vs_tr.translated_hash ^ ps_tr.translated_hash);
+            twin_built = SUCCEEDED(hr) && entry->native != nullptr;
+        };
         if (entry->native) {
             // The library answered it: nothing was compiled, so there are no bytes
             // to hold against the ceiling.
@@ -22138,7 +22195,11 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
                                                  &entry->native);
             if (FAILED(hr) || !entry->native) {
                 entry->native = nullptr;
-                return static_cast<int32_t>(hr != S_OK ? hr : E_FAIL);
+                retry_under_twin();
+                if (FAILED(hr) || !entry->native) {
+                    entry->native = nullptr;
+                    return static_cast<int32_t>(hr != S_OK ? hr : E_FAIL);
+                }
             }
         } else if (ShaderHeapCeilingArmed()) {
             const std::uint64_t shader_bytes =
@@ -22147,34 +22208,31 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
                 blackwall::gpu::CompileShader(ShimShaderHeap(), shader_bytes, build);
             if (!compiled.ok()) {
                 std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
-                return compiled.code == blackwall::StatusCode::ShaderError
-                           ? static_cast<int32_t>(E_OUTOFMEMORY)
-                           : static_cast<int32_t>(hr);
+                retry_under_twin();
+                if (FAILED(hr) || !entry->native) {
+                    entry->native = nullptr;
+                    return compiled.code == blackwall::StatusCode::ShaderError
+                               ? static_cast<int32_t>(E_OUTOFMEMORY)
+                               : static_cast<int32_t>(hr);
+                }
             }
         } else {
             const blackwall::Status built = build(0);
             if (!built.ok()) {
-                return static_cast<int32_t>(hr);
+                retry_under_twin();
+                if (FAILED(hr) || !entry->native) {
+                    entry->native = nullptr;
+                    return static_cast<int32_t>(hr);
+                }
             }
-        }
-        // i311: a refusal with E_INVALIDARG is the console pairing's under-bind,
-        // so the state is retried once under the runtime-coverage twin. The
-        // cached blob, if one was handed in, was compiled under the plain
-        // signature and does not apply to the twin's.
-        if (hr == E_INVALIDARG && entry->native == nullptr &&
-            SUCCEEDED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) {
-            pso_desc.pRootSignature = rs_it->second->native_extended;
-            pso_desc.CachedPSO.pCachedBlob = nullptr;
-            pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
-            hr = GuardedCreateGraphicsPipeline(native_dev, pso_desc, &entry->native,
-                                               library_digest,
-                                               vs_tr.translated_hash ^ ps_tr.translated_hash);
         }
         // What the library did not hold is stored in it, so the next run finds it.
         // A state the library answered is not stored again: the hit already says it
         // holds the state, and storing it a second time would count as a store for
-        // a pipeline that was never compiled.
-        if (!answered_by_library && dev.active_library && dev.active_library->native) {
+        // a pipeline that was never compiled. A state the twin built is not stored
+        // either, for the reason the flag carries above.
+        if (!twin_built && !answered_by_library && dev.active_library &&
+            dev.active_library->native) {
             if (SUCCEEDED(dev.active_library->native->StorePipeline(library_name.c_str(),
                                                                     entry->native))) {
                 ++dev.library_pso_stores;
@@ -22188,8 +22246,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
                                      rs_it->second->blob_digest);
         // F29: a state this run compiled has its blob written for the next run, and
         // is tracked as resident so a later sweep can tell a state the frame draws
-        // with from one it never touches.
-        if (!answered_by_library && cached_blob.empty()) {
+        // with from one it never touches. A state the twin built stays out of it:
+        // the digest names the signature blob, and a later run that loads the blob
+        // under the plain signature builds no twin of its own to match it.
+        if (!twin_built && !answered_by_library && cached_blob.empty()) {
             PersistPsoBlob(dev, native_dev, library_digest, entry->native);
         }
         entry->native->AddRef();
@@ -22324,7 +22384,14 @@ int32_t D3D12XboxCreateComputePipelineState(
             HRESULT hr = GuardedCreateComputePipeline(
                 native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash);
             // i311: the refusal the console pairing's under-bind gets is answered
-            // with one retry under the runtime-coverage twin.
+            // with one retry under the runtime-coverage twin. A state the twin
+            // built is flagged and kept out of the library and the disk blob
+            // below: both name the state with the signature blob's digest, so a
+            // later run would be answered with it from a load made under the
+            // plain signature, and that run builds no twin of its own while its
+            // dispatch binds the plain signature the twin's state does not
+            // match.
+            bool twin_built = false;
             if (hr == E_INVALIDARG && entry->native == nullptr &&
                 SUCCEEDED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) {
                 pso_desc.pRootSignature = rs_it->second->native_extended;
@@ -22332,17 +22399,18 @@ int32_t D3D12XboxCreateComputePipelineState(
                 pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
                 hr = GuardedCreateComputePipeline(
                     native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash);
+                twin_built = SUCCEEDED(hr) && entry->native != nullptr;
             }
             if (FAILED(hr) || !entry->native) {
                 return static_cast<int32_t>(hr);
             }
-            if (dev.active_library && dev.active_library->native) {
+            if (!twin_built && dev.active_library && dev.active_library->native) {
                 if (SUCCEEDED(dev.active_library->native->StorePipeline(library_name.c_str(),
                                                                        entry->native))) {
                     ++dev.library_pso_stores;
                 }
             }
-            if (cached_blob.empty()) {
+            if (!twin_built && cached_blob.empty()) {
                 PersistPsoBlob(dev, native_dev, library_digest, entry->native);
             }
         }
