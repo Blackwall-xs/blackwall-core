@@ -81,7 +81,10 @@ constexpr int kDevCreateFence = 36;
 constexpr int kDevGetResourceTiling = 42;
 constexpr int kDevCreatePipelineState = 47;
 constexpr int kDevCreateCommittedResource1 = 53;
-constexpr int kDevCreateStateObject = 61;
+// Slot 61 is the console's sampler creation (the call site passes a
+// description and a record, not a state-object shape), so it gets its own
+// constant rather than reusing the state-object slot's name.
+constexpr int kDevCreateSamplerX = 61;
 constexpr int kDevGetRaytracingPrebuildInfo = 62;
 constexpr int kDevGetResourceAllocationInfo2 = 67;
 constexpr int kDevCreateCommittedResource2 = 70;
@@ -197,7 +200,7 @@ int RunComVtableParity() {
     // every kind the method takes.
     SX_CHECK(CallSlot(device, kDevCreatePipelineState, static_cast<void*>(nullptr),
                       static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
-    SX_CHECK(CallSlot(device, kDevCreateStateObject, static_cast<void*>(nullptr),
+    SX_CHECK(CallSlot(device, kDevCreateSamplerX, static_cast<void*>(nullptr),
                       static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
     SX_CHECK(CallSlot(device, kDevGetRaytracingPrebuildInfo, static_cast<void*>(nullptr),
                       static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);

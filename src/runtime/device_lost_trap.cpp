@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
 
 namespace blackwall::runtime {
@@ -138,6 +139,20 @@ LONG WINAPI DeviceLostTrapVectoredHandler(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (!MessageNamesDeviceRemoval(message, message_len)) {
+        // BLACKWALL_D3D_DEBUG_ECHO=1 echoes every debug-print message the trap
+        // intercepts to stderr, not only the device-removal lines; the raw
+        // debug-layer text is unsanitized, so the echo stays off by default.
+        static const bool echo = []() {
+            const char* v = std::getenv("BLACKWALL_D3D_DEBUG_ECHO");
+            return v && v[0] == '1';
+        }();
+        if (echo) {
+            char line[kMaxTrapMessage + 64];
+            std::snprintf(line, sizeof(line), "[Blackwall][d3d-debug] %.*s\n",
+                          static_cast<int>(message_len), message);
+            std::fputs(line, stderr);
+            std::fflush(stderr);
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
