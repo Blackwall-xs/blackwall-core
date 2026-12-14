@@ -3184,6 +3184,11 @@ extern "C" long BW_PSO_SEH_CALL ComputeCompileBody(void* context) {
 // one. The per-device counter beside it is what the cache statistics report.
 std::atomic<uint64_t> g_pso_compiler_faults{0};
 
+// i378: every guarded graphics compile this process asked for, pool workers
+// included. A diagnostic the tests read through the exports below: with the
+// pool armed and the ceiling off, one unique state is one compile, so a count
+// of two says the caller compiled a state the pool had already built.
+std::atomic<uint64_t> g_guarded_graphics_compiles{0};
 
 // One graphics compile, under the guard. A fault is counted and answered with
 // E_FAIL, and nothing is handed back: the driver built no state.
@@ -3192,6 +3197,7 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
                                       ID3D12PipelineState** out, uint64_t state_digest,
                                       uint64_t shader_hash) {
     if (out == nullptr) return E_INVALIDARG;
+    g_guarded_graphics_compiles.fetch_add(1, std::memory_order_relaxed);
     GraphicsCompileCall call;
     call.device = device;
     call.desc = &desc;
@@ -14051,10 +14057,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     // for once. With no wait, this is the one driver call it was before. Either
     // way the tail below does the store, the persist, the trace and the proxy,
     // so a pooled state carries the same retained description and residency
-    // marks a synchronous one does.
+    // marks a synchronous one does. The flag keeps the N7 chain below off the
+    // pooled path: the pool already built the state (or its failure is the one
+    // the tail hands back), and a second compile here would build it again and
+    // leave the first one behind unreleased.
+    bool compiled_by_pool = false;
     if (answered_by_library) {
         // The library answered the state: nothing was compiled.
     } else if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
+        compiled_by_pool = true;
         hr = CompileGraphicsPipelineWithPool(obj->pc_device, desc, GraphicsPipelineKey(desc),
                                              &pc_pso);
         if (FAILED(hr) || !pc_pso) {
@@ -14067,8 +14078,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     // E_OUTOFMEMORY with the ceiling's line on stderr, rather than as a device
     // that stopped answering.
     std::uint64_t shader_bytes = 0;
-    if (answered_by_library) {
-        // Nothing to compile and nothing to hold against the ceiling.
+    if (answered_by_library || compiled_by_pool) {
+        // Nothing to compile and nothing to hold against the ceiling: the
+        // library answered it, or the pool's compile above already produced the
+        // state, or produced the failure the tail below returns.
     } else if (ShaderHeapCeilingArmed()) {
         shader_bytes = GraphicsShaderBytecodeBytes(desc);
         const blackwall::Status compiled = blackwall::gpu::CompileShader(
@@ -19158,6 +19171,19 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsEnableExperimentalFeatures(
     (void)numFeatures; (void)pIIDs; (void)pConfigurationStructs; (void)pConfigurationStructSizes;
     return XGR_S_OK;
 #endif
+}
+
+// i378: how many guarded graphics compiles this process has asked for, pool
+// workers included, and a reset for a test that wants to start from zero. The
+// pool path must leave the count at one per unique state: a second compile of
+// a state the pool already built means the caller's path ran the compile twice
+// and left the first state behind unreleased.
+extern "C" BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount() {
+    return g_guarded_graphics_compiles.load(std::memory_order_relaxed);
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount() {
+    g_guarded_graphics_compiles.exchange(0, std::memory_order_relaxed);
 }
 
 // The host's `ID3D12Device5` behind the title's device, so that a helper of

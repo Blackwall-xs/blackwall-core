@@ -269,6 +269,13 @@ BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device);
 // ---------------------------------------------------------------------------
 // Blackwall synthetic handle-based test harness APIs (NOT retail Xbox ABI)
 // ---------------------------------------------------------------------------
+// i378: how many guarded graphics pipeline compiles this process has asked
+// for, the pool's workers included. A diagnostic for the shim tests: with the
+// pool armed and the shader-heap ceiling off, one unique state is one compile,
+// so a count above that says a path compiled a state twice and left the first
+// one behind unreleased. The reset lets a test start from a known count.
+BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount();
+BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount();
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateSyntheticDevice(
     const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params,
     uint64_t* out_device_handle);
