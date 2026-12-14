@@ -2438,6 +2438,128 @@ int main() {
         refuse_signature(bad_name, "name past the blob");
     }
 
+    // Issue #342: split descriptor-width ranges and table-region resolution.
+    // A 4-dword raw SRV at t0 and an 8-dword structured SRV at t13 share one
+    // root slot and class; CollectBindings must keep them separate so the root
+    // signature never claims t0..t13, and a fetch at table dword 13 must land
+    // on the structured view's binding.
+    {
+        using blackwall::rdna2::NativeProgram;
+        using blackwall::rdna2::HwStage;
+        using blackwall::rdna2::ResourceClass;
+        using blackwall::rdna2::ResourceBindings;
+        using blackwall::rdna2::ResourceBinding;
+        using blackwall::rdna2::DescriptorFetch;
+        using blackwall::rdna2::DescriptorUse;
+        using blackwall::rdna2::RootLayoutEntry;
+        using blackwall::rdna2::UsedResourceEntry;
+        auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        auto push_smem = [&](std::vector<uint8_t>& b, uint32_t op, uint32_t sdata,
+                             uint32_t sbase, uint32_t soffset, uint32_t offset) {
+            push_u32(b, (0x3Du << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+            push_u32(b, offset | (soffset << 25));
+        };
+        auto layout_entry = [](uint32_t root_type, uint32_t base, uint32_t dwords,
+                               uint8_t slot, uint8_t space) {
+            RootLayoutEntry e{};
+            e.root_type = root_type;
+            e.table_offset = 0;
+            e.user_sgprs = dwords;
+            e.base_register = base;
+            e.first_user_data_dword = static_cast<uint8_t>(base);
+            e.root_slot = slot;
+            e.register_space = space;
+            return e;
+        };
+        auto used_entry = [](uint8_t kind, uint8_t root_type, uint32_t table_offset,
+                             uint32_t lower_bound, uint32_t stride, uint8_t descriptor_dwords,
+                             uint8_t user_dword, uint8_t slot, uint8_t value_type,
+                             uint8_t components, uint8_t space) {
+            UsedResourceEntry e{};
+            e.resource_type = kind;
+            e.root_type = root_type;
+            e.table_offset = table_offset;
+            e.lower_bound = lower_bound;
+            e.stride = stride;
+            e.descriptor_dwords = descriptor_dwords;
+            e.first_user_data_dword = user_dword;
+            e.root_slot = slot;
+            e.value_type = value_type;
+            e.components = components;
+            e.register_space = space;
+            return e;
+        };
+        const uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
+        const uint32_t kNullSoffset = 0x7Fu;
+        auto validate = [](const std::vector<uint8_t>& dxbc, const char* what) {
+            blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(dxbc);
+            if (vr.available) {
+                if (!vr.passed) {
+                    std::cerr << "[FAIL] F23 " << what << " DXIL validation error: " << vr.error
+                              << "\n";
+                }
+                SX_CHECK(vr.passed);
+            }
+        };
+        NativeProgram split{};
+        split.stage = HwStage::Cs;
+        split.threads = {64u, 1u, 1u};
+        split.wave64 = false;
+        split.vgprs = 8;
+        split.sgprs = 16;
+        split.layout.push_back(layout_entry(0u, 6u, 2u, 1u, 2u));  // descriptor table t0..t15
+        // 4-dword raw SRV at t0, table dwords 0..3.
+        split.used.push_back(
+            used_entry(11u, 0u, 0u, 0u, 0u, 4u, 0u, 1u, 5u, 1u, 2u));
+        // 8-dword structured SRV at t13, table dwords 13..20.
+        split.used.push_back(
+            used_entry(12u, 0u, 13u, 13u, 16u, 8u, 0u, 1u, 5u, 1u, 2u));
+        // s_load_dwordx4 s[8:11], s[6:7], 0x0: a fetch at table dword 0 -> t0 binding.
+        push_smem(split.code, 0x002u, 8u, 6u, kNullSoffset, 0x0u);
+        // buffer_load_dword v0, v0, s[8:11], 0 offen
+        push_u32(split.code, (0x38u << 26) | (0x00Cu << 18) | (1u << 12));
+        push_u32(split.code, (2u << 16) | (0u << 8) | 0u | (kNullSoffset << 24));
+        push_u32(split.code, kEndpgm);
+
+        ResourceBindings split_plan;
+        SX_CHECK(LiftResourceBindings(split, split_plan).ok());
+        SX_CHECK(split_plan.metadata_driven);
+        // Two bindings: t0 (raw, range 1) and t13 (structured, range 1).
+        SX_CHECK(split_plan.bindings.size() == 2u);
+        const ResourceBinding* t0 = split_plan.FindRootRange(1u, ResourceClass::kSrv);
+        SX_CHECK(t0 != nullptr);
+        SX_CHECK(t0->dxil_kind == 11u);  // RawBuffer
+        SX_CHECK(t0->lower_bound == 0u);
+        SX_CHECK(t0->range == 1u);
+        const ResourceBinding* t13 = nullptr;
+        for (const auto& b : split_plan.bindings) {
+            if (b.lower_bound == 13u) {
+                t13 = &b;
+                break;
+            }
+        }
+        SX_CHECK(t13 != nullptr);
+        SX_CHECK(t13->dxil_kind == 12u);  // StructuredBuffer
+        SX_CHECK(t13->lower_bound == 13u);
+        SX_CHECK(t13->range == 1u);
+        SX_CHECK(t13->stride == 16u);
+        // The fetch at table dword 0 lands on the t0 binding, not t13's.
+        const DescriptorFetch* fetch = split_plan.FindFetch(8u);
+        SX_CHECK(fetch != nullptr);
+        SX_CHECK(fetch->binding < split_plan.bindings.size());
+        SX_CHECK(split_plan.bindings[fetch->binding].lower_bound == 0u);
+        // The load through the fetched descriptor resolves to the t0 binding.
+        const DescriptorUse* use = split_plan.FindUse(ResourceClass::kSrv, 8u);
+        SX_CHECK(use != nullptr);
+        SX_CHECK(split_plan.bindings[use->binding].lower_bound == 0u);
+        std::vector<uint8_t> split_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(split, split_dxbc).ok());
+        validate(split_dxbc, "split-width table ranges");
+    }
+
     std::cout << "[PASS] test_shader_pipeline (DXIL/Xbox strip + WARP graphics PSO + compute UAV readback)\n";
     return 0;
 }

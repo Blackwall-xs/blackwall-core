@@ -374,6 +374,12 @@ struct DescriptorFetch {
     // The fetch's offset comes from a scalar register, so the descriptor's
     // index within the table is a run-time value.
     bool dynamic_index = false;
+    // The binding this fetch's table offset lands on, as an index into
+    // `ResourceBindings::bindings`.  Split bindings for one root slot and
+    // class are distinguished by width/kind/space, so a fetch must resolve to
+    // the binding whose table region covers its offset instead of the first
+    // binding of its class.
+    uint32_t binding = 0;
     // The bytes the fetch's descriptor index covers, which is what the index
     // expression is divided by for a dynamic fetch.
     uint32_t index_scale_bytes = 16;

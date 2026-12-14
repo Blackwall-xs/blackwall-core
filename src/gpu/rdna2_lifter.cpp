@@ -514,7 +514,10 @@ private:
             bool found = false;
             for (size_t i = 0; i < out.bindings.size(); ++i) {
                 if (out.bindings[i].root_slot == static_cast<int32_t>(root_slot) &&
-                    out.bindings[i].cls == cls) {
+                    out.bindings[i].cls == cls &&
+                    out.bindings[i].dxil_kind == static_cast<int32_t>(ur.resource_type) &&
+                    out.bindings[i].space == static_cast<int32_t>(ur.register_space) &&
+                    out.bindings[i].stride == ur.stride) {
                     index = i;
                     found = true;
                     break;
@@ -536,11 +539,33 @@ private:
                 index = out.bindings.size() - 1u;
             } else {
                 ResourceBinding& binding = out.bindings[index];
-                const uint32_t low = std::min(binding.lower_bound, ur.lower_bound);
-                const uint32_t high = std::max(binding.lower_bound + binding.range - 1u,
-                                               ur.lower_bound);
-                binding.lower_bound = low;
-                binding.range = high - low + 1u;
+                // Merge only into a contiguous span: a gap between entries
+                // means the table's regions belong to different bindings, so
+                // the root signature never claims a range it does not bind.
+                const uint32_t next = binding.lower_bound + binding.range;
+                if (ur.lower_bound == next) {
+                    binding.range += 1u;
+                } else if (ur.lower_bound < next) {
+                    const uint32_t low = std::min(binding.lower_bound, ur.lower_bound);
+                    const uint32_t high = std::max(binding.lower_bound + binding.range - 1u,
+                                                   ur.lower_bound);
+                    binding.lower_bound = low;
+                    binding.range = high - low + 1u;
+                } else {
+                    ResourceBinding nbinding{};
+                    nbinding.cls = cls;
+                    nbinding.dxil_kind = ur.resource_type;
+                    nbinding.space = ur.register_space;
+                    nbinding.lower_bound = ur.lower_bound;
+                    nbinding.range = 1u;
+                    nbinding.root_slot = static_cast<int32_t>(root_slot);
+                    nbinding.stride = ur.stride;
+                    nbinding.element_type = ur.value_type;
+                    nbinding.components = ur.components;
+                    if (cls == ResourceClass::kCbv) nbinding.cbv_size = ur.stride;
+                    out.bindings.push_back(nbinding);
+                    continue;
+                }
                 if (binding.dxil_kind == 0u) binding.dxil_kind = ur.resource_type;
                 if (binding.stride == 0u) binding.stride = ur.stride;
                 if (binding.element_type == 0u) binding.element_type = ur.value_type;
@@ -647,6 +672,21 @@ private:
             matched != nullptr && matched->lower_bound >= descriptor_index
                 ? matched->lower_bound - descriptor_index
                 : descriptor_index;
+        // With split bindings for one root slot and class, the fetch must land
+        // on the binding whose table region covers its offset - not merely the
+        // first binding of its class - so a 4-dword view at t13 and an
+        // 8-dword texture at t0 never resolve against one another's range.
+        const uint32_t root_slot = root->root_slot;
+        const ResourceClass cls = fetch_info.cls;
+        for (size_t i = 0; i < out.bindings.size(); ++i) {
+            const ResourceBinding& b = out.bindings[i];
+            if (b.root_slot != static_cast<int32_t>(root_slot) || b.cls != cls) continue;
+            if (descriptor_index >= b.lower_bound &&
+                descriptor_index < b.lower_bound + b.range) {
+                fetch_info.binding = static_cast<uint32_t>(i);
+                break;
+            }
+        }
         for (const DescriptorFetch& existing : out.fetches) {
             if (existing.descriptor_register == descriptor_register &&
                 existing.root_slot == fetch_info.root_slot) {
@@ -677,9 +717,7 @@ private:
                 }
             }
             if (fetch == nullptr) return;
-            const std::optional<uint32_t> index = RootRangeIndex(out, fetch->root_slot, cls);
-            if (!index.has_value()) return;
-            PushUse(out, cls, register_code, *index, fetch->constant_index,
+            PushUse(out, cls, register_code, fetch->binding, fetch->constant_index,
                     fetch->dynamic_index, false, sampled);
             return;
         }
