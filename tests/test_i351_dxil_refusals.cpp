@@ -203,7 +203,7 @@ int main() {
     };
     static constexpr Form kForms[] = {
         // f32, the float predicate set: oeq 1, ogt 2, oge 3, olt 4, ole 5,
-        // one 6, ord 7, uno 8, ueq 9, ule 10, uge 11, ult 12, ugt 13, une 14.
+        // one 6, ord 7, uno 8, ueq 9, ugt 10, uge 11, ult 12, ule 13, une 14.
         {0x000u, "v_cmp_f_f32", 0u},
         {0x001u, "v_cmp_lt_f32", 4u},
         {0x002u, "v_cmp_eq_f32", 1u},
