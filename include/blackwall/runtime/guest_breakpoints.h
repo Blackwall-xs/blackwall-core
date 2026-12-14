@@ -34,6 +34,12 @@ void RemoveGuestBreakpoints();
 /// True between a successful InstallGuestBreakpoints and RemoveGuestBreakpoints.
 bool GuestBreakpointsInstalled();
 
+/// True when the armed watcher holds a patched site at this exact address.
+/// The i338 register-capture probe consults it before arming, so the two
+/// tools never patch the same byte: a second 0xCC over a held byte would read
+/// the watcher's patch as the shipped byte and storm on the site.
+bool GuestBreakpointSiteAt(uintptr_t address);
+
 /// The hit decision for a handle-filtered site: true when the site carries no
 /// handle filter, or when `rcx` (the guest's first argument, the handle being
 /// waited on at a poll site) equals `handle_filter`. Exposed as a testing seam
