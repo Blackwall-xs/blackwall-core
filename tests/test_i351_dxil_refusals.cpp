@@ -39,6 +39,7 @@
 
 namespace {
 
+using blackwall::rdna2::LiftReport;
 using blackwall::rdna2::NativeProgram;
 
 void PushWord(std::vector<uint8_t>& code, uint32_t w) {
@@ -103,7 +104,7 @@ NativeProgram MakeCompute(std::vector<uint8_t> code) {
 
 // One program per compare form: the compare into VCC, the cndmask that reads
 // it, and the sink that carries the answer out.
-bool LiftAndValidate(uint32_t vopc_opcode, const char* what) {
+NativeProgram MakeCompareProgram(uint32_t vopc_opcode) {
     std::vector<uint8_t> code;
     PushSmemX4(code, 4u, 0u, 0u);      // s[4:7]  <- cbuffer words 0..3
     PushSmemX4(code, 8u, 0u, 16u);     // s[8:11] <- cbuffer words 4..7
@@ -112,7 +113,23 @@ bool LiftAndValidate(uint32_t vopc_opcode, const char* what) {
     PushVopc(code, vopc_opcode, Vgpr(0u), 1u);  // vcc = v0 ? v1
     PushCndmask(code, 2u, 4u, 1u);              // v2 = vcc ? s4 : v1
     PushScratchSink(code, 2u, 0u);              // the answer goes out
-    const NativeProgram prog = MakeCompute(std::move(code));
+    return MakeCompute(std::move(code));
+}
+
+// The same program, lifted and kept: the form checks below compare modules
+// byte for byte, so they need the module and not just the validator's verdict.
+// A caller that passes `report` also gets the lift's own account of what it
+// could not lower, which is the only signal that separates a named form from
+// one that fell into the unnamed bucket.
+bool module_of(uint32_t vopc_opcode, std::vector<uint8_t>& out, LiftReport* report = nullptr) {
+    blackwall::rdna2::LiftOptions unopt{};
+    unopt.optimize = false;
+    return blackwall::rdna2::LiftRdna2ToDxil(MakeCompareProgram(vopc_opcode), out, unopt, report)
+        .ok();
+}
+
+bool LiftAndValidate(uint32_t vopc_opcode, const char* what) {
+    const NativeProgram prog = MakeCompareProgram(vopc_opcode);
     std::vector<uint8_t> dxbc;
     // The lift runs unoptimized: with the fixpoint on, this program's
     // operands fold to their start values, the cndmask then folds (both arms
@@ -212,6 +229,39 @@ int main() {
     I351_CHECK(
         blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(negated), negated_module, unopt).ok());
     I351_CHECK(plain_module != negated_module);
+
+    // The always-false form, `v_cmp_f_f32`, is the all-clear mask by
+    // definition: an operand-free compare that answers false on every lane.
+    // So a named form that lowered correctly has to produce a module that
+    // differs from it.  Without these three the suite only proved that
+    // dxil.dll accepts whatever the table produced: dropping the `_o_` line
+    // leaves every program lifting and validating, because a compare that
+    // always answers false is a valid module, and the suite stayed green.
+    std::vector<uint8_t> all_clear;
+    I351_CHECK(module_of(0x000u, all_clear));  // v_cmp_f_f32, the all-clear mask
+    std::vector<uint8_t> o_module;
+    std::vector<uint8_t> u_module;
+    std::vector<uint8_t> nlg_module;
+    LiftReport o_report;
+    LiftReport u_report;
+    LiftReport nlg_report;
+    I351_CHECK(module_of(0x007u, o_module, &o_report));      // o
+    I351_CHECK(module_of(0x008u, u_module, &u_report));      // u
+    I351_CHECK(module_of(0x00Au, nlg_module, &nlg_report));  // nlg
+    I351_CHECK(o_module != all_clear);
+    I351_CHECK(u_module != all_clear);
+    I351_CHECK(nlg_module != all_clear);
+    // The byte comparison above is necessary but not sufficient: a form that
+    // falls into the unnamed bucket holds a bare I32(0) mask, while the named
+    // always-false form builds a select on a false condition, so the two
+    // modules differ in bytes even though both answer false.  Dropping the
+    // `_o_`/`_u_`/`_nlg_` line from the lifter's table therefore still passes
+    // the three checks above.  The lift's own report is the direct signal: an
+    // unnamed form is named in `unsupported_opcodes`, a named one is not, so a
+    // dropped line fails here.
+    I351_CHECK(o_report.unsupported_opcodes.empty());
+    I351_CHECK(u_report.unsupported_opcodes.empty());
+    I351_CHECK(nlg_report.unsupported_opcodes.empty());
 
     // The float always-true spelling has to write an all-set mask, not the
     // all-clear one the unnamed-form path degrades to.  The integer

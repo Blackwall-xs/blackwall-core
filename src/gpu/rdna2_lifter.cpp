@@ -8790,10 +8790,9 @@ Status LiftRdna2ToDxil(
                                          : (is_signed_int ? dxil::pred::kSlt : dxil::pred::kUltI);
                             break;
                         case CmpForm::kNlg:
-                            // Not less and not greater on ordered floats is
-                            // ordered-equal.  The integer families spell no
-                            // nlg form, so only the float side reaches here.
-                            p = is_float ? dxil::pred::kOeq : dxil::pred::kEq;
+                            // Not-less and not-greater is unordered-or-equal: the integer families
+                            // spell no nlg form, so only the float side reaches here.
+                            p = is_float ? dxil::pred::kUeq : dxil::pred::kEq;
                             break;
                         case CmpForm::kOrd:
                         case CmpForm::kUno:
