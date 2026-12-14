@@ -140,6 +140,12 @@ bool GraphicsPsInputsCoveredByVs(const std::vector<uint8_t>& vs_container,
                                  const std::vector<uint8_t>& ps_container,
                                  DxbcLinkageReport* report);
 
+// Reads one container's output signature rows (OSG1, or OSGN on an SM5
+// container): the target interface a caller that declares rows on the module
+// itself must match.  False when the container or the part does not parse.
+bool DxbcOutputSignatureRows(const std::vector<uint8_t>& container,
+                             std::vector<DxbcSignatureRow>* rows);
+
 }  // namespace blackwall::gpu
 
 #endif  // BLACKWALL_GPU_DXBC_LINKAGE_H

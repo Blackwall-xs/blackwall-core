@@ -48,6 +48,7 @@
 
 #include "blackwall/gpu/dxbc_linkage.h"
 #include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/dxil_metadata.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/shader_ir.h"
@@ -405,6 +406,151 @@ void TestSm5ShapeIsRepaired() {
     SX_CHECK(check.coverage_complete);
 }
 
+// Issue #325: the pass-through console SM6 containers.  The container repair
+// above widens the OSG1, but dxil.dll then refuses the whole module ("Container
+// part 'Program Output Signature' does not match expected for module") because
+// the module's own metadata still declares the narrower interface, and the
+// host answers the state with a silent E_INVALIDARG.  The module-level repair
+// declares the consumer's rows in the module's dx.entryPoints metadata, the
+// constants block and the PSV0 output table, and hands over only what dxil.dll
+// validates.
+
+// The lifted fixture pair this issue's pins share: a bare vertex program that
+// exports SV_Position only, and a pixel program that interpolates attribute 1
+// into SV_Target0, so the pair is unlinked by TEXCOORD1.
+void LiftedUnlinkedFixture(blackwall::ShaderTranslationResult* vertex,
+                           blackwall::ShaderTranslationResult* pixel) {
+    auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+        for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+    };
+    constexpr uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
+    auto push_exp = [&push_u32](std::vector<uint8_t>& buf, uint32_t target) {
+        push_u32(buf, (0x3Eu << 26) | (1u << 12) | (1u << 11) | (target << 4) | 0xFu);
+        push_u32(buf, (13u << 24) | (12u << 16) | (11u << 8) | 10u);
+    };
+    auto bare = [push_u32, kEndpgm, push_exp](uint32_t target,
+                                              const std::vector<uint8_t>& prefix) {
+        std::vector<uint8_t> code = prefix;
+        push_exp(code, target);
+        push_u32(code, kEndpgm);
+        while (code.size() < 16u * 4u) push_u32(code, 0xDEADBEEFu);
+        code.resize(16u * 4u);
+        return code;
+    };
+    // v_interp_p1_f32 v4, attribute 1, channel 0.
+    std::vector<uint8_t> interp;
+    push_u32(interp, (0x32u << 26) | (4u << 18) | (1u << 10) | (0u << 8) | 0u);
+    SX_CHECK(blackwall::TranslateXboxShaderToPc(bare(12u, {}), *vertex).ok());
+    SX_CHECK(blackwall::TranslateXboxShaderToPc(bare(0u, interp), *pixel).ok());
+}
+
+void TestModuleMetadataDeclaresConsumerRows() {
+    blackwall::ShaderTranslationResult vertex, pixel;
+    LiftedUnlinkedFixture(&vertex, &pixel);
+    DxbcLinkageReport missing{};
+    SX_CHECK(!blackwall::gpu::GraphicsPsInputsCoveredByVs(vertex.pc_bytecode,
+                                                          pixel.pc_bytecode, &missing));
+    SX_CHECK_EQ(missing.missing_rows.size(), 1u);
+    SX_CHECK(missing.missing_rows[0].name == "TEXCOORD");
+    SX_CHECK_EQ(missing.missing_rows[0].semantic_index, 1u);
+
+    // The module-level repair: the edited vertex container must be one dxil.dll
+    // validates, the coverage must hold against the consumer, and the refusal
+    // reason must stay empty.
+    DxbcLinkageReport report{};
+    std::vector<uint8_t> edited;
+    SX_CHECK(blackwall::gpu::RepairGraphicsVsPsLinkageModule(
+        vertex.pc_bytecode, pixel.pc_bytecode, &edited, &report));
+    SX_CHECK(report.refusal_reason.empty());
+    // The consumer's TEXCOORD1 row is new; the count also carries the widened
+    // SV_Position row the container repair re-points for the consumer's mask.
+    SX_CHECK(report.added_rows >= 1u);
+    auto judged = blackwall::dxil::ValidateDxbcContainer(edited);
+    if (judged.available) {
+        if (!judged.passed) {
+            std::fprintf(stderr,
+                         "[test_d3d12_xs_linkage] dxil.dll refused the edited module: %s\n",
+                         judged.error.c_str());
+        }
+        SX_CHECK(judged.passed);
+    }
+    DxbcLinkageReport check{};
+    SX_CHECK(blackwall::gpu::GraphicsPsInputsCoveredByVs(edited, pixel.pc_bytecode, &check));
+    SX_CHECK(check.coverage_complete);
+}
+
+void TestModuleRepairLeavesLinkedPairAlone() {
+    // A pair whose coverage already holds needs no module edit: the vertex
+    // module's own metadata already names everything the consumer reads, and
+    // the repair refuses instead of touching the bytes.
+    blackwall::ShaderTranslationResult vertex, pixel;
+    LiftedUnlinkedFixture(&vertex, &pixel);
+    DxbcLinkageReport report{};
+    std::vector<uint8_t> edited;
+    SX_CHECK(blackwall::gpu::RepairGraphicsVsPsLinkageModule(
+        vertex.pc_bytecode, vertex.pc_bytecode, &edited, &report) == false);
+    SX_CHECK(edited.empty());
+}
+
+void TestModuleRepairRefusesBrokenModule() {
+    // A vertex container whose DXIL payload does not parse cannot be edited:
+    // the repair refuses and the caller keeps its own bytes.
+    blackwall::ShaderTranslationResult vertex, pixel;
+    LiftedUnlinkedFixture(&vertex, &pixel);
+    std::vector<uint8_t> broken = vertex.pc_bytecode;
+    // Flip a byte deep inside the container, past the part headers, where the
+    // DXIL program's bitcode lives.
+    const size_t deep = broken.size() - broken.size() / 4u;
+    broken[deep] = static_cast<uint8_t>(broken[deep] ^ 0x5Au);
+    DxbcLinkageReport report{};
+    std::vector<uint8_t> edited;
+    SX_CHECK(blackwall::gpu::RepairGraphicsVsPsLinkageModule(broken, pixel.pc_bytecode,
+                                                             &edited, &report) == false);
+    SX_CHECK(!report.refusal_reason.empty());
+    SX_CHECK(edited.empty());
+}
+
+void TestModuleRepairKeepsContainerShape() {
+    // The edit touches the DXIL bitcode and the PSV0; every other part keeps
+    // its fourcc, its size and its bytes, in the order the lift wrote them.
+    blackwall::ShaderTranslationResult vertex, pixel;
+    LiftedUnlinkedFixture(&vertex, &pixel);
+    DxbcLinkageReport report{};
+    std::vector<uint8_t> edited;
+    SX_CHECK(blackwall::gpu::RepairGraphicsVsPsLinkageModule(
+        vertex.pc_bytecode, pixel.pc_bytecode, &edited, &report));
+    // This container shape: 32-byte header, the part count at 28, then one
+    // absolute start offset per part, then the parts as [fourcc, size, payload].
+    auto read_u32 = [](const std::vector<uint8_t>& c, size_t at) {
+        return static_cast<uint32_t>(c[at]) | (static_cast<uint32_t>(c[at + 1]) << 8) |
+               (static_cast<uint32_t>(c[at + 2]) << 16) |
+               (static_cast<uint32_t>(c[at + 3]) << 24);
+    };
+    auto part_list = [&read_u32](const std::vector<uint8_t>& c) {
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> parts;
+        const uint32_t count = read_u32(c, 28u);
+        for (uint32_t i = 0; i < count; ++i) {
+            const size_t at = read_u32(c, 32u + 4u * i);
+            if (at + 8u > c.size()) break;
+            const uint32_t size = read_u32(c, at + 4u);
+            if (at + 8u + size > c.size()) break;
+            parts.emplace_back(std::string(reinterpret_cast<const char*>(&c[at]), 4u),
+                               std::vector<uint8_t>(c.begin() + static_cast<long>(at + 8u),
+                                                    c.begin() + static_cast<long>(at + 8u + size)));
+        }
+        return parts;
+    };
+    const auto before = part_list(vertex.pc_bytecode);
+    const auto after = part_list(edited);
+    SX_CHECK_EQ(before.size(), after.size());
+    for (size_t i = 0; i < before.size() && i < after.size(); ++i) {
+        SX_CHECK(before[i].first == after[i].first);
+        if (before[i].first == "ISG1") {
+            SX_CHECK(before[i].second == after[i].second);
+        }
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -729,6 +875,76 @@ int TestLiftLevelLinkageLiveOnWarp() {
     return 0;
 }
 
+// The issue's own pin, live on WARP: the pair the container-level edits refuse
+// is one the module-level repair answers.  The unlinked lifted pair is refused
+// by the host with the silent failure the boot's pass-through states carried,
+// the module-repaired vertex container is accepted by the host in the same
+// call shape, and dxil.dll validates the edited module before the host ever
+// sees it.
+int TestModuleRepairLiveOnWarp() {
+    blackwall::ShaderTranslationResult vertex, pixel;
+    LiftedUnlinkedFixture(&vertex, &pixel);
+
+    DxbcLinkageReport report{};
+    std::vector<uint8_t> edited;
+    SX_CHECK(blackwall::gpu::RepairGraphicsVsPsLinkageModule(
+        vertex.pc_bytecode, pixel.pc_bytecode, &edited, &report));
+    auto judged = blackwall::dxil::ValidateDxbcContainer(edited);
+    if (judged.available) {
+        SX_CHECK(judged.passed);
+    }
+
+    uint64_t device = 0;
+    SX_CHECK(CreateWarpTestDevice(&device));
+    void* native_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native_device), 0);
+    SX_REQUIRE(native_device != nullptr);
+    auto* host = static_cast<ID3D12Device*>(native_device);
+    ID3DBlob* signature_blob = EmptyRootSignature();
+    SX_REQUIRE(signature_blob != nullptr);
+    ID3D12RootSignature* signature = nullptr;
+    SX_CHECK(SUCCEEDED(host->CreateRootSignature(0, signature_blob->GetBufferPointer(),
+                                                 signature_blob->GetBufferSize(),
+                                                 IID_PPV_ARGS(&signature))));
+    signature_blob->Release();
+
+    // The refusal: the unedited pair leaves the host answering E_FAIL, the
+    // silent shape the boot's pass-through states carried.
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC refused =
+            TriangleDesc(signature, vertex.pc_bytecode, pixel.pc_bytecode);
+        ID3D12PipelineState* refused_pso = nullptr;
+        const HRESULT refused_hr =
+            host->CreateGraphicsPipelineState(&refused, IID_PPV_ARGS(&refused_pso));
+        if (SUCCEEDED(refused_hr) || refused_pso != nullptr) {
+            std::cerr << "[test_d3d12_xs_linkage] the unlinked lifted pair was accepted\n";
+            return 1;
+        }
+    }
+
+    // The acceptance: the module-repaired pair builds the state.
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC linked =
+            TriangleDesc(signature, edited, pixel.pc_bytecode);
+        ID3D12PipelineState* linked_pso = nullptr;
+        const HRESULT linked_hr =
+            host->CreateGraphicsPipelineState(&linked, IID_PPV_ARGS(&linked_pso));
+        if (FAILED(linked_hr) || linked_pso == nullptr) {
+            std::cerr << "[test_d3d12_xs_linkage] the module-repaired pair was refused: 0x"
+                      << std::hex << static_cast<uint32_t>(linked_hr) << std::dec << "\n";
+            return 1;
+        }
+        linked_pso->Release();
+    }
+    signature->Release();
+    host->Release();
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    std::cout << "[test_d3d12_xs_linkage] the module repair declares the consumer's "
+                 "rows in the module metadata, dxil.dll validates the module, and the "
+                 "state builds\n";
+    return 0;
+}
+
 #endif  // _WIN32
 
 int main() {
@@ -742,11 +958,17 @@ int main() {
     TestUnparsableContainersAreRefused();
     TestRegisterCollisionRefusesTheRepair();
     TestSm5ShapeIsRepaired();
+    TestModuleMetadataDeclaresConsumerRows();
+    TestModuleRepairLeavesLinkedPairAlone();
+    TestModuleRepairRefusesBrokenModule();
+    TestModuleRepairKeepsContainerShape();
 #if defined(_WIN32)
     const int live = TestLinkedPairLiveOnWarp();
     if (live != 0) return live;
     const int lift_live = TestLiftLevelLinkageLiveOnWarp();
     if (lift_live != 0) return lift_live;
+    const int module_live = TestModuleRepairLiveOnWarp();
+    if (module_live != 0) return module_live;
 #else
     std::cout << "[test_d3d12_xs_linkage] no D3D12 on this host, the live half is skipped\n";
 #endif
