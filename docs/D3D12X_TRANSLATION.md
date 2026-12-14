@@ -186,11 +186,18 @@ job now:
 - `blackwall_dxil_batch --dir <dump-dir>` walks a boot dump's `*-lifted.bin`
   containers, validates them all in one pass and groups the refusals by the
   class the validator's message names - compare form (i351), flag mismatch,
-  loop (#354) and mixed-use (#355), with invalid record, call failed and
-  unavailable kept apart beside them - and writes the summary plus a capped set
-  of examples per class (`<class>/<n>-<name>.bin` beside the validator's words).
-  A boot under `BLACKWALL_DXIL_DUMP_DIR` writes those containers, so a run with
-  no validator on its path still arms the batch.
+  loop (#354) and mixed-use (#355), with invalid record, truncated, call failed
+  and unavailable kept apart beside them - and writes the summary plus a capped
+  set of examples per class (`<class>/<n>-<name>.bin` beside the validator's
+  words). A boot under `BLACKWALL_DXIL_DUMP_DIR` writes those containers, so a
+  run with no validator on its path still arms the batch.
+- `truncated` is the class for a file that is not a whole container: the header
+  claims more bytes, parts or part table than the file carries, which is what a
+  dump write cut short leaves behind. `DxilContainerShapeError` refuses those
+  before `dxil.dll` sees them, because its parser trusts the header's offsets
+  and faults on a short buffer (measured: 32- and 40-byte prefixes of a
+  1752-byte container took the whole tool down, exit 139). One such file no
+  longer costs the batch's report.
 - The runtime path - the cache-desc shader-binding path, the indirect clamp and
   BVH sanitize programs, and the VS-PS module repair - asks
   `blackwall::dxil::RuntimeDxilValidationEnabled()` first, which is **off**

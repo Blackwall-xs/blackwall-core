@@ -38,6 +38,11 @@ namespace blackwall::dxil {
 //                   and a buffer ("buffer load/store only works on ...")
 //   invalid record  i318: the bitcode or metadata the module carries does not
 //                   parse ("Module bitcode is invalid.", "Invalid record")
+//   truncated       the file is not a whole container: its header claims more
+//                   bytes, parts or part table than the file carries, so it
+//                   never reaches dxil.dll at all (DxilContainerShapeError is
+//                   the guard, and it is what keeps a file cut short of a
+//                   write from walking the validator off its buffer)
 //   call failed     the Validate call itself failed: no verdict on the module
 //   unavailable     no validator answered (no dxil.dll on the host)
 //   other           a refusal text none of the classes above claims, kept
@@ -52,9 +57,10 @@ enum class DxilRefusalClass : uint8_t {
     kLoop = 3,
     kMixedUse = 4,
     kInvalidRecord = 5,
-    kCallFailed = 6,
-    kUnavailable = 7,
-    kOther = 8,
+    kTruncated = 6,
+    kCallFailed = 7,
+    kUnavailable = 8,
+    kOther = 9,
 };
 
 /// The class's short name, as the report and a log line want it.
@@ -71,6 +77,31 @@ struct DxilBatchModule {
     std::string name;
     std::vector<uint8_t> container;
 };
+
+/// Why these bytes cannot be handed to dxil.dll at all, or an empty string when
+/// they can.
+///
+/// A dump is written while a title runs, so a `fopen` interrupted mid-write
+/// leaves a file holding the first bytes of a container and nothing else.  The
+/// validator has no length guard of its own: it parses the header, walks the
+/// part table and reads parts to the offsets the header names, so a file cut
+/// short of what its header claims takes the whole process down (measured: 32
+/// and 40-byte prefixes of a 1752-byte container, exit 139).  This is that
+/// guard, and it is the batch's, because the runtime only ever validated
+/// containers it had just built itself.
+///
+/// What it requires, all of it from the container's own header:
+///  - the 32-byte header is present (`DXBC`, digest, version, total, part
+///    count), and the whole claimed container - bytes 20..total, which is the
+///    region the header digest covers - lies inside the buffer;
+///  - the part-count table of 4-byte offsets fits inside the claimed container;
+///  - every part's own header (`fourcc` and length) and its length worth of
+///    bytes fit inside it too.
+///
+/// It says nothing about the parts' contents: a container that is whole but
+/// malformed is dxil.dll's to refuse, and the batch reports that refusal by the
+/// class its message names.
+std::string DxilContainerShapeError(const std::vector<uint8_t>& container);
 
 /// What the batch keeps.  `example_cap` is how many modules of one class are
 /// kept with their bytes and error text; the count of the class is exact
@@ -106,6 +137,10 @@ struct DxilBatchClassReport {
 struct DxilBatchReport {
     uint32_t total = 0;
     uint32_t validated = 0;
+    /// Files that were not whole containers, so no validator saw them.  Its own
+    /// count, apart from `refused`: nothing judged these bytes, and a batch
+    /// whose dump was written by a dying boot is mostly this class.
+    uint32_t truncated = 0;
     uint32_t refused = 0;
     uint32_t unjudged = 0;
     /// One entry per class that met at least one module, in class order.
@@ -131,6 +166,10 @@ void AddDxilBatchVerdict(DxilBatchReport* report, const DxilBatchModule& module,
 /// Validates every module in one pass over the real validator and groups the
 /// refusals.  The only caller of ValidateDxbcContainer on a batch: the tool and
 /// the tests hand it modules, the runtime path does not.
+///
+/// Every module is checked with DxilContainerShapeError first and filed as
+/// `truncated` without a call when it is not a whole container, so a dump
+/// holding one half-written file still produces the report for every class.
 DxilBatchReport ValidateDxilBatch(const std::vector<DxilBatchModule>& modules,
                                   const DxilBatchOptions& options);
 

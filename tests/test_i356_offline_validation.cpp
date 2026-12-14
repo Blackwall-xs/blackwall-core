@@ -37,6 +37,16 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace dxil = blackwall::dxil;
 
 #define I356_CHECK(cond)                                                    \
@@ -336,6 +346,181 @@ bool TestRealBatch() {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. R1: a dump file cut short of its write is refused before dxil.dll sees
+//     it, and the batch survives it.
+// ---------------------------------------------------------------------------
+bool TestTruncatedContainer() {
+    std::vector<uint8_t> whole;
+    I356_CHECK(LiftAcceptedModule(&whole));
+    I356_CHECK(whole.size() > 64u);
+
+    // Every length a half-written dump takes: inside the header, exactly at it,
+    // and past it but short of the container the header claims. 32 and 40 are
+    // the two the review measured at exit 139 (`dxil.dll` walked off the
+    // buffer); the rest are the same fault waiting to happen.
+    for (size_t short_size : {size_t{0}, size_t{1}, size_t{20}, size_t{24}, size_t{32}, size_t{40},
+                              size_t{48}, whole.size() / 2u, whole.size() - 1u}) {
+        std::vector<dxil::DxilBatchModule> modules;
+        dxil::DxilBatchModule module;
+        module.name = "dxil-rec1-blk0-lifted.bin";
+        module.container.assign(whole.begin(), whole.begin() + short_size);
+        modules.push_back(module);
+
+        // A named reason, from the container's own header: the shape guard
+        // answers before the validator is loaded.
+        I356_CHECK(!dxil::DxilContainerShapeError(module.container).empty());
+
+        dxil::DxilBatchOptions options;
+        options.example_cap = 4;
+        const dxil::DxilBatchReport report = dxil::ValidateDxilBatch(modules, options);
+        I356_CHECK_EQ(report.total, 1u);
+        I356_CHECK_EQ(report.truncated, 1u);
+        I356_CHECK_EQ(report.validated, 0u);
+        I356_CHECK_EQ(report.refused, 0u);
+        I356_CHECK_EQ(report.unjudged, 0u);
+        const dxil::DxilBatchClassReport* bucket = report.Find(DxilRefusalClass::kTruncated);
+        I356_CHECK(bucket != nullptr);
+        I356_CHECK_EQ(bucket->count, 1u);
+        I356_CHECK_EQ(bucket->examples.size(), 1u);
+        I356_CHECK(bucket->examples[0].error.find("Truncated container") == 0u);
+        // The class is its own line in the summary, named, with the count.
+        I356_CHECK(report.summary.find("truncated") != std::string::npos);
+        I356_CHECK(report.summary.find("1 truncated") != std::string::npos);
+    }
+
+    // A whole container still passes the guard, and a whole-but-malformed one
+    // keeps its dxil.dll verdict rather than being absorbed into `truncated`.
+    I356_CHECK(dxil::DxilContainerShapeError(whole).empty());
+    std::vector<uint8_t> malformed;
+    {
+        // A header that fits: `DXBC`, version 1, a total of 32 bytes and no
+        // parts. Nothing to parse past the header, so the shape is whole.
+        const uint32_t header_words[3] = {1u, 32u, 0u};
+        malformed.assign({'D', 'X', 'B', 'C'});
+        malformed.insert(malformed.end(), 16u, 0u);
+        for (uint32_t w : header_words) {
+            for (int i = 0; i < 4; ++i) {
+                malformed.push_back(static_cast<uint8_t>((w >> (8 * i)) & 0xFFu));
+            }
+        }
+    }
+    I356_CHECK_EQ(malformed.size(), 32u);
+    I356_CHECK(dxil::DxilContainerShapeError(malformed).empty());
+    {
+        std::vector<dxil::DxilBatchModule> modules;
+        dxil::DxilBatchModule module;
+        module.name = "malformed.bin";
+        module.container = malformed;
+        modules.push_back(module);
+        dxil::DxilBatchOptions options;
+        options.example_cap = 2;
+        const dxil::DxilBatchReport report = dxil::ValidateDxilBatch(modules, options);
+        I356_CHECK_EQ(report.truncated, 0u);
+        // Whether a validator answered or not, the module is not in the
+        // truncated class: it reached the validator.
+        const dxil::DxilBatchClassReport* trunc = report.Find(DxilRefusalClass::kTruncated);
+        I356_CHECK(trunc == nullptr || trunc->count == 0u);
+    }
+    return true;
+}
+
+#if defined(_WIN32) && defined(BLACKWALL_BINARY_DIR)
+// The same refusal through the tool itself: one truncated `-lifted.bin` in a
+// dump directory, the tool run as a child process, and the exit code checked.
+// The in-process test above proves the guard; this proves the process a
+// reviewer types does not fault on the file that faulted it.
+bool RunBatchToolOnDump(const std::string& dump_dir, const std::string& out_dir,
+                        std::string* stdout_text, uint32_t* exit_code) {
+    namespace fs = std::filesystem;
+    const fs::path tool = fs::path(BLACKWALL_BINARY_DIR) / "blackwall_dxil_batch.exe";
+    std::error_code ec;
+    if (!fs::exists(tool, ec)) return false;
+
+    const fs::path log_path = fs::path(out_dir).parent_path() / "tool-stdout.txt";
+    SECURITY_ATTRIBUTES inheritable{};
+    inheritable.nLength = sizeof(inheritable);
+    inheritable.bInheritHandle = TRUE;
+    HANDLE log = CreateFileA(log_path.string().c_str(), GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (log == INVALID_HANDLE_VALUE) return false;
+    STARTUPINFOA info{};
+    info.cb = sizeof(info);
+    info.dwFlags = STARTF_USESTDHANDLES;
+    info.hStdOutput = log;
+    info.hStdError = log;
+    info.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION process{};
+    std::string command = "\"" + tool.string() + "\" --dir \"" + dump_dir + "\" --out \"" +
+                          out_dir + "\"";
+    const BOOL created = CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE, 0,
+                                        nullptr, nullptr, &info, &process);
+    CloseHandle(log);
+    if (!created) return false;
+    WaitForSingleObject(process.hProcess, 60000);
+    DWORD code = 0;
+    const BOOL got = GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    if (!got) return false;
+    *exit_code = static_cast<uint32_t>(code);
+    std::FILE* in = std::fopen(log_path.string().c_str(), "rb");
+    if (in == nullptr) return false;
+    char line[512];
+    while (std::fgets(line, sizeof(line), in) != nullptr) *stdout_text += line;
+    std::fclose(in);
+    return true;
+}
+
+bool TestTruncatedContainerThroughTheTool() {
+    namespace fs = std::filesystem;
+    std::vector<uint8_t> whole;
+    I356_CHECK(LiftAcceptedModule(&whole));
+
+    const fs::path root = fs::temp_directory_path() / "blackwall-i356-truncated";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path dump = root / "dump";
+    const fs::path out = root / "out";
+    fs::create_directories(dump, ec);
+    fs::create_directories(out, ec);
+    I356_CHECK(!ec);
+
+    // The dump name the boot writes: a real container's first bytes, cut where
+    // the review measured the crash.
+    const fs::path file = dump / "dxil-rec1-blk0-lifted.bin";
+    {
+        std::FILE* handle = std::fopen(file.string().c_str(), "wb");
+        I356_CHECK(handle != nullptr);
+        const size_t wrote = std::fwrite(whole.data(), 1, 40u, handle);
+        std::fclose(handle);
+        I356_CHECK_EQ(wrote, 40u);
+    }
+
+    std::string text;
+    uint32_t exit_code = 0xFFFFFFFFu;
+    if (!RunBatchToolOnDump(dump.string(), out.string(), &text, &exit_code)) {
+        std::cout << "[test_i356_offline_validation] the batch tool is not built beside this "
+                     "test; the in-process guard above is the assertion\n";
+        fs::remove_all(root, ec);
+        return true;
+    }
+    std::cout << text;
+    // Exit 0 and a named refusal, not a fault: the crash was exit 139.
+    I356_CHECK_EQ(exit_code, 0u);
+    I356_CHECK(text.find("truncated") != std::string::npos);
+    I356_CHECK(text.find("dxil-rec1-blk0-lifted.bin") != std::string::npos);
+    I356_CHECK(text.find("Truncated container") != std::string::npos);
+    I356_CHECK(text.find("1 truncated") != std::string::npos);
+    // The report the run would be read from says the same thing.
+    const fs::path summary = out / "dxil-batch-report.txt";
+    I356_CHECK(fs::exists(summary));
+    fs::remove_all(root, ec);
+    return true;
+}
+#endif  // _WIN32 && BLACKWALL_BINARY_DIR
+
+// ---------------------------------------------------------------------------
 // 4. The written report: the summary and one example per class, capped.
 // ---------------------------------------------------------------------------
 bool TestReportFiles() {
@@ -439,6 +624,10 @@ int main() {
     if (!TestClassifier()) return 1;
     if (!TestGrouping()) return 1;
     if (!TestRealBatch()) return 1;
+    if (!TestTruncatedContainer()) return 1;
+#if defined(_WIN32) && defined(BLACKWALL_BINARY_DIR)
+    if (!TestTruncatedContainerThroughTheTool()) return 1;
+#endif
     if (!TestReportFiles()) return 1;
     if (!TestRuntimeSwitch()) return 1;
     std::cout << "[test_i356_offline_validation] the batch groups the four named refusal classes "

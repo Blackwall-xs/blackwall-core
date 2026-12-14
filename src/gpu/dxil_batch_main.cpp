@@ -305,6 +305,15 @@ int main(int argc, char** argv) {
                 unreadable.push_back(error);
                 continue;
             }
+            // A dump is written while a title runs, so a file cut short of its
+            // write is expected input, not a tool failure: it is named here and
+            // filed as the batch's `truncated` class, and the rest of the dump
+            // still gets its report.
+            const std::string shape = dxil::DxilContainerShapeError(module.container);
+            if (!shape.empty()) {
+                std::fprintf(stderr, "[dxil-batch] truncated: %s (%zu bytes): %s\n",
+                             module.name.c_str(), module.container.size(), shape.c_str());
+            }
             modules.push_back(std::move(module));
         }
         if (out_dir.empty()) out_dir = (std::filesystem::path(dir) / "dxil-batch").string();
@@ -316,6 +325,11 @@ int main(int argc, char** argv) {
         if (!ReadFileBytes(path, &module.container, &error)) {
             unreadable.push_back(error);
             continue;
+        }
+        const std::string shape = dxil::DxilContainerShapeError(module.container);
+        if (!shape.empty()) {
+            std::fprintf(stderr, "[dxil-batch] truncated: %s (%zu bytes): %s\n",
+                         module.name.c_str(), module.container.size(), shape.c_str());
         }
         modules.push_back(std::move(module));
     }

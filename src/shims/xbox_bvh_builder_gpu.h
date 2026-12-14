@@ -19,9 +19,11 @@
 // The two programs are not compiled from a source language here. They are
 // assembled as DXIL bitcode by the module builder this tree already has
 // (`include/blackwall/gpu/dxil_bitcode.h`), wrapped into a DXBC container with
-// the PSV0 the runtime reads, and validated with the system `dxil.dll` before
-// a pipeline state is created from them, exactly as the shader lifter does for
-// the titles' own programs.
+// the PSV0 the runtime reads, and turned into a pipeline state.  #356: the
+// system `dxil.dll` no longer judges them on this path - the offline batch
+// (`include/blackwall/gpu/dxil_batch.h`) is where a container is validated,
+// and `BLACKWALL_DXIL_VALIDATE=on` puts the in-process verdict back for one
+// boot while an emitter defect is studied.
 //
 // Why a header and not a source file: two builds need this code. The shim DLL
 // calls it for a title, and `tests/test_dxr_gpu_sanitize.cpp` drives it against
