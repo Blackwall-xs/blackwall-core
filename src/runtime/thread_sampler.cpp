@@ -122,8 +122,9 @@ size_t AppendThread(char* out, size_t cap, size_t used, uint32_t thread_id) {
     if (thread_id == GetCurrentThreadId()) {
         // The own thread cannot be suspended; its capture keeps only the walk.
         StackFrameRecord frames[kFramesPerThread];
-        unsigned count = CaptureOwnStack(frames, kFramesPerThread);
+        const unsigned count = CaptureOwnStack(frames, kFramesPerThread);
         CloseHandle(thread);
+        if (count == 0) return used;
         char line[256];
         int len = std::snprintf(line, sizeof(line),
                                 "[Blackwall][tsample] thread %u rip=", thread_id);

@@ -34,6 +34,17 @@ void RemoveGuestBreakpoints();
 /// True between a successful InstallGuestBreakpoints and RemoveGuestBreakpoints.
 bool GuestBreakpointsInstalled();
 
+/// Restores every patched byte without removing the handler, the sites or the
+/// hit counts, so a minidump the crash reporter writes while the watcher is
+/// armed holds the bytes the title shipped instead of the watcher's 0xCC.
+/// Hits that land while the bytes are down go uncounted. Safe to call when
+/// the watcher was never installed.
+void QuiesceGuestBreakpointBytes();
+
+/// Puts the watcher bytes back after QuiesceGuestBreakpointBytes. No-op when
+/// the watcher is not armed.
+void RearmGuestBreakpointBytes();
+
 /// Copies one line per site into `out`: "guest+0xRVA hits=N first=T last=T".
 /// Returns the bytes written; `hit_sites` the sites with at least one hit.
 size_t FormatGuestBreakpointReport(char* out, size_t cap, unsigned* hit_sites);

@@ -736,6 +736,11 @@ if(WIN32)
     blackwall_enable_warnings(test_av_trace)
     blackwall_add_test(test_thread_sampler tests/test_thread_sampler.cpp)
     blackwall_enable_warnings(test_thread_sampler)
+    # The guest-code breakpoint watcher is exercised on a page the test owns:
+    # one RWX page, one `inc; ret` site, the hit counted and re-armed in
+    # process, so the detach and dump-quiesce paths hold without a guest.
+    blackwall_add_test(test_guest_breakpoints tests/test_guest_breakpoints.cpp)
+    blackwall_enable_warnings(test_guest_breakpoints)
     # F53: the shim-open half of the trace is checked against the DirectStorage
     # shim's own open, not against the recorder, so the test calls the real
     # `DStorageOpenFile` / `DStorageOpenXvdFile` of the built DLL.

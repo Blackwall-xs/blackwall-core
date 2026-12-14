@@ -37,6 +37,10 @@ Site g_sites[kMaxSites];
 unsigned g_site_count = 0;
 void* g_veh = nullptr;
 volatile long g_armed = 0;
+// Set while QuiesceGuestBreakpointBytes has the shipped bytes in place: the
+// single-step re-arm must not write a 0xCC back over them, or the minidump
+// the quiesce was taken for captures the watcher bytes again.
+volatile long g_bytes_down = 0;
 unsigned long long g_start_ms = 0;
 
 // The site a thread restored and must re-arm after its single step. INT3
@@ -85,15 +89,29 @@ unsigned long long NowMs() {
     return static_cast<unsigned long long>(now.QuadPart * 1000ULL / freq.QuadPart);
 }
 
+// Writes one byte of the mapped image through a temporary RW protect. The
+// page the guest runs from is normally PAGE_EXECUTE_READ; both directions
+// restore whatever protection the page carried.
+bool WriteByte(uint8_t* address, uint8_t value) {
+    DWORD old = 0;
+    if (!VirtualProtect(address, 1, PAGE_EXECUTE_READWRITE, &old)) return false;
+    *address = value;
+    FlushInstructionCache(GetCurrentProcess(), address, 1);
+    VirtualProtect(address, 1, old, &old);
+    return true;
+}
+
+// Puts the shipped byte of a site back in place. Idempotent.
+void RestoreSite(Site& site) { WriteByte(site.address, site.original); }
+
 // Re-arms the site the single step just left. Runs on the thread that hit the
 // breakpoint, after one instruction; the rip is site+1 because the restored
-// call instruction executed.
+// call instruction executed. Skipped while the watcher is disarmed or the
+// quiesced bytes are down: both states mean the 0xCC must stay out of the
+// image, and the detach or the dump's re-arm puts it back.
 void Rearm(Site& site) {
-    DWORD old = 0;
-    if (!VirtualProtect(site.address, 1, PAGE_EXECUTE_READWRITE, &old)) return;
-    *site.address = 0xCC;
-    FlushInstructionCache(GetCurrentProcess(), site.address, 1);
-    VirtualProtect(site.address, 1, old, &old);
+    if (!g_armed || g_bytes_down) return;
+    WriteByte(site.address, 0xCC);
 }
 
 Site* SiteFor(const uint8_t* address) {
@@ -104,12 +122,17 @@ Site* SiteFor(const uint8_t* address) {
 }
 
 LONG NTAPI BreakpointFilter(struct _EXCEPTION_POINTERS* info) {
-    if (!g_armed) return EXCEPTION_CONTINUE_SEARCH;
+    if (!info || !info->ExceptionRecord || !info->ContextRecord) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     const uintptr_t rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
     if (code == EXCEPTION_SINGLE_STEP) {
         // The step of the restored instruction: re-arm the site this thread
-        // came from and let everything else run on.
+        // came from and let everything else run on. This runs whatever
+        // g_armed says: a detach draining in RemoveGuestBreakpoints can be in
+        // progress while a hit's step is still in flight, and a single step
+        // with no answer is an unhandled exception the boot dies from.
         Site* pending = PendingFor(GetCurrentThreadId());
         if (pending) {
             Rearm(*pending);
@@ -122,6 +145,13 @@ LONG NTAPI BreakpointFilter(struct _EXCEPTION_POINTERS* info) {
     // INT3 reports with rip on the 0xCC itself.
     Site* site = SiteFor(reinterpret_cast<const uint8_t*>(rip));
     if (!site) return EXCEPTION_CONTINUE_SEARCH;
+    if (!g_armed) {
+        // A detach raced this hit in flight: put the shipped byte back and
+        // let the instruction run from its start. No count, no trap flag, and
+        // the tracer's int3 skip never sees a watcher byte.
+        RestoreSite(*site);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     // Count, restore the shipped byte, and step the instruction in place with
     // the trap flag; the single step above puts the 0xCC back.
     const long long hits = InterlockedIncrement64(&site->hits);
@@ -139,12 +169,7 @@ LONG NTAPI BreakpointFilter(struct _EXCEPTION_POINTERS* info) {
         HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
         WriteFile(err, line, static_cast<DWORD>(len), &written, nullptr);
     }
-    DWORD old = 0;
-    if (VirtualProtect(site->address, 1, PAGE_EXECUTE_READWRITE, &old)) {
-        *site->address = site->original;
-        FlushInstructionCache(GetCurrentProcess(), site->address, 1);
-        VirtualProtect(site->address, 1, old, &old);
-    }
+    RestoreSite(*site);
     SetPending(GetCurrentThreadId(), site);
     info->ContextRecord->EFlags |= 0x100u;  // trap flag: one instruction
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -172,19 +197,16 @@ bool InstallGuestBreakpoints(uintptr_t guest_base) {
             while (*p == ',') ++p;
             continue;
         }
-        DWORD old = 0;
-        if (!VirtualProtect(address, 1, PAGE_EXECUTE_READWRITE, &old)) {
-            p = end;
-            while (*p == ',') ++p;
-            continue;
-        }
         Site& site = g_sites[parsed];
         site.address = address;
         site.rva = rva;
         site.original = *address;
-        *address = 0xCC;
-        FlushInstructionCache(GetCurrentProcess(), address, 1);
-        VirtualProtect(address, 1, old, &old);
+        if (!WriteByte(address, 0xCC)) {
+            site.address = nullptr;
+            p = end;
+            while (*p == ',') ++p;
+            continue;
+        }
         ++parsed;
         p = end;
         while (*p == ',') ++p;
@@ -199,12 +221,7 @@ bool InstallGuestBreakpoints(uintptr_t guest_base) {
     if (!g_veh) {
         // Un-patch what was patched: an armed byte with no handler is a crash.
         for (unsigned i = 0; i < g_site_count; ++i) {
-            DWORD old = 0;
-            if (VirtualProtect(g_sites[i].address, 1, PAGE_EXECUTE_READWRITE, &old)) {
-                *g_sites[i].address = g_sites[i].original;
-                FlushInstructionCache(GetCurrentProcess(), g_sites[i].address, 1);
-                VirtualProtect(g_sites[i].address, 1, old, &old);
-            }
+            RestoreSite(g_sites[i]);
             g_sites[i].address = nullptr;
         }
         g_site_count = 0;
@@ -247,18 +264,20 @@ size_t FormatGuestBreakpointReport(char* out, size_t cap, unsigned* hit_sites) {
 void RemoveGuestBreakpoints() {
     if (!g_veh) return;
     InterlockedExchange(&g_armed, 0);
-    RemoveVectoredExceptionHandler(g_veh);
-    g_veh = nullptr;
+    // Let a hit still in flight finish its single step before the handler
+    // goes away: a step exception with no handler is unhandled and kills the
+    // run. The filter answers a hit seen while disarmed without arming a
+    // step, so anything that arrives during the drain self-heals, and no
+    // pending step can outlive it by more than the dispatch's own few
+    // microseconds.
+    Sleep(50);
     for (unsigned i = 0; i < g_site_count; ++i) {
         if (!g_sites[i].address) continue;
-        DWORD old = 0;
-        if (VirtualProtect(g_sites[i].address, 1, PAGE_EXECUTE_READWRITE, &old)) {
-            *g_sites[i].address = g_sites[i].original;
-            FlushInstructionCache(GetCurrentProcess(), g_sites[i].address, 1);
-            VirtualProtect(g_sites[i].address, 1, old, &old);
-        }
+        RestoreSite(g_sites[i]);
         g_sites[i].address = nullptr;
     }
+    RemoveVectoredExceptionHandler(g_veh);
+    g_veh = nullptr;
     char report[4096];
     unsigned hit_sites = 0;
     const size_t bytes = FormatGuestBreakpointReport(report, sizeof(report), &hit_sites);
@@ -272,6 +291,25 @@ void RemoveGuestBreakpoints() {
 
 bool GuestBreakpointsInstalled() { return g_veh != nullptr; }
 
+void QuiesceGuestBreakpointBytes() {
+    if (!g_veh) return;
+    InterlockedExchange(&g_bytes_down, 1);
+    for (unsigned i = 0; i < g_site_count; ++i) {
+        if (!g_sites[i].address) continue;
+        RestoreSite(g_sites[i]);
+    }
+}
+
+void RearmGuestBreakpointBytes() {
+    if (!g_veh) return;
+    InterlockedExchange(&g_bytes_down, 0);
+    if (!g_armed) return;
+    for (unsigned i = 0; i < g_site_count; ++i) {
+        if (!g_sites[i].address) continue;
+        WriteByte(g_sites[i].address, 0xCC);
+    }
+}
+
 }  // namespace blackwall::runtime
 
 #else  // !_WIN32
@@ -281,6 +319,8 @@ namespace blackwall::runtime {
 bool InstallGuestBreakpoints(uintptr_t) { return false; }
 void RemoveGuestBreakpoints() {}
 bool GuestBreakpointsInstalled() { return false; }
+void QuiesceGuestBreakpointBytes() {}
+void RearmGuestBreakpointBytes() {}
 size_t FormatGuestBreakpointReport(char* out, size_t cap, unsigned* hit_sites) {
     if (out && cap) out[0] = 0;
     if (hit_sites) *hit_sites = 0;

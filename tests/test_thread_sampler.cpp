@@ -28,6 +28,10 @@
 #include <cstring>
 #include <string>
 
+#if defined(_MSC_VER)
+#include <io.h>
+#endif
+
 #include "sx_check.h"
 
 #if defined(_MSC_VER)
@@ -41,6 +45,17 @@
 #endif
 
 namespace {
+
+#if defined(_MSC_VER)
+// The thread body the CreateThread hook must run to completion, shared by
+// the pass-through block and the silence block below.
+struct Waiter {
+    static DWORD WINAPI Body(void* parameter) {
+        ::SetEvent(static_cast<HANDLE>(parameter));
+        return 0;
+    }
+};
+#endif
 
 size_t CountOf(const std::string& text, const std::string& needle) {
     size_t count = 0;
@@ -120,12 +135,6 @@ int main() {
 
     // The thread hook: the created thread runs its body to completion.
     {
-        struct Waiter {
-            static DWORD WINAPI Body(void* parameter) {
-                ::SetEvent(static_cast<HANDLE>(parameter));
-                return 0;
-            }
-        };
         HANDLE done = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
         SX_REQUIRE(done != nullptr);
         uint32_t id = 0;
@@ -135,6 +144,55 @@ int main() {
         SX_REQUIRE(id != 0);
         SX_REQUIRE(::WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
         SX_REQUIRE(::WaitForSingleObject(done, 0) == WAIT_OBJECT_0);
+        SX_REQUIRE(::CloseHandle(thread));
+        SX_REQUIRE(::CloseHandle(done));
+    }
+
+    // The hooks with the trace off record nothing: a run without the switch
+    // must write no sync line at all. One call of each exported test entry
+    // goes out with stderr redirected into a scratch file, and the file must
+    // come back empty while the pass-through still worked.
+    {
+        HANDLE done = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        SX_REQUIRE(done != nullptr);
+        int set_r = 0, reset_r = 0, release_r = 0;
+        void* semaphore = nullptr;
+        void* thread = nullptr;
+        uint32_t thread_id = 0;
+        std::fflush(stderr);
+        const int stderr_fd = _fileno(stderr);
+        const int saved_fd = _dup(stderr_fd);
+        FILE* sink = std::tmpfile();
+        SX_REQUIRE(saved_fd != -1);
+        SX_REQUIRE(sink != nullptr);
+        SX_REQUIRE(_dup2(_fileno(sink), stderr_fd) == 0);
+        set_r = blackwall::hle::TestSetEvent(done);
+        reset_r = blackwall::hle::TestResetEvent(done);
+        semaphore = blackwall::hle::TestCreateSemaphoreW(nullptr, 0, 4, nullptr);
+        int32_t previous = 0;
+        release_r = blackwall::hle::TestReleaseSemaphore(semaphore, 1, &previous);
+        thread = blackwall::hle::TestCreateThread(nullptr, 0, &Waiter::Body, done, 0,
+                                                  &thread_id);
+        if (thread != nullptr) {
+            ::WaitForSingleObject(thread, 5000);
+        }
+        std::fflush(stderr);
+        SX_REQUIRE(_dup2(saved_fd, stderr_fd) == 0);
+        _close(saved_fd);
+        std::fseek(sink, 0, SEEK_END);
+        SX_REQUIRE(std::ftell(sink) == 0);
+        std::fclose(sink);
+        // The pass-through behind the silence: the same semantics the block
+        // above pinned, with the hook writing nothing while it runs.
+        SX_REQUIRE(set_r == TRUE);
+        SX_REQUIRE(reset_r == TRUE);
+        SX_REQUIRE(release_r == TRUE);
+        SX_REQUIRE(previous == 0);
+        SX_REQUIRE(semaphore != nullptr);
+        SX_REQUIRE(thread != nullptr);
+        SX_REQUIRE(thread_id != 0);
+        SX_REQUIRE(::WaitForSingleObject(done, 0) == WAIT_OBJECT_0);
+        SX_REQUIRE(::CloseHandle(semaphore));
         SX_REQUIRE(::CloseHandle(thread));
         SX_REQUIRE(::CloseHandle(done));
     }
