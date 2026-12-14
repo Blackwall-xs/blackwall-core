@@ -895,6 +895,57 @@ void TestApiSetResolution() {
 // F33: the console's VirtualAlloc
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Issue #332: guest window title override
+// ---------------------------------------------------------------------------
+
+void TestWindowTitleOverrideLookup() {
+    // The window family (user32.dll and the ntuser forwards) answers through
+    // the guest overrides for these symbols.
+    SX_REQUIRE(guest::LookupImportOverride("user32.dll", "CreateWindowExW") != nullptr);
+    SX_REQUIRE(guest::LookupImportOverride("user32.dll", "SetWindowTextA") != nullptr);
+    SX_REQUIRE(guest::LookupImportOverride("user32.dll", "SetWindowTextW") != nullptr);
+    SX_REQUIRE(guest::LookupImportOverride("ext-ms-win-rtcore-ntuser-l1-1-0.dll",
+                                           "CreateWindowExW") != nullptr);
+    SX_REQUIRE(guest::LookupImportOverride("api-ms-win-ntuser-window-l1-1-0.dll",
+                                           "SetWindowTextW") != nullptr);
+    // Unrelated symbols still resolve through their own paths.
+    SX_REQUIRE(guest::LookupImportOverride("user32.dll", "GetMessageA") == nullptr);
+}
+
+void TestWindowTitleOverrideCreate() {
+    const HWND hwnd = guest::GuestCreateWindowExW(
+        0, L"Static", L"guest internal title", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr,
+        nullptr, GetModuleHandleA(nullptr), nullptr);
+    SX_REQUIRE(hwnd != nullptr);
+    char actual[128] = {};
+    GetWindowTextA(hwnd, actual, sizeof(actual));
+    SX_REQUIRE(std::strcmp(actual, "Blackwall - Xbox Series X|S") == 0);
+    DestroyWindow(hwnd);
+}
+
+void TestWindowTitleOverrideSetTextA() {
+    const HWND hwnd = CreateWindowExA(0, "Static", "anything", WS_OVERLAPPEDWINDOW, 0, 0, 100,
+                                      100, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
+    SX_REQUIRE(hwnd != nullptr);
+    SX_REQUIRE(guest::GuestSetWindowTextA(hwnd, "guest title") != 0);
+    char actual[128] = {};
+    GetWindowTextA(hwnd, actual, sizeof(actual));
+    SX_REQUIRE(std::strcmp(actual, "Blackwall - Xbox Series X|S") == 0);
+    DestroyWindow(hwnd);
+}
+
+void TestWindowTitleOverrideSetTextW() {
+    const HWND hwnd = CreateWindowExW(0, L"Static", L"anything", WS_OVERLAPPEDWINDOW, 0, 0, 100,
+                                      100, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
+    SX_REQUIRE(hwnd != nullptr);
+    SX_REQUIRE(guest::GuestSetWindowTextW(hwnd, L"guest title") != 0);
+    wchar_t actual[128] = {};
+    GetWindowTextW(hwnd, actual, sizeof(actual) / sizeof(actual[0]));
+    SX_REQUIRE(std::wcscmp(actual, L"Blackwall - Xbox Series X|S") == 0);
+    DestroyWindow(hwnd);
+}
+
 void TestConsoleAllocation() {
     using blackwall::hle::TranslateConsoleAllocation;
     const auto graphics =
@@ -951,6 +1002,10 @@ int main(int argc, char** argv) {
     TestConsoleAllocation();
     TestTitleDllRouting();
     TestPackageDrive(argv[0]);
+    TestWindowTitleOverrideLookup();
+    TestWindowTitleOverrideCreate();
+    TestWindowTitleOverrideSetTextA();
+    TestWindowTitleOverrideSetTextW();
     std::printf("[test_guest_loader] all checks passed\n");
     return 0;
 }
