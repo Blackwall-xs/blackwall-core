@@ -17015,6 +17015,80 @@ void DxilRefusedModuleDump(uint32_t record_index, uint32_t block_index, const vo
     s_files_written.fetch_add(1, std::memory_order_relaxed);
 }
 
+// i339: the whole record a refusal leaves behind, one file per refusal class
+// of interest (the stage-less and the state-creation refusals), with every
+// code block the record names beside it - the record's own bytes carry the
+// pointers, and the blocks live in the console's cache, so both halves are
+// what the next worker on the class needs.  Capped like the module dump
+// beside it, so a boot cannot fill a disk.
+void CacheRefusedRecordDump(uint32_t record_index, uintptr_t record_handle,
+                            size_t record_size) {
+    static std::atomic<uint32_t> s_records_written{0};
+    if (s_records_written.load(std::memory_order_relaxed) >= 64u) return;
+    const char* dir = std::getenv("BLACKWALL_DXIL_DUMP_DIR");
+    if (dir == nullptr || dir[0] == '\0') return;
+    if (record_handle == 0 || record_size == 0 ||
+        !CacheDescRangeReadable(reinterpret_cast<const void*>(record_handle), record_size)) {
+        return;
+    }
+    const auto write_part = [&](const char* name, const void* bytes, size_t size) {
+        char path[MAX_PATH + 80] = {};
+        std::snprintf(path, sizeof(path), "%s\\%s.bin", dir, name);
+        FILE* out = std::fopen(path, "wb");
+        if (out == nullptr) return;
+        const size_t wrote = std::fwrite(bytes, 1, size, out);
+        std::fclose(out);
+        if (wrote != size) std::remove(path);
+    };
+    char name[64] = {};
+    std::snprintf(name, sizeof(name), "refused-rec%u", record_index);
+    write_part(name, reinterpret_cast<const void*>(record_handle), record_size);
+    const auto read_q = [record_handle](size_t off) -> uint64_t {
+        uint64_t v = 0;
+        std::memcpy(&v, reinterpret_cast<const void*>(record_handle + off), sizeof(v));
+        return v;
+    };
+    size_t block = 0;
+    const size_t lead_offsets[2] = {0x08, 0x18};
+    for (size_t i = 0; i < 2; ++i) {
+        const uint64_t code = read_q(lead_offsets[i]);
+        const uint64_t size = read_q(lead_offsets[i] + 8);
+        if (code == 0 || size == 0 || size > 0x40000u ||
+            !CacheDescRangeReadable(reinterpret_cast<const void*>(code),
+                                    static_cast<size_t>(size))) {
+            continue;
+        }
+        char part[80] = {};
+        std::snprintf(part, sizeof(part), "refused-rec%u-blk%zu-code", record_index, block);
+        write_part(part, reinterpret_cast<const void*>(code), static_cast<size_t>(size));
+        ++block;
+    }
+    for (size_t i = 0; i < 10; ++i) {
+        const size_t base = 0x28 + i * 0x20;
+        if (base + 0x20 > record_size) break;
+        const uint64_t code = read_q(base);
+        const uint64_t size = read_q(base + 8);
+        if (code == 0 || size == 0 || size > 0x40000u ||
+            !CacheDescRangeReadable(reinterpret_cast<const void*>(code),
+                                    static_cast<size_t>(size))) {
+            continue;
+        }
+        char part[80] = {};
+        std::snprintf(part, sizeof(part), "refused-rec%u-blk%zu-code", record_index, block);
+        write_part(part, reinterpret_cast<const void*>(code), static_cast<size_t>(size));
+        const uint64_t meta = read_q(base + 0x10);
+        const uint64_t meta_size = read_q(base + 0x18);
+        if (meta != 0 && meta_size != 0 && meta_size <= 0x40000u &&
+            CacheDescRangeReadable(reinterpret_cast<const void*>(meta),
+                                   static_cast<size_t>(meta_size))) {
+            std::snprintf(part, sizeof(part), "refused-rec%u-blk%zu-meta", record_index, block);
+            write_part(part, reinterpret_cast<const void*>(meta), static_cast<size_t>(meta_size));
+        }
+        ++block;
+    }
+    s_records_written.fetch_add(1, std::memory_order_relaxed);
+}
+
 // One line of refusal with the record's identity, and the AV ring record the
 // fault tracer prints beside a guest fault. The line is capped - a boot hands
 // the slot thousands of records - but the ring record is not: the ring holds
@@ -17219,6 +17293,11 @@ std::atomic<uint32_t> g_pso_cache_struct_blocks{0};
 // i316: the lifted modules the DXIL validator refuses, counted so a boot trace
 // can say how many stage blocks were dropped after a successful translate.
 std::atomic<uint32_t> g_pso_cache_dxil_refused{0};
+// i339: the modules whose validator CALL failed - dxil.dll answered a negative
+// HRESULT with no verdict on the container - counted separately from the
+// refusals, because a call failure is not evidence the module is bad.  Those
+// modules are passed through with the stage they lifted.
+std::atomic<uint32_t> g_pso_cache_dxil_call_failed{0};
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
@@ -17234,14 +17313,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     // many cache records were answered without a line per record.
     const uint32_t seen = g_pso_cache_seen.fetch_add(1, std::memory_order_relaxed) + 1;
     if (TraceEnabled() && (seen % 256u) == 0u) {
-        char line[160];
+        char line[176];
         std::snprintf(line, sizeof(line),
                       "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
-                      "struct_blocks=%u dxil_refused=%u\n",
+                      "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u\n",
                       seen, g_pso_cache_created.load(std::memory_order_relaxed),
                       g_pso_cache_failed.load(std::memory_order_relaxed),
                       g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_refused.load(std::memory_order_relaxed));
+                      g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
+                      g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed));
         std::fputs(line, stderr);
     }
     const auto read_q = [pDesc](size_t off) -> uintptr_t {
@@ -17424,7 +17504,22 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         for (const auto& element : cache_inputs) {
             cache_input_names.push_back(element.name);
         }
+        // i339: the host refuses an input layout that names one semantic twice
+        // ("All Semantics in the Input Layout must be unique"), and the boot's
+        // blobs carry elements that do - the console's vertex fetch reads the
+        // same attribute more than once through different formats.  The first
+        // occurrence is the one the layout keeps; a repeat names no new
+        // attribute for the vertex stage's signature to read.
         for (size_t k = 0; k < cache_inputs.size(); ++k) {
+            bool duplicate = false;
+            for (size_t seen = 0; seen < k; ++seen) {
+                if (cache_inputs[seen].name == cache_inputs[k].name &&
+                    cache_inputs[seen].index == cache_inputs[k].index) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
                 D3D12_INPUT_ELEMENT_DESC host_element{};
                 host_element.SemanticName = cache_input_names[k].c_str();
                 host_element.SemanticIndex = cache_inputs[k].index;
@@ -17520,7 +17615,31 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         if (!translated[i].pc_bytecode.empty()) {
             const blackwall::dxil::DxilValidationResult vr =
                 blackwall::dxil::ValidateDxbcContainer(translated[i].pc_bytecode);
-            if (vr.available && !vr.passed) {
+            // i339: the two outcomes the validator call can end in are kept
+            // apart.  A module dxil.dll judged and refused is a module the
+            // host's own validator would take apart, and it is dropped with
+            // the validator's own words on the trace.  A call that failed -
+            // dxil.dll answering a negative HRESULT with no operation result,
+            // which it has been seen to do - is the tool failing, not the
+            // module being bad: the module carries no verdict, and dropping
+            // the stage with it lost records whose stages had lifted fine.
+            // Those pass through with their own accounting and the same dump.
+            if (vr.available && !vr.passed && vr.call_failed) {
+                g_pso_cache_dxil_call_failed.fetch_add(1, std::memory_order_relaxed);
+                DxilRefusedModuleDump(
+                    seen, i, reinterpret_cast<const void*>(blocks[i].code), blocks[i].size,
+                    blocks[i].metadata, blocks[i].metadata_size, translated[i].pc_bytecode.data(),
+                    translated[i].pc_bytecode.size());
+                static std::atomic<uint32_t> s_dxil_call_logged{0};
+                if (TraceEnabled() && s_dxil_call_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    char line[288];
+                    std::snprintf(line, sizeof(line),
+                                  "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
+                                  "failed (0x%08x), module passed through\n",
+                                  i, vr.call_hr);
+                    std::fputs(line, stderr);
+                }
+            } else if (vr.available && !vr.passed) {
                 g_pso_cache_dxil_refused.fetch_add(1, std::memory_order_relaxed);
                 DxilRefusedModuleDump(
                     seen, i, reinterpret_cast<const void*>(blocks[i].code), blocks[i].size,
@@ -17617,6 +17736,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     }
     if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
+        // i339: the record itself goes to the dump dir, so the shape whose
+        // second stage never decodes (the fixed-function block's own; issue
+        // #301 tracks its mapping) is measurable without another boot.
+        CacheRefusedRecordDump(seen, pDesc, record_size);
         if (TraceEnabled()) {
             char reason[96];
             std::snprintf(reason, sizeof(reason), "no usable vertex or pixel stage (vs=%d ps=%d)",
@@ -17657,6 +17780,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         }
     } else {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
+        // i339: the record goes to the dump dir beside the stage-less class,
+        // so the shape whose modules all lifted and whose state the host still
+        // refused is measurable too.
+        CacheRefusedRecordDump(seen, pDesc, record_size);
         if (TraceEnabled()) {
             char reason[96];
             std::snprintf(reason, sizeof(reason), "state creation failed 0x%08x",

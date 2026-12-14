@@ -16,6 +16,7 @@
 #include "blackwall/gpu/fp_state_guard.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -202,9 +203,18 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
     Object op_result = nullptr;
     hr = validate(validator, &blob, kInPlaceEdit, &op_result);
     if (hr < 0 || !op_result) {
+        // The tool failed on this call: dxil.dll has been seen to answer one
+        // with a bare error HRESULT and no operation result, which says nothing
+        // about the container.  The caller gets `call_failed` so it can pass
+        // the module through with its own accounting instead of treating the
+        // call's failure as the container's verdict.
         ReleaseCom(validator);
         FreeLibrary(mod);
-        result.error = "Validate call failed: " + std::to_string(hr);
+        result.call_failed = true;
+        result.call_hr = static_cast<uint32_t>(hr);
+        char call_buf[32];
+        std::snprintf(call_buf, sizeof(call_buf), "0x%08x", static_cast<uint32_t>(hr));
+        result.error = "Validate call failed: " + std::string(call_buf);
         return result;
     }
 

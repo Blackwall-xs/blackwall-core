@@ -555,9 +555,10 @@ private:
 
     void PushUse(ResourceBindings& out, ResourceClass cls, uint32_t descriptor_register,
                  uint32_t binding, uint32_t constant_index, bool dynamic_index,
-                 bool spilled) {
-        for (const DescriptorUse& existing : out.uses) {
+                 bool spilled, bool sampled = false) {
+        for (DescriptorUse& existing : out.uses) {
             if (existing.cls == cls && existing.descriptor_register == descriptor_register) {
+                if (sampled) existing.sampled = true;
                 return;
             }
         }
@@ -568,6 +569,7 @@ private:
         use.constant_index = constant_index;
         use.dynamic_index = dynamic_index;
         use.spilled = spilled;
+        use.sampled = sampled;
         out.uses.push_back(use);
     }
 
@@ -656,8 +658,13 @@ private:
     }
 
     // The binding a descriptor operand of `cls` at `register` resolves to.
+    // `sampled` says the instruction that names the operand is a sample-class
+    // image op, which the declaration path must know (the DXIL validator
+    // refuses a sampled resource that does not declare a float-family return
+    // type).
     void ResolveDescriptorUse(const IrInst& inst, ResourceClass cls,
-                              uint8_t register_code, ResourceBindings& out) {
+                              uint8_t register_code, ResourceBindings& out,
+                              bool sampled = false) {
         const std::optional<Value> value = ReadOf(inst, register_code);
         if (!value.has_value()) return;
         const TracedSource source = Trace(*value);
@@ -673,7 +680,7 @@ private:
             const std::optional<uint32_t> index = RootRangeIndex(out, fetch->root_slot, cls);
             if (!index.has_value()) return;
             PushUse(out, cls, register_code, *index, fetch->constant_index,
-                    fetch->dynamic_index, false);
+                    fetch->dynamic_index, false, sampled);
             return;
         }
         if (source.kind != TracedSource::Kind::kUserData) return;
@@ -774,8 +781,15 @@ private:
                     if (!NamesScalarRegister(buf->rsrc)) continue;
                     ResolveDescriptorUse(inst, ClassOfAccess(name), buf->rsrc.code, out);
                 } else if (const auto* img = std::get_if<ImageFields>(&inst.fields); img != nullptr) {
+                    // The sample-class image ops are the ones whose resource
+                    // DXIL requires a float-family return type of; the ISA
+                    // layer's own notion of `sampled` is the same set.
+                    const bool sampled = name.starts_with("image_sample") ||
+                                         name.starts_with("image_gather4") ||
+                                         name.starts_with("image_get_lod");
                     if (NamesScalarRegister(img->rsrc)) {
-                        ResolveDescriptorUse(inst, ClassOfAccess(name), img->rsrc.code, out);
+                        ResolveDescriptorUse(inst, ClassOfAccess(name), img->rsrc.code, out,
+                                             sampled);
                     }
                     if (img->sampler.has_value() && NamesScalarRegister(*img->sampler)) {
                         ResolveDescriptorUse(inst, ResourceClass::kSampler,
@@ -832,6 +846,35 @@ Status LiftResourceBindings(
     out = ResourceBindings{};
     BindingResolver resolver(program, ir);
     out = resolver.Run();
+    // i339: a range a sample-class image op reads is declared as the sampled
+    // texture the sample's lowering assumes, whatever the program's used
+    // table recorded for the range.  A record the table typed as a buffer
+    // (or left unstated) that a sample reads declares a return type dxil.dll
+    // refuses a sample of - "sample_* instructions require resource to be
+    // declared to return UNORM, SNORM or FLOAT" - and the refusal costs the
+    // whole module.  The sample's own lowering reads the resource as a
+    // Texture2D returning f32, so the binding carries that shape and every
+    // consumer of it (the dx.resources records, the PSV0 part and the
+    // resource properties) names the same kind.  A recorded texture kind
+    // stays whatever the table said.
+    for (const DescriptorUse& use : out.uses) {
+        if (!use.sampled || use.cls != ResourceClass::kSrv || use.binding >= out.bindings.size()) {
+            continue;
+        }
+        ResourceBinding& binding = out.bindings[use.binding];
+        const uint32_t kind = binding.dxil_kind;
+        const bool texture_kind =
+            kind == 1u || kind == 2u || kind == 4u || kind == 5u || kind == 6u ||
+            kind == 7u || kind == 9u;
+        if (!texture_kind) binding.dxil_kind = 2u;  // ResourceKind::kTexture2D
+        // The recorded component types 1..5 are the integer family (and
+        // none), which a sample cannot return: the sample's own lowering
+        // reads the view as f32, and both the resource declaration and the
+        // handle's resource-properties annotation name the element type from
+        // this binding, so the recorded one is carried only when it is
+        // already a float-family member.
+        if (binding.element_type <= 5u) binding.element_type = 9u;
+    }
     return Status::Ok();
 }
 
@@ -10257,6 +10300,23 @@ Status LiftRdna2ToDxil(
         // What the program's FSSM used table states about the range (stage
         // F23), or null for a binding it does not account for.
         const ResourceBinding* meta = nullptr;
+        // A sample-class image op reads this range, so its record must carry
+        // the return type a sample needs (a texture shape and a float-family
+        // component type); see the SRV record branch below.
+        bool sampled = false;
+    };
+    // The ResourceBinding a sample-class use resolves to, matched into the
+    // PSV0 list by the pointer each of its entries was recorded from.
+    auto sampled_binding = [&](const ResourceBinding* meta) -> bool {
+        if (meta == nullptr) return false;
+        for (const DescriptorUse& use : resource_plan.uses) {
+            if (use.sampled && use.cls == ResourceClass::kSrv &&
+                use.binding < resource_plan.bindings.size() &&
+                &resource_plan.bindings[use.binding] == meta) {
+                return true;
+            }
+        }
+        return false;
     };
     std::vector<ResRec> res_recs;
     uint32_t next_cls_id[4] = {0, 0, 0, 0};
@@ -10286,14 +10346,21 @@ Status LiftRdna2ToDxil(
     for (size_t i = 0; i < bindings.size(); ++i) {
         const auto& b = bindings[i];
         const uint32_t cls = psv_to_cls(b.kind);
+        const bool sampled = sampled_binding(binding_meta[i]);
         // Deduplicate by (class, register).
         bool found = false;
-        for (const auto& r : res_recs) {
-            if (r.cls == cls && r.reg == b.reg) { found = true; break; }
+        for (auto& r : res_recs) {
+            if (r.cls == cls && r.reg == b.reg) {
+                found = true;
+                // One of the bindings this record stands for is sample-read:
+                // the record inherits the shape the sample needs.
+                if (sampled) r.sampled = true;
+                break;
+            }
         }
         if (!found) {
             res_recs.push_back({cls, b.kind, b.dxil_kind, b.reg, next_cls_id[cls]++,
-                                binding_meta[i]});
+                                binding_meta[i], sampled});
         }
     }
 
@@ -10367,7 +10434,19 @@ Status LiftRdna2ToDxil(
                 const bool sampled_texture =
                     kind == 1u || kind == 2u || kind == 4u || kind == 5u ||
                     kind == 6u || kind == 7u || kind == 9u;
-                if (r.meta != nullptr && r.meta->element_type != 0u) {
+                // i339: a range a sample-class op reads returns what the
+                // sample returns, and a sample returns a float-family
+                // component type.  The shape override itself runs at the
+                // binding resolution (so the PSV0 part and the resource
+                // properties name the same kind this record does); here the
+                // recorded element type is clamped to the f32 the sample's
+                // lowering returns when the used table recorded an integer
+                // family one, which dxil.dll refuses a sample read of.
+                const uint32_t declared_element = r.meta != nullptr ? r.meta->element_type : 0u;
+                if (r.sampled) {
+                    const uint32_t sample_element = declared_element <= 5u ? 9u : declared_element;
+                    tags = mod.MdNode({md_i32(0), md_i32(sample_element)});
+                } else if (r.meta != nullptr && r.meta->element_type != 0u) {
                     // The element type the program's used table records.
                     tags = mod.MdNode({md_i32(0), md_i32(r.meta->element_type)});
                 } else if (sampled_texture) {

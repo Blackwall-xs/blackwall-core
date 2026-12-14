@@ -15,6 +15,14 @@ struct DxilValidationResult {
     bool available = false;
     /// True when validation succeeded (container is valid DXIL).
     bool passed = false;
+    /// True when the IDxcValidator::Validate call itself failed (a negative
+    /// HRESULT or no operation result came back) instead of answering for the
+    /// container.  That is the tool failing, not the container being refused:
+    /// a module this happened to carries no verdict, so a caller that drops
+    /// stages on `!passed` alone would drop a module nobody has judged.
+    bool call_failed = false;
+    /// The HRESULT the failed Validate call returned, when `call_failed`.
+    uint32_t call_hr = 0;
     /// On failure: the validator error text, or the DLL load failure reason.
     std::string error;
     /// The path dxil.dll was loaded from (empty when using default search).
