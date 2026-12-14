@@ -140,6 +140,7 @@ add_library(blackwall_core STATIC
     src/gpu/dxil_metadata.cpp
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
+    src/gpu/dxil_batch.cpp
     src/gpu/shader_fallback_learn.cpp
     src/gpu/shader_ir.cpp
     src/gpu/shader_heap.cpp
@@ -474,6 +475,20 @@ blackwall_enable_warnings_for_source(src/bench/targets.cpp)
 # replayer are warning-clean at the policy levels above and are pinned to them
 # here, because the rest of the library is not.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# The offline DXIL batch validator (#356).
+#
+# The one place dxil.dll runs over a set of emitted modules: it walks a boot
+# dump's `*-lifted.bin` containers, groups the refusals by the class the
+# validator's own message names, and writes a capped set of examples per class.
+# `--hash-contract` answers the question the issue leaves open: whether the
+# D3D12 runtime itself refuses a container whose header hash is wrong.
+# ---------------------------------------------------------------------------
+add_executable(blackwall_dxil_batch src/gpu/dxil_batch_main.cpp)
+target_link_libraries(blackwall_dxil_batch PRIVATE blackwall_core)
+blackwall_enable_warnings(blackwall_dxil_batch)
+blackwall_enable_warnings_for_source(src/gpu/dxil_batch.cpp)
+
 add_executable(blackwall_frame_capture src/bench/frame_replay_main.cpp)
 target_link_libraries(blackwall_frame_capture PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_frame_capture)
@@ -1275,6 +1290,8 @@ blackwall_add_test(test_rdna2_i64_tail tests/test_rdna2_i64_tail.cpp)
 blackwall_enable_warnings(test_rdna2_i64_tail)
 blackwall_add_test(test_i351_dxil_refusals tests/test_i351_dxil_refusals.cpp)
 blackwall_enable_warnings(test_i351_dxil_refusals)
+blackwall_add_test(test_i356_offline_validation tests/test_i356_offline_validation.cpp)
+blackwall_enable_warnings(test_i356_offline_validation)
 blackwall_add_test(test_rdna2_alu_parity tests/test_rdna2_alu_parity.cpp)
 blackwall_add_test(test_rdna2_f41_final tests/test_rdna2_f41_final.cpp)
 blackwall_enable_warnings(test_rdna2_f41_final)

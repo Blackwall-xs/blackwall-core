@@ -1210,8 +1210,17 @@ int RunMultiArgumentRecord(const char* adapter) {
         D3D12XboxDestroyDevice(handle);
         return 1;
     }
-    SX_CHECK(clamper.validation_available());
-    SX_CHECK(clamper.validation_passed());
+    // #356: the clamper no longer runs the validator on its own path, so it
+    // reports no in-process verdict unless the debug switch is on.  The
+    // program's verdict is the offline one: TestDxilStage above judges the very
+    // container this clamper builds, with the real dxil.dll.
+    if (blackwall::dxil::RuntimeDxilValidationEnabled()) {
+        SX_CHECK(clamper.validation_available());
+        SX_CHECK(clamper.validation_passed());
+    } else {
+        SX_CHECK(!clamper.validation_available());
+        SX_CHECK(!clamper.validation_passed());
+    }
 
     indirect_gpu::Scratch scratch;
     indirect_gpu::ClampRequest request;

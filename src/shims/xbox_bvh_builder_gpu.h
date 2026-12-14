@@ -629,11 +629,15 @@ public:
                                   detail::HResultText(static_cast<long>(root_hr)));
         }
 
-        // The two programs, each validated by dxil.dll when it is installed
-        // before a pipeline state is created from it.
+        // The three programs.  #356: no validator runs here by default - the
+        // runtime contract is each program's container hash and the offline
+        // batch (dxil_batch.h) is where dxil.dll judges these containers.
+        // `BLACKWALL_DXIL_VALIDATE=on` puts the in-process verdict back for one
+        // boot while an emitter defect is studied.
         validation_available_ = false;
         validation_passed_ = false;
         validation_error_.clear();
+        const bool runtime_validate = dxil::RuntimeDxilValidationEnabled();
         for (uint32_t k = 0; k < 3; ++k) {
             const Program program = static_cast<Program>(k);
             std::vector<uint8_t> dxbc;
@@ -641,18 +645,21 @@ public:
             if (!detail::BuildProgramDxbc(program, &dxbc, &build_error)) {
                 return FailLocked(error, build_error);
             }
-            const dxil::DxilValidationResult validation = dxil::ValidateDxbcContainer(dxbc);
-            if (validation.available) {
-                validation_available_ = true;
-                if (!validation.passed) {
-                    validation_passed_ = false;
-                    validation_error_ = validation.error;
-                    std::string text = "dxil.dll rejected the ";
-                    text += (k == 0u ? "clamp_ib (u16)" : k == 1u ? "clamp_ib (u32)" : "copy_vb");
-                    text += " program: " + validation.error;
-                    return FailLocked(error, text);
+            if (runtime_validate) {
+                const dxil::DxilValidationResult validation = dxil::ValidateDxbcContainer(dxbc);
+                if (validation.available) {
+                    validation_available_ = true;
+                    if (!validation.passed) {
+                        validation_passed_ = false;
+                        validation_error_ = validation.error;
+                        std::string text = "dxil.dll rejected the ";
+                        text += (k == 0u ? "clamp_ib (u16)"
+                                         : k == 1u ? "clamp_ib (u32)" : "copy_vb");
+                        text += " program: " + validation.error;
+                        return FailLocked(error, text);
+                    }
+                    validation_passed_ = true;
                 }
-                validation_passed_ = true;
             }
 
             D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};

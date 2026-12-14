@@ -2190,17 +2190,27 @@ bool RepairGraphicsVsPsLinkageModule(const std::vector<uint8_t>& vs_container,
 
     // The edit is only a repair when the validator agrees; a container it
     // still refuses is not handed to the host.
-    const blackwall::dxil::DxilValidationResult verdict =
-        blackwall::dxil::ValidateDxbcContainer(*out);
-    if (!verdict.available) {
-        rep->refusal_reason = "dxil.dll unavailable";
-        out->clear();
-        return false;
-    }
-    if (!verdict.passed) {
-        rep->refusal_reason = "dxil.dll still refuses the edited container: " + verdict.error;
-        out->clear();
-        return false;
+    //
+    // #356: `BLACKWALL_DXIL_VALIDATE` decides whether that guard runs.  It is
+    // off by default, because this repair sits on the shim's runtime path and a
+    // validator refusal there is a boot blocker for a defect the offline batch
+    // (dxil_batch.h) can judge without one.  With the switch off the edited
+    // container is handed over on its own hash, which is the runtime contract
+    // every emitted module carries; with it on the judgement is exactly what it
+    // was before.
+    if (blackwall::dxil::RuntimeDxilValidationEnabled()) {
+        const blackwall::dxil::DxilValidationResult verdict =
+            blackwall::dxil::ValidateDxbcContainer(*out);
+        if (!verdict.available) {
+            rep->refusal_reason = "dxil.dll unavailable";
+            out->clear();
+            return false;
+        }
+        if (!verdict.passed) {
+            rep->refusal_reason = "dxil.dll still refuses the edited container: " + verdict.error;
+            out->clear();
+            return false;
+        }
     }
     rep->added_rows = static_cast<uint32_t>(targets.size());
     return true;

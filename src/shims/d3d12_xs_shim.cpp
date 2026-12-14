@@ -17038,6 +17038,30 @@ void CacheRefusedBlockDump(uint32_t record_index, uintptr_t record_handle, uint3
     }
 }
 
+// #356: the offline batch's input.  With runtime validation off (the default)
+// the shim judges no module, so a boot under BLACKWALL_DXIL_DUMP_DIR writes the
+// lift's own containers where `blackwall_dxil_batch --dir <that dir>` reads
+// them - same naming as the refusal dump's `-lifted.bin` part, because that is
+// the file the batch walks, and the same 4096-file bound so a boot cannot fill
+// a disk.  The container is the whole subject: its header hash, its parts and
+// its bitcode are what the validator reads.
+void DxilLiftedModuleDump(uint32_t record_index, uint32_t block_index, const void* lifted,
+                          size_t lifted_size) {
+    static std::atomic<uint32_t> s_lifted_written{0};
+    if (lifted == nullptr || lifted_size == 0u) return;
+    const char* dir = std::getenv("BLACKWALL_DXIL_DUMP_DIR");
+    if (dir == nullptr || dir[0] == '\0') return;
+    if (s_lifted_written.fetch_add(1, std::memory_order_relaxed) >= 4096u) return;
+    char path[MAX_PATH + 64] = {};
+    std::snprintf(path, sizeof(path), "%s\\dxil-rec%u-blk%u-lifted.bin", dir, record_index,
+                  block_index);
+    FILE* out = std::fopen(path, "wb");
+    if (out == nullptr) return;
+    const size_t wrote = std::fwrite(lifted, 1, lifted_size, out);
+    std::fclose(out);
+    if (wrote != lifted_size) std::remove(path);
+}
+
 // i318: a lifted module dxil.dll refuses is the class the boot's remaining
 // E_FAILs belong to, and the validator's own message names the instruction.
 // The refusal lines are capped at 16, so a boot with hundreds of refusals
@@ -17410,6 +17434,12 @@ std::atomic<uint32_t> g_pso_cache_dxil_call_failed{0};
 // failed-call module through on an AMD adapter and refuses it everywhere
 // else.  The full rule lives with the policy in dxil_validator.h.
 std::atomic<uint32_t> g_pso_cache_dxil_policy_refused{0};
+// #356: the lifted modules that left the record without any validator verdict
+// because runtime validation is off (the default).  Counted apart from the
+// buckets above, which only a boot run under `BLACKWALL_DXIL_VALIDATE=on` can
+// fill: a boot trace then says how many modules the batch, not the runtime,
+// has to judge.
+std::atomic<uint32_t> g_pso_cache_dxil_unvalidated{0};
 
 // i378: the pass-through decision, resolved once at startup from the
 // variable's raw value and the active adapter's vendor class, and logged with
@@ -17440,6 +17470,14 @@ void ResolveDxilPassthroughOnce(bool prefer_warp) {
                          "auto/on/off, behaving as auto\n",
                          raw);
         }
+        // #356: the pass-through policy only has a decision to make while the
+        // runtime validator runs, so the same startup line says which side the
+        // boot took.  Off (the default) means the offline batch is the only
+        // place a module meets dxil.dll.
+        std::fprintf(stderr, "[Blackwall][d3d12_xs] DXIL runtime validation: %s\n",
+                     blackwall::dxil::RuntimeDxilValidationEnabled()
+                         ? "on (debug switch, BLACKWALL_DXIL_VALIDATE)"
+                         : "off (offline batch only)");
         std::fflush(stderr);
     });
 }
@@ -17477,13 +17515,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         std::snprintf(line, sizeof(line),
                       "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
                       "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u "
-                      "sig_underbound=%u sig_coverage=%u\n",
+                      "dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u\n",
                       seen, g_pso_cache_created.load(std::memory_order_relaxed),
                       g_pso_cache_failed.load(std::memory_order_relaxed),
                       g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
                       g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
                       g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed),
                       g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed),
+                      g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed),
                       g_pso_cache_sig_underbound.load(std::memory_order_relaxed),
                       g_pso_cache_sig_coverage.load(std::memory_order_relaxed));
         std::fputs(line, stderr);
@@ -17776,7 +17815,27 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         // the title's cache walk has already stopped trusting the slot.  The
         // module is refused here, with the validator's own words on the trace,
         // so a state is built from modules the validator took.
-        if (!translated[i].pc_bytecode.empty()) {
+        //
+        // #356: this is off by default.  The validator is a batch tool now
+        // (dxil_batch.h): a boot loads dxil.dll for nothing, and letting it
+        // refuse our own emitted modules here turned every emitter defect into
+        // a boot blocker whose refusals arrived one module at a time.  The
+        // runtime contract is the container hash the modules already carry,
+        // written by BuildDxbcContainer.  `BLACKWALL_DXIL_VALIDATE=on` is the
+        // debug switch that puts the in-process verdict back for one boot, and
+        // the counters below stay in place so such a boot still says what it
+        // refused and the default boot says how many modules went unjudged.
+        if (!translated[i].pc_bytecode.empty() &&
+            !blackwall::dxil::RuntimeDxilValidationEnabled()) {
+            g_pso_cache_dxil_unvalidated.fetch_add(1, std::memory_order_relaxed);
+            // Nothing judged this module at run time, so the dump is where the
+            // batch finds it: `blackwall_dxil_batch --dir <dump dir>` runs the
+            // validator over exactly these containers offline.
+            DxilLiftedModuleDump(seen, i, translated[i].pc_bytecode.data(),
+                                 translated[i].pc_bytecode.size());
+        }
+        if (!translated[i].pc_bytecode.empty() &&
+            blackwall::dxil::RuntimeDxilValidationEnabled()) {
             const blackwall::dxil::DxilValidationResult vr =
                 blackwall::dxil::ValidateDxbcContainer(translated[i].pc_bytecode);
             // i339: the two outcomes the validator call can end in are kept

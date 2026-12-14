@@ -547,15 +547,21 @@ public:
         if (!detail::BuildClampProgramDxbc(&dxbc, &build_error)) {
             return FailLocked(error, build_error);
         }
-        const dxil::DxilValidationResult validation = dxil::ValidateDxbcContainer(dxbc);
-        if (validation.available) {
-            validation_available_ = true;
-            if (!validation.passed) {
-                validation_error_ = validation.error;
-                return FailLocked(error, "dxil.dll rejected the indirect clamp program: " +
-                                             validation.error);
+        // #356: no validator on this path by default.  The program is one this
+        // shim emitted, and the runtime contract is its container hash; the
+        // offline batch (dxil_batch.h) is where dxil.dll judges such a module.
+        // `BLACKWALL_DXIL_VALIDATE=on` puts the in-process verdict back.
+        if (dxil::RuntimeDxilValidationEnabled()) {
+            const dxil::DxilValidationResult validation = dxil::ValidateDxbcContainer(dxbc);
+            if (validation.available) {
+                validation_available_ = true;
+                if (!validation.passed) {
+                    validation_error_ = validation.error;
+                    return FailLocked(error, "dxil.dll rejected the indirect clamp program: " +
+                                                 validation.error);
+                }
+                validation_passed_ = true;
             }
-            validation_passed_ = true;
         }
 
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
