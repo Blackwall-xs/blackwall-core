@@ -881,6 +881,132 @@ private:
     std::unordered_map<uint64_t, TracedSource> spill_shadow_;
 };
 
+// The compare form a `v_cmp_*`/`v_cmpx_*` name states, positive and negated:
+// the ISA spells the negated six beside the plain six (`v_cmp_nge_f32` is
+// not-greater-or-equal), and the always-false and always-true forms name no
+// comparison of their operands at all.
+enum class CmpForm {
+    kEq,
+    kNe,
+    kLg,
+    kLt,
+    kLe,
+    kGt,
+    kGe,
+    kNlt,
+    kNle,
+    kNgt,
+    kNge,
+    kNlg,
+    kOrd,
+    kUno,
+    kAlwaysFalse,
+    kAlwaysTrue,
+};
+
+// The form `n` names, or nothing when the table does not name it.
+std::optional<CmpForm> CompareFormOf(std::string_view n) {
+    // The negated and positive spellings are distinct substrings (`_nlt_` does
+    // not hold `_lt_`), so the order is free; the negated ones are listed first
+    // to read in ISA order.  `_tru_` sits beside `_t_` because the float
+    // always-true spelling (`v_cmp_tru_f32`) holds no `_t_`.  `_lg_` is its own
+    // form and not a spelling of `_ne_`: "less or greater" is ordered, and the
+    // two differ on a NaN operand alone (see `CompareFormPredicateOf`).
+    if (n.find("_eq_") != std::string_view::npos) return CmpForm::kEq;
+    if (n.find("_neq_") != std::string_view::npos ||
+        n.find("_ne_") != std::string_view::npos) {
+        return CmpForm::kNe;
+    }
+    if (n.find("_lg_") != std::string_view::npos) return CmpForm::kLg;
+    if (n.find("_nlt_") != std::string_view::npos) return CmpForm::kNlt;
+    if (n.find("_nle_") != std::string_view::npos) return CmpForm::kNle;
+    if (n.find("_ngt_") != std::string_view::npos) return CmpForm::kNgt;
+    if (n.find("_nge_") != std::string_view::npos) return CmpForm::kNge;
+    if (n.find("_nlg_") != std::string_view::npos) return CmpForm::kNlg;
+    if (n.find("_lt_") != std::string_view::npos) return CmpForm::kLt;
+    if (n.find("_le_") != std::string_view::npos) return CmpForm::kLe;
+    if (n.find("_gt_") != std::string_view::npos) return CmpForm::kGt;
+    if (n.find("_ge_") != std::string_view::npos) return CmpForm::kGe;
+    if (n.find("_o_") != std::string_view::npos) return CmpForm::kOrd;
+    if (n.find("_u_") != std::string_view::npos) return CmpForm::kUno;
+    if (n.find("_f_") != std::string_view::npos) return CmpForm::kAlwaysFalse;
+    if (n.find("_tru_") != std::string_view::npos) return CmpForm::kAlwaysTrue;
+    if (n.find("_t_") != std::string_view::npos) return CmpForm::kAlwaysTrue;
+    return std::nullopt;
+}
+
+// Whether the compare's operands are floats: the `_f16`, `_f32` and `_f64`
+// families.  `_f16` is a float family like the other two - a half compare
+// answers float semantics (ordered and unordered predicates, NaN rules), not
+// the integer equality the operand width would suggest.
+bool CompareNameIsFloat(std::string_view n) {
+    return n.find("_f32") != std::string_view::npos ||
+           n.find("_f64") != std::string_view::npos ||
+           n.find("_f16") != std::string_view::npos;
+}
+
+// Whether an integer compare family orders its operands signed: `_i16`, `_i32`
+// and `_i64` do, and their `_u16`/`_u32`/`_u64` counterparts do not.  Every
+// `_i` family needs this: the width does not change the ordering rule, so a
+// `v_cmp_lt_i16` that took the unsigned predicate reads -1 above 1.
+bool CompareNameIsSignedInt(std::string_view n) {
+    return n.find("_i32") != std::string_view::npos ||
+           n.find("_i64") != std::string_view::npos ||
+           n.find("_i16") != std::string_view::npos;
+}
+
+// The predicate the form takes, as the `icmp`/`fcmp` code the module carries.
+// `is_float` selects the float predicate set (an integer predicate on a float
+// compare is a module dxil.dll refuses outright, "Invalid predicate in FCmp
+// instruction!"), and `is_signed_int` the signed integer one.
+uint8_t CompareFormPredicateOf(CmpForm form, bool is_float, bool is_signed_int) {
+    switch (form) {
+        case CmpForm::kEq:
+            return is_float ? dxil::pred::kOeq : dxil::pred::kEq;
+        case CmpForm::kNe:
+            return is_float ? dxil::pred::kUne : dxil::pred::kNe;
+        case CmpForm::kLg:
+            // "Less or greater" is true only when the operands are ordered and
+            // unequal: ordered-not-equal.  `kUne` is its negation and differs on
+            // one input alone, a NaN operand, where `lg` answers false and the
+            // `_ne_`/`_neq_` spellings answer true.  The pair below it, `kUeq`
+            // for `_nlg_`, is the same rule read the other way.
+            return is_float ? dxil::pred::kOne : dxil::pred::kNe;
+        case CmpForm::kLt:
+            return is_float ? dxil::pred::kOlt : (is_signed_int ? dxil::pred::kSlt : dxil::pred::kUltI);
+        case CmpForm::kLe:
+            return is_float ? dxil::pred::kOle : (is_signed_int ? dxil::pred::kSle : dxil::pred::kUleI);
+        case CmpForm::kGt:
+            return is_float ? dxil::pred::kOgt : (is_signed_int ? dxil::pred::kSgt : dxil::pred::kUgtI);
+        case CmpForm::kGe:
+            return is_float ? dxil::pred::kOge : (is_signed_int ? dxil::pred::kSge : dxil::pred::kUgeI);
+        case CmpForm::kNlt:
+            return is_float ? dxil::pred::kUge : (is_signed_int ? dxil::pred::kSge : dxil::pred::kUgeI);
+        case CmpForm::kNle:
+            return is_float ? dxil::pred::kUgt : (is_signed_int ? dxil::pred::kSgt : dxil::pred::kUgtI);
+        case CmpForm::kNgt:
+            return is_float ? dxil::pred::kUle : (is_signed_int ? dxil::pred::kSle : dxil::pred::kUleI);
+        case CmpForm::kNge:
+            return is_float ? dxil::pred::kUlt : (is_signed_int ? dxil::pred::kSlt : dxil::pred::kUltI);
+        case CmpForm::kNlg:
+            // Not-less and not-greater is unordered-or-equal: the integer
+            // families spell no nlg form, so only the float side reaches here.
+            return is_float ? dxil::pred::kUeq : dxil::pred::kEq;
+        case CmpForm::kOrd:
+        case CmpForm::kUno:
+            // The integer families spell no ordered or unordered form either;
+            // the float predicates are the ones that exist.
+            return is_float ? (form == CmpForm::kOrd ? dxil::pred::kOrd : dxil::pred::kUno)
+                            : dxil::pred::kEq;
+        case CmpForm::kAlwaysFalse:
+        case CmpForm::kAlwaysTrue:
+            // No compare is emitted for these two: the mask they write is the
+            // all-clear or all-set one.  The answer here is for completeness.
+            return form == CmpForm::kAlwaysFalse ? dxil::pred::kFalse : dxil::pred::kTrue;
+    }
+    return dxil::pred::kEq;
+}
+
 }  // namespace
 
 const DescriptorUse* ResourceBindings::FindUse(ResourceClass cls,
@@ -1055,6 +1181,15 @@ uint8_t AbsDiffI32Predicate() {
     // The signed integer comparison, `icmp sgt`, which is the one the ISA's
     // absolute difference needs; `dxil::pred::kUgtI` is the near miss.
     return dxil::pred::kSgt;
+}
+
+std::optional<uint8_t> CompareFormPredicate(std::string_view name) {
+    const std::optional<CmpForm> form = CompareFormOf(name);
+    if (!form.has_value()) return std::nullopt;
+    // The always-false and always-true forms emit no compare: their mask is a
+    // constant select, so there is no predicate to report.
+    if (*form == CmpForm::kAlwaysFalse || *form == CmpForm::kAlwaysTrue) return std::nullopt;
+    return CompareFormPredicateOf(*form, CompareNameIsFloat(name), CompareNameIsSignedInt(name));
 }
 
 uint32_t LiftLdsDwords(uint32_t lds_bytes) {
@@ -8674,70 +8809,28 @@ Status LiftRdna2ToDxil(
                            name.find("_class_") == std::string_view::npos) {
                     const bool is_f64 = name.find("_f64") != std::string_view::npos;
                     const bool is_f32 = name.find("_f32") != std::string_view::npos;
-                    const bool is_float = is_f32 || is_f64;
+                    const bool is_f16 = name.find("_f16") != std::string_view::npos;
+                    // `_f16` is a float family: a half compare answers float
+                    // semantics, not the integer equality its operand width
+                    // would suggest.
+                    const bool is_float = CompareNameIsFloat(name);
+                    // The 16-bit integer families read one half of the source
+                    // each, extended before the compare.
+                    const bool is_16int = !is_float &&
+                                          (name.find("_i16") != std::string_view::npos ||
+                                           name.find("_u16") != std::string_view::npos);
                     // The 64-bit integer predicates compare a register pair as
                     // one value.  `_i64` orders it signed and `_u64` unsigned,
                     // which is the only difference between the two families.
                     const std::optional<I64Compare> i64_pred = I64CompareOf(name);
                     const bool is_64int = i64_pred.has_value();
-                    // The compare form the name names, positive and negated:
-                    // the ISA spells the negated six beside the plain six
-                    // (`v_cmp_nge_f32` is not-greater-or-equal), and the
-                    // always-false and always-true forms name no comparison of
-                    // their operands at all.  A form this table did not name
-                    // used to keep the integer-equality default, which on a
-                    // float compare is an integer predicate dxil.dll refuses
-                    // outright ("Invalid predicate in FCmp instruction!") and
-                    // on an integer one a silently wrong equality test.
-                    enum class CmpForm {
-                        kEq,
-                        kNe,
-                        kLt,
-                        kLe,
-                        kGt,
-                        kGe,
-                        kNlt,
-                        kNle,
-                        kNgt,
-                        kNge,
-                        kNlg,
-                        kOrd,
-                        kUno,
-                        kAlwaysFalse,
-                        kAlwaysTrue,
-                    };
-                    const auto form_of = [](std::string_view n) -> std::optional<CmpForm> {
-                        // The negated and positive spellings are distinct
-                        // substrings (`_nlt_` does not hold `_lt_`), so the
-                        // order is free; the negated ones are listed first to
-                        // read in ISA order.  `_tru_` sits beside `_t_`
-                        // because the float always-true spelling
-                        // (`v_cmp_tru_f32`) holds no `_t_`.
-                        if (n.find("_eq_") != std::string_view::npos) return CmpForm::kEq;
-                        if (n.find("_neq_") != std::string_view::npos ||
-                            n.find("_ne_") != std::string_view::npos ||
-                            n.find("_lg_") != std::string_view::npos) {
-                            return CmpForm::kNe;
-                        }
-                        if (n.find("_nlt_") != std::string_view::npos) return CmpForm::kNlt;
-                        if (n.find("_nle_") != std::string_view::npos) return CmpForm::kNle;
-                        if (n.find("_ngt_") != std::string_view::npos) return CmpForm::kNgt;
-                        if (n.find("_nge_") != std::string_view::npos) return CmpForm::kNge;
-                        if (n.find("_nlg_") != std::string_view::npos) return CmpForm::kNlg;
-                        if (n.find("_lt_") != std::string_view::npos) return CmpForm::kLt;
-                        if (n.find("_le_") != std::string_view::npos) return CmpForm::kLe;
-                        if (n.find("_gt_") != std::string_view::npos) return CmpForm::kGt;
-                        if (n.find("_ge_") != std::string_view::npos) return CmpForm::kGe;
-                        if (n.find("_o_") != std::string_view::npos) return CmpForm::kOrd;
-                        if (n.find("_u_") != std::string_view::npos) return CmpForm::kUno;
-                        if (n.find("_f_") != std::string_view::npos) return CmpForm::kAlwaysFalse;
-                        if (n.find("_tru_") != std::string_view::npos) return CmpForm::kAlwaysTrue;
-                        if (n.find("_t_") != std::string_view::npos) return CmpForm::kAlwaysTrue;
-                        return std::nullopt;
-                    };
-                    const std::optional<CmpForm> form = form_of(name);
-                    const bool is_signed_int = name.find("_i32") != std::string_view::npos ||
-                                               name.find("_i64") != std::string_view::npos;
+                    // The compare form the name names.  A form this table did
+                    // not name used to keep the integer-equality default, which
+                    // on a float compare is an integer predicate dxil.dll refuses
+                    // outright ("Invalid predicate in FCmp instruction!") and on
+                    // an integer one a silently wrong equality test.
+                    const std::optional<CmpForm> form = CompareFormOf(name);
+                    const bool is_signed_int = CompareNameIsSignedInt(name);
                     uint8_t p = dxil::pred::kEq;
                     if (!form.has_value()) {
                         // An unnamed form: record it and hold the mask clear,
@@ -8750,63 +8843,7 @@ Status LiftRdna2ToDxil(
                         }
                         continue;
                     }
-                    switch (*form) {
-                        case CmpForm::kEq:
-                            p = is_float ? dxil::pred::kOeq : dxil::pred::kEq;
-                            break;
-                        case CmpForm::kNe:
-                            p = is_float ? dxil::pred::kUne : dxil::pred::kNe;
-                            break;
-                        case CmpForm::kLt:
-                            p = is_float ? dxil::pred::kOlt
-                                         : (is_signed_int ? dxil::pred::kSlt : dxil::pred::kUltI);
-                            break;
-                        case CmpForm::kLe:
-                            p = is_float ? dxil::pred::kOle
-                                         : (is_signed_int ? dxil::pred::kSle : dxil::pred::kUleI);
-                            break;
-                        case CmpForm::kGt:
-                            p = is_float ? dxil::pred::kOgt
-                                         : (is_signed_int ? dxil::pred::kSgt : dxil::pred::kUgtI);
-                            break;
-                        case CmpForm::kGe:
-                            p = is_float ? dxil::pred::kOge
-                                         : (is_signed_int ? dxil::pred::kSge : dxil::pred::kUgeI);
-                            break;
-                        case CmpForm::kNlt:
-                            p = is_float ? dxil::pred::kUge
-                                         : (is_signed_int ? dxil::pred::kSge : dxil::pred::kUgeI);
-                            break;
-                        case CmpForm::kNle:
-                            p = is_float ? dxil::pred::kUgt
-                                         : (is_signed_int ? dxil::pred::kSgt : dxil::pred::kUgtI);
-                            break;
-                        case CmpForm::kNgt:
-                            p = is_float ? dxil::pred::kUle
-                                         : (is_signed_int ? dxil::pred::kSle : dxil::pred::kUleI);
-                            break;
-                        case CmpForm::kNge:
-                            p = is_float ? dxil::pred::kUlt
-                                         : (is_signed_int ? dxil::pred::kSlt : dxil::pred::kUltI);
-                            break;
-                        case CmpForm::kNlg:
-                            // Not-less and not-greater is unordered-or-equal: the integer families
-                            // spell no nlg form, so only the float side reaches here.
-                            p = is_float ? dxil::pred::kUeq : dxil::pred::kEq;
-                            break;
-                        case CmpForm::kOrd:
-                        case CmpForm::kUno:
-                            // The integer families spell no ordered or
-                            // unordered form either; the float predicates are
-                            // the ones that exist.
-                            p = is_float ? (*form == CmpForm::kOrd ? dxil::pred::kOrd
-                                                                  : dxil::pred::kUno)
-                                         : dxil::pred::kEq;
-                            break;
-                        case CmpForm::kAlwaysFalse:
-                        case CmpForm::kAlwaysTrue:
-                            break;
-                    }
+                    p = CompareFormPredicateOf(*form, is_float, is_signed_int);
                     if (*form == CmpForm::kAlwaysFalse || *form == CmpForm::kAlwaysTrue) {
                         // The always-false and always-true forms name no
                         // comparison of their operands at all: the mask they
@@ -8829,6 +8866,24 @@ Status LiftRdna2ToDxil(
                     } else if (is_64int) {
                         lhs = read64_bits(inst, valu->src[0]);
                         rhs = read64_bits(inst, valu->src[1]);
+                    } else if (is_f16) {
+                        // A half compare widens the half each operand names to
+                        // f32 and compares there.  `legacyF16ToF32` is exact for
+                        // every f16 value, a NaN included, so neither the order
+                        // of two numbers nor the NaN-ness of one changes on the
+                        // way in, and the f32 predicates answer for the halves.
+                        lhs = from_f16(half_src(inst, *valu, 0u));
+                        rhs = from_f16(half_src(inst, *valu, 1u));
+                    } else if (is_16int) {
+                        // A halfword integer compare extends the half it reads
+                        // before the compare orders it: signed for `_i16`, zero
+                        // for `_u16`, so the predicate below sees the value the
+                        // hardware's own 16-bit compare sees.
+                        const bool wide_signed = name.find("_i16") != std::string_view::npos;
+                        lhs = wide_signed ? half_src_i32(inst, *valu, 0u)
+                                          : half_src_u32(inst, *valu, 0u);
+                        rhs = wide_signed ? half_src_i32(inst, *valu, 1u)
+                                          : half_src_u32(inst, *valu, 1u);
                     } else {
                         lhs = is_f32 ? read_f32(cur, inst, valu->src[0]) : read_op(cur, inst, valu->src[0]);
                         rhs = is_f32 ? read_f32(cur, inst, valu->src[1]) : read_op(cur, inst, valu->src[1]);

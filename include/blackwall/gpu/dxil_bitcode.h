@@ -84,6 +84,10 @@ inline constexpr uint8_t kOgt = 2;
 inline constexpr uint8_t kOge = 3;
 inline constexpr uint8_t kOlt = 4;
 inline constexpr uint8_t kOle = 5;
+// Ordered-not-equal, LLVM's `one`: true only when the operands are ordered and
+// unequal.  `kUne` below is its negation (`une` is true when they are equal or
+// either is a NaN), which is the pair `v_cmp_lg_*`/`v_cmp_nlg_*` state.
+inline constexpr uint8_t kOne = 6;
 inline constexpr uint8_t kOrd = 7;
 inline constexpr uint8_t kUno = 8;
 inline constexpr uint8_t kUeq = 9;

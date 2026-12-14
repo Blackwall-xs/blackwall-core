@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -265,6 +267,17 @@ Status LiftRdna2ToDxilWithWaveFallback(
 // the unsigned one the two readings agree only while both operands share a
 // sign, which is the defect the form was reviewed for.
 uint8_t AbsDiffI32Predicate();
+
+// The DXIL predicate the compare-form table gives the `v_cmp_*`/`v_cmpx_*`
+// compare form `name`, as the `icmp`/`fcmp` predicate code the emitted module
+// carries: 6 (`one`, ordered-not-equal) for `v_cmp_lg_f32`, 9 (`ueq`) for
+// `v_cmp_nlg_f32`, 40 (`slt`) for `v_cmp_lt_i16`.  Nothing for a name the table
+// does not name, and nothing for the always-false and always-true forms, which
+// emit no compare at all (their mask is a constant select).
+//
+// Diagnostics for the compare-form tests (i360): the emitted bitcode is the
+// authority, and this is the decision it carries, not a second copy of it.
+std::optional<uint8_t> CompareFormPredicate(std::string_view name);
 
 // The number of dwords of local memory the lowering declares for a program that
 // asks for `lds_bytes` of it, and the bound every `ds_*` access is clamped
