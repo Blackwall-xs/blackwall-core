@@ -136,6 +136,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_waterfall.cpp
     src/gpu/dxil_bitcode.cpp
     src/gpu/dxbc_linkage.cpp
+    src/gpu/dxil_metadata.cpp
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
     src/gpu/shader_fallback_learn.cpp

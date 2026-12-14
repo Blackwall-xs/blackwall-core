@@ -54,6 +54,7 @@
 #include "blackwall/gpu/shader_heap.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/dxbc_linkage.h"
+#include "blackwall/gpu/dxil_metadata.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/submission_split.h"
 #include "blackwall/gpu/vulkan_backend.h"
@@ -13675,6 +13676,40 @@ bool RepairGraphicsStateLinkage(
         // host's own refusal, counted.
         const bool lift_applied = re_lifted_container != vs_container;
         const bool dxil_judged = blackwall::gpu::DxbcContainerHasDxilProgram(vs_container);
+        // Issue #325: a pass-through console SM6 module has no lift to extend
+        // (the re-translation answers the same bytes), and the rows the
+        // consumer reads are declared in the module's own DXIL metadata: the
+        // metadata editor declares them there, brings the container's OSG1 and
+        // PSV0 to the same interface, and hands the result to dxil.dll before
+        // anything reaches the host.  A repair the validator refuses is not a
+        // repair; the state keeps the host's own refusal, counted.
+        if (dxil_judged && !lift_applied) {
+            std::vector<uint8_t> module_repaired;
+            blackwall::gpu::DxbcLinkageReport module_report{};
+            if (blackwall::gpu::RepairGraphicsVsPsLinkageModuleCached(
+                    vs_container, ps_container, &module_repaired, &module_report)) {
+                vs_tr->pc_bytecode = std::move(module_repaired);
+                vs_tr->translated_hash = blackwall::HashShaderBytes(
+                    vs_tr->pc_bytecode.data(), vs_tr->pc_bytecode.size());
+                g_linkage_repairs.fetch_add(1, std::memory_order_relaxed);
+                if (TraceEnabled()) {
+                    static std::mutex module_repaired_mutex;
+                    static std::set<std::string> logged_module_repaired;
+                    std::lock_guard<std::mutex> lock(module_repaired_mutex);
+                    if (logged_module_repaired.size() < 64u &&
+                        logged_module_repaired.insert(report.first_uncovered).second) {
+                        std::cerr << "[Blackwall][d3d12_xs] " << site
+                                  << ": VS-PS linkage repaired on the console module: "
+                                  << module_report.added_rows << " row(s) declared (first uncovered row "
+                                  << report.first_uncovered << "), module-digests: vs="
+                                  << std::hex << CacheDigest(vs_container.data(), vs_container.size())
+                                  << " ps=" << CacheDigest(ps_container.data(), ps_container.size())
+                                  << std::dec << "\n";
+                    }
+                }
+                return true;
+            }
+        }
         if (lift_applied || dxil_judged) {
             g_linkage_refusals.fetch_add(1, std::memory_order_relaxed);
             if (dxil_judged) {

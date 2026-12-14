@@ -189,6 +189,11 @@ std::vector<uint8_t> BuildSignaturePartFromRows(const std::vector<DxbcSignatureR
     push_u32(8u);
     const uint32_t row_stride = v1 ? 32u : 24u;
     uint32_t next_name = 8u + row_stride * static_cast<uint32_t>(rows.size());
+    // The validator rebuilds this part from the module's elements and
+    // compares the bytes, so the name offsets are assigned the way its
+    // writer does: in element order, one copy per arbitrary semantic and
+    // one string per distinct name - and the rows then leave sorted by
+    // stream, register and name offset.
     std::vector<uint32_t> name_offsets(rows.size(), 0u);
     for (size_t i = 0; i < rows.size(); ++i) {
         std::optional<size_t> shared;
@@ -200,35 +205,43 @@ std::vector<uint8_t> BuildSignaturePartFromRows(const std::vector<DxbcSignatureR
         }
         if (shared.has_value()) {
             name_offsets[i] = name_offsets[*shared];
-        } else {
-            name_offsets[i] = next_name;
-            next_name += static_cast<uint32_t>(rows[i].name.size()) + 1u;
+            continue;
         }
+        name_offsets[i] = next_name;
+        next_name += static_cast<uint32_t>(rows[i].name.size()) + 1u;
     }
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const DxbcSignatureRow& row = rows[i];
+    std::vector<size_t> order(rows.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (rows[a].stream != rows[b].stream) return rows[a].stream < rows[b].stream;
+        if (rows[a].register_index != rows[b].register_index) {
+            return rows[a].register_index < rows[b].register_index;
+        }
+        return name_offsets[a] < name_offsets[b];
+    });
+    for (size_t idx : order) {
+        const DxbcSignatureRow& row = rows[idx];
         if (v1) push_u32(row.stream);
-        push_u32(name_offsets[i]);
+        push_u32(name_offsets[idx]);
         push_u32(row.semantic_index);
         push_u32(row.sysval);
         push_u32(row.component_type);
         push_u32(row.register_index);
         push_u32(static_cast<uint32_t>(row.mask) | (static_cast<uint32_t>(row.rw_mask) << 8));
-        if (min_precision) push_u32(row.min_precision);
+        if (v1) push_u32(row.min_precision);
     }
-    std::vector<const std::string*> named;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        bool seen = false;
-        for (size_t j = 0; j < i; ++j) {
-            if (rows[j].name == rows[i].name) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) named.push_back(&rows[i].name);
-    }
-    for (const std::string* name : named) {
-        out.insert(out.end(), name->begin(), name->end());
+    std::vector<size_t> blob(rows.size());
+    for (size_t i = 0; i < blob.size(); ++i) blob[i] = i;
+    std::stable_sort(blob.begin(), blob.end(), [&](size_t a, size_t b) {
+        return name_offsets[a] < name_offsets[b];
+    });
+    uint32_t written_to = 0;
+    bool first = true;
+    for (size_t idx : blob) {
+        if (!first && name_offsets[idx] == written_to) continue;
+        written_to = name_offsets[idx];
+        first = false;
+        out.insert(out.end(), rows[idx].name.begin(), rows[idx].name.end());
         out.push_back(0u);
     }
     while ((out.size() % 4u) != 0u) out.push_back(0u);
@@ -523,6 +536,19 @@ bool DxbcContainerHasDxilProgram(const std::vector<uint8_t>& container) {
     std::vector<ContainerPart> parts;
     if (!ParseDxbcParts(container, &parts)) return false;
     return FindPart(parts, "DXIL") >= 0;
+}
+
+bool DxbcOutputSignatureRows(const std::vector<uint8_t>& container,
+                             std::vector<DxbcSignatureRow>* rows) {
+    if (rows == nullptr) return false;
+    rows->clear();
+    std::vector<ContainerPart> parts;
+    if (!ParseDxbcParts(container, &parts)) return false;
+    int part = FindPart(parts, "OSG1");
+    if (part < 0) part = FindPart(parts, "OSGN");
+    if (part < 0) part = FindPart(parts, "OSG5");
+    if (part < 0) return false;
+    return ParseSignaturePart(container, parts[static_cast<size_t>(part)], rows);
 }
 
 bool GraphicsPsInputsCoveredByVs(const std::vector<uint8_t>& vs_container,
