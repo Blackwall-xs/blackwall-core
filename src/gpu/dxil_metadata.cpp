@@ -636,6 +636,16 @@ struct MdNamed {
 
 constexpr uint64_t kNoMd = UINT64_MAX;
 
+// One type table entry, as far as the body-reference re-pointing reads it:
+// the record the id names and, for a FUNCTION type, its return type and
+// parameter count (a call's void-ness and a body's parameter offset both
+// resolve through them).
+struct TyInfo {
+    uint32_t kind = 0;
+    uint32_t ret = UINT32_MAX;  // FUNCTION: the return type's id
+    uint32_t params = 0;        // FUNCTION: the parameter count
+};
+
 struct ModuleModel {
     size_t module_block = 0;      // index into BcStream::blocks
     size_t constants_block = kNoMd;
@@ -644,6 +654,10 @@ struct ModuleModel {
     size_t funcs = 0;
     uint32_t i32_ty = UINT32_MAX;
     uint32_t i8_ty = UINT32_MAX;
+    uint32_t void_ty = UINT32_MAX;
+    std::vector<TyInfo> types;
+    std::vector<uint32_t> func_types;  // per FUNCTION record: the type id
+    std::vector<uint8_t> func_proto;   // per FUNCTION record: the prototype flag
     uint32_t consts_base = 0;          // value id of the first constant
     std::vector<ConstDef> consts;      // index = value id - consts_base
     std::vector<MdDef> mds;            // md id = index
@@ -652,12 +666,17 @@ struct ModuleModel {
     bool function_metadata = false;    // any FUNCTION child carries METADATA
 };
 
-// Minimal type-table walk: only the ids the editor writes constants against
-// (i32, i8) and the STRUCT_NAME skip rule the id assignment follows.
-void DecodeTypes(const BcBlock& type_block, uint32_t* i32_ty, uint32_t* i8_ty) {
+// The type-table walk the editor needs: the ids it writes constants against
+// (i32, i8), the void type's id, and the FUNCTION entries' return types and
+// parameter counts.  STRUCT_NAME records name a type and take no id of their
+// own, which is the skip rule the id assignment follows.
+void DecodeTypes(const BcBlock& type_block, uint32_t* i32_ty, uint32_t* i8_ty,
+                 uint32_t* void_ty, std::vector<TyInfo>* types) {
     uint32_t id = 0;
     *i32_ty = UINT32_MAX;
     *i8_ty = UINT32_MAX;
+    *void_ty = UINT32_MAX;
+    types->clear();
     for (const BcItem& item : type_block.items) {
         if (item.kind != BcItem::Kind::Record) continue;
         const BcRecord& rec = type_block.records[item.index];
@@ -667,6 +686,15 @@ void DecodeTypes(const BcBlock& type_block, uint32_t* i32_ty, uint32_t* i8_ty) {
             if (!rec.fields.empty() && rec.fields[0] == 32u) *i32_ty = id;
             if (!rec.fields.empty() && rec.fields[0] == 8u) *i8_ty = id;
         }
+        if (rec.code == kTypeVoid && *void_ty == UINT32_MAX) *void_ty = id;
+        TyInfo info;
+        info.kind = rec.code;
+        if (rec.code == kTypeFunc && rec.fields.size() >= 2u) {
+            // [vararg, return type, parameter types...]
+            info.ret = static_cast<uint32_t>(rec.fields[1]);
+            info.params = static_cast<uint32_t>(rec.fields.size() - 2u);
+        }
+        types->push_back(info);
         ++id;
     }
 }
@@ -724,12 +752,24 @@ void DecodeModule(const BcStream& s, ModuleModel* m) {
         if (item.kind != BcItem::Kind::Record) continue;
         const BcRecord& rec = mod.records[item.index];
         if (rec.code == kModuleGlobalVar) ++m->globals;
-        if (rec.code == kModuleFunction) ++m->funcs;
+        if (rec.code == kModuleFunction) {
+            ++m->funcs;
+            // The declaration's type and prototype flag: a body pairs with the
+            // module's next non-prototype declaration, whose function type
+            // names the parameter count a reader numbers the body's values
+            // from and the return type its calls produce values against.
+            const uint32_t ty = rec.fields.empty() ? 0u : static_cast<uint32_t>(rec.fields[0]);
+            const uint8_t proto = rec.fields.size() > 2u
+                                      ? static_cast<uint8_t>(rec.fields[2] & 1u)
+                                      : 0u;
+            m->func_types.push_back(ty);
+            m->func_proto.push_back(proto);
+        }
     }
     for (size_t child_index : mod.children) {
         const BcBlock& child = s.blocks[child_index];
         if (child.id == kTypeBlock) {
-            DecodeTypes(child, &m->i32_ty, &m->i8_ty);
+            DecodeTypes(child, &m->i32_ty, &m->i8_ty, &m->void_ty, &m->types);
         } else if (child.id == kConstantsBlock) {
             m->constants_block = child_index;
         } else if (child.id == kMetadataBlock && m->metadata_block == kNoMd) {
@@ -744,8 +784,8 @@ void DecodeModule(const BcStream& s, ModuleModel* m) {
         throw std::runtime_error("no constants or metadata block");
     }
     if (m->function_metadata) throw std::runtime_error("function-local metadata");
-    if (m->i32_ty == UINT32_MAX || m->i8_ty == UINT32_MAX) {
-        throw std::runtime_error("no i32 or i8 type");
+    if (m->i32_ty == UINT32_MAX || m->i8_ty == UINT32_MAX || m->void_ty == UINT32_MAX) {
+        throw std::runtime_error("no i32, i8 or void type");
     }
     m->consts_base = static_cast<uint32_t>(m->globals + m->funcs);
     DecodeConstants(s.blocks[m->constants_block],
@@ -1211,9 +1251,13 @@ bool DeclareRows(EditState& e, const std::vector<SigTarget>& targets,
         }
         if (found != nullptr) {
             // Amend in place: the register, component type, semantic kind
-            // and usage mask the consumer reads, never the identity.
-            BcRecord& rec = e.md_block().records[m.md_record[found->self_md]];
-            if (rec.abbrev_slot != 0u) {
+            // and usage mask the consumer reads, never the identity.  The
+            // new operand values are resolved FIRST - every MdFor call may
+            // append records to the metadata block, which invalidates any
+            // reference into its record vector - and the record is fetched
+            // again after the last of them, before anything is written.
+            const size_t rec_at = m.md_record[found->self_md];
+            if (e.md_block().records[rec_at].abbrev_slot != 0u) {
                 *reason = caller_reason + ": output element is an abbreviated record";
                 return false;
             }
@@ -1223,26 +1267,40 @@ bool DeclareRows(EditState& e, const std::vector<SigTarget>& targets,
             const bool kind_ok = ElementInt(m, found->kind_md, &kind);
             uint32_t usage = 0;
             const bool usage_ok = ElementUsageMask(m, found->usage_md, &usage);
+            uint64_t new_reg = 0, new_col = 0, new_comp = 0, new_kind = 0, new_usage = 0;
+            bool set_reg = false, set_col = false, set_comp = false, set_kind = false,
+                 set_usage = false;
             if (reg_ok && static_cast<uint32_t>(reg) != target.reg) {
-                rec.fields[8] = MdForI32(e, static_cast<int64_t>(target.reg)) + 1u;
+                new_reg = MdForI32(e, static_cast<int64_t>(target.reg)) + 1u;
+                set_reg = true;
                 // The allocation column follows the register; the console
                 // spells every allocated element at column 0.
                 int64_t col = 0;
                 if (ElementInt(m, found->col_md, &col) && col != 0) {
-                    rec.fields[9] = MdForI8(e, 0) + 1u;
+                    new_col = MdForI8(e, 0) + 1u;
+                    set_col = true;
                 }
             }
             if (comp_ok && static_cast<uint32_t>(comp) != comp_dxil) {
-                rec.fields[2] = MdForI8(e, static_cast<int64_t>(comp_dxil)) + 1u;
+                new_comp = MdForI8(e, static_cast<int64_t>(comp_dxil)) + 1u;
+                set_comp = true;
             }
             if (kind_ok && static_cast<uint32_t>(kind) != kind_dxil) {
-                rec.fields[3] = MdForI8(e, static_cast<int64_t>(kind_dxil)) + 1u;
+                new_kind = MdForI8(e, static_cast<int64_t>(kind_dxil)) + 1u;
+                set_kind = true;
             }
             if (usage_ok && usage != target.mask) {
                 const uint64_t tag = MdForI32(e, 3);
                 const uint64_t mask = MdForI32(e, static_cast<int64_t>(target.mask));
-                rec.fields[10] = MdNewNode(e, {tag + 1u, mask + 1u}) + 1u;
+                new_usage = MdNewNode(e, {tag + 1u, mask + 1u}) + 1u;
+                set_usage = true;
             }
+            BcRecord& rec = e.md_block().records[rec_at];
+            if (set_reg) rec.fields[8] = new_reg;
+            if (set_col) rec.fields[9] = new_col;
+            if (set_comp) rec.fields[2] = new_comp;
+            if (set_kind) rec.fields[3] = new_kind;
+            if (set_usage) rec.fields[10] = new_usage;
             continue;
         }
         // A row the module never declared: append the records it is spelled
@@ -1878,6 +1936,11 @@ bool RepairGraphicsVsPsLinkageModule(const std::vector<uint8_t>& vs_container,
 
     ModuleModel model;
     EditState edit;
+    // The constants the module carried before the edit appends any: the body
+    // references resolve against the module's pre-edit value count, which is
+    // what decides a reference module-level (shifted) or function-local
+    // (invariant).
+    uint32_t orig_const_count = 0;
     try {
         DecodeModule(stream, &model);
         edit.m = &model;
@@ -1911,6 +1974,7 @@ bool RepairGraphicsVsPsLinkageModule(const std::vector<uint8_t>& vs_container,
                 edit.value_md[{def.ty, static_cast<uint64_t>(c.iv)}] = i;
             }
         }
+        orig_const_count = static_cast<uint32_t>(model.consts.size());
         if (!DeclareRows(edit, targets, "the module's DXIL metadata",
                          &rep->refusal_reason)) {
             return false;
@@ -1934,28 +1998,47 @@ bool RepairGraphicsVsPsLinkageModule(const std::vector<uint8_t>& vs_container,
     // the edit is refused there.
     if (edit.appended_consts > 0u) {
         const uint64_t shift = edit.appended_consts;
-        // The reader's inst_num for a body's first instruction: every
-        // module-level value, constants included.  The model does not count
-        // global variables (the console and lift modules carry none); a
-        // module that does is outside this editor's reach.
-        const uint64_t base = model.consts_base + model.consts.size();
+        // The value count the body references resolve against: the ids the
+        // module carried before this edit appended any constant.  The reader
+        // numbers a body's own values from that count (plus the function's
+        // parameters), so a module-level reference is one whose resolved id
+        // lands below it.
+        const uint64_t module_count =
+            static_cast<uint64_t>(model.consts_base) + orig_const_count;
+        size_t decl_at = 0;  // the next non-prototype declaration a body takes
         for (const size_t fn_index : stream.blocks[model.module_block].children) {
             if (stream.blocks[fn_index].id != 12u) continue;  // FUNCTION
+            while (decl_at < model.func_types.size() && model.func_proto[decl_at] != 0u) {
+                ++decl_at;
+            }
+            uint64_t param_count = 0;
+            if (decl_at < model.func_types.size()) {
+                const uint32_t decl_ty = model.func_types[decl_at];
+                if (decl_ty < model.types.size() &&
+                    model.types[decl_ty].kind == kTypeFunc) {
+                    param_count = model.types[decl_ty].params;
+                }
+            }
+            ++decl_at;
             BcBlock& fn = stream.blocks[fn_index];
-            bool saw_call = false;
-            bool saw_value_op = false;
-            for (const BcRecord& rec : fn.records) {
-                saw_call = saw_call || rec.code == 34u;
-                saw_value_op = saw_value_op || rec.code == 2u || rec.code == 3u ||
-                               rec.code == 26u;
-            }
-            if (saw_call && saw_value_op) {
-                rep->refusal_reason =
-                    "the module body mixes calls and value ops, which this "
-                    "editor cannot re-point";
-                return false;
-            }
-            uint64_t inst_num = base;
+            uint64_t inst_num = module_count + param_count;
+            // Repoints one body value reference.  The reader resolves a field
+            // as `inst_num - field`; the appended constants moved every
+            // instruction's id but kept the module-level ones, so a reference
+            // whose resolved id is module-level grows by the shift and a
+            // reference to a function-local value (a parameter or an
+            // instruction of the same body) is invariant - both its id and
+            // the reference point move together.  A field at or past inst_num
+            // would resolve before the module's first value: refused.
+            auto patch_ref = [&](uint64_t* field, const char* what) -> bool {
+                if (*field >= inst_num) {
+                    rep->refusal_reason = std::string("the module holds a forward-") +
+                                          what + " reference this editor cannot re-point";
+                    return false;
+                }
+                if (inst_num - *field < module_count) *field += shift;
+                return true;
+            };
             for (BcRecord& rec : fn.records) {
                 if (rec.abbrev_slot != 0u && rec.code != 35u) {
                     rep->refusal_reason =
@@ -1971,13 +2054,10 @@ bool RepairGraphicsVsPsLinkageModule(const std::vector<uint8_t>& vs_container,
                             "the module holds a binary op this editor cannot re-point";
                         return false;
                     }
-                    if (rec.fields[0] >= inst_num) {
-                        rep->refusal_reason =
-                            "the module holds a forward-referenced binary op operand";
+                    if (!patch_ref(&rec.fields[0], "binary op operand") ||
+                        !patch_ref(&rec.fields[1], "binary op operand")) {
                         return false;
                     }
-                    rec.fields[0] += shift;  // the left operand, a value ref
-                    rec.fields[1] += shift;  // the right operand, a value ref
                     inst_num += 1u;
                     break;
                 }
@@ -1988,13 +2068,13 @@ bool RepairGraphicsVsPsLinkageModule(const std::vector<uint8_t>& vs_container,
                             "the module holds a value op this editor cannot re-point";
                         return false;
                     }
-                    rec.fields[0] += shift;  // the operand, a value ref either form
+                    if (!patch_ref(&rec.fields[0], "value op operand")) return false;
                     inst_num += 1u;
                     break;
                 }
                 case 10u: {  // RET: [] or [value] or [forward id, type]
                     if (rec.fields.size() == 1u || rec.fields.size() == 2u) {
-                        rec.fields[0] += shift;
+                        if (!patch_ref(&rec.fields[0], "return value")) return false;
                     }
                     break;
                 }
@@ -2005,10 +2085,49 @@ bool RepairGraphicsVsPsLinkageModule(const std::vector<uint8_t>& vs_container,
                         return false;
                     }
                     const uint64_t cc = rec.fields[1];
-                    const size_t callee = ((cc >> 15u) & 1u) != 0u ? 3u : 2u;
-                    for (size_t i = callee; i < rec.fields.size(); ++i) {
-                        rec.fields[i] += shift;  // the callee and every argument
+                    const bool explicit_ty = ((cc >> 15u) & 1u) != 0u;
+                    const size_t callee_at = explicit_ty ? 3u : 2u;
+                    // Whether the call produces a value decides the reader's
+                    // numbering of everything after it: a non-void call takes
+                    // the next value slot.  With an explicit function type the
+                    // record names it; otherwise the callee's own declaration
+                    // does.
+                    bool produces = false;
+                    uint32_t fnty = UINT32_MAX;
+                    if (explicit_ty) {
+                        fnty = static_cast<uint32_t>(rec.fields[2]);
+                    } else {
+                        if (rec.fields[2] >= inst_num) {
+                            rep->refusal_reason =
+                                "the module holds a forward-referenced callee this "
+                                "editor cannot re-point";
+                            return false;
+                        }
+                        const uint64_t callee_id = inst_num - rec.fields[2];
+                        const uint64_t first_fn =
+                            static_cast<uint64_t>(model.consts_base) - model.funcs;
+                        if (callee_id < first_fn || callee_id >= model.consts_base) {
+                            rep->refusal_reason =
+                                "the module calls something that is not one of its "
+                                "declared functions";
+                            return false;
+                        }
+                        const size_t decl =
+                            static_cast<size_t>(callee_id - first_fn);
+                        fnty = model.func_types[decl];
                     }
+                    if (fnty < model.types.size() &&
+                        model.types[fnty].kind == kTypeFunc) {
+                        produces = model.types[fnty].ret != model.void_ty;
+                    } else {
+                        rep->refusal_reason =
+                            "the module calls through a type this editor cannot read";
+                        return false;
+                    }
+                    for (size_t i = callee_at; i < rec.fields.size(); ++i) {
+                        if (!patch_ref(&rec.fields[i], "call operand")) return false;
+                    }
+                    if (produces) inst_num += 1u;
                     break;
                 }
                 case 35u:  // DEBUG_LOC: metadata ids, not value references

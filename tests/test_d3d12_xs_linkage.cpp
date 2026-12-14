@@ -406,6 +406,147 @@ void TestSm5ShapeIsRepaired() {
     SX_CHECK(check.coverage_complete);
 }
 
+// Issue #325: the appended-constant shift.  Declaring a row the module's
+// metadata never named can append a constant, and the appended constants take
+// the value ids the function bodies' instructions used to hold: the reader
+// resolves a body reference as `inst_num - field`, so every field naming a
+// module-level value (a callee, a constant argument) must grow by the appended
+// count while a reference to a function-local value (a binop operand, a cast
+// aggregate, a call argument that is an instruction's result) must stay put.
+// The fixture below computes through both shapes - binops on constants and on
+// local results, casts of local results, and a dx.op call whose arguments are
+// constants beside local values - and the consumer's row needs a register the
+// module carries no constant for, so the edit has to append one.  A repair
+// that shifted the local references produces a structurally valid, semantically
+// wrong module; dxil.dll's operand-type check refuses the shape when the
+// corrupted float arguments land on the appended integer constants, and the
+// review's reference decoder showed the faithful edit preserves every resolved
+// target.
+void LocalArgumentFixtureContainer(std::vector<uint8_t>* vs,
+                                   std::vector<uint8_t>* ps) {
+    blackwall::dxil::BitcodeModule mod;
+    const auto void_t = mod.Void();
+    const auto i32_t = mod.Int(32);
+    const auto i8_t = mod.Int(8);
+    const auto f32_t = mod.Float();
+
+    const auto main_ty = mod.FuncTy(void_t, {});
+    const auto main_fn = mod.Function("main", main_ty, blackwall::dxil::Attr::NoUnwind, true);
+    (void)mod.Ptr(main_ty);  // TypeOf(main_fn) is the pointer type; intern it.
+    const auto store_ty = mod.FuncTy(void_t, {i32_t, i32_t, i32_t, i8_t, f32_t});
+    const auto store_fn = mod.Function("dx.op.storeOutput.f32", store_ty,
+                                       blackwall::dxil::Attr::NoUnwind, false);
+
+    const size_t body = mod.NewBlock();
+    const auto a = mod.EmitBin(body, blackwall::dxil::Bin::Add, mod.I32(2), mod.I32(3));
+    const auto b = mod.EmitBin(body, blackwall::dxil::Bin::Add, a, mod.I32(1));
+    const auto c = mod.EmitBin(body, blackwall::dxil::Bin::Add, b, mod.I32(1));
+    const auto d = mod.EmitBin(body, blackwall::dxil::Bin::Add, c, mod.I32(1));
+    const auto f0 = mod.EmitCast(body, blackwall::dxil::Cast::Bitcast, a, f32_t);
+    const auto f1 = mod.EmitCast(body, blackwall::dxil::Cast::Bitcast, b, f32_t);
+    const auto f2 = mod.EmitCast(body, blackwall::dxil::Cast::Bitcast, c, f32_t);
+    const auto f3 = mod.EmitCast(body, blackwall::dxil::Cast::Bitcast, d, f32_t);
+    (void)mod.EmitCall(body, store_fn,
+                       {mod.I32(5), mod.I32(0), mod.I32(0), mod.I8(0), f0});
+    (void)mod.EmitCall(body, store_fn,
+                       {mod.I32(5), mod.I32(0), mod.I32(0), mod.I8(1), f1});
+    (void)mod.EmitCall(body, store_fn,
+                       {mod.I32(5), mod.I32(0), mod.I32(0), mod.I8(2), f2});
+    (void)mod.EmitCall(body, store_fn,
+                       {mod.I32(5), mod.I32(0), mod.I32(0), mod.I8(3), f3});
+    mod.Terminate(body, blackwall::dxil::Term::Ret());
+
+    auto md_i32 = [&](uint32_t v) { return mod.MdValue(mod.I32(v)); };
+    auto md_i8 = [&](uint32_t v) { return mod.MdValue(mod.I8(static_cast<uint8_t>(v))); };
+    const auto idx_node = mod.MdNode({md_i32(0)});
+    const auto usage = mod.MdNode({md_i32(3), md_i32(0xF)});
+    const auto pos = mod.MdNode({
+        md_i32(0), mod.MdStr("SV_Position"), md_i8(9), md_i8(3), idx_node,
+        md_i8(0), md_i32(1), md_i8(4), md_i32(0), md_i8(0), usage,
+    });
+    const auto sigs_md = mod.MdNode({std::nullopt, mod.MdNode({pos}), std::nullopt});
+    mod.NamedMd("dx.version", {mod.MdNode({md_i32(1), md_i32(0)})});
+    mod.NamedMd("dx.valver", {mod.MdNode({md_i32(1), md_i32(8)})});
+    mod.NamedMd("dx.shaderModel",
+                {mod.MdNode({mod.MdStr("vs"), md_i32(6), md_i32(0)})});
+    const auto res_node =
+        mod.MdNode({std::nullopt, std::nullopt, std::nullopt, std::nullopt});
+    mod.NamedMd("dx.resources", {res_node});
+    mod.NamedMd("dx.entryPoints", {mod.MdNode({
+        mod.MdValue(main_fn), mod.MdStr("main"), sigs_md, res_node, std::nullopt,
+    })});
+    const auto arr_ty = mod.Array(2u, i32_t);
+    const auto arr_val = mod.Aggregate(arr_ty, {mod.I32(0), mod.I32(4)});
+    mod.NamedMd("dx.viewIdState", {mod.MdNode({mod.MdValue(arr_val)})});
+    mod.NamedMd("llvm.ident", {mod.MdNode({mod.MdStr("blackwall")})});
+
+    blackwall::dxil::SigElement pos_elem;
+    pos_elem.name = "SV_Position";
+    pos_elem.index = 0u;
+    pos_elem.kind = 3u;
+    pos_elem.comp = 9u;
+    pos_elem.row = 0u;
+    pos_elem.col = 0u;
+    pos_elem.cols = 4u;
+    pos_elem.usage = 0xFu;
+    blackwall::dxil::PsvInfo psv;
+    psv.stage = 1u;
+    psv.outputs = {pos_elem};
+    psv.entry_name = "main";
+    psv.flag = true;
+    const auto dxil_chunk =
+        blackwall::dxil::WrapDxilProgram(1u, 6u, 0u, 0x100u, mod.Write());
+    *vs = blackwall::dxil::BuildDxbcContainer(
+        {{"SFI0", std::vector<uint8_t>(8u, 0u)},
+         {"ISG1", blackwall::dxil::BuildSignaturePart({}, true)},
+         {"OSG1", blackwall::dxil::BuildSignaturePart({pos_elem}, false)},
+         {"PSV0", blackwall::dxil::BuildPsv0Part(psv)},
+         {"DXIL", dxil_chunk}});
+
+    // The consumer reads TEXCOORD at register 7 in full, a row the module
+    // carries no output for and no i32 constant for either: declaring it
+    // appends one constant, which is what puts the body's value ids in motion.
+    blackwall::dxil::SigElement consumer;
+    consumer.name = "TEXCOORD";
+    consumer.index = 0u;
+    consumer.kind = 0u;
+    consumer.comp = 9u;
+    consumer.row = 7u;
+    consumer.col = 0u;
+    consumer.cols = 4u;
+    consumer.usage = 0xFu;
+    *ps = blackwall::dxil::BuildDxbcContainer(
+        {{"ISG1", blackwall::dxil::BuildSignaturePart({consumer}, true)}});
+}
+
+void TestModuleRepairKeepsBodyReferencesThroughAppendedConstants() {
+    std::vector<uint8_t> vs, ps;
+    LocalArgumentFixtureContainer(&vs, &ps);
+    // The fixture itself is a module dxil.dll accepts: the pin's subject is
+    // what the edit does to it, not whether the fixture is well-formed.
+    const auto original = blackwall::dxil::ValidateDxbcContainer(vs);
+    if (original.available) {
+        SX_CHECK(original.passed);
+    }
+    DxbcLinkageReport report{};
+    std::vector<uint8_t> edited;
+    SX_CHECK(blackwall::gpu::RepairGraphicsVsPsLinkageModule(vs, ps, &edited, &report));
+    SX_CHECK(report.refusal_reason.empty());
+    SX_CHECK_EQ(report.added_rows, 2u);  // TEXCOORD7 beside the widened position row
+    const auto judged = blackwall::dxil::ValidateDxbcContainer(edited);
+    if (judged.available) {
+        if (!judged.passed) {
+            std::fprintf(stderr,
+                         "[test_d3d12_xs_linkage] dxil.dll refused the edited module: %s\n",
+                         judged.error.c_str());
+        }
+        SX_CHECK(judged.passed);
+    }
+    DxbcLinkageReport check{};
+    SX_CHECK(blackwall::gpu::GraphicsPsInputsCoveredByVs(edited, ps, &check));
+    SX_CHECK(check.coverage_complete);
+}
+
 // Issue #325: the pass-through console SM6 containers.  The container repair
 // above widens the OSG1, but dxil.dll then refuses the whole module ("Container
 // part 'Program Output Signature' does not match expected for module") because
@@ -958,6 +1099,7 @@ int main() {
     TestUnparsableContainersAreRefused();
     TestRegisterCollisionRefusesTheRepair();
     TestSm5ShapeIsRepaired();
+    TestModuleRepairKeepsBodyReferencesThroughAppendedConstants();
     TestModuleMetadataDeclaresConsumerRows();
     TestModuleRepairLeavesLinkedPairAlone();
     TestModuleRepairRefusesBrokenModule();

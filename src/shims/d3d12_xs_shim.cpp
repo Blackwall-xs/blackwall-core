@@ -13688,13 +13688,6 @@ bool RepairGraphicsStateLinkage(
             blackwall::gpu::DxbcLinkageReport module_report{};
             if (blackwall::gpu::RepairGraphicsVsPsLinkageModuleCached(
                     vs_container, ps_container, &module_repaired, &module_report)) {
-                // The class's counter answers refusals, so a pair whose state
-                // now builds gives its refusal back: the trace's
-                // pass-through-sm6-dxil total stays the count of pairs the
-                // boot still cannot link, not every pair it ever saw refused.
-                if (g_linkage_sm6_dxil_refusals.load(std::memory_order_relaxed) > 0u) {
-                    g_linkage_sm6_dxil_refusals.fetch_sub(1, std::memory_order_relaxed);
-                }
                 vs_tr->pc_bytecode = std::move(module_repaired);
                 vs_tr->translated_hash = blackwall::HashShaderBytes(
                     vs_tr->pc_bytecode.data(), vs_tr->pc_bytecode.size());
