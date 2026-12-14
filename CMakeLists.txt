@@ -150,6 +150,7 @@ add_library(blackwall_core STATIC
     src/gpu/mip_dedup.cpp
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
+    src/gpu/pso_signature_coverage.cpp
     src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
     src/gpu/frame_gen_hooks.cpp
@@ -1093,6 +1094,11 @@ target_link_libraries(test_d3d12_xs_linkage PRIVATE d3d12_xs)
 # record with a state on WARP.
 blackwall_add_test(test_d3d12_xs_cache_decoder tests/test_d3d12_xs_cache_decoder.cpp)
 target_link_libraries(test_d3d12_xs_cache_decoder PRIVATE d3d12_xs)
+# i342: the descriptor coverage of the signature a cache-desc record's state is
+# built under - what the lift's declared spans are, whether the signature binds
+# them, and the coverage repair that answers the under-bind.
+blackwall_add_test(test_pso_signature_coverage tests/test_pso_signature_coverage.cpp)
+target_link_libraries(test_pso_signature_coverage PRIVATE blackwall_core)
 blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
 target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 # i378: the DXIL pass-through decision as a three-state switch

@@ -48,6 +48,7 @@
 #include "blackwall/gpu/pix3_events.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/gpu/pso_seh_guard.h"
+#include "blackwall/gpu/pso_signature_coverage.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
@@ -17094,6 +17095,35 @@ void CacheRefusedRecordDump(uint32_t record_index, uintptr_t record_handle,
     s_records_written.fetch_add(1, std::memory_order_relaxed);
 }
 
+// i342: the signature blob the refused state was built under.  A cache-desc
+// record names its own signature object, and the modules the lift produced are
+// validated against it, so what the signature bound is the other half of a
+// signature-coverage refusal; it is dumped beside the record's blocks, capped
+// like the record dump it accompanies.
+void CacheRefusedRecordSignatureDump(uint32_t record_index,
+                                     const XboxD3D12SimpleObjectProxy* rs_proxy) {
+    if (rs_proxy == nullptr || rs_proxy->lpVtbl != kXboxSimpleObjProxyVtbl.data() ||
+        rs_proxy->root_sig_blob.empty()) {
+        return;
+    }
+    static std::atomic<uint32_t> s_sigs_written{0};
+    if (s_sigs_written.load(std::memory_order_relaxed) >= 64u) return;
+    const char* dir = std::getenv("BLACKWALL_DXIL_DUMP_DIR");
+    if (dir == nullptr || dir[0] == '\0') return;
+    char path[MAX_PATH + 80] = {};
+    std::snprintf(path, sizeof(path), "%s\\refused-rec%u-sig.bin", dir, record_index);
+    FILE* out = std::fopen(path, "wb");
+    if (out == nullptr) return;
+    const size_t size = rs_proxy->root_sig_blob.size();
+    const size_t wrote = std::fwrite(rs_proxy->root_sig_blob.data(), 1, size, out);
+    std::fclose(out);
+    if (wrote != size) {
+        std::remove(path);
+        return;
+    }
+    s_sigs_written.fetch_add(1, std::memory_order_relaxed);
+}
+
 // One line of refusal with the record's identity, and the AV ring record the
 // fault tracer prints beside a guest fault. The line is capped - a boot hands
 // the slot thousands of records - but the ring record is not: the ring holds
@@ -17206,8 +17236,19 @@ bool MergeCacheStageSignatures(const std::vector<uint8_t>& vs_blob,
             } else {
                 dst.ParameterType = params0[p].ParameterType;
                 dst.ShaderVisibility = params0[p].ShaderVisibility;
-                dst.Descriptor.ShaderRegister = params0[p].Descriptor.ShaderRegister;
-                dst.Descriptor.RegisterSpace = params0[p].Descriptor.RegisterSpace;
+                // A 1.0 root-constants parameter carries its dword count in
+                // the union's Constants form; copying the Descriptor form
+                // alone shares the register and space words but drops the
+                // count, which a union the host serializes would carry as a
+                // zero-dword constant block (#301's leftover forwarding).
+                if (dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+                    dst.Constants.ShaderRegister = params0[p].Constants.ShaderRegister;
+                    dst.Constants.RegisterSpace = params0[p].Constants.RegisterSpace;
+                    dst.Constants.Num32BitValues = params0[p].Constants.Num32BitValues;
+                } else {
+                    dst.Descriptor.ShaderRegister = params0[p].Descriptor.ShaderRegister;
+                    dst.Descriptor.RegisterSpace = params0[p].Descriptor.RegisterSpace;
+                }
             }
             if (dst.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
                 const UINT n = dst.DescriptorTable.NumDescriptorRanges;
@@ -17353,6 +17394,13 @@ blackwall::dxil::DxilPassthroughPolicy DxilPassthroughPolicyForRun() {
         g_dxil_passthrough_policy.load(std::memory_order_relaxed));
 }
 
+// i342: the records whose declared ranges the state's signature does not bind
+// (the class the boot's refusal storm carries), and the repairs built for
+// them, counted so a boot trace can say what the class cost and what answered
+// it.
+std::atomic<uint32_t> g_pso_cache_sig_underbound{0};
+std::atomic<uint32_t> g_pso_cache_sig_coverage{0};
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
@@ -17370,13 +17418,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         char line[256];
         std::snprintf(line, sizeof(line),
                       "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
-                      "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u\n",
+                      "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u "
+                      "sig_underbound=%u sig_coverage=%u\n",
                       seen, g_pso_cache_created.load(std::memory_order_relaxed),
                       g_pso_cache_failed.load(std::memory_order_relaxed),
                       g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
                       g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
                       g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed));
+                      g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed),
+                      g_pso_cache_sig_underbound.load(std::memory_order_relaxed),
+                      g_pso_cache_sig_coverage.load(std::memory_order_relaxed));
         std::fputs(line, stderr);
     }
     const auto read_q = [pDesc](size_t off) -> uintptr_t {
@@ -17815,12 +17866,101 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             }
         }
     }
+    // i342: the state's signature has to bind what the lifted modules declare.
+    // The lift groups each stage's used-table rows into one declared range per
+    // (root slot, class), and the console's own serialized signature binds
+    // fewer registers than that declares - the console runtime accepts the
+    // under-bind (its model resolves every register of a table's class to its
+    // own heap slot), while the host refuses the state with "Shader SRV
+    // descriptor range ... is not fully bound in root signature" and the
+    // completer drops the record's completion.  The modules' declarations and
+    // handles stay exactly as the lift produced them - a declared range the
+    // signature does not bind is a range the shader reads through the
+    // descriptor table, so re-shaping or dropping it would change what the
+    // shader reads - and the signature is repaired instead: each table carries
+    // one range per (class, space) covering the register span the console
+    // model resolves, which is where the stages' own union and the
+    // runtime-coverage twin were already headed, in the one-range form the
+    // host's validation accepts.
+    std::vector<blackwall::gpu::DeclaredDescriptorSpan> declared_spans;
+    for (uint32_t i = 0; i < block_count; ++i) {
+        if (!stage_meta_valid[i] || translated[i].pc_bytecode.empty()) continue;
+        uint32_t stage_visibility = 0u;
+        if (translated[i].source_info.stage == blackwall::ShaderStage::Vertex) {
+            stage_visibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        } else if (translated[i].source_info.stage == blackwall::ShaderStage::Pixel) {
+            stage_visibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        } else {
+            continue;
+        }
+        std::vector<blackwall::gpu::DeclaredDescriptorSpan> stage_spans;
+        blackwall::gpu::DeclaredSpansFromUsedRows(
+            stage_meta[i].used.data(), stage_meta[i].used.size(), stage_visibility,
+            stage_spans);
+        declared_spans.insert(declared_spans.end(), stage_spans.begin(), stage_spans.end());
+    }
+    if (!declared_spans.empty() && desc.pRootSignature != nullptr) {
+        auto* state_rs = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
+        const std::vector<uint8_t>* state_sig_blob =
+            state_rs->lpVtbl == kXboxSimpleObjProxyVtbl.data() && !state_rs->root_sig_blob.empty()
+                ? &state_rs->root_sig_blob
+                : nullptr;
+        if (state_sig_blob != nullptr &&
+            !blackwall::gpu::RootSignatureCoversSpans(state_sig_blob->data(),
+                                                      state_sig_blob->size(),
+                                                      declared_spans.data(),
+                                                      declared_spans.size())) {
+            g_pso_cache_sig_underbound.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t source_digest = state_rs->root_sig_blob_digest;
+            // One repaired signature per source blob, kept for the device's
+            // life, the way the stages' own union is kept: the repair is a
+            // pure function of the blob, so two records under one signature
+            // share it.
+            static std::mutex coverage_sig_mutex;
+            static std::map<uint64_t, XboxD3D12SimpleObjectProxy*> coverage_sig_cache;
+            std::lock_guard<std::mutex> lock(coverage_sig_mutex);
+            auto cached = coverage_sig_cache.find(source_digest);
+            XboxD3D12SimpleObjectProxy* repaired = nullptr;
+            if (cached != coverage_sig_cache.end()) {
+                repaired = cached->second;
+            } else {
+                std::vector<uint8_t> repaired_blob;
+                if (blackwall::gpu::BuildRootSignatureCoverage(state_sig_blob->data(),
+                                                               state_sig_blob->size(),
+                                                               repaired_blob)) {
+                    ID3D12RootSignature* repaired_rs = nullptr;
+                    if (SUCCEEDED(obj->pc_device->CreateRootSignature(
+                            0, repaired_blob.data(), repaired_blob.size(),
+                            IID_PPV_ARGS(&repaired_rs))) &&
+                        repaired_rs != nullptr) {
+                        repaired = new XboxD3D12SimpleObjectProxy();
+                        repaired->lpVtbl = kXboxSimpleObjProxyVtbl.data();
+                        repaired->pc_obj = repaired_rs;
+                        repaired->kind = "RootSignature";
+                        repaired->root_sig_blob_digest = blackwall::HashShaderBytes(
+                            repaired_blob.data(), repaired_blob.size());
+                        repaired->root_sig_blob.assign(repaired_blob.begin(),
+                                                       repaired_blob.end());
+                        coverage_sig_cache.emplace(source_digest, repaired);
+                        g_pso_cache_sig_coverage.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            if (repaired != nullptr) {
+                desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(repaired);
+            }
+        }
+    }
     if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         // i339: the record itself goes to the dump dir, so the shape whose
         // second stage never decodes (the fixed-function block's own; issue
         // #301 tracks its mapping) is measurable without another boot.
         CacheRefusedRecordDump(seen, pDesc, record_size);
+        // i342: beside it, the signature the state would have been built
+        // under, so a signature-coverage refusal carries both of its sides.
+        CacheRefusedRecordSignatureDump(
+            seen, reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature));
         if (TraceEnabled()) {
             char reason[96];
             std::snprintf(reason, sizeof(reason), "no usable vertex or pixel stage (vs=%d ps=%d)",
@@ -17865,6 +18005,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
         // so the shape whose modules all lifted and whose state the host still
         // refused is measurable too.
         CacheRefusedRecordDump(seen, pDesc, record_size);
+        // i342: and the signature the refused state was built under.
+        CacheRefusedRecordSignatureDump(
+            seen, reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature));
         if (TraceEnabled()) {
             char reason[96];
             std::snprintf(reason, sizeof(reason), "state creation failed 0x%08x",
