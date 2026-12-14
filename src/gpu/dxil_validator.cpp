@@ -3,6 +3,9 @@
 
 #include "blackwall/gpu/dxil_validator.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 // ---------------------------------------------------------------------------
 // i378: the DXIL pass-through policy.  Pure value-in value-out code, defined
 // for every platform so the tests and both decision sites read one answer.
@@ -76,6 +79,43 @@ DxilModuleOutcome ClassifyDxilOutcome(const DxilValidationResult& result,
                    : DxilModuleOutcome::kCallFailedRefused;
     }
     return DxilModuleOutcome::kJudgedRefusal;
+}
+
+// #356: the runtime path's switch.  Off unless the variable names one of the
+// enabling words, which is what keeps the validator off the boot's own path
+// while leaving one boot able to ask for its verdict.
+RuntimeValidateDecision ResolveRuntimeDxilValidation(const char* env_value) noexcept {
+    RuntimeValidateDecision decision;
+    if (env_value == nullptr || env_value[0] == '\0') return decision;
+    if (MatchesState(env_value, "on") || MatchesState(env_value, "1") ||
+        MatchesState(env_value, "true") || MatchesState(env_value, "yes")) {
+        decision.enabled = true;
+        return decision;
+    }
+    if (MatchesState(env_value, "off") || MatchesState(env_value, "0") ||
+        MatchesState(env_value, "false") || MatchesState(env_value, "no")) {
+        return decision;
+    }
+    // Anything else keeps the default and is reported, so a typo cannot put
+    // the validator back on the hot path without a line saying so.
+    decision.unparseable = true;
+    return decision;
+}
+
+bool RuntimeDxilValidationEnabled() noexcept {
+    static const bool s_enabled = [] {
+        const char* raw = std::getenv(kRuntimeValidateEnv);
+        const RuntimeValidateDecision decision = ResolveRuntimeDxilValidation(raw);
+        if (decision.unparseable) {
+            std::fprintf(stderr,
+                         "[Blackwall][dxil] %s='%s' is not one of on/1/true/yes, behaving as "
+                         "off (the offline batch is where the validator runs)\n",
+                         kRuntimeValidateEnv, raw != nullptr ? raw : "");
+            std::fflush(stderr);
+        }
+        return decision.enabled;
+    }();
+    return s_enabled;
 }
 
 }  // namespace blackwall::dxil

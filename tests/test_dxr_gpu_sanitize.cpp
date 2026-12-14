@@ -7,8 +7,9 @@
 // The test drives the code the shim runs (`src/shims/xbox_bvh_builder_gpu.h`)
 // against a real device and checks, in this order:
 //
-//   1. the two programs are assembled as DXIL, accepted by the system
-//      dxil.dll when it is installed, and turned into pipeline states;
+//   1. the three programs are assembled as DXIL, judged by the system
+//      dxil.dll offline - the runtime path no longer runs it by default (#356) -
+//      and turned into pipeline states;
 //   2. `clamp_ib` and `copy_vb` run as dispatches over a DEFAULT-heap geometry
 //      (a heap the CPU cannot map), with the indices clamped and the positions
 //      that are not finite scrubbed, read back and compared against the values
@@ -288,6 +289,41 @@ uint32_t BitsFromFloat(float value) {
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
     return bits;
+}
+
+// #356: the three sanitize programs' DXIL verdict, judged the one way the batch
+// judges it.  The runtime path no longer loads dxil.dll by default, so the
+// test builds the very containers the sanitizer builds - the same
+// `detail::BuildProgramDxbc` the sanitizer itself calls - and hands them to the
+// validator directly.  This is the offline half of the claim; the pipeline
+// states below are the live half.
+enum class ContainerVerdict { kValidated, kNotInstalled, kRefused };
+
+const char* ProgramName(uint32_t index) {
+    return index == 0u ? "clamp_ib (u16)" : index == 1u ? "clamp_ib (u32)" : "copy_vb";
+}
+
+ContainerVerdict JudgeSanitizeContainers(std::string* error) {
+    for (uint32_t k = 0; k < 3u; ++k) {
+        const bvh_gpu::Program program = static_cast<bvh_gpu::Program>(k);
+        std::vector<uint8_t> dxbc;
+        std::string build_error;
+        if (!bvh_gpu::detail::BuildProgramDxbc(program, &dxbc, &build_error)) {
+            *error = std::string(ProgramName(k)) + " did not build: " + build_error;
+            return ContainerVerdict::kRefused;
+        }
+        const blackwall::dxil::DxilValidationResult verdict =
+            blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (!verdict.available) {
+            *error = verdict.error;
+            return ContainerVerdict::kNotInstalled;
+        }
+        if (!verdict.passed) {
+            *error = std::string(ProgramName(k)) + ": " + verdict.error;
+            return ContainerVerdict::kRefused;
+        }
+    }
+    return ContainerVerdict::kValidated;
 }
 
 // The geometry the test sanitizes. The indices name vertices that are not
@@ -1205,10 +1241,32 @@ int main() {
     SX_REQUIRE(sanitizer.supported());
     SX_REQUIRE(sanitizer.Prepare(&error));
     SX_REQUIRE(sanitizer.prepared());
-    SX_REQUIRE(!sanitizer.validation_available() || sanitizer.validation_passed());
-    std::printf("[test_dxr_gpu_sanitize] programs prepared, dxil.dll %s\n",
-                sanitizer.validation_available() ? "accepted both containers"
-                                                 : "was not installed");
+    // #356: the sanitizer no longer runs the validator on its own path, so its
+    // in-process verdict flags stay clear unless the debug switch asks for
+    // them.  That is an assertion, not a fallback: the old one here was
+    // `!available() || passed()`, which the switch being off satisfied
+    // vacuously and which made the printout below claim a missing dxil.dll on a
+    // host that has one.
+    if (blackwall::dxil::RuntimeDxilValidationEnabled()) {
+        SX_REQUIRE(!sanitizer.validation_available() || sanitizer.validation_passed());
+    } else {
+        SX_REQUIRE(!sanitizer.validation_available());
+        SX_REQUIRE(!sanitizer.validation_passed());
+    }
+    // The containers themselves are judged offline, which is where the verdict
+    // lives now: the same code that built them for the pipeline states is asked
+    // for the same bytes again and dxil.dll answers for those.
+    std::string dxil_error;
+    const ContainerVerdict dxil = JudgeSanitizeContainers(&dxil_error);
+    if (dxil == ContainerVerdict::kRefused) {
+        std::printf("[test_dxr_gpu_sanitize] dxil.dll refused a sanitize container: %s\n",
+                    dxil_error.c_str());
+    }
+    SX_REQUIRE(dxil != ContainerVerdict::kRefused);
+    std::printf("[test_dxr_gpu_sanitize] programs prepared, %s\n",
+                dxil == ContainerVerdict::kValidated
+                    ? "dxil.dll validated the three sanitize containers offline"
+                    : "dxil.dll not found, the containers are judged by their pipeline states");
 
     // 2. The geometry, in DEFAULT heaps: the CPU never maps them.
     Geometry geometry;
@@ -1302,9 +1360,10 @@ int main() {
                     gpu.debug_errors, gpu.debug_corruptions);
     }
 
-    std::printf("[test_dxr_gpu_sanitize] PASSED (dxr=%s, dxil=%s)\n",
+    std::printf("[test_dxr_gpu_sanitize] PASSED (dxr=%s, dxil=%s, in-process verdict=%s)\n",
                 has_dxr ? "round trip" : "skipped",
-                sanitizer.validation_passed() ? "validated" : "not installed");
+                dxil == ContainerVerdict::kValidated ? "validated offline" : "absent",
+                sanitizer.validation_available() ? "asked for and taken" : "off by default");
 }
 
 #else

@@ -105,4 +105,37 @@ enum class DxilModuleOutcome : uint8_t {
 DxilModuleOutcome ClassifyDxilOutcome(const DxilValidationResult& result,
                                       DxilPassthroughPolicy policy) noexcept;
 
+// ---------------------------------------------------------------------------
+// #356: the runtime path does not validate.  Every caller that used to load
+// dxil.dll on the shim's own path (the cache-desc shader-binding path, the
+// indirect clamp and BVH sanitize programs, the VS-PS module repair) asks this
+// switch first.  It defaults off: the batch (dxil_batch.h) is the only place
+// the validator runs, and the runtime contract is the container hash
+// BuildDxbcContainer already writes into the header.
+//
+// `BLACKWALL_DXIL_VALIDATE` is the explicit debug switch that puts the
+// in-process verdict back for one boot while an emitter defect is studied:
+//  - unset, empty, or any value that is not one of the words below: off.
+//  - `on`, `1`, `true`, `yes`: on.
+//  - `off`, `0`, `false`, `no`: off, stated by the run so a boot trace says
+//    which side it took.
+// An unparseable value behaves like off (the default) and is reported, so a
+// typo cannot silently put the validator back on the hot path.
+// ---------------------------------------------------------------------------
+inline constexpr const char* kRuntimeValidateEnv = "BLACKWALL_DXIL_VALIDATE";
+
+/// The switch's decision for one raw variable value.  Pure: no environment
+/// read, so a test states every spelling without touching the process's own.
+/// `unparseable` is true when the value is set and is none of the words above.
+struct RuntimeValidateDecision {
+    bool enabled = false;
+    bool unparseable = false;
+};
+
+RuntimeValidateDecision ResolveRuntimeDxilValidation(const char* env_value) noexcept;
+
+/// Whether this run validates on the runtime path, read from the environment
+/// once per process.  False by default.
+bool RuntimeDxilValidationEnabled() noexcept;
+
 }  // namespace blackwall::dxil

@@ -176,6 +176,48 @@ validates and forwards:
 The container is then forwarded byte for byte. The layer does not rewrite the
 program, and the host's own validation stays the authority.
 
+### 7.1 Validation is offline (issue #356)
+
+The runner used to load the system `dxil.dll` on its own path and let it refuse
+our emitted modules at pipeline creation. Every emitter defect then became a
+boot blocker, and each refusal class cost a boot to study. Validation is a batch
+job now:
+
+- `blackwall_dxil_batch --dir <dump-dir>` walks a boot dump's `*-lifted.bin`
+  containers, validates them all in one pass and groups the refusals by the
+  class the validator's message names - compare form (i351), flag mismatch,
+  loop (#354) and mixed-use (#355), with invalid record, truncated, call failed
+  and unavailable kept apart beside them - and writes the summary plus a capped
+  set of examples per class (`<class>/<n>-<name>.bin` beside the validator's
+  words). A boot under `BLACKWALL_DXIL_DUMP_DIR` writes those containers, so a
+  run with no validator on its path still arms the batch.
+- `truncated` is the class for a file that is not a whole container: the header
+  claims more bytes, parts or part table than the file carries, which is what a
+  dump write cut short leaves behind. `DxilContainerShapeError` refuses those
+  before `dxil.dll` sees them, because its parser trusts the header's offsets
+  and faults on a short buffer (measured: 32- and 40-byte prefixes of a
+  1752-byte container took the whole tool down, exit 139). One such file no
+  longer costs the batch's report.
+- The runtime path - the cache-desc shader-binding path, the indirect clamp and
+  BVH sanitize programs, and the VS-PS module repair - asks
+  `blackwall::dxil::RuntimeDxilValidationEnabled()` first, which is **off**
+  unless `BLACKWALL_DXIL_VALIDATE` names one of `on`/`1`/`true`/`yes`. A boot
+  trace states which side it took, and `dxil_unvalidated` counts the modules the
+  batch, not the runtime, has to judge.
+- The runtime contract is the container hash `BuildDxbcContainer` already writes
+  into the header. Measured on this host with
+  `blackwall_dxil_batch --hash-contract`: the same compute container is accepted
+  as written (`S_OK`) and refused with a wrong 16-byte header hash
+  (`0x80070057`), so the runtime does check that hash and anything that edits a
+  container must re-hash it (`ComputeDxbcHash`) before the host sees it - which
+  the emitters and the repair already do by building through the container
+  builder.
+
+The offline path carries the judgement the runtime path used to:
+`test_i356_offline_validation` proves the grouping, the capped examples and the
+switch's default, and validates a module the lifter produced through the batch
+while a corrupted one is accounted as unjudged rather than validated.
+
 ## 8. What is wired, what is only tested, and the switch
 
 Everything below the shim is a decision over plain values, so none of it runs
