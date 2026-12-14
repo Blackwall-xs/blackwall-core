@@ -226,6 +226,27 @@ int TestDecodes() {
         SX_CHECK(!st.ok());
         SX_CHECK(elements.empty());
     }
+    // A count word no blob can answer - more elements than the blob has
+    // bytes, and the word that would overflow a stride multiply - is refused
+    // by the bound itself, not by the element walk (#301's leftover
+    // hardening).
+    {
+        std::vector<uint8_t> blob = InputSignatureBlob({"POSITION"});
+        std::vector<blackwall::rdna2::CacheInputElement> elements;
+        const auto put_count = [&blob](uint32_t v) {
+            for (int i = 0; i < 4; ++i) blob[0x4C + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        };
+        put_count(0xFFFFFFFFu);  // 8 * count wraps the old bound check
+        const blackwall::Status st_wrap =
+            blackwall::DecodePipelineCacheInputSignature(blob.data(), blob.size(), elements);
+        SX_CHECK(!st_wrap.ok());
+        SX_CHECK(elements.empty());
+        put_count(static_cast<uint32_t>(blob.size()) + 1u);  // more than bytes
+        const blackwall::Status st_over =
+            blackwall::DecodePipelineCacheInputSignature(blob.data(), blob.size(), elements);
+        SX_CHECK(!st_over.ok());
+        SX_CHECK(elements.empty());
+    }
 
     // The stage metadata whose kind row names a CBV that shares its register
     // with a sampler: the row is read as naming the CBV - by class, not by

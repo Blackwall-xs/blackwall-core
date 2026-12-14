@@ -479,6 +479,14 @@ Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
         out.clear();
         return Status::Error(StatusCode::ShaderError, what);
     };
+    // The count is the blob's own word, so it is bounded before it is used as
+    // a stride multiplier: one element cannot be smaller than its count word,
+    // and a count past the byte size would overflow the check below instead
+    // of failing it (#301's leftover hardening).
+    if (count > bytes) {
+        return refuse("an input-signature blob whose element count names more elements "
+                      "than the blob has bytes");
+    }
     if (kInputSignatureEntriesAt + 8u * count > bytes) {
         return refuse("an input-signature blob whose element list runs past it");
     }
