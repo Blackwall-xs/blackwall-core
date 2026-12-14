@@ -17303,6 +17303,55 @@ std::atomic<uint32_t> g_pso_cache_dxil_refused{0};
 // refusals, because a call failure is not evidence the module is bad.  Those
 // modules are passed through with the stage they lifted.
 std::atomic<uint32_t> g_pso_cache_dxil_call_failed{0};
+// i378: the failed-call modules the pass-through POLICY refused - a call
+// failure under `BLACKWALL_DXIL_PASSTHROUGH=off`, or an auto run off the AMD
+// side of the vendor line - counted in their own bucket so a policy refusal
+// is never folded into the judged refusals beside it.  The variable is three
+// states, `auto` (default) / `on` / `off`, case-insensitive; auto passes a
+// failed-call module through on an AMD adapter and refuses it everywhere
+// else.  The full rule lives with the policy in dxil_validator.h.
+std::atomic<uint32_t> g_pso_cache_dxil_policy_refused{0};
+
+// i378: the pass-through decision, resolved once at startup from the
+// variable's raw value and the active adapter's vendor class, and logged with
+// all three so a trace answers which side a boot took and why.  The shim
+// never reads the variable to decide: both the startup resolution and the
+// per-module split go through ResolveDxilPassthrough in dxil_validator.h.
+std::atomic<uint32_t> g_dxil_passthrough_policy{
+    static_cast<uint32_t>(blackwall::dxil::DxilPassthroughPolicy::kRefuse)};
+
+void ResolveDxilPassthroughOnce(bool prefer_warp) {
+    static std::once_flag s_once;
+    std::call_once(s_once, [prefer_warp]() {
+        const char* raw = std::getenv(blackwall::dxil::kDxilPassthroughEnv);
+        const blackwall::gpu::AdapterVendorClass vendor =
+            blackwall::gpu::ActiveAdapterVendorClass(prefer_warp);
+        const blackwall::dxil::DxilPassthroughDecision decision =
+            blackwall::dxil::ResolveDxilPassthrough(vendor, raw);
+        g_dxil_passthrough_policy.store(static_cast<uint32_t>(decision.policy),
+                                        std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] DXIL pass-through policy: %s=%s vendor=%s -> %s\n",
+                     blackwall::dxil::kDxilPassthroughEnv, raw ? raw : "(unset)",
+                     blackwall::gpu::AdapterVendorClassName(vendor),
+                     blackwall::dxil::DxilPassthroughPolicyName(decision.policy));
+        if (decision.unparseable) {
+            std::fprintf(stderr,
+                         "[Blackwall][d3d12_xs] DXIL pass-through: '%s' is not one of "
+                         "auto/on/off, behaving as auto\n",
+                         raw);
+        }
+        std::fflush(stderr);
+    });
+}
+
+// The policy the run resolved.  Device creation resolves it before any
+// module reaches the cache-desc path, so a plain read of the atomic is the
+// decision the policy function made at startup.
+blackwall::dxil::DxilPassthroughPolicy DxilPassthroughPolicyForRun() {
+    return static_cast<blackwall::dxil::DxilPassthroughPolicy>(
+        g_dxil_passthrough_policy.load(std::memory_order_relaxed));
+}
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
@@ -17318,15 +17367,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     // many cache records were answered without a line per record.
     const uint32_t seen = g_pso_cache_seen.fetch_add(1, std::memory_order_relaxed) + 1;
     if (TraceEnabled() && (seen % 256u) == 0u) {
-        char line[176];
+        char line[256];
         std::snprintf(line, sizeof(line),
                       "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
-                      "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u\n",
+                      "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u\n",
                       seen, g_pso_cache_created.load(std::memory_order_relaxed),
                       g_pso_cache_failed.load(std::memory_order_relaxed),
                       g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
                       g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed));
+                      g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed),
+                      g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed));
         std::fputs(line, stderr);
     }
     const auto read_q = [pDesc](size_t off) -> uintptr_t {
@@ -17629,7 +17679,17 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             // module being bad: the module carries no verdict, and dropping
             // the stage with it lost records whose stages had lifted fine.
             // Those pass through with their own accounting and the same dump.
-            if (vr.available && !vr.passed && vr.call_failed) {
+            //
+            // i378: what a failed call does is the policy's call now, not an
+            // unconditional pass-through.  The classification below is the
+            // one pure function (dxil_validator.h), so the four outcomes land
+            // in four buckets: a failed call under the pass-through side keeps
+            // the i339 accounting, and one under the refuse side is counted
+            // in its own bucket and dropped like a judged refusal, with the
+            // policy named on the trace.
+            const blackwall::dxil::DxilModuleOutcome outcome =
+                blackwall::dxil::ClassifyDxilOutcome(vr, DxilPassthroughPolicyForRun());
+            if (outcome == blackwall::dxil::DxilModuleOutcome::kCallFailedPassthrough) {
                 g_pso_cache_dxil_call_failed.fetch_add(1, std::memory_order_relaxed);
                 DxilRefusedModuleDump(
                     seen, i, reinterpret_cast<const void*>(blocks[i].code), blocks[i].size,
@@ -17644,7 +17704,23 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                                   i, vr.call_hr);
                     std::fputs(line, stderr);
                 }
-            } else if (vr.available && !vr.passed) {
+            } else if (outcome == blackwall::dxil::DxilModuleOutcome::kCallFailedRefused) {
+                g_pso_cache_dxil_policy_refused.fetch_add(1, std::memory_order_relaxed);
+                DxilRefusedModuleDump(
+                    seen, i, reinterpret_cast<const void*>(blocks[i].code), blocks[i].size,
+                    blocks[i].metadata, blocks[i].metadata_size, translated[i].pc_bytecode.data(),
+                    translated[i].pc_bytecode.size());
+                static std::atomic<uint32_t> s_dxil_policy_logged{0};
+                if (TraceEnabled() && s_dxil_policy_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    char line[288];
+                    std::snprintf(line, sizeof(line),
+                                  "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
+                                  "failed (0x%08x), module refused by pass-through policy\n",
+                                  i, vr.call_hr);
+                    std::fputs(line, stderr);
+                }
+                continue;
+            } else if (outcome == blackwall::dxil::DxilModuleOutcome::kJudgedRefusal) {
                 g_pso_cache_dxil_refused.fetch_add(1, std::memory_order_relaxed);
                 DxilRefusedModuleDump(
                     seen, i, reinterpret_cast<const void*>(blocks[i].code), blocks[i].size,
@@ -18938,6 +19014,12 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
             std::fflush(stderr);
         }
     }
+
+    // i378: the DXIL pass-through decision is resolved and logged once at
+    // startup, from the variable's raw value and the vendor class of the
+    // adapter this run is on, so a trace states the side a boot took and why
+    // before the first module reaches the validator.
+    ResolveDxilPassthroughOnce(prefer_warp);
 
     if (RealTitleMode()) {
         // Real Scarlett guest binary: NEVER hand back a raw PC ID3D12Device* vtable.

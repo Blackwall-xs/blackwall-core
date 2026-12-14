@@ -3,6 +3,83 @@
 
 #include "blackwall/gpu/dxil_validator.h"
 
+// ---------------------------------------------------------------------------
+// i378: the DXIL pass-through policy.  Pure value-in value-out code, defined
+// for every platform so the tests and both decision sites read one answer.
+// ---------------------------------------------------------------------------
+namespace blackwall::dxil {
+
+namespace {
+
+// ASCII-only case-insensitive compare of the variable's value against one of
+// the three state words.  A longer value is not a match: `onx` is garbage,
+// not `on`.
+bool MatchesState(const char* value, const char* state) {
+    for (size_t i = 0;; ++i) {
+        const char vc = value[i];
+        const char sc = state[i];
+        if (sc == '\0') return vc == '\0';
+        if (vc == '\0') return false;
+        const char v = (vc >= 'A' && vc <= 'Z') ? static_cast<char>(vc - 'A' + 'a') : vc;
+        const char s = (sc >= 'A' && sc <= 'Z') ? static_cast<char>(sc - 'A' + 'a') : sc;
+        if (v != s) return false;
+    }
+}
+
+}  // namespace
+
+const char* DxilPassthroughPolicyName(DxilPassthroughPolicy policy) noexcept {
+    switch (policy) {
+        case DxilPassthroughPolicy::kPassThrough: return "pass-through";
+        case DxilPassthroughPolicy::kRefuse: break;
+    }
+    return "refuse";
+}
+
+DxilPassthroughDecision ResolveDxilPassthrough(const gpu::AdapterVendorClass vendor,
+                                               const char* env_value) noexcept {
+    DxilPassthroughDecision decision;
+    if (env_value != nullptr && env_value[0] != '\0') {
+        if (MatchesState(env_value, "on")) {
+            decision.from_environment = true;
+            decision.policy = DxilPassthroughPolicy::kPassThrough;
+            return decision;
+        }
+        if (MatchesState(env_value, "off")) {
+            decision.from_environment = true;
+            decision.policy = DxilPassthroughPolicy::kRefuse;
+            return decision;
+        }
+        if (!MatchesState(env_value, "auto")) {
+            // Garbage behaves like auto, but is reported so a typo cannot
+            // silently change which side a run took.
+            decision.unparseable = true;
+        }
+    }
+    // auto, unset and empty: the vendor decides.  AMD is the vendor the
+    // pass-through behaviour was measured on; every other vendor, and an
+    // adapter no one could classify, resolves to the strict side - a run on
+    // an unknown board is never handed an unjudged module.
+    decision.policy = (vendor == gpu::AdapterVendorClass::kAmd)
+                          ? DxilPassthroughPolicy::kPassThrough
+                          : DxilPassthroughPolicy::kRefuse;
+    return decision;
+}
+
+DxilModuleOutcome ClassifyDxilOutcome(const DxilValidationResult& result,
+                                      DxilPassthroughPolicy policy) noexcept {
+    if (!result.available) return DxilModuleOutcome::kUnavailable;
+    if (result.passed) return DxilModuleOutcome::kValidated;
+    if (result.call_failed) {
+        return policy == DxilPassthroughPolicy::kPassThrough
+                   ? DxilModuleOutcome::kCallFailedPassthrough
+                   : DxilModuleOutcome::kCallFailedRefused;
+    }
+    return DxilModuleOutcome::kJudgedRefusal;
+}
+
+}  // namespace blackwall::dxil
+
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -22,6 +99,8 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+
+
 
 namespace blackwall::dxil {
 

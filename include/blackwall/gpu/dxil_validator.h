@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/adapter_vendor.h"
+
 namespace blackwall::dxil {
 
 /// Result of validating a DXBC container with the system dxil.dll.
@@ -39,5 +41,68 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
 /// env BLACKWALL_DXIL if set, else the newest Windows Kits
 /// bin\<version>\x64\dxil.dll. Empty when relying on the DLL search path.
 std::string FindDxilDllPath();
+
+/// i378: what a run does with a module whose Validate call failed.  The i339
+/// behaviour - pass such a module through on this AMD host - is right here but
+/// was unconditional, and a machine on the other side of the vendor line had
+/// no way to force either side without a rebuild.  The switch is one
+/// environment variable, `BLACKWALL_DXIL_PASSTHROUGH`, with three states:
+///
+///  - `auto` (the default when the variable is unset, empty or unparseable):
+///   pass through when the active adapter is AMD (vendor id 0x1002), refuse
+///   on every other vendor.  Unknown or no adapter resolves to strict.
+///  - `on`: pass through whatever the vendor is.
+///  - `off`: refuse whatever the vendor is.
+///
+/// The states are case-insensitive.  An unparseable value behaves like auto
+/// and is reported so the run can say a typo did not silently change it.
+/// This function is the only place the variable is read: the shim's decision
+/// site and the validator both ask it, so every combination of state and
+/// vendor is testable without a device.
+inline constexpr const char* kDxilPassthroughEnv = "BLACKWALL_DXIL_PASSTHROUGH";
+
+/// The behaviour a resolved policy names.
+enum class DxilPassthroughPolicy : uint8_t {
+    kRefuse = 0,       // a failed Validate call is treated as a refusal
+    kPassThrough = 1,  // a failed Validate call passes the module through
+};
+
+/// "pass-through" or "refuse", as a log line wants it.
+const char* DxilPassthroughPolicyName(DxilPassthroughPolicy policy) noexcept;
+
+/// One resolved decision.  `from_environment` is true when the variable named
+/// a state explicitly (`on` or `off`); `unparseable` is true when the value
+/// was garbage, in which case the behaviour is auto's and the caller logs a
+/// warning.  Both false is a plain auto resolution.
+struct DxilPassthroughDecision {
+    DxilPassthroughPolicy policy = DxilPassthroughPolicy::kRefuse;
+    bool from_environment = false;
+    bool unparseable = false;
+};
+
+/// The policy decision, pure: the vendor class of the active adapter and the
+/// variable's raw value in, the behaviour out.  No environment read, no
+/// logging, no caching - the caller owns all three, which is what keeps the
+/// parser side-effect free.
+DxilPassthroughDecision ResolveDxilPassthrough(gpu::AdapterVendorClass vendor,
+                                               const char* env_value) noexcept;
+
+/// i378: the four ways a module can leave the validator call, as the shim's
+/// counters see them.  A judged refusal and a call failure stay apart (i339);
+/// a call failure now also splits on the policy, so a refusal caused by the
+/// switch is counted in its own bucket and never folded into the judged
+/// refusals.
+enum class DxilModuleOutcome : uint8_t {
+    kValidated = 0,             // dxil.dll judged the module and passed it
+    kJudgedRefusal = 1,         // dxil.dll judged the module and refused it
+    kCallFailedPassthrough = 2, // the call failed; the policy passes it through
+    kCallFailedRefused = 3,     // the call failed; the policy refuses it
+    kUnavailable = 4,           // no validator answered; the module is unjudged
+};
+
+/// The outcome class of one validation result under one policy.  Pure, so a
+/// test can state the counter split without a device or a dxil.dll.
+DxilModuleOutcome ClassifyDxilOutcome(const DxilValidationResult& result,
+                                      DxilPassthroughPolicy policy) noexcept;
 
 }  // namespace blackwall::dxil
