@@ -367,6 +367,22 @@ struct DescriptorUse {
     // component type, so the declaration path needs to know which resources a
     // sample reads.
     bool sampled = false;
+    // i355: the instruction that used this descriptor is an image op of any
+    // kind (`image_sample*`, `image_load*`, `image_store*`, `image_atomic_*`).
+    // Every one of them needs a texture-shaped declaration, so the declaration
+    // path treats them as one family.
+    bool image = false;
+    // i355: the instruction that used this descriptor reads or writes it as a
+    // raw, typed or structured buffer (`buffer_load_*`, `buffer_store_*`,
+    // `buffer_atomic_*`).  Those are the op family a texture declaration
+    // cannot serve, and a texture declaration is what a `buffer_load` on a
+    // view the title created as a texture used to get.
+    bool buffered = false;
+    // i355: the t/b/u/s register the descriptor operand names - what the
+    // shader's own instruction names, which is the register a declaration is
+    // per.  A binding covers a range of registers, so two uses of one binding
+    // are two resources unless they name the same register.
+    uint32_t register_index = 0;
 };
 
 // A descriptor fetched out of a descriptor table: the `s_load_dwordx4`/`x8`
@@ -401,6 +417,9 @@ struct DescriptorFetch {
     // the loads through this descriptor are the program's vertex inputs and
     // the host input layout names them instead of a binding.
     bool vertex_stream = false;
+    // i355: the register of the range this fetch's table offset lands on, which
+    // is what the instruction that loads through it names.
+    uint32_t register_index = 0;
 };
 
 // What the FSSM tables say about a program, resolved once per lift.

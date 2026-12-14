@@ -283,6 +283,10 @@ bool AtomicBinOpCode(std::string_view name, uint32_t& out_code) {
 // whose FSSM record declares neither a layout nor a used table resolves to
 // nothing, and the lifter keeps the register-quadratic lowering it had.
 
+// The value a caller passes when it states no register of its own, so a use
+// takes the binding's lower bound.
+constexpr uint32_t kNoRegister = 0xFFFFFFFFu;
+
 // Whether the scalar operand `op` names a real register rather than one of the
 // ISA's sentinels.
 bool NamesScalarRegister(const Operand& op) {
@@ -580,10 +584,15 @@ private:
 
     void PushUse(ResourceBindings& out, ResourceClass cls, uint32_t descriptor_register,
                  uint32_t binding, uint32_t constant_index, bool dynamic_index,
-                 bool spilled, bool sampled = false) {
+                 bool spilled, bool sampled = false, bool image = false,
+                 bool buffered = false, uint32_t register_index = kNoRegister) {
         for (DescriptorUse& existing : out.uses) {
             if (existing.cls == cls && existing.descriptor_register == descriptor_register) {
+                // i355: a register two op families name keeps both facts, which
+                // is what the declaration path reads to decide the kind.
                 if (sampled) existing.sampled = true;
+                if (image) existing.image = true;
+                if (buffered) existing.buffered = true;
                 return;
             }
         }
@@ -595,6 +604,11 @@ private:
         use.dynamic_index = dynamic_index;
         use.spilled = spilled;
         use.sampled = sampled;
+        use.image = image;
+        use.buffered = buffered;
+        use.register_index = register_index != kNoRegister
+                                 ? register_index
+                                 : out.bindings[binding].lower_bound;
         out.uses.push_back(use);
     }
 
@@ -668,6 +682,10 @@ private:
         fetch_info.index_scale_bytes = descriptor_dwords * 4u;
         fetch_info.dynamic_index = dynamic_index;
         const uint32_t descriptor_index = offset_dwords / descriptor_dwords;
+        // i355: the register of the range this fetch lands on, which is what the
+        // instruction loading through the descriptor names.
+        fetch_info.register_index =
+            matched != nullptr ? matched->lower_bound : descriptor_index;
         fetch_info.constant_index =
             matched != nullptr && matched->lower_bound >= descriptor_index
                 ? matched->lower_bound - descriptor_index
@@ -726,7 +744,8 @@ private:
     // type).
     void ResolveDescriptorUse(const IrInst& inst, ResourceClass cls,
                               uint8_t register_code, ResourceBindings& out,
-                              bool sampled = false) {
+                              bool sampled = false, bool image = false,
+                              bool buffered = false) {
         const std::optional<Value> value = ReadOf(inst, register_code);
         if (!value.has_value()) return;
         const TracedSource source = Trace(*value);
@@ -754,7 +773,8 @@ private:
             }
             if (!binding_index.has_value()) return;
             PushUse(out, cls, register_code, *binding_index, fetch->constant_index,
-                    fetch->dynamic_index, false, sampled);
+                    fetch->dynamic_index, false, sampled, image, buffered,
+                    fetch->register_index);
             return;
         }
         if (source.kind != TracedSource::Kind::kUserData) return;
@@ -769,7 +789,8 @@ private:
         if (root_cls != cls) return;
         const std::optional<uint32_t> index = RootRangeIndex(out, root->root_slot, cls);
         if (!index.has_value()) return;
-        PushUse(out, cls, register_code, *index, 0u, false, source.spilled);
+        PushUse(out, cls, register_code, *index, 0u, false, source.spilled, sampled, image,
+                buffered);
     }
 
     // The class a buffer/texture instruction's descriptor belongs to.
@@ -853,17 +874,23 @@ private:
                     PushUse(out, cls, smem->base.code, *index, 0u, false, base.spilled);
                 } else if (const auto* buf = std::get_if<BufferFields>(&inst.fields); buf != nullptr) {
                     if (!NamesScalarRegister(buf->rsrc)) continue;
-                    ResolveDescriptorUse(inst, ClassOfAccess(name), buf->rsrc.code, out);
+                    // i355: a `buffer_*` instruction is the buffer op family:
+                    // its lowering is a raw buffer load or store, which no
+                    // texture declaration serves.
+                    ResolveDescriptorUse(inst, ClassOfAccess(name), buf->rsrc.code, out, false,
+                                         false, true);
                 } else if (const auto* img = std::get_if<ImageFields>(&inst.fields); img != nullptr) {
                     // The sample-class image ops are the ones whose resource
                     // DXIL requires a float-family return type of; the ISA
-                    // layer's own notion of `sampled` is the same set.
+                    // layer's own notion of `sampled` is the same set.  Every
+                    // image op, sampled or not, needs a texture declaration,
+                    // which is the family the declaration path reads.
                     const bool sampled = name.starts_with("image_sample") ||
                                          name.starts_with("image_gather4") ||
                                          name.starts_with("image_get_lod");
                     if (NamesScalarRegister(img->rsrc)) {
                         ResolveDescriptorUse(inst, ClassOfAccess(name), img->rsrc.code, out,
-                                             sampled);
+                                             sampled, true, false);
                     }
                     if (img->sampler.has_value() && NamesScalarRegister(*img->sampler)) {
                         ResolveDescriptorUse(inst, ResourceClass::kSampler,
@@ -1046,35 +1073,182 @@ Status LiftResourceBindings(
     out = ResourceBindings{};
     BindingResolver resolver(program, ir);
     out = resolver.Run();
-    // i339: a range a sample-class image op reads is declared as the sampled
-    // texture the sample's lowering assumes, whatever the program's used
-    // table recorded for the range.  A record the table typed as a buffer
-    // (or left unstated) that a sample reads declares a return type dxil.dll
-    // refuses a sample of - "sample_* instructions require resource to be
-    // declared to return UNORM, SNORM or FLOAT" - and the refusal costs the
-    // whole module.  The sample's own lowering reads the resource as a
-    // Texture2D returning f32, so the binding carries that shape and every
-    // consumer of it (the dx.resources records, the PSV0 part and the
-    // resource properties) names the same kind.  A recorded texture kind
-    // stays whatever the table said.
+    // i339/i355: the declaration follows how the program uses the resource,
+    // not what the view description recorded.
+    //
+    // The console's used-resource table states the kind the title created each
+    // view with, and DXIL validates every access against the kind the module
+    // declares.  A register the table typed as a texture whose every op site is
+    // a `buffer_load`/`buffer_store` therefore used to be declared a texture,
+    // and dxil.dll refused the whole module ("buffer load/store only works on
+    // Raw/Typed/StructuredBuffer").  Two op families answer the declaration
+    // question in opposite directions, so the kind is decided per register from
+    // the uses that name it, and the records are split to follow:
+    //
+    //   * an image op of any kind (`image_sample*`, `image_load*`,
+    //     `image_store*`) needs a texture declaration.  A sampled one also needs
+    //     a float-family return type dxil.dll checks by name ("sample_*
+    //     instructions require resource to be declared to return UNORM, SNORM
+    //     or FLOAT"), which is the i339 rule and still holds;
+    //   * a buffer op (`buffer_load*`, `buffer_store*`) needs a raw or
+    //     structured declaration.  The lowering reads and writes those as
+    //     `dx.op.rawBufferLoad`/`rawBufferStore`, which take no typed view, so
+    //     the record states a raw view, or a structured one when the view
+    //     description states a stride;
+    //   * a register BOTH families name cannot be declared at all: DXIL has no
+    //     single kind a sample and a raw buffer load both accept, and two
+    //     records at one (class, space, register) are refused as overlapping
+    //     (measured on this host: dxc answers "resource b0 at register 0
+    //     overlaps with resource t0 at register 0, space 0").  The lift refuses
+    //     it with the register, its space and both op families named, so the
+    //     record is refused at the op site with a reason instead of being
+    //     dropped with a validator message that names neither.
+    //
+    // A binding collects contiguous registers of one kind into one record, so a
+    // range whose registers need different kinds is split here: one record per
+    // contiguous run of registers that want the same declaration.  Nothing
+    // overlaps, and every record states the kind its own accesses need.
+    const auto texture_kind = [](uint32_t kind) {
+        return kind == 1u || kind == 2u || kind == 4u || kind == 5u || kind == 6u ||
+               kind == 7u || kind == 8u || kind == 9u;
+    };
+    const auto kind_of_flags = [&](const ResourceBinding& binding, bool image, bool buffered) {
+        if (buffered) {
+            return binding.stride != 0u
+                       ? static_cast<uint32_t>(ResourceKind::kStructuredBuffer)
+                       : static_cast<uint32_t>(ResourceKind::kRawBuffer);
+        }
+        if (image) {
+            // A view the title created as a texture keeps its texture shape; one
+            // it typed as a buffer is declared the Texture2D the image op reads.
+            return texture_kind(binding.dxil_kind)
+                       ? binding.dxil_kind
+                       : static_cast<uint32_t>(ResourceKind::kTexture2D);
+        }
+        return binding.dxil_kind;
+    };
+    // The family of the op sites that name each register of each binding.
+    struct RegisterUse {
+        bool image = false;
+        bool sampled = false;
+        bool buffered = false;
+    };
+    std::vector<std::vector<RegisterUse>> family_of(out.bindings.size());
+    for (size_t i = 0; i < out.bindings.size(); ++i) {
+        family_of[i].resize(std::max<uint32_t>(1u, out.bindings[i].range));
+    }
     for (const DescriptorUse& use : out.uses) {
-        if (!use.sampled || use.cls != ResourceClass::kSrv || use.binding >= out.bindings.size()) {
+        if (use.binding >= out.bindings.size() || family_of[use.binding].empty()) continue;
+        // The binding the resolver landed on is the one this use names; its
+        // register only says which record of that binding's range it is.  A
+        // register the range does not cover (a fetch whose table offset matched
+        // no row, for one) keeps the binding's own first record, which is what
+        // the handle named before the records were split.
+        const ResourceBinding& named = out.bindings[use.binding];
+        const uint32_t offset =
+            use.register_index > named.lower_bound
+                ? std::min<uint32_t>(use.register_index - named.lower_bound,
+                                     static_cast<uint32_t>(family_of[use.binding].size() - 1u))
+                : 0u;
+        RegisterUse& seen = family_of[use.binding][offset];
+        if (use.image) seen.image = true;
+        if (use.sampled) seen.sampled = true;
+        if (use.buffered) seen.buffered = true;
+    }
+    const auto class_letter = [](ResourceClass cls) -> char {
+        switch (cls) {
+            case ResourceClass::kUav: return 'u';
+            case ResourceClass::kCbv: return 'b';
+            case ResourceClass::kSampler: return 's';
+            default: return 't';
+        }
+    };
+    // A register both op families name: the refusal every caller sees.
+    const auto mixed_use = [&](const ResourceBinding& binding, uint32_t reg) {
+        std::string msg = "descriptor ";
+        msg.push_back(class_letter(binding.cls));
+        msg += std::to_string(reg);
+        msg += " (space " + std::to_string(binding.space) +
+               ") is read as both an image (image_sample/image_load/image_store) and a buffer "
+               "(buffer_load/buffer_store): DXIL has no one declaration that serves either use, "
+               "and two records at one register overlap";
+        return Status::Error(StatusCode::ShaderError, std::move(msg));
+    };
+    std::vector<ResourceBinding> resolved;
+    // The record each (old binding, register offset) landed on, so the uses and
+    // the fetches keep naming the range that covers their own register.
+    std::vector<std::vector<uint32_t>> record_of(out.bindings.size());
+    for (size_t i = 0; i < out.bindings.size(); ++i) {
+        const ResourceBinding& binding = out.bindings[i];
+        record_of[i].assign(family_of[i].size(), 0u);
+        if (binding.cls != ResourceClass::kSrv && binding.cls != ResourceClass::kUav) {
+            // A constant buffer or a sampler is declared by the view
+            // description alone; no op family decides its kind.
+            const uint32_t index = static_cast<uint32_t>(resolved.size());
+            for (uint32_t& slot : record_of[i]) slot = index;
+            resolved.push_back(binding);
             continue;
         }
-        ResourceBinding& binding = out.bindings[use.binding];
-        const uint32_t kind = binding.dxil_kind;
-        const bool texture_kind =
-            kind == 1u || kind == 2u || kind == 4u || kind == 5u || kind == 6u ||
-            kind == 7u || kind == 9u;
-        if (!texture_kind) binding.dxil_kind = 2u;  // ResourceKind::kTexture2D
-        // The recorded component types 1..5 are the integer family (and
-        // none), which a sample cannot return: the sample's own lowering
-        // reads the view as f32, and both the resource declaration and the
-        // handle's resource-properties annotation name the element type from
-        // this binding, so the recorded one is carried only when it is
-        // already a float-family member.
-        if (binding.element_type <= 5u) binding.element_type = 9u;
+        size_t at = 0;
+        while (at < family_of[i].size()) {
+            const RegisterUse& first = family_of[i][at];
+            const uint32_t first_kind = kind_of_flags(binding, first.image, first.buffered);
+            if (first.image && first.buffered) {
+                return mixed_use(binding, binding.lower_bound + static_cast<uint32_t>(at));
+            }
+            size_t end = at + 1u;
+            bool sampled = first.sampled;
+            while (end < family_of[i].size()) {
+                const RegisterUse& next = family_of[i][end];
+                if (next.image && next.buffered) {
+                    return mixed_use(binding, binding.lower_bound + static_cast<uint32_t>(end));
+                }
+                if (kind_of_flags(binding, next.image, next.buffered) != first_kind) break;
+                sampled = sampled || next.sampled;
+                ++end;
+            }
+            ResourceBinding record = binding;
+            record.lower_bound = binding.lower_bound + static_cast<uint32_t>(at);
+            record.range = static_cast<uint32_t>(end - at);
+            record.dxil_kind = first_kind;
+            // A sampled view's return type the sample can read: the recorded
+            // component types 1..5 are the integer family (and none), which a
+            // sample cannot return.  The sample's own lowering reads the view as
+            // f32, and both the declaration and the handle's resource-properties
+            // annotation name the element type from this binding, so the
+            // recorded one is carried only when it is already float-family.
+            if (sampled && record.element_type <= 5u) record.element_type = 9u;
+            for (size_t slot = at; slot < end; ++slot) {
+                record_of[i][slot] = static_cast<uint32_t>(resolved.size());
+            }
+            resolved.push_back(record);
+            at = end;
+        }
     }
+    // A use and a fetch keep naming the record that covers the register they
+    // name, so a split never sends an access to another register's kind.  The
+    // old lower bound is read before the bindings are replaced with the split
+    // ones; the old range is what the register is read against.
+    const auto record_for = [&](uint32_t binding, uint32_t register_index) -> uint32_t {
+        if (binding >= record_of.size() || record_of[binding].empty()) return binding;
+        const uint32_t lower = out.bindings[binding].lower_bound;
+        const size_t slot = register_index >= lower
+                                ? std::min<size_t>(register_index - lower,
+                                                   record_of[binding].size() - 1u)
+                                : 0u;
+        return record_of[binding][slot];
+    };
+    std::vector<uint32_t> use_record(out.uses.size(), 0u);
+    for (size_t i = 0; i < out.uses.size(); ++i) {
+        use_record[i] = record_for(out.uses[i].binding, out.uses[i].register_index);
+    }
+    std::vector<uint32_t> fetch_record(out.fetches.size(), 0u);
+    for (size_t i = 0; i < out.fetches.size(); ++i) {
+        fetch_record[i] = record_for(out.fetches[i].binding, out.fetches[i].register_index);
+    }
+    out.bindings = std::move(resolved);
+    for (size_t i = 0; i < out.uses.size(); ++i) out.uses[i].binding = use_record[i];
+    for (size_t i = 0; i < out.fetches.size(); ++i) out.fetches[i].binding = fetch_record[i];
     return Status::Ok();
 }
 
