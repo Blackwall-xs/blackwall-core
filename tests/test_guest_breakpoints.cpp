@@ -116,6 +116,14 @@ int main() {
     SX_REQUIRE(code[0] == 0xFF);
 
     SX_REQUIRE(VirtualFree(code, 0, MEM_RELEASE));
+
+    // i333: the handle-filter seam (guest breakpoint on 0x4DAA220 filtered to
+    // the S2 handle 0xA210CE8). rcx is the guest's first argument, the handle
+    // being waited on at a poll site.
+    SX_REQUIRE(blackwall::runtime::SiteHandleMatch(0xA210CE8, true, 0xA210CE8));
+    SX_REQUIRE(!blackwall::runtime::SiteHandleMatch(0xA210CE8, true, 0xDEADBEEFu));
+    SX_REQUIRE(blackwall::runtime::SiteHandleMatch(0, false, 0));
+    SX_REQUIRE(blackwall::runtime::SiteHandleMatch(0xA210CE8, false, 0));
 #endif  // _MSC_VER
 
     return 0;
