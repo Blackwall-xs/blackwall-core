@@ -979,8 +979,10 @@ int main() {
         SX_CHECK(compute_report.loop_guards == 1u);
         SX_CHECK(compute_report.loop_counter_cap ==
                  blackwall::rdna2::LoopCounterCap(HwStage::Cs));
-        SX_CHECK(compute_report.loop_counter_cap >
-                 blackwall::rdna2::LoopCounterCap(HwStage::Ps));
+        // No stage ordering is asserted on the policy answer here: it applies the
+        // startup override to every stage, so a run that sets the override answers
+        // the same cap for Ps and Cs. The ordering is asserted on the table below,
+        // which the override does not reach.
 
         // The cap table is per stage and ordered the way a loop's cost is: a
         // fragment program, which runs its loop once per pixel, is bounded
