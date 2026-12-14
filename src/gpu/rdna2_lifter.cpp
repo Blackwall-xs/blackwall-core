@@ -678,14 +678,36 @@ private:
         // 8-dword texture at t0 never resolve against one another's range.
         const uint32_t root_slot = root->root_slot;
         const ResourceClass cls = fetch_info.cls;
+        bool found_binding = false;
+        // The used-table entry that matched the fetch's table offset states the
+        // descriptor's register.  Match the binding whose register range covers
+        // it, not the table offset divided by the descriptor width - those only
+        // agree when table_offset == lower_bound * descriptor_dwords.
         for (size_t i = 0; i < out.bindings.size(); ++i) {
             const ResourceBinding& b = out.bindings[i];
             if (b.root_slot != static_cast<int32_t>(root_slot) || b.cls != cls) continue;
+            if (matched != nullptr &&
+                matched->lower_bound >= b.lower_bound &&
+                matched->lower_bound < b.lower_bound + b.range) {
+                fetch_info.binding = static_cast<uint32_t>(i);
+                found_binding = true;
+                break;
+            }
             if (descriptor_index >= b.lower_bound &&
                 descriptor_index < b.lower_bound + b.range) {
                 fetch_info.binding = static_cast<uint32_t>(i);
+                found_binding = true;
                 break;
             }
+        }
+        // Fall back to the first binding of the class when no split binding
+        // covers the fetch's offset - e.g. a sampler's root register is not a
+        // table offset, so no table region covers it and the fetch must still
+        // land on the sampler binding rather than binding[0].
+        if (!found_binding) {
+            const std::optional<uint32_t> index =
+                RootRangeIndex(out, root_slot, cls);
+            if (index.has_value()) fetch_info.binding = *index;
         }
         for (const DescriptorFetch& existing : out.fetches) {
             if (existing.descriptor_register == descriptor_register &&
@@ -717,7 +739,21 @@ private:
                 }
             }
             if (fetch == nullptr) return;
-            PushUse(out, cls, register_code, fetch->binding, fetch->constant_index,
+            // A fetch's binding only applies when it belongs to the use's own
+            // root slot and class; otherwise fall back to the root slot's
+            // range in `cls` (which yields nothing when the table has no
+            // binding of that class, e.g. a sampler loaded from an SRV table).
+            std::optional<uint32_t> binding_index;
+            if (fetch->cls == cls &&
+                fetch->binding < out.bindings.size() &&
+                out.bindings[fetch->binding].root_slot == static_cast<int32_t>(fetch->root_slot) &&
+                out.bindings[fetch->binding].cls == cls) {
+                binding_index = fetch->binding;
+            } else {
+                binding_index = RootRangeIndex(out, fetch->root_slot, cls);
+            }
+            if (!binding_index.has_value()) return;
+            PushUse(out, cls, register_code, *binding_index, fetch->constant_index,
                     fetch->dynamic_index, false, sampled);
             return;
         }
