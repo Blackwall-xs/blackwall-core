@@ -8680,23 +8680,145 @@ Status LiftRdna2ToDxil(
                     // which is the only difference between the two families.
                     const std::optional<I64Compare> i64_pred = I64CompareOf(name);
                     const bool is_64int = i64_pred.has_value();
-                    const bool is_less = name.find("_lt_") != std::string_view::npos;
-                    const bool is_equal = name.find("_eq_") != std::string_view::npos;
-                    const bool is_le = name.find("_le_") != std::string_view::npos;
-                    const bool is_gt = name.find("_gt_") != std::string_view::npos;
-                    const bool is_ne = name.find("_neq_") != std::string_view::npos ||
-                                       name.find("_ne_") != std::string_view::npos ||
-                                       name.find("_lg_") != std::string_view::npos;
-                    const bool is_ge = name.find("_ge_") != std::string_view::npos;
+                    // The compare form the name names, positive and negated:
+                    // the ISA spells the negated six beside the plain six
+                    // (`v_cmp_nge_f32` is not-greater-or-equal), and the
+                    // always-false and always-true forms name no comparison of
+                    // their operands at all.  A form this table did not name
+                    // used to keep the integer-equality default, which on a
+                    // float compare is an integer predicate dxil.dll refuses
+                    // outright ("Invalid predicate in FCmp instruction!") and
+                    // on an integer one a silently wrong equality test.
+                    enum class CmpForm {
+                        kEq,
+                        kNe,
+                        kLt,
+                        kLe,
+                        kGt,
+                        kGe,
+                        kNlt,
+                        kNle,
+                        kNgt,
+                        kNge,
+                        kNlg,
+                        kOrd,
+                        kUno,
+                        kAlwaysFalse,
+                        kAlwaysTrue,
+                    };
+                    const auto form_of = [](std::string_view n) -> std::optional<CmpForm> {
+                        // The negated and positive spellings are distinct
+                        // substrings (`_nlt_` does not hold `_lt_`), so the
+                        // order is free; the negated ones are listed first to
+                        // read in ISA order.  `_tru_` sits beside `_t_`
+                        // because the float always-true spelling
+                        // (`v_cmp_tru_f32`) holds no `_t_`.
+                        if (n.find("_eq_") != std::string_view::npos) return CmpForm::kEq;
+                        if (n.find("_neq_") != std::string_view::npos ||
+                            n.find("_ne_") != std::string_view::npos ||
+                            n.find("_lg_") != std::string_view::npos) {
+                            return CmpForm::kNe;
+                        }
+                        if (n.find("_nlt_") != std::string_view::npos) return CmpForm::kNlt;
+                        if (n.find("_nle_") != std::string_view::npos) return CmpForm::kNle;
+                        if (n.find("_ngt_") != std::string_view::npos) return CmpForm::kNgt;
+                        if (n.find("_nge_") != std::string_view::npos) return CmpForm::kNge;
+                        if (n.find("_nlg_") != std::string_view::npos) return CmpForm::kNlg;
+                        if (n.find("_lt_") != std::string_view::npos) return CmpForm::kLt;
+                        if (n.find("_le_") != std::string_view::npos) return CmpForm::kLe;
+                        if (n.find("_gt_") != std::string_view::npos) return CmpForm::kGt;
+                        if (n.find("_ge_") != std::string_view::npos) return CmpForm::kGe;
+                        if (n.find("_o_") != std::string_view::npos) return CmpForm::kOrd;
+                        if (n.find("_u_") != std::string_view::npos) return CmpForm::kUno;
+                        if (n.find("_f_") != std::string_view::npos) return CmpForm::kAlwaysFalse;
+                        if (n.find("_tru_") != std::string_view::npos) return CmpForm::kAlwaysTrue;
+                        if (n.find("_t_") != std::string_view::npos) return CmpForm::kAlwaysTrue;
+                        return std::nullopt;
+                    };
+                    const std::optional<CmpForm> form = form_of(name);
                     const bool is_signed_int = name.find("_i32") != std::string_view::npos ||
                                                name.find("_i64") != std::string_view::npos;
                     uint8_t p = dxil::pred::kEq;
-                    if (is_equal) p = is_float ? dxil::pred::kOeq : dxil::pred::kEq;
-                    else if (is_ne) p = is_float ? dxil::pred::kUne : dxil::pred::kNe;
-                    else if (is_less) p = is_float ? dxil::pred::kOlt : (is_signed_int ? dxil::pred::kSlt : dxil::pred::kUltI);
-                    else if (is_le) p = is_float ? dxil::pred::kOle : (is_signed_int ? dxil::pred::kSle : dxil::pred::kUleI);
-                    else if (is_gt) p = is_float ? dxil::pred::kOgt : (is_signed_int ? dxil::pred::kSgt : dxil::pred::kUgtI);
-                    else if (is_ge) p = is_float ? dxil::pred::kOge : (is_signed_int ? dxil::pred::kSge : dxil::pred::kUgeI);
+                    if (!form.has_value()) {
+                        // An unnamed form: record it and hold the mask clear,
+                        // matching how the other named-but-unlowered forms
+                        // degrade (recorded, then a false scalar compare).
+                        record_unsupported(name);
+                        const dxil::V mask = mod.I32(0);
+                        for (const auto& [r, sv] : inst.writes) {
+                            val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mask;
+                        }
+                        continue;
+                    }
+                    switch (*form) {
+                        case CmpForm::kEq:
+                            p = is_float ? dxil::pred::kOeq : dxil::pred::kEq;
+                            break;
+                        case CmpForm::kNe:
+                            p = is_float ? dxil::pred::kUne : dxil::pred::kNe;
+                            break;
+                        case CmpForm::kLt:
+                            p = is_float ? dxil::pred::kOlt
+                                         : (is_signed_int ? dxil::pred::kSlt : dxil::pred::kUltI);
+                            break;
+                        case CmpForm::kLe:
+                            p = is_float ? dxil::pred::kOle
+                                         : (is_signed_int ? dxil::pred::kSle : dxil::pred::kUleI);
+                            break;
+                        case CmpForm::kGt:
+                            p = is_float ? dxil::pred::kOgt
+                                         : (is_signed_int ? dxil::pred::kSgt : dxil::pred::kUgtI);
+                            break;
+                        case CmpForm::kGe:
+                            p = is_float ? dxil::pred::kOge
+                                         : (is_signed_int ? dxil::pred::kSge : dxil::pred::kUgeI);
+                            break;
+                        case CmpForm::kNlt:
+                            p = is_float ? dxil::pred::kUge
+                                         : (is_signed_int ? dxil::pred::kSge : dxil::pred::kUgeI);
+                            break;
+                        case CmpForm::kNle:
+                            p = is_float ? dxil::pred::kUgt
+                                         : (is_signed_int ? dxil::pred::kSgt : dxil::pred::kUgtI);
+                            break;
+                        case CmpForm::kNgt:
+                            p = is_float ? dxil::pred::kUle
+                                         : (is_signed_int ? dxil::pred::kSle : dxil::pred::kUleI);
+                            break;
+                        case CmpForm::kNge:
+                            p = is_float ? dxil::pred::kUlt
+                                         : (is_signed_int ? dxil::pred::kSlt : dxil::pred::kUltI);
+                            break;
+                        case CmpForm::kNlg:
+                            // Not-less and not-greater is unordered-or-equal: the integer families
+                            // spell no nlg form, so only the float side reaches here.
+                            p = is_float ? dxil::pred::kUeq : dxil::pred::kEq;
+                            break;
+                        case CmpForm::kOrd:
+                        case CmpForm::kUno:
+                            // The integer families spell no ordered or
+                            // unordered form either; the float predicates are
+                            // the ones that exist.
+                            p = is_float ? (*form == CmpForm::kOrd ? dxil::pred::kOrd
+                                                                  : dxil::pred::kUno)
+                                         : dxil::pred::kEq;
+                            break;
+                        case CmpForm::kAlwaysFalse:
+                        case CmpForm::kAlwaysTrue:
+                            break;
+                    }
+                    if (*form == CmpForm::kAlwaysFalse || *form == CmpForm::kAlwaysTrue) {
+                        // The always-false and always-true forms name no
+                        // comparison of their operands at all: the mask they
+                        // write is all-clear or all-set.
+                        const dxil::V cond = mod.Bool(*form == CmpForm::kAlwaysTrue);
+                        const dxil::V mask =
+                            mod.EmitSelect(cur, cond, mod.I32(UINT32_MAX), mod.I32(0));
+                        for (const auto& [r, sv] : inst.writes) {
+                            val_map[sv] = mask;
+                        }
+                        continue;
+                    }
                     dxil::V lhs{};
                     dxil::V rhs{};
                     if (is_f64) {
@@ -10760,8 +10882,12 @@ Status LiftRdna2ToDxil(
     // adds and multiplies doubles that declare it is refused.
     const bool module_double_extension = module_doubles && mod.UsesDoubleExtensions();
     uint64_t shader_flags = 0;
-    if (use_wave_lane_idx || use_wave_read_first || use_wave_read_at || use_wave_ballot ||
-        use_wave_active_op || use_wave_active_op_f32 || use_wave_active_bit) {
+    // The wave operations flag is the same case as the int64 one: the
+    // translator's own bookkeeping can name a use the optimizer folded away,
+    // and a declared flag with no remaining `dx.op.wave*` call is refused
+    // ("Flags declared=524288, actual=0"), so the answer comes off the module
+    // (i351).
+    if (mod.UsesWaveOps()) {
         shader_flags |= (1ull << 19);  // WAVE_OPS (524288)
     }
     if (module_int64) {
@@ -10802,16 +10928,11 @@ Status LiftRdna2ToDxil(
             break;
         }
     }
-    // A range the module indexes at run time is one dxil.dll cannot prove the
-    // access to is read-only, so it counts the module as using a UAV.
-    if ((shader_flags & (1ull << 4)) == 0u) {
-        for (const DescriptorUse& use : resource_plan.uses) {
-            if (use.dynamic_index) {
-                shader_flags |= (1ull << 4);
-                break;
-            }
-        }
-    }
+    // i351: dxil.dll collects bit 4 only from the raw and structured
+    // declarations the module itself carries, so a dynamic descriptor index
+    // alone must not set it: a module with no raw declaration and the bit
+    // declared is refused ("Flags declared=1048592, actual=1048576").  The
+    // bit lands on the module only when a declaration above earned it.
     std::vector<std::optional<dxil::Md>> prop_entries;
     // A DXR library states its feature flags on the module's entry, not on an
     // export's: dxc writes them there as an i64 beside the module's resource
