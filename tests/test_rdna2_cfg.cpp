@@ -150,6 +150,21 @@ blackwall::rdna2::NativeProgram PixelProgram(const std::vector<uint8_t>& code) {
     return program;
 }
 
+/// The same shape as `PixelProgram`, for the stage whose signature carries no
+/// outputs at all: a compute program's abort arm leaves before nothing, which is
+/// a different signature shape from a pixel program's `Ret` in front of its
+/// export, so the guard's abort arm is validated in both.
+blackwall::rdna2::NativeProgram ComputeProgram(const std::vector<uint8_t>& code) {
+    blackwall::rdna2::NativeProgram program{};
+    program.stage = blackwall::rdna2::HwStage::Cs;
+    program.threads = {64u, 1u, 1u};
+    program.wave64 = false;
+    program.vgprs = 16;
+    program.sgprs = 32;
+    program.code = code;
+    return program;
+}
+
 bool Contains(const std::string& haystack, const char* needle) {
     return haystack.find(needle) != std::string::npos;
 }
@@ -182,6 +197,121 @@ std::vector<uint8_t> ContinueLoopCode() {
     a.stop();
     a.bind(leave, exit);
     a.bind(skip, latch);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A loop whose own condition is a constant the lifter folds: the counter the
+/// program compares is never advanced inside the loop, so `s0 < s1` holds on
+/// every pass and the exit block behind it is unreachable.  The optimizer takes
+/// the exit edge, and what is left of the loop is its body and a back edge -
+/// `br label %self` - which `dxil.dll` refuses ("Loop must have break").
+///
+///   s0 = 0; s1 = 4
+/// header: scc = (s0 < s1); if (!scc) goto exit
+///   v0 = s1
+///   goto header
+/// exit:  exp mrt0, v0
+std::vector<uint8_t> FoldedConditionLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0, never advanced
+    a.sop1(kSop1MovB32, 1u, Inline(4));       // s1 = 4
+    const size_t header = a.pc();
+    a.sopc(kSopcCmpLtU32, 0u, 1u);            // scc = s0 < s1, always true
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 1u);              // v0 = s1, a body DCE cannot drop
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);                    // exp mrt0, v0, v0
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// Two loops one inside the other where only the inner one has a condition the
+/// lifter folds: the inner counter is never advanced, so the inner loop loses
+/// its own exit edge while the outer one keeps its own.
+///
+///   s0 = 0 (i); s2 = 4
+/// outer: scc = (s0 < s2); if (!scc) goto done
+///   s1 = 0 (j), never advanced
+/// inner: scc = (s1 < 2); if (!scc) goto next
+///   v0 = s1
+///   goto inner
+/// next:  s0 += 1; goto outer
+/// done:  exp mrt0, v0
+std::vector<uint8_t> FoldedInnerLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0
+    a.sop1(kSop1MovB32, 2u, Inline(4));       // s2 = 4
+    const size_t outer = a.pc();
+    a.sopc(kSopcCmpLtU32, 0u, 2u);            // scc = s0 < s2
+    const Asm::Branch leave_outer = a.sopp(kSoppCbranchScc0);
+    a.sop1(kSop1MovB32, 1u, Inline(0));       // s1 = 0, never advanced
+    const size_t inner = a.pc();
+    a.sopc(kSopcCmpLtU32, 1u, Inline(2));     // scc = s1 < 2, always true
+    const Asm::Branch leave_inner = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 1u);              // v0 = s1
+    const Asm::Branch repeat_inner = a.sopp(kSoppBranch);
+    const size_t next = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 += 1
+    const Asm::Branch repeat_outer = a.sopp(kSoppBranch);
+    const size_t done = a.pc();
+    a.export_mrt0(0u, 0u);                    // exp mrt0, v0, v0
+    a.stop();
+    a.bind(leave_outer, done);
+    a.bind(leave_inner, next);
+    a.bind(repeat_inner, inner);
+    a.bind(repeat_outer, outer);
+    return a.code;
+}
+
+/// A loop whose only block is also its latch: the back edge lands inside the
+/// block that carries it, so the guard has to move that block's terminator and
+/// wire the counter's `+ 1` into the continuation the terminator went to.
+///
+///   s0 = 0; s1 = 4
+/// header: s0 += 1; scc = (s0 < s1); if (scc) goto header
+/// exit:   exp mrt0, v0
+std::vector<uint8_t> SelfLatchLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0
+    a.sop1(kSop1MovB32, 1u, Inline(4));       // s1 = 4
+    const size_t header = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 += 1
+    a.vop1(kVop1MovB32, 0u, 0u);              // v0 = s0, a body DCE cannot drop
+    a.sopc(kSopcCmpLtU32, 0u, 1u);            // scc = s0 < s1
+    const Asm::Branch repeat = a.sopp(kSoppCbranchScc1);  // taken: header again
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);                    // exp mrt0, v0, v0
+    a.stop();
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// The same folding loop as `FoldedConditionLoopCode`, written for a compute
+/// kernel: there is no pixel export to carry the body's value, so the shape that
+/// reaches the optimizer is the loop alone, and the guard's abort arm returns
+/// from a program whose signature has no outputs to leave unwritten.
+///
+///   s0 = 0; s1 = 4
+/// header: scc = (s0 < s1); if (!scc) goto exit
+///   v0 = s1
+///   goto header
+/// exit:  endpgm
+std::vector<uint8_t> ComputeFoldedLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0, never advanced
+    a.sop1(kSop1MovB32, 1u, Inline(4));       // s1 = 4
+    const size_t header = a.pc();
+    a.sopc(kSopcCmpLtU32, 0u, 1u);            // scc = s0 < s1, always true
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 1u);              // v0 = s1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.stop();
+    a.bind(leave, exit);
     a.bind(repeat, header);
     return a.code;
 }
@@ -413,10 +543,10 @@ blackwall::rdna2::LiftOptions UnoptimizedLift() {
     return options;
 }
 
-bool LiftValidates(const std::vector<uint8_t>& code, const char* what) {
+bool LiftValidates(const blackwall::rdna2::NativeProgram& program, const char* what) {
     std::vector<uint8_t> dxbc;
     const blackwall::Status st =
-        blackwall::rdna2::LiftRdna2ToDxil(PixelProgram(code), dxbc);
+        blackwall::rdna2::LiftRdna2ToDxil(program, dxbc);
     if (!st.ok()) {
         std::cerr << "[test_rdna2_cfg] " << what << " did not lower: " << st.message << "\n";
         return false;
@@ -435,6 +565,10 @@ bool LiftValidates(const std::vector<uint8_t>& code, const char* what) {
         return false;
     }
     return true;
+}
+
+bool LiftValidates(const std::vector<uint8_t>& code, const char* what) {
+    return LiftValidates(PixelProgram(code), what);
 }
 
 }  // namespace
@@ -777,8 +911,113 @@ int main() {
         }
     }
 
+    // 10. i354: every natural loop the structuring names has a real exit edge,
+    //     because a loop whose carried value the optimizer folds - the header phi's
+    //     back-edge incoming resolving to the phi itself - lowers to nothing but
+    //     a back edge, and dxil.dll refuses that shape ("Loop must have break").
+    //     The two programs below are the shapes that fold: a loop whose own
+    //     condition is a constant, on its own and as the inner loop of a pair.
+    //     Each is lifted with the fixpoint on, which is what folds the exit away,
+    //     and the module the validator sees is the one after it.
+    {
+        const std::vector<uint8_t> folded = FoldedConditionLoopCode();
+        const std::vector<uint8_t> nested = FoldedInnerLoopCode();
+        const std::vector<uint8_t> self_latch = SelfLatchLoopCode();
+        SX_CHECK(LiftValidates(folded, "a loop whose condition folds to a constant"));
+        SX_CHECK(LiftValidates(nested, "a nested pair whose inner condition folds"));
+        // The shape where the header block carries its own back edge: the guard
+        // moves that block's terminator, so the counter's `+ 1` has to land in
+        // the continuation and the back-edge phi has to name it.
+        SX_CHECK(LiftValidates(self_latch, "a loop whose header is its own latch"));
+        // The abort arm is a `Ret` in front of everything that writes the
+        // signature, so it is checked in a second signature shape as well: a
+        // compute kernel has no outputs to leave unwritten, and the module the
+        // validator sees still has to be one.
+        SX_CHECK(LiftValidates(ComputeProgram(ComputeFoldedLoopCode()),
+                               "a compute kernel whose loop condition folds"));
+
+        // The lift states what it did, so a caller that asked for the report is
+        // not looking at a silent truncation (and only that caller: the fields
+        // are not carried into ShaderTranslationResult): one loop bounded for the
+        // first program, two for the nested pair, at the stage's own cap.
+        LiftReport folded_report;
+        LiftReport nested_report;
+        std::vector<uint8_t> module;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(folded), module, LiftOptions{}, &folded_report).ok());
+        SX_CHECK(folded_report.loop_guards == 1u);
+        // Compared against the policy's own answer, not the table's, so a run
+        // that sets the startup override still sees what the emitter used.
+        SX_CHECK(folded_report.loop_counter_cap > 0u);
+        SX_CHECK(folded_report.loop_counter_cap ==
+                 blackwall::rdna2::LoopCounterCap(HwStage::Ps));
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(nested), module, LiftOptions{}, &nested_report).ok());
+        SX_CHECK(nested_report.loop_guards == 2u);
+        SX_CHECK(nested_report.loop_counter_cap ==
+                 blackwall::rdna2::LoopCounterCap(HwStage::Ps));
+
+        // A loop that leaves on its own condition is bounded as well: the guard
+        // is not a repair for the folded shapes alone, it is the edge every
+        // natural loop the structuring names carries.
+        LiftReport continue_report;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(ContinueLoopCode()), module, LiftOptions{},
+                                 &continue_report)
+                     .ok());
+        SX_CHECK(continue_report.loop_guards == 1u);
+        LiftReport self_latch_report;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(self_latch), module, LiftOptions{},
+                                 &self_latch_report)
+                     .ok());
+        SX_CHECK(self_latch_report.loop_guards == 1u);
+
+        // The same bound on a compute kernel, at the compute stage's own cap: the
+        // guard is emitted per stage, not once per lift.
+        LiftReport compute_report;
+        std::vector<uint8_t> compute_module;
+        SX_CHECK(LiftRdna2ToDxil(ComputeProgram(ComputeFoldedLoopCode()), compute_module,
+                                 LiftOptions{}, &compute_report)
+                     .ok());
+        SX_CHECK(compute_report.loop_guards == 1u);
+        SX_CHECK(compute_report.loop_counter_cap ==
+                 blackwall::rdna2::LoopCounterCap(HwStage::Cs));
+        // No stage ordering is asserted on the policy answer here: it applies the
+        // startup override to every stage, so a run that sets the override answers
+        // the same cap for Ps and Cs. The ordering is asserted on the table below,
+        // which the override does not reach.
+
+        // The cap table is per stage and ordered the way a loop's cost is: a
+        // fragment program, which runs its loop once per pixel, is bounded
+        // tighter than a compute kernel, which runs it once per thread, and every
+        // stage is bounded at all.
+        const uint32_t ps_cap = blackwall::rdna2::DefaultLoopCounterCap(HwStage::Ps);
+        const uint32_t cs_cap = blackwall::rdna2::DefaultLoopCounterCap(HwStage::Cs);
+        const uint32_t vs_cap = blackwall::rdna2::DefaultLoopCounterCap(HwStage::Vs);
+        SX_CHECK(ps_cap > 0u && cs_cap > 0u && vs_cap > 0u);
+        SX_CHECK(ps_cap < cs_cap);
+        SX_CHECK(vs_cap < ps_cap);
+        for (uint8_t s = 0; s <= static_cast<uint8_t>(HwStage::Library); ++s) {
+            SX_CHECK(blackwall::rdna2::DefaultLoopCounterCap(static_cast<HwStage>(s)) > 0u);
+        }
+
+        // The override: a plain decimal number, and no answer for anything that
+        // is not one, so a mistyped value keeps the stage's own cap instead of
+        // removing the bound.  A value past the ceiling is capped, not obeyed.
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue("4096") == 4096u);
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue("1") == 1u);
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue("") == 0u);
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue(nullptr) == 0u);
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue("0") == 0u);
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue("-3") == 0u);
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue(" 16") == 0u);
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue("16k") == 0u);
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue("abc") == 0u);
+        SX_CHECK(blackwall::rdna2::LoopCounterCapOverrideFromValue("99999999999") ==
+                 (1u << 24));
+    }
+
     std::cout << "[PASS] test_rdna2_cfg (CFG structuring, irreducible loops, bounded "
               << "s_setpc_b64 returns, quad helper lanes and discard, pixel heap-index "
-              << "scalarization; " << validated_modules << " modules checked by dxil.dll)\n";
+              << "scalarization, bounded loop counters with a real exit edge on every "
+              << "natural loop the structuring names; "
+              << validated_modules << " modules checked by dxil.dll)\n";
     return 0;
 }

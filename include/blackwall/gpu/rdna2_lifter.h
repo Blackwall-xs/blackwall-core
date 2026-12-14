@@ -144,6 +144,25 @@ struct LiftOptions {
     bool lds_wave_fences = false;
 };
 
+/// The iteration cap a guarded loop's counter reaches before the guard takes
+/// its exit edge, for a program of `stage` (stage i354).  The cap is per stage
+/// because a loop's cost is: a fragment program runs its loop once per pixel and
+/// gets the smallest bound, the compute and mesh stages the largest, and the
+/// per-vertex and per-patch stages sit between them.  Every value is far past
+/// what a console program's own loop counts, so a program that leaves on its own
+/// condition never reaches it.
+uint32_t DefaultLoopCounterCap(HwStage stage);
+
+/// The cap an override value names: a plain decimal number, or 0 for anything
+/// that is not one (unset, empty, non-numeric, zero), so a mistyped value leaves
+/// the stage's own default in place rather than removing the bound.  A value
+/// past the ceiling is capped.
+uint32_t LoopCounterCapOverrideFromValue(const char* value);
+
+/// The cap as the process environment holds it (`BLACKWALL_LOOP_COUNTER_CAP`),
+/// read once per process, or the stage's default when it holds no number.
+uint32_t LoopCounterCap(HwStage stage);
+
 // What a lift found out about the module it emitted, for a caller that has to
 // wire the module up at run time (Tier 3, issue #96).
 struct LiftReport {
@@ -208,6 +227,27 @@ struct LiftReport {
     // loops.  A loop the recovery left alone - a prefix scan, or a wave reduced
     // by something other than one of those operations - is not counted.
     uint32_t wave_reductions = 0;
+    // Stage i354: how many natural loops the structuring named were bounded with
+    // an iteration counter and a guard edge, and the cap they were bounded at.  A
+    // loop whose carried value the optimizer folds away - the header phi's
+    // back-edge incoming resolving to the phi itself - lowers to a control flow
+    // graph with nothing but a back edge, and `dxil.dll` refuses that shape
+    // ("Loop must have break").  The guard is the exit edge that exists whatever
+    // the program's data does, so a caller that reads a count here knows the
+    // module leaves a runaway loop at that many iterations instead of hanging the
+    // GPU.  Zero guards is a program with no natural loop, or one whose loops the
+    // structuring never named.
+    //
+    // Only a reader of this report sees it.  Neither field is carried into
+    // `ShaderTranslationResult`, and `ReportFromLiftedModule` cannot recover them
+    // from the module bytes (a container's `PSV0` part states bindings, not lift
+    // statistics), so a run that only looks at the shader the device is given has
+    // no count to read: a shader truncated at the cap is diagnosable from this
+    // report and from nowhere else.  Carrying it further needs the lift cache's
+    // on-disk entry to state it too, since a cache hit answers the report of a
+    // cold lift no longer; that is a cache format change, not this stage's.
+    uint32_t loop_guards = 0;
+    uint32_t loop_counter_cap = 0;
     // The instructions of the program whose lowering has no DXIL form, by name,
     // sorted and deduplicated.  An empty list is a module that lowered whole;
     // a name here is an instruction that fell through to the conservative

@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1194,6 +1195,66 @@ std::optional<uint8_t> CompareFormPredicate(std::string_view name) {
 
 uint32_t LiftLdsDwords(uint32_t lds_bytes) {
     return std::max<uint32_t>(1u, (lds_bytes + 3u) / 4u);
+}
+
+namespace {
+
+// The most a guarded loop's counter may be set to: 2^24 iterations is already
+// far past anything a real program counts, and a bound four times larger than
+// the largest default is still a bound.  An override above it is capped rather
+// than obeyed, because the point of the counter is that a runaway loop leaves.
+constexpr uint32_t kLoopCounterCapCeiling = 1u << 24;
+
+}  // namespace
+
+uint32_t DefaultLoopCounterCap(HwStage stage) {
+    // One table, one entry per stage, in the order `HwStage` declares them.
+    switch (stage) {
+        case HwStage::Ps:
+            // Per pixel, so the runs multiply by the frame's pixel count.
+            return 1u << 18;  // 262144
+        case HwStage::Cs:
+            // Per thread: the largest count of the table.
+            return 1u << 20;  // 1048576
+        case HwStage::Ms:
+        case HwStage::As:
+            // Per mesh or amplification thread, beside a group-wide dispatch.
+            return 1u << 18;  // 262144
+        case HwStage::Vs:
+        case HwStage::Hs:  // hull and domain: the tessellated stages
+        case HwStage::Gs:
+        case HwStage::Es:
+        case HwStage::Ls:
+            // Per vertex, per patch or per primitive.
+            return 1u << 16;  // 65536
+        case HwStage::Library:
+        default:
+            // A library's export runs as whichever kind it declares, and the
+            // kind is not a stage here: the compute bound is the safe one.
+            return 1u << 20;  // 1048576
+    }
+}
+
+uint32_t LoopCounterCapOverrideFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') return 0u;
+    // A plain decimal number only: `strtoll` would take leading whitespace and a
+    // sign, and neither is a loop bound anyone wrote down on purpose.
+    if (value[0] < '0' || value[0] > '9') return 0u;
+    char* end = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(value, &end, 10);
+    if (errno == ERANGE) return 0u;
+    if (end == value || *end != '\0' || parsed <= 0) return 0u;
+    if (parsed > static_cast<long long>(kLoopCounterCapCeiling)) {
+        return kLoopCounterCapCeiling;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
+uint32_t LoopCounterCap(HwStage stage) {
+    static const uint32_t override_cap =
+        LoopCounterCapOverrideFromValue(std::getenv("BLACKWALL_LOOP_COUNTER_CAP"));
+    return override_cap != 0u ? override_cap : DefaultLoopCounterCap(stage);
 }
 
 LiftReport ReportFromLiftedModule(const std::vector<uint8_t>& dxbc) {
@@ -10349,6 +10410,105 @@ Status LiftRdna2ToDxil(
         unsupported_opcodes = std::move(sorted);
     }
 
+    // ---- i354: a bounded counter and a real exit edge on every natural loop ----
+    //
+    // `dxil.dll` refuses a loop that has nothing but a back edge ("Loop must
+    // have break"), and the module's own optimizer produces exactly that shape
+    // from a loop whose carried value it can fold: the header phi's back-edge
+    // incoming resolves to the phi itself, every use of it resolves to the
+    // value the loop entered with, and what is left is `br label %self`.  The
+    // refusal is the validator's rule about a control flow graph, not a defect
+    // of one program, so it is answered where the graph is emitted: every
+    // natural loop the structuring named gets an iteration-counter phi in its
+    // header and a guard edge that leaves the program when the counter reaches
+    // the stage's cap.  That exit exists whatever the program's own data does,
+    // so no loop this pass bounds can be folded into one that has none.  A loop
+    // a lowering helper builds for itself (the LDS compare-exchange loop, the
+    // recovered wave reduction) is not walked here: those keep their own
+    // data-dependent exits, and this report does not count them.
+    //
+    // The header keeps the predecessors its phis were wired for, and that is
+    // what the shape below is for: the counter is a phi in the header itself,
+    // the header's own terminator moves behind the guard into a continuation
+    // block, and the counter's back-edge value is a `+ 1` emitted in the block
+    // that carries the edge.  The abort block leaves the program, and the lift
+    // states how many loops were bounded and at what cap in `LiftReport`, so a
+    // module that carries the guard is never a silent truncation.
+    const uint32_t loop_counter_cap = LoopCounterCap(program.stage);
+    uint32_t loop_guards = 0;
+    std::vector<size_t> guarded_headers;
+    std::map<size_t, dxil::V> loop_counter;
+    std::map<size_t, std::vector<size_t>> loop_latches;
+    // A block whose terminator the guard moved into a continuation: the edge the
+    // block used to carry is the continuation's now, so a phi that names the
+    // block as an incoming edge names the continuation, and a counter increment
+    // is emitted where the back edge is.
+    std::map<size_t, size_t> moved_terminator;
+    auto carried_edge_block = [&](size_t block) -> size_t {
+        for (;;) {
+            const auto moved = moved_terminator.find(block);
+            if (moved == moved_terminator.end()) return block;
+            block = moved->second;
+        }
+    };
+    // First the guards, so a header that is also a latch of another loop has
+    // already moved its edge when the counters below are wired.
+    for (const LoopRegion& loop : control_flow.loops) {
+        const size_t header = loop.header;
+        if (header >= ir.blocks.size()) continue;
+        if (ir.blocks[header].preds.empty()) continue;
+        const size_t base = carried_edge_block(block_end[header]);
+        const std::optional<dxil::Term> original = mod.Terminator(base);
+        // A block no terminator was written for is a block nothing leaves, so it
+        // cannot be the header of a loop that reached the structurer: skip it
+        // rather than emit a counter no edge feeds.
+        if (!original.has_value()) continue;
+        loop_counter[header] = mod.EmitPhi(dxil_blocks[header], i32_t);
+        loop_latches[header] = loop.latches;
+        guarded_headers.push_back(header);
+        const size_t continuation = mod.NewBlock();
+        mod.Terminate(continuation, *original);
+        const size_t abort_block = mod.NewBlock();
+        mod.Terminate(abort_block, dxil::Term::Ret());
+        const dxil::V within = mod.EmitCmp(base, dxil::pred::kUltI, loop_counter[header],
+                                          mod.I32(loop_counter_cap));
+        mod.Terminate(base, dxil::Term::CondBr(within, continuation, abort_block));
+        moved_terminator[base] = continuation;
+        ++loop_guards;
+    }
+    // Then the counters: zero on every edge into the loop from outside, and the
+    // latch's own count plus one on every back edge.
+    for (size_t header : guarded_headers) {
+        const IrBlock& header_ir = ir.blocks[header];
+        const std::vector<size_t>& latches = loop_latches[header];
+        std::vector<std::pair<dxil::V, size_t>> incoming;
+        incoming.reserve(header_ir.preds.size());
+        std::map<size_t, dxil::V> increments;
+        for (size_t pred : header_ir.preds) {
+            const auto edge = edge_end.find({pred, header});
+            const size_t edge_block = carried_edge_block(
+                edge != edge_end.end() ? edge->second : block_end[pred]);
+            if (std::find(latches.begin(), latches.end(), pred) == latches.end()) {
+                incoming.emplace_back(mod.I32(0u), edge_block);
+                continue;
+            }
+            auto known = increments.find(edge_block);
+            if (known == increments.end()) {
+                // The increment lands in the block that carries the back edge:
+                // the writer emits a block's body ahead of its terminator, so
+                // appending it after the terminator was written is still an
+                // instruction of that block.
+                known = increments
+                            .emplace(edge_block,
+                                     mod.EmitBin(edge_block, dxil::Bin::Add,
+                                                 loop_counter[header], mod.I32(1u)))
+                            .first;
+            }
+            incoming.emplace_back(known->second, edge_block);
+        }
+        mod.SetPhi(loop_counter[header], std::move(incoming));
+    }
+
     // Wire up Phi incoming values now that all blocks are lowered
     for (size_t b = 0; b < ir.blocks.size(); ++b) {
         const auto& block = ir.blocks[b];
@@ -10362,9 +10522,12 @@ Status LiftRdna2ToDxil(
                 for (size_t k = 0; k < phi.args.size(); ++k) {
                     const size_t pred = block.preds[k];
                     const auto edge = edge_end.find({pred, b});
+                    // i354: a predecessor whose terminator the loop guard moved
+                    // behind its own exit edge reaches this block from the
+                    // continuation now, so that is the edge the phi names.
                     inc.emplace_back(get_val(phi.args[k], pty),
-                                     edge != edge_end.end() ? edge->second
-                                                            : block_end[pred]);
+                                     carried_edge_block(edge != edge_end.end() ? edge->second
+                                                                               : block_end[pred]));
                 }
                 // Stage F45: the exit block's phi for a recovered reduction's
                 // accumulator takes the reduced value down every edge, because
@@ -11479,6 +11642,12 @@ Status LiftRdna2ToDxil(
         report->wave_reductions = wave_reductions_applied;
         // Stage F65: the fences the Intel Arc path asked for.
         report->lds_fences_emitted = lds_fences_emitted;
+        // Stage i354: the loops bounded with an iteration counter and a guard
+        // edge, and the cap the counter reaches before the guard leaves.  A
+        // caller that reads a count here knows the module cannot spin a loop
+        // forever - and at what iteration it leaves instead.
+        report->loop_guards = loop_guards;
+        report->loop_counter_cap = loop_counter_cap;
         // Stage F26: the export a library container carries.
         report->is_dxr_library = is_library;
         if (is_library) {
