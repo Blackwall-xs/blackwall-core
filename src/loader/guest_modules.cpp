@@ -38,6 +38,9 @@ namespace {
 // The loader then gives every existing and future thread a correctly
 // initialised block, and the guest uses the carrier's index.
 // ---------------------------------------------------------------------------
+constexpr char kBlackwallTitle[] = "Blackwall - Xbox Series X|S";
+constexpr wchar_t kBlackwallTitleWide[] = L"Blackwall - Xbox Series X|S";
+
 constexpr uint32_t kFileAlign = 0x200;
 constexpr uint32_t kSectionAlign = 0x1000;
 constexpr uint32_t kHeaderSize = 0x400;
@@ -889,23 +892,6 @@ ATOM WINAPI GuestRegisterClassExA(const WNDCLASSEXA* window_class) {
     return atom;
 }
 
-HWND WINAPI GuestCreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR window_name,
-                                 DWORD style, int x, int y, int width, int height,
-                                 HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
-    const HWND window = CreateWindowExA(ex_style, class_name, window_name, style, x, y, width,
-                                        height, parent, menu, instance, param);
-    if (window == nullptr) {
-        char line[256] = {};
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][user32] CreateWindowExA failed (err=%lu) class=%s name=%s\n",
-                      GetLastError(), class_name ? class_name : "(null)",
-                      window_name ? window_name : "(null)");
-        std::fputs(line, stderr);
-        std::fflush(stderr);
-    }
-    return window;
-}
-
 BOOL WINAPI GuestVirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType) {
     using Fn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
     static const Fn real = reinterpret_cast<Fn>(reinterpret_cast<void*>(
@@ -989,6 +975,64 @@ bool ImageRange(uint64_t offset, uint64_t length, size_t image_size) {
 }
 
 }  // namespace
+
+// Guest window-title overrides so guest-created or guest-updated host windows
+// display Blackwall's own title instead of the guest's internal window name.
+HWND WINAPI GuestCreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR window_name,
+                                 DWORD style, int x, int y, int width, int height,
+                                 HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+    const HWND window = CreateWindowExA(ex_style, class_name, kBlackwallTitle, style, x, y, width,
+                                        height, parent, menu, instance, param);
+    if (window == nullptr) {
+        char line[256] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][user32] CreateWindowExA failed (err=%lu) class=%s name=%s\n",
+                      GetLastError(), class_name ? class_name : "(null)",
+                      window_name ? window_name : "(null)");
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
+    return window;
+}
+
+HWND WINAPI GuestCreateWindowExW(DWORD ex_style, LPCWSTR class_name, LPCWSTR window_name,
+                                 DWORD style, int x, int y, int width, int height,
+                                 HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+    const HWND window = CreateWindowExW(ex_style, class_name, kBlackwallTitleWide, style, x, y,
+                                        width, height, parent, menu, instance, param);
+    if (window == nullptr) {
+        char line[256] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][user32] CreateWindowExW failed (err=%lu) class=%ls name=%ls\n",
+                      GetLastError(), class_name ? class_name : L"(null)",
+                      window_name ? window_name : L"(null)");
+        std::fputs(line, stderr);
+        std::fflush(stderr);
+    }
+    return window;
+}
+
+int WINAPI GuestSetWindowTextA(HWND window, LPCSTR text) {
+    const int result = SetWindowTextA(window, kBlackwallTitle);
+    char line[224] = {};
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][user32] SetWindowTextA hwnd=%p from='%s' -> '%s'\n", window,
+                  text ? text : "(null)", kBlackwallTitle);
+    std::fputs(line, stderr);
+    std::fflush(stderr);
+    return result;
+}
+
+int WINAPI GuestSetWindowTextW(HWND window, LPCWSTR text) {
+    const int result = SetWindowTextW(window, kBlackwallTitleWide);
+    char line[224] = {};
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][user32] SetWindowTextW hwnd=%p from='%ls' -> '%ls'\n", window,
+                  text ? text : L"(null)", kBlackwallTitleWide);
+    std::fputs(line, stderr);
+    std::fflush(stderr);
+    return result;
+}
 
 // The console-shape VirtualFree as a linkable service.
 // HleVirtualFree answers the routed api-ms VirtualFree import too, and the
@@ -1266,6 +1310,27 @@ size_t ActiveTlsSlotCount() {
     return count;
 }
 
+namespace {
+
+// Unambiguous function pointers for the window-title overrides: taking the
+// address of a WINAPI function directly can be ambiguous under some toolchains
+// (the symbol collides with the window-text macro/overload set), so each entry
+// in kEntries points at a dedicated wrapper instead.
+HWND WINAPI kCreateWindowExW(DWORD ex_style, LPCWSTR class_name, LPCWSTR window_name,
+                             DWORD style, int x, int y, int width, int height,
+                             HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+    return GuestCreateWindowExW(ex_style, class_name, window_name, style, x, y, width,
+                                height, parent, menu, instance, param);
+}
+int WINAPI kSetWindowTextA(HWND window, LPCSTR text) {
+    return GuestSetWindowTextA(window, text);
+}
+int WINAPI kSetWindowTextW(HWND window, LPCWSTR text) {
+    return GuestSetWindowTextW(window, text);
+}
+
+}  // namespace
+
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol) {
     // The guest API emulation (the virtual drives, the offline network, the
     // console's identity in the registry and the GUID calls).
@@ -1312,6 +1377,9 @@ void* LookupImportOverride(const std::string& target_dll_lower, const std::strin
         {"VirtualFree", reinterpret_cast<void*>(&GuestVirtualFree)},
         {"RegisterClassExA", reinterpret_cast<void*>(&GuestRegisterClassExA)},
         {"CreateWindowExA", reinterpret_cast<void*>(&GuestCreateWindowExA)},
+        {"CreateWindowExW", reinterpret_cast<void*>(&kCreateWindowExW)},
+        {"SetWindowTextA", reinterpret_cast<void*>(&kSetWindowTextA)},
+        {"SetWindowTextW", reinterpret_cast<void*>(&kSetWindowTextW)},
         // A module the runner mapped itself is not in the host loader's module
         // list, so the host's GetProcAddress cannot answer for it: the export is
         // read out of the mapped image instead.

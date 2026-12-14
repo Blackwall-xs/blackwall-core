@@ -11,6 +11,10 @@
 #include <cstdint>
 #include <string>
 
+#if defined(_WIN32)
+#  include <windows.h>
+#endif
+
 #include "blackwall/core/status.h"
 
 namespace blackwall {
@@ -82,6 +86,14 @@ bool DescribeModule(const void* address, ModuleDescription* out);
 // Replacement for a host import the guest (or a host CRT acting for it) must not
 // call directly. `target_dll_lower` is the resolved host DLL name in lower case.
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol);
+
+// Guest window-title overrides so a guest-created or guest-updated host window
+// displays Blackwall's own title instead of the guest's internal window name.
+HWND WINAPI GuestCreateWindowExW(DWORD ex_style, LPCWSTR class_name, LPCWSTR window_name,
+                                 DWORD style, int x, int y, int width, int height,
+                                 HWND parent, HMENU menu, HINSTANCE instance, LPVOID param);
+int WINAPI GuestSetWindowTextA(HWND window, LPCSTR text);
+int WINAPI GuestSetWindowTextW(HWND window, LPCWSTR text);
 
 // The console-shape VirtualFree: a release with a nonzero size
 // and console bits is the placeholder-split/decommit shape the console
