@@ -49,7 +49,11 @@ bool AvTraceArmed();
 // Forces the trace on or off, whatever the environment said. A test uses this
 // to cover both the armed and the inert paths in one process.
 void AvTraceSetArmedForTest(bool armed);
-
+// Publishes the armed state to the shared page so every module that maps it
+// (the runner and each shim DLL) answers the same way. This is the single
+// source of truth for `AvTraceArmed`; `AvTraceSetArmedForTest` is implemented
+// in terms of it.
+void AvTraceSetArmed(bool armed);
 // Appends one shim result. `api` and `detail` are copied (truncated) into the
 // entry, so caller-owned buffers may go away before the ring is printed. A
 // call on an unarmed trace touches nothing.

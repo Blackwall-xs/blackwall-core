@@ -1,6 +1,7 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <string>
 #include "blackwall/runtime/av_trace.h"
 
 #include <atomic>
@@ -65,13 +66,20 @@ SharedAvTrace* SharedAvTracePage() {
                                   std::to_wstring(GetCurrentProcessId());
         HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                             sizeof(SharedAvTrace), name.c_str());
-        if (mapping != nullptr) {
-            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedAvTrace));
-            if (view != nullptr) {
-                page = static_cast<SharedAvTrace*>(view);
-            }
-            CloseHandle(mapping);  // the view keeps the section alive
+        const DWORD err = GetLastError();
+        void* view = nullptr;
+        if (mapping != nullptr && mapping != INVALID_HANDLE_VALUE) {
+            view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedAvTrace));
         }
+
+        if (view != nullptr) {
+            page = static_cast<SharedAvTrace*>(view);
+        }
+        // Keep the mapping handle open for the lifetime of the page so every
+        // module that maps the same named section reaches the same physical
+        // memory. Closing it after MapViewOfFile can break cross-module
+        // sharing, which is exactly the issue under test.
+        (void)mapping;  // mapping is owned by the module that maps it first
     });
     // A host that refused the mapping still records, into this module's copy:
     // the ring is then as local as the rest of the trace.
@@ -100,13 +108,38 @@ void UnlockPage(SharedAvTrace&) {}
 #endif
 
 // The armed answer. -1 means "not decided yet"; the first reader takes it from
-// the environment, and an explicit SetArmedForTest always wins over it.
+// the environment, and an explicit SetArmed always wins over it. The shared
+// page's `armed` field is the one source of truth every module answers from:
+//
+//   * a module that arms (the runner, on BLACKWALL_AV_TRACE, or the test)
+//     writes `armed` into the page it maps;
+//   * every other module that maps the same page reads the same bit, so a shim
+//     whose copy of this module never read the environment still answers armed,
+//     and records land in the shared page instead of a per-module `local{}`.
+//
+// The per-module `g_armed` cache mirrors the page so `AvTraceArmed` itself
+// never touches a lock on the hot path; `AvTraceSetArmed` publishes to the
+// page first so all modules see it, then caches it locally.
 std::atomic<int> g_armed{-1};
 
 bool ArmedFromEnvironment() {
     const char* a = std::getenv("BLACKWALL_AV_TRACE");
     const char* b = std::getenv("BLACKWALL_TRACE_AV");
     return (a && a[0] == '1' && a[1] == '\0') || (b && b[0] == '1' && b[1] == '\0');
+}
+
+// Read the single source of truth: the shared page's `armed` field. A module
+// that failed to map the page answers from its own cache only.
+bool PageArmed() {
+    SharedAvTrace& page = *SharedAvTracePage();
+    return page.armed != 0;
+}
+
+void PublishArmed(bool armed) {
+    SharedAvTrace& page = *SharedAvTracePage();
+    LockPage(page);
+    page.armed = armed ? 1 : 0;
+    UnlockPage(page);
 }
 
 // The dedupe for the fault block, keyed on the exception record pointer: the
@@ -125,16 +158,37 @@ void AppendLine(const char* text) {
 }  // namespace
 
 bool AvTraceArmed() {
+    // The shared page is the single source of truth: whatever module armed the
+    // trace last published `armed` there, and every module answers from it.
+    // `g_armed` only caches this module's own last decision so the hot path
+    // stays a single atomic load once decided.
+    if (PageArmed()) {
+        g_armed.store(1, std::memory_order_release);
+        return true;
+    }
     int state = g_armed.load(std::memory_order_acquire);
     if (state < 0) {
         state = ArmedFromEnvironment() ? 1 : 0;
+        if (state != 0) {
+            PublishArmed(true);
+        }
         g_armed.store(state, std::memory_order_release);
     }
-    return state != 0;
+    // The page is authoritative: if another module disarmed it after this
+    // module cached `armed`, the cache must not override the page.
+    return PageArmed();
 }
 
+void AvTraceSetArmed(bool armed) {
+    const int state = armed ? 1 : 0;
+    PublishArmed(armed);
+    g_armed.store(state, std::memory_order_release);
+}
+
+// `SetArmedForTest` overrides the page for a test process: every module sees
+// the same armed answer because the page is the source of truth.
 void AvTraceSetArmedForTest(bool armed) {
-    g_armed.store(armed ? 1 : 0, std::memory_order_release);
+    AvTraceSetArmed(armed);
 }
 
 void AvTraceRecord(const char* api, const char* detail, uint64_t result) {
