@@ -15,6 +15,7 @@
 #include "blackwall/runtime/bringup_watchdog.h"
 #include "blackwall/runtime/thread_sampler.h"
 #include "blackwall/runtime/guest_breakpoints.h"
+#include "blackwall/runtime/guest_reg_probe.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
@@ -393,6 +394,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // and the shipped bytes are back in place before any other filter
         // looks at the exception.
         runtime::InstallGuestBreakpoints(static_cast<uintptr_t>(image.MappedBase()));
+        // The register-capture probe patches its own site, named by its own
+        // env var, and registers behind the watcher so the two never fight
+        // over a byte or a chain position.
+        runtime::InstallGuestRegProbe(static_cast<uintptr_t>(image.MappedBase()));
         // The call into the guest sits in an SEH wrapper whose filter runs on
         // the second pass, after any handler the title itself owns has had its
         // turn: a fault the guest swallows and then dies from further on still
@@ -432,6 +437,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         }
         RemoveCrashReporter();
+        runtime::RemoveGuestRegProbe();
         runtime::RemoveGuestBreakpoints();
         // A run that comes back still says what the trace recorded; a run that
         // does not prints it beside the crash report instead.
