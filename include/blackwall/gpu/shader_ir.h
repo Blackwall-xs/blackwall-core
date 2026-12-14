@@ -16,6 +16,7 @@ namespace blackwall {
 
 namespace rdna2 {
 class LiftCache;
+struct ExtraOutputRow;
 }
 
 namespace gpu {
@@ -117,7 +118,8 @@ Status TranslateXboxShaderToPc(
     rdna2::LiftCache* lift_cache = nullptr,
     uint64_t contract_digest = 0,
     const gpu::LearnedShaderFallback* learned_fallback = nullptr,
-    const struct ShaderStageMetadata* stage_metadata = nullptr);
+    const struct ShaderStageMetadata* stage_metadata = nullptr,
+    const std::vector<rdna2::ExtraOutputRow>* extra_outputs = nullptr);
 
 // The root-layout metadata a pipeline-cache record's stage slot carries
 // (issue #301).  The slot's metadata rows state, in the console's own form,

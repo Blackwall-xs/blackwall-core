@@ -10468,6 +10468,96 @@ Status LiftRdna2ToDxil(
         return mod.MdNode(std::move(list));
     };
 
+    // i322: a vertex program a pairing's consumer reads through rows its own
+    // exports do not provide declares those rows here, once the program's own
+    // exports are known and before any representation of the output signature
+    // is built - the module's entry metadata below, the container's OSG1 part,
+    // the PSV0 output table and the view-id state all derive from this list,
+    // so the declared interface stays consistent with the module everywhere a
+    // validator reads it. A row the program's own outputs already cover is
+    // skipped; a row that exists but disagrees is widened the way the
+    // container-level repair did (the extra columns are values the consumer
+    // reads and the producer never wrote, which is the console pairing's own
+    // shape); a row the program has no element for is added with no store
+    // behind it. A re-point that would put two elements on one register is
+    // skipped, not traded for an interface the host refuses for a second
+    // reason.
+    if (!options.extra_outputs.empty() && program.stage == HwStage::Vs) {
+        // The DXBC component type the consumer's row carries, in the encoding
+        // the module's own elements use (1 i1, 4 i32, 5 u32, 9 f32).
+        auto comp_from_dxbc = [](uint32_t dxbc_type) -> uint8_t {
+            switch (dxbc_type) {
+                case 1u: return 5u;  // u32
+                case 2u: return 4u;  // i32
+                case 3u: return 9u;  // f32
+                default: return 9u;
+            }
+        };
+        auto equals_ignore_case = [](const std::string& a, const std::string& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                char ca = a[i], cb = b[i];
+                if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+                if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+                if (ca != cb) return false;
+            }
+            return true;
+        };
+        for (const ExtraOutputRow& extra : options.extra_outputs) {
+            dxil::SigElement* match = nullptr;
+            for (dxil::SigElement& candidate : outputs) {
+                if (candidate.index != extra.index) continue;
+                if (!equals_ignore_case(candidate.name, extra.name)) continue;
+                match = &candidate;
+                break;
+            }
+            const uint8_t mask = static_cast<uint8_t>(extra.mask & 0xFu);
+            if (match != nullptr) {
+                const bool same_register = match->row.has_value() &&
+                                           static_cast<uint32_t>(*match->row) ==
+                                               extra.register_index;
+                const uint8_t declared = static_cast<uint8_t>(
+                    ((1u << match->cols) - 1u) << match->col);
+                const bool mask_ok = (mask & static_cast<uint8_t>(~declared & 0xFu)) == 0u;
+                const uint8_t comp = comp_from_dxbc(extra.component_type);
+                if (same_register && mask_ok && match->comp == comp) continue;
+                if (match->row.has_value() && !same_register) {
+                    // A re-point must not put two elements on one register.
+                    bool collides = false;
+                    for (const dxil::SigElement& other : outputs) {
+                        if (&other == match || !other.row.has_value()) continue;
+                        if (static_cast<uint32_t>(*other.row) == extra.register_index) {
+                            collides = true;
+                            break;
+                        }
+                    }
+                    if (collides) continue;
+                    match->row = extra.register_index;
+                }
+                if (!mask_ok) {
+                    // The row's declared columns are contiguous from its own
+                    // column in this representation, so covering the union
+                    // means the whole row.
+                    match->col = 0u;
+                    match->cols = 4u;
+                }
+                if (match->comp != comp) match->comp = comp;
+                continue;
+            }
+            dxil::SigElement added{};
+            added.name = extra.name;
+            added.index = extra.index;
+            added.kind = 0u;
+            added.comp = comp_from_dxbc(extra.component_type);
+            added.interp = 0u;
+            added.row = extra.register_index;
+            added.col = 0u;
+            added.cols = 4u;
+            added.usage = 0xF;
+            outputs.push_back(std::move(added));
+        }
+    }
+
     // A DXR library has no pipeline signature of its own: its exports carry
     // their own signatures, and the container's ISG1/OSG1/PSG1 parts are the
     // graphics stages' business (stage F26).
@@ -11228,6 +11318,19 @@ uint64_t LiftOptionsDigest(
     // Issue #211: the fences change what a lift emits, so they are part of
     // what the option digest signs.
     h = Fold(h, options.lds_wave_fences ? 1u : 0u);
+    // i322: the extra output rows a consumer's pairing asks the lift to
+    // declare change the module's signature metadata, so they are part of
+    // what the option digest signs too. A lift under one row set is never
+    // answered for another.
+    h = Fold(h, options.extra_outputs.size());
+    for (const ExtraOutputRow& row : options.extra_outputs) {
+        h = Fold(h, row.index);
+        h = Fold(h, row.register_index);
+        h = Fold(h, row.component_type);
+        h = Fold(h, row.mask);
+        for (char c : row.name) h = Fold(h, static_cast<uint64_t>(c));
+        h = Fold(h, 0x1E7Aull);  // the row boundary
+    }
     // F57 (issue #204): the invoked passes' own ABI versions, each under its
     // own salt, and for no others.  A pass that changes moves only the keys of
     // the programs that invoke it; a program that invokes none of the passes

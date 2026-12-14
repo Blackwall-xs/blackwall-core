@@ -1,3 +1,6 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Issue #314: the VS-PS linkage repair. See include/blackwall/gpu/dxbc_linkage.h
 // for the claim, the rule and the refusal conditions.
 //
@@ -393,6 +396,7 @@ struct CoverageDecision {
     bool vs_signature_parsed = false;
     std::vector<DxbcSignatureRow> vs_rows;
     std::vector<DxbcSignatureRow> ps_rows;
+    std::vector<DxbcSignatureRow> missing_rows;
     std::string refusal_reason;
     std::string first_uncovered;
     uint32_t uncovered = 0;
@@ -462,6 +466,7 @@ CoverageDecision DecideCoverage(const std::vector<uint8_t>& vs_container,
         }
         if (match == nullptr) {
             ++decision.uncovered;
+            decision.missing_rows.push_back(input);
             if (decision.first_uncovered.empty()) {
                 decision.first_uncovered = input.name + std::to_string(input.semantic_index);
             }
@@ -473,6 +478,7 @@ CoverageDecision DecideCoverage(const std::vector<uint8_t>& vs_container,
         const bool mask_ok = (input.mask & ~match->mask & 0xFu) == 0u;
         if (!register_ok || !type_ok || !precision_ok || !mask_ok) {
             ++decision.uncovered;
+            decision.missing_rows.push_back(input);
             if (decision.first_uncovered.empty()) {
                 decision.first_uncovered = input.name + std::to_string(input.semantic_index);
             }
@@ -513,6 +519,12 @@ std::map<std::pair<uint64_t, uint64_t>, LinkageCacheEntry> g_linkage_cache;
 
 }  // namespace
 
+bool DxbcContainerHasDxilProgram(const std::vector<uint8_t>& container) {
+    std::vector<ContainerPart> parts;
+    if (!ParseDxbcParts(container, &parts)) return false;
+    return FindPart(parts, "DXIL") >= 0;
+}
+
 bool GraphicsPsInputsCoveredByVs(const std::vector<uint8_t>& vs_container,
                                  const std::vector<uint8_t>& ps_container,
                                  DxbcLinkageReport* report) {
@@ -525,6 +537,7 @@ bool GraphicsPsInputsCoveredByVs(const std::vector<uint8_t>& vs_container,
     out->coverage_complete = decision.coverage_complete;
     out->barycentrics_required = decision.barycentrics_required;
     out->uncovered_rows = decision.uncovered;
+    out->missing_rows = decision.missing_rows;
     out->first_uncovered = decision.first_uncovered;
     out->refusal_reason = decision.refusal_reason;
     return decision.parse_ok && decision.coverage_complete;
@@ -544,6 +557,7 @@ bool RepairGraphicsVsPsLinkage(const std::vector<uint8_t>& vs_container,
     out->vs_signature_parsed = decision.vs_signature_parsed;
     out->barycentrics_required = decision.barycentrics_required;
     out->uncovered_rows = decision.uncovered;
+    out->missing_rows = decision.missing_rows;
     out->first_uncovered = decision.first_uncovered;
     out->refusal_reason = decision.refusal_reason;
     if (!decision.parse_ok) return false;

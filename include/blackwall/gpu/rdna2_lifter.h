@@ -40,6 +40,27 @@ enum class Wave64Pairing : uint8_t {
     kPaired = 1,
 };
 
+// i322: an output row a state's consumer names that this program's own
+// exports do not provide. The lift declares it - in the module's entry
+// signature metadata, the container's output signature part and the PSV0
+// output table, which all derive from one list - and stores nothing: the
+// console pairing the consumer came from read values the producer never
+// wrote, so the values are as undefined on the host as they were on the
+// console, and the host needs the declaration complete to build the state at
+// all. Editing a lifted container's signature part alone is refused by
+// dxil.dll ("Container part 'Program Output Signature' does not match
+// expected for module"), which is why the declaration happens on the lift,
+// where every representation still derives from one list. The component type
+// is the DXBC signature encoding (1 u32, 2 i32, 3 f32); the mask is the
+// consumer's own read mask.
+struct ExtraOutputRow {
+    std::string name;
+    uint32_t index = 0;
+    uint32_t register_index = 0;
+    uint32_t component_type = 3;
+    uint8_t mask = 0xF;
+};
+
 struct LiftOptions {
     // The wave size the DXIL will run on: 0 follows the program, 32 asks for
     // 32-lane host waves. A 64-lane program on 32-lane waves is emulated as two
@@ -103,6 +124,10 @@ struct LiftOptions {
     // 6.6 pixel shader turns it on, and it is what makes
     // `pixel_heap_index` reach a pixel program's run-time index.
     bool pixel_binding_handles = false;
+
+    // i322: the extra output rows a state's consumer asks the lift to declare
+    // (`rdna2::ExtraOutputRow` below).
+    std::vector<ExtraOutputRow> extra_outputs;
 
     // Stage F65: fence after every plain group-shared store (`ds_write`,
     // `ds_write2`).  An Intel Xe-HPG or Xe2 driver lets one wave read a store
