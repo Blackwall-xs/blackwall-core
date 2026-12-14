@@ -268,6 +268,16 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
             {0x75DF0E0, "meminit_done_flag"}, {0x75DF128, "gapE"}, {0x75DF140, "gap_r15"},
             {0x75DF148, "gapA"}, {0x75DF150, "gapC"}, {0x75DF158, "gap_size1"},
             {0x75DF160, "gap_size2"}, {0x75DF188, "gap_base"},
+            // The boot watchdog at guest rva 0x2215A60 (attributed in i327): it
+            // sleeps one second per check, requires the heartbeat timestamp at
+            // 0x71B6338 to advance between checks and fail-fasts with a
+            // deliberate null write at 0x2215C35 after 30 silent checks,
+            // calling the violation handler at 0x71B6348 first. Reading these
+            // on any fault names the watchdog state without a new pass.
+            {0x71B6330, "watchdog_guard"}, {0x71B6334, "watchdog_scan_enable"},
+            {0x71B6338, "watchdog_pub_time"}, {0x71B6340, "watchdog_stop_flag"},
+            {0x71B6348, "watchdog_violation_handler"},
+            {0x678F550, "sched_time_slot_0x678F550"},
         };
         // Runtime code bytes at the fault: the mapped image is patched at load
         // (TLS slot-0 thunk rewrite), so file bytes are not what executed.
