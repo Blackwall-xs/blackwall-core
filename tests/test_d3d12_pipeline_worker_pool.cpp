@@ -61,23 +61,194 @@ void SleepMicros(uint64_t micros) {
 }
 
 // The environment spellings, and the defaults that stay in place without one.
+// i378: the default wait arms the pool, and `0` is the documented off switch.
 void TheValuesAreParsedOrDefaulted() {
     // Not a constant comparison on purpose: the check has to stay a check under
     // the warnings policy, and two literals do not.
     uint32_t default_wait = kDefaultPipelineWaitMs;
-    SX_REQUIRE(default_wait == 0u);
-    SX_REQUIRE(PipelineWaitMsFromValue(nullptr) == 0u);
-    SX_REQUIRE(PipelineWaitMsFromValue("") == 0u);
+    SX_REQUIRE(default_wait == 5000u);
+    SX_REQUIRE(PipelineWaitMsFromValue(nullptr) == default_wait);
+    SX_REQUIRE(PipelineWaitMsFromValue("") == default_wait);
     SX_REQUIRE(PipelineWaitMsFromValue("4") == 4u);
-    SX_REQUIRE(PipelineWaitMsFromValue("60001") == 0u);
-    SX_REQUIRE(PipelineWaitMsFromValue("abc") == 0u);
+    // Zero is the off switch: the fully synchronous behaviour of every run
+    // before the pool was armed by default.
+    SX_REQUIRE(PipelineWaitMsFromValue("0") == 0u);
+    SX_REQUIRE(PipelineWaitMsFromValue("60001") == default_wait);
+    SX_REQUIRE(PipelineWaitMsFromValue("abc") == default_wait);
     SX_REQUIRE(PipelineWorkersFromValue(nullptr) == kDefaultPipelineWorkers);
+    SX_REQUIRE(PipelineWorkersFromValue("") == kDefaultPipelineWorkers);
     SX_REQUIRE(PipelineWorkersFromValue("0") == 1u);
     SX_REQUIRE(PipelineWorkersFromValue("3") == 3u);
     SX_REQUIRE(PipelineWorkersFromValue("999") == kMaxPipelineWorkers);
     SX_REQUIRE(PipelineBookFromValue(nullptr).empty());
     SX_REQUIRE(PipelineBookFromValue("cache") == "cache");
     SX_REQUIRE(PipelineBookShaderBlobName(0x1a2bull) == "shader-0000000000001a2b.bin");
+}
+
+// i378: the pool width the machine's resources decide, band by band.
+void TheSizingFollowsTheMachine() {
+    constexpr uint64_t gib = 1024ull * 1024ull * 1024ull;
+
+    // A machine with nothing readable falls to the smallest safe pool.
+    PipelinePoolSizing none = SizePipelinePoolForMachine(0, 0);
+    SX_REQUIRE(none.steady_workers == 2u);
+    SX_REQUIRE(none.ram_cap_workers == 4u);
+    SX_REQUIRE(none.ram_band_gib == 16u);
+    SX_REQUIRE(none.workers == 2u);
+
+    // One core: the clamp lifts the steady width to two.
+    PipelinePoolSizing one = SizePipelinePoolForMachine(1, 8 * gib);
+    SX_REQUIRE(one.steady_workers == 2u);
+    SX_REQUIRE(one.workers == 2u);
+
+    // Below 16 GiB the band caps at four.
+    PipelinePoolSizing small = SizePipelinePoolForMachine(16, 15 * gib);
+    SX_REQUIRE(small.steady_workers == 12u);
+    SX_REQUIRE(small.ram_cap_workers == 4u);
+    SX_REQUIRE(small.ram_band_gib == 16u);
+    SX_REQUIRE(small.workers == 4u);
+
+    // Exactly 16 GiB is the next band (below 24).
+    PipelinePoolSizing sixteen = SizePipelinePoolForMachine(8, 16 * gib);
+    SX_REQUIRE(sixteen.ram_cap_workers == 6u);
+    SX_REQUIRE(sixteen.ram_band_gib == 24u);
+    SX_REQUIRE(sixteen.workers == 6u);
+
+    // Below 24 GiB the wider core count is capped at six.
+    PipelinePoolSizing mid = SizePipelinePoolForMachine(32, 23 * gib);
+    SX_REQUIRE(mid.steady_workers == 24u);
+    SX_REQUIRE(mid.ram_cap_workers == 6u);
+    SX_REQUIRE(mid.ram_band_gib == 24u);
+    SX_REQUIRE(mid.workers == 6u);
+
+    // Below 32 GiB the cap is eight: the shape of the machine this runs on.
+    PipelinePoolSizing host = SizePipelinePoolForMachine(16, 32 * gib - 1);
+    SX_REQUIRE(host.steady_workers == 12u);
+    SX_REQUIRE(host.ram_cap_workers == 8u);
+    SX_REQUIRE(host.ram_band_gib == 32u);
+    SX_REQUIRE(host.workers == 8u);
+
+    // Below 64 GiB the cap is sixteen.
+    PipelinePoolSizing big = SizePipelinePoolForMachine(64, 63 * gib);
+    SX_REQUIRE(big.steady_workers == 24u);
+    SX_REQUIRE(big.ram_cap_workers == 16u);
+    SX_REQUIRE(big.ram_band_gib == 64u);
+    SX_REQUIRE(big.workers == 16u);
+
+    // 64 GiB and above: the RAM caps nothing, the band is the top one, and the
+    // clamp is what holds the count at twenty-four.
+    PipelinePoolSizing wide = SizePipelinePoolForMachine(64, 64 * gib);
+    SX_REQUIRE(wide.steady_workers == 24u);
+    SX_REQUIRE(wide.ram_cap_workers == kMaxPipelineWorkers);
+    SX_REQUIRE(wide.ram_band_gib == 0u);
+    SX_REQUIRE(wide.workers == kMaxPipelineWorkers);
+
+    // Three quarters, not rounded up: five cores give three.
+    PipelinePoolSizing odd = SizePipelinePoolForMachine(5, 64 * gib);
+    SX_REQUIRE(odd.steady_workers == 3u);
+    SX_REQUIRE(odd.workers == 3u);
+}
+
+// i378: an explicit override wins over the machine; an unreadable one falls to
+// the default width.
+void TheOverrideWins() {
+    constexpr uint64_t gib = 1024ull * 1024ull * 1024ull;
+    // No override: the machine decides (16 cores, under-32 band -> 8).
+    SX_REQUIRE(ResolvePipelineWorkers(nullptr, 16, 32 * gib - 1) == 8u);
+    SX_REQUIRE(ResolvePipelineWorkers("", 16, 32 * gib - 1) == 8u);
+    // An explicit count wins, with the same clamps the parse helper applies.
+    SX_REQUIRE(ResolvePipelineWorkers("3", 16, 32 * gib - 1) == 3u);
+    SX_REQUIRE(ResolvePipelineWorkers("0", 16, 32 * gib - 1) == 1u);
+    SX_REQUIRE(ResolvePipelineWorkers("999", 16, 32 * gib - 1) == kMaxPipelineWorkers);
+    // Unreadable text falls to the default width, not to the machine.
+    SX_REQUIRE(ResolvePipelineWorkers("abc", 16, 32 * gib - 1) == kDefaultPipelineWorkers);
+    // No override on a wide machine reaches the clamp.
+    SX_REQUIRE(ResolvePipelineWorkers(nullptr, 64, 128 * gib) == kMaxPipelineWorkers);
+}
+
+// i378: two compiles are in flight at once. Each blocks until it sees the
+// other inside the pool, so a pool that serialises its compiles fails here:
+// with one worker the first compile spins to its deadline without ever seeing
+// a second entrant.
+void TwoCompilesRunInParallel() {
+    PipelineWorkerPool pool(2, 10000);
+    std::atomic<int> entered{0};
+    std::atomic<bool> both_seen{false};
+    const auto blocking = [&entered, &both_seen]() -> Status {
+        entered.fetch_add(1);
+        const auto deadline = Clock::now() + std::chrono::seconds(5);
+        while (Clock::now() < deadline && entered.load() < 2) {
+            std::this_thread::yield();
+        }
+        if (entered.load() >= 2) both_seen.store(true);
+        return Status::Ok();
+    };
+    SX_REQUIRE(pool.Submit(0xa1ull, blocking));
+    SX_REQUIRE(pool.Submit(0xa2ull, blocking));
+    const PipelineAwaitResult first = pool.Await(0xa1ull);
+    const PipelineAwaitResult second = pool.Await(0xa2ull);
+    SX_REQUIRE(first.outcome == PipelineWait::kReady);
+    SX_REQUIRE(second.outcome == PipelineWait::kReady);
+    SX_REQUIRE(both_seen.load());
+    SX_REQUIRE(entered.load() == 2);
+    SX_REQUIRE(pool.Stats().compiled == 2u);
+}
+
+// i378: a compile that itself creates a state must not deadlock. The outer
+// compile submits the inner one and waits for it; the pool's mutex is not held
+// across a compile, so the other worker builds the inner one and both finish.
+void ACompileMayCreateAnotherState() {
+    PipelineWorkerPool pool(2, 10000);
+    const uint64_t outer = 0xb1ull;
+    const uint64_t inner = 0xb2ull;
+    std::atomic<bool> inner_ready{false};
+    std::atomic<bool> inner_submitted{false};
+    SX_REQUIRE(pool.Submit(outer, [&]() -> Status {
+        inner_submitted.store(pool.Submit(inner, []() { return Status::Ok(); }));
+        const PipelineAwaitResult waited = pool.Await(inner);
+        inner_ready.store(waited.outcome == PipelineWait::kReady);
+        return Status::Ok();
+    }));
+    const PipelineAwaitResult result = pool.Await(outer);
+    SX_REQUIRE(result.outcome == PipelineWait::kReady);
+    SX_REQUIRE(inner_submitted.load());
+    SX_REQUIRE(inner_ready.load());
+    SX_REQUIRE(pool.Stats().compiled == 2u);
+}
+
+// i378: the disabled path - a wait of zero - never holds the caller for the
+// pool: the wait answers at once and the compile is the caller's own, which is
+// what the shim's unarmed path does. Whether the worker also finished its own
+// copy of the compile by the end is a race this test does not pin: the caller
+// may reach its own compile first and the worker's job is then already
+// recorded, so only the caller's compile and the absence of any wait are
+// asserted.
+void TheDisabledWaitLeavesTheCallerItsOwnCompile() {
+    PipelineWorkerPool pool(2, 0);
+    const uint64_t key = 0xc3ull;
+    std::atomic<bool> on_caller{false};
+    SX_REQUIRE(pool.Submit(key, []() {
+        SleepMicros(20000);
+        return Status::Ok();
+    }));
+    const Clock::time_point start = Clock::now();
+    const PipelineAwaitResult waited = pool.Await(key);
+    SX_REQUIRE(waited.outcome == PipelineWait::kTimedOut);
+    SX_REQUIRE(waited.waited_us < 2000u);
+    // The caller builds the state itself rather than waiting again.
+    const Status built = pool.CompileNow(key, [&on_caller]() {
+        on_caller.store(true);
+        return Status::Ok();
+    });
+    SX_REQUIRE(built.ok());
+    SX_REQUIRE(on_caller.load());
+    SX_REQUIRE(pool.Await(key).outcome == PipelineWait::kReady);
+    SX_REQUIRE(pool.Stats().timeouts == 1u);
+    SX_REQUIRE(pool.Stats().compiled >= 1u);
+    const uint64_t elapsed_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+    SX_REQUIRE(elapsed_us < 2000000u);  // no five-second wait anywhere
+    pool.Drain();
 }
 
 // A compile that runs on a worker is answered by `Await` without the caller
@@ -386,8 +557,13 @@ void AnIdlePoolIsQuiet() {
 
 int main() {
     TheValuesAreParsedOrDefaulted();
+    TheSizingFollowsTheMachine();
+    TheOverrideWins();
     AQuickCompileIsReadyAfterTheWait();
     TheWaitIsBoundedAndGrantedOnce();
+    TwoCompilesRunInParallel();
+    ACompileMayCreateAnotherState();
+    TheDisabledWaitLeavesTheCallerItsOwnCompile();
     ABadStateIsSkipped();
     ASlowStateIsRemembered();
     TheJournalSurvivesTheProcess();

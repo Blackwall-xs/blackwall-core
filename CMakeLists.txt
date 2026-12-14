@@ -1120,6 +1120,12 @@ blackwall_enable_warnings(test_d3d12x_pso_store)
 blackwall_add_test(test_d3d12x_extended_slots tests/test_d3d12x_extended_slots.cpp)
 target_link_libraries(test_d3d12x_extended_slots PRIVATE d3d12_xs)
 add_dependencies(test_d3d12x_extended_slots xgameruntime)
+# i378: the pooled graphics PSO path compiles each unique state once. The pool
+# is armed and the N7 ceiling off, and the guarded-compile count must stay at
+# one per unique state: a second compile means the path behind the pool built
+# the state again and left the pooled one unreleased.
+blackwall_add_test(test_d3d12_pso_pool_once tests/test_d3d12_pso_pool_once.cpp)
+target_link_libraries(test_d3d12_pso_pool_once PRIVATE d3d12_xs)
 # The allocation-hook binding is read out of a mapped title image and bound
 # through the xgameruntime shim, both of which this run builds first. The
 # synthetic package the table is read out of is Windows-only, so the test is.

@@ -123,6 +123,67 @@ std::string PipelineBookFromValue(const char* value) {
 }
 
 // ---------------------------------------------------------------------------
+// i378: the pool width the machine decides
+// ---------------------------------------------------------------------------
+
+PipelinePoolSizing SizePipelinePoolForMachine(uint32_t logical_processors,
+                                              uint64_t physical_ram_bytes) {
+    PipelinePoolSizing sizing;
+    sizing.logical_processors = logical_processors;
+    sizing.physical_ram_bytes = physical_ram_bytes;
+    // Three quarters of the logical processors, clamped to
+    // [2, kMaxPipelineWorkers]. A machine with no cores reported still gets a
+    // pool that can run a compile beside the caller.
+    uint64_t steady = static_cast<uint64_t>(logical_processors) * 3ull / 4ull;
+    if (steady < 2ull) steady = 2ull;
+    if (steady > kMaxPipelineWorkers) steady = kMaxPipelineWorkers;
+    sizing.steady_workers = static_cast<uint32_t>(steady);
+    // The RAM cap: each worker holds roughly 400-600 MB of driver working set
+    // while a compile runs, so the band is what keeps a background burst from
+    // thrashing the pagefile. An unreadable size falls to the smallest band.
+    if (physical_ram_bytes < 16ull * 1024ull * 1024ull * 1024ull) {
+        sizing.ram_cap_workers = 4;
+        sizing.ram_band_gib = 16;
+    } else if (physical_ram_bytes < 24ull * 1024ull * 1024ull * 1024ull) {
+        sizing.ram_cap_workers = 6;
+        sizing.ram_band_gib = 24;
+    } else if (physical_ram_bytes < 32ull * 1024ull * 1024ull * 1024ull) {
+        sizing.ram_cap_workers = 8;
+        sizing.ram_band_gib = 32;
+    } else if (physical_ram_bytes < 64ull * 1024ull * 1024ull * 1024ull) {
+        sizing.ram_cap_workers = 16;
+        sizing.ram_band_gib = 64;
+    } else {
+        sizing.ram_cap_workers = kMaxPipelineWorkers;
+        sizing.ram_band_gib = 0;
+    }
+    sizing.workers = std::min(sizing.steady_workers, sizing.ram_cap_workers);
+    return sizing;
+}
+
+PipelinePoolMachine QueryPipelinePoolMachine() {
+    PipelinePoolMachine machine;
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) {
+        machine.physical_ram_bytes = status.ullTotalPhys;
+    }
+#endif
+    machine.logical_processors =
+        static_cast<uint32_t>(QueryHostTopology().processors().size());
+    return machine;
+}
+
+uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_processors,
+                                uint64_t physical_ram_bytes) {
+    if (override_value != nullptr && override_value[0] != '\0') {
+        return PipelineWorkersFromValue(override_value);
+    }
+    return SizePipelinePoolForMachine(logical_processors, physical_ram_bytes).workers;
+}
+
+// ---------------------------------------------------------------------------
 // PipelineWorkerPool
 // ---------------------------------------------------------------------------
 
@@ -233,6 +294,16 @@ struct PipelineWorkerPool::Impl {
                     it->second.status = Status::Error(StatusCode::UnsupportedFormat,
                                                       "pipeline is remembered as bad");
                     it->second.compile = nullptr;
+                    --active;
+                    done_cv.notify_all();
+                    continue;
+                }
+                // i378: the caller may have compiled the key itself
+                // (`CompileNow`) while the job was still queued here, which
+                // cleared its compile. The job is recorded already; running a
+                // null compile here would record a failure that never
+                // happened and strike a state that built.
+                if (it->second.compile == nullptr) {
                     --active;
                     done_cv.notify_all();
                     continue;
