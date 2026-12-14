@@ -15,6 +15,7 @@
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/crash_symbolizer.h"
 #include "blackwall/runtime/guest_breakpoints.h"
+#include "blackwall/runtime/guest_reg_probe.h"
 #include "blackwall/runtime/throw_info.h"
 
 #if defined(_WIN32)
@@ -169,10 +170,12 @@ void WriteSelfMinidump(EXCEPTION_POINTERS* info, const char* phase) {
     // survives this fault keeps counting (hits inside the write go uncounted,
     // and a site with a step in flight can count one hit over).
     runtime::QuiesceGuestBreakpointBytes();
+    runtime::QuiesceGuestRegProbeBytes();
     const BOOL ok = g_mini_dump_write_dump(GetCurrentProcess(), GetCurrentProcessId(), file,
                                            dump_type,
                                            info != nullptr ? &exception_param : nullptr,
                                            nullptr, nullptr);
+    runtime::RearmGuestRegProbeBytes();
     runtime::RearmGuestBreakpointBytes();
     const DWORD error = ok ? 0u : GetLastError();
     CloseHandle(file);

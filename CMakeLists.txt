@@ -177,6 +177,7 @@ add_library(blackwall_core STATIC
     src/runtime/bringup_watchdog.cpp
     src/runtime/thread_sampler.cpp
     src/runtime/guest_breakpoints.cpp
+    src/runtime/guest_reg_probe.cpp
     src/runtime/driver_cache_trim.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
@@ -752,6 +753,12 @@ if(WIN32)
     # process, so the detach and dump-quiesce paths hold without a guest.
     blackwall_add_test(test_guest_breakpoints tests/test_guest_breakpoints.cpp)
     blackwall_enable_warnings(test_guest_breakpoints)
+    # Issue #338: the register-capture probe runs the same trap-and-step
+    # protocol on its own RWX page: five calls through a mov/mov/ret site, the
+    # from-hit threshold capturing the last three, the spec parser, the dump
+    # quiesce and the shipped bytes checked after the remove.
+    blackwall_add_test(test_guest_reg_probe tests/test_guest_reg_probe.cpp)
+    blackwall_enable_warnings(test_guest_reg_probe)
     # Issue #319: the probe DLL (a real shim-side module) records into the shared
     # `Local\BlackwallAvTrace-<pid>` page and this test (the runner's reader)
     # must see those records across the module boundary.
