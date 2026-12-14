@@ -746,7 +746,8 @@ Status TranslateXboxShaderToPc(
     rdna2::LiftCache* lift_cache,
     uint64_t contract_digest,
     const gpu::LearnedShaderFallback* learned_fallback,
-    const ShaderStageMetadata* stage_metadata) {
+    const ShaderStageMetadata* stage_metadata,
+    const std::vector<rdna2::ExtraOutputRow>* extra_outputs) {
     out_result = ShaderTranslationResult{};
     Status st = InspectShaderContainer(xbox_bytecode, out_result.source_info);
     if (!st.ok()) {
@@ -903,6 +904,14 @@ Status TranslateXboxShaderToPc(
                     HasProbedD3D12Capabilities() &&
                     D3D12NeedsLdsWaveFences(LastProbedD3D12Capabilities());
             }
+        }
+        // i322: the extra output rows a pairing's consumer asks the lift to
+        // declare. Only a vertex program of a graphics state takes them; a
+        // container the lift does not produce (a pass-through module) never
+        // sees them, so a caller that asks for them on one keeps its own
+        // bytes and its linkage decision stands.
+        if (extra_outputs != nullptr && chosen->stage == rdna2::HwStage::Vs) {
+            options.extra_outputs = *extra_outputs;
         }
         const uint64_t container_hash = HashShaderBytes(xbox_bytecode.data(), xbox_bytecode.size());
         const rdna2::LiftOptions learned_options =

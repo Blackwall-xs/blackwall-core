@@ -23,6 +23,18 @@
 // the guest creation path - which runs the repair inside the shim - answers
 // with a state. The added output row names a register the vertex module never
 // writes, so the acceptance is the evidence for the widened-rows question.
+//
+// Issue #322: the same linkage fixed at the lift level. A lifted SM6 vertex
+// module whose container's OSG1 part is edited alone is refused by dxil.dll
+// itself ("Container part 'Program Output Signature' does not match expected
+// for module") and by the host with a silent E_FAIL, which is what the boot's
+// every graphics state carried. The lift-level fix declares the consumer's
+// missing rows on the lift (`LiftOptions::extra_outputs`), where the module's
+// entry metadata, the container's OSG1, the PSV0 output table and the view-id
+// state all derive from one list. Pinned here: the report names the missing
+// rows for the lift, a lifted vertex module declared with them validates
+// against dxil.dll, the re-checked pair's coverage holds, and on WARP the
+// re-lifted pair builds a state.
 
 #include "sx_check.h"
 
@@ -36,6 +48,8 @@
 
 #include "blackwall/gpu/dxbc_linkage.h"
 #include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/shader_ir.h"
 
 // The always-on checks this file's own shape wants: they carry the condition
@@ -214,6 +228,85 @@ void TestDisagreeingRowIsWidenedAndRepointed() {
     DxbcLinkageReport check{};
     SX_CHECK(blackwall::gpu::GraphicsPsInputsCoveredByVs(repaired, ps, &check));
     SX_CHECK(check.coverage_complete);
+}
+
+// Issue #322: the report the lift-level fix reads. A pixel input row the
+// vertex output does not cover is carried in the report as the consumer's own
+// declaration - name, index, register, component type, mask - so a caller
+// that fixes the linkage on the lift hands it over verbatim.
+void TestMissingRowsAreNamedForTheLift() {
+    const std::vector<uint8_t> vs = MakeStageContainer(
+        true, true, {MakeRow("SV_Position", 0, 0, 0xF, 1), MakeRow("TEXCOORD", 0, 1, 0xF)}, UINT64_MAX);
+    const std::vector<uint8_t> ps = MakeStageContainer(
+        false, true,
+        {MakeRow("SV_Position", 0, 0, 0xF, 1), MakeRow("TEXCOORD", 0, 1, 0xF),
+         MakeRow("TEXCOORD", 1, 2, 0x3)},
+        UINT64_MAX);
+    DxbcLinkageReport report{};
+    SX_CHECK(!blackwall::gpu::GraphicsPsInputsCoveredByVs(vs, ps, &report));
+    SX_CHECK(!report.coverage_complete);
+    SX_CHECK_EQ(report.missing_rows.size(), 1u);
+    const DxbcSignatureRow& missing = report.missing_rows[0];
+    SX_CHECK(missing.name == "TEXCOORD");
+    SX_CHECK_EQ(missing.semantic_index, 1u);
+    SX_CHECK_EQ(missing.register_index, 2u);
+    SX_CHECK_EQ(missing.component_type, 3u);
+    SX_CHECK_EQ(missing.mask, 0x3u);
+}
+
+// Issue #322, the named rule, pinned with synthesized fixtures: a lifted SM6
+// vertex module whose container's output signature is widened the container
+// repair's way is refused by dxil.dll against the module's own metadata, while
+// the unedited module passes. This is why the lifted modules' linkage is fixed
+// on the lift and the container repair is kept to containers no DXIL part
+// judges.
+void TestDxilJudgesTheSignaturePartsOfASm6Module() {
+    // A bare GFX10 vertex program: one SV_Position export, the same fixture
+    // the lift-level live pin below lifts.
+    auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+        for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+    };
+    std::vector<uint8_t> code;
+    push_u32(code, (0x3Eu << 26) | (1u << 12) | (1u << 11) | (12u << 4) | 0xFu);
+    push_u32(code, (13u << 24) | (12u << 16) | (11u << 8) | 10u);
+    push_u32(code, (0x17Fu << 23) | (1u << 16));
+    while (code.size() < 16u * 4u) push_u32(code, 0xDEADBEEFu);
+    code.resize(16u * 4u);
+    blackwall::ShaderTranslationResult lifted;
+    SX_CHECK(blackwall::TranslateXboxShaderToPc(code, lifted).ok());
+    SX_CHECK(blackwall::gpu::DxbcContainerHasDxilProgram(lifted.pc_bytecode));
+    auto clean = blackwall::dxil::ValidateDxbcContainer(lifted.pc_bytecode);
+    if (clean.available) {
+        if (!clean.passed) {
+            std::fprintf(stderr,
+                         "[test_d3d12_xs_linkage] dxil.dll refused the unedited lifted "
+                         "module: %s\n",
+                         clean.error.c_str());
+        }
+        SX_CHECK(clean.passed);
+    }
+
+    // The consumer declares a row the module does not state; the container
+    // repair widens the vertex container's output signature to cover it.
+    const std::vector<uint8_t> ps = MakeStageContainer(
+        false, true,
+        {MakeRow("SV_Position", 0, 12, 0xF, 1), MakeRow("TEXCOORD", 0, 0, 0xF)}, UINT64_MAX);
+    DxbcLinkageReport report{};
+    std::vector<uint8_t> repaired;
+    SX_CHECK(blackwall::gpu::RepairGraphicsVsPsLinkage(lifted.pc_bytecode, ps, &repaired,
+                                                       &report));
+    SX_CHECK_EQ(report.added_rows, 1u);
+    SX_CHECK(blackwall::gpu::DxbcContainerHasDxilProgram(repaired));
+    auto judged = blackwall::dxil::ValidateDxbcContainer(repaired);
+    if (judged.available && judged.passed) {
+        std::fprintf(stderr,
+                     "[test_d3d12_xs_linkage] dxil.dll accepted a widened signature on an "
+                     "SM6 module - the rule this pin names has changed\n");
+    }
+    if (judged.available) {
+        SX_CHECK(!judged.passed);
+        SX_CHECK(judged.error.find("Program Output Signature") != std::string::npos);
+    }
 }
 
 void TestRasterizerGeneratedInputsAreSkipped() {
@@ -514,11 +607,135 @@ PSOut main(PSIn input) {
     return 0;
 }
 
+// Issue #322, live on WARP: the linkage fixed where the module is made. The
+// fixtures are bare GFX10 programs the lift takes directly - a vertex one that
+// exports SV_Position alone and a pixel one that interpolates TEXCOORD1 the
+// vertex never exports - because the defect is a lifted SM6 module's: a
+// container whose OSG1 part is edited alone is refused by dxil.dll against
+// the module's own metadata. The re-lift declares the consumer's row before
+// any representation is written, so the module validates, the pair's coverage
+// holds, and the state builds.
+int TestLiftLevelLinkageLiveOnWarp() {
+    auto push_u32 = [](std::vector<uint8_t>& buf, uint32_t w) {
+        for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+    };
+    constexpr uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
+    // The export the test's own synthetic console programs spell: target,
+    // done, valid, the full mask, and the four source VGPRs.
+    auto push_exp = [&push_u32](std::vector<uint8_t>& buf, uint32_t target) {
+        push_u32(buf, (0x3Eu << 26) | (1u << 12) | (1u << 11) | (target << 4) | 0xFu);
+        push_u32(buf, (13u << 24) | (12u << 16) | (11u << 8) | 10u);
+    };
+    auto bare = [push_u32, kEndpgm, push_exp](uint32_t target,
+                                              const std::vector<uint8_t>& prefix) {
+        std::vector<uint8_t> code = prefix;
+        push_exp(code, target);
+        push_u32(code, kEndpgm);
+        while (code.size() < 16u * 4u) push_u32(code, 0xDEADBEEFu);
+        code.resize(16u * 4u);
+        return code;
+    };
+    // v4 = v_interp_p1_f32 v0, attribute 1, channel 0: the read that names the
+    // pixel stage's input row.
+    std::vector<uint8_t> interp_prefix;
+    push_u32(interp_prefix, (0x32u << 26) | (4u << 18) | (1u << 10) | (0u << 8) | 0u);
+
+    blackwall::ShaderTranslationResult vertex, pixel;
+    SX_CHECK(blackwall::TranslateXboxShaderToPc(bare(12u, {}), vertex).ok());
+    SX_CHECK(blackwall::TranslateXboxShaderToPc(bare(0u, interp_prefix), pixel).ok());
+
+    // The unlinked pair: the pixel stage's TEXCOORD1 row is missing, and the
+    // host refuses the state the same silent way the boot's were refused.
+    DxbcLinkageReport report{};
+    SX_CHECK(!blackwall::gpu::GraphicsPsInputsCoveredByVs(vertex.pc_bytecode,
+                                                          pixel.pc_bytecode, &report));
+    SX_CHECK_EQ(report.missing_rows.size(), 1u);
+    SX_CHECK(report.missing_rows[0].name == "TEXCOORD");
+    SX_CHECK_EQ(report.missing_rows[0].semantic_index, 1u);
+
+    uint64_t device = 0;
+    SX_CHECK(CreateWarpTestDevice(&device));
+    void* native_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native_device), 0);
+    SX_REQUIRE(native_device != nullptr);
+    auto* host = static_cast<ID3D12Device*>(native_device);
+    ID3DBlob* signature_blob = EmptyRootSignature();
+    SX_REQUIRE(signature_blob != nullptr);
+    ID3D12RootSignature* signature = nullptr;
+    SX_CHECK(SUCCEEDED(host->CreateRootSignature(0, signature_blob->GetBufferPointer(),
+                                                 signature_blob->GetBufferSize(),
+                                                 IID_PPV_ARGS(&signature))));
+    signature_blob->Release();
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC refused =
+            TriangleDesc(signature, vertex.pc_bytecode, pixel.pc_bytecode);
+        ID3D12PipelineState* refused_pso = nullptr;
+        const HRESULT refused_hr =
+            host->CreateGraphicsPipelineState(&refused, IID_PPV_ARGS(&refused_pso));
+        if (SUCCEEDED(refused_hr) || refused_pso != nullptr) {
+            std::cerr << "[test_d3d12_xs_linkage] the unlinked lifted pair was accepted\n";
+            return 1;
+        }
+    }
+
+    // The fix: the lift declares the consumer's row. The re-lifted vertex
+    // module must be one dxil.dll validates - the container-level repair's
+    // own output was refused there, which is the defect this issue names -
+    // and the re-checked pair's coverage must hold.
+    std::vector<blackwall::rdna2::ExtraOutputRow> extra;
+    for (const DxbcSignatureRow& row : report.missing_rows) {
+        blackwall::rdna2::ExtraOutputRow item;
+        item.name = row.name;
+        item.index = row.semantic_index;
+        item.register_index = row.register_index;
+        item.component_type = row.component_type;
+        item.mask = row.mask;
+        extra.push_back(item);
+    }
+    blackwall::ShaderTranslationResult re_lifted;
+    SX_CHECK(blackwall::TranslateXboxShaderToPc(bare(12u, {}), re_lifted, nullptr, 0, nullptr,
+                                                nullptr, &extra)
+                 .ok());
+    auto validated = blackwall::dxil::ValidateDxbcContainer(re_lifted.pc_bytecode);
+    if (validated.available && !validated.passed) {
+        std::cerr << "[test_d3d12_xs_linkage] dxil.dll refused the re-lifted vertex "
+                     "module: "
+                  << validated.error << "\n";
+        return 1;
+    }
+    DxbcLinkageReport check{};
+    SX_CHECK(blackwall::gpu::GraphicsPsInputsCoveredByVs(re_lifted.pc_bytecode,
+                                                         pixel.pc_bytecode, &check));
+    SX_CHECK(check.coverage_complete);
+
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC linked =
+            TriangleDesc(signature, re_lifted.pc_bytecode, pixel.pc_bytecode);
+        ID3D12PipelineState* linked_pso = nullptr;
+        const HRESULT linked_hr =
+            host->CreateGraphicsPipelineState(&linked, IID_PPV_ARGS(&linked_pso));
+        if (FAILED(linked_hr) || linked_pso == nullptr) {
+            std::cerr << "[test_d3d12_xs_linkage] the re-lifted pair was refused: 0x"
+                      << std::hex << static_cast<uint32_t>(linked_hr) << std::dec << "\n";
+            return 1;
+        }
+        linked_pso->Release();
+    }
+    signature->Release();
+    host->Release();
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    std::cout << "[test_d3d12_xs_linkage] the lifted pair's missing row is declared on "
+                 "the lift, dxil.dll validates the module, and the state builds\n";
+    return 0;
+}
+
 #endif  // _WIN32
 
 int main() {
     TestLinkedPairIsLeftAlone();
     TestMissingRowIsAddedFromTheConsumer();
+    TestMissingRowsAreNamedForTheLift();
+    TestDxilJudgesTheSignaturePartsOfASm6Module();
     TestDisagreeingRowIsWidenedAndRepointed();
     TestRasterizerGeneratedInputsAreSkipped();
     TestBarycentricsRequirementRefusesTheRepair();
@@ -528,6 +745,8 @@ int main() {
 #if defined(_WIN32)
     const int live = TestLinkedPairLiveOnWarp();
     if (live != 0) return live;
+    const int lift_live = TestLiftLevelLinkageLiveOnWarp();
+    if (lift_live != 0) return lift_live;
 #else
     std::cout << "[test_d3d12_xs_linkage] no D3D12 on this host, the live half is skipped\n";
 #endif

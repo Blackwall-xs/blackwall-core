@@ -63,6 +63,13 @@ struct DxbcLinkageReport {
     // The pixel stage's input rows were read; without them nothing can be
     // checked and the caller keeps its own bytes.
     bool ps_signature_parsed = false;
+    // The pixel input rows the vertex output did not cover, as the pixel
+    // stage's own container declares them: name, index, register, component
+    // type (the DXBC signature encoding) and mask. This is what a caller that
+    // fixes the linkage at the lift level - declaring the missing rows on the
+    // lifted vertex module instead of editing a container the module's own
+    // metadata contradicts (issue #322) - hands the lifter.
+    std::vector<DxbcSignatureRow> missing_rows;
     // The vertex stage's output rows were read; a vertex container without a
     // signature part is still repairable (rows are added from scratch).
     bool vs_signature_parsed = false;
@@ -83,9 +90,22 @@ struct DxbcLinkageReport {
     std::string refusal_reason;
 };
 
+// Whether the container carries a DXIL part, i.e. a shader model 6 module a
+// DXIL validator judges. The container-level linkage repair's edited output
+// signature is refused for such a module - dxil.dll compares the signature
+// parts against the module's own metadata ("Container part 'Program Output
+// Signature' does not match expected for module") - and accepted for an SM5
+// module, which carries no DXIL part to judge it against (issue #322).
+bool DxbcContainerHasDxilProgram(const std::vector<uint8_t>& container);
+
 // Checks the pixel stage's input coverage against the vertex stage's output
 // signature and, when coverage is missing and barycentrics are not required,
-// writes a repaired vertex container to `repaired_vs`. Returns true when the
+// writes a repaired vertex container to `repaired_vs`. The repaired container
+// names rows the module's own metadata does not state, so a host that
+// validates the container against the module refuses it (issue #322): a
+// caller that needs a state the host builds declares the missing rows on the
+// lift instead (`LiftOptions::extra_outputs`) and keeps this container edit
+// for the callers that only need the linkage decided. Returns true when the
 // caller must hand `repaired_vs` to the host instead of `vs_container`.
 // Returns false with the report filled in when coverage already holds, when
 // the pair cannot be parsed or patched (the caller keeps its own bytes and

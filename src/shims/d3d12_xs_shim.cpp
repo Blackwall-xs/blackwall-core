@@ -22,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <functional>
 #include <unordered_set>
 #include <utility>
 #include <condition_variable>
@@ -3107,6 +3108,10 @@ struct ComputeCompileCall {
 void LogGraphicsPsoDesc(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                         HRESULT hr);
 
+// i322: the failed state's translated modules and desc fields, env-gated
+// (BLACKWALL_PSO_DUMP_DIR), defined below beside the key it digests.
+void RefusedPsoStateDump(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT hr);
+
 extern "C" long BW_PSO_SEH_CALL GraphicsCompileBody(void* context) {
     auto* call = static_cast<GraphicsCompileCall*>(context);
     call->hr = call->device->CreateGraphicsPipelineState(
@@ -3147,8 +3152,9 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
         return E_FAIL;
     }
     const HRESULT hr = static_cast<HRESULT>(guarded);
-    if ((FAILED(hr) || *out == nullptr) && TraceEnabled()) {
-        LogGraphicsPsoDesc(device, desc, hr);
+    if (FAILED(hr) || *out == nullptr) {
+        if (TraceEnabled()) LogGraphicsPsoDesc(device, desc, hr);
+        RefusedPsoStateDump(desc, hr);
     }
     return hr;
 }
@@ -3286,6 +3292,68 @@ void LogGraphicsPsoDesc(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STAT
     }
     info_queue->ClearStoredMessages();
     info_queue->Release();
+}
+
+// i322: a graphics state the host refuses whose modules the validator accepts
+// is refused by what the composed state claims, not by the modules. The exact
+// modules the description named and the description's own fields are what a
+// local composition of the same state needs, so a failed compile writes both
+// when BLACKWALL_PSO_DUMP_DIR names a directory - bounded at 512 states so a
+// boot cannot fill a disk, one group per refused state, named by the module
+// digests the trace already prints. Nothing collected is committed; the files
+// land in the directory the run named.
+void RefusedPsoStateDump(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT hr) {
+    static std::atomic<uint32_t> s_states_dumped{0};
+    if (s_states_dumped.load(std::memory_order_relaxed) >= 512u) return;
+    const char* dir = std::getenv("BLACKWALL_PSO_DUMP_DIR");
+    if (dir == nullptr || dir[0] == '\0') return;
+    char path[MAX_PATH + 96] = {};
+    const auto write_part = [&](const char* role, const void* bytes, size_t size) {
+        if (bytes == nullptr || size == 0) return true;
+        std::snprintf(path, sizeof(path), "%s\\pso-%016llx-%s.bin", dir,
+                      static_cast<unsigned long long>(CacheDigest(bytes, size)), role);
+        FILE* out = std::fopen(path, "wb");
+        if (out == nullptr) return false;
+        const size_t wrote = std::fwrite(bytes, 1, size, out);
+        std::fclose(out);
+        if (wrote != size) {
+            std::remove(path);
+            return false;
+        }
+        return true;
+    };
+    if (!write_part("vs", desc.VS.pShaderBytecode, desc.VS.BytecodeLength)) return;
+    if (!write_part("ps", desc.PS.pShaderBytecode, desc.PS.BytecodeLength)) return;
+    if (!write_part("gs", desc.GS.pShaderBytecode, desc.GS.BytecodeLength)) return;
+    if (!write_part("hs", desc.HS.pShaderBytecode, desc.HS.BytecodeLength)) return;
+    if (!write_part("ds", desc.DS.pShaderBytecode, desc.DS.BytecodeLength)) return;
+    std::snprintf(path, sizeof(path), "%s\\pso-%u-desc.txt", dir,
+                  s_states_dumped.load(std::memory_order_relaxed));
+    FILE* out = std::fopen(path, "w");
+    if (out != nullptr) {
+        std::fprintf(out,
+                     "hr=0x%08x\nvs_len=%zu ps_len=%zu gs_len=%zu hs_len=%zu ds_len=%zu\n"
+                     "vs_digest=0x%016llx ps_digest=0x%016llx\n"
+                     "input_elements=%u streamout_entries=%u rasterized_stream=%u\n"
+                     "rtvs=%u rtv0=%u dsv=%u samples=%u/%u samplemask=0x%x topo=%u\n"
+                     "fill=%u cull=%u strip=%u flags=0x%x node=%u cached=%zu\n",
+                     static_cast<uint32_t>(hr), static_cast<size_t>(desc.VS.BytecodeLength),
+                     static_cast<size_t>(desc.PS.BytecodeLength),
+                     static_cast<size_t>(desc.GS.BytecodeLength),
+                     static_cast<size_t>(desc.HS.BytecodeLength),
+                     static_cast<size_t>(desc.DS.BytecodeLength),
+                     desc.VS.pShaderBytecode ? CacheDigest(desc.VS.pShaderBytecode, desc.VS.BytecodeLength) : 0,
+                     desc.PS.pShaderBytecode ? CacheDigest(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) : 0,
+                     desc.InputLayout.NumElements, desc.StreamOutput.NumEntries,
+                     desc.StreamOutput.RasterizedStream, desc.NumRenderTargets, desc.RTVFormats[0],
+                     desc.DSVFormat, desc.SampleDesc.Count, desc.SampleDesc.Quality, desc.SampleMask,
+                     desc.PrimitiveTopologyType, desc.RasterizerState.FillMode,
+                     desc.RasterizerState.CullMode, static_cast<uint32_t>(desc.IBStripCutValue),
+                     static_cast<uint32_t>(desc.Flags), desc.NodeMask,
+                     static_cast<size_t>(desc.CachedPSO.CachedBlobSizeInBytes));
+        std::fclose(out);
+    }
+    s_states_dumped.fetch_add(1, std::memory_order_relaxed);
 }
 
 // The description of one graphics state, as a key the pool can track. The same
@@ -13445,7 +13513,9 @@ blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const vo
                                           blackwall::ShaderTranslationResult& translated,
                                           uint64_t contract_digest,
                                           const blackwall::ShaderStageMetadata* stage_metadata =
-                                              nullptr) {
+                                              nullptr,
+                                          const std::vector<blackwall::rdna2::ExtraOutputRow>*
+                                              extra_outputs = nullptr) {
     translated = blackwall::ShaderTranslationResult{};
     if (device == nullptr || bytes == nullptr || size == 0) return blackwall::Status::Ok();
     const auto* begin = static_cast<const uint8_t*>(bytes);
@@ -13464,7 +13534,7 @@ blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const vo
     const auto learned = LearnedFallbackTable();
     const blackwall::Status translate_st = blackwall::TranslateXboxShaderToPc(
         console, translated, &device->LiftCacheRef(), contract_digest, learned.get(),
-        stage_metadata);
+        stage_metadata, extra_outputs);
     return translate_st;
 }
 
@@ -13508,63 +13578,156 @@ std::atomic<uint64_t> g_linkage_repairs{0};
 std::atomic<uint64_t> g_linkage_linked{0};
 std::atomic<uint64_t> g_linkage_refusals{0};
 
-// Returns true when `repaired_vs` holds the bytes the state must be built
-// from instead of the vertex stage's own. `site` names the creation path in
-// the trace. Never throws, never reads past the bytecode the description
-// names: the containers are copied before anything parses them.
-bool RepairGraphicsStateLinkage(const D3D12_SHADER_BYTECODE& vs,
-                                const D3D12_SHADER_BYTECODE& ps,
-                                std::vector<uint8_t>* repaired_vs, const char* site) {
-    if (repaired_vs == nullptr) return false;
-    if (vs.pShaderBytecode == nullptr || vs.BytecodeLength == 0 ||
+// i322: the VS-PS linkage fix, done at the lift level. The i314 repair edited
+// the lifted vertex container's OSG1 part alone, and a host that validates the
+// container against the module's own metadata refuses the result - dxil.dll:
+// "Container part 'Program Output Signature' does not match expected for
+// module" - which is the E_FAIL every graphics state of the boot carried since
+// the repair first ran. The fix declares the consumer's missing rows on the
+// lift itself (`LiftOptions::extra_outputs`), where the module's entry
+// metadata, the container's OSG1, the PSV0 output table and the view-id state
+// all still derive from one list. The vertex stage is re-lifted once per row
+// set (the lift cache keys the row set), the coverage is re-checked on the
+// re-lifted pair, and only a complete linkage replaces the state's vertex
+// stage. A pair whose coverage holds, and a pair the re-lift cannot complete
+// (a pass-through vertex container has no lift to extend, a barycentrics
+// consumer, a row set that would put two elements on one register), keeps the
+// host's own refusal exactly as before. Returns true when `vs_tr` holds the
+// module the state must be built from. `site` names the creation path in the
+// trace.
+bool RepairGraphicsStateLinkage(
+    const D3D12_SHADER_BYTECODE& translated_vs, const D3D12_SHADER_BYTECODE& ps,
+    const std::function<bool(const std::vector<blackwall::rdna2::ExtraOutputRow>&,
+                             blackwall::ShaderTranslationResult*)>& re_translate,
+    blackwall::ShaderTranslationResult* vs_tr, const char* site) {
+    if (vs_tr == nullptr || !re_translate) return false;
+    if (translated_vs.pShaderBytecode == nullptr || translated_vs.BytecodeLength == 0 ||
         ps.pShaderBytecode == nullptr || ps.BytecodeLength == 0) {
         return false;
     }
     const std::vector<uint8_t> vs_container(
-        static_cast<const uint8_t*>(vs.pShaderBytecode),
-        static_cast<const uint8_t*>(vs.pShaderBytecode) + vs.BytecodeLength);
+        static_cast<const uint8_t*>(translated_vs.pShaderBytecode),
+        static_cast<const uint8_t*>(translated_vs.pShaderBytecode) + translated_vs.BytecodeLength);
     const std::vector<uint8_t> ps_container(
         static_cast<const uint8_t*>(ps.pShaderBytecode),
         static_cast<const uint8_t*>(ps.pShaderBytecode) + ps.BytecodeLength);
     blackwall::gpu::DxbcLinkageReport report{};
-    const bool repaired = blackwall::gpu::RepairGraphicsVsPsLinkageCached(
-        vs_container, ps_container, repaired_vs, &report);
-    if (repaired) {
-        g_linkage_repairs.fetch_add(1, std::memory_order_relaxed);
-    } else if (report.coverage_complete) {
+    blackwall::gpu::GraphicsPsInputsCoveredByVs(vs_container, ps_container, &report);
+    if (report.coverage_complete) {
         g_linkage_linked.fetch_add(1, std::memory_order_relaxed);
-    } else {
+        return false;
+    }
+    if (report.missing_rows.empty() || report.barycentrics_required || !report.ps_signature_parsed) {
         g_linkage_refusals.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (TraceEnabled() && !repaired && !report.coverage_complete) {
-        // Rate-limited per distinct first uncovered row, so a boot with many
-        // linkage pairs of one shape logs the shape once, not per state.
-        static std::mutex log_mutex;
-        static std::set<std::string> logged_names;
-        std::lock_guard<std::mutex> lock(log_mutex);
-        if (logged_names.size() < 64u && logged_names.insert(report.first_uncovered).second) {
-            std::cerr << "[Blackwall][d3d12_xs] " << site
-                      << ": VS-PS linkage not repaired (" << report.refusal_reason
-                      << ", first uncovered row " << report.first_uncovered
-                      << "); the state keeps the host's own refusal\n";
+        if (TraceEnabled()) {
+            // Rate-limited per distinct first uncovered row, so a boot with
+            // many linkage pairs of one shape logs the shape once, not per
+            // state.
+            static std::mutex log_mutex;
+            static std::set<std::string> logged_names;
+            std::lock_guard<std::mutex> lock(log_mutex);
+            if (logged_names.size() < 64u && logged_names.insert(report.first_uncovered).second) {
+                std::cerr << "[Blackwall][d3d12_xs] " << site
+                          << ": VS-PS linkage not repaired (" << report.refusal_reason
+                          << ", first uncovered row " << report.first_uncovered
+                          << "); the state keeps the host's own refusal\n";
+            }
         }
+        return false;
     }
-    if (TraceEnabled() && repaired) {
+    // The lift declares what the consumer reads: the pixel stage's own rows,
+    // name, index, register, component type and read mask, verbatim.
+    std::vector<blackwall::rdna2::ExtraOutputRow> extra;
+    extra.reserve(report.missing_rows.size());
+    for (const blackwall::gpu::DxbcSignatureRow& row : report.missing_rows) {
+        blackwall::rdna2::ExtraOutputRow item;
+        item.name = row.name;
+        item.index = row.semantic_index;
+        item.register_index = row.register_index;
+        item.component_type = row.component_type;
+        item.mask = row.mask;
+        extra.push_back(std::move(item));
+    }
+    blackwall::ShaderTranslationResult re_lifted;
+    if (!re_translate(extra, &re_lifted) || re_lifted.pc_bytecode.empty()) {
+        g_linkage_refusals.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const std::vector<uint8_t> re_lifted_container = re_lifted.pc_bytecode;
+    blackwall::gpu::DxbcLinkageReport check{};
+    const bool complete = blackwall::gpu::GraphicsPsInputsCoveredByVs(
+        re_lifted_container, ps_container, &check);
+    if (!complete) {
+        // A vertex container the lift does not produce - a pass-through console
+        // DXBC module, whose re-translation answers the same bytes - has no
+        // lift to extend. For those the container repair only holds where no
+        // DXIL part judges it: dxil.dll compares the signature parts against
+        // the module's own metadata, so an SM6 module with a widened output
+        // signature is refused with E_FAIL, not built (issue #322). An SM5
+        // container carries no DXIL part, and the widened signature is one the
+        // host accepts (the i314 pin). An SM6 pass-through pair keeps the
+        // host's own refusal, counted.
+        const bool lift_applied = re_lifted_container != vs_container;
+        const bool dxil_judged = blackwall::gpu::DxbcContainerHasDxilProgram(vs_container);
+        if (lift_applied || dxil_judged) {
+            g_linkage_refusals.fetch_add(1, std::memory_order_relaxed);
+            if (TraceEnabled()) {
+                static std::mutex log_mutex;
+                static std::set<std::string> logged_names;
+                std::lock_guard<std::mutex> lock(log_mutex);
+                if (logged_names.size() < 64u &&
+                    logged_names.insert(check.first_uncovered).second) {
+                    std::cerr << "[Blackwall][d3d12_xs] " << site
+                              << ": VS-PS linkage not repairable ("
+                              << (lift_applied ? "still uncovered after the re-lift"
+                                               : "the module's DXIL part judges the signature parts")
+                              << ", first uncovered row " << check.first_uncovered
+                              << "); the state keeps the host's own refusal\n";
+                }
+            }
+            return false;
+        }
+        std::vector<uint8_t> repaired;
+        blackwall::gpu::DxbcLinkageReport repair_report{};
+        if (!blackwall::gpu::RepairGraphicsVsPsLinkageCached(vs_container, ps_container,
+                                                             &repaired, &repair_report)) {
+            g_linkage_refusals.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        vs_tr->pc_bytecode = std::move(repaired);
+        g_linkage_repairs.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            static std::mutex repaired_mutex;
+            static std::set<std::string> logged_repaired;
+            std::lock_guard<std::mutex> lock(repaired_mutex);
+            if (logged_repaired.size() < 64u &&
+                logged_repaired.insert(report.first_uncovered).second) {
+                std::cerr << "[Blackwall][d3d12_xs] " << site
+                          << ": VS-PS linkage repaired on the SM5 container: "
+                          << repair_report.added_rows << " row(s) added, "
+                          << repair_report.widened_rows << " widened (first uncovered row "
+                          << report.first_uncovered << ")\n";
+            }
+        }
+        return true;
+    }
+    *vs_tr = std::move(re_lifted);
+    g_linkage_repairs.fetch_add(1, std::memory_order_relaxed);
+    if (TraceEnabled()) {
         // One line per distinct first uncovered row, so a boot trace can say
-        // the repair ran, on which pair shapes, and what was widened.
+        // the re-lift ran, on which pair shapes, and what was declared.
         static std::mutex repaired_mutex;
         static std::set<std::string> logged_repaired;
         std::lock_guard<std::mutex> lock(repaired_mutex);
         if (logged_repaired.size() < 64u &&
             logged_repaired.insert(report.first_uncovered).second) {
             std::cerr << "[Blackwall][d3d12_xs] " << site
-                      << ": VS-PS linkage repaired: " << report.added_rows
-                      << " row(s) added, " << report.widened_rows
-                      << " widened (first uncovered row " << report.first_uncovered
+                      << ": VS-PS linkage repaired on the lift: " << extra.size()
+                      << " row(s) declared (first uncovered row " << report.first_uncovered
                       << ")\n";
         }
     }
-    return repaired;
+    return true;
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
@@ -13639,6 +13802,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         {&desc.VS, &vs_tr, "VS"}, {&desc.PS, &ps_tr, "PS"}, {&desc.GS, &gs_tr, "GS"},
         {&desc.HS, &hs_tr, "HS"}, {&desc.DS, &ds_tr, "DS"},
     };
+    // i322: the console vertex stage's own bytes, captured before the loop
+    // points the description at the translated modules - the linkage fix
+    // re-lifts the console program, not the module the first lift emitted.
+    const void* console_vs_bytes = desc.VS.pShaderBytecode;
+    const size_t console_vs_size = desc.VS.BytecodeLength;
     for (const StageTranslation& stage : stages) {
         if (stage.slot->pShaderBytecode == nullptr || stage.slot->BytecodeLength == 0) continue;
         const blackwall::Status translated = TranslateComShaderStage(
@@ -13652,29 +13820,29 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         stage.slot->pShaderBytecode = stage.translated->pc_bytecode.data();
         stage.slot->BytecodeLength = stage.translated->pc_bytecode.size();
     }
-    // i314: the VS-PS linkage pre-flight and repair, run once both stages are
+    // i322: the VS-PS linkage fix on the lift, run once both stages are
     // translated and before the host is asked to build anything. A vertex-plus
     // -pixel state with no intervening stage is the only pair the rule reads:
     // with a geometry, hull or domain stage in between, the consumer's inputs
-    // are matched against that stage's outputs, and repairing the vertex stage
-    // would not answer them, so those states keep the host's own walk. The
-    // repaired bytes are owned here, so they outlive every compile branch
-    // below - the pool's deferred compile copies them, and the twin retry
-    // reuses this same description.
-    std::vector<uint8_t> vs_linkage_repaired;
+    // are matched against that stage's outputs, and declaring them on the
+    // vertex stage would not answer them. The re-lifted module is owned by
+    // `vs_tr`, so it outlives every compile branch below - the pool's deferred
+    // compile copies it, and the twin retry reuses this same description.
     if (desc.VS.pShaderBytecode != nullptr && desc.VS.BytecodeLength != 0 &&
         desc.PS.pShaderBytecode != nullptr && desc.PS.BytecodeLength != 0 &&
         desc.GS.BytecodeLength == 0 && desc.HS.BytecodeLength == 0 &&
         desc.DS.BytecodeLength == 0) {
-        if (RepairGraphicsStateLinkage(desc.VS, desc.PS, &vs_linkage_repaired,
-                                       "CreateGraphicsPipelineState")) {
-            // The repaired bytes take the translation result's place, so the
-            // state digest and every compile branch below name the module the
-            // state is really built from - the same shape the handle-based
-            // creation path applies.
-            vs_tr.pc_bytecode = vs_linkage_repaired;
-            vs_tr.translated_hash = blackwall::HashShaderBytes(vs_tr.pc_bytecode.data(),
-                                                               vs_tr.pc_bytecode.size());
+        if (RepairGraphicsStateLinkage(
+                desc.VS, desc.PS,
+                [obj, console_vs_bytes, console_vs_size, root_sig_contract](
+                    const std::vector<blackwall::rdna2::ExtraOutputRow>& extra,
+                    blackwall::ShaderTranslationResult* out_result) {
+                    return TranslateComShaderStage(obj, console_vs_bytes, console_vs_size,
+                                                   *out_result, root_sig_contract, nullptr,
+                                                   &extra)
+                        .ok();
+                },
+                &vs_tr, "CreateGraphicsPipelineState")) {
             desc.VS.pShaderBytecode = vs_tr.pc_bytecode.data();
             desc.VS.BytecodeLength = vs_tr.pc_bytecode.size();
         }
@@ -22393,17 +22561,23 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         return static_cast<int32_t>(st.code);
     }
 
-    // i314: the same VS-PS linkage pre-flight and repair the COM creation path
-    // runs, before the state is built here. The repaired bytes are owned by
-    // this frame and outlive the compile branches below, including the pool's
-    // deferred compile, which copies them.
-    std::vector<uint8_t> vs_linkage_repaired;
+    // i322: the same VS-PS linkage fix on the lift the COM creation path runs,
+    // before the state is built here. The re-lifted module is owned by `vs_tr`
+    // and outlives the compile branches below, including the pool's deferred
+    // compile, which copies it.
     if (vs_tr.pc_bytecode.empty() == false && ps_tr.pc_bytecode.empty() == false) {
         D3D12_SHADER_BYTECODE vs_bytes{vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
         D3D12_SHADER_BYTECODE ps_bytes{ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
-        if (RepairGraphicsStateLinkage(vs_bytes, ps_bytes, &vs_linkage_repaired,
-                                       "handle CreateGraphicsPipelineState")) {
-            vs_tr.pc_bytecode = vs_linkage_repaired;
+        if (RepairGraphicsStateLinkage(
+                vs_bytes, ps_bytes,
+                [&vs_in, &learned](
+                    const std::vector<blackwall::rdna2::ExtraOutputRow>& extra,
+                    blackwall::ShaderTranslationResult* out_result) {
+                    return blackwall::TranslateXboxShaderToPc(vs_in, *out_result, nullptr, 0,
+                                                              learned.get(), nullptr, &extra)
+                        .ok();
+                },
+                &vs_tr, "handle CreateGraphicsPipelineState")) {
             vs_tr.translated_hash = blackwall::HashShaderBytes(vs_tr.pc_bytecode.data(),
                                                                vs_tr.pc_bytecode.size());
         }
