@@ -3957,7 +3957,8 @@ Status LiftRdna2ToDxil(
             dxil::V acc{};
             if (name == "v_fmac_f16" || name == "v_mac_f16") {
                 // The accumulator is the destination's half that is written.
-                dxil::V x = v.dst.has_value() ? read_op(cur, inst, *v.dst) : mod.I32(0);
+                dxil::V x =
+                    v.dst.has_value() ? reg_bits(read_op(cur, inst, *v.dst)) : mod.I32(0);
                 if (high) x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
                 acc = from_f16(mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu)));
             } else {
@@ -5111,8 +5112,11 @@ Status LiftRdna2ToDxil(
                               std::string_view name) -> bool {
         if (name.rfind("v_dot", 0) == 0) {
             if (v.src.size() < 2u) return false;
-            const dxil::V a = read_op(cur, inst, v.src[0]);
-            const dxil::V b = read_op(cur, inst, v.src[1]);
+            // The packed-halves extractions below read the sources' bits, so
+            // an f32-typed register (an interpolated input) is bitcast to the
+            // i32 its bits live in; an i32 passes through unchanged.
+            const dxil::V a = reg_bits(read_op(cur, inst, v.src[0]));
+            const dxil::V b = reg_bits(read_op(cur, inst, v.src[1]));
             // The `c` forms accumulate into the destination register.
             const bool accumulate = name == "v_dot2c_f32_f16" || name == "v_dot4c_i32_i8";
             const dxil::V old =
@@ -5132,7 +5136,8 @@ Status LiftRdna2ToDxil(
                 r = dot_parts(a, b, 2u, 16u, name == "v_dot2_i32_i16");
             } else if (name == "v_dot4_i32_i8" || name == "v_dot4c_i32_i8") {
                 // DXIL's packed signed-byte dot with its accumulator.
-                r = mod.EmitCall(cur, ensure_dot4_i8(), {mod.I32(163u), old, a, b});
+                r = mod.EmitCall(cur, ensure_dot4_i8(),
+                                 {mod.I32(163u), reg_bits(old), a, b});
             } else if (name == "v_dot4_u32_u8") {
                 r = dot_parts(a, b, 4u, 8u, false);
             } else if (name == "v_dot8_u32_u4") {
@@ -5459,7 +5464,7 @@ Status LiftRdna2ToDxil(
         if (is("v_sat_pk_u8_i16") && !v.src.empty()) {
             // The two signed halves of the source, each saturated to the range a
             // byte holds and packed low half first (`SatPkU8I16`).
-            const dxil::V x = read_op(cur, inst, v.src[0]);
+            const dxil::V x = reg_bits(read_op(cur, inst, v.src[0]));
             const auto sat = [&](dxil::V word) -> dxil::V {
                 const dxil::V below = mod.EmitSelect(
                     cur, mod.EmitCmp(cur, dxil::pred::kSlt, word, mod.I32(0)), mod.I32(0),
@@ -7660,11 +7665,17 @@ Status LiftRdna2ToDxil(
                         // instruction carries).
                         uint32_t declared_ncoords = ncoords;
                         if (view_meta != nullptr && view_meta->dxil_kind != 0u) {
+                            // The coordinate count dxil.dll demands of the
+                            // declared shape: 1D 1; 1DArray and 2D 2; 3D, Cube
+                            // and 2DArray 3; CubeArray 4.  A dimension the
+                            // instruction does not carry reads its register
+                            // undefined on the console, so the lift hands over
+                            // zero for it, the bound view's first layer.
                             switch (view_meta->dxil_kind) {
-                                case 1u: case 6u: declared_ncoords = 1u; break;
-                                case 2u: declared_ncoords = 2u; break;
-                                case 4u: case 5u: case 7u: case 9u:
-                                    declared_ncoords = 3u; break;
+                                case 1u: declared_ncoords = 1u; break;
+                                case 2u: case 6u: declared_ncoords = 2u; break;
+                                case 4u: case 5u: case 7u: declared_ncoords = 3u; break;
+                                case 9u: declared_ncoords = 4u; break;
                                 default: break;
                             }
                         }

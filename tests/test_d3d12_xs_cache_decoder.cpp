@@ -326,8 +326,6 @@ int TestDecodes() {
     // dxil.dll refused, so every pin is a regression gate on the real
     // validator, the way the gather pin above is.
     {
-        constexpr uint32_t kVop2AddF32 = 0x003u;
-        constexpr uint32_t kVop2AndB32 = 0x036u;
         constexpr uint32_t kVop3pFmaMixloF16 = 0x021u;
         constexpr uint32_t kMubufStoreDword = 0x01Cu;
         constexpr uint32_t kMimgLoad = 0x000u;
@@ -339,9 +337,10 @@ int TestDecodes() {
             put(buf, (3u << 16) | (4u << 8) | 8u | (0x7Fu << 24));
         };
         const auto lift_and_pin = [](const std::vector<uint8_t>& program_code,
+                                     blackwall::rdna2::HwStage stage,
                                      const char* what) {
             blackwall::rdna2::NativeProgram program{};
-            program.stage = blackwall::rdna2::HwStage::Cs;
+            program.stage = stage;
             program.threads = {64u, 1u, 1u};
             program.wave64 = true;
             program.vgprs = 16;
@@ -368,19 +367,32 @@ int TestDecodes() {
             }
         };
         // The f16 half-extraction pin: a packed-f16 multiply-add whose
-        // `op_sel` names the half of a source the lifter holds as an f32 (an
-        // ALU float result).  The extraction is the f32's own bits, so the
-        // lift bitcasts it to the i32 the 16-bit mask reads; a module that
-        // masks the f32 value itself is refused ("Invalid record").
+        // `op_sel` names the half of a source the lifter holds as an f32. The
+        // one value a lifted program holds as an f32 is an interpolated input
+        // (the measured rec18 shape: a `v_interp_p1_f32` feeding a
+        // `v_fma_mixlo_f16`), so this is a pixel program; an ALU float result
+        // would not do, the lifter keeps those as i32 bits.  The extraction is
+        // the f32's own bits, so the lift bitcasts it to the i32 the 16-bit
+        // mask reads; a module that masks the f32 value itself is refused
+        // ("Invalid record").
         {
             std::vector<uint8_t> code;
-            put(code, (kVop2AddF32 << 25) | (4u << 17) | (1u << 9) | 0u);  // v4 = v0 + v1
+            // v4 = interp(attribute 0, channel 0), a loadInput the lifter
+            // holds as an f32.
+            put(code, (0x32u << 26) | (4u << 18) | (0u << 10) | (0u << 8) | 0u);
             put(code, (0x33u << 26) | (kVop3pFmaMixloF16 << 16) | 5u |
                           (1u << 11));                                        // opsel src0
-            put(code, (3u << 18) | (2u << 9) | 4u);                           // v5 = fma(v4, v2, v3)
-            store_v4_via_scratch(code);
+            // The sources name VGPRs (a source code below 128 is a scalar
+            // register), so v4 is the one the `op_sel` half reads.
+            put(code, ((256u + 3u) << 18) | ((256u + 2u) << 9) | (256u + 4u));
+            // The result stored through scratch, the store's data register
+            // naming v5, the i32 the mix wrote: the store's own data read is
+            // outside this pin's claim.
+            put(code, (0x38u << 26) | (kMubufStoreDword << 18) | (1u << 12));
+            put(code, (3u << 16) | (5u << 8) | 8u | (0x7Fu << 24));
             put(code, kEndpgm);
-            lift_and_pin(code, "f16 half of an f32 source");
+            lift_and_pin(code, blackwall::rdna2::HwStage::Ps,
+                         "f16 half of an f32 source");
         }
         // The array-view pin: a gather on a 2D-array view.  dxil.dll requires
         // the view's ElementType tag to name a float-family component type a
@@ -401,7 +413,7 @@ int TestDecodes() {
             put(code, (6u << 21) | (4u << 16) | (4u << 8) | 8u);
             store_v4_via_scratch(code);
             put(code, kEndpgm);
-            lift_and_pin(code, "2D-array gather");
+            lift_and_pin(code, blackwall::rdna2::HwStage::Cs, "2D-array gather");
         }
         // The array-load offsets pin: a load through a 2D-array view states
         // offsets only for the dimensions the view offsets (an array's layer
@@ -421,7 +433,7 @@ int TestDecodes() {
                 put(code, (3u << 16) | (4u << 8) | v | (0x7Fu << 24));
             }
             put(code, kEndpgm);
-            lift_and_pin(code, "2D-array load offsets");
+            lift_and_pin(code, blackwall::rdna2::HwStage::Cs, "2D-array load offsets");
         }
     }
 
