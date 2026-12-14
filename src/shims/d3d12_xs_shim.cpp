@@ -13577,6 +13577,12 @@ uint64_t ComGraphicsLibraryDigest(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc
 std::atomic<uint64_t> g_linkage_repairs{0};
 std::atomic<uint64_t> g_linkage_linked{0};
 std::atomic<uint64_t> g_linkage_refusals{0};
+// i322: the pass-through SM6 class counted apart from the other refusals - the
+// rows a consumer reads cannot be declared on a console module at all without
+// rewriting its DXIL metadata (issue #325), so these are the refusals a
+// metadata editor would answer, distinct from the pairs the lift or the SM5
+// container repair refused for their own reasons.
+std::atomic<uint64_t> g_linkage_sm6_dxil_refusals{0};
 
 // i322: the VS-PS linkage fix, done at the lift level. The i314 repair edited
 // the lifted vertex container's OSG1 part alone, and a host that validates the
@@ -13671,6 +13677,24 @@ bool RepairGraphicsStateLinkage(
         const bool dxil_judged = blackwall::gpu::DxbcContainerHasDxilProgram(vs_container);
         if (lift_applied || dxil_judged) {
             g_linkage_refusals.fetch_add(1, std::memory_order_relaxed);
+            if (dxil_judged) {
+                const uint64_t sm6 = g_linkage_sm6_dxil_refusals.fetch_add(
+                                         1, std::memory_order_relaxed) + 1;
+                // A running total of the class every 64 of them, so a boot
+                // trace says the class's size without a line per state - the
+                // per-state lines below stay rate-limited per row shape.
+                if (TraceEnabled() && (sm6 % 64u) == 0u) {
+                    std::cerr << "[Blackwall][d3d12_xs] " << site
+                              << ": VS-PS linkage refusals: total="
+                              << g_linkage_refusals.load(std::memory_order_relaxed)
+                              << " pass-through-sm6-dxil=" << sm6
+                              << " linked="
+                              << g_linkage_linked.load(std::memory_order_relaxed)
+                              << " repaired="
+                              << g_linkage_repairs.load(std::memory_order_relaxed)
+                              << "\n";
+                }
+            }
             if (TraceEnabled()) {
                 static std::mutex log_mutex;
                 static std::set<std::string> logged_names;
@@ -13695,6 +13719,12 @@ bool RepairGraphicsStateLinkage(
             return false;
         }
         vs_tr->pc_bytecode = std::move(repaired);
+        // The state digest and every compile branch below name the module the
+        // state is really built from, so the hash follows the repaired bytes -
+        // the same re-key the i314 integration applies and the lift branch's
+        // own result already carries.
+        vs_tr->translated_hash = blackwall::HashShaderBytes(vs_tr->pc_bytecode.data(),
+                                                            vs_tr->pc_bytecode.size());
         g_linkage_repairs.fetch_add(1, std::memory_order_relaxed);
         if (TraceEnabled()) {
             static std::mutex repaired_mutex;

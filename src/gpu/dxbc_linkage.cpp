@@ -1,3 +1,6 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Issue #314: the VS-PS linkage repair. See include/blackwall/gpu/dxbc_linkage.h
 // for the claim, the rule and the refusal conditions.
 //
