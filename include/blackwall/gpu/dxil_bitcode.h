@@ -234,12 +234,20 @@ public:
 
     /// Whether the module still holds an instruction that computes on a 64-bit
     /// integer, or on a double: its result or one of its operands carries that
-    /// type.  Folded and dropped instructions do not count, so this answers for
-    /// the module as it would be written.  A DXIL entry point's shader flags
-    /// have to name the features the module actually uses, which is why the
-    /// lifter asks this after the optimization fixpoint has run.
+    /// type.  Dropped blocks do not count, and a folded instruction does - the
+    /// writer still emits it with its resolved arguments, so dxil.dll sees it.
+    /// A DXIL entry point's shader flags have to name the features the module
+    /// actually carries, which is why the lifter asks this after the
+    /// optimization fixpoint has run (i351: the read-back answers for the
+    /// module, not for the lowering's own bookkeeping).
     bool UsesInt64() const;
     bool UsesDouble() const;
+
+    /// Whether the module still holds a call to a `dx.op.wave*` function: the
+    /// same rule the validator's own flag collection follows for the wave
+    /// operations bit (i351).  Dropped blocks do not count; a folded call
+    /// still does, because the writer emits it.
+    bool UsesWaveOps() const;
 
     /// Whether the module asks for D3D 11.1's double extensions: it holds a
     /// double division or a conversion between an integer and a double.  The

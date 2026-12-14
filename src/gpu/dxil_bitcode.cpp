@@ -1209,7 +1209,6 @@ bool BitcodeModule::UsesScalar(bool double_wanted, uint32_t int_bits) const {
     };
     auto scans = [&](uint32_t id) -> bool {
         if (id >= insts_.size()) return false;
-        if (id < folded_.size() && folded_[id] != 0u) return false;
         const InstDef& inst = insts_[id];
         if (match(inst.ty)) return true;
         for (const V& arg : inst.args) {
@@ -1235,6 +1234,20 @@ bool BitcodeModule::UsesScalar(bool double_wanted, uint32_t int_bits) const {
 bool BitcodeModule::UsesInt64() const { return UsesScalar(false, 64u); }
 
 bool BitcodeModule::UsesDouble() const { return UsesScalar(true, 0u); }
+
+bool BitcodeModule::UsesWaveOps() const {
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (b < dropped_.size() && dropped_[b] != 0u) continue;
+        for (const uint32_t id : blocks_[b].body) {
+            if (id >= insts_.size()) continue;
+            const InstDef& inst = insts_[id];
+            if (inst.kind != InstDef::Kind::Call || inst.u32 >= funcs_.size()) continue;
+            const std::string& name = funcs_[inst.u32].name;
+            if (name.rfind("dx.op.wave", 0) == 0) return true;
+        }
+    }
+    return false;
+}
 
 bool BitcodeModule::UsesDoubleExtensions() const {
     auto is_double = [&](Ty t) -> bool {
