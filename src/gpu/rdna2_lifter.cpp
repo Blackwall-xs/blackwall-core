@@ -3147,7 +3147,11 @@ Status LiftRdna2ToDxil(
                             uint32_t channels) -> std::vector<dxil::V> {
         std::vector<dxil::V> out;
         for (uint32_t k = 0; k < channels; ++k) {
-            const dxil::V v = read_vgpr_at(b, inst, data, k);
+            // The store's data register may hold an f32 (an interpolated
+            // input, a float ALU result); bitcast it to the i32 its bits live
+            // in so the format conversion reads the same register bytes the
+            // hardware reads.  An i32-held value passes through unchanged.
+            const dxil::V v = reg_bits(read_vgpr_at(b, inst, data, k));
             const uint32_t width = info.bits[k];
             dxil::V bits = v;
             switch (info.numeric) {
@@ -7094,14 +7098,20 @@ Status LiftRdna2ToDxil(
                         const dxil::V undef_i = mod.Undef(i32_t);
                         if (cmpswap) {
                             // The data is the comparand and the new value.
-                            const dxil::V comparand = read_vgpr_at(cur, inst, *buf->data, 0);
-                            const dxil::V value = read_vgpr_at(cur, inst, *buf->data, 1);
+                            // The atomic's data operands may be held as f32;
+                            // read their bits so the atomic call's i32
+                            // parameters name the same register bytes.
+                            const dxil::V comparand = reg_bits(read_vgpr_at(cur, inst, *buf->data, 0));
+                            const dxil::V value = reg_bits(read_vgpr_at(cur, inst, *buf->data, 1));
                             const dxil::V old = mod.EmitCall(
                                 cur, ensure_atomic_cmpxchg(),
                                 {mod.I32(79), h, at, undef_i, undef_i, comparand, value});
                             write_results(inst, {old});
                         } else {
-                            dxil::V value = read_vgpr_at(cur, inst, *buf->data, 0);
+                            // The atomic's data operand may be held as f32;
+                            // read its bits so the atomic call's i32 parameter
+                            // names the same register bytes.
+                            dxil::V value = reg_bits(read_vgpr_at(cur, inst, *buf->data, 0));
                             if (op == "sub" || op == "csub") {
                                 // DXIL has no subtraction: the two's
                                 // complement of the operand is added.
@@ -7165,15 +7175,15 @@ Status LiftRdna2ToDxil(
                         align = is_short ? 2u : 1u;
                         mask = is_short ? 0x3u : 0x1u;
                         vals.push_back(d16_store_value(
-                            read_vgpr_at(cur, inst, *buf->data, 0), is_short, high));
+                            reg_bits(read_vgpr_at(cur, inst, *buf->data, 0)), is_short, high));
                     } else if (name.find("_byte") != std::string_view::npos) {
                         align = 1;
                         mask = 0x1;
-                        vals.push_back(read_vgpr_at(cur, inst, *buf->data, 0));
+                        vals.push_back(reg_bits(read_vgpr_at(cur, inst, *buf->data, 0)));
                     } else if (name.find("_short") != std::string_view::npos) {
                         align = 2;
                         mask = 0x3;
-                        vals.push_back(read_vgpr_at(cur, inst, *buf->data, 0));
+                        vals.push_back(reg_bits(read_vgpr_at(cur, inst, *buf->data, 0)));
                     } else {
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;
                         else if (name.find("dwordx3") != std::string_view::npos) count = 3;
@@ -7188,7 +7198,10 @@ Status LiftRdna2ToDxil(
                         // one per dword of the store.
                         mask = 0x1;
                         for (uint32_t k = 0; k < count; ++k) {
-                            vals.push_back(read_vgpr_at(cur, inst, *buf->data, k));
+                            // The stored dword may be held as an f32; read its
+                            // bits so the raw store names the i32 parameter
+                            // dxil.dll expects.
+                            vals.push_back(reg_bits(read_vgpr_at(cur, inst, *buf->data, k)));
                         }
                     }
                     for (uint32_t k = 0; k < count; ++k) {
