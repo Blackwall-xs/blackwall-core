@@ -235,13 +235,27 @@ CrashSymbol SymbolizeCrash(uint32_t code, uint64_t fault_address,
         symbol.frames.push_back(SymbolizeAddress(fault_address));
     }
     uint64_t previous = fault_address;
+    // Guest frames form the live call chain that ends at the fault. Host
+    // frames below them are stale return addresses left by earlier shim calls
+    // that still sit on the guest thread's stack. Once the walk leaves the
+    // guest image, the remaining frames are not part of this fault: eliminate
+    // them so they cannot pollute attribution. The faulting address itself is
+    // always kept.
+    bool guest_seen = false;
     for (size_t i = 0; stack != nullptr && i < stack_frames; ++i) {
         const uint64_t address = stack[i];
         if (address == 0 || address == previous) {
             continue;
         }
         previous = address;
-        symbol.frames.push_back(SymbolizeAddress(address));
+        const SymbolizedFrame frame = SymbolizeAddress(address);
+        if (guest_seen && !frame.guest_module) {
+            // Stale host frame from an earlier shim call: stop here, the
+            // frames below it are older leftovers too.
+            break;
+        }
+        guest_seen = guest_seen || frame.guest_module;
+        symbol.frames.push_back(frame);
         if (symbol.frames.size() >= max_frames) {
             break;
         }

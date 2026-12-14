@@ -68,7 +68,9 @@ SymbolizedFrame SymbolizeAddress(uint64_t address);
 
 // Resolves the faulting address, then each stack entry, up to `max_frames`
 // frames in total. Entries that repeat the previous address are dropped, as are
-// zero entries, which is what an unwound stack mostly holds.
+// zero entries, which is what an unwound stack mostly holds. Stack frames
+// below the first host frame after guest code are stale leftovers from
+// earlier shim calls and are eliminated, so they cannot pollute attribution.
 CrashSymbol SymbolizeCrash(uint32_t code, uint64_t fault_address,
                            const uint64_t* stack, size_t stack_frames, size_t max_frames = 16);
 
