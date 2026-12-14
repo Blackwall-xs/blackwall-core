@@ -2885,13 +2885,28 @@ struct XboxD3D12PipelineLibraryProxy {
 };
 
 // F9: the pipeline journal is written back when the device goes away. The
-// definition is below, beside the pool it belongs to.
+// definitions are below, beside the pool they belong to; the device's own
+// teardown runs above the pool it waits for.
 void SavePipelineJournalFor(const std::string& directory);
+bool PipelinePoolArmed();
+blackwall::gpu::PipelineWorkerPool& ShimPipelinePool();
 
 // The device's own teardown, written here because it drops the library object
 // above and holds the host device reference that object carries.
 #if defined(_WIN32)
 D3D12XsDeviceState::~D3D12XsDeviceState() {
+    // i378: armed workers drain before the device goes away. A compile still
+    // running or still queued holds the host device pointer this teardown is
+    // about to release, and a queued one would run against a dead device.
+    if (PipelinePoolArmed()) {
+        ShimPipelinePool().Drain();
+        // The pool's own record of the run, one line at teardown: what was
+        // submitted, what the workers finished, what timed out.
+        const blackwall::gpu::PipelinePoolStats stats = ShimPipelinePool().Stats();
+        std::cerr << "[Blackwall][d3d12_xs] pipeline pool drained: submitted=" << stats.submitted
+                  << " compiled=" << stats.compiled << " failed=" << stats.failed
+                  << " timeouts=" << stats.timeouts << "\n";
+    }
     // F9: the bad and slow pipeline records outlive the device, so the next run
     // starts knowing which states are not worth waiting for.
     if (!pipeline_cache_directory.empty()) {
@@ -3016,22 +3031,60 @@ uint32_t ShimPipelineWaitMs() {
     return wait_ms;
 }
 
+// i378: the machine's own numbers, read once, and the sizing they decide. The
+// worker count below resolves from them when the run says nothing.
+const blackwall::gpu::PipelinePoolSizing& ShimPipelineSizing() {
+    static const blackwall::gpu::PipelinePoolSizing sizing = []() {
+        const blackwall::gpu::PipelinePoolMachine machine =
+            blackwall::gpu::QueryPipelinePoolMachine();
+        return blackwall::gpu::SizePipelinePoolForMachine(machine.logical_processors,
+                                                          machine.physical_ram_bytes);
+    }();
+    return sizing;
+}
+
+// The pool's width: an explicit `BLACKWALL_PIPELINE_WORKERS` wins over what the
+// machine's sizing decided; with none, the machine decides.
 uint32_t ShimPipelineWorkers() {
     static const uint32_t workers = []() {
         const std::string name(blackwall::gpu::kPipelineWorkersEnvVar);
-        return blackwall::gpu::PipelineWorkersFromValue(std::getenv(name.c_str()));
+        return blackwall::gpu::ResolvePipelineWorkers(
+            std::getenv(name.c_str()), ShimPipelineSizing().logical_processors,
+            ShimPipelineSizing().physical_ram_bytes);
     }();
     return workers;
 }
 
 // The pool is armed by a non-zero wait: with none, every compile is the caller's
-// own and the pool is never consulted.
+// own and the pool is never consulted. The default wait arms it; the run turns
+// it off with `BLACKWALL_PIPELINE_WAIT_MS=0`.
 bool PipelinePoolArmed() { return ShimPipelineWaitMs() > 0; }
 
 blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
     static blackwall::gpu::PipelineWorkerPool pool(
         ShimPipelineWorkers(), ShimPipelineWaitMs(),
         blackwall::gpu::kDefaultSlowPipelineMicros, blackwall::gpu::kDefaultBadPipelineStrikes);
+    // i378: the arming decision is logged once, at the pool's first use.
+    static const bool logged = []() {
+        const blackwall::gpu::PipelinePoolSizing& sizing = ShimPipelineSizing();
+        const std::string override_name(blackwall::gpu::kPipelineWorkersEnvVar);
+        const char* override_value = std::getenv(override_name.c_str());
+        const bool overridden = override_value != nullptr && override_value[0] != '\0';
+        std::cerr << "[Blackwall][d3d12_xs] pipeline pool: workers=" << ShimPipelineWorkers()
+                  << (overridden ? " (override)" : "")
+                  << " logical=" << sizing.logical_processors
+                  << " steady=" << sizing.steady_workers
+                  << " ram_gib="
+                  << (sizing.physical_ram_bytes / (1024ull * 1024ull * 1024ull))
+                  << " band="
+                  << (sizing.ram_band_gib != 0 ? "<" : "")
+                  << sizing.ram_band_gib
+                  << " cap=" << sizing.ram_cap_workers
+                  << " wait_ms=" << ShimPipelineWaitMs()
+                  << " armed=" << (PipelinePoolArmed() ? "yes" : "no") << "\n";
+        return true;
+    }();
+    (void)logged;
     return pool;
 }
 
@@ -3484,7 +3537,14 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
         }
     }
     if (awaited.outcome == blackwall::gpu::PipelineWait::kBad) {
-        return E_FAIL;
+        // i378: the worker's compile already ran and failed, so the caller is
+        // handed the driver's own HRESULT rather than a rewritten E_FAIL. The
+        // caller's refusal handling names E_INVALIDARG (the runtime-coverage
+        // twin retry), and a state skipped as bad by the journal carries the
+        // E_FAIL the deferred result started with, which is what the caller
+        // saw before this path existed.
+        std::lock_guard<std::mutex> lock(deferred->mutex);
+        return deferred->hr;
     }
     // The wait did not cover the compile: build it here rather than wait again, and
     // under the same guard the worker's own compile took.
@@ -13987,8 +14047,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
         hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
         twin_built = SUCCEEDED(hr) && pc_pso != nullptr;
     };
-    // F9: with a wait configured, the compile goes to the pool and is waited for
-    // once. With no wait, this is the one driver call it was before.
+    // F9/i378: with the pool armed, the compile goes to the pool and is waited
+    // for once. With no wait, this is the one driver call it was before. Either
+    // way the tail below does the store, the persist, the trace and the proxy,
+    // so a pooled state carries the same retained description and residency
+    // marks a synchronous one does.
     if (answered_by_library) {
         // The library answered the state: nothing was compiled.
     } else if (PipelinePoolArmed() && !ShaderHeapCeilingArmed()) {
@@ -13996,25 +14059,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
                                              &pc_pso);
         if (FAILED(hr) || !pc_pso) {
             retry_under_twin();
-            if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr != S_OK ? hr : E_FAIL);
         }
-        if (!twin_built && library.library != nullptr && library.library->native != nullptr) {
-            library.library->native->StorePipeline(library_name.c_str(), pc_pso);
-        }
-        if (!twin_built) persist_blob();
-        auto* pooled = new XboxD3D12SimpleObjectProxy();
-        pooled->lpVtbl = kXboxSimpleObjProxyVtbl.data();
-        pooled->pc_obj = pc_pso;
-        pooled->kind = "PipelineState";
-        // F29: what a bind of this state marks, and which device's residency it
-        // belongs to.
-        pooled->pso_cache_digest = state_digest;
-        pooled->owner_device_handle = obj->owner_device_handle;
-        *out = pooled;
-        if (TdrTracker* tracker = TdrOfDeviceHandle(obj->owner_device_handle)) {
-            tracker->RecordPixelShader(reinterpret_cast<uint64_t>(pooled), pixel_shader_hash);
-        }
-        return 0;
     }
     // N7: with the switch off this is one driver call and nothing else, exactly
     // as before. With it on, the ceiling is checked first: CompileShader refuses

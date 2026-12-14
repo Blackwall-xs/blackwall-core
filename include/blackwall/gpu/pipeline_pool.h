@@ -51,14 +51,19 @@ inline constexpr std::string_view kPipelineWorkersEnvVar = "BLACKWALL_PIPELINE_W
 inline constexpr std::string_view kPipelineBookEnvVar = "BLACKWALL_PIPELINE_BOOK";
 inline constexpr std::string_view kPipelineWarmupEnvVar = "BLACKWALL_PIPELINE_WARMUP";
 
-// The wait a run gets without asking: zero, which leaves every compile on the
-// caller's thread and is what every run did before this component existed.
-inline constexpr uint32_t kDefaultPipelineWaitMs = 0;
-// The workers a pool starts with when the run does not say.
+// The wait a run gets without asking: five seconds. The pool is armed by
+// default (i378), so graphics-state creation runs on the pool's workers and not
+// on the calling thread. `kPipelineWaitEnvVar` set to `0` restores the old
+// behaviour whole: every compile is the caller's own, exactly as every run did
+// before this component existed.
+inline constexpr uint32_t kDefaultPipelineWaitMs = 5000;
+// The workers a pool starts with when the machine's sizing cannot be read and
+// the run said nothing (see `SizePipelinePoolForMachine`).
 inline constexpr uint32_t kDefaultPipelineWorkers = 2;
-// The number of workers past which the pool stops growing. A pool wider than
-// this costs more in driver contention than it saves in wall time.
-inline constexpr uint32_t kMaxPipelineWorkers = 16;
+// The number of workers past which the pool stops growing, however wide the
+// machine is. A pool wider than this costs more in driver contention than it
+// saves in wall time, and the RAM band below never asks for more.
+inline constexpr uint32_t kMaxPipelineWorkers = 24;
 // A compile that took at least this long is remembered as slow.
 inline constexpr uint64_t kDefaultSlowPipelineMicros = 2000;
 // The strikes a state's compile may take before it is remembered as bad.
@@ -71,6 +76,52 @@ inline constexpr std::string_view kPipelineBookFileName = "pipeline-book.jsonl";
 // The file name prefix of a recorded shader blob, followed by its hexadecimal
 // digest and ".bin".
 inline constexpr std::string_view kPipelineShaderPrefix = "shader-";
+
+// ---------------------------------------------------------------------------
+// i378: the pool width the machine decides
+// ---------------------------------------------------------------------------
+//
+// A compile holds roughly 400-600 MB of driver working set while it runs, so a
+// pool wider than the machine can carry turns a background compile burst into
+// pagefile thrash. The steady width is three quarters of the logical
+// processors, clamped to [2, kMaxPipelineWorkers]; the physical RAM then caps
+// it: below 16 GiB four workers, below 24 six, below 32 eight, below 64
+// sixteen, otherwise twenty-four. A machine whose numbers cannot be read falls
+// to the smallest safe pool.
+
+struct PipelinePoolSizing {
+    uint32_t logical_processors = 0;
+    uint64_t physical_ram_bytes = 0;
+    uint32_t steady_workers = 0;   // three quarters of the cores, clamped
+    uint32_t ram_cap_workers = 0;  // what the RAM band allows
+    uint32_t workers = 0;          // the smaller of the two
+    // The ceiling of the RAM band that set the cap, in GiB: 16, 24, 32 or 64.
+    // Zero in the top band, where the RAM caps nothing and the cores decide.
+    uint32_t ram_band_gib = 0;
+};
+
+// The pure part of the sizing, so the bands and the clamp are testable without
+// a machine behind them. Zero cores or unreadable RAM falls to the smallest
+// pool: two workers, capped by the under-16 GiB band.
+PipelinePoolSizing SizePipelinePoolForMachine(uint32_t logical_processors,
+                                              uint64_t physical_ram_bytes);
+
+// The machine's own numbers.
+struct PipelinePoolMachine {
+    uint32_t logical_processors = 0;  // the core topology's logical processors
+    uint64_t physical_ram_bytes = 0;  // GlobalMemoryStatusEx; zero when unreadable
+};
+
+// Reads them from the host: the logical processors `QueryHostTopology`
+// reports and the physical RAM `GlobalMemoryStatusEx` answers.
+PipelinePoolMachine QueryPipelinePoolMachine();
+
+// The worker count a run gets: an explicit, non-empty `override_value` (the
+// text of `kPipelineWorkersEnvVar`) wins over the machine, with the clamps
+// `PipelineWorkersFromValue` applies; an unreadable override falls to
+// `kDefaultPipelineWorkers`; everything else is the machine's sizing.
+uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_processors,
+                                uint64_t physical_ram_bytes);
 
 // Only a plain decimal number is a wait; anything else leaves the default.
 uint32_t PipelineWaitMsFromValue(const char* value);

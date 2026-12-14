@@ -112,10 +112,25 @@ rather than guessed).
 
 ## 2. The pipeline worker pool
 
-`BLACKWALL_PIPELINE_WAIT_MS` arms the pool (default 0: every compile is the
-caller's own, exactly as before) and `BLACKWALL_PIPELINE_WORKERS` sets its width
-(default 2, at most 16). With it armed, a graphics pipeline compile is submitted
-to the pool and waited for **once**, for at most the configured time:
+The pool is **armed by default** (i378): a graphics pipeline compile is submitted
+to the pool and waited for **once**, for at most the configured time. The width
+is sized from the machine: three quarters of the logical processors, clamped to
+2..24, then capped by physical RAM (each worker holds roughly 400-600 MB of
+`CreateGraphicsPipelineState` driver working set, so the cap keeps a background
+compile burst from thrashing the pagefile): below 16 GiB four workers, below 24
+six, below 32 eight, below 64 sixteen, otherwise twenty-four. The decision is
+logged once at the pool's first use (`pipeline pool: workers=... logical=...
+steady=... ram_gib=... band=... cap=... wait_ms=... armed=...`), and the pool is
+drained at device teardown, before the host device goes away, with one line of
+its own counters.
+
+- `BLACKWALL_PIPELINE_WAIT_MS` - the wait in milliseconds (default 5000).
+  Setting it to `0` disarms the pool whole: every compile is the caller's own,
+  exactly as before the pool was armed by default.
+- `BLACKWALL_PIPELINE_WORKERS` - an explicit width, which wins over the
+  machine's sizing (clamped to 1..24; unreadable text falls to 2).
+
+With it armed:
 
 - the compile finished inside the wait: the state it built is handed over;
 - the compile did not finish: the calling thread builds the state itself rather
