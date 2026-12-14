@@ -3,6 +3,7 @@
 
 #include "blackwall/runtime/guest_breakpoints.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 #if defined(_WIN32)
@@ -20,6 +21,8 @@
 
 namespace blackwall::runtime {
 
+bool SiteHandleMatch(uint64_t handle_filter, bool handle_filtered, uintptr_t rcx);
+
 namespace {
 
 constexpr unsigned kMaxSites = 64;
@@ -31,6 +34,11 @@ struct Site {
     volatile long long hits = 0;
     unsigned long long first_ms = 0;
     unsigned long long last_ms = 0;
+    // A handle filter (BLACKWALL_GUEST_BP=rva:handle form): only hits whose
+    // rcx (the guest's first argument, the handle being waited on) equals this
+    // value count. 0 means no filter and every hit counts.
+    uint64_t handle_filter = 0;
+    bool handle_filtered = false;
 };
 
 Site g_sites[kMaxSites];
@@ -152,6 +160,17 @@ LONG NTAPI BreakpointFilter(struct _EXCEPTION_POINTERS* info) {
         RestoreSite(*site);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // A handle-filtered site only counts when the guest's first argument
+    // (rcx, the handle being waited on) matches the filter: a poll site that
+    // watches many handles reports only the one the early-init barrier is
+    // parked on.
+    const uintptr_t rcx = info->ContextRecord->Rcx;
+    if (!SiteHandleMatch(site->handle_filter, site->handle_filtered, rcx)) {
+        RestoreSite(*site);
+        SetPending(GetCurrentThreadId(), site);
+        info->ContextRecord->EFlags |= 0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     // Count, restore the shipped byte, and step the instruction in place with
     // the trap flag; the single step above puts the 0xCC back.
     const long long hits = InterlockedIncrement64(&site->hits);
@@ -177,12 +196,19 @@ LONG NTAPI BreakpointFilter(struct _EXCEPTION_POINTERS* info) {
 
 }  // namespace
 
+bool SiteHandleMatch(uint64_t handle_filter, bool handle_filtered, uintptr_t rcx) {
+    if (!handle_filtered) return true;
+    return static_cast<uintptr_t>(handle_filter) == rcx;
+}
+
 bool InstallGuestBreakpoints(uintptr_t guest_base) {
     const char* list = std::getenv("BLACKWALL_GUEST_BP");
     if (!list || list[0] == '\0') return false;
     if (g_veh) return true;
 
-    // The list: comma-separated guest RVAs in hex.
+    // The list: comma-separated `rva` or `rva:handle` entries, both hex.
+    // `rva:handle` installs a handle filter: only hits whose rcx (the guest's
+    // first argument, the handle being waited on) equals `handle` count.
     unsigned parsed = 0;
     const char* p = list;
     while (*p && parsed < kMaxSites) {
@@ -201,6 +227,18 @@ bool InstallGuestBreakpoints(uintptr_t guest_base) {
         site.address = address;
         site.rva = rva;
         site.original = *address;
+        site.handle_filter = 0;
+        site.handle_filtered = false;
+        if (*end == ':') {
+            const char* hstart = end + 1;
+            char* hend = nullptr;
+            const unsigned long long handle = std::strtoull(hstart, &hend, 16);
+            if (hend != hstart) {
+                site.handle_filter = handle;
+                site.handle_filtered = true;
+            }
+            end = hend;
+        }
         if (!WriteByte(address, 0xCC)) {
             site.address = nullptr;
             p = end;
@@ -230,7 +268,10 @@ bool InstallGuestBreakpoints(uintptr_t guest_base) {
     InterlockedExchange(&g_armed, 1);
     char line[96];
     const int len = std::snprintf(line, sizeof(line),
-                                  "[Blackwall][gbp] armed sites=%u\n", g_site_count);
+                                  "[Blackwall][gbp] armed sites=%u filtered=%u\n", g_site_count,
+                                  static_cast<unsigned>(
+                                      std::count_if(g_sites, g_sites + g_site_count,
+                                                    [](const Site& s) { return s.handle_filtered; })));
     if (len > 0) {
         DWORD written = 0;
         WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, static_cast<DWORD>(len),
