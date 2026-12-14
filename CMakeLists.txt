@@ -105,6 +105,7 @@ add_library(blackwall_core STATIC
     src/kernel/xstorage.cpp
     src/gpu/amd_gpu_classifier.cpp
     src/gpu/adapter_selection.cpp
+    src/gpu/adapter_vendor.cpp
     src/gpu/d3d12_backend.cpp
     src/gpu/d3d12_core_probe.cpp
     src/gpu/d3d12_strings.cpp
@@ -1094,6 +1095,12 @@ blackwall_add_test(test_d3d12_xs_cache_decoder tests/test_d3d12_xs_cache_decoder
 target_link_libraries(test_d3d12_xs_cache_decoder PRIVATE d3d12_xs)
 blackwall_add_test(test_title_bringup_tdr tests/test_title_bringup_tdr.cpp)
 target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
+# i378: the DXIL pass-through decision as a three-state switch
+# (BLACKWALL_DXIL_PASSTHROUGH, auto/on/off) resolved from the active
+# adapter's vendor class. The policy and the outcome classification are pure
+# functions in dxil_validator.h, so the whole table runs without a device.
+blackwall_add_test(test_i378_dxil_passthrough tests/test_i378_dxil_passthrough.cpp)
+blackwall_enable_warnings(test_i378_dxil_passthrough)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.
