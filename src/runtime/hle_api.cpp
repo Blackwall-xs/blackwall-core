@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,9 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+#include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/thread_dump.h"
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -2210,6 +2214,151 @@ extern "C" BOOL WINAPI HleSetThreadGroupAffinity(
     return applied ? TRUE : FALSE;
 }
 
+// ---------------------------------------------------------------------------
+// The sync-object trace hooks
+//
+// The i328 boot stalls with twelve job-system threads parked on semaphores
+// nothing signals. These hooks are the observation, not a behaviour change:
+// every one calls the real host API through, and logs only when the run armed
+// BLACKWALL_SYNC_TRACE. The caller line is the return address into the guest,
+// which is what names the guest code that creates and signals the objects.
+// ---------------------------------------------------------------------------
+
+bool SyncTraceEnabled() {
+    static bool enabled = [] {
+        const char* text = std::getenv("BLACKWALL_SYNC_TRACE");
+        return text != nullptr && text[0] == '1' && text[1] == '\0';
+    }();
+    return enabled;
+}
+
+// The caller a hook reports is the first return address on its own stack that
+// lies inside the guest image. The direct return address is the tracing thunk
+// the armed start-up trace put in the IAT slot (a host allocation), so the
+// guest call site sits one frame above it; the walk finds whichever of the two
+// applies. A caller outside the guest entirely (a shim or the runner itself)
+// prints as its raw address.
+uintptr_t SyncCallerAddress() {
+    runtime::StackFrameRecord frames[16];
+    const unsigned walked = runtime::CaptureOwnStack(frames, 16);
+    for (unsigned i = 0; i < walked; ++i) {
+        const uintptr_t address = static_cast<uintptr_t>(frames[i].rip);
+        if (address >= kGuestBase && address < kGuestLimit) {
+            return address;
+        }
+    }
+    // No guest frame: the direct return address is the honest answer.
+    const void* caller = _ReturnAddress();
+    return reinterpret_cast<uintptr_t>(caller);
+}
+
+void SyncLog(const char* format, ...) {
+    if (!SyncTraceEnabled()) return;
+    char body[256];
+    va_list args;
+    va_start(args, format);
+    _vsnprintf_s(body, sizeof(body), _TRUNCATE, format, args);
+    va_end(args);
+    char line[320];
+    // The caller piece lands between the prefix and the body.
+    const uintptr_t address = SyncCallerAddress();
+    char caller_piece[40];
+    if (address >= kGuestBase && address < kGuestLimit) {
+        _snprintf_s(caller_piece, sizeof(caller_piece), _TRUNCATE, "caller=guest+0x%llX",
+                    static_cast<unsigned long long>(address - kGuestBase));
+    } else {
+        _snprintf_s(caller_piece, sizeof(caller_piece), _TRUNCATE, "caller=%llX",
+                    static_cast<unsigned long long>(address));
+    }
+    _snprintf_s(line, sizeof(line), _TRUNCATE, "[Blackwall][sync] %s %s\n", body,
+                caller_piece);
+    std::fputs(line, stderr);
+    std::fflush(stderr);
+}
+
+extern "C" HANDLE WINAPI HleCreateSemaphoreExW(LPSECURITY_ATTRIBUTES attributes,
+                                                LONG initial, LONG maximum,
+                                                LPCWSTR name, DWORD flags,
+                                                DWORD access) {
+    using Fn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, LONG, LONG, LPCWSTR, DWORD, DWORD);
+    static Fn real = Proc<Fn>("kernel32.dll", "CreateSemaphoreExW");
+    HANDLE result = real ? real(attributes, initial, maximum, name, flags, access) : nullptr;
+    SyncLog("CreateSemaphoreExW initial=%ld max=%ld name=%p -> %p", initial, maximum,
+            reinterpret_cast<const void*>(name), reinterpret_cast<void*>(result));
+    return result;
+}
+
+extern "C" HANDLE WINAPI HleCreateSemaphoreW(LPSECURITY_ATTRIBUTES attributes, LONG initial,
+                                              LONG maximum, LPCWSTR name) {
+    using Fn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, LONG, LONG, LPCWSTR);
+    static Fn real = Proc<Fn>("kernelbase.dll", "CreateSemaphoreW");
+    HANDLE result = real ? real(attributes, initial, maximum, name) : nullptr;
+    SyncLog("CreateSemaphoreW initial=%ld max=%ld name=%p -> %p", initial, maximum,
+            reinterpret_cast<const void*>(name), reinterpret_cast<void*>(result));
+    return result;
+}
+
+extern "C" HANDLE WINAPI HleCreateEventW(LPSECURITY_ATTRIBUTES attributes, BOOL manual_reset,
+                                          BOOL initial_state, LPCWSTR name) {
+    using Fn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR);
+    static Fn real = Proc<Fn>("kernel32.dll", "CreateEventW");
+    HANDLE result = real ? real(attributes, manual_reset, initial_state, name) : nullptr;
+    SyncLog("CreateEventW manual=%d initial=%d name=%p -> %p", manual_reset, initial_state,
+            reinterpret_cast<const void*>(name), reinterpret_cast<void*>(result));
+    return result;
+}
+
+extern "C" HANDLE WINAPI HleCreateEventA(LPSECURITY_ATTRIBUTES attributes, BOOL manual_reset,
+                                          BOOL initial_state, LPCSTR name) {
+    using Fn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCSTR);
+    static Fn real = Proc<Fn>("kernel32.dll", "CreateEventA");
+    HANDLE result = real ? real(attributes, manual_reset, initial_state, name) : nullptr;
+    SyncLog("CreateEventA manual=%d initial=%d name=%p -> %p", manual_reset, initial_state,
+            reinterpret_cast<const void*>(name), reinterpret_cast<void*>(result));
+    return result;
+}
+
+extern "C" BOOL WINAPI HleSetEvent(HANDLE event) {
+    using Fn = BOOL(WINAPI*)(HANDLE);
+    static Fn real = Proc<Fn>("kernel32.dll", "SetEvent");
+    const BOOL result = real ? real(event) : FALSE;
+    SyncLog("SetEvent handle=%p -> %d", reinterpret_cast<void*>(event),
+            static_cast<int>(result));
+    return result;
+}
+
+extern "C" BOOL WINAPI HleResetEvent(HANDLE event) {
+    using Fn = BOOL(WINAPI*)(HANDLE);
+    static Fn real = Proc<Fn>("kernel32.dll", "ResetEvent");
+    const BOOL result = real ? real(event) : FALSE;
+    SyncLog("ResetEvent handle=%p -> %d", reinterpret_cast<void*>(event),
+            static_cast<int>(result));
+    return result;
+}
+
+extern "C" BOOL WINAPI HleReleaseSemaphore(HANDLE semaphore, LONG count,
+                                            LPLONG previous) {
+    using Fn = BOOL(WINAPI*)(HANDLE, LONG, LPLONG);
+    static Fn real = Proc<Fn>("kernel32.dll", "ReleaseSemaphore");
+    const BOOL result = real ? real(semaphore, count, previous) : FALSE;
+    SyncLog("ReleaseSemaphore handle=%p count=%ld -> %d",
+            reinterpret_cast<void*>(semaphore), count, static_cast<int>(result));
+    return result;
+}
+
+extern "C" HANDLE WINAPI HleCreateThread(LPSECURITY_ATTRIBUTES attributes, SIZE_T stack,
+                                          LPTHREAD_START_ROUTINE start, LPVOID parameter,
+                                          DWORD flags, LPDWORD id_out) {
+    using Fn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE,
+                               LPVOID, DWORD, LPDWORD);
+    static Fn real = Proc<Fn>("kernel32.dll", "CreateThread");
+    HANDLE result =
+        real ? real(attributes, stack, start, parameter, flags, id_out) : nullptr;
+    SyncLog("CreateThread start=%p param=%p -> %p", reinterpret_cast<void*>(start),
+            parameter, reinterpret_cast<void*>(result));
+    return result;
+}
+
 #endif  // _WIN32
 
 // ---------------------------------------------------------------------------
@@ -2256,6 +2405,20 @@ const Entry* Entries(size_t* count) {
          reinterpret_cast<void*>(&HleSetThreadAffinityMask)},
         {"kernel32.dll", "SetThreadGroupAffinity",
          reinterpret_cast<void*>(&HleSetThreadGroupAffinity)},
+        // The sync-object trace hooks (BLACKWALL_SYNC_TRACE): pass-through
+        // observation of the thread, semaphore and event calls the i328 boot
+        // investigation needs, each logging its guest caller.
+        {"kernel32.dll", "CreateThread", reinterpret_cast<void*>(&HleCreateThread)},
+        {"kernel32.dll", "CreateSemaphoreExW",
+         reinterpret_cast<void*>(&HleCreateSemaphoreExW)},
+        {"kernelbase.dll", "CreateSemaphoreW",
+         reinterpret_cast<void*>(&HleCreateSemaphoreW)},
+        {"kernel32.dll", "CreateEventW", reinterpret_cast<void*>(&HleCreateEventW)},
+        {"kernel32.dll", "CreateEventA", reinterpret_cast<void*>(&HleCreateEventA)},
+        {"kernel32.dll", "SetEvent", reinterpret_cast<void*>(&HleSetEvent)},
+        {"kernel32.dll", "ResetEvent", reinterpret_cast<void*>(&HleResetEvent)},
+        {"kernel32.dll", "ReleaseSemaphore",
+         reinterpret_cast<void*>(&HleReleaseSemaphore)},
 #endif
         {"ucrtbase.dll", "_wfopen", reinterpret_cast<void*>(&HleWfopen)},
         {"ucrtbase.dll", "_wfopen_s", reinterpret_cast<void*>(&HleWfopenS)},
@@ -2352,6 +2515,37 @@ const OrdinalEntry* OrdinalEntries(size_t* count) {
 }
 
 }  // namespace
+
+#if defined(_WIN32)
+// The test entry points: the same hook bodies a guest IAT slot binds to.
+void* TestCreateThread(void* attributes, size_t stack, void* start, void* parameter,
+                       uint32_t flags, uint32_t* id_out) {
+    return HleCreateThread(static_cast<LPSECURITY_ATTRIBUTES>(attributes), stack,
+                           reinterpret_cast<LPTHREAD_START_ROUTINE>(start), parameter,
+                           flags, reinterpret_cast<LPDWORD>(id_out));
+}
+
+void* TestCreateSemaphoreW(void* attributes, int32_t initial, int32_t maximum,
+                           const wchar_t* name) {
+    return HleCreateSemaphoreW(static_cast<LPSECURITY_ATTRIBUTES>(attributes), initial,
+                               maximum, name);
+}
+
+int32_t TestSetEvent(void* event) {
+    return static_cast<int32_t>(HleSetEvent(static_cast<HANDLE>(event)));
+}
+
+int32_t TestResetEvent(void* event) {
+    return static_cast<int32_t>(HleResetEvent(static_cast<HANDLE>(event)));
+}
+
+int32_t TestReleaseSemaphore(void* semaphore, int32_t count, int32_t* previous) {
+    LONG before = 0;
+    const BOOL ok = HleReleaseSemaphore(static_cast<HANDLE>(semaphore), count, &before);
+    if (previous) *previous = before;
+    return static_cast<int32_t>(ok);
+}
+#endif  // _WIN32
 
 void* LookupOverride(
     const std::string& dll_lower,

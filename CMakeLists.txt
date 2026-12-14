@@ -175,6 +175,8 @@ add_library(blackwall_core STATIC
     src/runtime/thread_dump.cpp
     src/runtime/throw_info.cpp
     src/runtime/bringup_watchdog.cpp
+    src/runtime/thread_sampler.cpp
+    src/runtime/guest_breakpoints.cpp
     src/runtime/driver_cache_trim.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
@@ -732,6 +734,8 @@ if(WIN32)
     # -1 sentinel the issue chases.
     blackwall_add_test(test_av_trace tests/test_av_trace.cpp)
     blackwall_enable_warnings(test_av_trace)
+    blackwall_add_test(test_thread_sampler tests/test_thread_sampler.cpp)
+    blackwall_enable_warnings(test_thread_sampler)
     # F53: the shim-open half of the trace is checked against the DirectStorage
     # shim's own open, not against the recorder, so the test calls the real
     # `DStorageOpenFile` / `DStorageOpenXvdFile` of the built DLL.

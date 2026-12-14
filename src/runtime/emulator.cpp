@@ -13,6 +13,8 @@
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/bringup_watchdog.h"
+#include "blackwall/runtime/thread_sampler.h"
+#include "blackwall/runtime/guest_breakpoints.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
@@ -259,6 +261,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     struct BringupForensicsGuard {
         ~BringupForensicsGuard() {
             blackwall::runtime::StopBringupWatchdog();
+            blackwall::runtime::StopThreadSampler();
             blackwall::runtime::RemoveDeviceLostTrap();
         }
     } bringup_forensics_guard;
@@ -268,6 +271,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             std::cout << "[Blackwall][watchdog] armed threshold_ms="
                       << blackwall::runtime::WatchdogThresholdMs()
                       << " poll_ms=" << blackwall::runtime::WatchdogPollMs()
+                      << std::endl;
+        }
+    }
+    if (blackwall::runtime::ThreadSampleIntervalMs() != 0) {
+        if (blackwall::runtime::StartThreadSampler()) {
+            std::cout << "[Blackwall][tsample] armed interval_ms="
+                      << blackwall::runtime::ThreadSampleIntervalMs()
                       << std::endl;
         }
     }
@@ -378,6 +388,11 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // to the system's default tick. The scope ends when the call returns.
         runtime::TimerResolutionGuard timer_resolution;
         InstallCrashReporter(crash_context);
+        // The guest-breakpoint watcher patches after the reporter's tracer is
+        // up, so its vectored handler sits ahead of the tracer's in the chain
+        // and the shipped bytes are back in place before any other filter
+        // looks at the exception.
+        runtime::InstallGuestBreakpoints(static_cast<uintptr_t>(image.MappedBase()));
         // The call into the guest sits in an SEH wrapper whose filter runs on
         // the second pass, after any handler the title itself owns has had its
         // turn: a fault the guest swallows and then dies from further on still
@@ -417,6 +432,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         }
         RemoveCrashReporter();
+        runtime::RemoveGuestBreakpoints();
         // A run that comes back still says what the trace recorded; a run that
         // does not prints it beside the crash report instead.
         std::cout << FormatBootTrace();

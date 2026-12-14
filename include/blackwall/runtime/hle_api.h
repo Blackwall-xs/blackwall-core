@@ -56,4 +56,17 @@ std::wstring TranslatePath(const wchar_t* path);
 void SetThreadPlacementEnabled(bool enabled, const std::string& core_selection);
 bool ThreadPlacementEnabled();
 
+// The sync-object trace hooks' pass-through, for the tests: each calls the
+// same body the guest IAT slot binds to, with the trace's own gate left as the
+// environment set it (off in a test run, so nothing logs). The handles stay
+// void here: this header is read by translation units that never see a
+// windows.h, and the shapes are what the tests hold against them.
+void* TestCreateThread(void* attributes, size_t stack, void* start, void* parameter,
+                       uint32_t flags, uint32_t* id_out);
+void* TestCreateSemaphoreW(void* attributes, int32_t initial, int32_t maximum,
+                           const wchar_t* name);
+int32_t TestSetEvent(void* event);
+int32_t TestResetEvent(void* event);
+int32_t TestReleaseSemaphore(void* semaphore, int32_t count, int32_t* previous);
+
 }  // namespace blackwall::hle
