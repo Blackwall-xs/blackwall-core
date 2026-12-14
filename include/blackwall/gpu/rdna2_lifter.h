@@ -225,15 +225,25 @@ struct LiftReport {
     // loops.  A loop the recovery left alone - a prefix scan, or a wave reduced
     // by something other than one of those operations - is not counted.
     uint32_t wave_reductions = 0;
-    // Stage i354: how many loops the emitter bounded with an iteration counter
-    // and a guard edge, and the cap it bounded them at.  A loop whose carried
-    // value the optimizer folds away - the header phi's back-edge incoming
-    // resolving to the phi itself - lowers to a control flow graph with nothing
-    // but a back edge, and `dxil.dll` refuses that shape ("Loop must have
-    // break").  The guard is the exit edge that exists whatever the program's
-    // data does, so a caller that reads a count here knows the module leaves a
-    // runaway loop at that many iterations instead of hanging the GPU.  Zero
-    // guards is a program with no loops.
+    // Stage i354: how many natural loops the structuring named were bounded with
+    // an iteration counter and a guard edge, and the cap they were bounded at.  A
+    // loop whose carried value the optimizer folds away - the header phi's
+    // back-edge incoming resolving to the phi itself - lowers to a control flow
+    // graph with nothing but a back edge, and `dxil.dll` refuses that shape
+    // ("Loop must have break").  The guard is the exit edge that exists whatever
+    // the program's data does, so a caller that reads a count here knows the
+    // module leaves a runaway loop at that many iterations instead of hanging the
+    // GPU.  Zero guards is a program with no natural loop, or one whose loops the
+    // structuring never named.
+    //
+    // Only a reader of this report sees it.  Neither field is carried into
+    // `ShaderTranslationResult`, and `ReportFromLiftedModule` cannot recover them
+    // from the module bytes (a container's `PSV0` part states bindings, not lift
+    // statistics), so a run that only looks at the shader the device is given has
+    // no count to read: a shader truncated at the cap is diagnosable from this
+    // report and from nowhere else.  Carrying it further needs the lift cache's
+    // on-disk entry to state it too, since a cache hit answers the report of a
+    // cold lift no longer; that is a cache format change, not this stage's.
     uint32_t loop_guards = 0;
     uint32_t loop_counter_cap = 0;
     // The instructions of the program whose lowering has no DXIL form, by name,

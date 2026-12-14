@@ -10355,7 +10355,7 @@ Status LiftRdna2ToDxil(
         unsupported_opcodes = std::move(sorted);
     }
 
-    // ---- i354: a bounded counter and a real exit edge on every loop ----
+    // ---- i354: a bounded counter and a real exit edge on every natural loop ----
     //
     // `dxil.dll` refuses a loop that has nothing but a back edge ("Loop must
     // have break"), and the module's own optimizer produces exactly that shape
@@ -10367,7 +10367,10 @@ Status LiftRdna2ToDxil(
     // natural loop the structuring named gets an iteration-counter phi in its
     // header and a guard edge that leaves the program when the counter reaches
     // the stage's cap.  That exit exists whatever the program's own data does,
-    // so no loop this emitter writes can be folded into one that has none.
+    // so no loop this pass bounds can be folded into one that has none.  A loop
+    // a lowering helper builds for itself (the LDS compare-exchange loop, the
+    // recovered wave reduction) is not walked here: those keep their own
+    // data-dependent exits, and this report does not count them.
     //
     // The header keeps the predecessors its phis were wired for, and that is
     // what the shape below is for: the counter is a phi in the header itself,
