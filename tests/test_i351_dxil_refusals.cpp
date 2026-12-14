@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // i351: the compare forms the lifter used to name with the integer-equality
-// default.  The ISA spells twelve compare forms beside the plain six, and the
-// negated and always-true/false ones (`v_cmp_nge_f32` is not-greater-or-equal,
-// `v_cmp_f_f32` compares nothing) fell through to `pred::kEq`, an integer
-// predicate, so dxil.dll refused the module outright ("Invalid predicate in
+// default.  The ISA spells sixteen compare forms beside the plain six, and
+// the negated, ordered/unordered and always ones (`v_cmp_nge_f32` is
+// not-greater-or-equal, `v_cmp_tru_f32` passes every lane, `v_cmp_f_f32`
+// compares nothing) fell through to `pred::kEq`, an integer predicate, so dxil.dll refused the module outright ("Invalid predicate in
 // FCmp instruction!") and 72 of the boot's cache records died there.
 //
 // The test builds one compute program per compare form, keeps the compare's
@@ -114,7 +114,14 @@ bool LiftAndValidate(uint32_t vopc_opcode, const char* what) {
     PushScratchSink(code, 2u, 0u);              // the answer goes out
     const NativeProgram prog = MakeCompute(std::move(code));
     std::vector<uint8_t> dxbc;
-    const blackwall::Status st = blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc);
+    // The lift runs unoptimized: with the fixpoint on, this program's
+    // operands fold to their start values, the cndmask then folds (both arms
+    // equal) and the compare dies by DCE, so dxil.dll never sees a FCmp and
+    // would pass whatever predicate the lowering used (the same choice the
+    // negative control below makes).
+    blackwall::rdna2::LiftOptions unopt{};
+    unopt.optimize = false;
+    const blackwall::Status st = blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc, unopt);
     if (!st.ok()) {
         std::cerr << "[test_i351_dxil_refusals] " << what << " did not lift: " << st.message
                   << "\n";
@@ -142,24 +149,31 @@ int main() {
         return 1;
     }
 
-    // The negated six and the always-true/false pair beside them: every form
-    // the old default named with the integer-equality predicate.
-    //  VOPC: 0x000 v_cmp_f_f32 ... 0x009 nge, 0x00a nlg, 0x00b ngt, 0x00c nle,
-    //        0x00d neq, 0x00e nlt, 0x00f t.
+    // The negated six, the ordered/unordered pair, the float always-true
+    // spelling and the always-false form beside them: every float form the
+    // old default named with the integer-equality predicate or degraded to a
+    // clear mask.
+    //  VOPC: 0x000 v_cmp_f_f32, 0x007 o, 0x008 u, 0x009 nge, 0x00a nlg,
+    //        0x00b ngt, 0x00c nle, 0x00d neq, 0x00e nlt, 0x00f tru.
     struct Form {
         uint32_t opcode;
         const char* name;
     };
     static constexpr Form kForms[] = {
         {0x000u, "v_cmp_f_f32"},
+        {0x007u, "v_cmp_o_f32"},
+        {0x008u, "v_cmp_u_f32"},
         {0x009u, "v_cmp_nge_f32"},
         {0x00Au, "v_cmp_nlg_f32"},
         {0x00Bu, "v_cmp_ngt_f32"},
         {0x00Cu, "v_cmp_nle_f32"},
         {0x00Du, "v_cmp_neq_f32"},
         {0x00Eu, "v_cmp_nlt_f32"},
-        {0x00Fu, "v_cmp_t_f32"},
+        {0x00Fu, "v_cmp_tru_f32"},
+        {0x027u, "v_cmp_o_f64"},
+        {0x028u, "v_cmp_u_f64"},
         {0x029u, "v_cmp_nge_f64"},
+        {0x02Fu, "v_cmp_tru_f64"},
     };
     for (const Form& form : kForms) {
         I351_CHECK(LiftAndValidate(form.opcode, form.name));
@@ -198,6 +212,33 @@ int main() {
     I351_CHECK(
         blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(negated), negated_module, unopt).ok());
     I351_CHECK(plain_module != negated_module);
+
+    // The float always-true spelling has to write an all-set mask, not the
+    // all-clear one the unnamed-form path degrades to.  The integer
+    // always-true form (`v_cmp_t_i32`) reaches the same all-set path, so the
+    // two programs must lower to the same module; the old bug (tru falling
+    // through unnamed, mask I32(0)) lowers differently and fails here.
+    std::vector<uint8_t> tru = plain;
+    tru.clear();
+    PushSmemX4(tru, 4u, 0u, 0u);
+    PushMov(tru, 0u, 4u);
+    PushMov(tru, 1u, 8u);
+    PushVopc(tru, 0x00Fu, Vgpr(0u), 1u);        // v_cmp_tru_f32
+    PushCndmask(tru, 2u, 4u, 1u);
+    PushScratchSink(tru, 2u, 0u);
+    std::vector<uint8_t> t_i32 = plain;
+    t_i32.clear();
+    PushSmemX4(t_i32, 4u, 0u, 0u);
+    PushMov(t_i32, 0u, 4u);
+    PushMov(t_i32, 1u, 8u);
+    PushVopc(t_i32, 0x087u, Vgpr(0u), 1u);      // v_cmp_t_i32
+    PushCndmask(t_i32, 2u, 4u, 1u);
+    PushScratchSink(t_i32, 2u, 0u);
+    std::vector<uint8_t> tru_module;
+    std::vector<uint8_t> t_module;
+    I351_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(tru), tru_module, unopt).ok());
+    I351_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(t_i32), t_module, unopt).ok());
+    I351_CHECK(tru_module == t_module);
 
     std::cout << "[test_i351_dxil_refusals] " << (sizeof(kForms) / sizeof(kForms[0]))
               << " compare forms lifted and validated against the real dxil.dll; "

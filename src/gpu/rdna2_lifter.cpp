@@ -8700,13 +8700,19 @@ Status LiftRdna2ToDxil(
                         kNle,
                         kNgt,
                         kNge,
+                        kNlg,
+                        kOrd,
+                        kUno,
                         kAlwaysFalse,
                         kAlwaysTrue,
                     };
                     const auto form_of = [](std::string_view n) -> std::optional<CmpForm> {
-                        // The negated forms name the positive form inside
-                        // themselves (`_nlt_` holds `_lt_`), so they are
-                        // matched first.
+                        // The negated and positive spellings are distinct
+                        // substrings (`_nlt_` does not hold `_lt_`), so the
+                        // order is free; the negated ones are listed first to
+                        // read in ISA order.  `_tru_` sits beside `_t_`
+                        // because the float always-true spelling
+                        // (`v_cmp_tru_f32`) holds no `_t_`.
                         if (n.find("_eq_") != std::string_view::npos) return CmpForm::kEq;
                         if (n.find("_neq_") != std::string_view::npos ||
                             n.find("_ne_") != std::string_view::npos ||
@@ -8717,11 +8723,15 @@ Status LiftRdna2ToDxil(
                         if (n.find("_nle_") != std::string_view::npos) return CmpForm::kNle;
                         if (n.find("_ngt_") != std::string_view::npos) return CmpForm::kNgt;
                         if (n.find("_nge_") != std::string_view::npos) return CmpForm::kNge;
+                        if (n.find("_nlg_") != std::string_view::npos) return CmpForm::kNlg;
                         if (n.find("_lt_") != std::string_view::npos) return CmpForm::kLt;
                         if (n.find("_le_") != std::string_view::npos) return CmpForm::kLe;
                         if (n.find("_gt_") != std::string_view::npos) return CmpForm::kGt;
                         if (n.find("_ge_") != std::string_view::npos) return CmpForm::kGe;
+                        if (n.find("_o_") != std::string_view::npos) return CmpForm::kOrd;
+                        if (n.find("_u_") != std::string_view::npos) return CmpForm::kUno;
                         if (n.find("_f_") != std::string_view::npos) return CmpForm::kAlwaysFalse;
+                        if (n.find("_tru_") != std::string_view::npos) return CmpForm::kAlwaysTrue;
                         if (n.find("_t_") != std::string_view::npos) return CmpForm::kAlwaysTrue;
                         return std::nullopt;
                     };
@@ -8778,6 +8788,21 @@ Status LiftRdna2ToDxil(
                         case CmpForm::kNge:
                             p = is_float ? dxil::pred::kUlt
                                          : (is_signed_int ? dxil::pred::kSlt : dxil::pred::kUltI);
+                            break;
+                        case CmpForm::kNlg:
+                            // Not less and not greater on ordered floats is
+                            // ordered-equal.  The integer families spell no
+                            // nlg form, so only the float side reaches here.
+                            p = is_float ? dxil::pred::kOeq : dxil::pred::kEq;
+                            break;
+                        case CmpForm::kOrd:
+                        case CmpForm::kUno:
+                            // The integer families spell no ordered or
+                            // unordered form either; the float predicates are
+                            // the ones that exist.
+                            p = is_float ? (*form == CmpForm::kOrd ? dxil::pred::kOrd
+                                                                  : dxil::pred::kUno)
+                                         : dxil::pred::kEq;
                             break;
                         case CmpForm::kAlwaysFalse:
                         case CmpForm::kAlwaysTrue:
