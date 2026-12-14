@@ -716,6 +716,11 @@ if(WIN32)
     blackwall_add_test(test_crash_symbolizer tests/test_crash_symbolizer.cpp)
     add_dependencies(test_crash_symbolizer xtitleside)
     blackwall_enable_warnings(test_crash_symbolizer)
+    # i320: stale host frames eliminated from the terminating fault's stack
+    # walk so they cannot pollute attribution.
+    blackwall_add_test(test_stale_host_frames tests/test_stale_host_frames.cpp)
+    add_dependencies(test_stale_host_frames xtitleside)
+    blackwall_enable_warnings(test_stale_host_frames)
     # The last-chance report a run prints for itself: one filter, one block, and
     # the exception still leaves the process. The test judges a real unhandled
     # exception by re-running itself as a child, so the block it reads is the one
