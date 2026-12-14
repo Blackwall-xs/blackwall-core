@@ -17031,6 +17031,11 @@ void CacheRefusedRecordDump(uint32_t record_index, uintptr_t record_handle,
         !CacheDescRangeReadable(reinterpret_cast<const void*>(record_handle), record_size)) {
         return;
     }
+    // The lead reads below walk the record's first 0x28 bytes (two {pointer,
+    // size} pairs), so a record smaller than that has no readable lead to
+    // name a block with: dumping it whole would read past the range the
+    // readability check above covered.
+    if (record_size < 0x28u) return;
     const auto write_part = [&](const char* name, const void* bytes, size_t size) {
         char path[MAX_PATH + 80] = {};
         std::snprintf(path, sizeof(path), "%s\\%s.bin", dir, name);

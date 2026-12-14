@@ -720,6 +720,26 @@ int TestRecordsLiveOnWarp() {
     rs_blob->Release();
     SX_REQUIRE(root_signature != nullptr);
 
+    // The signature the duplicate-semantic record is built under: the same
+    // static sampler, plus the input-assembler flag the host requires of a
+    // signature a state with a non-empty input layout is built under.
+    D3D12_ROOT_SIGNATURE_DESC ia_rs_desc{};
+    ia_rs_desc.NumStaticSamplers = 1u;
+    ia_rs_desc.pStaticSamplers = &sampler;
+    ia_rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ID3DBlob* ia_rs_blob = nullptr;
+    SX_CHECK_EQ(D3D12SerializeRootSignature(&ia_rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0,
+                                            &ia_rs_blob, nullptr),
+                S_OK);
+    void* ia_root_signature = nullptr;
+    SX_CHECK_EQ(CallComObject(guest_device, kGuestDevCreateRootSignature, uintptr_t{0},
+                              reinterpret_cast<uintptr_t>(ia_rs_blob->GetBufferPointer()),
+                              static_cast<uintptr_t>(ia_rs_blob->GetBufferSize()), uintptr_t{0},
+                              reinterpret_cast<uintptr_t>(&ia_root_signature)),
+                0);
+    ia_rs_blob->Release();
+    SX_REQUIRE(ia_root_signature != nullptr);
+
     // The record's shapes. Both lead blocks are the record's own structure -
     // the fixed-function blob and a second structure blob the decoders do not
     // name, thirty-two bytes each - and the slots carry the two stages with
@@ -768,6 +788,101 @@ int TestRecordsLiveOnWarp() {
     SX_CHECK(refused_hr != 0);
     SX_CHECK(refused_pso == nullptr);
 
+    // i339: the record whose input-signature blob names one semantic twice -
+    // the boot's blobs carry the same attribute through two formats - must
+    // still answer with a state.  The host refuses an input layout that names
+    // one (semantic, index) pair more than once ("All Semantics in the Input
+    // Layout must be unique"), so the record path keeps the first occurrence
+    // and drops the repeat; without that the state creation is refused and
+    // the record lost whole.  The vertex stage reads the stream the first
+    // element names, so the layout the dedupe leaves is one the state takes.
+    {
+        const auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        // A vertex program that fetches the vertex stream (user data dwords
+        // 0..1) and exports the position out of it, the shape the boot's
+        // vertex-fetch stages carry: the fetch reads byte offset 0, the first
+        // element's byte offset.
+        std::vector<uint8_t> fetch_vs;
+        push_u32(fetch_vs, (0x17Du << 23) | (8u << 16) | (4u << 8) | 0u);  // s_mov_b64 s8, s0
+        push_u32(fetch_vs, (0x3Du << 26) | (0x002u << 18) | (8u << 6) | (8u >> 1));  // s_load_dwordx4 s8, s8
+        push_u32(fetch_vs, 125u << 25);                                    //   no soffset
+        push_u32(fetch_vs, 0xe03c2000u);  // buffer_load_dwordx3 v[1:3], v0, s12, off=0, idxen
+        push_u32(fetch_vs, 0x80020100u);
+        push_u32(fetch_vs, (0x3Eu << 26) | (12u << 4) | 0xFu);  // exp pos0, v1..v3, v0
+        push_u32(fetch_vs, 0u | (1u << 8) | (2u << 16) | (3u << 24));
+        push_u32(fetch_vs, kEndpgm);
+        while (fetch_vs.size() < 0x40u) push_u32(fetch_vs, 0u);
+        // The vertex-stream metadata row: the descriptor table header and the
+        // digest, with no binding entry - the stream is one the record's
+        // layout holds none for, the way the console hands the streams over.
+        std::vector<uint8_t> fetch_meta;
+        const auto entry = [&push_u32, &fetch_meta](std::initializer_list<uint32_t> words) {
+            for (uint32_t w : words) push_u32(fetch_meta, w);
+        };
+        entry({2u, 0u, 0x46u, 0x00008440u});
+        entry({0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+        const uint32_t declared_meta = static_cast<uint32_t>(fetch_meta.size()) - 12u;
+        for (int i = 0; i < 4; ++i) {
+            fetch_meta[4 + i] = static_cast<uint8_t>((declared_meta >> (i * 8)) & 0xFFu);
+        }
+        // The input-signature blob with one (semantic, index) pair twice: two
+        // POSITION entries, the first at byte offset 0 of the stream, the
+        // repeat at 12, each a three-float element.
+        const auto build_duplicate_blob = []() {
+            std::vector<uint8_t> blob;
+            blob.resize(80u, 0u);
+            const auto put_word = [&blob](size_t at, uint32_t v) {
+                for (int i = 0; i < 4; ++i) {
+                    blob[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+                }
+            };
+            put_word(0x4Cu, 2u);  // two elements
+            const uint32_t offsets[2] = {0u, 12u};
+            for (uint32_t element : {0u, 1u}) {
+                for (int i = 0; i < 4; ++i) {
+                    blob.push_back(static_cast<uint8_t>((9u >> (i * 8)) & 0xFFu));  // "POSITION\0"
+                }
+                for (const char* p = "POSITION"; *p != '\0'; ++p) {
+                    blob.push_back(static_cast<uint8_t>(*p));
+                }
+                blob.push_back(0u);
+                for (int i = 0; i < 24; ++i) blob.push_back(0u);
+                const size_t tail_at = blob.size() - 24u;
+                put_word(tail_at + 4u, 6u);               // the tail's format word, three floats
+                put_word(tail_at + 10u, offsets[element]);  // the tail's byte offset
+            }
+            put_word(0x38u, static_cast<uint32_t>(blob.size()) - 76u);  // the size word
+            return blob;
+        };
+        const std::vector<uint8_t> duplicate_signature = build_duplicate_blob();
+        std::vector<blackwall::rdna2::CacheInputElement> elements;
+        SX_CHECK(blackwall::DecodePipelineCacheInputSignature(duplicate_signature.data(),
+                                                              duplicate_signature.size(),
+                                                              elements).ok());
+        SX_CHECK_EQ(elements.size(), 2u);  // the decode still sees both entries
+        SX_CHECK(elements[0].name == "POSITION" && elements[1].name == "POSITION");
+        const std::vector<uint8_t> duplicate_record =
+            BuildRecord(ia_root_signature, duplicate_signature, fixed_function, fetch_vs,
+                        fetch_meta, ps_code, ps_meta);
+        void* deduped_pso = nullptr;
+        const intptr_t deduped_hr = CallComObject(
+            guest_device, kGuestDevCreatePipelineStateCacheDesc,
+            reinterpret_cast<uintptr_t>(duplicate_record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(&deduped_pso));
+        if (deduped_hr != 0 || deduped_pso == nullptr) {
+            std::fprintf(stderr,
+                         "[test_d3d12_xs_cache_decoder] the duplicate-semantic record was "
+                         "refused: 0x%08llx - the input layout must keep one of each (semantic, "
+                         "index) pair\n",
+                         static_cast<unsigned long long>(static_cast<uint32_t>(deduped_hr)));
+            return 1;
+        }
+        CallComObject(deduped_pso, kGuestRelease);
+    }
+
+    CallComObject(ia_root_signature, kGuestRelease);
     CallComObject(root_signature, kGuestRelease);
     CallComObject(guest_device, kGuestRelease);
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
