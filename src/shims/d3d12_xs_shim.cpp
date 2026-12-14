@@ -16746,6 +16746,42 @@ void CacheRefusedBlockDump(uint32_t record_index, uintptr_t record_handle, uint3
     }
 }
 
+// i318: a lifted module dxil.dll refuses is the class the boot's remaining
+// E_FAILs belong to, and the validator's own message names the instruction.
+// The refusal lines are capped at 16, so a boot with hundreds of refusals
+// shows only the first ones; this dump collects the whole class instead - the
+// block's own console bytes, its stage metadata and the lifted DXIL - when
+// BLACKWALL_DXIL_DUMP_DIR names a directory, bounded at 4096 files so a boot
+// cannot fill a disk. Nothing collected is committed; the files land in the
+// directory the run named, and a scratch tool buckets them by the validator's
+// message.
+void DxilRefusedModuleDump(uint32_t record_index, uint32_t block_index, const void* code,
+                           size_t code_size, const void* metadata, size_t metadata_size,
+                           const void* lifted, size_t lifted_size) {
+    static std::atomic<uint32_t> s_files_written{0};
+    if (code == nullptr || s_files_written.load(std::memory_order_relaxed) >= 4096u) return;
+    const char* dir = std::getenv("BLACKWALL_DXIL_DUMP_DIR");
+    if (dir == nullptr || dir[0] == '\0') return;
+    char path[MAX_PATH + 64] = {};
+    const auto write_part = [&](const char* role, const void* bytes, size_t size) {
+        std::snprintf(path, sizeof(path), "%s\\dxil-rec%u-blk%u-%s.bin", dir, record_index,
+                      block_index, role);
+        FILE* out = std::fopen(path, "wb");
+        if (out == nullptr) return false;
+        const size_t wrote = std::fwrite(bytes, 1, size, out);
+        std::fclose(out);
+        if (wrote != size) {
+            std::remove(path);
+            return false;
+        }
+        return true;
+    };
+    if (!write_part("code", code, code_size)) return;
+    if (metadata != nullptr && metadata_size != 0u) write_part("meta", metadata, metadata_size);
+    if (lifted != nullptr && lifted_size != 0u) write_part("lifted", lifted, lifted_size);
+    s_files_written.fetch_add(1, std::memory_order_relaxed);
+}
+
 // One line of refusal with the record's identity, and the AV ring record the
 // fault tracer prints beside a guest fault. The line is capped - a boot hands
 // the slot thousands of records - but the ring record is not: the ring holds
@@ -17135,6 +17171,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             // programs agree but whose input signatures differ are two lifts.
             cache_input_hash = blackwall::HashShaderBytes(
                 reinterpret_cast<const uint8_t*>(blocks[lead].code), blocks[lead].size);
+            // i318: the input-signature blob is part of what a record's stage
+            // lifts read, so the dump carries it beside the refused modules.
+            if (const char* dir = std::getenv("BLACKWALL_DXIL_DUMP_DIR");
+                dir != nullptr && dir[0] != '\0') {
+                char path[MAX_PATH + 64] = {};
+                std::snprintf(path, sizeof(path), "%s\\isg-rec%u-blk%u.bin", dir, seen, lead);
+                if (FILE* out = std::fopen(path, "wb")) {
+                    const size_t wrote = std::fwrite(reinterpret_cast<const void*>(blocks[lead].code),
+                                                     1, blocks[lead].size, out);
+                    std::fclose(out);
+                    if (wrote != blocks[lead].size) std::remove(path);
+                }
+            }
         }
     }
     if (!cache_inputs.empty()) {
@@ -17240,6 +17289,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                 blackwall::dxil::ValidateDxbcContainer(translated[i].pc_bytecode);
             if (vr.available && !vr.passed) {
                 g_pso_cache_dxil_refused.fetch_add(1, std::memory_order_relaxed);
+                DxilRefusedModuleDump(
+                    seen, i, reinterpret_cast<const void*>(blocks[i].code), blocks[i].size,
+                    blocks[i].metadata, blocks[i].metadata_size, translated[i].pc_bytecode.data(),
+                    translated[i].pc_bytecode.size());
                 static std::atomic<uint32_t> s_dxil_logged{0};
                 if (TraceEnabled() && s_dxil_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
                     char line[288];

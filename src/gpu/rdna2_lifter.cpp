@@ -2562,6 +2562,15 @@ Status LiftRdna2ToDxil(
     auto as_i32 = [&](dxil::V f) -> dxil::V {
         return mod.EmitCast(cur, dxil::Cast::Bitcast, f, i32_t);
     };
+    // The raw register bits of a value the ISA reads as a bit pattern. A value
+    // the builder holds as an f32 (an interpolated input, a sampled lane) is
+    // bitcast to the i32 its bits live in, so the 16-bit extractions below read
+    // the same register bytes the hardware reads. A value already held as an
+    // i32 passes through unchanged, so every module whose sources were
+    // integer-typed lifts exactly as it did before.
+    auto reg_bits = [&](dxil::V v) -> dxil::V {
+        return mod.TypeOf(v) == f32_t ? as_i32(v) : v;
+    };
     auto float_const = [&](float f) -> dxil::V { return mod.F32Bits(F32BitsOf(f)); };
 
     // Whether the float `f` is a NaN, by its bits: an unordered compare may be
@@ -2662,7 +2671,7 @@ Status LiftRdna2ToDxil(
         if (op.kind == Operand::Kind::Const && op.code >= 240u && op.code <= 248u) {
             return mod.I32(InlineF16Bits(op.code));
         }
-        dxil::V x = read_op(cur, inst, op);
+        dxil::V x = reg_bits(read_op(cur, inst, op));
         if (((v.opsel >> k) & 1u) != 0u) {
             x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
         }
@@ -2693,7 +2702,7 @@ Status LiftRdna2ToDxil(
     // and keeps the other half.
     auto write_half = [&](const IrInst& inst, const ValuFields& v, dxil::V x, bool high) {
         if (!v.dst.has_value()) return;
-        const dxil::V old = read_op(cur, inst, *v.dst);
+        const dxil::V old = reg_bits(read_op(cur, inst, *v.dst));
         const dxil::V bits = mod.EmitBin(cur, dxil::Bin::And, x, mod.I32(0xFFFFu));
         dxil::V placed = bits;
         dxil::V keep = mod.I32(0xFFFF0000u);
@@ -2788,9 +2797,11 @@ Status LiftRdna2ToDxil(
     // suffix names, and the half it does not name kept from the value the
     // destination register already held.  `high` is the `_d16_hi` suffix.
     auto d16_merge = [&](dxil::V old_dword, dxil::V value, bool high) -> dxil::V {
-        const dxil::V bits = mod.EmitBin(cur, dxil::Bin::And, value, mod.I32(0xFFFFu));
+        const dxil::V bits =
+            mod.EmitBin(cur, dxil::Bin::And, reg_bits(value), mod.I32(0xFFFFu));
         const dxil::V keep = mod.I32(high ? 0x0000FFFFu : 0xFFFF0000u);
-        const dxil::V kept = mod.EmitBin(cur, dxil::Bin::And, old_dword, keep);
+        const dxil::V kept =
+            mod.EmitBin(cur, dxil::Bin::And, reg_bits(old_dword), keep);
         if (!high) return mod.EmitBin(cur, dxil::Bin::Or, kept, bits);
         return mod.EmitBin(cur, dxil::Bin::Or, kept,
                            mod.EmitBin(cur, dxil::Bin::Shl, bits, mod.I32(16u)));
@@ -3900,7 +3911,7 @@ Status LiftRdna2ToDxil(
         if (is_float && op.kind == Operand::Kind::Const && op.code >= 240u && op.code <= 248u) {
             x = mod.I32(InlineF16Bits(op.code));
         } else {
-            x = read_op(cur, inst, op);
+            x = reg_bits(read_op(cur, inst, op));
         }
         const uint32_t sel = (high ? v.opsel_hi : v.opsel) >> (k & 1u);
         if ((sel & 1u) != 0u) x = mod.EmitBin(cur, dxil::Bin::LShr, x, mod.I32(16));
@@ -4125,7 +4136,8 @@ Status LiftRdna2ToDxil(
                 if (op == "fmac_f16" && k == 2u) {
                     // A VOP2 operation (no op_sel) whose third source is its
                     // destination.
-                    dxil::V raw = v.dst.has_value() ? read_op(cur, inst, *v.dst) : mod.I32(0);
+                    dxil::V raw =
+                        v.dst.has_value() ? reg_bits(read_op(cur, inst, *v.dst)) : mod.I32(0);
                     if (high) raw = mod.EmitBin(cur, dxil::Bin::LShr, raw, mod.I32(16));
                     x = mod.EmitBin(cur, dxil::Bin::And, raw, mod.I32(0xFFFFu));
                 } else {
@@ -5721,7 +5733,7 @@ Status LiftRdna2ToDxil(
             // in the named half for the other two.
             if (v.src.size() < 3u) return false;
             const auto mix_src = [&](uint32_t k) -> dxil::V {
-                const dxil::V raw = read_op(cur, inst, v.src[k]);
+                const dxil::V raw = reg_bits(read_op(cur, inst, v.src[k]));
                 dxil::V f = as_f32(raw);
                 if (((v.opsel >> k) & 1u) != 0u) {
                     f = from_f16(mod.EmitBin(cur, dxil::Bin::And, raw, mod.I32(0xFFFFu)));
@@ -7483,8 +7495,21 @@ Status LiftRdna2ToDxil(
                     // The gradients take a register each, or half of one.
                     const uint32_t grad_regs = has_grads ? (img->a16 ? 1u : 2u) : 0u;
                     const uint32_t coord_base = whole + grad_regs;
+                    // The coordinates the instruction's own dimension names: a
+                    // sample on a view whose declared shape needs more than
+                    // that (the game samples its array views with 2D
+                    // instructions and lets the descriptor pick the slice)
+                    // reads the register beyond them undefined on the console,
+                    // and dxil.dll requires the coordinate defined, so the
+                    // lift hands over zero, the bound view's first layer.
+                    const uint32_t instr_coords =
+                        img->addr.size() == 1u && img->addr[0].dwords > coord_base
+                            ? (img->a16 ? 2u * (img->addr[0].dwords - coord_base)
+                                        : img->addr[0].dwords - coord_base)
+                            : ncoords;
                     // The `k`-th coordinate, as a float.
                     const auto coord_f32 = [&](uint32_t k) -> dxil::V {
+                        if (k >= instr_coords) return mod.F32Bits(f32_bits(0.0f));
                         const uint32_t reg_index = coord_base + (img->a16 ? (k / 2u) : k);
                         dxil::V x = read_vgpr(cur, inst, addr_reg(reg_index));
                         if (img->a16) {
@@ -7617,17 +7642,36 @@ Status LiftRdna2ToDxil(
                         }
                         write_results(inst, vals);
                     } else if (is_sample) {
-                        record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                        const ResourceBinding* view_meta =
+                            record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
                         record_descriptor_binding(1u, 14u, 3u, img->sampler->code);  // sampler
                         const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
                         const dxil::V sh =
                             make_descriptor_handle(cur, 3, img->sampler->code);
                         // The coordinates of the view, and `undef` for the
                         // ones its dimensions do not take (dxil.dll refuses a
-                        // value there).
+                        // value there).  The count follows the view the
+                        // program's tables declare, not the instruction's own
+                        // dimension: the game binds array views to slots its
+                        // shaders sample with 2D instructions and takes the
+                        // layer the descriptor itself names, so a declared
+                        // array shape needs its layer coordinate defined (the
+                        // coordinate reads hand over zero past what the
+                        // instruction carries).
+                        uint32_t declared_ncoords = ncoords;
+                        if (view_meta != nullptr && view_meta->dxil_kind != 0u) {
+                            switch (view_meta->dxil_kind) {
+                                case 1u: case 6u: declared_ncoords = 1u; break;
+                                case 2u: declared_ncoords = 2u; break;
+                                case 4u: case 5u: case 7u: case 9u:
+                                    declared_ncoords = 3u; break;
+                                default: break;
+                            }
+                        }
                         std::vector<dxil::V> cs;
                         for (uint32_t k = 0; k < 4u; ++k) {
-                            cs.push_back(k < ncoords ? coord_f32(k) : mod.Undef(f32_t));
+                            cs.push_back(k < declared_ncoords ? coord_f32(k)
+                                                              : mod.Undef(f32_t));
                         }
                         // The texel offsets: x in bits 0-5 and y in 8-13
                         // of the offset word, signed.
@@ -7744,19 +7788,38 @@ Status LiftRdna2ToDxil(
                         write_results(inst, vals);
                     } else {
                         // A load.
-                        record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
+                        const ResourceBinding* view_meta =
+                            record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
                         const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
                         const bool with_mip = (name == "image_load_mip");
                         const dxil::V mip =
                             with_mip ? read_vgpr(cur, inst, addr_reg(0)) : mod.I32(0);
                         const uint32_t base = with_mip ? 1u : 0u;
+                        // The texel offsets the declared shape offsets: dxil.dll
+                        // requires the offset of a dimension the view does not
+                        // have to be undefined (an array's layer is the
+                        // coordinate, not an offset, and a cube takes no
+                        // offset at all).
+                        uint32_t off_dims = 3u;
+                        const uint32_t declared_kind =
+                            view_meta != nullptr && view_meta->dxil_kind != 0u
+                                ? view_meta->dxil_kind
+                                : kind;
+                        switch (declared_kind) {
+                            case 1u: case 6u: off_dims = 1u; break;
+                            case 2u: case 7u: off_dims = 2u; break;
+                            case 5u: case 9u: off_dims = 0u; break;
+                            default: break;
+                        }
                         const dxil::V res = mod.EmitCall(
                             cur, ensure_tex_load(),
                             {mod.I32(66), h, mip,
                              (base + 0u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 0u)) : mod.I32(0),
                              (base + 1u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 1u)) : mod.I32(0),
                              (base + 2u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 2u)) : mod.I32(0),
-                             mod.I32(0), mod.I32(0), mod.I32(0)});
+                             off_dims > 0u ? mod.I32(0) : mod.Undef(i32_t),
+                             off_dims > 1u ? mod.I32(0) : mod.Undef(i32_t),
+                             off_dims > 2u ? mod.I32(0) : mod.Undef(i32_t)});
                         std::vector<dxil::V> vals;
                         for (uint32_t k = 0; k < 4u; ++k) {
                             vals.push_back(mod.EmitCast(
@@ -10173,6 +10236,20 @@ Status LiftRdna2ToDxil(
     };
     std::vector<ResRec> res_recs;
     uint32_t next_cls_id[4] = {0, 0, 0, 0};
+    // A structured view whose stride the program's tables do not state is
+    // recorded raw: dxil.dll requires every structured access to carry a
+    // defined index and a defined offset, which a stride of zero cannot
+    // produce (the byte address would have to split), while a raw view takes
+    // the byte address alone. The accesses to such a view compute raw
+    // coordinates for the same reason, and the PSV0 part has to name the
+    // same kind the module's resource table does, so the mapping runs here,
+    // before both the dx.resources records and the PSV0 bindings derive.
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const ResourceBinding* meta = binding_meta[i];
+        if (bindings[i].dxil_kind == 12u && (meta == nullptr || meta->stride == 0u)) {
+            bindings[i].dxil_kind = 11u;  // ResourceKind::kRawBuffer
+        }
+    }
     auto psv_to_cls = [](uint32_t pk) -> uint32_t {
         switch (pk) {
             case 4u: return 0u;  // SRV
@@ -10205,6 +10282,9 @@ Status LiftRdna2ToDxil(
         std::vector<std::optional<dxil::Md>> records;
         for (const auto& r : res_recs) {
             if (r.cls != cls) continue;
+            // The kind here is the one the mapping above recorded: a
+            // structured view without a stride already reads as raw.
+            const uint32_t kind = r.dxil_kind;
             // Variable: for a library, the global the export's body loads (the
             // use the runtime data's reach record derives from); otherwise an
             // undef pointer to a named struct type.
@@ -10220,11 +10300,11 @@ Status LiftRdna2ToDxil(
                 dxil::Ty struct_ty;
                 switch (cls) {
                     case 0u:  // SRV
-                        if (r.dxil_kind == 16u) {
+                        if (kind == 16u) {
                             struct_ty = mod.NamedStruct("struct.RaytracingAccelerationStructure", {i32_t});
-                        } else if (r.dxil_kind >= 1u && r.dxil_kind <= 9u) {
+                        } else if (kind >= 1u && kind <= 9u) {
                             struct_ty = mod.NamedStruct("struct.Texture2D", {i32_t});
-                        } else if (r.dxil_kind == 12u) {
+                        } else if (kind == 12u) {
                             struct_ty = mod.NamedStruct("struct.StructuredBuffer", {i32_t});
                         } else {
                             struct_ty = mod.NamedStruct("struct.ByteAddressBuffer", {i32_t});
@@ -10257,13 +10337,21 @@ Status LiftRdna2ToDxil(
             if (cls == 0u) {
                 // SRV: [id, var, name, space, lower, range, shape, sampleCount, tags]
                 std::optional<dxil::Md> tags = std::nullopt;
+                // A texture a sample op reads must declare the component type
+                // its format returns (UNORM, SNORM or a float family member);
+                // the program's used table records it when it has one.
+                const bool sampled_texture =
+                    kind == 1u || kind == 2u || kind == 4u || kind == 5u ||
+                    kind == 6u || kind == 7u || kind == 9u;
                 if (r.meta != nullptr && r.meta->element_type != 0u) {
                     // The element type the program's used table records.
                     tags = mod.MdNode({md_i32(0), md_i32(r.meta->element_type)});
-                } else if (r.dxil_kind == 2u) {
-                    // Texture2D: tag 0 (ElementType) = 9 (f32)
+                } else if (sampled_texture) {
+                    // Texture2D and the rest of the sampled family: tag 0
+                    // (ElementType) = 9 (f32), the same fallback for every
+                    // shape dxil.dll demands a return type of.
                     tags = mod.MdNode({md_i32(0), md_i32(9)});
-                } else if (r.dxil_kind == 16u) {
+                } else if (kind == 16u) {
                     // An acceleration structure's element type is a u32, which
                     // dxil.dll requires of the view's return type.
                     tags = mod.MdNode({md_i32(0), md_i32(4)});
@@ -10271,7 +10359,7 @@ Status LiftRdna2ToDxil(
                 records.push_back(mod.MdNode({
                     md_i32(r.id), var_md, empty_str,
                     md_i32(space), md_i32(r.reg), md_i32(range),
-                    md_i32(r.dxil_kind), md_i32(0), tags,
+                    md_i32(kind), md_i32(0), tags,
                 }));
             } else if (cls == 1u) {
                 // UAV: [id, var, name, space, lower, range, shape, coherent, counter, rasterOrdered, tags]
@@ -10282,7 +10370,7 @@ Status LiftRdna2ToDxil(
                 records.push_back(mod.MdNode({
                     md_i32(r.id), var_md, empty_str,
                     md_i32(space), md_i32(r.reg), md_i32(range),
-                    md_i32(r.dxil_kind), md_bool(false), md_bool(false), md_bool(false),
+                    md_i32(kind), md_bool(false), md_bool(false), md_bool(false),
                     tags,
                 }));
             } else if (cls == 2u) {

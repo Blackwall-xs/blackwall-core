@@ -321,6 +321,110 @@ int TestDecodes() {
         }
     }
 
+    // i318: the three lift-fidelity pins the boot's own modules measured.
+    // Each one lifts a program the pre-fix lifter raised into a module
+    // dxil.dll refused, so every pin is a regression gate on the real
+    // validator, the way the gather pin above is.
+    {
+        constexpr uint32_t kVop2AddF32 = 0x003u;
+        constexpr uint32_t kVop2AndB32 = 0x036u;
+        constexpr uint32_t kVop3pFmaMixloF16 = 0x021u;
+        constexpr uint32_t kMubufStoreDword = 0x01Cu;
+        constexpr uint32_t kMimgLoad = 0x000u;
+        const auto put = [](std::vector<uint8_t>& buf, uint32_t w) {
+            push_u32(buf, w);
+        };
+        const auto store_v4_via_scratch = [&put](std::vector<uint8_t>& buf) {
+            put(buf, (0x38u << 26) | (kMubufStoreDword << 18) | (1u << 12));
+            put(buf, (3u << 16) | (4u << 8) | 8u | (0x7Fu << 24));
+        };
+        const auto lift_and_pin = [](const std::vector<uint8_t>& program_code,
+                                     const char* what) {
+            blackwall::rdna2::NativeProgram program{};
+            program.stage = blackwall::rdna2::HwStage::Cs;
+            program.threads = {64u, 1u, 1u};
+            program.wave64 = true;
+            program.vgprs = 16;
+            program.sgprs = 32;
+            program.code = program_code;
+            std::vector<uint8_t> lifted;
+            const blackwall::Status lift = blackwall::rdna2::LiftRdna2ToDxil(program, lifted);
+            SX_CHECK(lift.ok());
+            if (lift.ok()) {
+                const blackwall::dxil::DxilValidationResult vr =
+                    blackwall::dxil::ValidateDxbcContainer(lifted);
+                if (!vr.available) {
+                    std::cout << "[test_d3d12_xs_cache_decoder] no dxil.dll, the lifted "
+                                 << what << " is not judged here\n";
+                } else {
+                    if (!vr.passed) {
+                        std::fprintf(stderr,
+                                     "[test_d3d12_xs_cache_decoder] dxil.dll refused the "
+                                     "lifted %s: %s\n",
+                                     what, vr.error.c_str());
+                    }
+                    SX_CHECK(vr.passed);
+                }
+            }
+        };
+        // The f16 half-extraction pin: a packed-f16 multiply-add whose
+        // `op_sel` names the half of a source the lifter holds as an f32 (an
+        // ALU float result).  The extraction is the f32's own bits, so the
+        // lift bitcasts it to the i32 the 16-bit mask reads; a module that
+        // masks the f32 value itself is refused ("Invalid record").
+        {
+            std::vector<uint8_t> code;
+            put(code, (kVop2AddF32 << 25) | (4u << 17) | (1u << 9) | 0u);  // v4 = v0 + v1
+            put(code, (0x33u << 26) | (kVop3pFmaMixloF16 << 16) | 5u |
+                          (1u << 11));                                        // opsel src0
+            put(code, (3u << 18) | (2u << 9) | 4u);                           // v5 = fma(v4, v2, v3)
+            store_v4_via_scratch(code);
+            put(code, kEndpgm);
+            lift_and_pin(code, "f16 half of an f32 source");
+        }
+        // The array-view pin: a gather on a 2D-array view.  dxil.dll requires
+        // the view's ElementType tag to name a float-family component type a
+        // sample op reads, so the lift states one for every sampled shape the
+        // program's own tables leave unstated ("Invalid resource return
+        // type").
+        {
+            constexpr uint32_t kVop2LshlrevB32 = 0x01Au;
+            constexpr uint32_t kSmemLoadDwordx4 = 0x002u;
+            constexpr uint32_t kMimgGather4Lz = 0x047u;
+            std::vector<uint8_t> code;
+            put(code, (kVop2LshlrevB32 << 25) | (8u << 17) | (0u << 9) | (128u + 2u));
+            put(code, (0x3Du << 26) | (kSmemLoadDwordx4 << 18) | (16u << 6) | (4u >> 1));
+            put(code, (3u << 25));
+            put(code, (0x3Du << 26) | (kSmemLoadDwordx4 << 18) | (24u << 6) | (4u >> 1));
+            put(code, (3u << 25));
+            put(code, (0x3Cu << 26) | (kMimgGather4Lz << 18) | (5u << 3) | (0x1u << 8));
+            put(code, (6u << 21) | (4u << 16) | (4u << 8) | 8u);
+            store_v4_via_scratch(code);
+            put(code, kEndpgm);
+            lift_and_pin(code, "2D-array gather");
+        }
+        // The array-load offsets pin: a load through a 2D-array view states
+        // offsets only for the dimensions the view offsets (an array's layer
+        // is the coordinate, not an offset), so the layer's offset stays
+        // undefined ("out of bound offset must be undef").
+        {
+            constexpr uint32_t kVop2LshlrevB32 = 0x01Au;
+            constexpr uint32_t kSmemLoadDwordx4 = 0x002u;
+            std::vector<uint8_t> code;
+            put(code, (kVop2LshlrevB32 << 25) | (8u << 17) | (0u << 9) | (128u + 2u));
+            put(code, (0x3Du << 26) | (kSmemLoadDwordx4 << 18) | (16u << 6) | (4u >> 1));
+            put(code, (3u << 25));
+            put(code, (0x3Cu << 26) | (kMimgLoad << 18) | (5u << 3) | (0xFu << 8));
+            put(code, (4u << 16) | (4u << 8) | 8u);
+            for (uint32_t v = 4u; v <= 7u; ++v) {
+                put(code, (0x38u << 26) | (kMubufStoreDword << 18) | (1u << 12));
+                put(code, (3u << 16) | (4u << 8) | v | (0x7Fu << 24));
+            }
+            put(code, kEndpgm);
+            lift_and_pin(code, "2D-array load offsets");
+        }
+    }
+
     std::cout << "[test_d3d12_xs_cache_decoder] the four decodes answer\n";
     return 0;
 }
