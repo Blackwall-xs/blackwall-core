@@ -435,6 +435,40 @@ int TestDecodes() {
             put(code, kEndpgm);
             lift_and_pin(code, blackwall::rdna2::HwStage::Cs, "2D-array load offsets");
         }
+        // The dword-store pin: a `buffer_store_dword` whose data register the
+        // lifter holds as an f32.  The raw store reads the register's bits, so
+        // an f32-held value is bitcast to the i32 dxil.dll's raw-store i32
+        // parameter expects; masking the f32 itself is the "Invalid record"
+        // class.  A pixel program's interpolated input feeds the store, so the
+        // held value is f32.
+        {
+            constexpr uint32_t kMubufStoreDword = 0x01cu;
+            std::vector<uint8_t> code;
+            // v4 = interp(attribute 0, channel 0), held as an f32.
+            put(code, (0x32u << 26) | (4u << 18) | (0u << 10) | (0u << 8) | 0u);
+            // buffer_store_dword s[12..15], v[4..4] @ v8, data = v4 (f32).
+            put(code, (0x38u << 26) | (kMubufStoreDword << 18) | (1u << 12));
+            put(code, (3u << 16) | (4u << 8) | 8u | (0x7Fu << 24));
+            put(code, kEndpgm);
+            lift_and_pin(code, blackwall::rdna2::HwStage::Ps,
+                         "buffer dword store of an f32-held dword");
+        }
+        // The atomic pin: a `buffer_atomic_add` whose value register the
+        // lifter holds as an f32.  The atomic call's i32 parameter names the
+        // register's bits, so an f32-held value is bitcast instead of masked;
+        // masking the f32 is refused ("Invalid record").
+        {
+            constexpr uint32_t kMubufAtomicAdd = 0x032u;
+            std::vector<uint8_t> code;
+            // v4 held as an f32 (an interpolated input).
+            put(code, (0x32u << 26) | (4u << 18) | (0u << 10) | (0u << 8) | 0u);
+            // buffer_atomic_add s[12..15], v[4..4] @ v8, value = v4 (f32).
+            put(code, (0x38u << 26) | (kMubufAtomicAdd << 18) | (1u << 12));
+            put(code, (3u << 16) | (4u << 8) | 8u | (0x7Fu << 24));
+            put(code, kEndpgm);
+            lift_and_pin(code, blackwall::rdna2::HwStage::Ps,
+                         "buffer atomic add of an f32-held value");
+        }
     }
 
     std::cout << "[test_d3d12_xs_cache_decoder] the four decodes answer\n";
