@@ -11,8 +11,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > **What these tracks do and do not measure.** Every `[x]` below means the
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
-> on this runner today and no build is published (ADR 0003 in
-> `Blackwall-xs/blackwall-plan-tasks`). CTest baseline: **142/142** on
+> on this runner today and no build is published
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **142/142** on
 > this tree's branch `n/f72-loader-win32-hardening` merged with
 > `origin/main` at `119b0f9` (main carries the 136 targets the merged F75
 > stage brought, at target 136; this stage's six `test_f72_*` targets and

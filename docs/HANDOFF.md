@@ -17,7 +17,7 @@ Updated: 2026-12-11
 >
 > **Nothing here is a claim that a title runs.** No commercial title boots,
 > draws and stays playable on this runner today and no build is published —
-> ADR 0003 in `Blackwall-xs/blackwall-plan-tasks`. The shims below are exercised
+> [ADR 0003](plan/adr/0003-native-runner-no-published-build.md). The shims below are exercised
 > by the synthetic packages built from source in this tree.
 >
 > **Out of scope, per ADR 0003.** Retail XVC/XVD key and licence acquisition,
@@ -34,8 +34,9 @@ Current repository state, build/test commands, completed milestones, and the act
   * AAA Roadmap & Operating Protocol: [AAA_READINESS.md](AAA_READINESS.md) (`100.0%` weighted readiness across Phases A–E) + [CONTRIBUTING.md](../CONTRIBUTING.md) (`n/`, `v/`, `fix/`, `docs/` PR-only workflow).
   * CI workflow: `.github/workflows/ci.yml` — `gates` (G1–G4 on `ubuntu-latest`), `build-and-test` (`windows-latest` MSVC/Ninja full CTest) and `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`).
   * Local gates: `python tools/check_gates.py` (`G1` hygiene, `G2` docs links, `G3` script syntax, `G4` status artifacts and quoted figures). There is no PowerShell gate script in this tree.
-* **Planning repo (`Blackwall-xs/blackwall-plan-tasks`)**:
-  * `ADR 0001` (`C++` core language), `ADR 0003` (native runner, no published build, access by invitation), `ADR 0004` (XMem range policy), Stage 0 `G1`–`G3` gates, and study tasks `E1`–`E6` (`#10`–`#15`). Core tasks `N1`–`N7` and `M1` are done.
+* **Planning record (`docs/plan/`)**: this repository now owns what the planning repository held, which is archived.
+  * [ADR 0001](plan/adr/0001-cplusplus-core-language.md) (`C++` core language), [ADR 0002](plan/adr/0002-third-party-reference-material.md) (cite, never copy), [ADR 0003](plan/adr/0003-native-runner-no-published-build.md) (native runner, no published build, access by invitation), [ADR 0004](plan/adr/0004-xmem-range-policy.md) (XMem range policy), and the closed study tasks `E1`–`E6` under [`plan/tasks/studies/`](plan/tasks/studies/). Core tasks `N1`–`N7` and `M1` are done.
+  * The index of the whole record is [`plan/README.md`](plan/README.md). Its old Stage 0 `G1`–`G3` script was superseded by `tools/check_gates.py` here and was not carried over.
 
 ## 2. Build & Test Commands (Windows MSVC + Ninja)
 

@@ -133,9 +133,9 @@ needs a GPU and neither uses a title.
 The heap plan above is one per adapter, and on its own it is the wrong
 question: a command buffer the GPU reads once and a render target the GPU
 writes every frame want different rungs on the same discrete card. ADR 0004
-(in `blackwall-plan-tasks`, `docs/adr/0004-xmem-range-policy.md`) therefore
-chooses the rung per range, and the adapter class becomes a filter that only
-decides whether rung 1 exists at all.
+([`docs/plan/adr/0004-xmem-range-policy.md`](plan/adr/0004-xmem-range-policy.md))
+therefore chooses the rung per range, and the adapter class becomes a filter
+that only decides whether rung 1 exists at all.
 
 The four rungs: 1 custom UMA heap with no copy, 2 default heap with a staging
 copy, 3 heap opened over the range with no copy, 4 refused with a log line and

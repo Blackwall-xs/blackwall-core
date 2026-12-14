@@ -11,9 +11,8 @@
 // same values as the CMake project so a mismatch is a build-system bug, not a
 // silent version drift.
 //
-// The core language decision is ADR 0001 (docs/adr/0001-cplusplus-core-language.md
-// in the plan repository Blackwall-xs/blackwall-plan-tasks): C++20, adapted from
-// ScarlettX.
+// The core language decision is ADR 0001 (docs/plan/adr/0001-cplusplus-core-language.md):
+// C++20, adapted from ScarlettX.
 #pragma once
 
 #ifndef BLACKWALL_VERSION_MAJOR
