@@ -395,8 +395,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // looks at the exception.
         runtime::InstallGuestBreakpoints(static_cast<uintptr_t>(image.MappedBase()));
         // The register-capture probe patches its own site, named by its own
-        // env var, and registers behind the watcher so the two never fight
-        // over a byte or a chain position.
+        // env var, and refuses a byte the watcher already holds. Its handler
+        // is added last, so it sits at the head of the vectored chain,
+        // answers only its own address, and passes every other exception
+        // through to the watcher and the tracer in their own order.
         runtime::InstallGuestRegProbe(static_cast<uintptr_t>(image.MappedBase()));
         // The call into the guest sits in an SEH wrapper whose filter runs on
         // the second pass, after any handler the title itself owns has had its

@@ -20,9 +20,14 @@
 // Opt-in by environment (BLACKWALL_GUEST_REGPROBE=<rva>:<from-hit>, the RVA
 // in hex, the hit threshold in decimal, 0 captures every hit), passive
 // otherwise. One site, one env var of its own: the hit-count watcher keeps
-// its BLACKWALL_GUEST_BP list and its vectored-handler position untouched,
-// and the two never patch the same byte. The handler answers
-// EXCEPTION_CONTINUE_SEARCH on every exception it does not own.
+// its BLACKWALL_GUEST_BP list untouched, the probe refuses to arm on a byte
+// the watcher already holds (GuestBreakpointSiteAt), and so the two never
+// patch the same byte. The handler is added after the watcher's install, so
+// it sits at the head of the vectored chain, answers only its own address,
+// and passes every other exception through, which keeps the watcher ahead of
+// the tracer's int3-skip filter exactly as when the watcher ran alone. The
+// handler answers EXCEPTION_CONTINUE_SEARCH on every exception it does not
+// own.
 
 namespace blackwall::runtime {
 
@@ -33,9 +38,21 @@ namespace blackwall::runtime {
 bool InstallGuestRegProbe(uintptr_t guest_base);
 
 /// Restores the patched byte, removes the handler, and prints the capture
-/// summary (one line: site, hits, captured). Safe to call when the probe was
-/// never installed.
+/// summary (one line: site, hits, captured). Drains a hit still in flight
+/// first, the same way the watcher's remove does. Safe to call when the
+/// probe was never installed.
 void RemoveGuestRegProbe();
+
+/// Restores the probe's byte without removing the handler, the site or the
+/// counts, so a minidump the crash reporter writes while the probe is armed
+/// holds the byte the title shipped instead of the probe's 0xCC. The same
+/// contract the watcher's QuiesceGuestBreakpointBytes carries. Safe to call
+/// when the probe was never installed.
+void QuiesceGuestRegProbeBytes();
+
+/// Puts the probe byte back after QuiesceGuestRegProbeBytes. No-op when the
+/// probe is not armed.
+void RearmGuestRegProbeBytes();
 
 /// Copies one line into `out`: "site guest+0xRVA hits=N captured=M" (an empty
 /// string when the probe was never installed). Returns the bytes written.

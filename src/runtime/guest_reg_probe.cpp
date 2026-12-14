@@ -3,6 +3,8 @@
 
 #include "blackwall/runtime/guest_reg_probe.h"
 
+#include "blackwall/runtime/guest_breakpoints.h"
+
 #include <cstdlib>
 
 #if defined(_WIN32)
@@ -38,6 +40,10 @@ struct ProbeState {
     void* veh = nullptr;
     volatile long armed = 0;
     volatile long pending_thread = 0;
+    // Set while QuiesceGuestRegProbeBytes has the shipped byte in place: the
+    // single-step re-arm must not write a 0xCC back over it, or the minidump
+    // the quiesce was taken for captures a probe byte.
+    volatile long bytes_down = 0;
 };
 
 ProbeState g_probe;
@@ -243,7 +249,12 @@ LONG NTAPI ProbeFilter(struct _EXCEPTION_POINTERS* info) {
     if (code == EXCEPTION_SINGLE_STEP) {
         if (g_probe.pending_thread == static_cast<volatile long>(GetCurrentThreadId())) {
             g_probe.pending_thread = 0;
-            if (g_probe.armed) WriteByte(g_probe.address, 0xCC);
+            // The minidump quiesce owns the bytes while it is up: a re-arm
+            // here would put a probe byte into the dump, the same guard the
+            // watcher's Rearm runs.
+            if (g_probe.armed && !g_probe.bytes_down) {
+                WriteByte(g_probe.address, 0xCC);
+            }
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         return EXCEPTION_CONTINUE_SEARCH;
@@ -331,6 +342,18 @@ bool InstallGuestRegProbe(uintptr_t guest_base) {
     g_probe.dump = dump;
 
     uint8_t* address = reinterpret_cast<uint8_t*>(guest_base + rva);
+    // The one cross-tool guard: a byte the hit-count watcher already patched
+    // is not a site this probe may take. Arming over it would read the
+    // watcher's 0xCC as the shipped byte and storm on the same int3 forever.
+    if (GuestBreakpointSiteAt(reinterpret_cast<uintptr_t>(address))) {
+        char line[128];
+        const int len = std::snprintf(
+            line, sizeof(line),
+            "[Blackwall][grp] refused guest+0x%llX: the hit-count watcher holds this byte\n",
+            static_cast<unsigned long long>(rva));
+        WriteLine(line, len);
+        return false;
+    }
     MEMORY_BASIC_INFORMATION mbi;
     if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
         return false;
@@ -344,9 +367,12 @@ bool InstallGuestRegProbe(uintptr_t guest_base) {
         return false;
     }
     g_probe.start_ms = NowMs();
-    // Registered after the hit-count watcher's install, so the watcher keeps
-    // its head-of-chain answer for its own sites and this filter only ever
-    // sees its own site first - the two never patch the same byte.
+    // Added after the watcher's install, so this filter sits at the head of
+    // the vectored chain: it answers only its own address and passes every
+    // other exception through, which keeps the watcher ahead of the tracer's
+    // int3-skip filter exactly as when the watcher ran alone. The two never
+    // patch the same byte: the watcher installs first and the guard above
+    // refuses a byte it holds.
     g_probe.veh = AddVectoredExceptionHandler(1u, &ProbeFilter);
     if (!g_probe.veh) {
         WriteByte(address, g_probe.original);
@@ -365,12 +391,22 @@ bool InstallGuestRegProbe(uintptr_t guest_base) {
 void RemoveGuestRegProbe() {
     if (!g_probe.veh) return;
     InterlockedExchange(&g_probe.armed, 0);
-    RemoveVectoredExceptionHandler(g_probe.veh);
-    g_probe.veh = nullptr;
+    // Let a hit still in flight finish its single step before the handler
+    // goes away: a step exception with no handler is unhandled and kills the
+    // run. The same drain the hit-count watcher runs; the guest's worker
+    // threads can still be executing guest code when the entry call returns,
+    // so an in-flight hit here is the normal case, not a rarity. A hit seen
+    // while disarmed self-heals without arming a step.
+    Sleep(50);
+    // The shipped byte goes back while this filter still owns its chain
+    // position, so a hit in the window cannot meet an armed 0xCC with nobody
+    // behind it. The restore is idempotent against the disarm branch.
     if (g_probe.address) {
         WriteByte(g_probe.address, g_probe.original);
         g_probe.address = nullptr;
     }
+    RemoveVectoredExceptionHandler(g_probe.veh);
+    g_probe.veh = nullptr;
     char line[128];
     const int len = std::snprintf(line, sizeof(line),
                                   "[Blackwall][grp] removed site guest+0x%llX hits=%lld "
@@ -378,6 +414,19 @@ void RemoveGuestRegProbe() {
                                   static_cast<unsigned long long>(g_probe.rva),
                                   g_probe.hits, g_probe.captured);
     WriteLine(line, len);
+}
+
+void QuiesceGuestRegProbeBytes() {
+    if (!g_probe.veh) return;
+    InterlockedExchange(&g_probe.bytes_down, 1);
+    if (g_probe.address) WriteByte(g_probe.address, g_probe.original);
+}
+
+void RearmGuestRegProbeBytes() {
+    if (!g_probe.veh) return;
+    InterlockedExchange(&g_probe.bytes_down, 0);
+    if (!g_probe.armed) return;
+    if (g_probe.address) WriteByte(g_probe.address, 0xCC);
 }
 
 size_t FormatGuestRegProbeReport(char* out, size_t cap) {
@@ -403,6 +452,8 @@ namespace blackwall::runtime {
 
 bool InstallGuestRegProbe(uintptr_t) { return false; }
 void RemoveGuestRegProbe() {}
+void QuiesceGuestRegProbeBytes() {}
+void RearmGuestRegProbeBytes() {}
 size_t FormatGuestRegProbeReport(char* out, size_t cap) {
     if (out && cap) out[0] = '\0';
     return 0;

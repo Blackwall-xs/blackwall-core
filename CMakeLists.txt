@@ -759,9 +759,11 @@ if(WIN32)
     blackwall_add_test(test_av_trace_ring tests/test_av_trace_ring.cpp)
     add_dependencies(test_av_trace_ring av_trace_probe)
     # The i338 register-capture probe runs the same trap-and-step protocol on
-    # its own RWX page: five calls through a mov/mov/ret site, the from-hit
-    # threshold capturing the last three, the report and the shipped bytes
-    # checked after the remove.
+    # its own RWX page: five calls through a mov/mov/ret site patched on the
+    # ret, the captured register values pinned from the capture lines, the
+    # from-hit threshold capturing the last three, the dump quiesce
+    # round-tripped, and the report and the shipped bytes checked after the
+    # remove.
     blackwall_add_test(test_guest_reg_probe tests/test_guest_reg_probe.cpp)
     blackwall_enable_warnings(test_guest_reg_probe)
     # F53: the shim-open half of the trace is checked against the DirectStorage

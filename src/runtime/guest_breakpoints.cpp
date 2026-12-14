@@ -332,6 +332,15 @@ void RemoveGuestBreakpoints() {
 
 bool GuestBreakpointsInstalled() { return g_veh != nullptr; }
 
+bool GuestBreakpointSiteAt(uintptr_t address) {
+    if (!g_veh) return false;
+    const uint8_t* a = reinterpret_cast<const uint8_t*>(address);
+    for (unsigned i = 0; i < g_site_count; ++i) {
+        if (g_sites[i].address == a) return true;
+    }
+    return false;
+}
+
 void QuiesceGuestBreakpointBytes() {
     if (!g_veh) return;
     InterlockedExchange(&g_bytes_down, 1);
@@ -360,6 +369,7 @@ namespace blackwall::runtime {
 bool InstallGuestBreakpoints(uintptr_t) { return false; }
 void RemoveGuestBreakpoints() {}
 bool GuestBreakpointsInstalled() { return false; }
+bool GuestBreakpointSiteAt(uintptr_t) { return false; }
 void QuiesceGuestBreakpointBytes() {}
 void RearmGuestBreakpointBytes() {}
 size_t FormatGuestBreakpointReport(char* out, size_t cap, unsigned* hit_sites) {
