@@ -348,6 +348,12 @@ struct DescriptorUse {
     bool dynamic_index = false;
     // The descriptor was reached through a spilled user-SGPR dword.
     bool spilled = false;
+    // The instruction that used this descriptor is a sample-class image op
+    // (`image_sample*` / `image_gather4*` / `image_get_lod`): DXIL refuses a
+    // module whose sampled resource is not declared to return a float-family
+    // component type, so the declaration path needs to know which resources a
+    // sample reads.
+    bool sampled = false;
 };
 
 // A descriptor fetched out of a descriptor table: the `s_load_dwordx4`/`x8`

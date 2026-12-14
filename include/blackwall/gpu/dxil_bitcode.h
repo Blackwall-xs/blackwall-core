@@ -208,6 +208,22 @@ public:
     /// on a module the first one finished reports 0.
     size_t Optimize();
 
+    /// Whether the module carries a function declaration (a body-less
+    /// function) with this exact name.  Diagnostics for the sweep's tests, in
+    /// the same spirit as the instruction and block counts.
+    bool HasFunctionDeclaration(std::string_view name) const;
+
+    /// Removes the function declarations no live instruction uses any more: a
+    /// `dx.op` import the lifter declared for a use the optimizer has since
+    /// folded away (the call stood in a branch the fixpoint dropped, or the
+    /// fold replaced the value the call produced) is a declaration dxil.dll
+    /// refuses the whole module for ("External function 'dx.op...' is
+    /// unused"), so a module that was valid before the pass ran must not carry
+    /// it.  Body-less functions only: the entry point and every other function
+    /// with a body stay whatever their use count is.  Returns how many
+    /// declarations were removed.
+    size_t SweepUnusedDeclarations();
+
     /// The instructions the module still holds: the phis and body entries of
     /// the blocks that have not been dropped.  Diagnostics for the optimizer's
     /// tests.

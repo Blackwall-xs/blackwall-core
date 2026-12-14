@@ -471,6 +471,146 @@ int TestDecodes() {
         }
     }
 
+    // i339: the sampled-resource declaration class the boot's refused modules
+    // carried.  The record's used table typed the SRV the program samples as
+    // a structured buffer (the kind row the class' records carry), and the
+    // lifted module declared the sampled view with a buffer kind and no
+    // return type, which dxil.dll refuses the whole module for: "sample_*
+    // instructions require resource to be declared to return UNORM, SNORM or
+    // FLOAT".  The declaration path now carries the shape and the return type
+    // the sample itself needs, so the same shape lifts into a module the
+    // validator takes.
+    {
+        constexpr uint32_t kVop2LshlrevB32 = 0x01A;
+        constexpr uint32_t kSmemLoadDwordx4 = 0x002;
+        constexpr uint32_t kMimgSample = 0x020;
+        constexpr uint32_t kMubufStoreDword = 0x01C;
+        const auto put = [](std::vector<uint8_t>& buf, uint32_t w) {
+            for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFu));
+        };
+        std::vector<uint8_t> code;
+        put(code, (kVop2LshlrevB32 << 25) | (8u << 17) | (0u << 9) | (128u + 2u));  // v8 = v0*4
+        put(code, (0x3Du << 26) | (kSmemLoadDwordx4 << 18) | (16u << 6) | (4u >> 1));  // texture
+        put(code, (3u << 25));                                                         // at 3
+        put(code, (0x3Du << 26) | (kSmemLoadDwordx4 << 18) | (24u << 6) | (4u >> 1));  // sampler
+        put(code, (3u << 25));                                                         // at 3
+        put(code, (0x3Cu << 26) | (kMimgSample << 18) | (1u << 3) | (0x1u << 8));
+        put(code, (6u << 21) | (4u << 16) | (4u << 8) | 8u);
+        put(code, (0x38u << 26) | (kMubufStoreDword << 18) | (1u << 12));
+        put(code, (3u << 16) | (4u << 8) | 8u | (0x7Fu << 24));
+        put(code, kEndpgm);
+        // The stage metadata the class carries: a sampler binding, two SRV
+        // bindings - one the kind row types as a structured buffer - and the
+        // kind rows, then the digest.
+        std::vector<uint8_t> meta;
+        const auto entry = [&meta, &put](std::initializer_list<uint32_t> words) {
+            for (uint32_t w : words) put(meta, w);
+        };
+        entry({2u, 0u, 0u, 0x00030440u});                                   // header
+        entry({0x41u, 0x0401u, 0u, 14u, 0u, 0x00020004u, 0xFFFFFFFFu, 0u});  // sampler b14
+        entry({0x41u, 0x0300u, 0u, 13u, 0u, 0x00000804u, 0xFFFFFFFFu, 0u});  // srv b13
+        entry({0x41u, 0x0300u, 16u, 0u, 0u, 0x00000808u, 0xFFFFFFFFu, 0u});  // srv b0 @0x10
+        entry({0x42u, 0u, 0x000c0001u, 13u, 1u, 0u, 0xFFFFFFFFu, 0u});       // kind: structured
+        entry({0x42u, 0u, 0x00020001u, 0u, 1u, 0u, 0xFFFFFFFFu, 0u});        // kind: texture2d
+        entry({0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});                          // digest
+        const uint32_t declared = static_cast<uint32_t>(meta.size()) - 12u;
+        for (int i = 0; i < 4; ++i) meta[4 + i] = static_cast<uint8_t>((declared >> (i * 8)) & 0xFFu);
+
+        blackwall::ShaderStageMetadata decoded{};
+        SX_CHECK(blackwall::DecodePipelineCacheStageMetadata(meta.data(), meta.size(), decoded).ok());
+        blackwall::rdna2::NativeProgram program{};
+        program.stage = blackwall::rdna2::HwStage::Cs;
+        program.threads = {64u, 1u, 1u};
+        program.wave64 = true;
+        program.vgprs = 16;
+        program.sgprs = 32;
+        program.layout = decoded.layout;
+        program.used = decoded.used;
+        program.layout_declared = true;
+        program.code = code;
+
+        // The binding the sample reads carries the sampled shape after the
+        // resolution: a texture kind, whatever the used table recorded.
+        blackwall::rdna2::ResourceBindings bindings{};
+        SX_CHECK(blackwall::rdna2::LiftResourceBindings(program, bindings).ok());
+        bool sampled_use_seen = false;
+        for (const auto& use : bindings.uses) {
+            if (!use.sampled) continue;
+            sampled_use_seen = true;
+            SX_CHECK(use.cls == blackwall::rdna2::ResourceClass::kSrv);
+            SX_CHECK(use.binding < bindings.bindings.size());
+            SX_CHECK_EQ(bindings.bindings[use.binding].dxil_kind, 2u);  // Texture2D
+        }
+        SX_CHECK(sampled_use_seen);
+
+        std::vector<uint8_t> lifted;
+        const blackwall::Status lift = blackwall::rdna2::LiftRdna2ToDxil(program, lifted);
+        SX_CHECK(lift.ok());
+        if (lift.ok()) {
+            const blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(lifted);
+            if (!vr.available) {
+                std::cout << "[test_d3d12_xs_cache_decoder] no dxil.dll, the lifted sampled "
+                             "resource is not judged here\n";
+            } else {
+                if (!vr.passed) {
+                    std::fprintf(stderr, "[test_d3d12_xs_cache_decoder] dxil.dll refused the "
+                                 "lifted sampled resource: %s\n",
+                                 vr.error.c_str());
+                }
+                SX_CHECK(vr.passed);
+                // i339: a judged refusal and a failed validator call are two
+                // different outcomes.  A module dxil.dll judged and refused
+                // carries a verdict through the operation result; the call
+                // itself answered 0 for it.
+                SX_CHECK(!vr.call_failed);
+            }
+        }
+
+        // The two outcomes a validator run can end in, constructed directly:
+        // a container dxil.dll refuses with its own words, and one whose
+        // Validate call fails - which the boot measured as dxil.dll answering
+        // a bare E_FAIL with no operation result and the shim dropped as if it
+        // were a refusal.  A call failure is the tool failing, not the module
+        // being bad: the result carries it as its own field.
+        if (lift.ok()) {
+            std::vector<uint8_t> broken = lifted;
+            size_t bc_at = 0;
+            for (size_t i = 24; i + 4 <= broken.size(); ++i) {
+                if (std::memcmp(broken.data() + i, "BC\xc0\xde", 4) == 0) { bc_at = i; break; }
+            }
+            if (bc_at != 0) {
+                broken[bc_at + 2] ^= 0xFFu;  // the bitcode signature, flipped
+                const blackwall::dxil::DxilValidationResult refused =
+                    blackwall::dxil::ValidateDxbcContainer(broken);
+                if (refused.available) {
+                    SX_CHECK(!refused.passed);
+                    // A judged refusal: a verdict through the operation
+                    // result, and the call itself answered 0 for it.
+                    SX_CHECK(!refused.call_failed);
+                }
+            }
+            std::vector<uint8_t> corrupt = lifted;
+            if (corrupt.size() > 64) {
+                corrupt[corrupt.size() - 8] ^= 0xFFu;  // a byte in the container's tail
+                const blackwall::dxil::DxilValidationResult failed =
+                    blackwall::dxil::ValidateDxbcContainer(corrupt);
+                if (failed.available) {
+                    SX_CHECK(!failed.passed);
+                    // The tail corruption lands in the class the boot
+                    // measured on this dxil.dll: the call fails with a bare
+                    // E_FAIL and no operation result.  A dxil.dll that
+                    // answers such a container through the operation result
+                    // would refuse it with its own words instead - either
+                    // way the two outcomes stay apart.
+                    if (failed.call_failed) {
+                        SX_CHECK(failed.error.find("Validate call failed") == 0);
+                    }
+                }
+            }
+        }
+    }
+
     std::cout << "[test_d3d12_xs_cache_decoder] the four decodes answer\n";
     return 0;
 }
@@ -580,6 +720,26 @@ int TestRecordsLiveOnWarp() {
     rs_blob->Release();
     SX_REQUIRE(root_signature != nullptr);
 
+    // The signature the duplicate-semantic record is built under: the same
+    // static sampler, plus the input-assembler flag the host requires of a
+    // signature a state with a non-empty input layout is built under.
+    D3D12_ROOT_SIGNATURE_DESC ia_rs_desc{};
+    ia_rs_desc.NumStaticSamplers = 1u;
+    ia_rs_desc.pStaticSamplers = &sampler;
+    ia_rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ID3DBlob* ia_rs_blob = nullptr;
+    SX_CHECK_EQ(D3D12SerializeRootSignature(&ia_rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0,
+                                            &ia_rs_blob, nullptr),
+                S_OK);
+    void* ia_root_signature = nullptr;
+    SX_CHECK_EQ(CallComObject(guest_device, kGuestDevCreateRootSignature, uintptr_t{0},
+                              reinterpret_cast<uintptr_t>(ia_rs_blob->GetBufferPointer()),
+                              static_cast<uintptr_t>(ia_rs_blob->GetBufferSize()), uintptr_t{0},
+                              reinterpret_cast<uintptr_t>(&ia_root_signature)),
+                0);
+    ia_rs_blob->Release();
+    SX_REQUIRE(ia_root_signature != nullptr);
+
     // The record's shapes. Both lead blocks are the record's own structure -
     // the fixed-function blob and a second structure blob the decoders do not
     // name, thirty-two bytes each - and the slots carry the two stages with
@@ -628,6 +788,101 @@ int TestRecordsLiveOnWarp() {
     SX_CHECK(refused_hr != 0);
     SX_CHECK(refused_pso == nullptr);
 
+    // i339: the record whose input-signature blob names one semantic twice -
+    // the boot's blobs carry the same attribute through two formats - must
+    // still answer with a state.  The host refuses an input layout that names
+    // one (semantic, index) pair more than once ("All Semantics in the Input
+    // Layout must be unique"), so the record path keeps the first occurrence
+    // and drops the repeat; without that the state creation is refused and
+    // the record lost whole.  The vertex stage reads the stream the first
+    // element names, so the layout the dedupe leaves is one the state takes.
+    {
+        const auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        // A vertex program that fetches the vertex stream (user data dwords
+        // 0..1) and exports the position out of it, the shape the boot's
+        // vertex-fetch stages carry: the fetch reads byte offset 0, the first
+        // element's byte offset.
+        std::vector<uint8_t> fetch_vs;
+        push_u32(fetch_vs, (0x17Du << 23) | (8u << 16) | (4u << 8) | 0u);  // s_mov_b64 s8, s0
+        push_u32(fetch_vs, (0x3Du << 26) | (0x002u << 18) | (8u << 6) | (8u >> 1));  // s_load_dwordx4 s8, s8
+        push_u32(fetch_vs, 125u << 25);                                    //   no soffset
+        push_u32(fetch_vs, 0xe03c2000u);  // buffer_load_dwordx3 v[1:3], v0, s12, off=0, idxen
+        push_u32(fetch_vs, 0x80020100u);
+        push_u32(fetch_vs, (0x3Eu << 26) | (12u << 4) | 0xFu);  // exp pos0, v1..v3, v0
+        push_u32(fetch_vs, 0u | (1u << 8) | (2u << 16) | (3u << 24));
+        push_u32(fetch_vs, kEndpgm);
+        while (fetch_vs.size() < 0x40u) push_u32(fetch_vs, 0u);
+        // The vertex-stream metadata row: the descriptor table header and the
+        // digest, with no binding entry - the stream is one the record's
+        // layout holds none for, the way the console hands the streams over.
+        std::vector<uint8_t> fetch_meta;
+        const auto entry = [&push_u32, &fetch_meta](std::initializer_list<uint32_t> words) {
+            for (uint32_t w : words) push_u32(fetch_meta, w);
+        };
+        entry({2u, 0u, 0x46u, 0x00008440u});
+        entry({0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+        const uint32_t declared_meta = static_cast<uint32_t>(fetch_meta.size()) - 12u;
+        for (int i = 0; i < 4; ++i) {
+            fetch_meta[4 + i] = static_cast<uint8_t>((declared_meta >> (i * 8)) & 0xFFu);
+        }
+        // The input-signature blob with one (semantic, index) pair twice: two
+        // POSITION entries, the first at byte offset 0 of the stream, the
+        // repeat at 12, each a three-float element.
+        const auto build_duplicate_blob = []() {
+            std::vector<uint8_t> blob;
+            blob.resize(80u, 0u);
+            const auto put_word = [&blob](size_t at, uint32_t v) {
+                for (int i = 0; i < 4; ++i) {
+                    blob[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+                }
+            };
+            put_word(0x4Cu, 2u);  // two elements
+            const uint32_t offsets[2] = {0u, 12u};
+            for (uint32_t element : {0u, 1u}) {
+                for (int i = 0; i < 4; ++i) {
+                    blob.push_back(static_cast<uint8_t>((9u >> (i * 8)) & 0xFFu));  // "POSITION\0"
+                }
+                for (const char* p = "POSITION"; *p != '\0'; ++p) {
+                    blob.push_back(static_cast<uint8_t>(*p));
+                }
+                blob.push_back(0u);
+                for (int i = 0; i < 24; ++i) blob.push_back(0u);
+                const size_t tail_at = blob.size() - 24u;
+                put_word(tail_at + 4u, 6u);               // the tail's format word, three floats
+                put_word(tail_at + 10u, offsets[element]);  // the tail's byte offset
+            }
+            put_word(0x38u, static_cast<uint32_t>(blob.size()) - 76u);  // the size word
+            return blob;
+        };
+        const std::vector<uint8_t> duplicate_signature = build_duplicate_blob();
+        std::vector<blackwall::rdna2::CacheInputElement> elements;
+        SX_CHECK(blackwall::DecodePipelineCacheInputSignature(duplicate_signature.data(),
+                                                              duplicate_signature.size(),
+                                                              elements).ok());
+        SX_CHECK_EQ(elements.size(), 2u);  // the decode still sees both entries
+        SX_CHECK(elements[0].name == "POSITION" && elements[1].name == "POSITION");
+        const std::vector<uint8_t> duplicate_record =
+            BuildRecord(ia_root_signature, duplicate_signature, fixed_function, fetch_vs,
+                        fetch_meta, ps_code, ps_meta);
+        void* deduped_pso = nullptr;
+        const intptr_t deduped_hr = CallComObject(
+            guest_device, kGuestDevCreatePipelineStateCacheDesc,
+            reinterpret_cast<uintptr_t>(duplicate_record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(&deduped_pso));
+        if (deduped_hr != 0 || deduped_pso == nullptr) {
+            std::fprintf(stderr,
+                         "[test_d3d12_xs_cache_decoder] the duplicate-semantic record was "
+                         "refused: 0x%08llx - the input layout must keep one of each (semantic, "
+                         "index) pair\n",
+                         static_cast<unsigned long long>(static_cast<uint32_t>(deduped_hr)));
+            return 1;
+        }
+        CallComObject(deduped_pso, kGuestRelease);
+    }
+
+    CallComObject(ia_root_signature, kGuestRelease);
     CallComObject(root_signature, kGuestRelease);
     CallComObject(guest_device, kGuestRelease);
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);

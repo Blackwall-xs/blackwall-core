@@ -335,6 +335,76 @@ int main() {
         (void)i1_t;
     }
 
+    // i339: a `dx.op` declaration whose only use the optimizer folded away is
+    // swept at the fixpoint's end.  dxil.dll refuses a module that declares an
+    // external no instruction calls any more ("External function 'dx.op...'
+    // is unused"), so the sweep is what keeps a module that was valid before
+    // the pass ran valid after it.  The shape is the one the boot's refused
+    // modules carried: the call stands in a branch the fixpoint drops, and the
+    // declaration outlives it.
+    {
+        using namespace blackwall::dxil;
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i32_ptr = mod.Ptr(i32_t);
+        const Ty f32_t = mod.Float();
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V unary_fn = mod.Function("dx.op.unary.f32",
+                                        mod.FuncTy(f32_t, {i32_t, f32_t}), Attr::ReadNone,
+                                        false);
+        const V arena = mod.Global("arena", i32_ptr, 1);
+        const size_t entry = mod.NewBlock();
+        const size_t dead = mod.NewBlock();
+        const size_t tail = mod.NewBlock();
+        const V x = mod.EmitLoad(entry, arena);
+        mod.EmitStore(entry, arena, x);
+        // The only use of the import, in a branch the pass cannot reach.
+        (void)mod.EmitCall(dead, unary_fn, {mod.I32(0), mod.EmitCast(dead, Cast::Bitcast, x, f32_t)});
+        mod.Terminate(dead, Term::Ret());
+        const V never = mod.EmitCmp(entry, pred::kNe, mod.I32(0), mod.I32(0));
+        mod.Terminate(entry, Term::CondBr(never, dead, tail));
+        mod.Terminate(tail, Term::Ret());
+
+        SX_CHECK(mod.HasFunctionDeclaration("dx.op.unary.f32"));
+        mod.Optimize();
+        // The fixpoint dropped the branch and its call; the declaration went
+        // with it.  A second sweep has nothing left to remove.
+        SX_CHECK(mod.SweepUnusedDeclarations() == 0u);
+        SX_CHECK(!mod.HasFunctionDeclaration("dx.op.unary.f32"));
+    }
+    // The same shape with the call kept: a declaration a live call uses is
+    // never swept, whatever its other properties are.
+    {
+        using namespace blackwall::dxil;
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i32_ptr = mod.Ptr(i32_t);
+        const Ty f32_t = mod.Float();
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V unary_fn = mod.Function("dx.op.unary.f32",
+                                        mod.FuncTy(f32_t, {i32_t, f32_t}), Attr::ReadNone,
+                                        false);
+        const V arena = mod.Global("arena", i32_ptr, 1);
+        const size_t entry = mod.NewBlock();
+        const V x = mod.EmitLoad(entry, arena);
+        const V call = mod.EmitCall(entry, unary_fn,
+                                    {mod.I32(0), mod.EmitCast(entry, Cast::Bitcast, x, f32_t)});
+        mod.EmitStore(entry, arena, mod.EmitCast(entry, Cast::Bitcast, call, i32_t));
+        mod.Terminate(entry, Term::Ret());
+
+        SX_CHECK(mod.HasFunctionDeclaration("dx.op.unary.f32"));
+        mod.Optimize();
+        // The live call keeps its declaration.
+        SX_CHECK(mod.SweepUnusedDeclarations() == 0u);
+        SX_CHECK(mod.HasFunctionDeclaration("dx.op.unary.f32"));
+    }
+
     // The same shape without the call: the difference of one instruction is
     // what says the call above survived rather than being counted away.
     {

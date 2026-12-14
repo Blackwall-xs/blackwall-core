@@ -1091,7 +1091,95 @@ size_t BitcodeModule::Optimize() {
 
         if (!progress) break;
     }
+    // The fixpoint folds uses away; a `dx.op` declaration whose last use a
+    // fold removed would leave the module one dxil.dll refuses whole ("External
+    // function ... is unused"), so the finalisation sweeps those declarations
+    // before the module is written.
+    changes += SweepUnusedDeclarations();
     return changes;
+}
+
+size_t BitcodeModule::SweepUnusedDeclarations() {
+    // The use count of every function, read off the instructions the module
+    // would still write: the phis and body entries of the blocks the fixpoint
+    // did not drop, the ones it did not fold away, the condition a live
+    // terminator reads, and the callee of every live call.  Metadata values
+    // count as uses too, so a declaration a module-level node still names is
+    // never swept under a caller that reads it there.
+    std::vector<uint32_t> uses(funcs_.size(), 0u);
+    auto mark = [&](V v) {
+        if (v.kind == V::Kind::Func && v.id < uses.size()) ++uses[v.id];
+    };
+    auto folded = [&](uint32_t id) {
+        return id < folded_.size() && folded_[id] != 0u;
+    };
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (b < dropped_.size() && dropped_[b] != 0u) continue;
+        const BlockDef& blk = blocks_[b];
+        for (uint32_t pi : blk.phis) {
+            if (folded(pi)) continue;
+            for (const auto& [v, _] : insts_[pi].phi_in) mark(v);
+        }
+        for (uint32_t id : blk.body) {
+            if (folded(id)) continue;
+            const InstDef& inst = insts_[id];
+            if (inst.kind == InstDef::Kind::Call) mark(V::Func(inst.u32));
+            for (const V& a : inst.args) mark(a);
+        }
+        if (blk.term.has_value() && blk.term->kind == Term::Kind::CondBr) {
+            mark(blk.term->cond);
+        }
+    }
+    for (const auto& m : mds_) {
+        if (m.kind == MdDef::Kind::Value) mark(m.val);
+    }
+
+    // The survivors keep their relative order so the writer's value numbering
+    // stays dense; every function with a body stays whatever its use count is.
+    std::vector<uint32_t> remap(funcs_.size(), UINT32_MAX);
+    std::vector<FuncDef> kept;
+    kept.reserve(funcs_.size());
+    for (size_t i = 0; i < funcs_.size(); ++i) {
+        if (!funcs_[i].body && uses[i] == 0u) continue;
+        remap[i] = static_cast<uint32_t>(kept.size());
+        kept.push_back(funcs_[i]);
+    }
+    if (kept.size() == funcs_.size()) return 0u;
+    const size_t removed = funcs_.size() - kept.size();
+    funcs_ = std::move(kept);
+
+    auto remap_v = [&](V& v) {
+        if (v.kind == V::Kind::Func && v.id < remap.size() && remap[v.id] != UINT32_MAX) {
+            v.id = remap[v.id];
+        }
+    };
+    for (auto& inst : insts_) {
+        if (inst.kind == InstDef::Kind::Call && inst.u32 < remap.size() &&
+            remap[inst.u32] != UINT32_MAX) {
+            inst.u32 = remap[inst.u32];
+        }
+        for (V& a : inst.args) remap_v(a);
+        for (auto& [v, _] : inst.phi_in) remap_v(v);
+    }
+    for (auto& blk : blocks_) {
+        if (blk.term.has_value() && blk.term->kind == Term::Kind::CondBr) {
+            remap_v(blk.term->cond);
+        }
+    }
+    for (auto& m : mds_) {
+        if (m.kind == MdDef::Kind::Value) remap_v(m.val);
+    }
+    for (auto& [func, _] : func_bodies_) {
+        if (func < remap.size() && remap[func] != UINT32_MAX) func = remap[func];
+    }
+    return removed;
+}
+
+bool BitcodeModule::HasFunctionDeclaration(std::string_view name) const {
+    for (const FuncDef& f : funcs_) {
+        if (!f.body && f.name == name) return true;
+    }
+    return false;
 }
 
 size_t BitcodeModule::InstructionCount() const {
