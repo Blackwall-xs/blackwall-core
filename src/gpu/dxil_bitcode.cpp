@@ -474,6 +474,11 @@ void BitcodeModule::Terminate(size_t block, Term term) {
     blocks_[block].term = term;
 }
 
+std::optional<Term> BitcodeModule::Terminator(size_t block) const {
+    if (block >= blocks_.size() || !blocks_[block].term.has_value()) return std::nullopt;
+    return blocks_[block].term;
+}
+
 Md BitcodeModule::MdStr(const std::string& s) {
     const uint32_t id = static_cast<uint32_t>(mds_.size());
     MdDef d{};

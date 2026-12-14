@@ -182,6 +182,12 @@ public:
     V EmitAtomic(size_t block, Rmw op, V ptr, V val);
     V EmitCmpXchg(size_t block, V ptr, V expected, V desired);
     void Terminate(size_t block, Term term);
+    /// The terminator a block currently ends with, which is what the writer
+    /// emits: an empty answer is a block no terminator was written for.  A
+    /// caller that has to put a guard edge in front of a block's own exit reads
+    /// it here, moves it into a continuation block and terminates the block it
+    /// came from (stage i354's loop counters).
+    std::optional<Term> Terminator(size_t block) const;
 
     Md MdStr(const std::string& s);
     Md MdValue(V v);
