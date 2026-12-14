@@ -322,6 +322,12 @@ add_library(xcrdapi SHARED src/shims/dstorage_guest.cpp)
 set_target_properties(xcrdapi PROPERTIES PREFIX "" OUTPUT_NAME "xcrdapi")
 target_link_libraries(xcrdapi PRIVATE blackwall_core)
 
+# Minimal producer for the AV trace cross-module test (issue #319): records into
+# the shared `Local\BlackwallAvTrace-<pid>` page the runner's reader reads.
+add_library(av_trace_probe SHARED src/shims/av_trace_probe.cpp)
+set_target_properties(av_trace_probe PROPERTIES PREFIX "" OUTPUT_NAME "av_trace_probe")
+target_link_libraries(av_trace_probe PRIVATE blackwall_core)
+
 add_library(xaudio2_9 SHARED src/shims/xaudio2_shim.cpp src/shims/xma2_decoder.cpp src/shims/xaudio2_guest.cpp src/shims/xaudio2_null_output.cpp src/shims/xaudio2_9.def)
 set_target_properties(xaudio2_9 PROPERTIES PREFIX "" OUTPUT_NAME "xaudio2_9")
 target_link_libraries(xaudio2_9 PRIVATE blackwall_core)
@@ -746,6 +752,11 @@ if(WIN32)
     # process, so the detach and dump-quiesce paths hold without a guest.
     blackwall_add_test(test_guest_breakpoints tests/test_guest_breakpoints.cpp)
     blackwall_enable_warnings(test_guest_breakpoints)
+    # Issue #319: the probe DLL (a real shim-side module) records into the shared
+    # `Local\BlackwallAvTrace-<pid>` page and this test (the runner's reader)
+    # must see those records across the module boundary.
+    blackwall_add_test(test_av_trace_ring tests/test_av_trace_ring.cpp)
+    add_dependencies(test_av_trace_ring av_trace_probe)
     # F53: the shim-open half of the trace is checked against the DirectStorage
     # shim's own open, not against the recorder, so the test calls the real
     # `DStorageOpenFile` / `DStorageOpenXvdFile` of the built DLL.
