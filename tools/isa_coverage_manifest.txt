@@ -57,6 +57,18 @@ modeled flat    FLAT    54  Flat
 modeled global  GLOBAL  57  Global
 modeled scratch SCRATCH 22  Scratch
 
+# The VOP3 encoding is one opcode field with a block layout: VOPC at
+# 0x000-0x0FF, VOP2 at 0x100-0x13F, VOP1 at 0x180-0x1FF and VINTRP at
+# 0x200-0x2FF, each holding that family's own opcode at a fixed offset, and the
+# VOP3-only forms in the ranges left over (the VOP3 table's lowest opcode is
+# 0x140).  `LookupOpcodeName(Encoding::Vop3, op)` asks the VOP3 table first and
+# then the block's table, so the 312 opcodes the comparison reports as format
+# gaps resolve to the name another family's table already carries - no promoted
+# form is duplicated into VOP3, and the count above stays at the forms only VOP3
+# has.  `tests/test_rdna2_isa_coverage` pins the four offsets and the shadowing
+# rule (a VOP3 row wins over a mirror, which is why `v_lshlrev_b64` at 0x2FF is
+# inside the VINTRP block and still resolves from VOP3).
+
 # --- absent: forms the ISA describes that the decoder does not model --------
 #
 # The family: the BVH stack the ray-tracing traversal keeps in LDS.  This spec

@@ -587,8 +587,11 @@ void CheckCoverageRecord(const Manifest& manifest, const std::map<std::string, T
     // The VOP3 encoding carries the promoted VOP1, VOP2 and VOPC opcodes as well
     // as the forms only VOP3 has.  The decoder's table stops at the VOP3-only
     // range, so 312 of the specification's VOP3 opcodes can be named through
-    // another family's table but not through a VOP3 entry.  When that gap is
-    // closed, this check and the record change together.
+    // another family's table but not through a VOP3 entry; name resolution reads
+    // that table through the block layout `CheckVop3NameResolution` pins, so
+    // every one of them still names its instruction.  Adding a promoted form to
+    // this table is a coverage decision, and this check and the record change
+    // together when it is taken.
     const auto vop3 = tables.find("VOP3");
     if (vop3 == tables.end() || vop3->second.entries.empty()) {
         Fail("the VOP3 table is missing from the opcode header");
@@ -602,6 +605,145 @@ void CheckCoverageRecord(const Manifest& manifest, const std::map<std::string, T
            "the VOP3 table now holds opcode 0x" + Hex(lowest) +
                ", below the VOP3-only range; the promoted forms were added, so the "
                "VOP3 format-gap entry in the manifest and the report change with it");
+}
+
+// --- 2b. the VOP3 encoding's name resolution (issue #416) ------------------
+
+// The VOP3 encoding carries the VOP1, VOP2, VOPC and VINTRP operations as well
+// as the VOP3-only forms, in one opcode field with a fixed block layout.  Name
+// resolution has to read the block an opcode sits in; the 312 opcodes of the
+// specification's VOP3 encoding that the VOP3 table does not hold are the other
+// families' operations, not missing instructions.  These are the boundaries the
+// comparison in reports/i344-isa-coverage-report-2026-12-15.md section 8.4
+// measured, and each one is pinned separately so a change to any of them names
+// itself.
+constexpr uint32_t kVop3VopcBase = 0x000;   // VOPC folded into the low block
+constexpr uint32_t kVop3Vop2Base = 0x100;   // VOP2 ops sit here at +0x100
+constexpr uint32_t kVop3Vop1Base = 0x180;   // VOP1 ops sit here at +0x180
+constexpr uint32_t kVop3VintrpBase = 0x200; // VINTRP ops sit here at +0x200
+constexpr uint32_t kVop3Vop3Base = 0x140;   // the lowest VOP3-only form
+
+std::string NameOf(Encoding encoding, uint32_t opcode) {
+    const char* name = LookupOpcodeName(encoding, static_cast<uint16_t>(opcode));
+    return name == nullptr ? std::string("(nothing)") : std::string(name);
+}
+
+void CheckVop3NameResolution(const std::map<std::string, Table>& tables) {
+    // The comparison's own example: a VOP3-encoded v_add_f32 is the VOP2 form
+    // at 0x103 and used to come back empty.  Both paths are checked - the
+    // lookup a caller makes, and the name a decoded instruction carries.
+    Report(NameOf(Encoding::Vop3, 0x103) == "v_add_f32",
+           "a VOP3-encoded v_add_f32 (opcode 0x103) resolved to " +
+               Quote(NameOf(Encoding::Vop3, 0x103)) + " instead of 'v_add_f32'");
+    const auto decoded = Decode(Vop3Words(0x103, 2, 0x100, 0x101, 0x102));
+    if (!decoded.has_value() || decoded->empty()) {
+        Fail("a VOP3-encoded v_add_f32 program did not decode");
+    } else {
+        const Instruction& inst = decoded->front();
+        Report(inst.encoding == Encoding::Vop3 && inst.opcode == 0x103,
+               "the VOP3-encoded v_add_f32 program decoded as the wrong encoding");
+        Report(inst.name != nullptr && std::string_view(inst.name) == "v_add_f32",
+               "the decoded VOP3-encoded v_add_f32 carries " +
+                   Quote(inst.name == nullptr ? "(nothing)" : inst.name) +
+                   " as its name");
+    }
+
+    // One sampled opcode per mirrored block, with the name its own table gives
+    // it.  These are literal on purpose: reading the expected name back out of
+    // the same table would agree with any offset.
+    const std::pair<Encoding, std::pair<uint32_t, const char*>> sampled[] = {
+        {Encoding::Vop3, {0x000, "v_cmp_f_f32"}},        // VOPC 0x000
+        {Encoding::Vop3, {0x003, "v_cmp_le_f32"}},       // VOPC 0x003
+        {Encoding::Vop3, {0x103, "v_add_f32"}},          // VOP2 0x003
+        {Encoding::Vop3, {0x108, "v_mul_f32"}},          // VOP2 0x008
+        {Encoding::Vop3, {0x180, "v_nop"}},              // VOP1 0x000
+        {Encoding::Vop3, {0x181, "v_mov_b32"}},          // VOP1 0x001
+        {Encoding::Vop3, {0x200, "v_interp_p1_f32"}},    // VINTRP 0x000
+        {Encoding::Vop3, {0x201, "v_interp_p2_f32"}},    // VINTRP 0x001
+        {Encoding::Vop3, {0x202, "v_interp_mov_f32"}},   // VINTRP 0x002
+        // The VOP3-only forms are still named from the VOP3 table, including
+        // the one that sits inside the VINTRP block.
+        {Encoding::Vop3, {0x140, "v_mad_legacy_f32"}},
+        {Encoding::Vop3, {0x14b, "v_fma_f32"}},
+        {Encoding::Vop3, {0x2ff, "v_lshlrev_b64"}},
+        {Encoding::Vop3, {0x37f, "v_add_nc_i32"}},
+        // The VINTRP encoding itself is unchanged by any of this.
+        {Encoding::Vintrp, {0x000, "v_interp_p1_f32"}},
+    };
+    for (const auto& [encoding, probe] : sampled) {
+        const std::string got = NameOf(encoding, probe.first);
+        Report(got == probe.second,
+               std::string("opcode 0x") + Hex(probe.first) +
+                   (encoding == Encoding::Vop3 ? " through the VOP3 encoding" :
+                                                " through the VINTRP encoding") +
+                   " resolved to " + Quote(got) + " instead of " + Quote(probe.second));
+    }
+
+    // Every entry of the four mirrored tables resolves through the VOP3
+    // encoding at its block's offset.  This is the pin that makes the offsets a
+    // stated fact: if the VOP3 table ever gains a row inside a mirrored block,
+    // the row shadows an entry here and the shadowing is named below rather
+    // than silently changing what a program decodes to.
+    struct Block {
+        const char* table;
+        uint32_t base;
+        uint32_t span;
+    };
+    const Block blocks[] = {
+        {"VOPC", kVop3VopcBase, 0x100u},
+        {"VOP2", kVop3Vop2Base, 0x40u},
+        {"VOP1", kVop3Vop1Base, 0x80u},
+        {"VINTRP", kVop3VintrpBase, 0x100u},
+    };
+    size_t mirrored = 0;
+    for (const Block& block : blocks) {
+        const auto table = tables.find(block.table);
+        if (table == tables.end()) {
+            Fail(std::string("the ") + block.table + " table is missing from the opcode header");
+            continue;
+        }
+        for (const TableEntry& entry : table->second.entries) {
+            if (entry.opcode >= block.span) {
+                Fail(std::string("the ") + block.table + " table holds opcode 0x" +
+                     Hex(entry.opcode) + ", outside the block the VOP3 encoding maps it to");
+                continue;
+            }
+            const uint32_t slot = block.base + entry.opcode;
+            ++mirrored;
+            const std::string got = NameOf(Encoding::Vop3, slot);
+            Report(got == entry.name,
+                   std::string("the ") + block.table + " mirror at 0x" + Hex(slot) +
+                       " resolved to " + Quote(got) + " and the table names " +
+                       Quote(entry.name) + "; the VOP3 table holds a row that shadows "
+                       "the mirror, or the block offset moved");
+        }
+    }
+
+    // Nothing else answers: an opcode no block holds stays empty instead of
+    // borrowing a neighbour's name.  These are the gaps the tables leave.
+    const uint32_t empty[] = {0x040u, 0x0afu, 0x13fu, 0x17fu, 0x1feu, 0x2feu, 0x3ffu};
+    for (const uint32_t opcode : empty) {
+        const std::string got = NameOf(Encoding::Vop3, opcode);
+        Report(got == "(nothing)",
+               "opcode 0x" + Hex(opcode) + " names no instruction in any block and the "
+               "decoder answered " + Quote(got));
+    }
+
+    // The stale statement this issue closed: the comparison called 312 of the
+    // specification's 426 VOP3 opcodes a format gap.  Every one of those 312 is
+    // one of these mirrored entries, so the count of opcodes the VOP3 encoding
+    // names is the five tables' entries, with the VOP3 table's own rows counted
+    // once.  If a table grows, this moves with the manifest's counts.
+    const auto vop3_table = tables.find("VOP3");
+    const size_t vop3_rows = vop3_table == tables.end() ? 0u : vop3_table->second.entries.size();
+    size_t named = 0;
+    for (uint32_t opcode = 0; opcode < 0x400u; ++opcode) {
+        if (NameOf(Encoding::Vop3, opcode) != "(nothing)") ++named;
+    }
+    Report(named == mirrored + vop3_rows,
+           "the VOP3 encoding names " + std::to_string(named) + " opcodes and the five "
+           "tables hold " + std::to_string(mirrored) + " mirrored + " +
+           std::to_string(vop3_rows) + " VOP3 entries");
 }
 
 // --- 3. the encodings the issue names -------------------------------------
@@ -925,6 +1067,7 @@ int Run(int argc, char** argv) {
     CheckInventory(manifest, tables);
     CheckAbsentForms(manifest, tables);
     CheckCoverageRecord(manifest, tables);
+    CheckVop3NameResolution(tables);
     CheckSdwa();
     CheckDpp();
     CheckMimgNsa();
