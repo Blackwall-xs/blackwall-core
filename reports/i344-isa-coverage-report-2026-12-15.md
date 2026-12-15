@@ -214,3 +214,252 @@ names the element names it found.
   specification.
 - The `test_d3d12_xs_abi` SEGFAULT in run 3 is unattributed.
 - No retail title exercises any of this (ADR 0003).
+
+## 8. Update, later the same day: the specification copy arrived
+
+Sections 1 to 7 above are the state before a copy existed. The owner supplied
+AMD's machine-readable ISA archive, so the comparison ran, and this section
+supersedes section 1 and the "specification side has never run" limit in
+section 7. Everything below is the tool's own output, quoted as counts.
+
+### 8.1 The copy that was read
+
+| Fact | Value |
+|---|---|
+| Archive | `AMD_GPU_MR_ISA_XML_2026_08_06.zip`, 2,294,639 bytes, MD5 `92c70d59079e1db6bd47bc3d4ffeeff2` |
+| Architecture files in it | 10 (five RDNA generations, five CDNA) |
+| File read | `amdgpu_isa_rdna2.xml`, 11,230,558 bytes |
+| MD5 of the file read | `6e63016f2d77b41237eddc3d0e3a0017` |
+| Declared architecture | AMD RDNA 2 |
+| Declared schema version | 1.1.1 |
+| Document markers | AMD Public Use, MIT, release date 2026-02-20 |
+| Extracted to | `E:\Workspace\Projects\Blackwall\external\amd-isa-spec\` |
+
+The archive sits outside every worktree of this repository (the checkout root is
+`Blackwall\Blackwall`, the copy is in `Blackwall\external`), so nothing about it
+can be committed. The other nine architecture files were left in the archive and
+never extracted. No file from it is in the tree, and nothing below quotes it:
+the instruction and family names are facts about the encoding.
+
+Warning for the next run: the archive's own file names are the selection key.
+`--spec <dir>` with the default `--arch rdna2` reads `amdgpu_isa_rdna2.xml` and
+ignores the other nine; asking for an architecture the directory does not hold
+exits 2 instead of reporting a clean inventory.
+
+### 8.2 Schema adaptation in `tools/isa_coverage_check.py`
+
+The specification is not a directory of one file per family, which is what the
+tool assumed. It is one file per architecture, with this shape:
+
+- one `Instruction` element per instruction, its name in `InstructionName`;
+- one `InstructionEncoding` element per encoding under `InstructionEncodings`,
+  carrying an `EncodingName` and a single `Opcode` whose `Radix` attribute says
+  how to read the number (10 throughout this release);
+- one instruction can carry up to nine encodings, because the modifier and tail
+  forms are listed as encodings of the same instruction rather than as separate
+  instructions. The base family is the `ENC_<family>` prefix; the variants are
+  named after the family plus a suffix (`VOP1_VOP_SDWA`, `VOP2_VOP_DPP16`,
+  `MIMG_NSA2`, `SOP2_INST_LITERAL`, `VOP3_SDST_ENC_INST_LITERAL`).
+
+What changed in the tool:
+
+1. `--arch` (default `rdna2`) and name-based selection, as above. A copy that
+   declares a different architecture in `ArchitectureName` is refused.
+2. `parse_spec` reads `InstructionName`, folds every encoding of an instruction
+   into its base family, reads each `Opcode` at its declared `Radix`, and counts
+   the variant forms per family instead of treating them as new opcodes. The
+   `FLAT_GLBL` and `FLAT_SCRATCH` encoding names carry the memory segment rather
+   than the family, so they map to `global` and `scratch`.
+3. The comparison separates three findings that used to be one:
+   - `unmodeled`, an instruction the decoder names nowhere (drift);
+   - `format-gap`, an instruction the decoder names only through another
+     family's table, which is how the VOP3 encoding's promoted forms appear;
+   - `unlisted`, a name the decoder carries and the copy does not list,
+     acknowledged by a `unlisted` line in the manifest.
+   A spelling difference recorded by an `alias` line in the manifest is reported
+   as `alias`, not as `renamed` drift.
+4. The report block gained the variant table and a roll-up of the large finding
+   groups, so a run with hundreds of acknowledged findings stays readable.
+
+The decoder side of the comparison is untouched: the tables in
+`src/gpu/rdna2_opcodes.h` are read exactly as before, `lookup` is not involved,
+and the manifest/header inventory check is the same code.
+
+### 8.3 The comparison, family by family
+
+Decoder inventory 1233 named instructions in 20 families. Spec copy: 1153
+`Instruction` elements, 1465 family/opcode slots in 20 families (the difference
+is the VOP3 encoding re-listing instructions the other families carry, see 8.5).
+
+| family | spec | decoder | missing | format gap | unexpected | renamed |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ds | 123 | 154 | 0 | 0 | 31 | 0 |
+| exp | 1 | 1 | 0 | 0 | 0 | 0 |
+| flat | 54 | 54 | 0 | 0 | 0 | 0 |
+| global | 57 | 57 | 0 | 0 | 0 | 0 |
+| mimg | 130 | 103 | 27 | 0 | 0 | 0 |
+| mtbuf | 16 | 16 | 0 | 0 | 0 | 0 |
+| mubuf | 75 | 75 | 0 | 0 | 0 | 0 |
+| scratch | 22 | 22 | 0 | 0 | 0 | 0 |
+| smem | 14 | 84 | 0 | 0 | 70 | 0 |
+| sop1 | 65 | 66 | 0 | 0 | 1 | 0 |
+| sop2 | 51 | 51 | 0 | 0 | 0 | 0 |
+| sopc | 18 | 18 | 0 | 0 | 0 | 0 |
+| sopk | 27 | 27 | 0 | 0 | 0 | 0 |
+| sopp | 36 | 37 | 0 | 0 | 1 | 0 |
+| vintrp | 3 | 3 | 0 | 0 | 0 | 0 |
+| vop1 | 81 | 81 | 0 | 0 | 0 | 0 |
+| vop2 | 47 | 50 | 0 | 0 | 3 | 1 |
+| vop3 | 426 | 116 | 0 | 312 | 2 | 1 |
+| vop3p | 29 | 28 | 1 | 0 | 0 | 0 |
+| vopc | 190 | 190 | 0 | 0 | 0 | 0 |
+
+Fourteen of the twenty families match exactly on opcode set and spelling:
+`sop2`, `sopk`, `sopc`, `vop1`, `vopc`, `vintrp`, `mubuf`, `mtbuf`, `exp`,
+`flat`, `global`, `scratch`, plus `sop1` and `sopp` on every opcode the spec
+lists (each has one decoder-only name). The full finding tally is 450, none of
+them drift: 28 not modelled yet, 312 format gaps, 108 names the copy does not
+list, 2 spelling differences.
+
+### 8.4 The mismatch list
+
+**Real gaps, the decoder names these instructions nowhere (28).** From MIMG
+(27): the multi-channel `image_load_by2/by4`, `image_store_by2/by4` and their
+mip forms; the half-precision `image_gather4h`, `image_gather4h_pck`,
+`image_gather8h_pck`; the packed-channel `image_load_pck2/pck4`,
+`image_load_mip_pck2/pck4`, `image_store_pck2/pck4`,
+`image_store_mip_pck2/pck4`; and the 16-bit sample forms
+`image_sample_cd_g16`, `image_sample_cd_cl_g16`, `image_sample_c_cd_g16`,
+`image_sample_c_cd_cl_g16`, `image_sample_cd_o_g16`,
+`image_sample_cd_cl_o_g16`, `image_sample_c_cd_o_g16`,
+`image_sample_c_cd_cl_o_g16`. From VOP3P (1): `v_dot8_i32_i4`. None of these
+was modelled this round; they are recorded as `absent` and each is a decoder
+change on its own issue.
+
+**Format gap, 312 VOP3 opcode slots.** The specification's VOP3 encoding
+carries the VOP1, VOP2 and VOPC operations as well as the VOP3-only ones: 426
+opcodes, of which the decoder's VOP3 table holds 116, all at 0x140 and above.
+The 312 it does not hold name instructions the decoder models in the VOP1,
+VOP2, VOPC and VINTRP tables, so nothing is unnamed by instruction design, but
+`LookupOpcodeName(Encoding::Vop3, op)` answers nothing for those opcodes. A
+VOP3-encoded `v_add_f32` decodes to no name today. This is the largest single
+finding and it is a name-resolution gap, not a missing instruction.
+
+**Names the decoder carries and the copy does not list (108).** SMEM 70: every
+store, buffer store, buffer atomic, atomic, `s_dcache_wb`, the two
+`s_dcache_discard` forms, `s_get_waveid_in_workgroup`, the two
+`s_atc_probe` forms and the three `s_scratch_load` forms. DS 31: the `_src2`
+operand forms from `ds_add_src2_u32` to `ds_max_src2_f64`. VOP3 2:
+`v_mad_f32`, `v_mul_lo_i32`. VOP2 3: `v_mac_f32`, `v_madmk_f32`,
+`v_madak_f32`. SOP1 1: `s_mov_fed_b32`. SOPP 1: `s_wait_idle`. The copy's SMEM
+family lists 14 forms and its DS family 123, both narrower than the decoder's
+tables, so these are gaps in the copy, not in the decoder. They are recorded as
+`unlisted`.
+
+**Spelling differences (2).** VOP2 0x006 and VOP3 0x140: the decoder says
+`v_mac_legacy_f32` and `v_mad_legacy_f32`, the copy says `v_fmac_legacy_f32` and
+`v_fma_legacy_f32`. Same encodings. Recorded as `alias`; the decoder's names
+are unchanged.
+
+**Families the spec lists and the decoder has no table for:** none.
+
+### 8.5 The instruction-count reconciliation
+
+| Step | Count |
+|---|---:|
+| `Instruction` elements in the copy | 1153 |
+| family/opcode slots over 20 families | 1465 |
+| slots that are a second encoding of an instruction another family carries | 312 |
+| distinct instructions in the copy (1465 - 312) | 1153 |
+| decoder inventory | 1233 |
+| names the decoder has and the copy does not list | 108 |
+| instructions the copy lists and the decoder names nowhere | 28 |
+| 1153 + 108 - 28 | 1233 |
+
+The identity closes. Every one of the 312 duplicated slots is an instruction the
+decoder already models in another family, so the 312 VOP3 format gaps add no new
+instruction to the work; the 28 real gaps are the whole instruction-level
+backlog this comparison opened.
+
+### 8.6 What the issue's family list now says
+
+The issue named six things to look at. The copy settles four of them and stays
+silent on two.
+
+| Family from the issue | What the copy says | Decoder |
+|---|---|---|
+| SDWA | separate encodings: 59 VOP1, 34 VOP2 (3 more with a scalar destination), 124 VOPC | modelled as a selector dword, pinned by `CheckSdwa` |
+| DPP | separate encodings: 59 VOP1 and 42 VOP2 under both `DPP8` and `DPP16` | modelled as a row control, both widths pinned by `CheckDpp` |
+| MIMG with NSA | `NSA1`, `NSA2` and `NSA3` are encodings of the same 130 opcodes, not extra opcodes | modelled as instruction length, pinned by `CheckMimgNsa` |
+| `s_atc_probe*` | not listed anywhere in the copy | modelled (`s_atc_probe`, `s_atc_probe_buffer`) |
+| BVH | the ray-tracing traversals are in MIMG and match; the four `ds_bvh_stack_*` forms are not listed at all | traversals modelled and pinned; the four DS forms recorded as absent, unconfirmed |
+| tail dwords | literal encodings listed for VOP3 (1331 slots), VOPC (190), SOP2 (153), VOP3P (139), VOP1 (72), SOP1 (58), SOPC (54), SOPK (1), VOP3 with a scalar destination (46) | modelled per family, pinned by `CheckTailDwords` |
+
+So SDWA, DPP, the NSA form and the tail dwords are confirmed by the copy and
+already modelled. The `s_atc_probe` pair and the BVH stack cannot be confirmed
+or denied from the copy, which lists neither; the report says so instead of
+borrowing confidence. Section 7's caveat that the four BVH names were recorded
+from the ISA's prose and never checked is now precise: the copy does not carry
+them.
+
+### 8.7 The record and the tests this round
+
+- `tools/isa_coverage_manifest.txt` gained 28 `absent` lines (the 27 MIMG forms
+  and the VOP3P dot product), 108 `unlisted` lines, and 2 `alias` lines. The
+  four BVH lines stayed, with a comment saying the copy does not list them.
+- `tests/test_rdna2_isa_coverage` now parses the two new directives and pins the
+  coverage by name: the exact 32-name not-yet-modelled list (so closing a gap
+  fails until the record changes), the 108 unlisted names (each must still be in
+  a table, so the record cannot rot), the 2 aliases (both spellings must still
+  exist), and the VOP3 gap (the VOP3 table must hold no opcode below 0x140; the
+  day a promoted form is added, that check and this report change together).
+- `docs/RDNA2_GPU_CONFORMANCE.md`'s encoding-coverage section names the new
+  findings and the name-based architecture selection.
+
+`tools/isa_coverage_check.py --spec <dir> --arch rdna2` exits 0 with 450
+findings, none of them drift. Without a copy it still runs the inventory check
+and exits 0. With a path that holds no `amdgpu_isa_rdna2.xml` it exits 2.
+
+### 8.8 Gates on the final tree
+
+Build: `tools/f60_build.sh` under `vcvars64`, Release, warnings as errors. Clean,
+no warnings; the tool and the test target both compile and link.
+
+CTest, full suite, `--output-on-failure`, two runs on this host:
+
+| Run | Environment | Result | Failures |
+|---|---|---|---|
+| 1 | no WARP preference | 160/161 passed | `test_d3d12_spill_arena` (the known `amdxc64.dll` fault at compute-PSO creation, line 226) |
+| 2 | `BLACKWALL_PREFER_WARP=1` | 161/161 passed | none |
+
+`test_rdna2_isa_coverage` passed in both. The one failure in run 1 is the fault
+the project already records, not the flake of issue #365
+(`test_d3d12_present_pacing` passed in both runs this time, so #365 did not
+appear and there is nothing to attribute). `python tools/check_gates.py` passes
+`G1` to `G4` (589 tracked files, 69 markdown files, 4 python tools).
+
+### 8.9 Drift exercise re-run for the new record
+
+Against copies of the manifest and header outside the tree:
+
+| Injected fault | Reported |
+|---|---|
+| one `absent` line deleted (`image_load_by2`) | `the manifest records 31 form(s) as not modeled and the specification comparison recorded 32`, then `the specification lists 'image_load_by2' and the decoder does not model it` |
+| a recorded-absent form added to the header (`image_gather4h` in MIMG) | `the manifest records 'image_gather4h' as not modeled and MIMG holds it at opcode 0x97; update the manifest in the same commit` |
+| an `unlisted` line naming something no table holds | `the manifest records 'v_bogus_b32' as a name the spec copy does not list and no table holds it` |
+| `--spec <dir> --arch rdna3` against a directory holding only RDNA2 | exit 2, `SPEC-ARCH-ABSENT`, `a spec path was supplied and it holds no amdgpu_isa_rdna3.xml file` |
+
+### 8.10 Honest limits of this comparison
+
+- The copy describes the ISA, not a retail title. Nothing here says a title uses
+  these forms (ADR 0003).
+- The copy omits the SMEM store, atomic, cache-control and probe block and the
+  DS `_src2` forms that the decoder carries, and omits the four DS BVH stack
+  forms entirely. Those 108 decoder names and the four BVH lines are recorded,
+  not verified. A later release that lists them will fail the comparison and the
+  record gets rechecked then.
+- The comparison is per family and per opcode, on names only. It does not compare
+  operand fields, modifier bit positions, instruction lengths or the
+  address-register layout of the NSA forms; the decoder's own tests cover those.
+- Which of the 28 real gaps a title actually needs is unknown. They are listed by
+  family here and left to their own issues.

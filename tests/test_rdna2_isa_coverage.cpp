@@ -19,6 +19,12 @@
 // modifiers, the MIMG non-sequential address form, the `s_atc_probe` pair, the
 // BVH traversals, and the tail dwords the decoder has to consume with the
 // instruction that carries them.
+//
+// The middle section pins what the specification comparison produced: the forms
+// the decoder still does not model (the MIMG multi-channel, packed-channel,
+// half-precision gather and 16-bit sample forms, the VOP3P dot product, and the
+// DS BVH stack), the names the decoder carries that the spec copy does not list,
+// the two spellings of the legacy FMA forms, and the VOP3 format gap.
 
 #include "blackwall/gpu/rdna2_isa.h"
 
@@ -105,10 +111,18 @@ struct ManifestForm {
     std::string reason;
 };
 
+struct ManifestAlias {
+    std::string decoder;
+    std::string spec;
+    std::string reason;
+};
+
 struct Manifest {
     std::vector<ManifestFamily> modeled;
     std::vector<ManifestForm> absent;
     std::vector<ManifestForm> foreign;
+    std::vector<ManifestForm> unlisted;
+    std::vector<ManifestAlias> aliases;
 };
 
 std::optional<Encoding> EncodingFromName(const std::string& name) {
@@ -166,7 +180,8 @@ Manifest ReadManifest(const std::string& path) {
                     }
                     manifest.modeled.push_back(family);
                 }
-            } else if (words[0] == "absent" || words[0] == "foreign") {
+            } else if (words[0] == "absent" || words[0] == "foreign" ||
+                       words[0] == "unlisted") {
                 if (words.size() < 3) {
                     Fail(where + "a " + words[0] + " line needs a name and a reason");
                 } else {
@@ -176,7 +191,24 @@ Manifest ReadManifest(const std::string& path) {
                         if (!form.reason.empty()) form.reason.push_back(' ');
                         form.reason += words[i];
                     }
-                    (words[0] == "absent" ? manifest.absent : manifest.foreign).push_back(form);
+                    std::vector<ManifestForm>& into =
+                        words[0] == "absent" ? manifest.absent
+                        : words[0] == "foreign" ? manifest.foreign
+                                                : manifest.unlisted;
+                    into.push_back(form);
+                }
+            } else if (words[0] == "alias") {
+                if (words.size() < 4) {
+                    Fail(where + "an alias line needs a decoder name, a spec name and a reason");
+                } else {
+                    ManifestAlias alias;
+                    alias.decoder = words[1];
+                    alias.spec = words[2];
+                    for (size_t i = 3; i < words.size(); ++i) {
+                        if (!alias.reason.empty()) alias.reason.push_back(' ');
+                        alias.reason += words[i];
+                    }
+                    manifest.aliases.push_back(alias);
                 }
             } else {
                 Fail(where + "unknown directive " + Quote(words[0]));
@@ -416,19 +448,146 @@ void CheckInventory(const Manifest& manifest, const std::map<std::string, Table>
 
 // --- 2. the forms the manifest calls absent stay absent --------------------
 
+bool AnyTableHolds(const std::map<std::string, Table>& tables, const std::string& name,
+                   std::string* table, uint32_t* opcode) {
+    for (const auto& named : tables) {
+        for (const TableEntry& entry : named.second.entries) {
+            if (entry.name != name) continue;
+            if (table != nullptr) *table = named.first;
+            if (opcode != nullptr) *opcode = entry.opcode;
+            return true;
+        }
+    }
+    return false;
+}
+
 void CheckAbsentForms(const Manifest& manifest, const std::map<std::string, Table>& tables) {
     for (const std::vector<ManifestForm>* list : {&manifest.absent, &manifest.foreign}) {
         for (const ManifestForm& form : *list) {
-            for (const auto& named : tables) {
-                for (const TableEntry& entry : named.second.entries) {
-                    Report(entry.name != form.name,
-                           "the manifest records " + Quote(form.name) + " as not modeled and " +
-                               named.first + " now holds it; update the manifest in the same "
-                               "commit");
-                }
-            }
+            std::string table;
+            uint32_t opcode = 0;
+            const bool held = AnyTableHolds(tables, form.name, &table, &opcode);
+            Report(!held, "the manifest records " + Quote(form.name) + " as not modeled and " +
+                              table + " holds it at opcode 0x" + std::to_string(opcode) +
+                              "; update the manifest in the same commit");
         }
     }
+}
+
+// --- 3. the coverage record the specification comparison produced ----------
+//
+// The comparison against AMD's RDNA2 ISA specification (2026-08 release) opened
+// three lists this file keeps: what the decoder still does not model, what the
+// decoder names and the specification copy does not list, and the two spellings
+// of one instruction.  Each one is pinned by name, so a decoder change that
+// closes, opens or re-spells a form fails here until the record is updated with
+// it.  These counts are the ones the comparison reported; a change in any of
+// them is a coverage decision and belongs in the commit that makes it.
+
+constexpr size_t kAbsentForms = 32;   // 4 DS BVH stack, 27 MIMG, 1 VOP3P
+constexpr size_t kUnlistedForms = 108;  // 70 SMEM, 31 DS, 2 VOP3, 3 VOP2, SOP1, SOPP
+constexpr size_t kAliasForms = 2;
+
+// The forms the decoder deliberately does not model yet, by the name the
+// specification gives them.  Modelling one is its own issue; the line has to
+// leave this list in the same change.
+const char* const kNotYetModeled[] = {
+    "ds_bvh_stack_rtn_b32",
+    "ds_bvh_stack_push4_pop1_rtn_b32",
+    "ds_bvh_stack_push8_pop1_rtn_b32",
+    "ds_bvh_stack_push8_pop2_rtn_b32",
+    "image_load_by2",
+    "image_load_by4",
+    "image_load_mip_by2",
+    "image_load_mip_by4",
+    "image_store_by2",
+    "image_store_by4",
+    "image_store_mip_by2",
+    "image_store_mip_by4",
+    "image_gather4h",
+    "image_gather4h_pck",
+    "image_gather8h_pck",
+    "image_load_pck2",
+    "image_load_pck4",
+    "image_load_mip_pck2",
+    "image_load_mip_pck4",
+    "image_store_pck2",
+    "image_store_pck4",
+    "image_store_mip_pck2",
+    "image_store_mip_pck4",
+    "image_sample_cd_g16",
+    "image_sample_cd_cl_g16",
+    "image_sample_c_cd_g16",
+    "image_sample_c_cd_cl_g16",
+    "image_sample_cd_o_g16",
+    "image_sample_cd_cl_o_g16",
+    "image_sample_c_cd_o_g16",
+    "image_sample_c_cd_cl_o_g16",
+    "v_dot8_i32_i4",
+};
+
+void CheckCoverageRecord(const Manifest& manifest, const std::map<std::string, Table>& tables) {
+    Report(manifest.absent.size() == kAbsentForms,
+           "the manifest records " + std::to_string(manifest.absent.size()) +
+               " form(s) as not modeled and the specification comparison recorded " +
+               std::to_string(kAbsentForms));
+    Report(manifest.unlisted.size() == kUnlistedForms,
+           "the manifest records " + std::to_string(manifest.unlisted.size()) +
+               " name(s) the spec copy does not list and the comparison recorded " +
+               std::to_string(kUnlistedForms));
+    Report(manifest.aliases.size() == kAliasForms,
+           "the manifest records " + std::to_string(manifest.aliases.size()) +
+               " spelling difference(s) and the comparison recorded " +
+               std::to_string(kAliasForms));
+
+    std::set<std::string> recorded;
+    for (const ManifestForm& form : manifest.absent) recorded.insert(form.name);
+    for (const char* name : kNotYetModeled) {
+        Report(recorded.count(name) != 0,
+               "the specification lists " + Quote(name) +
+                   " and the decoder does not model it; the manifest has to record it");
+    }
+    Report(recorded.size() == kAbsentForms,
+           "the absent list holds " + std::to_string(recorded.size()) +
+               " distinct names and the comparison recorded " + std::to_string(kAbsentForms));
+
+    // A form recorded as unlisted is a name the decoder carries, so the record
+    // rots if the decoder drops it.  A recorded spelling difference needs both
+    // spellings to still exist to mean anything.
+    for (const ManifestForm& form : manifest.unlisted) {
+        Report(AnyTableHolds(tables, form.name, nullptr, nullptr),
+               "the manifest records " + Quote(form.name) +
+                   " as a name the spec copy does not list and no table holds it");
+    }
+    for (const ManifestAlias& alias : manifest.aliases) {
+        Report(AnyTableHolds(tables, alias.decoder, nullptr, nullptr),
+               "the manifest records " + Quote(alias.decoder) +
+                   " under another spelling and no table holds it");
+        Report(alias.decoder != alias.spec, "the manifest records " + Quote(alias.decoder) +
+                                                " as a spelling difference with itself");
+        Report(!AnyTableHolds(tables, alias.spec, nullptr, nullptr),
+               "the decoder already uses the spec's spelling " + Quote(alias.spec) +
+                   "; the alias line has done its job");
+    }
+
+    // The VOP3 encoding carries the promoted VOP1, VOP2 and VOPC opcodes as well
+    // as the forms only VOP3 has.  The decoder's table stops at the VOP3-only
+    // range, so 312 of the specification's VOP3 opcodes can be named through
+    // another family's table but not through a VOP3 entry.  When that gap is
+    // closed, this check and the record change together.
+    const auto vop3 = tables.find("VOP3");
+    if (vop3 == tables.end() || vop3->second.entries.empty()) {
+        Fail("the VOP3 table is missing from the opcode header");
+        return;
+    }
+    uint32_t lowest = vop3->second.entries.front().opcode;
+    for (const TableEntry& entry : vop3->second.entries) {
+        if (entry.opcode < lowest) lowest = entry.opcode;
+    }
+    Report(lowest >= 0x140u,
+           "the VOP3 table now holds opcode 0x" + std::to_string(lowest) +
+               ", below the VOP3-only range; the promoted forms were added, so the "
+               "VOP3 format-gap entry in the manifest and the report change with it");
 }
 
 // --- 3. the encodings the issue names -------------------------------------
@@ -751,6 +910,7 @@ int Run(int argc, char** argv) {
 
     CheckInventory(manifest, tables);
     CheckAbsentForms(manifest, tables);
+    CheckCoverageRecord(manifest, tables);
     CheckSdwa();
     CheckDpp();
     CheckMimgNsa();
@@ -768,7 +928,9 @@ int Run(int argc, char** argv) {
     }
     std::cout << "[test_rdna2_isa_coverage] " << manifest.modeled.size()
               << " families modelled, " << manifest.absent.size()
-              << " form(s) recorded as absent, " << manifest.foreign.size()
+              << " form(s) recorded as not modeled, " << manifest.unlisted.size()
+              << " name(s) unlisted by the spec copy, " << manifest.aliases.size()
+              << " spelling difference(s), " << manifest.foreign.size()
               << " recorded as foreign to this ISA\n";
     return 0;
 }
