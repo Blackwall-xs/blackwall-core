@@ -1,0 +1,123 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// #412: lifted module dump dedup by content hash plus first-hit bound
+// accounting. Exercises DxilLiftedDumpSink directly: dedup of duplicate
+// containers against the 4096-file bound, bound enforcement, and the first-hit
+// truncation/refusal accounting. No device and no host API behind it; a fresh
+// sink per scenario, pointed at a scratch dir via BLACKWALL_DXIL_DUMP_DIR.
+#include "blackwall/gpu/dxil_lifted_dump.h"
+#include "sx_check.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+using blackwall::DxilLiftedDumpSink;
+
+constexpr char kDumpDir[] = "C:\\blackwall_dxil_dump_test";
+
+// Creates N distinct containers and records how many files were actually
+// written. Distinct content means distinct hashes; duplicate content dedups.
+std::vector<uint8_t> ContainerOf(uint32_t seed) {
+    std::vector<uint8_t> v(32);
+    // Injective over [0, 4096): the low 16 bits of seed land in bytes 0-1,
+    // so no two seeds in range collide.
+    for (size_t i = 0; i < v.size(); ++i) {
+        v[i] = static_cast<uint8_t>((seed >> (8 * (i % 4))) & 0xFFu);
+    }
+    return v;
+}
+
+void SetDumpDir(const char* dir) { _putenv_s("BLACKWALL_DXIL_DUMP_DIR", dir); }
+void ClearDumpDir() { _putenv_s("BLACKWALL_DXIL_DUMP_DIR", ""); }
+
+}  // namespace
+
+int main() {
+    // Setup a clean scratch directory.
+    fs::remove_all(kDumpDir);
+    fs::create_directories(kDumpDir);
+    SetDumpDir(kDumpDir);
+
+    // 1. Dedup: the same container written twice produces one file.
+    {
+        DxilLiftedDumpSink sink;
+        const auto c = ContainerOf(1);
+        SX_REQUIRE(sink.Write(0, 0, c.data(), c.size()));
+        SX_REQUIRE(!sink.Write(0, 1, c.data(), c.size()));  // duplicate hash
+        SX_REQUIRE(sink.written() == 1u);
+        SX_REQUIRE(sink.duplicates() == 1u);
+        SX_REQUIRE(sink.refused() == 0u);
+        SX_REQUIRE(sink.dropped() == 1u);
+        SX_REQUIRE(!sink.bound_hit());
+    }
+
+    // 2. Bound enforcement: writing kMaxFiles distinct containers fills the
+    // bound; the next distinct container is refused without writing.
+    {
+        DxilLiftedDumpSink sink;
+        for (uint32_t i = 0; i < DxilLiftedDumpSink::kMaxFiles; ++i) {
+            const auto c = ContainerOf(i);
+            SX_REQUIRE(sink.Write(0, i, c.data(), c.size()));
+        }
+        SX_REQUIRE(sink.written() == DxilLiftedDumpSink::kMaxFiles);
+        // The first-hit log line was emitted on the 4096th distinct write
+        // (bound reached when written_ >= kMaxFiles is checked before write;
+        // here the 4096th write succeeds, the 4097th is refused). So the next
+        // distinct one is refused and bound_hit is true.
+        const auto extra = ContainerOf(9999);
+        SX_REQUIRE(!sink.Write(0, 9999, extra.data(), extra.size()));
+        SX_REQUIRE(sink.bound_hit());
+        SX_REQUIRE(sink.refused() == 1u);
+        SX_REQUIRE(sink.dropped() == 1u);
+    }
+
+    // 3. Refusal accounting under the bound: duplicates still do not count
+    // against the bound even once near-full.
+    {
+        fs::remove_all(kDumpDir);
+        fs::create_directories(kDumpDir);
+        DxilLiftedDumpSink sink;
+        for (uint32_t i = 0; i < DxilLiftedDumpSink::kMaxFiles - 2; ++i) {
+            const auto c = ContainerOf(i);
+            SX_REQUIRE(sink.Write(0, i, c.data(), c.size()));
+        }
+        SX_REQUIRE(sink.written() == DxilLiftedDumpSink::kMaxFiles - 2);
+        // Two more distinct seeds outside the loop range fill the bound exactly.
+        const uint32_t kLast = DxilLiftedDumpSink::kMaxFiles - 2;
+        SX_REQUIRE(sink.Write(0, kLast, ContainerOf(kLast).data(), 32));
+        SX_REQUIRE(sink.Write(0, kLast + 1, ContainerOf(kLast + 1).data(), 32));
+        SX_REQUIRE(sink.written() == DxilLiftedDumpSink::kMaxFiles);
+        SX_REQUIRE(!sink.bound_hit());
+        // Duplicates still drop without consuming the bound.
+        SX_REQUIRE(!sink.Write(0, kLast, ContainerOf(kLast).data(), 32));
+        SX_REQUIRE(sink.duplicates() == 1u);
+        SX_REQUIRE(!sink.bound_hit());
+        // The next distinct is refused and the first-hit line fires.
+        SX_REQUIRE(!sink.Write(0, DxilLiftedDumpSink::kMaxFiles + 1,
+                             ContainerOf(DxilLiftedDumpSink::kMaxFiles + 1).data(), 32));
+        SX_REQUIRE(sink.bound_hit());
+        SX_REQUIRE(sink.refused() == 1u);
+    }
+
+    // 4. Disabled dump dir: nothing is written or counted.
+    {
+        ClearDumpDir();
+        DxilLiftedDumpSink sink;
+        SX_REQUIRE(!sink.Write(0, 0, ContainerOf(1).data(), 32));
+        SX_REQUIRE(sink.written() == 0u);
+        SX_REQUIRE(sink.duplicates() == 0u);
+        SX_REQUIRE(sink.refused() == 0u);
+        SX_REQUIRE(!sink.bound_hit());
+    }
+
+    fs::remove_all(kDumpDir);
+    SetDumpDir(kDumpDir);
+    std::printf("test_dxil_lifted_dump: all checks passed\n");
+    return 0;
+}
