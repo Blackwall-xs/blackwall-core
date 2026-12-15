@@ -131,12 +131,20 @@ struct ManifestAlias {
     std::string reason;
 };
 
+struct ManifestMirror {
+    std::string target;
+    std::string source;
+    uint32_t base = 0;
+    uint32_t span = 0;
+};
+
 struct Manifest {
     std::vector<ManifestFamily> modeled;
     std::vector<ManifestForm> absent;
     std::vector<ManifestForm> foreign;
     std::vector<ManifestForm> unlisted;
     std::vector<ManifestAlias> aliases;
+    std::vector<ManifestMirror> mirrors;
 };
 
 std::optional<Encoding> EncodingFromName(const std::string& name) {
@@ -223,6 +231,21 @@ Manifest ReadManifest(const std::string& path) {
                         alias.reason += words[i];
                     }
                     manifest.aliases.push_back(alias);
+                }
+            } else if (words[0] == "mirror") {
+                if (words.size() != 5) {
+                    Fail(where + "a mirror line needs four fields");
+                } else {
+                    ManifestMirror mirror;
+                    mirror.target = words[1];
+                    mirror.source = words[2];
+                    try {
+                        mirror.base = static_cast<uint32_t>(std::stoul(words[3], nullptr, 0));
+                        mirror.span = static_cast<uint32_t>(std::stoul(words[4], nullptr, 0));
+                    } catch (const std::exception&) {
+                        Fail(where + "mirror base/span is not a number");
+                    }
+                    manifest.mirrors.push_back(mirror);
                 }
             } else {
                 Fail(where + "unknown directive " + Quote(words[0]));
@@ -457,6 +480,15 @@ void CheckInventory(const Manifest& manifest, const std::map<std::string, Table>
         Report(declared.count(name_and_table.first) != 0,
                "the opcode header holds table " + Quote(name_and_table.first) +
                    " and the manifest has no line for it");
+    }
+
+    Report(manifest.mirrors.size() == 4,
+           "the manifest declares " + std::to_string(manifest.mirrors.size()) +
+               " mirror block(s) and VOP3 has 4");
+    for (const ManifestMirror& mirror : manifest.mirrors) {
+        Report(mirror.target == "vop3",
+               "unexpected mirror target " + Quote(mirror.target));
+        Report(mirror.span > 0, "mirror for " + Quote(mirror.source) + " has zero span");
     }
 }
 

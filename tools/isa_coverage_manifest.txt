@@ -21,6 +21,12 @@
 #       table); <count> is the exact number of entries that table must hold;
 #       <Encoding> is the decoder's own enumerator for the family.
 #
+#   mirror <target-family> <source-family> <base-hex> <span-hex>
+#       The target encoding's opcode space carries a block of <span-hex>
+#       slots starting at <base-hex> that resolves through <source-family>'s
+#       table at `slot - base`, unless <target-family>'s own table holds that
+#       slot.
+#
 #   absent <instruction> <reason>
 #       A form the ISA describes and the decoder does not model.  The reason
 #       says why, so closing the gap is a deliberate edit of this line.
@@ -68,6 +74,10 @@ modeled scratch SCRATCH 22  Scratch
 # has.  `tests/test_rdna2_isa_coverage` pins the four offsets and the shadowing
 # rule (a VOP3 row wins over a mirror, which is why `v_lshlrev_b64` at 0x2FF is
 # inside the VINTRP block and still resolves from VOP3).
+mirror vop3 vopc   0x000 0x100
+mirror vop3 vop2   0x100 0x040
+mirror vop3 vop1   0x180 0x080
+mirror vop3 vintrp 0x200 0x100
 
 # --- absent: forms the ISA describes that the decoder does not model --------
 #
