@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "blackwall/core/thread_placement.h"
+#include "blackwall/core/thread_priority.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -205,13 +206,19 @@ struct PipelineWorkerPool::Impl {
         // OS for nothing, so the pool is the pool it was.
         const PlacementPlan plan =
             ThreadPlacementService::Instance().Plan({ThreadRequest{ThreadRole::JobWorker, count}});
+        const PriorityMode demand = PriorityDemandFromEnvironment();
         for (uint32_t i = 0; i < count; ++i) {
             const ThreadPlacement placement =
                 i < plan.placements.size() ? plan.placements[i] : ThreadPlacement{};
-            threads.emplace_back([this, placement]() {
+            threads.emplace_back([this, placement, demand]() {
                 // A null handle places the calling thread, which is this worker
                 // for its whole life.
                 ApplyThreadPlacement(placement);
+                if (demand == PriorityMode::Demand) {
+                    // Demand mode demotes the worker below the render thread so a
+                    // CPU-bound rig never runs a pipeline compile ahead of it.
+                    ApplyThreadPriority(PriorityMode::Demand, ThreadRole::JobWorker);
+                }
                 WorkerLoop();
             });
         }

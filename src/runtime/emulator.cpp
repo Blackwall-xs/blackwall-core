@@ -24,6 +24,7 @@
 #include "blackwall/runtime/virtual_drive.h"
 #include "blackwall/runtime/xmem_alloc_hooks.h"
 #include "blackwall/runtime/title_profile.h"
+#include "blackwall/runtime/ecoqos.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -167,6 +168,12 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         ~ReadinessReportGuard() { ReportReadiness(gate); }
     } readiness_report_guard{readiness_.get()};
     (void)readiness_report_guard;
+
+    // Issue #407: execution-speed throttling is off by default so the power
+    // policy cannot starve the render or audio threads, and timer resolution
+    // is respected independently so mixer timers are not silently throttled.
+    // The BLACKWALL_DISABLE_ECOQOS=0 opt-out restores the host's throttling.
+    std::cout << runtime::ConfigurePowerThrottlingFromEnvironment() << std::endl;
 
     // N4: the mapping engine is a switch that is off (--xmem-mapping). When it
     // is off the runtime is never built: no store, no adapter query, no log.
