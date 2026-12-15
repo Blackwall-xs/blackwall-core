@@ -60,8 +60,7 @@ _Regenerate with `python tools/generate_status.py` after adding new HLE APIs or 
   and no CI artifact to install, because nothing runs end to end yet. What you
   run is what you build from your own checkout.
 - **Blackwall is a title runner, not an emulator.** The project-level decision
-  is recorded in the plan repo as ADR 0003
-  (`Blackwall-xs/blackwall-plan-tasks/docs/adr/0003-native-runner-no-published-build.md`).
+  is recorded as [ADR 0003](docs/plan/adr/0003-native-runner-no-published-build.md).
 
 ## Requirements
 
@@ -180,11 +179,10 @@ GitHub account a maintainer has invited.
 * **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` entropy decoding is checked for shape rather than against a byte-exact real stream, and `Bink2` decodes `B2BS` bit-packed frames rather than every shipped variant. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline shim implementations: there is no live Xbox Live connectivity, and retail XVD decryption needs keys the caller already holds (acquiring them is out of scope per ADR 0003).
 * **Child-process boot:** Without `--in-process`, Blackwall sets the shim directory ahead of `System32`, but any DLL placed directly beside the guest executable still takes loader precedence.
 
-See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). Planning, ADRs, RE studies, and CI gates live in `Blackwall-xs/blackwall-plan-tasks`.
+See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). The plan, the glossary, the ADRs, the reverse-engineering studies and the closed task files live in [docs/plan/](docs/plan/README.md), together with the gates that used to run in their own repository.
 
 **Language and licence.** The core is C++20/CMake under GPL-3.0-or-later, per
-ADR 0001 of the plan repository
-(`docs/adr/0001-cplusplus-core-language.md` in `Blackwall-xs/blackwall-plan-tasks`):
+[ADR 0001](docs/plan/adr/0001-cplusplus-core-language.md):
 C++, adapted from ScarlettX, with any per-component exception carrying a
 measurement. [`LICENSE`](LICENSE) holds the GPL-3.0 text, and every source file
 in the tree (`src/`, `include/`, `tests/`, `tools/`) carries an

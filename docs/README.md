@@ -7,6 +7,7 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 | [README.md](../README.md) | Everyone | Project overview, accurate subsystem status, limitations, access, and build/run quickstart |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Access, core rules, licensing, cite-never-copy, branch names, PR classes |
 | [../SECURITY.md](../SECURITY.md) | Everyone | How to report a vulnerability, and the security scope of the runner |
+| [plan/README.md](plan/README.md) | Everyone | The planning record: master plan, glossary, ADRs, reverse-engineering studies and the closed task files, with where each came from |
 | [PROVENANCE.md](PROVENANCE.md) | Everyone, before touching inherited code | Where the tree came from, the ScarlettX base, what the authorisation covers and does not, and what a contributor may not copy |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Core & shim developers | Repository layout, PE64/IAT/Zen 2 VEH execution flow, all 18 DLL shims, 14 `QueryApiImpl` tables, D3D12.X, DXR, shaders, audio, and Vulkan bridge |
 | [ROADMAP.md](ROADMAP.md) | Contributors & maintainers | Completed Tier 1 & Tier 2 milestones, Tier 3 progress, and honest remaining AAA gaps |
@@ -24,5 +25,4 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 Repository gates run with `python tools/check_gates.py` (`G1` hygiene, `G2` docs,
 `G3` scripts); CI runs the same script on every push and pull request.
 
-Planning, ADRs, reverse-engineering studies, and private test-title logs live in `Blackwall-xs/blackwall-plan-tasks`. The core language decision is ADR 0001
-(`docs/adr/0001-cplusplus-core-language.md` there): C++20/CMake, GPL-3.0-or-later.
+The plan, the glossary, the architecture decision records and the reverse-engineering studies live in [`plan/`](plan/README.md), which the archived planning repository was folded into. The core language decision is [ADR 0001](plan/adr/0001-cplusplus-core-language.md): C++20/CMake, GPL-3.0-or-later.

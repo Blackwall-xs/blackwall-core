@@ -12,8 +12,8 @@
 > modules written on top of it, and the unit/integration tests that exercise
 > both. It is not a score for a commercial title running. **No title boots,
 > draws and stays playable on this runner today**, no frame-rate figure for one
-> exists in this repository, and no build is published (ADR 0003 in
-> `Blackwall-xs/blackwall-plan-tasks/docs/adr/0003-native-runner-no-published-build.md`).
+> exists in this repository, and no build is published
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)).
 > A phase at 100% means its listed stages have landed and are covered by tests,
 > not that a Gen9 title runs end to end.
 >
@@ -192,9 +192,10 @@ This file is the **single source of truth** for driving Blackwall from its curre
 ### Phase E - Cross-Platform Vulkan & AAA Title Bring-Up (10% weight - 100% complete)
 
 > The stage IDs below carry a `CORE-` prefix because issues `#13`–`#26` share
-> this taxonomy while the plan repo's own `E1`–`E6` are separate study tasks
-> (see `Blackwall-xs/blackwall-plan-tasks` issue #47). `[CORE-E1]` is issue `#24`,
-> `[CORE-E2]` is `#25`, `[CORE-E3]` is `#26`.
+> this taxonomy, while `E1`–`E6` were separate study tasks of the planning
+> record (now frozen under
+> [`docs/plan/tasks/studies/`](plan/tasks/studies/)). `[CORE-E1]` is issue
+> `#24`, `[CORE-E2]` is `#25`, `[CORE-E3]` is `#26`.
 
 - [x] **E0 — `VulkanBackend` Core Bring-Up (`vulkan_backend.cpp`):** Fixed ABI structs, extensions (`surface`/`swapchain`/`dynamic_rendering`), and `VkPipelineRenderingCreateInfo`; verified buffer/descriptor/barrier submission in `test_vulkan_backend` & `test_tier3_runtime`. *(30% of Phase E)*
 - [x] **CORE-E1 - Live Vulkan PSOs & Win32 Swapchain Test ([Issue #24](https://github.com/Blackwall-xs/blackwall-core/issues/24), `n/vulkan-pso-swapchain-test`):** `test_vulkan_backend` runs the console's own paths on the host device and all three stages pass there. A compute pipeline is built from SPIR-V, dispatched over two storage buffers, and its 256 results are copied back and checked value by value (`3 * input + 7`); a graphics pipeline is built from SPIR-V and drawn into an offscreen `R8G8B8A8_UNORM` target with a `D32_SFLOAT` depth attachment, and the 256 texels are read back and checked (128 written by the fragment stage, 128 left at the clear colour); and a Win32 surface plus swap chain on a hidden, non-activating `HWND` is created, acquired, transitioned, cleared with a dynamic rendering pass and presented. `VulkanBackend` gained the render pass (`CmdBeginRendering`/`CmdEndRendering`), the image to buffer readback and swap chain image transition commands, the acquire/render/present semaphores the present path needs, and surface capability, format and present support negotiation. Three specification defects found while making the graphics stage render were fixed and are now guarded at compile time: `VkGraphicsPipelineCreateInfo` was missing `pTessellationState`, which moved every member from `pViewportState` on by 8 bytes so the ICD read `layout` as `pDynamicState` and faulted inside `vkCreateGraphicsPipelines`; `VkImageViewCreateInfo` was missing `components`, which moved the view's subresource range by 16 bytes; and the colour-attachment and depth-stencil-attachment usage bits were swapped in `vulkan_translate.h`, so a colour target was created as a depth target. The draw itself produced no fragments because the vertex module's two masking steps were emitted as `OpBitwiseOr` instead of `OpBitwiseAnd`, which put all three vertices outside the clip volume. `VkPipelineDepthStencilStateCreateInfo`, the colour blend state and the compute pipeline create info were completed to the specification as well. Offsets of every structure the ICD reads are asserted with `static_assert`, so a missing or misplaced member breaks the build instead of faulting in the driver. Issue `#24` names `dxil.dll` validation for its shader stages; the shaders this stage submits are SPIR-V modules handed to the Vulkan driver, which validates and compiles them itself, so `dxil.dll` has nothing to check here. The lifter's DXIL output is still validated by `dxil.dll` in `test_shader_pipeline`. *(~15% of Phase E)*

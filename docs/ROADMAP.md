@@ -5,8 +5,8 @@ Implementation tiers and honest remaining gaps for the C++20/CMake Xbox Series X
 > **What "Done" means in this file.** A tier is done when the shims and modules
 > it lists exist in the tree and the synthetic test suite exercises them. It is
 > not a statement that a commercial title runs: no title boots, draws and stays
-> playable on this runner today, and no build is published (ADR 0003 in
-> `Blackwall-xs/blackwall-plan-tasks`, and `README.md` § *What runs today*).
+> playable on this runner today, and no build is published ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md),
+> and `README.md` § *What runs today*).
 > Distinguish the two: inherited base and stub scaffolding, which is what Tier 1
 > and Tier 2 carry, versus verified Blackwall end-to-end title execution, which
 > is zero so far.

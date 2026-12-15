@@ -57,20 +57,23 @@ creating avoidable merge conflicts.
 
 ## 2. Repositories & Claiming Work
 
-There are three repositories, and each name is written in full wherever it is
+There are two repositories, and each name is written in full wherever it is
 referenced:
 
 | Repository | Purpose |
 | :--- | :--- |
-| `Blackwall-xs/blackwall-core` | This repository: the runner core, HLE shims, tests and CI. |
-| `Blackwall-xs/blackwall-plan-tasks` | Planning, ADRs, reverse-engineering studies and task breakdowns. |
+| `Blackwall-xs/blackwall-core` | This repository: the runner core, HLE shims, tests and CI. It also owns the plan, the architecture decision records and the reverse-engineering studies, under [`docs/plan/`](docs/plan/README.md). |
 | `Blackwall-xs/blackwall-site` | The public project site. |
+
+The planning repository `Blackwall-xs/blackwall-plan-tasks` was folded into this
+tree and is archived. Its material lives in [`docs/plan/`](docs/plan/README.md),
+and every issue, study, ADR and planning decision now belongs in
+`Blackwall-xs/blackwall-core` like any other change.
 
 `Blackwall-xs/blackwall-core` is **private and entered by invitation**: you are
 reading it because a maintainer invited you, so there is no public issue tracker
-and no anonymous contribution path. Anything that is not a code change in this
-repository — a study, an ADR, a planning decision — belongs in
-`Blackwall-xs/blackwall-plan-tasks`.
+and no anonymous contribution path. The maintainers are `7lokii` (owner),
+`xydrogen-z` (CI and documentation) and `MarcosJava24`.
 
 Work is claimed, never assigned silently: pick an issue in this repository that
 is labelled `ready` and unassigned, assign yourself and move the label to
@@ -79,6 +82,39 @@ If you want to work on something that is not filed yet, open an issue first and
 wait for a maintainer to label it `ready`. Merging follows the single rule in
 [§1.2](#1-core-rules): another maintainer's review first, no direct pushes to
 `main`.
+
+### Labels, the board, and keeping a claim alive
+
+The label on the issue is the state, and the organisation board
+([`Blackwall-xs` project 1](https://github.com/orgs/Blackwall-xs/projects/1))
+follows it. `ready`, `in-progress`, `blocked` and `needs-maintainer` are the
+flow labels; `needs-info` marks an issue that waits on the reporter. When an
+issue carries more than one flow label the strongest wins, in the order
+`needs-maintainer`, `blocked`, `in-progress`, `ready`. A closed issue is done
+whatever its labels said, so the flow labels come off when it closes.
+
+- **A claim lapses after 7 days without a comment on the issue.** Say what moved
+  at least once a week, or give the issue back.
+- **If you stop, release it:** remove your assignment and put `ready` back, with
+  one line on the issue saying why.
+- **Nothing updates the board on its own.** Move the board item by hand after a
+  label change, and expect a hand-synced board to lag until someone does.
+
+### If you are stuck
+
+Do not guess. Ask on the issue (`gh issue comment <number> --body "..."`) and
+add `needs-info` when information is missing. When the answer needs a decision,
+add `needs-maintainer` and list the options instead of picking one.
+
+### After the merge
+
+1. The merger closes the issue, or comments the PR link, the numbers and the
+   next step on it, and takes the flow labels off.
+2. The merger sets the board item to done.
+3. If the PR changed a measured result or a stage's status, the figures of
+   record in [`docs/TIER3_PROGRESS.md`](docs/TIER3_PROGRESS.md) and
+   [`docs/AAA_READINESS.md`](docs/AAA_READINESS.md) are updated in the same PR
+   or immediately after.
 
 ## 3. Licensing
 
@@ -158,7 +194,7 @@ An empty template is sent back.
 | :--- | :--- | :--- |
 | **A** | Docs, templates, specs, ADRs | Review by another maintainer + completed template |
 | **B** | Code behind an off-by-default switch | Review + CI (`build-and-test`) + PoC metric + honest gaps |
-| **C** | Behaviour on by default / behaviour change | Review + CI (`build-and-test`) + CTest pass (`--output-on-failure`) + before/after evidence |
+| **C** | Behaviour on by default / behaviour change | Review + CI (`build-and-test`) + CTest pass (`--output-on-failure`) + an A/B measurement against a control from `main` on the same machine |
 
 ## 7. Commits & AI Agents
 
@@ -166,6 +202,8 @@ An empty template is sent back.
 - Write commit messages in English: concise summary on line 1, rationale in the
   body.
 - AI-authored commits carry a `Co-Authored-By:` trailer.
+- Answer review with new commits on the same branch. Do not open a second PR for
+  the same change.
 - Every source file carries an `SPDX-License-Identifier: GPL-3.0-or-later`
   line. C/C++ files use `// SPDX-License-Identifier: GPL-3.0-or-later`, Python
   and module-definition files use `#`/`;`, and XML manifests use an XML
@@ -185,3 +223,31 @@ An empty template is sent back.
 - **Never** merge your own PR without another maintainer's review.
 - **Never** mark tests or CI as passing without running CTest after your final
   edit.
+- **Never** describe Blackwall as an emulator, and never offer, link to or
+  promise a build, in a document, issue, PR or commit message. Both statements
+  are decided in [ADR 0003](docs/plan/adr/0003-native-runner-no-published-build.md).
+- **Never** treat a permission held for one third-party project as a permission
+  for another. The ScarlettX base authorisation covers ScarlettX only; see
+  [§4](#4-cite-never-copy) and [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
+
+## 9. Records: where a decision, a number and a finding go
+
+- **A decision that binds future work** goes into an architecture decision
+  record under [`docs/plan/adr/`](docs/plan/adr/README.md), not into a PR
+  description and not into a comment.
+- **A measured result** goes into [`docs/TIER3_PROGRESS.md`](docs/TIER3_PROGRESS.md)
+  or [`docs/AAA_READINESS.md`](docs/AAA_READINESS.md), then the status artifacts
+  are regenerated with `python tools/generate_status.py`.
+- **A reverse-engineering finding** goes into [`docs/plan/re/`](docs/plan/re/README.md)
+  and carries an evidence level: **A** proven and reproduced, **B** several
+  independent observations agree, **C** a single observation. A finding without
+  a level is a rumour.
+- **A new or sharpened term** goes into [`docs/plan/GLOSSARY.md`](docs/plan/GLOSSARY.md).
+- **A closed task with an outcome worth keeping** is recorded in the issue. The
+  historical task files under [`docs/plan/tasks/`](docs/plan/tasks/README.md)
+  are frozen delivery records and are not reopened.
+- **The gates run before every PR**, and their summary is pasted into the PR's
+  "Local gates" section:
+  ```sh
+  python tools/check_gates.py
+  ```

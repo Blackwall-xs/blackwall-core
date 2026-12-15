@@ -46,10 +46,13 @@ README_PATH = ROOT / "README.md"
 STATUS_START = "<!-- BLACKWALL_STATUS_START -->"
 STATUS_END = "<!-- BLACKWALL_STATUS_END -->"
 
-# ADR 0003 of `Blackwall-xs/blackwall-plan-tasks` fixes what this runner will
-# never do: publish a build, acquire retail content keys, or hold a live Xbox
-# Live session. Those items stay visible in the dashboard but sit outside the
-# 0% -> 100% denominator, so full in-scope coverage is reachable.
+# ADR 0003 (`docs/plan/adr/0003-native-runner-no-published-build.md`) fixes what
+# this runner will never do: publish a build, acquire retail content keys, or
+# hold a live Xbox Live session. Those items stay visible in the dashboard but
+# sit outside the 0% -> 100% denominator, so full in-scope coverage is reachable.
+# Everything this tool reads and writes is inside this repository: the tracker,
+# the two artifacts and the README status block. It reads no other repository
+# and no board file.
 ADR_SCOPE_REFERENCE = "ADR 0003"
 
 
