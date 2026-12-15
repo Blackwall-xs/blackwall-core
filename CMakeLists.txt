@@ -114,6 +114,7 @@ add_library(blackwall_core STATIC
     src/gpu/pass_profiler.cpp
     src/gpu/d3d12x_translate.cpp
     src/gpu/d3d12x_pso_store.cpp
+    src/gpu/barrier_scope.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
     src/gpu/dirty_diff.cpp
@@ -1122,6 +1123,12 @@ target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 # functions in dxil_validator.h, so the whole table runs without a device.
 blackwall_add_test(test_i378_dxil_passthrough tests/test_i378_dxil_passthrough.cpp)
 blackwall_enable_warnings(test_i378_dxil_passthrough)
+# i401: what a barrier is allowed to drain. The stage scope of a full drain, the
+# scoping of a drain to the resources a list holds, the coalescing of adjacent
+# transitions, and the tracking of a depth texture apart from its colour copy are
+# all decisions over plain values, so the whole layer runs without a device.
+blackwall_add_test(test_i401_barrier_scope tests/test_i401_barrier_scope.cpp)
+blackwall_enable_warnings(test_i401_barrier_scope)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.
