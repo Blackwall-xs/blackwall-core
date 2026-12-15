@@ -1,0 +1,251 @@
+# Blackwall RDNA2 ISA coverage manifest - issue #344.
+#
+# One source of truth for "which encoding families does the decoder model, and
+# which does it deliberately not model yet".  Two readers keep it honest:
+#
+#   tools/isa_coverage_check.py           compares it with AMD's public
+#                                         machine-readable RDNA2 ISA spec (XML)
+#                                         when a copy of that spec is supplied.
+#   tests/test_rdna2_isa_coverage.cpp     pins it against the tables the decoder
+#                                         actually compiles, so a table edit, a
+#                                         new family or a closed gap fails loudly.
+#
+# Format, one directive per line, `#` starts a comment, fields are
+# whitespace-separated:
+#
+#   modeled <spec-family> <table> <count> <Encoding>
+#       The decoder models this encoding family.  <spec-family> is the family
+#       name the ISA spec's XML files are named after and the name the
+#       comparison tool matches on; <table> is the opcode table the family is
+#       read from (`-` when the family is a single hardcoded form with no
+#       table); <count> is the exact number of entries that table must hold;
+#       <Encoding> is the decoder's own enumerator for the family.
+#
+#   absent <instruction> <reason>
+#       A form the ISA describes and the decoder does not model.  The reason
+#       says why, so closing the gap is a deliberate edit of this line.
+#
+#   foreign <field> <reason>
+#       An encoding outside the RDNA2 ISA that the decoder is not meant to
+#       decode at all.  Listed so the comparison tool can tell "not ours to
+#       model" apart from "we missed it".
+#
+# A change here is a coverage decision and belongs in the same commit as the
+# decoder change it describes.  Cite-Never-Copy (CONTRIBUTING.md section 4):
+# the family and instruction names below are facts about the encoding, not text
+# copied from the specification.
+
+# --- modeled: the twenty encoding families the decoder resolves -------------
+modeled sop2    SOP2    51  Sop2
+modeled sopk    SOPK    27  Sopk
+modeled sop1    SOP1    66  Sop1
+modeled sopc    SOPC    18  Sopc
+modeled sopp    SOPP    37  Sopp
+modeled smem    SMEM    84  Smem
+modeled vop2    VOP2    50  Vop2
+modeled vop1    VOP1    81  Vop1
+modeled vopc    VOPC   190  Vopc
+modeled vop3    VOP3   116  Vop3
+modeled vop3p   VOP3P   28  Vop3p
+modeled vintrp  VINTRP   3  Vintrp
+modeled ds      DS     154  Ds
+modeled mubuf   MUBUF   75  Mubuf
+modeled mtbuf   MTBUF   16  Mtbuf
+modeled mimg    MIMG   103  Mimg
+modeled exp     -        1  Exp
+modeled flat    FLAT    54  Flat
+modeled global  GLOBAL  57  Global
+modeled scratch SCRATCH 22  Scratch
+
+# --- absent: forms the ISA describes that the decoder does not model --------
+#
+# The family: the BVH stack the ray-tracing traversal keeps in LDS.  This spec
+# copy does not list these four forms anywhere, so the comparison cannot confirm
+# them; they stay recorded because closing one is still a deliberate change to
+# the decoder, and the count of the DS table is pinned either way.
+absent ds_bvh_stack_rtn_b32 BVH stack pop, returns the popped value
+absent ds_bvh_stack_push4_pop1_rtn_b32 BVH stack push of four lanes, one pop
+absent ds_bvh_stack_push8_pop1_rtn_b32 BVH stack push of eight lanes, one pop
+absent ds_bvh_stack_push8_pop2_rtn_b32 BVH stack push of eight lanes, two pops
+#
+# The MIMG forms the comparison found: the multi-channel by2/by4 access forms,
+# the half-precision gathers, the packed-channel load/store forms and the 16-bit
+# coordinate sample forms.  These are the real gap the spec copy opened.
+# Modelling one is its own issue; deleting its line here is part of that change.
+absent image_load_by2 by2 load form; the MIMG table stops at the single-channel dword loads
+absent image_load_by4 by4 load form; the MIMG table stops at the single-channel dword loads
+absent image_load_mip_by2 by2 mip load form; the MIMG table stops at the single-channel dword loads
+absent image_load_mip_by4 by4 mip load form; the MIMG table stops at the single-channel dword loads
+absent image_store_by2 by2 store form; the MIMG table stops at the single-channel dword stores
+absent image_store_by4 by4 store form; the MIMG table stops at the single-channel dword stores
+absent image_store_mip_by2 by2 mip store form; the MIMG table stops at the single-channel dword stores
+absent image_store_mip_by4 by4 mip store form; the MIMG table stops at the single-channel dword stores
+absent image_gather4h gather with the half-precision data path; no MIMG entry
+absent image_gather4h_pck gather with the half-precision data path; no MIMG entry
+absent image_gather8h_pck gather with the half-precision data path; no MIMG entry
+absent image_load_pck2 packed-channel form; no MIMG entry
+absent image_load_pck4 packed-channel form; no MIMG entry
+absent image_load_mip_pck2 packed-channel form; no MIMG entry
+absent image_load_mip_pck4 packed-channel form; no MIMG entry
+absent image_store_pck2 packed-channel form; no MIMG entry
+absent image_store_pck4 packed-channel form; no MIMG entry
+absent image_store_mip_pck2 packed-channel form; no MIMG entry
+absent image_store_mip_pck4 packed-channel form; no MIMG entry
+absent image_sample_cd_g16 16-bit coordinate/offset sample form; no MIMG entry
+absent image_sample_cd_cl_g16 16-bit coordinate/offset sample form; no MIMG entry
+absent image_sample_c_cd_g16 16-bit coordinate/offset sample form; no MIMG entry
+absent image_sample_c_cd_cl_g16 16-bit coordinate/offset sample form; no MIMG entry
+absent image_sample_cd_o_g16 16-bit coordinate/offset sample form; no MIMG entry
+absent image_sample_cd_cl_o_g16 16-bit coordinate/offset sample form; no MIMG entry
+absent image_sample_c_cd_o_g16 16-bit coordinate/offset sample form; no MIMG entry
+absent image_sample_c_cd_cl_o_g16 16-bit coordinate/offset sample form; no MIMG entry
+#
+# The one VOP3P form the decoder's table does not carry: the 4x8-bit signed
+# dot product.  The other dot forms are in the table.
+absent v_dot8_i32_i4 packed 4x8-bit signed dot product; the VOP3P table has the other dot forms only
+
+# --- unlisted: names the decoder carries and this spec copy does not list ---
+#
+# The comparison reports a name the decoder has and the spec copy lacks as
+# `unexpected` drift unless it is recorded here, so every line is a decision.
+# Two groups are large and share one cause: the DS `_src2` forms and the SMEM
+# store, atomic, cache-control, scratch and probe forms.  The copy's DS family
+# lists 123 forms and its SMEM family 14, the loads and the cache and clock
+# forms only.  A spec release that does list them makes the comparison fail
+# again, which is the point: the record gets rechecked rather than trusted.
+#
+# SOP1: one form the decoder names and this copy does not list.
+unlisted s_mov_fed_b32 the decoder names it; this spec copy does not list it
+#
+# SOPP: one form the decoder names and this copy does not list.
+unlisted s_wait_idle the decoder names it; this spec copy does not list it
+#
+# VOP2: the multiply-accumulate forms the decoder names.
+unlisted v_mac_f32 the decoder names it; this spec copy does not list it
+unlisted v_madmk_f32 the decoder names it; this spec copy does not list it
+unlisted v_madak_f32 the decoder names it; this spec copy does not list it
+#
+# VOP3: two forms the decoder names and this copy does not list.
+unlisted v_mad_f32 the decoder names it; this spec copy does not list it
+unlisted v_mul_lo_i32 the decoder names it; this spec copy does not list it
+#
+# DS: the `_src2` operand forms.
+unlisted ds_add_src2_u32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_sub_src2_u32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_rsub_src2_u32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_inc_src2_u32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_dec_src2_u32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_min_src2_i32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_max_src2_i32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_min_src2_u32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_max_src2_u32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_and_src2_b32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_or_src2_b32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_xor_src2_b32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_write_src2_b32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_min_src2_f32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_max_src2_f32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_add_src2_f32 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_add_src2_u64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_sub_src2_u64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_rsub_src2_u64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_inc_src2_u64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_dec_src2_u64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_min_src2_i64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_max_src2_i64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_min_src2_u64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_max_src2_u64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_and_src2_b64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_or_src2_b64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_xor_src2_b64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_write_src2_b64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_min_src2_f64 src2 form the decoder names; this spec copy's DS family does not list it
+unlisted ds_max_src2_f64 src2 form the decoder names; this spec copy's DS family does not list it
+#
+# SMEM: the store, atomic, cache-control, scratch and probe forms.
+unlisted s_scratch_load_dword the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_scratch_load_dwordx2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_scratch_load_dwordx4 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_store_dword the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_store_dwordx2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_store_dwordx4 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_scratch_store_dword the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_scratch_store_dwordx2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_scratch_store_dwordx4 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_store_dword the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_store_dwordx2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_store_dwordx4 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_dcache_wb the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atc_probe the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atc_probe_buffer the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_dcache_discard the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_dcache_discard_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_get_waveid_in_workgroup the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_swap the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_cmpswap the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_add the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_sub the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_smin the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_umin the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_smax the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_umax the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_and the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_or the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_xor the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_inc the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_dec the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_swap_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_cmpswap_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_add_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_sub_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_smin_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_umin_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_smax_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_umax_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_and_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_or_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_xor_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_inc_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_buffer_atomic_dec_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_swap the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_cmpswap the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_add the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_sub the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_smin the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_umin the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_smax the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_umax the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_and the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_or the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_xor the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_inc the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_dec the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_swap_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_cmpswap_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_add_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_sub_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_smin_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_umin_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_smax_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_umax_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_and_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_or_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_xor_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_inc_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+unlisted s_atomic_dec_x2 the decoder names it; this spec copy's SMEM family lists 14 forms only
+
+# --- alias: one instruction the decoder and the spec spell differently -----
+#
+# The same encoding under two names.  A rename on either side makes the
+# comparison report a `renamed` finding again, so a line here records that the
+# difference is known and deliberate: the names the decoder publishes stay as
+# they are until a rename is worth its own change.
+alias v_mac_legacy_f32 v_fmac_legacy_f32 the copy names the legacy multiply-accumulate form fmac
+alias v_mad_legacy_f32 v_fma_legacy_f32 the copy names the legacy multiply-add form fma
+
+# --- foreign: encodings outside the RDNA2 ISA ------------------------------
+#
+# The dual-issue encodings arrive with the generation after this one and carry
+# two operations in one instruction word; nothing in the RDNA2 ISA needs them.
+foreign vopd dual-issue encoding of the generation after RDNA2
+foreign vop3px2 paired VOP3P encoding of the generation after RDNA2

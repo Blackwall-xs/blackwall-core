@@ -1302,6 +1302,12 @@ blackwall_enable_warnings(test_rdna2_f41_final)
 # regression check for the 64-bit and `_src2` families.
 blackwall_add_test(test_rdna2_lds_tail tests/test_rdna2_lds_tail.cpp)
 blackwall_enable_warnings(test_rdna2_lds_tail)
+# #344: the encoding-family coverage record. `tools/isa_coverage_manifest.txt`
+# is the single source of truth for what the decoder models and what it
+# deliberately does not; this test holds it against the compiled opcode tables
+# and pins the SDWA, DPP, MIMG+NSA, `s_atc_probe*`, BVH and tail-dword rules.
+blackwall_add_test(test_rdna2_isa_coverage tests/test_rdna2_isa_coverage.cpp)
+blackwall_enable_warnings(test_rdna2_isa_coverage)
 
 # F65 (#211): the Intel Arc compatibility - the Xe-HPG and Xe2 PCI-ID
 # classifier, the LDS wave fences a lifted compute program emits when the
