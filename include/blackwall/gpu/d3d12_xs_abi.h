@@ -717,6 +717,28 @@ typedef struct D3D12XBOX_SPILL_ARENA_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetSpillArenaStats(
     D3D12XBOX_SPILL_ARENA_STATS* out_stats);
 
+// Issue #401: what the barrier translation did with the barriers a title
+// recorded. A drain a sync point names a range for is scoped to the resource that
+// owns the range; a drain with no such evidence stays the whole-GPU barrier it
+// always was. The transition counters say how many transitions of one call were
+// not recorded, because a neighbouring transition of the same subresource already
+// said what they said. They are counted process-wide and are what a run reads to
+// tell a scoping that happened from one that quietly did not.
+typedef struct D3D12XBOX_BARRIER_STATS {
+    // Unordered-access drains scoped to one resource, and drains kept whole.
+    uint64_t Scoped;
+    uint64_t Broad;
+    // Transitions folded into an earlier one of the same call, and transitions
+    // that cancelled an earlier one out.
+    uint64_t Coalesced;
+    // Transitions that named one state on both sides, and buffer barriers that
+    // named no stage at all.
+    uint64_t Redundant;
+} D3D12XBOX_BARRIER_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetBarrierStats(
+    D3D12XBOX_BARRIER_STATS* out_stats);
+
 // Issue #144 (stage F27): what a mirrored COM descriptor heap did. A console
 // heap larger than the host's view limit is made at the limit and its console
 // slots are placed in that pool by `DescriptorMirror`; these are the counters that

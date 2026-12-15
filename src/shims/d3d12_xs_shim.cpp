@@ -37,6 +37,7 @@
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/d3d12x_pso_store.h"
+#include "blackwall/gpu/barrier_scope.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/dred_forensics.h"
@@ -7260,6 +7261,10 @@ struct XboxD3D12GraphicsCommandListProxy {
     // splits the submission at this list, so the wait is honoured before the
     // list's own commands rather than before the whole submission.
     bool splits_on_wait = false;
+    // i401: what this list believes about each key it has transitioned or copied
+    // from. A depth texture and the colour copy made from it are two keys here,
+    // so a write to one never marks the other as stale.
+    blackwall::gpu::barriers::ResourceCoherenceMap coherence;
 #endif
 };
 
@@ -7280,6 +7285,219 @@ static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, ref_count) ==
 // immediately before the draw or the dispatch that reads them. Defined with the
 // binding machinery itself, further down the file.
 static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute);
+
+// i401: what the barrier scoping counts. A run says how many drains it scoped,
+// how many it left whole, and how many transitions it did not record because a
+// neighbouring one already said it.
+std::atomic<uint64_t> g_barriers_scoped{0};
+std::atomic<uint64_t> g_barriers_broad{0};
+std::atomic<uint64_t> g_barriers_coalesced{0};
+std::atomic<uint64_t> g_barriers_redundant{0};
+
+// i401: the list-wide unordered-access drain a console sync point becomes.
+//
+// A sync point means "every unordered-access write recorded so far is complete",
+// and it names the range its write-back and invalidate cover. That range is what
+// the drain is about, so when it belongs to a resource this runner holds, the host
+// barrier names that resource and the driver no longer has to drain every buffer
+// of the GPU. When the range resolves to nothing the barrier stays the host's
+// whole-GPU form, which is what it was before this scoping existed.
+//
+// The stage and access fields of the request are the barrier model's own pair for
+// a pure visibility barrier: the stages that write an unordered-access view wait,
+// and the stages that read one, clear one or copy one are the consumers. They are
+// not written into a legacy barrier, which has no such field; they are what
+// decides whether the pair is one this layer describes.
+void RecordRangedUavDrain(XboxD3D12GraphicsCommandListProxy* obj, uintptr_t address) {
+    if (obj == nullptr || obj->pc_list == nullptr) return;
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    barrier.UAV.pResource = nullptr;
+
+    XboxD3D12ResourceProxy* owner = nullptr;
+    uint64_t offset = 0;
+    const bool resolved = address != 0 && ResolveBottomOfPipeAddress(address, &owner, &offset) &&
+                          owner != nullptr && owner->pc_res != nullptr;
+
+    blackwall::gpu::barriers::UavScopeRequest request;
+    request.producers = blackwall::gpu::barriers::kWriteHandoffProducers;
+    request.consumers = blackwall::gpu::barriers::kReadHandoffConsumers;
+    request.access_before = blackwall::gpu::barriers::kAccessUnorderedAccess;
+    request.access_after = blackwall::gpu::barriers::kAccessUnorderedAccess;
+    request.target_count = resolved ? 1u : 0u;
+    request.range_resolved = resolved;
+    const auto scope = blackwall::gpu::barriers::PlanUavScope(request);
+    if (scope.scoped()) {
+        barrier.UAV.pResource = owner->pc_res;
+        // The key is the whole buffer: a root unordered-access binding is a
+        // buffer, so it has one plane and every subresource is the buffer.
+        obj->coherence.NoteSync(blackwall::gpu::barriers::BarrierKey{
+            owner->pc_res, blackwall::gpu::barriers::kAllSubresources,
+            blackwall::gpu::barriers::Plane::Buffer});
+        g_barriers_scoped.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_barriers_broad.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] uav drain: "
+                  << blackwall::gpu::barriers::UavVerdictName(scope.verdict)
+                  << " (addr=0x" << std::hex << address << std::dec << ")\n";
+    }
+    obj->pc_list->ResourceBarrier(1, &barrier);
+}
+
+// i401: the whole-GPU unordered-access drain a console pipeline flush becomes.
+//
+// The flush is not scoped to a resource, and the address it names is not evidence
+// of which resource it is about. A release is commonly built as "flush
+// everything, then write the signal word at X", so X is the signal word as often
+// as it is the payload, and a drain narrowed to the signal buffer would stop
+// ordering the writes the release was for: a silent race on every frame. The
+// `flags` word is not decoded either, so the shim cannot even tell a UAV flush
+// from one about render targets. The drain therefore stays the whole-GPU barrier
+// it always was, and is counted with the drains that were not scoped.
+void RecordWholeGpuUavDrain(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (obj == nullptr || obj->pc_list == nullptr) return;
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    barrier.UAV.pResource = nullptr;
+    g_barriers_broad.fetch_add(1, std::memory_order_relaxed);
+    if (TraceEnabled()) {
+        std::cerr << "[Blackwall][d3d12_xs] uav drain: "
+                  << blackwall::gpu::barriers::UavVerdictName(
+                         blackwall::gpu::barriers::UavVerdict::NoBoundTargets)
+                  << " (whole-gpu flush)\n";
+    }
+    obj->pc_list->ResourceBarrier(1, &barrier);
+}
+
+// i401: the stage and access classes of an enhanced barrier, in this layer's
+// vocabulary. The host's own enums are the source, so no value is spelled here.
+blackwall::gpu::barriers::Stage StageOfSync(uint32_t sync) {
+    using namespace blackwall::gpu::barriers;
+    if ((sync & D3D12_BARRIER_SYNC_ALL) != 0) return kStageAll;
+    auto stage = kStageNone;
+    if ((sync & D3D12_BARRIER_SYNC_DRAW) != 0) stage = static_cast<Stage>(stage | kStageDraw);
+    const uint32_t shading = D3D12_BARRIER_SYNC_VERTEX_SHADING |
+                             D3D12_BARRIER_SYNC_PIXEL_SHADING |
+                             D3D12_BARRIER_SYNC_COMPUTE_SHADING |
+                             D3D12_BARRIER_SYNC_ALL_SHADING |
+                             D3D12_BARRIER_SYNC_NON_PIXEL_SHADING |
+                             D3D12_BARRIER_SYNC_RAYTRACING |
+                             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    if ((sync & shading) != 0) stage = static_cast<Stage>(stage | kStageAllShading);
+    if ((sync & D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW) != 0) {
+        stage = static_cast<Stage>(stage | kStageClearUav);
+    }
+    const uint32_t moving = D3D12_BARRIER_SYNC_COPY |
+                            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE |
+                            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_INDEX_INPUT;
+    if ((sync & moving) != 0) stage = static_cast<Stage>(stage | kStageCopy);
+    if ((sync & D3D12_BARRIER_SYNC_RENDER_TARGET) != 0) {
+        stage = static_cast<Stage>(stage | kStageRenderTarget);
+    }
+    if ((sync & D3D12_BARRIER_SYNC_DEPTH_STENCIL) != 0) {
+        stage = static_cast<Stage>(stage | kStageDepthStencil);
+    }
+    if ((sync & D3D12_BARRIER_SYNC_RESOLVE) != 0) {
+        stage = static_cast<Stage>(stage | kStageResolve);
+    }
+    return stage;
+}
+
+blackwall::gpu::barriers::Access AccessOf(uint32_t access) {
+    using namespace blackwall::gpu::barriers;
+    auto value = kAccessNone;
+    const uint32_t reading = D3D12_BARRIER_ACCESS_SHADER_RESOURCE |
+                             D3D12_BARRIER_ACCESS_CONSTANT_BUFFER |
+                             D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT |
+                             D3D12_BARRIER_ACCESS_VERTEX_BUFFER |
+                             D3D12_BARRIER_ACCESS_INDEX_BUFFER |
+                             D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ;
+    if ((access & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS) != 0) {
+        value = static_cast<Access>(value | kAccessUnorderedAccess);
+    }
+    if ((access & D3D12_BARRIER_ACCESS_COPY_DEST) != 0) {
+        value = static_cast<Access>(value | kAccessCopyDest);
+    }
+    if ((access & D3D12_BARRIER_ACCESS_COPY_SOURCE) != 0) {
+        value = static_cast<Access>(value | kAccessCopySource);
+    }
+    if ((access & reading) != 0) value = static_cast<Access>(value | kAccessShaderRead);
+    if ((access & D3D12_BARRIER_ACCESS_RENDER_TARGET) != 0) {
+        value = static_cast<Access>(value | kAccessRenderTarget);
+    }
+    if ((access & D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE) != 0) {
+        value = static_cast<Access>(value | kAccessDepthStencilWrite);
+    }
+    if ((access & D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ) != 0) {
+        value = static_cast<Access>(value | kAccessDepthStencilRead);
+    }
+    if ((access & D3D12_BARRIER_ACCESS_COMMON) != 0) {
+        value = static_cast<Access>(value | kAccessCommon);
+    }
+    return value;
+}
+
+// i401: whether a resource state is one a consumer reads, or one a producer
+// writes. A write is what makes a resource stale for its readers; a read state is
+// what a sync leaves it in.
+bool IsWriteState(uint32_t state) {
+    constexpr uint32_t kWrites =
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_DEST) |
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET) |
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS) |
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE) |
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_STREAM_OUT) |
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    return (state & kWrites) != 0;
+}
+
+// i401: the plane a transition of a resource is about, from the states the
+// barrier names. A buffer has one plane; a texture a barrier takes through a
+// depth state is a depth texture at that point, and one taken through no depth
+// state is a colour texture. The colour copy the runner makes of a depth
+// texture is a resource of its own and never names a depth state, so it never
+// shares a plane with what it was copied from.
+blackwall::gpu::barriers::Plane PlaneOfTransition(uint32_t before, uint32_t after,
+                                                  D3D12_RESOURCE_DIMENSION dimension) {
+    if (dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return blackwall::gpu::barriers::Plane::Buffer;
+    }
+    constexpr uint32_t kDepthStates =
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE) |
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_READ);
+    if (((before | after) & kDepthStates) != 0) {
+        return blackwall::gpu::barriers::Plane::Depth;
+    }
+    return blackwall::gpu::barriers::Plane::Color;
+}
+
+// i401: the plane of a resource in the state it is in. A copy destination of a
+// depth texture is a colour resource in a copy state, so the edge it records runs
+// from a depth plane to a colour plane, which is what keeps the two apart.
+blackwall::gpu::barriers::Plane PlaneOfResourceState(ID3D12Resource* resource, uint32_t state) {
+    if (resource == nullptr) return blackwall::gpu::barriers::Plane::Color;
+    return PlaneOfTransition(state, state, resource->GetDesc().Dimension);
+}
+
+// i401: records that a copy made `dest` from `source`. The copy holds the bytes
+// it was given, so a later write to the source is counted apart from it rather
+// than taken as a sync the copy needs.
+void NoteRecordedCopy(XboxD3D12GraphicsCommandListProxy* obj, ID3D12Resource* dest,
+                      ID3D12Resource* source) {
+    if (obj == nullptr || dest == nullptr || source == nullptr) return;
+    const auto dest_key = blackwall::gpu::barriers::BarrierKey{
+        dest, blackwall::gpu::barriers::kAllSubresources,
+        PlaneOfResourceState(dest, 0)};
+    const auto source_key = blackwall::gpu::barriers::BarrierKey{
+        source, blackwall::gpu::barriers::kAllSubresources,
+        PlaneOfResourceState(source, 0)};
+    obj->coherence.NoteCopy(source_key, dest_key);
+}
+
 #endif
 
 #if defined(_WIN32)
@@ -7528,6 +7746,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
         pc_pso = reinterpret_cast<ID3D12PipelineState*>(pso_proxy->pc_obj);
     }
     obj->pending_tables.clear();
+    // i401: a reset list has transitioned nothing and copied nothing, so what it
+    // believes about each key goes with the recording it described.
+    obj->coherence.Reset();
     // A reset list has no root signature at all, so the bindless signature the
     // guest set on it is forgotten here too and not published at the first draw
     // of the next recording.
@@ -7618,14 +7839,36 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (!obj->pc_list || !pBarriers || num == 0) return 0;
     const auto* in = reinterpret_cast<const D3D12_RESOURCE_BARRIER*>(pBarriers);
-    std::vector<D3D12_RESOURCE_BARRIER> translated;
+    using blackwall::gpu::barriers::BarrierKey;
+    using blackwall::gpu::barriers::CallBarrier;
+    using blackwall::gpu::barriers::CallBarrierKind;
+    using blackwall::gpu::barriers::CallSlotVerdict;
+    // One slot per barrier the title named, in the order it named them, so
+    // coalescing a transition never moves a barrier past another one. `raw` is
+    // what this slot's barrier looks like once translated, which is what the host
+    // is handed for a slot the plan keeps whole; a transition's state pair is
+    // replaced by the state the plan settles on.
+    std::vector<CallBarrier> call;
+    std::vector<D3D12_RESOURCE_BARRIER> raw;
     // The count is the title's, so the reservation is bounded by a constant: a
     // count that is wrong should cost a walk over what it names, not an
     // allocation large enough to fail before the first barrier is looked at.
-    // The vector still grows to whatever the loop really pushes.
-    translated.reserve(std::min<size_t>(static_cast<size_t>(num), 64));
+    // The vectors still grow to whatever the loop really pushes.
+    const size_t reserve = std::min<size_t>(static_cast<size_t>(num), 64);
+    call.reserve(reserve);
+    raw.reserve(reserve);
+    // i401: the call is planned as a whole before the host is asked for anything.
+    // A subresource the title transitions twice with nothing between the two is
+    // one transition, emitted once, and a pair that returns it to the state it
+    // already started in is none at all. Nothing here rewrites a StateBefore: the
+    // host's own session is what validates the pair, and only the title knows what
+    // the resource holds. A barrier that is not a transition cuts the plan into
+    // segments, so a fold never crosses one.
+    blackwall::gpu::barriers::BarrierCallPlan plan;
     for (size_t i = 0; i < static_cast<size_t>(num); ++i) {
         D3D12_RESOURCE_BARRIER b = in[i];
+        CallBarrier slot;
+        slot.carries = false;
         if (TraceEnabled()) {
             std::cerr << "[Blackwall][d3d12_xs] CmdList::ResourceBarrier(self=" << self
                       << ", i=" << i << "/" << num << ", type=" << b.Type << ", flags=0x"
@@ -7639,25 +7882,86 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
         if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && b.Transition.pResource) {
             auto* res_proxy = reinterpret_cast<XboxD3D12ResourceProxy*>(b.Transition.pResource);
             auto* pc_res = res_proxy->pc_res;
-            if (!pc_res) continue;
+            if (!pc_res) {
+                raw.push_back(b);
+                call.push_back(slot);
+                continue;
+            }
             b.Transition.pResource = pc_res;
             const auto dim = pc_res->GetDesc().Dimension;
             b.Transition.StateBefore = SanitizePcResourceState(b.Transition.StateBefore, dim);
             b.Transition.StateAfter = SanitizePcResourceState(b.Transition.StateAfter, dim);
             res_proxy->tracked_state.store(static_cast<uint32_t>(b.Transition.StateAfter), std::memory_order_relaxed);
-            if (b.Transition.StateBefore == b.Transition.StateAfter) continue;
-            translated.push_back(b);
+            const uint32_t before = static_cast<uint32_t>(b.Transition.StateBefore);
+            const uint32_t after = static_cast<uint32_t>(b.Transition.StateAfter);
+            const blackwall::gpu::barriers::BarrierKey key{
+                pc_res, static_cast<uint32_t>(b.Transition.Subresource),
+                PlaneOfTransition(before, after, dim)};
+            // A transition into a writable state is a write for the coherence
+            // map, so a later copy of the source is counted apart from the
+            // source's own writes. A transition into a readable state is the
+            // sync that makes the bytes current.
+            if (IsWriteState(after)) {
+                obj->coherence.NoteWrite(key);
+            } else {
+                obj->coherence.NoteSync(key);
+            }
+            // The plan is what decides; what the title asked for is the input.
+            slot.kind = CallBarrierKind::Transition;
+            slot.key = key;
+            slot.before = before;
+            slot.after = after;
+            slot.carries = true;
+            raw.push_back(b);
+            call.push_back(slot);
+            continue;
         } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
             if (b.UAV.pResource) {
                 b.UAV.pResource = reinterpret_cast<XboxD3D12ResourceProxy*>(b.UAV.pResource)->pc_res;
-                if (!b.UAV.pResource) continue;
+                if (!b.UAV.pResource) {
+                    raw.push_back(b);
+                    call.push_back(slot);
+                    continue;
+                }
             }
-            translated.push_back(b);
+            // A UAV barrier names every unordered-access resource, or the one it
+            // points at, so no transition may fold across it.
+            slot.kind = CallBarrierKind::Uav;
+            slot.carries = true;
         } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
             if (b.Aliasing.pResourceBefore) b.Aliasing.pResourceBefore = reinterpret_cast<XboxD3D12ResourceProxy*>(b.Aliasing.pResourceBefore)->pc_res;
             if (b.Aliasing.pResourceAfter) b.Aliasing.pResourceAfter = reinterpret_cast<XboxD3D12ResourceProxy*>(b.Aliasing.pResourceAfter)->pc_res;
-            translated.push_back(b);
+            slot.kind = CallBarrierKind::Aliasing;
+            slot.carries = true;
         }
+        raw.push_back(b);
+        call.push_back(slot);
+    }
+
+    // The plan is final only once its last segment is settled: a fold can still
+    // rewrite its op until then.
+    for (const CallBarrier& barrier : call) plan.Add(barrier);
+    plan.Finish();
+
+    std::vector<D3D12_RESOURCE_BARRIER> translated;
+    translated.reserve(raw.size());
+    const std::vector<blackwall::gpu::barriers::CallSlot>& slot_plans = plan.slots();
+    for (size_t i = 0; i < slot_plans.size(); ++i) {
+        if (slot_plans[i].verdict == CallSlotVerdict::Drop) continue;
+        D3D12_RESOURCE_BARRIER b = raw[i];
+        if (call[i].kind == CallBarrierKind::Transition) {
+            b.Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(slot_plans[i].before);
+            b.Transition.StateAfter = static_cast<D3D12_RESOURCE_STATES>(slot_plans[i].after);
+        }
+        translated.push_back(b);
+    }
+
+    if (plan.folded() != 0 || plan.cancelled() != 0) {
+        g_barriers_coalesced.fetch_add(plan.folded() + plan.cancelled(),
+                                       std::memory_order_relaxed);
+    }
+    if (plan.redundant() != 0) {
+        g_barriers_redundant.fetch_add(plan.redundant(), std::memory_order_relaxed);
     }
     if (!translated.empty()) {
         obj->pc_list->ResourceBarrier(static_cast<UINT>(translated.size()), translated.data());
@@ -8424,6 +8728,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyResource(void* self, uintptr_t pDst, 
         auto* src = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrc);
         if (dst->pc_res && src->pc_res) {
             obj->pc_list->CopyResource(dst->pc_res, src->pc_res);
+            // The copy is recorded after the command, so a write that comes
+            // later cannot be mistaken for one the copy already saw.
+            NoteRecordedCopy(obj, dst->pc_res, src->pc_res);
         }
     }
 #endif
@@ -9090,13 +9397,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListFlushPipelineX(void* self, uintptr_t flag
     }
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (obj && obj->pc_list) {
-        D3D12_RESOURCE_BARRIER uav_barrier{};
-        uav_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        uav_barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-        uav_barrier.UAV.pResource = nullptr;
-        obj->pc_list->ResourceBarrier(1, &uav_barrier);
-    }
+    // i401: the drain stays whole. Neither the address nor `flags` says which
+    // resource the flush is about; the reasoning is at `RecordWholeGpuUavDrain`.
+    RecordWholeGpuUavDrain(obj);
 #endif
     return 0;
 }
@@ -9323,6 +9626,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
     obj->pc_list->ResolveSubresource(dst, static_cast<UINT>(dstSubresource), src,
                                     static_cast<UINT>(srcSubresource),
                                     static_cast<DXGI_FORMAT>(format));
+    // The copy is recorded after the command, as `CmdListCopyResource` records
+    // its own: a write that comes later cannot be mistaken for one the copy
+    // already saw.
+    NoteRecordedCopy(obj, dst, src);
     return 0;
 #else
     (void)self; (void)pDst; (void)dstSubresource; (void)pSrc; (void)srcSubresource; (void)format;
@@ -9739,6 +10046,11 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEnhancedBarrier(
     std::vector<D3D12_BARRIER_GROUP> translated(numGroups);
     std::vector<std::vector<D3D12_TEXTURE_BARRIER>> textures(numGroups);
     std::vector<std::vector<D3D12_BUFFER_BARRIER>> buffers(numGroups);
+    // The groups that are actually sent. A group whose every buffer barrier was
+    // folded away or dropped is left out rather than sent empty: an empty group
+    // is a global barrier to the host, which is the opposite of what was asked.
+    std::vector<D3D12_BARRIER_GROUP> emitted;
+    emitted.reserve(numGroups);
     for (uintptr_t g = 0; g < numGroups; ++g) {
         translated[g] = groups[g];
         if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[g].pTextureBarriers) {
@@ -9749,17 +10061,58 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEnhancedBarrier(
                     reinterpret_cast<uintptr_t>(barrier.pResource));
             }
             translated[g].pTextureBarriers = textures[g].data();
+            emitted.push_back(translated[g]);
         } else if (groups[g].Type == D3D12_BARRIER_TYPE_BUFFER && groups[g].pBufferBarriers) {
-            buffers[g].assign(groups[g].pBufferBarriers,
-                              groups[g].pBufferBarriers + groups[g].NumBarriers);
-            for (D3D12_BUFFER_BARRIER& barrier : buffers[g]) {
+            // i401: the call's buffer barriers are planned together. A barrier
+            // the guest repeats inside one call is one barrier, and a barrier
+            // that names no stage at all is dropped. Every other barrier is the
+            // guest's own, stage pair included: the producer side is every write
+            // the queue may order before it, and a command list cannot name that
+            // set at record time.
+            blackwall::gpu::barriers::BufferBarrierBatch batch;
+            for (UINT i = 0; i < groups[g].NumBarriers; ++i) {
+                D3D12_BUFFER_BARRIER barrier = groups[g].pBufferBarriers[i];
                 barrier.pResource = HostResourceOf(
                     reinterpret_cast<uintptr_t>(barrier.pResource));
+                blackwall::gpu::barriers::BufferBarrierRequest request;
+                request.resource = barrier.pResource;
+                request.offset = barrier.Offset;
+                request.size = barrier.Size;
+                request.sync_before = StageOfSync(barrier.SyncBefore);
+                request.sync_after = StageOfSync(barrier.SyncAfter);
+                request.access_before = AccessOf(barrier.AccessBefore);
+                request.access_after = AccessOf(barrier.AccessAfter);
+                // The classes collapse distinct bits of the guest's words, so the
+                // words ride along and the fold compares them: two barriers whose
+                // classes match but whose words differ are two barriers, and one
+                // of them asks the queue to wait for work the other does not
+                // name.
+                request.sync_before_raw = barrier.SyncBefore;
+                request.sync_after_raw = barrier.SyncAfter;
+                request.access_before_raw = barrier.AccessBefore;
+                request.access_after_raw = barrier.AccessAfter;
+                if (!batch.Add(request).records()) continue;
+                buffers[g].push_back(barrier);
             }
+            if (batch.folded() != 0) {
+                g_barriers_coalesced.fetch_add(batch.folded(), std::memory_order_relaxed);
+            }
+            if (batch.redundant() != 0) {
+                g_barriers_redundant.fetch_add(batch.redundant(), std::memory_order_relaxed);
+            }
+            if (buffers[g].empty()) continue;
+            translated[g].NumBarriers = static_cast<UINT>(buffers[g].size());
             translated[g].pBufferBarriers = buffers[g].data();
+            emitted.push_back(translated[g]);
+        } else {
+            // A group with no barriers is the host's global barrier, and it is
+            // sent as the guest wrote it.
+            emitted.push_back(translated[g]);
         }
     }
-    list->Barrier(static_cast<UINT>(numGroups), translated.data());
+    if (!emitted.empty()) {
+        list->Barrier(static_cast<UINT>(emitted.size()), emitted.data());
+    }
     list->Release();
     return 0;
 #else
@@ -9793,15 +10146,17 @@ intptr_t CmdListSyncPointXImpl(void* self, uintptr_t sync, uintptr_t control,
                       static_cast<unsigned long long>(size));
         std::fputs(line, stderr);
     }
-    D3D12_RESOURCE_BARRIER barriers[2];
-    barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    barriers[0].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-    barriers[0].UAV.pResource = nullptr;
-    barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-    barriers[1].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-    barriers[1].Aliasing.pResourceBefore = nullptr;
-    barriers[1].Aliasing.pResourceAfter = nullptr;
-    obj->pc_list->ResourceBarrier(2, barriers);
+    // i401: the range the point names is what the write-back and invalidate are
+    // about, so the unordered-access half is scoped to the resource that owns
+    // it. The aliasing half stays: a placed resource can be activated behind a
+    // sync point and the runner cannot see which one, so it is kept whole.
+    RecordRangedUavDrain(obj, address);
+    D3D12_RESOURCE_BARRIER aliasing{};
+    aliasing.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    aliasing.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    aliasing.Aliasing.pResourceBefore = nullptr;
+    aliasing.Aliasing.pResourceAfter = nullptr;
+    obj->pc_list->ResourceBarrier(1, &aliasing);
     return 0;
 #else
     (void)self; (void)sync; (void)control; (void)address; (void)size; (void)name;
@@ -21160,6 +21515,15 @@ int32_t D3D12XboxGetSpillArenaStats(D3D12XBOX_SPILL_ARENA_STATS* out_stats) {
         }
     }
     out_stats->ArenaBytes = bytes;
+    return 0;
+}
+
+int32_t D3D12XboxGetBarrierStats(D3D12XBOX_BARRIER_STATS* out_stats) {
+    if (!out_stats) return -1;
+    out_stats->Scoped = g_barriers_scoped.load(std::memory_order_relaxed);
+    out_stats->Broad = g_barriers_broad.load(std::memory_order_relaxed);
+    out_stats->Coalesced = g_barriers_coalesced.load(std::memory_order_relaxed);
+    out_stats->Redundant = g_barriers_redundant.load(std::memory_order_relaxed);
     return 0;
 }
 
