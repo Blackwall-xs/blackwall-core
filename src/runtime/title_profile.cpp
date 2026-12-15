@@ -1,0 +1,299 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// M141: per-title runtime profiles. An optional, user-supplied
+// `profiles/<title_id>.json` applies safe runtime knobs without any
+// title-specific code in blackwall-core. CLI flags and environment variables
+// take precedence over profile values, which take precedence over compiled-in
+// defaults. No bundled game profiles, no title names, no personal paths.
+
+#include "blackwall/runtime/title_profile.h"
+
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace blackwall {
+
+namespace {
+
+// A minimal, dependency-free JSON parser sufficient for the profile schema:
+// an object of string scalars, booleans and integers. Everything else is
+// rejected. No heap scanner, no recursive descent beyond one level, no
+// dependencies outside the standard library.
+
+struct JsonToken {
+    enum class Type : uint8_t { BraceOpen, BraceClose, Colon, Comma, String, True, False, Number, Null, Eof, Error };
+    Type type = Type::Error;
+    std::string text;
+    size_t line = 1;
+};
+
+class JsonLexer {
+public:
+    explicit JsonLexer(std::string_view input) : input_(input), pos_(0), line_(1) {}
+
+    JsonToken Next() {
+        SkipWhitespace();
+        if (pos_ >= input_.size()) {
+            return {JsonToken::Type::Eof, {}, line_};
+        }
+        const char c = input_[pos_];
+        if (c == '{') { ++pos_; return {JsonToken::Type::BraceOpen, "{", line_}; }
+        if (c == '}') { ++pos_; return {JsonToken::Type::BraceClose, "}", line_}; }
+        if (c == ':') { ++pos_; return {JsonToken::Type::Colon, ":", line_}; }
+        if (c == ',') { ++pos_; return {JsonToken::Type::Comma, ",", line_}; }
+        if (c == '"') return ReadString();
+        if (c == 't' || c == 'f') return ReadKeyword();
+        if (c == '-' || (c >= '0' && c <= '9')) return ReadNumber();
+        return {JsonToken::Type::Error, std::string(1, c), line_};
+    }
+
+private:
+    void SkipWhitespace() {
+        while (pos_ < input_.size()) {
+            const char c = input_[pos_];
+            if (c == ' ' || c == '\t' || c == '\r') { ++pos_; continue; }
+            if (c == '\n') { ++pos_; ++line_; continue; }
+            break;
+        }
+    }
+
+    JsonToken ReadString() {
+        ++pos_;  // opening quote
+        std::string out;
+        while (pos_ < input_.size()) {
+            const char c = input_[pos_++];
+            if (c == '"') return {JsonToken::Type::String, std::move(out), line_};
+            if (c == '\\') {
+                if (pos_ >= input_.size()) break;
+                const char e = input_[pos_++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    default: out.push_back(e); break;
+                }
+                continue;
+            }
+            out.push_back(c);
+        }
+        return {JsonToken::Type::Error, "unterminated string", line_};
+    }
+
+    JsonToken ReadKeyword() {
+        size_t start = pos_;
+        while (pos_ < input_.size() && std::isalpha(static_cast<unsigned char>(input_[pos_]))) ++pos_;
+        const std::string word = std::string(input_.substr(start, pos_ - start));
+        if (word == "true") return {JsonToken::Type::True, word, line_};
+        if (word == "false") return {JsonToken::Type::False, word, line_};
+        if (word == "null") return {JsonToken::Type::Null, word, line_};
+        return {JsonToken::Type::Error, word, line_};
+    }
+
+    JsonToken ReadNumber() {
+        size_t start = pos_;
+        if (pos_ < input_.size() && input_[pos_] == '-') ++pos_;
+        while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+        if (pos_ < input_.size() && input_[pos_] == '.') {
+            ++pos_;
+            while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+        }
+        return {JsonToken::Type::Number, std::string(input_.substr(start, pos_ - start)), line_};
+    }
+
+    std::string_view input_;
+    size_t pos_ = 0;
+    size_t line_ = 1;
+};
+
+std::string TrimCopy(std::string s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    return s.substr(start, end - start);
+}
+
+// Title-id-safe filename characters. A title ID like "74B7FFFC" maps to
+// `profiles/74B7FFFC.json`; anything else is rejected rather than building a
+// path the user did not ask for.
+bool TitleIdSafeForFilename(std::string_view id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (const char c : id) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')) return false;
+    }
+    return true;
+}
+
+bool ParseBool(const std::string& text, bool& out) {
+    std::string lower = text;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "true" || lower == "1") { out = true; return true; }
+    if (lower == "false" || lower == "0") { out = false; return true; }
+    return false;
+}
+
+bool ParseInt(const std::string& text, int32_t& out) {
+    char* end = nullptr;
+    const long value = std::strtol(text.c_str(), &end, 10);
+    if (end == text.c_str() || *end != '\0') return false;
+    if (value < INT32_MIN || value > INT32_MAX) return false;
+    out = static_cast<int32_t>(value);
+    return true;
+}
+
+bool ApplyField(const std::string& key, const std::string& value, TitleProfile& profile) {
+    if (key == "prefer_warp") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return false;
+        profile.prefer_warp = parsed;
+        return true;
+    }
+    if (key == "gpu_backend") { profile.gpu_backend = value; return true; }
+    if (key == "shader_override_dir") { profile.shader_override_dir = value; return true; }
+    if (key == "skip_bink") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return false;
+        profile.skip_bink = parsed;
+        return true;
+    }
+    if (key == "frame_rate") {
+        int32_t parsed = 0;
+        if (!ParseInt(value, parsed)) return false;
+        profile.frame_rate = parsed;
+        return true;
+    }
+    if (key == "hdr10") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return false;
+        profile.hdr10 = parsed;
+        return true;
+    }
+    if (key == "present_vsync") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return false;
+        profile.present_vsync = parsed;
+        return true;
+    }
+    // Unknown keys are ignored: the file may carry future knobs.
+    return true;
+}
+
+Status ParseProfileObject(std::string_view json, TitleProfile& profile) {
+    JsonLexer lexer(json);
+    JsonToken tok = lexer.Next();
+    if (tok.type != JsonToken::Type::BraceOpen) {
+        return Status::Error(StatusCode::ParseError, "profile JSON must be an object");
+    }
+    tok = lexer.Next();
+    if (tok.type == JsonToken::Type::BraceClose) return Status::Ok();  // {}
+    while (tok.type == JsonToken::Type::String) {
+        const std::string key = tok.text;
+        tok = lexer.Next();
+        if (tok.type != JsonToken::Type::Colon) {
+            return Status::Error(StatusCode::ParseError, "expected ':' after profile key '" + key + "'");
+        }
+        tok = lexer.Next();
+        std::string value;
+        switch (tok.type) {
+            case JsonToken::Type::String: value = tok.text; break;
+            case JsonToken::Type::True: value = "true"; break;
+            case JsonToken::Type::False: value = "false"; break;
+            case JsonToken::Type::Number: value = tok.text; break;
+            default:
+                return Status::Error(StatusCode::ParseError,
+                                     "unsupported JSON value for profile key '" + key + "'");
+        }
+        if (!ApplyField(key, value, profile)) {
+            return Status::Error(StatusCode::ParseError, "invalid profile value for key '" + key + "'");
+        }
+        tok = lexer.Next();
+        if (tok.type == JsonToken::Type::Comma) {
+            tok = lexer.Next();
+            continue;
+        }
+        if (tok.type == JsonToken::Type::BraceClose) return Status::Ok();
+        return Status::Error(StatusCode::ParseError, "expected ',' or '}' in profile object");
+    }
+    return Status::Error(StatusCode::ParseError, "malformed profile object");
+}
+
+}  // namespace
+
+Status LoadTitleProfile(const std::string& path, TitleProfile& out) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return Status::Ok();  // optional: missing file is not an error
+    std::ostringstream contents;
+    contents << file.rdbuf();
+    return ParseProfileObject(contents.str(), out);
+}
+
+Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out) {
+    if (!TitleIdSafeForFilename(title_id)) {
+        return Status::Ok();  // unsafe title id: no profile, not an error
+    }
+#if defined(_WIN32)
+    const char* local = std::getenv("LOCALAPPDATA");
+    std::string root = local ? local : ".";
+    const std::string path = root + "\\Blackwall\\profiles\\" + std::string(title_id) + ".json";
+#else
+    const char* home = std::getenv("HOME");
+    std::string root = home ? home : ".";
+    const std::string path = root + "/.config/blackwall/profiles/" + std::string(title_id) + ".json";
+#endif
+    return LoadTitleProfile(path, out);
+}
+
+void PublishProfileEnvironment(const TitleProfile& profile) noexcept {
+    auto set_if_absent = [](const char* key, std::optional<std::string> value) {
+        if (!value.has_value()) return;
+#if defined(_WIN32)
+        if (GetEnvironmentVariableA(key, nullptr, 0) != 0) return;
+        _putenv_s(key, value->c_str());
+#else
+        if (getenv(key) != nullptr) return;
+        setenv(key, value->c_str(), 1);
+#endif
+    };
+    if (profile.prefer_warp.has_value()) {
+        set_if_absent("BLACKWALL_PREFER_WARP",
+                      std::optional<std::string>(*profile.prefer_warp ? "1" : "0"));
+    }
+    if (profile.gpu_backend.has_value()) set_if_absent("BLACKWALL_GPU_BACKEND", profile.gpu_backend);
+    if (profile.shader_override_dir.has_value()) set_if_absent("BLACKWALL_SHADER_OVERRIDE_DIR", *profile.shader_override_dir);
+    if (profile.skip_bink.has_value()) {
+        set_if_absent("BLACKWALL_SKIP_BINK",
+                      std::optional<std::string>(*profile.skip_bink ? "1" : "0"));
+    }
+    if (profile.frame_rate.has_value()) {
+        set_if_absent("BLACKWALL_FCAP", std::optional<std::string>(std::to_string(*profile.frame_rate)));
+    }
+    if (profile.hdr10.has_value()) {
+        set_if_absent("BLACKWALL_HDR10",
+                      std::optional<std::string>(*profile.hdr10 ? "1" : "0"));
+    }
+    if (profile.present_vsync.has_value()) {
+        set_if_absent("BLACKWALL_PRESENT_VSYNC",
+                      std::optional<std::string>(*profile.present_vsync ? "1" : "0"));
+    }
+}
+
+}  // namespace blackwall
