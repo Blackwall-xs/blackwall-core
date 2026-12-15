@@ -1175,6 +1175,9 @@ Status LiftResourceBindings(
         return Status::Error(StatusCode::ShaderError, std::move(msg));
     };
     std::vector<ResourceBinding> resolved;
+    // Whether a binding became more than one record, which is what makes its
+    // accesses carry the per-register index below.
+    std::vector<uint8_t> split_binding(out.bindings.size(), 0u);
     // The record each (old binding, register offset) landed on, so the uses and
     // the fetches keep naming the range that covers their own register.
     std::vector<std::vector<uint32_t>> record_of(out.bindings.size());
@@ -1189,6 +1192,7 @@ Status LiftResourceBindings(
             resolved.push_back(binding);
             continue;
         }
+        const size_t first_record = resolved.size();
         size_t at = 0;
         while (at < family_of[i].size()) {
             const RegisterUse& first = family_of[i][at];
@@ -1224,6 +1228,7 @@ Status LiftResourceBindings(
             resolved.push_back(record);
             at = end;
         }
+        split_binding[i] = resolved.size() - first_record > 1u ? 1u : 0u;
     }
     // A use and a fetch keep naming the record that covers the register they
     // name, so a split never sends an access to another register's kind.  The
@@ -1247,8 +1252,79 @@ Status LiftResourceBindings(
         fetch_record[i] = record_for(out.fetches[i].binding, out.fetches[i].register_index);
     }
     out.bindings = std::move(resolved);
-    for (size_t i = 0; i < out.uses.size(); ++i) out.uses[i].binding = use_record[i];
-    for (size_t i = 0; i < out.fetches.size(); ++i) out.fetches[i].binding = fetch_record[i];
+    // i355: the index convention of a split range, decided here once.
+    //
+    // `dx.op.createHandleFromBinding` names `ResBind.RangeId + index`, and a
+    // split record's `RangeId` is its own first register, so the index that
+    // names the register a static access uses is `register_index -
+    // record.lower_bound`.  `constant_index` is not that number and cannot be
+    // corrected into it: it carries the resolver's table-position correction
+    // (`lower_bound - table_position`, which is zero for a dense table), so
+    // adding a register offset to it would count the register twice.  For a
+    // split record it is replaced, not patched.  A binding the split left as one
+    // record keeps the resolver's index: that is the pre-existing convention for
+    // an unsplit range, it names the range base exactly as before, and moving it
+    // here would change modules this fix does not otherwise touch.  The decision
+    // and why it stops at the split are in the i355 report.
+    //
+    // A register the covering record does not span - a fetch whose table offset
+    // matched no used-table row, resolved to the first binding of its class -
+    // keeps the resolver's index: the split has no register of its own to name
+    // for it, and refusing it here would turn a pre-existing approximation into
+    // a new failure class.
+    const auto per_register_index = [&](uint32_t record,
+                                        uint32_t register_index) -> std::optional<uint32_t> {
+        if (record >= out.bindings.size()) return std::nullopt;
+        const ResourceBinding& covering = out.bindings[record];
+        if (register_index < covering.lower_bound ||
+            register_index >= covering.lower_bound + covering.range) {
+            return std::nullopt;
+        }
+        return register_index - covering.lower_bound;
+    };
+    // A run-time index names no single register at lift time, and the split has
+    // narrowed the range that index is applied to, so the handle cannot be
+    // reconciled with the register the instruction will name at run time.  The
+    // pre-split range served that index; a split record cannot.  The program is
+    // refused by name rather than emitted with a handle that names the wrong
+    // register, which is the same refusal class `mixed_use` states one register
+    // over.
+    const auto dynamic_split = [&](const ResourceBinding& binding, uint32_t reg) {
+        std::string msg = "descriptor ";
+        msg.push_back(class_letter(binding.cls));
+        msg += std::to_string(reg);
+        msg += " (space " + std::to_string(binding.space) +
+               ") is read through a run-time index while its range splits into records of "
+               "different kinds: the split narrows the record, and a run-time index cannot be "
+               "reconciled with the register it names at lift time";
+        return Status::Error(StatusCode::ShaderError, std::move(msg));
+    };
+    for (size_t i = 0; i < out.uses.size(); ++i) {
+        DescriptorUse& use = out.uses[i];
+        const uint32_t record = use_record[i];
+        const bool split =
+            use.binding < split_binding.size() && split_binding[use.binding] != 0u;
+        if (split && use.dynamic_index) {
+            return dynamic_split(out.bindings[record], use.register_index);
+        }
+        use.binding = record;
+        if (!split) continue;
+        const std::optional<uint32_t> index = per_register_index(record, use.register_index);
+        if (index.has_value()) use.constant_index = *index;
+    }
+    for (size_t i = 0; i < out.fetches.size(); ++i) {
+        DescriptorFetch& fetch = out.fetches[i];
+        const uint32_t record = fetch_record[i];
+        const bool split =
+            fetch.binding < split_binding.size() && split_binding[fetch.binding] != 0u;
+        if (split && fetch.dynamic_index) {
+            return dynamic_split(out.bindings[record], fetch.register_index);
+        }
+        fetch.binding = record;
+        if (!split) continue;
+        const std::optional<uint32_t> index = per_register_index(record, fetch.register_index);
+        if (index.has_value()) fetch.constant_index = *index;
+    }
     return Status::Ok();
 }
 

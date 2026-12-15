@@ -354,8 +354,17 @@ struct DescriptorUse {
     uint32_t descriptor_register = 0;
     // The binding's place in `ResourceBindings::bindings`.
     uint32_t binding = 0;
-    // The descriptor's place in the binding's range: the constant part of the
-    // index `dx.op.createHandleFromBinding` is given.
+    // The constant part of the index `dx.op.createHandleFromBinding` is given
+    // against the binding's `lower_bound`.  For a binding the i355 split left as
+    // one record this is the resolver's own figure, which addresses the range
+    // base; for a split record it is the register this access names minus that
+    // record's own `lower_bound`, so a narrow record serves the register its
+    // instruction named.  The register a handle names is always
+    // `BindingOf(use)->lower_bound + constant_index`.
+    //
+    // An access whose index is computed at run time (`dynamic_index`) names no
+    // single register at lift time, so `LiftResourceBindings` refuses one whose
+    // range was split rather than emitting a handle against a narrowed record.
     uint32_t constant_index = 0;
     // The fetch adds a scalar offset register, so the index is a run-time one.
     bool dynamic_index = false;

@@ -21,6 +21,11 @@
 //    description says raw buffer (the i339 rule, still in force);
 //  * two registers, one read as a buffer and one sampled, declare both and
 //    validate, so the rule is per register and not per module;
+//  * a range of several registers split into runs one kind per register: the
+//    access on a register that is not its run's first one gets a handle index
+//    that names its own register, not the run's base;
+//  * the same split under a run-time index, which no narrowed record can serve,
+//    is refused by name instead of emitting a handle for the wrong register;
 //  * one register read BOTH ways - the mixed-use class of the issue - is refused
 //    by the lift with the register, its space and both op families named.  No
 //    single declaration serves a sample and a raw buffer load, and two records
@@ -48,6 +53,8 @@
 
 namespace {
 
+using blackwall::rdna2::DescriptorFetch;
+using blackwall::rdna2::DescriptorUse;
 using blackwall::rdna2::HwStage;
 using blackwall::rdna2::LiftOptions;
 using blackwall::rdna2::NativeProgram;
@@ -82,6 +89,16 @@ void PushDescriptorFetch(std::vector<uint8_t>& code, uint32_t sdata, uint32_t by
     PushWord(code, (0x3Du << 26) | (kSmemLoadDwordx4 << 18) | ((sdata & 0x7Fu) << 6) |
                        ((kTableBase >> 1) & 0x3Fu));
     PushWord(code, (byte_offset & 0x1FFFFFu) | (kNullSoffset << 25));
+}
+
+// The same fetch at a run-time offset: `s_load_dwordx4 s[sdata..], s[6:7],
+// s[soffset]`, which is the dynamic-table shape whose index the lift computes
+// from the scalar offset register.
+void PushDescriptorFetchDynamic(std::vector<uint8_t>& code, uint32_t sdata, uint32_t soffset,
+                                uint32_t byte_offset) {
+    PushWord(code, (0x3Du << 26) | (kSmemLoadDwordx4 << 18) | ((sdata & 0x7Fu) << 6) |
+                       ((kTableBase >> 1) & 0x3Fu));
+    PushWord(code, (byte_offset & 0x1FFFFFu) | ((soffset & 0x7Fu) << 25));
 }
 
 // `buffer_load_dword|buffer_store_dword vdata, vaddr, s[srsrc..], 0 offen`.
@@ -183,6 +200,36 @@ NativeProgram BufferAndSampleProgram() {
     PushMubuf(code, kMubufLoadDword, 0u, 0u, 2u);
     PushMubuf(code, kMubufStoreDword, 0u, 4u, 2u);
     PushSample(code, 4u, 8u, 4u, 6u);
+    return Program(std::move(code));
+}
+
+// A used-table range of three registers (`t0..t2`) split by use: `t0` read as a
+// buffer and `t2` sampled, with the sampler at `t3`.  The runs are `t0` alone and
+// `t1..t2`, so the sample's register is the second register of its record - the
+// one shape whose handle index the split has to get right on its own.
+NativeProgram SplitRangeProgram() {
+    std::vector<uint8_t> code;
+    PushDescriptorFetch(code, 8u, 0u);    // descriptor 0 (t0): the buffer
+    PushDescriptorFetch(code, 16u, 32u);  // descriptor 2 (t2): the texture
+    PushDescriptorFetch(code, 24u, 48u);  // descriptor 3 (t3): the sampler
+    PushMubuf(code, kMubufLoadDword, 0u, 0u, 2u);  // buffer load through s[8:11]
+    PushSample(code, 4u, 8u, 4u, 6u);              // sample s[16:19], sampler s[24:27]
+    return Program(std::move(code));
+}
+
+// A used-table range of two registers (`t0..t1`) whose registers want different
+// kinds, read through a run-time index: the descriptor at `t0` is fetched at
+// `s0` and read as a buffer, `t1` is fetched statically and sampled, and the
+// sampler sits at `t2`.  The split narrows the range to `t0` and `t1`, so the
+// run-time index that reaches past `t0` can no longer be served by the record it
+// lands on - the shape this case pins as a named refusal.
+NativeProgram DynamicSplitProgram() {
+    std::vector<uint8_t> code;
+    PushDescriptorFetchDynamic(code, 8u, 0u, 0u);  // descriptor 0 (t0) at s0
+    PushDescriptorFetch(code, 16u, 16u);           // descriptor 1 (t1): the texture
+    PushDescriptorFetch(code, 24u, 32u);           // descriptor 2 (t2): the sampler
+    PushMubuf(code, kMubufLoadDword, 0u, 0u, 2u);  // buffer load through s[8:11]
+    PushSample(code, 4u, 8u, 4u, 6u);              // sample s[16:19], sampler s[24:27]
     return Program(std::move(code));
 }
 
@@ -354,7 +401,92 @@ int main() {
         }
     }
 
+    // 7. The split's own addressing.  One used-table range covers three
+    // registers (t0..t2) described as one kind, and the uses split it into two
+    // records: t0 alone (raw buffer) and t1..t2 (texture).  The sample names t2,
+    // which is the second register of its record, so its handle has to be given
+    // the index 1: `dx.op.createHandleFromBinding` names `RangeId + index`, and
+    // a handle at index 0 would sample the neighbouring register t1 while the
+    // module still validated - a silently wrong read, not a refusal.  The plan's
+    // use must therefore carry constant_index 1 against a record that starts at
+    // t1, and the module must validate.
+    {
+        NativeProgram prog = SplitRangeProgram();
+        prog.used.push_back(Used(2u, 0u, 0u));   // t0, read as a buffer
+        prog.used.push_back(Used(2u, 1u, 0u));   // t1, named by no op
+        prog.used.push_back(Used(2u, 2u, 0u));   // t2, sampled
+        prog.used.push_back(Used(14u, 3u, 0u));  // t3, the sampler
+        ResourceBindings plan;
+        const blackwall::Status plan_st = blackwall::rdna2::LiftResourceBindings(prog, plan);
+        if (!plan_st.ok()) {
+            std::cerr << "[test_i355_declared_by_use] the split-range plan was refused: "
+                      << plan_st.message << "\n";
+        }
+        I355_CHECK(plan_st.ok());
+        I355_CHECK(plan.bindings.size() == 3u);
+        // The first run: t0 on its own, declared the kind the buffer load needs.
+        I355_CHECK(plan.bindings[0].dxil_kind == 11u);  // ResourceKind::kRawBuffer
+        I355_CHECK(plan.bindings[0].lower_bound == 0u);
+        I355_CHECK(plan.bindings[0].range == 1u);
+        // The second run: t1..t2, declared the texture the sample needs.
+        I355_CHECK(plan.bindings[1].dxil_kind == 2u);  // ResourceKind::kTexture2D
+        I355_CHECK(plan.bindings[1].lower_bound == 1u);
+        I355_CHECK(plan.bindings[1].range == 2u);
+        const DescriptorUse* sample_use = plan.FindUse(ResourceClass::kSrv, 16u);
+        I355_CHECK(sample_use != nullptr);
+        I355_CHECK(sample_use->register_index == 2u);
+        I355_CHECK(plan.BindingOf(*sample_use) == &plan.bindings[1]);
+        I355_CHECK(sample_use->constant_index == 1u);
+        I355_CHECK(plan.bindings[1].lower_bound + sample_use->constant_index == 2u);  // t2
+        const DescriptorUse* buffer_use = plan.FindUse(ResourceClass::kSrv, 8u);
+        I355_CHECK(buffer_use != nullptr);
+        I355_CHECK(plan.BindingOf(*buffer_use) == &plan.bindings[0]);
+        I355_CHECK(buffer_use->constant_index == 0u);
+        const DescriptorFetch* sample_fetch = plan.FindFetch(16u);
+        I355_CHECK(sample_fetch != nullptr);
+        I355_CHECK(sample_fetch->register_index == 2u);
+        I355_CHECK(sample_fetch->binding == 1u);
+        I355_CHECK(sample_fetch->constant_index == 1u);
+        std::vector<uint8_t> dxbc;
+        I355_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc, options).ok());
+        std::string error;
+        if (!Validates(dxbc, &error)) {
+            Report("a split range whose sample names its record's second register", error);
+            return 1;
+        }
+    }
+
+    // 8. The same split under a run-time index.  The range still splits into
+    // t0 and t1, but the descriptor at t0 is fetched at a scalar offset, so the
+    // register the instruction names is only known while the shader runs and the
+    // narrowed record (t0 alone) cannot be reconciled with an index that reaches
+    // t1 - whose declaration is a texture, not the buffer the load needs.  The
+    // lift refuses that program by name instead of emitting a handle that names
+    // the wrong register at run time.
+    {
+        NativeProgram prog = DynamicSplitProgram();
+        // One view description over the whole range (`t0..t1`, Texture2D), so the
+        // two registers start as one binding and the uses are what split it.
+        prog.used.push_back(Used(2u, 0u, 0u));   // t0, read as a buffer
+        prog.used.push_back(Used(2u, 1u, 0u));   // t1, sampled
+        prog.used.push_back(Used(14u, 2u, 0u));  // t2, the sampler
+        ResourceBindings plan;
+        const blackwall::Status plan_st = blackwall::rdna2::LiftResourceBindings(prog, plan);
+        if (plan_st.ok()) {
+            std::cerr << "[test_i355_declared_by_use] a run-time index over a split range was "
+                         "lifted instead of refused\n";
+            return 1;
+        }
+        const std::string& msg = plan_st.message;
+        I355_CHECK(msg.find("descriptor t0 (space 0)") != std::string::npos);
+        I355_CHECK(msg.find("run-time index") != std::string::npos);
+        I355_CHECK(msg.find("splits into records of different kinds") != std::string::npos);
+        std::cout << "[test_i355_declared_by_use] run-time index over a split range: " << msg
+                  << "\n";
+    }
+
     std::cout << "[test_i355_declared_by_use] declarations follow the uses; a mixed-use "
-                 "register is refused by name\n";
+                 "register is refused by name; a split range addresses its own registers; a "
+                 "run-time index over a split range is refused by name\n";
     return 0;
 }
