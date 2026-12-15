@@ -233,12 +233,29 @@ const char* LookupOpcodeName(Encoding encoding, uint16_t opcode) {
         case Encoding::Vop2: return BinarySearchOpcode(VOP2, VOP2_COUNT, opcode);
         case Encoding::Vop1: return BinarySearchOpcode(VOP1, VOP1_COUNT, opcode);
         case Encoding::Vopc: return BinarySearchOpcode(VOPC, VOPC_COUNT, opcode);
-        case Encoding::Vop3:
+        case Encoding::Vop3: {
+            // The VOP3 encoding carries the VOP1, VOP2, VOPC and VINTRP
+            // operations as well as the forms only VOP3 has, all in one opcode
+            // field with a fixed block layout: VOPC at 0x000-0x0FF, VOP2 at
+            // 0x100-0x13F, VOP1 at 0x180-0x1FF and VINTRP at 0x200-0x2FF, each
+            // holding the other family's own opcode at a fixed offset, and the
+            // VOP3-only forms in the ranges left over.  Resolving a promoted
+            // form means reading the block it sits in, never a second table.
+            //
+            // The VOP3 table is asked first so a form recorded there is never
+            // shadowed by a mirror: `v_lshlrev_b64` at 0x2FF sits inside the
+            // VINTRP block and is still a VOP3-only form.  An opcode no block
+            // holds answers nothing rather than borrowing a neighbour's name.
+            if (const char* name = BinarySearchOpcode(VOP3, VOP3_COUNT, opcode)) return name;
             if (opcode < 0x100u) return BinarySearchOpcode(VOPC, VOPC_COUNT, opcode);
-            if (opcode < 0x140u) return BinarySearchOpcode(VOP2, VOP2_COUNT, static_cast<uint16_t>(opcode - 0x100u));
+            if (opcode < 0x140u)
+                return BinarySearchOpcode(VOP2, VOP2_COUNT, static_cast<uint16_t>(opcode - 0x100u));
             if (opcode >= 0x180u && opcode < 0x200u)
                 return BinarySearchOpcode(VOP1, VOP1_COUNT, static_cast<uint16_t>(opcode - 0x180u));
-            return BinarySearchOpcode(VOP3, VOP3_COUNT, opcode);
+            if (opcode >= 0x200u && opcode < 0x300u)
+                return BinarySearchOpcode(VINTRP, VINTRP_COUNT, static_cast<uint16_t>(opcode - 0x200u));
+            return nullptr;
+        }
         case Encoding::Vop3p: return BinarySearchOpcode(VOP3P, VOP3P_COUNT, opcode);
         case Encoding::Vintrp: return BinarySearchOpcode(VINTRP, VINTRP_COUNT, opcode);
         case Encoding::Ds: return BinarySearchOpcode(DS, DS_COUNT, opcode);

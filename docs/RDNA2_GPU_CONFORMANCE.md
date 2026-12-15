@@ -134,7 +134,11 @@ findings separate three things that read alike: an instruction the decoder does
 not name at all (drift), an instruction it names through another encoding
 family's table but not through this family's (`format-gap`, which is how the
 VOP3 encoding's promoted forms are reported), and a name the decoder carries
-that the copy does not list (`unlisted`). The comparison and its results are in
+that the copy does not list (`unlisted`). A `format-gap` describes the tables,
+not what a program decodes to: the 312 promoted opcodes of the VOP3 encoding
+resolve to their instruction through the block layout the decoder reads, and
+the VOP3 table stays at the 116 forms only VOP3 has. The comparison and its
+results are in
 [`reports/i344-isa-coverage-report-2026-12-15.md`](../reports/i344-isa-coverage-report-2026-12-15.md).
 
 ## Honest limits
