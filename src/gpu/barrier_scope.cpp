@@ -382,11 +382,16 @@ BufferBarrierPlan PlanBufferBarrier(const BufferBarrierRequest& request) {
     plan.access_after = request.access_after;
 
     // The only barrier this layer removes on its own is one that names no stage
-    // at all: it orders nothing, so it changes nothing. Every other barrier is
-    // the guest's, stage pair and access pair included. A producer-side narrowing
-    // would need the set of every write the queue may order before the barrier,
-    // and a command list cannot answer that at record time.
-    if (request.sync_before == kStageNone && request.sync_after == kStageNone) {
+    // at all on both raw words: it orders nothing, so it changes nothing. Every
+    // other barrier is the guest's, stage pair and access pair included. A stage
+    // class this layer does not map (raytracing post-build info, video sync,
+    // split) names real guest work even when it classes to nothing, so a
+    // barrier whose classes are unmapped but whose raw words are nonzero survives
+    // planning instead of being dropped as if it named nothing. A producer-side
+    // narrowing would need the set of every write the queue may order before the
+    // barrier, and a command list cannot answer that at record time.
+    if (request.sync_before == kStageNone && request.sync_after == kStageNone &&
+        request.sync_before_raw == 0 && request.sync_after_raw == 0) {
         plan.verdict = BufferVerdict::Redundant;
         return plan;
     }
