@@ -126,15 +126,41 @@ std::vector<std::string> DiagnosticHud::FormatLines(const HudStats& stats) {
         lines.push_back(Format("VRAM %llu/%lluMB", to_mb(stats.vram_used_bytes),
                                to_mb(stats.vram_budget_bytes)));
     }
+    if (stats.vram_pressure_percent != 0) {
+        lines.push_back(Format("VRAM PRESSURE %u%%", stats.vram_pressure_percent));
+    }
     if (stats.pso_warmup_total != 0) {
         const uint32_t done = std::min(stats.pso_warmup_done, stats.pso_warmup_total);
         const uint32_t percent =
             static_cast<uint32_t>(static_cast<uint64_t>(done) * 100u / stats.pso_warmup_total);
         lines.push_back(Format("PSO %u/%u %u%%", done, stats.pso_warmup_total, percent));
     }
+    if (stats.pso_refusals != 0 || stats.pso_fallbacks != 0) {
+        lines.push_back(Format("PSO REFUSED %u FALLBACKS %u", stats.pso_refusals,
+                               stats.pso_fallbacks));
+    }
     if (stats.threads_placed != 0) {
         lines.push_back(Format(
             "CPU %uT %uP %uCCD", stats.threads_placed, stats.p_core_threads, stats.ccds_used));
+    }
+    if (!stats.gpu_passes.empty()) {
+        // Top-5 slowest first: the HUD names the passes that cost the frame the
+        // most, so a run can spot the hitch at a glance.
+        std::vector<HudStats::GpuPassTiming> ordered = stats.gpu_passes;
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const HudStats::GpuPassTiming& a, const HudStats::GpuPassTiming& b) {
+                      return a.duration_ms > b.duration_ms;
+                  });
+        std::string passes = "GPU PASSES";
+        const size_t top = std::min<size_t>(ordered.size(), 5u);
+        for (size_t i = 0; i < top; ++i) {
+            passes += Format(" %s %.1fMS", ordered[i].name.c_str(), ordered[i].duration_ms);
+        }
+        lines.push_back(passes);
+    }
+    if (stats.audio_buffer_health_percent > 0.0f) {
+        lines.push_back(Format("AUDIO HEALTH %.0f%%",
+                               static_cast<double>(stats.audio_buffer_health_percent)));
     }
     if (stats.input != nullptr && stats.input[0] != '\0') {
         lines.push_back(Format("IN %s", stats.input));

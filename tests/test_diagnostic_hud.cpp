@@ -57,15 +57,20 @@ blackwall::HudStats FullStats() {
     stats.ccds_used = 1;
     stats.vram_used_bytes = 3ull * 1024ull * 1024ull * 1024ull;   // 3 GiB used
     stats.vram_budget_bytes = 8ull * 1024ull * 1024ull * 1024ull;  // 8 GiB budget
+    stats.vram_pressure_percent = 42u;
     stats.pso_warmup_done = 247;
     stats.pso_warmup_total = 512;
+    stats.pso_refusals = 3u;
+    stats.pso_fallbacks = 1u;
+    stats.gpu_passes = {{"shadow pass", 8.4}, {"gbuffer", 12.5}, {"post process", 3.2}};
+    stats.audio_buffer_health_percent = 93.0f;
     stats.input = "hid ds5";  // lowercase on purpose: the font is uppercase
     return stats;
 }
 
 void TestLines() {
     const std::vector<std::string> lines = blackwall::DiagnosticHud::FormatLines(FullStats());
-    CHECK_EQ(lines.size(), 7u);
+    CHECK_EQ(lines.size(), 11u);
     CHECK(Contains(lines[0], "F1234"));
     CHECK(Contains(lines[0], "16.7MS"));
     CHECK(Contains(lines[0], "59.9FPS"));
@@ -75,9 +80,18 @@ void TestLines() {
     CHECK(Contains(lines[2], "FALLBACKS 2"));
     CHECK(Contains(lines[2], "FAILED 1"));
     CHECK(Contains(lines[3], "VRAM 3072/8192MB"));
-    CHECK(Contains(lines[4], "PSO 247/512"));
-    CHECK_EQ(lines[5], std::string("CPU 12T 10P 1CCD"));
-    CHECK_EQ(lines[6], std::string("IN HID DS5"));
+    CHECK(Contains(lines[4], "VRAM PRESSURE 42%"));
+    CHECK(Contains(lines[5], "PSO 247/512"));
+    CHECK(Contains(lines[6], "PSO REFUSED 3 FALLBACKS 1"));
+    CHECK_EQ(lines[7], std::string("CPU 12T 10P 1CCD"));
+    CHECK(Contains(lines[8], "SHADOW PASS"));
+    CHECK(Contains(lines[8], "12.5MS"));
+    CHECK(Contains(lines[8], "GBUFFER"));
+    CHECK(Contains(lines[8], "8.4MS"));
+    CHECK(Contains(lines[8], "POST PROCESS"));
+    CHECK(Contains(lines[8], "3.2MS"));
+    CHECK(Contains(lines[9], "AUDIO HEALTH 93%"));
+    CHECK_EQ(lines[10], std::string("IN HID DS5"));
 
     // A snapshot with only frame timing produces one line: the HUD does not
     // print counters a caller never measured.
@@ -193,6 +207,78 @@ void TestClippingAndScaling() {
         }
     }
     CHECK(block_lit);
+}
+
+void TestNewMetrics() {
+    // PIX3 top-5 slowest passes: capped at five, longest first.
+    blackwall::HudStats passes;
+    passes.frame_index = 1;
+    passes.gpu_passes = {
+        {"shadow pass", 8.4},
+        {"gbuffer", 12.5},
+        {"post process", 3.2},
+        {"depth prepass", 1.1},
+        {"ui", 4.0},
+        {"present resolve", 9.9},
+    };
+    const std::vector<std::string> line =
+        blackwall::DiagnosticHud::FormatLines(passes);
+    CHECK_EQ(line.size(), 2u);
+    // Longest first: gbuffer 12.5, then present resolve 9.9, shadow pass 8.4,
+    // ui 4.0, post process 3.2. Depth prepass is dropped (top 5 only).
+    CHECK(Contains(line[1], "GBUFFER 12.5MS"));
+    CHECK(Contains(line[1], "PRESENT RESOLVE 9.9MS"));
+    CHECK(Contains(line[1], "SHADOW PASS 8.4MS"));
+    CHECK(Contains(line[1], "UI 4.0MS"));
+    CHECK(Contains(line[1], "POST PROCESS 3.2MS"));
+    CHECK(!Contains(line[1], "DEPTH PREPASS"));
+
+    // Fewer than five passes all print.
+    blackwall::HudStats few;
+    few.gpu_passes = {{"a", 1.0}, {"b", 2.0}};
+    const std::vector<std::string> two =
+        blackwall::DiagnosticHud::FormatLines(few);
+    CHECK_EQ(two.size(), 2u);
+    CHECK(Contains(two[1], "A 1.0MS"));
+    CHECK(Contains(two[1], "B 2.0MS"));
+
+    // PSO refusals and fallbacks print together.
+    blackwall::HudStats pso;
+    pso.pso_refusals = 7u;
+    pso.pso_fallbacks = 2u;
+    const std::vector<std::string> refused =
+        blackwall::DiagnosticHud::FormatLines(pso);
+    CHECK_EQ(refused.size(), 2u);
+    CHECK(Contains(refused[1], "PSO REFUSED 7 FALLBACKS 2"));
+
+    // Only refusals print alone.
+    blackwall::HudStats refusals_only;
+    refusals_only.pso_refusals = 1u;
+    const std::vector<std::string> only_refused =
+        blackwall::DiagnosticHud::FormatLines(refusals_only);
+    CHECK_EQ(only_refused.size(), 2u);
+    CHECK(Contains(only_refused[1], "PSO REFUSED 1 FALLBACKS 0"));
+
+    // VRAM pressure prints.
+    blackwall::HudStats pressure;
+    pressure.vram_pressure_percent = 88u;
+    const std::vector<std::string> pressed =
+        blackwall::DiagnosticHud::FormatLines(pressure);
+    CHECK_EQ(pressed.size(), 2u);
+    CHECK(Contains(pressed[1], "VRAM PRESSURE 88%"));
+
+    // Audio health prints as a rounded whole percent.
+    blackwall::HudStats audio;
+    audio.audio_buffer_health_percent = 93.0f;
+    const std::vector<std::string> healthy =
+        blackwall::DiagnosticHud::FormatLines(audio);
+    CHECK_EQ(healthy.size(), 2u);
+    CHECK(Contains(healthy[1], "AUDIO HEALTH 93%"));
+
+    // Zero audio health prints nothing (nothing reported).
+    blackwall::HudStats silent;
+    silent.audio_buffer_health_percent = 0.0f;
+    CHECK_EQ(blackwall::DiagnosticHud::FormatLines(silent).size(), 1u);
 }
 
 void TestDeterminismAndBounds() {
@@ -358,6 +444,7 @@ int main() {
     TestRenderGeometry();
     TestToggle();
     TestClippingAndScaling();
+    TestNewMetrics();
     TestDeterminismAndBounds();
     TestBlitHud();
 
