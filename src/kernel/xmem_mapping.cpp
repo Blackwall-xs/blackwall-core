@@ -1,4 +1,5 @@
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/core/memory_hotspots.h"
 #include "blackwall/kernel/xmem_dirty_watch.h"
 #include "blackwall/kernel/xmem_sections_detail.h"
 
@@ -215,8 +216,11 @@ void XMemMetrics::BeginFrame() {
 }
 
 void XMemMetrics::EndFrame() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ++frames_;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++frames_;
+    }
+    MemoryHotspotProfiler::Instance().RollFrame();
 }
 
 XMemMetricsSnapshot XMemMetrics::Snapshot(uint64_t mapped_pages, uint64_t used_pfns) const {
@@ -490,8 +494,12 @@ Status XMemPhysicalPageStore::MapPageAtIdentity(XMemPfn pfn, void* address) {
         return Status::Error(StatusCode::OutOfMemory, "Physical page section is unavailable");
     }
     const uint64_t offset = static_cast<uint64_t>(pfn % kXMemClusterPages) * kXMemPageBytes;
-    void* view = MappingApi().map_view3(static_cast<HANDLE>(section), GetCurrentProcess(), address, offset,
-                                        kXMemPageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+    void* view = nullptr;
+    {
+        MemoryStallTimer timer(MemoryStallKind::Map);
+        view = MappingApi().map_view3(static_cast<HANDLE>(section), GetCurrentProcess(), address, offset,
+                                      kXMemPageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+    }
     if (view != address) {
         return Status::Error(StatusCode::DeviceError, "MapViewOfFile3 failed at the identity address");
     }
@@ -526,8 +534,12 @@ Status XMemPhysicalPageStore::CopyToFromStore(bool to_store, XMemPfn pfn, void* 
 #if defined(_WIN32)
     const DWORD hi = static_cast<DWORD>((static_cast<uint64_t>(offset) >> 32) & 0xFFFFFFFFu);
     const DWORD lo = static_cast<DWORD>(offset & 0xFFFFFFFFu);
-    void* view = MapViewOfFile(static_cast<HANDLE>(section),
-                               to_store ? FILE_MAP_WRITE : FILE_MAP_READ, hi, lo, bytes);
+    void* view = nullptr;
+    {
+        MemoryStallTimer timer(MemoryStallKind::Map);
+        view = MapViewOfFile(static_cast<HANDLE>(section),
+                             to_store ? FILE_MAP_WRITE : FILE_MAP_READ, hi, lo, bytes);
+    }
     if (!view) {
         return Status::Error(StatusCode::DeviceError, "MapViewOfFile failed for a page copy");
     }
@@ -902,7 +914,7 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
         }
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Reserve);
 
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -998,8 +1010,12 @@ Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact
         // Fallback: commit a private page at the exact address and copy the
         // frame in. The address is still identical to the game VA.
 #if defined(_WIN32)
-        void* committed = VirtualAlloc(reinterpret_cast<void*>(address), kXMemPageBytes,
-                                       MEM_COMMIT, PAGE_READWRITE);
+        void* committed = nullptr;
+        {
+            MemoryStallTimer timer(MemoryStallKind::Map);
+            committed = VirtualAlloc(reinterpret_cast<void*>(address), kXMemPageBytes,
+                                     MEM_COMMIT, PAGE_READWRITE);
+        }
         if (!committed) {
             return Status::Error(StatusCode::OutOfMemory, "VirtualAlloc commit failed at the identity address");
         }
@@ -1155,7 +1171,7 @@ Status XMemVirtualAllocator::Commit(void* va, size_t size, XMemPageSize page_siz
     if (!va || size == 0) {
         return Status::Error(StatusCode::InvalidArgument, "Commit needs an address and a size");
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Commit);
 
     const uintptr_t address = reinterpret_cast<uintptr_t>(va);
@@ -1235,7 +1251,7 @@ Status XMemVirtualAllocator::Map(void* va, const std::vector<XMemPfn>& pfns) {
     if (!va || pfns.empty()) {
         return Status::Error(StatusCode::InvalidArgument, "Map needs an address and PFNs");
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Map);
 
     const uintptr_t address = reinterpret_cast<uintptr_t>(va);
@@ -1275,7 +1291,7 @@ Status XMemVirtualAllocator::MapScatter(const std::vector<std::pair<void*, XMemP
     if (entries.empty()) {
         return Status::Error(StatusCode::InvalidArgument, "Scatter map needs at least one entry");
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Scatter);
 
     // Validate the whole request before anything is mapped, so a rejected
@@ -1319,7 +1335,7 @@ Status XMemVirtualAllocator::Unmap(void* va, size_t size) {
     if (!va || size == 0) {
         return Status::Error(StatusCode::InvalidArgument, "Unmap needs an address and a size");
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Unmap);
 
     const uintptr_t address = reinterpret_cast<uintptr_t>(va);
@@ -1386,7 +1402,7 @@ Status XMemVirtualAllocator::Decommit(void* va, size_t size) {
     if (!va || size == 0) {
         return Status::Error(StatusCode::InvalidArgument, "Decommit needs an address and a size");
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Decommit);
 
     const uintptr_t address = reinterpret_cast<uintptr_t>(va);
@@ -1438,7 +1454,7 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
     if (!va) {
         return Status::Error(StatusCode::InvalidArgument, "Release needs an address");
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Release);
 
     const uintptr_t address = reinterpret_cast<uintptr_t>(va);

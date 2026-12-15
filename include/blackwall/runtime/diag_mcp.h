@@ -15,14 +15,16 @@
 // line, one response per line, no framing headers and no dependencies. It is
 // opt-in (`blackwall --diag-mcp`), speaks the tool shapes MCP clients expect
 // (`initialize`, `tools/list`, `tools/call` with `content` text blocks) and
-// serves exactly three tools, all read-only:
+// serves these read-only tools:
 //
 //   * `boot_trace_scan` - scan a log file for matching lines, or read the
 //     in-process boot trace when no path is given,
 //   * `symbolize` - resolve one address against the guest module registry and
 //     the host's module list (the same resolution a crash report gets),
 //   * `shader_summary` - summarize a lifted DXBC container's own report,
-//   * `pso_summary` - summarize a pipeline book's entries.
+//   * `pso_summary` - summarize a pipeline book's entries,
+//   * `memory_hotspots` - summarize the process's dirty-page, shadow-copy and
+//     lock/syscall stall hotspots (issue #425).
 //
 // The request/response handling is separated from the stdio loop so a test
 // drives the same code the server runs (tests/test_diag_mcp.cpp): a line in,

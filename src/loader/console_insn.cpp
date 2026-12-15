@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "blackwall/loader/console_insn.h"
+#include "blackwall/core/memory_hotspots.h"
 
 #include <algorithm>
 #include <atomic>
@@ -358,7 +359,12 @@ bool QueryRegionPermissions(uintptr_t va, PermissionRegion* out) {
         return true;
     }
     MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<const void*>(va), &mbi, sizeof(mbi)) == 0) {
+    SIZE_T queried = 0;
+    {
+        MemoryStallTimer timer(MemoryStallKind::VirtualQuery);
+        queried = VirtualQuery(reinterpret_cast<const void*>(va), &mbi, sizeof(mbi));
+    }
+    if (queried == 0) {
         return false;
     }
     PermissionRegion region;

@@ -62,6 +62,7 @@
 #include "blackwall/gpu/submission_split.h"
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
+#include "blackwall/core/memory_hotspots.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xmem_section_promotion.h"
 #include "blackwall/runtime/impact_counter.h"
@@ -8488,6 +8489,10 @@ void MaybePrintStats(uint64_t frame) {
                      (wb_us - last_wb_us) / 1000.0 / f,
                      (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
                      (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f);
+        const blackwall::MemoryHotspotSnapshot hotspots =
+            blackwall::MemoryHotspotProfiler::Instance().Snapshot();
+        std::fprintf(stderr, "[STATS] mem %s\n",
+                     blackwall::FormatMemoryHotspotsSummary(hotspots).c_str());
         std::fflush(stderr);
         last_draw = draw; last_dispatch = dispatch; last_pso = pso; last_grs = grs;
         last_gdt = gdt; last_copy = copy; last_submit = submit; last_flush = flush;
@@ -12150,6 +12155,7 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     }
     PresentPacingEndFrame(presented);
     MaybePrintStats(n);
+    blackwall::MemoryHotspotProfiler::Instance().RollFrame();
     return 0;
 }
 
