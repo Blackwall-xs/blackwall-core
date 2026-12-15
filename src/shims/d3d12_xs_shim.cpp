@@ -10082,6 +10082,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEnhancedBarrier(
                 request.sync_after = StageOfSync(barrier.SyncAfter);
                 request.access_before = AccessOf(barrier.AccessBefore);
                 request.access_after = AccessOf(barrier.AccessAfter);
+                // The classes collapse distinct bits of the guest's words, so the
+                // words ride along and the fold compares them: two barriers whose
+                // classes match but whose words differ are two barriers, and one
+                // of them asks the queue to wait for work the other does not
+                // name.
+                request.sync_before_raw = barrier.SyncBefore;
+                request.sync_after_raw = barrier.SyncAfter;
+                request.access_before_raw = barrier.AccessBefore;
+                request.access_after_raw = barrier.AccessAfter;
                 if (!batch.Add(request).records()) continue;
                 buffers[g].push_back(barrier);
             }

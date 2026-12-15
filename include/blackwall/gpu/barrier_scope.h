@@ -55,9 +55,11 @@ namespace blackwall::gpu::barriers {
 // ---------------------------------------------------------------------------
 //
 // One bit per stage class a barrier can name on either side, and one per access
-// class. The names are the barrier model's; a title's own sync word is not
-// decoded into them here, because the shim is what sees the word and knows what
-// it recorded.
+// class. The shim is what sees the guest's sync and access words and classes them
+// into these bits; the word itself is carried beside them, on the request that
+// holds a barrier, because a class collapses distinct bits (every shading stage
+// is one class) and a decision that has to tell two barriers apart is made on the
+// word, not on the class.
 
 enum class Stage : uint32_t {
     kStageNone = 0,
@@ -515,15 +517,21 @@ private:
 // ---------------------------------------------------------------------------
 //
 // An enhanced buffer barrier names its own stage and access pairs, so a guest
-// that sends one is already precise and is passed through. Two shapes are not
-// precise and are narrowed here.
+// that sends one is already precise and is handed to the host with the words it
+// gave. This section removes two shapes and narrows nothing.
 //
-//  * A pure unordered-access barrier, whose access is the same on both sides,
-//    changes no layout: it exists so that writes are visible. Its stage pair can
-//    be narrowed to the stages the list has recorded, which is what the pair
-//    means.
-//  * A barrier that names the same access on both sides and both stages as ALL
-//    is the same drain the legacy path calls a UAV barrier.
+//  * A barrier that names no stage on either side orders nothing, so it is
+//    dropped.
+//  * A barrier that repeats an earlier one of the same call - same resource,
+//    same range, and the same four raw words the guest recorded - is that same
+//    barrier, and it is emitted once.
+//
+// The repeat test compares the guest's raw words, not the stage and access
+// classes held beside them. A class collapses distinct bits: every shading stage
+// is one class, so a barrier whose producer side is vertex shading and one whose
+// producer side is pixel shading compare equal as classes while asking the queue
+// to wait for different work. Folding those two would drop one side's wait, so
+// only barriers whose words match exactly are one barrier.
 
 enum class BufferVerdict : uint8_t {
     // The barrier is passed through unchanged.
@@ -542,6 +550,14 @@ struct BufferBarrierRequest {
     Stage sync_after = kStageNone;
     Access access_before = kAccessNone;
     Access access_after = kAccessNone;
+    // The guest's own sync and access words, before they were classed into the
+    // four fields above. Two barriers are the same barrier only when these
+    // match as well: the classes collapse distinct bits, so equal classes are
+    // not equal requests.
+    uint32_t sync_before_raw = 0;
+    uint32_t sync_after_raw = 0;
+    uint32_t access_before_raw = 0;
+    uint32_t access_after_raw = 0;
 };
 
 struct BufferBarrierPlan {
@@ -560,9 +576,11 @@ struct BufferBarrierPlan {
 // recorded it: its stage pair is the guest's, not this layer's to narrow.
 BufferBarrierPlan PlanBufferBarrier(const BufferBarrierRequest& request);
 
-// The buffer barriers of one call, coalesced. A repeated (resource, range,
-// accesses) is one barrier; two barriers with the same resource and different
-// accesses are two, because the first changes the layout the second assumes.
+// The buffer barriers of one call, coalesced. A repeat of the same resource, the
+// same range and all four raw words is one barrier. Two barriers with the same
+// resource and different accesses are two, because the first changes the layout
+// the second assumes; two with the same classes and different raw words are two
+// as well, because the words name different producer and consumer sets.
 class BufferBarrierBatch {
 public:
     BufferBarrierBatch() = default;

@@ -401,9 +401,14 @@ BufferBarrierPlan BufferBarrierBatch::Add(const BufferBarrierRequest& request) {
         if (plan.verdict == BufferVerdict::Redundant) redundant_ += 1;
         return plan;
     }
-    // A barrier of the same resource, range and access pair already in the batch
-    // is the same barrier. A barrier with a different access pair is kept, since
-    // it changes the layout the earlier one assumed.
+    // A barrier of the same resource, range and all four raw words already in the
+    // batch is the same barrier. A barrier that differs in any of them is kept:
+    // a different access pair changes the layout the earlier one assumed, and a
+    // different raw word names a different producer or consumer set even when it
+    // classes the same (every shading stage is one class, so vertex shading and
+    // pixel shading compare equal as classes and are not the same wait). The
+    // classes are compared too, which is redundant for the kept barrier and
+    // cheap, so a request built without raw words still folds with itself.
     for (size_t i = 0; i < ops_.size(); ++i) {
         const BufferBarrierRequest& op = ops_[i];
         if (op.resource != request.resource) continue;
@@ -411,6 +416,10 @@ BufferBarrierPlan BufferBarrierBatch::Add(const BufferBarrierRequest& request) {
         if (op.access_before != request.access_before) continue;
         if (op.access_after != request.access_after) continue;
         if (op.sync_before != plan.sync_before || op.sync_after != plan.sync_after) continue;
+        if (op.sync_before_raw != request.sync_before_raw) continue;
+        if (op.sync_after_raw != request.sync_after_raw) continue;
+        if (op.access_before_raw != request.access_before_raw) continue;
+        if (op.access_after_raw != request.access_after_raw) continue;
         plan.verdict = BufferVerdict::Folded;
         folded_ += 1;
         return plan;

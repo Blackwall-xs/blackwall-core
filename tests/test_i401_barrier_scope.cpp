@@ -23,8 +23,8 @@
 //    barrier on one is not a barrier on the other, and the pair shares no
 //    barrier domain.
 //  * Buffer barriers. An enhanced buffer barrier is passed through with the stage
-//    pair the guest gave it, folded when it repeats, and dropped when it names no
-//    stage at all.
+//    pair the guest gave it, folded only when a repeat matches its raw words, and
+//    dropped when it names no stage at all.
 
 #include <cstdint>
 #include <cstdio>
@@ -537,6 +537,11 @@ void TestARepeatedBufferBarrierIsFolded() {
     request.sync_after = kStageAll;
     request.access_before = kAccessUnorderedAccess;
     request.access_after = kAccessUnorderedAccess;
+    // The same four raw words on both sides: the same barrier, said twice.
+    request.sync_before_raw = 0x10u;
+    request.sync_after_raw = 0x20u;
+    request.access_before_raw = 0x04u;
+    request.access_after_raw = 0x04u;
     SX_REQUIRE(batch.Add(request).records());
     SX_REQUIRE(batch.Add(request).verdict == BufferVerdict::Folded);
     SX_REQUIRE(batch.ops().size() == 1);
@@ -548,6 +553,44 @@ void TestARepeatedBufferBarrierIsFolded() {
     other.resource = g_buffer_b;
     SX_REQUIRE(batch.Add(other).records());
     SX_REQUIRE(batch.ops().size() == 2);
+}
+
+void TestTwoBufferBarriersWithEqualClassesAndDifferentRawWordsAreTwo() {
+    // The classes this layer holds collapse distinct bits of the guest's words:
+    // vertex shading, pixel shading and compute shading are all one stage class.
+    // Two barriers of one buffer and range can therefore be equal as classes and
+    // ask the queue to wait for different work. Folding them would drop one
+    // side's producer wait, which is a silent race, so the raw words decide.
+    BufferBarrierBatch batch;
+    BufferBarrierRequest vertex_wait;
+    vertex_wait.resource = g_buffer_a;
+    vertex_wait.sync_before = kStageAllShading;
+    vertex_wait.sync_after = kStageAllShading;
+    vertex_wait.access_before = kAccessUnorderedAccess;
+    vertex_wait.access_after = kAccessUnorderedAccess;
+    vertex_wait.sync_before_raw = 0x10u;
+    vertex_wait.sync_after_raw = 0x20u;
+    vertex_wait.access_before_raw = 0x04u;
+    vertex_wait.access_after_raw = 0x04u;
+    BufferBarrierRequest pixel_wait = vertex_wait;
+    pixel_wait.sync_before_raw = 0x20u;
+
+    SX_REQUIRE(batch.Add(vertex_wait).records());
+    SX_REQUIRE(batch.Add(pixel_wait).records());
+    SX_REQUIRE(batch.ops().size() == 2);
+    SX_REQUIRE(batch.folded() == 0);
+    // Each kept barrier is the guest's own, so both waits reach the host.
+    SX_REQUIRE(batch.ops()[0].sync_before_raw == 0x10u);
+    SX_REQUIRE(batch.ops()[1].sync_before_raw == 0x20u);
+
+    // A different access word is also a different barrier.
+    BufferBarrierBatch accesses;
+    BufferBarrierRequest read = vertex_wait;
+    BufferBarrierRequest write = vertex_wait;
+    write.access_after_raw = 0x08u;
+    SX_REQUIRE(accesses.Add(read).records());
+    SX_REQUIRE(accesses.Add(write).records());
+    SX_REQUIRE(accesses.ops().size() == 2);
 }
 
 void TestTwoAccessesOfOneBufferAreTwoBarriers() {
@@ -604,6 +647,7 @@ int main() {
     TestABufferBarrierThatChangesAccessIsPassedThrough();
     TestABufferBarrierWithNoStageIsDropped();
     TestARepeatedBufferBarrierIsFolded();
+    TestTwoBufferBarriersWithEqualClassesAndDifferentRawWordsAreTwo();
     TestTwoAccessesOfOneBufferAreTwoBarriers();
 
     std::printf("test_i401_barrier_scope: all checks passed\n");
