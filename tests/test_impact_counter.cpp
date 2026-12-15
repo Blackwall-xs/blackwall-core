@@ -6,16 +6,28 @@
 // Pure logic: no boot, no device and no guest image. The test drives the counter
 // directly, checks the aggregation across repeated hits, the two rankings, the
 // summary text, the bounded entry table and recent-call ring, the caller RVA
-// normalization and the hand-off into the crash report.
+// normalization, the hand-off into the crash report and the crash path's
+// non-blocking read while another thread holds the counter's lock.
 
 #include "blackwall/runtime/impact_counter.h"
 
 #include "blackwall/runtime/crash_report.h"
 #include "sx_check.h"
 
+#include <atomic>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace blackwall {
+
+// Test-only access to the table lock, so the test can hold it on another thread:
+// that is the state a faulting thread leaves behind when it dies inside Record.
+struct ImpactCounterTestAccess {
+    static std::mutex& Mutex(ImpactCounter& counter) { return counter.mutex_; }
+};
+
+}  // namespace blackwall
 
 namespace {
 
@@ -149,6 +161,15 @@ void TestBoundedTableAndRing() {
     SX_REQUIRE(counter.EntryCount() == ImpactCounter::kMaxEntries);
     SX_REQUIRE(counter.TotalCalls() == ImpactCounter::kMaxEntries + 5);
     SX_REQUIRE(counter.DroppedCalls() == 5);
+    // The header counts the per-site calls and names the dropped ones apart,
+    // with the total every recorded call adds up to.
+    SX_REQUIRE(counter.FormatSummary().find("[Blackwall][impact] " +
+                                                std::to_string(ImpactCounter::kMaxEntries) +
+                                                " call(s) across " +
+                                                std::to_string(ImpactCounter::kMaxEntries) +
+                                                " site(s), 5 dropped (total " +
+                                                std::to_string(ImpactCounter::kMaxEntries + 5) +
+                                                ")") != std::string::npos);
 
     const std::vector<ImpactCallRecord> recent = counter.RecentCalls();
     SX_REQUIRE(recent.size() == ImpactCounter::kRecentCapacity);
@@ -207,6 +228,72 @@ void TestCallerRvaNormalization() {
     SX_REQUIRE(!in_guest);
 }
 
+// Holds a counter's table lock on its own thread until the guard is destroyed.
+class HeldCounterLock {
+public:
+    explicit HeldCounterLock(ImpactCounter& counter)
+        : mutex_(blackwall::ImpactCounterTestAccess::Mutex(counter)) {
+        thread_ = std::thread([this]() {
+            mutex_.lock();
+            locked_.store(true, std::memory_order_release);
+            while (!release_.load(std::memory_order_acquire)) std::this_thread::yield();
+            mutex_.unlock();
+        });
+        while (!locked_.load(std::memory_order_acquire)) std::this_thread::yield();
+    }
+
+    ~HeldCounterLock() {
+        release_.store(true, std::memory_order_release);
+        thread_.join();
+    }
+
+    HeldCounterLock(const HeldCounterLock&) = delete;
+    HeldCounterLock& operator=(const HeldCounterLock&) = delete;
+
+private:
+    std::mutex& mutex_;
+    std::atomic<bool> locked_{false};
+    std::atomic<bool> release_{false};
+    std::thread thread_;
+};
+
+void TestCrashPathNeverBlocksOnTheCounterLock() {
+    ImpactCounter local;
+    local.Record(ImpactKind::StubExport, "mod.dll!ExportLocked", 0x40, true, nullptr, 0);
+    {
+        HeldCounterLock held(local);
+        const std::string note = local.FormatSummaryNonBlocking(8);
+        SX_REQUIRE(note.find("[Blackwall][impact]") != std::string::npos);
+        SX_REQUIRE(note.find("lock was held by the faulting thread") != std::string::npos);
+        SX_REQUIRE(note.find("mod.dll!ExportLocked") == std::string::npos);
+    }
+    // Once the lock is free the non-blocking read returns the full summary, so
+    // the note only shows up while the lock is actually held elsewhere.
+    SX_REQUIRE(local.FormatSummaryNonBlocking(8).find("mod.dll!ExportLocked") !=
+               std::string::npos);
+
+    // The crash report uses the non-blocking read: with the global counter's
+    // lock held on another thread it still formats, the note stands in for the
+    // impact block and the rest of the report is intact.
+    ImpactCounter& global = GlobalImpactCounter();
+    global.Reset();
+    global.Record(ImpactKind::StubExport, "mod.dll!ExportCrashLocked", 0x3210, true, nullptr, 0);
+    {
+        HeldCounterLock held(global);
+        const std::string crash = blackwall::FormatCrashReport("impact counter lock test", nullptr);
+        SX_REQUIRE(crash.find("impact counter lock test") != std::string::npos);
+        SX_REQUIRE(crash.find("[Blackwall][impact]") != std::string::npos);
+        SX_REQUIRE(crash.find("lock was held by the faulting thread") != std::string::npos);
+        SX_REQUIRE(crash.find("mod.dll!ExportCrashLocked") == std::string::npos);
+    }
+    // With the lock free again the crash report carries the row.
+    SX_REQUIRE(blackwall::FormatCrashReport("impact counter lock test", nullptr)
+                   .find("mod.dll!ExportCrashLocked") != std::string::npos);
+    // The blocking read still works for the exit path and unit tests.
+    SX_REQUIRE(FormatGlobalImpactSummary(8).find("mod.dll!ExportCrashLocked") != std::string::npos);
+    global.Reset();
+}
+
 void TestCrashReportHandOff() {
     ImpactCounter& global = GlobalImpactCounter();
     global.Reset();
@@ -232,6 +319,7 @@ int main() {
     TestBoundedTableAndRing();
     TestConcurrentAggregation();
     TestCallerRvaNormalization();
+    TestCrashPathNeverBlocksOnTheCounterLock();
     TestCrashReportHandOff();
     return 0;
 }

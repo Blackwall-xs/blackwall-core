@@ -25,6 +25,11 @@ namespace {
 // slot plus 0x50 (0x48 shadow space plus the 8-byte return the trampoline's
 // call pushed). The layout is emitted by AllocateStub below; a change there
 // must change this offset with it.
+//
+// Issue #423: this read runs on every stub call, before Dispatch looks at the
+// BLACKWALL_IMPACT_STATS gate, because Dispatch needs the callsite whenever the
+// gate is on. The cost with the gate off is one stack load and one more
+// argument in the call; the counter itself does nothing.
 #if defined(_WIN32) && defined(_MSC_VER)
 uintptr_t GuestCallsiteFromTrampoline() {
     const uintptr_t* frame = reinterpret_cast<const uintptr_t*>(_AddressOfReturnAddress());

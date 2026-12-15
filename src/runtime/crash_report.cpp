@@ -537,7 +537,9 @@ std::string FormatCrashReport(const std::string& context, const void* exception_
     // Issue #423: the ranked stub and COM slot impact summary, when the gate is
     // on and something was counted. Capped rows so the last-chance report stays
     // inside the filter's own buffer. A run without the gate appends nothing.
-    text += FormatGlobalImpactSummary(8);
+    // Non-blocking: the faulting thread may be holding the counter's lock inside
+    // a Record, and the filter must still write its report.
+    text += FormatGlobalImpactSummaryNonBlocking(8);
     return text;
 }
 

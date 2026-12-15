@@ -94,6 +94,12 @@ public:
     // The ranked summary as text. Empty when nothing was recorded. The format
     // is stable and line-oriented; max_rows caps each ranking separately.
     std::string FormatSummary(size_t max_rows = kDefaultSummaryRows) const;
+    // The same summary without waiting for the table lock. A crash report is
+    // formatted by the thread that has already faulted, and that thread may
+    // hold the lock inside Record; when the lock is held elsewhere the returned
+    // text is a single note line instead of a summary. Used only by the
+    // crash-report path; tests and the exit path use FormatSummary.
+    std::string FormatSummaryNonBlocking(size_t max_rows = kDefaultSummaryRows) const;
 
     void Reset();
     uint64_t TotalCalls() const;
@@ -114,6 +120,10 @@ private:
 
     static std::string IndexKey(ImpactKind kind, const std::string& name);
 
+    // Callers hold mutex_.
+    std::vector<ImpactEntry> SnapshotLocked() const;
+    std::string FormatSummaryLocked(size_t max_rows) const;
+
     mutable std::mutex mutex_;
     std::vector<std::unique_ptr<Slot>> entries_;
     std::unordered_map<std::string, size_t> index_;
@@ -122,10 +132,12 @@ private:
     uint64_t next_sequence_ = 1;
     uint64_t total_calls_ = 0;
     uint64_t dropped_calls_ = 0;
+
+    friend struct ImpactCounterTestAccess;
 };
 
-// True when BLACKWALL_IMPACT_STATS is set to a non-empty value other than "0".
-// The value is read once per process.
+// True only when BLACKWALL_IMPACT_STATS is set to "1". The value is read once
+// per process.
 bool ImpactStatsEnabled();
 
 // Turns a raw caller address into the RVA the summary prints. An address in
@@ -144,8 +156,15 @@ ImpactCounter& GlobalImpactCounter();
 void RecordImpact(ImpactKind kind, const std::string& name, uintptr_t caller_address,
                   const uint64_t* args, size_t arg_count);
 
-// Ranked summary of the global counter; empty when nothing was recorded.
+// Ranked summary of the global counter; empty when nothing was recorded. Takes
+// the table lock, so it is for unit tests and the exit path.
 std::string FormatGlobalImpactSummary(size_t max_rows = ImpactCounter::kDefaultSummaryRows);
+
+// Ranked summary of the global counter for the crash-report path. Never waits
+// for the table lock: when the faulting thread holds it, the result is a single
+// note line saying the summary is unavailable.
+std::string FormatGlobalImpactSummaryNonBlocking(
+    size_t max_rows = ImpactCounter::kDefaultSummaryRows);
 
 // Writes the global summary to stderr when it is not empty.
 void EmitGlobalImpactSummary();

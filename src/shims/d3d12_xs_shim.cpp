@@ -9477,7 +9477,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWriteValueImmediate(
     void* self, uintptr_t address, uintptr_t value, uintptr_t word) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (!obj || !ExtendedSlotsEnabled()) return static_cast<intptr_t>(E_NOTIMPL);
+    if (!obj) return static_cast<intptr_t>(E_NOTIMPL);
+    if (!ExtendedSlotsEnabled()) {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, 85u);
+        RecordSlotImpact("XboxID3D12GraphicsCommandList", 85u, kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), address, value,
+                         word);
+        return static_cast<intptr_t>(E_NOTIMPL);
+    }
     d3d12x::BottomOfPipeCommand command;
     switch (static_cast<uint32_t>(word)) {
         case kConsoleWord64:
@@ -9514,7 +9521,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitOnAddress(
     void* self, uintptr_t address, uintptr_t value, uintptr_t word) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (!obj || !ExtendedSlotsEnabled()) return static_cast<intptr_t>(E_NOTIMPL);
+    if (!obj) return static_cast<intptr_t>(E_NOTIMPL);
+    if (!ExtendedSlotsEnabled()) {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, 86u);
+        RecordSlotImpact("XboxID3D12GraphicsCommandList", 86u, kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), address, value,
+                         word);
+        return static_cast<intptr_t>(E_NOTIMPL);
+    }
     d3d12x::BottomOfPipeCommand command;
     command.op = static_cast<uint32_t>(word) == kConsoleWord64 ? d3d12x::BottomOfPipeOp::Wait64
                                                               : d3d12x::BottomOfPipeOp::Wait32;

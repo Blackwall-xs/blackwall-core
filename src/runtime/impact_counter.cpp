@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 
 #include "blackwall/runtime/crash_report.h"
@@ -31,6 +32,28 @@ std::string HexValue(uint64_t value) {
     std::snprintf(buffer, sizeof(buffer), "0x%llx", static_cast<unsigned long long>(value));
     return std::string(buffer);
 }
+
+// Highest call count first; ties broken by the most recent hit.
+bool FrequencyBefore(const ImpactEntry& a, const ImpactEntry& b) {
+    if (a.calls != b.calls) return a.calls > b.calls;
+    if (a.last_sequence != b.last_sequence) return a.last_sequence > b.last_sequence;
+    if (a.name != b.name) return a.name < b.name;
+    return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+}
+
+// Most recent hit first; ties broken by call count.
+bool RecencyBefore(const ImpactEntry& a, const ImpactEntry& b) {
+    if (a.last_sequence != b.last_sequence) return a.last_sequence > b.last_sequence;
+    if (a.calls != b.calls) return a.calls > b.calls;
+    if (a.name != b.name) return a.name < b.name;
+    return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+}
+
+// What the crash path gets instead of a summary when the faulting thread holds
+// the table lock. One line, so the report stays bounded.
+constexpr char kSummaryUnavailable[] =
+    "[Blackwall][impact] summary unavailable: the counter's lock was held by the faulting "
+    "thread\n";
 
 }  // namespace
 
@@ -107,6 +130,10 @@ void ImpactCounter::Record(ImpactKind kind, const std::string& name, uintptr_t c
 
 std::vector<ImpactEntry> ImpactCounter::Snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return SnapshotLocked();
+}
+
+std::vector<ImpactEntry> ImpactCounter::SnapshotLocked() const {
     std::vector<ImpactEntry> out;
     out.reserve(entries_.size());
     for (const auto& slot : entries_) {
@@ -128,23 +155,13 @@ std::vector<ImpactEntry> ImpactCounter::Snapshot() const {
 
 std::vector<ImpactEntry> ImpactCounter::RankedByFrequency() const {
     std::vector<ImpactEntry> ranked = Snapshot();
-    std::sort(ranked.begin(), ranked.end(), [](const ImpactEntry& a, const ImpactEntry& b) {
-        if (a.calls != b.calls) return a.calls > b.calls;
-        if (a.last_sequence != b.last_sequence) return a.last_sequence > b.last_sequence;
-        if (a.name != b.name) return a.name < b.name;
-        return static_cast<int>(a.kind) < static_cast<int>(b.kind);
-    });
+    std::sort(ranked.begin(), ranked.end(), FrequencyBefore);
     return ranked;
 }
 
 std::vector<ImpactEntry> ImpactCounter::RankedByRecency() const {
     std::vector<ImpactEntry> ranked = Snapshot();
-    std::sort(ranked.begin(), ranked.end(), [](const ImpactEntry& a, const ImpactEntry& b) {
-        if (a.last_sequence != b.last_sequence) return a.last_sequence > b.last_sequence;
-        if (a.calls != b.calls) return a.calls > b.calls;
-        if (a.name != b.name) return a.name < b.name;
-        return static_cast<int>(a.kind) < static_cast<int>(b.kind);
-    });
+    std::sort(ranked.begin(), ranked.end(), RecencyBefore);
     return ranked;
 }
 
@@ -166,16 +183,33 @@ std::vector<ImpactCallRecord> ImpactCounter::RecentCalls() const {
 }
 
 std::string ImpactCounter::FormatSummary(size_t max_rows) const {
-    const std::vector<ImpactEntry> by_frequency = RankedByFrequency();
-    if (by_frequency.empty()) return std::string();
-    const std::vector<ImpactEntry> by_recency = RankedByRecency();
+    std::lock_guard<std::mutex> lock(mutex_);
+    return FormatSummaryLocked(max_rows);
+}
 
-    uint64_t total_calls = 0;
-    for (const ImpactEntry& entry : by_frequency) total_calls += entry.calls;
+std::string ImpactCounter::FormatSummaryNonBlocking(size_t max_rows) const {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return std::string(kSummaryUnavailable);
+    }
+    return FormatSummaryLocked(max_rows);
+}
+
+std::string ImpactCounter::FormatSummaryLocked(size_t max_rows) const {
+    std::vector<ImpactEntry> by_frequency = SnapshotLocked();
+    if (by_frequency.empty()) return std::string();
+    std::vector<ImpactEntry> by_recency = by_frequency;
+    std::sort(by_frequency.begin(), by_frequency.end(), FrequencyBefore);
+    std::sort(by_recency.begin(), by_recency.end(), RecencyBefore);
+
+    // The per-site counts exclude dropped calls; the parenthesized total is
+    // every recorded call, dropped ones included.
+    uint64_t site_calls = 0;
+    for (const ImpactEntry& entry : by_frequency) site_calls += entry.calls;
 
     std::ostringstream out;
-    out << "[Blackwall][impact] " << total_calls << " call(s) across " << by_frequency.size()
-        << " site(s), " << DroppedCalls() << " dropped\n";
+    out << "[Blackwall][impact] " << site_calls << " call(s) across " << by_frequency.size()
+        << " site(s), " << dropped_calls_ << " dropped (total " << total_calls_ << ")\n";
     out << "[Blackwall][impact] ranked by frequency:\n";
     const size_t frequency_rows = std::min(max_rows, by_frequency.size());
     for (size_t i = 0; i < frequency_rows; ++i) {
@@ -232,7 +266,7 @@ uint64_t ImpactCounter::DroppedCalls() const {
 bool ImpactStatsEnabled() {
     static const bool enabled = []() {
         const char* value = std::getenv("BLACKWALL_IMPACT_STATS");
-        return value && value[0] != '\0' && value[0] != '0';
+        return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     return enabled;
 }
@@ -284,6 +318,10 @@ void RecordImpact(ImpactKind kind, const std::string& name, uintptr_t caller_add
 
 std::string FormatGlobalImpactSummary(size_t max_rows) {
     return GlobalImpactCounter().FormatSummary(max_rows);
+}
+
+std::string FormatGlobalImpactSummaryNonBlocking(size_t max_rows) {
+    return GlobalImpactCounter().FormatSummaryNonBlocking(max_rows);
 }
 
 void EmitGlobalImpactSummary() {
