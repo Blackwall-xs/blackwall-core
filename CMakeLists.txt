@@ -80,6 +80,7 @@ enable_testing()
 add_library(blackwall_core STATIC
     src/core/status.cpp
     src/core/thread_placement.cpp
+    src/core/thread_priority.cpp
     src/loader/game_config.cpp
     src/loader/pe_loader.cpp
     src/loader/pe_mapper.cpp
@@ -171,6 +172,7 @@ add_library(blackwall_core STATIC
     src/runtime/hle_api.cpp
     src/runtime/audio_guardrails.cpp
     src/runtime/timer_resolution.cpp
+    src/runtime/ecoqos.cpp
     src/runtime/unbuffered_file.cpp
     src/runtime/console_alloc.cpp
     src/runtime/readiness_gate.cpp
@@ -1001,6 +1003,10 @@ target_include_directories(test_preflight_doctor PRIVATE ${CMAKE_CURRENT_SOURCE_
 blackwall_enable_warnings(test_preflight_doctor)
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)
+blackwall_add_test(test_thread_priority tests/test_thread_priority.cpp)
+blackwall_enable_warnings(test_thread_priority)
+blackwall_add_test(test_ecoqos tests/test_ecoqos.cpp)
+blackwall_enable_warnings(test_ecoqos)
 blackwall_add_test(test_diagnostic_hud tests/test_diagnostic_hud.cpp)
 blackwall_enable_warnings(test_diagnostic_hud)
 blackwall_add_test(test_xg_layout tests/test_xg_layout.cpp)
