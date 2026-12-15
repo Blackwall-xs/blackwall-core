@@ -22,6 +22,8 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/runtime/bounded_boot.h"
+
 namespace blackwall::diagnose {
 
 // What one diagnose run asked for. The caller fills it from the command line.
@@ -35,14 +37,10 @@ struct DiagnoseOptions {
     bool prefer_warp = false;
 };
 
-// The bounded boot's own outcome, as the runner observed it.
-struct BootOutcome {
-    bool ran = false;
-    bool timed_out = false;
-    int exit_code = 0;
-    uint64_t wall_ms = 0;
-    std::string log_path;
-};
+// The bounded boot's own outcome, as the runner observed it. It is the shared
+// bounded-child outcome so the diagnose and matrix commands speak the same
+// value.
+using BootOutcome = blackwall::runtime::BoundedBootOutcome;
 
 // What the run left in the artifact directory: the DXIL dump the offline batch
 // can judge, the refused-state dumps, and any minidump the fault path wrote.

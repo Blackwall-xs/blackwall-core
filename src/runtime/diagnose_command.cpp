@@ -10,35 +10,24 @@
 
 #include "blackwall/runtime/diagnose_report.h"
 
-#include <algorithm>
-#include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace blackwall::diagnose {
 namespace {
 
-bool EnsureDirectory(const std::string& path) {
-    std::error_code error;
-    std::filesystem::create_directories(std::filesystem::path(path), error);
-    return !error;
-}
+using blackwall::runtime::ArmForensicsEnvironment;
+using blackwall::runtime::BoundedBootOutcome;
+using blackwall::runtime::BoundedBootRequest;
+using blackwall::runtime::CurrentExecutablePath;
+using blackwall::runtime::EnsureDirectory;
+using blackwall::runtime::LocalTimestampName;
+using blackwall::runtime::ReadWholeFile;
+using blackwall::runtime::RunBoundedBoot;
+using blackwall::runtime::WriteWholeFile;
 
 uint64_t CountFiles(const std::string& directory, const char* extension) {
     std::error_code error;
@@ -50,37 +39,6 @@ uint64_t CountFiles(const std::string& directory, const char* extension) {
         ++count;
     }
     return count;
-}
-
-std::string ReadWholeFile(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return std::string();
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    return buffer.str();
-}
-
-bool WriteWholeFile(const std::string& path, const std::string& text) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out << text;
-    out.put('\n');
-    return out.good();
-}
-
-std::string TimestampName() {
-#if defined(_WIN32)
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
-    char buffer[32] = {};
-    std::snprintf(buffer, sizeof(buffer), "%04u%02u%02u-%02u%02u%02u",
-                  static_cast<unsigned>(now.wYear), static_cast<unsigned>(now.wMonth),
-                  static_cast<unsigned>(now.wDay), static_cast<unsigned>(now.wHour),
-                  static_cast<unsigned>(now.wMinute), static_cast<unsigned>(now.wSecond));
-    return buffer;
-#else
-    return "now";
-#endif
 }
 
 void PrintUsage() {
@@ -106,110 +64,26 @@ bool ParsePositive(unsigned* out, const char* text, unsigned maximum) {
     return true;
 }
 
-void ArmEnvironment(const std::string& dxil_dir, const std::string& pso_dir,
-                    const std::string& dump_dir, unsigned sample_interval_ms) {
-#if defined(_WIN32)
-    // The shims are separate DLLs with their own copy of the forensics code, so
-    // the switches have to be in the child's environment before it starts.
-    (void)_putenv_s("BLACKWALL_AV_TRACE", "1");
-    (void)_putenv_s("BLACKWALL_SYNC_TRACE", "1");
-    (void)_putenv_s("BLACKWALL_DRED", "1");
-    const std::string sample = std::to_string(sample_interval_ms);
-    (void)_putenv_s("BLACKWALL_THREAD_SAMPLE_MS", sample.c_str());
-    (void)_putenv_s("BLACKWALL_DXIL_DUMP_DIR", dxil_dir.c_str());
-    (void)_putenv_s("BLACKWALL_PSO_DUMP_DIR", pso_dir.c_str());
-    (void)_putenv_s("BLACKWALL_MINIDUMP_DIR", dump_dir.c_str());
-#else
-    (void)dxil_dir;
-    (void)pso_dir;
-    (void)dump_dir;
-    (void)sample_interval_ms;
-#endif
+BoundedBootOutcome RunDiagnoseBoot(const DiagnoseOptions& options,
+                                   const std::string& log_path) {
+    BoundedBootRequest request;
+    request.executable = CurrentExecutablePath();
+    request.args = {"boot",
+                    options.package,
+                    "--headless",
+                    "--in-process",
+                    options.prefer_warp ? "--warp" : "--gpu",
+                    "--boot-trace",
+                    "--import-routing",
+                    "--tls-slot0-redirect",
+                    "--trace",
+                    "--frames",
+                    std::to_string(options.frames)};
+    request.timeout_seconds = options.timeout_seconds;
+    request.log_path = log_path;
+    request.label = "diagnose";
+    return RunBoundedBoot(request);
 }
-
-#if defined(_WIN32)
-std::string ExecutablePath() {
-    char buffer[MAX_PATH] = {};
-    const DWORD length = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
-    if (length == 0 || length >= static_cast<DWORD>(MAX_PATH)) return "blackwall.exe";
-    return buffer;
-}
-
-BootOutcome RunBoundedBoot(const DiagnoseOptions& options, const std::string& log_path) {
-    BootOutcome outcome;
-    outcome.log_path = log_path;
-
-    const std::string command = "\"" + ExecutablePath() + "\" boot \"" + options.package +
-                                "\" --headless --in-process " +
-                                (options.prefer_warp ? "--warp" : "--gpu") +
-                                " --boot-trace --import-routing --tls-slot0-redirect --trace"
-                                " --frames " +
-                                std::to_string(options.frames);
-
-    SECURITY_ATTRIBUTES attributes{};
-    attributes.nLength = sizeof(attributes);
-    attributes.bInheritHandle = TRUE;
-    const HANDLE log = CreateFileA(log_path.c_str(), GENERIC_WRITE | GENERIC_READ,
-                                   FILE_SHARE_READ, &attributes, CREATE_ALWAYS,
-                                   FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (log == INVALID_HANDLE_VALUE) {
-        std::cerr << "[diagnose] cannot create " << log_path << "\n";
-        return outcome;
-    }
-    const HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-
-    STARTUPINFOA startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = nul;
-    startup.hStdOutput = log;
-    startup.hStdError = log;
-
-    PROCESS_INFORMATION process{};
-    std::vector<char> mutable_command(command.begin(), command.end());
-    mutable_command.push_back('\0');
-    const BOOL started = CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, TRUE,
-                                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
-    CloseHandle(nul);
-    if (!started) {
-        std::cerr << "[diagnose] could not start the boot (" << GetLastError() << ")\n";
-        CloseHandle(log);
-        return outcome;
-    }
-    outcome.ran = true;
-
-    LARGE_INTEGER start{};
-    LARGE_INTEGER frequency{};
-    QueryPerformanceCounter(&start);
-    QueryPerformanceFrequency(&frequency);
-    const DWORD timeout_ms = options.timeout_seconds * 1000u;
-    const DWORD waited = WaitForSingleObject(process.hProcess, timeout_ms);
-    if (waited == WAIT_TIMEOUT) {
-        outcome.timed_out = true;
-        TerminateProcess(process.hProcess, 0xDEADu);
-        WaitForSingleObject(process.hProcess, 5000);
-    } else if (waited == WAIT_FAILED) {
-        outcome.timed_out = true;
-        TerminateProcess(process.hProcess, 0xDEADu);
-        WaitForSingleObject(process.hProcess, 5000);
-    }
-    LARGE_INTEGER finish{};
-    QueryPerformanceCounter(&finish);
-    if (frequency.QuadPart != 0) {
-        outcome.wall_ms = static_cast<uint64_t>(
-            (finish.QuadPart - start.QuadPart) * 1000LL / frequency.QuadPart);
-    }
-    DWORD exit_code = 0;
-    if (GetExitCodeProcess(process.hProcess, &exit_code)) {
-        outcome.exit_code = static_cast<int>(exit_code);
-    }
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    CloseHandle(log);
-    return outcome;
-}
-#endif
 
 }  // namespace
 
@@ -272,7 +146,7 @@ int RunDiagnoseCommand(int argc, char** argv) {
         std::error_code error;
         const std::filesystem::path temp = std::filesystem::temp_directory_path(error);
         options.output_dir = (error ? std::filesystem::path(".")
-                                    : temp / ("blackwall-diagnose-" + TimestampName()))
+                                    : temp / ("blackwall-diagnose-" + LocalTimestampName()))
                                  .generic_string();
     }
     const std::filesystem::path out(options.output_dir);
@@ -292,8 +166,8 @@ int RunDiagnoseCommand(int argc, char** argv) {
     BootOutcome outcome;
     outcome.log_path = log_path;
 #if defined(_WIN32)
-    ArmEnvironment(dxil_dir, pso_dir, dump_dir, options.sample_interval_ms);
-    outcome = RunBoundedBoot(options, log_path);
+    ArmForensicsEnvironment(dxil_dir, pso_dir, dump_dir, options.sample_interval_ms);
+    outcome = RunDiagnoseBoot(options, log_path);
 #else
     std::cerr << "[diagnose] the bounded boot needs Windows; the report module is portable\n";
 #endif
