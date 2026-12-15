@@ -17,12 +17,13 @@
 //    a render target never needs a resolve, a reader always resolves the
 //    metadata it found, and every resolve leaves the surface uncompressed.
 //  * Per-surface tracking. Repeated read-only uses resolve once, an identical
-//    full clear is suppressed, a partial clear ends the fast clear, the clear
-//    tag never survives a state that cannot hold it, and a released surface
-//    starts fresh.
+//    full clear is suppressed only when fast-clear is supported, a partial
+//    clear ends the fast clear, the clear tag never survives a state that
+//    cannot hold it, and a released surface starts fresh.
 //  * Exhaustive sequences. Every sequence of clears and uses up to length five
 //    is walked against the invariants above, and the keyed shadow's overflow
-//    answer is the conservative resolve.
+//    answer is the conservative resolve, which stays sticky across a Release
+//    until Reset.
 
 #include <cstdint>
 #include <cstdio>
@@ -519,6 +520,45 @@ void TestAClearWithoutFastClearSupportWritesDirectly() {
     SX_REQUIRE(tracker.direct_clears() == 2);
 }
 
+void TestAClearWithoutFastClearSupportIsNeverSuppressed() {
+    SurfaceResolveTracker tracker;
+    SX_REQUIRE(tracker.OnClear(0xAAu, true, true).op == ResolveOp::ClearToFastClear);
+    SX_REQUIRE(tracker.state() == SurfaceCompression::FastCleared);
+    SX_REQUIRE(tracker.has_clear_tag());
+
+    // The same value on a surface without fast-clear support must not be
+    // suppressed: the surface cannot stay fast-cleared when the caller says the
+    // fast-clear path is unavailable. The clear writes the samples directly.
+    const SurfaceClearPlan direct = tracker.OnClear(0xAAu, true, false);
+    SX_REQUIRE(!direct.redundant);
+    SX_REQUIRE(direct.op == ResolveOp::ClearDirect);
+    SX_REQUIRE(direct.after == SurfaceCompression::Uncompressed);
+    SX_REQUIRE(tracker.state() == SurfaceCompression::Uncompressed);
+    SX_REQUIRE(!tracker.has_clear_tag());
+    SX_REQUIRE(tracker.redundant_clears() == 0);
+    SX_REQUIRE(tracker.direct_clears() == 1);
+
+    // The table itself pins the precedence: suppression needs fast-clear
+    // support, everything else is a direct clear.
+    const SurfaceClearPlan unsupported = PlanSurfaceClear(
+        SurfaceCompression::FastCleared, true, false, true);
+    SX_REQUIRE(!unsupported.redundant);
+    SX_REQUIRE(unsupported.op == ResolveOp::ClearDirect);
+    SX_REQUIRE(unsupported.after == SurfaceCompression::Uncompressed);
+
+    const SurfaceClearPlan supported =
+        PlanSurfaceClear(SurfaceCompression::FastCleared, true, true, true);
+    SX_REQUIRE(supported.redundant);
+    SX_REQUIRE(supported.op == ResolveOp::None);
+    SX_REQUIRE(supported.after == SurfaceCompression::FastCleared);
+
+    // After the direct clear the surface is uncompressed and the next use of
+    // the same clear value is a real clear again.
+    const SurfaceClearPlan again = tracker.OnClear(0xAAu, true, true);
+    SX_REQUIRE(!again.redundant);
+    SX_REQUIRE(again.op == ResolveOp::ClearToFastClear);
+}
+
 void TestTrackerResetStartsFresh() {
     SurfaceResolveTracker tracker;
     tracker.OnClear(4u, true, true);
@@ -622,6 +662,73 @@ void TestAnOverflowedSurfaceIsAnsweredConservatively() {
 
     // The surfaces the table does hold are unaffected.
     SX_REQUIRE(shadow.OnUse(keys[0], SurfaceConsumer::TextureSample) == ResolveOp::None);
+}
+
+void TestAnOverflowedSurfaceStaysConservativeAfterARelease() {
+    SurfaceResolveShadow shadow;
+    SX_REQUIRE(!shadow.overflowed());
+    BarrierKey keys[SurfaceResolveShadow::kCapacity];
+    int objects[SurfaceResolveShadow::kCapacity] = {};
+    for (size_t i = 0; i < SurfaceResolveShadow::kCapacity; ++i) {
+        keys[i] = SurfaceKey(&objects[i]);
+        SX_REQUIRE(shadow.OnUse(keys[i], SurfaceConsumer::TextureSample) == ResolveOp::None);
+    }
+
+    // The table is full. A render-target write of the overflowed surface is
+    // answered conservatively and may have left it compressed.
+    SX_REQUIRE(!shadow.overflowed());
+    const BarrierKey extra = SurfaceKey(g_surface_c);
+    SX_REQUIRE(shadow.OnUse(extra, SurfaceConsumer::RenderTarget) == ResolveOp::ResolveUnknown);
+    SX_REQUIRE(shadow.overflowed());
+    SX_REQUIRE(shadow.untracked_uses() == 1);
+
+    // Releasing another surface frees a slot, but the overflowed surface must
+    // not be inserted as a fresh uncompressed tracker: the read would skip the
+    // decompress of whatever the render-target write left behind. The limit is
+    // sticky for the lifetime of the shadow, so the freed slot stays unused
+    // and a re-used key is conservative too.
+    shadow.Release(keys[0]);
+    SX_REQUIRE(shadow.tracked() == SurfaceResolveShadow::kCapacity - 1);
+    SX_REQUIRE(shadow.OnUse(extra, SurfaceConsumer::TextureSample) ==
+               ResolveOp::ResolveUnknown);
+    SX_REQUIRE(shadow.OnUse(keys[0], SurfaceConsumer::TextureSample) ==
+               ResolveOp::ResolveUnknown);
+    SX_REQUIRE(shadow.tracked() == SurfaceResolveShadow::kCapacity - 1);
+    SX_REQUIRE(shadow.untracked_uses() == 3);
+
+    // Only Reset clears the sticky overflow and lets tracking resume.
+    shadow.Reset();
+    SX_REQUIRE(!shadow.overflowed());
+    SX_REQUIRE(shadow.OnUse(extra, SurfaceConsumer::TextureSample) == ResolveOp::None);
+    SX_REQUIRE(shadow.tracked() == 1);
+}
+
+void TestAnOverflowedPartialClearStaysConservativeAfterARelease() {
+    SurfaceResolveShadow shadow;
+    BarrierKey keys[SurfaceResolveShadow::kCapacity];
+    int objects[SurfaceResolveShadow::kCapacity] = {};
+    for (size_t i = 0; i < SurfaceResolveShadow::kCapacity; ++i) {
+        keys[i] = SurfaceKey(&objects[i]);
+        SX_REQUIRE(shadow.OnUse(keys[i], SurfaceConsumer::TextureSample) == ResolveOp::None);
+    }
+
+    // A partial clear of an overflowed surface changes nothing the table can
+    // record, and it marks the limit sticky.
+    const BarrierKey extra = SurfaceKey(g_surface_c);
+    const SurfaceClearPlan overflow_clear = shadow.OnClear(extra, 7u, false, true);
+    SX_REQUIRE(overflow_clear.op == ResolveOp::None);
+    SX_REQUIRE(!overflow_clear.redundant);
+    SX_REQUIRE(shadow.overflowed());
+    SX_REQUIRE(shadow.untracked_clears() == 1);
+
+    // After a Release the surface is still unknown: the partial clear may have
+    // gone over a compressed surface and no state was recorded for it.
+    shadow.Release(keys[0]);
+    SX_REQUIRE(shadow.tracked() == SurfaceResolveShadow::kCapacity - 1);
+    SX_REQUIRE(shadow.OnUse(extra, SurfaceConsumer::TextureSample) ==
+               ResolveOp::ResolveUnknown);
+    SX_REQUIRE(shadow.tracked() == SurfaceResolveShadow::kCapacity - 1);
+    SX_REQUIRE(shadow.untracked_uses() == 1);
 }
 
 void TestAnInvalidKeyIsAnsweredConservatively() {
@@ -824,12 +931,15 @@ int main() {
     TestTheClearTagCannotSurviveIntoAnotherState();
     TestAPartialClearEndsFastClearAndIsNotFastCleared();
     TestAClearWithoutFastClearSupportWritesDirectly();
+    TestAClearWithoutFastClearSupportIsNeverSuppressed();
     TestTrackerResetStartsFresh();
 
     TestTheKeyedShadowTracksSurfacesApart();
     TestTheKeyedShadowSeparatesDepthAndColourPlanes();
     TestReleasedSurfaceStartsFresh();
     TestAnOverflowedSurfaceIsAnsweredConservatively();
+    TestAnOverflowedSurfaceStaysConservativeAfterARelease();
+    TestAnOverflowedPartialClearStaysConservativeAfterARelease();
     TestAnInvalidKeyIsAnsweredConservatively();
     TestTheKeyedShadowResetForgetsTracksAndCounters();
     TestEveryShortSequenceOfClearsAndUsesIsSound();

@@ -304,9 +304,13 @@ SurfaceUsePlan PlanSurfaceUse(SurfaceCompression state, SurfaceConsumer consumer
 
 SurfaceClearPlan PlanSurfaceClear(SurfaceCompression state, bool full_surface,
                                   bool fast_clear_supported, bool same_clear_tag) noexcept {
-    if (full_surface && state == SurfaceCompression::FastCleared && same_clear_tag) {
-        // The surface already holds this clear value through its metadata. The
-        // clear writes nothing new, so it is suppressed.
+    if (full_surface && fast_clear_supported && state == SurfaceCompression::FastCleared &&
+        same_clear_tag) {
+        // The surface already holds this clear value through its metadata and
+        // the fast-clear path is supported. The clear writes nothing new, so it
+        // is suppressed. Without fast-clear support the clear is not suppressed:
+        // the caller cannot keep the surface fast-cleared and must write the
+        // samples directly.
         return SurfaceClearPlan{ResolveOp::None, SurfaceCompression::FastCleared, true};
     }
     if (full_surface && fast_clear_supported) {
@@ -403,6 +407,7 @@ const SurfaceResolveShadow::Entry* SurfaceResolveShadow::Find(
 void SurfaceResolveShadow::Reset() noexcept {
     for (size_t i = 0; i < count_; ++i) entries_[i] = Entry{};
     count_ = 0;
+    overflowed_ = false;
     untracked_uses_ = 0;
     untracked_clears_ = 0;
     resolves_ = 0;
@@ -413,10 +418,13 @@ ResolveOp SurfaceResolveShadow::OnUse(const barriers::BarrierKey& surface,
                                       SurfaceConsumer consumer) noexcept {
     Entry* entry = surface.valid() ? Find(surface) : nullptr;
     if (entry == nullptr) {
-        if (!surface.valid() || count_ == kCapacity) {
+        if (!surface.valid() || overflowed_ || count_ == kCapacity) {
             // Nothing can be remembered about this surface. Resolving every use
             // is the answer that cannot be wrong: it never claims metadata that
-            // may be stale is already current.
+            // may be stale is already current. A valid surface that finds the
+            // table full makes the limit sticky, so a later Release cannot
+            // promote a previously overflowed surface to a fresh tracker.
+            if (surface.valid()) overflowed_ = true;
             untracked_uses_ += 1;
             return ResolveOp::ResolveUnknown;
         }
@@ -437,7 +445,8 @@ SurfaceClearPlan SurfaceResolveShadow::OnClear(const barriers::BarrierKey& surfa
                                               bool fast_clear_supported) noexcept {
     Entry* entry = surface.valid() ? Find(surface) : nullptr;
     if (entry == nullptr) {
-        if (!surface.valid() || count_ == kCapacity) {
+        if (!surface.valid() || overflowed_ || count_ == kCapacity) {
+            if (surface.valid()) overflowed_ = true;
             untracked_clears_ += 1;
             // A clear of a surface the table cannot hold is answered with the
             // direct full clear, which leaves it in the known uncompressed state

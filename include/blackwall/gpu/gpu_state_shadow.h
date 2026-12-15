@@ -34,6 +34,10 @@
 //    a surface it has no room for is answered with a conservative resolve on
 //    every use, never with a stale claim that it is already resolved.
 //
+// This is dormant code: no render path calls it yet and it sits behind no
+// switch. Wiring the call sites behind an off-by-default switch, with a boot
+// check and a measured before/after host-call count, is tracked in issue #443.
+//
 // Nothing here names a title, a capture or a guest offset. The states and
 // consumers are the model's own.
 
@@ -303,8 +307,10 @@ SurfaceUsePlan PlanSurfaceUse(SurfaceCompression state, SurfaceConsumer consumer
 struct SurfaceClearPlan {
     ResolveOp op = ResolveOp::None;
     SurfaceCompression after = SurfaceCompression::Uncompressed;
-    // A full clear with the same clear value on an already fast-cleared surface.
-    // The surface already holds it, so the clear can be skipped.
+    // A full clear with the same clear value on an already fast-cleared surface
+    // that supports the fast-clear path. The surface already holds it, so the
+    // clear can be skipped. A surface without fast-clear support is never
+    // suppressed: its clear writes the samples directly.
     bool redundant = false;
 };
 
@@ -315,6 +321,9 @@ struct SurfaceClearPlan {
 // `fast_clear_supported` says whether the surface may use the fast-clear path at
 // all. `same_clear_tag` says the clear value is the one the surface is already
 // fast-cleared to; the caller only knows that for a surface the tracker holds.
+// A matching full clear is suppressed as redundant only when
+// `fast_clear_supported` is true. Without fast-clear support the full clear
+// writes the samples directly and the surface is uncompressed afterwards.
 SurfaceClearPlan PlanSurfaceClear(SurfaceCompression state, bool full_surface,
                                   bool fast_clear_supported, bool same_clear_tag) noexcept;
 
@@ -356,6 +365,9 @@ private:
 // A surface the table has never seen starts uncompressed, which is the state a
 // fresh resource is in before any clear or write. A surface the table has no
 // room for is not guessed at: every use of it is answered with ResolveUnknown.
+// Once a valid surface could not be tracked because the table was full, the
+// shadow accepts no new surfaces until Reset, so a slot freed by Release never
+// turns a previously overflowed surface into a fresh uncompressed one.
 class SurfaceResolveShadow {
 public:
     static constexpr size_t kCapacity = 32;
@@ -376,10 +388,14 @@ public:
 
     // Forgets `surface`. The caller uses this when the resource behind the key
     // is released: a new resource at the same address starts uncompressed, so
-    // the old state and clear tag must not survive the reuse.
+    // the old state and clear tag must not survive the reuse. After an overflow
+    // the freed slot is not reused for new surfaces until Reset.
     void Release(const barriers::BarrierKey& surface) noexcept;
 
     size_t tracked() const noexcept { return count_; }
+    // True once a valid surface could not be tracked because the table was
+    // full. No new surface is inserted until Reset.
+    bool overflowed() const noexcept { return overflowed_; }
     uint64_t untracked_uses() const noexcept { return untracked_uses_; }
     uint64_t untracked_clears() const noexcept { return untracked_clears_; }
     uint64_t resolves() const noexcept { return resolves_; }
@@ -396,6 +412,7 @@ private:
 
     Entry entries_[kCapacity];
     size_t count_ = 0;
+    bool overflowed_ = false;
     uint64_t untracked_uses_ = 0;
     uint64_t untracked_clears_ = 0;
     uint64_t resolves_ = 0;
