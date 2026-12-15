@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "blackwall/core/types.h"
@@ -70,6 +71,10 @@ struct EmulatorConfig {
     // number = that many processors, a list (for example "0-7,16-23") = exactly
     // those. Only names which processors placement may use.
     std::string core_selection;
+    // M141: explicit per-title profile path (--profile). When set it replaces
+    // the default profiles/<title_id>.json lookup. Optional: absent means no
+    // profile is applied.
+    std::optional<std::string> profile_path;
 };
 
 }  // namespace blackwall

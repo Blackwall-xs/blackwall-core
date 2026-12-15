@@ -23,6 +23,7 @@
 #include "blackwall/runtime/timer_resolution.h"
 #include "blackwall/runtime/virtual_drive.h"
 #include "blackwall/runtime/xmem_alloc_hooks.h"
+#include "blackwall/runtime/title_profile.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -222,6 +223,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     if (!report.config.title_id.empty()) {
         set_env("BLACKWALL_TITLE_ID", report.config.title_id.c_str());
     }
+
+    // M141: load the optional per-title profile (CLI --profile path, else the
+    // default profiles/<title_id>.json) and publish any field the process
+    // environment does not already set. CLI set_env calls below still win.
+    blackwall::TitleProfile profile;
+    if (!config_.profile_path.has_value()) {
+        (void)blackwall::LoadTitleProfileForTitleId(report.config.title_id, profile);
+    } else {
+        (void)blackwall::LoadTitleProfile(*config_.profile_path, profile);
+    }
+    blackwall::PublishProfileEnvironment(profile);
+
     const std::string abs_pkg_dir = std::filesystem::absolute(package_dir).string();
     set_env("BLACKWALL_PACKAGE_ROOT", abs_pkg_dir.c_str());
 

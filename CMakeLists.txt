@@ -187,6 +187,7 @@ add_library(blackwall_core STATIC
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
     src/runtime/av_trace.cpp
+    src/runtime/title_profile.cpp
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
@@ -717,6 +718,7 @@ endfunction()
 
 blackwall_add_test(test_version tests/test_version.cpp)
 blackwall_enable_warnings(test_version)
+blackwall_add_test(test_title_profile tests/test_title_profile.cpp)
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
 blackwall_add_test(test_import_router tests/test_import_router.cpp)

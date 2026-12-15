@@ -1,0 +1,188 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// M141: per-title runtime profile loading. Covers profile parsing, the
+// precedence order (CLI/env > profile > default) and missing/malformed
+// profile handling. blackwall-core carries no bundled game profiles: this
+// test ships none and checks none by name.
+
+#include "sx_check.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "blackwall/runtime/title_profile.h"
+
+namespace {
+
+std::string TempProfilePath(std::string_view title_id) {
+    return std::filesystem::temp_directory_path().string() + "\\blackwall_profile_test_" +
+           std::string(title_id) + ".json";
+}
+
+void WriteProfile(std::string_view path, std::string_view content) {
+    std::FILE* file = std::fopen(std::string(path).c_str(), "wb");
+    SX_REQUIRE(file != nullptr);
+    std::fwrite(content.data(), 1, content.size(), file);
+    std::fclose(file);
+}
+
+void RemoveProfile(std::string_view path) {
+    std::remove(std::string(path).c_str());
+}
+
+}  // namespace
+
+int main() {
+    // --- Parsing: all fields ---
+    {
+        const std::string path = TempProfilePath("PARSEALL");
+        WriteProfile(path, R"({
+  "prefer_warp": true,
+  "gpu_backend": "vulkan",
+  "shader_override_dir": "C:/overrides",
+  "skip_bink": false,
+  "frame_rate": 60,
+  "hdr10": true,
+  "present_vsync": false
+})");
+
+        blackwall::TitleProfile profile;
+        auto st = blackwall::LoadTitleProfile(path, profile);
+        SX_REQUIRE(st.ok());
+        SX_REQUIRE(profile.prefer_warp.has_value() && *profile.prefer_warp == true);
+        SX_REQUIRE(profile.gpu_backend.has_value() && *profile.gpu_backend == "vulkan");
+        SX_REQUIRE(profile.shader_override_dir.has_value() &&
+                   *profile.shader_override_dir == "C:/overrides");
+        SX_REQUIRE(profile.skip_bink.has_value() && *profile.skip_bink == false);
+        SX_REQUIRE(profile.frame_rate.has_value() && *profile.frame_rate == 60);
+        SX_REQUIRE(profile.hdr10.has_value() && *profile.hdr10 == true);
+        SX_REQUIRE(profile.present_vsync.has_value() && *profile.present_vsync == false);
+        RemoveProfile(path);
+    }
+
+    // --- Parsing: empty object, unknown keys ignored ---
+    {
+        const std::string path = TempProfilePath("EMPTY");
+        WriteProfile(path, "{\"unknown_future_knob\": 1, \"another\": \"x\"}");
+
+        blackwall::TitleProfile profile;
+        auto st = blackwall::LoadTitleProfile(path, profile);
+        SX_REQUIRE(st.ok());
+        SX_REQUIRE(!profile.prefer_warp.has_value());
+        SX_REQUIRE(!profile.gpu_backend.has_value());
+        SX_REQUIRE(!profile.skip_bink.has_value());
+        SX_REQUIRE(!profile.frame_rate.has_value());
+        SX_REQUIRE(!profile.hdr10.has_value());
+        SX_REQUIRE(!profile.present_vsync.has_value());
+        RemoveProfile(path);
+    }
+
+    // --- Parsing: missing file is not an error ---
+    {
+        const std::string path = TempProfilePath("DOESNOTEXIST");
+        RemoveProfile(path);
+        blackwall::TitleProfile profile;
+        auto st = blackwall::LoadTitleProfile(path, profile);
+        SX_REQUIRE(st.ok());
+        SX_REQUIRE(!profile.prefer_warp.has_value());
+    }
+
+    // --- Parsing: malformed JSON ---
+    {
+        const std::string path = TempProfilePath("MALFORMED");
+        WriteProfile(path, "{not json");
+        blackwall::TitleProfile profile;
+        auto st = blackwall::LoadTitleProfile(path, profile);
+        SX_REQUIRE(!st.ok());
+        RemoveProfile(path);
+    }
+
+    // --- Parsing: non-object JSON is an error ---
+    {
+        const std::string path = TempProfilePath("ARRAY");
+        WriteProfile(path, "[1, 2, 3]");
+        blackwall::TitleProfile profile;
+        auto st = blackwall::LoadTitleProfile(path, profile);
+        SX_REQUIRE(!st.ok());
+        RemoveProfile(path);
+    }
+
+    // --- Precedence: profile field is not published when env already set ---
+    {
+        const std::string path = TempProfilePath("PRECEDENCE");
+        WriteProfile(path, "{\"prefer_warp\": true, \"skip_bink\": false}");
+        putenv(const_cast<char*>("BLACKWALL_PREFER_WARP=0"));
+        putenv(const_cast<char*>("BLACKWALL_SKIP_BINK=1"));
+
+        blackwall::TitleProfile profile;
+        auto st = blackwall::LoadTitleProfile(path, profile);
+        SX_REQUIRE(st.ok());
+        SX_REQUIRE(profile.prefer_warp.has_value() && *profile.prefer_warp == true);
+        SX_REQUIRE(profile.skip_bink.has_value() && *profile.skip_bink == false);
+
+        blackwall::PublishProfileEnvironment(profile);
+        // Env already set: profile must not override it.
+        char buffer[16] = {};
+#if defined(_WIN32)
+        const unsigned long read1 =
+            GetEnvironmentVariableA("BLACKWALL_PREFER_WARP", buffer, sizeof(buffer));
+        SX_REQUIRE(read1 != 0 && std::string(buffer) == "0");
+        const unsigned long read2 =
+            GetEnvironmentVariableA("BLACKWALL_SKIP_BINK", buffer, sizeof(buffer));
+        SX_REQUIRE(read2 != 0 && std::string(buffer) == "1");
+#else
+        const char* v = std::getenv("BLACKWALL_PREFER_WARP");
+        SX_REQUIRE(v != nullptr && std::string(v) == "0");
+        v = std::getenv("BLACKWALL_SKIP_BINK");
+        SX_REQUIRE(v != nullptr && std::string(v) == "1");
+#endif
+        RemoveProfile(path);
+    }
+
+    // --- Precedence: profile field published when env absent ---
+    {
+        const std::string path = TempProfilePath("PUBLISH");
+        WriteProfile(path, "{\"hdr10\": true, \"present_vsync\": false}");
+#if defined(_WIN32)
+        SetEnvironmentVariableA("BLACKWALL_HDR10", nullptr);
+        SetEnvironmentVariableA("BLACKWALL_PRESENT_VSYNC", nullptr);
+#else
+        unsetenv("BLACKWALL_HDR10");
+        unsetenv("BLACKWALL_PRESENT_VSYNC");
+#endif
+
+        blackwall::TitleProfile profile;
+        auto st = blackwall::LoadTitleProfile(path, profile);
+        SX_REQUIRE(st.ok());
+        blackwall::PublishProfileEnvironment(profile);
+#if defined(_WIN32)
+        char buffer[16] = {};
+        const unsigned long read1 =
+            GetEnvironmentVariableA("BLACKWALL_HDR10", buffer, sizeof(buffer));
+        SX_REQUIRE(read1 != 0 && std::string(buffer) == "1");
+        const unsigned long read3 =
+            GetEnvironmentVariableA("BLACKWALL_PRESENT_VSYNC", buffer, sizeof(buffer));
+        SX_REQUIRE(read3 != 0 && std::string(buffer) == "0");
+#else
+        const char* v = std::getenv("BLACKWALL_HDR10");
+        SX_REQUIRE(v != nullptr && std::string(v) == "1");
+        v = std::getenv("BLACKWALL_PRESENT_VSYNC");
+        SX_REQUIRE(v != nullptr && std::string(v) == "0");
+#endif
+        RemoveProfile(path);
+    }
+
+    std::cout << "[test_title_profile] PASSED\n";
+    return 0;
+}
