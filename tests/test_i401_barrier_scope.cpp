@@ -529,6 +529,44 @@ void TestABufferBarrierWithNoStageIsDropped() {
     SX_REQUIRE(!plan.records());
 }
 
+void TestABufferBarrierWhoseSyncWordsAreUnmappedIsKept() {
+    // The stage classes do not cover the whole sync vocabulary: the
+    // post-build-info bit, the three video bits and the split bit class to
+    // nothing. A barrier naming only those bits would be dropped by a class test
+    // alone, which drops a wait the guest asked for, so the raw words decide.
+    BufferBarrierRequest request;
+    request.resource = g_buffer_a;
+    request.sync_before_raw = 0x4000u;  // an unmapped sync bit, no class at all
+    request.sync_after_raw = 0u;
+    request.access_before = kAccessUnorderedAccess;
+    request.access_after = kAccessUnorderedAccess;
+    const BufferBarrierPlan plan = PlanBufferBarrier(request);
+    SX_REQUIRE(plan.verdict == BufferVerdict::Kept);
+    SX_REQUIRE(plan.records());
+    // Kept unscoped: the layer has no class for the word, so it narrows nothing
+    // and hands the guest's own pair on.
+    SX_REQUIRE(plan.sync_before == kStageNone);
+    SX_REQUIRE(plan.sync_after == kStageNone);
+
+    // The same barrier reaches the planned output rather than being counted as
+    // redundant, and it carries the word the guest recorded.
+    BufferBarrierBatch batch;
+    SX_REQUIRE(batch.Add(request).records());
+    SX_REQUIRE(batch.ops().size() == 1);
+    SX_REQUIRE(batch.redundant() == 0);
+    SX_REQUIRE(batch.ops()[0].sync_before_raw == 0x4000u);
+
+    // The tightener is on both words: an unmapped consumer word alone is also
+    // a barrier, and a zero word on both sides is still none.
+    BufferBarrierRequest consumer;
+    consumer.resource = g_buffer_a;
+    consumer.sync_after_raw = 0x100000u;
+    SX_REQUIRE(PlanBufferBarrier(consumer).verdict == BufferVerdict::Kept);
+    BufferBarrierRequest nothing;
+    nothing.resource = g_buffer_a;
+    SX_REQUIRE(PlanBufferBarrier(nothing).verdict == BufferVerdict::Redundant);
+}
+
 void TestARepeatedBufferBarrierIsFolded() {
     BufferBarrierBatch batch;
     BufferBarrierRequest request;
@@ -646,6 +684,7 @@ int main() {
     TestAPureUavBufferBarrierKeepsTheStagePairTheGuestGaveIt();
     TestABufferBarrierThatChangesAccessIsPassedThrough();
     TestABufferBarrierWithNoStageIsDropped();
+    TestABufferBarrierWhoseSyncWordsAreUnmappedIsKept();
     TestARepeatedBufferBarrierIsFolded();
     TestTwoBufferBarriersWithEqualClassesAndDifferentRawWordsAreTwo();
     TestTwoAccessesOfOneBufferAreTwoBarriers();

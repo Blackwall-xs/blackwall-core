@@ -520,8 +520,11 @@ private:
 // that sends one is already precise and is handed to the host with the words it
 // gave. This section removes two shapes and narrows nothing.
 //
-//  * A barrier that names no stage on either side orders nothing, so it is
-//    dropped.
+//  * A barrier that names no stage on either side and whose sync words are both
+//    zero orders nothing, so it is dropped. The word test is needed as well as
+//    the class test: a few sync bits (the post-build-info bit, the video bits and
+//    the split bit) do not class to any stage, so a barrier naming only those
+//    would otherwise be dropped as if the guest had named nothing.
 //  * A barrier that repeats an earlier one of the same call - same resource,
 //    same range, and the same four raw words the guest recorded - is that same
 //    barrier, and it is emitted once.
@@ -538,7 +541,8 @@ enum class BufferVerdict : uint8_t {
     Kept = 0,
     // An earlier barrier in the same call is the same barrier.
     Folded = 1,
-    // The barrier names no stage, so it changes nothing and is dropped.
+    // The barrier names no stage and no sync word, so it changes nothing and is
+    // dropped.
     Redundant = 2,
 };
 
@@ -571,9 +575,10 @@ struct BufferBarrierPlan {
                                            verdict != BufferVerdict::Folded; }
 };
 
-// Plans one buffer barrier of a call. A barrier that names no stage at all
-// changes nothing, and every other barrier is passed through exactly as the guest
-// recorded it: its stage pair is the guest's, not this layer's to narrow.
+// Plans one buffer barrier of a call. A barrier that names no stage and no sync
+// word at all changes nothing, and every other barrier is passed through exactly
+// as the guest recorded it: its stage pair is the guest's, not this layer's to
+// narrow.
 BufferBarrierPlan PlanBufferBarrier(const BufferBarrierRequest& request);
 
 // The buffer barriers of one call, coalesced. A repeat of the same resource, the

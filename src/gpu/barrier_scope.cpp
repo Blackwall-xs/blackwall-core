@@ -382,11 +382,20 @@ BufferBarrierPlan PlanBufferBarrier(const BufferBarrierRequest& request) {
     plan.access_after = request.access_after;
 
     // The only barrier this layer removes on its own is one that names no stage
-    // at all: it orders nothing, so it changes nothing. Every other barrier is
-    // the guest's, stage pair and access pair included. A producer-side narrowing
-    // would need the set of every write the queue may order before the barrier,
-    // and a command list cannot answer that at record time.
-    if (request.sync_before == kStageNone && request.sync_after == kStageNone) {
+    // and no sync word at all: it orders nothing, so it changes nothing. Every
+    // other barrier is the guest's, stage pair and access pair included. A
+    // producer-side narrowing would need the set of every write the queue may
+    // order before the barrier, and a command list cannot answer that at record
+    // time.
+    //
+    // The class test alone would be wrong, because the classes are not the whole
+    // vocabulary: some sync bits class to kStageNone (the post-build-info bit,
+    // the video bits and the split bit), so a barrier whose only sync words are
+    // those bits would be dropped as if the guest had named nothing. The raw
+    // words ride on the request since the fold needed them, so the drop asks
+    // both: an unmapped class with a nonzero word keeps the barrier, unscoped.
+    if (request.sync_before == kStageNone && request.sync_after == kStageNone &&
+        request.sync_before_raw == 0 && request.sync_after_raw == 0) {
         plan.verdict = BufferVerdict::Redundant;
         return plan;
     }
