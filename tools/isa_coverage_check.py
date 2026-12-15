@@ -118,7 +118,7 @@ class Issue:
 
 def parse_manifest(path):
     """Read the manifest into its directive lists."""
-    modeled, absent, foreign, unlisted, aliases = [], [], [], [], []
+    modeled, absent, foreign, unlisted, aliases, mirrors = [], [], [], [], [], []
     with open(path, "r", encoding="utf-8") as handle:
         for line_no, raw in enumerate(handle, 1):
             line = raw.split("#", 1)[0].strip()
@@ -150,10 +150,21 @@ def parse_manifest(path):
                         "reason".format(path, line_no))
                 aliases.append({"decoder": parts[1].lower(), "spec": parts[2].lower(),
                                 "reason": " ".join(parts[3:])})
+            elif kind == "mirror":
+                if len(parts) != 5:
+                    raise SystemExit(
+                        "{}:{}: mirror needs 4 fields, got {}".format(
+                            path, line_no, len(parts) - 1))
+                mirrors.append({
+                    "target": parts[1].lower(),
+                    "source": parts[2].lower(),
+                    "base": int(parts[3], 0),
+                    "span": int(parts[4], 0),
+                })
             else:
                 raise SystemExit("{}:{}: unknown directive {!r}".format(
                     path, line_no, kind))
-    return modeled, absent, foreign, unlisted, aliases
+    return modeled, absent, foreign, unlisted, aliases, mirrors
 
 
 def parse_tables(path):
@@ -173,10 +184,11 @@ def parse_tables(path):
     return tables
 
 
-def check_manifest(modeled, tables):
+def check_manifest(modeled, tables, mirrors=None):
     """Whether every modeled family matches the table it names."""
     issues = []
     claimed = {}
+    by_spec = {family["spec"]: family for family in modeled}
     for family in modeled:
         table = family["table"]
         if table == "-":
@@ -214,6 +226,41 @@ def check_manifest(modeled, tables):
         if table not in claimed:
             issues.append(Issue("manifest", table,
                                 "table in the header with no manifest line"))
+
+    ranges_by_target = {}
+    for mirror in mirrors or []:
+        target = mirror["target"]
+        source = mirror["source"]
+        base = mirror["base"]
+        span = mirror["span"]
+        if target not in by_spec or by_spec[target]["table"] == "-":
+            issues.append(Issue("manifest", target,
+                                "mirror target {} is not a modeled table family".format(target)))
+            continue
+        if source not in by_spec or by_spec[source]["table"] == "-":
+            issues.append(Issue("manifest", target,
+                                "mirror source {} is not a modeled table family".format(source)))
+            continue
+        if base < 0 or span <= 0:
+            issues.append(Issue("manifest", target,
+                                "mirror {} -> {} has invalid range 0x{:03x}+0x{:x}".format(
+                                    target, source, base, span)))
+            continue
+        for prev_base, prev_end, prev_src in ranges_by_target.get(target, []):
+            if base < prev_end and (base + span) > prev_base:
+                issues.append(Issue(
+                    "manifest", target,
+                    "mirror {} (0x{:03x}-0x{:03x}) overlaps {} (0x{:03x}-0x{:03x})".format(
+                        source, base, base + span - 1, prev_src, prev_base, prev_end - 1)))
+        ranges_by_target.setdefault(target, []).append((base, base + span, source))
+        src_table = by_spec[source]["table"]
+        if src_table in tables:
+            for opcode, _ in tables[src_table]["entries"]:
+                if opcode < 0 or opcode >= span:
+                    issues.append(Issue(
+                        "manifest", target,
+                        "{} holds opcode 0x{:03x}, outside mirror span 0x{:x}".format(
+                            src_table, opcode, span)))
     return issues
 
 
@@ -407,18 +454,48 @@ def family_maps(family, spec, tables):
     return ours, theirs
 
 
-def compare(modeled, absent, foreign, unlisted, aliases, tables, families):
-    """Build the family table and the findings.  Returns (lines, issues).
+def resolve_family_maps(family, tables, modeled_by_spec, mirrors):
+    """Return (table_ours, mirrored_ours, resolved_ours) for one family."""
+    if family["table"] == "-":
+        table_ours = {0: family["spec"]}
+    else:
+        table_ours = {opcode: name.strip().lower()
+                      for opcode, name in tables[family["table"]]["entries"]}
+    mirrored_ours = {}
+    for mirror in mirrors or []:
+        if mirror["target"] != family["spec"]:
+            continue
+        source_family = modeled_by_spec.get(mirror["source"])
+        if not source_family or source_family["table"] == "-":
+            continue
+        src_table = tables.get(source_family["table"])
+        if not src_table:
+            continue
+        for src_op, src_name in src_table["entries"]:
+            if 0 <= src_op < mirror["span"]:
+                slot = mirror["base"] + src_op
+                if slot not in table_ours:
+                    mirrored_ours[slot] = src_name.strip().lower()
+    resolved_ours = dict(mirrored_ours)
+    resolved_ours.update(table_ours)
+    return table_ours, mirrored_ours, resolved_ours
 
-    A missing opcode is only drift when the decoder has no name for that
-    instruction anywhere.  When the same instruction is modelled through
-    another family's table - a VOP1 operation the spec also lists as a VOP3
-    encoding, say - the family is short of a format, not of a name, and that is
-    reported as `format-gap` so the two kinds stay apart.
+
+def compare(modeled, absent, foreign, unlisted, aliases, tables, families,
+            mirrors=None):
+    """Build the family table and the findings.  Returns (lines, issues, resolution).
+
+    Each family's name resolution combines its own table rows with any slots
+    that resolve through another family's table via `mirror` directives in the
+    manifest (for example, VOP3's VOPC/VOP2/VOP1/VINTRP blocks).  A slot is
+    only reported as `unnamed` (and `unmodeled` / `format-gap` / acknowledged)
+    when neither the family's own table nor a mirror resolves it.
     """
-    lines = ["| family | spec | decoder | missing | format gap | unexpected | renamed |",
-             "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    lines = ["| family | spec | table | mirrored | resolved | unnamed | unexpected | renamed |",
+             "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     issues = []
+    resolution = {}
+    modeled_by_spec = {family["spec"]: family for family in modeled}
     absent_names = {record["name"].strip().lower(): record["reason"]
                     for record in absent}
     foreign_names = {record["name"].strip().lower() for record in foreign}
@@ -440,24 +517,36 @@ def compare(modeled, absent, foreign, unlisted, aliases, tables, families):
     for family in sorted(modeled, key=lambda item: item["spec"]):
         spec = families.get(family["spec"])
         if spec is None:
-            lines.append("| {} | (no file) | {} | - | - | - |".format(
+            lines.append("| {} | (no file) | {} | - | - | - | - | - |".format(
                 family["spec"], family["count"]))
             issues.append(Issue(
                 "unlisted-family", family["spec"],
                 "the manifest models this family and the spec copy has no file for it"))
             continue
-        ours, theirs = family_maps(family, spec, tables)
-        missing = sorted(set(theirs) - set(ours))
-        unexpected = sorted(set(ours) - set(theirs))
-        renamed = sorted(opcode for opcode in set(ours) & set(theirs)
-                         if ours[opcode] != theirs[opcode])
-        formats = [opcode for opcode in missing
-                   if theirs[opcode] not in absent_names
-                   and theirs[opcode] not in foreign_names
-                   and names_it(theirs[opcode])]
-        lines.append("| {} | {} | {} | {} | {} | {} | {} |".format(
-            family["spec"], len(theirs), len(ours), len(missing) - len(formats),
-            len(formats), len(unexpected), len(renamed)))
+        theirs = {opcode: name.strip().lower() for opcode, name in spec.items()}
+        table_ours, mirrored_ours, resolved_ours = resolve_family_maps(
+            family, tables, modeled_by_spec, mirrors)
+        if family["table"] == "-":
+            table_ours = {0: family["spec"]} if 0 in theirs else {}
+            resolved_ours = dict(table_ours)
+        mirrored_hits = sum(1 for opcode in theirs if opcode in mirrored_ours)
+        resolved_hits = sum(1 for opcode in theirs if opcode in resolved_ours)
+        missing = sorted(set(theirs) - set(resolved_ours))
+        unexpected = sorted(set(table_ours) - set(theirs))
+        renamed = sorted(opcode for opcode in set(resolved_ours) & set(theirs)
+                         if resolved_ours[opcode] != theirs[opcode])
+        lines.append("| {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            family["spec"], len(theirs), len(table_ours), mirrored_hits,
+            resolved_hits, len(missing), len(unexpected), len(renamed)))
+        resolution[family["spec"]] = {
+            "spec": len(theirs),
+            "table": len(table_ours),
+            "mirrored": mirrored_hits,
+            "resolved": resolved_hits,
+            "unnamed": len(missing),
+            "unexpected": len(unexpected),
+            "renamed": len(renamed),
+        }
         for opcode in missing:
             name = theirs[opcode]
             if name in absent_names:
@@ -474,15 +563,15 @@ def compare(modeled, absent, foreign, unlisted, aliases, tables, families):
                 issues.append(Issue(
                     "format-gap", family["spec"],
                     "0x{:03x} {} - the decoder names this instruction in another "
-                    "family's table and has no entry for this encoding of it".format(
-                        opcode, name)))
+                    "family's table and has no mirror or entry for this encoding "
+                    "of it".format(opcode, name)))
             else:
                 issues.append(Issue(
                     "unmodeled", family["spec"],
                     "0x{:03x} {} is in the spec and not in the decoder".format(
                         opcode, name)))
         for opcode in unexpected:
-            name = ours[opcode]
+            name = table_ours[opcode]
             if name in unlisted_names:
                 issues.append(Issue(
                     "acknowledged-unlisted", family["spec"],
@@ -494,7 +583,7 @@ def compare(modeled, absent, foreign, unlisted, aliases, tables, families):
                     "0x{:03x} {} is in the decoder and the spec copy does not list "
                     "it".format(opcode, name)))
         for opcode in renamed:
-            pair = (ours[opcode], theirs[opcode])
+            pair = (resolved_ours[opcode], theirs[opcode])
             if pair in alias_pairs:
                 issues.append(Issue(
                     "alias", family["spec"],
@@ -504,7 +593,7 @@ def compare(modeled, absent, foreign, unlisted, aliases, tables, families):
                 issues.append(Issue(
                     "renamed", family["spec"],
                     "0x{:03x} is {} in the spec and {} in the decoder".format(
-                        opcode, theirs[opcode], ours[opcode])))
+                        opcode, theirs[opcode], resolved_ours[opcode])))
 
     known = {family["spec"] for family in modeled}
     for spec_family in sorted(families):
@@ -513,7 +602,7 @@ def compare(modeled, absent, foreign, unlisted, aliases, tables, families):
                 "unmodeled-family", spec_family,
                 "the spec lists this family and the decoder has no table for it "
                 "({} instructions)".format(len(families[spec_family]))))
-    return lines, issues
+    return lines, issues, resolution
 
 
 def variant_lines(variants):
@@ -570,11 +659,14 @@ def build_markdown(lines, variants, issues, spec_desc, family_count,
     return out
 
 
-def write_json(path, modeled, families, variants, issues):
+def write_json(path, modeled, families, variants, issues, mirrors=None,
+               resolution=None):
     payload = {
         "families": [{"spec": family["spec"], "table": family["table"],
                       "count": family["count"], "encoding": family["encoding"]}
                      for family in modeled],
+        "mirrors": mirrors or [],
+        "name_resolution": resolution or {},
         "spec_families": {name: len(entries)
                           for name, entries in (families or {}).items()},
         "spec_variants": variants or {},
@@ -611,12 +703,17 @@ def main(argv=None):
             print("{} not found: {}".format(what, path), file=sys.stderr)
             return 1
 
-    modeled, absent, foreign, unlisted, aliases = parse_manifest(args.manifest)
+    modeled, absent, foreign, unlisted, aliases, mirrors = parse_manifest(args.manifest)
     tables = parse_tables(args.header)
-    findings = check_manifest(modeled, tables)
+    findings = check_manifest(modeled, tables, mirrors)
     covered = sum(family["count"] for family in modeled)
-    print("decoder inventory: {} families, {} named instructions".format(
-        len(modeled), covered))
+    modeled_by_spec = {family["spec"]: family for family in modeled}
+    mirrored_total = sum(
+        len(resolve_family_maps(family, tables, modeled_by_spec, mirrors)[1])
+        for family in modeled if family["table"] == "-" or family["table"] in tables
+    )
+    print("decoder inventory: {} families, {} named instructions ({} table rows, {} mirrored slots)".format(
+        len(modeled), covered + mirrored_total, covered, mirrored_total))
 
     spec_files = select_spec_files(args.spec, args.arch)
     if not spec_files:
@@ -632,13 +729,13 @@ def main(argv=None):
             for issue in findings:
                 print("  " + str(issue))
             if args.json:
-                write_json(args.json, modeled, None, None, findings)
+                write_json(args.json, modeled, None, None, findings, mirrors)
             return 2
         print("  the manifest/header check below is the whole verdict this run")
         for issue in findings:
             print("  " + str(issue))
         if args.json:
-            write_json(args.json, modeled, None, None, findings)
+            write_json(args.json, modeled, None, None, findings, mirrors)
         if args.require_spec:
             print("FAILED: a spec copy was required and none was found")
             return 2
@@ -668,8 +765,8 @@ def main(argv=None):
     print("spec inventory: {} Instruction elements, {} family/opcode slots across "
           "{} families".format(instruction_count, spec_total, len(families)))
 
-    lines, compare_findings = compare(modeled, absent, foreign, unlisted, aliases,
-                                      tables, families)
+    lines, compare_findings, resolution = compare(
+        modeled, absent, foreign, unlisted, aliases, tables, families, mirrors)
     findings.extend(compare_findings)
     print("")
     for line in lines:
@@ -692,7 +789,8 @@ def main(argv=None):
             handle.write("\n".join(markdown) + "\n")
         print("\nreport written to {}".format(args.write_report))
     if args.json:
-        write_json(args.json, modeled, families, variants, findings)
+        write_json(args.json, modeled, families, variants, findings, mirrors,
+                   resolution)
 
     drift = [issue for issue in findings if issue.kind in DRIFT_KINDS]
     print("")
