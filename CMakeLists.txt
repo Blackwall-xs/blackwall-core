@@ -143,6 +143,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
     src/gpu/dxil_batch.cpp
+    src/gpu/structural_validators.cpp
     src/gpu/dxil_lifted_dump.cpp
     src/gpu/shader_fallback_learn.cpp
     src/gpu/shader_ir.cpp
@@ -1323,6 +1324,12 @@ blackwall_add_test(test_i351_dxil_refusals tests/test_i351_dxil_refusals.cpp)
 blackwall_enable_warnings(test_i351_dxil_refusals)
 blackwall_add_test(test_i356_offline_validation tests/test_i356_offline_validation.cpp)
 blackwall_enable_warnings(test_i356_offline_validation)
+# #347: table-driven structural validators for DXIL bitcode/metadata tables and
+# the DXBC plus pipeline-cache record blocks, run ahead of dxil.dll. Pure data
+# walks: no device, no validator and no host API behind them.
+blackwall_add_test(test_i347_structural_validators tests/test_i347_structural_validators.cpp)
+blackwall_enable_warnings(test_i347_structural_validators)
+blackwall_enable_warnings_for_source(src/gpu/structural_validators.cpp)
 blackwall_add_test(test_i355_declared_by_use tests/test_i355_declared_by_use.cpp)
 blackwall_enable_warnings(test_i355_declared_by_use)
 blackwall_add_test(test_rdna2_alu_parity tests/test_rdna2_alu_parity.cpp)
