@@ -131,11 +131,17 @@ bool ParseAbbrev(BitCursor& cur, Abbrev* out) {
             op.enc = static_cast<uint32_t>(cur.Bits(3));
             if (op.enc == kEncFixed || op.enc == kEncVbr) {
                 op.width = static_cast<uint32_t>(cur.Vbr(5));
+                if (!cur.ok) return false;
+                // A fixed operand consumes at least one bit and a VBR
+                // operand needs a continuation bit beside its data bits.
+                if (op.enc == kEncFixed ? op.width == 0u : op.width < 2u) return false;
             } else if (op.enc == kEncArray) {
                 const uint32_t elem = static_cast<uint32_t>(cur.Bits(3));
                 if (elem == kEncFixed || elem == kEncVbr) {
                     op.value = elem;
                     op.width = static_cast<uint32_t>(cur.Vbr(5));
+                    if (!cur.ok) return false;
+                    if (elem == kEncFixed ? op.width == 0u : op.width < 2u) return false;
                 } else if (elem == kEncChar6) {
                     op.value = elem;
                 } else {
@@ -242,8 +248,10 @@ void WalkBitcode(const std::vector<uint8_t>& bytes, StructuralReport* rep,
         uint32_t id = 0;
         uint32_t width = 2;
         size_t end_word = 0;
+        // One numbering space per block: the abbrevs BLOCKINFO declares for
+        // this block id come first (id 4 upward), then the block's own
+        // DEFINE_ABBREV records are appended after them.
         std::vector<Abbrev> abbrevs;
-        std::map<size_t, Abbrev> inherited;
     };
     std::vector<Frame> stack;
     Frame top;
@@ -253,9 +261,11 @@ void WalkBitcode(const std::vector<uint8_t>& bytes, StructuralReport* rep,
     cur.words = words.data();
     cur.count = words.size();
     cur.at = 1u;  // the magic word
-    std::map<uint32_t, std::map<size_t, Abbrev>> info_abbrevs;
+    // BLOCKINFO declares abbrevs per block id; each block's list starts at
+    // abbreviation id 4, and SETBID selects the block the following
+    // DEFINE_ABBREV records extend.
+    std::map<uint32_t, std::vector<Abbrev>> info_abbrevs;
     uint32_t info_block = 0;
-    size_t info_next = 4;
     int guard = 0;
     while (!stack.empty() && cur.ok && guard++ < 2000000) {
         Frame& frame = stack.back();
@@ -319,9 +329,8 @@ void WalkBitcode(const std::vector<uint8_t>& bytes, StructuralReport* rep,
             child.id = static_cast<uint32_t>(block_id);
             child.width = static_cast<uint32_t>(new_width);
             child.end_word = end;
-            if (block_id == kBlockInfo) info_next = 4;
             const auto found = info_abbrevs.find(child.id);
-            if (found != info_abbrevs.end()) child.inherited = found->second;
+            if (found != info_abbrevs.end()) child.abbrevs = found->second;
             cur.at = body;
             cur.bit = 0;
             if (body >= end) {
@@ -339,7 +348,7 @@ void WalkBitcode(const std::vector<uint8_t>& bytes, StructuralReport* rep,
                 return;
             }
             if (frame.id == kBlockInfo) {
-                info_abbrevs[info_block][info_next++] = def;
+                info_abbrevs[info_block].push_back(std::move(def));
             } else {
                 frame.abbrevs.push_back(std::move(def));
             }
@@ -363,14 +372,9 @@ void WalkBitcode(const std::vector<uint8_t>& bytes, StructuralReport* rep,
             continue;
         }
         if (abbrev_id >= 4u) {
-            const auto own = frame.abbrevs.size() >= abbrev_id - 3u
-                                 ? &frame.abbrevs[static_cast<size_t>(abbrev_id - 4u)]
-                                 : nullptr;
-            const auto inherited = frame.inherited.find(static_cast<size_t>(abbrev_id));
-            if (own != nullptr) {
-                if (!DecodeAbbreviated(cur, *own, &rec, rep)) return;
-            } else if (inherited != frame.inherited.end()) {
-                if (!DecodeAbbreviated(cur, inherited->second, &rec, rep)) return;
+            const size_t index = static_cast<size_t>(abbrev_id - 4u);
+            if (index < frame.abbrevs.size()) {
+                if (!DecodeAbbreviated(cur, frame.abbrevs[index], &rec, rep)) return;
             } else {
                 rep->Add("dxil.abbrev.unknown",
                          "abbreviation id " + std::to_string(abbrev_id) + " is not defined");
@@ -1313,31 +1317,6 @@ namespace {
 // ---------------------------------------------------------------------------
 // DXBC container tables
 
-struct DxbcPartRow {
-    const char* fourcc;
-    const char* role;
-};
-
-constexpr DxbcPartRow kDxbcPartRows[] = {
-    {"DXIL", "shader program"},     {"PSV0", "pipeline state validation"},
-    {"ISG1", "input signature"},    {"OSG1", "output signature"},
-    {"PSG1", "patch constant signature"}, {"RDAT", "runtime data"},
-    {"RTS0", "root signature"},     {"SFI0", "shader feature info"},
-    {"SFI1", "shader feature info"}, {"SHDR", "SM5 shader"},
-    {"SHEX", "SM5 shader"},         {"ISGN", "input signature"},
-    {"OSGN", "output signature"},   {"PSGN", "patch constant signature"},
-    {"STAT", "statistics"},        {"XDAT", "console program table"},
-    {"XBOX", "console chunk"},      {"XS2M", "console chunk"},
-    {"XDBG", "console chunk"},
-};
-
-bool KnownDxbcFourcc(const std::string& fourcc) {
-    for (const DxbcPartRow& row : kDxbcPartRows) {
-        if (fourcc == row.fourcc) return true;
-    }
-    return false;
-}
-
 struct DxbcPart {
     std::string fourcc;
     uint32_t offset = 0;
@@ -1349,11 +1328,19 @@ bool KnownDxilProgramType(uint16_t type) {
     return type <= 6u || type == 13u || type == 14u;
 }
 
+// The PSV0 stage table: 0 PS, 1 VS, 2 GS, 3 HS, 4 DS, 5 CS, 6 library,
+// 7..12 the ray-tracing export kinds, 13 MS, 14 AS.  The stages the container
+// builder writes are all inside this range.  0xFF is the sentinel a container
+// with no stage of its own carries.
+bool KnownPsv0Stage(uint8_t stage) {
+    return stage <= 14u || stage == 0xFFu;
+}
+
 // The PSV0 stage byte and the DXIL program type token share the numbering for
 // the stages the container builder writes (0 PS, 1 VS, 2 GS, 3 HS, 4 DS, 5 CS,
-// 13 MS).  A library module has no PSV0 stage of its own.
+// 6 library, 13 MS, 14 AS).  A library module has no PSV0 stage of its own.
 bool StageMatchesProgramType(uint8_t psv_stage, uint16_t program_type) {
-    if (program_type > 5u && program_type != 13u) return true;
+    if (program_type == 6u) return true;
     if (psv_stage == 0xFFu) return true;
     return psv_stage == program_type;
 }
@@ -1416,7 +1403,7 @@ void CheckPsv0Part(const DxbcPart& part, const uint8_t* payload, uint8_t* stage_
         return;
     }
     *stage_out = payload[4u + 24u];
-    if (*stage_out > 13u && *stage_out != 0xFFu) {
+    if (!KnownPsv0Stage(*stage_out)) {
         rep->Add("dxbc.psv0.stage",
                  "the PSV0 stage byte " + std::to_string(*stage_out) + " is outside the table");
     }
@@ -1440,11 +1427,10 @@ const char* CacheEntryTagName(uint32_t tag) {
 struct CacheBindingKindRow {
     uint32_t kind;
     const char* name;
-    uint8_t cls;  // 0 root constants, 1 SRV, 2 CBV, 3 sampler
+    uint8_t cls;  // 1 SRV, 2 CBV, 3 sampler
 };
 
 constexpr CacheBindingKindRow kCacheBindingKinds[] = {
-    {0x0002u, "root_constants", 0},
     {0x0300u, "srv", 1},
     {0x0302u, "cbv", 2},
     {0x0401u, "sampler", 3},
@@ -1541,7 +1527,6 @@ StructuralReport ValidateDxbcContainerStructure(const std::vector<uint8_t>& cont
         // An unknown FourCC is tolerated: the console's private chunks are
         // carried through and stripped later, and a validator that refused them
         // would refuse every console container.
-        (void)KnownDxbcFourcc(part.fourcc);
         if (part.fourcc == "DXIL" && !have_dxil) {
             have_dxil = true;
             CheckDxilProgramPart(part, container.data() + part.payload_offset, &dxil,
@@ -1656,7 +1641,7 @@ StructuralReport ValidatePipelineCacheStageMetadataStructure(const uint8_t* rows
         if (tag == 0x41u) {
             if (w1 == 0x0002u) continue;  // root-constant row, no descriptor binding
             const CacheBindingKindRow* kind = FindCacheBindingKind(w1);
-            if (kind == nullptr || kind->cls == 0u) {
+            if (kind == nullptr) {
                 report.Add("cache.meta.binding_kind",
                            "binding row at " + std::to_string(at) + " states kind " +
                                std::to_string(w1));

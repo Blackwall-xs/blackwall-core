@@ -10,14 +10,15 @@
 
 namespace blackwall::gpu {
 
-// Issue #347: table-driven structural validators that run ahead of dxil.dll.
+// Issue #347: table-driven structural validators.
 //
 // dxil.dll is the last judge of a container, and it answers a malformed module
 // or cache record with one sentence that names no row.  These validators walk
 // the structures this tree emits and parses - DXIL bitcode records and metadata
 // tables, DXBC container parts, and the pipeline-cache record blocks the shader
 // decode chain reads - against small rule tables, so a defect is reported with
-// the rule that fired before any validator is loaded.
+// the rule that fired.  They are library code plus unit tests: no runtime path
+// calls them yet, so nothing is validated ahead of dxil.dll today.
 //
 // A validator never mutates its input and never throws.  An empty findings
 // list means every listed invariant held; it does not mean dxil.dll will accept
@@ -42,8 +43,8 @@ struct StructuralReport {
 //  - bitcode magic, block ids, block length words inside their enclosing block;
 //  - type table rows: operand counts, integer widths, referenced type ids, and
 //    the type count word agreeing with the id-bearing records;
-//  - module function declarations: the type id resolves to a FUNCTION type and
-//    the record carries a calling convention and a prototype flag;
+//  - module function declarations: at least three operands, and the type id
+//    resolves to a FUNCTION type;
 //  - constants block: SETTYPE type ids and per-code operand counts;
 //  - metadata records: reference bounds for VALUE and NODE operands, named node
 //    operand bounds, and the record codes this tree emits;
@@ -63,8 +64,10 @@ StructuralReport ValidateDxilModuleStructure(const std::vector<uint8_t>& bitcode
 // part table inside the container, every part inside the container and not
 // overlapping the table or another part, no duplicate FourCC, exactly one code
 // part, PSV0 beside DXIL, RDAT for a library module, and the PSV0 stage byte
-// agreeing with the DXIL program type token.  The "DXIL" part payload is read
-// only for its 24-byte program header (`WrapDxilProgram` shape).
+// inside the stage table (0..14: the pipeline stages, library, the ray-tracing
+// export kinds, MS and AS; 0xFF none) and agreeing with the DXIL program type
+// token.  The "DXIL" part payload is read only for its 24-byte program header
+// (`WrapDxilProgram` shape).
 StructuralReport ValidateDxbcContainerStructure(const std::vector<uint8_t>& container);
 
 // Pipeline-cache stage metadata block, the row grammar DecodePipelineCacheStageMetadata
