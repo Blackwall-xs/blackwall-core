@@ -888,6 +888,7 @@ private:
                     // which is the family the declaration path reads.
                     const bool sampled = name.starts_with("image_sample") ||
                                          name.starts_with("image_gather4") ||
+                                         name.starts_with("image_gather8h") ||
                                          name.starts_with("image_get_lod");
                     if (NamesScalarRegister(img->rsrc)) {
                         ResolveDescriptorUse(inst, ClassOfAccess(name), img->rsrc.code, out,
@@ -7894,6 +7895,26 @@ Status LiftRdna2ToDxil(
                     write_results(inst, vals);
                 }
             } else if (const auto* img = std::get_if<ImageFields>(&inst.fields)) {
+                // Issue #417: the decoder names the multi-element image forms
+                // (`_by2`/`_by4`, `_pck2`/`_pck4`) and the half-precision
+                // gathers, and the lowering below models one texel per image
+                // instruction.  Lowering one of these as the single-element
+                // form it is spelled after would answer a different question,
+                // so they are named as gaps and leave their destinations
+                // zeroed, the same as every other form the lift does not
+                // model.
+                if (name.find("_by2") != std::string_view::npos ||
+                    name.find("_by4") != std::string_view::npos ||
+                    name.find("_pck2") != std::string_view::npos ||
+                    name.find("_pck4") != std::string_view::npos ||
+                    name == "image_gather4h" || name == "image_gather4h_pck" ||
+                    name == "image_gather8h_pck") {
+                    record_unsupported(name);
+                    for (const auto& [r, sv] : inst.writes) {
+                        val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
+                    }
+                    continue;
+                }
                 if (name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray") {
                     // Stage F26: the console's BVH traversal, lowered onto DXIL's
                     // inline ray query.

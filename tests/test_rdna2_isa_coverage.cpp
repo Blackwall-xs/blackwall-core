@@ -27,6 +27,8 @@
 // the two spellings of the legacy FMA forms, and the VOP3 format gap.
 
 #include "blackwall/gpu/rdna2_isa.h"
+#include "blackwall/gpu/rdna2_lifter.h"
+#include "blackwall/gpu/rdna2_native.h"
 
 #include <cctype>
 #include <cstdint>
@@ -41,8 +43,14 @@
 
 namespace {
 
+using blackwall::Status;
 using blackwall::rdna2::DecodeFields;
 using blackwall::rdna2::DecodeProgram;
+using blackwall::rdna2::HwStage;
+using blackwall::rdna2::LiftOptions;
+using blackwall::rdna2::LiftRdna2ToDxil;
+using blackwall::rdna2::LiftReport;
+using blackwall::rdna2::NativeProgram;
 using blackwall::rdna2::DppLanes;
 using blackwall::rdna2::DppRow;
 using blackwall::rdna2::Encoding;
@@ -498,7 +506,7 @@ void CheckAbsentForms(const Manifest& manifest, const std::map<std::string, Tabl
 // it.  These counts are the ones the comparison reported; a change in any of
 // them is a coverage decision and belongs in the commit that makes it.
 
-constexpr size_t kAbsentForms = 32;   // 4 DS BVH stack, 27 MIMG, 1 VOP3P
+constexpr size_t kAbsentForms = 4;    // the four DS BVH stack forms
 constexpr size_t kUnlistedForms = 108;  // 70 SMEM, 31 DS, 2 VOP3, 3 VOP2, SOP1, SOPP
 constexpr size_t kAliasForms = 2;
 
@@ -510,34 +518,6 @@ const char* const kNotYetModeled[] = {
     "ds_bvh_stack_push4_pop1_rtn_b32",
     "ds_bvh_stack_push8_pop1_rtn_b32",
     "ds_bvh_stack_push8_pop2_rtn_b32",
-    "image_load_by2",
-    "image_load_by4",
-    "image_load_mip_by2",
-    "image_load_mip_by4",
-    "image_store_by2",
-    "image_store_by4",
-    "image_store_mip_by2",
-    "image_store_mip_by4",
-    "image_gather4h",
-    "image_gather4h_pck",
-    "image_gather8h_pck",
-    "image_load_pck2",
-    "image_load_pck4",
-    "image_load_mip_pck2",
-    "image_load_mip_pck4",
-    "image_store_pck2",
-    "image_store_pck4",
-    "image_store_mip_pck2",
-    "image_store_mip_pck4",
-    "image_sample_cd_g16",
-    "image_sample_cd_cl_g16",
-    "image_sample_c_cd_g16",
-    "image_sample_c_cd_cl_g16",
-    "image_sample_cd_o_g16",
-    "image_sample_cd_cl_o_g16",
-    "image_sample_c_cd_o_g16",
-    "image_sample_c_cd_cl_o_g16",
-    "v_dot8_i32_i4",
 };
 
 void CheckCoverageRecord(const Manifest& manifest, const std::map<std::string, Table>& tables) {
@@ -992,6 +972,332 @@ void CheckBvh() {
     }
 }
 
+// --- 6. the 27 MIMG forms and the VOP3P dot product (issue #417) ----------
+
+// The comparison against the specification copy found 28 instructions the
+// decoder named nowhere: 27 in MIMG and one in VOP3P.  Each one now has its
+// opcode slot, and the clauses below pin the facts that make the slot useful:
+// the name the table answers, the number of dwords the data operand spans, and
+// the number of address dwords the form reads.  The opcodes are literal on
+// purpose; reading them back out of the table would agree with any slot.
+
+struct ImageForm {
+    uint32_t opcode;
+    const char* name;
+};
+
+// The 27 forms the specification lists and the table carries, by family.
+const ImageForm kImageForms[] = {
+    // Multi-channel loads and stores.
+    {0x042, "image_load_by2"},
+    {0x043, "image_load_by4"},
+    {0x04a, "image_load_mip_by2"},
+    {0x04b, "image_load_mip_by4"},
+    {0x052, "image_store_by2"},
+    {0x053, "image_store_by4"},
+    {0x05a, "image_store_mip_by2"},
+    {0x05b, "image_store_mip_by4"},
+    // Half-precision gathers.
+    {0x061, "image_gather4h"},
+    {0x062, "image_gather4h_pck"},
+    {0x063, "image_gather8h_pck"},
+    // Packed-channel loads and stores.
+    {0x070, "image_load_pck2"},
+    {0x071, "image_load_pck4"},
+    {0x073, "image_load_mip_pck2"},
+    {0x074, "image_load_mip_pck4"},
+    {0x076, "image_store_pck2"},
+    {0x077, "image_store_pck4"},
+    {0x079, "image_store_mip_pck2"},
+    {0x07a, "image_store_mip_pck4"},
+    // 16-bit derivative sample forms.
+    {0x0e8, "image_sample_cd_g16"},
+    {0x0e9, "image_sample_cd_cl_g16"},
+    {0x0ea, "image_sample_c_cd_g16"},
+    {0x0eb, "image_sample_c_cd_cl_g16"},
+    {0x0ec, "image_sample_cd_o_g16"},
+    {0x0ed, "image_sample_cd_cl_o_g16"},
+    {0x0ee, "image_sample_c_cd_o_g16"},
+    {0x0ef, "image_sample_c_cd_cl_o_g16"},
+};
+
+struct DecodedImage {
+    bool ok = false;
+    Instruction inst{};
+    ImageFields img{};
+};
+
+DecodedImage DecodeImageForm(uint32_t opcode, uint32_t dim, uint32_t dmask,
+                             uint32_t vaddr, uint32_t vdata, uint32_t srsrc) {
+    DecodedImage out;
+    const auto insts = Decode({MimgWord0(opcode, 0, dim, dmask), MimgWord1(vaddr, vdata, srsrc, false)});
+    if (!insts.has_value() || insts->empty()) return out;
+    out.inst = insts->front();
+    const auto fields = DecodeFields(out.inst);
+    const ImageFields* img = Image(fields);
+    if (img == nullptr) return out;
+    out.img = *img;
+    out.ok = true;
+    return out;
+}
+
+void CheckImageFormsModeled() {
+    for (const ImageForm& form : kImageForms) {
+        const std::string got = NameOf(Encoding::Mimg, form.opcode);
+        Report(got == form.name,
+               "MIMG opcode 0x" + Hex(form.opcode) + " resolves to " + Quote(got) +
+                   " instead of " + Quote(form.name));
+        const DecodedImage decoded = DecodeImageForm(form.opcode, 1, 0x1, 0, 4, 8);
+        if (!decoded.ok) {
+            Fail(std::string(form.name) + " did not decode to MIMG fields");
+            continue;
+        }
+        Report(decoded.inst.encoding == Encoding::Mimg && decoded.inst.opcode == form.opcode,
+               std::string(form.name) + " decoded as the wrong opcode");
+        Report(decoded.inst.name != nullptr && std::string_view(decoded.inst.name) == form.name,
+               std::string(form.name) + " decoded carrying " +
+                   Quote(decoded.inst.name == nullptr ? "(nothing)" : decoded.inst.name) +
+                   " as its name");
+        Report(decoded.inst.words.size() == 2,
+               std::string(form.name) + " took " + std::to_string(decoded.inst.words.size()) +
+                   " words with no NSA dword");
+    }
+}
+
+void CheckMimgMultiElement() {
+    // One dword per component the DMASK selects, once per horizontal element.
+    // Dim 1 is a 2D view: two coordinates, one more for a mip form.
+    struct Case {
+        uint32_t opcode;
+        const char* name;
+        uint32_t dmask;
+        uint8_t data;
+        uint8_t addr;
+    };
+    const Case cases[] = {
+        {0x042, "image_load_by2", 0x1, 2, 2},
+        {0x042, "image_load_by2", 0x3, 4, 2},
+        {0x043, "image_load_by4", 0x1, 4, 2},
+        {0x04a, "image_load_mip_by2", 0x1, 2, 3},
+        {0x04b, "image_load_mip_by4", 0x1, 4, 3},
+        {0x052, "image_store_by2", 0x3, 4, 2},
+        {0x053, "image_store_by4", 0x1, 4, 2},
+        {0x05a, "image_store_mip_by2", 0x1, 2, 3},
+        {0x05b, "image_store_mip_by4", 0x1, 4, 3},
+        {0x070, "image_load_pck2", 0x3, 4, 2},
+        {0x071, "image_load_pck4", 0x1, 4, 2},
+        {0x073, "image_load_mip_pck2", 0x1, 2, 3},
+        {0x074, "image_load_mip_pck4", 0x1, 4, 3},
+        {0x076, "image_store_pck2", 0x1, 2, 2},
+        {0x077, "image_store_pck4", 0x1, 4, 2},
+        {0x079, "image_store_mip_pck2", 0x1, 2, 3},
+        {0x07a, "image_store_mip_pck4", 0x1, 4, 3},
+    };
+    for (const Case& one : cases) {
+        const DecodedImage decoded = DecodeImageForm(one.opcode, 1, one.dmask, 0, 4, 8);
+        if (!decoded.ok) {
+            Fail(std::string(one.name) + " did not decode to MIMG fields");
+            continue;
+        }
+        const std::string where = std::string(one.name) + " with DMASK 0x" + Hex(one.dmask) + ": ";
+        Report(decoded.img.data.dwords == one.data,
+               where + "the data operand spans " + std::to_string(decoded.img.data.dwords) +
+                   " dwords instead of " + std::to_string(one.data));
+        Report(decoded.img.addr.size() == 1 && decoded.img.addr[0].dwords == one.addr,
+               where + "the address operand is not " + std::to_string(one.addr) + " dwords");
+        Report(!decoded.img.sampler.has_value(), where + "an unsampled form named a sampler");
+        Report(decoded.img.rsrc.dwords == 8, where + "the resource is not eight dwords");
+    }
+}
+
+void CheckMimgHalfGather() {
+    // A gather reads one dword per texel of one component, and the half forms
+    // carry two of them per dword.  The packed forms take the channel count
+    // from the DMASK.
+    struct Case {
+        uint32_t opcode;
+        const char* name;
+        uint32_t dmask;
+        uint8_t data;
+    };
+    const Case cases[] = {
+        {0x061, "image_gather4h", 0x1, 2},
+        {0x062, "image_gather4h_pck", 0x1, 2},
+        {0x062, "image_gather4h_pck", 0x3, 4},
+        {0x063, "image_gather8h_pck", 0x1, 4},
+        {0x063, "image_gather8h_pck", 0x3, 8},
+    };
+    for (const Case& one : cases) {
+        const DecodedImage decoded = DecodeImageForm(one.opcode, 1, one.dmask, 0, 4, 8);
+        if (!decoded.ok) {
+            Fail(std::string(one.name) + " did not decode to MIMG fields");
+            continue;
+        }
+        const std::string where = std::string(one.name) + " with DMASK 0x" + Hex(one.dmask) + ": ";
+        Report(decoded.img.data.dwords == one.data,
+               where + "the data operand spans " + std::to_string(decoded.img.data.dwords) +
+                   " dwords instead of " + std::to_string(one.data));
+        Report(decoded.img.sampler.has_value(), where + "a gather named no sampler");
+        Report(decoded.img.addr.size() == 1 && decoded.img.addr[0].dwords == 2,
+               where + "a 2D gather does not read two address dwords");
+        Report(decoded.img.dmask == one.dmask, where + "the DMASK did not survive decoding");
+    }
+}
+
+void CheckMimgSampleG16() {
+    // The 16-bit derivative block: each axis' gradients take two dwords instead
+    // of three, which is the width the specification declares for these forms
+    // (224 bits at three coordinates against 288 for the dword form).  The
+    // dword forms are pinned beside them so the rule stays scoped to `_g16`.
+    struct Case {
+        uint32_t opcode;
+        const char* name;
+        uint8_t addr;
+    };
+    const Case cases[] = {
+        {0x068, "image_sample_cd", 9},
+        {0x022, "image_sample_d", 9},
+        {0x0a2, "image_sample_d_g16", 7},
+        {0x0e8, "image_sample_cd_g16", 7},
+        {0x0e9, "image_sample_cd_cl_g16", 8},
+        {0x0ea, "image_sample_c_cd_g16", 8},
+        {0x0eb, "image_sample_c_cd_cl_g16", 9},
+        {0x0ec, "image_sample_cd_o_g16", 8},
+        {0x0ed, "image_sample_cd_cl_o_g16", 9},
+        {0x0ee, "image_sample_c_cd_o_g16", 9},
+        {0x0ef, "image_sample_c_cd_cl_o_g16", 10},
+        {0x03b, "image_sample_c_d_cl_o", 12},
+        {0x0bb, "image_sample_c_d_cl_o_g16", 10},
+    };
+    for (const Case& one : cases) {
+        // Dim 2 is a 3D view: three coordinates and three gradients, the
+        // widest the form's address field takes.
+        const DecodedImage decoded = DecodeImageForm(one.opcode, 2, 0x5, 0, 4, 8);
+        if (!decoded.ok) {
+            Fail(std::string(one.name) + " did not decode to MIMG fields");
+            continue;
+        }
+        const std::string where = std::string(one.name) + " at three coordinates: ";
+        Report(decoded.img.addr.size() == 1 && decoded.img.addr[0].dwords == one.addr,
+               where + "the address operand reads " +
+                   std::to_string(decoded.img.addr.empty() ? 0 : decoded.img.addr[0].dwords) +
+                   " dwords instead of " + std::to_string(one.addr));
+        Report(decoded.img.data.dwords == 2,
+               where + "DMASK 0x5 does not give the data operand two dwords");
+        Report(decoded.img.sampler.has_value(), where + "a sample named no sampler");
+    }
+}
+
+void CheckVop3pDot8() {
+    // The signed 4x8-bit dot product: three sources, one destination dword, and
+    // a literal tail when a source is the literal.
+    Report(NameOf(Encoding::Vop3p, 0x018) == "v_dot8_i32_i4",
+           "VOP3P opcode 0x018 resolved to " + Quote(NameOf(Encoding::Vop3p, 0x018)) +
+               " instead of 'v_dot8_i32_i4'");
+    auto words = [](uint32_t src0, uint32_t src1, uint32_t src2) {
+        return std::vector<uint32_t>{0x33u << 26 | (0x018u << 16) | 0x2u,
+                                     (src0 & 0x1FFu) | ((src1 & 0x1FFu) << 9) |
+                                         ((src2 & 0x1FFu) << 18)};
+    };
+    const auto plain = Decode(words(0x100, 0x101, 0x102));
+    if (!plain.has_value() || plain->empty()) {
+        Fail("a v_dot8_i32_i4 program did not decode");
+    } else {
+        const Instruction& inst = plain->front();
+        Report(inst.encoding == Encoding::Vop3p && inst.opcode == 0x018,
+               "a v_dot8_i32_i4 program decoded as the wrong encoding or opcode");
+        Report(inst.name != nullptr && std::string_view(inst.name) == "v_dot8_i32_i4",
+               "a v_dot8_i32_i4 program decoded carrying " +
+                   Quote(inst.name == nullptr ? "(nothing)" : inst.name) + " as its name");
+        Report(inst.words.size() == 2,
+               "a v_dot8_i32_i4 form with no literal took " +
+                   std::to_string(inst.words.size()) + " words");
+        const auto fields = DecodeFields(inst);
+        const ValuFields* valu = Valu(fields);
+        if (valu == nullptr) {
+            Fail("v_dot8_i32_i4 did not decode to VALU fields");
+        } else {
+            Report(valu->src.size() == 3,
+                   "v_dot8_i32_i4 decoded " + std::to_string(valu->src.size()) +
+                       " sources instead of three");
+            Report(valu->dst.has_value() && valu->dst->dwords == 1,
+                   "v_dot8_i32_i4 wrote a destination that is not one dword");
+        }
+    }
+    auto literal = words(0x100, 0x101, 0xFF);
+    literal.push_back(0x0F0F0F0Fu);
+    const auto with_literal = Decode(literal);
+    if (!with_literal.has_value() || with_literal->empty()) {
+        Fail("a v_dot8_i32_i4 program with a literal source did not decode");
+    } else {
+        const Instruction& inst = with_literal->front();
+        Report(inst.words.size() == 3,
+               "v_dot8_i32_i4 with a literal source took " +
+                   std::to_string(inst.words.size()) + " words instead of three");
+        const auto fields = DecodeFields(inst);
+        const ValuFields* valu = Valu(fields);
+        if (valu != nullptr && valu->src.size() == 3) {
+            Report(valu->src[2].kind == Operand::Kind::Literal &&
+                       valu->src[2].literal == 0x0F0F0F0Fu,
+                   "v_dot8_i32_i4 did not take its literal as the third source");
+        } else {
+            Fail("v_dot8_i32_i4 with a literal source did not decode to three sources");
+        }
+    }
+}
+
+// The lift side of the same change.  Naming the multi-element image forms in
+// the decoder is not enough: the lowering models one texel per image
+// instruction, so a `_by2` load lowered as its single-element sibling would
+// answer a different question silently.  They are named as gaps instead, and a
+// program that uses one is refused by name under `kReject`.
+void CheckMultiElementFormsAreRefused() {
+    auto program = [](uint32_t opcode) {
+        NativeProgram prog{};
+        prog.stage = HwStage::Cs;
+        prog.threads = {64u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 32;
+        prog.sgprs = 32;
+        prog.lds_bytes = 1024u;
+        const uint32_t words[3] = {MimgWord0(opcode, 0, 1, 0x1), MimgWord1(0, 4, 8, false),
+                                   (0x17Fu << 23) | (1u << 16)};  // s_endpgm
+        for (uint32_t w : words) {
+            for (int i = 0; i < 4; ++i) {
+                prog.code.push_back(static_cast<uint8_t>((w >> (8 * i)) & 0xFFu));
+            }
+        }
+        return prog;
+    };
+    auto named_gap = [](const NativeProgram& prog, bool* lifted) {
+        std::vector<uint8_t> dxbc;
+        LiftReport report{};
+        const Status st = LiftRdna2ToDxil(prog, dxbc, LiftOptions{}, &report);
+        if (lifted != nullptr) *lifted = st.ok();
+        for (const std::string& op : report.unsupported_opcodes) {
+            if (op == "image_load_by2") return true;
+        }
+        return false;
+    };
+
+    bool lifted = false;
+    const bool named = named_gap(program(0x042), &lifted);
+    Report(lifted, "a program with an image_load_by2 did not lift at all");
+    Report(named, "an image_load_by2 program lifted without naming the form as a gap");
+
+    // The single-element form it is spelled after lowers, so the refusal is the
+    // multi-element one and not the whole image path.
+    std::vector<uint8_t> dxbc;
+    LiftReport report{};
+    const Status st = LiftRdna2ToDxil(program(0x000), dxbc, LiftOptions{}, &report);
+    Report(st.ok(), "a program with an image_load did not lift");
+    bool plain_named = false;
+    for (const std::string& op : report.unsupported_opcodes) {
+        if (op == "image_load") plain_named = true;
+    }
+    Report(!plain_named, "an image_load program named image_load as a gap");
+}
+
 void CheckTailDwords() {
     struct Case {
         const char* what;
@@ -1073,6 +1379,12 @@ int Run(int argc, char** argv) {
     CheckMimgNsa();
     CheckAtcProbe();
     CheckBvh();
+    CheckImageFormsModeled();
+    CheckMimgMultiElement();
+    CheckMimgHalfGather();
+    CheckMimgSampleG16();
+    CheckVop3pDot8();
+    CheckMultiElementFormsAreRefused();
     CheckTailDwords();
 
     if (!g_failures.empty()) {

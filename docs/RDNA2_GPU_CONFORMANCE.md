@@ -141,6 +141,19 @@ the VOP3 table stays at the 116 forms only VOP3 has. The comparison and its
 results are in
 [`reports/i344-isa-coverage-report-2026-12-15.md`](../reports/i344-isa-coverage-report-2026-12-15.md).
 
+The 28 instructions that comparison found and the decoder named nowhere are
+modelled now (issue #417): 27 MIMG forms - the multi-element `_by2`/`_by4` and
+`_pck2`/`_pck4` loads and stores, the three half-precision gathers and the eight
+16-bit derivative sample forms - and the VOP3P `v_dot8_i32_i4`. The MIMG table
+holds all 130 opcodes the copy's family lists and the VOP3P table all 29. The
+lift models one texel per image instruction, so the multi-element and
+half-gather forms are named as gaps by it instead of being lowered as the
+single-element form they are spelled after; the 16-bit derivative sample forms
+lower through the same path as their dword-gradient siblings. The record's
+absent list now holds only the four DS BVH stack forms, which this copy does not
+list at all. See
+[`reports/i417-absent-instructions-report-2026-12-15.md`](../reports/i417-absent-instructions-report-2026-12-15.md).
+
 ## Honest limits
 
 - The five findings are logged, not fixed.

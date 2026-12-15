@@ -535,10 +535,54 @@ uint8_t ImageAddrDwords(std::string_view name, uint8_t dim, bool a16) {
         packed += 1;
     }
 
+    // The `_g16` forms carry 16-bit derivatives instead of dwords, one dword
+    // pair per axis, which is the width the specification's address operand
+    // declares for every one of them: at three coordinates `_cd_g16` reads 224
+    // bits (7 dwords) against `_cd`'s 288 (9), so each axis' three gradients
+    // take two dwords instead of three.
+    if (Contains(name, "_g16") && derivs != 0) {
+        return static_cast<uint8_t>(whole + 2u * DivCeil2(derivs) + packed);
+    }
     if (a16) {
         return static_cast<uint8_t>(whole + 2u * DivCeil2(derivs) + DivCeil2(packed));
     }
     return static_cast<uint8_t>(whole + 2u * derivs + packed);
+}
+
+// The dwords a MIMG form reads or writes through VDATA.  The rule the interface
+// table's own limits state: a component lands in one dword, an element is the
+// components the DMASK selects, and the `N`-element forms read `N` of them
+// (`_by2`/`_pck2` two, `_by4`/`_pck4` four).  The declarations that those forms
+// are illegal above two components, one component or a 64-bit element are
+// exactly what keeps the total inside VDATA's four dwords.  A gather reads one
+// dword per texel, or one per selected component in its packed form, and a
+// 16-bit data path - the D16 bit, or the `_h` gather forms - packs two of them
+// into a dword.
+uint8_t MimgDataDwords(std::string_view name, uint8_t dmask, bool d16) {
+    const uint8_t comps = std::max<uint8_t>(Popcount4(dmask), 1);
+    uint8_t texels = 0;
+    if (StartsWith(name, "image_gather8h")) {
+        texels = 8;
+    } else if (StartsWith(name, "image_gather4")) {
+        texels = 4;
+    }
+
+    uint8_t data = 0;
+    if (texels != 0) {
+        data = Contains(name, "_pck") ? static_cast<uint8_t>(texels * comps) : texels;
+    } else {
+        uint8_t elements = 1;
+        if (Contains(name, "_by2") || Contains(name, "_pck2")) {
+            elements = 2;
+        } else if (Contains(name, "_by4") || Contains(name, "_pck4")) {
+            elements = 4;
+        }
+        data = static_cast<uint8_t>(elements * comps);
+    }
+
+    const bool half_gather = Contains(name, "gather4h") || Contains(name, "gather8h");
+    if (d16 || half_gather) data = DivCeil2(data);
+    return data;
 }
 
 bool IsVop3TwoSources(std::string_view name) {
@@ -1878,10 +1922,7 @@ DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
             const bool r128 = bit(w0, 15);
             const bool tfe = bit(w0, 16);
             const bool lwe = bit(w0, 17);
-            uint8_t data = StartsWith(name, "image_gather4")
-                               ? static_cast<uint8_t>(4)
-                               : std::max<uint8_t>(Popcount4(dmask), 1);
-            if (d16) data = DivCeil2(data);
+            const uint8_t data = MimgDataDwords(name, dmask, d16);
 
             const uint8_t count = ImageAddrDwords(name, dim, a16);
             ImageFields img{};
@@ -1903,6 +1944,7 @@ DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
             }
             const bool sampled = StartsWith(name, "image_sample") ||
                                  StartsWith(name, "image_gather4") ||
+                                 StartsWith(name, "image_gather8h") ||
                                  StartsWith(name, "image_get_lod");
             img.rsrc = Operand::Scalar(static_cast<uint8_t>(((w1 >> 16) & 0x1Fu) << 2), r128 ? 4 : 8);
             if (sampled) {

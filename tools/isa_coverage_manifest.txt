@@ -46,12 +46,12 @@ modeled vop2    VOP2    50  Vop2
 modeled vop1    VOP1    81  Vop1
 modeled vopc    VOPC   190  Vopc
 modeled vop3    VOP3   116  Vop3
-modeled vop3p   VOP3P   28  Vop3p
+modeled vop3p   VOP3P   29  Vop3p
 modeled vintrp  VINTRP   3  Vintrp
 modeled ds      DS     154  Ds
 modeled mubuf   MUBUF   75  Mubuf
 modeled mtbuf   MTBUF   16  Mtbuf
-modeled mimg    MIMG   103  Mimg
+modeled mimg    MIMG   130  Mimg
 modeled exp     -        1  Exp
 modeled flat    FLAT    54  Flat
 modeled global  GLOBAL  57  Global
@@ -80,41 +80,11 @@ absent ds_bvh_stack_push4_pop1_rtn_b32 BVH stack push of four lanes, one pop
 absent ds_bvh_stack_push8_pop1_rtn_b32 BVH stack push of eight lanes, one pop
 absent ds_bvh_stack_push8_pop2_rtn_b32 BVH stack push of eight lanes, two pops
 #
-# The MIMG forms the comparison found: the multi-channel by2/by4 access forms,
-# the half-precision gathers, the packed-channel load/store forms and the 16-bit
-# coordinate sample forms.  These are the real gap the spec copy opened.
-# Modelling one is its own issue; deleting its line here is part of that change.
-absent image_load_by2 by2 load form; the MIMG table stops at the single-channel dword loads
-absent image_load_by4 by4 load form; the MIMG table stops at the single-channel dword loads
-absent image_load_mip_by2 by2 mip load form; the MIMG table stops at the single-channel dword loads
-absent image_load_mip_by4 by4 mip load form; the MIMG table stops at the single-channel dword loads
-absent image_store_by2 by2 store form; the MIMG table stops at the single-channel dword stores
-absent image_store_by4 by4 store form; the MIMG table stops at the single-channel dword stores
-absent image_store_mip_by2 by2 mip store form; the MIMG table stops at the single-channel dword stores
-absent image_store_mip_by4 by4 mip store form; the MIMG table stops at the single-channel dword stores
-absent image_gather4h gather with the half-precision data path; no MIMG entry
-absent image_gather4h_pck gather with the half-precision data path; no MIMG entry
-absent image_gather8h_pck gather with the half-precision data path; no MIMG entry
-absent image_load_pck2 packed-channel form; no MIMG entry
-absent image_load_pck4 packed-channel form; no MIMG entry
-absent image_load_mip_pck2 packed-channel form; no MIMG entry
-absent image_load_mip_pck4 packed-channel form; no MIMG entry
-absent image_store_pck2 packed-channel form; no MIMG entry
-absent image_store_pck4 packed-channel form; no MIMG entry
-absent image_store_mip_pck2 packed-channel form; no MIMG entry
-absent image_store_mip_pck4 packed-channel form; no MIMG entry
-absent image_sample_cd_g16 16-bit coordinate/offset sample form; no MIMG entry
-absent image_sample_cd_cl_g16 16-bit coordinate/offset sample form; no MIMG entry
-absent image_sample_c_cd_g16 16-bit coordinate/offset sample form; no MIMG entry
-absent image_sample_c_cd_cl_g16 16-bit coordinate/offset sample form; no MIMG entry
-absent image_sample_cd_o_g16 16-bit coordinate/offset sample form; no MIMG entry
-absent image_sample_cd_cl_o_g16 16-bit coordinate/offset sample form; no MIMG entry
-absent image_sample_c_cd_o_g16 16-bit coordinate/offset sample form; no MIMG entry
-absent image_sample_c_cd_cl_o_g16 16-bit coordinate/offset sample form; no MIMG entry
-#
-# The one VOP3P form the decoder's table does not carry: the 4x8-bit signed
-# dot product.  The other dot forms are in the table.
-absent v_dot8_i32_i4 packed 4x8-bit signed dot product; the VOP3P table has the other dot forms only
+# The 27 MIMG forms and the one VOP3P form the comparison opened (issue #417)
+# used to be listed here: the multi-element by2/by4 and pck2/pck4 load and store
+# forms, the half-precision gathers and the 16-bit derivative sample forms.  The
+# decoder models all 28 now, so their lines left with the tables that carry
+# them, and the MIMG and VOP3P counts above are the ones that hold them.
 
 # --- unlisted: names the decoder carries and this spec copy does not list ---
 #
