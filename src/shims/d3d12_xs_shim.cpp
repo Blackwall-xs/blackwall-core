@@ -58,6 +58,7 @@
 #include "blackwall/gpu/dxbc_linkage.h"
 #include "blackwall/gpu/dxil_metadata.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/dxil_lifted_dump.h"
 #include "blackwall/gpu/submission_split.h"
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
@@ -17400,21 +17401,17 @@ void CacheRefusedBlockDump(uint32_t record_index, uintptr_t record_handle, uint3
 // the file the batch walks, and the same 4096-file bound so a boot cannot fill
 // a disk.  The container is the whole subject: its header hash, its parts and
 // its bitcode are what the validator reads.
+//
+// #412: distinct containers are deduplicated by FNV-1a content hash before
+// counting against the bound, so >7674 blocks hashing to ~183 distinct
+// containers fill ~183 files instead of truncating at 4096.  A counter of
+// dropped writes (duplicates plus refused distinct containers) is kept, and one
+// clear stderr line is emitted the first time the bound is hit, so truncation
+// is never silent.
 void DxilLiftedModuleDump(uint32_t record_index, uint32_t block_index, const void* lifted,
                           size_t lifted_size) {
-    static std::atomic<uint32_t> s_lifted_written{0};
-    if (lifted == nullptr || lifted_size == 0u) return;
-    const char* dir = std::getenv("BLACKWALL_DXIL_DUMP_DIR");
-    if (dir == nullptr || dir[0] == '\0') return;
-    if (s_lifted_written.fetch_add(1, std::memory_order_relaxed) >= 4096u) return;
-    char path[MAX_PATH + 64] = {};
-    std::snprintf(path, sizeof(path), "%s\\dxil-rec%u-blk%u-lifted.bin", dir, record_index,
-                  block_index);
-    FILE* out = std::fopen(path, "wb");
-    if (out == nullptr) return;
-    const size_t wrote = std::fwrite(lifted, 1, lifted_size, out);
-    std::fclose(out);
-    if (wrote != lifted_size) std::remove(path);
+    static blackwall::DxilLiftedDumpSink s_lifted_sink;
+    (void)s_lifted_sink.Write(record_index, block_index, lifted, lifted_size);
 }
 
 // i318: a lifted module dxil.dll refuses is the class the boot's remaining

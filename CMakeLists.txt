@@ -142,6 +142,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
     src/gpu/dxil_batch.cpp
+    src/gpu/dxil_lifted_dump.cpp
     src/gpu/shader_fallback_learn.cpp
     src/gpu/shader_ir.cpp
     src/gpu/shader_heap.cpp
@@ -878,6 +879,12 @@ blackwall_enable_warnings(test_f48_vram_multi_pool_allocator)
 # host API behind any of it, so the same test runs wherever the library builds.
 blackwall_add_test(test_f77_mip_dedup tests/test_f77_mip_dedup.cpp)
 blackwall_enable_warnings(test_f77_mip_dedup)
+
+# #412: lifted module dump dedup by content hash plus first-hit bound
+# accounting. No device and no host API behind it, so the same test runs
+# wherever the library builds.
+blackwall_add_test(test_dxil_lifted_dump tests/test_dxil_lifted_dump.cpp)
+blackwall_enable_warnings(test_dxil_lifted_dump)
 
 # F68: the smart discrete-GPU adapter selection, the VRAM-based Series X/S
 # profile auto-tuning and the 4-6 GiB low-VRAM OOM guards. No device and no
