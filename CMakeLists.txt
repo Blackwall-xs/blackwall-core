@@ -196,6 +196,9 @@ add_library(blackwall_core STATIC
     src/runtime/diag_mcp.cpp
     src/runtime/diagnose_report.cpp
     src/runtime/diagnose_command.cpp
+    src/runtime/bounded_boot.cpp
+    src/runtime/matrix_report.cpp
+    src/runtime/matrix_command.cpp
     src/runtime/impact_counter.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
@@ -935,6 +938,9 @@ endif()
 blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_command.cpp)
+blackwall_enable_warnings_for_source(src/runtime/bounded_boot.cpp)
+blackwall_enable_warnings_for_source(src/runtime/matrix_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/matrix_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/impact_counter.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
@@ -1300,6 +1306,11 @@ blackwall_enable_warnings(test_diag_mcp)
 # test feeds is the same text the tracer writes.
 blackwall_add_test(test_diagnose_report tests/test_diagnose_report.cpp)
 blackwall_enable_warnings(test_diagnose_report)
+# Issue #424: the matrix command's configuration planning and result diffing,
+# driven from recorded child output. No boot, no device and no guest: the log
+# text the test feeds is the same text the runner and its shims write.
+blackwall_add_test(test_matrix_report tests/test_matrix_report.cpp)
+blackwall_enable_warnings(test_matrix_report)
 # Issue #423: the stub and COM slot impact counter's aggregation, ranking and
 # summary text, plus its crash-report hand-off. Pure logic, no boot and no
 # device.
