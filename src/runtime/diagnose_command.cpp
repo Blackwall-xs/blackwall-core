@@ -219,8 +219,22 @@ int RunDiagnoseCommand(int argc, char** argv) {
         return 2;
     }
 
+    // The package comes first; an option in that position is a mistake, not a
+    // path to boot. `diagnose --help` prints usage and returns without booting.
+    const std::string first = argv[2];
+    if (first == "--help" || first == "-h") {
+        PrintUsage();
+        return 0;
+    }
+    if (!first.empty() && first[0] == '-') {
+        std::cerr << "[diagnose] expected a package path before the options, got '" << first
+                  << "'\n";
+        PrintUsage();
+        return 2;
+    }
+
     DiagnoseOptions options;
-    options.package = argv[2];
+    options.package = first;
     for (int i = 3; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--timeout" && i + 1 < argc) {
@@ -302,6 +316,17 @@ int RunDiagnoseCommand(int argc, char** argv) {
               << "[diagnose] json: " << json_path << "\n"
               << "[diagnose] markdown: " << markdown_path << "\n"
               << "[diagnose] " << report.verdict << "\n";
+    // The reports are written either way, but the command exits non-zero when
+    // there was no boot to diagnose or the boot ended in failure: a timed-out
+    // bound is the command working as intended, a zero exit is a clean boot.
+    if (!outcome.ran) {
+        std::cerr << "[diagnose] the boot never started\n";
+        return 1;
+    }
+    if (!outcome.timed_out && outcome.exit_code != 0) {
+        std::cerr << "[diagnose] the boot failed (exit code " << outcome.exit_code << ")\n";
+        return 1;
+    }
     return 0;
 }
 

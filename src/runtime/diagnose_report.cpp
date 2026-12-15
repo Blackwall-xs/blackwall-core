@@ -222,6 +222,9 @@ void ParseRefusalLine(const std::string& line,
     } else if (Contains(line, "validator call failed (")) {
         category = "dxil";
         std::string hr = Between(line, "validator call failed (", ")");
+        // The producer writes `(0x%08x)`, so the captured text already carries
+        // the prefix; strip it here and add exactly one below.
+        if (StartsWith(hr, "0x") || StartsWith(hr, "0X")) hr = hr.substr(2);
         const bool passed = Contains(line, "passed through");
         reason = "call failed 0x" + hr + (passed ? ", passed through" : ", refused by policy");
     } else {
@@ -422,6 +425,23 @@ void ParseFirstChanceLine(const std::string& line, size_t index, FaultAccumulato
     fault->rip = CanonicalHandle(AfterToken(line, "rip="));
 }
 
+// The av-trace fault block prints the host frames as `[NN] <module>+0x<off>`.
+// That block is written on the first-chance pass, so it is the only host stack
+// a fault that never reaches the unhandled filter leaves behind.
+bool ParseAvTraceHostFrame(const std::string& line, std::string* frame) {
+    if (!Contains(line, "[Blackwall][av-trace]")) return false;
+    const std::string trimmed = Trim(After(line, "[Blackwall][av-trace]"));
+    if (trimmed.size() < 4 || trimmed[0] != '[') return false;
+    const size_t close = trimmed.find(']');
+    if (close == std::string::npos || close < 2) return false;
+    for (size_t i = 1; i < close; ++i) {
+        if (std::isdigit(static_cast<unsigned char>(trimmed[i])) == 0) return false;
+    }
+    if (trimmed.find("+0x", close) == std::string::npos) return false;
+    *frame = trimmed;
+    return true;
+}
+
 void ParseStackLine(const std::string& line, FaultInfo* info) {
     const std::string rva = CanonicalHandle(AfterToken(line, "rva="));
     if (rva.empty()) return;
@@ -616,8 +636,11 @@ void BuildFindings(DiagnoseReport* report) {
 std::string BuildVerdict(const DiagnoseReport& report) {
     std::ostringstream out;
     if (report.boot.timed_out) {
-        out << "The bounded boot was terminated after " << report.boot.wall_ms
-            << " ms without a terminating fault.";
+        out << "The bounded boot was terminated after " << report.boot.wall_ms << " ms";
+        // A fatal first-chance that did not end the process before the bound is
+        // still the fault the next clause names; never print both claims.
+        if (!report.fault.present) out << " without a terminating fault";
+        out << ".";
     } else if (report.boot.ran) {
         out << "The boot ended with exit code " << report.boot.exit_code << " after "
             << report.boot.wall_ms << " ms.";
@@ -656,10 +679,6 @@ std::string Cell(const std::string& text) {
         else escaped += c;
     }
     return escaped;
-}
-
-std::string JsonSafe(const std::string& text) {
-    return text;
 }
 
 }  // namespace
@@ -702,8 +721,17 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
         if (Contains(line, "pipeline-cache records: ")) {
             report.pso_cache_summary = Trim(line);
         }
-        if (Contains(line, "[Blackwall][av-trace] stack[") && fault_seen.seen && i > fault_seen.line_index) {
-            ParseStackLine(line, &fault);
+        if (fault_seen.seen && i > fault_seen.line_index) {
+            if (Contains(line, "[Blackwall][av-trace] stack[")) {
+                ParseStackLine(line, &fault);
+            } else {
+                std::string frame;
+                if (ParseAvTraceHostFrame(line, &frame) &&
+                    std::find(fault.host_stack.begin(), fault.host_stack.end(), frame) ==
+                        fault.host_stack.end()) {
+                    fault.host_stack.push_back(std::move(frame));
+                }
+            }
         }
     }
 
@@ -796,15 +824,15 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
     using blackwall::diag::Json;
     Json root = Json::MakeObject();
     root.Set("schema", Json::MakeString("blackwall.diagnose/1"));
-    root.Set("package", Json::MakeString(JsonSafe(report.package)));
-    root.Set("verdict", Json::MakeString(JsonSafe(report.verdict)));
+    root.Set("package", Json::MakeString(report.package));
+    root.Set("verdict", Json::MakeString(report.verdict));
 
     Json boot = Json::MakeObject();
     boot.Set("ran", Json::MakeBool(report.boot.ran));
     boot.Set("timed_out", Json::MakeBool(report.boot.timed_out));
     boot.Set("exit_code", Json::MakeNumber(static_cast<double>(report.boot.exit_code)));
     boot.Set("wall_ms", Json::MakeNumber(static_cast<double>(report.boot.wall_ms)));
-    boot.Set("log_path", Json::MakeString(JsonSafe(report.boot.log_path)));
+    boot.Set("log_path", Json::MakeString(report.boot.log_path));
     root.Set("boot", std::move(boot));
 
     Json artifacts = Json::MakeObject();
@@ -812,39 +840,39 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
     artifacts.Set("pso_states", Json::MakeNumber(static_cast<double>(report.artifacts.pso_states)));
     artifacts.Set("minidumps", Json::MakeNumber(static_cast<double>(report.artifacts.minidumps)));
     root.Set("artifacts", std::move(artifacts));
-    root.Set("pso_cache_summary", Json::MakeString(JsonSafe(report.pso_cache_summary)));
+    root.Set("pso_cache_summary", Json::MakeString(report.pso_cache_summary));
 
     Json fault = Json::MakeObject();
     fault.Set("present", Json::MakeBool(report.fault.present));
     fault.Set("code", Json::MakeString(HexString(report.fault.code)));
     fault.Set("code_name", Json::MakeString(ExceptionName(report.fault.code)));
-    fault.Set("address", Json::MakeString(JsonSafe(report.fault.address)));
-    fault.Set("rip", Json::MakeString(JsonSafe(report.fault.rip)));
-    fault.Set("guest_rva", Json::MakeString(JsonSafe(report.fault.guest_rva)));
+    fault.Set("address", Json::MakeString(report.fault.address));
+    fault.Set("rip", Json::MakeString(report.fault.rip));
+    fault.Set("guest_rva", Json::MakeString(report.fault.guest_rva));
     Json guest_stack = Json::MakeArray();
     for (const std::string& frame : report.fault.guest_stack) {
-        guest_stack.Push(Json::MakeString(JsonSafe(frame)));
+        guest_stack.Push(Json::MakeString(frame));
     }
     fault.Set("guest_stack", std::move(guest_stack));
     Json host_stack = Json::MakeArray();
     for (const std::string& frame : report.fault.host_stack) {
-        host_stack.Push(Json::MakeString(JsonSafe(frame)));
+        host_stack.Push(Json::MakeString(frame));
     }
     fault.Set("host_stack", std::move(host_stack));
-    fault.Set("last_shim_result", Json::MakeString(JsonSafe(report.fault.last_shim)));
-    fault.Set("last_call", Json::MakeString(JsonSafe(report.fault.last_call)));
-    fault.Set("last_import", Json::MakeString(JsonSafe(report.fault.last_import)));
-    fault.Set("last_import_route", Json::MakeString(JsonSafe(report.fault.last_import_route)));
-    fault.Set("boot_trace", Json::MakeString(JsonSafe(report.fault.boot_trace)));
+    fault.Set("last_shim_result", Json::MakeString(report.fault.last_shim));
+    fault.Set("last_call", Json::MakeString(report.fault.last_call));
+    fault.Set("last_import", Json::MakeString(report.fault.last_import));
+    fault.Set("last_import_route", Json::MakeString(report.fault.last_import_route));
+    fault.Set("boot_trace", Json::MakeString(report.fault.boot_trace));
     root.Set("fault", std::move(fault));
 
     Json refusals = Json::MakeArray();
     for (const RefusalClass& refusal : report.refusals) {
         Json row = Json::MakeObject();
         row.Set("category", Json::MakeString(refusal.category));
-        row.Set("reason", Json::MakeString(JsonSafe(refusal.reason)));
+        row.Set("reason", Json::MakeString(refusal.reason));
         row.Set("count", Json::MakeNumber(static_cast<double>(refusal.count)));
-        row.Set("example", Json::MakeString(JsonSafe(refusal.example)));
+        row.Set("example", Json::MakeString(refusal.example));
         refusals.Push(std::move(row));
     }
     root.Set("refusals", std::move(refusals));
@@ -854,7 +882,7 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
         Json row = Json::MakeObject();
         row.Set("kind", Json::MakeString(object.kind));
         row.Set("handle", Json::MakeString(object.handle));
-        row.Set("caller", Json::MakeString(JsonSafe(object.caller)));
+        row.Set("caller", Json::MakeString(object.caller));
         row.Set("initial", Json::MakeNumber(static_cast<double>(object.initial)));
         row.Set("signals", Json::MakeNumber(static_cast<double>(object.signals)));
         row.Set("waiters", Json::MakeNumber(static_cast<double>(object.waiters)));
@@ -868,7 +896,7 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
         row.Set("threads", Json::MakeNumber(static_cast<double>(group.threads)));
         row.Set("rip", Json::MakeString(group.rip));
         row.Set("wait_handle", Json::MakeString(group.wait_handle));
-        row.Set("chain", Json::MakeString(JsonSafe(group.chain)));
+        row.Set("chain", Json::MakeString(group.chain));
         wait_chains.Push(std::move(row));
     }
     root.Set("wait_chains", std::move(wait_chains));
@@ -876,7 +904,7 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
     Json stubs = Json::MakeArray();
     for (const StubHit& stub : report.stubs) {
         Json row = Json::MakeObject();
-        row.Set("symbol", Json::MakeString(JsonSafe(stub.symbol)));
+        row.Set("symbol", Json::MakeString(stub.symbol));
         row.Set("hits", Json::MakeNumber(static_cast<double>(stub.hits)));
         stubs.Push(std::move(row));
     }
@@ -889,8 +917,8 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
         row.Set("rank", Json::MakeNumber(static_cast<double>(i + 1)));
         row.Set("kind", Json::MakeString(finding.kind));
         row.Set("score", Json::MakeNumber(static_cast<double>(finding.score)));
-        row.Set("title", Json::MakeString(JsonSafe(finding.title)));
-        row.Set("detail", Json::MakeString(JsonSafe(finding.detail)));
+        row.Set("title", Json::MakeString(finding.title));
+        row.Set("detail", Json::MakeString(finding.detail));
         findings.Push(std::move(row));
     }
     root.Set("ranked_findings", std::move(findings));

@@ -119,7 +119,9 @@ struct DiagnoseReport {
     std::string package;
     BootOutcome boot;
     ArtifactSummary artifacts;
-    std::string pso_cache_summary;  // the run's own totals line, when it printed one
+    // The runner's periodic pipeline-cache totals line (a snapshot every 256
+    // records, not the final tally), when it printed one.
+    std::string pso_cache_summary;
     FaultInfo fault;
     std::vector<RefusalClass> refusals;  // ranked, most frequent first
     std::vector<SyncObject> unreleased;  // ranked, most waiters first

@@ -63,25 +63,27 @@ const char* const kRecordedLog =
     "FCmp instruction!\n"
     "[Blackwall][tsample] t=1000 ms pause=0 repub=0 scan=1 pub=1 stop=0 handler=0 worker_flag=0 "
     "worker_gate=0\n"
-    "[Blackwall][tsample] thread 100 rip=g+0x23cef51 rcx=a0 rdx=1 created=1\n"
-    "    f1=g+0x23ceed0\n"
-    "    f2=g+0x81b200\n"
-    "[Blackwall][tsample] thread 101 rip=g+0x23cef51 rcx=a0 rdx=1 created=1\n"
-    "    f1=g+0x23ceed0\n"
-    "    f2=g+0x81b200\n"
-    "[Blackwall][tsample] thread 102 rip=g+0x569f0 rcx=b0 rdx=1 created=1\n"
-    "    f1=g+0x4e7f340\n"
-    "[Blackwall][av-trace] first-chance 0xC0000005 at 0x142215c35 params=2 p0=0x1 p1=0x0 "
-    "rip=0x142215c35\n"
-    "[Blackwall][av-trace] stack[03] 0x14081b200 rva=0x81b200\n"
-    "[Blackwall][av-trace] stack[04] 0x1402240da0 rva=0x2240da0\n"
+    "[Blackwall][tsample] thread 100 rip=g+0x401234 rcx=a0 rdx=1 created=1\n"
+    "    f1=g+0x401200\n"
+    "    f2=g+0x402200\n"
+    "[Blackwall][tsample] thread 101 rip=g+0x401234 rcx=a0 rdx=1 created=1\n"
+    "    f1=g+0x401200\n"
+    "    f2=g+0x402200\n"
+    "[Blackwall][tsample] thread 102 rip=g+0x403300 rcx=b0 rdx=1 created=1\n"
+    "    f1=g+0x404400\n"
+    "[Blackwall][av-trace] first-chance 0xC0000005 at 0x140020040 params=2 p0=0x1 p1=0x0 "
+    "rip=0x140020040\n"
+    "[Blackwall][av-trace]   [00] blackwall.exe+0x1000\n"
+    "[Blackwall][av-trace]   [01] ntdll.dll+0x2000\n"
+    "[Blackwall][av-trace] stack[03] 0x140001100 rva=0x1100\n"
+    "[Blackwall][av-trace] stack[04] 0x140002200 rva=0x2200\n"
     "[Blackwall][av-trace] veh: last shim results\n"
     "shim[7] thread 200 api=CreateGraphicsPipelineState detail=desc refused result=0x80070057\n"
     "shim[8] thread 200 api=stub detail=xgameruntime.dll!XMemAllocatePhysicalPages result=0x0\n"
     "[Blackwall][crash] in-process guest entry\n"
-    "  ACCESS_VIOLATION (0xC0000005) at 0x0000000142215C35\n"
-    "  #0 0x0000000142215C35 guest.dll+0x2215c35 entry+0x14 (guest)\n"
-    "  #1 0x000000014081B200 guest.dll+0x81b200 (guest)\n"
+    "  ACCESS_VIOLATION (0xC0000005) at 0x0000000140020040\n"
+    "  #0 0x0000000140020040 guest.dll+0x20040 entry+0x4 (guest)\n"
+    "  #1 0x0000000140001100 guest.dll+0x1100 (guest)\n"
     "  #2 0x00007ff6a1b41002 blackwall.exe+0x1002\n"
     "  #3 0x00007ff6a1b42000 blackwall.exe+0x2000\n"
     "[Blackwall][boot-trace] in-process start-up, times are ms after the trace was armed\n"
@@ -149,16 +151,20 @@ void TestRecordedLog() {
     SX_REQUIRE(report.wait_groups.size() == 2);
     SX_REQUIRE(report.wait_groups[0].threads == 2);
     SX_REQUIRE(report.wait_groups[0].wait_handle == "0xa0");
-    SX_REQUIRE(report.wait_groups[0].chain.find("g+0x23cef51") != std::string::npos);
+    SX_REQUIRE(report.wait_groups[0].chain.find("g+0x401234") != std::string::npos);
 
     // The terminating fault, its two stacks, the last shim result and the
     // start-up trace's last import and routed call.
     SX_REQUIRE(report.fault.present);
     SX_REQUIRE(report.fault.code == 0xC0000005u);
-    SX_REQUIRE(report.fault.address == "0x142215c35");
-    SX_REQUIRE(report.fault.guest_rva == "0x2215c35");
+    SX_REQUIRE(report.fault.address == "0x140020040");
+    SX_REQUIRE(report.fault.guest_rva == "0x20040");
     SX_REQUIRE(report.fault.guest_stack.size() == 4);
-    SX_REQUIRE(report.fault.host_stack.size() == 2);
+    // The av-trace `[NN]` host frames come first, then the crash report's `#N`.
+    SX_REQUIRE(report.fault.host_stack.size() == 4);
+    SX_REQUIRE(report.fault.host_stack[0] == "[00] blackwall.exe+0x1000");
+    SX_REQUIRE(report.fault.host_stack[1] == "[01] ntdll.dll+0x2000");
+    SX_REQUIRE(report.fault.host_stack[2] == "#2 0x00007ff6a1b41002 blackwall.exe+0x1002");
     SX_REQUIRE(report.fault.last_shim.find("shim[8]") == 0);
     SX_REQUIRE(report.fault.last_import == "d3d12_xs.dll!D3D12XboxCreateDevice");
     SX_REQUIRE(report.fault.last_import_route == "stub");
@@ -197,7 +203,7 @@ void TestRecordedLog() {
     const Json* fault = document.Find("fault");
     SX_REQUIRE(fault != nullptr);
     const Json* guest_rva = fault->Find("guest_rva");
-    SX_REQUIRE(guest_rva != nullptr && guest_rva->text == "0x2215c35");
+    SX_REQUIRE(guest_rva != nullptr && guest_rva->text == "0x20040");
     const Json* unreleased = document.Find("unreleased_sync");
     SX_REQUIRE(unreleased != nullptr && unreleased->array.size() == 2);
     const Json* chains = document.Find("wait_chains");
@@ -208,7 +214,8 @@ void TestRecordedLog() {
     SX_REQUIRE(markdown.find("# Blackwall diagnose report") == 0);
     SX_REQUIRE(markdown.find("## Ranked findings") != std::string::npos);
     SX_REQUIRE(markdown.find("## Terminating fault") != std::string::npos);
-    SX_REQUIRE(markdown.find("0x2215c35") != std::string::npos);
+    SX_REQUIRE(markdown.find("0x20040") != std::string::npos);
+    SX_REQUIRE(markdown.find("[00] blackwall.exe+0x1000") != std::string::npos);
     SX_REQUIRE(markdown.find("## Refusal classes") != std::string::npos);
     SX_REQUIRE(markdown.find("## Unreleased sync objects") != std::string::npos);
     SX_REQUIRE(markdown.find("## Stubbed imports") != std::string::npos);
@@ -226,6 +233,7 @@ void TestEmptyAndTimedOutLogs() {
     SX_REQUIRE(report.refusals.empty());
     SX_REQUIRE(report.stubs.empty());
     SX_REQUIRE(report.verdict.find("terminated after 120000 ms") != std::string::npos);
+    SX_REQUIRE(report.verdict.find("without a terminating fault") != std::string::npos);
     SX_REQUIRE(report.findings.empty());
 
     // A log that ends without a fatality still reports the classes it saw and
@@ -241,10 +249,88 @@ void TestEmptyAndTimedOutLogs() {
     SX_REQUIRE(clean_report.findings.front().kind == "refusal");
 }
 
+// A fail-fast that never reaches the unhandled filter leaves its host stack only
+// in the av-trace `[NN]` lines; the report must carry them, not say none was
+// recorded.
+void TestFaultHostStackFromAvTrace() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = static_cast<int>(0xC0000005u);
+    outcome.wall_ms = 1500;
+    const std::string log =
+        "[Blackwall][av-trace] first-chance 0xC0000005 at 0x140020040 params=2 p0=0x1 p1=0x0 "
+        "rip=0x140020040\n"
+        "[Blackwall][av-trace]   [00] blackwall.exe+0x1000\n"
+        "[Blackwall][av-trace]   [01] ntdll.dll+0x3000\n"
+        "[Blackwall][av-trace] stack[02] 0x140001100 rva=0x1100\n"
+        "[Blackwall][av-trace] veh: last shim results\n";
+    const DiagnoseReport report =
+        BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(report.fault.present);
+    SX_REQUIRE(report.fault.host_stack.size() == 2);
+    SX_REQUIRE(report.fault.host_stack[0] == "[00] blackwall.exe+0x1000");
+    SX_REQUIRE(report.fault.host_stack[1] == "[01] ntdll.dll+0x3000");
+    SX_REQUIRE(report.fault.guest_stack.size() == 1);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("blackwall.exe+0x1000") != std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("**Host stack**\n\nNone recorded.") == std::string::npos);
+    SX_REQUIRE(markdown.find("[00] blackwall.exe+0x1000") != std::string::npos);
+}
+
+// The validator-call producer writes `(0x%08x)` and the formatter adds the
+// prefix; the class must carry one 0x, never `0x0x`.
+void TestValidatorCallReasonHexPrefix() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    const std::string log =
+        "[Blackwall][d3d12_xs] pipeline-cache block 2 validator call failed (0x80004005), "
+        "module passed through\n"
+        "[Blackwall][d3d12_xs] pipeline-cache block 3 validator call failed (0x80004005), "
+        "module refused by pass-through policy\n";
+    const DiagnoseReport report =
+        BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(report.refusals.size() == 2);
+    for (const RefusalClass& refusal : report.refusals) {
+        SX_REQUIRE(refusal.category == "dxil");
+        SX_REQUIRE(refusal.reason.find("0x0x") == std::string::npos);
+    }
+    SX_REQUIRE(FindClass(report, "dxil", "call failed 0x<num>, passed through") != nullptr);
+    SX_REQUIRE(FindClass(report, "dxil", "call failed 0x<num>, refused by policy") != nullptr);
+}
+
+// A timed-out run that still saw a fatal first-chance must not say both that it
+// ended without a terminating fault and that it terminated in one.
+void TestVerdictTimedOutWithFault() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.timed_out = true;
+    outcome.wall_ms = 5000;
+    const std::string log =
+        "[Blackwall][av-trace] first-chance 0xC0000005 at 0x140020040 params=2 p0=0x1 p1=0x0 "
+        "rip=0x140020040\n";
+    const DiagnoseReport report =
+        BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(report.fault.present);
+    SX_REQUIRE(report.verdict.find("terminated after 5000 ms") != std::string::npos);
+    SX_REQUIRE(report.verdict.find("without a terminating fault") == std::string::npos);
+    SX_REQUIRE(report.verdict.find("It terminated in ACCESS_VIOLATION") != std::string::npos);
+    SX_REQUIRE(report.verdict.find("at 0x140020040") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
     TestRecordedLog();
     TestEmptyAndTimedOutLogs();
+    TestFaultHostStackFromAvTrace();
+    TestValidatorCallReasonHexPrefix();
+    TestVerdictTimedOutWithFault();
     return 0;
 }
